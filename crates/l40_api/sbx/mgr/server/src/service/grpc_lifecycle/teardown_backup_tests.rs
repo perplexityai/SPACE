@@ -447,6 +447,7 @@ impl LostReady {
 /// attempt. It records every registration it is asked for and every finalize.
 #[derive(Clone, Default)]
 struct BackupControlPlane {
+    discard_unregistered_capture: bool,
     /// The handoff and its worker can race to register the same attempt.
     capture_fault: Option<(CaptureFault, Arc<std::sync::OnceLock<String>>)>,
     ready_artifact: Option<LocalArtifactId>,
@@ -709,6 +710,16 @@ where
                         },
                     )
                     .await
+                }
+                "GetExecutionCurrency" => {
+                    answer(request, move |request: api::GetExecutionCurrencyRequest| {
+                        assert_eq!(request.execution_generation, GENERATION);
+                        assert_eq!(request.capture.unwrap().pod_uid, "pod-a");
+                        Ok(api::GetExecutionCurrencyResponse {
+                            currency: api::ExecutionCurrency::Retired.into(),
+                            discard_unregistered_capture: plane.discard_unregistered_capture,
+                        })
+                    }).await
                 }
                 "GetArtifactBackupLocation" => {
                     answer(
@@ -1016,7 +1027,15 @@ fn due_capture_service(
     use pplx_space_node_mgr_client::proto as node;
     use pplx_space_sandbox_model::ExecutionGeneration;
 
+    let execution = Arc::new(std::sync::OnceLock::<node::ExecutionFence>::new());
+    let receiver = execution.clone();
     let node = FakeNodeManager::default()
+        .unary("InspectSandbox", move |_: node::InspectSandboxRequest| {
+            Ok(node::InspectSandboxResponse {
+                execution_fence: receiver.get().cloned(),
+                ..Default::default()
+            })
+        })
         .unary("PauseSandbox", |_: node::PauseSandboxRequest| {
             Ok(node::PauseSandboxResponse {})
         })
@@ -1049,12 +1068,105 @@ fn due_capture_service(
         AutoLifecycleIdleAction::Suspend,
         10,
     );
+    execution
+        .set(
+            service
+                .lookup_sandbox(&id)
+                .unwrap()
+                .node_execution_fence()
+                .unwrap(),
+        )
+        .unwrap();
     let execution = ExecutionGeneration::new(GENERATION).unwrap();
     let mut fields = runtime_fields(execution, 7);
     fields.space_api_route_identity.substrate_kind =
         Some(pplx_space_node_model::NodeManagedBy::Kubernetes);
+    fields.space_api_route_identity.pod_uid =
+        Some(pplx_space_k8s_ids::PodUid::parse("pod-a").unwrap());
+    fields.space_api_route_identity.current_node_id = service.local_node_id;
     crate::db::update_runtime_fields(&service.db.lock().unwrap(), sandbox_id, fields).unwrap();
     (service, node, sandbox_id)
+}
+
+#[rstest::rstest]
+#[case::capture_record(true, true)]
+#[case::legacy_handoff(false, true)]
+#[case::older_server(false, false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retired_drain_rechecks_the_original_paused_capture(
+    #[case] record: bool,
+    #[case] confirmed: bool,
+) {
+    use super::retired_teardown_tests::{drain, with_cluster_api};
+    let plane = BackupControlPlane {
+        capture_fault: Some((CaptureFault::Superseded, Arc::default())),
+        discard_unregistered_capture: confirmed,
+        ..Default::default()
+    };
+    with_cluster_api(plane, async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let (mut service, _node, sandbox) =
+            due_capture_service(scratch.path(), &volume, SandboxState::Paused);
+        let id = sandbox.to_string();
+        service.drain_retain_paused_capture = record;
+        service.refuse_first_drain_suspend(&id).await;
+        let job = only_upload(&service, &id);
+        ended(&service, &job.job_id, crate::db::jobs::JobStatus::Failed).await;
+        let row = service.lookup_sandbox(&id).unwrap();
+        assert!(row.state.is_unowned(SandboxState::Paused));
+        let pin = row.current_local_artifact_id.unwrap();
+        let root = service.cache_root().join(&id);
+        let dir = canonical_suspend_snapshot_dir(&root);
+        assert_eq!(
+            crate::capture_record::read_capture_order(&dir, pin)
+                .unwrap()
+                .is_some(),
+            record
+        );
+        service.drain_retain_paused_capture = true;
+        service.drain_reclaim_retired_executions = true;
+        if confirmed {
+            // An already admitted restore can be staging before it owns a
+            // database row. It must win even against an affirmative verdict.
+            let staging = service.auto_lifecycle.staging_lock(&id).lock_owned().await;
+            service.run_retained_upload_pass().await;
+            let held = service.lookup_sandbox(&id).unwrap();
+            assert!(held.state.is_unowned(SandboxState::Paused));
+            assert_eq!(held.current_local_artifact_id, Some(pin));
+            assert!(dir.is_dir());
+            drop(staging);
+        }
+        service.run_retained_upload_pass().await;
+        if confirmed {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while service.lookup_sandbox(&id).is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("cleanup should release this generation");
+            assert!(
+                crate::db::execution_delete_receipt_covers(
+                    &service.db.lock().unwrap(),
+                    &id,
+                    row.space_api_route_identity.execution_generation.unwrap()
+                )
+                .unwrap()
+            );
+        } else {
+            assert_eq!(
+                service
+                    .lookup_sandbox(&id)
+                    .unwrap()
+                    .current_local_artifact_id,
+                Some(pin)
+            );
+        }
+        assert_eq!(volume.accepted_pushes(), 0);
+        drain(&service).await;
+    })
+    .await;
 }
 
 /// Restore publishes an unstamped pin. A due idle suspend must be able to

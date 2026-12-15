@@ -160,6 +160,14 @@ impl<E: JobExecutor> JobWorker<E> {
         self.0.inflight()
     }
 
+    pub fn cancel_job_and_wait(
+        &self,
+        job_id: &JobId,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<Job, Status>> {
+        self.0.cancel_job_and_wait(job_id, timeout)
+    }
+
     /// Submit a job with a raw `payload`, for tests that skip JSON encoding.
     #[cfg(any(test, feature = "test-support"))]
     pub fn submit(

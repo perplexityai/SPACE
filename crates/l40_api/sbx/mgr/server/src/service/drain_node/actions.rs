@@ -479,13 +479,21 @@ impl SandboxManagerService {
 
     /// A location lookup is placement-scoped. Use eviction's exact readiness
     /// proof instead, even on a former host. A definite miss may permit a
-    /// fenced retry of the same bytes, never disposal of a resident.
+    /// fenced retry of the same bytes. Disposal requires independent proof
+    /// of permanent retirement, not a miss.
     async fn check_retained_capture(
         &self,
         generation: u64,
         id: &str,
         expected: &str,
     ) -> Result<(), Status> {
+        // As for suspend, exclude resident Resume before taking publication
+        // ownership. A seal alone doesn't cover a request already admitted.
+        let _wake = if self.drain_reclaim_retired_executions {
+            Some(self.auto_lifecycle.wake_lock(id).lock_owned().await)
+        } else {
+            None
+        };
         let (row, _guard) = self
             .lock_artifact_for_sandbox(id, DrainCompatible::DrainPublication)
             .await?;
@@ -500,6 +508,12 @@ impl SandboxManagerService {
         let Some(hold) = self.automatic_suspend_hold(&row)? else {
             return Ok(());
         };
+        if self.drain_reclaim_retired_executions
+            && row.state.is_unowned(SandboxState::Paused)
+            && Box::pin(self.reclaim_retired_capture(generation, &row, artifact)).await?
+        {
+            return Ok(());
+        }
         let gave_up = self.failed_upload(expected)?;
         let current = || self.activation_seal.status().sealed_generation == Some(generation);
         let resolved = self

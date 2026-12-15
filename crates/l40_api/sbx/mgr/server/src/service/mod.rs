@@ -338,6 +338,7 @@ pub struct SandboxManagerService {
     staged_checkpoint_disk: bool,
     /// Retain unresolved execution-fenced suspend captures across drain passes.
     drain_retain_paused_capture: bool,
+    drain_reclaim_retired_executions: bool,
     /// Whether runtime upgrade attempts are final
     /// ([`runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV`], off by default).
     runtime_upgrade_attempt_finality: bool,
@@ -1763,6 +1764,8 @@ impl SandboxManagerService {
             credential_manager_endpoint.clone(),
             credential_manager_client.clone(),
         );
+        let drain_reclaim_retired_executions =
+            pplx_space_env_vars::env_flag_var("SPACE_DRAIN_RECLAIM_RETIRED_EXECUTIONS", false);
         Self {
             db,
             local_node_id: options.local_node_id,
@@ -1839,10 +1842,9 @@ impl SandboxManagerService {
                 STAGED_CHECKPOINT_DISK_ENV,
                 false,
             ),
-            drain_retain_paused_capture: pplx_space_env_vars::env_flag_var(
-                "SPACE_DRAIN_RETAIN_PAUSED_CAPTURE",
-                false,
-            ),
+            drain_reclaim_retired_executions,
+            drain_retain_paused_capture: drain_reclaim_retired_executions
+                || pplx_space_env_vars::env_flag_var("SPACE_DRAIN_RETAIN_PAUSED_CAPTURE", false),
             runtime_upgrade_attempt_finality: pplx_space_env_vars::env_flag_var(
                 runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV,
                 false,

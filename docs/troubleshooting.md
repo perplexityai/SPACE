@@ -469,6 +469,45 @@ For that release to succeed, the running teardown must still own the staged capt
 
 **Known gaps.** A sandbox whose policy has no implicit wake answers its first call after a drain with the native `409` and a `:wake` hint. The first wake after a drain is placed without the drain's evacuation tolerations. After an undrain, the sandboxes the drain suspended stay suspended until a call wakes them, and an undrain of a node `:terminate` has not run on finds every pin and execution as the drain left them. After a `:terminate`, an undrain that lands after a repair batch committed and before the fence leaves that batch's rows released, placed nowhere, with their executions on the node retired: nothing rolls them back. A `:terminate` refused after a batch committed leaves them so too, on a node back in `drained`, for a second `:terminate` or an `:undrain` to find. The retire doesn't check that an execution's pod is gone: a pod the node still runs for one is tracked by none. Before a wake creates its restore pod, pod creation deletes the sandbox's pods of strictly older generations, and creates no successor while such a deletion is unconfirmed or the pod cache can't list those pods (the wake takes a retryable deferral instead), so the leftover pod never runs beside a new one. While it runs it stays until a wake's sweep deletes it; once it has terminated, the orphaned restore pod cleanup may also remove it where that cleanup is enabled with its terminal-pod scan (`SPACE_ORPHANED_RESTORE_POD_GC_ENABLED` and `SPACE_ORPHANED_RESTORE_POD_GC_TERMINAL_PODS` on, `SPACE_ORPHANED_RESTORE_POD_GC_DRY_RUN` off; all three at their defaults leave it off), while the row is `suspended` with no active execution. With no active execution of it left, a released sandbox's next wake restores the capture its selection picks from the catalog's storage URI, not through the retired execution. The retire takes only the active executions on the node's name: one on another name, or with no node name, stays active, and a wake reuses the restore storage URI annotation of that execution's pod when the pod has one. A released sandbox's wake still names the node as the restore's preferred source, since the retired execution keeps its node name (a weighted scheduling preference, or with `SPACE_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN` a required shortlist of the node and schedulable fallbacks). While the node is cordoned the pod lands elsewhere and stages the capture from the URI. If the node was undrained and the pod lands on it, sandbox-manager restores from the suspend snapshot files still in its cache when they are there, without staging the URI and without checking them against the selected capture; without them it stages the URI. A suspend the node started before a cancel may finish after it. A drain waits while the controller is down. A sandbox that never becomes durable keeps its wakes getting the 503 for as long as the drain runs. A sandbox the drain suspended whose snapshot isn't durable yet still reads `started`: a wake answers that it already completed and a command stays pending, rather than a 503, until the row catches up.
 
+### Retired paused executions
+
+`SPACE_DRAIN_RECLAIM_RETIRED_EXECUTIONS` is a separate, default-off exception
+to holding a refused capture. It also turns on paused capture retention.
+Only a sealed v2 drain can initiate it. The control plane must still have
+the sandbox and the exact inactive, replaced execution for this worker,
+pod UID and published route activation. A subsequent operation can have
+a different attempt ID. New claims allocate above all historical generations;
+an abandoned successor cannot reopen a replaced execution. A higher
+generation, missing sandbox, or registration failure alone proves nothing.
+
+The worker checks the node execution and the paused plaintext VM's sole
+full suspend pin under its local locks. It needs the original uploader's
+capture-generation evidence and a typed refusal, or the capturing writer's
+own recorded refusal if the job has gone. A capture predating the optional
+record can therefore qualify, but a route alone, a recovery-only record or
+a job predating the generation evidence cannot. A linked artifact, any
+registration of this artifact (even creating or failed), staged transfers,
+another local artifact or uncertain ownership holds cleanup. No new backup
+or object-store deletion is part of this operation. The old VM's writes
+are lost; the logical sandbox and its recovery sources are not changed.
+
+Install the control-plane reader and migrate workers before enabling.
+An older server cannot grant disposal and an older worker cannot initiate
+it. Ensure every activation writer and rollback image uses the transactional
+activation episode before allocation, enforces node execution fencing and
+retains the migrated worker database. Do not enable with writers that can
+skip those checks or register an obsolete capture unfenced. Verify the
+ordinary paused capture retention prerequisites too.
+
+To roll back, disable new reclamation and undrain, verify unseal, then
+let admitted cleanup settle. The existing durable delete job survives a
+restart or image rollback. Keep the SQLite migration: it protects the
+claimed identity, then retains a per-sandbox activation floor even after
+the normal teardown reply expires. Older episode inserts without a
+generation or at or below the floor fail; a higher generation can run.
+Do not reset this database on a worker still reachable by old requests.
+Disabling does not restore discarded bytes or cancel a committed delete.
+
 ## Timeouts mean different things
 
 A client deadline limits how long the client waits; it does not cancel a lifecycle operation or establish that a process stopped. Inspect the resource before retrying or issuing another command.
