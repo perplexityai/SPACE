@@ -44,6 +44,7 @@ exports_files(
         ".config/nextest.toml",
         ".dockerignore",
         ".github/workflows/artifact-ci.yml",
+        ".github/workflows/bazel-kind-matrix-ci.yml",
         ".github/workflows/common-ci.yml",
         ".github/workflows/kind-ci.yml",
         ".github/workflows/main-ci.yml",

@@ -670,6 +670,34 @@ py_test(
     ],
 )
 
+py_test(
+    name = "kind_matrix_scenario_parity_test",
+    size = "small",
+    srcs = ["verify_kind_matrix_parity.py"],
+    args = [
+        "--main-ci-yml",
+        "$(rlocationpath //:.github/workflows/main-ci.yml)",
+        "--kind-ci-yml",
+        "$(rlocationpath //:.github/workflows/kind-ci.yml)",
+        "--bazel-kind-matrix-ci-yml",
+        "$(rlocationpath //:.github/workflows/bazel-kind-matrix-ci.yml)",
+        "--systemtest-build-bazel",
+        "$(rlocationpath //bazel/systemtest:BUILD.bazel)",
+    ],
+    data = [
+        "//:.github/workflows/bazel-kind-matrix-ci.yml",
+        "//:.github/workflows/kind-ci.yml",
+        "//:.github/workflows/main-ci.yml",
+        "//bazel/systemtest:BUILD.bazel",
+    ],
+    main = "verify_kind_matrix_parity.py",
+    deps = [
+        "//space_smoke",
+        "@pip//pyyaml",
+        "@rules_python//python/runfiles",
+    ],
+)
+
 # ---------------------------------------------------------------------------
 # Lefthook binary (used by `.github/workflows/bazel-ci.yml` lint job)
 # ---------------------------------------------------------------------------
