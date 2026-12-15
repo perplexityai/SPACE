@@ -28,7 +28,6 @@ use uuid::Uuid;
 pub mod attempt;
 pub mod checkpoint;
 pub mod claimed;
-mod direct;
 pub mod disk_artifact;
 pub mod environment;
 pub mod fork_source;

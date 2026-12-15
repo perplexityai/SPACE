@@ -39,12 +39,9 @@ pub(super) fn resident(info: &SandboxInfo, sandbox: &Sandbox, upload: SuspendUpl
     {
         return false;
     }
-    match info
-        .lifecycle
-        .and_then(|value| SandboxLifecycleState::try_from(value).ok())
-    {
-        Some(SandboxLifecycleState::Started) => info.execution_generation.is_some_and(|g| g > 0),
-        Some(SandboxLifecycleState::Paused) => {
+    match info.lifecycle() {
+        SandboxLifecycleState::Started => info.execution_generation.is_some_and(|g| g > 0),
+        SandboxLifecycleState::Paused => {
             upload.local_artifact_id.is_some()
                 && info.current_local_artifact_id
                     == upload.local_artifact_id.map(|id| id.to_string())
@@ -101,7 +98,7 @@ impl SandboxController {
         db: &Db,
         sandbox: &Sandbox,
         upload: SuspendUpload,
-    ) -> bool {
+    ) -> Option<SandboxLifecycleState> {
         self.lifecycle
             .promote_suspend_upload(db, sandbox.id, upload, Some(sandbox))
             .await
@@ -136,10 +133,10 @@ impl LifecycleController {
         id: SandboxId,
         upload: SuspendUpload,
         waiting: Option<&Sandbox>,
-    ) -> bool {
+    ) -> Option<SandboxLifecycleState> {
         let (Some(node_id), Some(artifact)) = (upload.source_node_id, upload.local_artifact_id)
         else {
-            return false;
+            return None;
         };
         let send = async {
             let Some(node) =
@@ -147,10 +144,10 @@ impl LifecycleController {
                     .await
                     .map_err(|e| e.to_string())?
             else {
-                return Ok(false);
+                return Ok(None);
             };
             if node.deleted_at.is_some() || node.state.as_deref() == Some("deleted") {
-                return Ok(false);
+                return Ok(None);
             }
             let endpoint = self
                 .substrate
@@ -173,7 +170,7 @@ impl LifecycleController {
             );
             let Some(sandbox) = waiting else {
                 let _ = hint.await;
-                return Ok(false);
+                return Ok(None);
             };
             let _ = tokio::time::timeout(HINT_BUDGET / 4, hint).await;
             let state = client
@@ -186,16 +183,18 @@ impl LifecycleController {
                 .await
                 .map_err(|error| error.to_string())?
                 .into_inner();
-            Ok::<_, String>(
-                state.missing_ids.is_empty()
-                    && matches!(state.sandboxes.as_slice(), [info] if resident(info, sandbox, upload)),
-            )
+            Ok::<_, String>(match state.sandboxes.as_slice() {
+                [info] if state.missing_ids.is_empty() && resident(info, sandbox, upload) => {
+                    Some(info.lifecycle())
+                }
+                _ => None,
+            })
         };
         match tokio::time::timeout(HINT_BUDGET, send).await {
-            Ok(Ok(resident_paused)) => return resident_paused,
+            Ok(Ok(proof)) => return proof,
             Ok(Err(error)) => tracing::debug!(%id, %error, "suspend promotion unavailable"),
             Err(_) => tracing::debug!(%id, "suspend promotion timed out"),
         }
-        false
+        None
     }
 }

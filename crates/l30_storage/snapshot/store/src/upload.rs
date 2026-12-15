@@ -33,8 +33,6 @@ pub async fn pending_suspends(
     .await?)
 }
 
-pub use crate::direct::suspend_still_pending;
-
 /// Order by first registration, not the timestamp of a later re-upload.
 /// A suspending row can still pin the previous cycle's artifact. Once
 /// suspended, only hint for the committed pin, never wait for its backup.

@@ -5,6 +5,9 @@ use super::{
 };
 use std::time::Duration;
 
+use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
+type ConnectRows = (Sandbox, SandboxResponse, Option<SandboxLifecycleState>);
+
 const SUSPEND_FENCE_BUDGET: Duration = Duration::from_secs(30);
 
 #[cfg(all(test, feature = "kubernetes"))]
@@ -30,7 +33,7 @@ pub(super) async fn fenced_connect(
     native: SandboxResponse,
     identity: SandboxApiMetricIdentity,
     started: std::time::Instant,
-) -> Result<(Sandbox, SandboxResponse), E2bApiError> {
+) -> Result<ConnectRows, E2bApiError> {
     if matches!(
         sandbox.lifecycle.parse(),
         Ok(SandboxLifecycle::Suspended | SandboxLifecycle::Restoring)
@@ -39,7 +42,7 @@ pub(super) async fn fenced_connect(
             .sandbox_controller
             .promote_committed_suspend(&state.pool, sandbox.id)
             .await;
-        return Ok((sandbox, native));
+        return Ok((sandbox, native, None));
     }
     let wait = wait_for_suspend(state, scope, &sandbox);
     match tokio::time::timeout(SUSPEND_FENCE_BUDGET, wait)
@@ -47,7 +50,7 @@ pub(super) async fn fenced_connect(
         .unwrap_or_else(|_| Err(suspend_pending()))
     {
         Ok(Some(fresh)) => Ok(fresh),
-        Ok(None) => Ok((sandbox, native)),
+        Ok(None) => Ok((sandbox, native, None)),
         Err(error) => {
             use crate::metrics::sandbox::api::{
                 ReconnectOutcome, ReconnectReason, ReconnectTerminalPhase,
@@ -69,7 +72,7 @@ async fn wait_for_suspend(
     state: &AppState,
     scope: &SandboxAccessScope,
     sandbox: &Sandbox,
-) -> Result<Option<(Sandbox, SandboxResponse)>, E2bApiError> {
+) -> Result<Option<ConnectRows>, E2bApiError> {
     let generation = sandbox.active_execution_generation;
     let upload =
         pplx_space_snapshot_store::upload::reconnect_upload(&state.pool, sandbox.id, generation)
@@ -85,107 +88,72 @@ async fn wait_for_suspend(
     let _ = FENCE_ENTERED.try_with(|signal| signal.notify_one());
     let mut delay = Duration::from_millis(100);
     let mut next_hint = tokio::time::Instant::now();
+    let mut current = sandbox.clone();
+    let mut in_place = None;
     loop {
+        // A ready backup can finish a missing suspending pod, but doesn't
+        // retire a started carrier. Only a successor or live proof releases it.
+        let lifecycle = current.lifecycle.parse().map_err(|_| suspend_pending())?;
+        let active = current.active_execution_generation;
+        let advanced = active
+            .zip(generation)
+            .is_some_and(|(now, before)| now > before);
+        match lifecycle {
+            SandboxLifecycle::Suspended | SandboxLifecycle::Restoring => break,
+            SandboxLifecycle::Paused if current.lifecycle != sandbox.lifecycle => break,
+            SandboxLifecycle::Started if advanced => break,
+            SandboxLifecycle::Suspending => {
+                use pplx_space_snapshot_model::SnapshotState;
+                let status = pplx_space_snapshot_store::attempt::state(&state.pool, upload.id)
+                    .await
+                    .map_err(|_| suspend_pending())?;
+                match status.as_deref().and_then(|s| s.parse().ok()) {
+                    Some(SnapshotState::Ready) => break,
+                    Some(SnapshotState::Creating) => {}
+                    _ => return Err(suspend_pending()),
+                }
+            }
+            SandboxLifecycle::Started | SandboxLifecycle::Paused => {}
+            _ => return Err(suspend_pending()),
+        }
         if tokio::time::Instant::now() >= next_hint {
-            if state
+            if let Some(proof) = state
                 .sandbox_controller
-                .promote_suspend_upload(&state.pool, sandbox, upload)
+                .promote_suspend_upload(&state.pool, &current, upload)
                 .await
             {
-                // A rolled-back resident VM uses ordinary wake, not a
-                // restore from the still-creating capture.
-                return refresh_resident(state, scope, sandbox).await.map(Some);
+                let fresh = fetch_scoped_sandbox(state, scope, &sandbox.id.to_string()).await?;
+                if fresh.active_node_id != current.active_node_id
+                    || fresh.active_execution_generation != current.active_execution_generation
+                    || fresh.active_pod_uid != current.active_pod_uid
+                    || fresh.active_activation_attempt_id != current.active_activation_attempt_id
+                    || !matches!(
+                        fresh.lifecycle.parse(),
+                        Ok(SandboxLifecycle::Started | SandboxLifecycle::Paused)
+                    )
+                {
+                    return Err(suspend_pending());
+                }
+                // Never take a recovery claim for a proven resident pod.
+                if fresh.active_pod_uid.is_some() && fresh.lifecycle == "started" {
+                    in_place = Some(proof);
+                }
+                current = fresh;
+                break;
             }
-            // IDs can be persisted after the first hint, including the
-            // metadata transfer that follows a streamed rootfs.
             next_hint = tokio::time::Instant::now() + Duration::from_secs(3);
-        }
-        let pending = pplx_space_snapshot_store::upload::suspend_still_pending(
-            &state.pool,
-            sandbox.id,
-            upload.id,
-            generation,
-        )
-        .await
-        .map_err(|error| {
-            tracing::warn!(%error, "failed to verify suspend finalization");
-            suspend_pending()
-        })?;
-        if !pending {
-            break;
         }
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(Duration::from_secs(1));
-    }
-    // The transfer alone isn't a commit. Never give the old carrier to
-    // started recovery while it still belongs to the finalizer.
-    let (fresh, native) = reload(state, scope, sandbox).await?;
-    match fresh.lifecycle.parse() {
-        Ok(SandboxLifecycle::Suspended | SandboxLifecycle::Restoring) => {}
-        Ok(SandboxLifecycle::Paused) if fresh.lifecycle != sandbox.lifecycle => {}
-        Ok(SandboxLifecycle::Suspending) => {
-            // Ready can commit separately from retirement. The substrate
-            // can finish a missing pod under its normal capture and
-            // execution locks, just as if connect had arrived after Ready.
-            let status = pplx_space_snapshot_store::attempt::state(&state.pool, upload.id)
-                .await
-                .map_err(|_| suspend_pending())?;
-            if status.as_deref() != Some(pplx_space_snapshot_model::SnapshotState::Ready.as_str()) {
-                return Err(suspend_pending());
-            }
+        current = fetch_scoped_sandbox(state, scope, &sandbox.id.to_string()).await?;
+        if let Some(error) = teardown_lifecycle_connect_error(&current) {
+            return Err(error);
         }
-        Ok(SandboxLifecycle::Started)
-            if fresh
-                .active_execution_generation
-                .zip(generation)
-                .is_some_and(|(now, before)| now > before)
-                || (generation.is_none() && !super::should_wake_on_connect(&fresh, &native)) => {}
-        Ok(SandboxLifecycle::Started | SandboxLifecycle::Paused)
-            if state
-                .sandbox_controller
-                .promote_suspend_upload(&state.pool, &fresh, upload)
-                .await =>
-        {
-            return refresh_resident(state, scope, &fresh).await.map(Some);
-        }
-        _ => return Err(suspend_pending()),
-    }
-    Ok(Some((fresh, native)))
-}
-
-async fn refresh_resident(
-    state: &AppState,
-    scope: &SandboxAccessScope,
-    original: &Sandbox,
-) -> Result<(Sandbox, SandboxResponse), E2bApiError> {
-    let (fresh, native) = reload(state, scope, original).await?;
-    if fresh.active_node_id != original.active_node_id
-        || fresh.active_execution_generation != original.active_execution_generation
-        || fresh.active_pod_uid != original.active_pod_uid
-        || fresh.active_activation_attempt_id != original.active_activation_attempt_id
-        || !matches!(
-            fresh.lifecycle.parse(),
-            Ok(SandboxLifecycle::Started | SandboxLifecycle::Paused)
-        )
-    {
-        return Err(suspend_pending());
-    }
-    Ok((fresh, native))
-}
-
-async fn reload(
-    state: &AppState,
-    scope: &SandboxAccessScope,
-    original: &Sandbox,
-) -> Result<(Sandbox, SandboxResponse), E2bApiError> {
-    let fresh = fetch_scoped_sandbox(state, scope, &original.id.to_string()).await?;
-    if let Some(error) = teardown_lifecycle_connect_error(&fresh) {
-        return Err(error);
     }
     let native = state
         .sandbox_controller
-        .tracked_response(&state.pool, fresh.clone())
+        .tracked_response(&state.pool, current.clone())
         .await
         .map_err(controller_error)?;
-    Ok((fresh, native))
+    Ok(Some((current, native, in_place)))
 }

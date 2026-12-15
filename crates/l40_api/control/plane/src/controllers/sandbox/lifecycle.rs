@@ -1927,17 +1927,21 @@ impl super::lifecycle_controller::LifecycleController {
                         }
                         SandboxAction::Resume => {
                             let activation = activation_options;
-                            let mut client = self
-                                .substrate
-                                .runtime_client(
-                                    typed_id,
-                                    RecoveryCharge::enforce(
-                                        self.cluster_admission.as_ref(),
-                                        CapPolicy::Check,
-                                        attribution.clone(),
-                                    ),
-                                )
-                                .await?;
+                            let mut client = if connect_start.is_some() {
+                                self.reachable_runtime_client_or_unavailable(typed_id)
+                                    .await?
+                            } else {
+                                self.substrate
+                                    .runtime_client(
+                                        typed_id,
+                                        RecoveryCharge::enforce(
+                                            self.cluster_admission.as_ref(),
+                                            CapPolicy::Check,
+                                            attribution.clone(),
+                                        ),
+                                    )
+                                    .await?
+                            };
                             let request = self
                                 .resume_request_with_current_policy(
                                     db,
@@ -1946,6 +1950,14 @@ impl super::lifecycle_controller::LifecycleController {
                                     activation,
                                 )
                                 .await?;
+                            if connect_start.is_some()
+                                && request.expected_execution_generation
+                                    != sandbox.active_execution_generation
+                            {
+                                return Err(ControllerError::service_unavailable(
+                                    "resident generation changed",
+                                ));
+                            }
                             client
                                 .resume_sandbox(request)
                                 .await

@@ -93,20 +93,44 @@ impl SandboxController {
         db: &Db,
         sandbox: &Sandbox,
         identity: SandboxApiMetricIdentity,
-        activation: Option<SandboxActivationRequest>,
+        in_place: Option<pplx_space_sbx_mgr_client::proto::SandboxLifecycleState>,
         client: ActivationClient,
         started: std::time::Instant,
-    ) -> Result<serde_json::Value, ControllerError> {
-        self.lifecycle
-            .tracked_action(
-                db,
-                sandbox,
-                identity,
-                SandboxAction::Wake,
-                (activation, client),
-                Some(started),
-            )
-            .await
+    ) -> Result<(), ControllerError> {
+        use crate::metrics::sandbox::api::{
+            ReconnectOutcome as Outcome, ReconnectReason as Reason, ReconnectTerminalPhase as Phase,
+        };
+        use AutoLifecycleTouchOutcome::{AlreadyCurrent, Applied, Disabled};
+        use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
+        let lifecycle = &self.lifecycle;
+        let args = (None, client);
+        let run =
+            |action| lifecycle.tracked_action(db, sandbox, identity, action, args, Some(started));
+        let now = std::time::SystemTime::now();
+        let result = match in_place {
+            Some(SandboxLifecycleState::Started) => self
+                .touch_auto_lifecycle_access_if_started(sandbox, now.into())
+                .await
+                .and_then(|outcome| match outcome {
+                    Applied | AlreadyCurrent | Disabled => Ok(()),
+                    _ => Err(ControllerError::service_unavailable(
+                        "resident keepalive failed",
+                    )),
+                }),
+            Some(SandboxLifecycleState::Paused) => run(SandboxAction::Resume).await.map(drop),
+            _ => return run(SandboxAction::Wake).await.map(drop),
+        };
+        let (outcome, phase, reason) = if result.is_err() {
+            (Outcome::WakeFailed, Phase::Api, Reason::Unavailable)
+        } else if in_place == Some(SandboxLifecycleState::Started) {
+            (Outcome::Connected, Phase::NoWake, Reason::NoWakeNeeded)
+        } else {
+            (Outcome::WakeSubmitted, Phase::Ready, Reason::Ok)
+        };
+        use super::record_reconnect_attempt as record;
+        let initial = &sandbox.lifecycle;
+        record(identity, initial, outcome, phase, reason, started);
+        result
     }
 
     /// Forwards to `LifecycleController::stats`.
