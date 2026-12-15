@@ -503,7 +503,7 @@ pub(super) async fn sleep_until_next_poll(
     if !wait.is_zero() {
         tokio::time::sleep(wait).await;
     }
-    rem <= poll_interval
+    deadline.saturating_duration_since(tokio::time::Instant::now()) < poll_interval
 }
 pub(super) fn finish_upgrade_gate<T: Serialize>(
     report: &T,

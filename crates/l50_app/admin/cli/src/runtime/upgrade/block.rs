@@ -155,8 +155,15 @@ impl AdminClient {
         &self,
         args: RuntimeUpgradeBlockArgs,
     ) -> Result<String, CliError> {
+        const REASON_MAX_CHARS: usize = 1024;
         if args.reason.trim().is_empty() {
             return Err(CliError::Argument("--reason must not be empty".to_string()));
+        }
+        let reason_chars = args.reason.chars().count();
+        if reason_chars > REASON_MAX_CHARS {
+            return Err(CliError::Argument(format!(
+                "--reason must not exceed {REASON_MAX_CHARS} characters (got {reason_chars})"
+            )));
         }
         let environments = dedup_environments(&args.environments);
         if let Some(target) = args.target
@@ -206,6 +213,7 @@ impl AdminClient {
             (Vec::new(), Vec::new(), None, policy.generation);
         let (mut unconfirmed_envs, mut any_committed) = (Vec::new(), false);
         if missing_strand.is_empty() {
+            let prior_state = existing_state.clone();
             let mut state_doc = existing_state.unwrap_or_else(|| UpgradeState::new(&cluster));
             let bound_target = args
                 .target
@@ -219,6 +227,8 @@ impl AdminClient {
             }
             let captured_baseline = state_doc.baseline_policy.is_none()
                 && state_doc.capture_baseline_policy(policy.to_saved_snapshot());
+            let state_mutated =
+                prior_state.is_none() || captured_baseline || bound_target.is_some();
             store.save(&state_doc, lock.as_ref())?;
             state_capture = Some(BlockStateCaptureSummary {
                 state_file: state_path_display,
@@ -226,8 +236,15 @@ impl AdminClient {
                 bound_target,
             });
             if !args.dry_run {
+                let restore_state = |prior: Option<&UpgradeState>| {
+                    if let Some(prev) = prior {
+                        let _ = store.save(prev, lock.as_ref());
+                    } else {
+                        let _ = store.remove_with_lock(lock.as_ref());
+                    }
+                };
                 let bh = captured_baseline.then_some((&mut state_doc, &store, lock.as_ref()));
-                let r = self
+                let res = self
                     .apply_environment_blocks(
                         &mut plans,
                         effective_target,
@@ -237,13 +254,27 @@ impl AdminClient {
                         &cluster,
                         bh,
                     )
-                    .await?;
-                (
-                    expected_generation,
-                    write_failures,
-                    any_committed,
-                    unconfirmed_envs,
-                ) = r;
+                    .await;
+                match res {
+                    Ok(r) => {
+                        (
+                            expected_generation,
+                            write_failures,
+                            any_committed,
+                            unconfirmed_envs,
+                        ) = r;
+                        if !any_committed && unconfirmed_envs.is_empty() && state_mutated {
+                            restore_state(prior_state.as_ref());
+                            state_capture = None;
+                        }
+                    }
+                    Err(err) => {
+                        if state_mutated {
+                            restore_state(prior_state.as_ref());
+                        }
+                        return Err(err);
+                    }
+                }
             }
         } else if !args.dry_run {
             mark_remaining_unattempted(
@@ -766,9 +797,12 @@ impl AdminClient {
                 if !rem.is_zero() {
                     reconcile_nudged = true;
                     let ids: Vec<Uuid> = nodes.lagging_nodes.iter().map(|n| n.node_id).collect();
-                    if tokio::time::timeout(rem, self.nudge_runtime_reconcile(&ids, warnings))
-                        .await
-                        .is_err()
+                    if tokio::time::timeout(
+                        rem,
+                        self.nudge_runtime_reconcile(cluster, &ids, warnings),
+                    )
+                    .await
+                    .is_err()
                     {
                         warnings
                             .push("nodes:reconcile nudge timed out within --wait-timeout".into());
@@ -783,14 +817,28 @@ impl AdminClient {
             .await;
         }
     }
-    async fn nudge_runtime_reconcile(&self, node_ids: &[Uuid], warnings: &mut Vec<String>) {
-        for (path, body) in [
+    async fn nudge_runtime_reconcile(
+        &self,
+        cluster: &ClusterIdentity,
+        node_ids: &[Uuid],
+        warnings: &mut Vec<String>,
+    ) {
+        for (path, body, verify_cluster) in [
             (
                 "nodes:reconcile",
                 serde_json::json!({"node_ids": node_ids, "facets": ["runtime-provisioning"]}),
+                false,
             ),
-            ("nodes:refresh-status", serde_json::json!({ "force": true })),
+            (
+                "nodes:refresh-status",
+                serde_json::json!({ "force": true }),
+                true,
+            ),
         ] {
+            if verify_cluster && let Err(err) = self.verify_cluster_unchanged(cluster, path).await {
+                warnings.push(format!("{path} nudge skipped: {err}"));
+                continue;
+            }
             let req = self
                 .http
                 .post(format!("{}{ADMIN_API_PREFIX}/{path}", self.base_url))

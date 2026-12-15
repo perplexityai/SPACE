@@ -198,6 +198,7 @@ fn evaluate_population_watch(
         .iter()
         .map(|&env| match population.entry(env) {
             Some(entry) => check_bucket(env.to_string(), &entry.counts, true),
+            None if polls > 1 => check_bucket(env.to_string(), &Counts::default(), true),
             None => {
                 missing_failures.push(format!(
                     "{env} is absent from /runtime-environments/population (unknown reference or not in cluster policy)"
@@ -269,16 +270,18 @@ impl AdminClient {
                     args.timeout
                 )));
             };
-            let missing: Vec<String> = environments
-                .iter()
-                .filter(|&&env| population.entry(env).is_none())
-                .map(ToString::to_string)
-                .collect();
-            if !missing.is_empty() {
-                return Err(CliError::Argument(format!(
-                    "watched environment(s) absent from /runtime-environments/population: {} (unknown reference or not in cluster policy)",
-                    missing.join(", ")
-                )));
+            if polls == 0 {
+                let missing: Vec<String> = environments
+                    .iter()
+                    .filter(|&&env| population.entry(env).is_none())
+                    .map(ToString::to_string)
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(CliError::Argument(format!(
+                        "watched environment(s) absent from /runtime-environments/population: {} (unknown reference or not in cluster policy)",
+                        missing.join(", ")
+                    )));
+                }
             }
             polls += 1;
             let report = evaluate_population_watch(
