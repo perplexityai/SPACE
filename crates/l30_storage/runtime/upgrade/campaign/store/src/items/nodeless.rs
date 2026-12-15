@@ -308,7 +308,7 @@ pub(super) async fn nodeless_candidates(
         }
     }
     let tpl_pinned = if is_templates && h.canary && sel.is_none() {
-        let mut pinned = sqlx::query_scalar::<_, bool>(sql!(
+        sqlx::query_scalar::<_, bool>(sql!(
             "SELECT EXISTS (
                  SELECT 1 FROM (
                      SELECT subject_id FROM runtime_upgrade_items
@@ -326,27 +326,7 @@ pub(super) async fn nodeless_candidates(
         .bind(RUN_STARTED)
         .bind(STARTED_HOLD_PREFIX)
         .fetch_one((&mut *tx).into_sqlx())
-        .await?;
-        if !pinned {
-            pinned = sqlx::query(sql!(
-                "UPDATE runtime_upgrade_items
-                 SET started = TRUE
-                 WHERE campaign_id = $1 AND phase = $2 AND started = FALSE
-                   AND last_error IS NOT NULL
-                   AND NOT starts_with(last_error, $3)
-                   AND (attempts > 0 OR last_error = $4 OR starts_with(last_error, $5))"
-            ))
-            .bind(id)
-            .bind(ItemPhase::Pending.as_str())
-            .bind(UNSTARTED_PREFIX)
-            .bind(RUN_STARTED)
-            .bind(STARTED_HOLD_PREFIX)
-            .execute((&mut *tx).into_sqlx())
-            .await?
-            .rows_affected()
-                > 0;
-        }
-        pinned
+        .await?
     } else {
         false
     };

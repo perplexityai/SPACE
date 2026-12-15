@@ -36,6 +36,16 @@ async fn sel_ids(d: &Db, c: CampaignId, ids: &[Uuid], l: u32) -> TestResult<Vec<
     Ok(v.iter().map(|i| i.subject_id).collect())
 }
 
+async fn started_flag(p: &PgPool, cid: CampaignId, sid: Uuid) -> TestResult<bool> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT started FROM runtime_upgrade_items WHERE campaign_id = $1 AND subject_id = $2"
+    ))
+    .bind(cid)
+    .bind(sid)
+    .fetch_one(p)
+    .await?)
+}
+
 async fn reset_all(p: &PgPool, cid: CampaignId) -> TestResult {
     let q = sql!(
         "UPDATE runtime_upgrade_items SET phase = 'pending', lease_token = NULL, lease_expires_at = NULL, attempts = 0, last_error = NULL, started = FALSE WHERE campaign_id = $1"
@@ -129,6 +139,10 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
         .execute(pool)
         .await?;
         insert_pending(&db, cid, kind.subject_kind(), &[ids[1]], 5).await?;
+        assert!(
+            !started_flag(pool, cid, ids[1]).await?,
+            "{kind:?}: insert_pending reopen must clear stored started=FALSE"
+        );
         let mut cur = Some(ids[1]);
         let next = if kind == Tpl { ids[0] } else { ids[2] };
         assert_eq!(after_ids(&db, cid, &mut cur, 2).await?[0], next);
@@ -146,6 +160,10 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
                 &ItemOutcome::Skipped(ItemError::new("done"))
             )
             .await?
+        );
+        assert!(
+            !started_flag(pool, cid, ids[1]).await?,
+            "{kind:?}: finish_item(Skipped) must clear stored started=FALSE"
         );
         sqlx::query(sql!(
             "UPDATE runtime_upgrade_items SET phase = 'pending', last_error = NULL WHERE campaign_id = $1 AND subject_id = $2"
@@ -184,6 +202,10 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
             )
             .await?
         );
+        assert!(
+            !started_flag(pool, cid, ids[1]).await?,
+            "{kind:?}: finish_item(Failed) without receipt must clear stored started=FALSE"
+        );
         sqlx::query(sql!(
             "UPDATE runtime_upgrade_items SET started = TRUE WHERE campaign_id = $1 AND subject_id = $2"
         ))
@@ -193,6 +215,10 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
         .await?;
         pause_campaign(&db, cid, &PhaseChange::default()).await?;
         resume_campaign(&db, cid, &PhaseChange::default(), true).await?;
+        assert!(
+            !started_flag(pool, cid, ids[1]).await?,
+            "{kind:?}: resume_campaign(retry_failed=true) must clear stored started=FALSE"
+        );
         assert_eq!(sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0], ids[0]);
         reset_all(pool, cid).await?;
         if kind != K::SandboxMemoryDrops {
@@ -622,6 +648,10 @@ async fn old_admin_retry_failed_unpins_unreceipted_failures_and_keeps_receipts()
         assert!(finish_item(pool, &l_r[0], &ItemOutcome::Retry(ItemError::new("retry"))).await?);
         let l_f = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
         assert!(finish_item(pool, &l_f[0], &ItemOutcome::Failed(ItemError::new("boom"))).await?);
+        assert!(
+            !started_flag(pool, cid, ids[1]).await?,
+            "{kind:?}: ordinary Failed must clear stored started=FALSE before old-admin retry"
+        );
         pause_campaign(&db, cid, &PhaseChange::default()).await?;
         old_admin_retry_to_canary(cid).await?;
 
@@ -660,6 +690,10 @@ async fn old_admin_retry_failed_unpins_unreceipted_failures_and_keeps_receipts()
         .execute(pool)
         .await?;
         assert_eq!(redrive_expired(pool, cid, 2).await?.failed, 1);
+        assert!(
+            !started_flag(pool, cid, ids[1]).await?,
+            "{kind:?}: final-attempt redrive_expired without receipt must clear stored started=FALSE"
+        );
         pause_campaign(&db, cid, &PhaseChange::default()).await?;
         old_admin_retry_to_canary(cid).await?;
         assert_eq!(
@@ -781,6 +815,10 @@ async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receip
                 let l = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
                 assert!(finish_item(pool, &l[0], &ItemOutcome::Retry(ItemError::new(err))).await?);
             }
+            assert!(
+                !started_flag(pool, cid, ids[1]).await?,
+                "{kind:?}: rolling retry sequence {errs:?} must persist started=FALSE"
+            );
             pause_campaign(&db, cid, &PhaseChange::default()).await?;
             resume_campaign(&db, cid, &PhaseChange::default(), false).await?;
             let got0 = lease_items(&db, cid, LEASE, 3).await?;
@@ -812,6 +850,10 @@ async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receip
         .execute(pool)
         .await?;
         assert!(finish_item(pool, &l2[0], &ItemOutcome::Release(ItemError::new("busy"))).await?);
+        assert!(
+            !started_flag(pool, cid, ids[1]).await?,
+            "{kind:?}: unstarted release after empty retry must persist started=FALSE"
+        );
         pause_campaign(&db, cid, &PhaseChange::default()).await?;
         resume_campaign(&db, cid, &PhaseChange::default(), false).await?;
 
@@ -866,18 +908,6 @@ async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receip
             "{kind:?}: committed receipt + release must stay pinned"
         );
         reset_all(pool, cid).await?;
-
-        // 4. Legacy Templates canary retry (started=FALSE, attempts=1, last_error="timeout")
-        // promotes started=TRUE on lease so upgrade does not replace the canary subject.
-        if kind == CampaignKind::Templates {
-            set_mark(pool, (cid, ids[1]), (false, 1, Some("timeout"))).await?;
-            let got = lease_items(&db, cid, LEASE, 1).await?;
-            assert_eq!(
-                got[0].subject_id, ids[1],
-                "Templates upgrade must prioritize legacy progressed canary retry"
-            );
-            reset_all(pool, cid).await?;
-        }
 
         // 5. Rollback stale pin from base Failed + base retry_failed (started=TRUE, attempts=0,
         // non-receipt last_error="boom") must not pin canary on roll-forward.
