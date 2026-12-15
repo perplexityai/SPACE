@@ -523,7 +523,7 @@ async fn open_streams_keep_the_whole_drain_without_a_grace() {
 /// node-api passes a policy with egress forward rules to Sandbox Manager only
 /// while it advertises enforcing them; a rule-free policy is never checked.
 #[tokio::test]
-async fn forward_rules_need_the_sandbox_managers_capability() {
+async fn forward_rules_need_sandbox_manager_to_accept_them() {
     let dir = tempfile::tempdir().unwrap();
     let socket_path = dir.path().join("sandbox-manager.sock");
     let (reporter, shutdown_token, server) =
@@ -537,26 +537,40 @@ async fn forward_rules_need_the_sandbox_managers_capability() {
         .expect_err("an older Sandbox Manager doesn't advertise it");
     assert_eq!(unregistered.code(), tonic::Code::FailedPrecondition);
 
-    reporter
-        .set_service_status(
-            pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_HEALTH_SERVICE,
-            ReporterServingStatus::NotServing,
-        )
-        .await;
-    let refused = require_forward_rules_capability(&socket_path, true)
-        .await
-        .expect_err("not served");
-    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
-
+    // Whether the gateway enforces them is Sandbox Manager's per-sandbox
+    // answer, not node-api's: enforcing alone doesn't let rules through.
     reporter
         .set_service_status(
             pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_HEALTH_SERVICE,
             ReporterServingStatus::Serving,
         )
         .await;
+    reporter
+        .set_service_status(
+            pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
+            ReporterServingStatus::NotServing,
+        )
+        .await;
+    let refused = require_forward_rules_capability(&socket_path, true)
+        .await
+        .expect_err("not accepted");
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+
+    reporter
+        .set_service_status(
+            pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_HEALTH_SERVICE,
+            ReporterServingStatus::NotServing,
+        )
+        .await;
+    reporter
+        .set_service_status(
+            pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
+            ReporterServingStatus::Serving,
+        )
+        .await;
     require_forward_rules_capability(&socket_path, true)
         .await
-        .expect("served");
+        .expect("accepted, even while the gateway can't enforce them");
 
     shutdown_token.cancel();
     server.await.unwrap();

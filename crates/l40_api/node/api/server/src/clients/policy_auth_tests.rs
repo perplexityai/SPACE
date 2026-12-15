@@ -294,6 +294,88 @@ async fn policy_rpc_authentication_reaches_handlers() {
     }
 }
 
+/// node-api asks whether Sandbox Manager accepts egress forward rules before
+/// it forwards a create, adoption or policy update carrying them. This host
+/// has no Sandbox Manager socket, so the check can't answer.
+#[tokio::test(start_paused = true)]
+async fn requests_carrying_forward_rules_are_checked_before_forwarding() {
+    let (clients, calls, shutdown, mut servers) = backend().await;
+    let auth = auth_layer(
+        NodeRole::Worker,
+        false,
+        "space-api",
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let service = auth.layer(
+        tonic::service::Routes::new(WorkerApiServer::new(WorkerApiService::new(clients.clone())))
+            .add_service(WorkerApiInternalServer::new(WorkerApiService::new(clients))),
+    );
+    let rules = || {
+        Some(pplx_space_net_common::proto::NetworkPolicyV1 {
+            egress_forward_rules: vec![pplx_space_net_common::proto::EgressForwardRuleV1::default()],
+            ..Default::default()
+        })
+    };
+    let authority = PolicyAuthority::Cluster as i32;
+    let create = |network_policy, template_network_policy| sbx::CreateRequest {
+        network_policy,
+        network_policy_authority: authority,
+        template_network_policy,
+        template_network_policy_authority: authority,
+        ..Default::default()
+    };
+    let adopt = |network_policy, template_network_policy| sbx::AdoptPoolSandboxRequest {
+        network_policy,
+        network_policy_authority: authority,
+        template_network_policy,
+        template_network_policy_authority: authority,
+        ..Default::default()
+    };
+    let mut checked = Vec::new();
+    for request in [create(rules(), None), create(None, rules())] {
+        checked.push(
+            WorkerApiClient::new(service.clone())
+                .create_sandbox(bearer(request, STATIC_TOKEN))
+                .await
+                .map(drop),
+        );
+    }
+    for request in [adopt(rules(), None), adopt(None, rules())] {
+        checked.push(
+            WorkerApiInternalClient::new(service.clone())
+                .adopt_pool_sandbox(bearer(request, STATIC_TOKEN))
+                .await
+                .map(drop),
+        );
+    }
+    checked.push(
+        WorkerApiClient::new(service.clone())
+            .set_sandbox_network_policy(bearer(
+                sbx::SetNetworkPolicyRequest {
+                    sandbox_id: SandboxId::new().to_string(),
+                    policy: rules(),
+                    authority,
+                    ..Default::default()
+                },
+                STATIC_TOKEN,
+            ))
+            .await
+            .map(drop),
+    );
+    for (index, result) in checked.into_iter().enumerate() {
+        assert_eq!(
+            result.map_err(|status| status.code()),
+            Err(Code::Unavailable),
+            "request {index}"
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "nothing was forwarded");
+    shutdown.cancel();
+    while let Some(result) = servers.join_next().await {
+        result.unwrap();
+    }
+}
+
 pub(super) async fn backend() -> (
     BackendClients,
     Arc<AtomicUsize>,

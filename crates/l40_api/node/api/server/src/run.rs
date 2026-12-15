@@ -296,7 +296,9 @@ async fn check_sandbox_manager_capabilities(
 }
 
 /// Refuse a policy with egress forward rules while this node's Sandbox
-/// Manager doesn't advertise enforcing them. A rule-free policy isn't checked.
+/// Manager doesn't advertise accepting them. A rule-free policy isn't checked.
+/// Whether the gateway enforces them is Sandbox Manager's answer for each
+/// sandbox: it answers UNSUPPORTED and closes a gateway that can't.
 pub(crate) async fn require_forward_rules_capability(
     socket_path: &Path,
     has_rules: bool,
@@ -306,16 +308,16 @@ pub(crate) async fn require_forward_rules_capability(
     }
     match sandbox_manager_capability_serving(
         socket_path,
-        pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_HEALTH_SERVICE,
+        pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
     )
     .await
     {
         Ok(true) => Ok(()),
         Ok(false) => Err(tonic::Status::failed_precondition(
-            "this node's net-gateway does not enforce egress forward rules",
+            "this node's sandbox-manager does not accept egress forward rules",
         )),
         Err(error) => Err(tonic::Status::unavailable(format!(
-            "cannot check whether this node enforces egress forward rules: {error}"
+            "cannot check whether this node's sandbox-manager accepts egress forward rules: {error}"
         ))),
     }
 }
@@ -722,7 +724,7 @@ pub async fn run(
                     pplx_space_grpc_server::grpc_health_service();
                 for capability in [
                     pplx_space_sbx_mgr_client::OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE,
-                    pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_HEALTH_SERVICE,
+                    pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
                 ] {
                     health_reporter
                         .set_service_status(capability, ReporterServingStatus::NotServing)
@@ -741,7 +743,7 @@ pub async fn run(
                     shutdown_token.clone(),
                 );
                 let forward_rules_capability_task = spawn_sandbox_manager_capability_bridge(
-                    pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_HEALTH_SERVICE,
+                    pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
                     health_reporter,
                     PathBuf::from(pplx_space_sbx_mgr_client::SOCKET_PATH),
                     shutdown_token.clone(),
