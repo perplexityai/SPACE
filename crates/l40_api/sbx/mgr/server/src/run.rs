@@ -1108,6 +1108,7 @@ pub async fn run_with(
             tonic_health::ServingStatus::NotServing,
         )
         .await;
+    crate::gateway_capabilities::advertise_policy_acceptance(&health_reporter).await;
     tokio::spawn(crate::gateway_capabilities::run_advertiser(
         health_reporter.clone(),
         production_shutdown_token.clone(),

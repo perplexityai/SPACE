@@ -95,7 +95,8 @@ async fn forward_rules_capability_matches_what_template_manager_stores() {
     let health = tonic_health::server::HealthService::from_health_reporter(reporter);
     let status = health
         .check(tonic::Request::new(tonic_health::pb::HealthCheckRequest {
-            service: pplx_space_template_mgr_client::EGRESS_FORWARD_RULES_HEALTH_SERVICE.to_owned(),
+            service: pplx_space_template_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE
+                .to_owned(),
         }))
         .await
         .expect("the capability is registered")

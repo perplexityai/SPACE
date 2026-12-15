@@ -313,6 +313,22 @@ where
     supports
 }
 
+/// Advertise whether Sandbox Manager accepts policies with egress forward
+/// rules, for node-controller to check before sending one. Enforcing them is
+/// the gateway's capability, advertised separately.
+pub(crate) async fn advertise_policy_acceptance(reporter: &tonic_health::server::HealthReporter) {
+    reporter
+        .set_service_status(
+            pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
+            if crate::service::network_policy::ACCEPTS_EGRESS_FORWARD_RULES {
+                tonic_health::ServingStatus::Serving
+            } else {
+                tonic_health::ServingStatus::NotServing
+            },
+        )
+        .await;
+}
+
 /// Probe the installed gateway at startup and whenever it changes, checking
 /// every [`RECHECK_INTERVAL`], until `shutdown` fires.
 pub(crate) async fn run_advertiser(

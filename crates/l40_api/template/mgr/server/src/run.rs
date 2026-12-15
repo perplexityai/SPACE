@@ -354,7 +354,7 @@ async fn drain_service(
 pub(crate) async fn advertise_capabilities(reporter: &tonic_health::server::HealthReporter) {
     reporter
         .set_service_status(
-            pplx_space_template_mgr_client::EGRESS_FORWARD_RULES_HEALTH_SERVICE,
+            pplx_space_template_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
             if crate::service::STORES_EGRESS_FORWARD_RULES {
                 tonic_health::ServingStatus::Serving
             } else {

@@ -15,8 +15,8 @@ pub const SOCKET_PATH: &str = pplx_space_host_layout::paths::TEMPLATE_MANAGER_SO
 
 /// Health service Template Manager serves while it stores and serves template
 /// default policies with egress forward rules without dropping them.
-pub const EGRESS_FORWARD_RULES_HEALTH_SERVICE: &str =
-    "space.template-manager.capability.egress-forward-rules.v1";
+pub const EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE: &str =
+    "space.template-manager.capability.egress-forward-rules-policies.v1";
 /// Server request budget, including cold-cache artifact materialization in GetTemplate.
 pub const GRPC_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10);
 const LOCAL_ENDPOINT_URI: &str = "http://[::]:50051";

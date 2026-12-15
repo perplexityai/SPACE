@@ -1979,3 +1979,93 @@ fn held_forward_rule_items_report_once_and_clear() {
         "so it would be reported again"
     );
 }
+
+/// Templates with forward rules that the node's Managers don't accept are
+/// held: the pass still succeeds, nothing is sent, and the Managers are asked
+/// once.
+#[tokio::test]
+async fn rule_bearing_templates_are_held_without_failing_the_pass() {
+    use network_policy::{ForwardRuleReaders, Manager};
+    let rule_policy = || ProtoNetworkPolicyV1 {
+        egress_forward_rules: vec![pplx_space_net_common::proto::EgressForwardRuleV1::default()],
+        ..ProtoNetworkPolicyV1::default()
+    };
+    let template = |name: &str| pplx_space_node_api_client::proto::TemplateNetworkPolicyState {
+        template: name.to_owned(),
+        policy: Some(rule_policy()),
+        generation: 3,
+    };
+    let asked = std::sync::Mutex::new(Vec::new());
+    let mut readers = ForwardRuleReaders::new(|manager| {
+        asked.lock().unwrap().push(manager);
+        std::future::ready(false)
+    });
+    let mut stats = ReconcileStats::default();
+    let mut seen = BTreeSet::new();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: vec![template("held-template-a"), template("held-template-b")],
+            sandboxes: Vec::new(),
+        },
+        &mut stats,
+        "node-1",
+        &mut readers,
+        &mut seen,
+    )
+    .await
+    .expect("a held item doesn't fail the pass");
+
+    assert_eq!(*asked.lock().unwrap(), [Manager::Template]);
+    assert!(network_policy::forward_rules_held(
+        "template:held-template-a"
+    ));
+    assert!(network_policy::forward_rules_held(
+        "template:held-template-b"
+    ));
+    assert_eq!(stats.templates_applied, 0);
+}
+
+/// A template default reaches every inheriting sandbox through Sandbox
+/// Manager, so it is held unless both Managers accept forward rules.
+#[tokio::test]
+async fn a_rule_bearing_template_needs_both_managers_to_accept() {
+    use network_policy::{ForwardRuleReaders, Manager};
+    let asked = std::sync::Mutex::new(Vec::new());
+    let mut readers = ForwardRuleReaders::new(|manager| {
+        asked.lock().unwrap().push(manager);
+        std::future::ready(manager == Manager::Template)
+    });
+    let mut stats = ReconcileStats::default();
+    let mut seen = BTreeSet::new();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: vec![
+                pplx_space_node_api_client::proto::TemplateNetworkPolicyState {
+                    template: "held-template-c".to_owned(),
+                    policy: Some(ProtoNetworkPolicyV1 {
+                        egress_forward_rules: vec![
+                            pplx_space_net_common::proto::EgressForwardRuleV1::default(),
+                        ],
+                        ..ProtoNetworkPolicyV1::default()
+                    }),
+                    generation: 3,
+                },
+            ],
+            sandboxes: Vec::new(),
+        },
+        &mut stats,
+        "node-1",
+        &mut readers,
+        &mut seen,
+    )
+    .await
+    .expect("a held item doesn't fail the pass");
+
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [Manager::Template, Manager::Sandbox]
+    );
+    assert!(network_policy::forward_rules_held(
+        "template:held-template-c"
+    ));
+}

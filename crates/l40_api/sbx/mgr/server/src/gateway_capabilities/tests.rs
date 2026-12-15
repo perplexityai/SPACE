@@ -942,3 +942,28 @@ async fn an_upgrade_after_a_negative_probe_is_unknown_until_probed() {
         Err(ClaimRefused::NotNow)
     );
 }
+
+/// Sandbox Manager advertises accepting policies with forward rules exactly
+/// while its decoder takes them, so node-controller sends it one only then.
+#[tokio::test]
+async fn forward_rule_policy_capability_matches_what_sandbox_manager_accepts() {
+    let (reporter, _service) = pplx_space_grpc_server::grpc_health_service();
+    advertise_policy_acceptance(&reporter).await;
+    let health = tonic_health::server::HealthService::from_health_reporter(reporter);
+    use tonic_health::pb::health_server::Health;
+    let status = health
+        .check(tonic::Request::new(tonic_health::pb::HealthCheckRequest {
+            service: pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE
+                .to_owned(),
+        }))
+        .await
+        .expect("the capability is registered")
+        .into_inner()
+        .status;
+    let expected = if crate::service::network_policy::ACCEPTS_EGRESS_FORWARD_RULES {
+        tonic_health::pb::health_check_response::ServingStatus::Serving
+    } else {
+        tonic_health::pb::health_check_response::ServingStatus::NotServing
+    };
+    assert_eq!(status, expected as i32);
+}
