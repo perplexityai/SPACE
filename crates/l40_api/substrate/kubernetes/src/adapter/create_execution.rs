@@ -397,6 +397,7 @@ impl KubernetesSubstrate {
                         sandbox_uuid,
                         execution.generation,
                         activation_attempt_id,
+                        None,
                     )
                     .await
                 {
@@ -677,6 +678,7 @@ impl KubernetesSubstrate {
                         activation_attempt_id,
                         uid,
                         execution.updated_at,
+                        None,
                     )
                     .await
                 {

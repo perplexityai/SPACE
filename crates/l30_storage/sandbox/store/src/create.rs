@@ -637,6 +637,78 @@ where
     Ok(deleted.rows_affected() > 0)
 }
 
+/// Outcome of attempting to mark a failed-create (`creating` or disk-fork
+/// `restoring`) sandbox `deleting` when cleanup could not disarm the active
+/// execution attempt in time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanupDeletingMarkOutcome {
+    /// This attempt owned the sandbox and transitioned it to `deleting`.
+    MarkedDeleting,
+    /// The sandbox exists, but its lifecycle, restore lease, or active
+    /// `(generation, activation_attempt_id)` no longer matches this attempt.
+    AttemptNoLongerEligible,
+    /// No sandbox row exists for `sandbox_id`.
+    SandboxMissing,
+}
+
+/// Mark a `creating` sandbox (or a disk-fork `restoring` sandbox matching
+/// `restore_lease_token`) `deleting` when failed-create cleanup could not
+/// disarm the active execution attempt in time. Prevents late
+/// activation-completion receipts (`ingest::release_completed_activations`) from
+/// moving the sandbox to `started` and leaves a durable `deleting` state for
+/// orphan reconciliation.
+pub async fn mark_failed_create_sandbox_deleting_for_cleanup<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    generation: i64,
+    activation_attempt_id: SandboxActivationAttemptId,
+    restore_lease_token: Option<Uuid>,
+) -> Result<CleanupDeletingMarkOutcome, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    // Lock the sandbox row first so the guarded UPDATE below takes a fresh
+    // READ COMMITTED snapshot after any concurrent takeover commits.
+    let locked: Option<i32> =
+        sqlx::query_scalar(sql!("SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE"))
+            .bind(sandbox_id.as_uuid())
+            .fetch_optional(tx.into_sqlx())
+            .await?;
+    if locked.is_none() {
+        return Ok(CleanupDeletingMarkOutcome::SandboxMissing);
+    }
+    let updated = sqlx::query(sql!(
+        "UPDATE sandboxes s
+            SET lifecycle = 'deleting',
+                restore_lease_token = NULL,
+                restore_lease_expires_at = NULL
+          WHERE s.id = $1
+            AND (
+                ($4::uuid IS NULL AND LOWER(TRIM(s.lifecycle)) = 'creating' AND s.restore_lease_token IS NULL)
+                OR ($4::uuid IS NOT NULL AND LOWER(TRIM(s.lifecycle)) = 'restoring' AND s.restore_lease_token = $4)
+            )
+            AND EXISTS (
+                SELECT 1
+                  FROM sandbox_k8s_executions e
+                 WHERE e.sandbox_id = s.id
+                   AND e.active
+                   AND e.generation = $2
+                   AND e.activation_attempt_id = $3
+            )"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .bind(generation)
+    .bind(activation_attempt_id.as_uuid())
+    .bind(restore_lease_token)
+    .execute(tx.into_sqlx())
+    .await?;
+    if updated.rows_affected() > 0 {
+        Ok(CleanupDeletingMarkOutcome::MarkedDeleting)
+    } else {
+        Ok(CleanupDeletingMarkOutcome::AttemptNoLongerEligible)
+    }
+}
+
 macro_rules! rollback_ownership_where {
     () => {
         "s.id = $1 AND s.created_at = $2

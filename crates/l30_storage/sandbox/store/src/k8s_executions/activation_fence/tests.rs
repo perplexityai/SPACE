@@ -272,6 +272,8 @@ async fn releasing_or_giving_up_an_attempt_loses_to_another_owner() -> TestResul
         ] {
             let sandbox = insert_sandbox(pool, "starting").await?;
             insert_execution(pool, sandbox, generation, active, &fence).await?;
+            assert_eq!(disarm_attempt_completion(pool, sandbox, 1, owner).await?, 0);
+            assert_eq!(read_fence(pool, sandbox, generation).await?, fence);
             let changed = if give_up {
                 give_up_attempt(pool, sandbox, 1, owner).await?
             } else {
@@ -318,6 +320,29 @@ async fn releasing_or_giving_up_an_attempt_loses_to_another_owner() -> TestResul
         Fence {
             lease_live: Some(false),
             ..Fence::held(None, None)
+        }
+    );
+    let ds = insert_sandbox(pool, "creating").await?;
+    insert_execution(
+        pool,
+        ds,
+        1,
+        true,
+        &Fence::held(Some(owner.as_uuid()), Some(owner.as_uuid())),
+    )
+    .await?;
+    let mut dc = pool.acquire().await?;
+    assert_eq!(disarm_attempt_completion(&mut *dc, ds, 1, owner).await?, 1);
+    assert_eq!(
+        claim_attempt_with_published_route(&mut *dc, ds, 1, other, "started", 60).await?,
+        None
+    );
+    assert_eq!(
+        read_fence(pool, ds, 1).await?,
+        Fence {
+            state: "created".to_owned(),
+            activation_attempt_target_state: None,
+            ..Fence::held(Some(owner.as_uuid()), Some(owner.as_uuid()))
         }
     );
     Ok(())
