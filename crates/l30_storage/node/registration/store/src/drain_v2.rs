@@ -1,9 +1,8 @@
 //! The v2 node drain's columns of `nodes`: `drain_engine`, and the
 //! `drain_status` JSON a v2 drain keeps its generation, deadline, report and
 //! fence in ([`StoredV2Status`], the one typed shape of its keys).
-//! Every statement and SQL fragment over them is here, so the cluster
-//! controller's v2 loop, the admin API, the drain gates and registration
-//! read and write them one way.
+//! The admin phase write in [`crate::drain_write`] stamps `:terminate`
+//! atomically with its phase. The v2 loop's reads and writes are here.
 
 use pplx_space_accounts::NodeId;
 use pplx_space_node_drain::NodeDrainEngine;
@@ -35,6 +34,10 @@ pub struct StoredV2Status {
     /// the node's report.
     #[serde(default)]
     pub evacuated_total: Vec<String>,
+    /// When the API accepted `:terminate`. Absent on older attempts, which
+    /// get no extra time on a non-clean report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminate_requested_at: Option<i64>,
     /// The fence: the EC2 instance the drain terminates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminate_instance: Option<String>,
@@ -450,6 +453,8 @@ pub struct V2NodeRow {
     pub k8s_node_uid: Option<String>,
     pub instance_id: Option<String>,
     pub heartbeat_fresh: bool,
+    /// `drain_status.terminate_requested_at`.
+    pub terminate_requested_at: Option<i64>,
     /// `drain_status.terminate_instance`.
     pub fence: Option<String>,
     /// `drain_status.dispatched_at`.
@@ -497,6 +502,7 @@ static LIST_V2_NODES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| 
                 n.drain_status->'report' AS report,
                 k.k8s_node_name, k.k8s_node_uid, k.instance_id,
                 {fresh} AS heartbeat_fresh,
+                (n.drain_status->>'terminate_requested_at')::BIGINT AS terminate_requested_at,
                 {FENCE} AS fence,
                 (n.drain_status->>'dispatched_at')::BIGINT AS dispatched_at,
                 CASE
@@ -947,6 +953,7 @@ static RETURN_V2_DRAINED_STATEMENT: std::sync::LazyLock<String> = std::sync::Laz
     sql!(format!(
         "UPDATE nodes
             SET drain_phase = 'drained',
+                drain_status = drain_status - 'terminate_requested_at',
                 drain_last_error = $3
           WHERE id = $1
             AND drain_engine = 'v2'

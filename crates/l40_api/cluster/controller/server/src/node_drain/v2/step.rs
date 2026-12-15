@@ -5,13 +5,18 @@ use pplx_space_node_registration_store::drain_v2::{
     StoredV2ArtifactKind, StoredV2Blocked, StoredV2Evacuated, StoredV2Pending, StoredV2Unrecorded,
     StoredV2Wait,
 };
-use pplx_space_sbx_mgr_client::proto::{DrainReport, DrainWait, drain_node_response};
+use pplx_space_sbx_mgr_client::proto::{
+    DrainPendingReason, DrainReport, DrainWait, drain_node_response,
+};
 
 use super::repair::{PinRepairs, Repaired, repair_pins, repair_progress};
 use super::*;
 
 /// How many of a refused terminate's reasons its `drain_last_error` names.
 const REFUSAL_REASONS: usize = 3;
+
+/// Time from accepting `:terminate` during which a pending report can wait.
+const TERMINATE_RECHECK_SECONDS: i64 = 60;
 
 /// What the loop recorded of one report: each evacuation's record, and
 /// since when each one still unrecorded has been, in Unix seconds.
@@ -659,11 +664,29 @@ async fn drained<S: DrainV2Sink>(
     }
 }
 
-/// A terminating node's one fresh check: the report must list nothing
+/// A deleting row and a row changed during confirmation can settle between
+/// ticks. Neither code proves progress: they buy time, never a clean report.
+/// Older nodes omit reason codes and get the usual immediate refusal.
+fn settling(report: &DrainReport) -> bool {
+    report.blocked.is_empty()
+        && !report.pending.is_empty()
+        && report.pending.iter().all(|entry| {
+            !entry.sandbox_id.is_empty()
+                && !entry.running
+                && entry.wait() == DrainWait::External
+                && matches!(
+                    entry.reason_code(),
+                    DrainPendingReason::LifecycleSettling | DrainPendingReason::RecheckRequired
+                )
+        })
+}
+
+/// A terminating node's fresh check: the report must list nothing
 /// pending or blocked, and every evacuation it lists must be recorded
 /// ([`StoredV2Report::finished`]), before the loop fences. A Node under the
 /// name with another UID (without a call), a failed call, a report that
-/// isn't finished, or a node the terminate transaction finds recording no
+/// isn't finished (apart from the bounded recheck of [`settling`] rows),
+/// or a node the terminate transaction finds recording no
 /// instance to terminate (decided under the row's lock, after a finished
 /// report) returns the node to `drained` with why
 /// ([`DrainV2Sink::return_drained`]), and the operator retries
@@ -688,6 +711,26 @@ async fn terminate<S: DrainV2Sink, A: V2InstanceAuthority>(
     if !authority.terminates() {
         return NodeOutcome::says(super::cleanup::NOT_AWS_TERMINATOR);
     }
+    // A restart must not grant another check after the window. A pending
+    // report predating this request belongs to a previous attempt. A clean
+    // one may be waiting on pin repair or references, which have no such bound.
+    let mut can_recheck = false;
+    if config.terminate_recheck
+        && let Some(start) = node.terminate_requested_at
+    {
+        can_recheck = (0..TERMINATE_RECHECK_SECONDS).contains(&node.db_now.saturating_sub(start));
+        if !can_recheck
+            && let Some(last) = &node.report
+            && last.reported_at >= start
+            && !last.pending.is_empty()
+        {
+            let why = format!(
+                "{TERMINATE_REFUSED}: recheck window expired; last report had {} pending",
+                last.pending.len()
+            );
+            return return_drained(sink, node, generation, &why).await;
+        }
+    }
     let refused = match converge_cordon(sink, node).await {
         Err(NoCall::Moved) => return NodeOutcome::kept(),
         Err(NoCall::AnotherNode(error)) => format!("{TERMINATE_REFUSED}: {error}"),
@@ -702,12 +745,19 @@ async fn terminate<S: DrainV2Sink, A: V2InstanceAuthority>(
                     return repair_then_fence(sink, node, generation, &stored, repairs, shutdown)
                         .await;
                 } else if !report.pending.is_empty() || !report.blocked.is_empty() {
-                    format!(
-                        "{TERMINATE_REFUSED}: the node reports {} pending, {} blocked: {}",
+                    let detail = format!(
+                        "the node reports {} pending, {} blocked: {}",
                         report.pending.len(),
                         report.blocked.len(),
                         first_reasons(&report)
-                    )
+                    );
+                    if can_recheck && stored.report.unrecorded.is_empty() && settling(&report) {
+                        return NodeOutcome::says(format!(
+                            "terminate waiting: {detail}; checking again next tick"
+                        ))
+                        .with_gauges(stored.gauges.unstalled());
+                    }
+                    format!("{TERMINATE_REFUSED}: {detail}")
                 } else {
                     // An evacuation not yet recorded hasn't left the node's
                     // books.

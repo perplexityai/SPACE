@@ -126,6 +126,7 @@ fn the_stored_status_carries_the_frozen_keys() {
         deadline_at: 100,
         observed_running: vec!["a".to_owned()],
         evacuated_total: vec!["a".to_owned(), "b".to_owned()],
+        terminate_requested_at: Some(125),
         terminate_instance: Some("i-0123456789abcdef0".to_owned()),
         dispatched_at: Some(200),
         terminated_observed_at: Some(300),
@@ -178,6 +179,7 @@ fn the_stored_status_carries_the_frozen_keys() {
             "observed_running",
             "report",
             "terminate_instance",
+            "terminate_requested_at",
             "terminated_observed_at",
             "terminated_observed_instance",
         ]
@@ -830,8 +832,38 @@ async fn the_phase_moves_check_the_stored_state() -> TestDbResult<()> {
         !return_v2_drained(pool, node_id, generation, "refused").await?,
         "not terminating"
     );
-    set(pool, node_id, Some("terminating"), serde_json::json!({})).await?;
+    // The admin write stamps the attempt, not the original drain or a
+    // report. A previous controller may have refused without clearing it.
+    set(
+        pool,
+        node_id,
+        Some("drained"),
+        serde_json::json!({"deadline_at": 1, "terminate_requested_at": 1}),
+    )
+    .await?;
+    let update = crate::drain_write::DrainColumnsUpdate {
+        phase: Some("terminating"),
+        set_started_at: false,
+        clear_started_at: false,
+        terminate_decrement_capacity: None,
+        drain_mode: None,
+    };
+    assert!(crate::drain_write::update_drain_columns(pool, node_id, update).await?);
+    let requested = status_of(pool, node_id)
+        .await?
+        .terminate_requested_at
+        .expect("accepted");
+    assert!(requested > 1);
+    assert!(record_v2_report(pool, node_id, generation, &report_pending(&["a"]), &[], &[]).await?);
+    let listed = list_v2_node_rows(pool)
+        .await?
+        .into_iter()
+        .find(|row| row.id == node_id)
+        .expect("listed");
+    assert_eq!(listed.terminate_requested_at, Some(requested));
+    assert!(requested <= listed.db_now);
     assert!(return_v2_drained(pool, node_id, generation, "terminate refused: x").await?);
+    assert_eq!(status_of(pool, node_id).await?.terminate_requested_at, None);
     let (phase, error): (Option<String>, Option<String>) = sqlx::query_as(sql!(
         "SELECT drain_phase, drain_last_error FROM nodes WHERE id = $1"
     ))

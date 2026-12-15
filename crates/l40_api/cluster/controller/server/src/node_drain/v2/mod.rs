@@ -161,9 +161,11 @@
 //!    `node_k8s.instance_id`, as the fence (`drain_status.terminate_instance`).
 //!    It releases nothing itself, and nothing is repaired once a node is
 //!    fenced: a node an older controller fenced already ran that
-//!    controller's own release. Any other outcome, a failed call
-//!    (an unreadable seal among them) or a report that isn't finished, fences
-//!    nothing: the node returns to `drained`, with why in
+//!    controller's own release. With `SPACE_DRAIN_V2_TERMINATE_RECHECK_ENABLED`,
+//!    a report waiting only on local settling or rechecks can keep the node
+//!    here for another fresh check during the first minute from `:terminate`.
+//!    Otherwise a failed call (an unreadable seal among them) or an unfinished
+//!    report fences nothing: the node returns to `drained`, with why in
 //!    `drain_last_error`, and the operator retries. So does a node whose
 //!    terminate transaction, after a finished report, finds no instance
 //!    recorded under the row's lock. A call refused
@@ -255,9 +257,8 @@ use step::{
 
 use crate::warn_pacer::PerNodeWarnPacer;
 
-/// The v2 loop's bounds. Each has a test-hooks override
-/// ([`Self::from_environment`]) so Kind and tests can shrink it; a release
-/// build reads the defaults.
+/// The v2 loop's policy. The duration bounds have test-hooks overrides
+/// ([`Self::from_environment`]) so Kind and tests can shrink them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct V2LoopConfig {
     /// How long, counted from the stall stamp (`evacuated_grew_at`), a
@@ -271,6 +272,8 @@ pub struct V2LoopConfig {
     /// after Auto Scaling accepted its termination before the loop says so
     /// in `drain_last_error`.
     pub terminate_bound: Duration,
+    /// Allow another fresh check when only local cleanup may be settling.
+    pub terminate_recheck: bool,
     /// The first wait between a fenced node's EC2 checks, which doubles up
     /// to [`DISPATCH_BACKOFF_CAP`].
     pub dispatch_backoff_base: Duration,
@@ -293,15 +296,16 @@ impl Default for V2LoopConfig {
             stall_bound: Duration::from_secs(15 * 60),
             still_suspended_after: Duration::from_secs(15 * 60),
             terminate_bound: Duration::from_secs(15 * 60),
+            terminate_recheck: false,
             dispatch_backoff_base: Duration::from_secs(10),
         }
     }
 }
 
 impl V2LoopConfig {
-    /// The defaults, each overridden by its test hook when the build has
-    /// `test-hooks` and the hook names a positive number of seconds. A base
-    /// above [`DISPATCH_BACKOFF_CAP`] is the cap.
+    /// The recheck switch and the bounds, each duration overridden by its
+    /// test hook only in a `test-hooks` build. A dispatch base above
+    /// [`DISPATCH_BACKOFF_CAP`] is the cap.
     pub fn from_environment(env: &dyn pplx_space_env_vars::Environment) -> Self {
         let env = crate::env_config::EnvConfig(env);
         let defaults = Self::default();
@@ -313,6 +317,10 @@ impl V2LoopConfig {
             ),
             terminate_bound: env
                 .test_duration_secs(TERMINATE_BOUND_TEST_ENV, defaults.terminate_bound),
+            terminate_recheck: env.flag(
+                "SPACE_DRAIN_V2_TERMINATE_RECHECK_ENABLED",
+                defaults.terminate_recheck,
+            ),
             dispatch_backoff_base: env
                 .test_duration_secs(
                     DISPATCH_BACKOFF_BASE_TEST_ENV,
@@ -596,6 +604,8 @@ pub struct V2Node {
     pub instance_id: Option<String>,
     /// The node's heartbeat is fresh by the API's node-status rule.
     pub heartbeat_fresh: bool,
+    /// Database time of this `:terminate` request in Unix seconds, if known.
+    pub terminate_requested_at: Option<i64>,
     /// `drain_status.terminate_instance`: the fence, the instance the
     /// terminate transaction chose to terminate.
     pub fence: Option<String>,

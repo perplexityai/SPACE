@@ -213,6 +213,7 @@ pub(crate) async fn list_v2_nodes(pool: &PgPool) -> Result<Vec<V2Node>, sqlx::Er
             k8s_node_uid: row.k8s_node_uid,
             instance_id: row.instance_id,
             heartbeat_fresh: row.heartbeat_fresh,
+            terminate_requested_at: row.terminate_requested_at,
             fence: row.fence,
             dispatched_at: row.dispatched_at,
             terminated_observed_at: row.terminated_observed_at,

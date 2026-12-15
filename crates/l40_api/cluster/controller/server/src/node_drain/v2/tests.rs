@@ -7,8 +7,8 @@ use pplx_space_node_registration_store::drain_v2::{
     StoredV2ArtifactKind, StoredV2Evacuated, StoredV2Wait,
 };
 use pplx_space_sbx_mgr_client::proto::{
-    CancelResult, DrainBlocked, DrainEvacuated, DrainPending, DrainReport, DrainWait,
-    drain_node_response,
+    CancelResult, DrainBlocked, DrainEvacuated, DrainPending, DrainPendingReason, DrainReport,
+    DrainWait, drain_node_response,
 };
 
 use super::cleanup::NO_INSTANCE_TO_TERMINATE;
@@ -539,6 +539,7 @@ fn node(phase: Option<&str>, generation: Option<u64>) -> V2Node {
         k8s_node_uid: Some("uid".to_owned()),
         instance_id: Some(INSTANCE.to_owned()),
         heartbeat_fresh: true,
+        terminate_requested_at: (phase == Some("terminating")).then_some(DB_NOW),
         fence: None,
         dispatched_at: None,
         terminated_observed_at: None,
@@ -1078,12 +1079,9 @@ async fn a_cordon_uid_mismatch_skips_the_drain_call() {
 
 /// A terminating node makes one fresh `DrainNode` call, records its report
 /// as a draining node's, and fences only on a report with nothing pending
-/// or blocked whose every evacuation is recorded. Anything else returns the
-/// node to `drained` with why: a report that isn't empty names its counts
-/// and first reasons; one with an evacuation not yet recorded names it; a
-/// call that fails, an `Aborted` one or a node whose seal is unreadable
-/// among them, names the failure. A fence the require-empty predicate holds, or a row
-/// that moved, fences nothing and stays.
+/// or blocked whose every evacuation is recorded. Even with rechecks on,
+/// a blocker or failed call returns the node to `drained` with why. Another
+/// call in progress, a held fence, or a moved row fences nothing and stays.
 #[tokio::test]
 async fn a_terminating_node_fences_only_on_a_fresh_empty_report() {
     let refusal = |status: tonic::Status| (Err(String::new()), Some(status));
@@ -1206,7 +1204,7 @@ async fn a_terminating_node_fences_only_on_a_fresh_empty_report() {
             ..FakeSink::default()
         };
         let authority = FakeAuthority::ok();
-        let report = run_tick(&sink, &authority).await;
+        let report = tick(&sink, &authority, &cleanup_rechecks()).await;
         assert_eq!(report.fenced == [terminating.id], fences, "{case}");
         assert_eq!(
             report.returned == [terminating.id],
@@ -1255,6 +1253,170 @@ async fn a_terminating_node_fences_only_on_a_fresh_empty_report() {
         }
         assert!(authority.described().is_empty() && authority.terminated().is_empty());
     }
+}
+
+fn cleanup_report() -> DrainReport {
+    DrainReport {
+        pending: vec![
+            DrainPending {
+                reason_code: DrainPendingReason::LifecycleSettling as i32,
+                ..pending("deleting", DrainWait::External)
+            },
+            DrainPending {
+                reason_code: DrainPendingReason::RecheckRequired as i32,
+                ..pending("changed", DrainWait::External)
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+fn cleanup_rechecks() -> V2LoopState {
+    let mut env = pplx_space_test_env::TestEnv::default();
+    env.set("SPACE_DRAIN_V2_TERMINATE_RECHECK_ENABLED", "true");
+    V2LoopState::new(V2LoopConfig::from_environment(&env))
+}
+
+fn terminating_during_cleanup() -> FakeSink {
+    let mut target = node(Some("terminating"), Some(5));
+    target.deadline_at = Some(DB_NOW - 3600);
+    FakeSink {
+        responses: HashMap::from([((target.id, false), Ok(answer(5, cleanup_report())))]),
+        nodes: vec![target],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn terminate_rechecks_cleanup_before_the_independent_fence() {
+    let mut sink = terminating_during_cleanup();
+    let id = sink.nodes[0].id;
+    let authority = FakeAuthority::ok();
+    let state = cleanup_rechecks();
+    let first = tick(&sink, &authority, &state).await;
+    assert!(
+        first.returned.is_empty(),
+        "lost terminate: {:?}",
+        sink.calls()
+    );
+    assert!(sink.repaired.lock().unwrap().is_empty());
+    assert!(sink.fence_held.lock().unwrap().is_empty());
+    assert!(authority.described().is_empty() && authority.terminated().is_empty());
+    assert_eq!(sink.stored().pending.len(), 2);
+    assert!(called(&sink, "error", &sink.nodes[0]));
+
+    // The local report clears, but the control plane still has a reference.
+    sink.nodes[0].db_now += 5;
+    sink.nodes[0].report = Some(sink.stored());
+    sink.responses.insert((id, false), Ok(response(5, &[])));
+    sink.fence = Some(Fence::Held("recovery reference".into()));
+    assert_eq!(
+        tick(&sink, &authority, &state).await,
+        V2TickReport::default()
+    );
+    assert_eq!(sink.fence_held.lock().unwrap().len(), 1);
+    assert!(authority.terminated().is_empty());
+
+    // A reference hold is not a cleanup retry and has its own lifetime.
+    sink.nodes[0].db_now += 120;
+    sink.nodes[0].report = Some(sink.stored());
+    sink.fence = None;
+    assert_eq!(tick(&sink, &authority, &state).await.fenced, [id]);
+    assert_eq!(sink.requests().len(), 3);
+    assert!(authority.terminated().is_empty());
+    sink.nodes[0].fence = Some(INSTANCE.to_owned());
+    assert_eq!(tick(&sink, &authority, &state).await.dispatched, [id]);
+    assert_eq!(authority.terminated(), [(INSTANCE.to_owned(), false)]);
+}
+
+#[tokio::test]
+async fn cleanup_wait_expires_from_acceptance_even_after_restart() {
+    let mut sink = terminating_during_cleanup();
+    let id = sink.nodes[0].id;
+    let authority = FakeAuthority::ok();
+    for elapsed in [5, 59] {
+        sink.nodes[0].db_now = DB_NOW + elapsed;
+        let result = tick(&sink, &authority, &cleanup_rechecks()).await;
+        assert!(result.returned.is_empty());
+        sink.nodes[0].report = Some(sink.stored());
+    }
+    sink.nodes[0].db_now = DB_NOW + 60;
+    sink.responses.insert((id, false), Ok(response(5, &[])));
+    assert_eq!(
+        tick(&sink, &authority, &cleanup_rechecks()).await.returned,
+        [id]
+    );
+    assert_eq!(sink.requests().len(), 2, "no late recheck");
+    assert!(sink.calls().iter().any(|call| call.starts_with(&format!(
+        "return {id} 5 terminate refused: recheck window expired"
+    ))));
+    assert!(sink.repaired.lock().unwrap().is_empty());
+    assert!(authority.terminated().is_empty());
+}
+
+#[tokio::test]
+async fn cleanup_does_not_defer_other_refusals() {
+    let authority = FakeAuthority::ok();
+    let mut unknown = cleanup_report();
+    unknown.pending[1].reason_code = 999;
+    let mut failed = cleanup_report();
+    failed.pending[1].reason_code = DrainPendingReason::CleanupFailed as i32;
+    let mut running = cleanup_report();
+    running.pending[1].running = true;
+    let mut blocked_report = cleanup_report();
+    blocked_report.blocked.push(blocked("incomplete inventory"));
+    let mut unrecorded = cleanup_report();
+    unrecorded.evacuated.push(evacuated("other"));
+    let now = Some(DB_NOW);
+    for (case, state, stamp, report) in [
+        ("disabled", V2LoopState::default(), now, cleanup_report()),
+        ("legacy", cleanup_rechecks(), None, cleanup_report()),
+        ("unknown", cleanup_rechecks(), now, unknown),
+        ("failed", cleanup_rechecks(), now, failed),
+        ("running", cleanup_rechecks(), now, running),
+        ("blocked", cleanup_rechecks(), now, blocked_report),
+        ("unrecorded", cleanup_rechecks(), now, unrecorded),
+    ] {
+        let mut sink = terminating_during_cleanup();
+        let id = sink.nodes[0].id;
+        sink.nodes[0].terminate_requested_at = stamp;
+        sink.records
+            .insert("other".into(), EvacuationRecord::NotYet("unordered".into()));
+        sink.responses.insert((id, false), Ok(answer(5, report)));
+        assert_eq!(
+            tick(&sink, &authority, &state).await.returned,
+            [id],
+            "{case}"
+        );
+        assert!(sink.repaired.lock().unwrap().is_empty());
+    }
+    assert!(authority.terminated().is_empty());
+}
+
+#[tokio::test]
+async fn a_cleanup_recheck_cannot_outlive_the_terminating_drain() {
+    let mut sink = terminating_during_cleanup();
+    let id = sink.nodes[0].id;
+    let authority = FakeAuthority::ok();
+    let state = cleanup_rechecks();
+    assert_eq!(
+        tick(&sink, &authority, &state).await,
+        V2TickReport::default()
+    );
+    sink.responses.insert((id, false), Ok(response(5, &[])));
+    state.shutdown.cancel();
+    tick(&sink, &authority, &state).await;
+    assert_eq!(sink.requests().len(), 1, "shutdown stops the recheck");
+    let state = cleanup_rechecks();
+    sink.nodes[0].phase = None;
+    sink.responses.insert((id, true), Ok(cancelled(5)));
+    assert_eq!(tick(&sink, &authority, &state).await.cancelled, [id]);
+    // A clean answer to the old request cannot fence the next generation.
+    sink.nodes[0].phase = Some("terminating".into());
+    sink.nodes[0].generation = Some(6);
+    assert_eq!(tick(&sink, &authority, &state).await.returned, [id]);
+    assert!(sink.repaired.lock().unwrap().is_empty());
+    assert!(authority.terminated().is_empty());
 }
 
 /// A terminating or cancelling node whose Kubernetes Node has another UID
@@ -2769,6 +2931,7 @@ fn the_loop_config_reads_its_test_hooks() {
             stall_bound: Duration::from_secs(900),
             still_suspended_after: Duration::from_secs(900),
             terminate_bound: Duration::from_secs(900),
+            terminate_recheck: false,
             dispatch_backoff_base: Duration::from_secs(10),
         }
     );
@@ -2783,6 +2946,7 @@ fn the_loop_config_reads_its_test_hooks() {
             stall_bound: Duration::from_secs(30),
             still_suspended_after: Duration::from_secs(40),
             terminate_bound: Duration::from_secs(50),
+            terminate_recheck: false,
             dispatch_backoff_base: Duration::from_secs(2),
         }
     );
