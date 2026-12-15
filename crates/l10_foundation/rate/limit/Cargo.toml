@@ -1,5 +1,5 @@
 [package]
-name = "pplx-space-request-rate-limit"
+name = "pplx-space-rate-limit"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

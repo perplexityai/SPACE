@@ -1,7 +1,7 @@
 use std::time::Duration;
 
+use pplx_space_rate_limit::{Quota, Taken, TokenBucket};
 use pplx_space_redis_limiter::token_bucket::{ConsumeOutcome, RedisTokenBucket};
-use pplx_space_request_rate_limit::{Quota, Taken, TokenBucket};
 
 use crate::AdmissionStoreError;
 
