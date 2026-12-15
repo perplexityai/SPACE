@@ -1406,13 +1406,14 @@ message BackupReadinessQuery {
     // An unpinned cache's suspend attempt. Ready only while it is still the
     // latest ready full suspend, not merely an older attempt with a backup.
     string latest_ready_suspend_snapshot_id = 2;
-    // Ready when the sandbox is durably restorable from a ready snapshot the
-    // restore would select: a restoring one needs a source in its retry
-    // window, any other one marked to a local artifact that artifact's ready
-    // backup, and an unmarked one a ready newest full snapshot (fresher than
-    // its last placement change unless it is marked for evacuation). Unlike the
-    // other two, it names no identity the caller holds, so any registered node
-    // learns whether a sandbox it names is restorable. Must be true.
+    // Ready for a suspended or restoring sandbox only when the applicable
+    // restore paths agree on a full capture with usable backups. A restore
+    // in progress needs its pre-claim source; evacuation checks the newest full
+    // selection. For a former host, a started or paused sandbox with a full
+    // pin is checked as if recovered to suspended without placement. A newer
+    // suspend upload or disagreement with the legacy Kubernetes reader can
+    // block readiness. This query names no identity the caller holds, so any
+    // registered node can check a sandbox it names. Must be true.
     bool durably_restorable = 3;
     // Ready when both artifacts have a ready, non-orphaned backup recording
     // the execution generation that captured it, and the smallest such

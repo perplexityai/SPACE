@@ -4,14 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: bazel-dependency-vetting-ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: bazel-dependency-vetting-ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   BB_RO_KEY: ${{ vars.BB_RO_KEY }}

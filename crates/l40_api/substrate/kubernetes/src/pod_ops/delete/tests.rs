@@ -126,6 +126,61 @@ fn emit(
 }
 
 #[tokio::test(start_paused = true)]
+async fn suspend_waits_for_slow_teardown_after_an_accepted_delete() -> TestResult {
+    let name = "space-sbx-slow-retirement-g1";
+    let uid = PodUid::parse("retiring-uid")?;
+    let pod = pod_with_uid(name, uid.as_str());
+    let present = (StatusCode::OK, serde_json::to_value(&pod)?);
+    let gone = (
+        StatusCode::NOT_FOUND,
+        serde_json::json!({
+            "kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "NotFound", "code": 404
+        }),
+    );
+    for (reply, expected) in [
+        (gone, K8sBlockingDeleteOutcome::Deleted),
+        (present.clone(), K8sBlockingDeleteOutcome::TimedOut),
+    ] {
+        let mut h = build_harness(
+            vec![pod.clone()],
+            pod.clone(),
+            vec![present.clone(), reply, present.clone()],
+        )?;
+        h.substrate.k8s.k8s_blocking_delete_timeout = DEFAULT_K8S_BLOCKING_DELETE_TIMEOUT;
+        let start = Instant::now();
+        let delete = async {
+            let result = h
+                .substrate
+                .k8s_blocking_delete_sandbox_pod_if_uid(name, &uid)
+                .await;
+            (result, start.elapsed())
+        };
+        let teardown = async {
+            h.delete_seen.notified().await;
+            tokio::time::sleep(Duration::from_secs(35)).await;
+            // A terminal pod can disappear from the reflector before the apiserver.
+            emit(
+                &mut h.writer,
+                &h.publisher,
+                Event::Delete(pod.clone().into()),
+            );
+        };
+        let ((outcome, elapsed), ()) = tokio::join!(delete, teardown);
+        assert_eq!(outcome?, expected);
+        let seconds = if expected == K8sBlockingDeleteOutcome::Deleted {
+            35..36
+        } else {
+            40..41
+        };
+        assert!(
+            seconds.contains(&elapsed.as_secs()),
+            "{expected:?} after {elapsed:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn blocking_delete_if_uid_confirms_early_when_same_name_successor_replaces_uid() -> TestResult
 {
     let pod_name = "space-sbx-same-name-g1";

@@ -1,0 +1,12 @@
+[Unit]
+Description=SPACE Sandbox Target
+DefaultDependencies=no
+Requires=local-fs.target spaced.service space-user-sessions.service
+Wants=ssh.socket
+After=local-fs.target spaced.service space-user-sessions.service
+Conflicts=shutdown.target
+Before=shutdown.target
+AllowIsolate=yes
+
+[Install]
+Alias=default.target

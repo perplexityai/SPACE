@@ -1,0 +1,31 @@
+[Unit]
+Description=SPACE Guest Daemon
+DefaultDependencies=no
+After=local-fs.target
+Before=space.target basic.target shutdown.target
+Conflicts=shutdown.target
+Requires=space-workloads.service
+After=space-workloads.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=30
+OOMScoreAdjust=-900
+OOMPolicy=continue
+Delegate=yes
+TasksMax=infinity
+LimitNOFILE=4096
+WatchdogSec=0
+ExecStartPre=-/bin/mknod -m 666 /dev/vsock c 10 241
+ExecStartPre=/bin/sh -c 'test -d /sys/kernel/mm/transparent_hugepage || exit 0; echo madvise > /sys/kernel/mm/transparent_hugepage/enabled && echo never > /sys/kernel/mm/transparent_hugepage/defrag && echo 0 > /sys/kernel/mm/transparent_hugepage/khugepaged/defrag'
+ExecStart=/usr/local/bin/spaced-svc
+Restart=always
+RestartSec=2
+TimeoutStopSec=30
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=space.target

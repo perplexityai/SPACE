@@ -47,9 +47,10 @@
 //! reports no sandbox `blocked`, and one it can't move is pending with why,
 //! a VM whose suspend the node refuses waiting on what the drain doesn't
 //! drive. Such a VM's pin, holding or evacuating, still has its upload
-//! finished: no suspend of the drain's will replace it, as none replaces a
-//! held VM's. Its entry's reason says when that upload holds a window
-//! slot.
+//! driven where its provenance permits. An unresolved retained capture
+//! waits for exact readiness or a fenced retry of the same artifact;
+//! neither automated suspend writer may replace it. Its entry's reason
+//! says when that upload holds a window slot.
 //! `blocked` holds node-wide problems only. A cancel unseals, keeps its
 //! generation as the tombstone, and answers at once: nothing is started,
 //! stopped or handed back.
@@ -120,11 +121,13 @@
 //! disk measurement, but takes no seal, starts no work and writes nothing,
 //! the drain's memory of earlier calls included. It plans as an evacuating
 //! drain would, so it lists a started sandbox with the work an evacuating
-//! drain would start for it, never held, and answers the report a drain call
-//! would. Cheap requests omit node-manager's orphan inventory. Requests for
-//! full evidence use a lower-priority diagnostic scan, refuse incomplete
-//! evidence, measure the cache disk again after the scan, and confirm stable
-//! planner reads before returning a receipt planned with that second
+//! drain would start for it, never held. Cheap previews omit both the orphan
+//! inventory and the on-disk snapshot inventory. A full preview checks every
+//! row's snapshot directory, so it can report an unrecorded snapshot even
+//! before a VM is suspended. A live drain checks only otherwise-finished
+//! rows. Full previews use a lower-priority diagnostic orphan scan, refuse
+//! incomplete evidence, measure the cache disk again after the scan, and
+//! confirm stable planner reads before returning a receipt with that second
 //! measurement; the confirm reads the rows after it, so its reads keep the
 //! order above. A failed second measurement, with disk admission enabled,
 //! fails the preview as a failed first one does.

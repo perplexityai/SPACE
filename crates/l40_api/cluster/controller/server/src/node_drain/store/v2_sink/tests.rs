@@ -604,17 +604,10 @@ async fn a_finished_sandbox_is_recorded_once_a_wake_restores_its_reported_artifa
                  {artifact})"
             )),
         ),
-        ("uploading", EvacuationRecord::NotYet(no_ready_full)),
-        // The wake picks the reported id, but as a disk artifact: the reason
-        // names the same id twice. Neither this row nor the next lists a ready
-        // full copy of the reported artifact, so neither is released by one.
-        (
-            "other kind",
-            EvacuationRecord::NotYet(format!(
-                "a wake would restore artifact {artifact}, not the reported artifact {artifact}, \
-                 and {no_listed_copy}"
-            )),
-        ),
+        ("uploading", EvacuationRecord::NotYet(no_ready_full.clone())),
+        // A stop-origin disk artifact cannot supply an unpinned suspend
+        // restore, even when the snapshot row says full.
+        ("other kind", EvacuationRecord::NotYet(no_ready_full)),
         (
             "marks another",
             EvacuationRecord::NotYet(format!(
@@ -1659,6 +1652,12 @@ async fn the_first_terminated_is_recorded_on_the_asked_instance() -> TestResult 
             "{case}"
         );
         let stored = columns(pool, node_id).await?.2.ok_or("a status")?;
+        let node = listed(pool, node_id).await?;
+        assert_eq!(
+            node.terminated_observed_instance.as_deref(),
+            records.then_some(instance),
+            "{case}"
+        );
         if !records {
             assert_eq!(stored, status, "{case}");
             continue;

@@ -803,7 +803,8 @@ async fn the_reply_says_whether_the_fence_admitted_the_registration() -> TestRes
     };
 
     let captured = LocalArtifactId::new();
-    let first = teardown_backup_request(sandbox_id, captured, SnapshotId::new(), 1);
+    let first_id = SnapshotId::new();
+    let first = teardown_backup_request(sandbox_id, captured, first_id, 1);
     let verdict_only = BeginArtifactBackupRequest {
         fence_verdict_only: true,
         ..first.clone()
@@ -826,7 +827,39 @@ async fn the_reply_says_whether_the_fence_admitted_the_registration() -> TestRes
         !begin(first).await?.into_inner().generation_fence_admitted,
         "a replay isn't"
     );
-    let retry = teardown_backup_request(sandbox_id, captured, SnapshotId::new(), 1);
+    // Even a failed row suppresses the fence. Both probes echo the requested
+    // identities, but repeating FAILED can succeed only for the actual row.
+    let fail = |id: SnapshotId| {
+        fixture.service.finalize_artifact_backup(request_from_node(
+            FinalizeArtifactBackupRequest {
+                backup_attempt_id: id.to_string(),
+                target_state: SuspendSnapshotTerminalState::Failed as i32,
+                ..Default::default()
+            },
+            source_ip,
+        ))
+    };
+    fail(first_id).await?;
+    let retry_id = SnapshotId::new();
+    for id in [first_id, retry_id] {
+        let reply = begin(BeginArtifactBackupRequest {
+            fence_verdict_only: true,
+            ..teardown_backup_request(sandbox_id, captured, id, 1)
+        })
+        .await?
+        .into_inner();
+        assert!(reply.fence_verdict_only && !reply.generation_fence_admitted);
+        assert_eq!(reply.local_artifact_id, captured.to_string());
+        assert_eq!(reply.backup_attempt_id, id.to_string());
+    }
+    fail(first_id).await?;
+    assert_eq!(
+        fail(retry_id).await.unwrap_err().code(),
+        tonic::Code::NotFound
+    );
+    assert_eq!(snapshot_state(pool, first_id).await?, "failed");
+    assert_eq!(snapshot_row_count(pool, retry_id).await?, 0);
+    let retry = teardown_backup_request(sandbox_id, captured, retry_id, 1);
     assert!(
         !begin(retry).await?.into_inner().generation_fence_admitted,
         "a retry of bytes another attempt registered isn't"

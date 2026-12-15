@@ -344,9 +344,9 @@ impl TerminatorBackend {
 
     /// The v2 loop's authority: EC2 and Auto Scaling under the `aws`
     /// backend, which terminate a node `:terminate` moved to `terminating`
-    /// and say when a v2 node's instance is gone. Under any other it never
-    /// fences, and the node waits for an operator, who may still undrain
-    /// it.
+    /// and say when a v2 node's instance is gone. Other backends cannot
+    /// fence or dispatch. An existing fence still blocks undrain and can
+    /// finish cleanup on a termination recorded for that fence by name.
     fn v2_terminator(&self) -> node_drain::v2::V2Terminator {
         match self {
             Self::Aws(aws_config) => node_drain::v2::V2Terminator::Ec2 {

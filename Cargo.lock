@@ -5344,6 +5344,7 @@ dependencies = [
  "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
  "pplx-space-spaced-guest-protocol",
+ "pplx-space-spaced-host-client",
  "pplx-space-sql-locator",
  "pplx-space-tar-extract",
  "pplx-space-template-manifest",
@@ -5371,6 +5372,7 @@ dependencies = [
  "tonic",
  "tracing",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]

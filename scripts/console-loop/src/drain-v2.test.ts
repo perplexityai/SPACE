@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
-  DRAIN_V2_SWITCH, V2_CONTROLLER_KEYS, envAssignments, envLiterals, fakeInstanceOf, fakeProviderId, leaseFree, leaseName, withProviderId,
+  DRAIN_V2_SWITCH, KindV2Control, V2_CONTROLLER_KEYS, envAssignments, envLiterals, fakeInstanceOf, fakeProviderId, leaseFree, leaseName, withProviderId,
 } from './drain-v2.ts';
 import {
   bareSandboxId, drainCountsOf, drainStageOf, panelMismatches, rowMismatches, stalledSince, type ApiDrain, type PanelRead,
@@ -54,6 +54,48 @@ test("a Lease is free without a holder, after its term, or when this host's loop
   assert.equal(leaseName('retention', 'kind-space-local'), leaseName('retention', 'kind-space-local'));
   assert.match(leaseName('cordon', 'kind-space-local'), /^space-smoke-cordon-[0-9a-f]{16}$/);
 });
+
+const cleanup = 'space.pplx.net/smoke-capture-cleanup';
+const cordons = 'space.pplx.net/smoke-cordoned-node';
+const marked = { [cleanup]: '{"version":1,"run":"abc"}', [cordons]: 'capture-cleanup:v1:abc,worker-a' };
+for (const [label, kind, holderIdentity, annotations, refuse] of [
+  ['expired capture', 'cordon', 'previous', marked, true],
+  ['released capture', 'cordon', '', marked, true],
+  ['record alone', 'cordon', '', { [cleanup]: marked[cleanup] }, true],
+  ['empty record alone', 'cordon', '', { [cleanup]: '' }, true],
+  ['token alone', 'cordon', '', { [cordons]: marked[cordons] }, true],
+  ['misplaced partial token', 'cordon', '', { [cordons]: 'worker-a,capture-cleanup:' }, true],
+  ['unannotated cordon', 'cordon', '', undefined, false],
+  ['ordinary cordon', 'cordon', 'previous', { [cordons]: 'worker-a,worker-b' }, false],
+  ['retention', 'retention', '', marked, false],
+] as const) {
+  test(`Lease takeover: ${label}`, () => {
+    const metadata = { uid: 'fixture', resourceVersion: '7', annotations };
+    const spec = { holderIdentity, leaseDurationSeconds: 1, renewTime: '2000-01-01T00:00:00Z' };
+    const calls: string[][] = [];
+    const control = {
+      context: 'kind-space-local',
+      kubectl(...args: string[]) {
+        calls.push(args);
+        return JSON.stringify({ metadata, spec });
+      },
+    };
+    const acquire = () => KindV2Control.prototype.acquireLease.call(control, kind);
+    if (refuse) {
+      assert.throws(acquire, /capture cleanup/);
+      assert.deepEqual(calls.map(([verb]) => verb), ['get']);
+    } else {
+      const lease = acquire();
+      assert.deepEqual(calls.map(([verb]) => verb), ['get', 'patch']);
+      const patch = JSON.parse(calls[1].at(-1)!);
+      assert.deepEqual(patch.slice(0, 2), [
+        { op: 'test', path: '/metadata/uid', value: metadata.uid },
+        { op: 'test', path: '/metadata/resourceVersion', value: metadata.resourceVersion },
+      ]);
+      assert.equal(patch[2].value.holderIdentity, lease.holder);
+    }
+  });
+}
 
 const NOW = Date.parse('2026-11-19T12:00:00Z');
 const at = (ms: number) => new Date(NOW + ms).toISOString();

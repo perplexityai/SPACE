@@ -12,6 +12,7 @@ use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::{
     StoredSandboxLifecycle,
     drain_terminate::{
+        PreviewNodeReference,
         evacuation_verdict::{EvacuationVerdict, ReportedEvacuation, evacuation_verdicts},
         preview_node_references,
     },
@@ -22,9 +23,6 @@ use pplx_space_sbx_mgr_client::proto::{
 };
 use serde::Serialize;
 use uuid::Uuid;
-
-/// A per-node bound, not a batch size that can truncate a CLEAN verdict.
-pub(super) const EVIDENCE_LIMIT: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,7 +68,6 @@ pub(super) enum Code {
     NodeReadFailed,
     OrphanInventoryIncomplete,
     PostgresReadFailed,
-    EvidenceLimit,
     NodeIdentityChanged,
     DrainInProgress,
     NonV2DrainInProgress,
@@ -147,9 +144,7 @@ impl Code {
             | Self::RecheckRequired
             | Self::LifecycleSettling
             | Self::PoolClaimInFlight => Class::Conflict,
-            Self::InvalidEvidence | Self::OrphanInventoryIncomplete | Self::EvidenceLimit => {
-                Class::Unproven
-            }
+            Self::InvalidEvidence | Self::OrphanInventoryIncomplete => Class::Unproven,
             Self::PostgresReadFailed => Class::ReadFailed,
             Self::UnsupportedVersion => Class::Unsupported,
             // Each arises only where the node sent no report it could use:
@@ -274,6 +269,11 @@ impl Readiness {
         self.warm_pool_evictions.is_some()
     }
 
+    /// Only the complete snapshot can establish a count or a verdict.
+    pub fn complete(&mut self, warm_pool_evictions: usize) {
+        self.warm_pool_evictions = Some(warm_pool_evictions);
+    }
+
     pub fn status(&self) -> StatusCode {
         match self.deciding() {
             Some(reason) => reason.code.status(),
@@ -298,16 +298,15 @@ impl Readiness {
     /// Whether the admin API rejected any evidence. Asked right after the
     /// node's receipt is read, before Postgres, it is the node's evidence.
     pub fn local_evidence_invalid(&self) -> bool {
-        !self.rejected_evidence().is_empty()
+        self.rejected_evidence().next().is_some()
     }
 
     /// The reasons for evidence the admin API rejected: what the node sent,
     /// or what the control-plane snapshot holds, can't establish readiness.
-    pub fn rejected_evidence(&self) -> Vec<&Reason> {
+    pub fn rejected_evidence(&self) -> impl Iterator<Item = &Reason> {
         self.reasons
             .iter()
             .filter(|reason| reason.code.class() == Class::Unproven)
-            .collect()
     }
 
     /// `body` with the readiness fields, for an answer of `status`. The
@@ -418,6 +417,9 @@ impl LocalRow {
     }
 }
 
+/// `connect_worker_internal` uses tonic's default 4 MiB receive limit for the
+/// whole preview RPC. An oversized message fails the call; classify every
+/// entry of a decoded receipt, regardless of how many fit.
 pub(super) fn read_node_evidence(
     evidence: &DrainPreviewEvidence,
     report: &DrainReport,
@@ -441,19 +443,6 @@ pub(super) fn read_node_evidence(
             None,
             Some("the node did not establish gateway run directory and root network namespace forward-chain coverage".into()),
         );
-    }
-    if [
-        evidence.rows.len(),
-        evidence.findings.len(),
-        report.pending.len(),
-        report.evacuated.len(),
-        report.blocked.len(),
-    ]
-    .into_iter()
-    .any(|n| n > EVIDENCE_LIMIT)
-    {
-        readiness.push(Code::EvidenceLimit, Source::Node, None, None);
-        return rows;
     }
     let mut invalid = false;
     for row in &evidence.rows {
@@ -599,7 +588,7 @@ pub(super) async fn read_postgres(
     db: &Db,
     node_id: NodeId,
     initial: &PreviewNodeIdentity,
-    local: &BTreeMap<SandboxId, LocalRow>,
+    mut local: BTreeMap<SandboxId, LocalRow>,
     report: &DrainReport,
     readiness: &mut Readiness,
 ) -> Result<(), DbError> {
@@ -696,58 +685,6 @@ pub(super) async fn read_postgres(
         .filter(|(id, _)| !unproven.contains(id))
         .map(|(&id, &artifact)| (id, artifact))
         .collect();
-    let evidence = preview_node_references(
-        &mut tx,
-        node_id,
-        node_name,
-        &listed,
-        i64::try_from(RESTORE_EXECUTION_OWNERSHIP_TTL.as_secs()).unwrap_or(i64::MAX),
-        u32::try_from(EVIDENCE_LIMIT).expect("readiness limit fits in u32"),
-    )
-    .await?;
-    if evidence.overflow {
-        readiness.push(Code::EvidenceLimit, Source::Postgres, None, None);
-        return Ok(());
-    }
-    let mut references = BTreeMap::new();
-    for reference in evidence.rows {
-        let lifecycle = match reference.lifecycle.transpose() {
-            Ok(lifecycle) => lifecycle,
-            Err(error) => {
-                readiness.push(
-                    Code::InvalidEvidence,
-                    Source::Postgres,
-                    Some(reference.sandbox_id),
-                    Some(error.to_string()),
-                );
-                continue;
-            }
-        };
-        references.insert(
-            reference.sandbox_id,
-            Reference {
-                lifecycle,
-                active_node_id: reference
-                    .holds_active
-                    .then_some(node_id)
-                    .or(reference.active_node_id.filter(|&id| id != node_id)),
-                target_node_id: reference
-                    .holds_target
-                    .then_some(node_id)
-                    .or(reference.target_node_id.filter(|&id| id != node_id)),
-                active_execution_here: reference.executions_on_node == 1,
-                conflicting_execution: reference.active_executions != reference.executions_on_node
-                    || reference.executions_on_node > 1,
-                activation_in_flight: reference.activation_in_flight,
-                restore_in_flight: reference.restore_in_flight,
-                release_covers_references: reference.releases_placement
-                    && !unproven.contains(&reference.sandbox_id)
-                    && (reference.executions_on_node == 0
-                        || (reference.executions_on_node == 1
-                            && reference.source_execution_id.is_some())),
-            },
-        );
-    }
     let local_ids = local.keys().copied().collect::<Vec<_>>();
     let reservations = reservation_evidence(&mut tx, &local_ids).await?;
     let mut slots = BTreeMap::new();
@@ -780,7 +717,6 @@ pub(super) async fn read_postgres(
         })
         .collect::<Vec<_>>();
     let verdicts = evacuation_verdicts(&mut tx, node_id, &candidates).await?;
-    tx.commit().await?;
     let mut evacuated = BTreeSet::new();
     for (ReportedEvacuation { sandbox_id: id, .. }, verdict) in candidates.into_iter().zip(verdicts)
     {
@@ -796,16 +732,92 @@ pub(super) async fn read_postgres(
             ),
         }
     }
-    cross_check(
-        node_id,
-        node_name,
-        local,
-        &references,
-        &slots,
-        &evacuated,
-        readiness,
-    );
+    // Postgres can name sandboxes absent from the bounded node receipt.
+    // Check each page against the same ID range of local rows, including
+    // gaps and the entire local tail on the last page.
+    // A failed or cancelled walk drops the reference pages' reasons;
+    // reasons read before the walk stay.
+    let mut page_checks = Readiness::default();
+    let mut from = None;
+    let mut warm_pool_evictions = 0;
+    loop {
+        let page = preview_node_references(
+            &mut tx,
+            node_id,
+            node_name,
+            &listed,
+            i64::try_from(RESTORE_EXECUTION_OWNERSHIP_TTL.as_secs()).unwrap_or(i64::MAX),
+            from,
+        )
+        .await?;
+        let references = page_references(node_id, page.rows, &unproven, &mut page_checks);
+        let tail = page.next.map(|id| local.split_off(&id));
+        warm_pool_evictions += cross_check(
+            node_id,
+            node_name,
+            &local,
+            &references,
+            &slots,
+            &evacuated,
+            &mut page_checks,
+        );
+        let Some(tail) = tail else { break };
+        local = tail;
+        from = page.next;
+    }
+    tx.commit().await?;
+    readiness.reasons.extend(page_checks.reasons);
+    readiness.complete(warm_pool_evictions);
     Ok(())
+}
+
+fn page_references(
+    node_id: NodeId,
+    rows: Vec<PreviewNodeReference>,
+    unproven: &BTreeSet<SandboxId>,
+    readiness: &mut Readiness,
+) -> BTreeMap<SandboxId, Reference> {
+    let mut references = BTreeMap::new();
+    for reference in rows {
+        let lifecycle = match reference.lifecycle.transpose() {
+            Ok(lifecycle) => lifecycle,
+            Err(error) => {
+                readiness.push(
+                    Code::InvalidEvidence,
+                    Source::Postgres,
+                    Some(reference.sandbox_id),
+                    Some(error.to_string()),
+                );
+                continue;
+            }
+        };
+        references.insert(
+            reference.sandbox_id,
+            Reference {
+                lifecycle,
+                active_node_id: reference
+                    .holds_active
+                    .then_some(node_id)
+                    .or(reference.active_node_id.filter(|&id| id != node_id)),
+                target_node_id: reference
+                    .holds_target
+                    .then_some(node_id)
+                    .or(reference.target_node_id.filter(|&id| id != node_id)),
+                active_execution_here: reference.executions_on_node == 1,
+                conflicting_execution: reference.active_executions != reference.executions_on_node
+                    || reference.executions_on_node > 1,
+                activation_in_flight: reference.activation_in_flight,
+                restore_in_flight: reference.restore_in_flight,
+                suspend_upload_pending: reference.suspend_upload_pending,
+                release_covers_references: reference.releases_placement
+                    && !unproven.contains(&reference.sandbox_id)
+                    && (reference.executions_on_node == 0
+                        || (reference.executions_on_node == 1
+                            && reference.source_execution_id.is_some())),
+            },
+        );
+    }
+    references
 }
 
 /// The store returns fence holders and the facts needed to explain them.
@@ -819,6 +831,7 @@ pub(super) struct Reference {
     pub conflicting_execution: bool,
     pub activation_in_flight: bool,
     pub restore_in_flight: bool,
+    pub suspend_upload_pending: bool,
     pub release_covers_references: bool,
 }
 
@@ -856,9 +869,30 @@ fn coherent_resident(node_id: NodeId, reference: &Reference, row: &LocalRow) -> 
         && !(suspended && reference.restore_in_flight)
 }
 
+/// A node-local suspend can precede its durable projection. The upload
+/// names the running generation, but the pending receipt names no capture:
+/// recheck rather than counting the row as a coherent resident.
+fn settling_suspend(node_id: NodeId, reference: &Reference, row: &LocalRow) -> bool {
+    reference.suspend_upload_pending
+        && matches!(
+            reference.lifecycle,
+            Some(StoredSandboxLifecycle::Live(
+                SandboxLifecycle::Started | SandboxLifecycle::Paused
+            ))
+        )
+        && reference.active_node_id == Some(node_id)
+        && reference.target_node_id == Some(node_id)
+        && reference.active_execution_here
+        && !reference.conflicting_execution
+        && row.lifecycle == SandboxLifecycleState::Suspended
+        && row.cleanup == SandboxCleanupState::Unspecified
+        && row.pending.len() == 1
+        && row.pending.contains(&DrainPendingReason::DrainWork)
+}
+
 /// Cross-check by ID, never by ID alone. The local and SQL reads aren't an
 /// atomic cross-store snapshot; a disagreement is not proof of readiness.
-pub(super) fn cross_check(
+fn cross_check(
     node_id: NodeId,
     node_name: Option<&str>,
     local: &BTreeMap<SandboxId, LocalRow>,
@@ -866,7 +900,7 @@ pub(super) fn cross_check(
     slots: &BTreeMap<SandboxId, PoolSlot<'_>>,
     evacuated: &BTreeSet<SandboxId>,
     readiness: &mut Readiness,
-) {
+) -> usize {
     let mut warm_pool_evictions = 0;
     let ids: BTreeSet<_> = local.keys().chain(references.keys()).copied().collect();
     for id in ids {
@@ -960,10 +994,13 @@ pub(super) fn cross_check(
             {
                 let placement_is_here = reference.active_node_id == Some(node_id)
                     || reference.target_node_id == Some(node_id);
-                let code = match (placement_is_here, row.is_some()) {
+                let code = match (placement_is_here, row) {
                     (false, _) => Code::UnreleasableReference,
-                    (true, false) => Code::PhantomReference,
-                    (true, true) => Code::PlacementMismatch,
+                    (true, None) => Code::PhantomReference,
+                    (true, Some(row)) if settling_suspend(node_id, reference, row) => {
+                        Code::LifecycleSettling
+                    }
+                    (true, Some(_)) => Code::PlacementMismatch,
                 };
                 push(readiness, code, Source::Postgres);
             }
@@ -985,7 +1022,7 @@ pub(super) fn cross_check(
             }
         }
     }
-    readiness.warm_pool_evictions = Some(warm_pool_evictions);
+    warm_pool_evictions
 }
 
 #[cfg(test)]
@@ -994,6 +1031,36 @@ mod tests {
     use pplx_space_sbx_mgr_client::proto::{
         DrainOrphanInventoryCoverage, DrainPending, DrainPreviewRow,
     };
+
+    #[test]
+    fn a_large_covered_receipt_accepts_every_pending_suspend() {
+        let mut evidence = DrainPreviewEvidence {
+            orphan_inventory_coverage: Some(DrainOrphanInventoryCoverage {
+                gateway_run_dirs: DrainOrphanResourceState::Enumerated.into(),
+                root_forward_chain: DrainOrphanResourceState::Enumerated.into(),
+            }),
+            ..Default::default()
+        };
+        let mut report = DrainReport::default();
+        for _ in 0..1_025 {
+            let sandbox_id = SandboxId::new().to_string();
+            evidence.rows.push(DrainPreviewRow {
+                sandbox_id: sandbox_id.clone(),
+                lifecycle: SandboxLifecycleState::Suspended.into(),
+                ..Default::default()
+            });
+            report.pending.push(DrainPending {
+                sandbox_id,
+                reason_code: DrainPendingReason::DrainWork.into(),
+                ..Default::default()
+            });
+        }
+        let mut readiness = Readiness::default();
+        let rows = read_node_evidence(&evidence, &report, &mut readiness);
+        assert!(!readiness.local_evidence_invalid());
+        assert_eq!(rows.len(), evidence.rows.len());
+        assert!(rows.values().all(LocalRow::normal_work));
+    }
 
     fn evaluate(
         lifecycle: SandboxLifecycleState,
@@ -1038,7 +1105,7 @@ mod tests {
         };
         let mut readiness = Readiness::default();
         read_node_evidence(&evidence, &report, &mut readiness);
-        readiness.warm_pool_evictions = Some(0);
+        readiness.complete(0);
         let status = readiness.status();
         (
             status,
@@ -1060,14 +1127,14 @@ mod tests {
                 readiness.push(code, Source::Node, None, None);
             }
             if cross_checked {
-                readiness.warm_pool_evictions = Some(0);
+                readiness.complete(0);
             }
             let status = readiness.status();
             let body = readiness.body(status, serde_json::json!({}));
             (status, body["verdict"].clone(), body.get("reason").cloned())
         };
         let unproven_over_blocker = &[Code::Stopped, Code::InvalidEvidence][..];
-        let unproven_over_conflict = &[Code::LifecycleSettling, Code::EvidenceLimit][..];
+        let unproven_over_conflict = &[Code::LifecycleSettling, Code::InvalidEvidence][..];
         let no_evidence_over_unproven =
             &[Code::OrphanInventoryIncomplete, Code::NodeUnreachable][..];
         for (codes, cross_checked, status, verdict, reason) in [
@@ -1083,7 +1150,7 @@ mod tests {
                 true,
                 StatusCode::OK,
                 "unknown",
-                Some("evidence_limit"),
+                Some("invalid_evidence"),
             ),
             (
                 no_evidence_over_unproven,
@@ -1212,7 +1279,7 @@ mod tests {
     fn a_postgres_blocker_does_not_hide_activation_in_flight() {
         let node_id = NodeId::new();
         let mut readiness = Readiness::default();
-        cross_check(
+        let evictions = cross_check(
             node_id,
             Some("worker"),
             &BTreeMap::new(),
@@ -1226,6 +1293,7 @@ mod tests {
                     conflicting_execution: false,
                     activation_in_flight: true,
                     restore_in_flight: false,
+                    suspend_upload_pending: false,
                     release_covers_references: false,
                 },
             )]),
@@ -1233,11 +1301,101 @@ mod tests {
             &BTreeSet::new(),
             &mut readiness,
         );
+        readiness.complete(evictions);
         let status = readiness.status();
         let body = readiness.body(status, serde_json::json!({}));
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["reasons"][0]["code"], "stopped");
         assert_eq!(body["reasons"][1]["code"], "activation_in_flight");
+    }
+
+    #[test]
+    fn pending_uploads_preserve_blockers_and_other_conflicts() {
+        use SandboxLifecycle as Pg;
+        use SandboxLifecycleState as Node;
+
+        let node = NodeId::new();
+        let id = SandboxId::new();
+        let check = |state, change: fn(&mut Reference, &mut LocalRow), expected: &[Code]| {
+            let mut reference = Reference {
+                lifecycle: Some(StoredSandboxLifecycle::Live(state)),
+                active_node_id: Some(node),
+                target_node_id: Some(node),
+                active_execution_here: true,
+                conflicting_execution: false,
+                activation_in_flight: false,
+                restore_in_flight: false,
+                suspend_upload_pending: true,
+                release_covers_references: false,
+            };
+            let mut row = LocalRow {
+                lifecycle: Node::Suspended,
+                cleanup: SandboxCleanupState::Unspecified,
+                pending: BTreeSet::from([DrainPendingReason::DrainWork]),
+            };
+            change(&mut reference, &mut row);
+            let mut readiness = Readiness::default();
+            let evictions = cross_check(
+                node,
+                None,
+                &BTreeMap::from([(id, row)]),
+                &BTreeMap::from([(id, reference)]),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                &mut readiness,
+            );
+            readiness.complete(evictions);
+            assert_eq!(
+                readiness.reasons.iter().map(|r| r.code).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                readiness.status(),
+                expected.last().map_or(StatusCode::OK, |c| c.status())
+            );
+        };
+        let mismatch = &[Code::PlacementMismatch];
+        check(Pg::Started, |_, _| {}, &[Code::LifecycleSettling]);
+        check(Pg::Started, |_, row| row.lifecycle = Node::Started, &[]);
+        check(
+            Pg::Started,
+            |r, _| r.active_node_id = Some(NodeId::new()),
+            mismatch,
+        );
+        check(
+            Pg::Started,
+            |r, _| r.target_node_id = Some(NodeId::new()),
+            mismatch,
+        );
+        check(Pg::Started, |r, _| r.target_node_id = None, mismatch);
+        // One execution here and another elsewhere.
+        check(Pg::Started, |r, _| r.conflicting_execution = true, mismatch);
+        check(
+            Pg::Started,
+            |_, row| row.pending = BTreeSet::from([DrainPendingReason::WindowSlot]),
+            mismatch,
+        );
+        check(
+            Pg::Started,
+            |r, _| r.activation_in_flight = true,
+            &[Code::ActivationInFlight],
+        );
+        check(
+            Pg::Restoring,
+            |r, _| r.restore_in_flight = true,
+            &[Code::LifecycleSettling],
+        );
+        for (state, blocker) in [
+            (Pg::Stopped, Code::Stopped),
+            (Pg::Quarantined, Code::Quarantined),
+        ] {
+            check(state, |_, _| {}, &[blocker]);
+            check(
+                state,
+                |r, _| r.activation_in_flight = true,
+                &[blocker, Code::ActivationInFlight],
+            );
+        }
     }
 
     #[test]
@@ -1260,6 +1418,7 @@ mod tests {
             conflicting_execution: false,
             activation_in_flight: false,
             restore_in_flight: false,
+            suspend_upload_pending: false,
             release_covers_references: false,
         };
         let slots = |state, node_name, has_claim| {
@@ -1274,7 +1433,7 @@ mod tests {
         };
         let check = |local: &BTreeMap<SandboxId, LocalRow>, references, slots| {
             let mut readiness = Readiness::default();
-            cross_check(
+            let evictions = cross_check(
                 node_id,
                 Some("worker"),
                 local,
@@ -1283,6 +1442,7 @@ mod tests {
                 &BTreeSet::new(),
                 &mut readiness,
             );
+            readiness.complete(evictions);
             let status = readiness.status();
             readiness.body(status, serde_json::json!({}))
         };

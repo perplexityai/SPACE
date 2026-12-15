@@ -542,6 +542,7 @@ fn node(phase: Option<&str>, generation: Option<u64>) -> V2Node {
         fence: None,
         dispatched_at: None,
         terminated_observed_at: None,
+        terminated_observed_instance: None,
         decrement_capacity: false,
         last_error: None,
         db_now: DB_NOW,
@@ -832,15 +833,34 @@ fn ec2_states_read_as_evidence() {
 
 /// With new v2 drains not admitted, the loop still owns the persisted ones:
 /// it drains a draining node to `drained` and cancels an undrained one. With
-/// no terminator that terminates, it never fences a `terminating` node,
-/// which waits unfenced with the refusal as its error.
+/// no AWS authority it cannot fence or dispatch, but a termination already
+/// recorded by name for the fence still permits cleanup. An unnamed stamp
+/// cannot establish termination when the authority answers unknown.
 #[tokio::test]
 async fn the_loop_owns_persisted_drains_without_terminating() {
     let draining = node(Some("draining"), Some(5));
     let undrained = node(None, Some(5));
     let terminating = node(Some("terminating"), Some(5));
+    let observed = |dispatched| V2Node {
+        terminated_observed_at: Some(DB_NOW),
+        terminated_observed_instance: Some(INSTANCE.to_owned()),
+        ..fenced(dispatched)
+    };
+    let unconfirmed = observed(false);
+    let dispatched = observed(true);
+    let unnamed = V2Node {
+        terminated_observed_at: Some(DB_NOW),
+        ..fenced(false)
+    };
     let sink = FakeSink {
-        nodes: vec![draining.clone(), undrained.clone(), terminating.clone()],
+        nodes: vec![
+            draining.clone(),
+            undrained.clone(),
+            terminating.clone(),
+            unconfirmed.clone(),
+            dispatched.clone(),
+            unnamed,
+        ],
         responses: HashMap::from([
             ((draining.id, false), Ok(response(5, &[]))),
             ((undrained.id, true), Ok(cancelled(5))),
@@ -851,13 +871,18 @@ async fn the_loop_owns_persisted_drains_without_terminating() {
     assert_eq!(report.drained, [draining.id]);
     assert_eq!(report.cancelled, [undrained.id]);
     assert!(report.fenced.is_empty());
+    assert!(report.dispatched.is_empty());
+    assert_eq!(report.let_go, [unconfirmed.id]);
+    assert_eq!(report.deleted, [dispatched.id]);
     let calls = sink.calls();
     assert!(
         calls.contains(&format!("error {} {NOT_AWS_TERMINATOR}", terminating.id)),
         "{calls:?}"
     );
     assert!(
-        !calls.iter().any(|call| call.starts_with("fence ")),
+        !calls.iter().any(|call| call.starts_with("fence ")
+            || call.starts_with("dispatched ")
+            || call.starts_with("observed ")),
         "{calls:?}"
     );
 }
@@ -1287,8 +1312,8 @@ async fn a_cordon_on_another_machine_stops_the_terminate_and_the_cancel() {
     }
 }
 
-/// Under a terminator that isn't `aws` a terminating node isn't called and
-/// isn't fenced: it waits for an operator, and says why.
+/// Without `aws`, an unfenced terminating node gets no call or fence:
+/// it waits for an operator, and says why.
 #[tokio::test]
 async fn a_terminating_node_waits_without_a_terminating_authority() {
     let terminating = node(Some("terminating"), Some(5));
@@ -1384,36 +1409,31 @@ async fn a_stale_report_never_fences_a_node() {
 /// claim the termination.
 #[tokio::test]
 async fn a_fenced_node_is_dispatched_only_after_ec2_answers() {
-    for (case, evidence, dispatches, lets_go) in [
-        (
-            "running",
-            InstanceEvidence::Listed("running".into()),
-            true,
-            false,
-        ),
-        (
-            "stopped",
-            InstanceEvidence::Listed("stopped".into()),
-            true,
-            false,
-        ),
-        ("not listed", InstanceEvidence::NotListed, false, false),
-        (
-            "shutting-down",
-            InstanceEvidence::ShuttingDown,
-            false,
-            false,
-        ),
-        (
-            "unknown",
-            InstanceEvidence::Unknown("timeout".into()),
-            false,
-            false,
-        ),
-        ("terminated", InstanceEvidence::Terminated, false, true),
+    use InstanceEvidence::{Listed, NotListed, ShuttingDown, Terminated, Unknown};
+    let running = || Listed("running".into());
+    let stopped = Listed("stopped".into());
+    let timeout = Unknown("timeout".into());
+    let none = (None, None);
+    let legacy = (Some(DB_NOW), None);
+    // The listing hides the time of a stamp about another instance.
+    let previous = (None, Some("i-0000000000000d0d0"));
+    let name_only = (None, Some(INSTANCE));
+    for (case, evidence, (at, named), dispatches, lets_go) in [
+        ("running", running(), none, true, false),
+        ("unnamed stamp", running(), legacy, true, false),
+        ("previous instance", running(), previous, true, false),
+        ("no timestamp", running(), name_only, true, false),
+        ("stopped", stopped, none, true, false),
+        ("not listed", NotListed, none, false, false),
+        ("shutting-down", ShuttingDown, none, false, false),
+        ("unknown", timeout, none, false, false),
+        ("terminated", Terminated, none, false, true),
+        ("name legacy stamp", Terminated, legacy, false, true),
     ] {
         let node = V2Node {
             decrement_capacity: true,
+            terminated_observed_at: at,
+            terminated_observed_instance: named.map(str::to_owned),
             ..fenced(false)
         };
         let sink = FakeSink {
@@ -1438,6 +1458,7 @@ async fn a_fenced_node_is_dispatched_only_after_ec2_answers() {
         );
         assert_eq!(report.let_go == [node.id], lets_go, "{case}");
         if lets_go {
+            assert!(called(&sink, "observed", &node), "{case}");
             assert!(
                 sink.calls().contains(&format!(
                     "let_go {} 5 v2 drain let go: fenced instance {INSTANCE} terminated; \
@@ -1461,24 +1482,37 @@ async fn a_fenced_node_is_dispatched_only_after_ec2_answers() {
     }
 }
 
-/// An undispatched fenced node whose instance EC2 lists `terminated` is let
-/// go only with its heartbeat stale: a fresh heartbeat says the machine
-/// still answers, and the drain waits and says so.
+/// After a lost dispatch acknowledgement, a fresh heartbeat holds the
+/// let-go, not the observation. Even after restart, a stale running answer
+/// must not send a second termination.
 #[tokio::test]
 async fn an_undispatched_fenced_let_go_needs_a_stale_heartbeat() {
     let node = V2Node {
         heartbeat_fresh: true,
+        decrement_capacity: true,
         ..fenced(false)
     };
-    let sink = FakeSink {
+    let mut sink = FakeSink {
         nodes: vec![node.clone()],
         ..FakeSink::default()
     };
+    let authority = FakeAuthority {
+        terminate: Err("timeout; outcome unknown".into()),
+        ..FakeAuthority::ok()
+    };
+    assert!(run_tick(&sink, &authority).await.dispatched.is_empty());
+    assert_eq!(authority.terminated(), [(INSTANCE.to_owned(), true)]);
+    assert!(!called(&sink, "dispatched", &node));
+
     let report = run_tick(
         &sink,
         &FakeAuthority::answering(InstanceEvidence::Terminated),
     )
     .await;
+    assert!(
+        sink.calls()
+            .contains(&format!("observed {} 5 {INSTANCE}", node.id))
+    );
     assert!(report.let_go.is_empty(), "{:?}", sink.calls());
     assert!(
         sink.calls().iter().any(|call| call
@@ -1486,11 +1520,38 @@ async fn an_undispatched_fenced_let_go_needs_a_stale_heartbeat() {
         "{:?}",
         sink.calls()
     );
+
+    // Re-list the successful observation, still without a dispatch record.
+    sink.nodes[0].terminated_observed_at = Some(DB_NOW);
+    sink.nodes[0].terminated_observed_instance = Some(INSTANCE.to_owned());
+    let stale = FakeAuthority::ok();
+    let restarted = run_tick(&sink, &stale).await;
+    assert!(stale.terminated().is_empty(), "running / InService resent");
+    assert!(stale.lifecycle_asked.lock().unwrap().is_empty());
+    assert_eq!(restarted, V2TickReport::default());
+
+    sink.nodes[0].heartbeat_fresh = false;
+    for evidence in [
+        InstanceEvidence::Listed("running".into()),
+        InstanceEvidence::Unknown("timeout".into()),
+        InstanceEvidence::NotListed,
+        InstanceEvidence::ShuttingDown,
+        InstanceEvidence::Terminated,
+    ] {
+        let authority = FakeAuthority::answering(evidence.clone());
+        let report = run_tick(&sink, &authority).await;
+        assert_eq!(report.let_go, [node.id], "{evidence}");
+        assert!(authority.terminated().is_empty(), "{evidence}");
+        assert!(
+            authority.lifecycle_asked.lock().unwrap().is_empty(),
+            "{evidence}"
+        );
+    }
+    assert!(!called(&sink, "delete", &node));
 }
 
-/// Once EC2 has been seen to list the fenced instance `terminated`, an
-/// instance it no longer lists reads as terminated: an undispatched node is
-/// let go, as on `terminated`, and dispatches nothing.
+/// A legacy timestamp without an instance still counts for `NotListed`,
+/// but that answer cannot turn it into a named observation.
 #[tokio::test]
 async fn an_unlisted_instance_after_a_recorded_terminated_reads_terminated() {
     let node = V2Node {
@@ -1551,6 +1612,10 @@ async fn a_dispatched_node_is_never_dispatched_again() {
         let authority = FakeAuthority::answering(evidence);
         let report = run_tick(&sink, &authority).await;
         assert!(authority.terminated().is_empty(), "{case}");
+        assert!(
+            authority.lifecycle_asked.lock().unwrap().is_empty(),
+            "{case}"
+        );
         assert_eq!(report, V2TickReport::default(), "{case}");
         let errors: Vec<String> = sink
             .calls()
@@ -1653,6 +1718,7 @@ async fn a_dispatched_node_is_deleted_once_terminated_with_its_node_gone() {
         name: &'static str,
         evidence: InstanceEvidence,
         observed: bool,
+        named: bool,
         node_present: bool,
         delete: Option<TerminatedDelete>,
         looks_up: bool,
@@ -1662,6 +1728,7 @@ async fn a_dispatched_node_is_deleted_once_terminated_with_its_node_gone() {
         name,
         evidence,
         observed: false,
+        named: true,
         node_present: false,
         delete: None,
         looks_up: true,
@@ -1701,7 +1768,29 @@ async fn a_dispatched_node_is_deleted_once_terminated_with_its_node_gone() {
         Case {
             observed: true,
             ..case(
+                "stale running after termination",
+                InstanceEvidence::Listed("running".into()),
+            )
+        },
+        Case {
+            observed: true,
+            ..case(
+                "timeout after termination",
+                InstanceEvidence::Unknown("timeout".into()),
+            )
+        },
+        Case {
+            observed: true,
+            ..case(
                 "not listed after a recorded terminated",
+                InstanceEvidence::NotListed,
+            )
+        },
+        Case {
+            observed: true,
+            named: false,
+            ..case(
+                "not listed after an unnamed legacy termination",
                 InstanceEvidence::NotListed,
             )
         },
@@ -1718,6 +1807,8 @@ async fn a_dispatched_node_is_deleted_once_terminated_with_its_node_gone() {
         let name = case.name;
         let node = V2Node {
             terminated_observed_at: case.observed.then_some(DB_NOW),
+            terminated_observed_instance: (case.observed && case.named)
+                .then(|| INSTANCE.to_owned()),
             ..fenced(true)
         };
         let k8s_name = node.k8s_node_name.clone().unwrap();

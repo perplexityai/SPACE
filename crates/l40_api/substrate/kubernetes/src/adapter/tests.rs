@@ -602,14 +602,23 @@ fn unconfirmed_suspend_delete_never_authorizes_retirement() {
         K8sBlockingDeleteOutcome::PreconditionFailed,
     ] {
         assert!(
-            suspend_pod_deletion_confirmation(outcome, "sandbox-pod", 30).is_err(),
+            suspend_pod_deletion_confirmation(outcome, "sandbox-pod", Duration::from_secs(30))
+                .is_err(),
             "{outcome:?} must keep the active execution"
         );
     }
-    suspend_pod_deletion_confirmation(K8sBlockingDeleteOutcome::Deleted, "sandbox-pod", 30)
-        .unwrap();
-    suspend_pod_deletion_confirmation(K8sBlockingDeleteOutcome::NotFound, "sandbox-pod", 30)
-        .unwrap();
+    suspend_pod_deletion_confirmation(
+        K8sBlockingDeleteOutcome::Deleted,
+        "sandbox-pod",
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    suspend_pod_deletion_confirmation(
+        K8sBlockingDeleteOutcome::NotFound,
+        "sandbox-pod",
+        Duration::from_secs(30),
+    )
+    .unwrap();
 }
 
 async fn seed_suspended_wake_on_access_sandbox(

@@ -336,6 +336,8 @@ pub struct SandboxManagerService {
     network_credentials_enabled: bool,
     /// [`STAGED_CHECKPOINT_DISK_ENV`], read once at startup.
     staged_checkpoint_disk: bool,
+    /// Retain unresolved execution-fenced suspend captures across drain passes.
+    drain_retain_paused_capture: bool,
     /// Whether runtime upgrade attempts are final
     /// ([`runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV`], off by default).
     runtime_upgrade_attempt_finality: bool,
@@ -1835,6 +1837,10 @@ impl SandboxManagerService {
             ),
             staged_checkpoint_disk: pplx_space_env_vars::env_flag_var(
                 STAGED_CHECKPOINT_DISK_ENV,
+                false,
+            ),
+            drain_retain_paused_capture: pplx_space_env_vars::env_flag_var(
+                "SPACE_DRAIN_RETAIN_PAUSED_CAPTURE",
                 false,
             ),
             runtime_upgrade_attempt_finality: pplx_space_env_vars::env_flag_var(

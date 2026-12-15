@@ -176,10 +176,13 @@
 //!    page, under one 30 s bound, asks about every instance the tick asks
 //!    about; a batch whose lookup fails, a failed page failing its batch,
 //!    or that the bound cuts off, and one the bound leaves unasked, reads
-//!    unknown for its own instances only) and,
-//!    while EC2 lists it in
-//!    a state other than `shutting-down` or `terminated` and no dispatch has
-//!    been recorded, reads Auto Scaling's lifecycle for exactly that instance.
+//!    unknown for its own instances only). Once this generation records
+//!    `terminated` for the exact fenced instance by name, that observation
+//!    is final: even a later `running` answer or timeout cannot reopen
+//!    dispatch. An unnamed legacy timestamp counts only on `NotListed`.
+//!    The loop reads Auto Scaling's lifecycle only if neither a dispatch
+//!    nor a named termination is recorded for the fence and EC2 lists it
+//!    in a state other than `shutting-down` or `terminated`.
 //!    `InService` or `Standby` permits termination; a terminating or terminated
 //!    lifecycle confirms it without another send. Either records
 //!    `dispatched_at` through the dispatch CAS. A confirmation sends nothing,
@@ -189,14 +192,13 @@
 //!    never sent, and the group's desired capacity is what the termination's
 //!    initiator left (a scale-in lowered it, a replacement Auto Scaling
 //!    started itself keeps it, another caller chose). Missing, unknown or
-//!    failed lifecycle evidence
-//!    waits out the backoff. It never dispatches after that record, and an
-//!    instance EC2 doesn't list is never dispatched. Once the instance reads
-//!    terminated and a direct GET of the Kubernetes Node answers 404, the
-//!    loop deletes the row while the heartbeat is stale and the row still
-//!    carries the fence, a dispatch and the recorded `terminated`, with no
-//!    tombstone ([`super::guarded_delete`]); a row or execution still naming
-//!    the node lets it go instead.
+//!    failed lifecycle evidence waits out the backoff. Once the instance
+//!    reads terminated, an unconfirmed dispatch follows the let-go checks
+//!    above. With a recorded dispatch, the loop deletes the row only when
+//!    a direct GET of the Kubernetes Node answers 404, the heartbeat is
+//!    stale and the row still carries the fence, dispatch and termination
+//!    record. It writes no tombstone ([`super::guarded_delete`]); a row or
+//!    execution still naming the node lets it go instead.
 //!
 //! The admin route admits a v2 drain to one of the cluster's evacuation
 //! slots when it starts it, or refuses it; this loop admits nothing. Each
@@ -469,8 +471,8 @@ fn unknown_for<'a>(
 }
 
 /// The v2 loop's authority: EC2 and Auto Scaling, with the `aws`
-/// terminator, or none, which leaves a node `terminating` unfenced and reads
-/// every instance unknown.
+/// terminator, or none, which writes no new fence and reads every instance
+/// unknown. That does not invalidate a named observation for an existing fence.
 pub enum V2Terminator {
     Ec2 {
         ec2: pplx_space_aws_client::ec2::Client,
@@ -603,6 +605,9 @@ pub struct V2Node {
     /// `drain_status.terminated_observed_at`, in Unix seconds: when the loop
     /// first saw EC2 list the drain's instance `terminated`.
     pub terminated_observed_at: Option<i64>,
+    /// The instance explicitly named by this generation's observation.
+    /// Legacy observations carry only a timestamp.
+    pub terminated_observed_instance: Option<String>,
     /// `nodes.terminate_decrement_capacity`, which the termination passes on.
     pub decrement_capacity: bool,
     /// `nodes.drain_last_error`, the status the row showed when the tick
@@ -1041,10 +1046,11 @@ pub trait DrainV2Sink: Send + Sync + 'static {
         &self,
         k8s_node_name: &str,
     ) -> impl std::future::Future<Output = Result<NodeMachine, String>> + Send;
-    /// Delete the row of `node`, whose fenced instance `fence` EC2 says is
-    /// terminated, or no longer lists after the row recorded it
-    /// `terminated`, and whose Node is gone; let go of it instead when a row
-    /// or an execution still names it.
+    /// Delete the row of `node` after a recorded dispatch and Kubernetes
+    /// Node removal. A `terminated` observation under `generation` naming
+    /// `fence` remains final regardless of later EC2 answers; an unnamed
+    /// legacy timestamp counts only on `NotListed`. Let go instead when a
+    /// row or execution still names the node.
     fn delete_terminated(
         &self,
         node: &V2Node,

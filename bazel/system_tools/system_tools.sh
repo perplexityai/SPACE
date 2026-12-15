@@ -1,18 +1,44 @@
 #!/usr/bin/env bash
-set -euo pipefail
+# --- begin runfiles.bash initialization v3 ---
+set -uo pipefail; set +e; f=bazel_tools/tools/bash/runfiles/runfiles.bash
+# shellcheck disable=SC1090
+source "${RUNFILES_DIR:-/dev/null}/$f" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "${RUNFILES_MANIFEST_FILE:-/dev/null}" | cut -f2- -d' ')" 2>/dev/null || \
+  source "$0.runfiles/$f" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "$0.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "$0.exe.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \
+  { echo>&2 "ERROR: cannot find $f"; exit 1; }; f=; set -e
+# --- end runfiles.bash initialization v3 ---
 
-root="${TEST_SRCDIR}/${TEST_WORKSPACE}"
-if [[ -n "${SPACE_BAZEL_SYSTEM_TOOLS_PATH:-}" ]]; then
+resolve_runfile() {
+  local rloc="$1"
+  local resolved
+  resolved="$(rlocation "${rloc}")"
+  if [[ -z "${resolved}" || ! -e "${resolved}" ]]; then
+    echo "system_tools.sh: failed to resolve runfile: ${rloc}" >&2
+    exit 1
+  fi
+  printf '%s\n' "${resolved}"
+}
+
+if [[ -n "${SPACE_BAZEL_SYSTEM_TOOLS_RLOCATIONS:-}" ]]; then
   resolved=""
-  IFS=":" read -r -a dirs <<<"${SPACE_BAZEL_SYSTEM_TOOLS_PATH}"
-  for rel in "${dirs[@]}"; do
-    [[ -n "${rel}" ]] || continue
-    resolved="${resolved:+${resolved}:}${root}/${rel}"
+  read -r -a tool_rlocs <<<"${SPACE_BAZEL_SYSTEM_TOOLS_RLOCATIONS}"
+  for rloc in "${tool_rlocs[@]}"; do
+    [[ -n "${rloc}" ]] || continue
+    tool_path="$(resolve_runfile "${rloc}")"
+    tool_dir="${tool_path%/*}"
+    case ":${resolved}:" in
+      *":${tool_dir}:"*) ;;
+      *) resolved="${resolved:+${resolved}:}${tool_dir}" ;;
+    esac
   done
   export PATH="${resolved:+${resolved}:}${PATH}"
-  unset SPACE_BAZEL_SYSTEM_TOOLS_PATH
+  unset SPACE_BAZEL_SYSTEM_TOOLS_RLOCATIONS
 fi
+unset SPACE_BAZEL_SYSTEM_TOOLS_PATH
 
-script="$1"
+script_rloc="$1"
 shift
-exec "${root}/${script}" "$@"
+script_path="$(resolve_runfile "${script_rloc}")"
+exec "${script_path}" "$@"

@@ -9,6 +9,31 @@ import sys
 import tomllib
 from pathlib import Path
 
+try:
+    from python.runfiles import runfiles as _runfiles
+except ImportError:
+    _runfiles = None
+
+
+def _resolve_runfile(path_or_rloc: str) -> Path:
+    if _runfiles is not None:
+        rf = _runfiles.Create()
+        if rf is not None:
+            resolved = rf.Rlocation(path_or_rloc)
+            if resolved and Path(resolved).is_file():
+                return Path(resolved)
+    direct = Path(path_or_rloc)
+    if direct.is_file():
+        return direct
+    raise FileNotFoundError(f"unable to locate runfile: {path_or_rloc}")
+
+
+def _repo_rel_dir(rloc_or_path: str) -> str:
+    rel = rloc_or_path
+    if not rel.startswith("crates/") and "/" in rel:
+        rel = rel.split("/", 1)[1]
+    return Path(rel).parent.as_posix()
+
 
 def _extract_starlark_list(text: str, name: str) -> list[str]:
     match = re.search(rf"^{name}\s*=\s*\[(.*?)^\]", text, re.MULTILINE | re.DOTALL)
@@ -23,21 +48,30 @@ def _label_packages(labels: list[str]) -> set[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--nextest-toml", required=True, type=Path)
-    parser.add_argument("--rust-suites-bzl", required=True, type=Path)
+    parser.add_argument("--nextest-toml", required=True)
+    parser.add_argument("--rust-suites-bzl", required=True)
+    parser.add_argument("--cargo-toml", action="append", default=[])
     args = parser.parse_args()
 
-    nextest_text = args.nextest_toml.read_text(encoding="utf-8")
+    nextest_text = _resolve_runfile(args.nextest_toml).read_text(encoding="utf-8")
     nextest = tomllib.loads(nextest_text)
-    suites_text = args.rust_suites_bzl.read_text(encoding="utf-8")
+    suites_text = _resolve_runfile(args.rust_suites_bzl).read_text(encoding="utf-8")
 
     # Map Cargo package name -> workspace relative directory from Cargo.toml files.
     cargo_to_dir: dict[str, str] = {}
-    for toml_path in Path("crates").rglob("Cargo.toml"):
-        data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
-        pkg_name = data.get("package", {}).get("name")
-        if pkg_name:
-            cargo_to_dir[pkg_name] = toml_path.parent.as_posix()
+    if args.cargo_toml:
+        for rloc in args.cargo_toml:
+            toml_path = _resolve_runfile(rloc)
+            data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+            pkg_name = data.get("package", {}).get("name")
+            if pkg_name:
+                cargo_to_dir[pkg_name] = _repo_rel_dir(rloc)
+    else:
+        for toml_path in Path("crates").rglob("Cargo.toml"):
+            data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+            pkg_name = data.get("package", {}).get("name")
+            if pkg_name:
+                cargo_to_dir[pkg_name] = toml_path.parent.as_posix()
 
     # 1. Verify privileged group packages match PRIVILEGED_RBE_RUST_TESTS +
     #    PRIVILEGED_BTRFS_RUST_TESTS, and verify the two lists are disjoint.

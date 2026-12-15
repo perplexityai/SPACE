@@ -1,8 +1,9 @@
-//! Build-owned systemd compilation. All guest file I/O uses the existing SSH channel.
+//! Build-owned systemd compilation. All guest file I/O uses the active guest session.
 use crate::{
     BuildError,
+    guest_session::GuestSession,
     recipe::{Origin, Recipe, Step},
-    ssh::{SshError, SshSession},
+    ssh::SshError,
 };
 use pplx_space_template_runtime::TemplateRuntime;
 
@@ -19,17 +20,17 @@ pub(crate) struct RuntimeBuild {
     managed: bool,
 }
 impl RuntimeBuild {
-    pub async fn prepare(ssh: &SshSession, recipe: &Recipe) -> Result<Self, BuildError> {
+    pub async fn prepare(session: &GuestSession, recipe: &Recipe) -> Result<Self, BuildError> {
         // OCI origins import no apps, even if their selected guest bundle has them.
         if matches!(recipe.origin, Origin::FromOciImage { .. }) {
-            ssh.exchange(CLEAR, &[], 0).await?;
+            session.exchange(CLEAR, &[], 0).await?;
         }
-        let parent = Self::read(ssh).await?;
+        let parent = Self::read(session).await?;
         let edit = recipe.steps.last().map(|step| &step.step);
         let managed =
             !parent.is_empty() || matches!(edit, Some(Step::SetRuntime(_) | Step::ClearRuntime));
         if managed {
-            ssh.exchange(CHECK, &[], 0).await?;
+            session.exchange(CHECK, &[], 0).await?;
         }
         if !parent.is_empty() {
             let declaration = parent
@@ -64,33 +65,33 @@ impl RuntimeBuild {
             managed,
         })
     }
-    async fn read(ssh: &SshSession) -> Result<Files, BuildError> {
-        let bytes = ssh.exchange(READ, &[], MAX_BUNDLE_BYTES).await?;
+    async fn read(session: &GuestSession) -> Result<Files, BuildError> {
+        let bytes = session.exchange(READ, &[], MAX_BUNDLE_BYTES).await?;
         if bytes.is_empty() {
             return Ok(Files::new());
         }
         render::read_archive(&bytes).map_err(runtime_io)
     }
-    pub async fn apply_step(&self, ssh: &SshSession, step: &Step) -> Result<(), SshError> {
+    pub async fn apply_step(&self, session: &GuestSession, step: &Step) -> Result<(), SshError> {
         match step {
             Step::SetRuntime(_) => {
-                ssh.exchange(INSTALL, &self.archive, 0).await?;
+                session.exchange(INSTALL, &self.archive, 0).await?;
             }
             Step::ClearRuntime => {
-                ssh.exchange(CLEAR, &[], 0).await?;
+                session.exchange(CLEAR, &[], 0).await?;
             }
             _ => {}
         }
         Ok(())
     }
-    pub async fn finalize(&self, ssh: &SshSession) -> Result<(), BuildError> {
-        if Self::read(ssh).await? != self.expected {
+    pub async fn finalize(&self, session: &GuestSession) -> Result<(), BuildError> {
+        if Self::read(session).await? != self.expected {
             return Err(BuildError::message(
                 "runtime files changed outside recipe; use SetRuntime or ClearRuntime",
             ));
         }
         if self.managed {
-            ssh.exchange(CHECK, &[], 0).await?;
+            session.exchange(CHECK, &[], 0).await?;
         }
         Ok(())
     }
