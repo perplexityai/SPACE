@@ -135,13 +135,23 @@ impl AdminClient {
             let confirm = self.confirm_same_cluster(&cluster, store.path());
             dl.run("confirming cluster identity", confirm).await?;
         }
-        validate_adopted_campaigns(&adopt_ids, &camps_after, &initial_state, &cluster, to)?;
-        let (mut sources, mut skipped_empty_sources) =
-            discover_sources(&args.from, args.to, &policy, &population, prior_default);
-        if args.from.is_empty() {
+        let adopted_srcs = validate_adopted_campaigns(
+            &adopt_ids,
+            &args.from,
+            &camps_after,
+            &initial_state,
+            &cluster,
+            to,
+        )?;
+        let (mut sources, mut skipped_empty_sources) = if !adopt_ids.is_empty() {
+            (adopted_srcs, Vec::new())
+        } else {
+            discover_sources(&args.from, args.to, &policy, &population, prior_default)
+        };
+        if adopt_ids.is_empty() && args.from.is_empty() {
             for c in &camps_after {
                 if c.from_environment_ref != args.to
-                    && (!c.phase.is_finished() || adopt_ids.contains(&c.id))
+                    && !c.phase.is_finished()
                     && c.to_environment_ref == args.to
                 {
                     extend_unique(&mut sources, [c.from_environment_ref]);
@@ -227,7 +237,8 @@ impl AdminClient {
                 s_ch || b_ch || a_ch
             })?;
         }
-        let has_saved_campaigns = !initial_state.campaign_ids.is_empty() || !adopt_ids.is_empty();
+        let recovery_only = !adopt_ids.is_empty();
+        let has_saved_campaigns = !initial_state.campaign_ids.is_empty() || recovery_only;
         let mut campaign_ids: Vec<Uuid> = adopt_ids;
         let mut started_or_attached = false;
         let (mut entries, mut paused_at_canary, mut ambiguous_source) = (Vec::new(), false, None);
@@ -270,12 +281,20 @@ impl AdminClient {
                                 break;
                             }
                         }
-                        None => match &fresh_start_block {
-                            Some(why) => blocked_starts.push(fmt_block(src, why)),
-                            None => entries.push(CampaignSummaryEntry::Planned {
-                                from_environment_ref: src,
-                            }),
-                        },
+                        None => {
+                            if !can_capture && !saved_srcs.contains(&src) {
+                                blocked_starts.push(fmt_block(
+                                    src,
+                                    ": source was not part of the saved rollback baseline",
+                                ));
+                            } else if let Some(why) = &fresh_start_block {
+                                blocked_starts.push(fmt_block(src, why));
+                            } else {
+                                entries.push(CampaignSummaryEntry::Planned {
+                                    from_environment_ref: src,
+                                });
+                            }
+                        }
                     },
                 }
                 continue;
@@ -290,12 +309,15 @@ impl AdminClient {
                 entries.push(CampaignSummaryEntry::observed(true, prior.clone()));
                 continue;
             }
+            if recovery_only {
+                continue;
+            }
             if let (true, Some(why)) = (fresh_start, &fresh_start_block) {
                 blocked_starts.push(fmt_block(src, why));
                 continue;
             }
             let rc = std::mem::replace(&mut ran_any_source, true);
-            let step = (src, initial_obs, rc);
+            let step = (src, &sources[..], initial_obs, rc);
             match self
                 .drive_source_campaign(step, &args, (&cluster, &store), lock.as_ref(), dl)
                 .await
@@ -475,7 +497,12 @@ impl AdminClient {
     }
     async fn drive_source_campaign(
         &self,
-        (src, initial_obs, recheck): (EnvironmentReference, Option<WireCampaign>, bool),
+        (src, sources, initial_obs, recheck): (
+            EnvironmentReference,
+            &[EnvironmentReference],
+            Option<WireCampaign>,
+            bool,
+        ),
         args: &RuntimeUpgradeCampaignArgs,
         tgt: (&ClusterIdentity, &UpgradeStateStore),
         lock: Option<&StateFileLock>,
@@ -490,7 +517,7 @@ impl AdminClient {
         }
         let (cluster, store) = tgt;
         let state_path = store.path();
-        let (id, attached) = match &initial_obs {
+        let (id, attached, obs) = match initial_obs {
             Some(existing) => {
                 let cur = store
                     .load_with_lock(lock)
@@ -504,11 +531,13 @@ impl AdminClient {
                     );
                     return Err(PollStop::RefusedStart(m));
                 }
-                (existing.id, true)
+                (existing.id, true, Some(existing))
             }
             None => {
-                self.start_campaign_step((src, recheck), args, tgt, lock, dl)
-                    .await?
+                let (id, obs) = self
+                    .start_campaign_step((src, sources, recheck), args, tgt, lock, dl)
+                    .await?;
+                (id, obs.is_some(), obs)
             }
         };
         store
@@ -517,7 +546,7 @@ impl AdminClient {
             })
             .map_err(|e| PollStop::Cli(Some(id), false, e.into()))?;
         let (camp, canary_stop) = self
-            .poll_template_campaign(id, attached, initial_obs, args, (cluster, state_path), dl)
+            .poll_template_campaign(id, attached, obs, args, (cluster, state_path), dl)
             .await?;
         Ok((id, attached, camp, canary_stop))
     }
@@ -545,12 +574,12 @@ impl AdminClient {
     }
     async fn start_campaign_step(
         &self,
-        (from, recheck): (EnvironmentReference, bool),
+        (from, sources, recheck): (EnvironmentReference, &[EnvironmentReference], bool),
         args: &RuntimeUpgradeCampaignArgs,
         tgt: (&ClusterIdentity, &UpgradeStateStore),
         lock: Option<&StateFileLock>,
         dl: UpgradeDeadline,
-    ) -> Result<(Uuid, bool), PollStop> {
+    ) -> Result<(Uuid, Option<WireCampaign>), PollStop> {
         let (cluster, store) = tgt;
         let pre_err = |err: CliError| match err {
             CliError::Transport(_) if dl.expired() => {
@@ -606,9 +635,9 @@ impl AdminClient {
             .await
             .map_err(pre_err)?;
         let (mut live_att, mut live_term) =
-            scan_campaigns_for_target(&live, &[from], args.to, false).map_err(pre_err)?;
+            scan_campaigns_for_target(&live, sources, args.to, true).map_err(pre_err)?;
         if let Some(existing) = live_att.remove(&from) {
-            return Ok((existing.id, true));
+            return Ok((existing.id, Some(existing)));
         }
         if let Some(prior) = live_term.remove(&from) {
             return Err(PollStop::SettledBeforeStart(Box::new(prior)));
@@ -628,7 +657,7 @@ impl AdminClient {
         let req = self.http.post(&url).json(&body);
         match self.send_write_until(req, None, CAMPAIGN_CHECK, dl).await {
             Ok(raw) => decode::<StartResponse>(&raw, "campaign start")
-                .map(|r| (r.id, false))
+                .map(|r| (r.id, None))
                 .map_err(|e| PollStop::Cli(None, true, e)),
             Err(CliError::Api { status: 409, body }) => dl
                 .run("attaching campaign", self.fetch_template_campaigns(true))
@@ -645,7 +674,7 @@ impl AdminClient {
                         && c.from_environment_ref == from
                         && c.to_environment_ref == args.to
                 })
-                .map(|existing| (existing.id, true))
+                .map(|existing| (existing.id, Some(existing)))
                 .ok_or(PollStop::Cli(None, false, CliError::Api { status: 409, body })),
             Err(CliError::Transport(d)) if d == PRE_WRITE_TIMEOUT => {
                 Err(pre_err(CliError::Transport(d)))

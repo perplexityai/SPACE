@@ -495,51 +495,6 @@ async fn campaign_cli_flags_and_validation_rules() {
     );
 }
 
-fn pool_json(
-    id: &str,
-    release_id: &str,
-    hash: &str,
-    enabled: bool,
-    owner: &str,
-    slots: (u32, u32, u32),
-) -> Value {
-    json!({
-        "id": id,
-        "template_release_id": release_id,
-        "template_name": "code-runtime",
-        "content_hash": hash,
-        "vcpu": 2,
-        "memory_mib": 2048,
-        "disk_mib": 10240,
-        "target_ready_slots": slots.0,
-        "refill_per_tick": 2,
-        "max_warming_slots": 4,
-        "namespace": "space",
-        "enabled": enabled,
-        "encryptable": false,
-        "managed_by": owner,
-        "warming_slots": slots.1,
-        "ready_slots": slots.2,
-        "claimed_slots": 0,
-        "created_at": "2026-12-07T00:00:00Z",
-        "updated_at": "2026-12-07T00:00:00Z",
-    })
-}
-
-pub(super) fn manual_pool(
-    id: &str,
-    release_id: &str,
-    hash: &str,
-    enabled: bool,
-    slots: (u32, u32, u32),
-) -> Value {
-    pool_json(id, release_id, hash, enabled, "manual", slots)
-}
-
-pub(super) fn auto_pool(id: &str, rel_id: &str, enabled: bool) -> Value {
-    pool_json(id, rel_id, H_CODE, enabled, "autoscaler", (2, 0, 2))
-}
-
 type Counts = (u64, u64, u64, u64);
 
 pub(super) fn camp_json(
@@ -583,15 +538,6 @@ fn upgrade_cmd(cmdline: &str) -> RuntimeCommands {
     upgrade_cmd_with_state(cmdline, None)
 }
 
-fn parses(cmdline: &str) -> bool {
-    let base = ["space-admin-cli", "runtime", "upgrade"];
-    Cli::try_parse_from(base.into_iter().chain(cmdline.split_whitespace())).is_ok()
-}
-
-fn uuid(s: &str) -> Uuid {
-    Uuid::parse_str(s).unwrap()
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn terminal_zero_work_dry_run_pre_start_refresh_and_adopt_campaign() {
@@ -629,6 +575,7 @@ async fn terminal_zero_work_dry_run_pre_start_refresh_and_adopt_campaign() {
         ctx.set_unf(vec![z_done]);
         let rec_z = ctx.json(&format!("campaign --from {E0}")).await;
         assert!(rec_z["completed"] == true && state.lock().unwrap().started_bodies.len() == 1);
+        ctx.upgrade_err(&format!("campaign --from {E2} --dry-run --json"), "saved rollback baseline").await;
 
         ctx.reset().await.unwrap();
         let c1_ab = tmpl_camp(CAMP_1, (E0, E1), "aborted", 1, (0, 0, 0, 0));
@@ -640,16 +587,43 @@ async fn terminal_zero_work_dry_run_pre_start_refresh_and_adopt_campaign() {
         assert!(state.lock().unwrap().started_bodies.is_empty());
 
         ctx.reset().await.unwrap();
+        let c2_unf = tmpl_camp(CAMP_2, (E2, E1), "rolling", 1, (1, 0, 0, 0));
+        ctx.edit(|g| {
+            g.reset_run(CAMP_1, Vec::new(), vec![c1_done.clone()]);
+            g.campaign_list_polls = vec![Vec::new(), Vec::new(), vec![c2_unf]];
+        });
+        let oos_err = ctx.err(&format!("campaign --from {E0}")).await;
+        assert!(matches!(oos_err, CliError::Argument(m) if m.contains("still has unfinished")));
+        assert!(state.lock().unwrap().started_bodies.is_empty());
+
+        let c1_roll = tmpl_camp(CAMP_1, (E0, E1), "rolling", 1, (0, 1, 0, 0));
+        let mut c1_skip = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 0, 0));
+        c1_skip["items"]["skipped"] = json!(1);
+        for via_409 in [false, true] {
+            ctx.reset().await.unwrap();
+            ctx.edit(|g| {
+                g.reset_run(CAMP_1, Vec::new(), vec![c1_skip.clone()]);
+                if via_409 {
+                    g.start_conflict_attach = Some(c1_roll.clone());
+                } else {
+                    g.campaign_list_polls = vec![Vec::new(), Vec::new(), vec![c1_roll.clone()]];
+                }
+            });
+            ctx.upgrade_err(&format!("campaign --from {E0} --pause-at-canary --json"), "already passed the canary gate").await;
+            assert_eq!(state.lock().unwrap().started_bodies.len(), usize::from(via_409));
+        }
+
+        ctx.reset().await.unwrap();
         ctx.edit(|g| {
             g.reset_run(CAMP_1, Vec::new(), vec![c1_done.clone()]);
             let polls = vec![Vec::new(), Vec::new(), Vec::new(), vec![c1_done.clone()]];
             (g.bad_start_response, g.campaign_list_polls) = (true, polls);
         });
-        ctx.upgrade_err(&format!("campaign --from {E0} --json"), "adopt-campaign").await;
+        ctx.upgrade_err(&format!("campaign --from {E0} --from {E2} --json"), "adopt-campaign").await;
         assert!(ctx.read_state()["campaign_ids"].is_null());
         let bad_rows = vec![
             c1_done.clone(),
-            tmpl_camp(CAMP_2, (E2, E1), "completed", 1, (0, 0, 0, 0)),
+            tmpl_camp(CAMP_2, (E3, E1), "completed", 1, (0, 0, 0, 0)),
             tmpl_camp(R_TAG, (E0, E3), "completed", 1, (0, 0, 0, 0)),
             tmpl_camp(R_POST, (E0, E1), "canary", 0, (1, 0, 0, 0)),
         ];
@@ -664,13 +638,16 @@ async fn terminal_zero_work_dry_run_pre_start_refresh_and_adopt_campaign() {
             (CAMP_2, "not in the saved rollback baseline"),
             (R_POST, "still in phase="),
         ] {
-            let err = ctx.err(&format!("campaign --from {E0} --adopt-campaign {bad_id}")).await;
+            let err = ctx.err(&format!("campaign --adopt-campaign {bad_id}")).await;
             assert!(matches!(err, CliError::Argument(m) if m.contains(exp)));
         }
         ctx.set_unf(vec![c1_done]);
         ctx.edit(|g| g.started_bodies.clear());
+        let mix_err = ctx.err(&format!("campaign --from {E0} --from {E2} --adopt-campaign {CAMP_1}")).await;
+        assert!(matches!(mix_err, CliError::Argument(m) if m.contains("recovery-only")));
         ctx.upgrade_err(&format!("campaign --from {E0} --json"), "concurrent template campaign").await;
-        let adopted = ctx.json(&format!("campaign --from {E0} --adopt-campaign {CAMP_1}")).await;
+        let adopted = ctx.json(&format!("campaign --adopt-campaign {CAMP_1}")).await;
+        assert_eq!(adopted["sources"], json!([E0]));
         assert!(adopted["completed"] == true && state.lock().unwrap().started_bodies.is_empty());
         let st_after = ctx.read_state();
         assert_eq!(st_after["campaign_ids"], json!([CAMP_1]));

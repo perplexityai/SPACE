@@ -1,12 +1,15 @@
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use super::state::StateFileError;
+use super::{
+    state::StateFileError,
+    tests::upgrade,
+    warm_pools_tests::{auto_pool, manual_pool, parses, uuid},
+};
 use axum::{
     Json, Router,
     extract::{Path as AxumPath, Query, State},
@@ -14,17 +17,16 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use clap::Parser;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
 mod unit;
 use crate::{
     admin_client::{AdminClient, CliError},
-    cli::{Cli, Commands, RuntimeCommands},
+    cli::RuntimeCommands,
     runtime::tests::{E0, E1, if_match, with_server},
 };
-use unit::{auto_pool, camp_json, manual_pool, tmpl_camp};
+use unit::{camp_json, tmpl_camp};
 const E2: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
 const E3: &str = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
 const E4: &str = "sha256:4444444444444444444444444444444444444444444444444444444444444444";
@@ -44,19 +46,12 @@ const CAMP_1: &str = "01900000-0000-7000-8000-000000000901";
 const CAMP_2: &str = "01900000-0000-7000-8000-000000000902";
 type SharedMock = Arc<Mutex<UpgradeMock>>;
 fn upgrade_cmd_with_state(cmdline: &str, state_file: Option<&Path>) -> RuntimeCommands {
-    let mut argv: Vec<OsString> = ["space-admin-cli", "runtime", "upgrade"]
-        .into_iter()
-        .chain(cmdline.split_whitespace())
-        .map(OsString::from)
-        .collect();
-    if let Some(path) = state_file {
-        argv.push("--state-file".into());
-        argv.push(path.as_os_str().to_os_string());
+    let mut argv: Vec<&str> = cmdline.split_whitespace().collect();
+    let s = state_file.map(|p| p.to_string_lossy());
+    if let Some(s) = s.as_deref() {
+        argv.extend(["--state-file", s]);
     }
-    let Commands::Runtime { command } = Cli::try_parse_from(argv).unwrap().command else {
-        panic!("expected runtime command");
-    };
-    command
+    upgrade(&argv)
 }
 struct TestCtx {
     client: AdminClient,
