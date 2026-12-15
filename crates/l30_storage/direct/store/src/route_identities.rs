@@ -178,8 +178,10 @@ pub async fn delete(executor: impl Executor<'_>, sandbox_id: SandboxId) -> Resul
 }
 
 /// Guarded write: deletes `sandbox_id`'s route identity when it still points
-/// at `holding_node_id` and `sandboxes.active_node_id` is `NULL`. Returns
-/// whether a row was deleted.
+/// at `holding_node_id`, still carries the observed `route_generation` and
+/// `execution_generation`, and `sandboxes.active_node_id` is `NULL`. Returns
+/// whether a row was deleted. The generation match keeps a newer same-node
+/// receipt (persisted by a wake before it adopts the running VM) alive.
 ///
 /// Locks the `sandboxes` row (`FOR SHARE`) before deleting from
 /// `sandbox_direct_route_identities` so a concurrent same-node wake or
@@ -190,6 +192,8 @@ pub async fn delete_if_unplaced_on_node<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
     holding_node_id: NodeId,
+    route_generation: i64,
+    execution_generation: i64,
 ) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
@@ -205,10 +209,14 @@ where
          DELETE FROM sandbox_direct_route_identities r
           USING unplaced
           WHERE r.sandbox_id = unplaced.id
-            AND r.current_node_id = $2"
+            AND r.current_node_id = $2
+            AND r.route_generation = $3
+            AND r.execution_generation = $4"
     ))
     .bind(sandbox_id.as_uuid())
     .bind(holding_node_id.as_uuid())
+    .bind(route_generation)
+    .bind(execution_generation)
     .execute(tx.into_sqlx())
     .await?;
     Ok(result.rows_affected() == 1)

@@ -314,6 +314,10 @@ async fn verify_re_adopts_live_worker_runtime_and_teardown_settles_non_live_copy
         active_node_id: None,
         execution_generation: ExecutionGeneration::new(4).ok(),
         active_k8s_execution: None,
+        direct_route: Some(NodeHeldDirectRoute {
+            route_generation: 4,
+            execution_generation: 4,
+        }),
     };
     let verdict_a = fixture
         .substrate
@@ -364,6 +368,10 @@ async fn verify_re_adopts_live_worker_runtime_and_teardown_settles_non_live_copy
         active_node_id: None,
         execution_generation: ExecutionGeneration::new(6).ok(),
         active_k8s_execution: None,
+        direct_route: Some(NodeHeldDirectRoute {
+            route_generation: 6,
+            execution_generation: 6,
+        }),
     };
     let verdict_b = fixture
         .substrate
@@ -426,6 +434,37 @@ async fn verify_re_adopts_live_worker_runtime_and_teardown_settles_non_live_copy
     .bind(node_id)
     .execute(&fixture.pool)
     .await?;
+
+    // A newer same-node receipt (route generation 7 for the same execution, as
+    // a wake persists before adopting the running VM) written after listing
+    // survives a delayed cleanup bound to the listed route generation.
+    sqlx::query(sql!(
+        "UPDATE sandbox_direct_route_identities
+            SET route_generation = 7
+          WHERE sandbox_id = $1"
+    ))
+    .bind(settled_id)
+    .execute(&fixture.pool)
+    .await?;
+    fixture
+        .substrate
+        .finish_node_held_settlement(&candidate_b, None)
+        .await?;
+    let identities_after_newer_receipt: i64 = sqlx::query_scalar(sql!(
+        "SELECT COUNT(*)::BIGINT FROM sandbox_direct_route_identities WHERE sandbox_id = $1"
+    ))
+    .bind(settled_id)
+    .fetch_one(&fixture.pool)
+    .await?;
+    assert_eq!(identities_after_newer_receipt, 1);
+
+    let candidate_b = NodeHeldExecutionlessSandbox {
+        direct_route: Some(NodeHeldDirectRoute {
+            route_generation: 7,
+            execution_generation: 6,
+        }),
+        ..candidate_b
+    };
     fixture
         .substrate
         .finish_node_held_settlement(&candidate_b, None)
@@ -476,6 +515,10 @@ async fn verify_re_adopts_live_worker_runtime_and_teardown_settles_non_live_copy
         active_node_id: None,
         execution_generation: ExecutionGeneration::new(8).ok(),
         active_k8s_execution: None,
+        direct_route: Some(NodeHeldDirectRoute {
+            route_generation: 8,
+            execution_generation: 8,
+        }),
     };
     assert_eq!(
         fixture

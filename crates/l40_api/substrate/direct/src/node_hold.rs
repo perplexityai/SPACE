@@ -13,8 +13,9 @@ use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
 
 use super::{
     DIRECT_SOURCE_RECORD_READ_TIMEOUT, DbContext, DirectNode, DirectSubstrate, NodeApiTarget,
-    NodeHeldAbsenceVerdict, NodeHeldExecutionlessSandbox, NodeHeldTeardownSuspend, SubstrateError,
-    TerminatedNodeHeldPod, node_sandbox_record, prepare_teardown_suspend_once,
+    NodeHeldAbsenceVerdict, NodeHeldDirectRoute, NodeHeldExecutionlessSandbox,
+    NodeHeldTeardownSuspend, SubstrateError, TerminatedNodeHeldPod, node_sandbox_record,
+    prepare_teardown_suspend_once,
 };
 
 const NODE_HELD_SCAN_PAGE_SIZE: i64 = 500;
@@ -80,6 +81,15 @@ impl DirectSubstrate {
                         .execution_generation
                         .and_then(|generation| ExecutionGeneration::new(generation).ok()),
                     active_k8s_execution: None,
+                    direct_route: row
+                        .route_generation
+                        .zip(row.route_execution_generation)
+                        .map(
+                            |(route_generation, execution_generation)| NodeHeldDirectRoute {
+                                route_generation,
+                                execution_generation,
+                            },
+                        ),
                 }
             }));
 
@@ -292,13 +302,21 @@ impl DirectSubstrate {
         }
         self.retain_active_direct_route_provenance(&mut tx, candidate.sandbox_id)
             .await?;
-        route_identities::delete_if_unplaced_on_node(
-            &mut tx,
-            candidate.sandbox_id,
-            candidate.holding_node_id,
-        )
-        .await
-        .db_context("failed to clear Direct route identity after node-held settlement")?;
+        // Delete only the receipt observed at listing: a wake or adoption can
+        // persist a newer same-node receipt while the row is still unplaced,
+        // and recovering that successor VM needs it. No route at listing
+        // means any row present now was written later, so keep it.
+        if let Some(route) = candidate.direct_route {
+            route_identities::delete_if_unplaced_on_node(
+                &mut tx,
+                candidate.sandbox_id,
+                candidate.holding_node_id,
+                route.route_generation,
+                route.execution_generation,
+            )
+            .await
+            .db_context("failed to clear Direct route identity after node-held settlement")?;
+        }
         tx.commit()
             .await
             .db_context("failed to commit Direct node-held settlement route cleanup")?;

@@ -153,6 +153,7 @@ impl KubernetesSubstrate {
                         .execution_generation
                         .and_then(|generation| ExecutionGeneration::new(generation).ok()),
                     active_k8s_execution,
+                    direct_route: None,
                 });
             }
 

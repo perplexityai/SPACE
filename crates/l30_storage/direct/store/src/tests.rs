@@ -371,8 +371,8 @@ async fn test_support_provenance_reads_each_sandboxes_stored_generations() -> Te
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn delete_if_unplaced_on_node_requires_unplaced_sandbox_and_matching_node() -> TestDbResult<()>
-{
+async fn delete_if_unplaced_on_node_requires_unplaced_sandbox_matching_node_and_generations()
+-> TestDbResult<()> {
     let db = pg_test_db().await?;
     let pool = &db.pool;
     let sandbox_id = sandbox(pool).await?;
@@ -383,7 +383,10 @@ async fn delete_if_unplaced_on_node_requires_unplaced_sandbox_and_matching_node(
 
     // Losing case 1: wrong holding node leaves the route untouched.
     let mut tx = pool.begin().await?;
-    assert!(!route_identities::delete_if_unplaced_on_node(&mut *tx, sandbox_id, other_node).await?);
+    assert!(
+        !route_identities::delete_if_unplaced_on_node(&mut *tx, sandbox_id, other_node, 2, 3)
+            .await?
+    );
     tx.commit().await?;
     assert_eq!(
         route_identities::get(pool, sandbox_id).await?,
@@ -403,7 +406,8 @@ async fn delete_if_unplaced_on_node_requires_unplaced_sandbox_and_matching_node(
     .await?;
     let mut tx = pool.begin().await?;
     assert!(
-        !route_identities::delete_if_unplaced_on_node(&mut *tx, sandbox_id, holding_node).await?
+        !route_identities::delete_if_unplaced_on_node(&mut *tx, sandbox_id, holding_node, 2, 3)
+            .await?
     );
     tx.commit().await?;
     assert_eq!(
@@ -411,7 +415,8 @@ async fn delete_if_unplaced_on_node_requires_unplaced_sandbox_and_matching_node(
         Some(row(&stored))
     );
 
-    // Winning case: once unplaced (`active_node_id IS NULL`), the matching node's route clears.
+    // Winning case: once unplaced (`active_node_id IS NULL`), the matching
+    // node's route at the observed generations clears.
     sqlx::query(sql!(
         "UPDATE sandboxes
             SET active_node_id = NULL,
@@ -421,9 +426,35 @@ async fn delete_if_unplaced_on_node_requires_unplaced_sandbox_and_matching_node(
     .bind(sandbox_id.as_uuid())
     .execute(pool)
     .await?;
+
+    // Losing case 3: a newer same-node receipt (route generation 4, as a wake
+    // persists before adopting the running VM) survives a delete bound to the
+    // generations observed earlier, and so does a newer execution generation.
+    let newer_route = identity(sandbox_id, 4, holding_node, 3, 2);
+    assert!(store(pool, &newer_route).await?);
+    for (route_generation, execution_generation) in [(2, 3), (4, 2)] {
+        let mut tx = pool.begin().await?;
+        assert!(
+            !route_identities::delete_if_unplaced_on_node(
+                &mut *tx,
+                sandbox_id,
+                holding_node,
+                route_generation,
+                execution_generation,
+            )
+            .await?
+        );
+        tx.commit().await?;
+    }
+    assert_eq!(
+        route_identities::get(pool, sandbox_id).await?,
+        Some(row(&newer_route))
+    );
+
     let mut tx = pool.begin().await?;
     assert!(
-        route_identities::delete_if_unplaced_on_node(&mut *tx, sandbox_id, holding_node).await?
+        route_identities::delete_if_unplaced_on_node(&mut *tx, sandbox_id, holding_node, 4, 3)
+            .await?
     );
     tx.commit().await?;
     assert_eq!(route_identities::get(pool, sandbox_id).await?, None);

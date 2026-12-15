@@ -37,6 +37,15 @@ pub struct TerminatedNodeHeldPod {
     pub uid: Option<PodUid>,
 }
 
+/// Direct route identity generations observed during listing, carried into
+/// post-settlement cleanup so it deletes only that receipt and never a newer
+/// one a wake or adoption wrote after listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeHeldDirectRoute {
+    pub route_generation: i64,
+    pub execution_generation: i64,
+}
+
 /// Non-terminal sandbox row that expects a live execution, currently lacks one
 /// in the substrate, and is still reported by `holding_node_id` in
 /// `sandbox_observed_states`.
@@ -51,6 +60,9 @@ pub struct NodeHeldExecutionlessSandbox {
     pub active_node_id: Option<NodeId>,
     pub execution_generation: Option<ExecutionGeneration>,
     pub active_k8s_execution: Option<NodeHeldK8sExecution>,
+    /// Direct route identity observed during listing (`None` for Kubernetes
+    /// or when the Direct row had no route identity).
+    pub direct_route: Option<NodeHeldDirectRoute>,
 }
 
 /// Authoritative re-check of whether a [`NodeHeldExecutionlessSandbox`] still

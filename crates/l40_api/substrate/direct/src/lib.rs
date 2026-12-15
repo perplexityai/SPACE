@@ -176,13 +176,13 @@ use pplx_space_substrate::controller_error::db_contention_error;
 use pplx_space_substrate::{
     ActivationCompletion, ActivationOptions, BuilderClient, CreateBootMode, CreateExecutionOutcome,
     CreateExecutionRequest, DbContext, ExecutionActivation, ExecutionActivityKind,
-    ExecutionBinding, NodeApiTarget, NodeHeldAbsenceVerdict, NodeHeldExecutionlessSandbox,
-    NodeHeldTeardownSuspend, NodeInventoryEntry, OwnedNodeApiTarget, PooledExecutionClaim,
-    PooledExecutionClaimAttempt, PooledExecutionClaimRequest, PooledExecutionPoolShape,
-    RetireExecutionOutcome, RetireExecutionRequest, RuntimeClient, SandboxResources,
-    SubstrateAdapter, SubstrateCapabilities, SubstrateError, TerminatedNodeHeldPod,
-    connect_builder, connect_worker, node_api_endpoint, prepare_teardown_suspend_once,
-    substrate_db_error,
+    ExecutionBinding, NodeApiTarget, NodeHeldAbsenceVerdict, NodeHeldDirectRoute,
+    NodeHeldExecutionlessSandbox, NodeHeldTeardownSuspend, NodeInventoryEntry, OwnedNodeApiTarget,
+    PooledExecutionClaim, PooledExecutionClaimAttempt, PooledExecutionClaimRequest,
+    PooledExecutionPoolShape, RetireExecutionOutcome, RetireExecutionRequest, RuntimeClient,
+    SandboxResources, SubstrateAdapter, SubstrateCapabilities, SubstrateError,
+    TerminatedNodeHeldPod, connect_builder, connect_worker, node_api_endpoint,
+    prepare_teardown_suspend_once, substrate_db_error,
 };
 use pplx_space_substrate::{ChargeState, KeyResolution, RecoveryCharge};
 use pplx_space_substrate_placement::environment_placement::{
