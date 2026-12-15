@@ -1,5 +1,4 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
-load("@bazel_skylib//rules:select_file.bzl", "select_file")
 load("@rules_distroless//distroless:defs.bzl", "cacerts")
 load("@rules_python//python:defs.bzl", "py_binary")
 load("//bazel:pytest.bzl", "space_py_test")
@@ -12,21 +11,19 @@ _LINUX_AMD64_ONLY = [
 # Expose individual hermetic e2fsprogs v1.47.4 binaries for both the seed
 # rootfs builder action and Kind runtime SSH key injection (build-seed.sh).
 [
-    select_file(
-        name = tool,
-        srcs = "//bazel/worker:e2fsprogs",
-        subpath = "e2fsprogs/sbin/" + tool,
-        target_compatible_with = _LINUX_AMD64_ONLY,
+    alias(
+        name = name,
+        actual = actual,
         visibility = ["//visibility:public"],
     )
-    for tool in (
-        "debugfs",
-        "dumpe2fs",
-        "e2fsck",
-        "mke2fs",
-        "resize2fs",
-        "tune2fs",
-    )
+    for name, actual in [
+        ("debugfs", "//bazel/worker:debugfs"),
+        ("dumpe2fs", "//bazel/worker:dumpe2fs"),
+        ("e2fsck", "//bazel/worker:e2fsck"),
+        ("mke2fs", "//bazel/worker:mkfs.ext4"),
+        ("resize2fs", "//bazel/worker:resize2fs"),
+        ("tune2fs", "//bazel/worker:tune2fs"),
+    ]
 ]
 
 cacerts(

@@ -1082,8 +1082,9 @@ def _find_e2fsprogs_bins(e2fsprogs_bins: list[str]) -> dict[str, Path]:
     found: dict[str, Path] = {}
     for p_str in e2fsprogs_bins:
         p = Path(p_str)
-        if p.name in ("mke2fs", "debugfs", "e2fsck", "resize2fs", "dumpe2fs", "tune2fs"):
-            found[p.name] = p
+        name = "mke2fs" if p.name == "mkfs.ext4" else p.name
+        if name in ("mke2fs", "debugfs", "e2fsck", "resize2fs", "dumpe2fs", "tune2fs"):
+            found[name] = p
     missing = {"mke2fs", "debugfs", "e2fsck", "resize2fs", "dumpe2fs", "tune2fs"} - set(found)
     if missing:
         raise RuntimeError(f"Missing e2fsprogs binaries: {sorted(missing)}")
