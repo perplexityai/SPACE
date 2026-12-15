@@ -240,6 +240,8 @@ pub(crate) enum RuntimeUpgradeCommands {
     /// Manage rollback guard tags, warm-pool snapshots, candidate pool fences
     /// and drill release cleanup.
     Guards(crate::runtime::upgrade::guards::RuntimeUpgradeGuardsArgs),
+    /// Abort active campaigns and restore saved runtime policy, template tags, and warm pools.
+    Rollback(crate::runtime::upgrade::RuntimeUpgradeRollbackArgs),
 }
 
 #[derive(Subcommand)]
