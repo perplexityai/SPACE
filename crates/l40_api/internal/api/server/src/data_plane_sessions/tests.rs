@@ -493,6 +493,29 @@ async fn a_route_is_at_rest_only_when_nothing_is_about_to_place_the_sandbox()
             "with a {state} wake untouched for an hour"
         );
     }
+    // A creating sandbox with no node is left to the create making it,
+    // however long it has stood still.
+    let sandbox_id = SandboxId::new();
+    crate::tests::insert_data_plane_active_sandbox(pool, sandbox_id, node_id).await?;
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "UPDATE sandboxes
+            SET lifecycle = 'creating', active_node_id = NULL, target_node_id = NULL
+          WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(pool)
+    .await?;
+    pplx_space_sandbox_test_fixtures::aged::lifecycle_and_placement_changed_ago(
+        pool,
+        sandbox_id,
+        Duration::from_secs(3600),
+    )
+    .await?;
+    assert_eq!(
+        route_wait(&Db::from(pool.clone()), org_id, sandbox_id).await,
+        RouteWait::Coming,
+        "a creating sandbox with no node"
+    );
     // An operation that leaves it at rest gives it no node.
     let sandbox_id = rested(Stopped, Some(("stop_sandbox", "queued"))).await?;
     assert_eq!(

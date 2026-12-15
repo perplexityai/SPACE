@@ -354,7 +354,8 @@ impl RouteStall {
 /// Work the lifecycle dispatcher still owns, a start, resume, restore or
 /// wake queued or running, keeps the route waiting however long it has
 /// waited: the dispatcher claims, reclaims or expires it. A `started` row
-/// with no node is left to started recovery, which owns giving it up.
+/// with no node is left to started recovery, which owns giving it up, and a
+/// `creating` row to the create that is making it.
 pub(super) async fn route_wait(db: &Db, org_id: OrgId, sandbox_id: SandboxId) -> RouteWait {
     let unrestorable = match pplx_space_sandbox_store::sweeper::restoring_unrestorable(
         db,
@@ -393,7 +394,10 @@ pub(super) async fn route_wait(db: &Db, org_id: OrgId, sandbox_id: SandboxId) ->
             RouteWait::AtRest(lifecycle)
         };
     }
-    if lifecycle == SandboxLifecycle::Started {
+    if matches!(
+        lifecycle,
+        SandboxLifecycle::Started | SandboxLifecycle::Creating
+    ) {
         return RouteWait::Coming;
     }
     // The source read came first, so it stands only if the newer observation
