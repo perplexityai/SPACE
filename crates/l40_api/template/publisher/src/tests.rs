@@ -88,6 +88,8 @@ fn minimal_config() -> TemplatePublishRunConfig {
         region: "us-east-1".to_string(),
         source_bucket: None,
         source_region: None,
+        tags: Vec::new(),
+        no_latest: false,
     }
 }
 
