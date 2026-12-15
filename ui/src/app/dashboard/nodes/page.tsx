@@ -13,6 +13,7 @@ import {
   type StaleLevel,
 } from '@/lib/node-drain';
 import { isNodeSortKey, sortNodes, type NodeSortFacts, type NodeSortKey, type NodeSortOrder } from '@/lib/node-sort';
+import { listedNodes, listedWorkers, shownName, type HeartbeatFilter } from '@/lib/node-filter';
 import { TypedConfirmModal } from '@/components/typed-confirm-modal';
 import { DrainPreviewAll, ReadinessBadge } from '@/components/drain-preview';
 import {
@@ -81,7 +82,7 @@ import {
   Tooltip,
 } from 'antd';
 import {
-  DeleteOutlined, EyeOutlined, LoadingOutlined, PauseCircleOutlined, PlayCircleOutlined, PlusOutlined, PoweroffOutlined, ReloadOutlined, SyncOutlined, ThunderboltOutlined,
+  DeleteOutlined, EyeOutlined, LoadingOutlined, PauseCircleOutlined, PlayCircleOutlined, PlusOutlined, PoweroffOutlined, ReloadOutlined, SearchOutlined, SyncOutlined, ThunderboltOutlined,
 } from '@ant-design/icons';
 import { runtimeInstallationLines } from '@/lib/node-state';
 import type { ColumnsType } from 'antd/es/table';
@@ -105,6 +106,7 @@ const OCCUPANCY_REFRESH_MS = 30_000;
 const NODES_PAGE_SIZE = 25;
 const RECONCILER_STALE_GRACE_SECS = 30;
 const REFRESH_CLICK_COOLDOWN_MS = 3000;
+const TEXT_FILTER_PAUSE_MS = 250;
 
 function roleColor(role: NodeRole) {
   switch (role) {
@@ -194,12 +196,6 @@ function formatReasonLabel(reason: string) {
 
 function triggerReasons(node: NodeView) {
   return node.reconcile_trigger?.reasons ?? [];
-}
-
-// Not live, as the Liveness column reads it: stale, unreachable or never
-// reported (see `liveness` in `lib/node-drain.ts`).
-function isNodeHeartbeatStale(node: NodeView, nowMs: number) {
-  return nodeLiveness(node, nowMs).state !== 'live';
 }
 
 function reconcileUnavailableReason(node: NodeView) {
@@ -460,7 +456,22 @@ export default function NodesPage() {
   const [roleFilter, setRoleFilter] = useState<NodeRole | 'all'>('all');
   // Applied to the loaded rows; cluster nodes have no heartbeat and are left
   // out of either filter.
-  const [heartbeatFilter, setHeartbeatFilter] = useState<'all' | 'stale' | 'fresh'>('all');
+  const [heartbeatFilter, setHeartbeatFilter] = useState<HeartbeatFilter>('all');
+  // The filter box's text, and the text the loaded rows are filtered by: the
+  // box's, trimmed, once typing has paused for TEXT_FILTER_PAUSE_MS, so the
+  // page's sandbox counts restart at most once per pause rather than on
+  // every keystroke. A new text takes the table to its first page.
+  const [textInput, setTextInput] = useState('');
+  const [textFilter, setTextFilter] = useState('');
+  useEffect(() => {
+    const wanted = textInput.trim();
+    if (wanted === textFilter) return;
+    const timer = setTimeout(() => {
+      setTextFilter(wanted);
+      setTablePage((prev) => ({ ...prev, current: 1 }));
+    }, TEXT_FILTER_PAUSE_MS);
+    return () => clearTimeout(timer);
+  }, [textInput, textFilter]);
   // The column sort; null keeps the API's order.
   const [sort, setSort] = useState<{ key: NodeSortKey; order: NodeSortOrder } | null>(null);
   // A forced drain or terminate waiting on its typed confirmation.
@@ -773,15 +784,23 @@ export default function NodesPage() {
     }
   };
 
-  const visibleNodes = heartbeatFilter === 'all'
-    ? nodes
-    : nodes.filter((node) => node.role !== 'cluster' && isNodeHeartbeatStale(node, nodeAgeReferenceMs) === (heartbeatFilter === 'stale'));
-  // Display order, and with it which rows are on the table's page and
-  // counted. The heartbeat filter above, and the preview's targets, read
-  // `visibleNodes`.
+  // A node's liveness as the list shows it, which the sort and the heartbeat
+  // filter both read: none for a cluster node, which has no heartbeat.
   const sortFacts = (node: NodeView): NodeSortFacts => ({
     liveness: node.role === 'cluster' ? null : nodeLiveness(node, nodeAgeReferenceMs),
   });
+  // The listed set: the loaded rows the heartbeat and text filters keep, on
+  // every page of the table. The count beside the filters and the preview's
+  // targets read it.
+  const visibleNodes = listedNodes(
+    nodes,
+    { heartbeat: heartbeatFilter, text: textFilter },
+    (node) => sortFacts(node).liveness,
+  );
+  const filtersNarrow = heartbeatFilter !== 'all' || textFilter !== '';
+  const previewTargets = listedWorkers(visibleNodes);
+  // Display order, and with it which rows are on the table's page and
+  // counted.
   const sortedNodes = sortNodes(visibleNodes, sort?.key ?? null, sort?.order ?? null, sortFacts);
   // The table's page, clamped as the table clamps it when the rows shrink.
   const tableCurrent = Math.min(tablePage.current, Math.max(1, Math.ceil(visibleNodes.length / tablePage.pageSize)));
@@ -800,13 +819,14 @@ export default function NodesPage() {
     loadOccupancy();
   }, [pageTargetsKey]);
 
-  // Previews every listed worker node, at most PREVIEW_ALL_CONCURRENCY at
-  // once. Each is read-only on its node, so nothing asks for confirmation.
+  // Previews every listed worker node, on every page of the table, at most
+  // PREVIEW_ALL_CONCURRENCY at once. Each is read-only on its node, so
+  // nothing asks for confirmation.
   const startPreviewAll = () => {
     previewAllAbort.current?.abort();
     const abort = new AbortController();
     previewAllAbort.current = abort;
-    const targets = visibleNodes.filter((node) => node.role === 'worker');
+    const targets = previewTargets;
     setPreviewAll({ total: targets.length, rows: [], running: true });
     void runBounded(
       targets,
@@ -856,9 +876,9 @@ export default function NodesPage() {
       dataIndex: 'name',
       width: 180,
       ...sortable('name'),
-      render: (name: string | null, record) => (
+      render: (_, record) => (
         <Space orientation="vertical" size={0}>
-          <Link href={`/dashboard/nodes/${record.id}`}>{name || record.id.slice(0, 8)}</Link>
+          <Link href={`/dashboard/nodes/${record.id}`}>{shownName(record)}</Link>
           {record.node_group_id ? (
             <Tooltip title={`Node group ${record.node_group_id}`}>
               <Text type="secondary" style={{ fontSize: 12 }}>group {record.node_group_id.slice(0, 8)}</Text>
@@ -1227,8 +1247,16 @@ export default function NodesPage() {
       <Space align="center" style={{ width: '100%', justifyContent: 'space-between' }}>
         <Title level={3}>Nodes</Title>
         <Space>
+          <Text type="secondary">
+            {previewTargets.length} listed {previewTargets.length === 1 ? 'worker' : 'workers'}
+          </Text>
           <Tooltip title={PREVIEW_TOOLTIP}>
-            <Button icon={<EyeOutlined />} loading={previewAll?.running} onClick={startPreviewAll}>
+            <Button
+              icon={<EyeOutlined />}
+              loading={previewAll?.running}
+              disabled={previewTargets.length === 0}
+              onClick={startPreviewAll}
+            >
               Check all listed workers
             </Button>
           </Tooltip>
@@ -1290,7 +1318,7 @@ export default function NodesPage() {
           onCancel={stopPreviewAll}
         />
       ) : null}
-      <Space style={{ marginBottom: 12 }}>
+      <Space style={{ marginBottom: 12 }} wrap>
         <Text strong>Registered nodes</Text>
         <Select
           value={roleFilter}
@@ -1309,7 +1337,16 @@ export default function NodesPage() {
             { label: 'Fresh heartbeat', value: 'fresh' },
           ]}
         />
-        {heartbeatFilter !== 'all' ? (
+        <Input
+          allowClear
+          aria-label="Filter nodes"
+          prefix={<SearchOutlined />}
+          placeholder="Name, address or instance ID"
+          value={textInput}
+          onChange={(event) => setTextInput(event.target.value)}
+          style={{ width: 280 }}
+        />
+        {filtersNarrow ? (
           <Text type="secondary">{visibleNodes.length} of {nodes.length} nodes</Text>
         ) : null}
       </Space>

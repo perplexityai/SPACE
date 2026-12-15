@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import MarkdownIt from 'markdown-it';
@@ -37,7 +37,45 @@ function checkRefs(value) {
 }
 checkRefs(spec);
 
-const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+// Bazel sandboxed doc actions intentionally omit `.git` and the host `git`
+// binary so builds remain hermetic and cacheable. `bazel/docs_runner.py`
+// stages only declared Bazel inputs into a fresh temporary tree and sets
+// SPACE_DOCS_BAZEL_STAGED=1, SPACE_DOCS_COMMIT, and SPACE_DOCS_STAGED_MANIFEST.
+// The clean-checkout check is inapplicable because no untracked host files
+// enter the staged tree, and tracked-file checks validate against the staged
+// manifest. Direct non-Bazel runs preserve the real `git` guards.
+const bazelStaged = process.env.SPACE_DOCS_BAZEL_STAGED === '1';
+const docsCommit = process.env.SPACE_DOCS_COMMIT;
+let stagedManifest = null;
+const loadStagedManifest = () => {
+  if (stagedManifest === null) {
+    const manifestPath = process.env.SPACE_DOCS_STAGED_MANIFEST;
+    assert.ok(manifestPath, 'SPACE_DOCS_BAZEL_STAGED=1 requires SPACE_DOCS_STAGED_MANIFEST');
+    stagedManifest = new Set(
+      readFileSync(manifestPath, 'utf8').split(/\r?\n/).map(line => line.trim()).filter(Boolean),
+    );
+  }
+  return stagedManifest;
+};
+const git = (...args) => {
+  if (bazelStaged && docsCommit) {
+    if (args.length === 2 && args[0] === 'rev-parse' && args[1] === 'HEAD') return docsCommit;
+    if (args[0] === 'status') return '';
+    if (args.length === 3 && args[0] === 'ls-files' && args[1] === '--error-unmatch') {
+      const rel = args[2];
+      const full = resolve(root, rel);
+      assert.ok(
+        rel && !isAbsolute(rel) && !rel.split('/').includes('..') && !rel.split('/').includes('.git')
+        && loadStagedManifest().has(rel)
+        && existsSync(full) && statSync(full).isFile(),
+        `Untracked or missing file: ${rel}`,
+      );
+      return rel;
+    }
+    throw new Error(`Unsupported git command in SPACE_DOCS_BAZEL_STAGED mode: ${args.join(' ')}`);
+  }
+  return execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+};
 const commit = git('rev-parse', 'HEAD');
 const metadata = {
   commit,

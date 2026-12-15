@@ -125,6 +125,8 @@ async fn run(grant: Grant, expected: Code) -> TestResult {
         tenant_publication_grant_id: proof.clone(),
     };
     let publication = RegisterTemplateReleaseRequest {
+        immutable_tags: Vec::new(),
+        bind_latest_if_absent: false,
         template_name: "direct-output".into(),
         runtime: "fc".into(),
         hash: format!("sha256:{}", "a".repeat(64)),

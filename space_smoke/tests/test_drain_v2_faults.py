@@ -1038,6 +1038,52 @@ def _scoped(control: _MutatingControl) -> tuple[DrainV2Assertions, ResourceScope
 
 
 class Compensations(unittest.TestCase):
+    def test_capture_cleanup_waits_for_cancel_and_unseal_before_restoring_and_releasing(self) -> None:
+        harness = _harness(_Executor())
+        drain, scope = _scoped(_MutatingControl())
+        drain._control = harness
+        events = []
+        flag = "false"
+        pod = "smoke-inactive-" + "a" * 24
+
+        def set_flag(values, *_args, **_kwargs):
+            nonlocal flag
+            flag = next(iter(values.values()))
+            events.append(flag)
+
+        def sql(statement, **_kwargs):
+            self.assertIn(pod, statement)
+            events.append(statement.split()[0])
+            return pod
+
+        with (
+            mock.patch.object(harness, "_acquire_named_mutation_lease", return_value=object()),
+            mock.patch.object(harness, "_assert_lease_owned"),
+            mock.patch.object(harness, "_renew_lease"),
+            mock.patch.object(harness, "_release_lease", side_effect=lambda _: events.append("release")),
+            mock.patch.object(harness, "_daemonset_env_literal", return_value=flag),
+            mock.patch.object(harness, "_set_daemonset_env", side_effect=set_flag),
+            mock.patch.object(harness, "sandbox_pool_nodes", return_value=[NODE]),
+            mock.patch.object(harness, "_node_service_env", side_effect=lambda *_: {"SPACE_DRAIN_RETAIN_PAUSED_CAPTURE": flag}),
+            mock.patch.object(harness, "_psql", side_effect=sql),
+            mock.patch("space_smoke.adapters.secrets.token_hex", return_value="a" * 24),
+            mock.patch.object(drain, "_start_drain"),
+            mock.patch.object(drain, "_undrain_if_draining", side_effect=[RuntimeError("lost cancel"), None]),
+            mock.patch.object(drain, "expect_uncordoned_unsealed", side_effect=[RuntimeError("still sealed"), None]),
+        ):
+            drain._cordon_release = scope.defer("release", harness.acquire_worker_cordon_mutation())
+            with self.assertRaisesRegex(RuntimeError, "lost cancel"):
+                with drain.paused_capture_retention() as (refuse, _recover), refuse(NODE_ID):
+                    pass
+            self.assertEqual(events, ["true", "INSERT"])
+            failures = scope.close()
+            self.assertEqual([f.critical for f in failures], [True, True])
+            self.assertIn("still sealed", failures[0].detail)
+            self.assertIn("release withheld", failures[1].detail)
+            self.assertEqual(events, ["true", "INSERT"])
+            self.assertEqual(scope.close(), ())
+            self.assertEqual(events, ["true", "INSERT", "DELETE", "false", "release"])
+
     def test_a_refused_terminate_arms_no_replacement_start(self) -> None:
         control = _MutatingControl(terminate_status=409)
         drain, scope = _scoped(control)

@@ -30,6 +30,7 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 
 NAMESPACE = "space"
@@ -98,11 +99,14 @@ class Cluster:
                 continue
             ref = f"{item['kind'].lower()}/{item['metadata']['name']}"
             print(f"[deployed-rust-build] waiting for {ref} to roll out", file=sys.stderr)
+            started = time.monotonic()
             run(
                 ["kubectl", "--context", self.context, "-n", NAMESPACE, "rollout", "status",
                  ref, f"--timeout={timeout}s"],
                 timeout=timeout + 30,
             )
+            print(f"[deployed-rust-build] {ref} rolled out in {time.monotonic() - started:.1f}s",
+                  file=sys.stderr)
 
     def containers(self) -> list[Container]:
         found = []

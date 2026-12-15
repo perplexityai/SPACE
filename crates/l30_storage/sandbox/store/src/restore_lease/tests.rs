@@ -143,10 +143,10 @@ async fn restore_claim_cutoff_and_clock_skew_guards() -> TestResult {
         assert!(matches!(&sel, Sel::Selected(s) if s.storage_connection_string == pre_u));
     }
     let q_pin = sql! { "UPDATE sandboxes SET current_local_artifact_id = COALESCE((SELECT local_artifact_id FROM snapshots WHERE id = $2), $2), current_local_artifact_kind = 'full', current_local_artifact_origin = 'suspend' WHERE id = $1" };
-    for idx in 0..18u8 {
+    for idx in 0..21u8 {
         let (case, kind) = (idx / 3, idx % 3);
         let id = seed_sb(pool, Some(kind), None).await?;
-        let bu = format!("s3://t/b-{id}");
+        let bu = format!("s3://t/b-{id}?region=us-east-1");
         let (base, _, _) = ins_snap(pool, id, Snap::S(4, 0.0, ok, Some(&bu))).await?;
         let mut newest = base;
         let s5 = Snap::S(5, 3600.0, ok, Some(&bu));
@@ -161,6 +161,24 @@ async fn restore_claim_cutoff_and_clock_skew_guards() -> TestResult {
                     .execute(pool)
                     .await?;
                 ins_snap(pool, id, Snap::N(3600.0, None)).await?;
+            }
+            6 => {
+                // Clock skew on a failed retry of the pin still blocks a
+                // fresh claim even though its ready source is unchanged.
+                sqlx::query(q_pin).bind(id).bind(base).execute(pool).await?;
+                newest = Uuid::now_v7();
+                sqlx::query(sql!(
+                    "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id,
+                                            artifact_kind, artifact_origin, generation, org_id)
+                     SELECT $2, sandbox_id, type, 'failed', NOW() + INTERVAL '1 minute',
+                            local_artifact_id, artifact_kind, artifact_origin, generation, org_id
+                       FROM snapshots WHERE id = $1"
+                ))
+                .bind(base)
+                .bind(newest)
+                .execute(pool)
+                .await?;
+                assert!(!crate::durably_restorable(pool, id).await?);
             }
             _ => {
                 sqlx::query(q_pin).bind(id).bind(base).execute(pool).await?;
@@ -183,6 +201,39 @@ async fn restore_claim_cutoff_and_clock_skew_guards() -> TestResult {
         tx.rollback().await?;
         let cl_err = claim(pool, kind, id).await.unwrap_err();
         assert!(is_ahead(&cl_err, id) && row_state(pool, id).await? == before);
+        if matches!(case, 1 | 6) {
+            // Sample exactly at the placement or failed attempt, then one
+            // database tick later. Neither boundary depends on wall time.
+            let at = if case == 1 {
+                "s.placement_changed_at"
+            } else {
+                "sn.timestamp"
+            };
+            let equal = super::fresh_restore_claim_blocked_by_clock("s", at);
+            let later = super::fresh_restore_claim_blocked_by_clock(
+                "s",
+                &format!("{at} + INTERVAL '1 microsecond'"),
+            );
+            let check = sql!(format!(
+                "SELECT {equal}, {later} FROM sandboxes s
+                   JOIN snapshots sn ON sn.sandbox_id = s.id WHERE sn.id = $1"
+            ));
+            let blocked: (bool, bool) = sqlx::query_as(sqlx::AssertSqlSafe(check.as_str()))
+                .bind(newest)
+                .fetch_one(pool)
+                .await?;
+            assert_eq!(blocked, (true, false));
+        }
+        if case == 6 {
+            set_secs(pool, newest, true, 0.0).await?;
+            assert!(claim(pool, kind, id).await?);
+            let cutoff = row_state(pool, id).await?.1;
+            set_secs(pool, newest, true, 60.0).await?;
+            exec_sql(pool, qe, id).await?;
+            assert!(claim(pool, kind, id).await?);
+            assert_eq!(row_state(pool, id).await?.1, cutoff);
+            assert!(crate::durably_restorable(pool, id).await?);
+        }
         if matches!(case, 1 | 4) {
             let (u, ts) = (id.as_uuid(), if case == 4 { 0.0 } else { -1800.0 });
             set_secs(pool, if case == 4 { newest } else { u }, case == 4, ts).await?;
@@ -518,7 +569,27 @@ async fn restore_revert_evidence_creating_and_same_artifact_guards() -> TestResu
     let Some(db) = fix::try_pg_test_db_with_max_connections(4).await? else {
         return Ok(());
     };
-    run_revert_evidence_case(&db.pool, 12).await
+    let pool = &db.pool;
+    run_revert_evidence_case(pool, 12).await?;
+    // Only an unfinished upload inside the original claim window blocks
+    // the timestamp reader from falling back to an older ready source.
+    for post_claim in [false, true] {
+        let id = seed_sb(pool, Some(0), None).await?;
+        let uri = format!("s3://t/{id}?region=us-east-1");
+        ins_snap(pool, id, mk(5, 8, &uri)).await?;
+        if post_claim {
+            assert!(claim(pool, 0, id).await?);
+        }
+        ins_snap(pool, id, Snap::S(6, 0.0, "creating", None)).await?;
+        if !post_claim {
+            assert!(claim(pool, 0, id).await?);
+        }
+        assert_eq!(
+            rs::suspend_restore_storage_uri(pool, id, SnapMode::RestoreRetrySource).await?,
+            post_claim.then_some(uri)
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]

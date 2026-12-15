@@ -2391,7 +2391,8 @@ step('nodes-v2-setup', V2_AROUND, async (c) => {
     // other run sees the controller this setup changed.
     const file = v2StandingPath(c);
     try {
-      if (fs.existsSync(file)) {
+      // Without both Leases this setup changed nothing; leave any earlier run's file alone.
+      if (cordonLease && fs.existsSync(file)) {
         putStandingBack(control, lease, file);
         fs.rmSync(file, { force: true });
       }

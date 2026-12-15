@@ -14,6 +14,7 @@ use pplx_space_db_test_fixtures::{
     SEED_ORG_ID, SEED_USER_ID, insert_suspended_sandbox, pg_test_db,
 };
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store::{artifact_marker, row_locks};
 use pplx_space_snapshot_model::{
     ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
 };
@@ -153,6 +154,61 @@ fn db_time_converts_to_each_statement_unit() {
 #[should_panic(expected = "not a whole number of hours")]
 fn db_time_refuses_a_part_of_the_statement_unit() {
     let _ = DbTime::Ago(90 * MINUTE).hours_before_now();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ready_full_captures_back_each_selected_artifact_in_its_own_org() -> TestResult {
+    let db = pg_test_db().await?;
+    let source = NodeId::new();
+    let bystander = sandbox(&db.pool).await?;
+    let other_org = OrgId::from_uuid(Uuid::from_u128(2));
+    let other =
+        insert_suspended_sandbox(&db.pool, other_org, UserId::from_uuid(SEED_USER_ID)).await?;
+    let pins = [
+        (sandbox(&db.pool).await?, seed_org(), LocalArtifactId::new()),
+        (other, other_org, LocalArtifactId::new()),
+    ];
+    let mut tx = db.pool.begin().await?;
+    for (id, _, artifact) in pins {
+        assert!(row_locks::lock_exists(&mut *tx, id).await?);
+        artifact_marker::set_current_local_artifact(
+            &mut *tx,
+            id,
+            Some((artifact, ArtifactKind::Full)),
+            ArtifactOrigin::Suspend,
+        )
+        .await?;
+    }
+    register(&mut tx, bystander, None).await?;
+
+    aged::insert_ready_full_captures_a_minute_ago(&mut *tx, source, &pins.map(|(id, ..)| id))
+        .await?;
+    tx.commit().await?;
+
+    let reference = stored(&db.pool, bystander).await?;
+    assert_eq!(reference.len(), 1);
+    for (id, org, artifact) in pins {
+        let captures = stored(&db.pool, id).await?;
+        assert_eq!(captures.len(), 1);
+        assert_eq!(reference[0].timestamp - captures[0].timestamp, age(MINUTE)?);
+        let row = record(&db.pool, captures[0].id).await?;
+        assert_eq!(row.kind(), SnapshotKind::Full);
+        assert_eq!(row.state(), SnapshotState::Ready);
+        assert_eq!(row.source_node_id(), Some(source));
+        assert_eq!(row.org_id(), Some(org));
+        let backed = row.artifact().ok_or("no artifact")?;
+        assert_eq!(backed.local_artifact_id(), Some(artifact));
+        assert_eq!(backed.kind(), ArtifactKind::Full);
+        assert_eq!(backed.origin(), ArtifactOrigin::Suspend);
+        let location = row.storage_location().ok_or("no location")?;
+        assert_eq!(location.org_id(), Some(org));
+        assert_eq!(location.orphaned_at(), None);
+        assert_eq!(
+            location.storage_connection_string(),
+            format!("s3://test-bucket/readiness/{id}?region=us-east-1")
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -75,10 +75,29 @@ fn scheduling_effect_is_the_single_admission_policy_mapping() {
         unavailable.scheduling_effect(),
         CacheDiskSchedulingEffect::Unavailable
     );
-    assert!(open.allows_new_allocation());
-    assert!(warning.allows_new_allocation());
-    assert!(!full.allows_new_allocation());
-    assert!(!unavailable.allows_new_allocation());
+    // (decision, admits a new sandbox, admits a standard allocation). A new
+    // placement stops at Warning; a sandbox whose disk is already here keeps
+    // going until the hard floor, because its local copy may be the only one.
+    for (decision, new_sandbox, standard) in [
+        (&open, true, true),
+        (&warning, false, true),
+        (&full, false, false),
+        (&unavailable, false, false),
+    ] {
+        assert_eq!(
+            decision.admits(CacheDiskAllocationClass::NewSandbox),
+            new_sandbox,
+            "{:?} new sandbox",
+            decision.state
+        );
+        assert_eq!(
+            decision.admits(CacheDiskAllocationClass::Standard),
+            standard,
+            "{:?} standard",
+            decision.state
+        );
+        assert_eq!(decision.allows_new_allocation(), standard);
+    }
 }
 
 #[test]

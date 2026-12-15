@@ -134,6 +134,136 @@ pub struct RegisteredTag {
     pub created_at: OffsetDateTime,
 }
 
+/// Outcome of attempting to bind an immutable tag to a release of a digest.
+#[derive(Debug)]
+pub enum ImmutableTagOutcome {
+    /// Tag was created or already pointed to a release with the same digest.
+    Bound(RegisteredTag),
+    /// Tag already points to a release with a different digest.
+    Conflict { existing_hash: String },
+}
+
+/// Bind `tag` of `template_name` to `release_id` if absent, or confirm it
+/// already points to a release of `hash` (bare `bare_hash`) under either
+/// spelling. Never overwrites a tag pointing to a different digest.
+pub async fn insert_or_confirm_same_digest<C>(
+    tx: &mut C,
+    release_id: Uuid,
+    template_name: &str,
+    tag: &str,
+    hash: &str,
+    bare_hash: &str,
+) -> Result<ImmutableTagOutcome, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    #[derive(FromRow)]
+    struct ExistingTagRow {
+        id: Uuid,
+        tag: String,
+        created_at: OffsetDateTime,
+        hash: String,
+    }
+
+    for _ in 0..2 {
+        if let Some(inserted) = sqlx::query_as::<_, RegisteredTag>(sql!(
+            "WITH inserted AS (
+                 INSERT INTO template_release_tags (template_release_id, template_name, tag)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (template_name, tag) DO NOTHING
+                 RETURNING id, template_release_id, tag, created_at
+             ), marked AS (
+                 UPDATE template_releases release
+                 SET first_mutable_tag_at = GREATEST(NOW(), release.created_at)
+                 FROM inserted
+                 WHERE release.id = inserted.template_release_id
+                   AND release.first_mutable_tag_at IS NULL
+                   AND inserted.tag <> release.hash
+                   AND inserted.tag <> CASE
+                       WHEN release.hash LIKE 'sha256:%' THEN substr(release.hash, 8)
+                       WHEN release.hash LIKE '%:%' THEN release.hash
+                       ELSE 'sha256:' || release.hash
+                   END
+             )
+             SELECT id, tag, created_at FROM inserted"
+        ))
+        .bind(release_id)
+        .bind(template_name)
+        .bind(tag)
+        .fetch_optional(tx.into_sqlx())
+        .await?
+        {
+            return Ok(ImmutableTagOutcome::Bound(inserted));
+        }
+
+        if let Some(row) = sqlx::query_as::<_, ExistingTagRow>(sql!(
+            "SELECT t.id, t.tag, t.created_at, r.hash
+             FROM template_release_tags t
+             JOIN template_releases r ON r.id = t.template_release_id
+             WHERE t.template_name = $1 AND t.tag = $2
+             FOR SHARE OF t"
+        ))
+        .bind(template_name)
+        .bind(tag)
+        .fetch_optional(tx.into_sqlx())
+        .await?
+        {
+            let same_digest = row.hash == hash
+                || row.hash == bare_hash
+                || row.hash.strip_prefix("sha256:") == Some(bare_hash);
+            if same_digest {
+                return Ok(ImmutableTagOutcome::Bound(RegisteredTag {
+                    id: row.id,
+                    tag: row.tag,
+                    created_at: row.created_at,
+                }));
+            }
+            return Ok(ImmutableTagOutcome::Conflict {
+                existing_hash: row.hash,
+            });
+        }
+    }
+
+    Err(DbError::from(sqlx::Error::RowNotFound))
+}
+
+/// Bind `tag` of `template_name` to `release_id` only if `tag` does not
+/// already exist. Returns `Some` when inserted and `None` when the tag is
+/// already present (leaving the existing binding untouched).
+pub async fn insert_if_absent_returning(
+    executor: impl Executor<'_>,
+    release_id: Uuid,
+    template_name: &str,
+    tag: &str,
+) -> Result<Option<RegisteredTag>, DbError> {
+    Ok(sqlx::query_as::<_, RegisteredTag>(sql!(
+        "WITH inserted AS (
+             INSERT INTO template_release_tags (template_release_id, template_name, tag)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (template_name, tag) DO NOTHING
+             RETURNING id, template_release_id, tag, created_at
+         ), marked AS (
+             UPDATE template_releases release
+             SET first_mutable_tag_at = GREATEST(NOW(), release.created_at)
+             FROM inserted
+             WHERE release.id = inserted.template_release_id
+               AND release.first_mutable_tag_at IS NULL
+               AND inserted.tag <> release.hash
+               AND inserted.tag <> CASE
+                   WHEN release.hash LIKE 'sha256:%' THEN substr(release.hash, 8)
+                   WHEN release.hash LIKE '%:%' THEN release.hash
+                   ELSE 'sha256:' || release.hash
+               END
+         )
+         SELECT id, tag, created_at FROM inserted"
+    ))
+    .bind(release_id)
+    .bind(template_name)
+    .bind(tag)
+    .fetch_optional(executor.into_sqlx())
+    .await?)
+}
+
 /// Point `tag` of `template_name` at `release_id`, creating the tag if the
 /// template has none of that name.
 pub async fn upsert(

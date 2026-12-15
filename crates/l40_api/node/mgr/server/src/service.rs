@@ -71,6 +71,9 @@ const FIRECRACKER_API_SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRECRACKER_VM_STATE_TIMEOUT: Duration = Duration::from_millis(250);
 const FIRECRACKER_VSOCK_POLL: Duration = Duration::from_millis(50);
 const FIRECRACKER_VSOCK_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a call refused while cleanup or reset holds its sandbox is told to
+/// wait before it asks again.
+const SANDBOX_WORK_REFUSED_RETRY_AFTER: Duration = Duration::from_secs(1);
 const RUN_DIR: &str = pplx_space_host_layout::paths::SANDBOX_RUN_DIR;
 const CACHE_DIR: &str = pplx_space_host_layout::paths::SANDBOX_CACHE_DIR;
 const TEMPLATE_DIR: &str = pplx_space_host_layout::paths::TEMPLATE_DIR;
@@ -681,9 +684,15 @@ impl NodeManagerService {
         &self,
         sandbox_id: &str,
     ) -> Result<std::sync::Arc<crate::slot_pool::SandboxMutationClaim>, Status> {
-        self.pool
-            .try_claim_sandbox_work(sandbox_id)
-            .ok_or_else(|| Status::unavailable("sandbox cleanup or reset is in progress; retry"))
+        self.pool.try_claim_sandbox_work(sandbox_id).ok_or_else(|| {
+            // The hint is what the public surfaces answer as `Retry-After`,
+            // so the caller paces its retry instead of returning at once
+            // to a cleanup that still holds the sandbox.
+            pplx_space_common_grpc::with_retry_after(
+                Status::unavailable("sandbox cleanup or reset is in progress; retry"),
+                SANDBOX_WORK_REFUSED_RETRY_AFTER,
+            )
+        })
     }
 
     async fn wait_for_sandbox_work(

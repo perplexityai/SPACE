@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mirror="${SPACE_UBUNTU_APT_MIRROR:-https://archive.ubuntu.com/ubuntu}"
+mkdir -p /etc/apt/apt.conf.d
+cat > /etc/apt/apt.conf.d/99space-apt-mirror <<'APTCONF'
+Acquire::GzipIndexes "true";
+APTCONF
+
+mapfile -t files < <(find /etc/apt -type f \( -name '*.sources' -o -name 'sources.list' \) 2>/dev/null || true)
+if ((${#files[@]} == 0)); then
+  exit 0
+fi
+
+sed -i -E "s#https?://(archive|security)\.ubuntu\.com/ubuntu/?#${mirror}#g" "${files[@]}"

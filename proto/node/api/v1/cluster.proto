@@ -455,6 +455,25 @@ message RegisterTemplateReleaseRequest {
   optional string system_publication_grant_id = 9;
   // Tenant counterpart of `system_publication_grant_id`, for `org_id`.
   optional string tenant_publication_grant_id = 10;
+  // Conditional (non-overwriting) tag writes that must not move an existing
+  // binding off a different digest. Each tag is inserted if absent, confirmed
+  // idempotently when already bound to this release's digest (under either
+  // spelling), or rejected with ALREADY_EXISTS (aborting the entire
+  // registration transaction) when bound to another digest. Applied on both
+  // original and twin registrations (bound on the digest's original release).
+  // Cannot include `latest` or overlap with `tags`. Note: this enforces
+  // non-overwrite at write time; authorized callers using mutable `tags` can
+  // still move a tag later, so consumers needing a permanent pin should
+  // resolve by digest.
+  repeated string immutable_tags = 11;
+  // When true, atomically binds `latest` to the original release only if
+  // `latest` is currently absent (never overwriting an existing `latest` tag;
+  // no-op on twin registrations). Cannot be combined with `latest` in `tags`.
+  // Mixed-version safety: callers using `immutable_tags` leave `tags` empty
+  // and set `bind_latest_if_absent = true` when `latest` is also requested,
+  // so servers built before fields 11-12 reject empty `tags` with
+  // INVALID_ARGUMENT before opening a transaction.
+  bool bind_latest_if_absent = 12;
 }
 
 message RegisterTemplateReleaseResponse {
@@ -1406,13 +1425,14 @@ message BackupReadinessQuery {
     // An unpinned cache's suspend attempt. Ready only while it is still the
     // latest ready full suspend, not merely an older attempt with a backup.
     string latest_ready_suspend_snapshot_id = 2;
-    // Ready when the sandbox is durably restorable from a ready snapshot the
-    // restore would select: a restoring one needs a source in its retry
-    // window, any other one marked to a local artifact that artifact's ready
-    // backup, and an unmarked one a ready newest full snapshot (fresher than
-    // its last placement change unless it is marked for evacuation). Unlike the
-    // other two, it names no identity the caller holds, so any registered node
-    // learns whether a sandbox it names is restorable. Must be true.
+    // Ready for a suspended or restoring sandbox only when the applicable
+    // restore paths agree on a full capture with usable backups. A restore
+    // in progress needs its pre-claim source; evacuation checks the newest full
+    // selection. For a former host, a started or paused sandbox with a full
+    // pin is checked as if recovered to suspended without placement. A newer
+    // suspend upload or disagreement with the legacy Kubernetes reader can
+    // block readiness. This query names no identity the caller holds, so any
+    // registered node can check a sandbox it names. Must be true.
     bool durably_restorable = 3;
     // Ready when both artifacts have a ready, non-orphaned backup recording
     // the execution generation that captured it, and the smallest such

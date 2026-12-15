@@ -1403,6 +1403,46 @@ pub async fn fail_unrestorable_restoring(
     Ok(claimed.is_some())
 }
 
+/// Whether the org's `restoring` sandbox is one no restore can ever succeed
+/// for, by the same guards as the unrestorable-`restoring` sweep. Bind order:
+/// `$1` = sandbox id, `$2` = min placement age seconds (`BIGINT`), `$3` =
+/// org id, `$4` = `SubstrateKind::Kubernetes`.
+pub fn restoring_unrestorable_query() -> String {
+    let guards = unrestorable_restoring_guards();
+    format!(
+        "SELECT EXISTS (
+             SELECT 1
+               FROM sandboxes
+              WHERE sandboxes.id = $1
+                AND sandboxes.org_id = $3
+                {guards}
+         )"
+    )
+}
+
+/// Observe whether the org's sandbox is a `restoring` row no restore can
+/// ever succeed for, its placement unchanged for `min_placement_age`
+/// ([`restoring_unrestorable_query`]): the answer the unrestorable sweep
+/// acts on, for a reader that must not wait on a restore that will not
+/// come. Like the sweep, it applies no restore-lease guard. Changes nothing.
+pub async fn restoring_unrestorable(
+    executor: impl Executor<'_>,
+    org_id: pplx_space_accounts::OrgId,
+    sandbox_id: SandboxId,
+    min_placement_age: PositiveDuration,
+) -> Result<bool, DbError> {
+    static QUERY: LazyLock<String> = LazyLock::new(|| sql!(restoring_unrestorable_query()));
+    Ok(
+        sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(QUERY.as_str()))
+            .bind(sandbox_id)
+            .bind(secs_bind(min_placement_age))
+            .bind(org_id)
+            .bind(SubstrateKind::Kubernetes)
+            .fetch_one(executor.into_sqlx())
+            .await?,
+    )
+}
+
 /// Repair only the observed stale-lifecycle split-brain: placement already
 /// says the sandbox is on a node, and the active execution's node reported the
 /// runtime as started. This path does not reconstruct placement metadata.

@@ -441,6 +441,40 @@ async fn direct_resident_since_inserts_a_resident_that_old() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn insert_suspended_pins_keeps_each_artifact_and_backdates_placement() -> TestResult {
+    let db = pg_test_db().await?;
+    let node = pplx_space_accounts::NodeId::new();
+    let pins = [
+        (SandboxId::new(), Uuid::now_v7()),
+        (SandboxId::new(), Uuid::now_v7()),
+    ];
+
+    aged::insert_suspended_pins(&db.pool, node, &pins).await?;
+
+    for (id, artifact) in pins {
+        let row = record(&db.pool, id).await?;
+        assert_eq!(row.managed_by, SubstrateKind::Kubernetes);
+        assert_eq!(row.lifecycle, "suspended");
+        assert_eq!(row.placement, "unplaced");
+        assert_eq!((row.active_node_id, row.target_node_id), (None, Some(node)));
+        assert_eq!(
+            row.created_at - placement_changed_at(&row)?,
+            time::Duration::hours(1)
+        );
+        assert_eq!(
+            row.current_local_artifact_id.map(|id| id.as_uuid()),
+            Some(artifact)
+        );
+        assert_eq!(row.current_local_artifact_kind.as_deref(), Some("full"));
+        assert_eq!(
+            row.current_local_artifact_origin.as_deref(),
+            Some("suspend")
+        );
+    }
+    Ok(())
+}
+
 /// A row written by one statement, every clock at its `NOW()`, which
 /// `created_at` keeps as the reference the scenarios move the others from.
 async fn fresh_row(pool: &PgPool) -> TestResult<(SandboxId, SandboxRecord)> {

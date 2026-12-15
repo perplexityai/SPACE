@@ -316,6 +316,10 @@ PREBUILT_TARBALLS = (
     if PREBUILT_SERVICE_IMAGES and PREBUILT_TARBALLS_MANIFEST else {}
 )
 PREBUILT_WORKER_TARBALL = PREBUILT_SERVICE_IMAGES and "space-worker" in PREBUILT_TARBALLS
+PRELOAD_PREBUILT_IMAGES = [
+    name for name in ["space-api", "space-cluster-controller", "space-data-plane"]
+    if name in PREBUILT_TARBALLS
+]
 SEED_GUEST_BIN_DIR = os.getenv("SPACE_SEED_GUEST_BIN_DIR", "")
 if PREBUILT_WORKER_TARBALL and SEED_GUEST_BIN_DIR:
     RUST_ARTIFACT_BUILD = "true"
@@ -864,7 +868,9 @@ k8s_resource(
 k8s_resource(
     "space-db-migrate",
     labels = ["data"],
-    resource_deps = ["space-postgres", "label-kind-infra"],
+    resource_deps = ["space-postgres", "label-kind-infra"] + (
+        ["preload-space-api-image"] if "space-api" in PRELOAD_PREBUILT_IMAGES else []
+    ),
 )
 # The dedicated admin API, its own process (--surface admin).
 k8s_resource(
@@ -899,7 +905,12 @@ local_resource(
 # registration), template-manager resolves releases, and the seed publish
 # registers the seed release against it. It does not wait for the console
 # login: nothing it runs, and none of its callers (the seed publish Job
-# presents a projected ServiceAccount token), signs in as root@local.
+# presents a projected ServiceAccount token), signs in as root@local. Nor does
+# it wait for space-api: it reads no state the API writes (the API's database
+# pools are lazy and it writes nothing at startup); it needs the migrated
+# schema and the roles the space-db-migrate Job converges, the internal RPC
+# TLS Secrets, and the infra node label. Waiting for space-api's readiness
+# serialized one more pod start ahead of the seed publish on every bring-up.
 deploy_yaml(helm(
     "infra/space/kind/charts/space-internal-api-local",
     name = "space",
@@ -909,7 +920,7 @@ deploy_yaml(helm(
 k8s_resource(
     "space-internal-api",
     labels = ["control-plane"],
-    resource_deps = ["space-api", "label-kind-infra"],
+    resource_deps = ["space-db-migrate", "label-kind-infra", "internal-rpc-tls"],
 )
 
 # Control-plane credential-manager authority: owns the credential tables and
@@ -969,7 +980,9 @@ deploy_yaml(helm_release("space", "infra/space/kind/charts/space-data-plane-loca
 k8s_resource(
     "space-data-plane",
     labels = ["control-plane"],
-    resource_deps = ["space-api", "space-internal-api", "label-kind-infra"],
+    resource_deps = ["space-api", "space-internal-api", "label-kind-infra"] + (
+        ["preload-space-data-plane-image"] if "space-data-plane" in PRELOAD_PREBUILT_IMAGES else []
+    ),
 )
 
 # The cluster-controller materializes per-sandbox pods under the
@@ -982,7 +995,9 @@ deploy_yaml(helm_release("space", "infra/space/kind/charts/space-cluster-control
 k8s_resource(
     "space-cluster-controller",
     labels = ["control-plane"],
-    resource_deps = ["space-api", "label-kind-infra"],
+    resource_deps = ["space-api", "label-kind-infra"] + (
+        ["preload-space-cluster-controller-image"] if "space-cluster-controller" in PRELOAD_PREBUILT_IMAGES else []
+    ),
 )
 # Kind-only fake EC2 endpoint: the cluster-controller reconcile-queue GC's
 # DescribeInstances, answered from the cluster's Nodes. Its leaf comes from
@@ -1143,7 +1158,7 @@ k8s_resource(
     "space-seed-publish",
     labels = ["bootstrap"],
     resource_deps = (
-        ["seed-artifacts", "space-internal-api", "space-object-store-bucket-init"]
+        ["seed-artifacts", "preload-space-seed-publish-image", "space-internal-api", "space-object-store-bucket-init"]
         if SEED_PUBLISH_PREBUILT else
         ["space-internal-api", "space-object-store-bucket-init"]
     ),
@@ -1168,6 +1183,49 @@ k8s_resource(
 # with `sh`, which may have no $RANDOM).
 IMAGE_REF_DIR = "{}/image-refs/{}".format(
     os.getenv("SPACE_TILT_STATE_DIR", "") or os.getenv("HOME", "") + "/.space-devbox/kind", KIND_CLUSTER)
+
+# Preload prebuilt Bazel image tarballs onto their target Kind nodes as soon as
+# node labels are ready instead of waiting behind pod readiness gates
+# (space-postgres -> space-db-migrate -> space-api -> space-cluster-controller /
+# space-data-plane, and space-internal-api -> space-seed-publish). Each preload
+# validates provenance via prebuilt_import_cmd before invoking
+# kind-load-image.py, and each image gets its own local_resource wired only to
+# its consuming workload so an unrelated preload failure stays isolated and no
+# two resources run concurrent ctr imports of the same image.
+for preload_name in PRELOAD_PREBUILT_IMAGES:
+    local_resource(
+        "preload-{}-image".format(preload_name),
+        cmd = " && ".join([
+            prebuilt_import_cmd(preload_name, rust_build = RUST_BUILD),
+            (
+                "python3 infra/space/kind/scripts/kind-load-image.py --cluster {} --image {} " +
+                '--tarball-manifest "$SPACE_KIND_PREBUILT_TARBALLS_MANIFEST" ' +
+                "--ref-file '{}/{}.preload'"
+            ).format(KIND_CLUSTER, preload_name, IMAGE_REF_DIR, preload_name),
+        ]),
+        allow_parallel = True,
+        resource_deps = ["label-kind-workers", "label-kind-infra"],
+        env = {"SPACE_KIND_IMAGE_PLACEMENT": str(encode_json(POD_PLACEMENT.get(preload_name, [])))},
+        labels = ["build"],
+    )
+
+if SEED_PUBLISH_PREBUILT:
+    local_resource(
+        "preload-space-seed-publish-image",
+        cmd = " && ".join([
+            prebuilt_import_cmd("space-seed-publish"),
+            (
+                "python3 infra/space/kind/scripts/kind-load-image.py --cluster {} --image space-seed-publish " +
+                '--tarball-manifest "$SPACE_KIND_PREBUILT_TARBALLS_MANIFEST" ' +
+                "--ref-file '{}/space-seed-publish.preload' --tag-salt-file '{}'"
+            ).format(KIND_CLUSTER, IMAGE_REF_DIR, SEED_STAGE_GENERATION_FILE),
+        ]),
+        allow_parallel = True,
+        resource_deps = ["seed-artifacts", "label-kind-infra"],
+        env = {"SPACE_KIND_IMAGE_PLACEMENT": str(encode_json(POD_PLACEMENT.get("space-seed-publish", [])))},
+        labels = ["build"],
+    )
+
 for image in IMAGE_BUILDS:
     name = image["ref"].split(":")[0]
     ref_file = "{}/{}".format(IMAGE_REF_DIR, name)

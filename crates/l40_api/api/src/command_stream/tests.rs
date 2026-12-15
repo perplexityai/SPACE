@@ -33,6 +33,7 @@ struct SeenAttach {
     session_id: String,
     authorization: Option<String>,
     accept: Option<String>,
+    prefer: Option<String>,
 }
 
 #[derive(Clone)]
@@ -56,6 +57,7 @@ async fn fake_events(
         session_id,
         authorization: header(header::AUTHORIZATION),
         accept: header(header::ACCEPT),
+        prefer: header(PREFER),
     });
     let sse = |body: Body| {
         Response::builder()
@@ -254,6 +256,10 @@ async fn one_request_creates_the_command_and_relays_its_events() -> TestDbResult
             session_id: session_id.to_owned(),
             authorization: Some(format!("Bearer {token}")),
             accept: Some("text/event-stream".to_owned()),
+            // The attach waits for the route only briefly: a sandbox not
+            // ready yet gets the handle at once, and the client's own attach
+            // does the waiting.
+            prefer: Some("wait=2".to_owned()),
         }]
     );
 

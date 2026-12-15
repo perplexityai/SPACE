@@ -189,12 +189,11 @@ pub(super) async fn return_drained<S: DrainV2Sink>(
     }
 }
 
-/// A fenced node, with EC2's answer for its fenced instance. The first
-/// `terminated` answer is recorded; after it, an instance EC2 no longer
-/// lists reads as terminated, since EC2 stops listing a terminated instance
-/// after a while. While none is confirmed and EC2 lists the instance in a
-/// state other than `shutting-down` or `terminated`, read its Auto Scaling
-/// lifecycle: send the termination on `InService` or `Standby`, record the
+/// A fenced node, with EC2's answer for its fenced instance. Once this
+/// generation records `terminated` for the fence by name, a later EC2
+/// answer cannot reopen dispatch. While termination is unconfirmed and EC2
+/// lists the instance in a state other than `shutting-down` or `terminated`,
+/// read its Auto Scaling lifecycle: send on `InService` or `Standby`, record the
 /// dispatch without sending on a terminating or terminated one, and wait on
 /// anything else; an instance EC2 doesn't list, or no answer, dispatches
 /// nothing. Once the instance reads terminated, delete the row if the
@@ -222,7 +221,14 @@ pub(super) async fn terminated_or_dispatch<S: DrainV2Sink, A: V2InstanceAuthorit
         backoff.defer(node.id, Instant::now());
         NodeOutcome::says(why)
     };
-    if *evidence == InstanceEvidence::Terminated && node.terminated_observed_at.is_none() {
+    let recorded = node.terminated_observed_at.is_some()
+        && match node.terminated_observed_instance.as_deref() {
+            Some(instance) => instance == fence,
+            // An unnamed legacy stamp counts only when EC2 stops listing the instance.
+            None => *evidence == InstanceEvidence::NotListed,
+        };
+    let terminated_now = *evidence == InstanceEvidence::Terminated;
+    if terminated_now && !recorded {
         match sink
             .record_terminated_observed(node.id, generation, fence)
             .await
@@ -236,11 +242,7 @@ pub(super) async fn terminated_or_dispatch<S: DrainV2Sink, A: V2InstanceAuthorit
             }
         }
     }
-    let terminated = match evidence {
-        InstanceEvidence::Terminated => true,
-        InstanceEvidence::NotListed => node.terminated_observed_at.is_some(),
-        _ => false,
-    };
+    let terminated = recorded || terminated_now;
     if !node.dispatched() {
         if terminated {
             if node.heartbeat_fresh {

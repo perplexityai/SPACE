@@ -4,6 +4,10 @@
 -- ARGV[1] = refill rate (tokens/sec). ARGV[2] = burst (bucket capacity).
 -- ARGV[3] = tokens requested by this call.
 -- Uses the Redis server clock (`TIME`) so all replicas share one timeline.
+-- The key expires once the bucket would be full again, a second rounded up
+-- past it: a missing key reads as a full bucket, so expiry changes no
+-- outcome, and a key no caller comes back to lives only as long as its
+-- refill.
 -- Returns { allowed (0|1), remaining tokens as a decimal string }.
 
 local key = KEYS[1]
@@ -35,7 +39,7 @@ if tokens >= requested then
 end
 
 redis.call('HSET', key, 'tokens', tokens, 'ts', now)
-local ttl = math.ceil(burst / rate) + 10
+local ttl = math.ceil((burst - tokens) / rate) + 1
 redis.call('EXPIRE', key, ttl)
 
 return { allowed, tostring(tokens) }

@@ -13,8 +13,8 @@
 //! don't have.
 //! `created_at`, `placement_changed_at` and `active_execution_last_updated_at`
 //! set the instants a reader orders or compares rows by, and
-//! `direct_resident_since` and `execution_written_an_hour_ago` insert a row
-//! already that old.
+//! `direct_resident_since`, `execution_written_an_hour_ago` and
+//! `insert_suspended_pins` insert rows already that old.
 //! Production reaches each state by waiting: the verbs write these
 //! timestamps only as `NOW()` or `NOW()` plus a TTL, so a test can't reach
 //! it without waiting.
@@ -22,12 +22,49 @@
 use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID};
+use pplx_space_node_model::SubstrateKind;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{DbError, Executor, whole_secs, wrote_a_row};
+
+/// Suspended, unplaced sandboxes targeting their last node, each pinned
+/// to its own full suspend artifact.
+///
+/// Stands in for `pplx_space_sandbox_store::ingest::finalize_suspended_with_captures`
+/// on sandboxes placed an hour ago. Finalization keeps the placement clock;
+/// the placement writer stamps it with `NOW()`.
+pub async fn insert_suspended_pins(
+    executor: impl Executor<'_>,
+    node: NodeId,
+    pins: &[(SandboxId, Uuid)],
+) -> Result<(), DbError> {
+    let (ids, artifacts): (Vec<_>, Vec<_>) = pins
+        .iter()
+        .map(|(id, artifact)| (id.as_uuid(), *artifact))
+        .unzip();
+    sqlx::query(sql!(
+        "INSERT INTO sandboxes
+             (id, user_id, org_id, managed_by, lifecycle, placement,
+              target_node_id, placement_changed_at, current_local_artifact_id,
+              current_local_artifact_kind, current_local_artifact_origin, network_policy_generation)
+         SELECT id, $1, $2, $3, 'suspended', 'unplaced',
+                $4, NOW() - INTERVAL '1 hour', artifact, 'full', 'suspend', 1
+           FROM UNNEST($5::UUID[], $6::UUID[]) AS rows(id, artifact)"
+    ))
+    .bind(SEED_USER_ID)
+    .bind(SEED_ORG_ID)
+    .bind(SubstrateKind::Kubernetes)
+    .bind(node)
+    .bind(ids)
+    .bind(artifacts)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(())
+}
 
 /// Move `sandbox_id`'s execution at `generation` to last updated 301 seconds
 /// ago, one second past the 300-second execution-ownership window a restore

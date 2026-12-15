@@ -9,6 +9,22 @@ import sys
 import tarfile
 from pathlib import Path
 
+from python.runfiles import Runfiles
+
+
+def _resolve_runfile(raw: str) -> Path:
+    direct = Path(raw)
+    if direct.exists():
+        return direct
+    rf = Runfiles.Create()
+    if rf is not None:
+        resolved = rf.Rlocation(raw)
+        if resolved:
+            path = Path(resolved)
+            if path.exists():
+                return path
+    raise FileNotFoundError(f"unable to resolve runfile {raw!r}")
+
 EXPECTED_KIND_BINS = [
     "/artifacts/bin/grpc_health_probe",
     "/artifacts/bin/space-api-svc",
@@ -44,19 +60,20 @@ EXPECTED_KIND_BINS = [
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--image", required=True, type=Path)
+    parser.add_argument("--image", required=True)
     parser.add_argument("--arch", required=True, choices=["amd64", "arm64"])
     parser.add_argument("--rust-build", required=True, choices=["release", "test-hooks"])
     args = parser.parse_args()
 
-    index = json.loads((args.image / "index.json").read_text(encoding="utf-8"))
+    image_dir = _resolve_runfile(args.image)
+    index = json.loads((image_dir / "index.json").read_text(encoding="utf-8"))
     manifest_digest = index["manifests"][0]["digest"].split(":", 1)[1]
     manifest = json.loads(
-        (args.image / "blobs" / "sha256" / manifest_digest).read_text(encoding="utf-8")
+        (image_dir / "blobs" / "sha256" / manifest_digest).read_text(encoding="utf-8")
     )
     config_digest = manifest["config"]["digest"].split(":", 1)[1]
     config = json.loads(
-        (args.image / "blobs" / "sha256" / config_digest).read_text(encoding="utf-8")
+        (image_dir / "blobs" / "sha256" / config_digest).read_text(encoding="utf-8")
     )
 
     if config.get("os") != "linux" or config.get("architecture") != args.arch:
@@ -73,7 +90,7 @@ def main() -> int:
 
     paths: set[str] = set()
     for layer in manifest.get("layers", []):
-        layer_path = args.image / "blobs" / "sha256" / layer["digest"].split(":", 1)[1]
+        layer_path = image_dir / "blobs" / "sha256" / layer["digest"].split(":", 1)[1]
         mode = "r:gz" if layer_path.read_bytes()[:2] == b"\x1f\x8b" else "r:"
         with tarfile.open(layer_path, mode) as tf:
             for member in tf.getmembers():

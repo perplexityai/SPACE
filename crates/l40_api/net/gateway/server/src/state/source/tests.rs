@@ -1,6 +1,45 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// A gateway that cannot enforce forward rules refuses a policy that carries
+/// one, instead of installing the rest of it.
+#[test]
+fn host_control_policy_with_forward_rules_is_refused() {
+    use pplx_space_net_common::{
+        EgressDestinationV1, EgressForwardRuleV1, EgressForwardTargetV1,
+        NetworkCredentialDestinationV1, TlsInterception,
+    };
+    let mut policy = NetworkPolicyV1::deny_all();
+    policy.tls_interception = TlsInterception::On;
+    policy.egress.allow = vec![EgressDestinationV1::Domain(
+        "api.example.test".parse().unwrap(),
+    )];
+    policy.egress.forward_rules = vec![EgressForwardRuleV1 {
+        rule_id: "r1".into(),
+        destination: NetworkCredentialDestinationV1::new(
+            "api.example.test".parse().unwrap(),
+            None,
+            None,
+        )
+        .unwrap(),
+        target: EgressForwardTargetV1::new("proxy.example.net".parse().unwrap(), None, None)
+            .unwrap(),
+        credential_header_bindings: Vec::new(),
+    }];
+    let response = GetNetworkPolicyResponse {
+        effective_policy: Some(NetworkPolicyProto::from(&policy)),
+        effective_policy_ref: EffectiveNetworkPolicyRef::no_identity().to_string(),
+        ..Default::default()
+    };
+
+    assert!(matches!(
+        InitialNetworkState::from_host_control(response),
+        Err(HydrateNetworkStateError::Policy(
+            NetworkPolicyFromHostControlError::ForwardRulesUnsupported
+        ))
+    ));
+}
+
 #[test]
 fn network_policy_loader_requires_v1_and_a_valid_reference() {
     let v1 = NetworkPolicyV1::deny_all();

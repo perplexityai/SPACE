@@ -99,6 +99,8 @@ enum AuthoritativeDeleteCheck {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DetailedBlockingDeleteOutcome {
     Public(K8sBlockingDeleteOutcome),
+    /// The deadline GET succeeded and still saw the target, not a read timeout.
+    StillPresent,
     /// `DELETE` with `expected_pod_uid` succeeded and `GET` observed a newer replacement pod.
     ReplacedAfterDelete,
 }
@@ -106,14 +108,15 @@ impl DetailedBlockingDeleteOutcome {
     fn into_public(self) -> K8sBlockingDeleteOutcome {
         match self {
             Self::Public(outcome) => outcome,
+            Self::StillPresent => K8sBlockingDeleteOutcome::TimedOut,
             Self::ReplacedAfterDelete => K8sBlockingDeleteOutcome::Deleted,
         }
     }
 }
 use DetailedBlockingDeleteOutcome::{Public, ReplacedAfterDelete};
 impl KubernetesSubstrate {
-    /// Delete a sandbox pod and block until its deletion is observed, bounded
-    /// by `k8s_blocking_delete_timeout`. Used on suspend so the control plane
+    /// Delete a sandbox pod and block until its deletion is observed.
+    /// Used after the suspend commit so the control plane
     /// does not publish `suspended` while kubelet/containerd teardown of the
     /// old execution pod can still run later.
     ///
@@ -122,18 +125,23 @@ impl KubernetesSubstrate {
     /// (`PodEvents`) and then confirms absence with one authoritative GET. The
     /// GET is required because the filtered reflector store also drops terminal
     /// pods that can still exist behind a finalizer. If the object is still
-    /// present, one final GET at the deadline decides the bounded outcome.
+    /// present at the normal deadline, give kubelet one more observation
+    /// window for cgroup teardown. Never repeat the DELETE.
     pub(crate) async fn k8s_blocking_delete_sandbox_pod_if_uid(
         &self,
         pod_name: &str,
         expected_uid: &PodUid,
     ) -> Result<K8sBlockingDeleteOutcome, K8sBlockingDeleteError> {
-        self.k8s_blocking_delete_sandbox_pod_for_operation(
+        let deadline = Instant::now() + self.k8s.k8s_blocking_delete_timeout;
+        self.k8s_blocking_delete_sandbox_pod_until_detailed(
             pod_name,
             "suspend",
             Some((expected_uid.as_str(), None)),
+            deadline,
+            Some(deadline + Duration::from_secs(30)),
         )
         .await
+        .map(DetailedBlockingDeleteOutcome::into_public)
     }
 
     /// Delete a terminal pod that is only being kept as stale projection
@@ -264,27 +272,12 @@ impl KubernetesSubstrate {
         metric_operation: &'static str,
         preconditions: Option<(&str, Option<&str>)>,
     ) -> Result<K8sBlockingDeleteOutcome, K8sBlockingDeleteError> {
-        self.k8s_blocking_delete_sandbox_pod_until(
-            pod_name,
-            metric_operation,
-            preconditions,
-            Instant::now() + self.k8s.k8s_blocking_delete_timeout,
-        )
-        .await
-    }
-
-    pub(super) async fn k8s_blocking_delete_sandbox_pod_until(
-        &self,
-        pod_name: &str,
-        metric_operation: &'static str,
-        preconditions: Option<(&str, Option<&str>)>,
-        deadline: Instant,
-    ) -> Result<K8sBlockingDeleteOutcome, K8sBlockingDeleteError> {
         self.k8s_blocking_delete_sandbox_pod_until_detailed(
             pod_name,
             metric_operation,
             preconditions,
-            deadline,
+            Instant::now() + self.k8s.k8s_blocking_delete_timeout,
+            None,
         )
         .await
         .map(DetailedBlockingDeleteOutcome::into_public)
@@ -295,6 +288,7 @@ impl KubernetesSubstrate {
         metric_operation: &'static str,
         preconditions: Option<(&str, Option<&str>)>,
         deadline: Instant,
+        teardown_deadline: Option<Instant>,
     ) -> Result<DetailedBlockingDeleteOutcome, K8sBlockingDeleteError> {
         let pods: Api<Pod> = Api::namespaced(self.k8s.client.clone(), &self.k8s.sandbox_namespace);
         let metric_started_at = std::time::Instant::now();
@@ -347,14 +341,32 @@ impl KubernetesSubstrate {
             }
 
             waited = true;
-            self.confirm_accepted_pod_delete(
-                pod_name,
-                expected_pod_uid,
-                stale_uid_before_delete,
-                deadline,
-                initial_state,
-            )
-            .await
+            let outcome = self
+                .confirm_accepted_pod_delete(
+                    pod_name,
+                    expected_pod_uid,
+                    stale_uid_before_delete,
+                    deadline,
+                    initial_state,
+                )
+                .await?;
+            if let DetailedBlockingDeleteOutcome::StillPresent = outcome
+                && let Some(end) = teardown_deadline
+                && Instant::now() < end
+            {
+                // A cache miss isn't proof: a terminal pod may have been
+                // filtered out before kubelet finished removing it.
+                return self
+                    .confirm_accepted_pod_delete(
+                        pod_name,
+                        expected_pod_uid,
+                        None,
+                        end,
+                        pod_reflector::InitialPodCacheState::Uncached,
+                    )
+                    .await;
+            }
+            Ok(outcome)
         }
         .await;
 
@@ -559,9 +571,10 @@ impl KubernetesSubstrate {
         match final_check {
             AuthoritativeDeleteCheck::Deleted => Ok(Public(K8sBlockingDeleteOutcome::Deleted)),
             AuthoritativeDeleteCheck::ReplacedUid => Ok(ReplacedAfterDelete),
-            AuthoritativeDeleteCheck::StillPresent | AuthoritativeDeleteCheck::TimedOut => {
-                Ok(Public(K8sBlockingDeleteOutcome::TimedOut))
+            AuthoritativeDeleteCheck::StillPresent => {
+                Ok(DetailedBlockingDeleteOutcome::StillPresent)
             }
+            AuthoritativeDeleteCheck::TimedOut => Ok(Public(K8sBlockingDeleteOutcome::TimedOut)),
             AuthoritativeDeleteCheck::ReadError(err) => {
                 tracing::warn!(
                     pod_name,
@@ -664,7 +677,13 @@ impl KubernetesSubstrate {
         let dl = deadline.map_or(base_dl, |d| base_dl.min(d));
         let pre = Some((uid, None));
         let out = self
-            .k8s_blocking_delete_sandbox_pod_until_detailed(pod_name, "projection_cleanup", pre, dl)
+            .k8s_blocking_delete_sandbox_pod_until_detailed(
+                pod_name,
+                "projection_cleanup",
+                pre,
+                dl,
+                None,
+            )
             .await;
         use DetailedBlockingDeleteOutcome::{Public, ReplacedAfterDelete};
         use K8sBlockingDeleteOutcome::{Deleted, NotFound, PreconditionFailed};

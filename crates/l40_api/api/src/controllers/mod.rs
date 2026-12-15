@@ -23,7 +23,7 @@ pub(crate) use pplx_space_substrate::controller_error::SandboxNotRunning;
 pub use pplx_space_substrate::controller_error::{ControllerError, ControllerRetryAfterCause};
 pub(crate) use pplx_space_substrate::controller_error::{
     DbErrorLike, SnapshotUploadCheck, SnapshotUploadInFlight, TemplateReleaseMiss,
-    db_contention_error, is_activation_sealed, resolved_create_release,
+    db_contention_error, db_lock_wait_error, is_activation_sealed, resolved_create_release,
 };
 pub(crate) use pplx_space_substrate::pool_store_error;
 
