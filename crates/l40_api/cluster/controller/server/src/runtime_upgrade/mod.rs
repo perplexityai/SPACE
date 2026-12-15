@@ -858,8 +858,9 @@ impl Reconciler {
         }
     }
 
-    /// Pause a node-paced `canary` campaign when its pinned subject has been
-    /// blocked on an unready worker past the recovery deadline (`self.config.lease`).
+    /// Pause a node-paced `canary` campaign when its pinned pending item's
+    /// `updated_at` is past `self.config.lease` while its worker is unready
+    /// and no other started canary subject is ready or detached.
     async fn pause_if_canary_blocked(&self, campaign: &Campaign, report: &mut TickReport) -> bool {
         match store::pause_if_canary_blocked(&self.pool, campaign.id, self.config.lease).await {
             Ok(Some(blocked)) => {

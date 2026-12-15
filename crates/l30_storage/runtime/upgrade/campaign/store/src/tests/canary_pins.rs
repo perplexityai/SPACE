@@ -977,11 +977,11 @@ async fn template_canary_upgrade_preserves_legacy_retry_over_newer_untouched_rel
         "first lease_items_after must preserve legacy template canary retry A over newer untouched B"
     );
 
-    // After a cursor is positioned on B, legacy A still wins over B if still unpinned.
+    // With cursor positioned on A, both releases fall in the wrap group; legacy A still beats B.
     reset_all(pool, cid).await?;
     set_mark(pool, (cid, rel_a), (false, 1, Some("timeout"))).await?;
-    let mut cursor_b = Some(rel_b);
-    let leased_after = lease_items_after(&db, cid, &mut cursor_b, LEASE, 3).await?;
+    let mut cursor_a = Some(rel_a);
+    let leased_after = lease_items_after(&db, cid, &mut cursor_a, LEASE, 3).await?;
     assert_eq!(leased_after.len(), 1);
     assert_eq!(
         leased_after[0].subject_id, rel_a,
@@ -1039,7 +1039,22 @@ async fn expired_canary_on_unreachable_worker_pauses_after_recovery_deadline() -
             None
         );
 
-        // Once the blocked canary passes its recovery deadline, campaign pauses with blocked subject + reason.
+        // If another valid started subject B is ready (e.g. Rolling->Canary resume), do NOT pause; B leases.
+        set_mark(pool, (cid, sbx_b), (true, 1, Some("retry"))).await?;
+        assert_eq!(
+            pause_if_canary_blocked(&db, cid, std::time::Duration::ZERO).await?,
+            None
+        );
+        let ready_peer = lease_items_after(&db, cid, &mut cursor, LEASE, 3).await?;
+        assert_eq!(ready_peer.len(), 1);
+        assert_eq!(ready_peer[0].subject_id, sbx_b);
+        sqlx::query(sql!(
+            "UPDATE runtime_upgrade_items SET phase = 'pending', started = FALSE, attempts = 0, last_error = NULL, lease_token = NULL, lease_expires_at = NULL
+             WHERE campaign_id = $1 AND subject_id = $2"
+        ))
+        .bind(cid).bind(sbx_b).execute(pool).await?;
+
+        // Once the blocked canary passes its recovery deadline with no ready started peer, campaign pauses.
         let blocked = pause_if_canary_blocked(&db, cid, std::time::Duration::ZERO)
             .await?
             .expect("blocked canary past recovery deadline must pause campaign");

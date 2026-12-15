@@ -78,46 +78,56 @@ pub struct BlockedCanary {
 
 static BLOCKED_CANARY_PROBE: LazyLock<String> = LazyLock::new(|| {
     let evidence = pplx_space_node_status_store::environment_evidence("nss");
+    let evidence2 = pplx_space_node_status_store::environment_evidence("nss2");
     let published = publish_carries_execution("o");
+    let published2 = publish_carries_execution("o2");
     const HOLD_REST: usize = STARTED_HOLD_PREFIX.len() + 1;
     let eb = format!(
         "(CASE WHEN starts_with(i.last_error, '{STARTED_HOLD_PREFIX}') THEN substr(i.last_error, {HOLD_REST}) ELSE i.last_error END)"
+    );
+    let eb2 = format!(
+        "(CASE WHEN starts_with(r.last_error, '{STARTED_HOLD_PREFIX}') THEN substr(r.last_error, {HOLD_REST}) ELSE r.last_error END)"
     );
     sql!(format!(
         "SELECT i.subject_id, o.node_id, i.last_error
          FROM runtime_upgrade_items i
          JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id
          LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
-         WHERE i.campaign_id = $1
-           AND i.phase = $2
-           AND i.started = TRUE
+         WHERE i.campaign_id = $1 AND i.phase = $2 AND i.started = TRUE
            AND CASE WHEN i.last_error IS NULL OR starts_with(i.last_error, '{UNSTARTED_PREFIX}') THEN FALSE
-                    WHEN i.attempts > 0 OR i.last_error = '{RUN_STARTED}'
-                      OR starts_with(i.last_error, '{STARTED_HOLD_PREFIX}')
-                      OR i.last_error = $5 OR starts_with(i.last_error, $6)
-                      OR i.last_error = $7 OR starts_with(i.last_error, $8)
-                      OR starts_with(i.last_error, $11) OR starts_with(i.last_error, $12) THEN TRUE
-                    ELSE FALSE END
+                    WHEN i.attempts > 0 OR i.last_error = '{RUN_STARTED}' OR starts_with(i.last_error, '{STARTED_HOLD_PREFIX}')
+                      OR i.last_error = $5 OR starts_with(i.last_error, $6) OR i.last_error = $7 OR starts_with(i.last_error, $8)
+                      OR starts_with(i.last_error, $11) OR starts_with(i.last_error, $12) THEN TRUE ELSE FALSE END
            AND i.updated_at <= clock_timestamp() - make_interval(secs => $3)
            AND NOT (nss.reachable IS TRUE AND {evidence})
            AND NOT ($4 AND (
                COALESCE({eb} = $5 OR starts_with({eb}, $6) OR starts_with({eb}, $11) OR starts_with({eb}, $12), FALSE)
                OR (COALESCE({eb} = $7 OR starts_with({eb}, $8), FALSE)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM sandboxes s_ro
-                       WHERE s_ro.id = i.subject_id
-                         AND NOT (s_ro.lifecycle = ANY($13)
-                                  OR (s_ro.lifecycle = ANY($10) AND o.sandbox_id IS NOT NULL AND {published}
-                                      AND o.execution_metadata ->> 'environment' IS NOT DISTINCT FROM $9))))))
-         ORDER BY i.subject_id
-         LIMIT 1"
+                   AND NOT EXISTS (SELECT 1 FROM sandboxes s_ro WHERE s_ro.id = i.subject_id
+                       AND NOT (s_ro.lifecycle = ANY($13) OR (s_ro.lifecycle = ANY($10) AND o.sandbox_id IS NOT NULL AND {published} AND o.execution_metadata ->> 'environment' IS NOT DISTINCT FROM $9))))))
+           AND NOT EXISTS (
+               SELECT 1 FROM runtime_upgrade_items r
+               LEFT JOIN sandbox_observed_states o2 ON o2.sandbox_id = r.subject_id
+               LEFT JOIN node_status_snapshots nss2 ON nss2.node_id = o2.node_id
+               WHERE r.campaign_id = $1 AND r.phase = $2 AND r.started = TRUE
+                 AND CASE WHEN r.last_error IS NULL OR starts_with(r.last_error, '{UNSTARTED_PREFIX}') THEN FALSE
+                          WHEN r.attempts > 0 OR r.last_error = '{RUN_STARTED}' OR starts_with(r.last_error, '{STARTED_HOLD_PREFIX}')
+                            OR r.last_error = $5 OR starts_with(r.last_error, $6) OR r.last_error = $7 OR starts_with(r.last_error, $8)
+                            OR starts_with(r.last_error, $11) OR starts_with(r.last_error, $12) THEN TRUE ELSE FALSE END
+                 AND (o2.node_id IS NULL OR (nss2.reachable IS TRUE AND {evidence2})
+                      OR ($4 AND (
+                          COALESCE({eb2} = $5 OR starts_with({eb2}, $6) OR starts_with({eb2}, $11) OR starts_with({eb2}, $12), FALSE)
+                          OR (COALESCE({eb2} = $7 OR starts_with({eb2}, $8), FALSE)
+                              AND NOT EXISTS (SELECT 1 FROM sandboxes s_ro2 WHERE s_ro2.id = r.subject_id
+                                  AND NOT (s_ro2.lifecycle = ANY($13) OR (s_ro2.lifecycle = ANY($10) AND o2.sandbox_id IS NOT NULL AND {published2} AND o2.execution_metadata ->> 'environment' IS NOT DISTINCT FROM $9))))))))
+         ORDER BY i.subject_id LIMIT 1"
     ))
 });
 
-/// Pause a node-paced `canary` campaign when its pinned pending subject has
-/// remained blocked on an unready worker for at least `deadline` with no
-/// in-flight or completed canary item. Preserves the single-subject canary
-/// guarantee while giving an unreachable-worker stall a bounded outcome.
+/// Pause a node-paced `canary` campaign when its pinned pending item's
+/// `updated_at` is at least `deadline` old while its worker is currently
+/// unready and no other valid started pending subject is ready or detached
+/// (with no in-flight or completed canary item).
 pub async fn pause_if_canary_blocked(
     db: &Db,
     campaign_id: CampaignId,
