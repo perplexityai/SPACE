@@ -1728,8 +1728,10 @@ impl KubernetesSubstrate {
             .and_then(|ip| PodIp::parse(ip).ok())
             .map(|ip| (ip, PodIpSource::Published));
         let pod_uid = execution.pod_uid.as_ref().map(PodUid::as_str);
-        // Registered before the wait so a concurrent drain-seal refusal is seen.
-        let sealed = pod_uid.map(|uid| self.pod_sandbox_rejections.register(uid));
+        // Register only when unpopulated so a retained seal cannot preempt a valid IP probe.
+        let sealed = pod_uid
+            .filter(|_| initial_candidate.is_none())
+            .map(|uid| self.pod_sandbox_rejections.register(uid));
         let target = PodProxyWaitTarget {
             pod_name: &execution.pod_name,
             pod_uid,
@@ -1766,8 +1768,7 @@ impl KubernetesSubstrate {
                 }
             } => node_said,
         };
-        // A refusal the node has since got past, its drain cancelled and the
-        // pod given an IP on kubelet's retry, is not this wait's answer.
+        // Ignore a retained refusal once kubelet has retried and assigned an IP.
         if self
             .lookup_sandbox_pod(&execution.pod_name)
             .is_some_and(|pod| {
@@ -1780,9 +1781,8 @@ impl KubernetesSubstrate {
         {
             return reachable.await.map(drop);
         }
-        // Read the expected active execution identity and its home node's drain
-        // state in one Postgres snapshot so placement moving between reads
-        // cannot classify a healthy replacement node as having an orphaned seal.
+        // Read execution identity and home node drain state in one snapshot so
+        // concurrent placement moves cannot misclassify a replacement node.
         match self
             .store
             .note_sealed_refusal_for_execution(
