@@ -18,8 +18,10 @@ workload moves.
 3. **A column, not a registry:** every owned row stores `tenant_id uuid`.
    SPACE keeps no tenants table and no mapping; a tenant that changes a
    default has an optional `tenant_settings` row.
-4. **Nil fallback:** a request without `x-tenant-id` runs as the nil tenant,
-   `00000000-0000-0000-0000-000000000000`.
+4. **Unset, not a default tenant:** a request without `x-tenant-id` is
+   `Tenant::Unset`. Stored, Unset is the nil UUID
+   (`00000000-0000-0000-0000-000000000000`); a caller cannot send the nil
+   UUID as a tenant.
 5. **Delete, don't migrate:** `organizations` and `users` are dropped, with
    console and password login, the organization hierarchy, organization and
    user admin, `clusters.managing_org_id` and per-user scoping.
@@ -60,9 +62,9 @@ manager names the broker tenant from the row.
 ```mermaid
 flowchart LR
     accTitle: Proposed tenant identity
-    accDescr: A caller sends its API key and x-tenant-id. Key auth checks only the key. The tenant, or the nil tenant when the header is absent, is written to owned rows and keys rate limits and quotas. Optional tenant_settings rows supply non-default settings. The credential manager names the broker tenant by the row's tenant_id.
+    accDescr: A caller sends its API key and x-tenant-id. Key auth checks only the key. The tenant, or Unset (stored as the nil UUID) when the header is absent, is written to owned rows and keys rate limits and quotas. Optional tenant_settings rows supply non-default settings. The credential manager names the broker tenant by the row's tenant_id.
     caller["Caller"] -- "x-api-key + x-tenant-id" --> auth["Key auth"]
-    auth -- "tenant, or nil" --> rows["Owned rows<br/>tenant_id"]
+    auth -- "Named, or Unset" --> rows["Owned rows<br/>tenant_id"]
     auth -- "tenant" --> limits["Rate limits and quotas"]
     settings["tenant_settings<br/>(optional)"] --> limits
     rows --> credmgr["Credential manager"]
@@ -82,12 +84,14 @@ by the same string.
 
 | `x-tenant-id` | Result |
 | --- | --- |
-| A UUID | The request runs as that tenant |
-| Missing | The request runs as the nil tenant |
-| Not a UUID, empty or repeated | 400 |
+| A UUID | `Tenant::Named`: the request runs as that tenant |
+| Missing | `Tenant::Unset` |
+| The nil UUID | 400: omit the header instead |
+| Not a hyphenated UUID, empty or repeated | 400 |
 
 Read the header only after key authentication, so a bad credential is refused
-for its credential whatever the header says. Parsing is input validation, not
+for its credential whatever the header says. Console, admin, data-plane and
+internal routes do not read it. Parsing is input validation, not
 authorization: a tenant SPACE has never seen is valid, and its first request
 creates its first rows with default settings.
 
@@ -98,6 +102,28 @@ customer, SPACE sees two tenants. The value never changes for a tenant. For a
 BYOK tenant it is the broker's tenant reference, so a different value is a
 different tenant that cannot read the first one's data.
 
+### Types
+
+`pplx-space-tenant` (`crates/l20_domain/tenant`) holds the two types every
+service uses, so `space-api`, the data plane and the node plane cannot drift:
+
+- `TenantId`: a UUID that is never nil. It is made only by parsing the
+  hyphenated form or by `TryFrom<Uuid>`, both of which refuse nil; it has no
+  `new` and no `Default`. Serde is the hyphenated string.
+- `enum Tenant { Named(TenantId), Unset }`: what a request carries. It is not
+  `PartialEq`, because two Unset requests are not the same tenant; code
+  matches on the variant or compares `named()`.
+- A store writes `Named` as its UUID and `Unset` as the nil UUID, and reads
+  the column as `Option<Tenant>`: NULL is a row that predates the column.
+
+In `space-api`, `require_tenant` is its own layer, mounted inside
+`require_native_auth` and `require_e2b_api_key` on the native `/v1` and ECW
+routers only. It inserts the `Tenant` into the request extensions, counts
+`space.api.tenant_resolved` by surface and source (`header` or `unset`) and
+puts the tenant on the request span. Handlers take `Extension<Tenant>`; on a
+route without the layer that is a 500, never a silent default. Nothing falls
+back to `x-space-federated-org-id`.
+
 ### Trust, keys and actor
 
 An API key authenticates by its hash alone and carries its kind (service or
@@ -106,7 +132,10 @@ caller serves. The actor on operations, audit records and logs is the key ID;
 queued operations store it and run as tenant plus key, without loading a user.
 The admin API, which today accepts only console and password sessions gated
 on `clusters.managing_org_id`, moves to the admin key kind before those are
-deleted. Admin routes that act for a tenant take its UUID unchecked.
+deleted. Admin routes that act for a tenant take its UUID unchecked, and the
+admin audit log attributes each action to the admin key ID. Admin keys issue
+service keys; a key's row records the key that issued it in place of the
+creating user and organization.
 
 **The key stops being a tenant boundary.** A buggy, leaked or compromised key
 can act as any tenant on the cluster: use its quota and capacity, and read,
@@ -115,16 +144,18 @@ keep their control at the broker, where revoking the key stops their
 sandboxes. Request logs record the key on every call, so misuse traces to a
 caller.
 
-### Nil tenant
+### Unset
 
-Every request without the header shares the nil tenant. That includes
+Every request without the header is Unset, and all Unset requests share one
+bucket. That includes
 Computer users with no organization, and changes nothing for them: Computer
 sends them no owner headers today, so they already share the service key's
 organization and quota, and Computer keeps them out of each other's
-sandboxes. Rate limits and BYOK must not depend on the nil tenant. Count
-fallbacks so callers that still omit the header can be found; once every known
-caller sends it, a missing header may become a 400 outside an allowlist of
-keys.
+sandboxes. Rate limits and BYOK must not depend on Unset. Idempotency for
+Unset is scoped by (Unset, API key ID), so two callers that both omit the
+header cannot replay each other's creates. Count Unset requests so callers
+that still omit the header can be found; once every known caller sends it, a
+missing header may become a 400 outside an allowlist of keys.
 
 ### Scoping and storage
 
@@ -133,17 +164,24 @@ the row's `tenant_id`; another tenant's row answers as not found. Tenants are
 flat, with no hierarchy, and every key that names a tenant sees all of its
 sandboxes. A per-user view inside a tenant is the caller's job. Idempotency is
 scoped by tenant: one idempotency key sent for two tenants is two requests.
+The tenant is stored on the idempotency record beside the fingerprint, not
+folded into it, so a retry of a create accepted before phase 1 still matches;
+a record that has a tenant refuses a retry with a different one as a
+conflict.
 
 `tenant_id` is the owner column on sandboxes, snapshots, archives, templates,
 template releases, template build and publication grants, node groups, warm
 pools, public operations, idempotency records, data-plane sessions and the key
 tables. API keys carry none. Rows that belong to no tenant, such as generic
 templates and shared node groups, keep it NULL under a per-table check
-constraint.
+constraint. Unique names that include the tenant use `NULLS NOT DISTINCT`, so
+two generic rows cannot share a name. The 15 composite `(x, org_id)` foreign
+keys get `(x, tenant_id)` counterparts before the old ones are dropped, so a
+child cannot point at another tenant's parent.
 
 Write `tenant_id` at insert. A trigger refuses later changes except one move
-off the nil tenant, so rows created before their caller sent the header can be
-settled. Children (forks, restores, snapshots, archives, releases) copy the
+off the nil UUID, so Unset rows can be settled once their caller sends the
+header. Children (forks, restores, snapshots, archives, releases) copy the
 parent's tenant, never the request's; count and log a request whose tenant
 differs from the parent's. Snapshots and archives record the storage URI they
 were written under, so a tenant's storage setting can change without breaking
@@ -163,7 +201,10 @@ The chain is unchanged: customer key, a per-tenant intermediate key from the
 broker, one data encryption key (DEK) per sandbox for its whole life, then the
 LUKS volume key. The broker backs BYOK volume encryption and, where it is the
 default key provider, credential `Encrypt`/`Decrypt` for every tenant. Its
-tenant reference is `tenant_id` in canonical form. Rotation rewraps DEK rows
+tenant reference is `tenant_id` in canonical form. Storage vending
+(`org_storage_vend_identities`) moves to `tenant_id` before the BYOK key
+tables, since snapshots of every tenant depend on it and BYOK tenants are a
+subset. Rotation rewraps DEK rows
 and leaves LUKS headers and snapshots untouched; a fork gets its own DEK. A DEK
 row lives as long as any archive or snapshot needs it, and key tables never
 delete by cascade.
@@ -178,7 +219,9 @@ under full trust and the borrow selects by `tenant_id`. In the end state SPACE
 authenticates to the broker by workload identity plus tenant, so suspend,
 restore and rotation need no user; that broker-side change retires the grant
 headers. Revocation reaches running sandboxes through a watchdog within the
-documented window.
+documented window. Data-plane sessions carry a tenant revocation epoch in
+place of today's organization revocation epoch
+([`cluster.proto`](../../../proto/node/api/v1/cluster.proto)).
 
 ### What callers see
 
@@ -192,8 +235,8 @@ unbounded.
 
 | Workload | Today | On `tenant_id` | Works? |
 | --- | --- | --- | --- |
-| Billing and usage | SPACE meters nothing. Callers bill on their own IDs; API platform bills on `api_org_id`, a random UUID. | Usage SPACE reports carries `tenant_id`; the caller maps it to a billing account. | Yes. Both known callers hold a UUID per billed customer. |
-| Request-rate limits | One cluster-wide bucket per endpoint (#2987, closed, checked before auth). | A per-tenant bucket after key auth, limits from `tenant_settings`. | Yes. The nil tenant gets its own limit. |
+| Billing and usage | SPACE meters nothing. Callers bill on their own IDs; API platform bills on `api_org_id`, a random UUID. | Usage events SPACE emits are keyed on `tenant_id` (Unset reported as such, with the key ID); the caller maps it to a billing account. | Yes. Both known callers hold a UUID per billed customer. |
+| Request-rate limits | Cluster-wide buckets per endpoint (#3025 to #3030), checked before auth. | Those stay first, as a cheap shield; a per-tenant bucket runs after key auth and `require_tenant`, limits from `tenant_settings`. | Yes. Unset gets its own limit. |
 | Sandbox quotas | Live sandboxes per `org_id` plus a per-user share ([`quota.rs`](../../../crates/l30_storage/public/operation/store/src/quota.rs)); per-org overrides in config. | Count by `tenant_id`, limits from `tenant_settings`. | Yes, with an index on live rows. The per-user share moves to the caller. |
 | Dedicated node groups | A `node_groups` row with `org_id` is dedicated; `restricted` requires an org. | The same rules on `tenant_id`; placement matches the sandbox's tenant. | Yes. Any key naming the tenant gets its capacity, which is the caller's call. |
 | BYOK and credential encryption | `byok_enabled` on the organization; key tables by `org_id`; broker name `COALESCE(upstream_org_id, organizations.id)` with a per-user grant; AAD binds `organizations.id`. | `tenant_settings`; key tables by `tenant_id`; broker name `tenant_id`; workload identity. | Partly. The name carries over only if the caller sends `upstream_org_id`. Workload identity and legacy AAD are still needed. |
@@ -201,29 +244,55 @@ unbounded.
 
 ## Migration and rollout
 
-Existing rows keep the value the credential manager sends the broker today,
-`upstream_org_id` for federated organizations and `organizations.id` for local
-ones, so no intermediate key is reissued. Before any row is given a tenant,
-check read-only that every non-NULL `upstream_org_id` parses as a UUID and that
-no two organizations produce one value; the column is text, unique only per
-issuer.
+Rows that predate the column (NULL) take the value the credential manager
+sends the broker today, `upstream_org_id` for federated organizations and
+`organizations.id` for local ones, so no intermediate key is reissued. Rows
+written Unset (the nil UUID) stay Unset: that is what a caller omitting the
+header reads, and they move only once that caller sends the header. Before any
+row is given a tenant, check read-only that every non-NULL `upstream_org_id`
+parses as a UUID and that no two organizations produce one UUID, grouping by
+`COALESCE(upstream_org_id::uuid, id)` rather than by text: the column is text,
+unique only per issuer, and two spellings of one UUID compare unequal as text.
 
 Wrapped keys also bind SPACE's own identifiers: volume DEKs seal
 (`organizations.id`, sandbox ID) as associated data
 ([`kek.rs`](../../../crates/l20_domain/byok/model/src/kek.rs)) and `Encrypt`
 envelopes seal (`organizations.id`, user UUID, purpose)
 ([`service.rs`](../../../crates/l40_api/credmgr/server/src/service.rs)). For a
-federated organization `organizations.id` is not the tenant. Before
-`organizations` and `users` are dropped, existing material either keeps its
-legacy UUIDs on the key rows, used only to rebuild associated data, or is
-rewrapped under `tenant_id`.
+federated organization `organizations.id` is not the tenant. The credential
+manager's `Decrypt` looks up the wrapping key by the original organization and
+checks the envelope against (organization, user, purpose), so a broker unwrap
+that succeeds proves nothing about stored credentials. Before `organizations`
+and `users` are dropped, existing material either keeps its legacy UUIDs on
+the key rows, used only to rebuild associated data, or is rewrapped under
+`tenant_id`, and the gate runs the real `Decrypt` path on every stored
+credential, not only the volume DEK unwrap.
 
 | Phase | Ships | Gate |
 | --- | --- | --- |
-| 1. Tag sandboxes | `sandboxes.tenant_id`; `x-tenant-id` at ingress with the nil fallback; creates write it, children copy it; a non-nil tenant joins the create idempotency fingerprint. Native creates carry it behind a flag. Nothing reads it. | The native flag turns on only once every executor reads the payload field. |
-| 2. Tag the rest | `tenant_id` on the other owned tables; `tenant_settings`. Callers send the header everywhere. | The nil-tenant count shows who still omits it. |
-| 3. Switch | Settle NULL and nil rows; `NOT NULL` and indexes; reads, scoping, idempotency, quotas, settings and limits move to the tenant; executors run as tenant plus key. | A dry-run unwrap of every DEK and envelope through `tenant_id` comes back clean. |
+| 1. Tag sandboxes | `sandboxes.tenant_id`; `require_tenant` at ingress; creates write it, children copy it. Native creates carry it behind a flag. Nothing reads it. | The native flag turns on only once every executor reads the payload field. |
+| 2. Tag the rest | `tenant_id` on the other owned tables, with the idempotency record's tenant; `tenant_settings`. Callers send the header everywhere. New check constraints are added `NOT VALID` after their writers deploy, then validated. | The Unset count shows who still omits it. |
+| 3. Switch | Settle NULL rows; `NOT NULL` and indexes; reads, scoping, idempotency, quotas, settings and limits move to the tenant; executors run as tenant plus key. Writers keep writing `org_id` and `user_id`. | See below. |
 | 4. Remove | The federated headers, console login, organization and user admin; then the `org_id` and `*_user_id` columns, `organizations`, `users`, `sessions` and the federated tables. | Phase 3 is the rollback floor; the broker accepts workload identity before the grant headers go. |
+
+The switch has four gates:
+
+- **Writers first.** `NOT NULL` is enforced only after every writer sets
+  `tenant_id`, `scripts/bootstrap-templates.sh` included, and the release that
+  does is declared the rollback floor. Phase 3 is not reversible past it.
+- **Children match parents.** Settlement is idempotent and runs parent tables
+  before child tables; a read-only check then compares every child's tenant
+  with its parent's and the settlement re-runs until it finds none, so a
+  fork or snapshot that copied a parent mid-run is caught, as is an
+  interrupted run.
+- **Tenant against organization.** A row whose `tenant_id` differs from the
+  value its `org_id` maps to (a caller sent tenant B under organization A) is
+  reported. Each is reconciled, or accepted by its caller, before the switch;
+  until phase 4 a rollback reads `org_id`, which writers still set, so the row
+  stays visible to its organization.
+- **Keys still open.** The `Decrypt` and DEK dry runs run last, against a
+  frozen set: writers of BYOK sandboxes are paused or the dry run is repeated
+  immediately before the switch, so nothing created after it goes unchecked.
 
 Implement in reviewable steps, one migration PR then one code PR per phase,
 following the migration isolation guard. Until a workload's phase lands it
@@ -235,10 +304,12 @@ until everything it depends on has moved.
 - Which ID do Computer and API platform send for a customer both serve: the
   Perplexity organization UUID, `api_org_id`, or a namespaced UUID derived
   from either?
-- Do Computer users with no organization stay on the nil tenant, or get a
+- Do Computer users with no organization stay Unset, or get a
   per-user tenant (for example a v5 UUID over the user ID) so SPACE can count
   them apart?
 - Do existing wrapped keys keep their legacy organization and user UUIDs for
   associated data, or are they rewrapped under `tenant_id` before the drop?
-- Does the trigger keep its one move off the nil tenant, or is `tenant_id`
+- Does the trigger keep its one move off the nil UUID, or is `tenant_id`
   fixed at insert?
+- Are per-user isolation inside a tenant and the key as a tenant boundary
+  needed later? Both can be added on top of this design.

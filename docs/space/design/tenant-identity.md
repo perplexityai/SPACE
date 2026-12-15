@@ -15,7 +15,7 @@ manager and key broker do not change:
 ```mermaid
 flowchart LR
     caller["Caller"] -- "x-api-key + x-tenant-id" --> ingress["space-api ingress"]
-    ingress -- "header UUID, or nil UUID" --> sandboxes["sandboxes.tenant_id"]
+    ingress -- "Named: the UUID; Unset: nil UUID" --> sandboxes["sandboxes.tenant_id"]
 ```
 
 In the end state every owned row carries the tenant, and the credential
@@ -25,7 +25,7 @@ of today's `COALESCE(upstream_org_id, organizations.id)`:
 ```mermaid
 flowchart LR
     caller["Caller"] -- "x-api-key + x-tenant-id" --> ingress["space-api / data plane ingress"]
-    ingress -- "header UUID, or nil UUID" --> rows["Owned rows<br/>sandboxes, templates, node_groups, ..."]
+    ingress -- "Named: the UUID; Unset: nil UUID" --> rows["Owned rows<br/>sandboxes, templates, node_groups, ..."]
     ingress -- "tenant_id" --> limits["Rate limits and quotas<br/>(keyed by tenant)"]
     rows -- "the sandbox's tenant_id" --> credmgr["Credential manager"]
     credmgr -- "which tenant's key: tenant_id" --> broker["Key broker"]
@@ -35,14 +35,15 @@ flowchart LR
 - The API key says which caller it is. `x-tenant-id` says which tenant the
   request is for. The caller is fully trusted: it authenticates end users and
   assigns requests to tenants, and SPACE runs no tenant checks.
-- A request with no `x-tenant-id` runs as the nil tenant,
-  `00000000-0000-0000-0000-000000000000`.
+- A request with no `x-tenant-id` is `Tenant::Unset`, stored as the nil UUID
+  `00000000-0000-0000-0000-000000000000`. Sending the nil UUID is a 400. The
+  types are in the RFC's "Types" section.
 - `tenant_id uuid` is the owner column on every owned row. There is no
   tenants table and no registry. API keys carry no tenant, and the actor on
   operations and audit records is the API key ID.
 - Child rows (forks, restores, snapshots, archives, releases) take the tenant
   from their parent row. `tenant_id` never changes after insert, except once
-  off the nil tenant.
+  off the nil UUID.
 - Dedicated capacity is a `node_groups` row with that `tenant_id`. BYOK on/off,
   the snapshot base URI and custom quotas are an optional `tenant_settings`
   row keyed by tenant ID; no row means defaults.
@@ -71,20 +72,22 @@ flowchart LR
 
 | Phase | What ships | Reads move? | Reversible |
 | --- | --- | --- | --- |
-| 1. Sandboxes | `tenant_id uuid` on `sandboxes`; `x-tenant-id` accepted at ingress with the nil fallback; sandbox creates write it | No | Yes: drop the column, stop reading the header |
+| 1. Sandboxes | `tenant_id uuid` on `sandboxes`; `require_tenant` at ingress; sandbox creates write it | No | Yes: drop the column, stop reading the header |
 | 2. Other tables | `tenant_id` on `templates`, `node_groups`, child and request tables; `tenant_settings` | No | Yes |
-| 3. Switch | Settle NULL and nil rows, `NOT NULL`, readers and writers use `tenant_id`; broker takes workload identity plus tenant | Yes | Yes, until phase 4 |
+| 3. Switch | Settle NULL rows, `NOT NULL` once every writer sets it, readers use `tenant_id`; writers keep `org_id`; broker takes workload identity plus tenant | Yes | Only to the release that sets `tenant_id` everywhere, declared the rollback floor before `NOT NULL` |
 | 4. Drop | Federated headers, `org_id` columns, then organization, user and federated tables | n/a | Only to an empty schema |
 
-The BYOK key tables move last, after a dry-run unwrap of every data key through
-`tenant_id` comes back clean.
+The BYOK key tables move last, after storage vending, and after a dry run of
+every DEK unwrap and every stored credential's `Decrypt` through `tenant_id`
+comes back clean. The RFC lists the four gates on the switch.
 
 Phase 1 is [#3028](https://github.com/perplexityai/SPACE/pull/3028) (the column
 and its update trigger) and [#3189](https://github.com/perplexityai/SPACE/pull/3189)
-(ingress and writers). Beyond tagging, it folds a non-nil tenant into the
-create idempotency fingerprint and writes the native-create payload tenant
-only behind `SPACE_NATIVE_CREATE_TENANT_ID_ENABLED`, which is turned on once
-every executor reads the field.
+(the `pplx-space-tenant` types, the `require_tenant` layer and the sandbox
+writers). It writes the native-create payload tenant only behind
+`SPACE_NATIVE_CREATE_TENANT_ID_ENABLED`, which is turned on once every
+executor reads the field. It does not touch the idempotency fingerprint; the
+record's tenant arrives with phase 2.
 
 ## How each workload is covered
 
@@ -113,10 +116,11 @@ moved.
 - **Today.** One cluster-wide bucket per endpoint; nothing per customer.
   SPACE#2987, which proposed checking before authentication, is closed.
 - **End state.** A per-tenant bucket keyed by `x-tenant-id`, with limits from
-  `tenant_settings` and a default for tenants with no row. The nil tenant gets
-  its own limit, so untagged traffic cannot starve tagged tenants.
+  `tenant_settings` and a default for tenants with no row. Unset gets
+  its own limit, so traffic without the header cannot starve tagged tenants.
 - **How it moves.** The limiter runs after key authentication, where the
-  tenant is already in the request extensions from phase 1. It needs no
+  tenant is already in the request extensions from phase 1. The cluster-wide
+  buckets (#3025 to #3030) stay in front of authentication. It needs no
   table and no column, so it can ship any time after phase 1; its limits move
   to `tenant_settings` once phase 2 creates it.
 - **Caller's job.** Per-end-user rate limits inside a tenant.
@@ -133,7 +137,7 @@ moved.
 - **How it moves.**
   - Phase 2 adds `tenant_id` to `public_operations`, and the overrides are
     copied into `tenant_settings` keyed by each organization's tenant value.
-  - Phase 3 settles NULL and nil rows, adds an index on live rows by
+  - Phase 3 settles NULL rows, adds an index on live rows by
     `tenant_id` (`CONCURRENTLY`), and switches the count and the advisory
     lock key to the tenant.
   - Until phase 3, quotas stay per organization. A caller that stops sending
@@ -179,9 +183,11 @@ moved.
   rules: NULL is shared, set is dedicated, and `restricted` still requires a
   tenant. Placement matches the group's `tenant_id` against the sandbox's.
 - **How it moves.**
-  - Phase 2 adds the column, with
-    `CHECK ((org_id IS NULL) = (tenant_id IS NULL))` while both exist, and
-    fills it from each dedicated group's organization.
+  - Phase 2 adds the column and fills it from each dedicated group's
+    organization. The writer that sets it deploys first; only then does a
+    migration add `CHECK ((org_id IS NULL) = (tenant_id IS NULL))` as
+    `NOT VALID` and validate it, so an older writer never has an insert
+    refused.
   - Phase 3 switches placement and the admin node group routes to
     `tenant_id`. Placement already reads the sandbox row, which carries
     `tenant_id` from phase 1.
@@ -228,12 +234,16 @@ moved.
 
 ## Risks
 
-- **A tail that never ages out.** Phase 3 settles it explicitly; nothing
-  depends on it shrinking by itself.
+- **A tail that never ages out.** Phase 3 settles NULL rows explicitly;
+  nothing depends on it shrinking by itself. Unset rows are not moved to an
+  organization's tenant: a caller that omits the header still reads them as
+  Unset.
 - **Duplicate tenant values.** `upstream_org_id` is unique only per issuer, so
   two organizations could map to one tenant. Before phase 3 adds any unique
-  index or switches scoping, a read-only query checks
-  `COALESCE(upstream_org_id, id::text)` for duplicates.
+  index or switches scoping, a read-only query first checks that every
+  non-NULL `upstream_org_id` parses as a UUID, then groups by
+  `COALESCE(upstream_org_id::uuid, id)` (the UUID, not the text, since case and
+  spelling differ) and every collision is resolved before backfill.
 - **BYOK.** A wrong `tenant_id` on a sandbox with a customer-managed key makes
   its data unreadable. The caller must send the same UUID the credential
   manager sends the broker today, and phase 3's dry-run unwrap gates the
@@ -245,3 +255,6 @@ moved.
   phase 3 has moved those readers.
 - **Rollback order.** Each phase's down migration drops columns that its code
   writes, so the code is rolled back first.
+- **Tenant differs from organization.** A caller may send tenant B under
+  organization A. Until phase 4 writers keep `org_id`, so a rollback still
+  finds the row; the switch gate reports such rows for reconciliation.
