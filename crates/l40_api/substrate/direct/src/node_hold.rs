@@ -139,19 +139,16 @@ impl DirectSubstrate {
             });
         };
 
-        // If the worker endpoint cannot be reached at all, report `Absent` so
-        // `prepare_node_held_teardown_suspend` classifies the unreachable worker
-        // and settles past the hold cap. Once connected, propagate read errors
-        // and timeouts as retryable `SubstrateError` so a transient RPC stall
-        // never triggers teardown or quarantine.
-        let Ok((_, mut client)) = self
+        // A failed dial reads no worker state, so it's a retryable error, not
+        // `Absent`: a later dial could send `BeginOrJoin` to a VM this read
+        // would have re-adopted. Deleting a dead worker's node drops its
+        // `node_direct` row, and the `Absent` above then settles the row
+        // without a dial; any hold cap on a persistent error is the caller's.
+        // Read errors and timeouts are retryable the same way, so a transient
+        // RPC stall never triggers teardown or quarantine.
+        let (_, mut client) = self
             .worker_client_for_node_with_timeout(&node, DIRECT_SOURCE_RECORD_READ_TIMEOUT)
-            .await
-        else {
-            return Ok(NodeHeldAbsenceVerdict::Absent {
-                terminated_pod_to_clean: None,
-            });
-        };
+            .await?;
 
         let record = match tokio::time::timeout(
             DIRECT_SOURCE_RECORD_READ_TIMEOUT,

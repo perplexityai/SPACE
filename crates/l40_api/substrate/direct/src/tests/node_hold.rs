@@ -604,3 +604,44 @@ async fn verify_re_adopts_live_worker_runtime_and_teardown_settles_non_live_copy
 
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn verify_keeps_an_undialable_live_worker_inconclusive() -> TestResult {
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    // The worker's `node_direct` row is live, but nothing answers there.
+    let node_id = NodeId::new();
+    insert_ready_worker(&fixture.pool, node_id, "http://127.0.0.1:1", "9.0.0").await?;
+    let sandbox_id = SandboxId::new();
+    insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(&fixture.pool)
+    .await?;
+    seed_observed(&fixture.pool, sandbox_id, node_id, "running").await?;
+
+    let candidate = NodeHeldExecutionlessSandbox {
+        sandbox_id,
+        lifecycle: SandboxLifecycle::Started,
+        lifecycle_age: Duration::from_mins(20),
+        holding_node_id: node_id,
+        active_node_id: None,
+        execution_generation: ExecutionGeneration::new(3).ok(),
+        active_k8s_execution: None,
+        direct_route: None,
+    };
+    // No worker state was read, so it isn't `Absent`: a later dial could
+    // otherwise send `BeginOrJoin` to a VM this read would have re-adopted.
+    let verdict = fixture
+        .substrate
+        .verify_node_held_execution_absent(&candidate)
+        .await;
+    assert!(
+        verdict.is_err(),
+        "expected a retryable error, got {verdict:?}"
+    );
+    Ok(())
+}
