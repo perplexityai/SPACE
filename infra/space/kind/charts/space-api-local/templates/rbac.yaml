@@ -142,3 +142,55 @@ subjects:
   - kind: ServiceAccount
     name: {{ .Values.serviceAccount.name }}
     namespace: {{ .Release.Namespace }}
+---
+# The admin API's rate-limit editor (crates/l40_api/request/rate/limits/configmap):
+# it patches the one limits ConfigMap, then rotates the public surface by
+# patching its pod template's restartedAt annotation. `create` cannot be
+# narrowed by name, which is why the chart creates the ConfigMap itself.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Values.requestRateLimits.configMap }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: space-api
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  annotations:
+    # No `data`: an upgrade never reverts what the console wrote, and keep it
+    # on uninstall so a reinstall finds the limits.
+    helm.sh/resource-policy: keep
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-api-rate-limits
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: space-api
+    app.kubernetes.io/instance: {{ .Release.Name }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ .Values.requestRateLimits.configMap | quote }}]
+    verbs: ["get", "patch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["space-api"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-api-rate-limits
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: space-api
+    app.kubernetes.io/instance: {{ .Release.Name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccount.name }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Name }}-api-rate-limits

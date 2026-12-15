@@ -396,6 +396,7 @@ fn admin_openapi_value() -> Value {
     insert_admin_sandbox_action_paths(paths);
     insert_identity_profile_paths(paths);
     insert_audit_event_paths(paths);
+    insert_rate_limit_paths(paths);
     firewall_rules::insert_firewall_rules_paths(paths);
     insert_debug_paths(paths);
     insert_runtime_environment_paths(paths);
@@ -1109,6 +1110,47 @@ fn insert_audit_event_paths(paths: &mut Map<String, Value>) {
                     "200": { "description": "Audit event list" },
                     "400": { "description": "Invalid pagination limit" },
                     "403": { "description": "Caller is not a managing organization admin" }
+                }
+            }
+        }),
+    );
+}
+
+fn insert_rate_limit_paths(paths: &mut Map<String, Value>) {
+    paths.insert(
+        "/rate-limits".to_string(),
+        json!({
+            "get": {
+                "summary": "Read the cluster's request-rate limits",
+                "description": "Requires a managing-organization administrator. limits is the SPACE_API_REQUEST_RATE_LIMITS document the API pods read at startup, null when none is stored (every route gets default_rps); version is what a replace must send back.",
+                "responses": {
+                    "200": { "description": "Stored limits" },
+                    "403": { "description": "Caller is not a managing-organization administrator" },
+                    "404": { "description": "This deployment keeps its limits outside the admin API" }
+                }
+            },
+            "put": {
+                "summary": "Replace the request-rate limits and rotate the API pods",
+                "description": "Requires a managing-organization administrator. Stores limits only if the stored version still equals version (null: nothing stored yet), stamps who saved it and when, then restarts the API Deployments so every replica reads it. A 503 after the store says the limits were saved but a rotation failed; saving again retries it.",
+                "requestBody": {
+                    "required": true,
+                    "content": { "application/json": { "schema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["limits"],
+                        "properties": {
+                            "limits": { "type": "string", "description": "A JSON object from route key to requests per second, plus an optional default" },
+                            "version": { "type": ["string", "null"] }
+                        }
+                    } } }
+                },
+                "responses": {
+                    "200": { "description": "Stored; the API Deployments are rotating" },
+                    "400": { "description": "The limits do not parse" },
+                    "403": { "description": "Caller is not a managing-organization administrator" },
+                    "404": { "description": "This deployment keeps its limits outside the admin API" },
+                    "409": { "description": "The limits changed since version" },
+                    "503": { "description": "Kubernetes refused the store or a rotation" }
                 }
             }
         }),

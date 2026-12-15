@@ -1,0 +1,118 @@
+import { useEffect, useRef, useState } from 'react';
+import { Alert, App, Button, Descriptions, Input, Space, Typography } from 'antd';
+import { ReloadOutlined } from '@ant-design/icons';
+
+import { ApiError, adminApi } from '@/lib/api';
+import { rateLimitsProblem } from '@/lib/rate-limits';
+
+const { Title, Text, Paragraph } = Typography;
+
+// `GET|PUT /admin/api/v1/rate-limits` (routes/admin/rate_limits.rs): the
+// request-rate limits the API pods read from their ConfigMap at startup.
+interface StoredLimits {
+  limits: string | null;
+  version: string | null;
+  updated_by: string | null;
+  updated_at: string | null;
+  default_rps: number;
+}
+
+export default function RateLimitsPage() {
+  const { modal, message } = App.useApp();
+  const [stored, setStored] = useState<StoredLimits | null>(null);
+  const [draft, setDraft] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const request = useRef(0);
+
+  const load = () => {
+    const current = ++request.current;
+    setLoading(true);
+    adminApi
+      .get<StoredLimits>('/v1/rate-limits')
+      .then((body) => {
+        if (current !== request.current) return;
+        setStored(body);
+        setDraft(body.limits ?? '{}');
+        setError(null);
+      })
+      .catch((err: unknown) => {
+        if (current !== request.current) return;
+        setError(err instanceof Error ? err.message : 'Failed to load rate limits');
+      })
+      .finally(() => {
+        if (current === request.current) setLoading(false);
+      });
+  };
+
+  useEffect(load, []);
+
+  const problem = rateLimitsProblem(draft);
+  const unchanged = stored !== null && draft === (stored.limits ?? '{}');
+
+  const save = () => {
+    modal.confirm({
+      title: 'Save rate limits',
+      content: 'This will rotate the API pods. Continue?',
+      okText: 'Save and rotate',
+      onOk: async () => {
+        setSaving(true);
+        try {
+          const body = await adminApi.put<StoredLimits>('/v1/rate-limits', {
+            limits: draft,
+            version: stored?.version ?? null,
+          });
+          setStored(body);
+          setDraft(body.limits ?? '{}');
+          setError(null);
+          message.success('Saved; rotating the API pods');
+        } catch (err: unknown) {
+          if (err instanceof ApiError && err.status === 409) {
+            setError('Someone else saved the limits since you loaded them. Reload, then reapply your change.');
+          } else {
+            setError(err instanceof Error ? err.message : 'Failed to save rate limits');
+          }
+        } finally {
+          setSaving(false);
+        }
+      },
+    });
+  };
+
+  return (
+    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+      <Space style={{ justifyContent: 'space-between', width: '100%' }}>
+        <Title level={3} style={{ margin: 0 }}>Rate limits</Title>
+        <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>Reload</Button>
+      </Space>
+      <Paragraph type="secondary" style={{ margin: 0 }}>
+        Cluster-wide requests per second for each public route, as a JSON object from route key
+        (for example <Text code>POST /v1/sandboxes</Text>) to its limit, plus an optional{' '}
+        <Text code>default</Text> for every other route. Without one, a route gets{' '}
+        {stored?.default_rps ?? 1000}. The API pods read these at startup, so saving rotates them.
+      </Paragraph>
+      {error && <Alert type="error" showIcon message={error} />}
+      {stored && (
+        <Descriptions size="small" column={2}>
+          <Descriptions.Item label="Last saved by">{stored.updated_by ?? 'never saved here'}</Descriptions.Item>
+          <Descriptions.Item label="Saved at">{stored.updated_at ?? '-'}</Descriptions.Item>
+        </Descriptions>
+      )}
+      <Input.TextArea
+        value={draft}
+        onChange={(event) => setDraft(event.target.value)}
+        autoSize={{ minRows: 8, maxRows: 24 }}
+        spellCheck={false}
+        style={{ fontFamily: 'monospace' }}
+        disabled={stored === null}
+        status={problem ? 'error' : undefined}
+        aria-label="Rate limits JSON"
+      />
+      {problem && <Text type="danger">{problem}</Text>}
+      <Button type="primary" onClick={save} loading={saving} disabled={stored === null || unchanged || problem !== null}>
+        Save
+      </Button>
+    </Space>
+  );
+}
