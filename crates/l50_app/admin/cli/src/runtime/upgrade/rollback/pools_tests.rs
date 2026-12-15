@@ -303,23 +303,31 @@ async fn sync_and_refresh_saved_warm_pools_detects_drift_and_namespace_mismatch(
             assert_eq!(entries[0].outcome, Applied);
             assert!(upserted.contains(&"seed".parse().unwrap()));
 
-            // Drift live pool and refresh: queues Pass 2 upsert when namespace still matches.
+            // Drift live pool and refresh: queues Pass 2 upsert, whose PUT response catches namespace mismatch.
             pools.lock().await[0]["target_ready_slots"] = json!(9);
             let tpls = BTreeSet::from(["seed".parse().unwrap()]);
             cli.refresh_saved_warm_pools(&mut entries, &tpls, &mut warnings)
                 .await
                 .unwrap();
             assert!(entries[0].upsert.is_some());
+            let upserted2 = cli
+                .sync_saved_warm_pools(&mut entries, &mut warnings)
+                .await
+                .unwrap();
+            assert_eq!(entries[0].outcome, Blocked);
+            assert!(!upserted2.contains(&"seed".parse().unwrap()));
+            assert_eq!(*put_count.lock().await, 2);
 
-            // If a fresh read shows another namespace, refresh blocks BEFORE issuing a PUT.
-            entries[0].upsert = None;
+            // If a fresh read already shows another namespace, refresh blocks BEFORE issuing a PUT.
+            entries[0].outcome = Applied;
+            warnings.clear();
             pools.lock().await[0]["namespace"] = json!("other-ns");
             cli.refresh_saved_warm_pools(&mut entries, &tpls, &mut warnings)
                 .await
                 .unwrap();
             assert!(entries[0].upsert.is_none());
             assert_eq!(entries[0].outcome, Blocked);
-            assert_eq!(*put_count.lock().await, 1);
+            assert_eq!(*put_count.lock().await, 2);
             assert!(
                 warnings
                     .iter()
