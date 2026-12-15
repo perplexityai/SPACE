@@ -963,6 +963,8 @@ impl KubernetesSubstrate {
                 && !row.records_stopped_runtime_upgrade
                 && row.state != ActiveExecutionState::RecoveryFailed
         });
+        #[cfg(test)]
+        crate::wait_ready::tests::pre_probe_deferral::note_live_execution_snapshot(sandbox_id);
         Ok(live_row.map(|r| {
             let allows = crate::store::sandbox_allows_fenced_node_placement(&r.lifecycle);
             let uid = r.pod_uid.as_ref().map(|u| u.as_str().to_owned());

@@ -94,7 +94,7 @@ pub(super) struct PostIpProxyState {
     pub(super) candidate: Option<(PodIp, PodIpSource)>,
     live_published: Option<(Option<PodIp>, Option<u64>)>,
     placed_node: Option<String>,
-    tracked_uid: Option<String>,
+    pub(super) tracked_uid: Option<String>,
     known_updated_at: Option<time::OffsetDateTime>,
     allows_placement: bool,
     deferred_metadata: Option<super::DeferredPodMetadata>,
@@ -755,8 +755,7 @@ impl KubernetesSubstrate {
         if !term_due
             && (state.verified_terminal_or_absent || !if degraded { deg_due } else { unseen_due })
         {
-            if state.verified_terminal_or_absent
-                && target.pod_uid.is_some()
+            if target.pod_uid.is_some()
                 && state
                     .next_ownership_recheck_at
                     .is_some_and(|due| now >= due)

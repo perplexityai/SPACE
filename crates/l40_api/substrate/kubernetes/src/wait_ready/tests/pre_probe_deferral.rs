@@ -588,17 +588,34 @@ async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
     Ok(())
 }
 
+type SnapCounts = std::sync::Mutex<std::collections::HashMap<SandboxId, Arc<AtomicUsize>>>;
+static SNAP_COUNTS: std::sync::OnceLock<SnapCounts> = std::sync::OnceLock::new();
+
+pub(crate) fn note_live_execution_snapshot(id: SandboxId) {
+    let m = SNAP_COUNTS.get_or_init(Default::default).lock().unwrap();
+    if let Some(c) = m.get(&id) {
+        c.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn watch_snapshots(id: SandboxId) -> Arc<AtomicUsize> {
+    let mut m = SNAP_COUNTS.get_or_init(Default::default).lock().unwrap();
+    m.entry(id).or_default().clone()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReplacementOrder {
     DbFirst,
     EventFirst,
     CachedTerminal,
+    RecoveringCachedTerminal,
 }
 
 #[rstest::rstest]
 #[case::db_first(ReplacementOrder::DbFirst)]
 #[case::event_first(ReplacementOrder::EventFirst)]
 #[case::cached_terminal(ReplacementOrder::CachedTerminal)]
+#[case::recovering_cached_terminal(ReplacementOrder::RecoveringCachedTerminal)]
 #[tokio::test(flavor = "current_thread")]
 async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
     #[case] order: ReplacementOrder,
@@ -644,11 +661,14 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
             .await?;
             apply_pod(&w_pre, &tx_pre, pre_pod, rep_pre);
         }
-        ReplacementOrder::EventFirst | ReplacementOrder::CachedTerminal => {
+        _ => {
+            let snap_pre = watch_snapshots(sbx_pre);
             apply_pod(&w_pre, &tx_pre, pre_pod, rep_pre);
-            tokio::select! {
-                res = &mut fut => panic!("pre-IP exited while old UID owned row: {res:?}"),
-                () = tokio::time::sleep(Duration::from_millis(40)) => {}
+            while snap_pre.load(Ordering::SeqCst) == 0 {
+                tokio::select! {
+                    res = &mut fut => panic!("pre-IP exited while old UID owned row: {res:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {}
+                }
             }
             sqlx::query(sql!(
                 "UPDATE sandbox_k8s_executions SET pod_uid = 'new-pre' WHERE sandbox_id = $1"
@@ -689,7 +709,8 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
         Some("10.0.13.3"),
     );
     let reflector_post = match order {
-        ReplacementOrder::CachedTerminal => sandbox_pod(
+        ReplacementOrder::DbFirst | ReplacementOrder::EventFirst => rep_post.clone(),
+        _ => sandbox_pod(
             post_pod,
             "orig-post",
             sbx_post,
@@ -697,7 +718,6 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
             "Failed",
             Some("127.0.0.1"),
         ),
-        ReplacementOrder::DbFirst | ReplacementOrder::EventFirst => rep_post.clone(),
     };
     let post_gets = Arc::new(AtomicUsize::new(0));
     let (c_post, _) = scripted_kube_client({
@@ -750,17 +770,30 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
             .await?;
             apply_pod(&w_post, &tx_post, post_pod, reflector_post);
         }
-        ReplacementOrder::EventFirst | ReplacementOrder::CachedTerminal => {
+        _ => {
+            if order == ReplacementOrder::RecoveringCachedTerminal {
+                sqlx::query(sql!(
+                    "UPDATE sandbox_k8s_executions SET state = 'recovering' WHERE sandbox_id = $1"
+                ))
+                .bind(sbx_post)
+                .execute(&db.pool)
+                .await?;
+            }
+            let snap_post = watch_snapshots(sbx_post);
             apply_pod(&w_post, &tx_post, post_pod, reflector_post);
-            while post_gets.load(Ordering::SeqCst) == 0 {
+            while post_gets.load(Ordering::SeqCst) == 0 || snap_post.load(Ordering::SeqCst) == 0 {
                 tokio::select! {
-                    res = &mut post_fut => panic!("post-IP exited before verification GET: {res:?}"),
+                    res = &mut post_fut => panic!("post-IP exited before first ownership check: {res:?}"),
                     () = tokio::time::sleep(Duration::from_millis(5)) => {}
                 }
             }
-            tokio::select! {
-                res = &mut post_fut => panic!("post-IP exited while old UID owned row: {res:?}"),
-                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            if order == ReplacementOrder::RecoveringCachedTerminal {
+                let st = sub_post
+                    .store
+                    .active_execution_status(sbx_post)
+                    .await?
+                    .map(|r| r.state);
+                assert_eq!(st, Some(ActiveExecutionState::Recovering));
             }
             sqlx::query(sql!(
                 "UPDATE sandbox_k8s_executions SET pod_uid = 'new-post' WHERE sandbox_id = $1"
@@ -791,12 +824,8 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
     Ok(())
 }
 
-/// Covers both recovery deferral paths in `reresolve_post_ip_proxy_candidate`:
-/// 1. `same_ip_published_upgrade`: `NodeReported -> Published` at the same IP
-///    with a current fence enters the early `Recovering` branch.
-/// 2. `retry_after_fence_mismatch`: already `Published` at the same IP with an
-///    untracked UID and stale fence skips the early branch, hits a fence
-///    mismatch on `persist_at`, and defers on the retry `Recovering` guard.
+/// Covers early (`NodeReported -> Published`) and retry-after-fence-mismatch
+/// `Recovering` deferral paths in `reresolve_post_ip_proxy_candidate`.
 #[rstest::rstest]
 #[case::same_ip_published_upgrade(PodIpSource::NodeReported, true, false)]
 #[case::retry_after_fence_mismatch(PodIpSource::Published, false, true)]
@@ -840,7 +869,7 @@ async fn proxy_reresolve_retry_defers_metadata_when_row_enters_recovering(
     let ip = PodIp::parse(ip_s)?;
     let target = PodProxyWaitTarget {
         pod_name,
-        pod_uid: track_uid.then_some(uid),
+        pod_uid: Some(uid),
         generation: 1,
     };
     let handoff = PreIpHandoff::default();
@@ -851,6 +880,9 @@ async fn proxy_reresolve_retry_defers_metadata_when_row_enters_recovering(
         false,
     ));
     let mut state = PostIpProxyState::new(&sub, &target, (ip, initial_source), &handoff);
+    if !track_uid {
+        state.tracked_uid = None;
+    }
     let now = Instant::now();
     sub.reresolve_post_ip_proxy_candidate(
         sbx,

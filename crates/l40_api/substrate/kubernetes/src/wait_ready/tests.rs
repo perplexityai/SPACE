@@ -1,5 +1,5 @@
 mod fallback_and_proxy;
-mod pre_probe_deferral;
+pub(crate) mod pre_probe_deferral;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
