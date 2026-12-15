@@ -95,6 +95,8 @@ pub(super) struct PostIpProxyState {
     live_published: Option<(Option<PodIp>, Option<u64>)>,
     placed_node: Option<String>,
     pub(super) tracked_uid: Option<String>,
+    pub(super) recorded_wake_ip: bool,
+    pub(super) recorded_wake_running: bool,
     known_updated_at: Option<time::OffsetDateTime>,
     allows_placement: bool,
     deferred_metadata: Option<super::DeferredPodMetadata>,
@@ -483,12 +485,17 @@ impl KubernetesSubstrate {
         }
         let Some(pub_ip) = pub_ip else {
             if self.pod_reflector_watch_healthy()
-                && state
-                    .candidate
-                    .is_some_and(|(_, s)| s == PodIpSource::Published)
+                && let Some((ip, PodIpSource::Published)) = state.candidate
             {
-                state.candidate = None;
                 state.deferred_metadata = None;
+                if state.recorded_wake_running
+                    && target.pod_uid.is_some()
+                    && pod.uid() == target.pod_uid
+                {
+                    state.candidate = Some((ip, PodIpSource::NodeReported));
+                } else {
+                    state.candidate = None;
+                }
             }
             return Ok(state.clear_pending_reconfirm());
         };
@@ -690,6 +697,7 @@ impl KubernetesSubstrate {
                     .is_none_or(|(_, lrv)| lrv.zip(pod_rv(&pod)).is_some_and(|(l, c)| c >= l));
                 if self.pod_reflector_watch_healthy()
                     && fresh
+                    && !state.recorded_wake_ip
                     && target.pod_uid.is_some()
                     && let Some(msg) = unbound_unschedulable_message(&pod)
                 {
