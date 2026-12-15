@@ -829,6 +829,9 @@ pub struct SandboxActivationObservation {
     /// The sandbox has an active Kubernetes execution, whatever its
     /// activation attempt.
     pub execution_active: bool,
+    /// The node drain has marked the sandbox for an evacuation restore,
+    /// which its cohort reconciler resumes.
+    pub evacuation_restore_pending: bool,
     /// Whole seconds since the lifecycle or the placement last changed,
     /// whichever is later, by the database clock.
     pub settled_secs: i64,
@@ -837,8 +840,8 @@ pub struct SandboxActivationObservation {
 /// Observe the org's sandbox's lifecycle, policy and pending activation, the
 /// sandbox also named by its operation `target_id`, with the signs of life of
 /// whatever would bring it up: its restore lease, its active execution and
-/// that execution's activation attempt, and how long its lifecycle and
-/// placement have stood still. One statement, so an activation that finishes
+/// that execution's activation attempt, its evacuation restore marker, and
+/// how long its lifecycle and placement have stood still. One statement, so an activation that finishes
 /// meanwhile is seen with the lifecycle it left behind, never as an old
 /// lifecycle with no activation coming. `None` when the org has no such
 /// sandbox. Observation only: it never claims the work.
@@ -874,6 +877,7 @@ pub async fn activation_observation(
                      WHERE e.sandbox_id = s.id
                        AND e.active
                 ) AS execution_active,
+                s.evacuation_restore_target IS NOT NULL AS evacuation_restore_pending,
                 FLOOR(EXTRACT(EPOCH FROM (
                     NOW() - GREATEST(s.lifecycle_changed_at, s.placement_changed_at)
                 )))::BIGINT AS settled_secs

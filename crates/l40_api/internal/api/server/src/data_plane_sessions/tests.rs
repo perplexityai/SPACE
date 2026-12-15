@@ -515,6 +515,9 @@ enum StuckRestore {
     /// execution, its restore's lease lapsed an hour ago and nothing has
     /// moved for ten minutes.
     LeaseLapsedAndSettled,
+    /// As [`Self::LeaseLapsedAndSettled`], but the node drain marked it
+    /// for an evacuation restore its cohort reconciler can resume.
+    EvacuationMarkedLeaseLapsedAndSettled,
     /// As [`Self::LeaseLapsedAndSettled`], but its execution is still
     /// active, so the lifecycle sweeper may probe it and converge the
     /// restore.
@@ -531,7 +534,7 @@ enum StuckRestore {
 }
 
 impl StuckRestore {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Fresh,
         Self::NoSourceUnderLiveLease,
         Self::LeaseLapsedAndSettled,
@@ -539,6 +542,7 @@ impl StuckRestore {
         Self::LeaseLapsedAndSettledWakesOnAccess,
         Self::NoSourceWithQueuedRestore,
         Self::LiveExecutionLeaseLapsedAndSettled,
+        Self::EvacuationMarkedLeaseLapsedAndSettled,
     ];
 
     fn expected(self) -> RouteWait {
@@ -546,7 +550,8 @@ impl StuckRestore {
             Self::Fresh
             | Self::LiveLeaseSettled
             | Self::NoSourceWithQueuedRestore
-            | Self::LiveExecutionLeaseLapsedAndSettled => RouteWait::Coming,
+            | Self::LiveExecutionLeaseLapsedAndSettled
+            | Self::EvacuationMarkedLeaseLapsedAndSettled => RouteWait::Coming,
             Self::NoSourceUnderLiveLease => {
                 RouteWait::Stalled(SandboxLifecycle::Restoring, RouteStall::Unrestorable)
             }
@@ -569,6 +574,7 @@ impl StuckRestore {
                 | Self::LeaseLapsedAndSettledWakesOnAccess
                 | Self::NoSourceWithQueuedRestore
                 | Self::LiveExecutionLeaseLapsedAndSettled
+                | Self::EvacuationMarkedLeaseLapsedAndSettled
         )
     }
 
@@ -590,6 +596,7 @@ impl StuckRestore {
                 | Self::LiveLeaseSettled
                 | Self::LeaseLapsedAndSettledWakesOnAccess
                 | Self::LiveExecutionLeaseLapsedAndSettled
+                | Self::EvacuationMarkedLeaseLapsedAndSettled
         ) {
             crate::tests::insert_active_execution(pool, sandbox_id, "10.80.0.49", 1).await?;
         }
@@ -606,13 +613,25 @@ impl StuckRestore {
         rest_sandbox(pool, sandbox_id, SandboxLifecycle::Restoring, operation).await?;
         if matches!(
             self,
-            Self::LeaseLapsedAndSettled | Self::LeaseLapsedAndSettledWakesOnAccess
+            Self::LeaseLapsedAndSettled
+                | Self::LeaseLapsedAndSettledWakesOnAccess
+                | Self::EvacuationMarkedLeaseLapsedAndSettled
         ) {
             use sandbox_store::k8s_executions::{materialize, pod_less_giveup};
             materialize::record_node_name(pool, sandbox_id, "synthetic-node-a").await?;
             let mut tx = pool.begin().await?;
             pod_less_giveup::retire_active_executions(&mut *tx, sandbox_id).await?;
             tx.commit().await?;
+        }
+        if matches!(self, Self::EvacuationMarkedLeaseLapsedAndSettled) {
+            // Stands in for an evacuation restore claim the node drain made
+            // and was interrupted before it created an execution.
+            sqlx::query(pplx_space_sql_locator::sql!(
+                "UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = $1"
+            ))
+            .bind(sandbox_id)
+            .execute(pool)
+            .await?;
         }
         let ten_minutes = Duration::from_secs(600);
         match self {
@@ -622,7 +641,8 @@ impl StuckRestore {
             }
             Self::LeaseLapsedAndSettled
             | Self::LeaseLapsedAndSettledWakesOnAccess
-            | Self::LiveExecutionLeaseLapsedAndSettled => {
+            | Self::LiveExecutionLeaseLapsedAndSettled
+            | Self::EvacuationMarkedLeaseLapsedAndSettled => {
                 aged::settled_with_lease_lapsed_an_hour_ago(pool, sandbox_id, ten_minutes).await?;
             }
             Self::LiveLeaseSettled => {
@@ -924,32 +944,75 @@ impl crate::ingress_activation::IngressActivation for NoWakeOwner {
 /// one of them keeps the route waiting.
 #[test]
 fn any_sign_of_life_keeps_a_route_waiting() {
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Signs {
+        restore_lease: bool,
+        attempt: bool,
+        pending: bool,
+        execution: bool,
+        evacuation: bool,
+    }
     let stalled = i64::try_from(ROUTE_STALL_AFTER.as_secs()).unwrap();
     let observation =
-        |restore: bool, attempt: bool, pending: bool, execution: bool, settled: i64| {
-            pplx_space_sandbox_store::SandboxActivationObservation {
-                lifecycle: SandboxLifecycle::Starting.as_str().to_string(),
-                activation_pending: pending,
-                auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
-                restore_owner_active: restore,
-                activation_attempt_active: attempt,
-                execution_active: execution,
-                settled_secs: settled,
-            }
+        |signs: Signs, settled: i64| pplx_space_sandbox_store::SandboxActivationObservation {
+            lifecycle: SandboxLifecycle::Starting.as_str().to_string(),
+            activation_pending: signs.pending,
+            auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            restore_owner_active: signs.restore_lease,
+            activation_attempt_active: signs.attempt,
+            execution_active: signs.execution,
+            evacuation_restore_pending: signs.evacuation,
+            settled_secs: settled,
         };
-    for (restore, attempt, pending, execution, settled, expected) in [
-        (false, false, false, false, stalled, true),
-        (false, false, false, false, stalled - 1, false),
-        (true, false, false, false, stalled, false),
-        (false, true, false, false, stalled, false),
-        (false, false, true, false, stalled, false),
-        (false, false, false, true, stalled, false),
+    let none = Signs::default();
+    for (signs, settled, expected) in [
+        (none, stalled, true),
+        (none, stalled - 1, false),
+        (
+            Signs {
+                restore_lease: true,
+                ..none
+            },
+            stalled,
+            false,
+        ),
+        (
+            Signs {
+                attempt: true,
+                ..none
+            },
+            stalled,
+            false,
+        ),
+        (
+            Signs {
+                pending: true,
+                ..none
+            },
+            stalled,
+            false,
+        ),
+        (
+            Signs {
+                execution: true,
+                ..none
+            },
+            stalled,
+            false,
+        ),
+        (
+            Signs {
+                evacuation: true,
+                ..none
+            },
+            stalled,
+            false,
+        ),
     ] {
         assert_eq!(
-            lifecycle_stalled(&observation(restore, attempt, pending, execution, settled)),
+            lifecycle_stalled(&observation(signs, settled)),
             expected,
-            "restore lease {restore}, attempt {attempt}, pending {pending}, \
-             execution {execution}, settled {settled}s"
+            "{signs:?}, settled {settled}s"
         );
     }
 }

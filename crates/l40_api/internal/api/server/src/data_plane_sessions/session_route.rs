@@ -272,8 +272,8 @@ pub(crate) async fn resolve_session_route(
 
 /// How long the lifecycle and the placement of a sandbox heading to running
 /// with no node may stand still, with no restore lease or activation attempt
-/// held, no start, resume, restore or wake queued or running for it and no
-/// active execution, before a session route stops waiting for it. A restore
+/// held, no start, resume, restore or wake queued or running for it, no
+/// active execution and no evacuation restore marked, before a session route stops waiting for it. A restore
 /// or an activation that is still working holds its lease or attempt, so
 /// this only outlasts the seconds between one owner letting go and the next
 /// taking over.
@@ -307,8 +307,9 @@ pub(super) enum RouteStall {
     Unrestorable,
     /// Its lifecycle and placement have stood still for
     /// [`ROUTE_STALL_AFTER`] with nothing holding its restore lease or an
-    /// activation attempt, no activation queued or running for it, and no
-    /// active execution the lifecycle sweeper could still converge.
+    /// activation attempt, no activation queued or running for it, no
+    /// active execution the lifecycle sweeper could still converge, and no
+    /// evacuation restore the node drain could still resume.
     Lifecycle,
     /// It is restoring from a usable source and has stalled as
     /// [`Self::Lifecycle`], but its policy wakes it on access, so an
@@ -441,7 +442,8 @@ pub(super) async fn route_wait(db: &Db, org_id: OrgId, sandbox_id: SandboxId) ->
 /// Nothing that would bring the sandbox up has shown a sign of life for
 /// [`ROUTE_STALL_AFTER`]: no restore lease or activation attempt is held, no
 /// activation is queued or running, no execution is active for the sweeper
-/// to probe and converge, and neither its lifecycle nor its placement has
+/// to probe and converge, the node drain has not marked it for an
+/// evacuation restore, and neither its lifecycle nor its placement has
 /// moved.
 pub(super) fn lifecycle_stalled(
     observed: &pplx_space_sandbox_store::SandboxActivationObservation,
@@ -451,6 +453,7 @@ pub(super) fn lifecycle_stalled(
         && !observed.activation_attempt_active
         && !observed.activation_pending
         && !observed.execution_active
+        && !observed.evacuation_restore_pending
         && observed.settled_secs >= after
 }
 
