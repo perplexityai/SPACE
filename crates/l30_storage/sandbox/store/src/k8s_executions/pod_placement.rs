@@ -89,6 +89,12 @@ pub async fn record_confirmed_pod_ip(
                    (state = 'created' AND pod_ip IS NULL)
                    OR (state = 'running' AND pod_ip = $1::INET)
                )
+               AND EXISTS (
+                   SELECT 1
+                   FROM sandboxes s
+                   WHERE s.id = sandbox_k8s_executions.sandbox_id
+                     AND s.lifecycle NOT IN ('suspended', 'deleting', 'quarantined', 'failed')
+               )
              RETURNING 1"
     ))
     .bind(pod_ip)
