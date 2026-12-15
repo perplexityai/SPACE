@@ -744,25 +744,29 @@ async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receip
 
         let untouched = if kind == Tpl { ids[2] } else { ids[0] };
 
-        // 0. Rolling Retry("") alone (no receipt, no Release) must leave started=FALSE so
-        // pausing and resuming into Canary leases an untouched subject first.
-        let l0 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
-        assert!(finish_item(pool, &l0[0], &ItemOutcome::Retry(ItemError::new(""))).await?);
-        pause_campaign(&db, cid, &PhaseChange::default()).await?;
-        resume_campaign(&db, cid, &PhaseChange::default(), false).await?;
-        let got0 = lease_items(&db, cid, LEASE, 3).await?;
-        assert_eq!(got0.len(), 1);
-        assert_eq!(
-            got0[0].subject_id, untouched,
-            "{kind:?}: empty rolling retry must not pin canary"
-        );
-        reset_all(pool, cid).await?;
-        sqlx::query(sql!(
-            "UPDATE runtime_upgrade_campaigns SET phase = 'rolling' WHERE id = $1"
-        ))
-        .bind(cid)
-        .execute(pool)
-        .await?;
+        // 0. Rolling Retry("") alone, and Retry("timeout") -> Retry(""), must leave started=FALSE
+        // so pausing and resuming into Canary leases an untouched subject first.
+        for errs in [&[""][..], &["timeout", ""][..]] {
+            for &err in errs {
+                let l = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+                assert!(finish_item(pool, &l[0], &ItemOutcome::Retry(ItemError::new(err))).await?);
+            }
+            pause_campaign(&db, cid, &PhaseChange::default()).await?;
+            resume_campaign(&db, cid, &PhaseChange::default(), false).await?;
+            let got0 = lease_items(&db, cid, LEASE, 3).await?;
+            assert_eq!(got0.len(), 1);
+            assert_eq!(
+                got0[0].subject_id, untouched,
+                "{kind:?}: rolling retry sequence {errs:?} must not pin canary"
+            );
+            reset_all(pool, cid).await?;
+            sqlx::query(sql!(
+                "UPDATE runtime_upgrade_campaigns SET phase = 'rolling' WHERE id = $1"
+            ))
+            .bind(cid)
+            .execute(pool)
+            .await?;
+        }
 
         // 1. Stale started=TRUE with last_error=NULL (left by an older writer) -> Release("busy")
         // writes UNSTARTED_PREFIX and must clear started=FALSE so Canary leases an untouched subject first.

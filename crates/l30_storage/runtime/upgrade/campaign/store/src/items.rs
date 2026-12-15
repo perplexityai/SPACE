@@ -909,17 +909,24 @@ pub async fn finish_item_phase(
                      FALSE
                  )
                  WHEN $8 > 0 AND attempts > $8 AND (last_error IS NULL OR starts_with(last_error, $12)) THEN FALSE
+                 WHEN $18 THEN COALESCE(
+                     $6 IS NOT NULL
+                     OR (last_error IS NOT NULL AND (
+                         last_error = $9
+                         OR starts_with(last_error, $10)
+                         OR starts_with(last_error, $12)
+                         OR last_error = ANY($21)
+                         OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with(last_error, p))
+                     ))
+                     OR EXISTS (
+                         SELECT 1 FROM runtime_upgrade_campaigns c
+                         WHERE c.id = $1 AND (c.phase = $19 OR (c.phase = $20 AND NOT EXISTS (
+                             SELECT 1 FROM runtime_upgrade_items d WHERE d.campaign_id = $1 AND d.phase = $15)))),
+                     FALSE
+                 )
                  ELSE COALESCE(
                      started
                      OR $27
-                     OR ($18 AND (
-                         $6 IS NOT NULL
-                         OR (last_error IS NOT NULL AND starts_with(last_error, $12))
-                         OR EXISTS (
-                             SELECT 1 FROM runtime_upgrade_campaigns c
-                             WHERE c.id = $1 AND (c.phase = $19 OR (c.phase = $20 AND NOT EXISTS (
-                                 SELECT 1 FROM runtime_upgrade_items d WHERE d.campaign_id = $1 AND d.phase = $15))))
-                     ))
                      OR ($16 AND last_error IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10))
                          AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14))
                      OR ($11 IS NOT NULL AND last_error IS NOT NULL
