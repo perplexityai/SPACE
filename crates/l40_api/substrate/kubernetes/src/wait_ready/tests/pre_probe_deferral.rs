@@ -91,6 +91,7 @@ enum PublishedOwnershipCase {
     Retired,
     SuccessorGeneration,
     Suspended,
+    Deleting,
     DifferentPodIp,
     ClearedPodIp,
     PinnedUidMismatch,
@@ -101,6 +102,7 @@ enum PublishedOwnershipCase {
 #[case::retired(PublishedOwnershipCase::Retired, false)]
 #[case::successor_generation(PublishedOwnershipCase::SuccessorGeneration, false)]
 #[case::suspended(PublishedOwnershipCase::Suspended, false)]
+#[case::deleting(PublishedOwnershipCase::Deleting, false)]
 #[case::different_pod_ip(PublishedOwnershipCase::DifferentPodIp, false)]
 #[case::cleared_pod_ip(PublishedOwnershipCase::ClearedPodIp, false)]
 #[case::pinned_uid_mismatch(PublishedOwnershipCase::PinnedUidMismatch, false)]
@@ -152,6 +154,10 @@ async fn record_confirmed_published_rechecks_active_ownership(
         }
         PublishedOwnershipCase::Suspended => {
             pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle(&db.pool, sbx, "suspended")
+                .await?;
+        }
+        PublishedOwnershipCase::Deleting => {
+            pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle(&db.pool, sbx, "deleting")
                 .await?;
         }
         PublishedOwnershipCase::DifferentPodIp => {
@@ -655,9 +661,6 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
         "pre-IP (event_first={event_first}) burned budget: {:?}",
         t0.elapsed()
     );
-    if event_first {
-        return Ok(());
-    }
 
     let orig = sandbox_pod(
         post_pod,
@@ -675,9 +678,14 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
         "Running",
         Some("10.0.13.3"),
     );
+    let post_gets = Arc::new(AtomicUsize::new(0));
     let (c_post, _) = scripted_kube_client({
         let p = rep_post.clone();
-        move |_| pod_reply(&p)
+        let gets = Arc::clone(&post_gets);
+        move |_| {
+            gets.fetch_add(1, Ordering::SeqCst);
+            pod_reply(&p)
+        }
     });
     let (mut sub_post, w_post, tx_post) = build_reflector_substrate(db.pool.clone(), c_post, None);
     sub_post.k8s.create_data_plane_ready_timeout = Duration::from_secs(5);
@@ -709,13 +717,27 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
             () = tokio::time::sleep(Duration::from_millis(5)) => {}
         }
     }
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET pod_uid = 'new-post' WHERE sandbox_id = $1"
-    ))
-    .bind(sbx_post)
-    .execute(&db.pool)
-    .await?;
-    apply_pod(&w_post, &tx_post, post_pod, rep_post);
+    if event_first {
+        apply_pod(&w_post, &tx_post, post_pod, rep_post);
+        tokio::select! {
+            res = &mut post_fut => panic!("post-IP exited while old UID owned row: {res:?}"),
+            () = tokio::time::sleep(Duration::from_millis(80)) => {}
+        }
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions SET pod_uid = 'new-post' WHERE sandbox_id = $1"
+        ))
+        .bind(sbx_post)
+        .execute(&db.pool)
+        .await?;
+    } else {
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions SET pod_uid = 'new-post' WHERE sandbox_id = $1"
+        ))
+        .bind(sbx_post)
+        .execute(&db.pool)
+        .await?;
+        apply_pod(&w_post, &tx_post, post_pod, rep_post);
+    }
     let err = post_fut.await.expect_err("post-IP must fail once replaced");
     assert!(matches!(
         err,
@@ -726,8 +748,13 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
     ));
     assert!(
         t1.elapsed() < Duration::from_secs(1),
-        "post-IP burned budget: {:?}",
+        "post-IP (event_first={event_first}) burned budget: {:?}",
         t1.elapsed()
+    );
+    assert!(
+        post_gets.load(Ordering::SeqCst) <= 1,
+        "post-IP ownership recheck must not repeat kube GETs past initial terminal verification, got {}",
+        post_gets.load(Ordering::SeqCst)
     );
     Ok(())
 }
@@ -907,5 +934,47 @@ async fn unpinned_probe_rejects_conflicting_worker_pod_uid_and_allows_omitted_ui
         assert_eq!(row.pod_uid, None);
         assert_eq!(row.pod_ip, None);
     }
+    Ok(())
+}
+
+/// Wake must probe an already-populated `pod_ip` rather than returning early
+/// unprobed: if the proxy at the stored IP never answers, wake times out with
+/// `ProxyUnreachable`.
+#[tokio::test(flavor = "current_thread")]
+async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable()
+-> Result<(), BoxError> {
+    let db = pg_test_db().await?;
+    let sbx = SandboxId::new();
+    let (pod_name, uid, ip_s) = ("space-sbx-wake-pop-g1", "wake-pop-uid", "127.0.0.1");
+    insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
+    insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, uid, Some(ip_s), true).await?;
+
+    let pod = sandbox_pod(pod_name, uid, sbx, 1, "Running", Some(ip_s));
+    let (client, _) = scripted_kube_client({
+        let p = pod.clone();
+        move |_| pod_reply(&p)
+    });
+    let (mut sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    sub.k8s.sandbox_proxy_port = 1;
+    apply_pod(&writer, &tx, pod_name, pod);
+
+    let err = sub
+        .ensure_active_execution_pod_proxy_reachable(
+            SandboxApiMetricIdentity::ecw("resume"),
+            sbx,
+            Instant::now() + Duration::from_millis(200),
+        )
+        .await
+        .expect_err("wake must not succeed when populated pod_ip proxy is unreachable");
+    assert!(
+        matches!(
+            err,
+            SubstrateError::Timeout {
+                phase: Some(WaitReadyTimeoutPhase::ProxyUnreachable),
+                ..
+            }
+        ),
+        "expected ProxyUnreachable timeout on unreachable populated pod_ip, got {err:?}"
+    );
     Ok(())
 }

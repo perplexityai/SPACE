@@ -1056,10 +1056,29 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     let mut del_p = running_pod("new-uid-4", "10.0.8.12", Some("50"));
     del_p.spec.get_or_insert_with(Default::default).node_name = Some("worker-del".into());
     feed_pod(del_p);
-    let sd = step_post!();
+    sub.reresolve_post_ip_proxy_candidate(sbx, &target, far, Instant::now(), &mut post)
+        .await?;
+    assert_eq!(post.candidate, pub_ip("10.0.8.12"));
+    assert!(
+        !sub.record_confirmed(
+            sbx,
+            ip("10.0.8.12"),
+            PodIpSource::Published,
+            &target,
+            &mut post
+        )
+        .await?
+    );
+    assert!(post.is_execution_retired());
     let del_r = store.active_execution_status(sbx).await?.unwrap();
-    assert_eq!(sd.0, pub_ip("10.0.8.12"));
     assert_eq!(del_r.k8s_node_name.as_deref(), Some("node-a"));
+    // Fresh state to exercise terminal-pod verification after the deleting rejection retired `post`.
+    post = proxy_reresolve::PostIpProxyState::new(
+        &sub,
+        &target,
+        (ip("10.0.8.12"), PodIpSource::Published),
+        &PreIpHandoff::default(),
+    );
     let mut term_p = running_pod("new-uid-4", "10.0.8.12", Some("55"));
     let ts_now = k8s_openapi::jiff::Timestamp::now();
     term_p.metadata.deletion_timestamp =
@@ -1067,6 +1086,9 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     feed_pod(term_p);
     let st_t = step_post!();
     assert_eq!((st_t.0, st_t.1), (None, 7));
+    store
+        .persist_pod_metadata(sbx, 1, Some("new-uid-4"), Some("10.0.8.12"), None)
+        .await?;
     let (mut snap, mut skip) = (sub.live_execution_snapshot(sbx, 1).await?, None);
     store
         .persist_pod_metadata(sbx, 1, Some("new-uid-4"), Some("10.0.8.13"), None)
