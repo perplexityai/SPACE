@@ -467,15 +467,79 @@ pub(super) enum GatewayClose {
     Recheck,
 }
 
+/// The ref to ask a gateway to fetch so that it pulls the refused policy: the
+/// refused ref itself, or, when the gateway already holds that ref, a ref no
+/// policy has, since a Ready gateway skips a refresh for the ref it holds.
+fn refetch_ref(
+    refused: &pplx_space_net_common::EffectiveNetworkPolicyRef,
+    installed: &str,
+) -> pplx_space_net_common::EffectiveNetworkPolicyRef {
+    if installed
+        .parse::<pplx_space_net_common::EffectiveNetworkPolicyRef>()
+        .is_ok_and(|installed| &installed == refused)
+    {
+        pplx_space_net_common::EffectiveNetworkPolicyRef::no_identity()
+    } else {
+        refused.clone()
+    }
+}
+
+/// Whether a close decided for gateway process `decided_pid` and the refused
+/// policy still applies: the same process, and the sandbox's current refused
+/// policy (`None` once it has no forward rules) is that one.
+fn close_still_applies(
+    decided_pid: Option<u32>,
+    current_pid: Option<u32>,
+    refused: &pplx_space_net_common::EffectiveNetworkPolicyRef,
+    current: Option<&pplx_space_net_common::EffectiveNetworkPolicyRef>,
+) -> bool {
+    decided_pid == current_pid && current == Some(refused)
+}
+
+impl SandboxManagerService {
+    /// Close `sandbox`'s gateway for the refused policy from the reconciler,
+    /// under the sandbox's wake lock and only if nothing changed since the
+    /// decision, so a policy change that lands meanwhile isn't undone. A busy
+    /// lock or a change means a later pass decides again.
+    pub(super) async fn close_unenforceable_gateway(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+        refused: &pplx_space_net_common::EffectiveNetworkPolicyRef,
+    ) -> GatewayClose {
+        let wake_lock = self.auto_lifecycle.wake_lock(&sandbox.id);
+        let Ok(_guard) = wake_lock.try_lock() else {
+            return GatewayClose::Recheck;
+        };
+        let Ok(current) = self.lookup_sandbox(&sandbox.id) else {
+            return GatewayClose::Recheck;
+        };
+        let current_refused = match self.effective_network_policy(&current).await {
+            Ok(effective) if effective.policy.has_egress_forward_rules() => {
+                super::network_policy::effective_network_policy_ref(&current, &effective).ok()
+            }
+            _ => None,
+        };
+        if !close_still_applies(
+            sandbox.netgtw_pid,
+            current.netgtw_pid,
+            refused,
+            current_refused.as_ref(),
+        ) {
+            return GatewayClose::Recheck;
+        }
+        close_gateway_without_forward_rules(&current.id, current.netgtw_pid, refused).await
+    }
+}
+
 /// Have a sandbox's gateway that still enforces an older policy fetch the
-/// refused one, named by `refused_policy_ref`: a Ready gateway re-fetches only
-/// for a ref it doesn't hold. Host-control refuses it forward rules it doesn't
-/// enforce, so it clears its policy and the sandbox's traffic stays closed
-/// until a gateway that enforces them takes over.
+/// refused one, by [`refetch_ref`]. Host-control refuses it forward rules it
+/// doesn't enforce, so it clears its policy and the sandbox's traffic stays
+/// closed until a gateway that enforces them takes over. A gateway already
+/// refused is left alone. The caller holds the sandbox's wake lock.
 pub(super) async fn close_gateway_without_forward_rules(
     sandbox_id: &str,
     pid: Option<u32>,
-    refused_policy_ref: String,
+    refused: &pplx_space_net_common::EffectiveNetworkPolicyRef,
 ) -> GatewayClose {
     use pplx_space_net_gateway_client::proto::{NetworkPolicyErrorKind, NetworkState};
     let Ok(id) = sandbox_id.parse::<SandboxId>() else {
@@ -499,7 +563,8 @@ pub(super) async fn close_gateway_without_forward_rules(
         let reply = client
             .refresh_network_policy(
                 pplx_space_net_gateway_client::proto::RefreshNetworkPolicyRequest {
-                    expected_policy_ref: refused_policy_ref,
+                    expected_policy_ref: refetch_ref(refused, &stats.installed_policy_ref)
+                        .to_string(),
                     reason: "reconcile".to_owned(),
                 },
             )

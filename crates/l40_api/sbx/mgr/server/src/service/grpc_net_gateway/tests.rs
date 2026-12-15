@@ -132,3 +132,49 @@ async fn a_handover_that_is_not_taken_stops_and_relaunches_the_gateway() {
         );
     }
 }
+
+fn policy_ref(hash_digit: char) -> pplx_space_net_common::EffectiveNetworkPolicyRef {
+    pplx_space_net_common::EffectiveNetworkPolicyRef::cluster(
+        pplx_space_net_common::EffectiveNetworkPolicyRefScope::Sandbox,
+        "sandbox-1",
+        7,
+        hash_digit.to_string().repeat(64),
+    )
+    .unwrap()
+}
+
+/// A Ready gateway skips a refresh for the ref it already holds, so a gateway
+/// still holding the refused policy is asked for a ref no policy has, which
+/// makes it pull; any other gateway is asked for the refused policy itself.
+#[test]
+fn a_gateway_holding_the_refused_policy_is_asked_for_a_ref_it_cannot_hold() {
+    let refused = policy_ref('a');
+    assert!(refetch_ref(&refused, &refused.to_string()).is_no_identity());
+    assert_eq!(refetch_ref(&refused, &policy_ref('b').to_string()), refused);
+    assert_eq!(refetch_ref(&refused, "unparseable"), refused);
+}
+
+/// The reconciler closes a gateway only while nothing changed since it
+/// decided: the same gateway process, and the same refused policy.
+#[test]
+fn a_stale_close_is_abandoned() {
+    let refused = policy_ref('a');
+    assert!(close_still_applies(
+        Some(9),
+        Some(9),
+        &refused,
+        Some(&refused)
+    ));
+    assert!(
+        !close_still_applies(Some(9), Some(10), &refused, Some(&refused)),
+        "gateway replaced"
+    );
+    assert!(
+        !close_still_applies(Some(9), Some(9), &refused, Some(&policy_ref('b'))),
+        "policy changed"
+    );
+    assert!(
+        !close_still_applies(Some(9), Some(9), &refused, None),
+        "policy no longer refused"
+    );
+}

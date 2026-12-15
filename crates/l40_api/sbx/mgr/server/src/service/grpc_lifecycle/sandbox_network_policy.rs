@@ -258,7 +258,7 @@ impl SandboxManagerService {
                 let close = crate::service::grpc_net_gateway::close_gateway_without_forward_rules(
                     &sandbox.id,
                     sandbox.netgtw_pid,
-                    refused_ref.to_string(),
+                    &refused_ref,
                 );
                 let closed = match budget.remaining() {
                     Some(remaining) => tokio::time::timeout(remaining, close)

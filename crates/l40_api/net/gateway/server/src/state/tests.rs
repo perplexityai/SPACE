@@ -1014,3 +1014,47 @@ async fn a_refused_pull_for_a_new_ref_closes_a_ready_gateway() {
         NetworkPolicyErrorKind::LoaderError
     );
 }
+
+/// Older gateways behave the same: a Ready gateway asked to refresh for the
+/// ref it holds doesn't pull, while a ref no policy has makes it pull, and a
+/// refused pull clears its policy. Sandbox Manager relies on both to close a
+/// gateway that holds a policy it can't enforce.
+#[tokio::test]
+async fn a_ready_gateway_pulls_for_a_ref_it_cannot_hold() {
+    let state = GatewayNetworkState::pending_policy();
+    let installed_ref = test_policy_ref();
+    state
+        .refresh(
+            immediate_success_loader(installed_ref.clone()),
+            None,
+            NetworkStateReason::Startup,
+        )
+        .await;
+    let refused: PolicyLoader = Arc::new(|| {
+        Box::pin(async {
+            Err(HydrateNetworkStateError::GetNetworkPolicy {
+                sandbox_id: pplx_space_sandbox_model::SandboxId::new(),
+                source: tonic::Status::failed_precondition("refused"),
+            })
+        })
+    });
+
+    let same = state
+        .refresh(
+            refused.clone(),
+            Some(installed_ref),
+            NetworkStateReason::ControlRefresh,
+        )
+        .await;
+    assert_eq!(same.mode, NetworkState::Ready, "the same ref doesn't pull");
+
+    let snapshot = state
+        .refresh(
+            refused,
+            Some(EffectiveNetworkPolicyRef::no_identity()),
+            NetworkStateReason::ControlRefresh,
+        )
+        .await;
+    assert_eq!(snapshot.mode, NetworkState::PolicyError);
+    assert!(snapshot.policy.is_none());
+}
