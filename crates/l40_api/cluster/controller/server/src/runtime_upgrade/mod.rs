@@ -872,7 +872,7 @@ impl Reconciler {
                     node_id = %blocked.node_id,
                     last_error = ?blocked.last_error,
                     reason = blocked.reason,
-                    "runtime_upgrade: pausing canary campaign because its pinned subject is blocked on an unreachable worker"
+                    "runtime_upgrade: pausing canary campaign because its pinned subject is blocked on an unready worker"
                 );
                 report.paused.push(campaign.id);
                 true

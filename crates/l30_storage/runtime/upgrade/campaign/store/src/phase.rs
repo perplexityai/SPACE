@@ -218,7 +218,7 @@ pub async fn pause_if_canary_blocked(
             subject_id,
             node_id,
             last_error,
-            reason: "pinned canary subject blocked on unreachable worker past recovery deadline",
+            reason: "pinned canary subject blocked on unready worker past recovery deadline",
         }))
     }
     .await;

@@ -1064,7 +1064,7 @@ async fn expired_canary_on_unreachable_worker_pauses_after_recovery_deadline() -
             blocked.last_error.as_deref(),
             Some("the lease expired before an outcome was recorded")
         );
-        assert!(!blocked.reason.is_empty());
+        assert!(blocked.reason.contains("unready worker"));
 
         let phase: String = sqlx::query_scalar(sql!(
             "SELECT phase FROM runtime_upgrade_campaigns WHERE id = $1"
