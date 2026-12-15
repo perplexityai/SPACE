@@ -97,6 +97,11 @@ struct BlockMock {
     cordons: Vec<String>,
     cluster_calls: usize,
     dir_at_state_on_confirm: Option<std::path::PathBuf>,
+    put_if_matches: Vec<Option<String>>,
+    inspect_journal_on_retry_cluster: Option<std::path::PathBuf>,
+    seen_retry_journal: Option<String>,
+    promote_e0_to_allowed_on_412: bool,
+    campaigns_page2_404: bool,
 }
 fn block_router(state: SharedMock) -> Router {
     Router::new()
@@ -109,6 +114,12 @@ fn block_router(state: SharedMock) -> Router {
                 let _ = std::fs::create_dir(&path);
             }
             let cid = g.cluster_id;
+            if !cid.is_empty()
+                && cid != CLUSTER_A
+                && let Some(path) = g.inspect_journal_on_retry_cluster.take()
+            {
+                g.seen_retry_journal = std::fs::read_to_string(&path).ok();
+            }
             Json(json!({"id": if cid.is_empty() { CLUSTER_A } else { cid }, "name": "alpha"}))
         }))
         .route("/admin/api/v1/runtime-environments", get(|State(m): State<SharedMock>| async move {
@@ -116,14 +127,16 @@ fn block_router(state: SharedMock) -> Router {
             let def = g.default_env.unwrap_or(E1);
             Json(json!({"generation": g.generation, "default_environment_ref": def, "legacy_unbound_allowed": false, "environments": [{"environment_ref": E0, "state": g.e0_state, "is_default": false}, {"environment_ref": def, "state": "allowed", "is_default": true}]}))
         }))
-        .route("/admin/api/v1/runtime-environments/{env}/state", put(|State(m): State<SharedMock>, Path(env): Path<String>| async move {
+        .route("/admin/api/v1/runtime-environments/{env}/state", put(|State(m): State<SharedMock>, Path(env): Path<String>, headers: axum::http::HeaderMap| async move {
             let mut g = m.lock().await; g.puts += 1;
+            g.put_if_matches.push(headers.get("if-match").and_then(|v| v.to_str().ok()).map(str::to_string));
             if std::mem::take(&mut g.fail_412) {
                 g.generation += 1;
+                if std::mem::take(&mut g.promote_e0_to_allowed_on_412) { g.e0_state = "allowed"; }
                 if std::mem::take(&mut g.switch_cluster_on_412) { g.cluster_id = "01900000-0000-7000-8000-00000000c1b0"; g.e0_state = "allowed"; }
                 return err_resp(StatusCode::PRECONDITION_FAILED, "stale");
             }
-            if std::mem::take(&mut g.fail_409_strand) { return (StatusCode::CONFLICT, Json(json!({"error": "pass strand: true", "at_risk": {}}))).into_response(); }
+            if std::mem::take(&mut g.fail_409_strand) { return (StatusCode::CONFLICT, Json(json!({"error": format!("unfinished template campaign {CAMPAIGN_1}; pass strand: true"), "at_risk": {}}))).into_response(); }
             if g.fail_500 == Some(env.as_str()) { return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "ack lost"); }
             (g.e0_state, g.generation) = ("blocked", g.generation + 1);
             let ng = g.generation;
@@ -138,8 +151,15 @@ fn block_router(state: SharedMock) -> Router {
         }))
         .route("/admin/api/v1/runtime-upgrade-campaigns", get(|State(m): State<SharedMock>, Query(q): Query<BTreeMap<String, String>>| async move {
             assert_eq!(q.get("unfinished").map(String::as_str), Some("true"));
-            let c = if m.lock().await.e0_sbx > 0 { json!([{"id": CAMPAIGN_1, "kind": "templates", "from_environment_ref": E0}]) } else { json!([]) };
-            Json(json!({"campaigns": c, "next_after": null}))
+            let g = m.lock().await;
+            if g.campaigns_page2_404 {
+                if q.contains_key("after") {
+                    return err_resp(StatusCode::NOT_FOUND, "cursor gone");
+                }
+                return Json(json!({"campaigns": [{"id": CAMPAIGN_1, "kind": "templates", "from_environment_ref": E0}], "next_after": CAMPAIGN_1})).into_response();
+            }
+            let c = if g.e0_sbx > 0 { json!([{"id": CAMPAIGN_1, "kind": "templates", "from_environment_ref": E0}]) } else { json!([]) };
+            Json(json!({"campaigns": c, "next_after": null})).into_response()
         }))
         .route("/admin/api/v1/nodes", get(|State(m): State<SharedMock>| async move {
             let rows: Vec<Value> = m.lock().await.nodes.iter().map(MockNode::inv).collect();
@@ -303,13 +323,22 @@ async fn block_strand_capture_reconcile_cordon_and_failure_guards() {
         assert!(has_fail(&s500, "write outcome unconfirmed") && !s500["nodes"]["lagging_nodes"].as_array().unwrap().is_empty() && mock.lock().await.cordons.is_empty());
         { let mut g = mock.lock().await; (g.fail_500, g.nodes[0].applied_gen, g.nodes[0].current, g.fail_412, g.switch_cluster_on_412) = (None, 4, true, true, true); }
         assert!(matches!(run_blk(&sf, &base).await.unwrap_err(), CliError::Decode(ref m) if m.contains("cluster identity changed")));
-        { let mut g = mock.lock().await; (g.cluster_id, g.e0_state, g.generation, g.fail_412, g.switch_cluster_on_412) = (CLUSTER_A, "deprecated", 4, true, true); }
+        { let mut g = mock.lock().await; (g.cluster_id, g.e0_state, g.generation, g.fail_412, g.switch_cluster_on_412, g.inspect_journal_on_retry_cluster, g.seen_retry_journal) = (CLUSTER_A, "deprecated", 4, true, true, Some(std::path::PathBuf::from(&sf)), None); }
         std::fs::remove_file(&sf).unwrap();
         assert!(matches!(run_blk(&sf, &base).await.unwrap_err(), CliError::Decode(ref m) if m.contains("cluster identity changed")));
+        let pre_cleanup: Value = serde_json::from_str(mock.lock().await.seen_retry_journal.as_deref().expect("journal readable on retry")).unwrap();
+        assert_eq!(pre_cleanup["baseline_policy"]["generation"], 4);
+        assert_eq!(pre_cleanup["baseline_policy"]["environments"].as_array().unwrap().iter().find(|e| e["environment_ref"] == E0).unwrap()["state"], "deprecated");
         assert!(!std::path::Path::new(&sf).exists());
-        { let mut g = mock.lock().await; (g.cluster_id, g.e0_state, g.generation, g.fail_412) = (CLUSTER_A, "allowed", 6, true); }
+        { let mut g = mock.lock().await; (g.cluster_id, g.e0_state, g.generation, g.fail_412, g.promote_e0_to_allowed_on_412) = (CLUSTER_A, "deprecated", 6, true, true); g.put_if_matches.clear(); }
         assert!(run_blk(&sf, &format!("--target {E1} --strand --wait-timeout 500ms --poll-interval 10ms --reason cve")).await.unwrap().contains("CONTAINED") && mock.lock().await.reconcile_calls >= 1);
-        assert!(std::fs::read_to_string(&sf).unwrap().contains("\"allowed\""));
+        assert_eq!(mock.lock().await.put_if_matches, vec![Some("6".into()), Some("7".into())]);
+        let refreshed: Value = serde_json::from_str(&std::fs::read_to_string(&sf).unwrap()).unwrap();
+        assert_eq!(refreshed["baseline_policy"]["generation"], 7);
+        assert_eq!(refreshed["baseline_policy"]["environments"].as_array().unwrap().iter().find(|e| e["environment_ref"] == E0).unwrap()["state"], "allowed");
+        { let mut g = mock.lock().await; g.campaigns_page2_404 = true; }
+        assert!(matches!(run_blk(&sf, &format!("--dry-run {base}")).await.unwrap_err(), CliError::Api { status: 404, .. }));
+        mock.lock().await.campaigns_page2_404 = false;
         { let mut g = mock.lock().await; g.e0_state = "deprecated"; g.fail_nodes_once = true; }
         let se = gate_blk(&sf, &base).await.0;
         assert!(se["live_policy_available"] == false && se["policy_generation"].is_null() && se["default_environment_ref"].is_null());
@@ -346,7 +375,7 @@ async fn block_strand_capture_reconcile_cordon_and_failure_guards() {
         { let mut g = mock.lock().await; (g.reallow, g.e0_state, g.e0_sbx, g.fail_409_strand) = (false, "deprecated", 0, true); }
         let sf2 = dir_path.join("state strand.json").to_string_lossy().into_owned();
         let s409: Value = serde_json::from_str(&run_blk(&sf2, "--wait-timeout 0s --reason r --report-only --json").await.unwrap()).unwrap();
-        assert!(s409["environments"][0]["outcome"] == "requires_strand" && !std::path::Path::new(&sf2).exists());
+        assert!(s409["environments"][0]["outcome"] == "requires_strand" && s409["environments"][0]["error"].as_str().unwrap().contains(CAMPAIGN_1) && !std::path::Path::new(&sf2).exists());
         { let mut g = mock.lock().await; (g.e0_state, g.fail_500) = ("deprecated", Some(E2)); g.cordons.clear(); g.nodes[0].cordoned = Some(false); }
         let u500 = gate_blk(&sf, &format!("--environment {E2} --cordon-lagging {base}")).await.0;
         assert!(u500["environments"][1]["outcome"] == "failed" && u500["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("observed live policy")) && !has_fail(&u500, "another policy write") && mock.lock().await.cordons.iter().any(|id| id == WORKER_A));

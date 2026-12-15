@@ -513,14 +513,27 @@ impl AdminClient {
                 ],
             )
         };
-        match self
-            .fetch_pages::<UnfinishedCampaignPage>(url_for, None, true, "campaign list")
+        let first = match self
+            .fetch_pages::<UnfinishedCampaignPage>(&url_for, None, false, "campaign list")
             .await
         {
-            Ok(pages) => Ok(pages.into_iter().flat_map(|(_, p)| p.campaigns).collect()),
-            Err(CliError::Api { status: 404, .. }) => Ok(Vec::new()),
-            Err(err) => Err(err),
+            Ok(pages) => pages,
+            Err(CliError::Api { status: 404, .. }) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let mut campaigns = Vec::new();
+        let mut next_after = None;
+        for (_, page) in first {
+            next_after = page.next_after;
+            campaigns.extend(page.campaigns);
         }
+        if let Some(after) = next_after {
+            let rest = self
+                .fetch_pages::<UnfinishedCampaignPage>(&url_for, Some(after), true, "campaign list")
+                .await?;
+            campaigns.extend(rest.into_iter().flat_map(|(_, p)| p.campaigns));
+        }
+        Ok(campaigns)
     }
     #[allow(
         clippy::too_many_arguments,
@@ -565,13 +578,18 @@ impl AdminClient {
                 first_write = false;
             }
             match res {
-                Ok((_, prev_state, BlockEnvironmentOutcome::RequiresStrand)) => {
+                Ok((_, prev_state, BlockEnvironmentOutcome::RequiresStrand, detail)) => {
                     plan.previous_state = prev_state;
                     plan.requires_strand = true;
                     plan.outcome = BlockEnvironmentOutcome::RequiresStrand;
-                    let msg = format!(
-                        "blocking {env} requires --strand after concurrent cluster activity"
-                    );
+                    let msg = match detail {
+                        Some(detail) => format!(
+                            "blocking {env} requires --strand after concurrent cluster activity: {detail}"
+                        ),
+                        None => format!(
+                            "blocking {env} requires --strand after concurrent cluster activity"
+                        ),
+                    };
                     plan.error = Some(msg.clone());
                     failures.push(msg);
                     mark_remaining_unattempted(
@@ -581,7 +599,7 @@ impl AdminClient {
                     );
                     break;
                 }
-                Ok((generation, prev_state, outcome)) => {
+                Ok((generation, prev_state, outcome, _)) => {
                     latest_gen = generation;
                     plan.previous_state = prev_state;
                     plan.applied_generation = Some(generation);
@@ -635,7 +653,15 @@ impl AdminClient {
         mut refresh_baseline: Option<&mut BaselineHandle<'_>>,
         put_sent: &mut bool,
         put_attempted: &mut bool,
-    ) -> Result<(u64, Option<PolicyEnvironmentState>, BlockEnvironmentOutcome), CliError> {
+    ) -> Result<
+        (
+            u64,
+            Option<PolicyEnvironmentState>,
+            BlockEnvironmentOutcome,
+            Option<String>,
+        ),
+        CliError,
+    > {
         for attempt in 0..=MAX_STALE_POLICY_RETRIES {
             let current = match (attempt, seeded_policy) {
                 (0, Some(p)) => p.clone(),
@@ -665,6 +691,7 @@ impl AdminClient {
                     current.generation,
                     prev_state,
                     BlockEnvironmentOutcome::AlreadyBlocked,
+                    None,
                 ));
             }
             if attempt > 0 && !send_strand {
@@ -689,6 +716,7 @@ impl AdminClient {
                             current.generation,
                             prev_state,
                             BlockEnvironmentOutcome::RequiresStrand,
+                            None,
                         ));
                     }
                 }
@@ -712,11 +740,11 @@ impl AdminClient {
                     } else {
                         BlockEnvironmentOutcome::BlockedCleanly
                     };
-                    return Ok((generation, prev_state, outcome));
+                    return Ok((generation, prev_state, outcome, None));
                 }
                 Err(CliError::Api { status: 412, .. }) if attempt < MAX_STALE_POLICY_RETRIES => {}
                 Err(CliError::Api { status: 409, body })
-                    if !send_strand && is_strand_refusal(&body) =>
+                    if !send_strand && strand_refusal_detail(&body).is_some() =>
                 {
                     if allow_strand && attempt < MAX_STALE_POLICY_RETRIES {
                         send_strand = true;
@@ -725,6 +753,7 @@ impl AdminClient {
                             current.generation,
                             prev_state,
                             BlockEnvironmentOutcome::RequiresStrand,
+                            strand_refusal_detail(&body),
                         ));
                     } else {
                         return Err(CliError::Api { status: 409, body });
@@ -953,16 +982,25 @@ fn is_blocked(policy: &UpgradePolicy, env: EnvironmentReference) -> bool {
         .entry(env)
         .is_some_and(|e| e.state == PolicyEnvironmentState::Blocked)
 }
-fn is_strand_refusal(body: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .is_some_and(|v| {
-            v.get("at_risk").is_some()
-                || v.get("error")
-                    .and_then(|e| e.as_str())
-                    .is_some_and(|msg| msg.contains("strand: true"))
-        })
-        || body.contains("strand: true")
+fn strand_refusal_detail(body: &str) -> Option<String> {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        let is_strand = v.get("at_risk").is_some()
+            || v.get("error")
+                .and_then(|e| e.as_str())
+                .is_some_and(|msg| msg.contains("strand: true"));
+        if is_strand {
+            let detail = v
+                .get("error")
+                .and_then(|e| e.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| body.trim());
+            return Some(detail.to_string());
+        }
+        return None;
+    }
+    body.contains("strand: true")
+        .then(|| body.trim().to_string())
 }
 fn mark_remaining_unattempted<'a>(
     remaining: impl IntoIterator<Item = &'a mut BlockEnvironmentPlan>,
