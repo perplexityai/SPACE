@@ -152,15 +152,19 @@ checked here.
 
 `runtime upgrade build` submits an idempotent `seed` or `code-runtime` build
 bound to `--environment`, records its pending receipt in the selected state
-file, and binds the completed release ID once the job finishes. Use
-`--settle-pending` to resume and bind an interrupted build receipt (verifying
-cluster identity before polling if the post-submit check did not complete).
-`--clear-pending --force` clears all pending records in the selected state
-file, does not record releases for discarded jobs, and should only be used
-after verifying that no build is running. Settle or clear all pending builds
-before downgrading `space-admin-cli` to an earlier binary: active pending
-records fail closed on older CLIs so an older `state --reset` cannot delete
-unsettled receipts.
+file, and binds the completed release ID once the job finishes. `--settle-pending`
+is strictly read-only and requires a recorded `job_id` (verifying cluster
+identity before polling if the post-submit check did not complete); it cannot
+recover a release if the server accepted the `POST` before the CLI exited
+without saving that `job_id`. To recover a key-only receipt with no `job_id`,
+rerun `runtime upgrade build` with the exact original build arguments to replay
+the saved `Idempotency-Key`. Before running `--clear-pending --force`, inspect
+build history (`/templates/{name}/builds`) and published releases as well as
+active builds: `--clear-pending --force` clears all pending records in the
+selected state file and does not record releases for discarded jobs. Settle or
+clear all pending builds before downgrading `space-admin-cli` to an earlier
+binary: active pending records fail closed on older CLIs so an older `state
+--reset` cannot delete unsettled receipts.
 
 `firewall` reads the cluster's firewall rules and runs their rollouts through
 `/admin/api/v1/firewall-rules` and `/admin/api/v1/firewall-rollouts`. `rules

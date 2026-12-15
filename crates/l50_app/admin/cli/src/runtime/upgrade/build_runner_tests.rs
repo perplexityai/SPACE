@@ -152,6 +152,7 @@ struct MockApi {
     on_job_done: BTreeMap<String, Value>,
     hang_once: bool,
     cluster_q: Vec<Resp>,
+    on_cluster_fail_job: Option<(usize, PathBuf, Uuid)>,
     list_404: bool,
     post_q: Vec<Resp>,
     posts: Vec<(String, String, Value)>,
@@ -167,6 +168,29 @@ async fn mock_router(State(st): MSt, mth: Method, uri: Uri, hdr: HeaderMap, body
     }
     if mth == Method::GET && p == "/admin/api/v1/cluster" {
         let mut m = st.lock().unwrap();
+        if let Some((skip, sf, key)) = m.on_cluster_fail_job.take() {
+            if skip > 0 {
+                m.on_cluster_fail_job = Some((skip - 1, sf, key));
+            } else {
+                let cl: super::state::ClusterIdentity = serde_json::from_str(
+                    r#"{"id":"01941234-5678-7abc-8def-0123456789ab","name":"synthetic-cluster"}"#,
+                )
+                .unwrap();
+                let st_writer = UpgradeStateStore::new(Some(&sf), cl, false).unwrap();
+                st_writer
+                    .update(|s| {
+                        if let Some(row) = s
+                            .pending_builds
+                            .iter_mut()
+                            .find(|e| e.idempotency_key == key)
+                        {
+                            row.terminal_state = Some(TemplateBuildJobState::Failed);
+                            row.error = Some("concurrent failure".into());
+                        }
+                    })
+                    .unwrap();
+            }
+        }
         if !m.cluster_q.is_empty() {
             return m.cluster_q.remove(0);
         }
@@ -331,13 +355,25 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
     for cmd in [
         set_cmd.clone(),
         format!("{set_cmd} --dry-run"),
-        bcmd.clone(),
-        format!("{bcmd} --dry-run"),
         clr_js.clone(),
         format!("{clr_cmd} --dry-run"),
     ] {
-        assert!(err_s(c, cmd).await.contains("no recorded job_id"));
+        let msg = err_s(c, cmd).await;
+        assert!(msg.contains("no recorded job_id") && msg.contains("runtime upgrade build"));
     }
+    assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
+    let dry_resume = rj(c, format!("{bcmd} --dry-run --json")).await;
+    assert!(dry_resume["dry_run"] == true && dry_resume["resumed_existing"] == true);
+    assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
+    assert!(
+        err_s(
+            c,
+            format!("build code-runtime --environment {E1} --state-file {sf}")
+        )
+        .await
+        .contains("refusing build")
+    );
+    assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
     let dry_clr = rj(c, format!("{clr_cmd} --force --dry-run --json")).await;
     assert_eq!(dry_clr["unverified_pending_builds"], 1);
     assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
@@ -613,7 +649,8 @@ async fn submission_timeout_unverified_receipt_and_concurrent_settlement() {
         StatusCode::ACCEPTED,
         format!(r#"{{"job_id":"{J_ONE}","template_name":"seed"}}"#),
     );
-    api.post_q.extend([acc_one.clone(), acc_one]);
+    api.post_q
+        .extend([acc_one.clone(), acc_one.clone(), acc_one]);
 
     let (mock, dir) = (Arc::new(Mutex::new(api)), tempfile::tempdir().unwrap());
     let app = Router::new().fallback(mock_router).with_state(mock.clone());
@@ -720,6 +757,54 @@ async fn submission_timeout_unverified_receipt_and_concurrent_settlement() {
             .to_string();
         assert!(err.contains("concurrently removed"));
         assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
+
+        // 5. Key-only receipt (job_id: None): --settle-pending stays read-only (0 POSTs) and
+        //    points to rerunning build; rerunning build with matching args replays the exact
+        //    saved Idempotency-Key, adopts the replayed 202 job_id, and settles the build.
+        let key_only = seed_drill_job();
+        let saved_key = key_only.idempotency_key;
+        upd(&store, |s| {
+            s.pending_builds.clear();
+            s.upsert_pending_build(key_only);
+        });
+        let posts_before_replay = mock.lock().unwrap().posts.len();
+        let settle_err = err_s(
+            &c,
+            format!("build --settle-pending --poll-interval 20ms --state-file {sf}"),
+        )
+        .await;
+        assert!(settle_err.contains("runtime upgrade build"));
+        assert_eq!(mock.lock().unwrap().posts.len(), posts_before_replay);
+        let replayed = rj(&c, format!("{bcmd} --json")).await;
+        assert_eq!(replayed["resumed_existing"], true);
+        assert_eq!(replayed["job_id"], J_ONE);
+        assert_eq!(replayed["release_id"], R_NEW);
+        {
+            let m = mock.lock().unwrap();
+            assert_eq!(m.posts.len(), posts_before_replay + 1);
+            assert_eq!(m.posts[posts_before_replay].1, saved_key.to_string());
+        }
+        assert!(ld(&store).pending_builds.is_empty());
+
+        // 6. Updating cluster_verified under lock mutates only that field and preserves any
+        //    concurrently saved terminal_state and error.
+        let mut unverified_row = seed_drill_job();
+        let ukey = unverified_row.idempotency_key;
+        unverified_row.job_id = Some(J_FAIL.parse().unwrap());
+        unverified_row.cluster_verified = false;
+        upd(&store, |s| s.upsert_pending_build(unverified_row));
+        mock.lock().unwrap().on_cluster_fail_job = Some((1, sp.clone(), ukey));
+        // Poll on J_FAIL returns 404 (not in statuses), exiting right after cluster_verified update.
+        let _ = run_cli(
+            &c,
+            format!("build --settle-pending --poll-interval 20ms --state-file {sf}"),
+        )
+        .await
+        .unwrap_err();
+        let row = &ld(&store).pending_builds[0];
+        assert!(row.cluster_verified);
+        assert_eq!(row.terminal_state, Some(TemplateBuildJobState::Failed));
+        assert_eq!(row.error.as_deref(), Some("concurrent failure"));
     })
     .await;
 }

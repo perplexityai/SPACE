@@ -380,8 +380,8 @@ async fn poll_until_terminal(
 
 fn missing_job_id_error(job: &PendingBuildJob) -> CliError {
     CliError::Argument(format!(
-        "pending build {} has no recorded job_id; verify no {} build is running and re-run with --clear-pending --force",
-        job.idempotency_key, job.template_name
+        "pending build {} has no recorded job_id; rerun `runtime upgrade build {}` with the original arguments to replay its idempotency key, or inspect /templates/{}/builds and /template-releases before --clear-pending --force",
+        job.idempotency_key, job.template_name, job.template_name
     ))
 }
 
@@ -515,12 +515,12 @@ async fn drive_to_completion(
                 job.cluster_verified = true;
                 let lock = ctx.store.lock_for_capture()?;
                 if let Some(mut state) = ctx.store.load_with_lock(lock.as_ref())?
-                    && state
+                    && let Some(existing) = state
                         .pending_builds
-                        .iter()
-                        .any(|e| e.idempotency_key == key && e.job_id == Some(existing_id))
+                        .iter_mut()
+                        .find(|e| e.idempotency_key == key && e.job_id == Some(existing_id))
                 {
-                    state.upsert_pending_build(job.clone());
+                    existing.cluster_verified = true;
                     ctx.store.save(&state, lock.as_ref())?;
                 }
             }
@@ -878,16 +878,17 @@ async fn run_build(
         .iter()
         .find(|e| e.matches_active(&job))
         .cloned();
-    if !pending_jobs.is_empty() && matched_existing.is_none() {
+    if !pending_jobs.is_empty()
+        && (matched_existing.is_none()
+            || (matched_existing
+                .as_ref()
+                .is_some_and(|m| m.job_id.is_none())
+                && pending_jobs.len() > 1))
+    {
         return Err(CliError::Argument(format!(
             "refusing build: {} pending (settle or clear first)",
             pending_jobs.len()
         )));
-    }
-    if let Some(matched) = &matched_existing
-        && matched.job_id.is_none()
-    {
-        return Err(missing_job_id_error(matched));
     }
     if ctx.dry_run {
         if matched_existing.is_none() {
@@ -904,28 +905,51 @@ async fn run_build(
             json_output,
         );
     }
-    if !pending_jobs.is_empty() {
+    if let Some(matched) = matched_existing {
+        if matched.job_id.is_none() {
+            let lock = ctx.store.lock_for_capture()?;
+            let mut active_job = ctx
+                .store
+                .load_with_lock(lock.as_ref())?
+                .and_then(|s| {
+                    s.pending_builds
+                        .into_iter()
+                        .find(|e| e.idempotency_key == matched.idempotency_key)
+                })
+                .ok_or_else(|| {
+                    CliError::Argument(format!(
+                        "pending build {} was concurrently removed before replay; inspect build history and template releases before retrying",
+                        matched.idempotency_key
+                    ))
+                })?;
+            let release_id = drive_to_completion(ctx, lock, &mut active_job).await?;
+            return render_build_report(
+                &BuildReport {
+                    job: active_job,
+                    dry_run: false,
+                    release_id: Some(release_id),
+                    resumed_existing: true,
+                },
+                json_output,
+            );
+        }
         let live_ctx = BuildRunnerContext {
             dry_run: false,
             ..*ctx
         };
         let (_, mut completed_by_key) = settle_pending_builds(&live_ctx).await?;
-        if let Some(matched) = matched_existing {
-            if let Some((settled_job, release_id)) =
-                completed_by_key.remove(&matched.idempotency_key)
-            {
-                return render_build_report(
-                    &BuildReport {
-                        job: settled_job,
-                        dry_run: false,
-                        release_id: Some(release_id),
-                        resumed_existing: true,
-                    },
-                    json_output,
-                );
-            }
-            return recover_concurrently_removed_match(&live_ctx, matched, json_output).await;
+        if let Some((settled_job, release_id)) = completed_by_key.remove(&matched.idempotency_key) {
+            return render_build_report(
+                &BuildReport {
+                    job: settled_job,
+                    dry_run: false,
+                    release_id: Some(release_id),
+                    resumed_existing: true,
+                },
+                json_output,
+            );
         }
+        return recover_concurrently_removed_match(&live_ctx, matched, json_output).await;
     }
     let release_name = job.release_template_name();
     ensure_no_live_builds(ctx, &release_name).await?;
