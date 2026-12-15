@@ -34,8 +34,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use pplx_space_accounts::NodeId;
+use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_portability::{capture_registered_at, no_newer_full_capture};
 use pplx_space_sandbox_residency::{
     active_node_reference, k8s_execution_reference, target_node_reference,
 };
@@ -166,6 +168,9 @@ pub struct PreviewNodeReference {
     pub executions_without_node: i64,
     pub restore_in_flight: bool,
     pub activation_in_flight: bool,
+    /// A current full suspend capture from the running generation on this
+    /// node is still uploading. Not evidence that the node can be released.
+    pub suspend_upload_pending: bool,
     /// The pin repair would release this row ([`pin_repair`]), clearing its
     /// active and target placement: the proof its batch releases by holds on
     /// this read. False for execution-only holders, even if their snapshot
@@ -198,6 +203,7 @@ struct PreviewRow {
     executions_without_node: i64,
     restore_in_flight: bool,
     activation_in_flight: bool,
+    suspend_upload_pending: bool,
     source_execution_id: Option<Uuid>,
 }
 
@@ -233,6 +239,8 @@ where
         let target = target_node_reference("s", "$1");
         let execution = k8s_execution_reference("e", "$2");
         let source_execution = source_execution_query("refs.id", "$2");
+        let captured = capture_registered_at("sn");
+        let current = no_newer_full_capture("s", "sn");
         // Each ordered index range need only contribute a page of distinct
         // IDs. Deduplicate across guards before paging the union, and keep
         // execution-only IDs even without a matching sandbox row.
@@ -246,6 +254,20 @@ where
                     executions.unnamed AS executions_without_node,
                     executions.restoring AS restore_in_flight,
                     executions.activating AS activation_in_flight,
+                    CASE WHEN executions.running_generation IS NOT NULL
+                              AND s.managed_by = $6 AND s.placement = 'on_node'
+                              AND (s.restore_lease_expires_at IS NULL OR s.restore_lease_expires_at <= NOW())
+                         THEN EXISTS (
+                             SELECT 1 FROM snapshots sn
+                              WHERE sn.sandbox_id = s.id AND sn.source_node_id = $1
+                                AND sn.generation = executions.running_generation
+                                AND sn.state = 'creating' AND sn.type = 'full'
+                                AND sn.artifact_kind = 'full' AND sn.artifact_origin = 'suspend'
+                                AND sn.local_artifact_id IS NOT NULL
+                                AND {captured} >= GREATEST(s.lifecycle_changed_at, s.placement_changed_at,
+                                                          s.last_command_at, s.last_access_at)
+                                AND {current}
+                         ) ELSE FALSE END AS suspend_upload_pending,
                     ({source_execution}) AS source_execution_id
                FROM (
                    (SELECT id FROM sandboxes s WHERE {active} AND id >= $5
@@ -265,6 +287,7 @@ where
                           COUNT(*) FILTER (WHERE {execution}) AS here,
                           COUNT(*) FILTER (WHERE e.k8s_node_name <> $2) AS elsewhere,
                           COUNT(*) FILTER (WHERE e.k8s_node_name IS NULL) AS unnamed,
+                          MAX(e.generation) FILTER (WHERE {execution} AND e.state = 'running') AS running_generation,
                           COALESCE(BOOL_OR({restore_owner}), FALSE) AS restoring,
                           COALESCE(BOOL_OR({activation_owner}), FALSE) AS activating
                      FROM sandbox_k8s_executions e
@@ -279,6 +302,7 @@ where
         .bind(execution_ownership_ttl_secs)
         .bind(i64::from(pin_repair::MAX_REPAIR_BATCH) + 1)
         .bind(from.map_or(Uuid::nil(), |id| id.as_uuid()))
+        .bind(SubstrateKind::Kubernetes)
         .fetch_all((&mut *tx).into_sqlx())
         .await?;
     let next = if rows.len() > pin_repair::MAX_REPAIR_BATCH as usize {
@@ -317,6 +341,7 @@ where
                 executions_without_node: row.executions_without_node,
                 restore_in_flight: row.restore_in_flight,
                 activation_in_flight: row.activation_in_flight,
+                suspend_upload_pending: row.suspend_upload_pending,
                 releases_placement: released.contains(&row.sandbox_id),
                 source_execution_id: row.source_execution_id,
             })

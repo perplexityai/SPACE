@@ -1945,6 +1945,282 @@ async fn placed_running_resident(
     Ok(())
 }
 
+#[cfg(feature = "kubernetes")]
+fn pending_suspend(
+    receipt: &mut PreviewDrainNodeResponse,
+    id: pplx_space_sandbox_model::SandboxId,
+) {
+    use pplx_space_sbx_mgr_client::proto::{
+        DrainPendingReason, DrainPreviewRow, SandboxLifecycleState,
+    };
+    receipt
+        .full_evidence
+        .as_mut()
+        .unwrap()
+        .rows
+        .push(DrainPreviewRow {
+            sandbox_id: id.to_string(),
+            lifecycle: SandboxLifecycleState::Suspended.into(),
+            ..Default::default()
+        });
+    receipt.report.as_mut().unwrap().pending.push(DrainPending {
+        sandbox_id: id.to_string(),
+        wait: DrainWait::Moving.into(),
+        reason_code: DrainPendingReason::DrainWork.into(),
+        ..Default::default()
+    });
+}
+
+#[cfg(feature = "kubernetes")]
+#[rstest::rstest]
+#[case::started("started")]
+#[case::paused("paused")]
+#[tokio::test(flavor = "current_thread")]
+async fn a_local_suspend_upload_settles_until_its_capture_is_durable(
+    #[case] lifecycle: &str,
+) -> TestResult {
+    use pplx_space_internal_api_server::{
+        ClusterApiService,
+        proto::{
+            BeginArtifactBackupRequest, FinalizeArtifactBackupRequest, PublishedSandboxState,
+            SuspendSnapshotTerminalState, cluster_api_server::ClusterApi,
+        },
+        publish_sandbox_states,
+    };
+    use pplx_space_sandbox_model::SandboxId;
+    use pplx_space_sandbox_store::{action_stamp, get, k8s_executions};
+    use pplx_space_sbx_mgr_client::proto::ArtifactOrigin;
+    use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId, SnapshotState};
+
+    fn from_worker<T>(message: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        request
+            .extensions_mut()
+            .insert(tonic::transport::server::TcpConnectInfo {
+                local_addr: None,
+                remote_addr: Some(([10, 0, 0, 47], 49000).into()),
+            });
+        request
+    }
+
+    let Some(harness) = crate::routes::admin::test_fixtures::admin_router_harness().await? else {
+        return Ok(());
+    };
+    let pool = &harness.db.pool;
+    let service = ClusterApiService::new(pool.clone());
+    let node = insert_node(pool, "worker", "k8s", "resident").await?;
+    heartbeat(pool, node).await?;
+    let id = SandboxId::new();
+    placed_running_resident(pool, node, "resident", id).await?;
+    if lifecycle == "paused" {
+        assert!(
+            action_stamp::stamp_action_lifecycle(pool, id, action_stamp::ActionStamp::Pause)
+                .await?
+        );
+    }
+    let preview = async |receipt| {
+        let mut state = harness.state.clone();
+        state.v2_drain_probe = std::sync::Arc::new(ScriptedPreviews(BTreeMap::from([(
+            "resident".to_owned(),
+            Ok(receipt),
+        )])));
+        answer_of(preview_within(&state, node, DRAIN_PREVIEW_DEADLINE).await).await
+    };
+    let mut receipt = full_empty();
+    pending_suspend(&mut receipt, id);
+    let (status, before) = preview(receipt.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reasons(&before), [("placement_mismatch", "postgres")]);
+
+    // A node-local suspend registers its capture without the API claim
+    // that would already have moved the sandbox to suspending.
+    let artifact = LocalArtifactId::new();
+    let attempt = SnapshotId::new();
+    let execution = pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+        pplx_space_cpu_arch::Arch::X86_64,
+        vec![],
+    );
+    service
+        .begin_artifact_backup(from_worker(BeginArtifactBackupRequest {
+            sandbox_id: id.to_string(),
+            backup_attempt_id: attempt.to_string(),
+            local_artifact_id: artifact.to_string(),
+            artifact_kind: ArtifactKind::Full.into(),
+            artifact_origin: ArtifactOrigin::Suspend.into(),
+            storage_uri: format!("s3://test-bucket/suspend/{id}/{attempt}?region=us-east-1"),
+            execution: Some((&execution).into()),
+            execution_generation: Some(1),
+            execution_generation_names_capture: true,
+            ..Default::default()
+        }))
+        .await?;
+    let mut tx = harness.state.pool.begin().await?;
+    publish_sandbox_states(
+        &mut tx,
+        node,
+        &[PublishedSandboxState {
+            sandbox_id: id.to_string(),
+            present: true,
+            status: Some("suspended".into()),
+            current_local_artifact_id: Some(artifact.to_string()),
+            current_local_artifact_kind: Some(ArtifactKind::Full.into()),
+            current_local_artifact_origin: Some(ArtifactOrigin::Suspend.into()),
+            execution_generation: Some(1),
+            pod_uid: Some(id.to_string()),
+            ..Default::default()
+        }],
+    )
+    .await?;
+    tx.commit().await?;
+    let row = get(pool, id).await?.unwrap();
+    assert_eq!(row.lifecycle, lifecycle);
+    assert_eq!(
+        (row.active_node_id, row.target_node_id),
+        (Some(node), Some(node))
+    );
+    assert_eq!(
+        k8s_executions::active_in_state(pool, id, 1, "running").await?,
+        Some(true)
+    );
+    let capture = pplx_space_snapshot_store::get(pool, attempt)
+        .await?
+        .unwrap();
+    assert_eq!(capture.state(), SnapshotState::Creating);
+    assert_eq!(capture.generation().unwrap().get(), 1);
+    assert_eq!(capture.source_node_id(), Some(node));
+    let (_, absent) = preview(full_empty()).await;
+    assert_eq!(reasons(&absent), [("phantom_reference", "postgres")]);
+    let (status, pending) = preview(receipt.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{pending}");
+    assert_eq!(pending["verdict"], "unknown");
+    assert_eq!(pending["reason"], "lifecycle_settling");
+    assert_eq!(reasons(&pending), [("lifecycle_settling", "postgres")]);
+    assert_eq!(pending["reasons"][0]["sandbox_id"], id.to_string());
+
+    service
+        .finalize_artifact_backup(from_worker(FinalizeArtifactBackupRequest {
+            backup_attempt_id: attempt.to_string(),
+            target_state: SuspendSnapshotTerminalState::Ready.into(),
+            bytes_uploaded: 42,
+            ..Default::default()
+        }))
+        .await?;
+    let row = get(pool, id).await?.unwrap();
+    assert_eq!(
+        (row.lifecycle.as_str(), row.placement.as_str()),
+        ("suspended", "unplaced")
+    );
+    let report = receipt.report.as_mut().unwrap();
+    report.pending.clear();
+    report.evacuated.push(DrainEvacuated {
+        sandbox_id: id.to_string(),
+        artifact_id: artifact.to_string(),
+        artifact_kind: ArtifactKind::Full.into(),
+    });
+    let (status, completed) = preview(receipt).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(completed["verdict"], "clean", "{completed}");
+    Ok(())
+}
+
+#[cfg(feature = "kubernetes")]
+#[tokio::test(flavor = "current_thread")]
+async fn a_pending_upload_must_belong_to_the_resident_execution() -> TestResult {
+    use pplx_space_artifact_model::ExactStorageUri;
+    use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
+    use pplx_space_sandbox_store::{k8s_executions, suspend};
+    use pplx_space_snapshot_model::{
+        ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
+    };
+    use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
+
+    let Some(mut harness) = crate::routes::admin::test_fixtures::admin_router_harness().await?
+    else {
+        return Ok(());
+    };
+    let pool = &harness.db.pool;
+    let node = insert_node(pool, "worker", "k8s", "resident").await?;
+    let other = insert_node(pool, "worker", "k8s", "other").await?;
+    heartbeat(pool, node).await?;
+    let mut receipt = full_empty();
+    let generation = ExecutionGeneration::new(1)?;
+    let mut ids = Vec::new();
+    for (source, capture, execution) in [
+        (other, Some(generation), "resident"),
+        (node, None, "resident"),
+        (node, Some(ExecutionGeneration::new(2)?), "resident"),
+        (node, Some(generation), "other"),
+        (node, Some(generation), "resident"),
+    ] {
+        let id = SandboxId::new();
+        placed_running_resident(pool, node, execution, id).await?;
+        pending_suspend(&mut receipt, id);
+        let attempt = SnapshotId::new();
+        let snapshot = NewSnapshot::new(
+            attempt,
+            id,
+            SnapshotKind::Full,
+            SnapshotState::Creating,
+            pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            ExactStorageUri::parse(&format!("s3://test-bucket/{id}/{attempt}?region=us-east-1"))?,
+        )
+        .with_source_node_id(Some(source))
+        .with_generation(capture)
+        .with_artifact(SnapshotArtifact::new(
+            Some(LocalArtifactId::new()),
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+            None,
+        )?);
+        crate::test_support::insert_snapshot(pool, &snapshot).await?;
+        ids.push(id);
+    }
+    harness.state.v2_drain_probe = std::sync::Arc::new(ScriptedPreviews(BTreeMap::from([(
+        "resident".to_owned(),
+        Ok(receipt),
+    )])));
+    let preview = async || {
+        answer_of(preview_within(&harness.state, node, DRAIN_PREVIEW_DEADLINE).await).await
+    };
+    let current = ids.pop().unwrap();
+    let (status, body) = preview().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["reasons"].as_array().unwrap().len(), ids.len() + 1);
+    for reason in body["reasons"].as_array().unwrap() {
+        let expected = if reason["sandbox_id"] == current.to_string() {
+            "lifecycle_settling"
+        } else {
+            "placement_mismatch"
+        };
+        assert_eq!(reason["code"], expected, "{reason}");
+    }
+    assert!(k8s_executions::retire::finish_active(pool, current, "replaced").await?);
+    let (status, body) = preview().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["verdict"], "not_clean");
+    assert_eq!(
+        reasons(&body),
+        vec![("placement_mismatch", "postgres"); ids.len() + 1]
+    );
+
+    // The API claim changes the lifecycle before the node suspends.
+    let claimed = ids[0];
+    assert!(
+        suspend::claim(
+            pool,
+            claimed,
+            generation,
+            &pplx_space_k8s_ids::PodUid::parse(claimed.to_string())?,
+            SandboxLifecycle::Started
+        )
+        .await?
+    );
+    let (status, body) = preview().await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["reason"], "lifecycle_settling");
+    Ok(())
+}
+
 /// Residents awaiting suspend straddle the last cursor. While both sides
 /// still see them started, a complete receipt pairs them with their running
 /// executions. Omitting them leaves phantom references.

@@ -808,6 +808,7 @@ fn page_references(
                     || reference.executions_on_node > 1,
                 activation_in_flight: reference.activation_in_flight,
                 restore_in_flight: reference.restore_in_flight,
+                suspend_upload_pending: reference.suspend_upload_pending,
                 release_covers_references: reference.releases_placement
                     && !unproven.contains(&reference.sandbox_id)
                     && (reference.executions_on_node == 0
@@ -830,6 +831,7 @@ pub(super) struct Reference {
     pub conflicting_execution: bool,
     pub activation_in_flight: bool,
     pub restore_in_flight: bool,
+    pub suspend_upload_pending: bool,
     pub release_covers_references: bool,
 }
 
@@ -865,6 +867,27 @@ fn coherent_resident(node_id: NodeId, reference: &Reference, row: &LocalRow) -> 
         && !reference.conflicting_execution
         && !reference.activation_in_flight
         && !(suspended && reference.restore_in_flight)
+}
+
+/// A node-local suspend can precede its durable projection. The upload
+/// names the running generation, but the pending receipt names no capture:
+/// recheck rather than counting the row as a coherent resident.
+fn settling_suspend(node_id: NodeId, reference: &Reference, row: &LocalRow) -> bool {
+    reference.suspend_upload_pending
+        && matches!(
+            reference.lifecycle,
+            Some(StoredSandboxLifecycle::Live(
+                SandboxLifecycle::Started | SandboxLifecycle::Paused
+            ))
+        )
+        && reference.active_node_id == Some(node_id)
+        && reference.target_node_id == Some(node_id)
+        && reference.active_execution_here
+        && !reference.conflicting_execution
+        && row.lifecycle == SandboxLifecycleState::Suspended
+        && row.cleanup == SandboxCleanupState::Unspecified
+        && row.pending.len() == 1
+        && row.pending.contains(&DrainPendingReason::DrainWork)
 }
 
 /// Cross-check by ID, never by ID alone. The local and SQL reads aren't an
@@ -971,10 +994,13 @@ fn cross_check(
             {
                 let placement_is_here = reference.active_node_id == Some(node_id)
                     || reference.target_node_id == Some(node_id);
-                let code = match (placement_is_here, row.is_some()) {
+                let code = match (placement_is_here, row) {
                     (false, _) => Code::UnreleasableReference,
-                    (true, false) => Code::PhantomReference,
-                    (true, true) => Code::PlacementMismatch,
+                    (true, None) => Code::PhantomReference,
+                    (true, Some(row)) if settling_suspend(node_id, reference, row) => {
+                        Code::LifecycleSettling
+                    }
+                    (true, Some(_)) => Code::PlacementMismatch,
                 };
                 push(readiness, code, Source::Postgres);
             }
@@ -1250,36 +1276,92 @@ mod tests {
     }
 
     #[test]
-    fn a_postgres_blocker_does_not_hide_activation_in_flight() {
-        let node_id = NodeId::new();
-        let mut readiness = Readiness::default();
-        let evictions = cross_check(
-            node_id,
-            Some("worker"),
-            &BTreeMap::new(),
-            &BTreeMap::from([(
-                SandboxId::new(),
-                Reference {
-                    lifecycle: Some(StoredSandboxLifecycle::Live(SandboxLifecycle::Stopped)),
-                    active_node_id: Some(node_id),
-                    target_node_id: None,
-                    active_execution_here: true,
-                    conflicting_execution: false,
-                    activation_in_flight: true,
-                    restore_in_flight: false,
-                    release_covers_references: false,
-                },
-            )]),
-            &BTreeMap::new(),
-            &BTreeSet::new(),
-            &mut readiness,
+    fn pending_uploads_preserve_blockers_and_other_conflicts() {
+        use SandboxLifecycle as Pg;
+        use SandboxLifecycleState as Node;
+
+        let node = NodeId::new();
+        let id = SandboxId::new();
+        let check = |state, change: fn(&mut Reference, &mut LocalRow), expected: &[Code]| {
+            let mut reference = Reference {
+                lifecycle: Some(StoredSandboxLifecycle::Live(state)),
+                active_node_id: Some(node),
+                target_node_id: Some(node),
+                active_execution_here: true,
+                conflicting_execution: false,
+                activation_in_flight: false,
+                restore_in_flight: false,
+                suspend_upload_pending: true,
+                release_covers_references: false,
+            };
+            let mut row = LocalRow {
+                lifecycle: Node::Suspended,
+                cleanup: SandboxCleanupState::Unspecified,
+                pending: BTreeSet::from([DrainPendingReason::DrainWork]),
+            };
+            change(&mut reference, &mut row);
+            let mut readiness = Readiness::default();
+            let evictions = cross_check(
+                node,
+                None,
+                &BTreeMap::from([(id, row)]),
+                &BTreeMap::from([(id, reference)]),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                &mut readiness,
+            );
+            readiness.complete(evictions);
+            assert_eq!(
+                readiness.reasons.iter().map(|r| r.code).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                readiness.status(),
+                expected.last().map_or(StatusCode::OK, |c| c.status())
+            );
+        };
+        let mismatch = &[Code::PlacementMismatch];
+        check(Pg::Started, |_, _| {}, &[Code::LifecycleSettling]);
+        check(Pg::Started, |_, row| row.lifecycle = Node::Started, &[]);
+        check(
+            Pg::Started,
+            |r, _| r.active_node_id = Some(NodeId::new()),
+            mismatch,
         );
-        readiness.complete(evictions);
-        let status = readiness.status();
-        let body = readiness.body(status, serde_json::json!({}));
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(body["reasons"][0]["code"], "stopped");
-        assert_eq!(body["reasons"][1]["code"], "activation_in_flight");
+        check(
+            Pg::Started,
+            |r, _| r.target_node_id = Some(NodeId::new()),
+            mismatch,
+        );
+        check(Pg::Started, |r, _| r.target_node_id = None, mismatch);
+        // One execution here and another elsewhere.
+        check(Pg::Started, |r, _| r.conflicting_execution = true, mismatch);
+        check(
+            Pg::Started,
+            |_, row| row.pending = BTreeSet::from([DrainPendingReason::WindowSlot]),
+            mismatch,
+        );
+        check(
+            Pg::Started,
+            |r, _| r.activation_in_flight = true,
+            &[Code::ActivationInFlight],
+        );
+        check(
+            Pg::Restoring,
+            |r, _| r.restore_in_flight = true,
+            &[Code::LifecycleSettling],
+        );
+        for (state, blocker) in [
+            (Pg::Stopped, Code::Stopped),
+            (Pg::Quarantined, Code::Quarantined),
+        ] {
+            check(state, |_, _| {}, &[blocker]);
+            check(
+                state,
+                |r, _| r.activation_in_flight = true,
+                &[blocker, Code::ActivationInFlight],
+            );
+        }
     }
 
     #[test]
@@ -1302,6 +1384,7 @@ mod tests {
             conflicting_execution: false,
             activation_in_flight: false,
             restore_in_flight: false,
+            suspend_upload_pending: false,
             release_covers_references: false,
         };
         let slots = |state, node_name, has_claim| {
