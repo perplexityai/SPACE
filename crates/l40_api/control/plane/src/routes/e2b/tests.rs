@@ -314,6 +314,8 @@ enum MissingPodSuspendMarker {
 #[cfg(feature = "kubernetes")]
 #[derive(Clone, Copy, Debug)]
 enum ConnectSuspendRaceNode {
+    /// An older capture doesn't fence this execution's recovery claim.
+    PriorCapture,
     /// On the execution and on the row, as the pod-placement path records it,
     /// so the redrive restores from that node and the storage URI.
     Recorded,
@@ -673,7 +675,7 @@ async fn connect_suspend_race_fixture(
         Some(format!("{CONNECT_SUSPEND_RACE_POD_NAME}-uid")),
         Some("127.0.0.2"),
     );
-    if let ConnectSuspendRaceNode::Recorded = node {
+    if !matches!(node, ConnectSuspendRaceNode::Unrecorded) {
         track_execution(
             pool,
             sandbox_id,
@@ -695,8 +697,9 @@ async fn connect_suspend_race_fixture(
         )
         .await?;
     }
-    // A capture from this execution, not a later re-upload from an old cycle.
-    start_sandbox(pool, sandbox_id, Some(worker)).await?;
+    if !matches!(node, ConnectSuspendRaceNode::PriorCapture) {
+        start_sandbox(pool, sandbox_id, Some(worker)).await?;
+    }
     insert_suspend_snapshot(
         pool,
         sandbox_id,
@@ -709,6 +712,9 @@ async fn connect_suspend_race_fixture(
         storage_uri,
     )
     .await?;
+    if matches!(node, ConnectSuspendRaceNode::PriorCapture) {
+        start_sandbox(pool, sandbox_id, Some(worker)).await?;
+    }
     set_suspend_artifact(pool, sandbox_id, Some(artifact_id)).await?;
     if let ConnectSuspendRaceNode::Unrecorded = node {
         // The running pod's execution names no node, and the row's only node
@@ -745,7 +751,9 @@ async fn connect_suspend_race_fixture(
         snapshot_id,
         storage_uri,
         source_node_name: match node {
-            ConnectSuspendRaceNode::Recorded => Some(format!("node-{worker}")),
+            ConnectSuspendRaceNode::Recorded | ConnectSuspendRaceNode::PriorCapture => {
+                Some(format!("node-{worker}"))
+            }
             ConnectSuspendRaceNode::Unrecorded => None,
         },
         app_state,
@@ -755,6 +763,7 @@ async fn connect_suspend_race_fixture(
 #[cfg(feature = "kubernetes")]
 async fn spawn_connect_request(
     fixture: &ConnectSuspendRaceFixture,
+    prior_capture: bool,
 ) -> TestResult<JoinHandle<Response>> {
     let request = connect_route_request(
         fixture.sandbox_id,
@@ -770,7 +779,22 @@ async fn spawn_connect_request(
             .await
             .expect("ECW test router is infallible")
     }));
-    tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
+    if prior_capture {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let state = execution_generation(&fixture.app_state.pool, fixture.sandbox_id, 1)
+                    .await?
+                    .state;
+                if state == "recovering" {
+                    return TestResult::Ok(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+    } else {
+        tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
+    }
     Ok(request)
 }
 
@@ -784,13 +808,21 @@ async fn in_flight_connect_suspend_race_fixture(
     connect_suspend_race_fixture: TestResult<ConnectSuspendRaceFixture>,
 ) -> TestResult<InFlightConnectSuspendRaceFixture> {
     let race = connect_suspend_race_fixture.await?;
+    let prior_capture = matches!(_node, ConnectSuspendRaceNode::PriorCapture);
     let mut requests = Vec::with_capacity(connection_count);
     for _ in 0..connection_count {
-        requests.push(spawn_connect_request(&race).await?);
+        requests.push(spawn_connect_request(&race, prior_capture).await?);
     }
     let carrier = execution_generation(&race.app_state.pool, race.sandbox_id, 1).await?;
     assert!(carrier.active);
-    assert_eq!(carrier.state, "running");
+    assert_eq!(
+        carrier.state,
+        if prior_capture {
+            "recovering"
+        } else {
+            "running"
+        }
+    );
     assert!(requests.iter().all(|request| !request.is_finished()));
 
     Ok(InFlightConnectSuspendRaceFixture { race, requests })
@@ -5292,6 +5324,7 @@ async fn connect_route_preserves_missing_pod_while_suspend_snapshot_is_not_ready
 #[cfg(feature = "kubernetes")]
 #[rstest]
 #[case::single_connect(1, ConnectSuspendRaceNode::Recorded, true)]
+#[case::claimed_recovery_redrive(1, ConnectSuspendRaceNode::PriorCapture, true)]
 #[case::concurrent_connects(2, ConnectSuspendRaceNode::Recorded, true)]
 #[case::local_commit_before_replication(1, ConnectSuspendRaceNode::Recorded, false)]
 #[case::single_connect_without_source_node(1, ConnectSuspendRaceNode::Unrecorded, true)]
@@ -5330,7 +5363,8 @@ async fn connect_route_redrives_when_suspend_finalization_retires_started_execut
         .await?
         .ok_or("the sandbox row exists")?;
     // Retire the carrier and publish the artifact in the same commit.
-    // No waiter may have claimed recovery on generation 1.
+    // The prior-capture case injects retirement after a claim to test redrive,
+    // not to model the production finalizer accepting a recovering carrier.
     pplx_space_sandbox_store::suspend::finalize_with_committed_artifact(
         &mut *finalization,
         race.sandbox_id,

@@ -53,6 +53,21 @@ class SmokeReconnectRestoreTests(unittest.TestCase):
         self.assertFalse(args.replacement_probe)
         self.assertFalse(args.keep_sandbox_on_failure)
 
+    def test_connect_retries_only_pending_suspend_on_the_original_sandbox(self) -> None:
+        args = types.SimpleNamespace(connect_timeout=30, idle_timeout=60)
+        pending = self.smoke.HttpResult(503, b"Suspend is still finalizing; retry connect", 0)
+        ready = self.smoke.HttpResult(200, b'{"envdAccessToken":"new"}', 0)
+        with mock.patch.object(self.smoke, "api_request", side_effect=[pending, ready]) as call, \
+                mock.patch.object(self.smoke.time, "sleep") as delay:
+            self.assertEqual(self.smoke.connect_sandbox(args, "key", "original"), "new")
+            delay.assert_called_once_with(1)
+            self.assertEqual([c.args[3] for c in call.call_args_list], ["/sandboxes/original/connect"] * 2)
+        unavailable = self.smoke.HttpResult(503, b"unavailable", 0)
+        with mock.patch.object(self.smoke, "api_request", return_value=unavailable) as call:
+            with self.assertRaises(self.smoke.ReconnectFailure):
+                self.smoke.connect_sandbox(args, "key", "original")
+            call.assert_called_once()
+
     def test_connects_same_sandbox_concurrently(self) -> None:
         args = types.SimpleNamespace(connect_concurrency=3)
         real_barrier = threading.Barrier

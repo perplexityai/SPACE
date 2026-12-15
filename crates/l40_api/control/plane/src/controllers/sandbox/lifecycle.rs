@@ -1223,37 +1223,34 @@ impl super::lifecycle_controller::LifecycleController {
         activation: Option<SandboxActivationRequest>,
         activating_client: ActivationClient,
     ) -> Result<serde_json::Value, ControllerError> {
-        self.action_with_connect_start(
+        let Some(sandbox) = sandbox else {
+            admit_user_lifecycle(id, UserLifecycleRequest::Action(action));
+            return self
+                .untracked_action(id, metric_identity, action, activation, activating_client)
+                .await;
+        };
+        self.tracked_action(
             db,
-            id,
             sandbox,
             metric_identity,
             action,
-            activation,
-            activating_client,
+            (activation, activating_client),
             None,
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn action_with_connect_start(
+    pub(super) async fn tracked_action(
         &self,
         db: &Db,
-        id: SandboxId,
-        sandbox: Option<&Sandbox>,
+        sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
         action: SandboxAction,
-        activation: Option<SandboxActivationRequest>,
-        activating_client: ActivationClient,
+        (activation, activating_client): (Option<SandboxActivationRequest>, ActivationClient),
         connect_start: Option<std::time::Instant>,
     ) -> Result<serde_json::Value, ControllerError> {
+        let id = sandbox.id;
         admit_user_lifecycle(id, UserLifecycleRequest::Action(action));
-        let Some(sandbox) = sandbox else {
-            return self
-                .untracked_action(id, metric_identity, action, activation, activating_client)
-                .await;
-        };
         // Resolved once, from the row this action loaded, so the charge and
         // the pod label agree even if pod tracking moves the record meanwhile.
         let attribution = ActivationAttribution::resolve(

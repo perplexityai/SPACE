@@ -566,6 +566,7 @@ async fn durable_artifact_backup_persists_the_submitted_artifact_identity() {
         name: &'static str,
         kind: ArtifactKind,
         origin: ArtifactOrigin,
+        committed: bool,
         snapshot_name: Option<&'static str>,
         files: &'static [&'static str],
         metadata: Option<&'static [u8]>,
@@ -578,6 +579,7 @@ async fn durable_artifact_backup_persists_the_submitted_artifact_identity() {
         name: "",
         kind: ArtifactKind::Full,
         origin: ArtifactOrigin::Suspend,
+        committed: false,
         snapshot_name: None,
         files: FULL,
         metadata: None,
@@ -588,6 +590,11 @@ async fn durable_artifact_backup_persists_the_submitted_artifact_identity() {
     let cases = [
         Case {
             name: "request override wins over the node default",
+            ..base
+        },
+        Case {
+            name: "committed suspend",
+            committed: true,
             ..base
         },
         Case {
@@ -626,7 +633,7 @@ async fn durable_artifact_backup_persists_the_submitted_artifact_identity() {
         insert_test_sandbox(
             &conn,
             &id,
-            if case.origin == ArtifactOrigin::Suspend {
+            if case.origin == ArtifactOrigin::Suspend && !case.committed {
                 SandboxState::Paused
             } else {
                 SandboxState::Suspended
@@ -783,10 +790,15 @@ async fn durable_artifact_backup_persists_the_submitted_artifact_identity() {
         if case.origin == ArtifactOrigin::Suspend {
             let response = result.unwrap().into_inner();
             assert_eq!(response.backup_attempt_id, returned_attempt);
-            assert!(
-                !response.resident_paused,
-                "a paused VM alone isn't a rollback"
+            assert!(!response.resident_paused);
+            assert_eq!(
+                priority(),
+                pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY
             );
+            if case.committed {
+                assert_eq!(snapshot_upload_jobs(&service, &id), 1);
+                continue;
+            }
             {
                 let conn = service.db_conn().unwrap();
                 assert!(crate::db::begin_suspend(&conn, &id, local_artifact_id).unwrap());

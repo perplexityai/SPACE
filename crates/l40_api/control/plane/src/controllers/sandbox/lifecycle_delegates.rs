@@ -98,14 +98,12 @@ impl SandboxController {
         started: std::time::Instant,
     ) -> Result<serde_json::Value, ControllerError> {
         self.lifecycle
-            .action_with_connect_start(
+            .tracked_action(
                 db,
-                sandbox.id,
-                Some(sandbox),
+                sandbox,
                 identity,
                 SandboxAction::Wake,
-                activation,
-                client,
+                (activation, client),
                 Some(started),
             )
             .await
