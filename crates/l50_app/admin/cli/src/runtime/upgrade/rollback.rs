@@ -35,8 +35,8 @@ use pools::{
     record_inferred_candidates, verify_no_twin_reenable_hazard,
 };
 use report::{
-    PolicyRollbackReport, RetentionTagTouchEntry,
-    RollbackOutcome::{self, Applied, Conflict, Planned, Unchanged},
+    CampaignPhase, DisabledWarmPoolEntry, PolicyRollbackReport, RetentionTagTouchEntry,
+    RollbackOutcome::{self, Applied, Blocked, Conflict, Planned, Unchanged},
     RollbackReport, render_rollback_report, unsupported_retire_error,
 };
 
@@ -402,15 +402,53 @@ impl AdminClient {
             .map(|p| (p.id, (p.updated_at.clone(), p.managed_by)))
             .collect();
         let had_unfinished_campaigns = report.campaigns.iter().any(|c| c.outcome == Planned);
-        for entry in report.campaigns.iter_mut().filter(|e| e.outcome == Planned) {
-            entry.draining_items = self
-                .abort_campaign_idempotent(entry.campaign.id, reason)
-                .await?;
-            entry.outcome = if entry.draining_items.is_some() {
-                Applied
-            } else {
-                Unchanged
-            };
+        let default_stays_on_target = live_default_is_target
+            && policy_plan.is_none_or(|p| p.restored_default == report.target_environment);
+        for entry in &mut report.campaigns {
+            if entry.outcome == Planned {
+                entry.draining_items = self
+                    .abort_campaign_idempotent(entry.campaign.id, reason)
+                    .await?;
+                entry.outcome = if entry.draining_items.is_some() {
+                    Applied
+                } else {
+                    Unchanged
+                };
+            }
+            if default_stays_on_target && pools_supported && entry.campaign.kind == "templates" {
+                let mut draining = entry.draining_items.unwrap_or(0);
+                if draining == 0
+                    && entry.outcome == Unchanged
+                    && entry.campaign.phase == CampaignPhase::Aborted
+                {
+                    let detail: Result<serde_json::Value, _> = self
+                        .get_admin_json(
+                            &format!("/runtime-campaigns/{}", entry.campaign.id),
+                            "runtime campaign",
+                        )
+                        .await;
+                    if let Ok(v) = detail {
+                        draining = v
+                            .get("items")
+                            .and_then(|i| i.get("in_flight"))
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        if draining > 0 {
+                            entry.draining_items = Some(draining);
+                        }
+                    }
+                }
+                if draining > 0 {
+                    entry.outcome = Blocked;
+                    let msg = format!(
+                        "template campaign {} still has {draining} draining item(s) while cluster default remains on target; re-run rollback after draining completes so any late-committed pools are retired",
+                        entry.campaign.id
+                    );
+                    if !report.warnings.contains(&msg) {
+                        report.warnings.push(msg);
+                    }
+                }
+            }
         }
         let mut current_gen = policy_plan.map(|p| p.initial_live_generation);
         let mut policy_steps = Vec::new();
@@ -620,6 +658,33 @@ impl AdminClient {
         clear_retired_inferred_candidates(store, state_lock, state, &report.disabled_warm_pools)?;
         // Fence standalone candidates with 0-slot manual configs before blocking `--target`.
         if pools_supported {
+            for p in &live_pools {
+                if scope.release_ids.contains(&p.template_release_id)
+                    && !retired_ids.contains(&p.id)
+                    && planned_pool_meta
+                        .get(&p.id)
+                        .is_some_and(|(u, m)| *u != p.updated_at || *m != p.managed_by)
+                    && !report
+                        .disabled_warm_pools
+                        .iter()
+                        .any(|e| e.id == p.id && e.outcome == Conflict)
+                {
+                    record_conflicted_candidate(store, state_lock, state, p.id)?;
+                    conflicted_fence_shapes.insert((p.template_release_id, p.vcpu, p.memory_mib));
+                    report.disabled_warm_pools.push(DisabledWarmPoolEntry {
+                        id: p.id,
+                        template_name: p.template_name.parse().ok(),
+                        outcome: Conflict,
+                    });
+                    let msg = format!(
+                        "warm-pool config {} changed concurrently during rollback; skipping fence",
+                        p.id
+                    );
+                    if !report.warnings.contains(&msg) {
+                        report.warnings.push(msg);
+                    }
+                }
+            }
             for e in &report.disabled_warm_pools {
                 if e.outcome == Conflict
                     && let Some(p) = live_pools.iter().find(|p| p.id == e.id)

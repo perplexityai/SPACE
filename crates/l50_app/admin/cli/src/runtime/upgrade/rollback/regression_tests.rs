@@ -293,6 +293,32 @@ async fn rollback_skips_retire_and_fence_when_planned_pool_changes_during_abort(
 }
 
 #[tokio::test]
+async fn rollback_skips_fence_when_unplanned_candidate_pool_changes_before_final_read() {
+    let mut mock = allowed_mock("allowed");
+    mock.campaigns = vec![camp(CAMP_E1, "templates", E0, E1, "rolling")];
+    mock.releases = vec![
+        rel(REL_ORIG, HASH_ORIG, &["latest"]),
+        rel(REL_E1, HASH_E1, &[]),
+    ];
+    let mut auto_pool = pool_row(POOL_E1, REL_E1, HASH_E1, 0, false);
+    auto_pool["managed_by"] = json!("autoscaler");
+    mock.pools = vec![auto_pool];
+    mock.pool_policies = vec![policy_row(2, 2048, 1, 4, 2, true)];
+    mock.bump_pool_on_abort = Some((POOL_E1, "2026-01-02T00:00:00Z"));
+    let mut st = new_state();
+    st.rebuilt_release_ids = vec![uid(REL_E1)];
+    let cmd = format!("rollback --target {E1} --reason r --json");
+    let (res, final_mock) = run_mock_json(mock, &st, &cmd).await;
+    assert_conflict_no_fence(&preflight_json(res.unwrap_err()));
+    assert!(
+        !final_mock
+            .mutations
+            .iter()
+            .any(|(m, _)| m == "PUT /warm-pools")
+    );
+}
+
+#[tokio::test]
 async fn rollback_second_restore_pass_rechecks_twin_mirror_guard_before_upsert() {
     let (mut mock, mut st) = (allowed_mock("blocked"), new_state());
     mock.envs.insert(E2.into(), ("allowed".into(), false));
