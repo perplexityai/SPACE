@@ -32,29 +32,38 @@ const SCALE: i32 = 4;
 const MAX_REPEATED_PER_BACKUP: f64 = 24.0;
 const MAX_BLOCK_GROWTH: f64 = 7.0;
 
+// Batch time-ordered IDs rather than invoking the database function per row.
+fn ids(n: usize) -> Vec<Uuid> {
+    (0..n).map(|_| Uuid::now_v7()).collect()
+}
+
 // Record every nth generation, or none. Every backup is a distinct
 // artifact: a missing generation cannot be borrowed from another attempt.
-// Timestamps are distinct within each history, so the bulk inserts can
-// use random IDs instead of calling the UUIDv7 function for every row.
 async fn history(pool: &PgPool, owners: &[Uuid], count: i32, stride: Option<i32>) -> TestResult {
+    let rows = owners.len() * usize::try_from(count)?;
     let inserted = sqlx::query(sql!(
         "WITH backups AS (
              INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id,
                                     artifact_kind, artifact_origin, generation, org_id)
-             SELECT gen_random_uuid(), owner, 'full', 'ready',
-                    NOW() - INTERVAL '10 minutes' - ($2 - g) * INTERVAL '1 second', gen_random_uuid(),
+             SELECT ($5::uuid[])[row_number() OVER ()], owner, 'full', 'ready',
+                    NOW() - INTERVAL '10 minutes' - ($2 - g) * INTERVAL '1 second',
+                    ($6::uuid[])[row_number() OVER ()],
                     'full', 'suspend', CASE WHEN g % $4::int = 0 THEN g END, $3
                FROM unnest($1::uuid[]) owner CROSS JOIN generate_series(1, $2::int) g
              RETURNING id
          )
          INSERT INTO snapshot_storage_locations (id, snapshot_id, storage_connection_string, org_id)
-         SELECT gen_random_uuid(), id, 's3://test-bucket/history/' || id || '?region=us-east-1', $3
+         SELECT ($7::uuid[])[row_number() OVER ()], id,
+                's3://test-bucket/history/' || id || '?region=us-east-1', $3
            FROM backups"
     ))
     .bind(owners)
     .bind(count)
     .bind(SEED_ORG_ID)
     .bind(stride)
+    .bind(ids(rows))
+    .bind(ids(rows))
+    .bind(ids(rows))
     .execute(pool)
     .await?;
     assert_eq!(
@@ -70,12 +79,13 @@ async fn unrelated_history(pool: &PgPool) -> TestResult {
     // A per-candidate scan of unrelated owners must not be cheap.
     let others: Vec<Uuid> = sqlx::query_scalar(sql!(
         "INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, network_policy_generation)
-         SELECT gen_random_uuid(), $1, $2, $3, 'suspended', 1 FROM generate_series(1, 500)
+         SELECT id, $1, $2, $3, 'suspended', 1 FROM unnest($4::uuid[]) id
          RETURNING id"
     ))
     .bind(SEED_USER_ID)
     .bind(SEED_ORG_ID)
     .bind(SubstrateKind::Kubernetes)
+    .bind(ids(500))
     .fetch_all(pool)
     .await?;
     assert_eq!(others.len(), 500);
