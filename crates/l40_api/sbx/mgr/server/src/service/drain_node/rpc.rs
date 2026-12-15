@@ -995,6 +995,7 @@ impl SandboxManagerService {
                 )
                 .then(|| self.drain_suspend_refusal(row))
                 .flatten(),
+                capture_hold: self.suspend_capture_hold(row, pending_backups.contains_key(&row.id)),
                 snapshot_bytes: if matches!(
                     row.state,
                     SandboxStatus::Unowned(SandboxState::Started | SandboxState::Paused)

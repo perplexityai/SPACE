@@ -177,7 +177,10 @@ export class KindV2Control {
     const holder = `console-loop;uid=${os.userInfo().uid};pid=${process.pid};host=${os.hostname()};token=${randomBytes(16).toString('hex')}`;
     const now = Date.now();
     const spec: LeaseSpec = { holderIdentity: holder, leaseDurationSeconds: durationSeconds, acquireTime: kubeTime(now), renewTime: kubeTime(now) };
-    let current: { metadata: { uid: string; resourceVersion: string }; spec: LeaseSpec } | null = null;
+    let current: {
+      metadata: { uid: string; resourceVersion: string; annotations?: Record<string, string> };
+      spec: LeaseSpec;
+    } | null = null;
     try {
       current = JSON.parse(this.kubectl('get', 'lease', name, '-o', 'json'));
     } catch (error) {
@@ -188,6 +191,14 @@ export class KindV2Control {
         apiVersion: 'coordination.k8s.io/v1', kind: 'Lease', metadata: { name, namespace: NAMESPACE }, spec,
       }), 'create', '-f', '-', '-o', 'json'));
       return { name, uid: created.metadata.uid, holder };
+    }
+    // A failed smoke repair can release the holder with capture cleanup still pending.
+    // DNS node names cannot contain ':'; reject even a partial or misplaced capture-cleanup:v1 token.
+    if (kind === 'cordon') {
+      const annotations = current.metadata.annotations ?? {};
+      if (Object.hasOwn(annotations, 'space.pplx.net/smoke-capture-cleanup') || annotations['space.pplx.net/smoke-cordoned-node']?.includes(':')) {
+        throw new Error('pending or inconsistent paused capture cleanup; recreate the entire disposable Kind bench');
+      }
     }
     if (!leaseFree(current.spec ?? {}, now)) throw new Error(`another holder has the ${name} Lease (${current.spec.holderIdentity})`);
     const replaced = JSON.parse(this.kubectl('patch', 'lease', name, '--type=json', '-o', 'json', '--patch', JSON.stringify([

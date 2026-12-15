@@ -238,12 +238,17 @@ pub fn pending_job_retry_due(conn: &Connection, job_id: &str) -> usize {
     .unwrap()
 }
 
-/// The sandbox's teardown-suspend job's backoff expired a second ago.
+/// Backdate the sandbox's teardown retry to `seconds_ago` seconds before now.
 ///
 /// Stands in for the time passing after the job queue's failure write
 /// scheduled the retry.
-pub fn teardown_suspend_backoff_expired(conn: &Connection, sandbox_id: &str) {
-    conn.execute("UPDATE jobs SET next_attempt_at=datetime('now','-1 second') WHERE subject_id=?1 AND kind='teardown_suspend'", [sandbox_id]).unwrap();
+pub fn teardown_suspend_backoff_expired(conn: &Connection, sandbox_id: &str, seconds_ago: u32) {
+    conn.execute(
+        "UPDATE jobs SET next_attempt_at = datetime('now', '-' || ?2 || ' seconds')
+          WHERE subject_id = ?1 AND kind = 'teardown_suspend'",
+        params![sandbox_id, seconds_ago],
+    )
+    .unwrap();
 }
 
 /// The job was created 16 minutes ago.

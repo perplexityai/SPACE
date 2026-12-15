@@ -47,9 +47,10 @@
 //! reports no sandbox `blocked`, and one it can't move is pending with why,
 //! a VM whose suspend the node refuses waiting on what the drain doesn't
 //! drive. Such a VM's pin, holding or evacuating, still has its upload
-//! finished: no suspend of the drain's will replace it, as none replaces a
-//! held VM's. Its entry's reason says when that upload holds a window
-//! slot.
+//! driven where its provenance permits. An unresolved retained capture
+//! waits for exact readiness or a fenced retry of the same artifact;
+//! neither automated suspend writer may replace it. Its entry's reason
+//! says when that upload holds a window slot.
 //! `blocked` holds node-wide problems only. A cancel unseals, keeps its
 //! generation as the tombstone, and answers at once: nothing is started,
 //! stopped or handed back.

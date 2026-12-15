@@ -100,6 +100,36 @@ fn only_the_capturing_teardowns_record_orders_captures() {
     assert_eq!(read_capture_order(dir.path(), artifact).unwrap(), None);
 }
 
+/// The optional refusal is local history. Older readers retain the
+/// capture's fence, and even a newer teardown cannot relabel its bytes.
+#[test]
+fn a_refused_capture_keeps_its_original_generation_across_recovery() {
+    #[derive(serde::Deserialize)]
+    struct PreviousRecord {
+        local_artifact_id: LocalArtifactId,
+        execution_generation: ExecutionGeneration,
+        written_at_capture: bool,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = LocalArtifactId::new();
+    let original = ExecutionGeneration::new(7).unwrap();
+    let next = ExecutionGeneration::new(8).unwrap();
+    write(path, id, original, RecordWriter::CapturingTeardown).unwrap();
+    assert_eq!(superseded_generation(path, id).unwrap(), None);
+    mark_superseded(path, id, next).unwrap_err();
+    mark_superseded(path, LocalArtifactId::new(), original).unwrap_err();
+    mark_superseded(path, id, original).unwrap();
+    write(path, id, next, RecordWriter::Recovery).unwrap();
+    assert_eq!(superseded_generation(path, id).unwrap(), Some(original));
+    let previous: PreviousRecord =
+        serde_json::from_slice(&std::fs::read(path.join(CAPTURE_RECORD_FILENAME)).unwrap())
+            .unwrap();
+    assert_eq!(previous.local_artifact_id, id);
+    assert_eq!(previous.execution_generation, original);
+    assert!(previous.written_at_capture);
+}
+
 /// The record is node-local: no upload, of any artifact kind or rootfs
 /// codec, plaintext or encrypted, carries it to the object store, so no
 /// restore or fork elsewhere inherits an execution that isn't its own.

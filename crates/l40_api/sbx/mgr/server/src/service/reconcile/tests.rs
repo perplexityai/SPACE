@@ -97,22 +97,18 @@ fn insert_due_sandbox_where(
     );
     recompute_runtime_state(&mut runtime_state, &policy);
     let db = service.db.lock().expect("mutex poisoned");
-    if volume_encryption {
-        insert_created_test_sandbox(
-            &db,
-            storage_id,
-            state,
-            &TestCreate {
-                volume_encryption: true,
-                auto_lifecycle: Some(&policy),
-                ..TestCreate::default()
-            },
-        );
-    } else {
-        crate::service::tests::service_tests::insert_test_sandbox_with_policy(
-            &db, storage_id, state, &policy,
-        );
-    }
+    insert_created_test_sandbox(
+        &db,
+        storage_id,
+        state,
+        &TestCreate {
+            volume_encryption,
+            // A due suspend can publish a sidecar that must validate on restore.
+            template_hash: Some(&"a".repeat(64)),
+            auto_lifecycle: Some(&policy),
+            ..TestCreate::default()
+        },
+    );
     crate::db::update_auto_lifecycle_state(&db, storage_id, &runtime_state)
         .expect("make scheduler test sandbox due");
 }

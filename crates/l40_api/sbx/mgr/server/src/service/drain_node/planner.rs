@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use super::actions::DEFAULT_DRAIN_NODE_WINDOW;
 use crate::db::SandboxEraseSafety;
+use crate::service::grpc_lifecycle::CaptureHold;
 use crate::service::*;
 use pplx_space_snapshot_model::ArtifactKind;
 
@@ -139,6 +140,7 @@ pub(super) struct DrainRow {
     pub(super) pin: Option<(String, ArtifactKind)>,
     /// Why a suspend would be refused, if it would.
     pub(super) suspend_refusal: Option<String>,
+    pub(super) capture_hold: Option<CaptureHold>,
     /// What a suspend's snapshot would take of the cache disk: the guest's
     /// memory, for a started or paused row.
     pub(super) snapshot_bytes: u64,
@@ -170,6 +172,11 @@ pub(super) enum PlannedAction {
     },
     PublishSnapshot {
         sandbox_id: String,
+    },
+    /// Recheck exact readiness or a lapsed fence before a same-artifact retry.
+    CheckCapture {
+        sandbox_id: String,
+        artifact_id: String,
     },
     Upload {
         sandbox_id: String,
@@ -699,6 +706,9 @@ impl Stage {
             Some(RunningAction::Upload { .. }) | None => {}
         }
         let pin_pending = *pin != PinUpload::None;
+        if let Some(hold) = row.capture_hold {
+            return Step::Refused(hold.reason().to_owned());
+        }
         match row.lifecycle {
             Unowned(S::Started | S::Paused) => match &row.suspend_refusal {
                 Some(refusal) => Step::Refused(refusal.clone()),
@@ -765,6 +775,13 @@ impl Stage {
         }
         let id = &row.sandbox_id;
         let pin_upload = match &self.pin {
+            PinUpload::Idle(..) if row.capture_hold == Some(CaptureHold::UnknownOwner) => None,
+            PinUpload::Idle(artifact_id, _) if row.capture_hold.is_some() => {
+                Some(PlannedAction::CheckCapture {
+                    sandbox_id: id.clone(),
+                    artifact_id: artifact_id.clone(),
+                })
+            }
             PinUpload::Idle(artifact_id, kind) => Some(PlannedAction::Upload {
                 sandbox_id: id.clone(),
                 artifact_id: artifact_id.clone(),
@@ -1138,14 +1155,18 @@ impl PlannedAction {
         match self {
             Self::Suspend { sandbox_id, .. } => (sandbox_id, DrainAction::Suspend),
             Self::PublishSnapshot { sandbox_id } => (sandbox_id, DrainAction::PublishSnapshot),
-            Self::Upload { sandbox_id, .. } => (sandbox_id, DrainAction::Upload),
+            Self::Upload { sandbox_id, .. } | Self::CheckCapture { sandbox_id, .. } => {
+                (sandbox_id, DrainAction::Upload)
+            }
         }
     }
 
     /// The artifact an upload uploads.
     pub(super) fn artifact(&self) -> Option<&str> {
         match self {
-            Self::Upload { artifact_id, .. } => Some(artifact_id),
+            Self::Upload { artifact_id, .. } | Self::CheckCapture { artifact_id, .. } => {
+                Some(artifact_id)
+            }
             Self::Suspend { .. } | Self::PublishSnapshot { .. } => None,
         }
     }
@@ -1157,9 +1178,11 @@ impl PlannedAction {
                 reserved_bytes: *snapshot_bytes,
             },
             Self::PublishSnapshot { .. } => RunningAction::PublishSnapshot,
-            Self::Upload { artifact_id, .. } => RunningAction::Upload {
-                artifact_id: artifact_id.clone(),
-            },
+            Self::Upload { artifact_id, .. } | Self::CheckCapture { artifact_id, .. } => {
+                RunningAction::Upload {
+                    artifact_id: artifact_id.clone(),
+                }
+            }
         }
     }
 }

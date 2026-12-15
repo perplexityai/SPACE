@@ -331,9 +331,14 @@ impl SandboxManagerService {
                 "auto lifecycle transition failed"
             );
             let error_detail = format!("{stage_context} error={error}");
+            // A fenced resident pin is rechecked before any new capture,
+            // even if its upload completed before we reacquired the lock.
+            // Keep its stage armed on the ordinary suspend retry ladder.
             let parked = if error.metadata().contains_key(
                 super::grpc_lifecycle::AUTO_LIFECYCLE_SUSPEND_BACKUP_FENCE_FAILED_METADATA,
-            ) {
+            ) && !(sandbox.current_local_artifact_id.is_some()
+                && self.node_local_capture_generation(&sandbox).is_some())
+            {
                 mark_error_and_disarm_conditions(
                     &mut runtime_state,
                     &sandbox.auto_lifecycle,
@@ -528,7 +533,8 @@ impl SandboxManagerService {
         // it takes only the wake lock, which a drain's artifact-lock confirm
         // doesn't exclude, so a drain that seals the node meanwhile reports
         // the sandbox pending instead of finding it where it was. An
-        // idle suspend isn't held, since the drain wants it. The node's Stop
+        // idle suspend is compatible with the seal, but still checks the
+        // resident's capture under both locks below. The node's Stop
         // RPC isn't refused: the Kubernetes teardown calls it first in every
         // delete.
         let idle_stop = if action == AutoLifecycleIdleAction::Stop
@@ -555,6 +561,49 @@ impl SandboxManagerService {
         // Join the writer set only after wake arbitration and due-policy
         // revalidation; keep the supervisor pinned through the transition.
         let _state_writer = self.state_writer_lease("AutoLifecycle")?;
+        let idle_suspend = if action == AutoLifecycleIdleAction::Suspend
+            && matches!(
+                sandbox.state.unowned(),
+                Some(SandboxState::Started | SandboxState::Paused)
+            ) {
+            let guard = self
+                .write_gate
+                .lock(&sandbox.id, DrainCompatible::IdleSuspend)
+                .await;
+            if self.drain_retain_paused_capture {
+                let row = self.lookup_auto_lifecycle_sandbox(&sandbox.id)?;
+                if let Some(hold) = self.automatic_suspend_hold(&row)? {
+                    // Defer to drain unless the node is known unsealed at
+                    // handoff. A seal can still race job creation: the pinned
+                    // resident stays pending, and a queued drain check must
+                    // take this artifact lock and recheck the pin.
+                    let unsealed = || self.activation_seal.is_known_unsealed();
+                    let resolved = unsealed()
+                        && match self
+                            .resolve_retained_capture(&row, hold, || {
+                                // Losing idle admission is a hold, not a
+                                // failed attempt on the suspend retry ladder.
+                                unsealed()
+                                    .then_some(())
+                                    .ok_or_else(|| Status::failed_precondition("node sealed"))
+                            })
+                            .await
+                        {
+                            Ok(ready) => ready && unsealed(),
+                            Err(error) if error.code() == tonic::Code::FailedPrecondition => false,
+                            Err(error) => return Err(error),
+                        };
+                    if !resolved {
+                        tracing::debug!(sandbox_id = %sandbox.id, reason = hold.reason(),
+                            "deferring idle suspend to retain the current capture");
+                        return self.defer_gated_auto_lifecycle_row(&sandbox.id, now_secs());
+                    }
+                }
+            }
+            Some(guard)
+        } else {
+            None
+        };
         crate::metrics::sandbox::worker::auto_lifecycle_transition_lateness(
             now.saturating_sub(due_at),
             action,
@@ -580,14 +629,7 @@ impl SandboxManagerService {
                 AutoLifecycleTransition::Pause
             }
             AutoLifecycleIdleAction::Suspend => {
-                if matches!(
-                    sandbox.state.unowned(),
-                    Some(SandboxState::Started | SandboxState::Paused)
-                ) {
-                    let artifact_guard = self
-                        .write_gate
-                        .lock(&sandbox.id, DrainCompatible::IdleSuspend)
-                        .await;
+                if let Some(artifact_guard) = idle_suspend {
                     let context = SuspendRequestContext::new(
                         sandbox.id.clone(),
                         true,

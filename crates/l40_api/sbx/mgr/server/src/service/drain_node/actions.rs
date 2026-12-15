@@ -443,6 +443,13 @@ impl SandboxManagerService {
             PlannedAction::PublishSnapshot { sandbox_id } => {
                 self.publish_unpinned_snapshot(sandbox_id).await
             }
+            PlannedAction::CheckCapture {
+                sandbox_id,
+                artifact_id,
+            } => {
+                self.check_retained_capture(generation, &sandbox_id, &artifact_id)
+                    .await
+            }
             PlannedAction::Upload {
                 sandbox_id,
                 artifact_id,
@@ -468,6 +475,44 @@ impl SandboxManagerService {
                 gave_up.map_or(Ok(()), |error| Err(upload_gave_up(error)))
             }
         }
+    }
+
+    /// A location lookup is placement-scoped. Use eviction's exact readiness
+    /// proof instead, even on a former host. A definite miss may permit a
+    /// fenced retry of the same bytes, never disposal of a resident.
+    async fn check_retained_capture(
+        &self,
+        generation: u64,
+        id: &str,
+        expected: &str,
+    ) -> Result<(), Status> {
+        let (row, _guard) = self
+            .lock_artifact_for_sandbox(id, DrainCompatible::DrainPublication)
+            .await?;
+        let Some(artifact) = row.current_local_artifact_id else {
+            return Ok(());
+        };
+        if self.activation_seal.status().sealed_generation != Some(generation)
+            || artifact.to_string() != expected
+        {
+            return Ok(());
+        }
+        let Some(hold) = self.automatic_suspend_hold(&row)? else {
+            return Ok(());
+        };
+        let gave_up = self.failed_upload(expected)?;
+        let current = || self.activation_seal.status().sealed_generation == Some(generation);
+        let resolved = self
+            .resolve_retained_capture(&row, hold, || {
+                current()
+                    .then_some(())
+                    .ok_or_else(|| Status::aborted("drain cancelled"))
+            })
+            .await;
+        if !current() || resolved? {
+            return Ok(());
+        }
+        gave_up.map_or(Ok(()), |error| Err(upload_gave_up(error)))
     }
 
     /// `EnqueueArtifactBackup` of suspended `sandbox_id`'s current instance
@@ -555,11 +600,18 @@ impl SandboxManagerService {
             .write_gate
             .lock_for_capture(&sandbox.id, DrainCompatible::DrainSuspend)
             .await;
+        let sandbox = self.lookup_sandbox(sandbox_id)?;
+        if !from.allows(sandbox.state.unowned()) {
+            return Ok(());
+        }
         let started = sandbox.state.is_unowned(SandboxState::Started);
         if self.activation_seal.status().sealed_generation != Some(generation)
             || (started && !self.drain_actions.evacuating(generation))
         {
             return Ok(());
+        }
+        if let Some(hold) = self.automatic_suspend_hold(&sandbox)? {
+            return Err(Status::failed_precondition(hold.reason()));
         }
         let context = SuspendRequestContext::new(
             sandbox.id.clone(),

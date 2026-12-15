@@ -870,22 +870,8 @@ async fn an_artifact_refusal_leaves_the_attempt_budget_whole() {
         .unwrap()
         .unwrap();
     assert_eq!(Some(job.job_id), newest);
-    let artifact = crate::db::LocalArtifactRow {
-        local_artifact_id: staged,
-        sandbox_id: sandbox_id.to_string(),
-        artifact_kind: ArtifactKind::Full,
-        artifact_origin: ArtifactOrigin::Suspend,
-        snapshot_name: None,
-        local_path: "/var/lib/space/sandboxes/s/suspend".to_string(),
-    };
-    let backup = TeardownSuspendBackup {
-        execution_generation: generation(GENERATION),
-        artifact: &artifact,
-        format: SuspendSnapshotFormat::Full,
-        origin: super::super::TeardownBackupOrigin::Captured,
-    };
     assert_eq!(
-        service.teardown_use_of_upload(&backup, &job).unwrap(),
+        service.keyed_upload_use(staged, &job).unwrap(),
         super::super::KeyedUploadUse::NewAttempt,
         "only the attempt's own failure counts against its budget"
     );
@@ -902,7 +888,7 @@ async fn an_artifact_refusal_leaves_the_attempt_budget_whole() {
     )
     .unwrap();
     assert_eq!(
-        service.teardown_use_of_upload(&backup, &job).unwrap(),
+        service.keyed_upload_use(staged, &job).unwrap(),
         super::super::KeyedUploadUse::Join,
         "two attempts' permanent failures spend the budget"
     );
