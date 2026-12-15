@@ -136,6 +136,8 @@ pub(super) struct UpgradeState {
     pub(super) pending_builds: Vec<PendingBuildJob>,
     #[serde(default, skip_serializing_if = "RebuildState::is_empty")]
     pub(super) rebuild: RebuildState,
+    #[serde(default, skip_serializing_if = "super::drill::DrillState::is_empty")]
+    pub(super) drill: super::drill::DrillState,
 }
 
 impl UpgradeState {
@@ -162,6 +164,7 @@ impl UpgradeState {
             release_environments: BTreeMap::new(),
             pending_builds: Vec::new(),
             rebuild: RebuildState::default(),
+            drill: super::drill::DrillState::default(),
         }
     }
 
@@ -263,6 +266,8 @@ pub(crate) enum StateFileError {
         "rollback state file {0} has pending rebuild-templates recovery; re-run `rebuild-templates{1}` first"
     )]
     PendingRebuildRecovery(PathBuf, String),
+    #[error("rollback state file {path} has uncleaned resources ({summary})")]
+    ActiveCleanupPending { path: PathBuf, summary: String },
     #[error(
         "another runtime upgrade command holds the lock for rollback state file {path}; wait for it to finish before retrying"
     )]
@@ -322,16 +327,9 @@ fn malformed_err(path: &Path, reason: impl Into<String>) -> StateFileError {
     }
 }
 
-pub(super) fn resolve_state_file_path(
-    override_path: Option<&Path>,
-    cluster_id: Uuid,
-) -> Result<PathBuf, StateFileError> {
-    resolve_state_file_path_with(
-        override_path,
-        cluster_id,
-        std::env::var_os("XDG_STATE_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )
+pub(super) fn resolve_state_file_path(ovr: Option<&Path>, id: Uuid) -> StateResult<PathBuf> {
+    let (xdg, home) = super::drill::state_env_roots();
+    resolve_state_file_path_with(ovr, id, xdg.as_deref(), home.as_deref())
 }
 
 pub(super) fn resolve_state_file_path_with(
@@ -341,7 +339,10 @@ pub(super) fn resolve_state_file_path_with(
     home: Option<&OsStr>,
 ) -> Result<PathBuf, StateFileError> {
     if let Some(path) = override_path {
-        validate_file_path(path)?;
+        let name = validate_file_path(path)?;
+        if super::drill::is_drill_marker((path, name, xdg_state_home, home)) {
+            return Err(invalid_path(path, "reserved cluster drill marker"));
+        }
         return Ok(path.to_path_buf());
     }
     // Per the XDG Base Directory Specification, relative paths in environment
@@ -368,7 +369,7 @@ fn invalid_path(path: &Path, reason: &'static str) -> StateFileError {
     }
 }
 
-fn validate_file_path(path: &Path) -> StateResult<&OsStr> {
+pub(super) fn validate_file_path(path: &Path) -> StateResult<&OsStr> {
     let raw = path.as_os_str().as_encoded_bytes();
     if raw.is_empty() {
         return Err(invalid_path(path, "path must not be empty"));
@@ -417,7 +418,9 @@ pub(super) struct UpgradeStateStore {
     path: PathBuf,
     custom_path: bool,
     cluster: ClusterIdentity,
-    dry_run: bool,
+    pub(super) dry_run: bool,
+    pub(super) held_lock: Option<StateFileLock>,
+    pub(super) cluster_lock: Option<(PathBuf, StateFileLock, bool)>,
 }
 
 impl UpgradeStateStore {
@@ -432,6 +435,8 @@ impl UpgradeStateStore {
             custom_path: override_path.is_some(),
             cluster,
             dry_run,
+            held_lock: None,
+            cluster_lock: None,
         })
     }
 
@@ -452,7 +457,7 @@ impl UpgradeStateStore {
     pub(super) fn lock_for_capture(&self) -> Result<Option<StateFileLock>, StateFileError> {
         let file_name = validate_file_path(&self.path)?;
         let _ = check_existing_entry(&self.path, file_name)?;
-        if self.dry_run {
+        if self.dry_run || self.held_lock.is_some() {
             return Ok(None);
         }
         acquire_state_lock(&self.path, file_name).map(Some)
@@ -497,7 +502,8 @@ impl UpgradeStateStore {
         lock: Option<&StateFileLock>,
     ) -> Result<Option<UpgradeState>, StateFileError> {
         let file_name = validate_file_path(&self.path)?;
-        let Some(raw) = read_existing_state_file(&self.path, file_name, lock)? else {
+        let eff_lock = lock.or(self.held_lock.as_ref());
+        let Some(raw) = read_existing_state_file(&self.path, file_name, eff_lock)? else {
             return Ok(None);
         };
         let value: serde_json::Value =
@@ -563,7 +569,7 @@ impl UpgradeStateStore {
             return Ok(());
         }
         let owned_lock;
-        let lock = match lock {
+        let lock = match lock.or(self.held_lock.as_ref()) {
             Some(lock) => lock,
             None => {
                 owned_lock = acquire_state_lock(&self.path, file_name)?;
@@ -574,13 +580,16 @@ impl UpgradeStateStore {
         let mut bytes = serde_json::to_vec_pretty(state)
             .map_err(|err| malformed_err(&self.path, err.to_string()))?;
         bytes.push(b'\n');
-        write_state_file_atomic(&self.path, file_name, &bytes, lock)
+        write_state_file_atomic(&self.path, file_name, &bytes, lock)?;
+        super::drill::sync_cluster_drill(self, state)
     }
 
     pub(super) fn reset(&self) -> Result<bool, StateFileError> {
         let file_name = validate_file_path(&self.path)?;
         let chk = |st: Option<&UpgradeState>| {
-            let Some(h) = st.and_then(UpgradeState::pending_rebuild_hint) else {
+            let Some(s) = st else { return Ok(()) };
+            s.ensure_no_active_drill(&self.path)?;
+            let Some(h) = s.pending_rebuild_hint() else {
                 return Ok(());
             };
             let f = format_state_file_flag(self.custom_path, &self.path);
@@ -603,11 +612,14 @@ impl UpgradeStateStore {
             }
             return Ok(existing.is_some());
         }
+        let _clk = super::drill::ensure_cluster_drill_clear(self)?;
         if is_empty_for_reset(&self.path, file_name)? {
             return Ok(false);
         }
-        let lock = acquire_state_lock(&self.path, file_name)?;
-        let existing = self.load_with_lock(Some(&lock))?;
+        let mk_lock = || acquire_state_lock(&self.path, file_name);
+        let owned = self.held_lock.is_none().then(mk_lock).transpose()?;
+        let lock = self.held_lock.as_ref().or(owned.as_ref()).expect("lock");
+        let existing = self.load_with_lock(Some(lock))?;
         chk(existing.as_ref())?;
         if let Some(state) = &existing
             && !state.pending_builds.is_empty()
@@ -618,7 +630,7 @@ impl UpgradeStateStore {
                 count: state.pending_builds.len(),
             });
         }
-        remove_state_file(&self.path, file_name, &lock, existing.is_some())
+        remove_state_file(&self.path, file_name, lock, existing.is_some())
     }
 }
 
@@ -785,7 +797,7 @@ fn open_nofollow_in(
 }
 
 #[cfg(unix)]
-fn check_existing_entry(path: &Path, file_name: &OsStr) -> Result<bool, StateFileError> {
+pub(super) fn check_existing_entry(path: &Path, file_name: &OsStr) -> Result<bool, StateFileError> {
     let Some(parent_dir) = open_trusted_parent(path, false)? else {
         probe_trusted_ancestor(parent_dir_of(path))?;
         return Ok(false);
@@ -794,7 +806,7 @@ fn check_existing_entry(path: &Path, file_name: &OsStr) -> Result<bool, StateFil
 }
 
 #[cfg(not(unix))]
-fn check_existing_entry(_: &Path, _: &OsStr) -> StateResult<bool> {
+pub(super) fn check_existing_entry(_: &Path, _: &OsStr) -> StateResult<bool> {
     Err(StateFileError::UnsupportedPlatform)
 }
 
@@ -882,7 +894,7 @@ fn verify_locked_parent(lock: &StateFileLock, path: &Path) -> Result<(), StateFi
 }
 
 #[cfg(unix)]
-fn read_existing_state_file(
+pub(super) fn read_existing_state_file(
     path: &Path,
     file_name: &OsStr,
     lock: Option<&StateFileLock>,
@@ -924,7 +936,7 @@ fn read_existing_state_file(
     Ok(Some(raw))
 }
 #[cfg(not(unix))]
-fn read_existing_state_file(
+pub(super) fn read_existing_state_file(
     _: &Path,
     _: &OsStr,
     _: Option<&StateFileLock>,
@@ -933,7 +945,7 @@ fn read_existing_state_file(
 }
 
 #[cfg(unix)]
-fn write_state_file_atomic(
+pub(super) fn write_state_file_atomic(
     path: &Path,
     file_name: &OsStr,
     bytes: &[u8],
@@ -956,14 +968,23 @@ fn write_state_file_atomic(
     .map_err(|err| io_err(path, "write")(io::Error::other(err)))
 }
 #[cfg(not(unix))]
-fn write_state_file_atomic(_: &Path, _: &OsStr, _: &[u8], _: &StateFileLock) -> StateResult<()> {
+pub(super) fn write_state_file_atomic(
+    _: &Path,
+    _: &OsStr,
+    _: &[u8],
+    _: &StateFileLock,
+) -> StateResult<()> {
     Err(StateFileError::UnsupportedPlatform)
+}
+fn acquire_state_lock(p: &Path, f: &OsStr) -> StateResult<StateFileLock> {
+    acquire_state_lock_mode(p, f, false)
 }
 
 #[cfg(unix)]
-fn acquire_state_lock(
+pub(super) fn acquire_state_lock_mode(
     state_path: &Path,
     file_name: &OsStr,
+    shared: bool,
 ) -> Result<StateFileLock, StateFileError> {
     use nix::{
         fcntl::{Flock, FlockArg, OFlag},
@@ -985,11 +1006,12 @@ fn acquire_state_lock(
     .expect("O_CREAT returns file");
     verify_private_regular_file(&file, &lock_path, true)?;
 
-    match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
-        Ok(lock) => Ok(StateFileLock {
-            parent_dir,
-            _lock: lock,
-        }),
+    let (ex, sh) = (
+        FlockArg::LockExclusiveNonblock,
+        FlockArg::LockSharedNonblock,
+    );
+    match Flock::lock(file, if shared { sh } else { ex }) {
+        Ok(_lock) => Ok(StateFileLock { parent_dir, _lock }),
         Err((_, nix::errno::Errno::EWOULDBLOCK)) => Err(StateFileError::Locked {
             path: state_path.to_path_buf(),
         }),
@@ -997,12 +1019,12 @@ fn acquire_state_lock(
     }
 }
 #[cfg(not(unix))]
-fn acquire_state_lock(_: &Path, _: &OsStr) -> StateResult<StateFileLock> {
+pub(super) fn acquire_state_lock_mode(_: &Path, _: &OsStr, _: bool) -> StateResult<StateFileLock> {
     Err(StateFileError::UnsupportedPlatform)
 }
 
 #[cfg(unix)]
-fn remove_state_file(
+pub(super) fn remove_state_file(
     path: &Path,
     file_name: &OsStr,
     lock: &StateFileLock,
@@ -1028,6 +1050,11 @@ fn remove_state_file(
     Ok(removed)
 }
 #[cfg(not(unix))]
-fn remove_state_file(_: &Path, _: &OsStr, _: &StateFileLock, _: bool) -> StateResult<bool> {
+pub(super) fn remove_state_file(
+    _: &Path,
+    _: &OsStr,
+    _: &StateFileLock,
+    _: bool,
+) -> StateResult<bool> {
     Err(StateFileError::UnsupportedPlatform)
 }

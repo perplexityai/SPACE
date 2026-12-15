@@ -4906,6 +4906,7 @@ name = "pplx-space-admin-cli"
 version = "0.8.2"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "clap",
  "comfy-table",
  "insta",
@@ -4918,6 +4919,7 @@ dependencies = [
  "pplx-space-content-digest",
  "pplx-space-execution-spec",
  "pplx-space-node-model",
+ "pplx-space-public-api",
  "pplx-space-template-model",
  "reqwest 0.13.5",
  "serde",

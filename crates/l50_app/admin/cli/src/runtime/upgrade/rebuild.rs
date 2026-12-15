@@ -252,7 +252,8 @@ impl AdminClient {
         }
         let cluster = self.fetch_cluster_identity().await?;
         let sf = args.state_file.as_deref();
-        let store = UpgradeStateStore::new(sf, cluster.clone(), args.dry_run)?;
+        let mut store = UpgradeStateStore::new(sf, cluster.clone(), args.dry_run)?;
+        store.hold_lock_no_drill()?;
         let lock = store.lock_for_capture()?;
         let loaded = store.load_with_lock(lock.as_ref())?;
         let mut state = loaded.unwrap_or_else(|| UpgradeState::new(&cluster));
