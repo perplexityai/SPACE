@@ -302,7 +302,6 @@ impl SandboxManagerService {
             }
             None => None,
         };
-
         let required_user = if Self::is_template_manager_peer(&peer) {
             Some(&TEMPLATE_MANAGER_SANDBOX_OWNER)
         } else {
@@ -314,6 +313,7 @@ impl SandboxManagerService {
         // remembered, so a retry asks the node nothing new.
         let mut admissions = DonorAdmissions::default();
         let mut lost: Vec<String> = Vec::new();
+        let mut adopted_policy = None;
         let (sandbox, _wake) = loop {
             let candidates: Vec<_> = {
                 let db = self.db_conn()?;
@@ -349,6 +349,32 @@ impl SandboxManagerService {
                 DonorChoice::Admitted(candidate) => *candidate,
                 DonorChoice::Refused(refused) => return Ok(PoolAdoption::NoUsableDonor(refused)),
             };
+            // The policy the adopted donor will hold, for the forward-rules
+            // check below: the override, else the template owner's policy the
+            // caller's hint was checked against, else the template's policy
+            // resolved here. It is resolved before a donor is claimed, so a
+            // call cancelled while this waits leaves the pool untouched. If it
+            // can't be resolved yet, adoption proceeds, since no gateway can
+            // install it either until it resolves.
+            if adopted_policy.is_none() {
+                adopted_policy = Some(match (&network_policy_override, &owner_template_policy) {
+                    (Some(policy), _) => Some(policy.clone()),
+                    (None, Some(owner)) => Some(owner.policy.clone()),
+                    (None, None) => self
+                        .template_network_policies
+                        .get_or_fetch(template)
+                        .await
+                        .inspect_err(|status| {
+                            tracing::info!(
+                                template,
+                                %status,
+                                "adopting a donor whose inherited network policy is not resolvable yet"
+                            );
+                        })
+                        .ok()
+                        .map(|resolved| resolved.policy),
+                });
+            }
             // Hold the same canonical fence as cloning through hydration and rollback.
             match self.claim_pool_donor(
                 &candidate.id,
@@ -366,6 +392,7 @@ impl SandboxManagerService {
                 Err(status) => return Err(status),
             }
         };
+        let adopted_policy = adopted_policy.flatten();
         let id = sandbox.id.clone();
         let adoption_result: Result<Response<AdoptPoolSandboxResponse>, PoolAdoptionFailure> =
             async {
@@ -433,6 +460,27 @@ impl SandboxManagerService {
                     req.network_policy_generation,
                     network_policy_authority,
                 );
+                // Roll the adoption back rather than hand forward rules to a
+                // gateway that cannot enforce them. Decided before the commit
+                // below, so a call cancelled while a gateway is checked
+                // commits nothing.
+                if let Some(policy) = adopted_policy.as_ref() {
+                    match self.forward_rules_check(&sandbox, policy).await {
+                        crate::gateway_capabilities::ForwardRulesGate::Deliver => {}
+                        crate::gateway_capabilities::ForwardRulesGate::Unsupported => {
+                            return Err(Status::failed_precondition(
+                                crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED,
+                            )
+                            .into());
+                        }
+                        crate::gateway_capabilities::ForwardRulesGate::Unanswered => {
+                            return Err(Status::unavailable(
+                                crate::gateway_capabilities::FORWARD_RULES_UNANSWERED,
+                            )
+                            .into());
+                        }
+                    }
+                }
                 let route_identity_changed = sandbox.space_api_route_identity != route_identity;
                 self.apply_route_identity_mutation(sandbox_id, "pool_adoption", || {
                     let db = self.db_conn()?;
@@ -484,55 +532,6 @@ impl SandboxManagerService {
                 } else {
                     None
                 };
-                // Roll the adoption back rather than hand forward rules to a
-                // gateway that cannot enforce them. A donor whose gateway is
-                // down is judged by its override, or by the template owner's
-                // policy its caller's hint was checked against. An inheriting
-                // caller that sent no hint gets that policy resolved here; if
-                // it can't be resolved yet, adoption proceeds as before, since
-                // no gateway can install it either until it resolves.
-                let resolved_template_policy = if effective_policy.is_none()
-                    && adopted.network_policy_override.is_none()
-                    && owner_template_policy.is_none()
-                {
-                    self.effective_network_policy(&adopted)
-                        .await
-                        .inspect_err(|status| {
-                            tracing::info!(
-                                sandbox_id = %id,
-                                %status,
-                                "adopting a donor whose inherited network policy is not resolvable yet"
-                            );
-                        })
-                        .ok()
-                } else {
-                    None
-                };
-                let held_policy = effective_policy
-                    .as_ref()
-                    .map(|effective| &effective.policy)
-                    .or(adopted.network_policy_override.as_ref())
-                    .or(owner_template_policy.as_ref().map(|owner| &owner.policy))
-                    .or(resolved_template_policy
-                        .as_ref()
-                        .map(|resolved| &resolved.policy));
-                if let Some(policy) = held_policy {
-                    match self.forward_rules_check(&adopted, policy).await {
-                        crate::gateway_capabilities::ForwardRulesGate::Deliver => {}
-                        crate::gateway_capabilities::ForwardRulesGate::Unsupported => {
-                            return Err(Status::failed_precondition(
-                                crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED,
-                            )
-                            .into());
-                        }
-                        crate::gateway_capabilities::ForwardRulesGate::Unanswered => {
-                            return Err(Status::unavailable(
-                                crate::gateway_capabilities::FORWARD_RULES_UNANSWERED,
-                            )
-                            .into());
-                        }
-                    }
-                }
                 if let Some(effective_policy) = effective_policy {
                     let effective_policy_ref =
                         effective_network_policy_ref(&adopted, &effective_policy)?;

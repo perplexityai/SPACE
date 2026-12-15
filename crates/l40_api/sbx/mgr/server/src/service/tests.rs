@@ -847,6 +847,44 @@ pub(crate) mod service_tests {
         assert_eq!(donor.state, SandboxStatus::from(SandboxState::Paused));
     }
 
+    /// An inheriting adoption that sent no template hint waits for the
+    /// template's policy before it claims a donor, so a call cancelled during
+    /// that wait leaves the donor in the pool.
+    #[tokio::test]
+    async fn pool_adoption_cancelled_waiting_for_the_inherited_policy_leaves_donor_unclaimed() {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new();
+        insert_pool_donor(&conn, id);
+        let service = service_for_teardown_test(conn);
+        let cache = service.template_network_policies.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (fail, failure) = tokio::sync::oneshot::channel();
+        let fetch = tokio::spawn(async move {
+            cache
+                .get_or_fetch_with("seed", |_| async move {
+                    started.send(()).unwrap();
+                    failure.await.unwrap();
+                    Err(Status::unavailable("template owner unavailable"))
+                })
+                .await
+        });
+        ready.await.unwrap();
+        {
+            let adoption =
+                service.adopt_pool_sandbox(internal_request(pool_adoption_request(None)));
+            tokio::pin!(adoption);
+            assert!(futures_util::poll!(&mut adoption).is_pending());
+        }
+        fail.send(()).unwrap();
+        fetch.await.unwrap().unwrap_err();
+        let donor = crate::db::get_sandbox(&service.db.lock().unwrap(), &id.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(donor.pool_template.as_deref(), Some("seed"));
+        assert_eq!(donor.user, TEMPLATE_MANAGER_SANDBOX_OWNER);
+        assert_eq!(donor.state, SandboxStatus::from(SandboxState::Paused));
+    }
+
     #[tokio::test]
     async fn identity_free_pool_adoption_mints_route_identity() {
         let conn = crate::db::test_conn();
