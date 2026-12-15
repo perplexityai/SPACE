@@ -935,3 +935,136 @@ async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receip
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn template_canary_upgrade_preserves_legacy_retry_over_newer_untouched_release() -> TestResult
+{
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (pool, db) = (&test_db.pool, Db::from(test_db.pool.clone()));
+    let cid = seed_cmp(pool, (1, 2, 2, 2), Tpl, Canary).await?;
+
+    // Seed an older release A and a newer release B so newest-first would pick B if A weren't prioritized.
+    let (rel_a, rel_b) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query(sql!(
+        "INSERT INTO templates (id, name, desired_state) VALUES ($1, 'tpl-upgrade', 'present')
+         ON CONFLICT (name) DO NOTHING"
+    ))
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO template_releases (id, template_name, type, hash, created_at)
+         VALUES ($1, 'tpl-upgrade', 'fc', 'sha256:' || repeat('a', 64), clock_timestamp() - interval '2 hours'),
+                ($2, 'tpl-upgrade', 'fc', 'sha256:' || repeat('b', 64), clock_timestamp())"
+    ))
+    .bind(rel_a)
+    .bind(rel_b)
+    .execute(pool)
+    .await?;
+    insert_pending(&db, cid, SubjectKind::TemplateRelease, &[rel_a, rel_b], 5).await?;
+
+    // Old controller left release A pending with attempts=1, last_error='timeout', started=FALSE.
+    set_mark(pool, (cid, rel_a), (false, 1, Some("timeout"))).await?;
+
+    // First unrestricted lease_items_after call must select A, not the newer untouched B.
+    let mut cursor = None;
+    let leased = lease_items_after(&db, cid, &mut cursor, LEASE, 3).await?;
+    assert_eq!(leased.len(), 1);
+    assert_eq!(
+        leased[0].subject_id, rel_a,
+        "first lease_items_after must preserve legacy template canary retry A over newer untouched B"
+    );
+
+    // After a cursor is positioned on B, legacy A still wins over B if still unpinned.
+    reset_all(pool, cid).await?;
+    set_mark(pool, (cid, rel_a), (false, 1, Some("timeout"))).await?;
+    let mut cursor_b = Some(rel_b);
+    let leased_after = lease_items_after(&db, cid, &mut cursor_b, LEASE, 3).await?;
+    assert_eq!(leased_after.len(), 1);
+    assert_eq!(
+        leased_after[0].subject_id, rel_a,
+        "cursor-positioned lease_items_after must still prioritize legacy template canary retry A"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_canary_on_unreachable_worker_pauses_after_recovery_deadline() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (pool, db) = (&test_db.pool, Db::from(test_db.pool.clone()));
+
+    for kind in [Sbx, Fr] {
+        let (w_dead, w_ok) = (node(pool).await?, node(pool).await?);
+        let cid = seed_cmp(pool, (1, 2, 2, 2), kind, Canary).await?;
+        let pair = sorted_sbx(pool, &[(w_dead, 1, Stopped), (w_ok, 1, Stopped)]).await?;
+        let (sbx_a, sbx_b) = (pair[0], pair[1]);
+        insert_pending(&db, cid, SubjectKind::Sandbox, &[sbx_a, sbx_b], 5).await?;
+
+        // Lease A on w_dead, then w_dead disappears before any progress receipt is written.
+        let leased = lease_selected_items(&db, cid, &[sbx_a], LEASE, 1).await?;
+        assert_eq!(leased.len(), 1);
+        assert_eq!(leased[0].subject_id, sbx_a);
+        set_reach(pool, w_dead, false).await?;
+        sqlx::query(sql!(
+            "UPDATE runtime_upgrade_items
+             SET lease_expires_at = clock_timestamp() - interval '1 second'
+             WHERE campaign_id = $1 AND subject_id = $2"
+        ))
+        .bind(cid)
+        .bind(sbx_a)
+        .execute(pool)
+        .await?;
+
+        // redrive_expired returns A to pending with started=TRUE and last_error='lease expired'.
+        assert_eq!(redrive_expired(pool, cid, 5).await?.requeued, 1);
+        assert!(started_flag(pool, cid, sbx_a).await?);
+
+        // Repeated ticks with healthy B available must NOT lease B (single-subject guarantee).
+        let mut cursor = None;
+        for _ in 0..3 {
+            let tick = lease_items_after(&db, cid, &mut cursor, LEASE, 3).await?;
+            assert!(
+                tick.is_empty(),
+                "{kind:?}: healthy B must not be leased while pinned canary A is blocked"
+            );
+        }
+
+        // Before recovery deadline, campaign remains in Canary.
+        assert_eq!(
+            pause_if_canary_blocked(&db, cid, std::time::Duration::from_secs(300)).await?,
+            None
+        );
+
+        // Once the blocked canary passes its recovery deadline, campaign pauses with blocked subject + reason.
+        let blocked = pause_if_canary_blocked(&db, cid, std::time::Duration::ZERO)
+            .await?
+            .expect("blocked canary past recovery deadline must pause campaign");
+        assert_eq!(blocked.subject_id, sbx_a);
+        assert_eq!(blocked.node_id, w_dead);
+        assert_eq!(
+            blocked.last_error.as_deref(),
+            Some("the lease expired before an outcome was recorded")
+        );
+        assert!(!blocked.reason.is_empty());
+
+        let phase: String = sqlx::query_scalar(sql!(
+            "SELECT phase FROM runtime_upgrade_campaigns WHERE id = $1"
+        ))
+        .bind(cid)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(phase, CampaignPhase::Paused.as_str());
+
+        // Subsequent ticks lease nothing while paused.
+        assert!(
+            lease_items_after(&db, cid, &mut cursor, LEASE, 3)
+                .await?
+                .is_empty()
+        );
+    }
+    Ok(())
+}

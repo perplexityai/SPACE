@@ -116,6 +116,77 @@ pub(crate) const TEMPLATES_ROLLING_AFTER: &str = sql!(
          LIMIT $3)"
 );
 
+pub(crate) const TEMPLATES_CANARY_UNPINNED_FIRST: &str = sql!(
+    "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4)
+     SELECT (SELECT total FROM in_flight), ARRAY(
+         SELECT c.subject_id FROM (
+             SELECT i.subject_id,
+                    CASE WHEN i.last_error IS NOT NULL
+                          AND NOT starts_with(i.last_error, 'before fresh run started: ')
+                          AND (i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: '))
+                         THEN 0 ELSE 1 END AS legacy_prio,
+                    COALESCE(
+                        (SELECT MIN(o.created_at) FROM template_releases o
+                         WHERE o.template_name = r.template_name
+                           AND o.hash IN (replace(r.hash, 'sha256:', ''),
+                                          'sha256:' || replace(r.hash, 'sha256:', ''))),
+                        '-infinity'::timestamptz
+                    ) AS vca,
+                    COALESCE(r.created_at, '-infinity'::timestamptz) AS ca
+             FROM runtime_upgrade_items i
+             LEFT JOIN template_releases r ON r.id = i.subject_id
+             WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2
+         ) c
+         ORDER BY c.legacy_prio ASC, c.vca DESC, c.ca DESC, c.subject_id DESC
+         LIMIT $3)"
+);
+
+pub(crate) const TEMPLATES_CANARY_UNPINNED_AFTER: &str = sql!(
+    "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4),
+     cursor_key AS MATERIALIZED (
+         SELECT COALESCE(
+                    (SELECT MIN(o.created_at) FROM template_releases o
+                     WHERE o.template_name = r.template_name
+                       AND o.hash IN (replace(r.hash, 'sha256:', ''),
+                                      'sha256:' || replace(r.hash, 'sha256:', ''))),
+                    '-infinity'::timestamptz
+                ) AS vca,
+                COALESCE(r.created_at, '-infinity'::timestamptz) AS ca
+         FROM template_releases r
+         WHERE r.id = $6
+     ),
+     ranked AS (
+         SELECT i.subject_id,
+                CASE WHEN i.last_error IS NOT NULL
+                      AND NOT starts_with(i.last_error, 'before fresh run started: ')
+                      AND (i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: '))
+                     THEN 0 ELSE 1 END AS legacy_prio,
+                COALESCE(
+                    (SELECT MIN(o.created_at) FROM template_releases o
+                     WHERE o.template_name = r.template_name
+                       AND o.hash IN (replace(r.hash, 'sha256:', ''),
+                                      'sha256:' || replace(r.hash, 'sha256:', ''))),
+                    '-infinity'::timestamptz
+                ) AS vca,
+                COALESCE(r.created_at, '-infinity'::timestamptz) AS ca
+         FROM runtime_upgrade_items i
+         LEFT JOIN template_releases r ON r.id = i.subject_id
+         WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2
+     )
+     SELECT (SELECT total FROM in_flight), ARRAY(
+         SELECT r.subject_id
+         FROM ranked r
+         ORDER BY r.legacy_prio ASC,
+                  ((r.vca, r.ca, r.subject_id) >= (
+                      COALESCE((SELECT vca FROM cursor_key), '-infinity'::timestamptz),
+                      COALESCE((SELECT ca FROM cursor_key), '-infinity'::timestamptz),
+                      $6)) ASC,
+                  r.vca DESC,
+                  r.ca DESC,
+                  r.subject_id DESC
+         LIMIT $3)"
+);
+
 pub(crate) const TEMPLATES_CANARY_FIRST: &str = sql!(
     "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4)
      SELECT (SELECT total FROM in_flight), ARRAY(
@@ -347,8 +418,8 @@ pub(super) async fn nodeless_candidates(
         match (is_templates, tpl_pinned, after) {
             (true, true, Some(cur)) => head(TEMPLATES_CANARY_AFTER).bind(cur),
             (true, true, None) => head(TEMPLATES_CANARY_FIRST),
-            (true, false, Some(cur)) => head(TEMPLATES_ROLLING_AFTER).bind(cur),
-            (true, false, None) => head(TEMPLATES_ROLLING_FIRST),
+            (true, false, Some(cur)) => head(TEMPLATES_CANARY_UNPINNED_AFTER).bind(cur),
+            (true, false, None) => head(TEMPLATES_CANARY_UNPINNED_FIRST),
             (false, _, Some(cur)) => head(NODELESS_CANARY_AFTER).bind(cur),
             (false, _, None) => head(NODELESS_CANARY_FIRST),
         }

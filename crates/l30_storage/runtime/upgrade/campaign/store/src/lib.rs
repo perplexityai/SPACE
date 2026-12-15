@@ -114,7 +114,8 @@ pub use items::{
 };
 pub use nodeless_stranded::{PendingNodelessPage, pending_nodeless_subjects};
 pub use phase::{
-    CompletionGate, complete_if_drained, complete_if_drained_when, pause_if_over_budget,
+    BlockedCanary, CompletionGate, complete_if_drained, complete_if_drained_when,
+    pause_if_canary_blocked, pause_if_over_budget,
 };
 pub use pplx_space_rollout_queue::{MAX_LEASE, clamp_lease};
 pub use sandboxes::{
