@@ -206,10 +206,13 @@ impl SpacedSession {
             let client = self.connect().await?;
             connected_client = Some(client);
             start_attempted = true;
-            let mut stream = client
-                .start_process_stream_with_options(options)
-                .await
-                .map_err(|status| SshError::SpacedRpc(format!("process start failed: {status}")))?;
+            let mut stream = start_or_recover_process_stream(
+                "process start",
+                &cleanup_process_id,
+                || client.start_process_stream_with_options(options),
+                |id| client.connect_process_stream_with_cursor(id, None, Some(0), false),
+            )
+            .await?;
 
             let mut stdout_bytes = Vec::new();
             let first = stream
@@ -315,12 +318,13 @@ impl SpacedSession {
             let client = self.connect().await?;
             connected_client = Some(client);
             start_attempted = true;
-            let mut stream = client
-                .start_process_stream_with_options(options)
-                .await
-                .map_err(|status| {
-                    SshError::SpacedRpc(format!("copy process start failed: {status}"))
-                })?;
+            let mut stream = start_or_recover_process_stream(
+                "copy process start",
+                &cleanup_process_id,
+                || client.start_process_stream_with_options(options),
+                |id| client.connect_process_stream_with_cursor(id, None, Some(0), false),
+            )
+            .await?;
 
             let first = stream
                 .message()
@@ -712,6 +716,33 @@ impl Write for ChannelChunkWriter {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.send_buf()
+    }
+}
+
+async fn start_or_recover_process_stream<S, Start, StartFut, Connect, ConnectFut>(
+    start_label: &str,
+    process_id: &str,
+    start: Start,
+    connect: Connect,
+) -> Result<S, SshError>
+where
+    Start: FnOnce() -> StartFut,
+    StartFut: std::future::Future<Output = Result<S, tonic::Status>>,
+    Connect: FnOnce(String) -> ConnectFut,
+    ConnectFut: std::future::Future<Output = Result<S, tonic::Status>>,
+{
+    match start().await {
+        Ok(stream) => Ok(stream),
+        Err(status) if status.code() == tonic::Code::AlreadyExists => {
+            connect(process_id.to_string()).await.map_err(|reconnect| {
+                SshError::SpacedRpc(format!(
+                    "{start_label} stream recovery failed after AlreadyExists: {reconnect}"
+                ))
+            })
+        }
+        Err(status) => Err(SshError::SpacedRpc(format!(
+            "{start_label} failed: {status}"
+        ))),
     }
 }
 

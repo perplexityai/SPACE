@@ -186,3 +186,62 @@ async fn run_with_deadline_releases_copy_receiver_and_unblocks_packer_on_expiry(
         .expect_err("packer should observe BrokenPipe after receiver drop");
     assert_eq!(pack_err.kind(), std::io::ErrorKind::BrokenPipe);
 }
+
+#[tokio::test]
+async fn start_or_recover_process_stream_recovers_on_already_exists() {
+    let mut recovered_id = None;
+    let stream = start_or_recover_process_stream(
+        "process start",
+        "assigned-proc-1",
+        || async { Err::<&'static str, _>(tonic::Status::already_exists("duplicate process id")) },
+        |id| {
+            recovered_id = Some(id);
+            async { Ok("recovered-stream") }
+        },
+    )
+    .await
+    .expect("AlreadyExists should recover existing process stream");
+
+    assert_eq!(stream, "recovered-stream");
+    assert_eq!(recovered_id.as_deref(), Some("assigned-proc-1"));
+}
+
+#[tokio::test]
+async fn start_or_recover_process_stream_does_not_recover_on_other_errors() {
+    let mut connect_called = false;
+    let err = start_or_recover_process_stream(
+        "copy process start",
+        "assigned-proc-2",
+        || async { Err::<&'static str, _>(tonic::Status::permission_denied("denied")) },
+        |_id| {
+            connect_called = true;
+            async { Ok("unexpected") }
+        },
+    )
+    .await
+    .unwrap_err();
+
+    assert!(!connect_called);
+    assert!(
+        err.to_string().contains("copy process start failed"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn start_or_recover_process_stream_propagates_recovery_error() {
+    let err = start_or_recover_process_stream(
+        "process start",
+        "assigned-proc-3",
+        || async { Err::<&'static str, _>(tonic::Status::already_exists("duplicate process id")) },
+        |_id| async { Err(tonic::Status::not_found("process gone")) },
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("stream recovery failed after AlreadyExists"),
+        "unexpected error: {err}"
+    );
+}
