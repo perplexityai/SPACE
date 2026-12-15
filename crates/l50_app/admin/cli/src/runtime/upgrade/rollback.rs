@@ -436,20 +436,18 @@ impl AdminClient {
                 .await?;
             e.outcome = Applied;
         }
-        self.delete_planned_temp_tags(&mut report.temporary_template_tags, |rel_id| {
-            !pools_supported || scope.release_ids.contains(&rel_id)
-        })
+        self.delete_planned_temp_tags(
+            &mut report.temporary_template_tags,
+            |rel_id| !pools_supported || scope.release_ids.contains(&rel_id),
+            &mut report.warnings,
+        )
         .await?;
-        // Apply disabling warm-pool policy restores before retiring candidate
-        // pools so an autoscaler tick cannot re-enable a retired candidate pool
-        // before `post_pool_disable_ops` blocks the target; `defer_until_fenced`
-        // defers all `saved.enabled` policies until after the target is fenced.
+        // Apply disabling policy restores before retiring candidate pools so an autoscaler tick
+        // cannot re-enable a retired pool before `post_pool_disable_ops` blocks the target.
         let applied_early_policy = self
             .apply_warm_pool_policies(&mut report.warm_pool_policies, true)
             .await?;
-        // Re-scan candidate pools after campaigns abort and `pre_tag_ops` move
-        // the cluster default off the target (`TemplateDriver::commit_twin`
-        // fences on the default under share lock).
+        // Re-scan candidate pools after aborts and `pre_tag_ops` move the default off target.
         let need_pool_rescan =
             had_unfinished_campaigns || live_default_is_target || applied_early_policy;
         if need_pool_rescan && pools_supported {
@@ -523,9 +521,11 @@ impl AdminClient {
                 &releases,
                 &mut report.warnings,
             );
-            self.delete_planned_temp_tags(&mut report.temporary_template_tags, |rel_id| {
-                scope.release_ids.contains(&rel_id)
-            })
+            self.delete_planned_temp_tags(
+                &mut report.temporary_template_tags,
+                |rel_id| scope.release_ids.contains(&rel_id),
+                &mut report.warnings,
+            )
             .await?;
         }
         let mut retired_ids = BTreeSet::new();
@@ -620,12 +620,10 @@ impl AdminClient {
         clear_retired_inferred_candidates(store, state_lock, state, &report.disabled_warm_pools)?;
         // Fence standalone candidates with 0-slot manual configs before blocking `--target`.
         if pools_supported {
-            for entry in report
-                .disabled_warm_pools
-                .iter()
-                .filter(|e| e.outcome == Conflict)
-            {
-                if let Some(p) = live_pools.iter().find(|p| p.id == entry.id) {
+            for e in &report.disabled_warm_pools {
+                if e.outcome == Conflict
+                    && let Some(p) = live_pools.iter().find(|p| p.id == e.id)
+                {
                     conflicted_fence_shapes.insert((p.template_release_id, p.vcpu, p.memory_mib));
                 }
             }
@@ -828,8 +826,12 @@ impl AdminClient {
                 &mut report.warnings,
             );
         }
-        self.delete_planned_temp_tags(&mut report.temporary_template_tags, |_| true)
-            .await?;
+        self.delete_planned_temp_tags(
+            &mut report.temporary_template_tags,
+            |_| true,
+            &mut report.warnings,
+        )
+        .await?;
         // Original upserts propagate onto active twins; refresh when multiple saved pools share a template.
         let upserted = self
             .sync_saved_warm_pools(&mut report.warm_pools, &mut report.warnings)
@@ -846,7 +848,7 @@ impl AdminClient {
             })
             .collect();
         if !multi.is_empty() {
-            self.refresh_saved_warm_pools(&mut report.warm_pools, &multi)
+            self.refresh_saved_warm_pools(&mut report.warm_pools, &multi, &mut report.warnings)
                 .await?;
             verify_no_twin_reenable_hazard(
                 state,
