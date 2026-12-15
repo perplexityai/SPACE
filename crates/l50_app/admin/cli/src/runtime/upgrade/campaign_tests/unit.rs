@@ -438,3 +438,348 @@ fn campaign_planning_adoption_and_preview_refusal_invariants() {
     assert_eq!(srcs_exp, vec![e0]);
     assert_eq!(camps_exp[0].id, clean.id);
 }
+
+#[tokio::test]
+async fn campaign_cli_flags_and_validation_rules() {
+    let (max_i64, over_i64) = (i64::MAX as u64, i64::MAX as u64 + 1);
+    let campaign_flag = |flag: &str| format!("campaign --to {E1} {flag}");
+    let retire_allow = format!("retire-warm-pools --to {E1} --allow-twinless-disable");
+    for (cmdline, valid) in [
+        (campaign_flag(""), true),
+        (campaign_flag("--canary-size 0"), true),
+        (campaign_flag("--canary-size 2"), false),
+        (campaign_flag("--wave-size 0"), false),
+        (campaign_flag(&format!("--wave-size {max_i64}")), true),
+        (campaign_flag(&format!("--wave-size {over_i64}")), false),
+        (campaign_flag("--failure-budget 0"), false),
+        (campaign_flag(&format!("--failure-budget {max_i64}")), true),
+        (
+            campaign_flag(&format!("--failure-budget {over_i64}")),
+            false,
+        ),
+        (campaign_flag("--max-zero-scan-polls 0"), false),
+        (retire_allow, true),
+        ("retire-warm-pools".into(), false),
+    ] {
+        assert_eq!(parses(&cmdline), valid, "cmdline: {cmdline}");
+    }
+    let client = AdminClient::new("http://127.0.0.1:9", "synthetic-token").unwrap();
+    for invalid_cmd in [
+        format!("campaign --from {E0} --to {E0}"),
+        format!("campaign --to {E1} --canary-size 0 --pause-at-canary"),
+        format!("campaign --to {E1} --reason {}", "x".repeat(981)),
+        format!("retire-warm-pools --from {E0} --to {E0}"),
+    ] {
+        let result = client.runtime_command(upgrade_cmd(&invalid_cmd)).await;
+        assert!(matches!(result, Err(CliError::Argument(_))));
+    }
+}
+
+fn upgrade_cmd(cmdline: &str) -> RuntimeCommands {
+    upgrade_cmd_with_state(cmdline, None)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_zero_work_dry_run_pre_start_refresh_and_adopt_campaign() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("upgrade-state.json");
+    let state = Arc::new(Mutex::new(UpgradeMock::new(E1)));
+    let (app, st) = (mock_app(Arc::clone(&state)), Arc::clone(&state));
+    with_server(app, |client| async move {
+        let ctx = TestCtx {
+            client,
+            state_path,
+            state: st,
+        };
+        let pv = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+        let c1_done = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 1, 0));
+        let unrel_unf = tmpl_camp(CAMP_2, (E2, E3), "rolling", 1, (1, 0, 0, 0));
+        ctx.set_unf(vec![unrel_unf]);
+        let dry_ov = ctx
+            .err(&format!("campaign --from {E0} --dry-run"))
+            .await;
+        assert!(matches!(dry_ov, CliError::Argument(m) if m.contains("unrelated template campaign activity")));
+        let c1_paused = tmpl_camp(CAMP_1, (E0, E1), "paused", 2, (1, 0, 1, 5));
+        ctx.set_unf(vec![c1_paused]);
+        ctx.upgrade_err(
+            &format!("campaign --from {E0} --dry-run --json"),
+            "stopped in phase=paused",
+        )
+        .await;
+        let c1_ready_can = tmpl_camp(CAMP_1, (E0, E1), "canary", 0, (1, 0, 1, 0));
+        ctx.set_unf(vec![c1_ready_can]);
+        ctx.upgrade_err(
+            &format!("campaign --from {E0} --wave-size 4 --dry-run --json"),
+            "stored limits",
+        )
+        .await;
+        let can_ok = ctx
+            .json(&format!(
+                "campaign --from {E0} --pause-at-canary --wave-size 4 --dry-run"
+            ))
+            .await;
+        assert!(can_ok["failure"].is_null() && can_ok["campaign_ids"] == json!([CAMP_1]));
+
+        ctx.edit(|g| {
+            let e2_pol = json!({ "environment_ref": E2, "state": "allowed", "is_default": false });
+            g.policy["environments"].as_array_mut().unwrap().push(e2_pol);
+            g.population["environments"]
+                .as_array_mut()
+                .unwrap()
+                .push(pop_env(E2, "allowed", false, 1));
+            g.unfinished_pages = vec![(None, vec![c1_done.clone()], None)];
+        });
+        let dry_cmd = format!("campaign --from {E2} --dry-run --json");
+        let (_, dry_ref) = ctx
+            .upgrade_err(&dry_cmd, "without a saved rollback baseline")
+            .await;
+        assert!(pv(&dry_ref)["campaigns"] == json!([]) && !ctx.state_path.exists());
+        let no_base_adopt = ctx.err(&format!("campaign --adopt-campaign {CAMP_1}")).await;
+        assert!(matches!(
+            no_base_adopt,
+            CliError::Argument(m) if m.contains("requires a saved rollback baseline")
+        ));
+
+        let z_done = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 0, 0));
+        ctx.edit(|g| g.reset_run(CAMP_1, Vec::new(), vec![z_done.clone()]));
+        let live_z = ctx.json(&format!("campaign --from {E0}")).await;
+        assert!(live_z["completed"] == true && state.lock().unwrap().started_bodies.len() == 1);
+        ctx.set_unf(vec![z_done]);
+        let rec_z = ctx.json(&format!("campaign --from {E0}")).await;
+        assert!(rec_z["completed"] == true && state.lock().unwrap().started_bodies.len() == 1);
+        ctx.upgrade_err(
+            &format!("campaign --from {E2} --dry-run --json"),
+            "saved rollback baseline",
+        )
+        .await;
+
+        ctx.reset().await.unwrap();
+        ctx.edit(|g| {
+            g.release_gets = 0;
+            g.swap_release_once = Some((3, release_json(R_POST, H_POST, &["latest"])));
+            g.reset_run(CAMP_1, Vec::new(), vec![c1_done.clone()]);
+        });
+        ctx.upgrade_err(
+            &format!("campaign --from {E0} --json"),
+            "saved rollback baseline no longer matches",
+        )
+        .await;
+        assert!(state.lock().unwrap().started_bodies.is_empty());
+        ctx.edit(|g| {
+            g.population["environments"][0]["template_releases"] = json!(1);
+            g.releases.retain(|r| r["id"] != R_POST);
+        });
+
+        let c1_ab = tmpl_camp(CAMP_1, (E0, E1), "aborted", 1, (0, 0, 0, 0));
+        for ab_polls in [
+            vec![Vec::new(), Vec::new(), vec![c1_ab.clone()]],
+            vec![
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![c1_ab.clone()],
+                vec![c1_ab.clone()],
+            ],
+        ] {
+            ctx.reset().await.unwrap();
+            ctx.edit(|g| {
+                g.reset_run(CAMP_1, Vec::new(), vec![c1_done.clone()]);
+                g.campaign_list_polls = ab_polls;
+            });
+            ctx.upgrade_err(
+                &format!("campaign --from {E0} --json"),
+                "refusing to start successor",
+            )
+            .await;
+            assert!(state.lock().unwrap().started_bodies.is_empty());
+        }
+        let c1_sync_can = tmpl_camp(CAMP_1, (E0, E1), "canary", 0, (1, 0, 1, 0));
+        ctx.reset().await.unwrap();
+        ctx.edit(|g| {
+            g.reset_run(
+                CAMP_1,
+                Vec::new(),
+                vec![c1_sync_can.clone(), c1_done.clone()],
+            );
+            g.campaign_list_polls = vec![
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![c1_sync_can.clone()],
+                vec![c1_sync_can],
+            ];
+        });
+        let att_sync = ctx
+            .json(&format!("campaign --from {E0} --poll-interval 1s"))
+            .await;
+        assert_eq!(att_sync["completed"], true);
+        assert_eq!(att_sync["campaigns"][0]["attached_existing"], true);
+        assert!(state.lock().unwrap().started_bodies.is_empty());
+
+        ctx.reset().await.unwrap();
+        let c2_unf = tmpl_camp(CAMP_2, (E2, E1), "rolling", 1, (1, 0, 0, 0));
+        ctx.edit(|g| {
+            g.reset_run(CAMP_1, Vec::new(), vec![c1_done.clone()]);
+            g.campaign_list_polls = vec![Vec::new(), Vec::new(), vec![c2_unf]];
+        });
+        let oos_err = ctx.err(&format!("campaign --from {E0}")).await;
+        assert!(matches!(oos_err, CliError::Argument(m) if m.contains("still has unfinished")));
+        assert!(state.lock().unwrap().started_bodies.is_empty());
+
+        let c1_roll = tmpl_camp(CAMP_1, (E0, E1), "rolling", 1, (0, 1, 0, 0));
+        let mut c1_skip = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 0, 0));
+        c1_skip["items"]["skipped"] = json!(1);
+        for via_409 in [false, true] {
+            ctx.reset().await.unwrap();
+            ctx.edit(|g| {
+                g.reset_run(CAMP_1, Vec::new(), vec![c1_skip.clone()]);
+                if via_409 {
+                    g.start_conflict_attach = Some(c1_roll.clone());
+                } else {
+                    g.campaign_list_polls = vec![Vec::new(), Vec::new(), vec![c1_roll.clone()]];
+                }
+            });
+            ctx.upgrade_err(
+                &format!("campaign --from {E0} --pause-at-canary --json"),
+                "already passed the canary gate",
+            )
+            .await;
+            assert_eq!(
+                state.lock().unwrap().started_bodies.len(),
+                usize::from(via_409)
+            );
+        }
+
+        for (st_code, rec_list, exp_needle) in [
+            (StatusCode::GATEWAY_TIMEOUT, Vec::new(), "runtime campaign list"),
+            (StatusCode::GATEWAY_TIMEOUT, vec![c1_done.clone()], "adopt-campaign"),
+            (StatusCode::CREATED, vec![c1_done.clone()], "adopt-campaign"),
+        ] {
+            ctx.reset().await.unwrap();
+            ctx.edit(|g| {
+                g.reset_run(CAMP_1, Vec::new(), vec![c1_done.clone()]);
+                g.bad_start_response = Some(st_code);
+                g.campaign_list_polls = vec![
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    rec_list,
+                ];
+            });
+            ctx.upgrade_err(&format!("campaign --from {E0} --from {E2} --json"), exp_needle)
+                .await;
+            assert!(ctx.read_state()["campaign_ids"].is_null());
+        }
+
+        let bad_rows = vec![
+            c1_done.clone(),
+            tmpl_camp(CAMP_2, (E3, E1), "completed", 1, (0, 0, 0, 0)),
+            tmpl_camp(R_TAG, (E0, E3), "completed", 1, (0, 0, 0, 0)),
+            tmpl_camp(R_POST, (E0, E1), "canary", 0, (1, 0, 0, 0)),
+        ];
+        ctx.edit(|g| {
+            g.unfinished_pages = vec![(None, bad_rows, None)];
+            g.releases.push(release_json(R_TWIN, H_CODE, &[]));
+            g.pools
+                .push(manual_pool(P_TWIN, R_TWIN, H_CODE, true, (4, 0, 4)));
+        });
+        for (bad_id, exp) in [
+            (P_CUR, "not found"),
+            (R_TAG, "targets"),
+            (CAMP_2, "not in the saved rollback baseline"),
+            (R_POST, "still in phase="),
+        ] {
+            let err = ctx.err(&format!("campaign --adopt-campaign {bad_id}")).await;
+            assert!(matches!(err, CliError::Argument(m) if m.contains(exp)));
+        }
+        let newer_zero = tmpl_camp(CAMP_2, (E0, E1), "completed", 1, (0, 0, 0, 0));
+        ctx.set_unf(vec![c1_done, newer_zero]);
+        ctx.edit(|g| g.started_bodies.clear());
+        let mix_err = ctx
+            .err(&format!(
+                "campaign --from {E0} --from {E2} --adopt-campaign {CAMP_1}"
+            ))
+            .await;
+        assert!(matches!(mix_err, CliError::Argument(m) if m.contains("recovery-only")));
+        let dry_ad = ctx
+            .json(&format!("campaign --adopt-campaign {CAMP_1} --dry-run"))
+            .await;
+        assert_eq!(dry_ad["campaign_ids"], json!([CAMP_1]));
+        assert_eq!(dry_ad["campaigns"].as_array().unwrap().len(), 1);
+        assert_eq!(dry_ad["campaigns"][0]["campaign_id"], CAMP_1);
+        ctx.upgrade_err(
+            &format!("campaign --from {E0} --json"),
+            "concurrent template campaign",
+        )
+        .await;
+        let adopted = ctx.json(&format!("campaign --adopt-campaign {CAMP_1}")).await;
+        assert_eq!(adopted["sources"], json!([E0]));
+        assert_eq!(adopted["campaign_ids"], json!([CAMP_1]));
+        assert_eq!(adopted["campaigns"].as_array().unwrap().len(), 1);
+        assert_eq!(adopted["campaigns"][0]["campaign_id"], CAMP_1);
+        assert!(adopted["completed"] == true && state.lock().unwrap().started_bodies.is_empty());
+        ctx.set_unf(vec![c1_ab]);
+        let exp_adopt = ctx
+            .json(&format!("campaign --from {E0} --adopt-campaign {CAMP_1}"))
+            .await;
+        assert!(exp_adopt["completed"] == true && exp_adopt["campaigns"][0]["phase"] == "aborted");
+        let st_after = ctx.read_state();
+        assert_eq!(st_after["campaign_ids"], json!([CAMP_1]));
+        assert_eq!(st_after["campaign"]["twin_release_ids"], json!([R_TWIN]));
+        assert_eq!(st_after["created_warm_pool_ids"], json!([P_TWIN]));
+
+        let e2_done = tmpl_camp(CAMP_2, (E2, E1), "completed", 1, (0, 0, 1, 0));
+        let c1_ok = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 1, 0));
+        ctx.edit(|g| g.reset_run(CAMP_1, vec![e2_done.clone()], vec![c1_ok.clone()]));
+        ctx.upgrade_err(
+            &format!("campaign --from {E0} --json"),
+            "concurrent template campaign",
+        )
+        .await;
+        assert!(state.lock().unwrap().started_bodies.is_empty());
+        let ad_e2 = ctx.json(&format!("campaign --adopt-campaign {CAMP_2}")).await;
+        assert_eq!(ad_e2["completed"], true);
+        let after_ad_e2 = ctx.json(&format!("campaign --from {E0}")).await;
+        assert_eq!(after_ad_e2["completed"], true);
+        assert_eq!(state.lock().unwrap().started_bodies.len(), 1);
+
+        ctx.edit(|g| {
+            for e in g.policy["environments"].as_array_mut().unwrap() {
+                if e["environment_ref"] != E1 {
+                    e["state"] = json!("blocked");
+                }
+            }
+            g.unfinished_pages = vec![(None, Vec::new(), None)];
+            (g.population["invalid"], g.release_gets) = (pop_bucket(1), 0);
+        });
+        tokio::time::pause();
+        let t_unconf = tokio::time::Instant::now();
+        ctx.upgrade_err("campaign --timeout 3600s --json", "not be confirmed")
+            .await;
+        let unconf_elapsed = t_unconf.elapsed();
+        tokio::time::resume();
+        assert!(unconf_elapsed < Duration::from_millis(250));
+        assert_eq!(state.lock().unwrap().release_gets, 3);
+        ctx.edit(|g| (g.population["invalid"], g.release_tag_mutations) = (pop_bucket(0), 20));
+        let (_, s1) = ctx
+            .upgrade_err("campaign --timeout 1s --json", "sync")
+            .await;
+        assert_eq!(pv(&s1)["completed"], false);
+        ctx.edit(|g| {
+            (
+                g.release_gets,
+                g.release_tag_mutations,
+                g.fail_release_get_at,
+            ) = (0, 0, Some(2))
+        });
+        let (_, s2) = ctx
+            .upgrade_err("campaign --json", "API error (HTTP 500)")
+            .await;
+        let f2 = pv(&s2)["failure"].as_str().unwrap().to_owned();
+        assert!(f2.contains("API error (HTTP 500)") && f2.contains("sync failed"));
+    })
+    .await;
+}
