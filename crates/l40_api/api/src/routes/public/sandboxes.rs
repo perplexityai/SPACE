@@ -137,10 +137,13 @@ pub async fn create_sandbox(
 /// Whether native creates claim a warm-pool slot at admission, controlled by
 /// `SPACE_NATIVE_CREATE_POOL_CLAIM_ENABLED` (off by default).
 fn native_create_pool_claim_enabled() -> bool {
-    pplx_space_env_vars::env_flag_var(
-        NATIVE_CREATE_POOL_CLAIM_ENV,
-        DEFAULT_NATIVE_CREATE_POOL_CLAIM_ENABLED,
+    native_create_pool_claim_enabled_from_env(
+        std::env::var(NATIVE_CREATE_POOL_CLAIM_ENV).ok().as_deref(),
     )
+}
+
+fn native_create_pool_claim_enabled_from_env(value: Option<&str>) -> bool {
+    pplx_space_env_vars::env_flag(value, DEFAULT_NATIVE_CREATE_POOL_CLAIM_ENABLED)
 }
 
 /// Log the settings that decide what this process runs inline, as they took

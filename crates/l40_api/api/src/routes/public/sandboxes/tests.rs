@@ -2300,8 +2300,13 @@ mod admission_pool_claim {
     }
 
     #[test]
-    fn admission_pool_claim_defaults_off() {
+    fn admission_pool_claim_switch_follows_env_var_and_defaults_off() {
         const { assert!(!DEFAULT_NATIVE_CREATE_POOL_CLAIM_ENABLED) };
+        assert!(!native_create_pool_claim_enabled_from_env(None));
+        assert!(!native_create_pool_claim_enabled_from_env(Some("false")));
+        assert!(!native_create_pool_claim_enabled_from_env(Some("0")));
+        assert!(native_create_pool_claim_enabled_from_env(Some("true")));
+        assert!(native_create_pool_claim_enabled_from_env(Some("1")));
     }
 
     /// Off is today's path: a fresh ID, no claim in the payload, and the
