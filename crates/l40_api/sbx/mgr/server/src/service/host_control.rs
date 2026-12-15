@@ -194,6 +194,7 @@ impl SandboxManagerService {
         &self,
         request: Request<HostControlGetNetworkPolicyRequest>,
     ) -> Result<ResolvedGatewayNetworkPolicy, Status> {
+        let enforces_forward_rules = request.get_ref().enforces_egress_forward_rules;
         let sandbox = self.authenticate_gateway_policy_request(request).await?;
         if sandbox.pool_template.is_some() {
             return Err(Status::failed_precondition(
@@ -202,6 +203,15 @@ impl SandboxManagerService {
         }
 
         let effective_policy = self.effective_network_policy(&sandbox).await?;
+        // Every gateway takes its policy from this pull, so this is the one
+        // check no delivery path can skip. The refusal also withholds the
+        // applied acknowledgement, and the gateway clears whatever policy it
+        // had, which closes the sandbox's traffic until it can enforce them.
+        if effective_policy.policy.has_egress_forward_rules() && !enforces_forward_rules {
+            return Err(Status::failed_precondition(
+                crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED,
+            ));
+        }
         let policy_ref = effective_network_policy_ref(&sandbox, &effective_policy)?;
         let network_credentials = if effective_policy.policy.network_credential_rules.is_empty() {
             Vec::new()

@@ -283,6 +283,16 @@ async fn connect_host_control(
     ))
 }
 
+/// The policy pull, declaring whether this gateway enforces egress forward
+/// rules: Sandbox Manager serves a policy with forward rules only to a
+/// gateway that does.
+pub(crate) fn policy_pull_request() -> GetNetworkPolicyRequest {
+    GetNetworkPolicyRequest {
+        enforces_egress_forward_rules: crate::SUPPORTED_CAPABILITIES
+            .contains(&pplx_space_net_gateway_client::EGRESS_FORWARD_RULES_CAPABILITY),
+    }
+}
+
 /// Pull the policy over `client`, marking the request when its refusal is
 /// still pending registration. Generic over the transport so a test can see
 /// the request the client sends.
@@ -297,7 +307,7 @@ where
     T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
     <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
 {
-    let mut request = tonic::Request::new(GetNetworkPolicyRequest {});
+    let mut request = tonic::Request::new(policy_pull_request());
     if let Some(expected) = pending_refusal {
         expected.mark(&mut request);
     }
