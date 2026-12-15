@@ -92,6 +92,7 @@ pplx-space-unix-socket-bind = { workspace = true }
 pplx-space-volmgr-client = { workspace = true }
 
 [dev-dependencies]
+pplx-space-sqlite = { workspace = true }
 blake3 = { workspace = true }
 hex = { workspace = true }
 http-body-util = { workspace = true }

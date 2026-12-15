@@ -262,23 +262,33 @@ pub async fn list_sandboxes(
     client: &mut SandboxManagerGrpcClient,
     selection: ListSelection,
 ) -> Result<Vec<proto::SandboxListElement>, tonic::Status> {
-    list_sandboxes_by_page(selection, |request| {
-        let mut client = client.clone();
-        async move { client.list(request).await }
-    })
-    .await
+    let mut sandboxes = Vec::new();
+    list_sandboxes_by_page(
+        selection,
+        |request| {
+            let mut client = client.clone();
+            async move { client.list(request).await }
+        },
+        |rows| {
+            sandboxes.extend(rows);
+            std::future::ready(Ok(()))
+        },
+    )
+    .await?;
+    Ok(sandboxes)
 }
 
-/// Apply the same cursor checks when a caller needs a separate deadline for
-/// each List RPC. An empty filtered page can still have a successor.
-pub async fn list_sandboxes_by_page<F>(
+/// Visit each page before fetching its successor. Positive observations survive
+/// a later error; only success proves the scan completed, even for empty pages.
+pub async fn list_sandboxes_by_page<F, V>(
     selection: ListSelection,
     mut list: impl FnMut(proto::ListRequest) -> F,
-) -> Result<Vec<proto::SandboxListElement>, tonic::Status>
+    mut visit: impl FnMut(Vec<proto::SandboxListElement>) -> V,
+) -> Result<(), tonic::Status>
 where
     F: Future<Output = Result<tonic::Response<proto::ListResponse>, tonic::Status>>,
+    V: Future<Output = Result<(), tonic::Status>>,
 {
-    let mut sandboxes = Vec::new();
     let mut page_token = String::new();
     loop {
         let page = list(proto::ListRequest {
@@ -288,10 +298,10 @@ where
         })
         .await?
         .into_inner();
-        sandboxes.extend(page.sandboxes);
+        visit(page.sandboxes).await?;
         match next_list_page_token(&page_token, page.next_page_token)? {
             Some(next) => page_token = next,
-            None => return Ok(sandboxes),
+            None => return Ok(()),
         }
     }
 }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -2930,6 +2931,8 @@ class TemplateCaptureControl(Protocol):
     """Interrupt one isolated template capture and observe its original row."""
 
     def sandbox_pool_nodes(self) -> list[str]: ...
+    def capture_recovery_switch(self) -> AbstractContextManager[Callable[[], None]]: ...
+    def template_cache_gc_config(self, node_name: str) -> TemplateCacheGcConfig: ...
     def interrupt_template_capture(self, node_name: str, template: str) -> str: ...
     def node_sandbox_state(self, node_name: str, sandbox_id: str) -> str | None: ...
     def cleanup_capture_template(

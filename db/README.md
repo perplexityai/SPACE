@@ -378,13 +378,19 @@ An older template-manager that accepts newer migrations by default leaves
 `template_capture_sandboxes` applied but does not process it. For targets
 that refuse unknown migrations, follow the
 [per-migration allowance and downgrade procedure](#rolling-back-past-a-newer-sqlite-migration).
-An explicit downgrade refuses to drop a nonempty journal. Let a release
-that understands the journal recover pending captures before downgrading.
+An explicit downgrade refuses to drop a nonempty journal. Recording and
+inline cleanup continue even when automatic recovery is off. Enable
+[`SPACE_TEMPLATE_RECOVER_CAPTURE_SANDBOXES`](../docs/configuration.md)
+on a release that understands the journal to recover pending captures
+before downgrading.
 
 For an `observed = 0` record, a missing sandbox does not rule out a late
-Create: template-manager can dispatch it after committing the record.
-Neither age nor a missing control-plane row is evidence. Never remove
-records in bulk. For manual retirement of one record:
+Create. Template-manager never sends Create for an existing record. Only
+the process that wrote it could dispatch that request, so stop it before
+restarting sandbox-manager. Keep it stopped until the record is removed
+so the edit cannot race its journal writes. Neither age nor a missing
+control-plane row is evidence. Never remove records in bulk. For manual
+retirement of one record:
 
 1. Stop template-manager on the node and keep it stopped through removal.
 2. Restart sandbox-manager, wait for startup recovery to finish and confirm
@@ -396,7 +402,6 @@ records in bulk. For manual retirement of one record:
 4. Remove only the approved record.
 5. Start template-manager.
 
-Restarting template-manager before removal reopens the dispatch window.
 If any check is inconclusive, leave the record in place and let recovery run.
 
 ## Template cache partition migration

@@ -3341,33 +3341,54 @@ never grants deletion authority.
 
 ### Template cache recovery
 
-Before Create, template-manager claims the temporary base-snapshot sandbox
-and journals its ID, template and digest in SQLite. Each GC pass, including
-the first and those with eviction disabled, reads the journal before listing
-sandboxes. For recorded captures, recovery issues nonblocking Delete only
+Template-manager claims each temporary base-snapshot sandbox and journals
+its ID, template and digest in SQLite. An explicit Firecracker environment
+already fixes the consumer, so the journal names the ID before Create.
+Cloud Hypervisor refuses caller IDs. A legacy lookup can return a bound
+build, and a caller ID would bypass compatible consumer selection. On both
+paths sandbox-manager assigns the ID, and template-manager records it on
+reply before Start. A lost reply or crash before that commit can leave an
+unrecorded sandbox. The template and digest alone cannot identify it.
+
+[Automatic recovery](configuration.md)
+is off by default. While off, the recovery pass neither lists nor deletes
+sandboxes. Recording and inline cleanup continue, and pending records
+survive a restart and block a schema downgrade. When enabled at startup,
+recovery reads those records on the first GC pass and later passes, even
+with eviction disabled. For recorded captures, recovery issues nonblocking Delete only
 when no capture holds the claim, the canonical ID, template and digest match,
 the owner is `tmplmgr@local` and the sandbox is not a pool member. It skips
 unknown status, cleanup-owned rows and
 `Creating`, `Checkpointing` or `Deleting` rows. Each List page and recovery
 Delete has a five-second timeout.
 
-For both Create and checkpoint, `Cancelled` and `Unknown` are always
-ambiguous. So are client transport failures and statuses with a client
+For Create, a proven client connect failure or a remote `REFUSED_STREAM`
+reset means the handler never ran. Otherwise, for both Create and
+checkpoint, `Cancelled` and `Unknown` are ambiguous. So are client
+transport failures and statuses with a client
 timeout or an HTTP/2, HTTP or gRPC transport error anywhere in the cause
 chain. A stream reset can carry the same code as a refusal. Other replies
 without a local cause, including `DeadlineExceeded` and `Aborted`, confirm
 completion.
 
-A definite pre-insert refusal or confirmed Delete retires the record.
-A matching Create reply, any other completed Create error or a listing in
-any state makes absence on a later complete scan conclusive once the claim
-is released. An ambiguous Create can still insert the row, so absence alone
-cannot retire an unobserved record. A completed checkpoint error runs Stop
-and Delete inline. An ambiguous one defers cleanup: the checkpoint can
-outlive its caller, and recovery waits for the row to leave `Checkpointing`.
+A definite pre-insert refusal or a Delete reply naming the sandbox retires
+the record. An empty Delete reply is not an admission receipt. A matching
+Create reply, any other completed Create error or a sighting on any page,
+even of an incomplete scan, makes absence on a later complete scan conclusive
+once the claim is released. An ambiguous Create can still insert the row;
+neither age nor absence retires an unobserved record. With legacy inference
+off, an unchanged set of only unobserved misses is rechecked after thirty
+minutes, on the next GC pass. New or observed records bypass that delay.
 
-The [legacy opt-in](configuration.md) covers only qualifying unrecorded
-`Created` rows.
+A completed checkpoint error runs Stop and Delete inline. An ambiguous one
+defers cleanup because the checkpoint can outlive its caller. Recovery skips
+a listed `Checkpointing` row, but List and Delete are not atomic. A listing
+can see `Paused` while the claim is held, then the checkpoint can start and
+the caller can lose its reply and release the claim. Delete checks the owner
+and template, not the listed state, and can interrupt that checkpoint.
+
+The [legacy opt-in](configuration.md) additionally covers qualifying
+unrecorded `Created` rows only when automatic recovery is enabled.
 
 A template-manager build directory `{name}/{content_hash}` without a catalog row
 isn't served: a pull doesn't adopt or write into it, and fails retryably

@@ -400,6 +400,8 @@ pub struct TemplateManagerService {
     snapshot_reconcile_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     snapshot_retry_backoff: Arc<Mutex<snapshots::RetryBackoff>>,
     active_captures: Arc<Mutex<HashSet<String>>>,
+    recover_captures: bool,
+    capture_misses: Arc<Mutex<Option<capture_cleanup::CaptureMisses>>>,
     recover_legacy_captures: bool,
     normalized_template_dirs: Arc<Mutex<HashSet<String>>>,
     /// Prevents concurrent imports of the same (name, content_hash).
@@ -1798,6 +1800,11 @@ impl TemplateManagerService {
             snapshot_reconcile_locks: Arc::new(Mutex::new(HashMap::new())),
             snapshot_retry_backoff: Arc::new(Mutex::new(snapshots::RetryBackoff::default())),
             active_captures: Arc::default(),
+            recover_captures: pplx_space_env_vars::env_flag_var(
+                "SPACE_TEMPLATE_RECOVER_CAPTURE_SANDBOXES",
+                false,
+            ),
+            capture_misses: Arc::default(),
             recover_legacy_captures: pplx_space_env_vars::env_flag_var(
                 "SPACE_TEMPLATE_RECOVER_LEGACY_CAPTURES",
                 false,

@@ -10430,6 +10430,7 @@ dependencies = [
  "pplx-space-service-mutex",
  "pplx-space-snapshot-model",
  "pplx-space-sparse-file",
+ "pplx-space-sqlite",
  "pplx-space-state-reconciliation",
  "pplx-space-subject-model",
  "pplx-space-template-cache-permissions",

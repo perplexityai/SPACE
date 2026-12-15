@@ -56,6 +56,19 @@ fn unconfirmed(error: &Status) -> bool {
         })
 }
 
+/// A failed dial sent no request. Only a remote REFUSED_STREAM reset
+/// promises the peer did not process this stream.
+fn create_not_dispatched(error: &Status) -> bool {
+    pplx_space_common_grpc::is_client_connect_failure(error)
+        || std::iter::successors(std::error::Error::source(error), |&e| e.source()).any(|cause| {
+            cause.downcast_ref::<h2::Error>().is_some_and(|reset| {
+                reset.is_remote()
+                    && reset.is_reset()
+                    && reset.reason() == Some(h2::Reason::REFUSED_STREAM)
+            })
+        })
+}
+
 fn base_snapshot_start_request(
     sandbox_id: String,
     vcpu: u32,
@@ -93,6 +106,13 @@ pub(super) fn base_snapshot_create_request(
     snapshot_rootfs_size_mb: Option<u32>,
     runtime: pplx_space_execution_spec::RuntimeKind,
 ) -> pplx_space_sbx_mgr_client::proto::CreateRequest {
+    // An explicit Firecracker environment already fixes the consumer. A
+    // legacy lookup can resolve a bound build (even in the legacy partition),
+    // where a supplied ID disables local selection. Cloud Hypervisor rejects
+    // caller IDs altogether, including on an explicitly selected environment.
+    let sandbox_id = (partition.environment().is_some()
+        && runtime == pplx_space_execution_spec::RuntimeKind::Firecracker)
+        .then(|| pplx_space_sandbox_model::SandboxId::new().to_string());
     let (environment, template, runtime) = match partition.environment() {
         None => (None, template_name.to_string(), runtime.alias().to_string()),
         Some(environment) => (
@@ -115,7 +135,7 @@ pub(super) fn base_snapshot_create_request(
         volume_encryption: false,
         boot_mode: pplx_space_sbx_mgr_client::proto::BootMode::Cold.into(),
         blocking: false,
-        sandbox_id: Some(pplx_space_sandbox_model::SandboxId::new().to_string()),
+        sandbox_id,
         content_hash: Some(content_hash.to_string()),
         env: Default::default(),
         auto_lifecycle: None,
@@ -700,12 +720,28 @@ impl TemplateManagerService {
         Stop: Future<Output = Result<Response<sbx_proto::StopResponse>, Status>>,
         Delete: Future<Output = Result<Response<sbx_proto::DeleteResponse>, Status>>,
     {
-        let (claim, template) = self.begin_capture(&request).await?;
-        let sandbox_id = &claim.key;
+        let (mut claim, template) = self.begin_capture(&request).await?;
+        let assigned_hash = if request.sandbox_id.is_none() {
+            Some(
+                request
+                    .content_hash
+                    .clone()
+                    .ok_or_else(|| Status::internal("missing capture digest"))?,
+            )
+        } else {
+            None
+        };
         let create_resp = match create(request).await {
             Ok(response) => response,
+            Err(error) if assigned_hash.is_some() => {
+                // There is no unique recovery key if the reply never arrives.
+                return Err(Status::internal(format!("sbx create: {error}")));
+            }
             Err(error) => {
-                if !unconfirmed(&error) {
+                let sandbox_id = &claim.key;
+                if create_not_dispatched(&error) {
+                    self.forget_capture(sandbox_id, &template).await;
+                } else if !unconfirmed(&error) {
                     // Cold, non-autostart Create rejects these before insertion.
                     // A conflicting row does not belong to this request.
                     if matches!(
@@ -728,23 +764,47 @@ impl TemplateManagerService {
                 return Err(Status::internal(format!("sbx create: {error}")));
             }
         };
-        let returned_id = create_resp.into_inner().sandbox_id;
-        if returned_id != *sandbox_id {
-            tracing::warn!(%sandbox_id, %returned_id, %template, "Create returned a different capture sandbox");
-            return Err(Status::internal("unexpected capture sandbox identity"));
+        let response = create_resp.into_inner();
+        let returned_id = response.sandbox_id;
+        if assigned_hash.is_some() {
+            if response.reused_existing
+                || !returned_id
+                    .parse::<pplx_space_sandbox_model::SandboxId>()
+                    .is_ok_and(|id| id.to_string() == returned_id)
+            {
+                return Err(Status::internal(
+                    "invalid assigned capture sandbox identity",
+                ));
+            }
+            // Acquire the ID claim before releasing the provisional claim.
+            claim = self.claim_capture(returned_id)?;
+        } else {
+            let sandbox_id = &claim.key;
+            if returned_id != *sandbox_id {
+                tracing::warn!(%sandbox_id, %returned_id, %template, "Create returned a different capture sandbox");
+                return Err(Status::internal("unexpected capture sandbox identity"));
+            }
+            self.observe_capture(sandbox_id, &template).await;
         }
-        self.observe_capture(sandbox_id, &template).await;
+        let sandbox_id = &claim.key;
 
         let build_timeout = Duration::from_secs(
             u64::from(ready_timeout).saturating_add(BASE_SNAPSHOT_BUILD_TIMEOUT_GRACE_SECS),
         );
-        // Sandbox-manager keeps running a checkpoint after this caller gives
-        // up. Never race it: recovery waits for the row to leave Checkpointing.
+        // Avoid inline teardown after an ambiguous checkpoint. Recovery skips
+        // Checkpointing in List, but Delete can interrupt a checkpoint admitted
+        // after the listed state was read.
         let mut checkpoint_sent = false;
-        let result = match tokio::time::timeout(
-            build_timeout,
-            build(sandbox_id, &mut checkpoint_sent),
-        )
+        let result = match tokio::time::timeout(build_timeout, async {
+            // A crash before this commit can strand a server-assigned
+            // sandbox. Do not start it until recorded; a write failure
+            // still takes the bounded inline cleanup path.
+            if let Some(hash) = assigned_hash {
+                self.record_assigned_capture(sandbox_id, &template, hash)
+                    .await?;
+            }
+            build(sandbox_id, &mut checkpoint_sent).await
+        })
         .await
         {
             Ok(Ok(built)) => Ok(built),
@@ -783,7 +843,7 @@ impl TemplateManagerService {
                 "could not confirm that the temporary base snapshot sandbox stopped; attempting delete"
             );
         }
-        if let Err(error) = retry_capture_cleanup("Delete", || {
+        match retry_capture_cleanup("Delete", || {
             delete(sbx_proto::DeleteRequest {
                 sandbox_id: sandbox_id.clone(),
                 template_filter: None,
@@ -794,12 +854,16 @@ impl TemplateManagerService {
         })
         .await
         {
-            tracing::warn!(
+            Ok(Some(reply)) if reply.deleted_ids.contains(sandbox_id) => {
+                self.forget_capture(sandbox_id, &template).await;
+            }
+            Ok(_) => {
+                tracing::warn!(%sandbox_id, %template, "capture delete admission not acknowledged")
+            }
+            Err(error) => tracing::warn!(
                 %sandbox_id, %template, %error,
                 "temporary base snapshot sandbox cleanup deferred to recovery"
-            );
-        } else {
-            self.forget_capture(sandbox_id, &template).await;
+            ),
         }
 
         result
@@ -1387,7 +1451,7 @@ impl TemplateManagerService {
 async fn retry_capture_cleanup<T, F>(
     command: &'static str,
     mut call: impl FnMut() -> F,
-) -> Result<(), Status>
+) -> Result<Option<T>, Status>
 where
     F: Future<Output = Result<Response<T>, Status>>,
 {
@@ -1417,8 +1481,8 @@ where
             async move {
                 let timeout = Duration::from_secs(BASE_SNAPSHOT_BUILD_CLEANUP_TIMEOUT_SECS);
                 match tokio::time::timeout(timeout, rpc).await {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err(error)) if error.code() == tonic::Code::NotFound => Ok(()),
+                    Ok(Ok(reply)) => Ok(Some(reply.into_inner())),
+                    Ok(Err(error)) if error.code() == tonic::Code::NotFound => Ok(None),
                     Ok(Err(error)) => Err(error),
                     Err(_) => Err(Status::deadline_exceeded("cleanup attempt timed out")),
                 }

@@ -2931,6 +2931,18 @@ class KindTemplateCapture(ScenarioFixture):
         )
         sandbox_id = self.control.interrupt_template_capture(node, name)
         self.record("interrupted_capture", sandbox_id)
+        # A responding replacement may not have run its first recovery pass.
+        self.wait(
+            self.control.template_cache_gc_config(node).interval_seconds,
+            reason="observe the original capture through a GC interval with recovery off",
+        )
+        state = self.control.node_sandbox_state(node, sandbox_id)
+        self.verify(
+            state in {"created", "starting", "started", "paused"},
+            "interrupted capture did not survive with recovery off",
+            last_state=state,
+        )
+        self.record("capture_without_recovery", state)
         return node, sandbox_id
 
     def expect_reclaimed(self, node: str, sandbox_id: str) -> None:

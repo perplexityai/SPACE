@@ -313,6 +313,15 @@ async fn sweep_every_source_state(cleanup: Cleanup) {
             .unwrap_or_else(|_| panic!("{case}: service tasks outlived shutdown"));
             let before = snapshot(&service.db_conn().unwrap());
 
+            // A running template checkpoint holds the wake lock. Ordinary
+            // Delete must still be able to interrupt it under the cleanup lock.
+            let _checkpoint = if matches!(cleanup, Cleanup::Delete)
+                && state.is_unowned(SandboxState::Checkpointing)
+            {
+                Some(service.auto_lifecycle.wake_lock(&id).lock_owned().await)
+            } else {
+                None
+            };
             let result = tokio::time::timeout(
                 WAIT,
                 service.admit_selected_cleanup(

@@ -7,7 +7,9 @@ import space_smoke as smoke
 def template_capture_restart_reclaims_sandbox(test: smoke.KindTemplateCapture) -> None:
     """After template-manager dies mid-capture, its replacement reclaims the
     original sandbox without intervention, even if it starts another capture."""
-    with test.phase("interrupt capture and confirm the original row survived the process"):
-        node, sandbox_id = test.interrupt()
-    with test.phase("observe automatic removal of that exact capture sandbox"):
-        test.expect_reclaimed(node, sandbox_id)
+    with test.control.capture_recovery_switch() as enable:
+        with test.phase("confirm the interrupted capture survives restart with recovery off"):
+            node, sandbox_id = test.interrupt()
+        with test.phase("enable recovery and observe removal of that exact capture sandbox"):
+            enable()
+            test.expect_reclaimed(node, sandbox_id)

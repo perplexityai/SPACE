@@ -6,6 +6,54 @@ use tonic::{Code, Status, transport::Endpoint};
 const LIMIT: Duration = Duration::from_secs(1);
 const SHORT: Duration = Duration::from_millis(25);
 
+pub(super) async fn dial_failure(refused: bool) -> Status {
+    let sockets = tempfile::tempdir().unwrap();
+    let path = sockets.path().join("service.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let channel = pplx_space_common_grpc::connect_uds_channel_lazy(
+        &path,
+        Endpoint::from_static("http://[::]:50051").timeout(LIMIT),
+    );
+    let mut client = sbx_proto::sandbox_manager_client::SandboxManagerClient::new(
+        pplx_space_common_grpc::trace_grpc_client_transport(channel),
+    );
+    if refused {
+        drop(listener);
+    } else {
+        // Prove the kept channel worked before its socket disappeared.
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let handler = tower::service_fn(|_| async {
+            Ok::<_, Infallible>(Status::aborted("connected").into_http::<tonic::body::Body>())
+        });
+        let server = tonic::transport::Server::builder().serve_with_incoming_shutdown(
+            handler,
+            tokio_stream::wrappers::UnixListenerStream::new(listener),
+            async { stopped.await.unwrap() },
+        );
+        let probe = async {
+            assert_eq!(
+                client
+                    .list(sbx_proto::ListRequest::default())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::Aborted
+            );
+            stop.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(server, probe);
+        result.unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+    let error = client.create(request()).await.unwrap_err();
+    use pplx_space_common_grpc::ClientConnectFailureCause::{NotFound, Refused};
+    assert_eq!(
+        pplx_space_common_grpc::client_connect_failure_cause(&error),
+        Some(if refused { Refused } else { NotFound })
+    );
+    error
+}
+
 async fn call(address: SocketAddr, timeout: Duration) -> Status {
     let channel = Endpoint::from_shared(format!("http://{address}"))
         .unwrap()

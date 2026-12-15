@@ -9,6 +9,215 @@ use sbx_proto::{SandboxCleanup, SandboxCleanupCompletion, SandboxCleanupState};
 
 mod wire;
 
+#[tokio::test]
+async fn older_catalog_opens_a_pending_journal_but_downgrade_refuses_it() {
+    use pplx_space_sqlite::{EmbeddedMigrators, migrate_embedded};
+    use pplx_space_template_mgr_store::capture_sandboxes::{forget_capture, record_capture};
+    use sqlx::migrate::Migrator;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("templates.db");
+    database::migrate(&path).await.unwrap();
+    let id = Uuid::now_v7().to_string();
+    let hash = format!("sha256:{}", "a".repeat(64));
+    record_capture(&database::open(&path).unwrap(), &id, "seed", &hash, false).unwrap();
+
+    // Freeze the two catalogs at the last versions shipped before the journal.
+    let through = |catalog: &Migrator, last| Migrator {
+        migrations: catalog
+            .iter()
+            .filter(|m| m.version <= last)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..Migrator::DEFAULT
+    };
+    migrate_embedded(
+        "template-manager",
+        &path,
+        EmbeddedMigrators {
+            service: &through(&database::MIGRATOR, 20261031050126),
+            common: Some(&through(&database::COMMON_MIGRATOR, 20260930000000)),
+        },
+    )
+    .await
+    .unwrap();
+    let service =
+        TemplateManagerService::new_with_template_root(database::open(&path).unwrap(), dir.path())
+            .unwrap();
+    insert_ready_build(&service.db.lock().unwrap(), "seed", &hash);
+    drop(service);
+    let conn = database::open(&path).unwrap();
+    let down = database::MIGRATOR
+        .iter()
+        .find(|m| m.version == 20261214224200 && m.migration_type.is_down_migration())
+        .unwrap();
+    {
+        let tx = conn.raw().unchecked_transaction().unwrap();
+        let error = tx.execute_batch(down.sql.as_ref()).unwrap_err();
+        assert_eq!(
+            error.sqlite_error().unwrap().extended_code,
+            rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
+        );
+    }
+    let pending = pending_captures(&conn).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].sandbox_id, id);
+    assert!(!pending[0].observed);
+    forget_capture(&conn, &id).unwrap();
+    conn.raw().execute_batch(down.sql.as_ref()).unwrap();
+}
+
+#[tokio::test]
+async fn recovery_requires_opt_in() {
+    if !pplx_space_test_env::enter_test_process(&[(
+        "SPACE_TEMPLATE_RECOVER_CAPTURE_SANDBOXES",
+        None,
+    )]) {
+        return;
+    }
+    let mut service = TemplateManagerService::new(crate::db::test_conn()).unwrap();
+    let (claim, _) = service.begin_capture(&request()).await.unwrap();
+    let row = capture_row(claim.key.clone());
+    let rows = std::cell::RefCell::new(vec![row]);
+    service.recover_legacy_captures = true;
+    service
+        .reconcile_captures(
+            async |_| panic!("recovery listed while disabled"),
+            |_| async { panic!("recovery deleted while disabled") },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pending_captures(&service.db.lock().unwrap()).unwrap().len(),
+        1
+    );
+    service.recover_captures = true;
+    service.recover_legacy_captures = false;
+    recover(&service, &rows).await;
+    assert_eq!(rows.borrow().len(), 1);
+    drop(claim);
+    recover(&service, &rows).await;
+    assert!(rows.borrow().is_empty());
+    assert!(
+        pending_captures(&service.db.lock().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn recovering_service() -> TemplateManagerService {
+    let mut service = TemplateManagerService::new(crate::db::test_conn()).unwrap();
+    service.recover_captures = true;
+    service
+}
+
+#[rstest::rstest]
+#[case::legacy_binding(
+    TemplateCachePartition::Legacy,
+    pplx_space_execution_spec::RuntimeKind::Firecracker
+)]
+#[case::standalone(TemplateCachePartition::Environment(
+    pplx_space_execution_spec::EnvironmentReference::new(Digest::sha256([5; 32]))
+), pplx_space_execution_spec::RuntimeKind::CloudHypervisor)]
+#[tokio::test]
+async fn local_selection_journals_the_assigned_id_before_start(
+    #[case] partition: TemplateCachePartition,
+    #[case] runtime: pplx_space_execution_spec::RuntimeKind,
+) {
+    let mut service = recovering_service();
+    service.recover_legacy_captures = true;
+    let id = Uuid::now_v7().to_string();
+    let rows = std::cell::RefCell::new(vec![capture_row(id.clone())]);
+    let req = snapshots::base_snapshot_create_request(
+        "seed",
+        &format!("sha256:{}", "a".repeat(64)),
+        partition,
+        None,
+        runtime,
+    );
+    let result = service
+        .capture_in_temporary_sandbox(
+            req,
+            60,
+            async |req| {
+                assert!(
+                    req.sandbox_id.is_none(),
+                    "capture must permit node-local admission"
+                );
+                recover(&service, &rows).await;
+                assert_eq!(rows.borrow().len(), 1, "legacy inference raced Create");
+                Ok(Response::new(sbx_proto::CreateResponse {
+                    sandbox_id: id.clone(),
+                    ..Default::default()
+                }))
+            },
+            async |sandbox, _| {
+                assert_eq!(sandbox, id);
+                let pending = pending_captures(&service.db.lock().unwrap()).unwrap();
+                assert_eq!(pending[0].sandbox_id, id);
+                assert!(pending[0].observed);
+                Err(Status::internal("start failed").into())
+            },
+            |_| Done.respond(),
+            |request| {
+                assert_eq!(request.sandbox_id, id);
+                Refused.delete(request.sandbox_id)
+            },
+        )
+        .await;
+    assert!(result.is_err());
+    service.recover_legacy_captures = false;
+    recover(&service, &rows).await;
+    assert!(rows.borrow().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn unchanged_unobserved_journal_backs_off_but_rechecks_late_inserts() {
+    let service = recovering_service();
+    let (claim, _) = service.begin_capture(&request()).await.unwrap();
+    let row = capture_row(claim.key.clone());
+    drop(claim);
+    let rows = std::cell::RefCell::default();
+    recover(&service, &rows).await;
+    service
+        .reconcile_captures(
+            async |_| panic!("unchanged unobserved journal scanned again"),
+            |_| async { panic!("nothing to delete") },
+        )
+        .await
+        .unwrap();
+    let (another, template) = service.begin_capture(&request()).await.unwrap();
+    service.observe_capture(&another.key, &template).await;
+    drop(another);
+    recover(&service, &rows).await;
+    let pending = pending_captures(&service.db.lock().unwrap()).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].sandbox_id, row.sandbox_id);
+    tokio::time::advance(std::time::Duration::from_secs(3600)).await;
+    rows.borrow_mut().push(row);
+    recover(&service, &rows).await;
+    assert!(rows.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn claim_protects_a_listed_pause_then_visible_checkpoint_defers_cleanup() {
+    let service = recovering_service();
+    let (claim, _) = service.begin_capture(&request()).await.unwrap();
+    let mut listed = capture_row(claim.key.clone());
+    listed.lifecycle = Some(Paused as i32);
+    let rows = std::cell::RefCell::new(vec![listed]);
+    recover(&service, &rows).await;
+    assert_eq!(rows.borrow().len(), 1);
+    rows.borrow_mut()[0].lifecycle = Some(Checkpointing as i32);
+    drop(claim);
+    recover(&service, &rows).await;
+    assert_eq!(rows.borrow().len(), 1);
+    rows.borrow_mut()[0].lifecycle = Some(Paused as i32);
+    recover(&service, &rows).await;
+    assert!(rows.borrow().is_empty());
+}
+
 enum Interruption {
     RefusedDelete,
     LostCreate,
@@ -36,7 +245,9 @@ pub(super) fn request() -> sbx_proto::CreateRequest {
     snapshots::base_snapshot_create_request(
         "seed",
         &format!("sha256:{}", "a".repeat(64)),
-        TemplateCachePartition::Legacy,
+        TemplateCachePartition::Environment(pplx_space_execution_spec::EnvironmentReference::new(
+            Digest::sha256([2; 32]),
+        )),
         None,
         pplx_space_execution_spec::RuntimeKind::Firecracker,
     )
@@ -59,15 +270,20 @@ fn capture_row(id: String) -> sbx_proto::SandboxListElement {
 #[case::lost_create_reply(Interruption::LostCreate)]
 #[case::restart_during_build(Interruption::Restart)]
 #[case::lost_checkpoint_reply(Interruption::LostCheckpoint)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recovers_interrupted_capture(#[case] fault: Interruption) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("templates.db");
     crate::db::init_in_memory(&mut database::open(&path).unwrap());
     let rows = std::cell::RefCell::new(Vec::new());
     let open = || {
-        TemplateManagerService::new_with_template_root(database::open(&path).unwrap(), dir.path())
-            .unwrap()
+        let mut service = TemplateManagerService::new_with_template_root(
+            database::open(&path).unwrap(),
+            dir.path(),
+        )
+        .unwrap();
+        service.recover_captures = true;
+        service
     };
     let service = open();
     let hash = format!("sha256:{}", "a".repeat(64));
@@ -165,6 +381,7 @@ async fn recovers_interrupted_capture(#[case] fault: Interruption) {
         // A scan can beat the insert, then encounter Create still in progress.
         let mut row = rows.borrow_mut().pop().unwrap();
         recover(&service, &rows).await;
+        tokio::time::advance(std::time::Duration::from_secs(3600)).await;
         row.lifecycle = Some(Creating as i32);
         rows.borrow_mut().push(row);
         recover(&service, &rows).await;
@@ -228,7 +445,7 @@ async fn recover(
                 assert!(request.discard_retained_filesystem_reason.is_none());
                 rows.borrow_mut()
                     .retain(|row| row.sandbox_id != request.sandbox_id);
-                Done.respond()
+                Done.delete(request.sandbox_id)
             },
         )
         .await
@@ -237,7 +454,7 @@ async fn recover(
 
 #[tokio::test]
 async fn legacy_cleanup_requires_opt_in_and_unambiguous_provenance() {
-    let mut service = TemplateManagerService::new(crate::db::test_conn()).unwrap();
+    let mut service = recovering_service();
     let mut excluded = Vec::new();
     for change in [
         (|row: &mut sbx_proto::SandboxListElement| row.pool_template = Some("seed".into()))
@@ -302,16 +519,20 @@ async fn legacy_cleanup_requires_opt_in_and_unambiguous_provenance() {
 #[rstest::rstest]
 #[case::lost_reply(Unavailable)]
 #[case::timeout(NoReply)]
+#[case::no_admission(CaptureReply::NoAdmission)]
 #[tokio::test(start_paused = true)]
 async fn a_lost_delete_reply_retires_only_after_confirmed_absence(#[case] reply: CaptureReply) {
-    let service = TemplateManagerService::new(crate::db::test_conn()).unwrap();
+    let service = recovering_service();
     let (claim, _) = service.begin_capture(&request()).await.unwrap();
     let row = capture_row(claim.key.clone());
     drop(claim);
     let started = tokio::time::Instant::now();
     tokio::time::timeout(
         std::time::Duration::from_secs(6),
-        service.reconcile_captures(async |_| page(vec![row.clone()]), |_| reply.respond()),
+        service.reconcile_captures(
+            async |_| page(vec![row.clone()]),
+            |req| reply.delete(req.sandbox_id),
+        ),
     )
     .await
     .expect("a stalled recovery Delete must not block the tick")
@@ -319,7 +540,9 @@ async fn a_lost_delete_reply_retires_only_after_confirmed_absence(#[case] reply:
     if matches!(reply, NoReply) {
         assert_eq!(started.elapsed(), std::time::Duration::from_secs(5));
     }
-    assert!(pending_captures(&service.db.lock().unwrap()).unwrap()[0].observed);
+    let pending = pending_captures(&service.db.lock().unwrap()).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].observed);
     recover(&service, &std::cell::RefCell::default()).await;
     assert!(
         pending_captures(&service.db.lock().unwrap())
@@ -331,17 +554,23 @@ async fn a_lost_delete_reply_retires_only_after_confirmed_absence(#[case] reply:
 #[tokio::test(start_paused = true)]
 async fn recovery_bounds_each_page_and_never_retires_on_a_partial_scan() {
     use std::time::Duration;
-    let service = TemplateManagerService::new(crate::db::test_conn()).unwrap();
+    let service = recovering_service();
     let (claim, template) = service.begin_capture(&request()).await.unwrap();
     let id = claim.key.clone();
     drop(claim);
     service.observe_capture(&id, &template).await;
+    let (unseen, _) = service.begin_capture(&request()).await.unwrap();
+    let sighting = capture_row(unseen.key.clone());
+    drop(unseen);
     for delay in [6, 3] {
         let result = service
             .reconcile_captures(
                 async |request| {
                     let mut response = sbx_proto::ListResponse::default();
                     if request.page_token.is_empty() {
+                        if delay == 6 {
+                            response.sandboxes.push(sighting.clone());
+                        }
                         response.next_page_token = "more".into();
                         tokio::time::sleep(Duration::from_secs(3)).await;
                     } else {
@@ -357,7 +586,7 @@ async fn recovery_bounds_each_page_and_never_retires_on_a_partial_scan() {
             assert_eq!(result.unwrap_err().code(), tonic::Code::DeadlineExceeded);
             assert_eq!(
                 pending_captures(&service.db.lock().unwrap()).unwrap().len(),
-                1
+                2
             );
         } else {
             result.unwrap();
@@ -378,7 +607,7 @@ async fn recovery_bounds_each_page_and_never_retires_on_a_partial_scan() {
 async fn listed_in_flight_capture_retires_only_after_absence(
     #[case] state: sbx_proto::SandboxLifecycleState,
 ) {
-    let service = TemplateManagerService::new(crate::db::test_conn()).unwrap();
+    let service = recovering_service();
     let (claim, _) = service.begin_capture(&request()).await.unwrap();
     let mut row = capture_row(claim.key.clone());
     drop(claim);
@@ -441,9 +670,9 @@ async fn build_failure_cleanup_depends_on_checkpoint_outcome(
                 calls.borrow_mut().push("stop");
                 Done.respond()
             },
-            |_| {
+            |request| {
                 calls.borrow_mut().push("delete");
-                Done.respond()
+                Done.delete(request.sandbox_id)
             },
         )
         .await;
@@ -478,6 +707,9 @@ async fn build_failure_cleanup_depends_on_checkpoint_outcome(
 #[case::aborted(Status::aborted("create interrupted"), Some(true))]
 #[case::deadline(Status::deadline_exceeded("admission timed out"), Some(true))]
 #[case::reset(wire::reset(h2::Reason::INTERNAL_ERROR).await, Some(false))]
+#[case::refused_stream(wire::reset(h2::Reason::REFUSED_STREAM).await, None)]
+#[case::refused_dial(wire::dial_failure(true).await, None)]
+#[case::missing_socket(wire::dial_failure(false).await, None)]
 #[case::reset_not_refusal(wire::reset(h2::Reason::INADEQUATE_SECURITY).await, Some(false))]
 #[case::unknown(Status::unknown("reply lost"), Some(false))]
 #[tokio::test]
@@ -485,7 +717,7 @@ async fn create_failure_records_only_possible_work(
     #[case] status: Status,
     #[case] observed: Option<bool>,
 ) {
-    let service = TemplateManagerService::new(crate::db::test_conn()).unwrap();
+    let service = recovering_service();
     let result = service
         .capture_in_temporary_sandbox(
             request(),

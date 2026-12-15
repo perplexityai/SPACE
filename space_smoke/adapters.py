@@ -10748,6 +10748,36 @@ class KindHarness:
 
     # --- template-manager startup recovery -------------------------------
 
+    @contextlib.contextmanager
+    def capture_recovery_switch(self) -> Iterator[Callable[[], None]]:
+        """Keep the original row as a control until the replacement has started."""
+        self._require_isolated_kind("capture recovery switch")
+        daemonset = f"space-{NODE_TEMPLATE_MANAGER}"
+        key = "SPACE_TEMPLATE_RECOVER_CAPTURE_SANDBOXES"
+        ownership = self._acquire_named_mutation_lease(
+            "space-smoke-template-manager", "worker template-manager recovery"
+        )
+
+        def apply(value: str | None) -> None:
+            self._set_daemonset_env(
+                {daemonset: value}, NODE_TEMPLATE_MANAGER, key,
+                ownership=ownership, what="worker template-manager",
+            )
+            for node in self.sandbox_pool_nodes():
+                if self._node_service_env(node, NODE_TEMPLATE_MANAGER).get(key) != value:
+                    raise RuntimeError(f"capture recovery setting did not settle on {node}")
+
+        try:
+            standing = self._daemonset_env_literal(daemonset, NODE_TEMPLATE_MANAGER, key)
+            try:
+                if standing is not None:
+                    apply("false")
+                yield lambda: apply("true")
+            finally:
+                apply(standing)
+        finally:
+            self._release_lease(ownership)
+
     def interrupt_template_capture(self, node_name: str, template: str) -> str:
         """Crash only the local capture owner, after Create but before cleanup."""
         name = _capture_template_name(template)
@@ -10764,6 +10794,12 @@ class KindHarness:
         self._require_isolated_kind("capture fixture cleanup")
         # A restart can start a new capture. Let it finish; do not mistake its
         # sandbox for the interrupted one or delete a live build out from under it.
+        if not interrupted:
+            receipt = self._node_shell_exec(
+                node_name, 'if [[ -f "$1/$2/.interrupted" ]]; then cat "$1/$2/.interrupted"; fi',
+                TEMPLATE_CACHE_ROOT, name,
+            )
+            interrupted = _require_ok(receipt, "read interrupted capture identity").strip()
         leftover = (
             _sql_uuid(interrupted)
             if interrupted and self.node_sandbox_state(node_name, interrupted) is not None
@@ -12363,26 +12399,34 @@ trap release EXIT
 space-tmplmgr base-snapshot --template "$name" --state true 9<&- >&2 &
 client=$!
 capture_label() {
-    space-sbxmgr list 9<&- | awk -F '┆' -v name="$name" -v survived="${1:-}" '
+    space-sbxmgr list 9<&- | awk -F '┆' -v name="$name" -v original="${1:-}" '
         {gsub(/[[:space:]]/, ""); sub(/^│/, "", $1); sub(/│$/, "", $NF)}
         $6 == name && $NF == "tmplmgr@local" &&
-            (survived != "" || $3 ~ /^(created|starting|started|paused)$/) {print $1}'
+            $3 ~ /^(created|starting|started|paused)$/ &&
+            (original == "" ? $3 != "created" : $1 == original) {print $1}'
 }
 until (( SECONDS > 180 )); do
+    # Start proves that even a server-assigned ID has been journaled.
     short=$(capture_label)
     if [[ "$short" =~ ^[0-9a-f]{8}$ ]]; then
         matches=("$5"/*-????"$short")
         [[ ${#matches[@]} == 1 && -d ${matches[0]} ]]
         [[ $(cat "/proc/$pid/comm") == space-tmplmgr-s ]]
+        # Cleanup must know the exact target even if the survival check fails.
+        printf '%s\n' "${matches[0]##*/}" > "$dir/.interrupted"
         kill -KILL "$pid"
         wait "$waiter"
         waiter=
         wait "$client" || true
         client=
-        # A start may finish or fail while the original process exits.
-        [[ $(capture_label survived) == "$short" ]]
+        [[ $(capture_label "$short") == "$short" ]]
         release
         trap - EXIT
+        # The fixture checks survival after the replacement's first GC interval.
+        until space-tmplmgr list >/dev/null; do
+            (( SECONDS < 300 )) || exit 1
+            sleep 2
+        done
         printf '%s\n' "${matches[0]##*/}"
         exit 0
     fi

@@ -2077,6 +2077,7 @@ fn prune_base_snapshots_except_keeps_old_build_snapshots() {
 
 enum CaptureReply {
     Done,
+    NoAdmission,
     Unavailable,
     ResourceExhausted,
     NotFound,
@@ -2087,9 +2088,17 @@ enum CaptureReply {
 use CaptureReply::{Done, NoReply, NotFound, Refused, ResourceExhausted, Unavailable};
 
 impl CaptureReply {
+    async fn delete(&self, id: String) -> Result<Response<sbx_proto::DeleteResponse>, Status> {
+        let mut reply = self.respond::<sbx_proto::DeleteResponse>().await?;
+        if matches!(self, Done) {
+            reply.get_mut().deleted_ids.push(id);
+        }
+        Ok(reply)
+    }
+
     async fn respond<T: Default>(&self) -> Result<Response<T>, Status> {
         match self {
-            Done => Ok(Response::new(T::default())),
+            Done | Self::NoAdmission => Ok(Response::new(T::default())),
             Unavailable => Err(Status::unavailable("connection refused")),
             ResourceExhausted => Err(Status::resource_exhausted("capacity exhausted")),
             NotFound => Err(Status::not_found("gone")),
@@ -2107,6 +2116,7 @@ impl CaptureReply {
 #[case::both_unavailable(&[Unavailable, Done], &[Unavailable, Done], false)]
 #[case::lost_reply(&[Done], &[NoReply, Done], false)]
 #[case::already_gone(&[Done], &[NotFound], false)]
+#[case::no_admission(&[Done], &[CaptureReply::NoAdmission], true)]
 #[case::refused(&[Done], &[Refused], true)]
 #[case::exhausted(&[NoReply, NoReply], &[NoReply, NoReply], true)]
 #[tokio::test(start_paused = true)]
@@ -2159,7 +2169,7 @@ async fn temporary_sandbox_cleanup_preserves_capture_result(
                 if matches!(reply, Done | NotFound) {
                     present.set(false);
                 }
-                reply.respond()
+                reply.delete(request.sandbox_id)
             },
         )
         .await;
@@ -2184,7 +2194,7 @@ async fn temporary_sandbox_cleanup_preserves_capture_result(
         )
         .unwrap()
         .len(),
-        usize::from(row_remains)
+        usize::from(row_remains || matches!(delete.last(), Some(NotFound)))
     );
     assert_eq!(
         calls.into_inner(),

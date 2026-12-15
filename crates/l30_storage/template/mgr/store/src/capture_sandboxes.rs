@@ -14,13 +14,19 @@ pub struct CaptureSandbox {
     pub observed: bool,
 }
 
-pub fn record_capture(conn: &Connection, id: &str, template: &str, hash: &str) -> Result<()> {
+pub fn record_capture(
+    conn: &Connection,
+    id: &str,
+    template: &str,
+    hash: &str,
+    observed: bool,
+) -> Result<()> {
     conn.0.execute(
         sql!(
-            "INSERT INTO template_capture_sandboxes (sandbox_id, template, content_hash)
-              VALUES (?1, ?2, ?3)"
+            "INSERT INTO template_capture_sandboxes (sandbox_id, template, content_hash, observed)
+              VALUES (?1, ?2, ?3, ?4)"
         ),
-        params![id, template, hash],
+        params![id, template, hash, observed],
     )?;
     Ok(())
 }
