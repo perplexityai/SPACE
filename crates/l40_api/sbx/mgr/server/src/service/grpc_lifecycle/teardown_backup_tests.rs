@@ -203,7 +203,11 @@ async fn failed_teardown_defers_repeated_polls_without_holding_driver_capacity()
     }
     {
         let db = service.db.lock().unwrap();
-        crate::db::test_fixtures::aged::teardown_suspend_backoff_expired(&db, &sandbox.to_string());
+        crate::db::test_fixtures::aged::teardown_suspend_backoff_expired(
+            &db,
+            &sandbox.to_string(),
+            1,
+        );
     }
     service.spawn_teardown_suspend_driver(sandbox, generation, SandboxEventTrigger::System);
     assert_eq!(
@@ -1587,6 +1591,140 @@ async fn wait_for_teardown_driver(service: &SandboxManagerService, sandbox: Sand
     .expect("the driver must settle");
 }
 
+/// A full set of blocked residents must not monopolize every resumer pass.
+/// The skipped teardown can be new, or already waiting out an older retry.
+#[rstest::rstest]
+#[case::suspending(false)]
+#[case::backed_resident(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn teardown_resumer_rotates_past_blocked_residents(#[case] backed_resident: bool) {
+    use super::retired_teardown_tests::{drain, with_cluster_api};
+    use crate::db::test_fixtures::aged::teardown_suspend_backoff_expired;
+    use crate::service::tests::service_tests::{insert_platform_owned_sandbox, runtime_fields};
+    use pplx_space_sandbox_model::ExecutionGeneration;
+
+    with_cluster_api(BackupControlPlane::default(), async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let (service, _node, later) =
+            due_capture_service(scratch.path(), &volume, SandboxState::Paused);
+        let generation = ExecutionGeneration::new(GENERATION).unwrap();
+        let id = later.to_string();
+        let mut blocked = Vec::new();
+        let mut held = Vec::new();
+        let (original, job) = {
+            let db = service.db.lock().unwrap();
+            let stage = |sandbox: SandboxId, resident: bool| {
+                let id = sandbox.to_string();
+                let dir = canonical_suspend_snapshot_dir(&service.cache_root().join(&id));
+                let pin = LocalArtifactId::new();
+                let path = dir.to_str().unwrap();
+                crate::service::suspend_snapshot_publication::write_full_suspend_artifact(
+                    &dir,
+                    &id,
+                    pin,
+                    b"original",
+                );
+                if resident {
+                    let row = crate::db::get_sandbox(&db, &id).unwrap().unwrap();
+                    assert!(crate::db::begin_suspend(&db, &id, pin).unwrap());
+                    assert!(
+                        crate::db::rollback_published_suspend_to_paused(&db, &row, pin, path)
+                            .unwrap()
+                    );
+                    crate::db::begin_teardown_suspend_operation(&db, &id, generation).unwrap();
+                } else {
+                    crate::db::begin_teardown_suspend(&db, &id, generation, pin).unwrap();
+                    crate::db::stage_teardown_suspend_artifact(&db, &id, generation, pin, path)
+                        .unwrap();
+                }
+                let operation = crate::db::latest_teardown_suspend_operation(&db, &id)
+                    .unwrap()
+                    .unwrap();
+                (pin, operation)
+            };
+            for slot in 1..=4 {
+                let early = format!("00000000-0000-7000-8000-{slot:012x}");
+                let sandbox = early.parse().unwrap();
+                insert_platform_owned_sandbox(&db, &early, SandboxState::Paused, None);
+                let mut fields = runtime_fields(generation, slot);
+                fields.space_api_route_identity.substrate_kind =
+                    Some(pplx_space_node_model::NodeManagedBy::Kubernetes);
+                crate::db::update_runtime_fields(&db, sandbox, fields).unwrap();
+                held.push(stage(sandbox, true));
+                blocked.push(sandbox);
+            }
+            let (pin, job) = stage(later, backed_resident);
+            if backed_resident {
+                crate::db::defer_teardown_suspend_retry(&db, &id, generation, "waiting for backup")
+                    .unwrap();
+                teardown_suspend_backoff_expired(&db, &id, 60);
+                crate::db::mark_local_artifact_backup_completed(&db, &pin.to_string()).unwrap();
+            }
+            (pin, job)
+        };
+
+        // Hold every wake lock through admission so no fast failure frees a
+        // permit while the same scan is still walking the rows.
+        let pass = async || {
+            let mut guards = Vec::new();
+            for sandbox in blocked.iter().chain([&later]) {
+                guards.push(
+                    service
+                        .auto_lifecycle
+                        .wake_lock(&sandbox.to_string())
+                        .lock_owned()
+                        .await,
+                );
+            }
+            let admitted = service.resume_teardown_suspend_drivers();
+            drop(guards);
+            for sandbox in &admitted {
+                wait_for_teardown_driver(&service, *sandbox).await;
+            }
+            admitted
+        };
+        assert_eq!(pass().await, blocked);
+        {
+            let db = service.db.lock().unwrap();
+            for sandbox in &blocked {
+                let early = sandbox.to_string();
+                assert!(!crate::db::teardown_suspend_retry_due(&db, &early, generation).unwrap());
+                teardown_suspend_backoff_expired(&db, &early, 1);
+                assert!(crate::db::teardown_suspend_retry_due(&db, &early, generation).unwrap());
+            }
+        }
+        let second = pass().await;
+        assert_eq!(second.first(), Some(&later), "second admission: {second:?}");
+        let upload = only_upload(&service, &id)
+            .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
+            .unwrap();
+        assert_eq!(upload.execution_generation, Some(generation));
+        {
+            let db = service.db.lock().unwrap();
+            let status = crate::db::teardown_suspend_status(&db, &id)
+                .unwrap()
+                .unwrap();
+            assert!(status.is_durable_for(generation), "{status:?}");
+            assert_eq!(status.operation.unwrap().job_id, job.job_id);
+            let published = status.artifact.unwrap().local_artifact_id;
+            assert_eq!(upload.meta.local_artifact_id, Some(published));
+            assert_eq!(published == original, !backed_resident);
+            for (sandbox, (pin, operation)) in blocked.iter().zip(held) {
+                let status = crate::db::teardown_suspend_status(&db, &sandbox.to_string())
+                    .unwrap()
+                    .unwrap();
+                assert!(status.state.is_unowned(SandboxState::Paused));
+                assert_eq!(status.artifact.unwrap().local_artifact_id, pin);
+                assert_eq!(status.operation, Some(operation));
+                assert!(!status.backup_completed);
+            }
+        }
+        drain(&service).await;
+    })
+    .await;
+}
+
 /// The shim's generation-owned driver waits on the same locks as the
 /// publisher. It must not capture again until the original pin is backed.
 /// After restart the shim is gone: only the resumer can finish the job.
@@ -1708,6 +1846,7 @@ async fn queued_teardown_keeps_a_refused_capture(
         crate::db::test_fixtures::aged::teardown_suspend_backoff_expired(
             &service.db.lock().unwrap(),
             &id,
+            1,
         );
         service.drain_retain_paused_capture = false;
         assert!(service.resume_teardown_suspend_drivers().is_empty());
@@ -1753,7 +1892,7 @@ async fn queued_teardown_keeps_a_refused_capture(
                     crate::db::latest_teardown_suspend_operation(&db, &id).unwrap(),
                     Some(operation)
                 );
-                crate::db::test_fixtures::aged::teardown_suspend_backoff_expired(&db, &id);
+                crate::db::test_fixtures::aged::teardown_suspend_backoff_expired(&db, &id, 1);
             }
             assert_eq!(service.resume_teardown_suspend_drivers(), vec![sandbox]);
             let next = pplx_space_sandbox_model::ExecutionGeneration::new(GENERATION + 1).unwrap();

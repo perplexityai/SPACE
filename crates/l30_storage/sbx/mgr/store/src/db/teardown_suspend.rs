@@ -428,15 +428,18 @@ pub struct ResumableTeardownSuspend {
     pub resident: Option<ResidentTeardownCapture>,
 }
 
-/// Every eligible row under exactly one active teardown-suspend job, in id
-/// order, when that job is `running` for the generation the row's runtime
-/// belongs to: the job a poll would resume. A row whose job doesn't decode, or
-/// that has more than one active job, is skipped, as is a `pending` job or one
-/// for another generation, which no poll would resume either.
+/// Only a single readable, running job for the runtime's generation can
+/// resume. With resident captures enabled, visit never-deferred jobs first,
+/// then the earliest retries, breaking ties by sandbox id. A blocked driver
+/// defers itself for less than one scan interval, so id order alone could
+/// give the same residents every permit on every pass.
 pub(crate) fn resumable_teardown_suspend_rows(
     conn: &Connection,
     include_resident_captures: bool,
 ) -> Result<Vec<ResumableTeardownSuspend>> {
+    // Count all active jobs before checking their timestamps or decoding
+    // them. Only a singleton supplies the selected columns. Never treat a
+    // malformed deadline as a NULL (immediately eligible) retry.
     let mut statement = conn.prepare(sql!(
         "SELECT s.id, j.payload, j.status, s.space_api_route_execution_generation,
                 j.job_id, a.local_artifact_id
@@ -452,7 +455,11 @@ pub(crate) fn resumable_teardown_suspend_rows(
           WHERE (s.unowned_state = 'suspending' OR a.local_artifact_id IS NOT NULL)
             AND j.kind = ?1
             AND j.status IN ('pending', 'running')
-          ORDER BY s.id, j.created_at, j.job_id"
+          GROUP BY s.id
+         HAVING COUNT(*) = 1
+            AND (NOT ?2 OR j.next_attempt_at IS NULL
+                 OR j.next_attempt_at = datetime(j.next_attempt_at))
+          ORDER BY CASE WHEN ?2 THEN j.next_attempt_at END, s.id"
     ))?;
     let jobs = statement
         .query_map(
@@ -460,29 +467,17 @@ pub(crate) fn resumable_teardown_suspend_rows(
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    (
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                    ),
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    // Count each row's active jobs before decoding any: a row with two is
-    // ambiguous even when one of them doesn't decode.
-    let mut by_row: std::collections::BTreeMap<String, Vec<_>> = Default::default();
-    for (sandbox_id, job) in jobs {
-        by_row.entry(sandbox_id).or_default().push(job);
-    }
     let mut owned = Vec::new();
-    for (sandbox_id, mut jobs) in by_row {
-        let (payload, status, route_generation, job_id, pin) = match jobs.pop() {
-            Some(job) if jobs.is_empty() => job,
-            _ => continue,
-        };
+    for (sandbox_id, payload, status, route_generation, job_id, pin) in jobs {
         let status = TeardownSuspendOperationStatus::from_str(&status).ok();
         let route_generation =
             route_generation.and_then(|value| ExecutionGeneration::new(value).ok());
