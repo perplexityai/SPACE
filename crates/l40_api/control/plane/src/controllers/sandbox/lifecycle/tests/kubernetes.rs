@@ -225,16 +225,19 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
                 .await?
                 .ok_or("missing resident")?;
             assert_eq!(row.lifecycle, "started");
-            controller
-                .connect_wake(
-                    &Db::from(db.pool.clone()),
-                    &row,
-                    SandboxApiMetricIdentity::ecw("connect"),
-                    Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused),
-                    ActivationClient::Native,
-                    std::time::Instant::now(),
-                )
-                .await?;
+            // Both callers observed the pause before the first resume.
+            for _ in 0..2 {
+                controller
+                    .connect_wake(
+                        &Db::from(db.pool.clone()),
+                        &row,
+                        SandboxApiMetricIdentity::ecw("connect"),
+                        Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused),
+                        ActivationClient::Native,
+                        std::time::Instant::now(),
+                    )
+                    .await?;
+            }
             assert_eq!(worker.state().get(&id.to_string()).await?.status, "running");
             assert!(worker.state().wakes(&id.to_string()).await.is_empty());
         }

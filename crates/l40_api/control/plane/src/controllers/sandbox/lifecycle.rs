@@ -1927,20 +1927,20 @@ impl super::lifecycle_controller::LifecycleController {
                         }
                         SandboxAction::Resume => {
                             let activation = activation_options;
+                            let recover = self
+                                .substrate
+                                .runtime_client(
+                                    typed_id,
+                                    RecoveryCharge::enforce(
+                                        self.cluster_admission.as_ref(),
+                                        CapPolicy::Check,
+                                        attribution.clone(),
+                                    ),
+                                );
                             let mut client = if connect_start.is_some() {
-                                self.reachable_runtime_client_or_unavailable(typed_id)
-                                    .await?
+                                self.reachable_runtime_client_or_unavailable(typed_id).await?
                             } else {
-                                self.substrate
-                                    .runtime_client(
-                                        typed_id,
-                                        RecoveryCharge::enforce(
-                                            self.cluster_admission.as_ref(),
-                                            CapPolicy::Check,
-                                            attribution.clone(),
-                                        ),
-                                    )
-                                    .await?
+                                recover.await?
                             };
                             let request = self
                                 .resume_request_with_current_policy(
@@ -1958,9 +1958,22 @@ impl super::lifecycle_controller::LifecycleController {
                                     "resident generation changed",
                                 ));
                             }
-                            client
-                                .resume_sandbox(request)
-                                .await
+                            let mut resumed = client.resume_sandbox(request).await.map(drop);
+                            if connect_start.is_some()
+                                && resumed.as_ref().is_err_and(|e| e.code() == tonic::Code::FailedPrecondition) {
+                                use pplx_space_sbx_mgr_client::proto::{SandboxLifecycleState, StateRequest};
+                                // A concurrent resume can win the worker's wake lock.
+                                let state = client.sandbox_state(StateRequest {
+                                    sandbox_ids: vec![id_str.clone()],
+                                }).await?.into_inner();
+                                if matches!(state.sandboxes.as_slice(), [vm] if vm.sandbox_id == id_str
+                                    && vm.execution_generation == sandbox.active_execution_generation
+                                    && vm.runtime_alive && !vm.state_degraded && vm.cleanup.is_none()
+                                    && vm.lifecycle() == SandboxLifecycleState::Started) {
+                                    resumed = Ok(());
+                                }
+                            }
+                            resumed
                                 .map(|_| (Some(SandboxLifecycleStatus::Started), body))
                                 .map_err(ControllerError::from)
                         }

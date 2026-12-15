@@ -94,14 +94,10 @@ async fn wait_for_suspend(
         // A ready backup can finish a missing suspending pod, but doesn't
         // retire a started carrier. Only a successor or live proof releases it.
         let lifecycle = current.lifecycle.parse().map_err(|_| suspend_pending())?;
-        let active = current.active_execution_generation;
-        let advanced = active
-            .zip(generation)
-            .is_some_and(|(now, before)| now > before);
         match lifecycle {
             SandboxLifecycle::Suspended | SandboxLifecycle::Restoring => break,
             SandboxLifecycle::Paused if current.lifecycle != sandbox.lifecycle => break,
-            SandboxLifecycle::Started if advanced => break,
+            SandboxLifecycle::Started if current.active_execution_generation > generation => break,
             SandboxLifecycle::Suspending => {
                 use pplx_space_snapshot_model::SnapshotState;
                 let status = pplx_space_snapshot_store::attempt::state(&state.pool, upload.id)
