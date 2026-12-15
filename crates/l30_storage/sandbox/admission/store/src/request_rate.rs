@@ -1,19 +1,12 @@
 use pplx_space_redis_limiter::token_bucket::{ConsumeOutcome, RedisTokenBucket};
+use pplx_space_request_rate_limit::{Taken, TokenBucket};
 
-use crate::{AdmissionStoreError, TokenOutcome};
-
-/// The Redis key of the request-rate bucket for `limit` within `scope`,
-/// such as `space:rate_limit:cluster:POST /v1/sandboxes`. Every replica that
-/// names the same scope and limit shares the bucket; the `rate_limit`
-/// segment keeps them apart from the activation bucket, so the two never
-/// charge each other.
-pub fn request_rate_key(scope: &str, limit: &str) -> String {
-    format!("space:rate_limit:{scope}:{limit}")
-}
+use crate::AdmissionStoreError;
 
 /// Request-rate token buckets, shared by every replica of a service that
 /// points at the same Redis. Unlike [`crate::ActivationBucket`] a bucket is
-/// charged once per request, whatever the request turns out to do.
+/// charged once per request, whatever the request turns out to do. The keys
+/// are the caller's.
 #[derive(Clone)]
 pub struct RequestRateBucket {
     bucket: RedisTokenBucket,
@@ -43,33 +36,20 @@ impl RequestRateBucket {
             bucket: self.bucket.with_timeout(timeout),
         }
     }
+}
 
-    /// Atomically refill the bucket at `key` at `refill_rps` up to `burst`,
-    /// then take one token if it holds one. `refill_rps` and `burst` must be
-    /// positive.
-    pub async fn take(
-        &self,
-        key: &str,
-        refill_rps: f64,
-        burst: f64,
-    ) -> Result<TokenOutcome, AdmissionStoreError> {
+impl TokenBucket for RequestRateBucket {
+    type Error = AdmissionStoreError;
+
+    async fn take(&self, key: &str, rps: f64, burst: f64) -> Result<Taken, AdmissionStoreError> {
         let outcome = self
             .bucket
-            .consume(key, refill_rps, burst, 1.0)
+            .consume(key, rps, burst, 1.0)
             .await
             .map_err(AdmissionStoreError::from_inner)?;
         Ok(match outcome {
-            ConsumeOutcome::Admitted { remaining } => TokenOutcome::Admitted { remaining },
-            ConsumeOutcome::RateLimited { remaining } => TokenOutcome::RateLimited { remaining },
+            ConsumeOutcome::Admitted { .. } => Taken::Admitted,
+            ConsumeOutcome::RateLimited { remaining } => Taken::Refused { remaining },
         })
-    }
-
-    /// Delete the bucket at `key` so a test starts from a full one.
-    #[cfg(feature = "test-support")]
-    pub async fn clear(&self, key: &str) -> Result<(), AdmissionStoreError> {
-        self.bucket
-            .clear(key)
-            .await
-            .map_err(AdmissionStoreError::from_inner)
     }
 }

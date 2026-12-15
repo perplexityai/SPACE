@@ -8570,14 +8570,7 @@ name = "pplx-space-request-rate-limit"
 version = "0.8.2"
 dependencies = [
  "blake3",
- "pplx-space-db-test-fixtures",
- "pplx-space-metrics-emit",
- "pplx-space-sandbox-admission-store",
- "pplx-space-test-env",
- "testcontainers",
- "testcontainers-modules",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -8796,6 +8789,7 @@ dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
  "pplx-space-redis-limiter",
+ "pplx-space-request-rate-limit",
  "pplx-space-sandbox-admission-model",
  "pplx-space-sandbox-model",
  "pplx-space-test-env",

@@ -28,6 +28,7 @@ tracing = { workspace = true }
 # internal
 pplx-space-accounts = { workspace = true }
 pplx-space-redis-limiter = { workspace = true }
+pplx-space-request-rate-limit = { workspace = true }
 pplx-space-sandbox-admission-model = { workspace = true }
 pplx-space-sandbox-model = { workspace = true }
 
