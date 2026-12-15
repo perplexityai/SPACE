@@ -99,4 +99,3 @@ fn prebuilt_seed_config_requires_paired_path_and_valid_sha256() {
         }
     );
 }
-
