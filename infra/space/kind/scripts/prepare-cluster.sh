@@ -46,9 +46,9 @@ if (( ! observability )); then
   exit 0
 fi
 
-# Pre-pull observability images in parallel with cluster creation so
-# install-observability.sh finds them already present locally once the nodes
-# are up. Use the caller's mirror setting, not --prepare-mirror. Run in its own
+# Opt-in pre-pull of observability images in parallel with cluster creation
+# (enabled by Bazel Kind Matrix CI via SPACE_KIND_PREPULL_OBSERVABILITY=1 so
+# existing callers keep their exact sequential behavior). Run in its own
 # process group so early exit terminates and reaps all child pull workers too.
 obs_pull_pid=""
 cleanup_obs_pull() {
@@ -59,17 +59,19 @@ cleanup_obs_pull() {
   fi
 }
 trap cleanup_obs_pull EXIT
-(
-  if [[ -n "$caller_mirror_set" ]]; then
-    export SPACE_CI_IMAGE_MIRROR="$caller_mirror"
-  else
-    unset SPACE_CI_IMAGE_MIRROR
-  fi
-  cd "$REPO_ROOT"
-  export SPACE_KIND_CLUSTER="$KIND_CLUSTER"
-  exec setsid bash "$REPO_ROOT/infra/space/kind/scripts/install-observability.sh" --pull-only
-) &
-obs_pull_pid=$!
+if [[ "${SPACE_KIND_PREPULL_OBSERVABILITY:-0}" == "1" ]]; then
+  (
+    if [[ -n "$caller_mirror_set" ]]; then
+      export SPACE_CI_IMAGE_MIRROR="$caller_mirror"
+    else
+      unset SPACE_CI_IMAGE_MIRROR
+    fi
+    cd "$REPO_ROOT"
+    export SPACE_KIND_CLUSTER="$KIND_CLUSTER"
+    exec setsid bash "$REPO_ROOT/infra/space/kind/scripts/install-observability.sh" --pull-only
+  ) &
+  obs_pull_pid=$!
+fi
 
 kind_stack_prepare_cluster --defer-chart-images
 # The chart image load, already running, keeps the preparation's mirror.
@@ -78,8 +80,10 @@ if [[ -n "$caller_mirror_set" ]]; then
 else
   unset SPACE_CI_IMAGE_MIRROR
 fi
-wait "$obs_pull_pid" || true
-obs_pull_pid=""
+if [[ -n "${obs_pull_pid:-}" ]]; then
+  wait "$obs_pull_pid" || true
+  obs_pull_pid=""
+fi
 status=0
 # The CI layout pins the backends to the infra node, which install-observability.sh
 # finds by its label; kind sets it as the node's kubelet registers.
