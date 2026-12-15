@@ -221,6 +221,32 @@ restore and preserved state while also checking deferred capture and codec
 selection. It verifies the selected parent template, remote placement,
 restored filesystem state and working data-plane execution.
 
+## Paused capture on a disposable Kind bench
+
+Before first running `native.v2_drain_retains_a_refused_capture` with the
+cleanup barrier, start with a fresh bench and exclude older writers, including
+stopped processes that could resume. Run serially. An older writer could leave
+an unmarked override, so a missing record on an existing bench proves nothing.
+
+The worker-cordon Lease's comma-separated `space.pplx.net/smoke-cordoned-node`
+list reserves its first entry for an optional `capture-cleanup:v1:<run>`
+token, followed by real node names. The same patch stores
+`space.pplx.net/smoke-capture-cleanup`: a v1 JSON record of the
+run, Lease UID and holder, worker setting and standing literal (null if unset).
+Both entries mean that **any** capture cleanup step may be outstanding;
+neither authorizes a successor to cancel a drain or remove a row.
+
+The DNS-validating Python readers at `1b731f408250` and `1c8d9ce8757a`
+reject the token before uncordoning anything and preserve it on release.
+This does not cover older `console-loop` versions that ignore the annotations;
+exclude them even during rollback.
+
+Even a confirmed refusal before a drain generation is returned can leave the
+bench marked and require full recreation. If the original runner cannot
+confirm cleanup, recreate the entire disposable bench, including its database
+and workers. Do not delete the Lease, edit its annotations, or wait for expiry
+to reuse the bench.
+
 ## Execution environment coverage
 
 Kind nodes run node-manager's default policy, E0 and `legacy`, and bootstrap

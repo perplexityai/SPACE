@@ -2053,10 +2053,10 @@ class NodeFaultControl(Protocol):
 
         Two concurrent smokes each cordoning a different worker on a small
         bench would starve restore placement; a competing smoke fails closed.
-        Taking over an *expired* lease first uncordons whatever node its
-        previous holder recorded, so a smoke killed mid-cordon cannot leave a
-        worker unschedulable for the next run. Returns a release callback
-        that requires the same live Lease and completed fault cleanup.
+        Takeover repairs ordinary orphaned cordons. Pending capture cleanup
+        blocks takeover even after expiry: only the original holder can
+        confirm the drain, execution and worker state. Returns a release
+        callback that requires the same live Lease and completed cleanup.
         """
         ...
 

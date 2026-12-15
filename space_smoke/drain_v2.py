@@ -1361,11 +1361,14 @@ class DrainV2Assertions:
         # The original release stays last, after the run's other resources.
         self._cordon_release.critical = True
         cancel_pending = False
+        capture_generation: int | None = None
 
         def cancel_and_confirm() -> None:
             nonlocal cancel_pending
             if cancel_pending:
-                self._undrain_if_draining(node_id)
+                if capture_generation is None:
+                    raise RuntimeError("capture drain outcome unknown; recreate the disposable Kind bench")
+                self._undrain_if_draining(node_id, expected_generation=capture_generation)
                 cancel_pending = False
             self.expect_uncordoned_unsealed()
 
@@ -1381,12 +1384,14 @@ class DrainV2Assertions:
 
         @contextmanager
         def capture_drain(arm: Callable[[], None]) -> Generator[None, None, None]:
-            nonlocal cancel_pending, clearing
+            nonlocal cancel_pending, clearing, capture_generation
             # Run before the resident's deletion, even on a lost drain reply.
             self._scope.redefer(cleanup)
             arm()
+            # Never use the previous drain's generation after a lost start reply.
+            capture_generation = None
             cancel_pending = True
-            self._start_drain(hold=0, replace_after_terminate=True)
+            capture_generation = self._start_drain(hold=0, replace_after_terminate=True)
             yield
             # The wake needs the fault gone but the workers must not roll
             # until after the memory checks. A failed step stays armed.
@@ -2223,9 +2228,15 @@ class DrainV2Assertions:
             self._hold = hold
         return answer
 
-    def _undrain_if_draining(self, node_id: str) -> None:
+    def _undrain_if_draining(self, node_id: str, *, expected_generation: int | None = None) -> None:
         node = next((n for n in self._control.admin_nodes() if n.id == node_id), None)
         if node is not None and node.drain_phase is not None:
+            if expected_generation is not None:
+                status = self._control.drain_v2_status(node_id)
+                recorded = status.status if status is not None and status.engine == "v2" else None
+                generation = (recorded or {}).get(STATUS_GENERATION_FIELD)
+                if not isinstance(generation, int) or isinstance(generation, bool) or generation != expected_generation:
+                    raise RuntimeError("refusing to cancel a different capture drain generation")
             self._control.undrain_node(node_id)
 
     def last_error(self) -> str | None:
