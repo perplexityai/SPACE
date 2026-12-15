@@ -157,12 +157,14 @@ impl SandboxManagerService {
                     };
                     Ok(DrainNodeResponse {
                         generation,
+                        sealed_empty: None,
                         result: Some(DrainResult::Drain(report)),
                         retired_pods,
                     })
                 }
                 Op::Cancel(Cancel {}) => Ok(DrainNodeResponse {
                     generation: self.cancel_drain(generation)?,
+                    sealed_empty: None,
                     result: Some(DrainResult::Cancel(CancelResult {})),
                     retired_pods: self.retired_drain_pods(generation).await,
                 }),

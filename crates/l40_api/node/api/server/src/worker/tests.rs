@@ -534,13 +534,18 @@ async fn the_internal_drain_is_forwarded_only_for_the_control_plane() {
     use prost::Message as _;
     let answer = proto::DrainNodeResponse {
         generation: 7,
+        sealed_empty: Some(proto::drain_node_response::SealedEmpty {
+            worker_id: "worker".into(),
+            boot_id: "test-boot".into(),
+            completed_disposals: Vec::new(),
+        }),
         retired_pods: vec![proto::drain_node_response::RetiredPod {
             sandbox_id: "sandbox".into(),
             execution_generation: 3,
             pod_uid: "old-pod".into(),
             route_activation_id: "route".into(),
         }],
-        ..Default::default()
+        result: Some(proto::drain_node_response::Result::Drain(Default::default())),
     };
     let (clients, received) = recording_sandbox_manager(Ok(answer.encode_to_vec())).await;
     let service = WorkerApiService {

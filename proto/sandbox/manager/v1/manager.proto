@@ -2172,6 +2172,18 @@ message DrainNodeResponse {
     string pod_uid = 3;
     string route_activation_id = 4;
   }
+  // Present only on a fresh, empty evacuating pass under this generation's
+  // continuous seal. Never infer it from an empty report or retired_pods.
+  // The caller must bind the worker and Linux boot to the live Node UID,
+  // instance and exact attempt before acting. Not permission to terminate.
+  SealedEmpty sealed_empty = 5;
+  message SealedEmpty {
+    string worker_id = 1;
+    string boot_id = 2;
+    // A completed local DeleteRow job with its exact execution receipt.
+    // Bounded history: absence of an entry says nothing about disposal.
+    repeated RetiredPod completed_disposals = 3;
+  }
 }
 // Rebuilt from the node's rows on every call. Invariant: every reason the node isn't finished
 // is an entry; the drain is finished exactly when `pending` and `blocked` are both empty.

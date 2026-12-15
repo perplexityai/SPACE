@@ -1177,6 +1177,9 @@ message ListOrphanCandidatesResponse {
   repeated string warnings = 11;
   // Present only on a complete terminal page; retained across the live walk.
   OrphanInventoryCoverage orphan_inventory_coverage = 12;
+  // Affirmative per-page observation, including work hidden from the orphan
+  // list by an owned slot. Only meaningful across a full, sealed walk.
+  bool no_sandbox_owners = 13;
 }
 
 message OrphanInventoryCoverage {

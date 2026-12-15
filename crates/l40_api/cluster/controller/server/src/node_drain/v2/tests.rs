@@ -587,6 +587,7 @@ fn blocked(reason: &str) -> DrainBlocked {
 fn answer(generation: u64, report: DrainReport) -> DrainNodeResponse {
     DrainNodeResponse {
         generation,
+        sealed_empty: None,
         retired_pods: Vec::new(),
         result: Some(drain_node_response::Result::Drain(report)),
     }
@@ -608,6 +609,7 @@ fn response(generation: u64, evacuated_ids: &[&str]) -> DrainNodeResponse {
 fn cancelled(generation: u64) -> DrainNodeResponse {
     DrainNodeResponse {
         generation,
+        sealed_empty: None,
         retired_pods: Vec::new(),
         result: Some(drain_node_response::Result::Cancel(CancelResult {})),
     }
@@ -2241,6 +2243,7 @@ async fn an_answer_not_under_the_drains_generation_records_nothing() {
             "no result",
             DrainNodeResponse {
                 generation: 5,
+                sealed_empty: None,
                 retired_pods: Vec::new(),
                 result: None,
             },
