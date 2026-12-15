@@ -573,8 +573,10 @@ impl SandboxManagerService {
             if self.drain_retain_paused_capture {
                 let row = self.lookup_auto_lifecycle_sandbox(&sandbox.id)?;
                 if let Some(hold) = self.automatic_suspend_hold(&row)? {
-                    // While sealed the drain already paces this work. Never
-                    // start an idle retry behind one of its queued actions.
+                    // Defer to drain unless the node is known unsealed at
+                    // handoff. A seal can still race job creation: the pinned
+                    // resident stays pending, and a queued drain check must
+                    // take this artifact lock and recheck the pin.
                     let unsealed = || self.activation_seal.is_known_unsealed();
                     let resolved = unsealed()
                         && match self

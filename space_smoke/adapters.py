@@ -2004,6 +2004,7 @@ class KindHarness:
         input_text: str | None = None,
         timeout: float | None = None,
         namespace: str = KIND_NAMESPACE,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> CommandResult:
         if namespace not in (KIND_NAMESPACE, KIND_SANDBOX_NAMESPACE):
             raise ValueError(f"refusing kubectl in namespace {namespace!r}")
@@ -2013,6 +2014,8 @@ class KindHarness:
             if remaining <= 0:
                 raise RuntimeError(f"timed out before kubectl {' '.join(args[:2])}")
             timeout = remaining if timeout is None else min(timeout, remaining)
+        if on_dispatch is not None:
+            on_dispatch()
         return self.executor.run(
             [
                 "kubectl",
@@ -3518,9 +3521,7 @@ class KindHarness:
         logs = self.kubectl(*args, timeout=60)
         return _require_ok(logs, f"read {component} logs on {node_name}")
 
-    def _node_service_env(
-        self, node_name: str, component: str
-    ) -> dict[str, str | None]:
+    def _node_service_env(self, node_name: str, component: str, *literal_keys: str) -> dict[str, str | None]:
         """Literal env of a node service's container on one running pod.
 
         The pod, not the DaemonSet spec: daemons read their knobs once at
@@ -3534,13 +3535,23 @@ class KindHarness:
         containers = json.loads(result.stdout or "{}").get("spec", {}).get(
             "containers", []
         )
-        return {
-            entry["name"]: entry.get("value")
+        entries = [
+            entry
             for container in containers
             if container.get("name") == component
             for entry in container.get("env", [])
             if isinstance(entry, dict) and isinstance(entry.get("name"), str)
-        }
+        ]
+        if not literal_keys:
+            return {entry["name"]: entry.get("value") for entry in entries}
+        # Kubernetes omits the value of an empty literal. Match the DaemonSet
+        # for explicit readbacks without rejecting unrelated valueFrom entries.
+        return _env_literals(
+            entries,
+            literal_keys,
+            owner=f"{component} pod {pod}",
+            value_from_refusal="; expected a literal worker setting",
+        )
 
     def metric_export_interval_seconds(self, node_name: str, component: str) -> float:
         """The OTLP metric export interval a node service's pod on `node_name` runs with.
@@ -8739,22 +8750,33 @@ class KindHarness:
         standing = self._daemonset_env_literal(daemonset, NODE_SANDBOX_MANAGER, key)
         restore_setting = f"restore {key} to {standing!r} on {daemonset}"
         cleanup = _PausedCaptureCleanup(ownership, restore_setting, standing, secrets.token_hex(16))
+        write_dispatched = False
         enabled = False
         successor: tuple[str, str] | None = None
         insert_confirmed = False
         needs_unseal = False
 
-        def apply(value: str | None) -> None:
-            # The setter renews this captured Lease immediately before the write.
-            self._set_daemonset_env(
-                {daemonset: value}, NODE_SANDBOX_MANAGER, key,
-                ownership=ownership, what="worker sandbox-manager",
-            )
+        def note_dispatch() -> None:
+            nonlocal write_dispatched
+            write_dispatched = True
+
+        def verify_workers(value: str | None) -> None:
             if any(
-                self._node_service_env(node, NODE_SANDBOX_MANAGER).get(key) != value
+                self._node_service_env(node, NODE_SANDBOX_MANAGER, key).get(key) != value
                 for node in self.sandbox_pool_nodes()
             ):
                 raise RuntimeError("worker sandbox-manager did not take the capture setting")
+
+        def apply(value: str | None) -> None:
+            self._set_daemonset_env(
+                {daemonset: value},
+                NODE_SANDBOX_MANAGER,
+                key,
+                ownership=ownership,
+                what="worker sandbox-manager",
+                on_dispatch=note_dispatch,
+            )
+            verify_workers(value)
 
         def enable() -> None:
             nonlocal enabled
@@ -8856,11 +8878,15 @@ class KindHarness:
                 raise SmokeConfigurationError("the capture run lost its worker-cordon Lease")
             clear_fault()
             try:
-                # A timed-out enable can still arrive after a no-op restore.
-                if not enabled and self._daemonset_env_literal(daemonset, NODE_SANDBOX_MANAGER, key) != "true":
-                    raise RuntimeError("capture setting write has an unknown outcome")
-                enabled = True
-                apply(standing)
+                if not enabled and not write_dispatched:
+                    # A failed pre-write Lease renewal needs verification, not a compensating write.
+                    verify_workers(standing)
+                else:
+                    # A timed-out enable can still arrive after a no-op restore.
+                    if not enabled and self._daemonset_env_literal(daemonset, NODE_SANDBOX_MANAGER, key) != "true":
+                        raise RuntimeError("capture setting write has an unknown outcome")
+                    enabled = True
+                    apply(standing)
                 if self._daemonset_env_literal(daemonset, NODE_SANDBOX_MANAGER, key) != standing:
                     raise RuntimeError(f"{daemonset} did not restore {key}")
                 self._renew_lease(ownership, "clearing confirmed capture cleanup", cleanup.disarm)
@@ -10346,6 +10372,7 @@ class KindHarness:
         what: str,
         rollout_timeout: float = 300,
         shared_deadline: bool = False,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> None:
         """Set `key` (None unsets) on each DaemonSet under the caller's Lease, then await every rollout."""
 
@@ -10364,8 +10391,14 @@ class KindHarness:
             )
             _require_ok(
                 self.kubectl(
-                    "set", "env", f"daemonset/{daemonset}", "-c", container,
-                    f"{key}-" if value is None else f"{key}={value}", timeout=set_timeout,
+                    "set",
+                    "env",
+                    f"daemonset/{daemonset}",
+                    "-c",
+                    container,
+                    f"{key}-" if value is None else f"{key}={value}",
+                    timeout=set_timeout,
+                    on_dispatch=on_dispatch,
                 ),
                 f"set env on {daemonset}",
             )

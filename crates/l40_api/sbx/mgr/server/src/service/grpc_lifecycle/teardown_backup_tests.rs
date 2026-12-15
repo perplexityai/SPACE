@@ -441,10 +441,10 @@ impl LostReady {
 
 /// A control plane that admits every artifact backup but [`REFUSED_SANDBOX`]'s
 /// and the first ones of [`RECOVERING_SANDBOX`], [`UNAVAILABLE_SANDBOX`],
-/// [`LATE_REGISTERING_SANDBOX`] and [`TOUCH_RELEASED_SANDBOX`], finalizes
-/// every attempt it registered, answering a finalize of any other `NotFound`,
-/// as the control plane does, and by default has no ready backup. It
-/// records every registration it is asked for and every finalize.
+/// [`LATE_REGISTERING_SANDBOX`] and [`TOUCH_RELEASED_SANDBOX`]. By default
+/// it finalizes registered attempts, answers `NotFound` for missing attempts
+/// and has no ready backup. Replay cases remember the worker's failed
+/// attempt. It records every registration it is asked for and every finalize.
 #[derive(Clone, Default)]
 struct BackupControlPlane {
     /// The handoff and its worker can race to register the same attempt.
@@ -452,6 +452,8 @@ struct BackupControlPlane {
     ready_artifact: Option<LocalArtifactId>,
     lost_ready: Option<Arc<LostReady>>,
     replay: Option<Replay>,
+    /// The exhausted worker's registered FAILED attempt, not a later retry.
+    exhausted: Arc<std::sync::OnceLock<String>>,
     storage_lookups: Arc<std::sync::atomic::AtomicUsize>,
     recovering_begins: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     unavailable_begins: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -644,14 +646,15 @@ where
                     answer(
                         request,
                         move |request: api::FinalizeArtifactBackupRequest| {
+                            let replayed = plane.exhausted.get() == Some(&request.backup_attempt_id);
+                            // Begin can still report an unfenced replay after the
+                            // original attempt disappeared. No finalize can find it.
                             let known = plane
                                 .registered
                                 .lock()
                                 .unwrap()
-                                .contains(&request.backup_attempt_id);
-                            if plane.replay == Some(Replay::RowGone) && request.failure_reason.is_none() {
-                                return Err(Status::not_found("attempt gone"));
-                            }
+                                .contains(&request.backup_attempt_id)
+                                && !(replayed && plane.replay == Some(Replay::RowGone));
                             super::retired_teardown_tests::record_finalized_backup(&request, known);
                             // Last: a registration held until this finalize
                             // must not land before `known` is read.
@@ -665,6 +668,13 @@ where
                                     "snapshot {} not found",
                                     request.backup_attempt_id
                                 )));
+                            }
+                            if plane.replay.is_some() {
+                                if request.target_state == api::SuspendSnapshotTerminalState::Failed as i32 {
+                                    plane.exhausted.get_or_init(|| request.backup_attempt_id.clone());
+                                } else if replayed {
+                                    return Err(Status::failed_precondition("attempt already failed"));
+                                }
                             }
                             if let Some(lost) = &plane.lost_ready
                                 && request.target_state == api::SuspendSnapshotTerminalState::Ready as i32
@@ -1406,6 +1416,7 @@ async fn registered_attempt_without_transfers_can_retry_after_a_lapsed_refusal(
 ) {
     use super::retired_teardown_tests::{drain, finalized_backups, with_cluster_api};
     use pplx_space_common_jobs::JobStatus;
+    use pplx_space_node_api_client::proto::SuspendSnapshotTerminalState;
     let plane = BackupControlPlane {
         capture_fault: Some((CaptureFault::Lapsed, Arc::default())),
         replay: Some(replay),
@@ -1452,11 +1463,26 @@ async fn registered_attempt_without_transfers_can_retry_after_a_lapsed_refusal(
                 .yield_for_restart(Duration::from_secs(5))
                 .await
         );
+        let initial = finalized_backups();
+        let failed_state = SuspendSnapshotTerminalState::Failed as i32;
         assert!(
-            finalized_backups()
+            initial
                 .iter()
-                .any(|f| f.backup_attempt_id == payload.snapshot_id && f.registered)
+                .any(|f| f.backup_attempt_id == payload.snapshot_id
+                    && f.registered
+                    && f.target_state == failed_state
+                    && f.failure_reason.is_some())
         );
+        // Confirming the same attempt after restart must not overwrite
+        // the worker's diagnostic.
+        let assert_confirmation = || {
+            let calls = finalized_backups();
+            let confirmation = calls.get(initial.len()).expect("replayed finalization");
+            assert_eq!(confirmation.backup_attempt_id, payload.snapshot_id);
+            assert_eq!(confirmation.target_state, failed_state);
+            assert_eq!(confirmation.failure_reason, None);
+            assert_eq!(confirmation.registered, replay != Replay::RowGone);
+        };
         assert_eq!(volume.accepted_pushes(), 0);
         // Reopen the persisted job and seal without any process-local
         // record of which Begin calls reached the control plane.
@@ -1468,6 +1494,9 @@ async fn registered_attempt_without_transfers_can_retry_after_a_lapsed_refusal(
         service.run_retained_upload_pass().await;
         let jobs = uploads(&service, &id);
         if !matches!(replay, Replay::StagingFailed | Replay::LostReply) {
+            if replay == Replay::RowGone {
+                assert_confirmation();
+            }
             assert_eq!(jobs.len(), 2);
             assert_eq!(volume.accepted_pushes(), 0);
             assert_eq!(
@@ -1491,6 +1520,7 @@ async fn registered_attempt_without_transfers_can_retry_after_a_lapsed_refusal(
             .find(|j| j.job_id != first.job_id && j.job_id != second.job_id)
             .unwrap();
         let payload = completed_capture(&service, &retry.job_id).await;
+        assert_confirmation();
         assert_eq!(payload.meta.local_artifact_id, Some(pin));
         assert_eq!(payload.execution_generation, Some(generation));
         assert_eq!(std::fs::read(dir.join("memory")).unwrap(), memory);
