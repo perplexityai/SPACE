@@ -43,8 +43,13 @@ pub(crate) fn should_defer_pre_probe_metadata(
 }
 
 fn is_live_execution_row(row: &ActiveExecutionStatusRow, generation: i64) -> bool {
+    use pplx_space_sandbox_model::SandboxLifecycle as L;
     row.generation == generation
         && !is_suspended_lifecycle(&row.lifecycle)
+        && !matches!(
+            row.lifecycle.parse::<L>(),
+            Ok(L::Deleting | L::Quarantined | L::Failed) | Err(_)
+        )
         && !row.records_stopped_runtime_upgrade
         && row.state != ActiveExecutionState::RecoveryFailed
 }

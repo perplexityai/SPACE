@@ -109,6 +109,7 @@ pub(super) struct PostIpProxyState {
     had_unhealthy_watch: bool,
     fallback_since: Option<Instant>,
     next_degraded_check_at: Option<Instant>,
+    next_ownership_recheck_at: Option<Instant>,
 }
 
 impl PostIpProxyState {
@@ -677,6 +678,7 @@ impl KubernetesSubstrate {
             Some(pod) if target.names(&pod) => {
                 state.seen_in_store = true;
                 state.missing_checked_alive = false;
+                state.next_ownership_recheck_at = None;
                 let fresh = state
                     .live_published
                     .is_none_or(|(_, lrv)| lrv.zip(pod_rv(&pod)).is_some_and(|(l, c)| c >= l));
@@ -727,7 +729,7 @@ impl KubernetesSubstrate {
                     }
                 }
             }
-            _ if state.seen_in_store
+            pod if (state.seen_in_store || (target.pod_uid.is_some() && pod.is_some()))
                 && !state.verified_terminal_or_absent
                 && !state.missing_checked_alive =>
             {
@@ -746,6 +748,27 @@ impl KubernetesSubstrate {
         if !term_due
             && (state.verified_terminal_or_absent || !if degraded { deg_due } else { unseen_due })
         {
+            if state.verified_terminal_or_absent
+                && target.pod_uid.is_some()
+                && state
+                    .next_ownership_recheck_at
+                    .is_some_and(|due| now >= due)
+            {
+                drop(held_permit.take());
+                if let Ok(Ok(snap)) = timeout_at(
+                    deadline,
+                    self.live_execution_snapshot(sandbox_id, target.generation),
+                )
+                .await
+                    && snapshot_matches_target(target, &snap).is_none()
+                {
+                    state.mark_execution_retired();
+                    state.next_ownership_recheck_at = None;
+                } else {
+                    state.next_ownership_recheck_at =
+                        Some(deadline.min(Instant::now() + start_wait_poll_interval(started_at)));
+                }
+            }
             return Ok(None);
         }
         Ok(Some((degraded, unverified_term, held_permit)))
@@ -848,6 +871,7 @@ impl KubernetesSubstrate {
                     }
                     state.unconfirmed_cached_uid = None;
                     state.verified_terminal_or_absent = false;
+                    state.next_ownership_recheck_at = None;
                     state.terminal_retry_at = None;
                     let prev_uid = state.tracked_uid.clone();
                     if let Some(ReadinessPersistedState(pn, tu, ku, ap)) = persisted_state {
@@ -885,15 +909,19 @@ impl KubernetesSubstrate {
                     state.terminal_retry_at = None;
                     state.candidate = None;
                     state.deferred_metadata = None;
-                    if target.pod_uid.is_some()
-                        && let Ok(Ok(snap)) = timeout_at(
+                    if target.pod_uid.is_some() {
+                        if let Ok(Ok(snap)) = timeout_at(
                             deadline,
                             self.live_execution_snapshot(sandbox_id, target.generation),
                         )
                         .await
-                        && snapshot_matches_target(target, &snap).is_none()
-                    {
-                        state.mark_execution_retired();
+                            && snapshot_matches_target(target, &snap).is_none()
+                        {
+                            state.mark_execution_retired();
+                            state.next_ownership_recheck_at = None;
+                        } else {
+                            state.next_ownership_recheck_at = Some(retry_at());
+                        }
                     }
                 }
                 Err((e, clean)) if clean || !is_transient_reresolve_error(&e) => return Err(e),

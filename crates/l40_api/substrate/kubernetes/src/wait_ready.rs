@@ -1395,6 +1395,7 @@ impl KubernetesSubstrate {
                         refused_kueue_rvs: None,
                         kueue_gate_timer: None,
                     },
+                    None,
                 )
                 .await?
             {
@@ -1431,6 +1432,7 @@ impl KubernetesSubstrate {
                 refused_kueue_rvs: kueue_wait.refused_rvs,
                 kueue_gate_timer: Some(kueue_wait.gate_timer),
             },
+            None,
         ))
     }
 
@@ -1442,50 +1444,52 @@ impl KubernetesSubstrate {
         phase: &'static str,
         deadline: Instant,
         options: PreIpWaitOptions<'_>,
+        initial_candidate: Option<(PodIp, PodIpSource)>,
     ) -> Result<OwnedCreatePodProxyOutcome, SubstrateError> {
         let started_at = Instant::now();
         let mut connect_attempts = 0u64;
         let sandbox_id_string = sandbox_id.to_string();
-
-        // A pod whose sandbox the node refuses never gets an IP: kubelet
-        // retries it until the wait's deadline. Register before checking the
-        // pod's IP so a cached IP (or an uncached IP resolved before a memory
-        // refusal fails the wait) wins over a refusal without missing one
-        // recorded concurrently.
-        // Wake handles only sealed-drain refusals via its own watcher, so skip
-        // the create-path refusal watcher when `phase == "wake"`.
-        let refusal = (phase != "wake")
-            .then_some(target.pod_uid)
-            .flatten()
-            .map(|pod_uid| {
-                let fail_fast = pplx_space_env_vars::env_flag_var(
-                    "SPACE_CREATE_FAIL_FAST_ON_NODE_REJECTION",
-                    false,
-                );
-                (self.pod_sandbox_rejections.register(pod_uid), fail_fast)
-            });
         let handoff = PreIpHandoff::default();
-        let ip_outcome = self
-            .wait_for_pod_ip_assignment(
-                metric_identity,
-                sandbox_id,
-                &target,
-                deadline,
-                refusal.as_ref(),
-                PreIpWaitOptions {
-                    handoff: Some(&handoff),
-                    ..options
-                },
-            )
-            .instrument(tracing::info_span!(
-                "substrate.k8s.wait_pod_ip",
-                phase = %phase,
-                sandbox_id = %sandbox_id,
-                pod_name = %target.pod_name,
-                namespace = %self.k8s.sandbox_namespace,
-            ))
-            .await?;
-        drop(refusal);
+        let ip_outcome = match initial_candidate {
+            Some((pod_ip, source)) => PodIpWaitOutcome::Assigned(pod_ip, source),
+            None => {
+                // Register before checking the pod's IP so a cached or resolved IP
+                // wins over a concurrent node refusal; wake uses its own watcher.
+                let refusal =
+                    (phase != "wake")
+                        .then_some(target.pod_uid)
+                        .flatten()
+                        .map(|pod_uid| {
+                            let fail_fast = pplx_space_env_vars::env_flag_var(
+                                "SPACE_CREATE_FAIL_FAST_ON_NODE_REJECTION",
+                                false,
+                            );
+                            (self.pod_sandbox_rejections.register(pod_uid), fail_fast)
+                        });
+                let ip_outcome = self
+                    .wait_for_pod_ip_assignment(
+                        metric_identity,
+                        sandbox_id,
+                        &target,
+                        deadline,
+                        refusal.as_ref(),
+                        PreIpWaitOptions {
+                            handoff: Some(&handoff),
+                            ..options
+                        },
+                    )
+                    .instrument(tracing::info_span!(
+                        "substrate.k8s.wait_pod_ip",
+                        phase = %phase,
+                        sandbox_id = %sandbox_id,
+                        pod_name = %target.pod_name,
+                        namespace = %self.k8s.sandbox_namespace,
+                    ))
+                    .await?;
+                drop(refusal);
+                ip_outcome
+            }
+        };
         let (mut pod_ip, mut source) = match ip_outcome {
             PodIpWaitOutcome::Assigned(pod_ip, source) => (pod_ip, source),
             PodIpWaitOutcome::KueueAdmissionTimedOut(kt) => {
@@ -1694,36 +1698,39 @@ impl KubernetesSubstrate {
                 message: "sandbox has no active Kubernetes execution".to_string(),
             })?;
 
-        if execution.pod_ip.is_some() {
-            return Ok(());
-        }
-
-        // A node whose drain sealed its activations refuses this pod's, and
-        // kubelet then retries the pod until the deadline without an IP.
-        // Registered before the wait, so a refusal recorded meanwhile is
-        // seen; only that refusal ends this wait early.
-        let sealed = execution
-            .pod_uid
-            .as_ref()
-            .map(|pod_uid| self.pod_sandbox_rejections.register(pod_uid.as_str()));
-        let reachable = self
-            .wait_for_pod_proxy_reachable(
-                metric_identity,
-                sandbox_id,
-                PodProxyWaitTarget {
-                    pod_name: &execution.pod_name,
-                    pod_uid: execution.pod_uid.as_ref().map(PodUid::as_str),
-                    generation: execution.generation,
-                },
-                "wake",
-                phase_deadline,
-            )
-            .instrument(tracing::info_span!(
-                "substrate.k8s.wait_wake_pod_proxy_reachable",
-                sandbox_id = %sandbox_id,
-                pod_name = %execution.pod_name,
-                namespace = %self.k8s.sandbox_namespace,
-            ));
+        let initial_candidate = execution
+            .pod_ip
+            .as_deref()
+            .and_then(|ip| PodIp::parse(ip).ok())
+            .map(|ip| (ip, PodIpSource::Published));
+        let pod_uid = execution.pod_uid.as_ref().map(PodUid::as_str);
+        // Registered before the wait so a concurrent drain-seal refusal is seen.
+        let sealed = pod_uid.map(|uid| self.pod_sandbox_rejections.register(uid));
+        let target = PodProxyWaitTarget {
+            pod_name: &execution.pod_name,
+            pod_uid,
+            generation: execution.generation,
+        };
+        let reachable = Box::pin(self.wait_for_pod_proxy_reachable_unboxed(
+            metric_identity,
+            sandbox_id,
+            target,
+            "wake",
+            phase_deadline,
+            PreIpWaitOptions {
+                handoff: None,
+                kueue_timeout_action: KueueAdmissionTimeoutAction::ObserveOnly,
+                refused_kueue_rvs: None,
+                kueue_gate_timer: None,
+            },
+            initial_candidate,
+        ))
+        .instrument(tracing::info_span!(
+            "substrate.k8s.wait_wake_pod_proxy_reachable",
+            sandbox_id = %sandbox_id,
+            pod_name = %execution.pod_name,
+            namespace = %self.k8s.sandbox_namespace,
+        ));
         tokio::pin!(reachable);
         let node_said = tokio::select! {
             biased;
