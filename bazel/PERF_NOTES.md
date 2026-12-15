@@ -77,6 +77,20 @@ tarball linearly once per `fileExistenceTest` entry:
   for Linux targets, but must be disabled inside `_configure_windows_guest`
   ([`bazel/windows_guest.bzl`](./windows_guest.bzl)) because Windows MSVC
   cross-compilation hits `E0463` under `experimental_use_cc_common_link`.
+- **Rejected: parallel rustc front end with pipelining.** We tried
+  `RUSTC_BOOTSTRAP=<crate>`, `-Zthreads=4` and `-Zallow-features=` on
+  `api`, `sbx/mgr/server` and `cluster/controller/server` (including tests and
+  test hooks). In fastbuild ([baseline](https://app.buildbuddy.io/invocation/977b160f-8a09-4d14-bc9a-697a6b70e57f)
+  vs. [trial](https://app.buildbuddy.io/invocation/90e88cbd-4674-4117-94aa-dcb05abec86f)),
+  API metadata, library and unit-test compiles fell from 55.6/71.3/98.8 s to
+  46.7/57.1/81.8 s but used roughly 35–70% more CPU-seconds. In Kind opt
+  ([baseline](https://app.buildbuddy.io/invocation/d645c9ef-f382-4638-aab3-35a7c1f40b78)
+  vs. [trial](https://app.buildbuddy.io/invocation/a277c1a1-3966-43ca-a2e6-894e7179536d)),
+  library compiles in the order above rose from 84.7/101.5/44.7 s to
+  104.7/131.9/59.1 s. These are individual RBE executions, not end-to-end
+  comparisons. With pipelined metadata, both trials failed downstream with
+  `E0463` for `pplx_space_cluster_controller_server` (Clippy in fastbuild,
+  rustc in Kind). Keep the default front end.
 - **`sbx/mgr/server:unit_test` must stay `no-remote-exec`.** Standard UID-0 RBE
   containers trigger `root_or_skip` and `volmgr` retry loops; keep
   `no-remote-exec` on this target rather than trying to run it on default RBE.
