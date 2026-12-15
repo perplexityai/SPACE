@@ -131,9 +131,10 @@ pub enum LeaseError {
 ///   under a live lease; the item stays pending until that lease lapses.
 ///
 /// Each call reads at most `scan_limit` pending items as a ring in
-/// `subject_id` order from just after `*after` (in `canary`, up to
-/// `scan_limit` started items first as well), and leaves `*after` at the
-/// last ring item it got to. So items that can't lease, on a node that
+/// `subject_id` order from just after `*after`, and leaves `*after` at the
+/// last of them it got to. In `canary` it reads up to `scan_limit` started
+/// items the same way first, and while any are pending the cursor walks
+/// them, so an eligible one behind ones that can't lease is reached too. So items that can't lease, on a node that
 /// isn't eligible or one at its cap, or a subject another campaign holds,
 /// hold the scan back for one call, not for good: the next starts past
 /// them. Start with `None` and pass the same cursor to every call for the
@@ -229,11 +230,11 @@ pub(crate) const HELD_ELSEWHERE: &str = sql!(
 );
 
 /// [`ClaimStore::candidates`]' statement. Each row is a subject and its
-/// branch: [`IN_FLIGHT`], 1 (a canary's started pending items,
+/// branch: [`IN_FLIGHT`], [`STARTED`] (a canary's started pending items,
 /// from the `(campaign_id, phase, started, subject_id)` index) or [`RING`]
-/// (the other pending items, from `$6` on and then wrapping, from the
-/// `(campaign_id, phase, subject_id)` index). Each pending branch is its own
-/// indexed walk in `subject_id` order under a `LIMIT`, so neither sorts the
+/// (the other pending items, from the `(campaign_id, phase, subject_id)`
+/// index). Each pending branch reads from `$6` on and then wraps, in two
+/// indexed walks in `subject_id` order under a `LIMIT`, so none sorts the
 /// campaign's pending items, however many there are.
 pub(crate) const CANDIDATES: &str = sql!(
     "(SELECT subject_id, 0::smallint
@@ -242,12 +243,26 @@ pub(crate) const CANDIDATES: &str = sql!(
         AND phase = $2)
      UNION ALL
      (SELECT subject_id, 1::smallint
-      FROM rollout_campaign_items
-      WHERE campaign_id = $1
-        AND phase = $3
-        AND started
-        AND $5
-      ORDER BY subject_id
+      FROM ((SELECT subject_id
+             FROM rollout_campaign_items
+             WHERE campaign_id = $1
+               AND phase = $3
+               AND started
+               AND $5
+               AND subject_id > $6
+             ORDER BY subject_id
+             LIMIT $4)
+            UNION ALL
+            (SELECT subject_id
+             FROM rollout_campaign_items
+             WHERE campaign_id = $1
+               AND phase = $3
+               AND started
+               AND $5
+               AND subject_id <= $6
+             ORDER BY subject_id
+             LIMIT $4)) started
+      ORDER BY subject_id <= $6, subject_id
       LIMIT $4)
      UNION ALL
      (SELECT subject_id, 2::smallint
@@ -272,12 +287,15 @@ pub(crate) const CANDIDATES: &str = sql!(
       LIMIT $4)"
 );
 const IN_FLIGHT: i16 = 0;
+const STARTED: i16 = 1;
 const RING: i16 = 2;
 
 /// How far one lease's walk of the pending ring got, for the next.
 #[derive(Default)]
 struct Scan {
-    /// The ring items read, and the last of them in ring order.
+    /// The pending items the cursor walks, a canary's started ones while
+    /// any are pending and the rest otherwise, and the last of them read in
+    /// ring order.
     ring: HashSet<uuid::Uuid>,
     read_last: Option<uuid::Uuid>,
     /// Whether any item read could lease: on no node or an eligible one,
@@ -452,17 +470,22 @@ impl<P: PublishingNodes> ClaimStore for Claiming<'_, '_, '_, P> {
         let place = |subject: &uuid::Uuid| placed.get(subject).copied().unwrap_or(Placed::Cluster);
         let after = self.after.unwrap_or_default();
         // `UNION ALL` doesn't promise its branches' order, so restore it: a
-        // canary's started items first, then the ring from past the cursor,
-        // wrapping. Sorting by a tuple compares it field by field, and
-        // `false` sorts before `true`.
+        // canary's started items first, then the rest, each from past the
+        // cursor and wrapping. Sorting by a tuple compares it field by field,
+        // and `false` sorts before `true`.
         let mut rows = rows;
         rows.sort_unstable_by_key(|(subject, branch)| {
-            (*branch, *branch == RING && *subject <= after, *subject)
+            (*branch, *branch != IN_FLIGHT && *subject <= after, *subject)
         });
+        let walked = if rows.iter().any(|(_, branch)| *branch == STARTED) {
+            STARTED
+        } else {
+            RING
+        };
         let mut in_flight = 0;
         let mut pending = Vec::new();
         for (subject, branch) in rows {
-            let ring = branch == RING;
+            let ring = branch == walked;
             if ring {
                 self.scan.read_last = Some(subject);
                 self.scan.ring.insert(subject);

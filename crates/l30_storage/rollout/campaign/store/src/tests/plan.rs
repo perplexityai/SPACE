@@ -1,4 +1,11 @@
-//! Plan costs of the lease's statements, under both plan-cache modes.
+//! Plan costs of the lease's statements, under both plan-cache modes. Each
+//! is bounded in the rows its plan handles, and, since an index scan can
+//! discard entries inside the index, which no row count sees, in how much
+//! more it touches ([`PlanNode::blocks_touched`]) at a fixture [`SCALE`]
+//! times the size: a page's reads don't grow with the campaign or its
+//! history.
+//!
+//! [`PlanNode::blocks_touched`]: pplx_space_db_test_fixtures::plan::PlanNode::blocks_touched
 
 use pplx_space_db_test_fixtures::plan::{PLAN_CACHE_MODES, explain_prepared};
 
@@ -7,9 +14,24 @@ use crate::items::{CANDIDATES, HELD_ELSEWHERE};
 
 const LIMIT: u32 = 8;
 
-/// Twenty aborted campaigns of 150 items each; a rolling `nodes` campaign with `pending` pending items, every third
-/// started, and two in flight; and an aborted one holding two more. Returns
-/// the campaign and its middle pending subject.
+/// The pending items of the smaller fixture, and of each finished campaign
+/// in its history.
+const PENDING: i64 = 1000;
+const HISTORY_ITEMS: i64 = 150;
+
+/// How many times larger the second fixture is.
+const SCALE: i64 = 8;
+
+/// How many times more blocks a plan may touch in the larger fixture: about
+/// once for a page, with room for deeper indexes. A plan that walks the
+/// pending items, or each finished campaign's, touches toward [`SCALE`]
+/// times more.
+const MAX_GROWTH: f64 = 2.0;
+
+/// Twenty aborted campaigns of `pending` / [`PENDING`] times
+/// [`HISTORY_ITEMS`] items each; a rolling `nodes` campaign with `pending`
+/// pending items, every third started, and two in flight; and an aborted one
+/// holding two more. Returns the campaign and its middle pending subject.
 async fn seed(fixture: &TestDb, db: &Db, pending: i64) -> TestResult<(CampaignId, Uuid)> {
     let in_flight = |campaign: CampaignId| {
         sqlx::query(sql!(
@@ -32,9 +54,10 @@ async fn seed(fixture: &TestDb, db: &Db, pending: i64) -> TestResult<(CampaignId
             "INSERT INTO rollout_campaign_items (campaign_id, subject_kind, subject_id, phase)
              SELECT $1, 'node', gen_random_uuid(),
                     (ARRAY['pending', 'done', 'failed', 'skipped'])[n % 4 + 1]
-             FROM generate_series(1, 150) n"
+             FROM generate_series(1, $2) n"
         ))
         .bind(finished)
+        .bind(HISTORY_ITEMS * pending / PENDING)
         .execute(&fixture.pool)
         .await?;
         abort_campaign(db, finished, &PhaseChange::default()).await?;
@@ -78,10 +101,30 @@ async fn seed(fixture: &TestDb, db: &Db, pending: i64) -> TestResult<(CampaignId
 
 #[tokio::test]
 async fn the_lease_reads_its_page_not_every_pending_item() -> TestResult {
-    let Some((fixture, db)) = database().await? else {
+    let Some(small) = measure(PENDING).await? else {
         return Ok(());
     };
-    let pending = 3000;
+    let Some(large) = measure(PENDING * SCALE).await? else {
+        return Ok(());
+    };
+    for ((label, small), (_, large)) in small.iter().zip(&large) {
+        let growth = large / small;
+        assert!(
+            growth <= MAX_GROWTH,
+            "{label}: touched {small} blocks at {PENDING} pending items and {large} at \
+             {SCALE} times that, {growth} times more"
+        );
+    }
+    Ok(())
+}
+
+/// Seeds a fixture with `pending` pending items, bounds the rows each
+/// statement's plan handles under both plan modes, and returns the blocks
+/// each touched, labelled.
+async fn measure(pending: i64) -> TestResult<Option<Vec<(String, f64)>>> {
+    let Some((fixture, db)) = database().await? else {
+        return Ok(None);
+    };
     let (id, middle) = seed(&fixture, &db, pending).await?;
     let candidates =
         format!("PREPARE plan_under_test(uuid, text, text, bigint, boolean, uuid) AS {CANDIDATES}");
@@ -114,20 +157,23 @@ async fn the_lease_reads_its_page_not_every_pending_item() -> TestResult {
             format!("'{id}','node','in_flight','completed'"),
         ),
     ];
+    let mut blocks = Vec::new();
     for (label, prepare, arguments) in &cases {
         for mode in PLAN_CACHE_MODES {
             let execute = format!("EXECUTE plan_under_test({arguments})");
             let plan = explain_prepared(&fixture.pool, prepare, &execute, mode).await?;
             let outline = plan.outline();
-            // Every node's rows, summed: a page and its plan nodes, far
+            // Every node's rows, summed: a page per pending walk and its
+            // plan nodes, about 25 per `LIMIT` in a canary's two rings, far
             // below the pending items a sort or a full scan would read. A
             // sort of a branch a false argument empties handles none.
             let rows = plan.rows_handled();
             assert!(
-                rows <= f64::from(LIMIT) * 20.0,
-                "{label} ({mode}) handled {rows} rows:{outline}"
+                rows <= f64::from(LIMIT) * 30.0,
+                "{label} ({mode}) at {pending} pending items handled {rows} rows:{outline}"
             );
+            blocks.push((format!("{label} ({mode})"), plan.blocks_touched()));
         }
     }
-    Ok(())
+    Ok(Some(blocks))
 }

@@ -138,6 +138,33 @@ async fn items_that_cant_lease_hold_the_scan_back_for_one_call() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_canary_reaches_a_started_item_behind_one_that_cant_lease() -> TestResult {
+    let Some((fixture, db)) = database().await? else {
+        return Ok(());
+    };
+    let mut campaign = nodes_campaign();
+    campaign.canary = true;
+    let id = create_campaign(&db, &campaign).await?;
+    // Both started, the stale one sorting first.
+    let stale = node(&fixture, false).await?.as_uuid();
+    let fresh = node(&fixture, true).await?.as_uuid();
+    insert_pending(&db, id, &[stale, fresh], MAX_ATTEMPTS).await?;
+    sqlx::query(sql!(
+        "UPDATE rollout_campaign_items SET started = true WHERE campaign_id = $1"
+    ))
+    .bind(id)
+    .execute(&fixture.pool)
+    .await?;
+
+    let mut after = None;
+    assert!(lease_items(&db, id, &mut after, LEASE, 1).await?.is_empty());
+    assert_eq!(after, Some(stale));
+    let leased = lease_items(&db, id, &mut after, LEASE, 1).await?;
+    assert_eq!(subjects(&leased), HashSet::from([fresh]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_cluster_cap_counts_items_already_in_flight() -> TestResult {
     let Some((fixture, db)) = database().await? else {
         return Ok(());
@@ -364,16 +391,19 @@ async fn subjects_held_elsewhere_hold_the_scan_back_for_one_call() -> TestResult
 
 #[tokio::test]
 async fn a_lease_that_lapses_behind_a_row_lock_isnt_marked_started() -> TestResult {
-    let Some((fixture, db)) = database().await? else {
+    // One connection each for the holder, `mark_started` and the watcher.
+    let Some(fixture) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(3).await?
+    else {
         return Ok(());
     };
+    let db = Db::from(fixture.pool.clone());
     let subject = node(&fixture, true).await?.as_uuid();
     let id = create_campaign(&db, &nodes_campaign()).await?;
     insert_pending(&db, id, &[subject], MAX_ATTEMPTS).await?;
     let leased = lease_items(&db, id, &mut None, LEASE, SCAN).await?;
     sqlx::query(sql!(
         "UPDATE rollout_campaign_items
-         SET lease_expires_at = clock_timestamp() + interval '1 second'
+         SET lease_expires_at = clock_timestamp() + interval '2 seconds'
          WHERE campaign_id = $1"
     ))
     .bind(id)
@@ -389,8 +419,40 @@ async fn a_lease_that_lapses_behind_a_row_lock_isnt_marked_started() -> TestResu
     .bind(id)
     .execute(&mut *holder)
     .await?;
+    // Whether another session waits on a lock, and whether the lease is
+    // still live.
+    let state = || {
+        sqlx::query_as::<_, (bool, bool)>(sql!(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                            WHERE datname = current_database()
+                              AND wait_event_type = 'Lock'),
+                    bool_and(lease_expires_at > clock_timestamp())
+             FROM rollout_campaign_items
+             WHERE campaign_id = $1"
+        ))
+        .bind(id)
+        .fetch_one(&fixture.pool)
+    };
     let release = async {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // `mark_started` must be seen waiting while the lease is live, or
+        // the test proves nothing about the lock.
+        let mut blocked = false;
+        for _ in 0..100 {
+            let (waiting, live) = state().await?;
+            assert!(
+                live,
+                "the lease lapsed before mark_started reached the row lock"
+            );
+            if waiting {
+                blocked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(blocked, "mark_started never waited on the row lock");
+        while state().await?.1 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         holder.commit().await
     };
     let (marked, released) = tokio::join!(mark_started(&db, &leased[0]), release);
