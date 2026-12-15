@@ -1353,6 +1353,45 @@ async fn a_same_second_retry_gets_its_first_check_after_restart() {
 }
 
 #[tokio::test]
+async fn an_old_api_can_preserve_an_expired_cleanup_wait_after_a_failed_call() {
+    let mut sink = terminating_during_cleanup();
+    let id = sink.nodes[0].id;
+    let authority = FakeAuthority::ok();
+    let first = tick(&sink, &authority, &cleanup_rechecks()).await;
+    assert!(first.returned.is_empty());
+    assert_eq!(sink.stored().terminate_attempt, Some(1));
+    sink.nodes[0].report = Some(sink.stored());
+
+    // The old controller's call fails: it returns to drained without
+    // replacing the numbered report or clearing the acceptance time.
+    sink.responses
+        .insert((id, false), Err("unavailable".into()));
+    assert_eq!(run_tick(&sink, &authority).await.returned, [id]);
+    assert_eq!(sink.reports.lock().unwrap().len(), 1);
+
+    // The old API moves the phase back to terminating without writing
+    // drain_status. The next listing still has attempt 1 and its clock.
+    sink.nodes[0].db_now += 65;
+    sink.responses.insert((id, false), Ok(response(5, &[])));
+    let inherited = tick(&sink, &authority, &cleanup_rechecks()).await;
+    assert_eq!(inherited.returned, [id]);
+    assert!(sink.calls().iter().any(|call| call.starts_with(&format!(
+        "return {id} 5 terminate refused: recheck window expired"
+    ))));
+    assert_eq!(sink.requests().len(), 2, "the retry inherited expiry");
+    assert!(sink.repaired.lock().unwrap().is_empty());
+    assert!(authority.terminated().is_empty());
+
+    // Retrying through an upgraded API starts a distinct attempt.
+    sink.nodes[0].terminate_attempt = Some(2);
+    sink.nodes[0].terminate_requested_at = Some(sink.nodes[0].db_now);
+    let retry = tick(&sink, &authority, &cleanup_rechecks()).await;
+    assert_eq!(sink.requests().len(), 3);
+    assert_eq!(retry.fenced, [id]);
+    assert!(authority.terminated().is_empty());
+}
+
+#[tokio::test]
 async fn cleanup_pending_in_the_acceptance_second_still_expires() {
     let mut sink = terminating_during_cleanup();
     let id = sink.nodes[0].id;
