@@ -299,3 +299,85 @@ def test_kind_kubernetes_shards_balance_active_scenarios_without_drain_v1_skew()
     assert set(seen) == expected
     assert max(active_loads) - min(active_loads) <= 10
     assert max(drain_v1_counts) <= 1
+
+
+def test_kind_kubernetes_otel_shards_match_bazel_matrix():
+    """Keep `_KIND_SMOKE_OTEL_SHARDS` in bazel/systemtest/BUILD.bazel and
+    `.github/workflows/bazel-kind-matrix-ci.yml` in sync with 14-shard LPT assignment."""
+    from space_smoke.sharding import joint_inventories, select_shard
+
+    expected_otel_shards = (4, 10, 12)
+    for browser_selection in ("withhold", "run"):
+        inventories = joint_inventories(
+            REGISTRY,
+            template=None,
+            tiers=("routine",),
+            include_scenarios=(),
+            backend="kind",
+            browser_selection=browser_selection,
+            substrate="kubernetes",
+        )
+        otel_shards = tuple(
+            index
+            for index in range(1, 15)
+            if any(
+                scenario.telemetry_mode == "otel"
+                for surface in ("ecw", "native")
+                for scenario in select_shard(
+                    inventories[surface],
+                    index=index,
+                    count=14,
+                    api_surface=surface,
+                    inventories=inventories,
+                )
+            )
+        )
+        assert otel_shards == expected_otel_shards, (
+            f"14-shard OTel scenarios moved to shards {otel_shards} "
+            f"(browser_selection={browser_selection!r}); update "
+            "_KIND_SMOKE_OTEL_SHARDS in bazel/systemtest/BUILD.bazel and "
+            "SPACE_KIND_TELEMETRY_MODE in .github/workflows/bazel-kind-matrix-ci.yml"
+        )
+
+
+def test_fixture_verified_skips_redundant_suite_bootstrap():
+    """SPACE_SMOKE_FIXTURE_VERIFIED=1 + SKIP_BOOTSTRAP=1 skips suite bootstrap and
+    still marks child scenarios as suite-bootstrapped."""
+    captured_envs = []
+
+    def execute(scenarios, **kwargs):
+        captured_envs.append(dict(kwargs["environment"]))
+        return tuple(ScenarioProcessResult(s.id, 0, "", "") for s in scenarios)
+
+    with (
+        mock.patch.dict(
+            "os.environ",
+            {
+                "SPACE_SMOKE_BACKEND": "kind",
+                "SPACE_SMOKE_API_SURFACE": "ecw",
+                "SKIP_BOOTSTRAP": "1",
+                "SPACE_SMOKE_FIXTURE_VERIFIED": "1",
+            },
+            clear=True,
+        ),
+        mock.patch(
+            "space_smoke.__main__.SmokeServices.from_environment",
+            **{
+                "return_value.telemetry_mode.return_value": "otel",
+                "return_value.browser_unavailable.return_value": None,
+                "return_value.storage_credentials.return_value": "exchange",
+                "return_value.substrate.return_value": "kubernetes",
+                "return_value.drain_v2_enabled.return_value": False,
+                "return_value.owns_api_key": False,
+            },
+        ) as services_factory,
+        mock.patch("space_smoke.__main__.run_scenarios", side_effect=execute),
+        redirect_stdout(StringIO()),
+    ):
+        status = _run_all(shard=(1, 14))
+
+    assert status == 0
+    services_factory.return_value.bootstrap.assert_not_called()
+    assert captured_envs
+    assert captured_envs[0]["SPACE_SMOKE_SUITE_BOOTSTRAPPED"] == "1"
+

@@ -238,6 +238,16 @@ _KIND_KUBERNETES_SMOKE_ENV_INHERIT = [
 
 _KIND_SMOKE_SHARD_COUNT = 14
 
+# Only shards containing `telemetry_mode="otel"` routine scenarios need the
+# local OTel observability stack (Alloy/Loki/Tempo/Prometheus/OTel Collector).
+# Enforced by `space_smoke/tests/test_sharding.py` so any shard shift fails
+# unit tests before CI can silently drop an OTel scenario.
+_KIND_SMOKE_OTEL_SHARDS = (
+    4,
+    10,
+    12,
+)
+
 [
     systemtest(
         name = "kind_smoke_shard_{}_test".format(shard),
@@ -245,9 +255,12 @@ _KIND_SMOKE_SHARD_COUNT = 14
         env = with_kind_rust_build_env(dict(
             _KIND_KUBERNETES_SMOKE_BASE_ENV,
             SMOKE_SHARD = "{}/{}".format(shard, _KIND_SMOKE_SHARD_COUNT),
+            SPACE_KIND_TELEMETRY_MODE = "otel" if shard in _KIND_SMOKE_OTEL_SHARDS else "off",
         )),
         env_inherit = _KIND_KUBERNETES_SMOKE_ENV_INHERIT,
-        fixtures = [":kind_kubernetes_cluster"],
+        fixtures = [
+            ":kind_kubernetes_cluster" if shard in _KIND_SMOKE_OTEL_SHARDS else ":kind_kubernetes_no_telemetry_cluster",
+        ],
         tags = [
             "kind-smoke",
             "local",

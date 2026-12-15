@@ -73,12 +73,17 @@ export SPACE_API_URL
 export SPACE_DATA_PLANE_URL
 export KUBECONFIG
 
-# 1. Run the baseline Kind E2E smoke against the already-bootstrapped cluster.
-SKIP_BOOTSTRAP=1 \
-  API_URL="${SPACE_API_URL}" \
-  DATA_PLANE_URL="${SPACE_DATA_PLANE_URL}" \
-  BOOTSTRAP_TIMEOUT=1800 \
-  bash scripts/tests/smoke-kind-e2e.sh
+# 1. Run the baseline Kind E2E smoke once per matrix (shard 1/N) against the
+# already-bootstrapped cluster. Shards 2..N and single-scenario runs skip it
+# because the rules_systemtest Kind fixture already ran up.sh + full 68-container
+# image provenance verification on this fresh cluster.
+if [[ "${SMOKE_SHARD:-}" == 1/* ]]; then
+  SKIP_BOOTSTRAP=1 \
+    API_URL="${SPACE_API_URL}" \
+    DATA_PLANE_URL="${SPACE_DATA_PLANE_URL}" \
+    BOOTSTRAP_TIMEOUT=1800 \
+    bash scripts/tests/smoke-kind-e2e.sh
+fi
 
 # 2. Run the assigned typed Kind smoke shard or firewall-rules scenario.
 log_dir="${TEST_UNDECLARED_OUTPUTS_DIR:-${TEST_TMPDIR:-/tmp}}"
@@ -86,6 +91,10 @@ smoke_tmp="$(mktemp -d "${TEST_TMPDIR:-/tmp}/space-smoke-XXXXXX")"
 trap 'rm -rf "${smoke_tmp}"' EXIT
 export SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE="${smoke_tmp}/space-smoke-admin-token"
 export SPACE_SMOKE_KIND_COLD_RECEIPTS="${smoke_tmp}/space-smoke-cold-receipts"
+# The rules_systemtest Kind fixture just ran up.sh (including full mode and
+# 68-container image-provenance verification) on this fresh cluster; skip
+# repeating bootstrap_kind_stack inside space_smoke's suite startup.
+export SPACE_SMOKE_FIXTURE_VERIFIED=1
 
 smoke_log="${log_dir}/smoke-kind.log"
 set +e
