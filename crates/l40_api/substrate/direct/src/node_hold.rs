@@ -9,31 +9,17 @@ use pplx_space_node_model::{NodeManagedBy, NodeRole as SpaceNodeRole, SubstrateK
 use pplx_space_node_registration_store::direct::endpoints as direct_endpoints;
 use pplx_space_sandbox_model::ExecutionGeneration;
 use pplx_space_sandbox_store::direct::node_hold as store_node_hold;
-use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
 
 use super::{
     DIRECT_SOURCE_RECORD_READ_TIMEOUT, DbContext, DirectNode, DirectSubstrate, NodeApiTarget,
     NodeHeldAbsenceVerdict, NodeHeldDirectRoute, NodeHeldExecutionlessSandbox,
-    NodeHeldTeardownSuspend, SubstrateError, TerminatedNodeHeldPod, node_sandbox_record,
-    prepare_teardown_suspend_once,
+    NodeHeldTeardownSuspend, SubstrateError, TerminatedNodeHeldPod, lifecycle_holds_live_runtime,
+    node_sandbox_record, prepare_teardown_suspend_once,
 };
 
 const NODE_HELD_SCAN_PAGE_SIZE: i64 = 500;
 const NODE_HELD_DB_STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 const NODE_HELD_DB_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
-
-fn worker_record_has_in_flight_transition(state: SandboxLifecycleState) -> bool {
-    matches!(
-        state,
-        SandboxLifecycleState::Creating
-            | SandboxLifecycleState::Starting
-            | SandboxLifecycleState::Stopping
-            | SandboxLifecycleState::Pausing
-            | SandboxLifecycleState::Resuming
-            | SandboxLifecycleState::Checkpointing
-            | SandboxLifecycleState::Restoring
-    )
-}
 
 impl DirectSubstrate {
     pub(super) async fn list_node_held_executionless_sandboxes_impl(
@@ -204,17 +190,14 @@ impl DirectSubstrate {
             return Ok(NodeHeldAbsenceVerdict::Present);
         }
 
-        // Mixed-version and slow-transition safety: an undecodable lifecycle
-        // from a newer worker binary or an actively progressing worker
-        // transition (`Creating`, `Starting`, `Restoring`, `Checkpointing`, ...)
-        // must not be interrupted or falsely quarantined via `PrepareTeardownSuspend`.
+        // An undecodable lifecycle from a newer worker binary, or a record in
+        // the live set the adoption fence declined (a progressing transition,
+        // or a `Started`/`Paused` VM a restore token or a stale receipt still
+        // fences), defers: like a cross-node restore's source cleanup, this
+        // never suspends a live runtime whose placement is unresolved.
         match record.observed_status() {
             Err(_) => return Ok(NodeHeldAbsenceVerdict::Present),
-            Ok(status)
-                if status
-                    .unowned()
-                    .is_some_and(worker_record_has_in_flight_transition) =>
-            {
+            Ok(status) if status.unowned().is_some_and(lifecycle_holds_live_runtime) => {
                 return Ok(NodeHeldAbsenceVerdict::Present);
             }
             Ok(_) => {}

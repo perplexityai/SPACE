@@ -89,13 +89,20 @@ pub enum NodeHeldTeardownSuspend {
     /// The node started or is actively driving the teardown-suspend upload;
     /// poll again within the settle window before quarantining.
     InProgress,
-    /// Transport, timeout, or cancellation failure talking to the holding
-    /// node's `node-api` (`Unavailable`, `DeadlineExceeded`, `Cancelled`, or
-    /// connection failure). Settles to `quarantined` when no teardown-suspend
-    /// was previously confirmed in progress, and defers within
-    /// `node_hold_teardown_settle` when a prior tick already confirmed
+    /// The probe couldn't connect to the holding node's `node-api`, so this
+    /// request never reached it. Settles to `quarantined` when no
+    /// teardown-suspend was previously confirmed in progress, and defers
+    /// within `node_hold_teardown_settle` when a prior tick already confirmed
     /// `InProgress`.
     WorkerUnreachable(String),
+    /// The node may have admitted the request or may still run the execution:
+    /// the request was sent but failed in transport or timed out
+    /// (`Unavailable`, `DeadlineExceeded`, `Cancelled`), or the node answered
+    /// `Pending` with a reason (the requested generation doesn't own its
+    /// local runtime, or its record is absent or deleting). Defers within
+    /// `node_hold_teardown_settle` like `InProgress`, and settles to
+    /// `quarantined` only once that window passes.
+    Unconfirmed(String),
     /// The node answered that it cannot produce a durable suspend artifact for
     /// this row (missing generation, refused, superseded, or deleted).
     Unrecoverable(String),
@@ -151,8 +158,8 @@ pub(crate) fn classify_teardown_suspend_response(
                     MAX_TEARDOWN_SUSPEND_REASON_BYTES,
                 )
                 .value;
-                NodeHeldTeardownSuspend::Unrecoverable(format!(
-                    "node-api pending without active driver: {bounded}"
+                NodeHeldTeardownSuspend::Unconfirmed(format!(
+                    "node-api pending without a teardown driver: {bounded}"
                 ))
             }
         },
@@ -197,13 +204,13 @@ pub(crate) fn classify_teardown_suspend_status(
         status.code()
     );
     // Tonic turns channel request timeouts (`TimeoutExpired`) into
-    // `Code::Cancelled`, so treat `Cancelled` alongside `Unavailable` and
-    // `DeadlineExceeded` as retryable worker unreachability.
+    // `Code::Cancelled`. The request was already sent, so `Cancelled`,
+    // `Unavailable` and `DeadlineExceeded` leave its admission unknown.
     if matches!(
         status.code(),
         tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
     ) {
-        NodeHeldTeardownSuspend::WorkerUnreachable(detail)
+        NodeHeldTeardownSuspend::Unconfirmed(detail)
     } else {
         NodeHeldTeardownSuspend::Unrecoverable(detail)
     }
@@ -226,6 +233,7 @@ where
             "missing execution generation for teardown suspend".to_string(),
         );
     };
+    let dispatched = std::sync::atomic::AtomicBool::new(false);
     let probe = async {
         let (endpoint_addr, mut client) =
             match connect_node_api_client_for_target(substrate, target, rpc_timeout).await {
@@ -249,6 +257,7 @@ where
             tonic::metadata::MetadataValue::from_static("system"),
         );
 
+        dispatched.store(true, std::sync::atomic::Ordering::Relaxed);
         match client
             .prepare_teardown_suspend(request)
             .await
@@ -261,8 +270,13 @@ where
 
     match tokio::time::timeout(rpc_timeout, probe).await {
         Ok(outcome) => outcome,
+        Err(_) if dispatched.load(std::sync::atomic::Ordering::Relaxed) => {
+            NodeHeldTeardownSuspend::Unconfirmed(format!(
+                "node-api teardown suspend timed out after {rpc_timeout:?}"
+            ))
+        }
         Err(_) => NodeHeldTeardownSuspend::WorkerUnreachable(format!(
-            "node-api teardown suspend timed out after {rpc_timeout:?}"
+            "node-api connect timed out after {rpc_timeout:?}"
         )),
     }
 }

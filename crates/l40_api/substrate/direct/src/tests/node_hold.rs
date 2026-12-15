@@ -334,6 +334,59 @@ async fn verify_re_adopts_live_worker_runtime_and_teardown_settles_non_live_copy
     assert_eq!(adopted_placement, "on_node");
     assert_eq!(adopted_active_node, Some(node_id));
 
+    // Case A2: a `restoring` row whose lease expired with its token still on
+    // it (a trigger clears the lease off any other lifecycle) started a
+    // `running` VM at generation 5 but its receipt never landed (route
+    // identity at 4). The adoption fence declines it, and the live
+    // runtime defers as `Present` instead of reaching `BeginOrJoin`.
+    let fenced_id = SandboxId::new();
+    insert_sandbox(&fixture.pool, fenced_id, Some(node_id)).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET lifecycle = 'restoring',
+                restore_lease_token = $2,
+                restore_lease_expires_at = NOW() - INTERVAL '1 minute'
+          WHERE id = $1"
+    ))
+    .bind(fenced_id)
+    .bind(Uuid::now_v7())
+    .execute(&fixture.pool)
+    .await?;
+    insert_route_identity(&fixture.pool, fenced_id, node_id, 4).await?;
+    insert_direct_route_provenance(&fixture.pool, fenced_id, 5).await?;
+    seed_observed(&fixture.pool, fenced_id, node_id, "running").await?;
+    let mut fenced_record =
+        creating_record(fenced_id).with_route_identity_provenance(5, 5, Some(NodeManagedBy::Space));
+    fenced_record.status = "running".to_owned();
+    state.insert_new(fenced_record).await?;
+
+    let candidate_fenced = NodeHeldExecutionlessSandbox {
+        sandbox_id: fenced_id,
+        lifecycle: SandboxLifecycle::Restoring,
+        lifecycle_age: Duration::from_mins(20),
+        holding_node_id: node_id,
+        active_node_id: None,
+        execution_generation: ExecutionGeneration::new(5).ok(),
+        active_k8s_execution: None,
+        direct_route: Some(NodeHeldDirectRoute {
+            route_generation: 4,
+            execution_generation: 4,
+        }),
+    };
+    assert_eq!(
+        fixture
+            .substrate
+            .verify_node_held_execution_absent(&candidate_fenced)
+            .await?,
+        NodeHeldAbsenceVerdict::Present
+    );
+    let fenced_active_node: Option<NodeId> =
+        sqlx::query_scalar(sql!("SELECT active_node_id FROM sandboxes WHERE id = $1"))
+            .bind(fenced_id)
+            .fetch_one(&fixture.pool)
+            .await?;
+    assert_eq!(fenced_active_node, None, "the fenced record isn't adopted");
+
     // Case B: unplaced `started` Direct row whose worker copy already suspended locally
     // (not a live runtime, so adoption declines) -> `verify_node_held_execution_absent`
     // answers `Absent`, `prepare_node_held_teardown_suspend` returns `Durable`, and

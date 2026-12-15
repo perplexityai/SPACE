@@ -460,3 +460,43 @@ async fn delete_if_unplaced_on_node_requires_unplaced_sandbox_matching_node_and_
     assert_eq!(route_identities::get(pool, sandbox_id).await?, None);
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn retain_route_identity_generations_locks_the_route_before_the_provenance()
+-> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let sandbox_id = sandbox(pool).await?;
+    assert!(accept(pool, &identity(sandbox_id, 2, NodeId::new(), 3, 1)).await?);
+
+    // A receipt holds the route row and hasn't reached the provenance yet.
+    let mut receipt = pool.begin().await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_direct_route_identities SET route_generation = 4 WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .execute(&mut *receipt)
+    .await?;
+
+    let mut cleanup = pool.begin().await?;
+    sqlx::query(sql!("SET LOCAL lock_timeout = '200ms'"))
+        .execute(&mut *cleanup)
+        .await?;
+    let error = route_provenance::retain_route_identity_generations(&mut *cleanup, sandbox_id)
+        .await
+        .expect_err("the retain waits on the receipt's route row");
+    assert_eq!(error.sqlstate(), Some("55P03"), "unexpected error: {error}");
+    cleanup.rollback().await?;
+
+    // The retain never took the provenance row, so the receipt finishes.
+    route_provenance::retain_generations(
+        &mut *receipt,
+        sandbox_id,
+        RouteGeneration::new(4).expect("positive route generation"),
+        ExecutionGeneration::new(3).expect("positive execution generation"),
+    )
+    .await?;
+    receipt.commit().await?;
+    assert_eq!(provenance(pool, sandbox_id).await?, Some((4, 3)));
+    Ok(())
+}

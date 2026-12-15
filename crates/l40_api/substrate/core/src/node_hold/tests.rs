@@ -45,42 +45,63 @@ fn classify_teardown_suspend_response_maps_all_outcomes() {
         NodeHeldTeardownSuspend::InProgress
     );
 
-    // Reasoned Pending, Superseded, Deleted, and malformed Durable all map to
-    // Unrecoverable so the caller quarantines rather than spinning forever.
-    for response in [
-        PrepareTeardownSuspendResponse {
-            outcome: TeardownSuspendOutcome::Pending as i32,
-            reason: Some("sandbox record is not present on this node".to_string()),
-            published_artifact: None,
-        },
-        PrepareTeardownSuspendResponse {
-            outcome: TeardownSuspendOutcome::Superseded as i32,
-            reason: Some("a newer local execution owns generation suspend".to_string()),
-            published_artifact: None,
-        },
-        PrepareTeardownSuspendResponse {
-            outcome: TeardownSuspendOutcome::Deleted as i32,
-            reason: Some("a generation-fenced local delete covers this execution".to_string()),
-            published_artifact: None,
-        },
-        PrepareTeardownSuspendResponse {
-            outcome: TeardownSuspendOutcome::Durable as i32,
-            reason: None,
-            published_artifact: None,
-        },
+    // Reasoned Pending leaves the node's state open (its generation doesn't
+    // own the local runtime, or the record is absent or deleting), so it
+    // defers rather than settling as terminal.
+    for reason in [
+        "the requested execution does not own the local runtime",
+        "sandbox record is not present on this node",
     ] {
+        assert!(
+            matches!(
+                classify_teardown_suspend_response(
+                    PrepareTeardownSuspendResponse {
+                        outcome: TeardownSuspendOutcome::Pending as i32,
+                        reason: Some(reason.to_string()),
+                        published_artifact: None,
+                    },
+                    "127.0.0.1:50051",
+                ),
+                NodeHeldTeardownSuspend::Unconfirmed(_)
+            ),
+            "expected Unconfirmed for {reason}"
+        );
+    }
+
+    // Every other outcome, including an unknown one, is Unrecoverable so the
+    // caller quarantines rather than spinning forever. The match makes a new
+    // outcome fail to compile until it's classified here.
+    for outcome in [
+        TeardownSuspendOutcome::Unspecified,
+        TeardownSuspendOutcome::Superseded,
+        TeardownSuspendOutcome::Deleted,
+        TeardownSuspendOutcome::Durable,
+    ] {
+        match outcome {
+            TeardownSuspendOutcome::Unspecified
+            | TeardownSuspendOutcome::Superseded
+            | TeardownSuspendOutcome::Deleted
+            | TeardownSuspendOutcome::Durable => {}
+            TeardownSuspendOutcome::Pending => unreachable!("covered above"),
+        }
+        let response = PrepareTeardownSuspendResponse {
+            outcome: outcome as i32,
+            reason: Some("node-provided reason".to_string()),
+            // A Durable without its artifact is malformed.
+            published_artifact: None,
+        };
         assert!(
             matches!(
                 classify_teardown_suspend_response(response, "127.0.0.1:50051"),
                 NodeHeldTeardownSuspend::Unrecoverable(_)
             ),
-            "expected Unrecoverable outcome"
+            "expected Unrecoverable for {outcome:?}"
         );
     }
 }
 
 #[test]
-fn classify_teardown_suspend_status_treats_transport_timeouts_as_unreachable() {
+fn classify_teardown_suspend_status_treats_post_send_transport_failures_as_unconfirmed() {
     for status in [
         tonic::Status::unavailable("connection refused"),
         tonic::Status::deadline_exceeded("deadline exceeded"),
@@ -89,9 +110,9 @@ fn classify_teardown_suspend_status_treats_transport_timeouts_as_unreachable() {
         assert!(
             matches!(
                 classify_teardown_suspend_status(&status, "127.0.0.1:50051"),
-                NodeHeldTeardownSuspend::WorkerUnreachable(_)
+                NodeHeldTeardownSuspend::Unconfirmed(_)
             ),
-            "expected WorkerUnreachable for {status:?}"
+            "expected Unconfirmed for {status:?}"
         );
     }
 
