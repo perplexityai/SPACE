@@ -186,7 +186,7 @@ resource "helm_release" "cluster_autoscaler" {
   count = var.cluster_autoscaler == null ? 0 : 1
 
   name       = "cluster-autoscaler"
-  repository = "https://kubernetes.github.io/autoscaler"
+  repository = var.controller_chart_repositories.cluster_autoscaler
   chart      = "cluster-autoscaler"
   namespace  = "kube-system"
   version    = "9.59.0"

@@ -127,7 +127,7 @@ resource "aws_iam_role_policy" "external_dns" {
 
 resource "helm_release" "external_secrets_operator" {
   name       = "external-secrets"
-  repository = "https://charts.external-secrets.io"
+  repository = var.controller_chart_repositories.external_secrets
   chart      = "external-secrets"
   namespace  = "kube-system"
   version    = "0.16.1"

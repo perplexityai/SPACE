@@ -1,3 +1,13 @@
+variable "controller_chart_repositories" {
+  description = "Optional Helm repository overrides for clusters that pull controller charts from a mirror."
+  type = object({
+    cluster_autoscaler = optional(string, "https://kubernetes.github.io/autoscaler")
+    external_secrets   = optional(string, "https://charts.external-secrets.io")
+  })
+  default  = {}
+  nullable = false
+}
+
 variable "aws_region" {
   description = "AWS region for the cluster"
   type        = string

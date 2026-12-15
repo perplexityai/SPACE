@@ -42,6 +42,8 @@ locals {
 module "controllers" {
   source = "../controllers"
 
+  controller_chart_repositories = var.controller_chart_repositories
+
   aws_region                             = var.aws_region
   cluster_name                           = module.eks.cluster_name
   vpc_id                                 = data.aws_vpc.shared.id
