@@ -237,6 +237,60 @@ async fn capture_generation_unordered_refusal_and_named_exclusion_across_modes()
         }
         assert_eq!(references.target.contains(&csb), !pinned);
     }
+
+    // A failed attempt cannot win selection, but its raw timestamp can
+    // prevent the claim the report and the locked repair are counting on.
+    for (same_pin, future_placement) in [(false, false), (true, false), (false, true)] {
+        let id = h.sb("suspended", Some(5), Some(30)).await?;
+        let pin = Uuid::now_v7();
+        let ready = h.rd(id, pin, Some(5), 1).await?;
+        h.pin(id, pin).await?;
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET target_node_id = $2, managed_by = $3,
+                    placement_changed_at = CASE WHEN $4 THEN NOW() + INTERVAL '1 minute'
+                                                ELSE placement_changed_at END
+              WHERE id = $1"
+        ))
+        .bind(id)
+        .bind(node)
+        .bind(SubstrateKind::Kubernetes)
+        .bind(future_placement)
+        .execute(h.0)
+        .await?;
+        let failed = if same_pin { pin } else { Uuid::now_v7() };
+        h.bk(id, (Some(failed), "suspend", "failed", Some(5), -1))
+            .await?;
+        assert_eq!(h.sel(id, PlacementFresh).await?, Some(ready));
+        let report = ReportedEvacuation {
+            sandbox_id: id,
+            artifact_id: pin,
+        };
+        let verdict = evacuation_verdicts(h.0, node, &[report]).await?;
+        let mut tx = h.0.begin().await?;
+        sqlx::query(sql!("SELECT id FROM nodes WHERE id = $1 FOR UPDATE"))
+            .bind(node)
+            .fetch_one(&mut *tx)
+            .await?;
+        let batch = repair_pins(&mut *tx, node, None, &[id], &[(id, pin)].into(), 30).await?;
+        tx.rollback().await?;
+        let blocked = same_pin || future_placement;
+        assert_eq!(durably_restorable(h.0, id).await?, !blocked);
+        if blocked {
+            assert!(
+                matches!(verdict.as_slice(), [EvacuationVerdict::Holds(why)] if why.contains("clock"))
+            );
+            assert!(batch.released.is_empty());
+            assert!(
+                matches!(batch.held.as_slice(), [(held, why)] if *held == id && why.contains("clock"))
+            );
+        } else {
+            assert_eq!(
+                verdict,
+                [EvacuationVerdict::Released(ReleaseReason::Durable)]
+            );
+            assert_eq!(batch.released, [id]);
+        }
+    }
     Ok(())
 }
 
@@ -340,6 +394,16 @@ async fn freshness_inflight_retry_window_node_lookup_and_placement_filters() -> 
             durably_restorable(h.0, sb).await?,
             "{lifecycle} with a full pin captured before placement"
         );
+        // Lost-runtime recovery clears placement before the fresh claim.
+        let mut tx = h.0.begin().await?;
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET placement_changed_at = NOW() + INTERVAL '1 minute' WHERE id = $1"
+        ))
+        .bind(sb)
+        .execute(&mut *tx)
+        .await?;
+        assert!(durably_restorable(&mut *tx, sb).await?, "{lifecycle}");
+        tx.rollback().await?;
         for mode in [PlacementFresh, NewestFull, Retry] {
             assert_eq!(
                 select_restore_source(h.0, sb, mode, RestoreSourcePlacement::Any).await?,
@@ -526,6 +590,45 @@ async fn retry_window_fences_pre_relocation_reuploads_and_preserves_markerless_a
         return Ok(());
     };
     let h = H(&db.pool);
+
+    // A later attempt can first supply the pin's generation after claim.
+    // Both readers still pick its original backup. Disposal must compare
+    // the earlier-registered upload of generation two against the whole history.
+    for (initial, later, durable) in [
+        (None, Some(1), false),
+        (Some(1), Some(1), false),
+        (None, Some(3), true),
+        (None, None, true),
+    ] {
+        let id = h.sb("suspended", Some(5), Some(30)).await?;
+        h.kubernetes(id).await?;
+        h.bk(
+            id,
+            (Some(Uuid::now_v7()), "suspend", "creating", Some(2), 20),
+        )
+        .await?;
+        let pin = Uuid::now_v7();
+        let ready = h.rd(id, pin, initial, 10).await?;
+        h.pin(id, pin).await?;
+        assert!(
+            claim_user_restore(h.0, id, 60, Uuid::now_v7(), 30, None)
+                .await?
+                .is_some()
+        );
+        h.bk(id, (Some(pin), "suspend", "creating", later, 0))
+            .await?;
+        assert_eq!(h.sel(id, Retry).await?, Some(ready));
+        assert_eq!(
+            suspend_restore_storage_uri(h.0, id, SuspendRestoreSnapshot::RestoreRetrySource)
+                .await?,
+            Some(format!("s3://test-bucket/{ready}?region=us-east-1"))
+        );
+        assert_eq!(
+            durably_restorable(h.0, id).await?,
+            durable,
+            "{initial:?} -> {later:?}"
+        );
+    }
 
     // A failed restore branch can publish a perfectly good backup of the
     // wrong bytes. It cannot cover a lost or unreadable pre-claim source.

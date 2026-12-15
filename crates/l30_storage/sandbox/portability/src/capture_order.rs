@@ -19,7 +19,7 @@
 //! `rank_prior`, `rank_ready`, `rank_ssl`, `dom_before`, `me`, `dom`, `newer`, `era`,
 //! `unordered`, `pinnable_later`, `pinnable_ssl`, `post_claim`, `pin_exec`,
 //! `tie`, `tie_ssl`, `pre_placement`, `pre_placement_ssl`, `registered`,
-//! `evidence` and `ranked`. A caller's
+//! `evidence`, `attempt` and `ranked`. A caller's
 //! sandbox and snapshot aliases must be other names, or the fragment's own
 //! alias shadows them.
 
@@ -743,6 +743,24 @@ pub(crate) fn not_failed_retry_of(snapshot: &str) -> String {
              AND COALESCE(newer.artifact_origin, '{suspend}') =\n\
                  COALESCE({snapshot}.artifact_origin, '{suspend}')\n\
          )"
+    )
+}
+
+/// Whether a fresh restore claim must wait for the database clock. Pass
+/// the sampled claim time, not a volatile expression. A retry of the pin,
+/// even a failed one, must precede the cutoff by its own timestamp, not
+/// the artifact's first registration. Without a pin every full attempt counts.
+pub fn fresh_restore_claim_blocked_by_clock(sandbox: &str, cutoff: &str) -> String {
+    let pinned = snapshot_is_current_local_artifact(sandbox, "attempt");
+    format!(
+        "(COALESCE({sandbox}.placement_changed_at >= {cutoff}, FALSE)
+          OR EXISTS (
+              SELECT 1 FROM snapshots attempt
+               WHERE attempt.sandbox_id = {sandbox}.id
+                 AND attempt.type = 'full'
+                 AND attempt.timestamp >= {cutoff}
+                 AND ({sandbox}.current_local_artifact_id IS NULL OR {pinned})
+          ))"
     )
 }
 

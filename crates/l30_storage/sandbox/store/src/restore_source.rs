@@ -27,8 +27,9 @@ use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_portability::{
     capture_rank, capture_rank_in_retry_window, capture_registered_at, fresh_ready_snapshot_exists,
-    full_snapshot_outranked_by_generation, no_newer_full_snapshot, registered_before_restore_claim,
-    restore_order_unordered, restore_order_unordered_in_retry_window, restore_pin_predates_claim,
+    fresh_restore_claim_blocked_by_clock, full_snapshot_outranked_by_generation,
+    no_newer_full_snapshot, registered_before_restore_claim, restore_order_unordered,
+    restore_order_unordered_in_retry_window, restore_pin_predates_claim,
     restore_retry_source_capture_is_current, restore_retry_source_snapshot_is_current,
     restore_retry_source_snapshot_window, retry_restore_history,
     snapshot_is_current_local_artifact, suspend_restore_history,
@@ -200,13 +201,14 @@ fn source_joins(selector: SuspendRestoreSnapshot) -> String {
     // Materialize all full backups once per projection. Even a failed
     // attempt can establish the first registration. Only ready, live
     // candidates compete for the pick or witness a tie. An unfinished
-    // upload compares by unrestricted rank even on a retry.
+    // upload compares both unrestricted ranks: a post-claim attempt can
+    // establish the pin's generation without changing the retry winner.
     format!(
         "LEFT JOIN LATERAL (
              WITH history AS MATERIALIZED ({order}),
              candidates AS (
                  SELECT sn.id AS snapshot_id, ssl.storage_connection_string,
-                        sn.rank, MAX(sn.rank) OVER () AS top_rank,
+                        sn.rank, sn.full_rank, MAX(sn.rank) OVER () AS top_rank,
                         sn.registered_at AS captured_at, sn.local_artifact_id AS artifact_id,
                         sn.artifact_kind, {pinned} AS pinned,
                         sn.timestamp, ssl.created_at AS location_created_at, ssl.id AS location_id,
@@ -233,7 +235,7 @@ fn source_joins(selector: SuspendRestoreSnapshot) -> String {
                            AND COALESCE(inflight.artifact_origin, 'suspend') = 'suspend'
                            AND (c.artifact_id IS NULL
                                 OR inflight.local_artifact_id IS DISTINCT FROM c.artifact_id)
-                           AND CASE WHEN inflight.full_rank <> c.rank THEN inflight.full_rank > c.rank
+                           AND CASE WHEN inflight.full_rank <> c.full_rank THEN inflight.full_rank > c.full_rank
                                     ELSE inflight.registered_at >= c.captured_at END
                     ) AS newer_upload
                FROM (
@@ -243,7 +245,7 @@ fn source_joins(selector: SuspendRestoreSnapshot) -> String {
                ) flags
                LEFT JOIN LATERAL (
                    SELECT snapshot_id, storage_connection_string, pinned, artifact_id, artifact_kind,
-                          rank, captured_at
+                          rank, full_rank, captured_at
                      FROM candidates
                     WHERE (pinned OR rank IS NULL OR rank = top_rank)
                       AND fresh
@@ -349,8 +351,12 @@ pub(super) fn durable_query() -> &'static str {
         let fresh = read(SuspendRestoreSnapshot::PlacementFresh);
         let newest = read(SuspendRestoreSnapshot::NewestRemote);
         let retry = read(SuspendRestoreSnapshot::RestoreRetrySource);
+        // Model recovery first so admission and selection see the same
+        // placement and cutoff. Only a fresh claim needs clock admission.
+        let blocked =
+            fresh_restore_claim_blocked_by_clock("modeled", "modeled.lifecycle_changed_at");
         sql!(format!(
-            "WITH target AS MATERIALIZED (
+            "WITH modeled AS (
                    SELECT id, CASE WHEN lifecycle IN ('started', 'paused') THEN 'suspended' ELSE lifecycle END AS lifecycle,
                           CASE WHEN lifecycle IN ('started', 'paused') THEN NULL
                                ELSE placement_changed_at END AS placement_changed_at,
@@ -362,6 +368,9 @@ pub(super) fn durable_query() -> &'static str {
                          lifecycle IN ('suspended', 'restoring')
                          OR (lifecycle IN ('started', 'paused') AND current_local_artifact_id IS NOT NULL
                              AND current_local_artifact_kind = 'full'))
+             ), target AS MATERIALIZED (
+                   SELECT modeled.* FROM modeled
+                    WHERE modeled.lifecycle = 'restoring' OR NOT {blocked}
              ), sources AS (
                    {fresh} WHERE NOT target.direct AND target.lifecycle = 'suspended'
                    UNION ALL

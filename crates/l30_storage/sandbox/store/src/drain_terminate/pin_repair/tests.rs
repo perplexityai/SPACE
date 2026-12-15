@@ -860,6 +860,7 @@ fn decide_holds_every_row_short_of_the_proof() {
         activation_in_flight: false,
         unordered: false,
         newer_upload: false,
+        claim_clock_blocked: false,
         legacy_disagrees: false,
         fresh: picked(capture),
         retry: picked(capture),

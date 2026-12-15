@@ -154,6 +154,7 @@ fn facts(node: NodeId, other: NodeId, cell: &Cell) -> EvacuationFacts {
         pin_agrees_with_history: true,
         unordered: false,
         newer_upload: false,
+        claim_clock_blocked: false,
         legacy_disagrees: false,
         reported_after_placement: cell.after_placement,
         fresh_pick: cell.wake_selects.then(reported_pick),

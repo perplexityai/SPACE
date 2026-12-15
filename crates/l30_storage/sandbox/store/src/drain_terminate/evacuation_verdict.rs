@@ -30,7 +30,9 @@ use pplx_space_accounts::NodeId;
 use pplx_space_artifact_model::StorageUri;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle, SandboxLifecycleParseError};
-use pplx_space_sandbox_portability::{capture_registered_at, pinned_capture_is_restore_source};
+use pplx_space_sandbox_portability::{
+    capture_registered_at, fresh_restore_claim_blocked_by_clock, pinned_capture_is_restore_source,
+};
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
@@ -115,6 +117,7 @@ struct EvacuationFacts {
     runs_on_named_other_node: bool,
     /// A pin isn't the only reason a different capture wins over the report.
     pin_agrees_with_history: bool,
+    claim_clock_blocked: bool,
     unordered: bool,
     newer_upload: bool,
     legacy_disagrees: bool,
@@ -244,6 +247,11 @@ fn decide(node_id: NodeId, reported: Uuid, facts: Option<&EvacuationFacts>) -> E
 /// so.
 fn suspended(node_id: NodeId, reported: Uuid, facts: &EvacuationFacts) -> EvacuationVerdict {
     use EvacuationVerdict::{Holds, Released};
+    if facts.claim_clock_blocked {
+        return Holds(format!(
+            "a fresh restore claim must wait for the database clock (reported artifact {reported})"
+        ));
+    }
     if facts.unordered {
         return Holds(format!(
             "a wake refuses unordered captures (reported artifact {reported})"
@@ -412,6 +420,7 @@ struct FactsRow {
     target_node_id: Option<NodeId>,
     runs_on_named_other_node: bool,
     pin_agrees_with_history: bool,
+    claim_clock_blocked: bool,
     unordered: bool,
     newer_upload: bool,
     legacy_disagrees: bool,
@@ -461,6 +470,8 @@ async fn read_facts(
     static FACTS: LazyLock<String> = LazyLock::new(|| {
         let pin_agrees = pinned_capture_is_restore_source("s");
         let captured = capture_registered_at("listed");
+        let blocked =
+            fresh_restore_claim_blocked_by_clock("claimed", "claimed.lifecycle_changed_at");
         let fresh = restore_selection_join("fresh", "s", SuspendRestoreSnapshot::PlacementFresh);
         let retry = restore_selection_join(
             "retry",
@@ -479,6 +490,7 @@ async fn read_facts(
                     ), FALSE) AS runs_on_named_other_node,
                     (s.current_local_artifact_id IS NOT DISTINCT FROM r.artifact_id
                      OR {pin_agrees}) AS pin_agrees_with_history,
+                    {blocked} AS claim_clock_blocked,
                     COALESCE(fresh.unordered OR retry.unordered, FALSE) AS unordered,
                     fresh.newer_upload OR retry.newer_upload AS newer_upload,
                     fresh.legacy_disagrees OR retry.legacy_disagrees AS legacy_disagrees,
@@ -548,6 +560,7 @@ async fn read_facts(
                 target_node_id: row.target_node_id,
                 runs_on_named_other_node: row.runs_on_named_other_node,
                 pin_agrees_with_history: row.pin_agrees_with_history,
+                claim_clock_blocked: row.claim_clock_blocked,
                 unordered: row.unordered,
                 newer_upload: row.newer_upload,
                 legacy_disagrees: row.legacy_disagrees,
