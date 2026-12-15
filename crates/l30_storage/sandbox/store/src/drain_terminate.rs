@@ -176,12 +176,12 @@ pub struct PreviewNodeReference {
     pub source_execution_id: Option<Uuid>,
 }
 
-/// A bounded prefix by sandbox ID. Overflow means this is incomplete evidence,
-/// never a readiness verdict. A zero limit still probes for overflow.
+/// One page by sandbox ID. Only `next == None` completes the read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewNodeReferences {
     pub rows: Vec<PreviewNodeReference>,
-    pub overflow: bool,
+    /// The first ID not yet checked, inclusive.
+    pub next: Option<SandboxId>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -201,7 +201,8 @@ struct PreviewRow {
     source_execution_id: Option<Uuid>,
 }
 
-/// Read at most `limit` distinct holders and probe one more for overflow.
+/// Read one pin-repair batch of distinct holders starting at `from` (inclusive,
+/// `None` for the first page). Follow `next` in the same read-only snapshot.
 /// Uses the exact three guards of [`node_references`]; differential PG tests
 /// pin their equivalence. Then answers, for the holders read, whether the
 /// pin repair would release each: one read of their facts and the repair's
@@ -220,7 +221,7 @@ pub async fn preview_node_references<C>(
     k8s_node_name: Option<&str>,
     listed: &HashMap<SandboxId, Uuid>,
     execution_ownership_ttl_secs: i64,
-    limit: u32,
+    from: Option<SandboxId>,
 ) -> Result<PreviewNodeReferences, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
@@ -232,8 +233,9 @@ where
         let target = target_node_reference("s", "$1");
         let execution = k8s_execution_reference("e", "$2");
         let source_execution = source_execution_query("refs.id", "$2");
-        // Bound the union before joining evidence; execution-only IDs must
-        // not disappear through an inner join to sandboxes.
+        // Each ordered index range need only contribute a page of distinct
+        // IDs. Deduplicate across guards before paging the union, and keep
+        // execution-only IDs even without a matching sandbox row.
         sql!(format!(
             "SELECT refs.id AS sandbox_id, s.lifecycle, s.active_node_id, s.target_node_id,
                     COALESCE({active}, FALSE) AS holds_active,
@@ -246,11 +248,15 @@ where
                     executions.activating AS activation_in_flight,
                     ({source_execution}) AS source_execution_id
                FROM (
-                   SELECT id FROM sandboxes s WHERE {active}
+                   (SELECT id FROM sandboxes s WHERE {active} AND id >= $5
+                    ORDER BY id LIMIT $4)
                    UNION
-                   SELECT id FROM sandboxes s WHERE {target}
+                   (SELECT id FROM sandboxes s WHERE {target} AND id >= $5
+                    ORDER BY id LIMIT $4)
                    UNION
-                   SELECT sandbox_id FROM sandbox_k8s_executions e WHERE {execution}
+                   (SELECT DISTINCT sandbox_id FROM sandbox_k8s_executions e
+                     WHERE {execution} AND sandbox_id >= $5
+                     ORDER BY sandbox_id LIMIT $4)
                    ORDER BY id LIMIT $4
                ) refs
                LEFT JOIN sandboxes s ON s.id = refs.id
@@ -271,11 +277,15 @@ where
         .bind(node_id)
         .bind(k8s_node_name)
         .bind(execution_ownership_ttl_secs)
-        .bind(i64::from(limit) + 1)
+        .bind(i64::from(pin_repair::MAX_REPAIR_BATCH) + 1)
+        .bind(from.map_or(Uuid::nil(), |id| id.as_uuid()))
         .fetch_all((&mut *tx).into_sqlx())
         .await?;
-    let overflow = rows.len() > limit as usize;
-    rows.truncate(limit as usize);
+    let next = if rows.len() > pin_repair::MAX_REPAIR_BATCH as usize {
+        rows.pop().map(|row| row.sandbox_id)
+    } else {
+        None
+    };
     let ids: Vec<Uuid> = rows.iter().map(|row| row.sandbox_id.as_uuid()).collect();
     let released: HashSet<SandboxId> = pin_repair::read_and_decide(
         &mut *tx,
@@ -291,7 +301,7 @@ where
     })
     .collect();
     Ok(PreviewNodeReferences {
-        overflow,
+        next,
         rows: rows
             .into_iter()
             .map(|row| PreviewNodeReference {
