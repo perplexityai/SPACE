@@ -5,6 +5,9 @@ use pplx_space_execution_spec::EnvironmentReference;
 use std::str::FromStr;
 use uuid::Uuid;
 
+mod upgrade_args;
+pub(crate) use upgrade_args::RuntimeUpgradeRetireWarmPoolsArgs;
+
 /// Operator-facing SPACE CLI. The current command set is a thin wrapper over
 /// the `/admin/api/v1/...` surface (node drain / terminate / list); more SPACE
 /// subcommands can grow under the same binary over time.
@@ -240,6 +243,10 @@ pub(crate) enum RuntimeUpgradeCommands {
     /// Manage rollback guard tags, warm-pool snapshots, candidate pool fences
     /// and drill release cleanup.
     Guards(crate::runtime::upgrade::guards::RuntimeUpgradeGuardsArgs),
+    /// Retire pre-upgrade warm-pool configs without cascading to active target
+    /// twins, then wait for unclaimed retired warm slots to drain to 0.
+    #[command(name = "retire-warm-pools")]
+    RetireWarmPools(RuntimeUpgradeRetireWarmPoolsArgs),
 }
 
 #[derive(Subcommand)]
