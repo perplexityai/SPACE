@@ -60,7 +60,13 @@ fn every_ask() -> impl Iterator<Item = Asked> {
     locked()
         .map(Asked::Locked)
         .chain(locked().map(Asked::Publication))
-        .chain([UnlockedWriter::IdleStop, UnlockedWriter::UpgradeStage].map(Asked::Unlocked))
+        .chain(
+            [
+                UnlockedWriter::IdleStop,
+                UnlockedWriter::FirstMaterialization,
+            ]
+            .map(Asked::Unlocked),
+        )
         .chain(DrainCompatible::ALL.map(Asked::DrainCompatible))
         .chain(ActivationAdmissionKind::ALL.map(Asked::ActivationLock))
         .chain(ActivationAdmissionKind::ALL.map(Asked::Activation))
@@ -69,26 +75,34 @@ fn every_ask() -> impl Iterator<Item = Asked> {
 /// The contract each class keeps, as the gate's and the seal's docs state it,
 /// on a node known sealed: a producer for a sandbox without a VM is refused;
 /// a runtime upgrade's fence is refused for a sandbox that has no VM and
-/// isn't stopped; the idle auto-stop and an upgrade's stage are refused
+/// isn't stopped; the idle auto-stop and first materializations are refused
 /// whatever the row, which they don't read; a rule that reads a row it
 /// can't read refuses as retryable, without the sealed marker. An unknown
-/// seal admits every writer. An activation's lock and a drain-compatible
-/// writer are always admitted, and an activation's check refuses while
-/// sealed or unknown. Producers, the auto-stop and the stage are counted in
-/// flight.
+/// seal admits only work allowed under both known readings. When a row
+/// can't establish that, the unreadable seal marker tells callers to retry.
+/// An activation's lock and a drain-compatible writer are always admitted.
+/// Producers, the auto-stop and first materializations are counted in flight.
 fn contract(asked: Asked, seal: Seal, row: Row) -> Answer {
-    let sealed = matches!(seal, Seal::Sealed);
-    let refused = Answer::Refused(
-        tonic::Code::FailedPrecondition,
-        Some(ACTIVATIONS_SEALED_MARKER),
-    );
+    let restricted = matches!(seal, Seal::Sealed | Seal::Unknown);
+    let refused = if matches!(seal, Seal::Unknown) {
+        Answer::Refused(
+            tonic::Code::Unavailable,
+            Some(ACTIVATION_SEAL_UNREADABLE_MARKER),
+        )
+    } else {
+        Answer::Refused(
+            tonic::Code::FailedPrecondition,
+            Some(ACTIVATIONS_SEALED_MARKER),
+        )
+    };
     let retry = Answer::Refused(tonic::Code::Unavailable, None);
     let unowned = match row {
         Row::Reads(status) => Ok(status.and_then(SandboxStatus::unowned)),
         Row::Unreadable => Err(()),
     };
     match asked {
-        Asked::Locked(writer) | Asked::Publication(writer) if sealed => {
+        Asked::DrainCompatible(_) | Asked::ActivationLock(_) => Answer::Admitted { counted: false },
+        Asked::Locked(writer) | Asked::Publication(writer) if restricted => {
             let (admitted, counted) = match writer {
                 LockedWriter::Producer(_) => {
                     (&[SandboxState::Started, SandboxState::Paused][..], true)
@@ -104,24 +118,16 @@ fn contract(asked: Asked, seal: Seal, row: Row) -> Answer {
             };
             match unowned {
                 Ok(Some(state)) if admitted.contains(&state) => Answer::Admitted { counted },
-                Ok(_) => refused,
-                Err(()) => retry,
+                Err(()) if matches!(seal, Seal::Sealed) => retry,
+                Ok(_) | Err(()) => refused,
             }
         }
         Asked::Locked(writer) | Asked::Publication(writer) => Answer::Admitted {
             counted: matches!(writer, LockedWriter::Producer(_)),
         },
-        Asked::Unlocked(_) if sealed => refused,
+        Asked::Unlocked(_) | Asked::Activation(_) if restricted => refused,
         Asked::Unlocked(_) => Answer::Admitted { counted: true },
-        Asked::DrainCompatible(_) | Asked::ActivationLock(_) => Answer::Admitted { counted: false },
-        Asked::Activation(_) => match seal {
-            Seal::NeverSealed | Seal::Cancelled => Answer::Admitted { counted: false },
-            Seal::Sealed => refused,
-            Seal::Unknown => Answer::Refused(
-                tonic::Code::Unavailable,
-                Some(ACTIVATION_SEAL_UNREADABLE_MARKER),
-            ),
-        },
+        Asked::Activation(_) => Answer::Admitted { counted: false },
     }
 }
 

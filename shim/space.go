@@ -1307,9 +1307,9 @@ func startStoppedCheckpoint(ctx context.Context, client pb.SandboxManagerClient,
 	}
 }
 
-// sandbox-manager refuses every VM activation with this marker, as
-// Unavailable, while it can't read its activation seal, and reads the seal
-// again within seconds.
+// While sandbox-manager can't read its activation seal, it refuses cold
+// Create before inserting a row and VM activations before launching, with
+// this marker and Unavailable.
 const activationSealUnreadableMarker = "activation seal unreadable; retrying"
 
 const (
@@ -1322,7 +1322,7 @@ const (
 )
 
 // callPastUnreadableSeal makes call, and makes it again, with the same
-// request, while sandbox-manager refuses the activation because it can't
+// request, while sandbox-manager refuses the work because it can't
 // read its activation seal: after 100 ms, then twice as long each time up to
 // 2 s, for at most activationSealUnreadableWait and never past ctx's
 // deadline. Each call keeps ctx's own deadline. Any other answer, a sealed
@@ -3240,7 +3240,9 @@ func (s *ociSpec) createSandbox(ctx context.Context, client pb.SandboxManagerCli
 		return nil, status.Error(codes.InvalidArgument, "invalid cold-create environment metadata")
 	}
 	request.Env = env
-	return client.Create(ctx, request)
+	return callPastUnreadableSeal(ctx, func(ctx context.Context) (*pb.CreateResponse, error) {
+		return client.Create(ctx, request)
+	})
 }
 
 // Only initial Create consumes this annotation. Restore retains the manager's
