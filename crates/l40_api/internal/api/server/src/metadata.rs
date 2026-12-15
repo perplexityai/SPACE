@@ -1350,6 +1350,28 @@ pub(super) async fn ensure_template_release_immutable_tag(
     }
 }
 
+pub(super) async fn ensure_template_release_tag_if_absent(
+    tx: &mut Tx<'_>,
+    release: &TemplateReleaseRow,
+    tag: &str,
+) -> Result<Option<TemplateReleaseTagRow>, Status> {
+    pplx_space_template_store::release_tags::insert_if_absent_returning(
+        &mut *tx,
+        release.id,
+        &release.template_name,
+        tag,
+    )
+    .await
+    .map(|row| {
+        row.map(|row| TemplateReleaseTagRow {
+            id: row.id,
+            tag: row.tag,
+            created_at: row.created_at,
+        })
+    })
+    .map_err(|err| crate::template_publication::storage_status("insert tag if absent", &err))
+}
+
 pub(super) async fn ensure_template_release_storage_location(
     tx: &mut Tx<'_>,
     release: &TemplateReleaseRow,

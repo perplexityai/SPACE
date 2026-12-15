@@ -227,6 +227,43 @@ where
     Err(DbError::from(sqlx::Error::RowNotFound))
 }
 
+/// Bind `tag` of `template_name` to `release_id` only if `tag` does not
+/// already exist. Returns `Some` when inserted and `None` when the tag is
+/// already present (leaving the existing binding untouched).
+pub async fn insert_if_absent_returning(
+    executor: impl Executor<'_>,
+    release_id: Uuid,
+    template_name: &str,
+    tag: &str,
+) -> Result<Option<RegisteredTag>, DbError> {
+    Ok(sqlx::query_as::<_, RegisteredTag>(sql!(
+        "WITH inserted AS (
+             INSERT INTO template_release_tags (template_release_id, template_name, tag)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (template_name, tag) DO NOTHING
+             RETURNING id, template_release_id, tag, created_at
+         ), marked AS (
+             UPDATE template_releases release
+             SET first_mutable_tag_at = GREATEST(NOW(), release.created_at)
+             FROM inserted
+             WHERE release.id = inserted.template_release_id
+               AND release.first_mutable_tag_at IS NULL
+               AND inserted.tag <> release.hash
+               AND inserted.tag <> CASE
+                   WHEN release.hash LIKE 'sha256:%' THEN substr(release.hash, 8)
+                   WHEN release.hash LIKE '%:%' THEN release.hash
+                   ELSE 'sha256:' || release.hash
+               END
+         )
+         SELECT id, tag, created_at FROM inserted"
+    ))
+    .bind(release_id)
+    .bind(template_name)
+    .bind(tag)
+    .fetch_optional(executor.into_sqlx())
+    .await?)
+}
+
 /// Point `tag` of `template_name` at `release_id`, creating the tag if the
 /// template has none of that name.
 pub async fn upsert(

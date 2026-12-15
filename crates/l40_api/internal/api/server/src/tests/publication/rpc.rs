@@ -59,6 +59,7 @@ fn registration(name: &str, org: Option<Uuid>) -> RegisterTemplateRequest {
 fn release(name: &str, org: Option<Uuid>) -> RegisterTemplateReleaseRequest {
     RegisterTemplateReleaseRequest {
         immutable_tags: Vec::new(),
+        bind_latest_if_absent: false,
         system_publication_grant_id: None,
         tenant_publication_grant_id: None,
         template_name: name.into(),

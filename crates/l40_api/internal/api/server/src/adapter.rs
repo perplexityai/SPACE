@@ -166,8 +166,14 @@ impl ClusterApiService {
         let hash = validated_release_hash(&request.hash)?;
         let tags = dedupe_nonempty_strings(request.tags, "tag")?;
         let immutable_tags = dedupe_nonempty_strings(request.immutable_tags, "immutable_tag")?;
+        let bind_latest_if_absent = request.bind_latest_if_absent;
         if tags.is_empty() && immutable_tags.is_empty() {
             return Err(Status::invalid_argument("at least one tag is required"));
+        }
+        if bind_latest_if_absent && tags.iter().any(|t| t == "latest") {
+            return Err(Status::invalid_argument(
+                "bind_latest_if_absent cannot be combined with 'latest' in tags",
+            ));
         }
         for tag in &immutable_tags {
             if tag == "latest" {
@@ -258,22 +264,26 @@ impl ClusterApiService {
         )
         .await?;
 
-        let mut tag_rows = Vec::with_capacity(tags.len() + immutable_tags.len());
-        if !tags.is_empty() || !immutable_tags.is_empty() {
+        let mut tag_rows = Vec::with_capacity(
+            tags.len() + immutable_tags.len() + usize::from(bind_latest_if_absent),
+        );
+        if !tags.is_empty() || !immutable_tags.is_empty() || bind_latest_if_absent {
             let tagged = tag_release(&mut tx, &release).await?;
+            for tag in &immutable_tags {
+                tag_rows.push(ensure_template_release_immutable_tag(&mut tx, &tagged, tag).await?);
+            }
             if tagged.id == release.id {
-                for tag in &immutable_tags {
-                    tag_rows
-                        .push(ensure_template_release_immutable_tag(&mut tx, &tagged, tag).await?);
-                }
                 for tag in &tags {
                     tag_rows.push(ensure_template_release_tag(&mut tx, &tagged, tag).await?);
                 }
-            } else {
-                let mut all_tags = Vec::with_capacity(tags.len() + immutable_tags.len());
-                all_tags.extend(immutable_tags.iter().cloned());
-                all_tags.extend(tags.iter().cloned());
-                tag_rows = twin_tags(&mut tx, &tagged, &all_tags).await?;
+                if bind_latest_if_absent
+                    && let Some(row) =
+                        ensure_template_release_tag_if_absent(&mut tx, &tagged, "latest").await?
+                {
+                    tag_rows.push(row);
+                }
+            } else if !tags.is_empty() {
+                tag_rows.extend(twin_tags(&mut tx, &tagged, &tags).await?);
             }
         }
 

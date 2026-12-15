@@ -18,6 +18,7 @@ async fn publication_requires_authenticated_authority_before_any_write() -> Test
     let error = service
         .register_template_release(Request::new(RegisterTemplateReleaseRequest {
             immutable_tags: Vec::new(),
+            bind_latest_if_absent: false,
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: "seed".into(),

@@ -196,6 +196,7 @@ async fn a_registration_and_its_tag_land_on_the_digest_original(#[case] twins: b
             let registered = service
                 .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
                     immutable_tags: Vec::new(),
+                    bind_latest_if_absent: false,
                     system_publication_grant_id: None,
                     tenant_publication_grant_id: None,
                     template_name: TEMPLATE.into(),

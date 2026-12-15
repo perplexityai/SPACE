@@ -69,6 +69,7 @@ async fn register_hash(
     Ok(service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
             immutable_tags: Vec::new(),
+            bind_latest_if_absent: false,
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: TEMPLATE.into(),
@@ -736,6 +737,7 @@ async fn a_fill_that_collides_with_a_twin_attaches_to_the_twin() -> TestResult {
     let attached = service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
             immutable_tags: Vec::new(),
+            bind_latest_if_absent: false,
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: TEMPLATE.into(),
@@ -872,6 +874,7 @@ async fn tags_and_unbound_registrations_stay_on_the_original() -> TestResult {
     let unbound = service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
             immutable_tags: Vec::new(),
+            bind_latest_if_absent: false,
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: TEMPLATE.into(),
@@ -1491,6 +1494,7 @@ async fn a_twin_registration_never_moves_a_tag_off_another_hash() -> TestResult 
     let newer = service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
             immutable_tags: Vec::new(),
+            bind_latest_if_absent: false,
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: TEMPLATE.into(),
@@ -1882,6 +1886,7 @@ async fn a_twin_takes_its_original_s_owner() -> TestResult {
     let request =
         |org_id: Option<Uuid>, execution: &ExecutionMetadata| RegisterTemplateReleaseRequest {
             immutable_tags: Vec::new(),
+            bind_latest_if_absent: false,
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: name.clone(),
@@ -2254,5 +2259,80 @@ async fn place_started_sandbox(
     .await?
     .then_some(())
     .ok_or("the create's finalize matched no row")?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn twin_registration_binds_immutable_tags_on_original_release() -> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let pool = &fixture.db.pool;
+    let service = &fixture.service;
+    drop_index(pool, OLD_INDEX).await?;
+    register_template(service, TEMPLATE).await?;
+
+    let original = register(service, Some(&bound(1)), &["latest"])
+        .await?
+        .release
+        .expect("release");
+
+    // Registering a twin in a second execution partition with a new immutable
+    // tag binds it on the original release while keeping mutable `tags`
+    // subject to twin confirmation.
+    let twin_resp = service
+        .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            system_publication_grant_id: None,
+            tenant_publication_grant_id: None,
+            template_name: TEMPLATE.into(),
+            runtime: "fc".into(),
+            hash: HASH.into(),
+            tags: vec!["latest".into()],
+            immutable_tags: vec!["r2".into()],
+            bind_latest_if_absent: false,
+            storage_connection_strings: vec![STORAGE.into()],
+            org_id: None,
+            execution: Some((&bound(2)).into()),
+        }))
+        .await?
+        .into_inner();
+    let twin = twin_resp.release.expect("twin release");
+    assert_ne!(twin.id, original.id);
+    assert!(twin_resp.tags.iter().any(|t| t.tag == "r2"));
+    assert!(twin_resp.tags.iter().any(|t| t.tag == "latest"));
+
+    // Repeating with the same digest in E2 confirms `r2` idempotently.
+    let confirmed = service
+        .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            system_publication_grant_id: None,
+            tenant_publication_grant_id: None,
+            template_name: TEMPLATE.into(),
+            runtime: "fc".into(),
+            hash: HASH.into(),
+            tags: vec![],
+            immutable_tags: vec!["r2".into()],
+            bind_latest_if_absent: false,
+            storage_connection_strings: vec![],
+            org_id: None,
+            execution: Some((&bound(2)).into()),
+        }))
+        .await?
+        .into_inner();
+    assert!(confirmed.tags.iter().any(|t| t.tag == "r2"));
+
+    // Resolving `r2` with environment(2) selects the twin.
+    let found = service
+        .find_template_release(Request::new(FindTemplateReleaseRequest {
+            environment: Some(environment(2).to_string()),
+            generic_only: false,
+            caller_org_id: None,
+            template_name: TEMPLATE.into(),
+            runtime: "fc".into(),
+            tag: "r2".into(),
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(found.release.expect("found").id, twin.id);
+
     Ok(())
 }

@@ -701,6 +701,7 @@ fn release_registration_request(
 ) -> RegisterTemplateReleaseRequest {
     RegisterTemplateReleaseRequest {
         immutable_tags: Vec::new(),
+        bind_latest_if_absent: false,
         system_publication_grant_id: publication.system_grant().map(|grant| grant.to_string()),
         tenant_publication_grant_id: publication.tenant_grant().map(|grant| grant.to_string()),
         template_name: template.as_str().to_string(),

@@ -470,6 +470,7 @@ async fn register_release(
     Ok(service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
             immutable_tags: Vec::new(),
+            bind_latest_if_absent: false,
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: "code-runtime".to_string(),
@@ -495,6 +496,7 @@ async fn register_release_with_execution(
     Ok(service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
             immutable_tags: Vec::new(),
+            bind_latest_if_absent: false,
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: "code-runtime".to_string(),
@@ -1017,6 +1019,7 @@ async fn build_release_keeps_the_submitting_org_and_rejects_another_owner() -> T
     register_template_with_org(&fixture.service, &name, Some(OrgId::from_uuid(owner))).await?;
     let request = RegisterTemplateReleaseRequest {
         immutable_tags: Vec::new(),
+        bind_latest_if_absent: false,
         system_publication_grant_id: None,
         tenant_publication_grant_id: None,
         template_name: name.clone(),
@@ -1253,6 +1256,7 @@ async fn register_template_release_is_idempotent_by_hash() -> TestResult {
         .service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
             immutable_tags: Vec::new(),
+            bind_latest_if_absent: false,
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: "code-runtime".to_string(),
@@ -1465,6 +1469,7 @@ async fn register_template_release_persists_execution_metadata_write_once() -> T
             .service
             .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
                 immutable_tags: Vec::new(),
+                bind_latest_if_absent: false,
                 system_publication_grant_id: None,
                 tenant_publication_grant_id: None,
                 template_name: "code-runtime".into(),
@@ -1583,7 +1588,8 @@ async fn register_template_release_immutable_tags_reject_conflicting_digest_atom
     let digest_a = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
     let digest_b = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
 
-    // First registration binds both mutable `latest` and immutable `r1` to digest_a.
+    // First registration binds `immutable_tags` + `bind_latest_if_absent` (with
+    // empty `tags`) to digest_a.
     let first = fixture
         .service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
@@ -1592,8 +1598,9 @@ async fn register_template_release_immutable_tags_reject_conflicting_digest_atom
             template_name: "seed".into(),
             runtime: "fc".into(),
             hash: digest_a.into(),
-            tags: vec![digest_a.into(), "latest".into()],
-            immutable_tags: vec!["r1".into()],
+            tags: vec![],
+            immutable_tags: vec![digest_a.into(), "r1".into()],
+            bind_latest_if_absent: true,
             storage_connection_strings: vec![],
             org_id: None,
             execution: None,
@@ -1612,13 +1619,39 @@ async fn register_template_release_immutable_tags_reject_conflicting_digest_atom
             template_name: "seed".into(),
             runtime: "fc".into(),
             hash: digest_a.into(),
-            tags: vec![digest_a.into()],
-            immutable_tags: vec!["r1".into()],
+            tags: vec![],
+            immutable_tags: vec![digest_a.into(), "r1".into()],
+            bind_latest_if_absent: false,
             storage_connection_strings: vec![],
             org_id: None,
             execution: None,
         }))
         .await?;
+
+    // Different digest with a new immutable tag + `bind_latest_if_absent: true`
+    // binds the new tag but leaves existing `latest` pointing at digest_a.
+    let second = fixture
+        .service
+        .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            system_publication_grant_id: None,
+            tenant_publication_grant_id: None,
+            template_name: "seed".into(),
+            runtime: "fc".into(),
+            hash: digest_b.into(),
+            tags: vec![],
+            immutable_tags: vec![digest_b.into(), "r2".into()],
+            bind_latest_if_absent: true,
+            storage_connection_strings: vec![],
+            org_id: None,
+            execution: None,
+        }))
+        .await?
+        .into_inner();
+    assert!(second.tags.iter().any(|t| t.tag == "r2"));
+    assert!(
+        !second.tags.iter().any(|t| t.tag == "latest"),
+        "bind_latest_if_absent must not overwrite an existing latest tag"
+    );
 
     // Conflicting digest targeting `r1` + `latest` fails with ALREADY_EXISTS and
     // rolls back the entire transaction so `latest` still points to digest_a.
@@ -1632,6 +1665,7 @@ async fn register_template_release_immutable_tags_reject_conflicting_digest_atom
             hash: digest_b.into(),
             tags: vec![digest_b.into(), "latest".into()],
             immutable_tags: vec!["r1".into()],
+            bind_latest_if_absent: false,
             storage_connection_strings: vec![],
             org_id: None,
             execution: None,
@@ -1655,10 +1689,11 @@ async fn register_template_release_immutable_tags_reject_conflicting_digest_atom
     assert_eq!(
         resolved_latest.release.expect("latest").hash,
         digest_a,
-        "rolled-back transaction must not move `latest`"
+        "rolled-back transaction and bind_latest_if_absent must not move `latest`"
     );
 
-    // Validation rejects `latest` in immutable_tags and overlap with `tags`.
+    // Validation rejects `latest` in immutable_tags, overlap with `tags`, and
+    // `bind_latest_if_absent` combined with `latest` in `tags`.
     let latest_err = fixture
         .service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
@@ -1669,6 +1704,7 @@ async fn register_template_release_immutable_tags_reject_conflicting_digest_atom
             hash: digest_a.into(),
             tags: vec![digest_a.into()],
             immutable_tags: vec!["latest".into()],
+            bind_latest_if_absent: false,
             storage_connection_strings: vec![],
             org_id: None,
             execution: None,
@@ -1687,6 +1723,7 @@ async fn register_template_release_immutable_tags_reject_conflicting_digest_atom
             hash: digest_a.into(),
             tags: vec![digest_a.into(), "r1".into()],
             immutable_tags: vec!["r1".into()],
+            bind_latest_if_absent: false,
             storage_connection_strings: vec![],
             org_id: None,
             execution: None,
@@ -1694,6 +1731,25 @@ async fn register_template_release_immutable_tags_reject_conflicting_digest_atom
         .await
         .expect_err("overlapping tag must fail");
     assert_eq!(overlap_err.code(), tonic::Code::InvalidArgument);
+
+    let bind_latest_overlap_err = fixture
+        .service
+        .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            system_publication_grant_id: None,
+            tenant_publication_grant_id: None,
+            template_name: "seed".into(),
+            runtime: "fc".into(),
+            hash: digest_a.into(),
+            tags: vec![digest_a.into(), "latest".into()],
+            immutable_tags: vec![],
+            bind_latest_if_absent: true,
+            storage_connection_strings: vec![],
+            org_id: None,
+            execution: None,
+        }))
+        .await
+        .expect_err("bind_latest_if_absent + latest in tags must fail");
+    assert_eq!(bind_latest_overlap_err.code(), tonic::Code::InvalidArgument);
 
     Ok(())
 }
