@@ -98,6 +98,17 @@ async fn source_ranking_baseline_twin_discovery_and_campaign_report_invariants()
     );
     assert!(!collected.exclusively_on_sources);
     assert_eq!(collected.non_target_releases, Some(12));
+    let mut unrecorded_population = population.clone();
+    unrecorded_population.invalid.template_releases = 0;
+    assert!(
+        collect_baseline(&unrecorded_population, e1, &sources, &[], &[], true)
+            .exclusively_on_sources
+    );
+    unrecorded_population.unrecorded.template_releases = 1;
+    assert!(
+        !collect_baseline(&unrecorded_population, e1, &sources, &[], &[], true)
+            .exclusively_on_sources
+    );
     assert!(state.campaign.record_baseline(collected.clone()));
     assert!(!state.campaign.record_baseline(collected));
     state.campaign.record_baseline(PreCampaignBaseline {

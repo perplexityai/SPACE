@@ -353,6 +353,7 @@ pub(super) fn collect_baseline(
 ) -> PreCampaignBaseline {
     let initial = initial_environment_reference();
     let exclusively_on_sources = population.invalid.template_releases == 0
+        && population.unrecorded.template_releases == 0
         && (population.unbound.template_releases == 0 || sources.contains(&initial))
         && population
             .environments
