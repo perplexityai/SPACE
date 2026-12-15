@@ -190,8 +190,8 @@ async fn node_local_suspend_retains_the_published_capture_on_live_rollback(
             Some(generation(GENERATION))
         );
         assert_eq!(row.current_local_artifact_id, Some(local_artifact_id));
-        let attempts = begun_attempts();
-        assert!(!attempts.is_empty());
+        assert_eq!(payload.meta.local_artifact_id, Some(local_artifact_id));
+        assert!(!begun_attempts().is_empty());
         if disabled {
             assert_eq!(
                 crate::capture_record::read(&snapshot_dir, local_artifact_id).unwrap(),
@@ -214,6 +214,17 @@ async fn node_local_suspend_retains_the_published_capture_on_live_rollback(
         // Drop the process-local drain history and let normal job retention
         // remove even the failed attempt. Only the row and bytes survive.
         drain(&service).await;
+        // The foreground handoff and the worker can both send Begin for the
+        // same job. Snapshot the request log only once both have finished.
+        assert!(
+            service
+                .snapshot_upload_worker
+                .yield_for_restart(Duration::from_secs(5))
+                .await
+        );
+        let attempts = begun_attempts();
+        assert!(attempts.iter().all(|id| id == &payload.snapshot_id));
+        assert!(admitted_registrations().is_empty());
         drop(service);
         let db = crate::db::Connection::open_at(&db_path).unwrap();
         pplx_space_common_jobs::db::fail_job_permanent(db.raw(), &job.job_id, "refused", None)

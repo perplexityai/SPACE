@@ -1060,6 +1060,34 @@ async fn idle_rechecks_the_backup_of_a_restored_resident(#[case] ready: bool) {
     .await;
 }
 
+/// READY ends the upload without waiting for its local bookkeeping. The
+/// writer takes its lease before the executor returns, so after the job ends
+/// we can join it and check the exact marker the next writer must observe.
+async fn completed_capture(
+    service: &SandboxManagerService,
+    upload: &JobId,
+) -> crate::snapshot_upload::SnapshotUploadJobs {
+    use pplx_space_common_jobs::JobStatus;
+    let job = ended(service, upload, JobStatus::Completed).await;
+    let payload = job
+        .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        service.wait_for_state_transitions_drained(),
+    )
+    .await
+    .expect("backup bookkeeping must finish");
+    let pin = payload.meta.local_artifact_id.unwrap().to_string();
+    let db = service.db.lock().unwrap();
+    let evidence = crate::db::read::sandbox_view(&db, &payload.meta.sandbox_id)
+        .pinned_artifact()
+        .owned_evidence(&pin)
+        .unwrap();
+    assert_eq!(evidence, Some(("full".to_owned(), pin, true)));
+    payload
+}
+
 /// Stall both staging calls after registration. The caller and the worker
 /// it launches share a controlled clock, but not a cancellation scope.
 async fn expire_idle_handoff(
@@ -1115,12 +1143,8 @@ async fn expire_idle_handoff(
             .find(|job| !job.is_terminal())
             .unwrap();
         finish.send(()).unwrap();
-        ended(
-            &observer,
-            &job.job_id,
-            pplx_space_common_jobs::JobStatus::Completed,
-        )
-        .await;
+        // Join the writer before dropping its controlled runtime.
+        completed_capture(&observer, &job.job_id).await;
     };
     // The environment fixture needs a multi-thread runtime to serve RPCs.
     // Only a current-thread runtime can advance Tokio time.
@@ -1168,7 +1192,9 @@ async fn idle_retries_its_failed_handoff(#[case] retry: IdleRetry) {
         let (service, _node, sandbox) =
             due_capture_service(scratch.path(), &volume, SandboxState::Paused);
         let id = sandbox.to_string();
-        let error = service.run_due_auto_lifecycle(&id).await.unwrap_err();
+        // Keep the scheduler's large future off the test harness's stack.
+        let run_idle = || Box::pin(service.run_due_auto_lifecycle(&id));
+        let error = run_idle().await.unwrap_err();
         service
             .handle_auto_lifecycle_error(&id, sandbox, &error)
             .await;
@@ -1184,7 +1210,7 @@ async fn idle_retries_its_failed_handoff(#[case] retry: IdleRetry) {
         );
         assert_eq!(before.auto_lifecycle_state.auto_error_streak, 1);
         if matches!(retry, IdleRetry::Sealed | IdleRetry::LookupError) {
-            let mut idle = Box::pin(service.run_due_auto_lifecycle(&id));
+            let mut idle = run_idle();
             assert!(futures_util::poll!(&mut idle).is_pending());
             assert!(service.write_gate.artifact_lock_handles(&id) > 0);
             service.activation_seal.seal(&service.db, 1).unwrap();
@@ -1220,15 +1246,12 @@ async fn idle_retries_its_failed_handoff(#[case] retry: IdleRetry) {
                 GENERATION
             );
         } else {
-            service.run_due_auto_lifecycle(&id).await.unwrap();
+            run_idle().await.unwrap();
         }
         let jobs = uploads(&service, &id);
         assert_eq!(jobs.len(), 2);
         let retry = jobs.iter().find(|j| j.job_id != first.job_id).unwrap();
-        let retry = ended(&service, &retry.job_id, JobStatus::Completed).await;
-        let payload = retry
-            .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
-            .unwrap();
+        let payload = completed_capture(&service, &retry.job_id).await;
         assert_eq!(payload.meta.local_artifact_id, Some(pin));
         assert_eq!(payload.execution_generation.unwrap().get(), GENERATION);
         assert_eq!(std::fs::read(dir.join("memory")).unwrap(), bytes);
@@ -1239,7 +1262,7 @@ async fn idle_retries_its_failed_handoff(#[case] retry: IdleRetry) {
                 .current_local_artifact_id,
             Some(pin)
         );
-        service.run_due_auto_lifecycle(&id).await.unwrap();
+        run_idle().await.unwrap();
         let row = service.lookup_sandbox(&id).unwrap();
         assert!(row.state.is_unowned(SandboxState::Suspended));
         assert_eq!(row.auto_lifecycle_state.next_auto_event_at, None);
@@ -1310,6 +1333,14 @@ async fn registered_attempt_without_transfers_can_retry_after_a_lapsed_refusal(
             .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
             .unwrap();
         assert!(payload.job_ids.is_empty());
+        // The failed row is visible before the executor finishes reporting
+        // the exhausted attempt. Let that owner finish before the restart.
+        assert!(
+            service
+                .snapshot_upload_worker
+                .yield_for_restart(Duration::from_secs(5))
+                .await
+        );
         assert!(
             finalized_backups()
                 .iter()
@@ -1348,10 +1379,7 @@ async fn registered_attempt_without_transfers_can_retry_after_a_lapsed_refusal(
             .iter()
             .find(|j| j.job_id != first.job_id && j.job_id != second.job_id)
             .unwrap();
-        let done = ended(&service, &retry.job_id, JobStatus::Completed).await;
-        let payload = done
-            .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
-            .unwrap();
+        let payload = completed_capture(&service, &retry.job_id).await;
         assert_eq!(payload.meta.local_artifact_id, Some(pin));
         assert_eq!(payload.execution_generation, Some(generation));
         assert_eq!(std::fs::read(dir.join("memory")).unwrap(), memory);
@@ -1436,17 +1464,20 @@ async fn queued_teardown_keeps_a_refused_capture(#[case] fault: CaptureFault) {
                 .into_iter()
                 .find(|j| j.job_id != first.job_id)
                 .unwrap();
-            let done = ended(&service, &retry.job_id, JobStatus::Completed).await;
-            assert_eq!(
-                done.payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
-                    .unwrap()
-                    .meta
-                    .local_artifact_id,
-                Some(pin)
-            );
+            let payload = completed_capture(&service, &retry.job_id).await;
+            assert_eq!(payload.meta.local_artifact_id, Some(pin));
+            // Run the second drive on its own task like the first, rather
+            // than nesting a fresh suspend under the test harness's stack.
+            let driver = service.clone();
             service
-                .drive_teardown_suspend(sandbox, generation, SandboxEventTrigger::System)
+                .task_tracker
+                .spawn(async move {
+                    driver
+                        .drive_teardown_suspend(sandbox, generation, SandboxEventTrigger::System)
+                        .await
+                })
                 .await
+                .unwrap()
                 .unwrap();
             let db = service.db.lock().unwrap();
             let status = crate::db::teardown_suspend_status(&db, &id)
@@ -1599,13 +1630,15 @@ async fn idle_suspend_queued_behind_refused_drain_keeps_the_original_capture(
             assert!(payload.execution_generation_names_capture);
             assert_ne!(backup_attempt(&original), payload.snapshot_id);
             use pplx_space_common_jobs::JobStatus;
-            let status = match fault {
-                CaptureFault::SupersededAgain | CaptureFault::SupersededOnRetry => {
-                    JobStatus::Failed
-                }
-                _ => JobStatus::Completed,
-            };
-            ended(&service, &retry.job_id, status).await;
+            let refused = matches!(
+                fault,
+                CaptureFault::SupersededAgain | CaptureFault::SupersededOnRetry
+            );
+            if refused {
+                ended(&service, &retry.job_id, JobStatus::Failed).await;
+            } else {
+                completed_capture(&service, &retry.job_id).await;
+            }
             assert_eq!(
                 service
                     .lookup_sandbox(&id)
@@ -1614,7 +1647,7 @@ async fn idle_suspend_queued_behind_refused_drain_keeps_the_original_capture(
                 Some(pin)
             );
             assert_eq!(std::fs::read(dir.join("memory")).unwrap(), memory);
-            if status == JobStatus::Completed {
+            if !refused {
                 let expected = match fault {
                     CaptureFault::StorageLookup(_) => "original-bucket",
                     CaptureFault::StorageChanged => "new-bucket",
