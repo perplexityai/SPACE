@@ -15,8 +15,8 @@
 //!
 //! [`abort_campaign`] ends any unfinished campaign for good. Nothing already
 //! moved is undone. An item in flight keeps its lease, which its worker
-//! can't renew, and no other campaign leases the subject while the lease is
-//! live.
+//! can't renew ([`crate::renew_lease`]), and no other campaign leases the
+//! subject while the lease is live ([`crate::lease_items`]).
 //!
 //! Each runs the steps of [`pplx_space_rollout_queue::pause`],
 //! [`pplx_space_rollout_queue::resume`] or [`pplx_space_rollout_queue::abort`]

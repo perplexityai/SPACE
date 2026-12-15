@@ -14,8 +14,9 @@ pub enum Placement {
     /// Cluster-wide: items count against `max_in_flight_per_cluster` only.
     Cluster,
     /// A sandbox, on the node that last published it. The caller supplies
-    /// that node and whether it may take work, since reading it is the
-    /// sandbox driver's business, not this store's.
+    /// that node and whether it may take work
+    /// ([`crate::PublishingNodes`]), since reading it is the sandbox
+    /// driver's business, not this store's.
     PublishingNode,
     /// The subject is the node itself. Items count against
     /// `max_in_flight_per_node` on it, and lease while the node is

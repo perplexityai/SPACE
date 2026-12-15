@@ -6,8 +6,8 @@
 //! lock, and each looks for an unfinished campaign after taking it, so the
 //! second sees the first's committed row. A finished campaign holds nothing:
 //! one aborted with an item still in flight keeps that item's lease until it
-//! lapses, and leasing gives the subject to no other campaign while it
-//! lives. A campaign created by a direct `INSERT` bypasses the check.
+//! lapses, and [`crate::lease_items`] gives the subject to no other campaign
+//! while it lives. A campaign created by a direct `INSERT` bypasses the check.
 
 use pplx_space_accounts::UserId;
 use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
