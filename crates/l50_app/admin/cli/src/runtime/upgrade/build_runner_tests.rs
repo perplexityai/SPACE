@@ -720,13 +720,18 @@ async fn submission_timeout_unverified_receipt_and_concurrent_settlement() {
             .unwrap()
             .cluster_gates
             .push((entered_tx1, release_rx1));
-        let timeout_fut = c.send_raw_with_timeout(c.http.get(&url), Duration::from_millis(50));
-        let (entered_res, timeout_res) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(2), entered_rx1),
-            timeout_fut,
-        );
-        entered_res.unwrap().unwrap();
-        let err = timeout_res.unwrap_err();
+        let mut timeout_fut =
+            Box::pin(c.send_raw_with_timeout(c.http.get(&url), Duration::from_millis(150)));
+        tokio::select! {
+            biased;
+            res = tokio::time::timeout(Duration::from_secs(2), entered_rx1) => {
+                res.unwrap().unwrap();
+            }
+            res = &mut timeout_fut => {
+                panic!("request finished before /cluster received it: {res:?}");
+            }
+        }
+        let err = timeout_fut.await.unwrap_err();
         assert!(err.to_string().contains("timed out"));
         let _ = release_tx1.send(());
 
@@ -789,13 +794,35 @@ async fn submission_timeout_unverified_receipt_and_concurrent_settlement() {
         mock.lock()
             .unwrap()
             .cluster_q
-            .extend([ok_cl.clone(), ok_cl, other_cl]);
+            .extend([ok_cl.clone(), ok_cl.clone(), other_cl.clone()]);
         assert!(matches!(
             run_cli_sf(&c, &bcmd, &sp2).await.unwrap_err(),
             CliError::StateFile(super::StateFileError::ClusterMismatch { .. })
         ));
         assert_eq!(ld(&store2).pending_builds.len(), 1);
         assert!(ld(&store2).pending_builds[0].job_id.is_none());
+
+        // 3b. Cluster switch during retry backoff aborts before sending a second POST.
+        let sp3 = dir.path().join("retry-mismatch.json");
+        let _store3 = c.open_upgrade_store(Some(&sp3), false).await.unwrap();
+        let posts_before_switch = mock.lock().unwrap().posts.len();
+        {
+            let mut m = mock.lock().unwrap();
+            m.post_q.insert(
+                0,
+                js(
+                    StatusCode::CONFLICT,
+                    r#"{"message":"in progress","retryable":true}"#,
+                ),
+            );
+            // (1) open store, (2) pre-POST save_verified_state, (3) pre-retry verify_cluster_identity -> mismatch!
+            m.cluster_q.extend([ok_cl.clone(), ok_cl, other_cl]);
+        }
+        assert!(matches!(
+            run_cli_sf(&c, &bcmd, &sp3).await.unwrap_err(),
+            CliError::StateFile(super::StateFileError::ClusterMismatch { .. })
+        ));
+        assert_eq!(mock.lock().unwrap().posts.len(), posts_before_switch + 1);
 
         // 4. Concurrent settlement race: pre-observed matching job disappeared before our
         //    settlement read; returns settled release with 0 new POSTs when bound, and refuses

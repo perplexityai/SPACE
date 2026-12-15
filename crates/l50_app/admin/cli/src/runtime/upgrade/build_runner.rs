@@ -324,21 +324,26 @@ fn build_idempotent_request(job: &PendingBuildJob) -> Result<IdempotentBuildRequ
 }
 
 async fn post_with_idempotency_key(
-    client: &AdminClient,
+    ctx: &BuildRunnerContext<'_>,
     options: IdempotentPostOptions,
     url: &str,
     request: &IdempotentBuildRequest,
 ) -> Result<(u16, String), CliError> {
     let mut attempts = 0;
     loop {
-        let http_req = client
+        let http_req = ctx
+            .client
             .http
             .post(url)
             .header("Idempotency-Key", request.header_value.clone())
             .json(&request.payload);
-        let (status, body) =
-            send_before_deadline_with_timeout(client, http_req, options.deadline, Duration::MAX)
-                .await?;
+        let (status, body) = send_before_deadline_with_timeout(
+            ctx.client,
+            http_req,
+            options.deadline,
+            Duration::MAX,
+        )
+        .await?;
         attempts += 1;
         let retryable_409 = status == 409
             && extract_conflict_job_id(&body).is_none()
@@ -348,6 +353,7 @@ async fn post_with_idempotency_key(
             && let Some(delay) = options.retry_delay
         {
             sleep_before_deadline(delay, options.deadline).await?;
+            verify_cluster_identity(ctx).await?;
             continue;
         }
         return Ok((status, body));
@@ -477,15 +483,15 @@ async fn submit_job(
         retry_delay: Some(CONFLICT_RETRY_DELAY),
         max_attempts: MAX_CONFLICT_RETRIES,
     };
-    let (status, body) =
-        match post_with_idempotency_key(ctx.client, options, &build_url, &request).await {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                job.error = Some(err.to_string());
-                save_pending_job(ctx, held_lock, job).await?;
-                return Err(err);
-            }
-        };
+    let (status, body) = match post_with_idempotency_key(ctx, options, &build_url, &request).await {
+        Ok(outcome) => outcome,
+        Err(err) if is_cluster_mismatch(&err) => return Err(err),
+        Err(err) => {
+            job.error = Some(err.to_string());
+            save_pending_job(ctx, held_lock, job).await?;
+            return Err(err);
+        }
+    };
     if (200..300).contains(&status) {
         let env: BuildEnvelope = decode(&body, "build start")?;
         if env.template_name != Some(job.template_name) {
