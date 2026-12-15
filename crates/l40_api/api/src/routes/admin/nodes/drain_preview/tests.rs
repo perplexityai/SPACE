@@ -2203,7 +2203,9 @@ async fn a_pending_upload_must_belong_to_the_resident_execution() -> TestResult 
         vec![("placement_mismatch", "postgres"); ids.len() + 1]
     );
 
-    // The API claim changes the lifecycle before the node suspends.
+    // A claimed (`suspending`) row is outside the upload check. It reads as
+    // settling through the restore-in-flight check, because its running
+    // execution was updated within the restore-ownership window.
     let claimed = ids[0];
     assert!(
         suspend::claim(
