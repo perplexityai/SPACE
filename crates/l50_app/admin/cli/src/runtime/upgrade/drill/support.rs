@@ -407,8 +407,17 @@ pub(super) async fn suspend_and_verify_s3(ctx: &DrillCtx<'_>, sbx: &str) -> Res<
     let bad_s = |e| CliError::Decode(format!("invalid snapshot {snap_id:?}: {e}"));
     let parsed = Uuid::parse_str(raw_s).map_err(bad_s)?;
     let (raw_id, dbg_path) = (parsed.to_string(), format!("/debug/sandbox/{sbx}"));
+    let mut saw_node_local = false;
     loop {
-        let v: Value = ctx.client.admin_get_dl(&dbg_path, Some(dl)).await?;
+        let v: Value = match ctx.client.admin_get_dl(&dbg_path, Some(dl)).await {
+            Ok(v) => v,
+            Err(CliError::Unsupported(m)) if saw_node_local && m == "operation timed out" => {
+                return Err(CliError::Unsupported(format!(
+                    "snapshot {snap_id} stayed node_local"
+                )));
+            }
+            Err(e) => return Err(e),
+        };
         let sec = v.get("snapshots").unwrap_or(&Value::Null);
         if let Some(err) = jstr(sec, "error") {
             let to = |_| CliError::Unsupported(format!("debug snapshot error: {err}"));
@@ -426,6 +435,7 @@ pub(super) async fn suspend_and_verify_s3(ctx: &DrillCtx<'_>, sbx: &str) -> Res<
             return fail(format!("snapshot {snap_id} has no storage"));
         };
         if loc == "node_local" {
+            saw_node_local = true;
             let to = |_| CliError::Unsupported(format!("snapshot {snap_id} stayed node_local"));
             sleep_dl(ctx.poll(), Some(dl)).await.map_err(to)?;
             continue;
@@ -503,9 +513,18 @@ async fn settle_pending_sandbox(ctx: &mut DrillCtx<'_>, (org, idem): (Uuid, &str
     }
     fail("pending sandbox create is unresolved; retry once settled or pass --clear-pending")
 }
-pub(super) async fn cleanup_nodes_and_sandboxes(ctx: &mut DrillCtx<'_>) -> Vec<String> {
+pub(super) async fn cleanup_nodes_and_sandboxes(
+    ctx: &mut DrillCtx<'_>,
+    unsettled_cordon: Option<Uuid>,
+) -> Vec<String> {
     let mut errs = Vec::new();
     for id in ctx.state.drill.cordoned_node_ids.clone() {
+        if unsettled_cordon == Some(id) {
+            errs.push(format!(
+                "cordon {id} did not settle; re-run with --cleanup-only --uncordon-nodes"
+            ));
+            continue;
+        }
         let dl = Some(Instant::now() + ctx.op_timeout());
         let p = format!("/nodes/{id}");
         let auto_ok = ctx.live_cordoned == Some(id) || ctx.args.uncordon_nodes;

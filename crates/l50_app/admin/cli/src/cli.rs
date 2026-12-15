@@ -246,6 +246,8 @@ pub(crate) enum RuntimeUpgradeCommands {
     Guards(crate::runtime::upgrade::guards::RuntimeUpgradeGuardsArgs),
     /// Rebuild `seed` and `code-runtime` onto `--environment`, warm pools, and tag `:latest`.
     RebuildTemplates(crate::runtime::upgrade::rebuild::RebuildTemplatesArgs),
+    /// Qualify `--environment` via untagged `seed` boot, object-store suspend, and cross-node restore.
+    Drill(crate::runtime::upgrade::RuntimeUpgradeDrillArgs),
 }
 
 #[derive(Subcommand)]

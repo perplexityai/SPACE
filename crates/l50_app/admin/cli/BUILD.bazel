@@ -97,6 +97,7 @@ space_rust_test(
         "src/runtime/upgrade/drill/seed.rs",
         "src/runtime/upgrade/drill/seed_support_tests.rs",
         "src/runtime/upgrade/drill/support.rs",
+        "src/runtime/upgrade/drill/tests.rs",
         "src/runtime/upgrade/guards.rs",
         "src/runtime/upgrade/guards/pools.rs",
         "src/runtime/upgrade/guards_tests.rs",
