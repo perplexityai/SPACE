@@ -307,7 +307,7 @@ pub(super) async fn nodeless_candidates(
             let _ = fast_complete_twinned_in_tx(tx, id, &h.to_environment_ref, false).await?;
         }
     }
-    let tpl_pinned = if is_templates && h.canary {
+    let tpl_pinned = if is_templates && h.canary && sel.is_none() {
         let mut pinned = sqlx::query_scalar::<_, bool>(sql!(
             "SELECT EXISTS (
                  SELECT 1 FROM (
