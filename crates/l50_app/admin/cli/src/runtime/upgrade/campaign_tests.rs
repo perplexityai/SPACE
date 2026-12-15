@@ -307,6 +307,11 @@ async fn get_campaign_handler(
             g.pools
                 .push(manual_pool(P_TWIN, R_TWIN, H_CODE, true, (4, 0, 4)));
         }
+        if std::mem::take(&mut g.on_complete_spawn_other_camp) {
+            g.unfinished_pages[0]
+                .1
+                .push(tmpl_camp(CAMP_2, (E0, E1), "rolling", 0, (1, 1, 0, 0)));
+        }
         let err = Json(json!({ "error": "poll failed" }));
         return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
     }
@@ -888,10 +893,22 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     let (_, conc_out) = ctx
         .upgrade_err("campaign --json", "concurrent template campaign")
         .await;
-    let conc_tw = &ctx.read_state()["campaign"]["twin_release_ids"];
+    let conc_state = ctx.read_state();
     assert_eq!(pv(&conc_out)["completed"], false);
-    assert_eq!(conc_tw, &json!([R_TWIN]));
-    // Poll HTTP failure on the first campaign invocation runs recovery twin sync into rollback state.
+    assert!(conc_state["campaign"].get("twin_release_ids").is_none());
+    assert!(conc_state.get("created_warm_pool_ids").is_none());
+    // Poll HTTP failure on the first campaign invocation refuses competing campaigns and saves confirmed twins otherwise.
+    ctx.reset().await.unwrap();
+    ctx.edit(|g| {
+        (g.releases, g.pools) = (vec![base_rels[0].clone()], vec![src_manual.clone()]);
+        (g.on_complete_spawn_twins, g.on_complete_spawn_other_camp) = (true, true);
+        g.reset_run(CAMP_1, Vec::new(), vec![Value::Null]);
+    });
+    let (comp_sum, _) = ctx.upgrade_err("campaign", "API error (HTTP 500)").await;
+    assert!(comp_sum.contains("concurrent template campaign"));
+    let comp_state = ctx.read_state();
+    assert!(comp_state["campaign"].get("twin_release_ids").is_none());
+    assert!(comp_state.get("created_warm_pool_ids").is_none());
     ctx.reset().await.unwrap();
     ctx.edit(|g| {
         (g.releases, g.pools) = (vec![base_rels[0].clone()], vec![src_manual]);
@@ -902,6 +919,7 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     assert!(matches!(api_err, CliError::Api { status: 500, .. }));
     let rec_st = ctx.read_state();
     assert_eq!(rec_st["campaign"]["twin_release_ids"], json!([R_TWIN]));
+    assert_eq!(rec_st["created_warm_pool_ids"], json!([P_TWIN]));
     for (cmd, is_json) in [("campaign", false), ("campaign --json", true)] {
         ctx.edit(|g| {
             g.population["invalid"] = pop_bucket(1);

@@ -327,29 +327,8 @@ impl AdminClient {
             fatal_err,
             Some(CliError::StateFile(StateFileError::ClusterMismatch { .. }))
         );
-        if !args.dry_run
-            && !cluster_mismatch
-            && (!campaign_ids.is_empty() || has_saved_campaigns || ambiguous_source.is_some())
-        {
-            let recovering = failure.is_some() || fatal_err.is_some();
-            let cap = dl.capped(Duration::from_secs(5));
-            let sync_dl = if recovering { cap } else { dl };
+        if !args.dry_run && !cluster_mismatch {
             let mut rec_msgs = Vec::new();
-            let sync_mode = (args.to, true, !recovering);
-            match self
-                .sync_campaign_twins((&cluster, &store), lock.as_ref(), sync_mode, sync_dl)
-                .await
-            {
-                Ok(()) => {}
-                Err(err) if recovering => {
-                    rec_msgs.push(format!(
-                        "failed to sync campaign twins after campaign failure: {err}"
-                    ));
-                }
-                Err(CliError::Argument(msg)) => failure = Some(msg),
-                Err(CliError::StateFile(err)) => return Err(CliError::StateFile(err)),
-                Err(err) => failure = Some(format!("failed to synchronize campaign twins: {err}")),
-            }
             if let Some(amb_src) = ambiguous_source {
                 let rec_dl = dl.capped(Duration::from_secs(5));
                 let lookup = rec_dl
@@ -361,30 +340,36 @@ impl AdminClient {
                     .await;
                 match lookup {
                     Ok(found) => {
-                        let (mut recovered, mut ids) = (Vec::new(), Vec::new());
+                        let mut recovered = Vec::new();
                         for c in found {
                             let from = c.from_environment_ref;
-                            let in_b = sources.contains(&from) && (keep || saved_srcs.contains(&from));
-                            if c.to_environment_ref == to && in_b {
-                                if from == amb_src && !camps_after.iter().any(|p| p.id == c.id) {
-                                    extend_unique(&mut recovered, [c.id]);
-                                }
-                                ids.push(c.id);
+                            let in_b =
+                                sources.contains(&from) && (keep || saved_srcs.contains(&from));
+                            if c.to_environment_ref == to
+                                && in_b
+                                && from == amb_src
+                                && !camps_after.iter().any(|p| p.id == c.id)
+                            {
+                                extend_unique(&mut recovered, [c.id]);
                             }
                         }
-                        extend_unique(&mut campaign_ids, ids.iter().copied());
+                        extend_unique(&mut campaign_ids, recovered.iter().copied());
                         let upd = store.update_for_target(to, lock.as_ref(), |st| {
-                            extend_unique(&mut st.campaign_ids, ids)
+                            extend_unique(&mut st.campaign_ids, recovered.iter().copied())
                         });
                         if recovered.is_empty() {
-                            let extra = upd.err().map_or_else(String::new, |e| format!(" (state save failed: {e})"));
+                            let extra = upd
+                                .err()
+                                .map_or_else(String::new, |e| format!(" (state save failed: {e})"));
                             rec_msgs.push(format!(
                                 "campaign start outcome remains unknown (no matching campaign found){extra}; run `runtime campaign list` before retrying"
                             ));
                         } else {
                             let strs: Vec<_> = recovered.iter().map(Uuid::to_string).collect();
                             let list = strs.join(", ");
-                            let err = upd.err().map_or(String::new(), |e| format!(", and failed to persist ({e})"));
+                            let err = upd
+                                .err()
+                                .map_or(String::new(), |e| format!(", and failed to persist ({e})"));
                             rec_msgs.push(format!(
                                 "observed matching campaign {list} after ambiguous start (request authorship unconfirmed){err}; run `runtime campaign list` before retrying"
                             ));
@@ -393,6 +378,35 @@ impl AdminClient {
                     Err(e) => rec_msgs.push(format!(
                         "failed to reconcile campaign ID after ambiguous start ({e}); run `runtime campaign list` before retrying"
                     )),
+                }
+            }
+            if !campaign_ids.is_empty() || has_saved_campaigns {
+                let recovering = failure.is_some() || fatal_err.is_some();
+                let sync_dl = if recovering {
+                    dl.capped(Duration::from_secs(5))
+                } else {
+                    dl
+                };
+                match self
+                    .sync_campaign_twins(
+                        (&cluster, &store),
+                        lock.as_ref(),
+                        (args.to, true),
+                        sync_dl,
+                    )
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(err) if recovering => {
+                        rec_msgs.push(format!(
+                            "failed to sync campaign twins after campaign failure: {err}"
+                        ));
+                    }
+                    Err(CliError::Argument(msg)) => failure = Some(msg),
+                    Err(CliError::StateFile(err)) => return Err(CliError::StateFile(err)),
+                    Err(err) => {
+                        failure = Some(format!("failed to synchronize campaign twins: {err}"));
+                    }
                 }
             }
             for msg in rec_msgs {
@@ -538,7 +552,7 @@ impl AdminClient {
         }
         if recheck
             && let Err(e) = self
-                .sync_campaign_twins(tgt, lock, (args.to, false, true), dl)
+                .sync_campaign_twins(tgt, lock, (args.to, false), dl)
                 .await
         {
             return Err(match e {
@@ -782,26 +796,20 @@ impl AdminClient {
             Err(err) => Err(poll_write_stop(err, attached, camp, dl)),
         }
     }
-    async fn list_sync_camps(
-        &self,
-        check_activity: bool,
-        dl: UpgradeDeadline,
-    ) -> Result<Option<Vec<WireCampaign>>, CliError> {
-        if !check_activity {
-            return Ok(None);
-        }
+    async fn list_sync_camps(&self, dl: UpgradeDeadline) -> Result<Vec<WireCampaign>, CliError> {
         dl.run(
             "listing template campaigns",
             self.fetch_template_campaigns(false),
         )
         .await
-        .map(Some)
     }
+    /// Save inferred target twins only when campaign activity is checked and
+    /// shows no overlap, so a failed or recovering run leaves saved IDs as-is.
     async fn sync_campaign_twins(
         &self,
         (cluster, store): (&ClusterIdentity, &UpgradeStateStore),
         lock: Option<&StateFileLock>,
-        (target, save_twins, check_activity): (EnvironmentReference, bool, bool),
+        (target, save_twins): (EnvironmentReference, bool),
         dl: UpgradeDeadline,
     ) -> Result<(), CliError> {
         if store
@@ -811,15 +819,12 @@ impl AdminClient {
             return Ok(());
         }
         loop {
-            let camps0 = self.list_sync_camps(check_activity, dl).await?;
+            let camps0 = self.list_sync_camps(dl).await?;
             let (pop0, rel0, pools, releases, pop1) = self
                 .fetch_twin_sync_snapshot(cluster, store.path(), dl)
                 .await?;
-            let camps1 = self.list_sync_camps(check_activity, dl).await?;
-            let camps_stable = camps0
-                .as_ref()
-                .zip(camps1.as_ref())
-                .is_none_or(|(a, b)| campaign_inventory_sig(a) == campaign_inventory_sig(b));
+            let camps1 = self.list_sync_camps(dl).await?;
+            let camps_stable = campaign_inventory_sig(&camps0) == campaign_inventory_sig(&camps1);
             if same_release_population(&pop0, &pop1)
                 && release_tags_sig(&rel0) == release_tags_sig(&releases)
                 && camps_stable
@@ -833,24 +838,25 @@ impl AdminClient {
                     let m = "failed to synchronize campaign twins: pre-campaign baseline could not be confirmed against current release inventory";
                     return Err(CliError::Argument(m.into()));
                 }
-                let concurrent = camps1.iter().flatten().find(|c| {
+                let concurrent = camps1.iter().find(|c| {
                     let out_src = !srcs.contains(&c.from_environment_ref)
                         && (!c.phase.is_finished() || c.items.total() > 0);
                     let aborted_in_flight =
                         c.phase == CampaignPhase::Aborted && c.items.in_flight > 0;
-                    let other_unfinished =
-                        save_twins && !c.phase.is_finished() && !cur.campaign_ids.contains(&c.id);
+                    let other_campaign = save_twins
+                        && !cur.campaign_ids.contains(&c.id)
+                        && (!c.phase.is_finished() || c.items.total() > 0);
                     c.to_environment_ref == target
-                        && (out_src || aborted_in_flight || other_unfinished)
+                        && (out_src || aborted_in_flight || other_campaign)
                 });
-                let concurrent_err = concurrent.map(|c| {
-                    format!(
+                if let Some(c) = concurrent {
+                    return Err(CliError::Argument(format!(
                         "failed to synchronize campaign twins: concurrent template campaign {} (from {}, phase={}) overlapped target {target}",
                         c.id, c.from_environment_ref, c.phase
-                    )
-                });
+                    )));
+                }
                 if !save_twins {
-                    return concurrent_err.map_or(Ok(()), |m| Err(CliError::Argument(m)));
+                    return Ok(());
                 }
                 let (twins, t_pools) = discover_twins(&releases, &pools, &cur, true);
                 let s = dl.secs();
@@ -864,9 +870,6 @@ impl AdminClient {
                     let p_ch = extend_unique(&mut state.created_warm_pool_ids, t_pools);
                     r_ch || p_ch
                 })?;
-                if let Some(m) = concurrent_err {
-                    return Err(CliError::Argument(m));
-                }
                 if dl.expired() {
                     let p = store.path().display();
                     let m = format!(
