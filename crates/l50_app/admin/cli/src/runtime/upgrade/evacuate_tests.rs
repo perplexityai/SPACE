@@ -195,6 +195,7 @@ fn evac_router(state: SharedMock) -> Router {
                 }
                 "drain" => {
                     let parsed: Value = serde_json::from_slice(&body).unwrap();
+                    g.drain_calls.push((id.to_string(), parsed.clone()));
                     let existing_eng = g.nodes.iter().find(|n| n.id == id).and_then(|n| n.drain_engine);
                     let is_v2 = parsed.get("engine") == Some(&json!("v2")) || existing_eng == Some("v2");
                     if g.v2_only && !is_v2 {
@@ -209,7 +210,6 @@ fn evac_router(state: SharedMock) -> Router {
                     }
                     let eng = is_v2.then_some("v2");
                     let mode = parsed.get("mode").and_then(Value::as_str).unwrap_or("forced");
-                    g.drain_calls.push((id.to_string(), parsed.clone()));
                     if let Some(n) = g.nodes.iter_mut().find(|n| n.id == id) {
                         n.drain_phase = Some("draining");
                         n.drain_mode = Some(if mode == "gentle" { "gentle" } else { "forced" });
@@ -337,6 +337,38 @@ async fn evacuate_dry_run_gate_v2_fallback_and_cordon_intent() {
                 .iter()
                 .any(|n| n["node_id"] == WORKER_D && n["outcome"] == "cordoned_fallback")
         );
+
+        // Escalating an existing gentle v1 drain that receives `drain_v1_refused_while_v2_enabled`
+        // must not retry with `engine=v2`.
+        {
+            let mut g = mock.lock().await;
+            (
+                g.v2_only,
+                g.fail_d_drain_409,
+                g.nodes[0].drain_phase,
+                g.nodes[0].drain_engine,
+                g.nodes[0].drain_mode,
+                g.nodes[0].cordoned,
+            ) = (
+                true,
+                false,
+                Some("draining"),
+                None,
+                Some("gentle"),
+                Some(true),
+            );
+            g.drain_calls.clear();
+        }
+        let (esc_refused, _) = run_gate_raw(&c, &ev(&format!("--node {WORKER_A}"))).await;
+        assert_eq!(esc_refused["evacuated"], false);
+        assert_eq!(esc_refused["nodes"][0]["outcome"], "failed");
+        {
+            let g = mock.lock().await;
+            assert_eq!(g.drain_calls.len(), 1, "calls={:?}", g.drain_calls);
+            assert_eq!(g.drain_calls[0].0, WORKER_A);
+            assert_eq!(g.drain_calls[0].1["mode"], "forced");
+            assert_ne!(g.drain_calls[0].1.get("engine"), Some(&json!("v2")));
+        }
 
         // `:drain` echoing `terminate_decrement_capacity=false` fails `--no-replace-after-terminate`.
         {
