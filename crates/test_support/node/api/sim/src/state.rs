@@ -146,6 +146,8 @@ pub struct SimState {
     failing_wakes: Arc<Mutex<HashSet<String>>>,
     wakes: Arc<Mutex<HashMap<String, Vec<Option<WakeTransition>>>>>,
     refused_artifact_backups: Arc<Mutex<HashMap<String, tonic::Code>>>,
+    pub(crate) promotions:
+        Arc<Mutex<HashMap<String, pplx_space_sbx_mgr_client::proto::PromoteSuspendUpload>>>,
     refused_resource_updates: Arc<Mutex<HashMap<String, tonic::Code>>>,
     refused_create: Arc<Mutex<Option<tonic::Code>>>,
     snapshot_dir: PathBuf,
@@ -194,6 +196,7 @@ impl SimState {
             failing_wakes: Default::default(),
             wakes: Default::default(),
             refused_artifact_backups: Default::default(),
+            promotions: Default::default(),
             refused_resource_updates: Default::default(),
             refused_create: Default::default(),
             snapshot_dir,
@@ -365,6 +368,14 @@ impl SimState {
             .get(sandbox_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Take the last scheduling hint received for this sandbox, if any.
+    pub async fn take_suspend_promotion(
+        &self,
+        sandbox_id: &str,
+    ) -> Option<pplx_space_sbx_mgr_client::proto::PromoteSuspendUpload> {
+        self.promotions.lock().await.remove(sandbox_id)
     }
 
     /// Refuse the next artifact backup enqueue for `sandbox_id` with `code`,

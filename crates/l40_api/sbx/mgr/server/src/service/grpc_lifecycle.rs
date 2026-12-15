@@ -40,6 +40,7 @@ mod auto_lifecycle_policy;
 mod backup_submission;
 mod kill;
 mod pause_resume;
+mod promote_upload;
 mod sandbox_network_policy;
 mod suspend;
 mod suspend_snapshot;

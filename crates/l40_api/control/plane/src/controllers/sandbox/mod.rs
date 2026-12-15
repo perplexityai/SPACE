@@ -864,6 +864,7 @@ mod ports;
 mod queries;
 mod responses;
 pub mod spaced;
+mod upload_priority;
 pub(crate) use ingress::ingress_activation;
 pub(crate) use lifecycle::reconnect::record_reconnect_attempt;
 mod wake_completion;

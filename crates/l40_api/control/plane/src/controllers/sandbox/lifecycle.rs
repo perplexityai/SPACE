@@ -1096,6 +1096,9 @@ impl super::lifecycle_controller::LifecycleController {
                 "rejecting sandbox DELETE pre-flight: \
                  suspend-snapshot upload in flight"
             );
+            if idle_guard.is_none() {
+                self.promote_before_delete(db, id).await;
+            }
             return Err(in_flight_suspend_upload_conflict(
                 crate::controllers::SnapshotUploadCheck::Preflight,
                 idle_for,
@@ -1150,6 +1153,9 @@ impl super::lifecycle_controller::LifecycleController {
                 // pre-flight and the finalize). The runtime is gone,
                 // but the user can retry DELETE after the upload finalizes.
                 FinalizeSandboxDbDeleteError::InFlightSuspendUpload { idle_for } => {
+                    if !guarded {
+                        self.promote_before_delete(db, id).await;
+                    }
                     tracing::info!(
                         sandbox_id = %id,
                         "rejecting sandbox DELETE at locked check: \

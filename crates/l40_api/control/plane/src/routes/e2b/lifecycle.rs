@@ -21,6 +21,11 @@ use crate::public_operations::{
 use crate::public_sandbox_operations::SandboxLifecycleOperationPayload;
 
 const CONNECT_UNREACHABLE_TOUCH_RETRY_ATTEMPTS: usize = 2;
+mod suspend_fence;
+#[cfg(all(test, feature = "kubernetes"))]
+pub(super) use suspend_fence::FENCE_ENTERED;
+use suspend_fence::fenced_connect;
+
 const CONNECT_UNREACHABLE_TOUCH_RETRY_DELAY: std::time::Duration =
     std::time::Duration::from_millis(50);
 const CONNECT_V2_DEFAULT_TIMEOUT_SECS: u32 = 300;
@@ -938,6 +943,21 @@ pub(super) async fn connect_sandbox_inner(
     if let Some(err) = teardown_lifecycle_connect_error(&sandbox) {
         return Err(err);
     }
+    let (sandbox, native) = if matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
+        || should_wake_on_connect(&sandbox, &native)
+    {
+        fenced_connect(
+            &state,
+            &scope,
+            sandbox,
+            native,
+            reconnect_identity,
+            reconnect_started_at,
+        )
+        .await?
+    } else {
+        (sandbox, native)
+    };
     // Renewed only once the lifecycle checks pass, so a renewal error cannot
     // preempt their answer and a refused sandbox gets no newer grant.
     // Warn-and-continue, unlike refresh: renewal on connect is opportunistic
@@ -1036,6 +1056,15 @@ pub(super) async fn connect_sandbox_inner(
             };
             match connect_touch_recovery(touch_outcome, &sandbox, &native, retries_remaining) {
                 ConnectTouchRecovery::Wake => {
+                    let (sandbox, _) = fenced_connect(
+                        &state,
+                        &scope,
+                        sandbox,
+                        native,
+                        reconnect_identity,
+                        reconnect_started_at,
+                    )
+                    .await?;
                     wake_attempted = true;
                     wake_trace.wake_required();
                     if let Err(err) =

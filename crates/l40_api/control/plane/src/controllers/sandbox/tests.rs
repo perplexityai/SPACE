@@ -1623,6 +1623,44 @@ mod response_tests {
     use pplx_space_node_model::NodeManagedBy;
     use pplx_space_sandbox_model::SandboxId;
 
+    #[test]
+    fn legacy_worker_proves_pinned_rollback_or_same_generation_resume() {
+        use crate::controllers::sandbox::upload_priority::resident;
+        use pplx_space_sbx_mgr_client::proto::{
+            ArtifactKind, ArtifactOrigin, SandboxInfo, SandboxLifecycleState,
+        };
+        use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
+        let mut sandbox = sandbox_with_network_policy(None, 1, None, None);
+        sandbox.active_node_id = Some(pplx_space_accounts::NodeId::new());
+        sandbox.active_execution_generation = Some(7);
+        let artifact = LocalArtifactId::new();
+        let upload = pplx_space_snapshot_store::upload::SuspendUpload {
+            id: SnapshotId::new(),
+            local_artifact_id: Some(artifact),
+            source_node_id: sandbox.active_node_id,
+        };
+        let mut info = SandboxInfo {
+            sandbox_id: sandbox.id.to_string(),
+            runtime_alive: true,
+            execution_generation: Some(7),
+            lifecycle: Some(SandboxLifecycleState::Paused as i32),
+            current_local_artifact_id: Some(artifact.to_string()),
+            current_local_artifact_kind: Some(ArtifactKind::Full as i32),
+            current_local_artifact_origin: Some(ArtifactOrigin::Suspend as i32),
+            ..Default::default()
+        };
+        assert!(resident(&info, &sandbox, upload));
+        info.current_local_artifact_id = None;
+        assert!(!resident(&info, &sandbox, upload));
+        info.lifecycle = Some(SandboxLifecycleState::Started as i32);
+        assert!(resident(&info, &sandbox, upload));
+        info.execution_generation = Some(6);
+        assert!(!resident(&info, &sandbox, upload));
+        info.execution_generation = Some(7);
+        info.runtime_alive = false;
+        assert!(!resident(&info, &sandbox, upload));
+    }
+
     fn sandbox_with_network_policy(
         override_policy: Option<NetworkPolicyV1>,
         override_generation: i64,

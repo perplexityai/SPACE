@@ -694,9 +694,14 @@ impl SandboxManagerService {
             .await
             {
                 Ok(submitted) => {
-                    match crate::snapshot_upload_jobs::persist_submitted_transfer_ids(
-                        &self.db, job_id, &submitted,
-                    ) {
+                    match crate::snapshot_upload_jobs::priority::record_transfers(
+                        &self.db,
+                        job_id,
+                        &submitted,
+                        &self.volume_manager_socket_path,
+                    )
+                    .await
+                    {
                         Ok(()) => Ok(submitted),
                         Err(error) => {
                             // The durable worker may have persisted the same

@@ -308,6 +308,40 @@ impl VolumeManager for VolumeManagerService {
         self.submit_object_copy(request, "submit_copy_object", crate::executor::copy::KIND)
     }
 
+    async fn promote_push(
+        &self,
+        request: Request<GetTransferJobRequest>,
+    ) -> Result<Response<GetTransferJobResponse>, Status> {
+        let peer = self.peer_authorizer.authorize_request(
+            &request,
+            "promote_push",
+            SANDBOX_MANAGER_PEERS,
+        )?;
+        let id = parse_job_id(&request.into_inner().job_id)?;
+        let _admission = self.transfer_admission.enter()?;
+        let job = self
+            .worker
+            .get_job(&id)?
+            .ok_or_else(|| Status::not_found("transfer job not found"))?;
+        self.authorize_job(&peer, &job, "promote_push")?;
+        if !matches!(
+            job.kind.as_str(),
+            super::PUSH_KIND | crate::btrfs_push::KIND
+        ) {
+            return Err(Status::failed_precondition("expected a snapshot push"));
+        }
+        self.worker.promote_pending_job(
+            &job.kind,
+            &id,
+            pplx_space_volmgr_store::jobs::JobPriority::new(
+                pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
+            ),
+        )?;
+        Ok(Response::new(GetTransferJobResponse {
+            job: Some(job_to_proto(job)?),
+        }))
+    }
+
     async fn get_transfer_job(
         &self,
         request: Request<GetTransferJobRequest>,

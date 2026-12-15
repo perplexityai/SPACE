@@ -885,10 +885,25 @@ impl WorkerApi for SimWorkerApiService {
             ));
         }
         let local_artifact_id = match request.source {
+            Some(sbx::enqueue_artifact_backup_request::Source::PromoteSuspendUpload(hint)) => {
+                let response = sbx::EnqueueArtifactBackupResponse {
+                    resident_paused: false,
+                    local_artifact_id: hint.local_artifact_id.clone(),
+                    artifact_kind: sbx::ArtifactKind::Full as i32,
+                    backup_attempt_id: hint.backup_attempt_id.clone(),
+                };
+                self.state
+                    .promotions
+                    .lock()
+                    .await
+                    .insert(request.sandbox_id, hint);
+                return Ok(Response::new(response));
+            }
             Some(sbx::enqueue_artifact_backup_request::Source::LocalArtifactId(value)) => value,
             _ => LocalArtifactId::new().to_string(),
         };
         Ok(Response::new(sbx::EnqueueArtifactBackupResponse {
+            resident_paused: false,
             local_artifact_id,
             artifact_kind: request.expected_artifact_kind,
             backup_attempt_id: BackupAttemptId::new().to_string(),

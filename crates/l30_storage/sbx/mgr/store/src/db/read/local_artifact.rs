@@ -5,6 +5,21 @@ use pplx_space_snapshot_model::{LocalArtifactId, SnapshotName};
 
 use crate::db::{Connection, LocalArtifactRow, Result};
 
+/// The priority of this exact attempt, not a later upload of its artifact.
+pub fn upload_priority(
+    conn: &Connection,
+    id: &pplx_space_accounts::JobId,
+) -> Result<crate::db::jobs::JobPriority> {
+    Ok(crate::db::jobs::JobPriority::new(conn.query_row(
+        "SELECT priority FROM jobs WHERE job_id = ?1 AND kind = ?2",
+        rusqlite::params![
+            id,
+            crate::db::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND
+        ],
+        |row| row.get(0),
+    )?))
+}
+
 /// How [`local_artifact`] finds its row.
 #[derive(Clone, Copy, Debug)]
 pub enum LocalArtifactKey<'a> {

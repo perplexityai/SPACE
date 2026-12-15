@@ -385,6 +385,50 @@ async fn closing_admission_rejects_mutations() {
 }
 
 #[tokio::test]
+async fn promote_push_raises_only_existing_pending_pushes() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = test_service(&temp).await;
+    let worker = service.worker();
+    worker.stop_starting_jobs();
+    for kind in [PUSH_KIND, crate::btrfs_push::KIND, PULL_KIND] {
+        let id = worker
+            .submit_with_priority_and_duplicate_policy(
+                kind,
+                "{}",
+                Some("sandbox:019d84bd-280d-7331-99c6-b63377f3a3a2"),
+                Some(kind),
+                JobPriority::default(),
+                pplx_space_volmgr_store::jobs::DuplicatePolicy::ReuseExistingOrCompleted,
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let result = VolumeManager::promote_push(
+                &service,
+                service_request(
+                    GetTransferJobRequest {
+                        job_id: id.to_string(),
+                    },
+                    users::SPACE_SBXMGR,
+                ),
+            )
+            .await;
+            let job = worker.get_job(&id).unwrap().unwrap();
+            assert_eq!(job.status, "pending");
+            if kind == PULL_KIND {
+                assert_eq!(result.unwrap_err().code(), tonic::Code::FailedPrecondition);
+                assert_eq!(job.priority.get(), 0);
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    job.priority.get(),
+                    pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn handing_off_persists_queued_submissions_for_the_successor() {
     let temp = tempfile::tempdir().expect("tempdir");
     let service = test_service(&temp).await;

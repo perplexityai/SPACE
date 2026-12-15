@@ -1286,13 +1286,17 @@ message CurrentInstanceSource {}
 
 message EnqueueArtifactBackupRequest {
   string sandbox_id = 1;
-  // Required. ARTIFACT_KIND_UNSPECIFIED is invalid; callers must pass
-  // ARTIFACT_KIND_DISK or ARTIFACT_KIND_FULL.
+  // Required for backup creation. Promotion uses UNSPECIFIED so that
+  // receivers predating the promotion source reject it without side effects.
   ArtifactKind expected_artifact_kind = 2;
   oneof source {
     CurrentInstanceSource current_instance = 3;
     string snapshot_name = 4;
     string local_artifact_id = 5;
+    // Promotion never creates a backup. Send expected_artifact_kind =
+    // UNSPECIFIED so older receivers reject a stripped unknown source
+    // rather than interpreting it as a current-instance backup.
+    PromoteSuspendUpload promote_suspend_upload = 6;
   }
 }
 
@@ -1300,6 +1304,9 @@ message EnqueueArtifactBackupResponse {
   string local_artifact_id = 1;
   ArtifactKind artifact_kind = 2;
   string backup_attempt_id = 3;
+  // Promotion only: this capture's suspend rolled back to a paused live
+  // VM. The normal fenced Wake can resume it without restoring a backup.
+  bool resident_paused = 4;
 }
 
 message EvictClusterDeletedSandboxRequest {
@@ -2318,4 +2325,9 @@ message GetExecutionCapabilitiesResponse {
 message EnvironmentCreateInput {
   string reference = 1;
   string template = 2;
+}
+
+message PromoteSuspendUpload {
+  string local_artifact_id = 1;
+  string backup_attempt_id = 2;
 }
