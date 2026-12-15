@@ -1,6 +1,7 @@
 //! The network-policy facet: inbound refresh and apply, and outbound publish.
 
 use super::*;
+use std::sync::{LazyLock, Mutex};
 
 #[derive(Debug, Default)]
 pub(super) struct LocalSandboxNetworkPolicies {
@@ -94,15 +95,19 @@ pub(super) async fn refresh_network_policy(
     progress: crate::FacetProgress,
     sandbox_listing: &InboundSandboxListing,
 ) -> Result<ReconcileStats, String> {
+    let full_pass = matches!(scope, FacetScope::Full);
     let (templates, sandbox_ids) = resolve_network_policy_scope(scope, sandbox_listing).await?;
     let mut stats = ReconcileStats {
         templates_seen: templates.len() as u64,
         sandboxes_seen: sandbox_ids.len() as u64,
         ..ReconcileStats::default()
     };
+    let mut seen = BTreeSet::new();
     if templates.is_empty() && sandbox_ids.is_empty() {
+        finish_forward_rules_pass(full_pass.then_some(&seen));
         return Ok(stats);
     }
+    let mut readers = ForwardRuleReaders::new(manager_accepts_forward_rules);
 
     let requests = network_policy_state_requests(
         node_id,
@@ -120,25 +125,203 @@ pub(super) async fn refresh_network_policy(
             .await
             .map_err(|error| format!("cluster network policy refresh failed: {error}"))?
             .into_inner();
-        apply_network_policy_state(response, &mut stats).await?;
+        apply_network_policy_state(response, &mut stats, node_id, &mut readers, &mut seen).await?;
         // Each fetched-and-applied batch is forward progress; the facet
         // watchdog budgets time-per-batch, not time-per-run, so large nodes
         // don't hit a fixed whole-run deadline.
         progress.touch();
     }
+    finish_forward_rules_pass(full_pass.then_some(&seen));
     Ok(stats)
 }
 
-pub(super) async fn apply_network_policy_state(
+/// A Manager node-controller hands network policies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Manager {
+    Sandbox,
+    Template,
+}
+
+/// Whether each Manager takes policies with egress forward rules, asked at
+/// most once per pass and only when an item has them.
+pub(super) struct ForwardRuleReaders<P> {
+    ask: P,
+    sandbox_manager: Option<bool>,
+    template_manager: Option<bool>,
+}
+
+impl<P, Fut> ForwardRuleReaders<P>
+where
+    P: FnMut(Manager) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    pub(super) fn new(ask: P) -> Self {
+        Self {
+            ask,
+            sandbox_manager: None,
+            template_manager: None,
+        }
+    }
+
+    pub(super) async fn accepts(&mut self, manager: Manager) -> bool {
+        let known = match manager {
+            Manager::Sandbox => self.sandbox_manager,
+            Manager::Template => self.template_manager,
+        };
+        if let Some(accepts) = known {
+            return accepts;
+        }
+        let accepts = (self.ask)(manager).await;
+        match manager {
+            Manager::Sandbox => self.sandbox_manager = Some(accepts),
+            Manager::Template => self.template_manager = Some(accepts),
+        }
+        accepts
+    }
+}
+
+/// How long a Manager may take to say whether it takes forward rules.
+const FORWARD_RULES_CAPABILITY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether `manager` advertises taking policies with egress forward rules on
+/// its health service. No answer reads as no: the item waits for a later
+/// pass.
+pub(super) async fn manager_accepts_forward_rules(manager: Manager) -> bool {
+    use tonic_health::pb::health_check_response::ServingStatus;
+    let (name, socket, service) = match manager {
+        Manager::Sandbox => (
+            "sandbox-manager",
+            pplx_space_sbx_mgr_client::SOCKET_PATH,
+            pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_HEALTH_SERVICE,
+        ),
+        Manager::Template => (
+            "template-manager",
+            pplx_space_template_mgr_client::SOCKET_PATH,
+            pplx_space_template_mgr_client::EGRESS_FORWARD_RULES_HEALTH_SERVICE,
+        ),
+    };
+    tokio::time::timeout(FORWARD_RULES_CAPABILITY_TIMEOUT, async {
+        let channel = pplx_space_common_grpc::connect_uds_channel_with_retry(
+            name,
+            std::path::Path::new(socket),
+            pplx_space_common_grpc::DEFAULT_GRPC_CONNECT_RETRY_POLICY,
+        )
+        .await
+        .ok()?;
+        let response = tonic_health::pb::health_client::HealthClient::new(
+            pplx_space_common_grpc::trace_grpc_client_transport(channel),
+        )
+        .check(tonic_health::pb::HealthCheckRequest {
+            service: service.to_owned(),
+        })
+        .await
+        .ok()?;
+        Some(response.into_inner().status == ServingStatus::Serving as i32)
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+/// Network-policy items held back because their Manager can't take their
+/// egress forward rules.
+#[derive(Default)]
+pub(super) struct HeldForwardRules {
+    held: BTreeSet<String>,
+}
+
+impl HeldForwardRules {
+    /// Record whether `item` is held now; true when it just became held.
+    pub(super) fn record(&mut self, item: &str, held: bool) -> bool {
+        if held {
+            self.held.insert(item.to_owned())
+        } else {
+            self.held.remove(item);
+            false
+        }
+    }
+
+    /// After a full pass, forget the items it no longer saw.
+    pub(super) fn retain_seen(&mut self, seen: &BTreeSet<String>) {
+        self.held.retain(|item| seen.contains(item));
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.held.len()
+    }
+}
+
+static HELD_FORWARD_RULES: LazyLock<Mutex<HeldForwardRules>> = LazyLock::new(Mutex::default);
+
+/// Record whether `item` is held for its forward rules, logging when it
+/// becomes held.
+fn note_forward_rules(item: &str, held: bool, node_id: &str, generation: u64, reason: &str) {
+    let newly_held = HELD_FORWARD_RULES
+        .lock()
+        .is_ok_and(|mut tracker| tracker.record(item, held));
+    if newly_held {
+        tracing::warn!(
+            node_id,
+            item,
+            generation,
+            reason,
+            "holding a network policy with egress forward rules this node can't take; a later pass retries"
+        );
+    }
+}
+
+/// Publish how many items are held, after forgetting those a full pass
+/// (`seen` is its items) no longer saw.
+fn finish_forward_rules_pass(seen: Option<&BTreeSet<String>>) {
+    let held = HELD_FORWARD_RULES.lock().map_or(0, |mut tracker| {
+        if let Some(seen) = seen {
+            tracker.retain_seen(seen);
+        }
+        tracker.len()
+    });
+    crate::metrics::reconcile::forward_rules_held(held);
+}
+
+pub(super) async fn apply_network_policy_state<P, Fut>(
     response: GetNodeNetworkPolicyStateResponse,
     stats: &mut ReconcileStats,
-) -> Result<(), String> {
+    node_id: &str,
+    readers: &mut ForwardRuleReaders<P>,
+    seen: &mut BTreeSet<String>,
+) -> Result<(), String>
+where
+    P: FnMut(Manager) -> Fut,
+    Fut: Future<Output = bool>,
+{
     for template in response.templates {
         let Some(policy) = template.policy else {
             continue;
         };
+        let item = format!("template:{}", template.template);
+        seen.insert(item.clone());
+        // An item a Manager can't take is held, never an error: an error
+        // would stop the rest of this node's pass.
+        if !policy.egress_forward_rules.is_empty() && !readers.accepts(Manager::Template).await {
+            note_forward_rules(
+                &item,
+                true,
+                node_id,
+                template.generation,
+                "template-manager doesn't take forward rules",
+            );
+            continue;
+        }
         match apply_template_policy(&template.template, policy, template.generation, false).await {
             Ok(decision) => {
+                let unsupported = decision == NetworkPolicyApplyDecision::Unsupported;
+                note_forward_rules(
+                    &item,
+                    unsupported,
+                    node_id,
+                    template.generation,
+                    "template-manager answered unsupported",
+                );
                 if apply_decision_counts_as_applied(decision) {
                     stats.templates_applied = stats.templates_applied.saturating_add(1);
                 }
@@ -156,9 +339,27 @@ pub(super) async fn apply_network_policy_state(
     for sandbox in sandboxes {
         let sandbox_id =
             parse_sandbox_id(&sandbox.sandbox_id).map_err(|error| error.to_string())?;
+        let item = format!("sandbox:{}", sandbox.sandbox_id);
+        seen.insert(item.clone());
         if sandbox_policy_reconcile_action(&sandbox, &sandbox_id, &local_sandbox_policies)
             == SandboxPolicyReconcileAction::Skip
         {
+            note_forward_rules(&item, false, node_id, sandbox.generation, "");
+            continue;
+        }
+        if sandbox
+            .policy
+            .as_ref()
+            .is_some_and(|policy| !policy.egress_forward_rules.is_empty())
+            && !readers.accepts(Manager::Sandbox).await
+        {
+            note_forward_rules(
+                &item,
+                true,
+                node_id,
+                sandbox.generation,
+                "sandbox-manager doesn't advertise enforcing forward rules",
+            );
             continue;
         }
         let source = NetworkPolicySource::try_from(sandbox.source)
@@ -179,6 +380,13 @@ pub(super) async fn apply_network_policy_state(
         .await
         {
             Ok(decision) => {
+                note_forward_rules(
+                    &item,
+                    decision == NetworkPolicyApplyDecision::Unsupported,
+                    node_id,
+                    sandbox.generation,
+                    "sandbox-manager answered unsupported",
+                );
                 if apply_decision_counts_as_applied(decision) {
                     stats.sandboxes_applied = stats.sandboxes_applied.saturating_add(1);
                 }

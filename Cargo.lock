@@ -7594,6 +7594,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tonic",
+ "tonic-health",
  "tower",
  "tracing",
 ]

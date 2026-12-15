@@ -1931,3 +1931,51 @@ fn unsupported_apply_decision_is_not_applied() {
     assert_eq!(decision, NetworkPolicyApplyDecision::Unsupported);
     assert!(!network_policy::apply_decision_counts_as_applied(decision));
 }
+
+/// A pass asks each Manager whether it takes forward rules at most once, and
+/// only when an item needs to know.
+#[tokio::test]
+async fn forward_rule_readers_ask_each_manager_once_per_pass() {
+    use network_policy::{ForwardRuleReaders, Manager};
+    let asked = std::sync::Mutex::new(Vec::new());
+    let mut readers = ForwardRuleReaders::new(|manager| {
+        asked.lock().unwrap().push(manager);
+        std::future::ready(manager == Manager::Sandbox)
+    });
+    assert!(asked.lock().unwrap().is_empty(), "nothing asked up front");
+    assert!(readers.accepts(Manager::Sandbox).await);
+    assert!(readers.accepts(Manager::Sandbox).await);
+    assert!(!readers.accepts(Manager::Template).await);
+    assert!(!readers.accepts(Manager::Template).await);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [Manager::Sandbox, Manager::Template]
+    );
+}
+
+/// A held item is reported once when it becomes held, released when it is
+/// delivered, and forgotten by a full pass that no longer sees it.
+#[test]
+fn held_forward_rule_items_report_once_and_clear() {
+    use network_policy::HeldForwardRules;
+    let mut held = HeldForwardRules::default();
+    assert!(held.record("sandbox:a", true), "newly held");
+    assert!(!held.record("sandbox:a", true), "still held");
+    assert!(held.record("template:t", true));
+    assert_eq!(held.len(), 2);
+
+    assert!(!held.record("sandbox:a", false), "delivered");
+    assert_eq!(held.len(), 1);
+    assert!(held.record("sandbox:a", true), "held again after delivery");
+
+    held.retain_seen(&BTreeSet::from(["sandbox:a".to_owned()]));
+    assert_eq!(
+        held.len(),
+        1,
+        "a full pass forgets the template it no longer saw"
+    );
+    assert!(
+        held.record("template:t", true),
+        "so it would be reported again"
+    );
+}
