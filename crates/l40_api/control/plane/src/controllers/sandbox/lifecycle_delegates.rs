@@ -117,8 +117,10 @@ impl SandboxController {
                         "resident keepalive failed",
                     )),
                 }),
-            Some(SandboxLifecycleState::Paused) => run(SandboxAction::Resume).await.map(drop),
-            _ => return run(SandboxAction::Wake).await.map(drop),
+            Some(SandboxLifecycleState::Paused) => {
+                Box::pin(run(SandboxAction::Resume)).await.map(drop)
+            }
+            _ => return Box::pin(run(SandboxAction::Wake)).await.map(drop),
         };
         let (outcome, phase, reason) = if result.is_err() {
             (Outcome::WakeFailed, Phase::Api, Reason::Unavailable)

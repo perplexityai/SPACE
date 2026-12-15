@@ -1097,7 +1097,7 @@ impl super::lifecycle_controller::LifecycleController {
                  suspend-snapshot upload in flight"
             );
             if idle_guard.is_none() {
-                self.promote_before_delete(db, id).await;
+                Box::pin(self.promote_before_delete(db, id)).await;
             }
             return Err(in_flight_suspend_upload_conflict(
                 crate::controllers::SnapshotUploadCheck::Preflight,
@@ -1154,7 +1154,7 @@ impl super::lifecycle_controller::LifecycleController {
                 // but the user can retry DELETE after the upload finalizes.
                 FinalizeSandboxDbDeleteError::InFlightSuspendUpload { idle_for } => {
                     if !guarded {
-                        self.promote_before_delete(db, id).await;
+                        Box::pin(self.promote_before_delete(db, id)).await;
                     }
                     tracing::info!(
                         sandbox_id = %id,
@@ -1229,15 +1229,9 @@ impl super::lifecycle_controller::LifecycleController {
                 .untracked_action(id, metric_identity, action, activation, activating_client)
                 .await;
         };
-        self.tracked_action(
-            db,
-            sandbox,
-            metric_identity,
-            action,
-            (activation, activating_client),
-            None,
-        )
-        .await
+        let options = (activation, activating_client);
+        let action = self.tracked_action(db, sandbox, metric_identity, action, options, None);
+        Box::pin(action).await
     }
 
     pub(super) async fn tracked_action(
