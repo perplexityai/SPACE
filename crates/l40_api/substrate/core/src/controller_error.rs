@@ -505,6 +505,13 @@ pub trait DbErrorLike: fmt::Display {
     /// `55P03`: a lock wait exceeded `lock_timeout`, or a `NOWAIT` acquisition
     /// found the lock held.
     fn is_lock_not_available(&self) -> bool;
+
+    /// `57014`: a `statement_timeout` cancellation or a client-issued cancel.
+    /// Only [`db_lock_wait_error`] reads it. An error that never comes from a
+    /// statement keeps the default.
+    fn is_query_canceled(&self) -> bool {
+        false
+    }
 }
 
 impl DbErrorLike for pplx_space_postgres_pool::DbError {
@@ -514,6 +521,10 @@ impl DbErrorLike for pplx_space_postgres_pool::DbError {
 
     fn is_lock_not_available(&self) -> bool {
         self.kind() == pplx_space_postgres_pool::DbErrorKind::LockNotAvailable
+    }
+
+    fn is_query_canceled(&self) -> bool {
+        self.kind() == pplx_space_postgres_pool::DbErrorKind::QueryCanceled
     }
 }
 
@@ -636,6 +647,30 @@ pub fn db_contention_error(message: &str, error: &impl DbErrorLike) -> Controlle
     // {node_id}` (`substrate::kubernetes::adapter` and `substrate::direct`).
     // The rendering is identical.
     ControllerError::internal(format!("{message}: {error}"))
+}
+
+/// [`db_contention_error`] for a statement whose only slow path is a lock wait:
+/// a primary-key `SELECT ... FOR UPDATE`, or a keyed upsert of a row that
+/// concurrent requests for the same sandbox also write.
+///
+/// Where the role-level `lock_timeout` is off, such a statement that waits
+/// behind a concurrent transaction ends in `57014` when `statement_timeout`
+/// expires, not `55P03`. For these statements that is the same lost race, so
+/// it gets the same retryable answer. [`db_contention_error`] leaves `57014`
+/// out on purpose, because a statement that is slow for its own work will be
+/// slow again. Use this only where the statement does no work worth waiting
+/// for.
+pub fn db_lock_wait_error(message: &str, error: &impl DbErrorLike) -> ControllerError {
+    if error.is_query_canceled() {
+        tracing::warn!(
+            target: "pplx_space_api::controllers",
+            %error,
+            message,
+            "database lock wait reached the statement timeout; retryable"
+        );
+        return ControllerError::lock_contention();
+    }
+    db_contention_error(message, error)
 }
 
 /// The release a create of `template`'s build at `content_hash` runs, where

@@ -5,7 +5,7 @@ use crate::controllers::auto_lifecycle::validate_v1_policy;
 use crate::controllers::substrate::{
     RuntimeCall, RuntimeClient, RuntimeRpcError, SubstrateAdapter, SubstrateError,
 };
-use crate::controllers::{ControllerError, db_contention_error};
+use crate::controllers::{ControllerError, db_contention_error, db_lock_wait_error};
 use crate::models::Sandbox;
 use crate::reconcile_queue::{ReconcileRef, enqueue_sandbox_reconcile_and_trigger_tx};
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
@@ -510,7 +510,7 @@ impl super::lifecycle_controller::LifecycleController {
                 // activation's row lock, READ COMMITTED must see its new claim.
                 let locked = sandbox_store::row_locks::lock_id(&mut tx, sandbox.id)
                     .await
-                    .map_err(|error| db_contention_error("lock timeout intent", &error))?;
+                    .map_err(|error| db_lock_wait_error("lock timeout intent", &error))?;
                 if locked.is_none() {
                     return Err(ControllerError::not_found("sandbox no longer exists"));
                 }
