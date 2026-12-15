@@ -10,9 +10,17 @@ use super::{
     },
     report::{WireCampaign, held_reason, passed_canary_gate, past_canary_reason},
 };
-use crate::admin_client::CliError;
+use crate::{admin_client::CliError, runtime::campaign::ItemCounts};
 
 pub(in super::super) type SourceCampaignMap = BTreeMap<EnvironmentReference, WireCampaign>;
+
+pub(in super::super) fn campaign_inventory_sig(
+    cs: &[WireCampaign],
+) -> Vec<(Uuid, CampaignPhase, u64, ItemCounts)> {
+    cs.iter()
+        .map(|c| (c.id, c.phase, c.generation, c.items))
+        .collect()
+}
 
 pub(in super::super) fn paused_reason(camp: &WireCampaign) -> String {
     let (id, counts, budget, generation) =
@@ -170,6 +178,12 @@ pub(in super::super) fn validate_adopted_campaigns(
                 camp.phase
             )));
         }
+        if camp.phase == CampaignPhase::Aborted && camp.items.in_flight > 0 {
+            return Err(bad(format!(
+                "aborted template campaign still has {} item(s) in flight; wait for active leases to finish before adopting",
+                camp.items.in_flight
+            )));
+        }
         if let Some(unfinished) = camps.iter().find(|other| {
             !other.phase.is_finished()
                 && other.from_environment_ref == camp.from_environment_ref
@@ -189,4 +203,35 @@ pub(in super::super) fn validate_adopted_campaigns(
         ));
     }
     Ok((adopted_srcs, adopted_camps))
+}
+
+pub(in super::super) fn overlapping_target_campaign<'a>(
+    camps: &'a [WireCampaign],
+    target: EnvironmentReference,
+    srcs: &[EnvironmentReference],
+    saved_ids: &[Uuid],
+    attach_src: Option<EnvironmentReference>,
+) -> Option<&'a WireCampaign> {
+    camps.iter().find(|c| {
+        let out_src = !srcs.contains(&c.from_environment_ref)
+            && (!c.phase.is_finished() || c.items.total() > 0);
+        let aborted_in_flight = c.phase == CampaignPhase::Aborted && c.items.in_flight > 0;
+        let other_campaign = !saved_ids.contains(&c.id)
+            && attach_src != Some(c.from_environment_ref)
+            && (!c.phase.is_finished() || c.items.total() > 0);
+        c.to_environment_ref == target && (out_src || aborted_in_flight || other_campaign)
+    })
+}
+
+pub(in super::super) fn overlap_reason(c: &WireCampaign, target: EnvironmentReference) -> String {
+    format!(
+        "failed to synchronize campaign twins: concurrent template campaign {} (from {}, phase={}) overlapped target {target}",
+        c.id, c.from_environment_ref, c.phase
+    )
+}
+
+pub(in super::super) fn resume_ambiguous_reason(id: Uuid, status: u16, body: &str) -> String {
+    format!(
+        "API error (HTTP {status}): {body}; resume of template campaign {id} may have committed; run `runtime campaign list` before retrying"
+    )
 }

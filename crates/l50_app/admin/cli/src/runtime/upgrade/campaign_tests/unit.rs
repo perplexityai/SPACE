@@ -7,8 +7,10 @@ use super::{
         Paged as _, UpgradePolicy, UpgradePopulation, UpgradeState,
         campaign::{
             plan::{
-                attached_preview_refusal, paused_reason, scan_campaigns_for_target,
-                stored_limits_reason, terminal_successor_block, validate_adopted_campaigns,
+                attached_preview_refusal, campaign_inventory_sig, overlap_reason,
+                overlapping_target_campaign, paused_reason, resume_ambiguous_reason,
+                scan_campaigns_for_target, stored_limits_reason, terminal_successor_block,
+                validate_adopted_campaigns,
             },
             report::{
                 CampaignRunReport, CampaignSummaryEntry, WireCampaign, WireCampaignPage,
@@ -428,6 +430,19 @@ fn campaign_planning_adoption_and_preview_refusal_invariants() {
         validate_adopted_campaigns(&[clean.id], &[e0, e2], &camps, &state, &cluster, e1),
         Err(CliError::Argument(msg)) if msg.contains("recovery-only")
     ));
+    let in_scope_ab_inflight: WireCampaign =
+        de(tmpl_camp(P_POST, (E2, E1), "aborted", 1, (0, 2, 0, 0)));
+    assert!(matches!(
+        validate_adopted_campaigns(
+            &[in_scope_ab_inflight.id],
+            &[],
+            std::slice::from_ref(&in_scope_ab_inflight),
+            &state,
+            &cluster,
+            e1,
+        ),
+        Err(CliError::Argument(msg)) if msg.contains("in flight")
+    ));
     let (srcs_imp, camps_imp) =
         validate_adopted_campaigns(&[clean.id], &[], &camps, &state, &cluster, e1).unwrap();
     assert_eq!(srcs_imp, vec![e0]);
@@ -437,4 +452,40 @@ fn campaign_planning_adoption_and_preview_refusal_invariants() {
         validate_adopted_campaigns(&[clean.id], &[e0], &camps, &state, &cluster, e1).unwrap();
     assert_eq!(srcs_exp, vec![e0]);
     assert_eq!(camps_exp[0].id, clean.id);
+
+    assert_eq!(
+        campaign_inventory_sig(std::slice::from_ref(&clean)).len(),
+        1
+    );
+    let e2_unf: WireCampaign = de(tmpl_camp(CAMP_2, (E2, E1), "rolling", 1, (1, 1, 0, 0)));
+    let e2_done: WireCampaign = de(tmpl_camp(CAMP_2, (E2, E1), "completed", 1, (0, 0, 1, 0)));
+    for other in [&e2_unf, &e2_done] {
+        let hit =
+            overlapping_target_campaign(std::slice::from_ref(other), e1, &[e0, e2], &[], Some(e0))
+                .unwrap();
+        assert_eq!(hit.id, other.id);
+        assert!(overlap_reason(hit, e1).contains("concurrent template campaign"));
+        assert!(
+            overlapping_target_campaign(
+                std::slice::from_ref(other),
+                e1,
+                &[e0, e2],
+                &[other.id],
+                Some(e0),
+            )
+            .is_none()
+        );
+    }
+    assert!(
+        overlapping_target_campaign(
+            std::slice::from_ref(&ready_canary),
+            e1,
+            &[e0, e2],
+            &[],
+            Some(e0),
+        )
+        .is_none()
+    );
+    let amb = resume_ambiguous_reason(clean.id, 504, "gateway timeout");
+    assert!(amb.contains(&clean.id.to_string()) && amb.contains("runtime campaign list"));
 }
