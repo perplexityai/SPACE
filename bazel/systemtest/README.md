@@ -43,8 +43,8 @@ and reproducible:
 Configured in [`.bazelrc`](../../.bazelrc):
 
 - `--config=kind-release`: optimized `opt` compilation matching
-  `docker/Dockerfile.rust-build-kind` (`lto=off`, `codegen_units=32`,
-  `pipelined_compilation=True`, `-Copt-level=2`, `-Cstrip=symbols`, and fast
+  `docker/Dockerfile.rust-build-kind` (`lto=off`, `codegen_units=64`,
+  `pipelined_compilation=True`, `-Copt-level=1`, `-Cstrip=symbols`, and fast
   unoptimized exec-configuration build scripts) while skipping redundant
   opt-mode Clippy and `rustfmt` aspects (already enforced by the primary Bazel
   CI job).

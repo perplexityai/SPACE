@@ -62,8 +62,8 @@ build:release --workspace_status_command=bazel/workspace_status.sh
 # passes (already enforced by the primary Bazel CI job).
 build:kind-release --compilation_mode=opt
 build:kind-release --@rules_rust//rust/settings:lto=off
-build:kind-release --@rules_rust//rust/settings:codegen_units=32
-build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=2
+build:kind-release --@rules_rust//rust/settings:codegen_units=64
+build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=1
 build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
 build:kind-release --output_groups=-clippy_checks,-rustfmt_checks
 
