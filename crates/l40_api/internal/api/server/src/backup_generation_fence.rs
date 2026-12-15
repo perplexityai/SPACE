@@ -1,5 +1,10 @@
 //! `BeginArtifactBackup`'s execution-generation fence: the registration of a
 //! capture whose runtime the control plane superseded is refused.
+//!
+//! `GetExecutionCurrency` relies on this fence for unregistered captures of
+//! inactive, replaced executions. Its disposal predicate must stay within
+//! the permanent refusals of every deployed and rollback writer; see
+//! `pplx_space_sandbox_portability::execution_supersession` for deploy order.
 
 use pplx_space_node_api_client::cluster::backup_execution_superseded_status;
 use pplx_space_postgres_pool::Tx;
@@ -63,10 +68,9 @@ pub(crate) async fn refuse_superseded_backup_execution(
             materialized: row.materialized,
         })
         .collect();
-    // A capture refused here stays on its node unless a backed copy of the
-    // sandbox releases it. On a row that still exists, the orphaned-restore-pod
-    // GC reaps only pods this same predicate superseded when it last read the
-    // rows.
+    // Refusal alone never authorizes disposal. On a row that still exists,
+    // the orphaned-restore-pod GC reaps only pods this same predicate
+    // superseded when it last read the rows.
     let superseded = execution_generation_superseded(&executions, generation.get());
     if !superseded {
         return Ok(());

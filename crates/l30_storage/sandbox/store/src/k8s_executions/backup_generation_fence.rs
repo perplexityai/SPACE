@@ -5,6 +5,10 @@
 //! The caller keeps its transaction, the snapshot insert that already holds
 //! the sandbox row's key-share lock, and the supersession decision
 //! (`pplx_space_sandbox_portability::execution_supersession`).
+//!
+//! [`can_discard_capture`] relies on that predicate's inactive, replaced
+//! generation staying refused by all registration writers, including rollback
+//! versions. Change the disposal subset before relaxing the fence, never after.
 
 use pplx_space_accounts::NodeId;
 use pplx_space_k8s_ids::PodUid;
@@ -54,8 +58,9 @@ where
 }
 
 /// A strict, monotone subset of first-registration refusals. Never infer
-/// disposal from a successor: a claim can be abandoned. Inactive executions never
-/// reopen: claims mint above *all* history, retained until sandbox deletion.
+/// disposal from a successor: a claim can be abandoned. Inactive executions
+/// never reopen: claims mint above the maximum, which pruning preserves.
+/// A pruned generation cannot supply the exact replaced row required here.
 /// The route, not the temporary lease for a later operation, names the VM.
 ///
 /// Call in the transaction holding the sandbox FOR UPDATE, in a separate

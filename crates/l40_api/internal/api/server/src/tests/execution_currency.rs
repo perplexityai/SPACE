@@ -187,13 +187,14 @@ async fn only_permanently_superseded_unregistered_captures_can_be_released(
         generation,
     )
     .await?;
+    let unregistered = LocalArtifactId::new();
     let capture = crate::proto::RetiredCapture {
         node_id: super::backup_generation_fence::node_at(pool, source)
             .await?
             .to_string(),
         pod_uid: "pod-a".into(),
         route_activation_id: route.to_string(),
-        local_artifact_id: LocalArtifactId::new().to_string(),
+        local_artifact_id: unregistered.to_string(),
     };
     let ask = |capture, ip| {
         fixture.service.get_execution_currency(request_from_node(
@@ -226,13 +227,28 @@ async fn only_permanently_superseded_unregistered_captures_can_be_released(
         )
         .await?
     );
-    assert_eq!(
-        ask(capture.clone(), source)
-            .await?
-            .into_inner()
-            .discard_unregistered_capture,
-        replaced
-    );
+    // With no successor, a claim, and a materialized successor, every
+    // grant must imply the actual first-registration fence on these rows.
+    let check_retired = async || -> TestResult {
+        let reply = ask(capture.clone(), source).await?.into_inner();
+        assert_eq!(reply.currency(), ExecutionCurrency::Retired);
+        assert_eq!(reply.discard_unregistered_capture, replaced);
+        if reply.discard_unregistered_capture {
+            let refusal = super::backup_generation_fence::begin_teardown_backup_of(
+                &fixture.service,
+                source,
+                id,
+                unregistered,
+                SnapshotId::new(),
+                generation,
+            )
+            .await
+            .expect_err("a disposable capture must never register");
+            super::backup_generation_fence::assert_superseded_refusal(&refusal, generation);
+        }
+        Ok(())
+    };
+    check_retired().await?;
     let mut tx = pool.begin().await?;
     row_locks::lock_lifecycle(&mut *tx, id)
         .await?
@@ -243,23 +259,11 @@ async fn only_permanently_superseded_unregistered_captures_can_be_released(
         .await?
         .ok_or("successor")?;
     tx.commit().await?;
-    assert_eq!(
-        ask(capture.clone(), source)
-            .await?
-            .into_inner()
-            .discard_unregistered_capture,
-        replaced
-    );
+    check_retired().await?;
     assert!(
         materialize::record_pod_metadata(pool, id, next, Some("pod-b"), Some("10.80.0.42")).await?
     );
-    assert_eq!(
-        ask(capture.clone(), source)
-            .await?
-            .into_inner()
-            .discard_unregistered_capture,
-        replaced
-    );
+    check_retired().await?;
     ask(capture.clone(), other)
         .await
         .expect_err("another node cannot claim this execution");

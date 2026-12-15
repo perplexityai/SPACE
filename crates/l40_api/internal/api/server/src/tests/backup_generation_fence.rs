@@ -176,7 +176,7 @@ async fn retire_execution(
     Ok(())
 }
 
-fn assert_superseded_refusal(error: &tonic::Status, generation: i64) {
+pub(super) fn assert_superseded_refusal(error: &tonic::Status, generation: i64) {
     assert_eq!(error.code(), Code::FailedPrecondition, "{error}");
     assert_eq!(
         backup_execution_superseded_generation(error).map(ExecutionGeneration::get),
