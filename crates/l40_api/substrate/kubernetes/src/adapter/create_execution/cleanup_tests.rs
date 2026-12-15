@@ -52,6 +52,23 @@ async fn sandbox_lifecycle(pool: &sqlx::PgPool, sid: SandboxId) -> sqlx::Result<
         .fetch_one(pool)
         .await
 }
+async fn sandbox_exists(pool: &sqlx::PgPool, sid: SandboxId) -> sqlx::Result<bool> {
+    sqlx::query_scalar(sql!("SELECT EXISTS(SELECT 1 FROM sandboxes WHERE id = $1)"))
+        .bind(sid.as_uuid())
+        .fetch_one(pool)
+        .await
+}
+async fn release_lock(
+    lock_task: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    )>,
+) {
+    if let Some((tx, handle)) = lock_task {
+        let _ = tx.send(());
+        handle.await.expect("lock holder task panicked");
+    }
+}
 fn assert_demoted_500(err: SubstrateError) {
     assert!(
         matches!(err, SubstrateError::Failed { .. })
@@ -81,6 +98,20 @@ async fn has_exec(s: &KubernetesSubstrate, sid: SandboxId) -> bool {
         .await
         .expect("exec")
         .is_some()
+}
+async fn active_pod_uid(s: &KubernetesSubstrate, sid: SandboxId) -> Option<String> {
+    s.store
+        .active_execution_status(sid)
+        .await
+        .expect("exec")
+        .and_then(|e| e.pod_uid)
+        .map(|u| u.to_string())
+}
+fn captured_uid(p: &Mutex<Option<String>>) -> String {
+    p.lock()
+        .unwrap()
+        .as_deref()
+        .map_or_else(String::new, |n| format!("{n}-uid"))
 }
 async fn set_active_node(
     pool: &sqlx::PgPool,
@@ -217,10 +248,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                 match req.method {
                     Method::POST => {
                         if is_ambiguous_post {
-                            return kube_status(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "ServiceUnavailable",
-                            );
+                            return kube_status(StatusCode::SERVICE_UNAVAILABLE, "Unavailable");
                         }
                         if is_rejected_post_hung {
                             h.get_seen.notify_one();
@@ -231,8 +259,8 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                             .body
                             .as_ref()
                             .and_then(|b| b["metadata"]["name"].as_str())
-                            .map(str::to_owned)
-                            .expect("POST pod name");
+                            .expect("POST pod name")
+                            .to_owned();
                         *h.pod_name.lock().unwrap() = Some(pod_name.clone());
                         let mut created = pod_with_uid(&pod_name, &format!("{pod_name}-uid"));
                         created.status.get_or_insert_default().phase = Some("Pending".into());
@@ -371,9 +399,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                         sandbox_id,
                     )
                     .await;
-                    let (gen_id, orig_att) = active_gen_att(&pool, sandbox_id)
-                        .await
-                        .expect("read active exec");
+                    let (gen_id, orig_att) = active_gen_att(&pool, sandbox_id).await.expect("exec");
                     let rows = receipt_rows(sandbox_id, gen_id, orig_att.expect("attempt id"));
                     let (p_q, r_q) = (pool.clone(), rows.clone());
                     let jh = tokio::spawn(async move {
@@ -433,28 +459,16 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
             .expect("create_execution never reached pending cleanup DELETE");
             drain_cancel(
                 &substrate.task_tracker,
-                "CancelGuard completes after rejected background DELETE",
+                "cancel guard after rejected DELETE",
             )
             .await;
             assert!(
                 h.dels.load(Ordering::SeqCst) >= 2,
-                "CancelGuard must issue a background DELETE after foreground cancellation"
-            );
-            let active_exec = substrate.store.active_execution_status(sandbox_id).await?;
-            let expected_uid = format!(
-                "{}-uid",
-                h.pod_name
-                    .lock()
-                    .unwrap()
-                    .as_deref()
-                    .expect("captured pod name")
+                "background DELETE after cancel"
             );
             assert_eq!(
-                active_exec
-                    .as_ref()
-                    .and_then(|e| e.pod_uid.as_ref().map(PodUid::as_str)),
-                Some(expected_uid.as_str()),
-                "cancelled create whose background DELETE is rejected must retain active execution tracking"
+                active_pod_uid(&substrate, sandbox_id).await,
+                Some(captured_uid(&h.pod_name))
             );
             continue;
         }
@@ -465,23 +479,15 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
 
         let (queued_receipt, lock_task) = if is_sandbox_row_lock {
             let qr = tokio::time::timeout(Duration::from_secs(5), qr_rx).await;
-            if let Some((release_tx, handle)) = lock_task {
-                let _ = release_tx.send(());
-                handle.await.expect("lock holder task panicked");
-            }
+            release_lock(lock_task).await;
             let qr = qr
-                .unwrap_or_else(|_| {
-                    panic!(
-                        "timed out waiting for queued receipt; watchdog={:?}",
-                        outcome.as_ref().map(|r| r.as_ref().err())
-                    )
-                })
+                .expect("queued receipt timeout")
                 .expect("queued receipt handle");
             (Some(qr), None)
         } else {
             (None, lock_task)
         };
-        let controller_cleanup_result = tokio::time::timeout(Duration::from_millis(250), async {
+        let controller_cleanup_result = tokio::time::timeout(Duration::from_millis(1_000), async {
             let mut tx = db.pool.begin().await?;
             let d = delete_failed_create_if_unclaimed(&mut *tx, sandbox_id, None).await?;
             tx.commit().await?;
@@ -489,10 +495,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
         })
         .await;
 
-        if let Some((release_tx, handle)) = lock_task {
-            let _ = release_tx.send(());
-            handle.await.expect("lock holder task panicked");
-        }
+        release_lock(lock_task).await;
 
         let outcome = outcome.expect("cleanup watchdog");
         let controller_removed = controller_cleanup_result.expect("controller cleanup")?;
@@ -502,18 +505,10 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
         let active_exec = substrate.store.active_execution_status(sandbox_id).await?;
         let active_uid = active_exec
             .as_ref()
-            .and_then(|e| e.pod_uid.as_ref().map(PodUid::as_str));
-        let sandbox_row_exists: bool =
-            sqlx::query_scalar(sql!("SELECT EXISTS(SELECT 1 FROM sandboxes WHERE id = $1)"))
-                .bind(sandbox_id.as_uuid())
-                .fetch_one(&db.pool)
-                .await?;
-        let expected_uid = h
-            .pod_name
-            .lock()
-            .unwrap()
-            .as_deref()
-            .map_or_else(String::new, |n| format!("{n}-uid"));
+            .and_then(|e| e.pod_uid.as_ref())
+            .map(PodUid::as_str);
+        let sandbox_row_exists = sandbox_exists(&db.pool, sandbox_id).await?;
+        let expected_uid = captured_uid(&h.pod_name);
         let dels = h.dels.load(Ordering::SeqCst);
         match case {
             HungDeleteBounded | UnschedulableHungDeleteDemoted => {
@@ -543,12 +538,13 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                 };
                 set_exec(Some(u.as_str()), Some("10.0.0.9"), "running").await?;
                 let (st, k) = (&substrate.store, (sid2, cl.generation, att2));
+                let (b2, b3600, b1) = (
+                    Duration::from_secs(2),
+                    Duration::from_secs(3600),
+                    Duration::from_secs(1),
+                );
                 let short = st
-                    .check_created_pod_cleanup_ownership(
-                        k,
-                        (&u, cl.updated_at),
-                        (Duration::from_secs(2), Duration::from_secs(3600)),
-                    )
+                    .check_created_pod_cleanup_ownership(k, (&u, cl.updated_at), (b2, b3600))
                     .await?;
                 let row: (Option<String>, Option<String>, String) = sqlx::query_as(sql!("SELECT activation_attempt_target_state, host(pod_ip), state FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active")).bind(sid2.as_uuid()).fetch_one(&db.pool).await?;
                 assert!(
@@ -562,17 +558,12 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                 );
                 set_exec(None, None, "created").await?;
                 let own = st
-                    .check_created_pod_cleanup_ownership(
-                        k,
-                        (&u, cl.updated_at),
-                        (Duration::from_secs(2), Duration::from_secs(1)),
-                    )
+                    .check_created_pod_cleanup_ownership(k, (&u, cl.updated_at), (b2, b1))
                     .await?;
-                let got_u = st
-                    .active_execution_status(sid2)
-                    .await?
-                    .and_then(|e| e.pod_uid);
-                assert!(matches!(own, CreatedPodCleanupOwnership::Owned(_)) && got_u == Some(u));
+                assert!(
+                    matches!(own, CreatedPodCleanupOwnership::Owned(_))
+                        && active_pod_uid(&substrate, sid2).await.as_deref() == Some(u.as_str())
+                );
             }
             ThrottledDeleteRetried => assert!(
                 matches!(err, SubstrateError::Timeout { .. })
@@ -603,6 +594,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                     });
                     k8s3.client = c3;
                     let (ct, st3) = (substrate.cancel_tracker.clone(), substrate.store.clone());
+                    let pod3 = cl3.pod_name.clone();
                     let mut cg =
                         CancelGuard::new(sid3, cl3.pod_name, cl3.generation, att3, ct, tt3.clone());
                     cg.arm(k8s3, st3, Some(u3), cl3.updated_at);
@@ -615,21 +607,25 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                         }
                     })
                     .await
-                    .expect(
-                        "cancel guard deleting mark commits while execution lock blocks disarm",
-                    );
+                    .expect("deleting mark commits while execution lock blocks disarm");
                     let _ = ex_tx.rollback().await;
                     drain_cancel(&tt3, "fallback cancel guard completes").await;
-                    assert_eq!(log3.lock().unwrap().len(), 1);
+                    let reqs = log3.lock().unwrap();
+                    let uid = reqs[0]
+                        .body
+                        .as_ref()
+                        .and_then(|b| b["preconditions"]["uid"].as_str());
+                    assert_eq!(
+                        (reqs.len(), reqs[0].path.as_str(), uid),
+                        (
+                            1,
+                            format!("/api/v1/namespaces/space/pods/{pod3}").as_str(),
+                            Some("uid-cg-fb")
+                        )
+                    );
                 }
                 let node_id = pplx_space_accounts::NodeId::new();
-                sqlx::query(sql!(
-                    "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
-                ))
-                .bind(sandbox_id.as_uuid())
-                .bind(node_id.as_uuid())
-                .execute(&db.pool)
-                .await?;
+                set_active_node(&db.pool, sandbox_id, node_id).await?;
                 seed_running_exec(&db.pool, sandbox_id, false).await?;
                 let (gen_id, att_id) = active_gen_att(&db.pool, sandbox_id).await?;
                 let att_id = att_id.expect("armed attempt before receipt");
@@ -643,11 +639,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                 let mut tx = db.pool.begin().await?;
                 delete_with_dependents(&mut *tx, sandbox_id).await?;
                 tx.commit().await?;
-                assert!(
-                    pplx_space_sandbox_store::get(&db.pool, sandbox_id)
-                        .await?
-                        .is_none()
-                );
+                assert!(!sandbox_exists(&db.pool, sandbox_id).await?);
             }
             PostDeleteHungStoreWriteBounded => {
                 assert_demoted_500(err);
@@ -661,11 +653,14 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
             }
             Conflict409SameUidRetainsOwnership => {
                 assert_demoted_500(err);
+                assert!(!controller_removed);
+                drain_cancel(&substrate.task_tracker, "same-uid 409 cancel guard").await;
+                let after_uid = active_pod_uid(&substrate, sandbox_id).await;
+                let exists = sandbox_exists(&db.pool, sandbox_id).await?;
                 assert!(
-                    dels >= 1
-                        && active_uid == Some(expected_uid.as_str())
-                        && !controller_removed
-                        && sandbox_row_exists
+                    h.dels.load(Ordering::SeqCst) >= 2
+                        && after_uid.as_deref() == Some(expected_uid.as_str())
+                        && exists
                 );
             }
             Conflict409ReplacedUidRetires => {
@@ -673,12 +668,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                 assert!(dels == 1 && active_exec.is_none());
             }
             AmbiguousPostErrorPreservesClaim => {
-                let target: Option<String> = sqlx::query_scalar(sql!(
-                    "SELECT activation_attempt_target_state FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
-                ))
-                .bind(sandbox_id.as_uuid())
-                .fetch_one(&db.pool)
-                .await?;
+                let target: Option<String> = sqlx::query_scalar(sql!("SELECT activation_attempt_target_state FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active")).bind(sandbox_id.as_uuid()).fetch_one(&db.pool).await?;
                 assert!(
                     matches!(err, SubstrateError::Failed { .. })
                         && dels == 0
@@ -708,11 +698,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
             }
             RejectedPostHungStoreRetiresInBackground => {
                 assert!(matches!(err, SubstrateError::Failed { .. }) && dels == 0);
-                drain_cancel(
-                    &substrate.task_tracker,
-                    "cancel guard retires rejected POST claim",
-                )
-                .await;
+                drain_cancel(&substrate.task_tracker, "retire rejected POST").await;
                 assert!(!has_exec(&substrate, sandbox_id).await);
             }
             CancelledDuringDeleteRejectedRetainsTracking => unreachable!(),

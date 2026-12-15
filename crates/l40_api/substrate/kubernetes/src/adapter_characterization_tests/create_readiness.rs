@@ -790,6 +790,15 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
         .clone()
         .expect("the pod was created");
     let deletes = requests_matching(&log, &Method::DELETE);
+    let assert_fenced_delete = |d: &crate::test_fixtures::KubeRequest| {
+        assert_eq!(d.path, pod_path(&pod_name));
+        assert_eq!(
+            d.body
+                .as_ref()
+                .and_then(|b| b["preconditions"]["uid"].as_str()),
+            Some(format!("{pod_name}-uid").as_str())
+        );
+    };
     let active = active_execution_count(&db.pool, sandbox_id).await?;
     match expected {
         ExpectedEnd::PreservedOnNode => {
@@ -825,20 +834,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
             );
             let rejected = matches!(cleanup_delete, CleanupDelete::Rejected);
             assert_eq!(deletes.len(), if rejected { 2 } else { 1 }, "{deletes:?}");
-            let delete = &deletes[0];
-            assert_eq!(delete.path, pod_path(&pod_name));
-            assert_eq!(
-                delete
-                    .body
-                    .as_ref()
-                    .and_then(|b| b["preconditions"]["uid"].as_str()),
-                Some(format!("{pod_name}-uid").as_str())
-            );
-            assert!(
-                deletes
-                    .iter()
-                    .all(|d| d.path == delete.path && d.body == delete.body)
-            );
+            deletes.iter().for_each(assert_fenced_delete);
             if cleanup_delete.records_successor_uid() {
                 assert_eq!(
                     (
@@ -892,6 +888,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                 1,
                 "cancel guard retry deletes the pod once the lock clears"
             );
+            assert_fenced_delete(&deletes[0]);
             let lc: String =
                 sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
                     .bind(sandbox_id.as_uuid())
