@@ -1100,6 +1100,10 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
         PostCreatePod::TakenOverBySuspend | PostCreatePod::StaleSameUidDegradedWatch
     );
     let res = sub.create_execution(req).await;
+    sub.task_tracker.close();
+    tokio::time::timeout(Duration::from_secs(10), sub.task_tracker.wait())
+        .await
+        .expect("background cancel cleanup");
     let db_node = pplx_space_sandbox_store::get(&db.pool, sid)
         .await?
         .unwrap()
@@ -1127,7 +1131,7 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
         }
         PostCreatePod::PreScheduledUnregisteredNode => ((false, 0, 1), 0, 0),
         PostCreatePod::PostGetUnavailableDeleteConflict | PostCreatePod::TerminatingSameUid => {
-            ((true, 1, 1), 3, 2)
+            ((true, 1, 2), 4, 3)
         }
         _ => ((false, 0, 1), 3, 2),
     };
