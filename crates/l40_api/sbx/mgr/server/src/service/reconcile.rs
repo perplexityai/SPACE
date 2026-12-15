@@ -1187,6 +1187,18 @@ impl SandboxManagerService {
             crate::gateway_capabilities::ForwardRulesGate::Deliver => {}
             crate::gateway_capabilities::ForwardRulesGate::Unsupported => {
                 crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "unsupported");
+                let closed = super::grpc_net_gateway::close_gateway_without_forward_rules(
+                    &sandbox.id,
+                    sandbox.netgtw_pid,
+                    effective_policy_ref.to_string(),
+                )
+                .await;
+                if closed == super::grpc_net_gateway::GatewayClose::Recheck {
+                    return Err(Status::unavailable(
+                        "could not confirm the net-gateway dropped a policy it cannot enforce; retrying",
+                    )
+                    .into());
+                }
                 return Ok(ApplyDecisionKind::Unsupported);
             }
             // An error, so the queue retries with backoff rather than waiting

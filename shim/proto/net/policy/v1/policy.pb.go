@@ -223,8 +223,9 @@ const (
 	NetworkPolicyApplyDecision_NETWORK_POLICY_APPLY_DECISION_REPAIR      NetworkPolicyApplyDecision = 3
 	NetworkPolicyApplyDecision_NETWORK_POLICY_APPLY_DECISION_CONFLICT    NetworkPolicyApplyDecision = 4
 	// The sandbox's gateway cannot enforce the policy's egress forward rules,
-	// so the policy was not delivered: the gateway keeps the policy it had and
-	// the new generation stays unapplied.
+	// so the policy was not delivered and the new generation stays unapplied.
+	// The gateway drops the policy it had, so the sandbox's traffic stays
+	// closed until a gateway that enforces the rules takes over.
 	NetworkPolicyApplyDecision_NETWORK_POLICY_APPLY_DECISION_UNSUPPORTED NetworkPolicyApplyDecision = 5
 )
 

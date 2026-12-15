@@ -183,7 +183,7 @@ impl SandboxManagerService {
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         let effective_policy = self.effective_network_policy(&sandbox).await?;
         // A policy with forward rules reaches only a gateway that enforces
-        // them. Otherwise it stays unapplied, the gateway keeps the policy it
+        // them. Otherwise it stays unapplied, the gateway drops the policy it
         // had, and the reply says UNSUPPORTED.
         // A pool member's policy reaches its gateway only at adoption, which
         // checks again, so its gateway is left alone here.
@@ -248,6 +248,29 @@ impl SandboxManagerService {
                     SandboxEventSource::SbxManager,
                     event_details().error(crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED),
                 );
+            }
+            // Don't leave the gateway enforcing the policy this one replaces.
+            // Done under the wake lock, so a caller's rollback can't land
+            // between this policy and the gateway fetching it.
+            if Self::sandbox_has_live_net_gateway(&sandbox)
+                && let Ok(refused_ref) = effective_network_policy_ref(&sandbox, &effective_policy)
+            {
+                let close = crate::service::grpc_net_gateway::close_gateway_without_forward_rules(
+                    &sandbox.id,
+                    sandbox.netgtw_pid,
+                    refused_ref.to_string(),
+                );
+                let closed = match budget.remaining() {
+                    Some(remaining) => tokio::time::timeout(remaining, close)
+                        .await
+                        .unwrap_or(crate::service::grpc_net_gateway::GatewayClose::Recheck),
+                    None => close.await,
+                };
+                if closed == crate::service::grpc_net_gateway::GatewayClose::Recheck
+                    && outcome.queued_live_gateway
+                {
+                    self.enqueue_network_policy_reconcile(sandbox.id.clone());
+                }
             }
             // A synchronous caller treats success as the gateway confirming
             // the policy, so it gets an error and rolls back.

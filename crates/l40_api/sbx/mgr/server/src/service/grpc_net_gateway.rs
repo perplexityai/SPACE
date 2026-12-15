@@ -455,6 +455,81 @@ async fn gateway_supports_forward_rules(sandbox_id: &str, pid: u32) -> Option<bo
     answer
 }
 
+/// What asking a gateway to drop a policy it can't enforce did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GatewayClose {
+    /// The gateway re-fetched, was refused and cleared its policy.
+    Closed,
+    /// The gateway had already been refused.
+    AlreadyClosed,
+    /// The gateway didn't answer, or ended up somewhere else, such as after
+    /// a policy change in between; reconcile it again.
+    Recheck,
+}
+
+/// Have a sandbox's gateway that still enforces an older policy fetch the
+/// refused one, named by `refused_policy_ref`: a Ready gateway re-fetches only
+/// for a ref it doesn't hold. Host-control refuses it forward rules it doesn't
+/// enforce, so it clears its policy and the sandbox's traffic stays closed
+/// until a gateway that enforces them takes over.
+pub(super) async fn close_gateway_without_forward_rules(
+    sandbox_id: &str,
+    pid: Option<u32>,
+    refused_policy_ref: String,
+) -> GatewayClose {
+    use pplx_space_net_gateway_client::proto::{NetworkPolicyErrorKind, NetworkState};
+    let Ok(id) = sandbox_id.parse::<SandboxId>() else {
+        return GatewayClose::Recheck;
+    };
+    let gateway_pid = pid.and_then(|pid| LinuxPid::try_from_u32(pid).ok());
+    let closed = tokio::time::timeout(FORWARD_RULES_STATS_TIMEOUT, async {
+        let mut client = crate::net_gateway_clients::client(id, gateway_pid)
+            .await
+            .ok()?;
+        let stats = client
+            .get_stats(pplx_space_net_gateway_client::proto::GetStatsRequest {})
+            .await
+            .ok()?
+            .into_inner();
+        if stats.network_state() == NetworkState::PolicyError
+            && stats.last_network_error_kind() == NetworkPolicyErrorKind::LoaderError
+        {
+            return Some(GatewayClose::AlreadyClosed);
+        }
+        let reply = client
+            .refresh_network_policy(
+                pplx_space_net_gateway_client::proto::RefreshNetworkPolicyRequest {
+                    expected_policy_ref: refused_policy_ref,
+                    reason: "reconcile".to_owned(),
+                },
+            )
+            .await
+            .ok()?
+            .into_inner();
+        Some(
+            if reply.state() == NetworkState::PolicyError
+                && reply.last_error_kind() == NetworkPolicyErrorKind::LoaderError
+            {
+                GatewayClose::Closed
+            } else {
+                GatewayClose::Recheck
+            },
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+    match closed {
+        Some(GatewayClose::Closed) => tracing::info!(
+            sandbox_id,
+            "closed a net-gateway that cannot enforce the sandbox's egress forward rules"
+        ),
+        Some(outcome) => tracing::debug!(sandbox_id, ?outcome, "net-gateway close step"),
+        None => crate::net_gateway_clients::discard(id, gateway_pid),
+    }
+    closed.unwrap_or(GatewayClose::Recheck)
+}
+
 /// Poll the gateway's pid symlink until it stops resolving to a live process
 /// or `grace` elapses. Returns true when the gateway is observed dead.
 async fn wait_for_netgtw_death(sandbox_id: &str, grace: Duration) -> bool {
