@@ -17,6 +17,7 @@ use crate::{
     cli::RuntimeUpgradeCommands,
 };
 
+mod campaign;
 pub(crate) mod guards;
 mod records;
 mod rollback;
@@ -1149,6 +1150,8 @@ fn render_preflight_report(report: &PreflightReport) -> String {
     out
 }
 
+#[cfg(test)]
+mod campaign_tests;
 #[cfg(test)]
 mod guards_tests;
 #[cfg(test)]
