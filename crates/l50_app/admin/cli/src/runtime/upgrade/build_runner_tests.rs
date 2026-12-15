@@ -579,41 +579,32 @@ async fn build_runner_http_contracts() {
 fn merge_base_pending_build_fails_closed_on_active_receipt_and_accepts_settled_state() {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
+    #[expect(
+        dead_code,
+        reason = "fields exist only to validate strict merge-base deserialization"
+    )]
     struct MergeBasePendingBuildJob {
-        #[allow(dead_code)]
         idempotency_key: Uuid,
-        #[allow(dead_code)]
         template_name: SystemTemplate,
-        #[allow(dead_code)]
         environment: pplx_space_execution_spec::EnvironmentReference,
         #[serde(default)]
-        #[allow(dead_code)]
         base: Option<pplx_space_template_model::TemplateReference>,
         #[serde(default)]
-        #[allow(dead_code)]
         force: bool,
         #[serde(default)]
-        #[allow(dead_code)]
         publish_tags: Vec<pplx_space_template_model::TemplateTag>,
         #[serde(default)]
-        #[allow(dead_code)]
         drill: bool,
-        #[allow(dead_code)]
         submitted_at: String,
         #[serde(default)]
-        #[allow(dead_code)]
         job_id: Option<pplx_space_template_model::BuildRunId>,
         #[serde(default)]
-        #[allow(dead_code)]
         terminal_state: Option<TemplateBuildJobState>,
         #[serde(default)]
-        #[allow(dead_code)]
         content_hash: Option<pplx_space_content_digest::ContentHash>,
         #[serde(default)]
-        #[allow(dead_code)]
         error: Option<String>,
         #[serde(default)]
-        #[allow(dead_code)]
         prior_release_ids: Option<Vec<Uuid>>,
     }
 
@@ -785,6 +776,26 @@ async fn submission_timeout_unverified_receipt_and_concurrent_settlement() {
             assert_eq!(m.posts[posts_before_replay].1, saved_key.to_string());
         }
         assert!(ld(&store).pending_builds.is_empty());
+
+        // 5b. Expired key-only receipt (>= 23h old) is refused by both --dry-run and live build
+        //     with zero POSTs and remains intact in state for operator reconciliation.
+        let mut expired = seed_drill_job();
+        let expired_key = expired.idempotency_key;
+        expired.submitted_at = jiff::Timestamp::now()
+            .checked_sub(jiff::SignedDuration::from_mins(23 * 60 + 30))
+            .unwrap();
+        upd(&store, |s| s.upsert_pending_build(expired));
+        let posts_before_expired = mock.lock().unwrap().posts.len();
+        assert!(
+            err_s(&c, format!("{bcmd} --dry-run"))
+                .await
+                .contains("replay window expired")
+        );
+        assert!(err_s(&c, &bcmd).await.contains("replay window expired"));
+        assert_eq!(mock.lock().unwrap().posts.len(), posts_before_expired);
+        assert_eq!(ld(&store).pending_builds.len(), 1);
+        assert_eq!(ld(&store).pending_builds[0].idempotency_key, expired_key);
+        upd(&store, |s| s.pending_builds.clear());
 
         // 6. Updating cluster_verified under lock mutates only that field and preserves any
         //    concurrently saved terminal_state and error.

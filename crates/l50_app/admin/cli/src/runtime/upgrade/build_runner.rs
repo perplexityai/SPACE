@@ -37,6 +37,9 @@ const MAX_BUILD_LIST_LIMIT: usize = 50;
 // Window within which a missing builder `state` (`None`) or a full 50-row newest-first page
 // could still represent a live build; older rows are historical and pruned from build-manager.
 const ACTIVE_BUILD_WINDOW: SignedDuration = SignedDuration::from_hours(2);
+// Safe margin inside the server's 24-hour idempotency reservation TTL; key-only
+// receipts older than this are refused rather than replayed as fresh builds.
+const KEY_REPLAY_RETENTION_WINDOW: SignedDuration = SignedDuration::from_hours(23);
 
 #[derive(Args)]
 #[command(group(ArgGroup::new("pending_op").args(["settle_pending", "clear_pending"]).conflicts_with_all(["template", "environment", "base", "publish_tags", "drill"])))]
@@ -376,6 +379,17 @@ async fn poll_until_terminal(
         }
         sleep_before_deadline(ctx.poll_interval, ctx.deadline).await?;
     }
+}
+
+fn has_live_replay_window(submitted_at: Timestamp) -> bool {
+    Timestamp::now().duration_since(submitted_at) < KEY_REPLAY_RETENTION_WINDOW
+}
+
+fn expired_key_replay_error(job: &PendingBuildJob) -> CliError {
+    CliError::Argument(format!(
+        "pending build {} has no recorded job_id and its replay window expired (submitted_at={}); inspect /templates/{}/builds and /template-releases before --clear-pending --force",
+        job.idempotency_key, job.submitted_at, job.template_name
+    ))
 }
 
 fn missing_job_id_error(job: &PendingBuildJob) -> CliError {
@@ -891,6 +905,12 @@ async fn run_build(
         )));
     }
     if ctx.dry_run {
+        if let Some(matched) = &matched_existing
+            && matched.job_id.is_none()
+            && !has_live_replay_window(matched.submitted_at)
+        {
+            return Err(expired_key_replay_error(matched));
+        }
         if matched_existing.is_none() {
             ensure_no_live_builds(ctx, &job.release_template_name()).await?;
         }
@@ -922,6 +942,9 @@ async fn run_build(
                         matched.idempotency_key
                     ))
                 })?;
+            if active_job.job_id.is_none() && !has_live_replay_window(active_job.submitted_at) {
+                return Err(expired_key_replay_error(&active_job));
+            }
             let release_id = drive_to_completion(ctx, lock, &mut active_job).await?;
             return render_build_report(
                 &BuildReport {

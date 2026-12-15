@@ -157,8 +157,10 @@ is strictly read-only and requires a recorded `job_id` (verifying cluster
 identity before polling if the post-submit check did not complete); it cannot
 recover a release if the server accepted the `POST` before the CLI exited
 without saving that `job_id`. To recover a key-only receipt with no `job_id`,
-rerun `runtime upgrade build` with the exact original build arguments to replay
-the saved `Idempotency-Key`. Before running `--clear-pending --force`, inspect
+rerun `runtime upgrade build` with the exact original build arguments within the
+23-hour replay window to replay the saved `Idempotency-Key` (older key-only
+receipts are refused without replaying or deleting so you can reconcile build
+history and releases before `--clear-pending --force`). Before running `--clear-pending --force`, inspect
 build history (`/templates/{name}/builds`) and published releases as well as
 active builds: `--clear-pending --force` clears all pending records in the
 selected state file and does not record releases for discarded jobs. Settle or
