@@ -219,3 +219,5 @@ skip a required test:
   download/checksum failure, Bazel setup failure, or any non-zero `bazel-diff`
   exit emits `should_run=true` (and `"true"` for every group) with a workflow
   warning.
+
+<!-- gate validation 5 (not for merge) -->
