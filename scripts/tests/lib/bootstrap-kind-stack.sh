@@ -809,7 +809,7 @@ bootstrap_kind_stack__timing() { # label start-ms
         $(( (now - since) / 1000 )) $(( (now - since) % 1000 / 100 ))
 }
 
-# Each Tilt resource's last update, from Tilt's own build history: when it
+# Each Tilt resource's last completed update, from Tilt's own build history: when it
 # began and how long it took, relative to the first, one
 # "[bootstrap-timing] tilt <resource> ..." line each, so the time the waits
 # above spent on Tilt shows which builds and deploys it went to. Output only:
@@ -822,10 +822,14 @@ def ts(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
 rows = []
 for item in json.load(sys.stdin).get("items") or []:
-    for build in (item.get("status") or {}).get("buildHistory") or []:
-        start, finish = ts(build.get("startTime")), ts(build.get("finishTime"))
-        if start and finish:
-            rows.append((start, finish, item["metadata"]["name"]))
+    # Only the latest completed build: on a warm bring-up the older ones would
+    # pull the reference point back to an earlier update.
+    done = [(ts(build.get("startTime")), ts(build.get("finishTime")))
+            for build in (item.get("status") or {}).get("buildHistory") or []]
+    done = [(start, finish) for start, finish in done if start and finish]
+    if done:
+        start, finish = max(done, key=lambda build: build[1])
+        rows.append((start, finish, item["metadata"]["name"]))
 if rows:
     first = min(start for start, _, _ in rows)
     for start, finish, name in sorted(rows):
