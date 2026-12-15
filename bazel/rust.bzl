@@ -194,6 +194,22 @@ _space_rust_test = macro(
     implementation = _test_impl,
 )
 
+def _with_parallel_frontend(kwargs):
+    # Match ci/scripts/rustc-parallel-front-end.sh on the critical path only.
+    # Scope bootstrap to this crate and forbid unstable language features.
+    crate = kwargs.get("crate_name")
+    if crate not in (
+        "pplx_space_api",
+        "pplx_space_cluster_controller_server",
+        "pplx_space_sbx_mgr",
+    ):
+        return kwargs
+    return dict(
+        kwargs,
+        rustc_env = dict(kwargs.get("rustc_env", {}), RUSTC_BOOTSTRAP = crate),
+        rustc_flags = kwargs.get("rustc_flags", []) + ["-Zthreads=4", "-Zallow-features="],
+    )
+
 def _with_lint_config(kwargs):
     if "lint_config" in kwargs:
         return kwargs
@@ -394,7 +410,7 @@ def space_rust_library(name, **kwargs):
       **kwargs: Additional attributes forwarded to `rust_library`.
     """
     _register_crate_sources()
-    linted = _with_lint_config(kwargs)
+    linted = _with_parallel_frontend(_with_lint_config(kwargs))
     _space_rust_library(name = name, **_with_kind_test_hooks(name, linted))
     for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), name), ()):
         _space_rust_library(
@@ -651,7 +667,7 @@ def space_rust_test(name, **kwargs):
         their outer wrapper test.
     """
     _register_crate_sources()
-    kwargs = _with_test_hooks_deps(_with_lint_config(kwargs))
+    kwargs = _with_parallel_frontend(_with_test_hooks_deps(_with_lint_config(kwargs)))
     tags = list(kwargs.get("tags") or [])
     needs_pg = "service-postgres" in tags
     needs_redis = "service-redis" in tags
