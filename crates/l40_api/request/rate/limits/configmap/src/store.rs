@@ -1,0 +1,200 @@
+//! Reading the limits, the version-guarded write, and the rotation after it.
+
+use std::collections::BTreeMap;
+
+use k8s_openapi::api::{apps::v1::Deployment, core::v1::ConfigMap};
+use kube::api::{Api, ObjectMeta, Patch, PatchParams, PostParams};
+use pplx_space_request_rate_limits::RequestRateLimits;
+use serde::Serialize;
+use serde_json::json;
+
+use crate::{
+    LIMITS_KEY, LimitsStoreConfig, RESTARTED_AT_ANNOTATION, UPDATED_AT_ANNOTATION,
+    UPDATED_BY_ANNOTATION,
+};
+
+/// The limits as stored, for the editor. All `None` when the ConfigMap is
+/// missing; `limits` is `None` when it holds no document (the pods then run
+/// the default limits).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct StoredLimits {
+    pub limits: Option<String>,
+    /// The ConfigMap's `resourceVersion`; a replace must send it back.
+    pub version: Option<String>,
+    pub updated_by: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LimitsStoreError {
+    #[error("invalid limits: {0}")]
+    Invalid(String),
+    #[error("the limits changed since they were loaded; reload and try again")]
+    Conflict,
+    #[error(
+        "the limits were saved, but rotating {deployment} failed ({message}); save again to retry"
+    )]
+    RotationFailed { deployment: String, message: String },
+    #[error("the Kubernetes API failed: {0}")]
+    Kubernetes(String),
+}
+
+/// The limits ConfigMap and the Deployments that read it, in one namespace.
+#[derive(Clone)]
+pub struct LimitsStore {
+    configmaps: Api<ConfigMap>,
+    deployments: Api<Deployment>,
+    configmap: String,
+    rotated: Vec<String>,
+}
+
+impl LimitsStore {
+    /// The store `config` names, through the in-cluster (or kubeconfig)
+    /// client.
+    pub async fn connect(config: LimitsStoreConfig) -> Result<Self, String> {
+        let client = pplx_space_kube_client::traced_kube_client_from_env()
+            .await
+            .map_err(|error| format!("no Kubernetes client: {error}"))?;
+        Ok(Self::new(client, config))
+    }
+
+    pub fn new(client: kube::Client, config: LimitsStoreConfig) -> Self {
+        let namespace = config
+            .namespace
+            .unwrap_or_else(|| client.default_namespace().to_owned());
+        tracing::info!(
+            configmap = config.configmap,
+            namespace,
+            deployments = ?config.deployments,
+            "request rate limits kept in a ConfigMap"
+        );
+        Self {
+            configmaps: Api::namespaced(client.clone(), &namespace),
+            deployments: Api::namespaced(client, &namespace),
+            configmap: config.configmap,
+            rotated: config.deployments,
+        }
+    }
+
+    pub async fn get(&self) -> Result<StoredLimits, LimitsStoreError> {
+        let found = self
+            .configmaps
+            .get_opt(&self.configmap)
+            .await
+            .map_err(kube_error)?;
+        Ok(found.map(stored).unwrap_or_default())
+    }
+
+    /// Store `limits`, stamped by `actor`, if the ConfigMap is still at
+    /// `version` (`None`: it must not exist yet), then rotate the
+    /// Deployments. The apiserver enforces the version.
+    pub async fn replace(
+        &self,
+        limits: &str,
+        version: Option<&str>,
+        actor: &str,
+    ) -> Result<StoredLimits, LimitsStoreError> {
+        // Blank would read as the default limits, but an editor sending
+        // nothing is more likely a mistake; `{}` says it.
+        if limits.trim().is_empty() {
+            return Err(LimitsStoreError::Invalid(
+                "the document is empty; send {} for the default limits".to_owned(),
+            ));
+        }
+        RequestRateLimits::parse(limits).map_err(LimitsStoreError::Invalid)?;
+        let now = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|error| LimitsStoreError::Kubernetes(error.to_string()))?;
+        let metadata = ObjectMeta {
+            name: Some(self.configmap.clone()),
+            resource_version: version.map(str::to_owned),
+            annotations: Some(BTreeMap::from([
+                (UPDATED_BY_ANNOTATION.to_owned(), actor.to_owned()),
+                (UPDATED_AT_ANNOTATION.to_owned(), now.clone()),
+            ])),
+            ..ObjectMeta::default()
+        };
+        let data = BTreeMap::from([(LIMITS_KEY.to_owned(), limits.to_owned())]);
+        let written = match version {
+            // A merge patch carrying a resourceVersion is refused (409) unless
+            // it is current, and keeps the chart's labels.
+            Some(_) => {
+                let patch = json!({ "metadata": metadata, "data": data });
+                self.configmaps
+                    .patch(
+                        &self.configmap,
+                        &PatchParams::default(),
+                        &Patch::Merge(&patch),
+                    )
+                    .await
+            }
+            None => {
+                let configmap = ConfigMap {
+                    metadata,
+                    data: Some(data),
+                    ..ConfigMap::default()
+                };
+                self.configmaps
+                    .create(&PostParams::default(), &configmap)
+                    .await
+            }
+        }
+        .map_err(kube_error)?;
+        tracing::info!(
+            configmap = self.configmap,
+            actor,
+            limits,
+            "request rate limits changed"
+        );
+
+        let rotation = json!({ "spec": { "template": { "metadata": { "annotations": {
+            RESTARTED_AT_ANNOTATION: now,
+        } } } } });
+        for deployment in &self.rotated {
+            self.deployments
+                .patch(
+                    deployment,
+                    &PatchParams::default(),
+                    &Patch::Merge(&rotation),
+                )
+                .await
+                .map_err(|error| LimitsStoreError::RotationFailed {
+                    deployment: deployment.clone(),
+                    message: kube_message(&error),
+                })?;
+        }
+        Ok(stored(written))
+    }
+}
+
+fn stored(configmap: ConfigMap) -> StoredLimits {
+    let mut annotations = configmap.metadata.annotations.unwrap_or_default();
+    StoredLimits {
+        limits: configmap.data.and_then(|mut data| data.remove(LIMITS_KEY)),
+        version: configmap.metadata.resource_version,
+        updated_by: annotations.remove(UPDATED_BY_ANNOTATION),
+        updated_at: annotations.remove(UPDATED_AT_ANNOTATION),
+    }
+}
+
+/// The apiserver's own message rather than the client's rendering of the
+/// whole status.
+fn kube_message(error: &kube::Error) -> String {
+    match error {
+        kube::Error::Api(status) if !status.message.is_empty() => status.message.clone(),
+        _ => error.to_string(),
+    }
+}
+
+/// A stale version (409), a ConfigMap that appeared (409 AlreadyExists) or
+/// disappeared (404) since it was loaded are all the editor's view being
+/// out of date.
+fn kube_error(error: kube::Error) -> LimitsStoreError {
+    match &error {
+        kube::Error::Api(status) if matches!(status.code, 404 | 409) => LimitsStoreError::Conflict,
+        _ => LimitsStoreError::Kubernetes(kube_message(&error)),
+    }
+}
+
+#[cfg(test)]
+mod tests;

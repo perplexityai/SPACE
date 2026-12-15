@@ -8583,6 +8583,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-request-rate-limits-configmap"
+version = "0.8.2"
+dependencies = [
+ "http 1.5.0",
+ "http-body-util",
+ "k8s-openapi",
+ "kube",
+ "pplx-space-env-vars",
+ "pplx-space-kube-client",
+ "pplx-space-request-rate-limits",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-request-spans"
 version = "0.8.2"
 dependencies = [
