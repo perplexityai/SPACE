@@ -1475,7 +1475,24 @@ pub(super) enum ProxyError {
     Unauthorized(&'static str),
     Route(RouteResolutionError),
     Upstream(&'static str),
+    /// The data plane could not reach the service a port session targets.
+    /// The classification is the one ECW gives the same failure: a guest app
+    /// not listening on the port is sandbox traffic, not a node fault.
+    ServiceUnreachable {
+        origin: ResponseOrigin,
+        kind: ResponseKind,
+    },
     Internal(&'static str),
+}
+
+impl ProxyError {
+    /// The session's service did not answer the proxied connection.
+    pub(super) fn sandbox_service_unreachable() -> Self {
+        Self::ServiceUnreachable {
+            origin: ResponseOrigin::SandboxTraffic,
+            kind: ResponseKind::BackendTransport,
+        }
+    }
 }
 
 impl IntoResponse for ProxyError {
@@ -1485,6 +1502,7 @@ impl IntoResponse for ProxyError {
             Self::Route(RouteResolutionError::SessionNotReady)
                 | Self::Route(RouteResolutionError::ResolutionFailed)
                 | Self::Upstream(_)
+                | Self::ServiceUnreachable { .. }
         );
         let (status, code, message, origin, kind) = match self {
             Self::BadRequest(message) => (
@@ -1555,6 +1573,13 @@ impl IntoResponse for ProxyError {
                 message,
                 ResponseOrigin::Node,
                 ResponseKind::BackendTransport,
+            ),
+            Self::ServiceUnreachable { origin, kind } => (
+                StatusCode::BAD_GATEWAY,
+                DataPlaneHttpErrorCode::UpstreamError,
+                "session service is not reachable",
+                origin,
+                kind,
             ),
             Self::Internal(message) => (
                 StatusCode::INTERNAL_SERVER_ERROR,

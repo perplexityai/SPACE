@@ -291,6 +291,35 @@ pub(super) fn native_service_port_ingress_open_error(
     }
 }
 
+/// The proxy's answer when the session's service ingress could not be opened.
+/// It keeps the classification the ECW proxy gives the same open failure, so a
+/// guest app that isn't listening on the port, as right after a wake, counts
+/// as sandbox traffic rather than a node fault.
+pub(super) fn native_proxy_ingress_open_error(
+    attached: &AttachedSession,
+    error: ServicePortIngressOpenError,
+) -> ProxyError {
+    let ServicePortIngressOpenError {
+        error,
+        reason,
+        transport_status,
+    } = error;
+    tracing::info!(
+        session_id = %attached.session_id,
+        sandbox_id = %attached.sandbox_id,
+        port = attached.target_port,
+        http_status = StatusCode::BAD_GATEWAY.as_u16(),
+        grpc_code = ?transport_status.as_ref().map(tonic::Status::code),
+        %reason,
+        origin = error.origin.as_str(),
+        "native port session could not reach the sandbox service",
+    );
+    ProxyError::ServiceUnreachable {
+        origin: error.origin,
+        kind: error.kind,
+    }
+}
+
 fn native_route_refresh_timeout() -> StreamBridgeError {
     StreamBridgeError::ClusterStatus(tonic::Status::deadline_exceeded(
         "native route refresh deadline exceeded",
@@ -695,7 +724,7 @@ pub(super) async fn proxy_session(
                             .as_ref()
                             .is_some_and(crate::runtime_route::retryable_ingress_attachment);
                         if attempt == 1 || !retryable {
-                            return Err(ProxyError::Upstream("session service is not reachable"));
+                            return Err(native_proxy_ingress_open_error(&attached, error));
                         }
                         attached =
                             resolve_session_route_with_cache(&state, session_id, &token, false)
@@ -734,8 +763,15 @@ pub(super) async fn proxy_session(
             .await
             .map_err(|error| {
                 state.route_cache.forget_native_session(session_id);
-                tracing::debug!(%error, "failed to open native service ingress HTTP connection");
-                ProxyError::Upstream("session service is not reachable")
+                tracing::info!(
+                    %session_id,
+                    sandbox_id = %attached.sandbox_id,
+                    port = attached.target_port,
+                    http_status = StatusCode::BAD_GATEWAY.as_u16(),
+                    %error,
+                    "failed to open native service ingress HTTP connection",
+                );
+                ProxyError::sandbox_service_unreachable()
             })?;
     let connection_tasks = state.upgrade_tasks.clone();
     connection_tasks.spawn(async move {
@@ -745,8 +781,15 @@ pub(super) async fn proxy_session(
     });
     let mut response = sender.send_request(request).await.map_err(|error| {
         state.route_cache.forget_native_session(session_id);
-        tracing::debug!(%error, "failed to proxy public port session request");
-        ProxyError::Upstream("session service is not reachable")
+        tracing::info!(
+            %session_id,
+            sandbox_id = %attached.sandbox_id,
+            port = attached.target_port,
+            http_status = StatusCode::BAD_GATEWAY.as_u16(),
+            %error,
+            "failed to proxy public port session request",
+        );
+        ProxyError::sandbox_service_unreachable()
     })?;
     let upstream_upgrade =
         if downstream_upgrade.is_some() && response.status() == StatusCode::SWITCHING_PROTOCOLS {
