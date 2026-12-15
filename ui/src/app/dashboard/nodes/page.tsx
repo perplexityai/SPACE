@@ -1247,7 +1247,7 @@ export default function NodesPage() {
       <Space align="center" style={{ width: '100%', justifyContent: 'space-between' }}>
         <Title level={3}>Nodes</Title>
         <Space>
-          <Text type="secondary" id="nodes-listed-workers">
+          <Text type="secondary">
             {previewTargets.length} listed {previewTargets.length === 1 ? 'worker' : 'workers'}
           </Text>
           <Tooltip title={PREVIEW_TOOLTIP}>
@@ -1255,7 +1255,6 @@ export default function NodesPage() {
               icon={<EyeOutlined />}
               loading={previewAll?.running}
               disabled={previewTargets.length === 0}
-              aria-describedby="nodes-listed-workers"
               onClick={startPreviewAll}
             >
               Check all listed workers
