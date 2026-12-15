@@ -99,14 +99,30 @@ pub(super) async fn capture_snapshot(
         .unwrap_or_else(|| UpgradeState::new(&cluster));
     let captured_now = !state.warm_pool_snapshot_captured;
     if captured_now {
-        if state.saved_warm_pools.is_empty() && state.saved_autoscaler_warm_pools.is_empty() {
+        if state.saved_autoscaler_warm_pools.is_empty() {
             let wire_pools: Vec<WarmPoolConfigResponse> =
                 ctx.client.fetch_admin_list("/warm-pools").await?;
             for wire_pool in wire_pools {
                 let owner = wire_pool.managed_by;
-                let saved = SavedWarmPoolConfig::try_from(wire_pool)?;
+                let mut saved = SavedWarmPoolConfig::try_from(wire_pool)?;
                 match owner {
-                    WarmPoolConfigOwner::Manual => state.saved_warm_pools.push(saved),
+                    WarmPoolConfigOwner::Manual => match state
+                        .saved_warm_pools
+                        .iter_mut()
+                        .find(|existing| existing.id == saved.id)
+                    {
+                        None => state.saved_warm_pools.push(saved),
+                        Some(existing) if !existing.retired && existing.pending_retirement => {
+                            if !saved.enabled && saved.target_ready_slots == 0 && existing.enabled {
+                                existing.retired = true;
+                                existing.pending_retirement = false;
+                            } else {
+                                saved.replacement_twin_pool_id = existing.replacement_twin_pool_id;
+                                *existing = saved;
+                            }
+                        }
+                        Some(_) => {}
+                    },
                     WarmPoolConfigOwner::Autoscaler if !saved.encryptable && saved.enabled => {
                         state.saved_autoscaler_warm_pools.push(saved);
                     }
@@ -375,6 +391,7 @@ pub(super) async fn fence_releases(
                     memory_mib,
                     disk_mib,
                     namespace,
+                    encryptable: None,
                 };
                 let body = build_pool_fence_body(release, &shape);
                 ctx.update_state(|state| {
@@ -540,6 +557,11 @@ pub(super) async fn restore_warm_pools(
                 namespace: fenced.namespace.clone(),
                 enabled: true,
                 encryptable: false,
+                retired: false,
+                pending_retirement: false,
+                retirement_attempted: false,
+                replacement_twin_pool_id: None,
+                retired_shape: None,
             });
         }
     }
@@ -557,6 +579,20 @@ pub(super) async fn restore_warm_pools(
         .map(SavedWarmPoolConfig::to_upsert_body)
         .collect();
     put_json_items(ctx, "/warm-pools", &manual_pool_bodies).await?;
+    if !ctx.dry_run
+        && state
+            .saved_warm_pools
+            .iter()
+            .any(|p| p.retired || p.pending_retirement || p.retirement_attempted)
+    {
+        ctx.update_state(|updated| {
+            for pool in &mut updated.saved_warm_pools {
+                pool.retired = false;
+                pool.pending_retirement = false;
+                pool.retirement_attempted = false;
+            }
+        })?;
+    }
     let (policies_n, pools_n) = (policy_bodies.len(), manual_pool_bodies.len());
     render_guard_result(
         json_output,

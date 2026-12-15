@@ -216,12 +216,22 @@ impl AdminClient {
         Ok(render_warm_pool_table(&decode_warm_pools(&body)?))
     }
 
+    pub(crate) async fn fetch_warm_pool_configs(
+        &self,
+    ) -> Result<Vec<WarmPoolConfigResponse>, CliError> {
+        decode_warm_pools(
+            &self
+                .send(self.http.get(warm_pools_url(&self.base_url)))
+                .await?,
+        )
+    }
+
     pub(crate) async fn get_warm_pool(
         &self,
         pool_ref: &str,
         json: bool,
     ) -> Result<String, CliError> {
-        let configs = decode_warm_pools(&self.get(&warm_pools_url(&self.base_url)).await?)?;
+        let configs = self.fetch_warm_pool_configs().await?;
         let config = resolve_warm_pool_ref(pool_ref, &configs)?;
         if json {
             return serde_json::to_string_pretty(config)

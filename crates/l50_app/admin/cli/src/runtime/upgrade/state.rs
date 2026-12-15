@@ -13,8 +13,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::records::{
-    FencedPoolShape, PendingBuildJob, SavedTemplateTag, SavedWarmPoolConfig, SavedWarmPoolPolicy,
+use super::{
+    records::{
+        FencedPoolShape, PendingBuildJob, SavedTemplateTag, SavedWarmPoolConfig,
+        SavedWarmPoolPolicy,
+    },
+    support::CampaignRollbackState,
 };
 
 pub(super) const STATE_SCHEMA_VERSION: u32 = 1;
@@ -112,6 +116,8 @@ pub(super) struct UpgradeState {
     pub(super) saved_warm_pools: Vec<SavedWarmPoolConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) created_warm_pool_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "CampaignRollbackState::is_empty")]
+    pub(super) campaign: CampaignRollbackState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) rollback_inferred_pool_ids: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -150,6 +156,7 @@ impl UpgradeState {
             saved_warm_pools: Vec::new(),
             created_warm_pool_ids: Vec::new(),
             rollback_inferred_pool_ids: Vec::new(),
+            campaign: CampaignRollbackState::default(),
             saved_warm_pool_policies: Vec::new(),
             saved_template_tags: Vec::new(),
             temporary_template_tags: Vec::new(),
@@ -561,6 +568,33 @@ impl UpgradeStateStore {
             .map_err(|err| malformed_err(&self.path, err.to_string()))?;
         bytes.push(b'\n');
         write_state_file_atomic(&self.path, file_name, &bytes, lock)
+    }
+
+    #[allow(dead_code)] // Consumed by the `runtime upgrade retire-warm-pools` command handler.
+    pub(super) fn update_for_target(
+        &self,
+        target: EnvironmentReference,
+        lock: Option<&StateFileLock>,
+        mutate: impl FnOnce(&mut UpgradeState) -> bool,
+    ) -> Result<UpgradeState, StateFileError> {
+        let owned_lock;
+        let lock = match lock {
+            Some(lock) => Some(lock),
+            None if self.dry_run => None,
+            None => {
+                owned_lock = self.lock_for_capture()?;
+                owned_lock.as_ref()
+            }
+        };
+        let mut state = self
+            .load_with_lock(lock)?
+            .unwrap_or_else(|| UpgradeState::new(&self.cluster));
+        let bound = state.bind_target(&self.path, self.custom_path, target)?;
+        let mutated = mutate(&mut state);
+        if bound || mutated {
+            self.save(&state, lock)?;
+        }
+        Ok(state)
     }
 
     pub(super) fn reset(&self) -> Result<bool, StateFileError> {
