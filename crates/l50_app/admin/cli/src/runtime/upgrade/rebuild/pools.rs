@@ -25,6 +25,8 @@ pub(in crate::runtime::upgrade) struct SeededDiskIo {
     pub(super) release_id: Uuid,
     pub(super) max_iops: u64,
     pub(super) max_bw_mib_per_sec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pool_id: Option<Uuid>,
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -279,6 +281,14 @@ pub(super) async fn apply_seeds(c: Ctx<'_>, st: &mut UpgradeState, a: SeedIn<'_>
                 let mut sds = ps;
                 let f = |b: &SeedBarrier| Some((b.shape.clone(), b.seeded?));
                 sds.extend(st.rebuild.seed_barriers.iter().filter_map(f));
+                for (sh, sd) in &mut sds {
+                    if let Some((_, (v, m))) = bar_rel(sh, rmap) {
+                        sd.pool_id = lp
+                            .iter()
+                            .find(|p| pool_matches_unencrypted(p, (sd.release_id, v, m)))
+                            .map(|p| p.id);
+                    }
+                }
                 st.rebuild.seeded_disk_io_shapes.extend(sds);
                 _ = (st.rebuild.seed_barriers.clear(), ctx.save_state(st)?);
                 break;
@@ -357,11 +367,19 @@ fn plan_seeds(c: Ctx<'_>, st: &UpgradeState, env: &SeedEnv<'_>, rmap: &RebuiltMa
             release_id: rid,
             max_iops: ops,
             max_bw_mib_per_sec: bw,
+            pool_id: None,
         };
         let rk = (rb.release_id, vcpu, mem);
         let is_man_repl = |p: &&PoolCfg| p.managed_by == Manual && pool_matches_unencrypted(p, rk);
         if let Some(repl) = pools.iter().find(is_man_repl) {
-            let sd_ok = st.rebuild.seeded_disk_io_shapes.get(&key) == Some(&desired);
+            let sd_ok = st
+                .rebuild
+                .seeded_disk_io_shapes
+                .get(&key)
+                .is_some_and(|sd| {
+                    (sd.release_id, sd.max_iops, sd.max_bw_mib_per_sec) == (rid, ops, bw)
+                        && sd.pool_id == Some(repl.id)
+                });
             chk!(sd_ok, unsup!("pool {} lacks disk_io ({ops}/{bw})", repl.id));
             continue;
         }
@@ -413,8 +431,10 @@ fn manuals_by_shape<'a>(p: PoolRows<'a>, st: &UpgradeState, r: &RebuiltMap) -> M
         if let Some(rel) = r.get(tpl) {
             let sds = &st.rebuild.seeded_disk_io_shapes;
             let sk = format!("{tpl}:{v}:{m}");
-            let s_ok = sds.get(&sk).is_some_and(|d| d.release_id == rel.release_id);
             let is_p = |x: &&PoolCfg| {
+                let s_ok = sds
+                    .get(&sk)
+                    .is_some_and(|d| d.release_id == rel.release_id && d.pool_id == Some(x.id));
                 let own = st.rebuild.patched_pool_ids.contains(&x.id) || s_ok;
                 x.template_release_id == rel.release_id && own
             };
@@ -458,6 +478,15 @@ fn pend_tgt(st: &UpgradeState, (rid, v, m): (Uuid, u32, u32)) -> Option<u32> {
     let raw = st.rebuild.pending_pool_upserts.get(&k)?;
     Some(u32_f(pend_req(raw).0, "target_ready_slots").unwrap_or(0))
 }
+fn has_digest_twin(rels: RelRows<'_>, rid: Uuid) -> bool {
+    let tw = |r: &RelRow| {
+        let k = (r.template_name.as_str(), r.content_hash);
+        rels.iter().any(|o| {
+            o.id != rid && o.is_firecracker() && (o.template_name.as_str(), o.content_hash) == k
+        })
+    };
+    rels.iter().find(|r| r.id == rid).is_some_and(tw)
+}
 async fn wait_drained(c: Ctx<'_>, k: (Uuid, u32, u32), dt: GetDl<'_>) -> Res<()> {
     let busy =
         |p: &PoolCfg| pool_matches_unencrypted(p, k) && (p.ready_slots + p.warming_slots > 0);
@@ -477,12 +506,13 @@ pub(super) async fn settle_pending_upserts(c: Ctx<'_>, s: &mut UpgradeState) -> 
     let (dt, mut err): (GetDl<'_>, Option<CliError>) =
         ((Instant::now() + c.args.pool_timeout, &tmo), None);
     for (uk, raw) in s.rebuild.pending_pool_upserts.clone() {
-        let ((req, pin), (_, v, m, dm)) = (pend_req(&raw), up_shape(pend_req(&raw).0));
+        let ((req, pin), (tn, v, m, dm)) = (pend_req(&raw), up_shape(pend_req(&raw).0));
         let rid = req["template_release_id"]
             .as_str()
             .and_then(|x| x.parse().ok());
         let dis = raw.get("disabled").and_then(Value::as_bool) == Some(true);
         let r_ns = req.get("namespace").and_then(Value::as_str);
+        let tgt = u32_f(req, "target_ready_slots").unwrap_or(0);
         let step = async {
             let rid =
                 rid.ok_or_else(|| CliError::Unsupported(format!("pending {uk} lacks release_id")))?;
@@ -497,6 +527,7 @@ pub(super) async fn settle_pending_upserts(c: Ctx<'_>, s: &mut UpgradeState) -> 
             if let Some(p) = ex
                 && p.enabled
                 && p.disk_mib == dm
+                && p.target_ready_slots == tgt
                 && r_ns.is_none_or(|n| p.namespace == n)
             {
                 let rb = &mut s.rebuild;
@@ -507,6 +538,13 @@ pub(super) async fn settle_pending_upserts(c: Ctx<'_>, s: &mut UpgradeState) -> 
                 pin.then(|| rb.pinned_autoscale_manual_pool_ids.insert(p.id));
                 return c.save_state(s);
             }
+            let rels = c
+                .get_opt::<Vec<RelRow>>("/template-releases", Some(dt))
+                .await?;
+            chk!(
+                !has_digest_twin(&rels, rid),
+                unsup!("cannot settle {tn}@{v}x{m}{TWIN_SFX}")
+            );
             wait_drained(c, (rid, v, m), dt).await?;
             let out = put_cfg(c, s, (req, &mut None, dt)).await?;
             let rb = &mut s.rebuild;
@@ -559,16 +597,8 @@ async fn exec_upsert(c: Ctx<'_>, s: &mut UpgradeState, a: UpIn<'_>) -> Res<Uuid>
     let ex_dr = |p: &PoolCfg| (p.enabled && bad_sh(p)) || (!p.enabled && has_sl(p));
     if ex.map_or_else(|| pols.iter().any(pb), ex_dr) {
         if ex.is_none_or(|p| p.enabled) {
-            let tw = |r: &RelRow| {
-                let k = (r.template_name.as_str(), r.content_hash);
-                rels.iter().any(|o| {
-                    o.id != rid
-                        && o.is_firecracker()
-                        && (o.template_name.as_str(), o.content_hash) == k
-                })
-            };
             chk!(
-                !rels.iter().find(|r| r.id == rid).is_some_and(tw),
+                !has_digest_twin(rels, rid),
                 unsup!("cannot drain {tpl}@{v}x{m}{TWIN_SFX}")
             );
             let pu = &mut s.rebuild.pending_pool_upserts;
@@ -672,6 +702,15 @@ pub(super) async fn stage_pools(c: Ctx<'_>, s: &mut UpgradeState, a: StageIn<'_>
                     let sp = ((tpl, vcpu, mem, *pin), (*rid, *disk_mib));
                     let id =
                         exec_upsert(ctx, s, (req, (rels, pools, pols), sp, (dl, &st_tmo))).await?;
+                    if let Some(sd) = s
+                        .rebuild
+                        .seeded_disk_io_shapes
+                        .get_mut(&format!("{tpl}:{vcpu}:{mem}"))
+                        && sd.release_id == *rid
+                    {
+                        sd.pool_id = Some(id);
+                        ctx.save_state(s)?;
+                    }
                     pool_id = Some(id);
                     let wt = || WaitTarget::Pool(label, target, id, *disk_mib);
                     (target > 0).then(|| wait_targets.push(wt()));

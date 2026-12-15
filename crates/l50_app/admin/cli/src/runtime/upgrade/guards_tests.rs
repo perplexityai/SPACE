@@ -202,6 +202,7 @@ struct MockApi {
     pools: Vec<Value>,
     policies: Vec<Value>,
     pool_puts: Vec<Value>,
+    last_pool_put_id: Option<Uuid>,
     pool_retires: Vec<String>,
     policy_puts: Vec<Value>,
     fail_policy_put_at: Option<usize>,
@@ -247,7 +248,9 @@ async fn mock_router(State(st): MSt, mth: Method, uri: Uri, body: Bytes) -> Resp
                 return err_r(StatusCode::BAD_REQUEST, "encryptable fence");
             }
             m.pool_puts.push(v);
-            ok(json!({"id": Uuid::now_v7()}))
+            let id = Uuid::now_v7();
+            m.last_pool_put_id = Some(id);
+            ok(json!({"id": id}))
         }
         ("DELETE", ["warm-pools", id_s]) => {
             panic!("unexpected cascading DELETE /warm-pools/{id_s}; expected POST :retire");
@@ -421,10 +424,11 @@ async fn verify_guards(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
         .unwrap()
         .pop();
     let _ = rj(c, g(&format!("fence-release {R_TWIN} {R_SEED}"))).await;
-    assert!(
-        store.load().unwrap().unwrap().fenced_pool_shapes[0]
-            .pool_id
-            .is_some()
+    let fence_id = mock.lock().unwrap().last_pool_put_id;
+    assert!(fence_id.is_some());
+    assert_eq!(
+        store.load().unwrap().unwrap().fenced_pool_shapes[0].pool_id,
+        fence_id
     );
     mock.lock().unwrap().pool_puts.clear();
     let rest = rj(c, g("restore-pools")).await;

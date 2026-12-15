@@ -168,7 +168,7 @@ impl PendingBuildJob {
 
     pub(super) fn has_live_idempotency_window(&self) -> bool {
         let age = Timestamp::now().duration_since(self.submitted_at);
-        !age.is_negative() && has_live_replay_window(self.submitted_at)
+        !age.is_negative() && age < KEY_REPLAY_RETENTION_WINDOW
     }
 }
 
