@@ -12363,7 +12363,7 @@ trap release EXIT
 space-tmplmgr base-snapshot --template "$name" --state true 9<&- >&2 &
 client=$!
 capture_label() {
-    space-sbxmgr list | awk -F '┆' -v name="$name" -v survived="${1:-}" '
+    space-sbxmgr list 9<&- | awk -F '┆' -v name="$name" -v survived="${1:-}" '
         {gsub(/[[:space:]]/, ""); sub(/^│/, "", $1); sub(/│$/, "", $NF)}
         $6 == name && $NF == "tmplmgr@local" &&
             (survived != "" || $3 ~ /^(created|starting|started|paused)$/) {print $1}'
