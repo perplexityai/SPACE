@@ -13,6 +13,7 @@ space_rust_library(
         "src/error.rs",
         "src/lib.rs",
         "src/live_pending.rs",
+        "src/request_rate.rs",
     ],
     aliases = {
         "//crates/l10_foundation/redis/limiter:lib": "pplx_space_redis_limiter",
@@ -52,6 +53,7 @@ space_rust_test(
         "src/lib.rs",
         "src/live_pending.rs",
         "src/live_pending/tests.rs",
+        "src/request_rate.rs",
     ],
     aliases = {
         "//crates/l10_foundation/redis/limiter:lib": "pplx_space_redis_limiter",

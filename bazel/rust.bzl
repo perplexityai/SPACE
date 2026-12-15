@@ -529,6 +529,9 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
     if needs_redis:
         services.append("//bazel/itest:redis")
         itest_env["SPACE_ITEST_REDIS_LABEL"] = "//bazel/itest:redis"
+    if "service-redis-cluster" in tags:
+        services.append("//bazel/itest:redis_cluster")
+        itest_env["SPACE_ITEST_REDIS_CLUSTER_LABEL"] = "//bazel/itest:redis_cluster"
 
     user_args = list(kwargs.get("args") or [])
     user_data = kwargs.get("data")
@@ -643,7 +646,8 @@ def space_rust_test(name, **kwargs):
     Args:
       name: Name of the test target.
       **kwargs: Additional attributes forwarded to `rust_test` and, for
-        `service-postgres` / `service-redis` / `private-cgroup-ns` targets,
+        `service-postgres` / `service-redis` / `service-redis-cluster` /
+        `private-cgroup-ns` targets,
         their outer wrapper test.
     """
     _register_crate_sources()
@@ -651,9 +655,10 @@ def space_rust_test(name, **kwargs):
     tags = list(kwargs.get("tags") or [])
     needs_pg = "service-postgres" in tags
     needs_redis = "service-redis" in tags
+    needs_redis_cluster = "service-redis-cluster" in tags
     is_priv_rbe = "privileged-rbe" in tags
     is_priv_btrfs = "privileged-btrfs" in tags
-    if needs_pg or needs_redis:
+    if needs_pg or needs_redis or needs_redis_cluster:
         _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs)
         return
     if is_priv_rbe and "private-cgroup-ns" in tags:
