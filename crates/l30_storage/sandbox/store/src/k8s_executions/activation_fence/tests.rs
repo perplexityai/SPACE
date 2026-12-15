@@ -782,6 +782,25 @@ async fn disarmed_attempt_fences_claims_and_metadata_writers_before_and_after_ex
         )
         .await?
     );
+    {
+        let mut tx = pool.begin().await?;
+        assert!(
+            !crate::k8s_executions::pod_placement::claim_pod_materialization(
+                &mut *tx, sandbox, 1, None,
+            )
+            .await?
+        );
+        assert!(
+            !crate::k8s_executions::pod_placement::claim_pod_materialization(
+                &mut *tx,
+                sandbox,
+                1,
+                Some(owner),
+            )
+            .await?
+        );
+        tx.rollback().await?;
+    }
     let (state_after, ip_after): (String, Option<String>) = sqlx::query_as(sql!(
         "SELECT state, host(pod_ip) FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 1"
     ))
@@ -818,6 +837,21 @@ async fn disarmed_attempt_fences_claims_and_metadata_writers_before_and_after_ex
             )
             .await?,
             None
+        );
+        assert!(
+            !crate::k8s_executions::pod_placement::claim_pod_materialization(
+                &mut *tx, sandbox, 1, None,
+            )
+            .await?
+        );
+        assert!(
+            !crate::k8s_executions::pod_placement::claim_pod_materialization(
+                &mut *tx,
+                sandbox,
+                1,
+                Some(owner),
+            )
+            .await?
         );
         tx.rollback().await?;
     }
