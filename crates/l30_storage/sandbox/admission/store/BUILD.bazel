@@ -56,6 +56,7 @@ space_rust_test(
         "src/live_pending.rs",
         "src/live_pending/tests.rs",
         "src/request_rate.rs",
+        "src/request_rate/tests.rs",
     ],
     aliases = {
         "//crates/l10_foundation/rate/limit:lib": "pplx_space_rate_limit",

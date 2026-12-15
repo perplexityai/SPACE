@@ -44,6 +44,22 @@ impl TokenBucket for RequestRateBucket {
     type Error = AdmissionStoreError;
 
     async fn take(&self, key: &str, quota: Quota, cost: f64) -> Result<Taken, AdmissionStoreError> {
+        // Checked before Redis: the script divides by `rate` after it writes.
+        if !(quota.rate.is_finite() && quota.rate > 0.0) {
+            return Err(invalid("rate must be positive and finite"));
+        }
+        if !(quota.burst.is_finite() && quota.burst > 0.0) {
+            return Err(invalid("burst must be positive and finite"));
+        }
+        if !(cost.is_finite() && cost >= 0.0) {
+            return Err(invalid("cost must be non-negative and finite"));
+        }
+        // The balance never exceeds `burst`, so no wait would admit this.
+        if cost > quota.burst {
+            return Ok(Taken::Refused {
+                wait: Duration::MAX,
+            });
+        }
         let outcome = self
             .bucket
             .consume(&redis_key(key), quota.rate, quota.burst, cost)
@@ -52,7 +68,6 @@ impl TokenBucket for RequestRateBucket {
         Ok(match outcome {
             ConsumeOutcome::Admitted { .. } => Taken::Admitted,
             ConsumeOutcome::RateLimited { remaining } => Taken::Refused {
-                // A rate of zero never refills.
                 wait: Duration::try_from_secs_f64(((cost - remaining) / quota.rate).max(0.0))
                     .unwrap_or(Duration::MAX),
             },
@@ -60,9 +75,25 @@ impl TokenBucket for RequestRateBucket {
     }
 }
 
-/// Redis Cluster hashes only a key's first `{...}`, so braces in a key, such
-/// as a route template's, are written `<`/`>` to keep keys from all landing
-/// on one slot.
-fn redis_key(key: &str) -> String {
-    key.replace('{', "<").replace('}', ">")
+fn invalid(reason: &'static str) -> AdmissionStoreError {
+    AdmissionStoreError(crate::error::Inner::InvalidTake(reason))
 }
+
+/// Redis Cluster hashes only a key's first `{...}`, so braces in a key, such
+/// as a route template's, are percent-encoded to keep keys from all landing
+/// on one slot. `%` is encoded too, so distinct keys stay distinct.
+pub(crate) fn redis_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for c in key.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '{' => out.push_str("%7B"),
+            '}' => out.push_str("%7D"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;
