@@ -151,7 +151,6 @@ impl AdminClient {
         collect_campaign_warnings(&population, encryptable_pool_releases, to, &mut warnings);
         let mut attached_by_source: BTreeMap<EnvironmentReference, WireCampaign> = BTreeMap::new();
         let mut terminal_by_source: BTreeMap<EnvironmentReference, WireCampaign> = BTreeMap::new();
-        let mut reconciled: Vec<(EnvironmentReference, Uuid)> = Vec::new();
         let saved_srcs = &initial_state.campaign.source_environments;
         for camp in &camps_after {
             if camp.phase == CampaignPhase::Aborted
@@ -165,7 +164,7 @@ impl AdminClient {
             }
             let (id, ph) = (camp.id, camp.phase);
             let (from, c_to) = (camp.from_environment_ref, camp.to_environment_ref);
-            let (in_scope, saved) = (sources.contains(&from), saved_srcs.contains(&from));
+            let in_scope = sources.contains(&from);
             if !in_scope && !ph.is_finished() && c_to == to {
                 return Err(CliError::Argument(format!(
                     "source {from} still has unfinished template campaign {id} targeting {to} (phase={ph}); include --from {from} or omit --from"
@@ -173,10 +172,9 @@ impl AdminClient {
             }
             if ph.is_finished() || !in_scope {
                 if in_scope && ph.is_finished() && c_to == to {
-                    terminal_by_source.insert(from, camp.clone());
-                }
-                if (in_scope || saved) && ph.is_finished() && c_to == to && camp.items.total() > 0 {
-                    extend_unique(&mut reconciled, [(from, id)]);
+                    terminal_by_source
+                        .entry(from)
+                        .or_insert_with(|| camp.clone());
                 }
                 continue;
             }
@@ -190,7 +188,7 @@ impl AdminClient {
                 .or_insert_with(|| camp.clone());
         }
         let (mut fresh_start_block, mut keep): (Option<String>, bool) = (None, true);
-        if !args.dry_run && (!sources.is_empty() || !reconciled.is_empty()) {
+        if !args.dry_run && !sources.is_empty() {
             let confirm = self.confirm_same_cluster(&cluster, store.path());
             dl.run("confirming cluster identity", confirm).await?;
             let prior_target_work = [&camps_before, &camps_after]
@@ -243,24 +241,21 @@ impl AdminClient {
                 None
             };
             keep = baseline.is_some() || initial_state.campaign.baseline.is_none();
-            reconciled.retain(|(f, _)| keep || saved_srcs.contains(f));
             let ok_b = fresh_start_block.is_none();
             let mut srcs = sources.clone();
-            srcs.retain(|s| keep && (ok_b || attached_by_source.contains_key(s)));
-            let rec_ids: Vec<Uuid> = reconciled.iter().map(|&(_, id)| id).collect();
+            srcs.retain(|s| {
+                keep && (attached_by_source.contains_key(s)
+                    || (ok_b && !terminal_by_source.contains_key(s)))
+            });
             store.update_for_target(args.to, lock.as_ref(), |st| {
                 let s_ch = !srcs.is_empty() && st.campaign.record_sources(srcs);
-                let c_ch = extend_unique(&mut st.campaign_ids, rec_ids);
                 let b_ch = baseline.is_some_and(|b| st.campaign.record_baseline(b));
-                s_ch || c_ch || b_ch
+                s_ch || b_ch
             })?;
         }
         let has_saved_campaigns = !initial_state.campaign_ids.is_empty();
-        let mut campaign_ids: Vec<Uuid> = if args.dry_run {
-            Vec::new()
-        } else {
-            reconciled.into_iter().map(|(_, id)| id).collect()
-        };
+        let mut campaign_ids: Vec<Uuid> = Vec::new();
+        let mut started_or_attached = false;
         let (mut entries, mut paused_at_canary, mut ambiguous_source) = (Vec::new(), false, None);
         let (mut failure, mut fatal_err) = (None, None);
         let (mut ran_any_source, mut blocked_starts) = (false, Vec::new());
@@ -298,12 +293,6 @@ impl AdminClient {
                 continue;
             }
             let fresh_start = initial_obs.is_none();
-            if let (true, Some(why)) = (fresh_start, &fresh_start_block) {
-                let p = format!("refusing to start new template campaign for source {src}");
-                let s = if why.starts_with(':') { "" } else { " " };
-                blocked_starts.push(format!("{p}{s}{why}"));
-                continue;
-            }
             if let (true, Some(prior)) = (fresh_start, terminal_by_source.get(&src)) {
                 extend_unique(&mut campaign_ids, [prior.id]);
                 if let Some(reason) = terminal_successor_block(src, to, prior, args.pause_at_canary)
@@ -313,6 +302,12 @@ impl AdminClient {
                 entries.push(CampaignSummaryEntry::observed(true, prior.clone()));
                 continue;
             }
+            if let (true, Some(why)) = (fresh_start, &fresh_start_block) {
+                let p = format!("refusing to start new template campaign for source {src}");
+                let s = if why.starts_with(':') { "" } else { " " };
+                blocked_starts.push(format!("{p}{s}{why}"));
+                continue;
+            }
             let rc = std::mem::replace(&mut ran_any_source, true);
             let step = (src, initial_obs, rc);
             match self
@@ -320,6 +315,7 @@ impl AdminClient {
                 .await
             {
                 Ok((id, attached_existing, campaign, canary_stop)) => {
+                    started_or_attached = true;
                     extend_unique(&mut campaign_ids, [id]);
                     entries.push(CampaignSummaryEntry::observed(attached_existing, campaign));
                     if canary_stop {
@@ -341,6 +337,7 @@ impl AdminClient {
                     break;
                 }
                 Err(PollStop::Stopped(id, attached, latest, reason)) => {
+                    started_or_attached |= id.is_some();
                     extend_unique(&mut campaign_ids, id);
                     if let Some(c) = latest {
                         entries.push(CampaignSummaryEntry::observed(attached, *c));
@@ -356,6 +353,7 @@ impl AdminClient {
                     {
                         ambiguous_source = Some(src);
                     }
+                    started_or_attached |= id.is_some();
                     extend_unique(&mut campaign_ids, id);
                     fatal_err = Some(err);
                     break;
@@ -370,7 +368,9 @@ impl AdminClient {
             Some(CliError::StateFile(StateFileError::ClusterMismatch { .. }))
         );
         if !args.dry_run && !cluster_mismatch {
-            let has_confirmed_campaigns = !campaign_ids.is_empty() || has_saved_campaigns;
+            let run_sync = started_or_attached
+                || has_saved_campaigns
+                || (!entries.is_empty() && initial_state.campaign.baseline.is_some());
             let mut rec_msgs = Vec::new();
             if let Some(amb_src) = ambiguous_source {
                 let rec_dl = dl.capped(Duration::from_secs(5));
@@ -416,7 +416,7 @@ impl AdminClient {
                     )),
                 }
             }
-            if has_confirmed_campaigns {
+            if run_sync {
                 let recovering = failure.is_some() || fatal_err.is_some();
                 let sync_dl = if recovering {
                     dl.capped(Duration::from_secs(5))

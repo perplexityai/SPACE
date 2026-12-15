@@ -752,11 +752,12 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     let r_pools = vec![src_manual.clone(), ready_twin.clone()];
     let c1_pair = vec![c1_can.clone(), c1_done.clone()];
     let no_base_msg = "without a saved rollback baseline";
-    let att_a = vec![vec![c1_can.clone()], vec![c2_done, c1_can.clone()]];
-    let p_a = (att_a, vec![vec![a_done.clone()]; 2], Value::Null);
+    let att_a = vec![vec![c1_can.clone()], vec![c2_done.clone(), c1_can.clone()]];
+    let p_a = (att_a, vec![vec![a_done.clone()]; 2], no_base_msg);
     let att_b = vec![vec![c2_ab.clone(), c1_can.clone()]; 2];
-    let p_b = (att_b, vec![vec![c2_ab]; 2], json!([CAMP_2]));
-    for (att_polls, list_polls, exp_ids) in [p_a, p_b] {
+    let p_b = (att_b, vec![vec![c2_ab]; 2], "refusing to start successor");
+    let f_cmd = format!("campaign --from {E0} --json");
+    for (att_polls, list_polls, exp_err) in [p_a, p_b] {
         ctx.reset().await.unwrap();
         ctx.edit(|g| {
             (g.releases, g.pools) = (base_rels.to_vec(), r_pools.clone());
@@ -768,18 +769,20 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
         let w_skip = raced["warnings"].to_string().contains("snapshot skipped");
         assert!(w_skip && rs["campaign"]["baseline"].is_null());
         let no_post = state.lock().unwrap().started_bodies.is_empty();
-        assert!(no_post && rs["campaign_ids"] == json!([CAMP_2, CAMP_1]));
+        assert!(no_post && rs["campaign_ids"] == json!([CAMP_1]));
         ctx.reset().await.unwrap();
         ctx.edit(|g| {
             (g.releases, g.pools) = (base_rels.to_vec(), r_pools.clone());
             g.campaign_list_polls = list_polls;
             g.reset_run(CAMP_1, Vec::new(), vec![c1_done.clone()]);
         });
-        let f_cmd = format!("campaign --from {E0} --json");
-        let (_, nb) = ctx.upgrade_err(&f_cmd, no_base_msg).await;
+        let (_, nb) = ctx.upgrade_err(&f_cmd, exp_err).await;
         assert!(state.lock().unwrap().started_bodies.is_empty() && pv(&nb)["completed"] == false);
-        assert_eq!(ctx.read_state()["campaign_ids"], exp_ids);
+        assert!(ctx.read_state()["campaign_ids"].is_null());
     }
+    ctx.edit(|g| g.campaign_list_polls = vec![vec![c2_done]; 2]);
+    let no_base_rec = ctx.json(&format!("campaign --from {E0}")).await;
+    assert!(no_base_rec["completed"] == true && state.lock().unwrap().started_bodies.is_empty());
     let e2_can = tmpl_camp(CAMP_1, (E2, E1), "canary", 0, (1, 0, 1, 0));
     let e2_done = tmpl_camp(CAMP_1, (E2, E1), "completed", 1, (0, 0, 1, 0));
     let e2_pair = vec![e2_can.clone(), e2_done];
@@ -938,17 +941,24 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
         g.unfinished_pages = vec![(None, vec![done_c2], None)];
         g.releases.push(release_json(P_CUR, H_CODE, &[]));
     });
+    ctx.upgrade_err("campaign --json", "concurrent template campaign")
+        .await;
+    assert!(
+        state.lock().unwrap().started_bodies.is_empty()
+            && ctx.read_state()["campaign_ids"] == json!([CAMP_1])
+    );
+    ctx.edit(|g| g.unfinished_pages = vec![(None, vec![c1_done], None)]);
     let rec_done = ctx.json("campaign").await;
-    assert!(rec_done["sources"] == json!([E0]) && rec_done["campaign_ids"] == json!([CAMP_2]));
+    assert!(rec_done["sources"] == json!([E0]) && rec_done["campaign_ids"] == json!([CAMP_1]));
     let synced = ctx.read_state();
     assert!(state.lock().unwrap().started_bodies.is_empty());
-    assert_eq!(synced["campaign_ids"], json!([CAMP_1, CAMP_2]));
+    assert_eq!(synced["campaign_ids"], json!([CAMP_1]));
     assert_eq!(
         synced["campaign"]["twin_release_ids"],
         json!([R_TWIN, CAMP_2, P_CUR])
     );
-    let part_c2 = tmpl_camp(CAMP_2, (E0, E1), "completed", 1, (0, 0, 1, 1));
-    ctx.edit(|g| g.unfinished_pages = vec![(None, vec![part_c2], None)]);
+    let part_c1 = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 1, 1));
+    ctx.edit(|g| g.unfinished_pages = vec![(None, vec![part_c1], None)]);
     ctx.upgrade_err("campaign --json", "refusing to start successor")
         .await;
     assert!(state.lock().unwrap().started_bodies.is_empty());
