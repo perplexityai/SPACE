@@ -1276,6 +1276,40 @@ mod tests {
     }
 
     #[test]
+    fn a_postgres_blocker_does_not_hide_activation_in_flight() {
+        let node_id = NodeId::new();
+        let mut readiness = Readiness::default();
+        let evictions = cross_check(
+            node_id,
+            Some("worker"),
+            &BTreeMap::new(),
+            &BTreeMap::from([(
+                SandboxId::new(),
+                Reference {
+                    lifecycle: Some(StoredSandboxLifecycle::Live(SandboxLifecycle::Stopped)),
+                    active_node_id: Some(node_id),
+                    target_node_id: None,
+                    active_execution_here: true,
+                    conflicting_execution: false,
+                    activation_in_flight: true,
+                    restore_in_flight: false,
+                    suspend_upload_pending: false,
+                    release_covers_references: false,
+                },
+            )]),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &mut readiness,
+        );
+        readiness.complete(evictions);
+        let status = readiness.status();
+        let body = readiness.body(status, serde_json::json!({}));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["reasons"][0]["code"], "stopped");
+        assert_eq!(body["reasons"][1]["code"], "activation_in_flight");
+    }
+
+    #[test]
     fn pending_uploads_preserve_blockers_and_other_conflicts() {
         use SandboxLifecycle as Pg;
         use SandboxLifecycleState as Node;
