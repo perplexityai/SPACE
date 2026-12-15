@@ -110,22 +110,25 @@ async fn a_cluster_limit_caps_the_total_across_callers() {
 #[tokio::test]
 async fn a_caller_refusal_does_not_charge_the_cluster() {
     let limiter = limiter(RateLimitMode::Enforce, FakeBucket::holding(1));
+    // Spend key-1's caller token only, leaving the cluster token.
+    assert_eq!(
+        limiter
+            .check(&limits(RouteLimit::per_caller(1.0)), ROUTE, Some("key-1"))
+            .await,
+        Decision::Admitted
+    );
     let limits = limits(RouteLimit {
         caller: Some(1.0),
         cluster: Some(1.0),
     });
-    assert_eq!(
-        limiter.check(&limits, ROUTE, Some("key-1")).await,
-        Decision::Admitted
-    );
     assert!(matches!(
         limiter.check(&limits, ROUTE, Some("key-1")).await,
         Decision::Refused { .. }
     ));
-    let taken = limiter.bucket.taken.lock().unwrap();
+    // The cluster token is still there for another caller.
     assert_eq!(
-        taken["test:cluster:POST /v2/sandboxes/<sandboxID>/connect"],
-        1
+        limiter.check(&limits, ROUTE, Some("key-2")).await,
+        Decision::Admitted
     );
 }
 
