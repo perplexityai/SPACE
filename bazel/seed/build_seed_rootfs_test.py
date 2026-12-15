@@ -12,7 +12,10 @@ from pathlib import Path
 
 import build_seed_rootfs
 import extract_spaced_version
-import usrmerge_lib
+try:
+    import usrmerge_lib
+except ImportError:  # pragma: no cover - allows standalone pytest invocation from repo root
+    from bazel.worker import usrmerge_lib
 import write_seed_manifest
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -333,7 +334,13 @@ def main() -> int:
             esbuild_rloc = _require_rloc(args.esbuild_rlocs, "SPACE_DOCS_ESBUILD_RLOCS")
             shim_dir = _make_shims(tmp_root, node_bin, npm_path, include_guide_test_shims=True)
             _link_docs_api_node_modules(esbuild_rloc, work_dir)
-            _extract_tar(Path(args.guide).resolve(), work_dir / "target/docs/guide")
+            guide_dir = work_dir / "target/docs/guide"
+            _extract_tar(Path(args.guide).resolve(), guide_dir)
+            build_json = guide_dir / "build.json"
+            if build_json.is_file():
+                guide_commit = json.loads(build_json.read_text(encoding="utf-8")).get("commit")
+                if guide_commit:
+                    env["SPACE_DOCS_COMMIT"] = guide_commit
             diagram_dir = work_dir / "target" / "docs" / "diagram"
             diagram_dir.mkdir(parents=True, exist_ok=True)
             for diag in args.diagrams:

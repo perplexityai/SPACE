@@ -7,7 +7,10 @@ from pathlib import Path
 import re
 import sys
 
-from python.runfiles import runfiles
+try:
+    from python.runfiles import runfiles
+except ImportError:  # pragma: no cover - allows standalone pytest collection outside Bazel
+    runfiles = None
 
 _ANYHOW_RE = re.compile(r"anyhow::|use\s+anyhow")
 _MANUAL_ERROR_IMPL_RE = re.compile(r"impl\s+(?:std::error::Error|Error)\s+for\s")
@@ -39,6 +42,8 @@ def main() -> int:
     if not all_rlocs and not lib_rlocs:
         return 0
 
+    if runfiles is None:
+        raise RuntimeError("Bazel runfiles library is unavailable")
     rf = runfiles.Create()
     if rf is None:
         raise RuntimeError("Unable to initialize Bazel runfiles")

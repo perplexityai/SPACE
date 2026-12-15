@@ -170,7 +170,7 @@ jobs:
             --experimental_profile_additional_tasks=remote_download
             --experimental_profile_additional_tasks=remote_cache_check
           )
-          bazel run "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/archcheck-base.profile.gz --config=ci --config=clippy --remote_download_outputs=toplevel \
+          bazel run "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/archcheck-base.profile.gz --config=ci --remote_download_outputs=toplevel \
             //bazel:archcheck_runner -- --root "${GITHUB_WORKSPACE}" ${base_args[@]+"${base_args[@]}"}
       - name: Upload Bazel profiles
         if: always()

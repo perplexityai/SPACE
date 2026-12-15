@@ -31,12 +31,20 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from usrmerge_lib import (
-    PRUNED_PREFIXES as _PRUNED_PREFIXES,
-    USRMERGE_PREFIXES as _USRMERGE_PREFIXES,
-    is_pruned_path,
-    rewrite_usrmerge_path,
-)
+try:
+    from usrmerge_lib import (
+        PRUNED_PREFIXES as _PRUNED_PREFIXES,
+        USRMERGE_PREFIXES as _USRMERGE_PREFIXES,
+        is_pruned_path,
+        rewrite_usrmerge_path,
+    )
+except ImportError:  # pragma: no cover - allows standalone pytest invocation from repo root
+    from bazel.worker.usrmerge_lib import (
+        PRUNED_PREFIXES as _PRUNED_PREFIXES,
+        USRMERGE_PREFIXES as _USRMERGE_PREFIXES,
+        is_pruned_path,
+        rewrite_usrmerge_path,
+    )
 
 try:
     from python.runfiles import Runfiles

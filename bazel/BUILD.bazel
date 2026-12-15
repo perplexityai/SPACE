@@ -308,7 +308,10 @@ py_test(
     ] + [
         arg
         for label in _PARITY_CARGO_TOMLS
-        for arg in ("--cargo-toml", "$(rlocationpath %s)" % label)
+        for arg in (
+            "--cargo-toml",
+            "$(rlocationpath %s)" % label,
+        )
     ],
     data = [
         ":rust_suites.bzl",
