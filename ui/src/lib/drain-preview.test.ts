@@ -209,10 +209,18 @@ test('activity cannot hide a blocker, malformed evidence, refusal or failed read
     assert.equal(readinessSummary(row.readiness), 'Could not verify readiness');
     assert.ok(row.failure);
   }
-  const refused = apiError(409, { ...conflict, refusals: REFUSALS, blocked: [{ reason: 'scan failed' }] });
-  const panel = previewPanel(null, previewFailure(refused), failedReadiness(refused));
-  assert.equal(panel.errorBox?.refusals, refusalsText(REFUSALS));
-  assert.match(panel.errorBox!.message, /scan failed/);
+  // The list must not repeat each blocker in the failure message. Older
+  // workers can report a blocker without a corresponding typed reason.
+  for (const [status, body] of [[409, conflict], [501, { reason: 'node_version_unsupported' }]] as const) {
+    const blocked = [{ reason: 'scan failed' }, { reason: 'volume still attached' }];
+    const error = apiError(status, { ...body, refusals: REFUSALS, blocked });
+    const row = previewRow({ id: NODE }, { ok: false, error });
+    assert.ok(row.failure);
+    assert.doesNotMatch(row.failure.message, /scan failed|volume still attached/);
+    const panel = previewPanel(null, row.failure, row.readiness);
+    assert.equal(panel.errorBox?.refusals, refusalsText(REFUSALS));
+    assert.deepEqual(panel.readiness?.blocked, blocked);
+  }
 });
 
 test('a failed bulk row keeps its readiness UNKNOWN and the failure the API gave', () => {

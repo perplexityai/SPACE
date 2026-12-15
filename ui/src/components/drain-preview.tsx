@@ -37,7 +37,11 @@ export function ReadinessBadge({ result, failure }: { result?: Readiness; failur
     <Space orientation="vertical" size={0}>
       <Tag color={color} data-testid="drain-preview-verdict-tag">{label}</Tag>
       {summary ? <Text type={result.activityOnly ? undefined : 'secondary'}>{summary}</Text> : null}
-      {failure ? <Text data-testid="drain-preview-failure">{failure.message}</Text> : null}
+      {failure ? (
+        <Typography.Paragraph ellipsis={{ rows: 3 }} style={{ margin: 0 }} data-testid="drain-preview-failure">
+          {failure.message}
+        </Typography.Paragraph>
+      ) : null}
       {refusals ? (
         <Text type="danger" data-testid="drain-preview-failure-refusals">{refusals}</Text>
       ) : null}
@@ -126,6 +130,14 @@ export function DrainPreviewPanel({
             ]}
           />
         </div>
+      ) : null}
+      {result?.blocked?.length ? (
+        <Table
+          size="small"
+          dataSource={byPosition(result.blocked)}
+          pagination={result.blocked.length > 20 ? { pageSize: 20 } : false}
+          columns={[{ title: 'Reported blockers', dataIndex: 'reason' }]}
+        />
       ) : null}
       {result?.orphanInventoryCoverage ? (
         <Descriptions size="small" column={1} title="Orphan inventory coverage">

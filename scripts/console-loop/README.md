@@ -168,9 +168,11 @@ table lists every reason, in order, reading each of its pages. It accepts only t
 [`src/nodes.ts`](src/nodes.ts) names (a recorded drain's 409, a worker too old
 for a receipt's 501, and the 409 for a sandbox between lifecycle states, which
 a freshly seeded stack can answer for about five minutes), each by its exact
-status and reason. For any non-200 with a body, accepted or not (a 503
-`node_unreachable` among them), it checks that the panel names it by the
-console's label.
+status and reason. For a 409 with valid typed evidence showing only activity
+or a need to recheck, the panel must show UNKNOWN and ask for a recheck
+without a failure box. For every other non-200 with a response body, the
+step checks the failure label. This display check does not change which
+responses the step accepts.
 `nodes-drain-preview-all` runs Check all listed workers and checks the badge
 for each worker across the node table, with at most four checks in flight. Both
 fail on any admin write the page sends while they run and check that each

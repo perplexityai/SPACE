@@ -72,6 +72,7 @@ import {
   Checkbox,
   Form,
   Input,
+  Modal,
   Popconfirm,
   Select,
   Space,
@@ -480,6 +481,7 @@ export default function NodesPage() {
   // The last readiness check: its rows in the order of the
   // nodes it previewed, filled in as each answers.
   const [previewAll, setPreviewAll] = useState<{ total: number; rows: (PreviewRow | undefined)[]; running: boolean } | null>(null);
+  const [previewDetails, setPreviewDetails] = useState<{ name: string; row: PreviewRow } | null>(null);
   const previewAllAbort = useRef<AbortController | null>(null);
   // Opens the fills before the targets effect below starts the first one, and
   // closes them on unmount, so a Refresh or node action that finishes later
@@ -954,17 +956,12 @@ export default function NodesPage() {
         return (
           <div data-readiness-node={node.id} style={{ minWidth: 144 }}>
             <ReadinessBadge result={row?.readiness} failure={row?.failure} />
-            {row?.readiness.verdict === 'unknown' && (row.readiness.reasons.length || row.readiness.pending?.length) ? (
+            {row?.readiness.verdict === 'unknown' && (row.failure || row.readiness.reasons.length || row.readiness.pending?.length) ? (
               <Button
                 size="small"
                 type="link"
-                aria-label={`View drain readiness details for ${shownName(node)}`}
-                onClick={() => modal.info({
-                  title: shownName(node),
-                  width: 900,
-                  okText: 'Close',
-                  content: <DrainPreviewPanel preview={null} failure={row.failure} failureReadiness={row.readiness} loading={false} />,
-                })}
+                aria-label={`View details: drain readiness for ${shownName(node)}`}
+                onClick={() => setPreviewDetails({ name: shownName(node), row })}
               >
                 View details
               </Button>
@@ -1382,6 +1379,22 @@ export default function NodesPage() {
         }}
         style={{ marginBottom: 24 }}
       />
+      <Modal
+        open={previewDetails !== null}
+        title={previewDetails?.name}
+        width={900}
+        footer={null}
+        onCancel={() => setPreviewDetails(null)}
+      >
+        {previewDetails ? (
+          <DrainPreviewPanel
+            preview={null}
+            failure={previewDetails.row.failure}
+            failureReadiness={previewDetails.row.readiness}
+            loading={false}
+          />
+        ) : null}
+      </Modal>
       <TypedConfirmModal
         open={typedAction !== null}
         title={typedAction ? `${typedAction.item.label} ${typedAction.node.name ?? typedAction.node.id}?` : ''}

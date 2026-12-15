@@ -100,6 +100,7 @@ export interface Readiness {
   reasons: PreviewReason[];
   activityOnly?: true;
   pending?: DrainPreviewPending[];
+  blocked?: DrainPreviewBlocked[];
   refusals?: string[];
   orphanInventoryCoverage?: OrphanInventoryCoverage;
 }
@@ -165,11 +166,17 @@ export function previewReadiness(value: unknown, failure?: { status?: unknown })
   const pending = Array.isArray(fields.pending) ? fields.pending.filter(isPending) : [];
   const validPending = fields.pending === undefined || (Array.isArray(fields.pending) && pending.length === fields.pending.length);
   const noRefusals = absentOrEmpty(fields.refusals) && absentOrEmpty(fields.blocked);
+  // An older worker's blocked list may be the only explanation. Keep entries
+  // not already shown verbatim in the reasons table out of the list badge.
+  const shown = new Set(reasons.map(reason => reason.detail));
+  const blocked = failure && Array.isArray(fields.blocked)
+    ? fields.blocked.filter(entry => typeof entry?.reason === 'string' && !shown.has(entry.reason)) : [];
   // The failure box already lists refusals. A 200 with rejected evidence can carry them too.
   const refusals = failure ? [] : strings(fields.refusals);
   const details = {
     ...(checkedAt ? { checkedAt } : {}),
     ...(pending.length ? { pending } : {}),
+    ...(blocked.length ? { blocked } : {}),
     ...(refusals.length ? { refusals } : {}),
   };
   if (!checkedAt || !Array.isArray(fields.reasons) || reasons.length !== fields.reasons.length ||
@@ -259,8 +266,7 @@ export function previewFailure(err: unknown): PreviewFailure {
   const { body, message } = (typeof err === 'object' && err !== null ? err : {}) as { body?: unknown; message?: unknown };
   const fields = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
   const refusals = strings(fields.refusals);
-  const blocked = Array.isArray(fields.blocked) ? fields.blocked.map(entry => entry?.reason) : [];
-  const text = [typeof message === 'string' && message ? message : 'Preview failed', ...strings(blocked)].join('; ');
+  const text = typeof message === 'string' && message ? message : 'Preview failed';
   switch (fields.reason) {
     case 'node_unreachable':
       return { kind: 'unreachable', message: text, refusals };
@@ -316,13 +322,12 @@ export interface PreviewErrorBox {
 export interface PreviewPanelView {
   // The badge's readiness, or null while a check runs or before one.
   readiness: Readiness | null;
-  // Shown only for a check that failed; a 200, an `unknown` one included,
-  // has its reasons and no error box.
+  // A 200 never shows a failure box. Among failed requests, only a validated
+  // activity-only 409 asks for a recheck instead.
   errorBox: PreviewErrorBox | null;
 }
 
-// What the node page's readiness panel shows for the last check: the
-// answer's readiness, or a failed check's readiness and error box.
+// The node page and saved list details show the same evidence from the last check.
 export function previewPanel(
   preview: DrainPreview | null,
   failure: PreviewFailure | null,
@@ -388,9 +393,8 @@ export interface PreviewRow {
   failure: PreviewFailure | null;
 }
 
-// One row of the nodes list's results table. A failed check keeps the
-// API's message and refusals beside its UNKNOWN readiness; a 200 `unknown`
-// is an answer, with its reasons and no failure.
+// A validated activity-only 409 stays UNKNOWN and asks for a recheck. Other
+// failures keep their message and refusals. A 200 is an answer even if UNKNOWN.
 export function previewRow(node: { id: string }, result: Settled<DrainPreview>): PreviewRow {
   if (result.ok) {
     return { nodeId: node.id, readiness: previewReadiness(result.value), failure: null };
