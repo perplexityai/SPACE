@@ -455,6 +455,25 @@ message RegisterTemplateReleaseRequest {
   optional string system_publication_grant_id = 9;
   // Tenant counterpart of `system_publication_grant_id`, for `org_id`.
   optional string tenant_publication_grant_id = 10;
+  // Conditional (non-overwriting) tag writes that must not move an existing
+  // binding off a different digest. Each tag is inserted if absent, confirmed
+  // idempotently when already bound to this release's digest (under either
+  // spelling), or rejected with ALREADY_EXISTS (aborting the entire
+  // registration transaction) when bound to another digest. Applied on both
+  // original and twin registrations (bound on the digest's original release).
+  // Cannot include `latest` or overlap with `tags`. Note: this enforces
+  // non-overwrite at write time; authorized callers using mutable `tags` can
+  // still move a tag later, so consumers needing a permanent pin should
+  // resolve by digest.
+  repeated string immutable_tags = 11;
+  // When true, atomically binds `latest` to the original release only if
+  // `latest` is currently absent (never overwriting an existing `latest` tag;
+  // no-op on twin registrations). Cannot be combined with `latest` in `tags`.
+  // Mixed-version safety: callers using `immutable_tags` leave `tags` empty
+  // and set `bind_latest_if_absent = true` when `latest` is also requested,
+  // so servers built before fields 11-12 reject empty `tags` with
+  // INVALID_ARGUMENT before opening a transaction.
+  bool bind_latest_if_absent = 12;
 }
 
 message RegisterTemplateReleaseResponse {

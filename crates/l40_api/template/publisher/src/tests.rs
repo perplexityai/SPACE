@@ -88,6 +88,8 @@ fn minimal_config() -> TemplatePublishRunConfig {
         region: "us-east-1".to_string(),
         source_bucket: None,
         source_region: None,
+        tags: Vec::new(),
+        no_latest: false,
     }
 }
 
@@ -680,5 +682,330 @@ async fn verify_manifest_rejects_a_body_that_is_not_json() {
     assert!(
         matches!(error, RunTemplatePublishError::ManifestMalformed { .. }),
         "got {error:?}",
+    );
+}
+
+#[derive(Default)]
+struct FakeRegistry {
+    latest_hash: Option<String>,
+    register_requests: Vec<RegisterTemplateReleaseRequest>,
+    lookup_tags: Vec<String>,
+}
+
+impl TemplateReleaseRegistry for FakeRegistry {
+    async fn find_template_release(
+        &mut self,
+        request: FindTemplateReleaseRequest,
+    ) -> Result<FindTemplateReleaseResponse, tonic::Status> {
+        self.lookup_tags.push(request.tag.clone());
+        if request.tag == DEFAULT_TEMPLATE_TAG
+            && let Some(hash) = &self.latest_hash
+        {
+            return Ok(FindTemplateReleaseResponse {
+                release: Some(pplx_space_node_api_client::proto::TemplateRelease {
+                    hash: hash.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        Err(tonic::Status::not_found("tag not bound"))
+    }
+
+    async fn register_template(
+        &mut self,
+        _request: RegisterTemplateRequest,
+    ) -> Result<RegisterTemplateResponse, tonic::Status> {
+        Ok(RegisterTemplateResponse::default())
+    }
+
+    async fn register_template_release(
+        &mut self,
+        request: RegisterTemplateReleaseRequest,
+    ) -> Result<RegisterTemplateReleaseResponse, tonic::Status> {
+        let tags: Vec<pplx_space_node_api_client::proto::TemplateReleaseTag> = request
+            .tags
+            .iter()
+            .chain(request.immutable_tags.iter())
+            .map(
+                |tag| pplx_space_node_api_client::proto::TemplateReleaseTag {
+                    tag: tag.clone(),
+                    ..Default::default()
+                },
+            )
+            .collect();
+        self.register_requests.push(request);
+        Ok(RegisterTemplateReleaseResponse {
+            tags,
+            ..Default::default()
+        })
+    }
+}
+
+/// Publishing with `--tag` when the server registers a twin (no-op for
+/// `bind_latest_if_absent`) and the original release has no `latest` must fail
+/// closed with `FAILED_PRECONDITION` instead of reporting success.
+#[tokio::test]
+async fn register_with_tag_fails_when_twin_registration_leaves_latest_unbound() {
+    let pin = test_pin();
+    let (destination, _) = locations("dest");
+    let mut registry = FakeRegistry::default();
+    let target_tags = vec![
+        TemplateTag::parse("r2").expect("tag"),
+        TemplateTag::latest(),
+    ];
+
+    let error = register(
+        &mut registry,
+        &destination,
+        &pin,
+        None,
+        &target_tags,
+        true,
+        true,
+    )
+    .await
+    .expect_err("twin registration leaving latest unbound must fail");
+
+    assert!(
+        matches!(
+            error,
+            RunTemplatePublishError::RegisterTemplateRelease { ref source, .. }
+                if source.code() == Code::FailedPrecondition
+        ),
+        "expected FAILED_PRECONDITION, got {error:?}",
+    );
+    assert_eq!(registry.register_requests.len(), 1);
+    assert!(registry.register_requests[0].tags.is_empty());
+    assert!(registry.register_requests[0].bind_latest_if_absent);
+    assert_eq!(registry.lookup_tags, vec![DEFAULT_TEMPLATE_TAG.to_string()]);
+}
+
+/// When `latest` already resolves (even to a different digest), a twin
+/// registration with `--tag` succeeds without moving `latest`.
+#[tokio::test]
+async fn register_with_tag_succeeds_when_latest_resolves_to_another_hash() {
+    let pin = test_pin();
+    let (destination, _) = locations("dest");
+    let mut registry = FakeRegistry {
+        latest_hash: Some(format!("sha256:{}", "cd".repeat(32))),
+        ..Default::default()
+    };
+    let target_tags = vec![
+        TemplateTag::parse("r2").expect("tag"),
+        TemplateTag::latest(),
+    ];
+
+    register(
+        &mut registry,
+        &destination,
+        &pin,
+        None,
+        &target_tags,
+        true,
+        true,
+    )
+    .await
+    .expect("existing latest pointing at another hash satisfies register_latest");
+    assert_eq!(registry.lookup_tags, vec![DEFAULT_TEMPLATE_TAG.to_string()]);
+}
+
+/// With `--no-latest`, `register` succeeds even when `latest` is unbound and
+/// does not query `latest`.
+#[tokio::test]
+async fn register_with_tag_and_no_latest_does_not_require_latest() {
+    let pin = test_pin();
+    let (destination, _) = locations("dest");
+    let mut registry = FakeRegistry::default();
+    let target_tags = vec![TemplateTag::parse("r2").expect("tag")];
+
+    register(
+        &mut registry,
+        &destination,
+        &pin,
+        None,
+        &target_tags,
+        false,
+        true,
+    )
+    .await
+    .expect("--no-latest must not require latest to resolve");
+    assert!(registry.lookup_tags.is_empty());
+}
+
+fn pin_with_byte(name: &str, byte: &str) -> TemplatePin {
+    format!("{name}@sha256:{}", byte.repeat(32))
+        .parse()
+        .expect("valid pin")
+}
+
+#[test]
+fn publish_tag_parse_validation() {
+    assert_eq!(
+        "release-1".parse::<PublishTag>().expect("bare").to_string(),
+        "release-1"
+    );
+    assert_eq!(
+        "seed=release-1"
+            .parse::<PublishTag>()
+            .expect("scoped")
+            .to_string(),
+        "seed=release-1"
+    );
+    assert!(matches!(
+        "seed=a=b".parse::<PublishTag>(),
+        Err(PublishTagParseError::ExtraEquals { .. })
+    ));
+    assert!(matches!(
+        "=release-1".parse::<PublishTag>(),
+        Err(PublishTagParseError::InvalidTemplate { .. })
+    ));
+    assert!(matches!(
+        "seed=".parse::<PublishTag>(),
+        Err(PublishTagParseError::InvalidTag { .. })
+    ));
+    for bad in ["latest", "LATEST", "seed=latest", "seed=LATEST"] {
+        assert!(matches!(
+            bad.parse::<PublishTag>(),
+            Err(PublishTagParseError::LatestForbidden { .. })
+        ));
+    }
+}
+
+#[test]
+fn resolved_tags_by_pin_rules() {
+    let seed = pin_with_byte("seed", "ab");
+    let app = pin_with_byte("app-prod", "cd");
+
+    let default_cfg = TemplatePublishRunConfig {
+        templates: vec![seed.clone()],
+        ..minimal_config()
+    };
+    assert_eq!(
+        default_cfg.resolved_tags_by_pin().expect("default"),
+        vec![vec![TemplateTag::latest()]]
+    );
+
+    let scoped_cfg = TemplatePublishRunConfig {
+        templates: vec![seed.clone(), app.clone()],
+        tags: vec![
+            "seed=r1".parse().expect("tag"),
+            "seed=r1".parse().expect("dup"),
+            "app-prod=r2".parse().expect("tag"),
+        ],
+        no_latest: true,
+        ..minimal_config()
+    };
+    let scoped = scoped_cfg.resolved_tags_by_pin().expect("scoped");
+    assert_eq!(
+        scoped[0]
+            .iter()
+            .map(TemplateTag::as_str)
+            .collect::<Vec<_>>(),
+        vec!["r1"]
+    );
+    assert_eq!(
+        scoped[1]
+            .iter()
+            .map(TemplateTag::as_str)
+            .collect::<Vec<_>>(),
+        vec!["r2"]
+    );
+
+    assert!(matches!(
+        TemplatePublishRunConfig {
+            templates: vec![seed.clone()],
+            no_latest: true,
+            ..minimal_config()
+        }
+        .resolved_tags_by_pin(),
+        Err(RunTemplatePublishError::NoTagsConfigured)
+    ));
+    assert!(matches!(
+        TemplatePublishRunConfig {
+            templates: vec![seed.clone()],
+            tags: vec!["app-prod=r1".parse().expect("tag")],
+            no_latest: true,
+            ..minimal_config()
+        }
+        .resolved_tags_by_pin(),
+        Err(RunTemplatePublishError::UnknownTagTemplate { .. })
+    ));
+    assert!(matches!(
+        TemplatePublishRunConfig {
+            templates: vec![seed.clone(), app],
+            tags: vec!["seed=r1".parse().expect("tag")],
+            no_latest: true,
+            ..minimal_config()
+        }
+        .resolved_tags_by_pin(),
+        Err(RunTemplatePublishError::TemplateMissingTags { .. })
+    ));
+    assert!(matches!(
+        TemplatePublishRunConfig {
+            templates: vec![seed],
+            tags: vec![PublishTag::bare(TemplateTag::latest())],
+            ..minimal_config()
+        }
+        .resolved_tags_by_pin(),
+        Err(RunTemplatePublishError::LatestTagForbidden)
+    ));
+}
+
+#[test]
+fn tag_conflict_and_split_release_tags() {
+    let seed = pin_with_byte("seed", "ab");
+    let same = seed.content_hash.to_string();
+    let other = format!("sha256:{}", "cd".repeat(32));
+    let tag = TemplateTag::parse("release-1").expect("tag");
+
+    assert!(should_register_tag(&seed, &tag, None).expect("missing registers"));
+    assert!(!should_register_tag(&seed, &tag, Some(&same)).expect("same skips"));
+    assert!(
+        !should_register_tag(&seed, &TemplateTag::latest(), Some(&other)).expect("latest skips")
+    );
+    assert!(matches!(
+        should_register_tag(&seed, &tag, Some(&other)),
+        Err(RunTemplatePublishError::TagConflict { .. })
+    ));
+
+    // Legacy mode (no `--tag` on invocation) uses mutable `tags`.
+    assert_eq!(
+        split_release_tags(&seed, &[TemplateTag::latest()], true, false),
+        RegistrationTags {
+            tags: vec![same.clone(), "latest".to_string()],
+            immutable_tags: Vec::new(),
+            bind_latest_if_absent: false,
+        }
+    );
+
+    // Tagged invocation (`use_conditional_tags = true`), even for a pin without
+    // a scoped tag, uses `immutable_tags` + `bind_latest_if_absent`.
+    assert_eq!(
+        split_release_tags(&seed, &[TemplateTag::latest()], true, true),
+        RegistrationTags {
+            tags: Vec::new(),
+            immutable_tags: vec![same.clone()],
+            bind_latest_if_absent: true,
+        }
+    );
+
+    assert_eq!(
+        split_release_tags(&seed, &[TemplateTag::latest(), tag.clone()], true, true),
+        RegistrationTags {
+            tags: Vec::new(),
+            immutable_tags: vec![same.clone(), "release-1".to_string()],
+            bind_latest_if_absent: true,
+        }
+    );
+
+    let tag2 = TemplateTag::parse("release-2").expect("tag");
+    assert_eq!(
+        split_release_tags(&seed, &[tag, tag2], false, true),
+        RegistrationTags {
+            tags: Vec::new(),
+            immutable_tags: vec![same, "release-1".to_string(), "release-2".to_string()],
+            bind_latest_if_absent: false,
+        }
     );
 }
