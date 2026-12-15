@@ -1121,6 +1121,16 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
                     let ys = snapshot_at(pool, id, y, "ready", AFTER_PLACEMENT, &uri("y"), false)
                         .await?;
                     same_time(pool, ys, xs).await?;
+                    let mut newest: Vec<Uuid> = sqlx::query_scalar(sql!(
+                        "SELECT local_artifact_id FROM snapshots
+                          WHERE sandbox_id = $1 AND type = 'full' AND state = 'ready'
+                          ORDER BY timestamp DESC FETCH FIRST 1 ROW WITH TIES"
+                    ))
+                    .bind(id)
+                    .fetch_all(pool)
+                    .await?;
+                    newest.sort_unstable();
+                    assert_eq!(newest, [x.min(y), x.max(y)]);
                     // The UUID tiebreak is deterministic, but does not prove
                     // which of the two captures contains the last writes.
                     let winner = if x > y { "x" } else { "y" };

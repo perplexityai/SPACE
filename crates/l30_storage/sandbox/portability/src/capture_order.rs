@@ -414,6 +414,9 @@ fn restore_capture_order(sandbox_alias: &str, ranks: Ranks) -> String {
         Ranks::WithRetry => {
             let window = restore_retry_source_capture_window_on_cte(sandbox_alias, "registered");
             let claimed = registered_before_restore_claim(sandbox_alias, "b");
+            // in_retry_window implies the pre-claim filter, so each non-NULL
+            // witness generation contributes to retry_first_generation. It
+            // equals that minimum exactly when no pre-claim generation is lower.
             (
                 format!(", {window} AS in_retry_window"),
                 format!(
