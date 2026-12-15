@@ -1653,6 +1653,28 @@ async fn register_template_release_immutable_tags_reject_conflicting_digest_atom
         "bind_latest_if_absent must not overwrite an existing latest tag"
     );
 
+    // Original registration with both nonempty mutable `tags` and nonempty
+    // `immutable_tags` succeeds and returns both tags.
+    let mixed = fixture
+        .service
+        .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            system_publication_grant_id: None,
+            tenant_publication_grant_id: None,
+            template_name: "seed".into(),
+            runtime: "fc".into(),
+            hash: digest_b.into(),
+            tags: vec!["m1".into()],
+            immutable_tags: vec!["r3".into()],
+            bind_latest_if_absent: false,
+            storage_connection_strings: vec![],
+            org_id: None,
+            execution: None,
+        }))
+        .await?
+        .into_inner();
+    assert!(mixed.tags.iter().any(|t| t.tag == "m1"));
+    assert!(mixed.tags.iter().any(|t| t.tag == "r3"));
+
     // Conflicting digest targeting `r1` + `latest` fails with ALREADY_EXISTS and
     // rolls back the entire transaction so `latest` still points to digest_a.
     let err = fixture

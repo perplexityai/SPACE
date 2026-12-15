@@ -1056,7 +1056,32 @@ async fn register(
             });
         }
     }
+    if register_latest {
+        let latest_in_response = response.tags.iter().any(|t| t.tag == DEFAULT_TEMPLATE_TAG);
+        let looked_up_latest = if latest_in_response {
+            None
+        } else {
+            resolved_tag_hash(cluster_api, &pin.template, &TemplateTag::latest()).await?
+        };
+        verify_latest_bound(pin, latest_in_response, looked_up_latest.as_deref())?;
+    }
     Ok(())
+}
+
+fn verify_latest_bound(
+    pin: &TemplatePin,
+    latest_in_response: bool,
+    looked_up_latest: Option<&str>,
+) -> Result<(), RunTemplatePublishError> {
+    if latest_in_response || looked_up_latest.is_some() {
+        return Ok(());
+    }
+    Err(RunTemplatePublishError::RegisterTemplateRelease {
+        template: pin.template.clone(),
+        source: tonic::Status::failed_precondition(
+            "template release was registered, but mutable tag 'latest' remains unbound (e.g. twin registration without 'latest' on the original release)",
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -1242,9 +1267,22 @@ mod tag_tests {
             multiple_no_latest,
             RegistrationTags {
                 tags: Vec::new(),
-                immutable_tags: vec![same, "release-1".to_string(), "release-2".to_string()],
+                immutable_tags: vec![
+                    same.clone(),
+                    "release-1".to_string(),
+                    "release-2".to_string()
+                ],
                 bind_latest_if_absent: false,
             }
         );
+
+        verify_latest_bound(&seed, true, None).expect("latest returned in response");
+        verify_latest_bound(&seed, false, Some(&other)).expect("existing latest with other hash");
+        verify_latest_bound(&seed, false, Some(&same)).expect("existing latest with same hash");
+        assert!(matches!(
+            verify_latest_bound(&seed, false, None),
+            Err(RunTemplatePublishError::RegisterTemplateRelease { source, .. })
+                if source.code() == Code::FailedPrecondition
+        ));
     }
 }
