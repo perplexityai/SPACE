@@ -285,8 +285,7 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
     let (obs_tx, _) = tokio::sync::watch::channel(None);
     let (mut fs, mut ud) = (None, false);
 
-    // Lock the execution table after the GET starts so the store write blocks,
-    // then verify the fallback permit was already released before store work.
+    // Lock executions after GET starts; verify permit released before store work.
     let mut lock_conn = sqlx::PgConnection::connect_with(&db.pool.connect_options()).await?;
     let mut lock_tx = lock_conn.begin().await?;
     let fut = sub.fallback_resolve_pod_ip_for_readiness_owned(
@@ -340,9 +339,7 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
     Ok(())
 }
 
-/// A concurrent route update while the proxy probe is in flight changes the
-/// active execution row's fence; deferred confirmation must reject the stale
-/// candidate instead of overwriting the newer `pod_ip`.
+/// Concurrent route update mid-probe changes the fence; stale confirmation must be rejected.
 #[tokio::test(flavor = "current_thread")]
 async fn deferred_confirmation_rejects_stale_fence_after_concurrent_ip_update()
 -> Result<(), BoxError> {
@@ -413,9 +410,7 @@ async fn deferred_confirmation_rejects_stale_fence_after_concurrent_ip_update()
     Ok(())
 }
 
-/// When deferred confirmation takes the matching-metadata fast path (no metadata
-/// or placement write needed), it must still repair a lagging
-/// `sandboxes.activating_client_id` from the observed pod label.
+/// Fast-path confirmation (matching metadata) must still repair lagging `activating_client_id`.
 #[tokio::test(flavor = "current_thread")]
 async fn deferred_confirmation_fast_path_repairs_lagging_runtime_attribution()
 -> Result<(), BoxError> {
@@ -477,11 +472,7 @@ async fn deferred_confirmation_fast_path_repairs_lagging_runtime_attribution()
     Ok(())
 }
 
-/// When a sealed refusal for an older pod UID wins the wake race after a
-/// same-name replacement has already taken over on an undrained node, wake
-/// readiness must not query the replacement node's drain state and classify it
-/// as an orphaned seal; it returns a retryable `Unavailable` so the caller
-/// reselects the active execution.
+/// Stale sealed refusal after same-name replacement returns retryable `Unavailable`, not orphaned.
 #[tokio::test(flavor = "current_thread")]
 async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
 -> Result<(), BoxError> {
@@ -493,13 +484,7 @@ async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
     let replacement_node_id = pplx_space_accounts::NodeId::new();
     insert_unplaced_k8s_sandbox(&db.pool, sbx, "restoring").await?;
     crate::test_fixtures::insert_creating_execution(&db.pool, sbx, 1, pod_name).await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET pod_uid = $2 WHERE sandbox_id = $1"
-    ))
-    .bind(sbx)
-    .bind(old_uid)
-    .execute(&db.pool)
-    .await?;
+    set_exec_uid(&db.pool, sbx, old_uid).await?;
     pplx_space_node_test_fixtures::insert_ready_worker_node(&db.pool, replacement_node_id).await?;
 
     let replacement_pod = sandbox_pod(pod_name, new_uid, sbx, 1, "Running", Some("10.0.12.99"));
@@ -515,8 +500,7 @@ async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
     );
     tokio::pin!(fut);
 
-    // Wait until the wake wait has read the initial `old_uid` execution row,
-    // registered its sealed-refusal waiter, and subscribed to pod events.
+    // Wait until wake reads `old_uid`, registers its seal waiter, and subscribes.
     let wait_deadline = Instant::now() + Duration::from_secs(2);
     while events_tx.receiver_count() <= base_receivers {
         assert!(
@@ -529,9 +513,7 @@ async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
         }
     }
 
-    // Move sandbox ownership to the replacement pod on the undrained node so
-    // `note_sealed_refusal` would report `orphaned: true` if it ran against
-    // the successor's node.
+    // Move ownership to replacement on undrained node.
     pplx_space_sandbox_store::create::record_created_placement(&db.pool, sbx, replacement_node_id)
         .await?;
     sqlx::query(sql!(
@@ -565,8 +547,7 @@ async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
         matches!(err, SubstrateError::Unavailable { .. }),
         "expected retryable Unavailable after ownership moved, got {err:?}"
     );
-    // Single-snapshot classification: matching active execution on an undrained
-    // node reports Some(true), while a stale UID returns None.
+    // Matching active execution on undrained node -> Some(true); stale UID -> None.
     assert_eq!(
         sub.store
             .note_sealed_refusal_for_execution(sbx, 1, Some(new_uid), "node activations are sealed")
@@ -653,12 +634,7 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
     }
     match order {
         ReplacementOrder::DbFirst => {
-            sqlx::query(sql!(
-                "UPDATE sandbox_k8s_executions SET pod_uid = 'new-pre' WHERE sandbox_id = $1"
-            ))
-            .bind(sbx_pre)
-            .execute(&db.pool)
-            .await?;
+            set_exec_uid(&db.pool, sbx_pre, "new-pre").await?;
             apply_pod(&w_pre, &tx_pre, pre_pod, rep_pre);
         }
         _ => {
@@ -670,12 +646,7 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
                     () = tokio::time::sleep(Duration::from_millis(5)) => {}
                 }
             }
-            sqlx::query(sql!(
-                "UPDATE sandbox_k8s_executions SET pod_uid = 'new-pre' WHERE sandbox_id = $1"
-            ))
-            .bind(sbx_pre)
-            .execute(&db.pool)
-            .await?;
+            set_exec_uid(&db.pool, sbx_pre, "new-pre").await?;
         }
     }
     let err = fut.await.expect_err("pre-IP must fail once replaced");
@@ -766,12 +737,7 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
     }
     match order {
         ReplacementOrder::DbFirst => {
-            sqlx::query(sql!(
-                "UPDATE sandbox_k8s_executions SET pod_uid = 'new-post' WHERE sandbox_id = $1"
-            ))
-            .bind(sbx_post)
-            .execute(&db.pool)
-            .await?;
+            set_exec_uid(&db.pool, sbx_post, "new-post").await?;
             apply_pod(&w_post, &tx_post, post_pod, reflector_post);
         }
         _ => {
@@ -792,29 +758,20 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
                 }
             }
             if order == ReplacementOrder::RecoveringCachedTerminal {
-                let st = sub_post
-                    .store
-                    .active_execution_status(sbx_post)
-                    .await?
-                    .map(|r| r.state);
-                assert_eq!(st, Some(ActiveExecutionState::Recovering));
+                assert_eq!(
+                    sub_post
+                        .store
+                        .active_execution_status(sbx_post)
+                        .await?
+                        .map(|r| r.state),
+                    Some(ActiveExecutionState::Recovering)
+                );
             }
-            sqlx::query(sql!(
-                "UPDATE sandbox_k8s_executions SET pod_uid = 'new-post' WHERE sandbox_id = $1"
-            ))
-            .bind(sbx_post)
-            .execute(&db.pool)
-            .await?;
+            set_exec_uid(&db.pool, sbx_post, "new-post").await?;
         }
     }
     let err = post_fut.await.expect_err("post-IP must fail once replaced");
-    assert!(matches!(
-        err,
-        SubstrateError::Timeout {
-            phase: Some(WaitReadyTimeoutPhase::ProxyUnreachable),
-            ..
-        }
-    ));
+    assert_proxy_unreachable(&err);
     assert!(
         t1.elapsed() < Duration::from_secs(1),
         "post-IP ({order:?}) burned budget: {:?}",
@@ -828,8 +785,7 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
     Ok(())
 }
 
-/// Covers early (`NodeReported -> Published`) and retry-after-fence-mismatch
-/// `Recovering` deferral paths in `reresolve_post_ip_proxy_candidate`.
+/// Covers early and retry-after-fence-mismatch `Recovering` deferral paths.
 #[rstest::rstest]
 #[case::same_ip_published_upgrade(PodIpSource::NodeReported, true, false)]
 #[case::retry_after_fence_mismatch(PodIpSource::Published, false, true)]
@@ -928,31 +884,7 @@ async fn unpinned_probe_rejects_conflicting_worker_pod_uid_and_allows_omitted_ui
     .execute(&db.pool)
     .await?;
 
-    let state_msg = StateResponse {
-        sandboxes: vec![SandboxInfo {
-            sandbox_id: sbx.to_string(),
-            execution_generation: Some(1),
-            pod_uid: worker_uid.map(str::to_owned),
-            external_address: Some(ip_s.to_string()),
-            ..Default::default()
-        }],
-        missing_ids: Vec::new(),
-    };
-    let probe_calls = Arc::new(AtomicUsize::new(0));
-    let calls_seen = Arc::clone(&probe_calls);
-    let mut cfg = ScriptedWorkerConfig::new(Some((
-        "WorkerApi/SandboxState",
-        ScriptedReply::message(&state_msg),
-    )));
-    cfg.observers = std::collections::HashMap::from([(
-        "WorkerApi/SandboxState",
-        Arc::new(move || {
-            calls_seen.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async {}) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
-        }) as pplx_space_node_api_sim::CallObserver,
-    )]);
-    let worker = start_scripted_worker(cfg).await?;
-
+    let (worker, probe_calls) = start_counting_worker(sbx, worker_uid, ip_s, false).await?;
     let pod = sandbox_pod(pod_name, new_uid, sbx, 1, "Running", Some(ip_s));
     let (client, _) = scripted_kube_client({
         let p = pod.clone();
@@ -961,7 +893,6 @@ async fn unpinned_probe_rejects_conflicting_worker_pod_uid_and_allows_omitted_ui
     let (mut sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
     sub.k8s.sandbox_proxy_port = worker.port;
     apply_pod(&writer, &tx, pod_name, pod);
-
     let target = PodProxyWaitTarget {
         pod_name,
         pod_uid: None,
@@ -989,15 +920,8 @@ async fn unpinned_probe_rejects_conflicting_worker_pod_uid_and_allows_omitted_ui
         assert_eq!(row.pod_uid.as_ref().map(PodUid::as_str), Some(new_uid));
         assert_eq!(row.pod_ip.as_deref(), Some(ip_s));
     } else {
-        assert!(
-            matches!(
-                result,
-                Err(SubstrateError::Timeout {
-                    phase: Some(WaitReadyTimeoutPhase::ProxyUnreachable),
-                    ..
-                })
-            ),
-            "conflicting worker pod_uid must reject probe, got {result:?}"
+        assert_proxy_unreachable(
+            &result.expect_err("conflicting worker pod_uid must reject probe"),
         );
         assert_eq!(row.pod_uid, None);
         assert_eq!(row.pod_ip, None);
@@ -1005,50 +929,120 @@ async fn unpinned_probe_rejects_conflicting_worker_pod_uid_and_allows_omitted_ui
     Ok(())
 }
 
-/// Wake must probe an already-populated `pod_ip` rather than returning early
-/// unprobed: if the proxy at the stored IP never answers, wake times out with
-/// `ProxyUnreachable`.
+/// Wake probes populated `pod_ip` (times out when unreachable, retries node-reported IP).
 #[tokio::test(flavor = "current_thread")]
 async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable()
 -> Result<(), BoxError> {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
+        return Ok(());
+    }
     let db = pg_test_db().await?;
     let sbx = SandboxId::new();
     let (pod_name, uid, ip_s) = ("space-sbx-wake-pop-g1", "wake-pop-uid", "127.0.0.1");
     insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
     insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, uid, Some(ip_s), true).await?;
-
     let pod = sandbox_pod(pod_name, uid, sbx, 1, "Running", Some(ip_s));
     let (client, _) = scripted_kube_client({
         let p = pod.clone();
         move |_| pod_reply(&p)
     });
-    let (mut sub, _writer, _tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    let (mut sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
     sub.k8s.sandbox_proxy_port = 1;
-    // Retained seal refusal with an unpopulated reflector must not preempt the
-    // bounded probe of an already-populated `execution.pod_ip`.
-    let seal_event: k8s_openapi::api::core::v1::Event =
-        serde_json::from_value(serde_json::json!({
-            "apiVersion": "v1",
-            "kind": "Event",
+    // Retained seal refusal must not preempt probing populated `execution.pod_ip`.
+    let seal_event: k8s_openapi::api::core::v1::Event = serde_json::from_value(
+        serde_json::json!({
+            "apiVersion": "v1", "kind": "Event", "type": "Warning",
             "metadata": { "name": "wake-pop.seal", "namespace": "space" },
             "involvedObject": { "kind": "Pod", "name": pod_name, "uid": uid },
             "reason": "FailedCreatePodSandBox",
-            "message": "Failed to create pod sandbox: sbx-manager Start \
-                [space-err=FailedPrecondition]: node activations are sealed (generation 1); \
-                refusing the restore activation of sandbox wake-pop",
-            "type": "Warning",
-        }))?;
+            "message": "Failed to create pod sandbox: sbx-manager Start [space-err=FailedPrecondition]: node activations are sealed (generation 1); refusing the restore activation of sandbox wake-pop",
+        }),
+    )?;
     sub.pod_sandbox_rejections
         .observe(&seal_event, jiff::Timestamp::now(), Instant::now());
-
+    let ecw = SandboxApiMetricIdentity::ecw("resume");
     let err = sub
         .ensure_active_execution_pod_proxy_reachable(
-            SandboxApiMetricIdentity::ecw("resume"),
+            ecw,
             sbx,
             Instant::now() + Duration::from_millis(200),
         )
         .await
-        .expect_err("wake must not succeed when populated pod_ip proxy is unreachable");
+        .expect_err("wake must fail when populated pod_ip is unreachable");
+    assert_proxy_unreachable(&err);
+    // Unpopulated reflector status.podIP must keep a node-reported IP across a failed first probe.
+    apply_pod(
+        &writer,
+        &tx,
+        pod_name,
+        sandbox_pod(pod_name, uid, sbx, 1, "Running", None),
+    );
+    let (worker, probes) = start_counting_worker(sbx, Some(uid), ip_s, true).await?;
+    sub.k8s.sandbox_proxy_port = worker.port;
+    sub.ensure_active_execution_pod_proxy_reachable(
+        ecw,
+        sbx,
+        Instant::now() + Duration::from_secs(2),
+    )
+    .await?;
+    assert!(
+        probes.load(Ordering::SeqCst) >= 2,
+        "expected retry after failed first probe"
+    );
+    Ok(())
+}
+
+async fn start_counting_worker(
+    sbx: SandboxId,
+    pod_uid: Option<&str>,
+    ip: &str,
+    fail_first: bool,
+) -> Result<(ScriptedWorker, Arc<AtomicUsize>), BoxError> {
+    let msg = StateResponse {
+        sandboxes: vec![SandboxInfo {
+            sandbox_id: sbx.to_string(),
+            execution_generation: Some(1),
+            pod_uid: pod_uid.map(str::to_owned),
+            external_address: Some(ip.to_string()),
+            ..Default::default()
+        }],
+        missing_ids: Vec::new(),
+    };
+    let reply = if fail_first {
+        ScriptedReply::Sequence(Arc::from([
+            ScriptedReply::Status(tonic::Status::unavailable("booting")),
+            ScriptedReply::message(&msg),
+        ]))
+    } else {
+        ScriptedReply::message(&msg)
+    };
+    let (calls, mut cfg) = (
+        Arc::new(AtomicUsize::new(0)),
+        ScriptedWorkerConfig::new(Some(("WorkerApi/SandboxState", reply))),
+    );
+    let seen = Arc::clone(&calls);
+    cfg.observers = std::collections::HashMap::from([(
+        "WorkerApi/SandboxState",
+        Arc::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {}) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        }) as pplx_space_node_api_sim::CallObserver,
+    )]);
+    Ok((start_scripted_worker(cfg).await?, calls))
+}
+
+async fn set_exec_uid(pool: &sqlx::PgPool, sbx: SandboxId, uid: &str) -> Result<(), BoxError> {
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET pod_uid = $2 WHERE sandbox_id = $1"
+    ))
+    .bind(sbx)
+    .bind(uid)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+fn assert_proxy_unreachable(err: &SubstrateError) {
     assert!(
         matches!(
             err,
@@ -1057,7 +1051,6 @@ async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable()
                 ..
             }
         ),
-        "expected ProxyUnreachable timeout on unreachable populated pod_ip, got {err:?}"
+        "got {err:?}"
     );
-    Ok(())
 }
