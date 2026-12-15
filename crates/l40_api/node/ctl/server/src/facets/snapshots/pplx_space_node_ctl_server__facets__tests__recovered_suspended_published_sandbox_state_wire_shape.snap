@@ -23,7 +23,6 @@ PublishedSandboxState {
     network_rx_bytes: None,
     snapshots_enabled: false,
     disk_usage_bytes: None,
-    pool_template: None,
     failure_reason: None,
     snapshots: [],
     pid: None,
