@@ -1910,14 +1910,9 @@ impl SandboxManagerService {
             );
         }
 
-        if let Some(claim) = preparation_claim.as_ref()
-            && !staged.meta.encrypted
-            && staged.codec == crate::snapshot_restore::RestoreCodec::BtrfsSendV1
-        {
-            super::restore_preparation::require_current(&canonical_id, claim)
-                .await
-                .map_err(RestoreError::AdmissionRejected)?;
-        }
+        let handoff =
+            super::restore_preparation::admit_checkpoint(preparation_claim.as_ref(), &staged.meta)
+                .await?;
         let repopulate_started_at = std::time::Instant::now();
         self.apply_route_identity_mutation(sandbox_id, "cross_node_restore_row_adoption", || {
             let span = tracing::info_span!(
@@ -2063,14 +2058,7 @@ impl SandboxManagerService {
         }
         phase2_result?;
 
-        let preparation = if let Some(claim) = preparation_claim.as_ref()
-            && !staged.meta.encrypted
-            && staged.codec == crate::snapshot_restore::RestoreCodec::BtrfsSendV1
-        {
-            let artifact = staged
-                .meta
-                .local_artifact_id
-                .ok_or_else(|| RestoreError::Other("restore has no artifact identity".into()))?;
+        let preparation = if let Some((claim, artifact)) = handoff {
             let prepared = super::restore_preparation::Preparation::new(
                 sandbox_id,
                 transfer_scope_id,
@@ -2079,7 +2067,7 @@ impl SandboxManagerService {
                 restore_source.clone(),
                 artifact,
             );
-            self.seal_preparation(&prepared, &staged.sandbox_dir, SandboxState::Restoring)
+            self.seal_preparation(&prepared, &staged.sandbox_dir, None)
                 .await
                 .map_err(RestoreError::AdmissionRejected)?;
             Some(prepared)

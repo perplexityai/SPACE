@@ -82,6 +82,8 @@ use tracing::Instrument;
 
 mod restore_staging;
 
+#[cfg(test)]
+pub(super) use restore_staging::finish_in_place_restore;
 use restore_staging::{prepare_suspend_restore_dir, stage_remote_suspend_restore_if_needed};
 
 fn resolve_missing_checkpoint_restore_route_identity(
@@ -570,6 +572,23 @@ pub(super) struct ResolvedSandboxMemoryPolicy {
     pub(super) guest_memory_max_mib: u32,
     pub(super) cgroup_memory_max_mib: u64,
     pub(super) memory_headroom_mib: u64,
+}
+
+fn retire_in_place_scope(
+    service: &SandboxManagerService,
+    sandbox_id: &str,
+    transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
+) -> Result<(), crate::snapshot_restore::RestoreError> {
+    use crate::snapshot_restore::RestoreError;
+    let db = service.db_conn().map_err(RestoreError::AdmissionRejected)?;
+    if !crate::db::retire_restore_transfer_scope_if_matches(&db, sandbox_id, transfer_scope_id)
+        .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+    {
+        return Err(RestoreError::Other(format!(
+            "restore transfer scope ownership changed for {sandbox_id}; retry"
+        )));
+    }
+    Ok(())
 }
 
 impl SandboxManagerService {
@@ -1495,7 +1514,7 @@ impl SandboxManagerService {
                         |sandbox_id, storage_uri| {
                             prepare_suspend_restore_dir(
                                 self,
-                                &sandbox.user,
+                                &sandbox,
                                 sandbox_id,
                                 storage_uri,
                                 ctx.execution_generation,
@@ -1506,6 +1525,9 @@ impl SandboxManagerService {
                     ),
                 )
                 .await?;
+            }
+            if let Some(prepared) = &restored_snapshot.preparation {
+                sandbox = prepared.check_owner(&*self.db_conn()?, SandboxState::Suspended)?;
             }
             drop(staging_guard);
         }

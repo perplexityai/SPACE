@@ -1159,6 +1159,52 @@ fn missing_row_restore_without_a_cluster_api_reports_the_sandbox_not_found() {
         });
 }
 
+pub(in crate::service) fn received_suspend(
+    scratch: &std::path::Path,
+    legacy: bool,
+) -> (
+    SandboxManagerService,
+    crate::service::restore_preparation::Preparation,
+    crate::snapshot_restore::RestorePrepared,
+) {
+    let conn = crate::db::test_conn();
+    let staging = scratch.join("received");
+    let (meta, route, prepared) =
+        crate::service::recovery_cross_node::tests::received_checkpoint(&conn, &staging, legacy);
+    let mut service = SandboxManagerService::new_with_options(
+        conn,
+        crate::service::SandboxManagerServiceOptions::for_test_in(scratch),
+    );
+    service.reuse_restore_preparation = true;
+    let storage_uri = prepared.source.as_wire().to_owned();
+    let ctx = StartSandboxContext::from_request_on_node(
+        &StartRequest {
+            sandbox_id: meta.sandbox_id.clone(),
+            checkpoint: Some(SUSPEND_CHECKPOINT.into()),
+            suspend_restore_storage_uri: Some(storage_uri.clone()),
+            route_identity: space_api_route_identity_to_wire(&route),
+            ..Default::default()
+        },
+        &NodeIdentitySource::node_id_file(scratch.join("node-id")),
+    )
+    .unwrap();
+    assert_eq!(
+        ctx.preparation_claim(&service).as_ref(),
+        Some(&prepared.claim)
+    );
+    std::fs::create_dir_all(service.cache_root()).unwrap();
+    let root = service.cache_root().join(&meta.sandbox_id);
+    std::fs::rename(staging, &root).unwrap();
+    let staged = crate::snapshot_restore::RestorePrepared {
+        storage_uri,
+        snapshot_dir: root.join("snapshot"),
+        artifact_kind: meta.artifact_kind,
+        local_artifact_id: meta.local_artifact_id,
+        meta,
+    };
+    (service, prepared, staged)
+}
+
 // An in-place restore first retires any previous transfer scope. When that
 // scope cannot be cancelled, the restore stops and keeps the previous scope row
 // as the record of work still to clean up; it opens no new scope.
@@ -1194,7 +1240,7 @@ async fn suspend_restore_dir_keeps_a_previous_scope_it_cannot_cancel() {
 
     let error = prepare_suspend_restore_dir(
         &service,
-        &service.lookup_sandbox(&id).unwrap().user,
+        &service.lookup_sandbox(&id).unwrap(),
         id.clone(),
         Some("s3://snapshots/suspend/synthetic?region=us-east-1".to_owned()),
         Some(ExecutionGeneration::new(3).unwrap()),

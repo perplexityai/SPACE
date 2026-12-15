@@ -46,7 +46,7 @@ pub(super) fn local_suspend_snapshot_materialized(
 
 pub(super) async fn prepare_suspend_restore_dir(
     service: &SandboxManagerService,
-    owner: &pplx_space_accounts::SandboxOwner,
+    sandbox: &crate::db::SandboxRow,
     sandbox_id: String,
     storage_uri: Option<String>,
     execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
@@ -54,30 +54,6 @@ pub(super) async fn prepare_suspend_restore_dir(
     claim: Option<&crate::db::route_activation_claims::OpenRouteActivationClaim>,
 ) -> Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError> {
     use crate::snapshot_restore::RestoreError;
-    let retire_scope = |
-        transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
-    | -> Result<(), crate::snapshot_restore::RestoreError> {
-        let db = service.db.lock().map_err(|_| {
-            crate::snapshot_restore::RestoreError::Other(
-                "sandbox database mutex poisoned".to_string(),
-            )
-        })?;
-        let retired = crate::db::retire_restore_transfer_scope_if_matches(
-            &db,
-            &sandbox_id,
-            transfer_scope_id,
-        )
-        .map_err(|source| {
-            crate::snapshot_restore::RestoreError::AdvanceRestorePhase { source }
-        })?;
-        if !retired {
-            return Err(crate::snapshot_restore::RestoreError::Other(format!(
-                "restore transfer scope ownership changed for {sandbox_id}; retry"
-            )));
-        }
-        Ok(())
-    };
-
     let existing_scope = {
         let db = service.db.lock().map_err(|_| {
             crate::snapshot_restore::RestoreError::Other(
@@ -100,7 +76,7 @@ pub(super) async fn prepare_suspend_restore_dir(
                     "cancel previous restore transfer scope for {sandbox_id}: {error}"
                 ))
             })?;
-        retire_scope(existing_scope.transfer_scope_id)?;
+        retire_in_place_scope(service, &sandbox_id, existing_scope.transfer_scope_id)?;
     }
 
     let transfer_scope_id = service.create_restore_transfer_scope(
@@ -127,6 +103,12 @@ pub(super) async fn prepare_suspend_restore_dir(
                 "restore execution identity is missing".into(),
             )
         })?;
+    if claim.is_some() && sandbox.node_execution_id != Some(execution_fence.current()) {
+        return Err(RestoreError::AdmissionRejected(Status::aborted(
+            "restore execution changed before staging",
+        )));
+    }
+    let owner = &sandbox.user;
     let prepared = match storage_uri.as_deref() {
         Some(storage_uri) => {
             crate::snapshot_restore::prepare_restore_dir_from_uri(
@@ -165,13 +147,25 @@ pub(super) async fn prepare_suspend_restore_dir(
                          {transfer_scope_id}: {cleanup_error}"
                     ))
                 })?;
-            retire_scope(transfer_scope_id)?;
+            retire_in_place_scope(service, &sandbox_id, transfer_scope_id)?;
             return Err(stage_error);
         }
     };
 
-    let preparation = if let Some(claim) = claim
-        && prepared.codec == crate::snapshot_restore::RestoreCodec::BtrfsSendV1
+    finish_in_place_restore(service, sandbox, transfer_scope_id, claim, prepared).await
+}
+
+pub(in crate::service) async fn finish_in_place_restore(
+    service: &SandboxManagerService,
+    sandbox: &crate::db::SandboxRow,
+    transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
+    claim: Option<&crate::db::route_activation_claims::OpenRouteActivationClaim>,
+    prepared: crate::snapshot_restore::RestorePrepared,
+) -> Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError> {
+    use crate::snapshot_restore::RestoreError;
+    let sandbox_id = &sandbox.id;
+    let preparation = if let Some((claim, artifact)) =
+        restore_preparation::admit_checkpoint(claim, &prepared.meta).await?
     {
         let source = pplx_space_artifact_model::ExactStorageUri::parse(&prepared.storage_uri)
             .map_err(|e| RestoreError::Other(e.to_string()))?;
@@ -181,23 +175,23 @@ pub(super) async fn prepare_suspend_restore_dir(
                 .map_err(|_| RestoreError::Other("invalid restore sandbox".into()))?,
             transfer_scope_id,
             claim,
-            execution_fence.current(),
+            sandbox
+                .node_execution_id
+                .ok_or_else(|| RestoreError::Other("missing restore execution".into()))?,
             source,
-            prepared
-                .local_artifact_id
-                .ok_or_else(|| RestoreError::Other("missing restore artifact identity".into()))?,
+            artifact,
         );
         service
             .seal_preparation(
                 &handoff,
-                &service.cache_root().join(&sandbox_id),
-                crate::state::SandboxState::Suspended,
+                &service.cache_root().join(sandbox_id),
+                Some(sandbox),
             )
             .await
             .map_err(RestoreError::AdmissionRejected)?;
         Some(handoff)
     } else {
-        retire_scope(transfer_scope_id)?;
+        retire_in_place_scope(service, sandbox_id, transfer_scope_id)?;
         None
     };
     Ok(RestoredSnapshotProvenance {

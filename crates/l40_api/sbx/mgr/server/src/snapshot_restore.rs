@@ -64,7 +64,7 @@ struct CanonicalRestoreExchangeReceipt {
 /// Outcome of a successful [`prepare_restore_dir`] call.
 #[derive(Clone, Debug)]
 pub struct RestorePrepared {
-    pub(crate) codec: RestoreCodec,
+    pub(crate) meta: crate::snapshot_upload::SnapshotMeta,
     /// Directory where the artifacts were placed
     /// (`/space/cache/sandboxes/<id>/snapshot`).
     pub snapshot_dir: PathBuf,
@@ -1410,11 +1410,11 @@ pub async fn prepare_restore_dir(
     )
     .await?;
     Ok(RestorePrepared {
-        codec: staged.codec,
         snapshot_dir: staged.snapshot_dir,
         storage_uri: staged.storage_uri,
         local_artifact_id: staged.meta.local_artifact_id,
         artifact_kind: staged.meta.artifact_kind,
+        meta: staged.meta,
     })
 }
 
@@ -1448,11 +1448,11 @@ pub async fn prepare_restore_dir_from_uri(
     )
     .await?;
     Ok(RestorePrepared {
-        codec: staged.codec,
         snapshot_dir: staged.snapshot_dir,
         storage_uri: staged.storage_uri,
         local_artifact_id: staged.meta.local_artifact_id,
         artifact_kind: staged.meta.artifact_kind,
+        meta: staged.meta,
     })
 }
 

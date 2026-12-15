@@ -27,7 +27,49 @@ use crate::snapshot_upload::{
 };
 use crate::state::SandboxState;
 
-const RECEIPT: &str = ".prepared-restore-v1";
+pub(super) const RECEIPT: &str = ".prepared-restore-v1";
+
+/// Decide from the metadata the pull selected. Version one derives its
+/// execution from flat fields at launch; it has no explicit binding to seal.
+/// Once admitted, a failed verification is never an ordinary restore.
+fn reusable_checkpoint(meta: &SnapshotMeta) -> Result<Option<LocalArtifactId>, RestoreError> {
+    if meta.encrypted
+        || meta.rootfs_diff_format.as_deref() != Some(ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1)
+        || meta.version == 1
+        || meta.artifact_kind != Some(ArtifactKind::Full)
+        || meta.artifact_origin != Some(ArtifactOrigin::Suspend)
+    {
+        return Ok(None);
+    }
+    if meta.version != SNAPSHOT_METADATA_VERSION
+        || meta.execution.is_none()
+        || meta.source.content_hash.is_none()
+        || meta.rootfs_send_source_id.is_some()
+        || meta.artifact_snapshot_name.is_some()
+    {
+        return Err(RestoreError::Other(
+            "invalid prepared checkpoint metadata".into(),
+        ));
+    }
+    let artifact = meta
+        .local_artifact_id
+        .ok_or_else(|| RestoreError::Other("missing restore artifact identity".into()))?;
+    Ok(Some(artifact))
+}
+
+pub(super) async fn admit_checkpoint<'a>(
+    claim: Option<&'a OpenRouteActivationClaim>,
+    meta: &SnapshotMeta,
+) -> Result<Option<(&'a OpenRouteActivationClaim, LocalArtifactId)>, RestoreError> {
+    let Some(claim) = claim else { return Ok(None) };
+    let Some(artifact) = reusable_checkpoint(meta)? else {
+        return Ok(None);
+    };
+    require_current(&meta.sandbox_id, claim)
+        .await
+        .map_err(RestoreError::AdmissionRejected)?;
+    Ok(Some((claim, artifact)))
+}
 
 /// Unlike ordinary first starts, a prepared activation must have affirmative
 /// evidence. A peer that can answer only for the generation cannot grant it.
@@ -139,12 +181,12 @@ impl Preparation {
         &self,
         conn: &db::Connection,
         state: SandboxState,
-    ) -> Result<(), Status> {
+    ) -> Result<db::SandboxRow, Status> {
         let id = self.id.to_string();
         let view = db::read::sandbox_view(conn, &id);
         let error = |e: db::Error| Status::internal(format!("read restore preparation: {e}"));
         let current = db::read::sandbox(conn, &id).map_err(error)?;
-        if !current.is_some_and(|row| {
+        let current = current.filter(|row| {
             row.state.is_unowned(state)
                 && row.node_execution_id == Some(self.node_execution)
                 && !row.volume_encryption
@@ -163,12 +205,13 @@ impl Preparation {
                         && row.current_local_artifact_kind == Some(ArtifactKind::Full)
                         && row.current_local_artifact_origin == Some(ArtifactOrigin::Suspend)
                 }
-        }) || view.cleanup_episode().strict().map_err(error)?.is_some()
+        });
+        if view.cleanup_episode().strict().map_err(error)?.is_some()
             || view.restore_scope().scope().map_err(error)?.as_ref() != Some(&self.scope)
         {
             return Err(Status::aborted("restore preparation ownership changed"));
         }
-        Ok(())
+        current.ok_or_else(|| Status::aborted("restore preparation ownership changed"))
     }
 
     /// The source identity includes the exact immutable snapshot, not a
@@ -188,17 +231,8 @@ impl Preparation {
         }
         let bytes = std::fs::read(dir.join("snapshot.json")).ok()?;
         let meta: SnapshotMeta = serde_json::from_slice(&bytes).ok()?;
-        if meta.version != SNAPSHOT_METADATA_VERSION
-            || meta.execution.is_none()
-            || meta.source.content_hash.is_none()
-            || meta.rootfs_send_source_id.is_some()
-            || meta.artifact_snapshot_name.is_some()
-            || meta.sandbox_id != self.id.to_string()
-            || meta.encrypted
-            || meta.rootfs_diff_format.as_deref() != Some(ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1)
-            || meta.local_artifact_id != Some(self.artifact)
-            || meta.artifact_kind != Some(ArtifactKind::Full)
-            || meta.artifact_origin != Some(ArtifactOrigin::Suspend)
+        if meta.sandbox_id != self.id.to_string()
+            || reusable_checkpoint(&meta).ok()? != Some(self.artifact)
         {
             return None;
         }
@@ -260,7 +294,11 @@ impl Preparation {
         })
     }
 
-    pub(super) fn seal(&self, root: &Path) -> Result<(), Status> {
+    pub(super) fn seal(
+        &self,
+        root: &Path,
+        publish: impl FnOnce() -> Result<(), Status>,
+    ) -> Result<(), Status> {
         if !self.verified(
             &root.join("snapshot/rootfs.btrfs-send"),
             SnapshotArtifact::RootfsBtrfsSend,
@@ -270,6 +308,7 @@ impl Preparation {
         let fingerprint = self.fingerprint(root).ok_or_else(|| {
             Status::failed_precondition("cannot verify completed restore inputs and instance")
         })?;
+        publish()?;
         crate::snapshot_scheduler::write_file_atomic(root.join(RECEIPT), &fingerprint)
             .map_err(|e| Status::internal(format!("write restore preparation receipt: {e}")))
     }
@@ -357,8 +396,7 @@ impl SandboxManagerService {
         prepared.check_owner(&*self.db_conn()?, state)?;
         // A crash may leave volume-manager alive. The staging lock excludes
         // submissions; the barrier also excludes already admitted writers.
-        let client =
-            pplx_space_volmgr_client::lazy(Path::new(pplx_space_volmgr_client::VOLMGR_SOCKET));
+        let client = pplx_space_volmgr_client::lazy(&self.volume_manager_socket_path);
         let jobs = pplx_space_volmgr_client::cancel_transfer_scope(
             client,
             prepared.scope.transfer_scope_id,
@@ -399,23 +437,52 @@ impl SandboxManagerService {
         Ok(Some(prepared))
     }
 
+    /// A first materialization is still private until the root rename. An
+    /// in-place receive has already replaced the canonical snapshot's bytes:
+    /// publish their identity under the original fences before sealing it.
     pub(super) async fn seal_preparation(
         &self,
         prepared: &Preparation,
         root: &Path,
-        state: SandboxState,
+        in_place: Option<&db::SandboxRow>,
     ) -> Result<(), Status> {
+        let state = if in_place.is_some() {
+            SandboxState::Suspended
+        } else {
+            SandboxState::Restoring
+        };
+        let before = in_place.cloned();
         let owned = prepared.clone();
         let root = root.to_owned();
         self.blocking_artifact_io(move |service| {
             if (service.sandbox_runtime_live)(&owned.id.to_string()) {
                 return Err(Status::failed_precondition("restore has a live runtime"));
             }
-            owned.check_owner(&*service.db_conn()?, state)?;
-            owned.seal(&root)
+            owned.seal(&root, || {
+                let db = service.db_conn()?;
+                if let Some(before) = before
+                    && (before.id != owned.id.to_string()
+                        || before.node_execution_id != Some(owned.node_execution)
+                        || !db::repin_received_checkpoint(
+                            &db,
+                            &before,
+                            &owned.scope,
+                            owned.artifact,
+                            &root.join("snapshot").to_string_lossy(),
+                        )
+                        .map_err(|e| {
+                            Status::internal(format!("publish received checkpoint: {e}"))
+                        })?)
+                {
+                    return Err(Status::aborted("in-place restore ownership changed"));
+                }
+                owned.check_owner(&db, state)?;
+                Ok(())
+            })
         })
         .await?;
         require_current(&prepared.id.to_string(), &prepared.claim).await?;
-        prepared.check_owner(&*self.db_conn()?, state)
+        prepared.check_owner(&*self.db_conn()?, state)?;
+        Ok(())
     }
 }

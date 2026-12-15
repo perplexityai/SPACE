@@ -241,6 +241,57 @@ pub fn publish_restored_suspended_artifact(
     publish_suspended_checkpoint(conn, id, local_artifact_id, local_path, None)
 }
 
+/// An in-place receive overwrote the canonical checkpoint, not the sandbox
+/// row. Replace only the pin observed before the receive, leaving this exact
+/// transfer scope available for a retry until activation consumes it.
+pub fn repin_received_checkpoint(
+    conn: &Connection,
+    before: &SandboxRow,
+    scope: &RestoreTransferScopeRow,
+    artifact: LocalArtifactId,
+    path: &str,
+) -> Result<bool> {
+    let tx = immediate_transaction(conn)?;
+    let id = &before.id;
+    let Some(row) = get_sandbox(&tx, id)? else {
+        return Ok(false);
+    };
+    if !row.state.is_unowned(SandboxState::Suspended)
+        || row.node_execution_id.is_none()
+        || row.node_execution_id != before.node_execution_id
+        || row.uuid8 != before.uuid8
+        || row.current_local_artifact_id != before.current_local_artifact_id
+        || row.current_local_artifact_kind != before.current_local_artifact_kind
+        || row.current_local_artifact_origin != before.current_local_artifact_origin
+        || row.volume_encryption
+        || row.has_runtime_fields()
+        || row.cleanup_completion.is_some()
+        || row.cleanup_keep_filesystem.is_some()
+        || has_cleanup_episode(&tx, id)?
+        || restore_transfer_scope(&tx, id)?.as_ref() != Some(scope)
+    {
+        return Ok(false);
+    }
+    let changed = tx.execute(
+        "UPDATE sandboxes
+         SET current_local_artifact_id = ?1, current_local_artifact_kind = 'full',
+             current_local_artifact_origin = 'suspend', updated_at = ?2
+         WHERE id = ?3 AND unowned_state = 'suspended'
+           AND (current_local_artifact_id IS NULL OR
+                (current_local_artifact_kind = 'full' AND current_local_artifact_origin = 'suspend'))
+           AND NOT EXISTS (SELECT 1 FROM local_artifacts
+                           WHERE sandbox_id = ?3 AND artifact_origin = 'suspend'
+                             AND (state != 'ready' OR local_artifact_id IS NOT sandboxes.current_local_artifact_id))",
+        params![artifact.to_string(), now()?, id],
+    )?;
+    if changed != 1 {
+        return Ok(false);
+    }
+    upsert_suspend_local_artifact(&tx, id, artifact, path)?;
+    tx.commit()?;
+    Ok(true)
+}
+
 /// A prepared checkpoint keeps the transfer owner until activation. Its
 /// completion receipt is unusable without that exact row. Other publications
 /// retire the transfer as before.

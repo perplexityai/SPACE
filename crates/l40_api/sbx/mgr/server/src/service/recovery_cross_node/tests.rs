@@ -1859,10 +1859,23 @@ pub(in crate::service) fn reconstructed_checkpoint(
     conn: &crate::db::Connection,
     root: &std::path::Path,
 ) -> (String, crate::service::restore_preparation::Preparation) {
+    let (meta, _, prepared) = received_checkpoint(conn, root, false);
+    (meta.sandbox_id, prepared)
+}
+
+pub(in crate::service) const RESTORE_ROUTE: &str = "019f8000-0000-7000-8000-000000000007";
+
+pub(in crate::service) fn received_checkpoint(
+    conn: &crate::db::Connection,
+    root: &std::path::Path,
+    legacy: bool,
+) -> (
+    crate::snapshot_upload::SnapshotMeta,
+    pplx_space_sandbox_model::SpaceApiRouteIdentity,
+    crate::service::restore_preparation::Preparation,
+) {
     use pplx_space_artifact_model::SnapshotArtifact;
-    use pplx_space_sandbox_model::{
-        ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId,
-    };
+    use pplx_space_sandbox_model::{ExecutionGeneration, RouteGeneration};
     use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, TransferScopeId};
 
     let sandbox_id = SandboxId::new();
@@ -1881,6 +1894,10 @@ pub(in crate::service) fn reconstructed_checkpoint(
     meta.rootfs_diff_format =
         Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1.to_owned());
     meta.source.content_hash = Some(format!("sha256:{}", "ab".repeat(32)));
+    if legacy {
+        meta.version = 1;
+        meta.execution = None;
+    }
     super::insert_restoring_sandbox_row_from_snapshot(conn, &id, &meta, &uri, None).unwrap();
     assert!(crate::db::record_remote_restore_artifact_staging(conn, &id).unwrap());
     let row = crate::db::get_sandbox(conn, &id).unwrap().unwrap();
@@ -1890,7 +1907,7 @@ pub(in crate::service) fn reconstructed_checkpoint(
         execution_generation: Some(ExecutionGeneration::new(3).unwrap()),
         current_node_id: Some(crate::service::test_options::test_node_id()),
         substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
-        activation_attempt_id: Some(SandboxActivationAttemptId::new()),
+        activation_attempt_id: Some(RESTORE_ROUTE.parse().unwrap()),
         pod_uid: Some("restore-pod".parse().unwrap()),
     };
     let claim =
@@ -1942,7 +1959,7 @@ pub(in crate::service) fn reconstructed_checkpoint(
             &path, sandbox_id, &config, kind,
         );
     }
-    (id, prepared)
+    (meta, route, prepared)
 }
 
 #[test]
@@ -1961,7 +1978,7 @@ fn prepared_restore_survives_publication_crashes_but_not_a_writer_or_a_new_owner
     prepared
         .check_owner(&open(), SandboxState::Restoring)
         .unwrap();
-    prepared.seal(&staging).unwrap();
+    prepared.seal(&staging, || Ok(())).unwrap();
     std::fs::remove_file(staging.join("snapshot/rootfs.btrfs-send")).unwrap();
     assert!(
         prepared.matches(&staging),
@@ -2017,7 +2034,7 @@ fn prepared_restore_consumption_precedes_guest_writes_and_survives_restart() {
     let conn = crate::db::Connection::open_at(&path).unwrap();
     let root = temp.path().join("prepared");
     let (_, prepared) = reconstructed_checkpoint(&conn, &root);
-    prepared.seal(&root).unwrap();
+    prepared.seal(&root, || Ok(())).unwrap();
     prepared.publish(&conn, &root).unwrap();
     prepared.consume(&conn).unwrap();
     drop(conn);

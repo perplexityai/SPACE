@@ -4,17 +4,33 @@
 //! plane may have retired that execution.
 
 use super::*;
+use crate::service::start::tests::received_suspend;
 
 use pplx_space_node_api_client::proto::{
     ExecutionCurrency, GetExecutionCurrencyRequest, GetExecutionCurrencyResponse,
 };
 use pplx_space_sandbox_model::{RouteGeneration, SandboxActivationAttemptId};
 
-/// A cluster-api stub whose `GetExecutionCurrency` answers `currency` for
-/// every execution.
-#[derive(Clone, Copy)]
-struct CurrencyClusterApi {
-    currency: ExecutionCurrency,
+#[derive(Clone)]
+struct CurrencyClusterApi(GetExecutionCurrencyResponse);
+
+impl CurrencyClusterApi {
+    fn new(currency: ExecutionCurrency) -> Self {
+        Self(GetExecutionCurrencyResponse {
+            currency: currency.into(),
+            ..Default::default()
+        })
+    }
+
+    fn bound() -> Self {
+        Self(GetExecutionCurrencyResponse {
+            currency: ExecutionCurrency::Current.into(),
+            pod_uid: Some("restore-pod".into()),
+            route_activation_id: Some(
+                crate::service::recovery_cross_node::tests::RESTORE_ROUTE.into(),
+            ),
+        })
+    }
 }
 
 impl tonic::server::NamedService for CurrencyClusterApi {
@@ -26,10 +42,7 @@ impl tonic::server::UnaryService<GetExecutionCurrencyRequest> for CurrencyCluste
     type Future = std::future::Ready<Result<tonic::Response<Self::Response>, tonic::Status>>;
 
     fn call(&mut self, _: tonic::Request<GetExecutionCurrencyRequest>) -> Self::Future {
-        std::future::ready(Ok(tonic::Response::new(GetExecutionCurrencyResponse {
-            currency: self.currency.into(),
-            ..Default::default()
-        })))
+        std::future::ready(Ok(tonic::Response::new(self.0.clone())))
     }
 }
 
@@ -51,7 +64,7 @@ where
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         let path = request.uri().path().to_owned();
-        let stub = *self;
+        let stub = self.clone();
         Box::pin(async move {
             if path.ends_with("/GetExecutionCurrency") {
                 let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
@@ -187,9 +200,7 @@ async fn retry_of_begun_restore() -> Result<(), tonic::Status> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retried_activation_of_a_retired_execution_does_not_start() {
-    let retired = CurrencyClusterApi {
-        currency: ExecutionCurrency::Retired,
-    };
+    let retired = CurrencyClusterApi::new(ExecutionCurrency::Retired);
     with_cluster_api(retired, async || {
         let error = retry_of_begun_restore()
             .await
@@ -210,14 +221,14 @@ async fn prepared_restore_refuses_generation_only_peer() {
 }
 
 async fn refused_after_receive(currency: ExecutionCurrency, expected: tonic::Code) {
-    with_cluster_api(CurrencyClusterApi { currency }, async || {
+    with_cluster_api(CurrencyClusterApi::new(currency), async || {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::db::test_conn();
         let (id, prepared) =
             crate::service::recovery_cross_node::tests::reconstructed_checkpoint(&conn, dir.path());
         let service = SandboxManagerService::for_test(conn);
         let refused = service
-            .seal_preparation(&prepared, dir.path(), SandboxState::Restoring)
+            .seal_preparation(&prepared, dir.path(), None)
             .await
             .unwrap_err();
         assert_eq!(refused.code(), expected, "{refused}");
@@ -229,13 +240,191 @@ async fn refused_after_receive(currency: ExecutionCurrency, expected: tonic::Cod
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_restore_replaces_the_previous_suspend_pin() {
+    use crate::service::start::finish_in_place_restore;
+    use pplx_space_volmgr_client::proto as vol;
+    with_cluster_api(CurrencyClusterApi::bound(), async || {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, received, staged) = received_suspend(dir.path(), false);
+        let id = &staged.meta.sandbox_id;
+        let previous = LocalArtifactId::new();
+        let execution = staged.meta.execution.as_ref().unwrap().execution();
+        {
+            let db = service.db_conn().unwrap();
+            crate::db::upsert_sandbox_execution_metadata(&db, id, execution).unwrap();
+            crate::db::publish_suspended_checkpoint(
+                &db,
+                id,
+                previous,
+                &staged.snapshot_dir.to_string_lossy(),
+                Some(&received.scope),
+            )
+            .unwrap();
+        }
+        let before = service.lookup_sandbox(id).unwrap();
+        assert_eq!(before.current_local_artifact_id, Some(previous));
+        assert_eq!(before.execution_metadata.as_ref(), Some(execution));
+        let scope = received.scope.transfer_scope_id;
+
+        // A completed receive cannot publish over a different scope or
+        // silently fall back to an unverified launch.
+        let finish = |scope| {
+            finish_in_place_restore(
+                &service,
+                &before,
+                scope,
+                Some(&received.claim),
+                staged.clone(),
+            )
+        };
+        let stale = pplx_space_snapshot_model::TransferScopeId::new();
+        let refused = finish(stale).await.unwrap_err();
+        let crate::snapshot_restore::RestoreError::AdmissionRejected(status) = refused else {
+            panic!("unexpected staging failure: {refused}");
+        };
+        assert_eq!(status.code(), tonic::Code::Aborted);
+        assert_eq!(
+            service
+                .lookup_sandbox(id)
+                .unwrap()
+                .current_local_artifact_id,
+            Some(previous)
+        );
+        assert!(!received.matches(&service.cache_root().join(id)));
+
+        let completed = finish(scope).await.unwrap();
+        let published = completed.preparation.unwrap();
+        let row = published
+            .check_owner(&service.db_conn().unwrap(), SandboxState::Suspended)
+            .unwrap();
+        assert_eq!(row.current_local_artifact_id, Some(received.artifact));
+        assert_eq!(
+            completed.local_artifact_id,
+            Some(received.artifact.to_string())
+        );
+
+        // Drop the caller's proof. Only the writer barrier is served on retry;
+        // there is no second pull, receive input or node-manager.
+        drop(published);
+        std::fs::remove_file(staged.snapshot_dir.join("rootfs.btrfs-send")).unwrap();
+        let listener = tokio::net::UnixListener::bind(&service.volume_manager_socket_path).unwrap();
+        let rpc = tower::service_fn(
+            move |request: http::Request<tonic::body::Body>| async move {
+                assert!(request.uri().path().ends_with("/CancelTransfer"));
+                let response = answer(request, move |req: vol::CancelTransferRequest| {
+                    let expected =
+                        vol::cancel_transfer_request::Selector::TransferScopeId(scope.to_string());
+                    assert_eq!(req.selector, Some(expected));
+                    Ok(vol::CancelTransferResponse::default())
+                })
+                .await;
+                Ok::<_, std::convert::Infallible>(response)
+            },
+        );
+        let barrier = tokio::spawn(tonic::transport::Server::builder().serve_with_incoming(
+            rpc,
+            tokio_stream::wrappers::UnixListenerStream::new(listener),
+        ));
+        let retry = service
+            .prepared_restore(&row, &received.claim, &received.source)
+            .await
+            .unwrap()
+            .unwrap();
+        barrier.abort();
+        let _ = barrier.await;
+        assert_eq!(retry.scope, received.scope);
+        let lease = service
+            .local_artifacts
+            .check_out_for_restore(row.current_local_artifact_id.unwrap())
+            .unwrap();
+        assert_eq!(lease.id(), received.artifact);
+        assert_eq!(lease.local_path(), staged.snapshot_dir.to_string_lossy());
+        retry.consume(&service.db_conn().unwrap()).unwrap();
+        assert!(retry.consume(&service.db_conn().unwrap()).is_err());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_restore_keeps_legacy_execution_on_the_ordinary_path() {
+    use crate::service::{recovery_cross_node, restore_preparation, start, tail_support};
+    with_cluster_api(CurrencyClusterApi::bound(), async || {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, received, staged) = received_suspend(dir.path(), true);
+        let id = &staged.meta.sandbox_id;
+        let claim = &received.claim;
+        restore_preparation::require_current(id, claim)
+            .await
+            .unwrap();
+        let execution =
+            tail_support::checkpoint_execution_metadata(&staged.snapshot_dir.to_string_lossy())
+                .unwrap();
+        assert_eq!(
+            execution.into_execution(),
+            pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+                tail_support::host_architecture().unwrap(),
+                vec![]
+            )
+        );
+        assert!(
+            restore_preparation::admit_checkpoint(Some(claim), &staged.meta)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        recovery_cross_node::transition_restored_sandbox_to_suspended(
+            &service.db_conn().unwrap(),
+            id,
+            &staged.meta,
+        )
+        .unwrap();
+        let row = service.lookup_sandbox(id).unwrap();
+        assert!(row.state.is_unowned(SandboxState::Suspended));
+        assert_eq!(row.current_local_artifact_id, Some(received.artifact));
+        assert!(
+            crate::db::restore_transfer_scope(&service.db_conn().unwrap(), id)
+                .unwrap()
+                .is_none()
+        );
+
+        let scope = service
+            .create_restore_transfer_scope(
+                id,
+                Some(claim.execution_generation()),
+                Some(claim.activation_attempt_id()),
+            )
+            .unwrap();
+        let ordinary =
+            start::finish_in_place_restore(&service, &row, scope, Some(claim), staged.clone())
+                .await
+                .unwrap();
+        assert!(ordinary.preparation.is_none());
+        assert_eq!(
+            ordinary.local_artifact_id,
+            Some(received.artifact.to_string())
+        );
+        assert!(
+            crate::db::restore_transfer_scope(&service.db_conn().unwrap(), id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !service
+                .cache_root()
+                .join(id)
+                .join(restore_preparation::RECEIPT)
+                .exists()
+        );
+    })
+    .await;
+}
+
 /// With no rollback behind it, only an answer that the execution was retired
 /// holds a retry back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retried_activation_of_a_current_execution_starts() {
-    let current = CurrencyClusterApi {
-        currency: ExecutionCurrency::Current,
-    };
+    let current = CurrencyClusterApi::new(ExecutionCurrency::Current);
     with_cluster_api(current, async || {
         retry_of_begun_restore()
             .await
@@ -246,9 +435,7 @@ async fn a_retried_activation_of_a_current_execution_starts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retried_activation_the_cluster_cannot_place_starts() {
-    let unknown = CurrencyClusterApi {
-        currency: ExecutionCurrency::Unspecified,
-    };
+    let unknown = CurrencyClusterApi::new(ExecutionCurrency::Unspecified);
     with_cluster_api(unknown, async || {
         retry_of_begun_restore()
             .await
@@ -273,9 +460,7 @@ async fn a_retried_activation_against_a_control_plane_without_the_question_start
 /// control plane isn't asked about.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_first_activation_is_not_asked() {
-    let retired = CurrencyClusterApi {
-        currency: ExecutionCurrency::Retired,
-    };
+    let retired = CurrencyClusterApi::new(ExecutionCurrency::Retired);
     with_cluster_api(retired, async || {
         let (service, _, claim, _) = begun_restore();
         let other = SandboxId::new().to_string();
@@ -301,9 +486,7 @@ async fn a_first_activation_is_not_asked() {
 /// before any snapshot lookup or volume-manager call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retried_checkpoint_restore_of_a_retired_execution_is_refused_before_staging() {
-    let retired = CurrencyClusterApi {
-        currency: ExecutionCurrency::Retired,
-    };
+    let retired = CurrencyClusterApi::new(ExecutionCurrency::Retired);
     with_cluster_api(retired, async || {
         // The restore's first attempt failed, and its runtime cleanup rolled
         // the row back to `suspended` with the claim kept open for the retry.
@@ -361,9 +544,7 @@ async fn a_retried_checkpoint_restore_of_a_retired_execution_is_refused_before_s
 /// receipt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retried_activation_this_node_rolled_back_needs_the_control_plane_to_say_it_is_current() {
-    let unknown = CurrencyClusterApi {
-        currency: ExecutionCurrency::Unspecified,
-    };
+    let unknown = CurrencyClusterApi::new(ExecutionCurrency::Unspecified);
     with_cluster_api(unknown, async || {
         let error = retry_of_rolled_back_restore()
             .await
@@ -387,9 +568,7 @@ async fn a_retried_activation_this_node_rolled_back_does_not_start_unanswered() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retried_activation_this_node_rolled_back_does_not_start_once_retired() {
-    let retired = CurrencyClusterApi {
-        currency: ExecutionCurrency::Retired,
-    };
+    let retired = CurrencyClusterApi::new(ExecutionCurrency::Retired);
     with_cluster_api(retired, async || {
         let error = retry_of_rolled_back_restore()
             .await
@@ -404,9 +583,7 @@ async fn a_retried_activation_this_node_rolled_back_does_not_start_once_retired(
 /// possible.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retried_activation_this_node_rolled_back_starts_while_still_current() {
-    let current = CurrencyClusterApi {
-        currency: ExecutionCurrency::Current,
-    };
+    let current = CurrencyClusterApi::new(ExecutionCurrency::Current);
     with_cluster_api(current, async || {
         retry_of_rolled_back_restore()
             .await
@@ -420,9 +597,7 @@ async fn a_retried_activation_this_node_rolled_back_starts_while_still_current()
 /// The retry of that claim still follows the rollback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retried_activation_rolled_back_under_an_operation_attempt_does_not_start_unconfirmed() {
-    let unknown = CurrencyClusterApi {
-        currency: ExecutionCurrency::Unspecified,
-    };
+    let unknown = CurrencyClusterApi::new(ExecutionCurrency::Unspecified);
     with_cluster_api(unknown, async || {
         let operation = SandboxActivationAttemptId::new();
         let (service, id, claim) = rolled_back_restore(Some(operation));
@@ -476,9 +651,7 @@ async fn a_retry_waiting_on_a_rollback_cleanup_sees_its_receipt() {
         ResolveExecutionEnvironmentResponse,
     };
     use pplx_space_sandbox_model::SandboxRuntimeLabel;
-    let unknown = CurrencyClusterApi {
-        currency: ExecutionCurrency::Unspecified,
-    };
+    let unknown = CurrencyClusterApi::new(ExecutionCurrency::Unspecified);
     with_cluster_api(unknown, async || {
         let compiled =
             pplx_space_node_runtime_core::catalog::CompiledEnvironment::for_architecture(
