@@ -33,7 +33,7 @@ use tonic::{Request, Response, Status};
 use super::tail_support::connect_node;
 use super::{ALLOW_SANDBOX_OPERATOR, SandboxManagerService};
 use crate::gateway_capabilities::{
-    ForwardRulesGate, INSTALLED_GATEWAY, gate_forward_rules, replace_once,
+    ForwardRulesGate, INSTALLED_GATEWAY, ReplaceOutcome, gate_forward_rules, replace_once,
 };
 use crate::proto::{CycleNetGatewayRequest, CycleNetGatewayResponse};
 
@@ -170,20 +170,23 @@ impl SandboxManagerService {
     /// its live gateway can't be brought to enforce them, or, without a live
     /// gateway, the installed binary the next launch runs can't. False for a
     /// rule-free policy, without asking anything.
-    pub(super) async fn forward_rules_refused(
+    pub(super) async fn forward_rules_check(
         &self,
         sandbox: &crate::db::SandboxRow,
         policy: &pplx_space_net_common::NetworkPolicy,
-    ) -> bool {
+    ) -> ForwardRulesGate {
         if !policy.has_egress_forward_rules() {
-            return false;
+            return ForwardRulesGate::Deliver;
         }
         if Self::sandbox_has_live_net_gateway(sandbox) {
-            self.forward_rules_gate(sandbox, true).await == ForwardRulesGate::Unsupported
+            self.forward_rules_gate(sandbox, true).await
+        } else if INSTALLED_GATEWAY
+            .installed_supports_forward_rules(crate::gateway_capabilities::gateway_program())
+            .await
+        {
+            ForwardRulesGate::Deliver
         } else {
-            !INSTALLED_GATEWAY
-                .installed_supports_forward_rules(crate::gateway_capabilities::gateway_program())
-                .await
+            ForwardRulesGate::Unsupported
         }
     }
 
@@ -208,6 +211,11 @@ impl SandboxManagerService {
             },
             move || async move {
                 let old_pid = gateway_pid.load(Ordering::Relaxed);
+                // A gateway that can't be cycled now isn't claimed; a later
+                // check asks again once the sandbox settles.
+                let uid = sandbox
+                    .uid
+                    .filter(|_| old_pid != 0 && sandbox.state.can_cycle_net_gateway())?;
                 let service = self.clone();
                 let sandbox = sandbox.clone();
                 // A drain-tracked state writer, so a restart waits for the
@@ -218,7 +226,7 @@ impl SandboxManagerService {
                     id,
                     async move {
                         service
-                            .replace_gateway_for_forward_rules(&sandbox, old_pid)
+                            .replace_gateway_for_forward_rules(&sandbox, uid, old_pid)
                             .await
                     },
                     |work| {
@@ -238,10 +246,14 @@ impl SandboxManagerService {
                     },
                 )
                 .await;
-                if let Some(new_pid) = replaced {
-                    gateway_pid.store(new_pid, Ordering::Relaxed);
+                match replaced {
+                    ReplaceOutcome::Replaced(new_pid) => {
+                        gateway_pid.store(new_pid, Ordering::Relaxed);
+                        Some(true)
+                    }
+                    ReplaceOutcome::Declined => Some(false),
+                    ReplaceOutcome::NotNow => None,
                 }
-                replaced.is_some()
             },
         )
         .await
@@ -254,6 +266,7 @@ impl SandboxManagerService {
     async fn replace_gateway_for_forward_rules(
         &self,
         sandbox: &crate::db::SandboxRow,
+        uid: u32,
         old_pid: u32,
     ) -> Result<u32, String> {
         let details = || {
@@ -262,17 +275,10 @@ impl SandboxManagerService {
                 .operation("net_gateway_cycle")
                 .net_gateway_pid(old_pid.to_string())
         };
-        let replaced = match sandbox.uid {
-            Some(uid) if old_pid != 0 && sandbox.state.can_cycle_net_gateway() => {
-                self.replace_or_relaunch_netgtw(sandbox, uid, old_pid, true)
-                    .await
-            }
-            _ => Err(format!(
-                "cannot cycle net-gateway while sandbox is {}",
-                sandbox.state
-            )),
-        };
-        match replaced {
+        match self
+            .replace_or_relaunch_netgtw(sandbox, uid, old_pid, true)
+            .await
+        {
             Ok((new_pid, _, kill_outcome)) => {
                 crate::metrics::sandbox::worker::net_gateway_cycle(
                     crate::metrics::sandbox::worker::NetGatewayCycleResult::Ok,

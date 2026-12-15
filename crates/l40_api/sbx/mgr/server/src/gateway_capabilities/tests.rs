@@ -281,7 +281,7 @@ async fn run_gate(
     has_rules: bool,
     installed: bool,
     running: &[Option<bool>],
-    replaced: bool,
+    replaced: Option<bool>,
 ) -> (ForwardRulesGate, [usize; 3]) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let installed_calls = AtomicUsize::new(0);
@@ -316,28 +316,29 @@ async fn run_gate(
     )
 }
 
-/// (case, has rules, installed supports, running answers, replace ok,
+/// (case, has rules, installed supports, running answers, replacement
+/// (`Some(true)` replaced, `Some(false)` declined, `None` not possible now),
 /// decision, [installed, running, replace] calls)
 type GateCase = (
     &'static str,
     bool,
     bool,
     &'static [Option<bool>],
-    bool,
+    Option<bool>,
     ForwardRulesGate,
     [usize; 3],
 );
 
 #[tokio::test]
 async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
-    use ForwardRulesGate::{Deliver, Unsupported};
-    let cases: [GateCase; 8] = [
+    use ForwardRulesGate::{Deliver, Unanswered, Unsupported};
+    let cases: [GateCase; 9] = [
         (
             "rule-free asks nothing",
             false,
             true,
             &[],
-            true,
+            Some(true),
             Deliver,
             [0, 0, 0],
         ),
@@ -346,7 +347,7 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
             true,
             false,
             &[Some(true)],
-            true,
+            Some(true),
             Deliver,
             [0, 1, 0],
         ),
@@ -355,8 +356,8 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
             true,
             true,
             &[None],
-            true,
-            Unsupported,
+            Some(true),
+            Unanswered,
             [0, 1, 0],
         ),
         (
@@ -364,7 +365,7 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
             true,
             false,
             &[Some(false)],
-            true,
+            Some(true),
             Unsupported,
             [1, 1, 0],
         ),
@@ -373,7 +374,7 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
             true,
             true,
             &[Some(false), Some(true)],
-            true,
+            Some(true),
             Deliver,
             [1, 2, 1],
         ),
@@ -382,7 +383,7 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
             true,
             true,
             &[Some(false), Some(false)],
-            true,
+            Some(true),
             Unsupported,
             [1, 2, 1],
         ),
@@ -391,17 +392,26 @@ async fn forward_rules_gate_replaces_an_outdated_gateway_at_most_once() {
             true,
             true,
             &[Some(false), None],
-            true,
-            Unsupported,
+            Some(true),
+            Unanswered,
             [1, 2, 1],
         ),
         (
-            "replacement fails",
+            "replacement declined",
             true,
             true,
             &[Some(false), Some(true)],
-            false,
+            Some(false),
             Unsupported,
+            [1, 1, 1],
+        ),
+        (
+            "replacement not possible now",
+            true,
+            true,
+            &[Some(false), Some(true)],
+            None,
+            Unanswered,
             [1, 1, 1],
         ),
     ];
@@ -577,7 +587,7 @@ async fn a_replacement_the_drain_declines_gives_its_claim_back() {
         |_| None,
     )
     .await;
-    assert_eq!(replaced, None);
+    assert_eq!(replaced, ReplaceOutcome::NotNow);
     assert!(
         cache
             .claim_replacement(&program, "sandbox-a")
@@ -614,4 +624,76 @@ async fn rollback_invalidates_admission_and_replacement_before_the_next_probe() 
             .await
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn a_sandbox_already_replaced_for_this_binary_is_declined() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program: &'static std::path::Path = Box::leak(script(&dir, "exit 0").into_boxed_path());
+    let cache: &'static GatewayCapabilityCache = Box::leak(Box::default());
+    assert!(
+        cache
+            .refresh(program, |_| async {
+                Some(names(&["egress_forward_rules"]))
+            })
+            .await
+    );
+    let replace = |pid| async move { Ok::<u32, String>(pid) };
+    let spawn = |work| Some(tokio::spawn(work));
+    assert_eq!(
+        replace_once(cache, program, "sandbox-a", replace(7), spawn).await,
+        ReplaceOutcome::Replaced(7)
+    );
+    assert_eq!(
+        replace_once(cache, program, "sandbox-a", replace(8), spawn).await,
+        ReplaceOutcome::Declined,
+        "a second replacement would launch the same binary"
+    );
+}
+
+#[tokio::test]
+async fn automatic_replacements_run_a_few_at_a_time() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program: &'static std::path::Path = Box::leak(script(&dir, "exit 0").into_boxed_path());
+    let cache: &'static GatewayCapabilityCache = Box::leak(Box::default());
+    assert!(
+        cache
+            .refresh(program, |_| async {
+                Some(names(&["egress_forward_rules"]))
+            })
+            .await
+    );
+    let running: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+    let release: &'static tokio::sync::Semaphore =
+        Box::leak(Box::new(tokio::sync::Semaphore::new(0)));
+    let callers: Vec<_> = (0..MAX_CONCURRENT_REPLACEMENTS as u32 + 2)
+        .map(|pid| {
+            let sandbox_id: &'static str = Box::leak(format!("sandbox-{pid}").into_boxed_str());
+            tokio::spawn(replace_once(
+                cache,
+                program,
+                sandbox_id,
+                async move {
+                    running.fetch_add(1, Ordering::SeqCst);
+                    release.acquire().await.expect("open").forget();
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    Ok(pid)
+                },
+                |work| Some(tokio::spawn(work)),
+            ))
+        })
+        .collect();
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(running.load(Ordering::SeqCst), MAX_CONCURRENT_REPLACEMENTS);
+
+    release.add_permits(callers.len());
+    for (pid, caller) in callers.into_iter().enumerate() {
+        assert_eq!(
+            caller.await.expect("caller"),
+            ReplaceOutcome::Replaced(pid as u32)
+        );
+    }
 }

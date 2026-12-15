@@ -2,23 +2,40 @@
 //! RPCs.
 
 use super::*;
+use crate::gateway_capabilities::ForwardRulesGate;
 use pplx_space_common_grpc::GrpcRetryContext;
+
+/// How a deadline-bounded capability check ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PolicyCheck<T> {
+    Done(T),
+    /// The caller's deadline left no time for the refresh after the check, so
+    /// the check did not start.
+    TooShort,
+    /// The check ran out of time; a replacement it started keeps running.
+    TimedOut,
+}
 
 /// Reserve time for the synchronous refresh, including time already spent
 /// waiting for the wake lock and resolving the effective policy. Timing out
 /// the check leaves a drain-tracked replacement running for the next retry.
-pub(super) async fn check_before_refresh(
+pub(super) async fn check_before_refresh<T>(
     budget: &GrpcRetryContext,
-    check: impl Future<Output = bool>,
-) -> Option<bool> {
+    check: impl Future<Output = T>,
+) -> PolicyCheck<T> {
     let Some(remaining) = budget.remaining() else {
-        return Some(check.await);
+        return PolicyCheck::Done(check.await);
     };
-    let available = remaining.checked_sub(NETWORK_POLICY_SYNC_REFRESH_TIMEOUT)?;
-    if available.is_zero() {
-        return None;
+    let Some(available) = remaining
+        .checked_sub(NETWORK_POLICY_SYNC_REFRESH_TIMEOUT)
+        .filter(|available| !available.is_zero())
+    else {
+        return PolicyCheck::TooShort;
+    };
+    match tokio::time::timeout(available, check).await {
+        Ok(outcome) => PolicyCheck::Done(outcome),
+        Err(_) => PolicyCheck::TimedOut,
     }
-    tokio::time::timeout(available, check).await.ok()
 }
 
 impl SandboxManagerService {
@@ -168,21 +185,40 @@ impl SandboxManagerService {
         // A policy with forward rules reaches only a gateway that enforces
         // them. Otherwise it stays unapplied, the gateway keeps the policy it
         // had, and the reply says UNSUPPORTED.
-        let refusal = self.forward_rules_refused(&sandbox, &effective_policy.policy);
-        let unsupported =
-            if req.sync_to_gateway && effective_policy.policy.has_egress_forward_rules() {
-                let Some(refused) = check_before_refresh(&budget, refusal).await else {
-                    if outcome.queued_live_gateway {
-                        self.enqueue_network_policy_reconcile(sandbox.id.clone());
-                    }
-                    return Err(Status::unavailable(
-                        crate::gateway_capabilities::FORWARD_RULES_UPGRADE_PENDING,
-                    ));
-                };
-                refused
+        // A pool member's policy reaches its gateway only at adoption, which
+        // checks again, so its gateway is left alone here.
+        let check = async {
+            if Self::sandbox_is_pool_member(&sandbox) {
+                ForwardRulesGate::Deliver
             } else {
-                refusal.await
-            };
+                self.forward_rules_check(&sandbox, &effective_policy.policy)
+                    .await
+            }
+        };
+        let gate = if req.sync_to_gateway && effective_policy.policy.has_egress_forward_rules() {
+            check_before_refresh(&budget, check).await
+        } else {
+            PolicyCheck::Done(check.await)
+        };
+        let retry_message = match gate {
+            PolicyCheck::Done(ForwardRulesGate::Unanswered) => {
+                Some(crate::gateway_capabilities::FORWARD_RULES_UNANSWERED)
+            }
+            PolicyCheck::TooShort => Some(crate::gateway_capabilities::FORWARD_RULES_NO_TIME),
+            PolicyCheck::TimedOut => {
+                Some(crate::gateway_capabilities::FORWARD_RULES_UPGRADE_PENDING)
+            }
+            PolicyCheck::Done(_) => None,
+        };
+        if let Some(message) = retry_message {
+            // The desired policy is committed; the reconciler checks again.
+            crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "gateway");
+            if outcome.queued_live_gateway {
+                self.enqueue_network_policy_reconcile(sandbox.id.clone());
+            }
+            return Err(Status::unavailable(message));
+        }
+        let unsupported = gate == PolicyCheck::Done(ForwardRulesGate::Unsupported);
         if !unsupported {
             match outcome.decision {
                 crate::db::NetworkPolicyOverrideUpdate::Apply => {
@@ -200,12 +236,15 @@ impl SandboxManagerService {
         let mut refreshed_sandbox = None;
         if unsupported {
             crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "unsupported");
-            emit_sandbox_event(
-                &sandbox.id,
-                SandboxEventType::NetworkPolicyUpdateFailed,
-                SandboxEventSource::SbxManager,
-                event_details().error(crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED),
-            );
+            // A retry of an unchanged policy is not a new failure.
+            if outcome.decision != crate::db::NetworkPolicyOverrideUpdate::Skip {
+                emit_sandbox_event(
+                    &sandbox.id,
+                    SandboxEventType::NetworkPolicyUpdateFailed,
+                    SandboxEventSource::SbxManager,
+                    event_details().error(crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED),
+                );
+            }
             // A synchronous caller treats success as the gateway confirming
             // the policy, so it gets an error and rolls back.
             if req.sync_to_gateway {

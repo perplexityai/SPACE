@@ -96,12 +96,26 @@ async fn binary_identity(program: &Path) -> Option<BinaryIdentity> {
     })
 }
 
+/// How many automatic gateway replacements may run at once on a node. Each
+/// one drops the connections its gateway is relaying, so they are paced
+/// rather than run with the reconciler's full concurrency.
+pub(crate) const MAX_CONCURRENT_REPLACEMENTS: usize = 4;
+
 /// The last probe answer, kept until the installed binary changes, and the
 /// sandboxes whose gateways were replaced since then. One lock covers both, so
 /// a claim always belongs to the binary whose answer qualified it.
-#[derive(Default)]
 pub(crate) struct GatewayCapabilityCache {
     state: Mutex<CacheState>,
+    replacement_slots: tokio::sync::Semaphore,
+}
+
+impl Default for GatewayCapabilityCache {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            replacement_slots: tokio::sync::Semaphore::new(MAX_CONCURRENT_REPLACEMENTS),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -298,40 +312,63 @@ pub(crate) const FORWARD_RULES_UNSUPPORTED: &str =
     "the sandbox's net-gateway cannot enforce egress forward rules";
 
 /// Why a synchronous policy update gave up before the gateway was ready.
-pub(crate) const FORWARD_RULES_UPGRADE_PENDING: &str =
-    "the sandbox's net-gateway is still being replaced to enforce egress forward rules; retry";
+pub(crate) const FORWARD_RULES_UPGRADE_PENDING: &str = "could not confirm in time that the sandbox's net-gateway enforces egress forward rules; any replacement keeps running, retry";
+
+/// Why a policy update could not learn whether the gateway enforces forward
+/// rules.
+pub(crate) const FORWARD_RULES_UNANSWERED: &str =
+    "the sandbox's net-gateway did not say whether it enforces egress forward rules; retry";
+
+/// Why a synchronous policy update did not check the gateway at all.
+pub(crate) const FORWARD_RULES_NO_TIME: &str = "the deadline leaves no time to check that the sandbox's net-gateway enforces egress forward rules and refresh it";
 
 /// A replacement handed to [`replace_once`]'s spawner, which runs it to the
 /// end and yields the replacement's pid.
-pub(crate) type Replacement = Pin<Box<dyn Future<Output = Option<u32>> + Send>>;
+pub(crate) type ReplacementWork = Pin<Box<dyn Future<Output = Option<u32>> + Send>>;
 
-/// Replace a sandbox's gateway at most once per installed binary, returning
-/// the replacement's pid. `spawn` runs the replacement as its own task, so a
-/// cancelled caller neither abandons it halfway nor loses its outcome; it may
-/// decline, for example while Sandbox Manager drains. A declined or failed
-/// replacement gives the claim back for a later check, but only while the
-/// binary it was claimed for is still the installed one.
+/// What [`replace_once`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplaceOutcome {
+    /// The gateway was replaced; this is the replacement's pid.
+    Replaced(u32),
+    /// Replacing would not help: the sandbox already had its replacement for
+    /// the installed binary, or that binary is not the one that answered yes.
+    Declined,
+    /// The replacement could not run now, or failed; a later check may retry.
+    NotNow,
+}
+
+/// Replace a sandbox's gateway at most once per installed binary, and at
+/// most [`MAX_CONCURRENT_REPLACEMENTS`] at a time. `spawn` runs the
+/// replacement as its own task, so a cancelled caller neither abandons it
+/// halfway nor loses its outcome; it may decline, for example while Sandbox
+/// Manager drains. A declined or failed replacement gives the claim back for
+/// a later check, but only while the binary it was claimed for is still the
+/// installed one.
 pub(crate) async fn replace_once<F, S>(
     cache: &'static GatewayCapabilityCache,
     program: &Path,
     sandbox_id: &str,
     replace: F,
     spawn: S,
-) -> Option<u32>
+) -> ReplaceOutcome
 where
     F: Future<Output = Result<u32, String>> + Send + 'static,
-    S: FnOnce(Replacement) -> Option<tokio::task::JoinHandle<Option<u32>>>,
+    S: FnOnce(ReplacementWork) -> Option<tokio::task::JoinHandle<Option<u32>>>,
 {
     let Some(generation) = cache.claim_replacement(program, sandbox_id).await else {
         tracing::info!(
             sandbox_id,
-            "net-gateway was already replaced for this installed binary; not replacing it again"
+            "not replacing the net-gateway: it was already replaced for the installed binary, or that binary no longer enforces egress forward rules"
         );
-        return None;
+        return ReplaceOutcome::Declined;
     };
     let owned_id = sandbox_id.to_owned();
-    let work: Replacement = Box::pin(async move {
-        let outcome = replace.await;
+    let work: ReplacementWork = Box::pin(async move {
+        let outcome = match cache.replacement_slots.acquire().await {
+            Ok(_slot) => replace.await,
+            Err(closed) => Err(closed.to_string()),
+        };
         if let Err(error) = &outcome {
             tracing::warn!(
                 sandbox_id = %owned_id,
@@ -344,18 +381,24 @@ where
     });
     let Some(task) = spawn(work) else {
         cache.release_replacement(sandbox_id, generation);
-        return None;
+        return ReplaceOutcome::NotNow;
     };
-    task.await.ok().flatten()
+    match task.await {
+        Ok(Some(pid)) => ReplaceOutcome::Replaced(pid),
+        _ => ReplaceOutcome::NotNow,
+    }
 }
 
 /// Whether a policy may reach one sandbox's gateway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ForwardRulesGate {
     Deliver,
-    /// The gateway cannot enforce the policy's forward rules, so the policy
-    /// must not reach it.
+    /// The gateway says it cannot enforce the policy's forward rules, and a
+    /// replacement can't change that, so the policy must not reach it.
     Unsupported,
+    /// The gateway didn't answer, or couldn't be replaced just now. The
+    /// policy must not reach it yet; a later check asks again.
+    Unanswered,
 }
 
 /// Decide whether a policy may reach a sandbox's gateway. A rule-free policy
@@ -363,7 +406,9 @@ pub(crate) enum ForwardRulesGate {
 /// running gateway that says it enforces them. A gateway that says it does
 /// not, while the installed binary does, is replaced once and the
 /// replacement asked; there is never a second replacement. A gateway that
-/// does not answer is not replaced.
+/// does not answer is not replaced. `replace` answers `Some(true)` when it
+/// replaced the gateway, `Some(false)` when replacing would not help, and
+/// `None` when it could not replace it now.
 pub(crate) async fn gate_forward_rules<I, R, RFut, P, PFut>(
     has_rules: bool,
     installed_supports: I,
@@ -375,20 +420,28 @@ where
     R: Fn() -> RFut,
     RFut: Future<Output = Option<bool>>,
     P: FnOnce() -> PFut,
-    PFut: Future<Output = bool>,
+    PFut: Future<Output = Option<bool>>,
 {
+    let answer = |supports: Option<bool>| match supports {
+        Some(true) => ForwardRulesGate::Deliver,
+        Some(false) => ForwardRulesGate::Unsupported,
+        None => ForwardRulesGate::Unanswered,
+    };
     if !has_rules {
         return ForwardRulesGate::Deliver;
     }
     match running_supports().await {
-        Some(true) => return ForwardRulesGate::Deliver,
-        None => return ForwardRulesGate::Unsupported,
         Some(false) => {}
+        other => return answer(other),
     }
-    if installed_supports() && replace().await && running_supports().await == Some(true) {
-        return ForwardRulesGate::Deliver;
+    if !installed_supports() {
+        return ForwardRulesGate::Unsupported;
     }
-    ForwardRulesGate::Unsupported
+    match replace().await {
+        Some(true) => answer(running_supports().await),
+        Some(false) => ForwardRulesGate::Unsupported,
+        None => ForwardRulesGate::Unanswered,
+    }
 }
 
 #[cfg(test)]

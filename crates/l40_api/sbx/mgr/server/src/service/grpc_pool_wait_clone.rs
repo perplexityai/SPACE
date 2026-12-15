@@ -516,13 +516,22 @@ impl SandboxManagerService {
                     .or(resolved_template_policy
                         .as_ref()
                         .map(|resolved| &resolved.policy));
-                if let Some(policy) = held_policy
-                    && self.forward_rules_refused(&adopted, policy).await
-                {
-                    return Err(Status::failed_precondition(
-                        crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED,
-                    )
-                    .into());
+                if let Some(policy) = held_policy {
+                    match self.forward_rules_check(&adopted, policy).await {
+                        crate::gateway_capabilities::ForwardRulesGate::Deliver => {}
+                        crate::gateway_capabilities::ForwardRulesGate::Unsupported => {
+                            return Err(Status::failed_precondition(
+                                crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED,
+                            )
+                            .into());
+                        }
+                        crate::gateway_capabilities::ForwardRulesGate::Unanswered => {
+                            return Err(Status::unavailable(
+                                crate::gateway_capabilities::FORWARD_RULES_UNANSWERED,
+                            )
+                            .into());
+                        }
+                    }
                 }
                 if let Some(effective_policy) = effective_policy {
                     let effective_policy_ref =

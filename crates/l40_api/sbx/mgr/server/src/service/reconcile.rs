@@ -1180,13 +1180,24 @@ impl SandboxManagerService {
         // Every queued and periodic delivery passes here, so a policy the
         // gateway cannot enforce stays unapplied until a later pass finds it
         // can.
-        if self
+        match self
             .forward_rules_gate(sandbox, effective_policy.policy.has_egress_forward_rules())
             .await
-            == crate::gateway_capabilities::ForwardRulesGate::Unsupported
         {
-            crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "unsupported");
-            return Ok(ApplyDecisionKind::Unsupported);
+            crate::gateway_capabilities::ForwardRulesGate::Deliver => {}
+            crate::gateway_capabilities::ForwardRulesGate::Unsupported => {
+                crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "unsupported");
+                return Ok(ApplyDecisionKind::Unsupported);
+            }
+            // An error, so the queue retries with backoff rather than waiting
+            // for the next periodic pass.
+            crate::gateway_capabilities::ForwardRulesGate::Unanswered => {
+                crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "gateway");
+                return Err(Status::unavailable(
+                    crate::gateway_capabilities::FORWARD_RULES_UNANSWERED,
+                )
+                .into());
+            }
         }
         refresh_network_policy(
             &self.db,
