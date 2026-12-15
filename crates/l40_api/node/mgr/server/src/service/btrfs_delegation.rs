@@ -1615,24 +1615,31 @@ fn download_root(root: &Path, witness: &str) -> Result<Option<std::fs::File>, St
 // A received subvolume can be traverse-only for sandbox-manager. Inspect it
 // here, after joining any receive, without granting that caller more access.
 fn remove_download_instance(root: &std::fs::File) -> Result<(), Status> {
-    let name = std::ffi::OsStr::new("instance");
-    let instance = match artifact_fs::directory(root, name) {
-        Ok(instance) => instance,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(artifact_fs::error(error)),
-    };
-    for name in artifact_fs::entries(&instance)? {
-        if !matches!(
-            name.to_str(),
-            Some("rootfs.ext4" | "metadata.json" | "manifest.json")
-        ) {
-            return Err(Status::failed_precondition(
-                "unexpected restore instance contents",
-            ));
+    // Receive can stop after landing the subvolume but before renaming it.
+    // Check both names before removing either, under the same artifact gate.
+    let mut targets = Vec::new();
+    for name in ["instance", "instance.ro"] {
+        let instance = match artifact_fs::directory(root, name.as_ref()) {
+            Ok(instance) => instance,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(artifact_fs::error(error)),
+        };
+        for entry in artifact_fs::entries(&instance)? {
+            if !matches!(
+                entry.to_str(),
+                Some("rootfs.ext4" | "metadata.json" | "manifest.json")
+            ) {
+                return Err(Status::failed_precondition(
+                    "unexpected restore instance contents",
+                ));
+            }
+            trusted_paths::open_regular_file(&instance, &entry)?;
         }
-        trusted_paths::open_regular_file(&instance, &name)?;
+        targets.push(name);
     }
-    artifact_fs::remove_at(root, name)?;
+    for name in targets {
+        artifact_fs::remove_at(root, name.as_ref())?;
+    }
     Ok(())
 }
 

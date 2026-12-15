@@ -1587,8 +1587,8 @@ class DrainV2Assertions:
         return pod
 
     @contextmanager
-    def abandoned_download(self, resident: DurableLifecycleSandbox) -> Iterator[None]:
-        """Stop a real restore at publication, then cut its worker off from storage."""
+    def abandoned_download(self, resident: DurableLifecycleSandbox, *, retry_inputs: bool) -> Iterator[None]:
+        """Stop before receive or publication, then cut the worker off from storage."""
         sandbox = self.bare_id(resident.sandbox_id)
 
         def suspend() -> SnapshotRecord:
@@ -1599,14 +1599,18 @@ class DrainV2Assertions:
         def isolate() -> None:
             self.block("object-store")
 
-        with self._control.abandoned_download(self.node_name, sandbox, suspend, isolate) as (sizes, expired):
+        with self._control.abandoned_download(
+            self.node_name, sandbox, suspend, isolate, retry_inputs=retry_inputs,
+        ) as (sizes, expired):
+            self._fixture.record("download_layout", "unmarked retry inputs" if retry_inputs else "witnessed instance")
             self._fixture.record("expired_download_jobs", expired)
             self._fixture.record("restore_download_bytes", sizes)
             self._fixture.verify(
                 sizes.get("memory", 0) >= 16 * 1024 * 1024 and sizes.get("vmstate", 0) > 0
-                and sizes.get("rootfs.btrfs-send", 0) > 0 and sizes.get("instance", 0) > 0
+                and sizes.get("rootfs.btrfs-send", 0) > 0 and sizes.get("snapshot.json", 0) > 0
+                and ("instance" not in sizes if retry_inputs else sizes.get("instance", 0) > 0)
                 and self.node_state(sandbox) == "restoring",
-                "the fault did not retain the full download and reconstructed btrfs instance",
+                "the fault did not retain the expected restore download",
                 sizes=sizes,
             )
             before = self.pins(resident)

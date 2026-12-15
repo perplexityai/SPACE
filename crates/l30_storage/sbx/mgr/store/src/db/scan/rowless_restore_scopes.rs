@@ -1,4 +1,5 @@
-//! Restore transfer scopes whose `sandboxes` row is gone.
+//! Rowless restore scopes and bounded cleanup candidates that can also
+//! include interrupted remote downloads with a surviving sandbox row.
 
 use crate::db::inventory::RestoreTransferScopeScan;
 use crate::db::{Connection, RestoreTransferScopeRow, Result};

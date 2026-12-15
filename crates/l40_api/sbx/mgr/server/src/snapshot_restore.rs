@@ -812,19 +812,20 @@ fn exchange_remote_restore_metadata_to(
                 "canonical restore path contains a NUL byte for sandbox {sandbox_id}"
             ))
         })?;
-    retire_download_witness(stage)?;
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        staging.as_c_str(),
-        rustix::fs::CWD,
-        canonical.as_c_str(),
-        rustix::fs::RenameFlags::EXCHANGE,
-    )
-    .map_err(|error| {
-        RestoreError::Other(format!(
-            "exchange restore scope {:?} with the canonical root for sandbox {sandbox_id}: {error}",
-            stage.transfer_scope_id,
-        ))
+    move_download_root(stage, || {
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            staging.as_c_str(),
+            rustix::fs::CWD,
+            canonical.as_c_str(),
+            rustix::fs::RenameFlags::EXCHANGE,
+        )
+        .map_err(|error| {
+            RestoreError::Other(format!(
+                "exchange restore scope {:?} with the canonical root for sandbox {sandbox_id}: {error}",
+                stage.transfer_scope_id,
+            ))
+        })
     })?;
 
     if let Some(parent) = canonical_sandbox_dir.parent() {
@@ -871,13 +872,14 @@ fn publish_remote_restore_metadata_to(
             canonical_sandbox_dir.display()
         )));
     } else {
-        retire_download_witness(stage)?;
-        std::fs::rename(&stage.sandbox_dir, &canonical_sandbox_dir).map_err(|source| {
-            RestoreError::RenamePath {
-                from: stage.sandbox_dir.clone(),
-                to: canonical_sandbox_dir.clone(),
-                source,
-            }
+        move_download_root(stage, || {
+            std::fs::rename(&stage.sandbox_dir, &canonical_sandbox_dir).map_err(|source| {
+                RestoreError::RenamePath {
+                    from: stage.sandbox_dir.clone(),
+                    to: canonical_sandbox_dir.clone(),
+                    source,
+                }
+            })
         })?;
     }
 
@@ -1041,7 +1043,15 @@ pub(crate) fn reclaimable_published_remote_restore_source_at(
         return Ok(None);
     };
     let snapshot_metadata_path = canonical_sandbox_dir.join("snapshot").join("snapshot.json");
-    let snapshot_metadata = std::fs::read(&snapshot_metadata_path).map_err(|source| {
+    require_restore_metadata_owner(&snapshot_metadata_path, sandbox_id)?;
+    Ok(Some(source))
+}
+
+fn require_restore_metadata_owner(
+    snapshot_metadata_path: &Path,
+    sandbox_id: SandboxId,
+) -> Result<(), RestoreError> {
+    let snapshot_metadata = std::fs::read(snapshot_metadata_path).map_err(|source| {
         RestoreError::Other(format!(
             "read reclaimable restore metadata {}: {source}",
             snapshot_metadata_path.display()
@@ -1060,7 +1070,7 @@ pub(crate) fn reclaimable_published_remote_restore_source_at(
             actual: snapshot_metadata.sandbox_id,
         });
     }
-    Ok(Some(source))
+    Ok(())
 }
 
 fn published_remote_restore_artifacts_complete(
@@ -1807,18 +1817,55 @@ pub(crate) fn download_cleanup_enabled() -> bool {
     pplx_space_env_vars::env_flag_var("SPACE_RESTORE_DOWNLOAD_CLEANUP_ENABLED", false)
 }
 
-// Never let a runtime inherit evidence that its disk is still disposable.
-// A crash between unlink and publication conservatively holds the instance.
-fn retire_download_witness(stage: &RestoreMetadataStaged) -> Result<(), RestoreError> {
-    if let Some(scope) = stage.transfer_scope_id
-        && let Err(error) = std::fs::remove_file(stage.sandbox_dir.join(download_witness(scope)))
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(RestoreError::Other(format!(
-            "retire restore download witness: {error}"
-        )));
+// Only the atomic move belongs in this callback. A later sync error must
+// never put the witness back on a published or exchanged disk.
+fn move_download_root(
+    stage: &RestoreMetadataStaged,
+    move_root: impl FnOnce() -> Result<(), RestoreError>,
+) -> Result<(), RestoreError> {
+    use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
+    let Some(scope) = stage.transfer_scope_id else {
+        return move_root();
+    };
+    let witness = download_witness(scope);
+    let failed = |error| RestoreError::Other(format!("retire restore download witness: {error}"));
+    let root = fs::open(
+        &stage.sandbox_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(failed)?;
+    match fs::statat(&root, witness.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+        Err(rustix::io::Errno::NOENT) => return move_root(),
+        Err(error) => return Err(failed(error)),
+        Ok(stat)
+            if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                && stat.st_size == 0 => {}
+        Ok(_) => {
+            return Err(RestoreError::Other(
+                "invalid restore download witness".into(),
+            ));
+        }
     }
-    Ok(())
+    let original = fs::fstat(&root).map_err(failed)?;
+    fs::unlinkat(&root, witness.as_str(), AtFlags::empty()).map_err(failed)?;
+    let result = move_root();
+    // A crash here can leave an unmarked instance. On a returned failure
+    // restore the witness only through the pinned, still-staged directory.
+    if result.is_err()
+        && fs::lstat(&stage.sandbox_dir).is_ok_and(|current| {
+            (current.st_dev, current.st_ino) == (original.st_dev, original.st_ino)
+        })
+        && let Err(error) = fs::openat(
+            &root,
+            witness.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+    {
+        tracing::warn!(%scope, %error, "failed to restore download witness after move failure");
+    }
+    result
 }
 
 // Match the pull writer's scratch names, not arbitrary files with a known prefix.
@@ -1878,7 +1925,7 @@ pub(crate) fn download_files(
         match name.to_str() {
             Some("snapshots") if std::fs::read_dir(entry.path())?.next().is_none() => {}
             // Node-manager checks contents under the receive/delete gate.
-            Some("instance") => instance = true,
+            Some("instance" | "instance.ro") => instance = true,
             Some("snapshot") => {
                 for item in std::fs::read_dir(entry.path())? {
                     let item = item?;
@@ -1897,11 +1944,14 @@ pub(crate) fn download_files(
         ));
     }
     let config = SnapshotUploadConfig::from_uri(source.as_wire()).map_err(|_| held())?;
-    for file in &files {
+    let mut inputs = Vec::with_capacity(files.len());
+    let mut input_proofs = Vec::new();
+    let mut metadata = Vec::new();
+    let mut metadata_proofs = Vec::new();
+    'input: for file in files {
         let name = file.file_name().and_then(|s| s.to_str()).ok_or_else(held)?;
         let scratch = pull_scratch_destination(name);
         let payload = scratch.unwrap_or_else(|| replacement_artifact_basename(name));
-        let mut known = false;
         for (artifact, local) in RESTORE_INPUTS {
             let uri = restore_artifact_uri(&config, artifact.file_name());
             let replacement = PullReplacementGuard::for_existing(Path::new(local), &uri);
@@ -1916,36 +1966,45 @@ pub(crate) fn download_files(
                 {
                     return Err(held());
                 }
+                // Admission rejection moves even snapshot.json to its retry
+                // name. Validate the actual pair without adopting it or
+                // treating the retry directory as a published snapshot.
+                if artifact == SnapshotArtifact::Metadata {
+                    if &restore_source_from_artifact_location(&proof.storage_uri, artifact)
+                        .map_err(|_| held())?
+                        != source
+                    {
+                        return Err(held());
+                    }
+                    if name == payload {
+                        require_restore_metadata_owner(&file, sandbox).map_err(|_| held())?;
+                        metadata.push(file);
+                    } else {
+                        metadata_proofs.push(file);
+                    }
+                    continue 'input;
+                }
             }
-            known = true;
-            break;
+            if scratch.is_none() && name != payload {
+                input_proofs.push(file);
+            } else {
+                inputs.push(file);
+            }
+            continue 'input;
         }
-        if !known {
-            return Err(held());
-        }
+        return Err(held());
     }
-    if !marked
-        && files
-            .iter()
-            .any(|path| !path.ends_with(".snapshot.json.volmgr-replica.json"))
-        && reclaimable_published_remote_restore_source_at(root, sandbox)
-            .map_err(|_| held())?
-            .as_ref()
-            != Some(source)
-    {
+    if !marked && metadata.is_empty() && (!inputs.is_empty() || !input_proofs.is_empty()) {
         return Err(Error::other(
             "restore staging lacks matching download provenance",
         ));
     }
-    // Leave provenance in place until its data is gone and remove metadata
-    // last, so even an unmarked input-only download can resume after a crash.
-    files.sort_by_key(|path| match path.file_name().and_then(|n| n.to_str()) {
-        Some(".snapshot.json.volmgr-replica.json") => 3,
-        Some("snapshot.json") => 2,
-        Some(name) if name.ends_with(".volmgr-replica.json") => 1,
-        _ => 0,
-    });
-    Ok(files)
+    // Keep each proof past its data and the metadata past every other
+    // input. A verified metadata sidecar alone is the final restart gap.
+    inputs.extend(input_proofs);
+    inputs.extend(metadata);
+    inputs.extend(metadata_proofs);
+    Ok(inputs)
 }
 
 /// Node-manager has already joined instance writers and removed subvolumes.

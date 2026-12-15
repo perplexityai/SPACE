@@ -941,7 +941,8 @@ impl SandboxManagerService {
             .id
             .parse::<SandboxId>()
             .map_err(|error| Status::failed_precondition(format!("invalid restore id: {error}")))?;
-        let (Some(generation), Some(_)) = (scope.execution_generation, scope.activation_attempt_id)
+        let (Some(generation), Some(attempt)) =
+            (scope.execution_generation, scope.activation_attempt_id)
         else {
             return Err(Status::failed_precondition(
                 "restore scope lacks generation or route attempt",
@@ -955,12 +956,17 @@ impl SandboxManagerService {
         if row.id != id.to_string() || root.as_os_str() != scope.staging_dir.as_str() {
             return Err(Status::failed_precondition("restore scope path mismatch"));
         }
+        // Skip a busy download without making the rest of the page wait on
+        // a currency RPC. Drop the probe before awaiting; it grants no ownership.
+        if !row.is_retryable_interrupted_restore()
+            || self.auto_lifecycle.try_staging_guard(&row.id).is_none()
+        {
+            return Ok(());
+        }
         // Start persists the route attempt, not the operation attempt. Retirement
         // is terminal for the generation on this node, including all its routes.
         // An unknown generation (or an unreachable cluster) is not retirement.
-        if !row.is_retryable_interrupted_restore()
-            || currency(&row.id, generation).await != ExecutionCurrency::Retired
-        {
+        if currency(&row.id, generation).await != ExecutionCurrency::Retired {
             return Ok(());
         }
         let CleanupLockTryResult::Acquired(cleanup) = self.try_cleanup_fence(&row.id) else {
@@ -1026,6 +1032,13 @@ impl SandboxManagerService {
                 }
                 retire();
             }
+            tracing::info!(
+                sandbox_id = %row.id,
+                transfer_scope_id = %scope.transfer_scope_id,
+                execution_generation = generation.get(),
+                activation_attempt_id = %attempt,
+                "reclaimed unpublished restore download"
+            );
             mark_sandbox_dirty(&service.db, &row.id);
             Ok(())
         })

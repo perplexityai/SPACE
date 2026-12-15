@@ -221,15 +221,28 @@ async fn retired_restore_releases_downloads_without_a_remote_source() {
     protected(ExecutionCurrency::Current).await.unwrap();
     protected(ExecutionCurrency::Unspecified).await.unwrap();
     live.store(true, std::sync::atomic::Ordering::Relaxed);
-    protected(ExecutionCurrency::Retired).await.unwrap_err();
+    let refusal = protected(ExecutionCurrency::Retired).await.unwrap_err();
+    assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(refusal.message(), "restore runtime is live");
     live.store(false, std::sync::atomic::Ordering::Relaxed);
     for evidence in [cache.path().join(&key), runtime.path().join(&key)] {
         std::fs::create_dir(&evidence).unwrap();
-        protected(ExecutionCurrency::Retired).await.unwrap_err();
+        let refusal = protected(ExecutionCurrency::Retired).await.unwrap_err();
+        assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(refusal.message(), "published cache or runtime exists");
         std::fs::remove_dir(evidence).unwrap();
     }
     let staging = service.auto_lifecycle.try_staging_guard(&key).unwrap();
-    protected(ExecutionCurrency::Retired).await.unwrap();
+    service
+        .retire_restore_download(
+            row.clone(),
+            &claim,
+            async |_, _| panic!("queried currency for an active download"),
+            async { panic!("cancelled an active download") },
+            async { panic!("removed an active download") },
+        )
+        .await
+        .unwrap();
     drop(staging);
     // No producer acknowledgement: losing the waiter must release its
     // locks but retain both the retry record and every byte.
@@ -279,18 +292,22 @@ async fn retired_restore_releases_downloads_without_a_remote_source() {
     );
     let (row, claim) = read(&service);
     assert_eq!(claim.execution_generation, Some(next));
-    let disk = root.join("instance");
+    // Cancellation after receive, before the rename to instance.
+    let disk = root.join("instance.ro");
     std::fs::create_dir(&disk).unwrap();
     std::fs::write(disk.join("rootfs.ext4"), b"reconstructed").unwrap();
     let unknown = root.join("metadata.json");
     std::fs::write(&unknown, b"runtime").unwrap();
-    assert!(
-        service
-            .retire_restore_download(row.clone(), &claim, retired, async { Ok(()) }, async {
-                panic!("removed a runtime root")
-            },)
-            .await
-            .is_err()
+    let refusal = service
+        .retire_restore_download(row.clone(), &claim, retired, async { Ok(()) }, async {
+            panic!("removed a runtime root")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        refusal.message(),
+        "inspect restore staging: unknown or unattributed restore staging contents"
     );
     std::fs::remove_file(unknown).unwrap();
     assert!(

@@ -202,6 +202,7 @@ py_library(
         "scenarios/native_v2_drain_refuses_stopped_sandboxes.py",
         "scenarios/native_v2_drain_releases_a_restore_download.py",
         "scenarios/native_v2_drain_releases_a_superseded_capture.py",
+        "scenarios/native_v2_drain_releases_unmarked_retry_inputs.py",
         "scenarios/native_v2_drain_replaced_while_shutting_down.py",
         "scenarios/native_v2_drain_retains_a_refused_capture.py",
         "scenarios/native_v2_drain_survives_controller_restarts.py",

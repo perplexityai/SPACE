@@ -579,16 +579,26 @@ before unlinking known inputs. Neither retained transfer history nor remote
 storage is required. A later restore downloads again and may report a missing
 source. This does not change snapshot retention or delete the central sandbox.
 
-Older managers ignore the switch. Unknown execution currency, missing attempt
-identity, unknown contents, and older instances without evidence of creation
-in a fresh download directory stay put: an exchange can leave a prior runtime
-disk in staging. Older input-only directories need matching local replica
-provenance. Until removal succeeds the existing Restoring row and transfer
-scope remain the retry record. No whole-sandbox cleanup is queued and existing
-cleanup episodes retain their original owners. Disable the switch and let
-in-flight sweeps finish before downgrade. Old workers leave interrupted
-cleanup to normal restore retry; they do not recreate removed cache files
-until another restore needs them.
+With the switch on, sandbox-manager marks only newly created staging
+directories. It removes the marker before publishing or exchanging the root.
+An exchange can leave a prior runtime disk in staging. Enabling cleanup later
+does not mark an existing directory or authorize an unmarked `instance` or
+`instance.ro`, including downloads made by this version with the switch off.
+A crash between marker removal and the move can also leave a disk held.
+Unmarked input-only downloads need matching local replica provenance, including
+for metadata under a source-specific retry name. Unknown contents, missing
+attempt identity or unknown execution currency keep the download in place.
+The Restoring row and scope remain the retry record; no whole-sandbox cleanup
+is queued.
+
+Disabling the switch stops new marking and new download sweeps, not work
+already in flight, and does not erase existing markers. The shared instance
+deletion RPC still checks a marked scope's runtime and the contents of both
+receive targets, including on ordinary restore retries. Disable cleanup and
+let sweeps finish before downgrade. Older managers ignore the switch and
+marker: they retain their ordinary retry and instance deletion behavior, not
+the marked-scope checks. Do not rely on a marker across a downgrade. A later
+restore fetches any missing inputs again.
 
 ## Authentication, TLS and credentials
 

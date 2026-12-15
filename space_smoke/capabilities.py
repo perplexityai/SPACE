@@ -2391,7 +2391,7 @@ class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
 
     def abandoned_download(
         self, node_name: str, sandbox_id: str, suspend: Callable[[], SnapshotRecord],
-        isolate: Callable[[], None],
+        isolate: Callable[[], None], *, retry_inputs: bool,
     ) -> AbstractContextManager[tuple[dict[str, int], int]]: ...
 
     def restore_download_sizes(self, node_name: str, sandbox_id: str) -> dict[str, int]: ...

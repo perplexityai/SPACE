@@ -993,9 +993,8 @@ pub struct SandboxManagerServiceOptions {
         Option<Arc<pplx_space_api_route::ed25519::SpaceApiRouteEd25519VerificationBundle>>,
     /// Every node-manager client the service and its subsystems use.
     pub node_manager: NodeManagerConnector,
-    /// The volume-manager socket that snapshot uploads stage their transfers
-    /// with and observe them through. Restore, fork, cleanup and the
-    /// btrfs-send capability probe still dial the fixed volume-manager socket.
+    /// Volume-manager socket for snapshot uploads and restore-scope cancellation.
+    /// Restore pulls, fork and the btrfs-send capability probe still use the fixed socket.
     pub volume_manager_socket_path: PathBuf,
     /// Every template-manager `GetTemplate` the service and its subsystems ask.
     pub template_resolver: Arc<dyn crate::template_resolver::TemplateResolver>,

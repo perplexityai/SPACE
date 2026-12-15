@@ -13,6 +13,10 @@ import space_smoke as smoke
 )
 def v2_drain_releases_a_restore_download(test: smoke.CommandSandboxFixture) -> None:
     """A never-published restore loses its cache, not its suspended control-plane row."""
+    drain_download(test, retry_inputs=False)
+
+
+def drain_download(test: smoke.CommandSandboxFixture, *, retry_inputs: bool) -> None:
     source = test.drain_v2
     with source.v2_controller():
         with test.phase("prepare a resident and an empty drain destination"):
@@ -22,7 +26,7 @@ def v2_drain_releases_a_restore_download(test: smoke.CommandSandboxFixture) -> N
             target = source.companion()
             source.release_other_worker()
             target.give_fake_instance()
-        with target.abandoned_download(resident):
+        with target.abandoned_download(resident, retry_inputs=retry_inputs):
             with test.phase("drain the download worker without object storage"):
                 target.drain()
                 target.expect_drained(timeout=180)
