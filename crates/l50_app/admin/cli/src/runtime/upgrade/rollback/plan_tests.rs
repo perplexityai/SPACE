@@ -381,6 +381,7 @@ fn rollback_candidate_scope_tags_and_state_helpers() {
         memory_mib: 2048,
         disk_mib: None,
         namespace: Some("sandboxes".into()),
+        pool_id: None,
     });
     let mut cand_warnings = Vec::new();
     let cand_restorable =
@@ -397,6 +398,7 @@ fn rollback_candidate_scope_tags_and_state_helpers() {
         memory_mib: 4096,
         disk_mib: None,
         namespace: Some("sandboxes".into()),
+        pool_id: None,
     });
     let mut sfz_warnings = Vec::new();
     let sfz_res = sfz_st.restorable_warm_pools(&BTreeSet::new(), &eff_pols, &mut sfz_warnings);
