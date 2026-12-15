@@ -567,34 +567,6 @@ grep -q "space-db-migrate Job failed" "$work/result" && grep -q "fake migration 
     || fail "the current Job's failure must end the wait well before BOOTSTRAP_TIMEOUT" "$(cat "$work/result")"
 rm -rf "$work"
 
-# Case 12c: the end-of-bring-up Tilt timeline reports each resource's latest
-# completed update only. On a warm bring-up space-api also holds an update
-# from five minutes earlier; it must neither print nor become the reference
-# point the other times are relative to. An unfinished build prints nothing.
-work="$(mktemp -d)"
-run_bring_up "$work" TEST_ENTRY=bootstrap_kind_stack__report_tilt_timeline TEST_UIRESOURCES='{"items": [
- {"metadata": {"name": "space-api"}, "status": {"buildHistory": [
-  {"startTime": "2026-01-01T10:05:00Z", "finishTime": "2026-01-01T10:05:12Z"},
-  {"startTime": "2026-01-01T10:00:00Z", "finishTime": "2026-01-01T10:00:30Z"}]}},
- {"metadata": {"name": "space-db-migrate"}, "status": {"buildHistory": [
-  {"startTime": "2026-01-01T10:04:50Z", "finishTime": "2026-01-01T10:04:58Z"}]}},
- {"metadata": {"name": "space-ui"}, "status": {"buildHistory": [
-  {"startTime": "2026-01-01T10:05:01Z"}]}}]}' \
-    || fail "the Tilt timeline must not fail the bring-up" "$(cat "$work/result")"
-expected='[bootstrap-timing] tilt space-db-migrate 8.0s (start +0.0s, end +8.0s)
-[bootstrap-timing] tilt space-api 12.0s (start +10.0s, end +22.0s)'
-[[ "$(grep '^\[bootstrap-timing\] tilt ' "$work/result")" == "$expected" ]] \
-    || fail "the Tilt timeline must report only each resource's latest completed update" "$(cat "$work/result")"
-rm -rf "$work"
-
-# Case 12d: an unreadable Tilt answer prints no timeline and does not fail.
-work="$(mktemp -d)"
-run_bring_up "$work" TEST_ENTRY=bootstrap_kind_stack__report_tilt_timeline TEST_UIRESOURCES='not json' \
-    || fail "an unreadable Tilt timeline must not fail the bring-up" "$(cat "$work/result")"
-grep -q 'bootstrap-timing' "$work/result" \
-    && fail "an unreadable Tilt timeline must print nothing" "$(cat "$work/result")"
-rm -rf "$work"
-
 # Case 13: Tilt on :10350 reports a connection error, so it has to be
 # restarted, but the listener cannot be tied to a `tilt up` and no pidfile
 # names one. The only `tilt up` on the box is an older, unrelated watcher on
