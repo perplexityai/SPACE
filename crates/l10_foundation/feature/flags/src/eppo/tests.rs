@@ -3,9 +3,50 @@ use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::{BoolFlag, FeatureFlagClient, FloatFlag, IntegerFlag, JsonFlag, StringFlag};
+use crate::openfeature::OpenFeatureProvider;
+use crate::{
+    AttributeValue, Attributes, BoolFlag, FeatureFlagClient, FloatFlag, IntegerFlag, JsonFlag,
+    ProviderState, StringFlag,
+};
+
+/// Install `provider` the way [`FeatureFlagClient::from_env`] does: behind the
+/// OpenFeature adapter, so every client-level assertion here goes through the
+/// same path production reads take.
+fn client(provider: EppoProvider) -> FeatureFlagClient {
+    FeatureFlagClient::from_provider(
+        OpenFeatureProvider::new(provider).expect("start the OpenFeature adapter"),
+    )
+}
 
 impl EppoProvider {
+    /// A boolean read on the calling thread, answered with the OpenFeature
+    /// error code rather than through the adapter.
+    ///
+    /// For the assertions the adapter would hide: how many times the SDK was
+    /// consulted, and the metrics this provider emits itself, which the
+    /// thread-local capture can only see when the read runs on the test's own
+    /// thread rather than on the adapter's worker.
+    fn read_bool(
+        &self,
+        flag_key: &str,
+        subject_key: &str,
+        attributes: &Attributes,
+    ) -> Result<bool, EvaluationErrorCode> {
+        let context = crate::openfeature::convert::evaluation_context(subject_key, attributes);
+        self.evaluate_bool(flag_key, &context)
+            .map(|details| details.value)
+            .map_err(|error| error.code)
+    }
+
+    /// A JSON read on the calling thread; see [`Self::read_bool`].
+    fn read_json(&self, flag_key: &str) -> Result<serde_json::Value, EvaluationErrorCode> {
+        let context =
+            crate::openfeature::convert::evaluation_context("subject", &Attributes::default());
+        self.evaluate_struct(flag_key, &context)
+            .map(|details| crate::openfeature::convert::struct_value_to_json(details.value))
+            .map_err(|error| error.code)
+    }
+
     /// An SDK client with no configuration and no poller, so it stays in the
     /// evaluation state a real provider passes through between startup and its
     /// first configuration fetch.
@@ -18,6 +59,7 @@ impl EppoProvider {
     /// [`EppoProvider::claim_readiness_probe`] without sleeping for it.
     fn unconfigured_started_ago(age: Duration) -> Self {
         Self {
+            metadata: ProviderMetadata::new("eppo"),
             client: eppo::ClientConfig::from_api_key("test-key").to_client(),
             poller_thread: None,
             configuration_seen: AtomicBool::new(false),
@@ -56,7 +98,7 @@ fn targeting_attributes() -> Attributes {
 /// tell "this flag has no allocation" from "this process never reached Eppo".
 #[test]
 fn a_provider_awaiting_its_first_configuration_reports_unready() {
-    let client = FeatureFlagClient::from_provider(EppoProvider::unconfigured());
+    let client = client(EppoProvider::unconfigured());
 
     assert!(client.is_configured());
     assert_eq!(client.provider_state(), ProviderState::Unready);
@@ -135,14 +177,14 @@ fn the_readiness_probe_is_claimed_at_most_once_per_interval() {
 /// extra SDK call and a log line, so it fires once per flag instead.
 #[test]
 fn eppo_client_observes_each_unassigned_evaluation_and_diagnoses_once() {
-    let client = FeatureFlagClient::from_provider(EppoProvider::unconfigured());
     const FLAG: BoolFlag = BoolFlag::new("space-test-flag", false);
 
+    // The tally belongs to the client, on the caller's thread.
+    let client = client(EppoProvider::unconfigured());
     let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
     assert!(!client.bool_value(FLAG, "subject-1"));
     assert!(!client.bool_value(FLAG, "subject-2"));
     let metrics = capture.finish();
-
     assert_eq!(
         metrics
             .iter()
@@ -153,6 +195,18 @@ fn eppo_client_observes_each_unassigned_evaluation_and_diagnoses_once() {
             .count(),
         2
     );
+
+    // The diagnostic belongs to the provider, which the adapter runs on its
+    // worker thread, so it is read here on this one.
+    let provider = EppoProvider::unconfigured();
+    let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+    for subject in ["subject-1", "subject-2"] {
+        assert_eq!(
+            provider.read_bool(FLAG.key(), subject, &Attributes::default()),
+            Err(EvaluationErrorCode::ProviderNotReady),
+        );
+    }
+    let metrics = capture.finish();
     assert_eq!(
         metrics
             .iter()
@@ -173,7 +227,8 @@ fn eppo_client_observes_each_unassigned_evaluation_and_diagnoses_once() {
 /// emitting for that one key, so no dashboard looks broken.
 #[test]
 fn the_unassigned_diagnostic_is_capped_but_the_evaluation_counter_is_not() {
-    let client = FeatureFlagClient::from_provider(EppoProvider::unconfigured());
+    let client = client(EppoProvider::unconfigured());
+    let provider = EppoProvider::unconfigured();
     let over_cap = MAX_DIAGNOSED_UNASSIGNED_FLAGS + 1;
     // A declaration's key is `&'static str`, which is the point of the type —
     // every production flag is a const. Leaking here is the test paying for a
@@ -182,9 +237,15 @@ fn the_unassigned_diagnostic_is_capped_but_the_evaluation_counter_is_not() {
         .map(|index| BoolFlag::new(String::leak(format!("space-capped-flag-{index}")), false))
         .collect();
 
+    // The client's tally and the provider's diagnostic are captured on this
+    // thread, so the provider is read directly rather than through the
+    // adapter's worker; see `EppoProvider::read_bool`.
     let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
     for flag in flags {
         assert!(!client.bool_value(flag, "subject"));
+        provider
+            .read_bool(flag.key(), "subject", &Attributes::default())
+            .unwrap_err();
     }
     let metrics = capture.finish();
 
@@ -246,7 +307,7 @@ async fn eppo_client_initializes_inside_tokio_runtime_without_panicking() {
 
     let provider = EppoProvider::from_sdk_key(config)
         .expect("Eppo client construction should not fail or panic inside a Tokio runtime");
-    let client = FeatureFlagClient::from_provider(provider);
+    let client = client(provider);
 
     // Evaluations fall back to their declarations until (if ever) config
     // arrives.
@@ -387,6 +448,15 @@ fn configured_eppo_provider() -> EppoProvider {
         ("float", "NUMERIC", serde_json::json!(0.25)),
         ("string", "STRING", serde_json::json!("assigned")),
         ("json", "JSON", serde_json::json!(r#"{"limit":7}"#)),
+        ("json-array", "JSON", serde_json::json!(r#"["a.example"]"#)),
+        ("json-null", "JSON", serde_json::json!("null")),
+        (
+            "json-null-member",
+            "JSON",
+            serde_json::json!(
+                r#"{"domains":null,"limit":7,"nested":{"gone":null,"kept":[1,null,2]}}"#
+            ),
+        ),
     ]
     .into_iter()
     .map(|(key, kind, value)| {
@@ -497,9 +567,9 @@ fn configured_eppo_provider() -> EppoProvider {
 fn readiness_is_observed_from_an_assignment_or_from_an_unassigned_reads_details() {
     let provider = configured_eppo_provider();
     // The poller has fetched, but nothing has looked yet.
-    assert_eq!(provider.state(), ProviderState::Unready);
+    assert_eq!(provider.status(), ProviderStatus::NotReady);
 
-    let client = FeatureFlagClient::from_provider(provider);
+    let client = client(provider);
     assert!(client.bool_value(BoolFlag::new("bool", false), "subject"));
     assert_eq!(client.provider_state(), ProviderState::Ready);
 
@@ -514,14 +584,14 @@ fn readiness_is_observed_from_an_assignment_or_from_an_unassigned_reads_details(
     // Without this line the assertions below pass on the first read's own
     // diagnosis and say nothing about that.
     assert!(unassigned_only.claim_diagnosis_slot("missing"));
-    assert_eq!(unassigned_only.state(), ProviderState::Unready);
+    assert_eq!(unassigned_only.status(), ProviderStatus::NotReady);
 
     assert_eq!(
-        unassigned_only.bool_value("missing", "subject", &Attributes::default()),
-        Err(Unresolved::NoAssignment),
+        unassigned_only.read_bool("missing", "subject", &Attributes::default()),
+        Err(EvaluationErrorCode::FlagNotFound),
         "a served configuration with no allocation is not an unready provider",
     );
-    assert_eq!(unassigned_only.state(), ProviderState::Ready);
+    assert_eq!(unassigned_only.status(), ProviderStatus::Ready);
     // The details call is what made that possible, and counting it here is what
     // gives the *zero* in
     // `a_latched_provider_answers_no_assignment_without_a_further_sdk_call`
@@ -553,12 +623,12 @@ fn readiness_is_observed_from_an_assignment_or_from_an_unassigned_reads_details(
 fn an_evaluation_error_observes_readiness_even_as_the_first_read() {
     let provider = configured_eppo_provider();
     assert_eq!(
-        provider.state(),
-        ProviderState::Unready,
+        provider.status(),
+        ProviderStatus::NotReady,
         "fetched, but nothing has looked yet"
     );
 
-    let client = FeatureFlagClient::from_provider(provider);
+    let client = client(provider);
     // `bool` is a BOOLEAN flag in the fixture, so an integer read of it is a
     // type mismatch the SDK reports as an error rather than as no assignment.
     assert_eq!(
@@ -607,31 +677,28 @@ fn a_latched_provider_answers_no_assignment_without_a_further_sdk_call() {
     assert!(provider.claim_diagnosis_slot(MISSING.key()));
     provider.suppress_readiness_probe();
     assert_eq!(
-        provider.state(),
-        ProviderState::Unready,
+        provider.status(),
+        ProviderStatus::NotReady,
         "fetched, but nothing has observed it"
     );
 
     // Nothing left to ask with, so this read is classified from the latch —
     // still unset, so `ProviderUnready` is the honest answer.
     assert_eq!(
-        provider.bool_value(MISSING.key(), "subject", &attributes),
-        Err(Unresolved::ProviderUnready),
+        provider.read_bool(MISSING.key(), "subject", &attributes),
+        Err(EvaluationErrorCode::ProviderNotReady),
     );
 
     // Resolving any assigned flag latches readiness for free, which is the
     // path a real process almost always takes.
-    assert_eq!(
-        provider.bool_value("bool", "subject", &attributes),
-        Ok(true)
-    );
-    assert_eq!(provider.state(), ProviderState::Ready);
+    assert_eq!(provider.read_bool("bool", "subject", &attributes), Ok(true));
+    assert_eq!(provider.status(), ProviderStatus::Ready);
 
     // Now the steady state: latched, slot spent, probe suppressed.
     let details_before = provider.details_calls();
     assert_eq!(
-        provider.bool_value(MISSING.key(), "subject", &attributes),
-        Err(Unresolved::NoAssignment),
+        provider.read_bool(MISSING.key(), "subject", &attributes),
+        Err(EvaluationErrorCode::FlagNotFound),
         "a served configuration with no allocation is not an unready provider"
     );
     assert_eq!(
@@ -651,7 +718,7 @@ fn a_latched_provider_answers_no_assignment_without_a_further_sdk_call() {
 /// both reach the SDK's rule evaluation.
 #[test]
 fn eppo_provider_uses_typed_sdk_assignments_and_preserves_metrics() {
-    let client = FeatureFlagClient::from_provider(configured_eppo_provider());
+    let client = client(configured_eppo_provider());
 
     let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
     assert!(client.bool_value(BoolFlag::new("bool", false), "subject"));
@@ -758,4 +825,67 @@ fn eppo_provider_uses_typed_sdk_assignments_and_preserves_metrics() {
             .count(),
         1
     );
+}
+
+/// OpenFeature resolves a JSON flag as a structure, and Eppo serves any JSON,
+/// so the shapes that do not fit are pinned here: what each one resolves to,
+/// and that a non-object is a visible error rather than a silent miss.
+///
+/// The bare array is the one with an operational consequence. An Eppo flag
+/// defined that way — `space-net-gateway-known-egress-domains` historically
+/// was — now reads as an error and takes its local fallback, so it has to be
+/// republished as `{"domains": [...]}`, which its reader already accepts.
+#[test]
+fn json_assignments_resolve_as_openfeature_structures() {
+    let provider = configured_eppo_provider();
+
+    assert_eq!(
+        provider.read_json("json"),
+        Ok(serde_json::json!({"limit": 7}))
+    );
+    assert_eq!(
+        provider.read_json("json-array"),
+        Err(EvaluationErrorCode::TypeMismatch),
+        "a top-level array has no structure to resolve as"
+    );
+    assert_eq!(
+        provider.read_json("json-null"),
+        Ok(serde_json::json!({})),
+        "a top-level null is the empty structure, OpenFeature's \"nothing configured\""
+    );
+    assert_eq!(
+        provider.read_json("json-null-member"),
+        Ok(serde_json::json!({"limit": 7, "nested": {"kept": [1, 2]}})),
+        "null members and elements have no OpenFeature value and are omitted"
+    );
+
+    // And through the client the array is counted as an error, not as an
+    // absent flag, so a definition in the wrong shape shows up in the error
+    // rate rather than looking unset.
+    let client = client(provider);
+    let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+    assert_eq!(
+        client.resolve_json(
+            JsonFlag::new("json-array"),
+            "subject",
+            Attributes::default()
+        ),
+        Err(crate::Unresolved::EvaluationFailed),
+    );
+    let metrics = capture.finish();
+    assert!(metrics.iter().any(|metric| {
+        metric.name == "feature_flags.evaluation"
+            && metric.tags == ["flag_key:json-array", "outcome:error"]
+    }));
+}
+
+/// The adapter is what reports readiness for an installed Eppo provider, and
+/// it reads the provider's own `status`, so the client's state follows the
+/// latch from `Unready` to `Ready` without any Eppo-specific code in it.
+#[test]
+fn the_client_reports_eppo_readiness_through_the_adapter() {
+    let client = client(configured_eppo_provider());
+    assert_eq!(client.provider_state(), ProviderState::Unready);
+    assert!(client.bool_value(BoolFlag::new("bool", false), "subject"));
+    assert_eq!(client.provider_state(), ProviderState::Ready);
 }

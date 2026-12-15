@@ -14,7 +14,9 @@
 //!   [OpenFeature](https://openfeature.dev/) provider; its `flagd` submodule,
 //!   behind the opt-in `flagd` feature, adds flagd as the reference backend for
 //!   an OSS deployment.
-//! * `eppo`, behind the opt-in `eppo` feature, uses the Eppo SDK.
+//! * `eppo`, behind the opt-in `eppo` feature, is an OpenFeature provider over
+//!   the Eppo SDK, served through the same adapter as any other; the feature
+//!   implies `openfeature`.
 //!
 //! They are named without doc links on purpose: each module only exists when
 //! its feature is on, and a link would dangle in the builds where it is not.

@@ -1,6 +1,8 @@
 //! Conversion between the vendor-neutral targeting inputs and OpenFeature's,
 //! in both directions: [`Attributes`] into an [`EvaluationContext`] on the way
-//! in, and OpenFeature's [`StructValue`] into JSON on the way out.
+//! in, and OpenFeature's [`StructValue`] into JSON on the way out — plus JSON
+//! into a [`StructValue`], for a provider in this crate whose backend serves
+//! JSON.
 
 use open_feature::{EvaluationContext, EvaluationContextFieldValue, StructValue, Value};
 
@@ -13,7 +15,7 @@ use crate::{AttributeValue, Attributes};
 /// id, `<cluster_id>/<node_name>`, the constant cluster subject — is already a
 /// string, so the mapping is direct and the rollout bucket is stable for the
 /// same reason it is under Eppo: the same subject string hashes the same way.
-pub(super) fn evaluation_context(subject_key: &str, attributes: &Attributes) -> EvaluationContext {
+pub(crate) fn evaluation_context(subject_key: &str, attributes: &Attributes) -> EvaluationContext {
     let mut context = EvaluationContext::default().with_targeting_key(subject_key);
     for (key, value) in attributes {
         if RESERVED_ATTRIBUTE_NAMES.contains(&key.as_str()) {
@@ -76,7 +78,7 @@ fn field_value(value: &AttributeValue) -> Option<EvaluationContextFieldValue> {
 /// the JSON read at all — the provider rejects it before reaching here. SPACE's
 /// three JSON flags are all objects or arrays-inside-objects, and flag
 /// definitions written for this adapter have to stay that way.
-pub(super) fn struct_value_to_json(value: StructValue) -> serde_json::Value {
+pub(crate) fn struct_value_to_json(value: StructValue) -> serde_json::Value {
     serde_json::Value::Object(
         value
             .fields
@@ -105,4 +107,52 @@ fn value_to_json(value: Value) -> serde_json::Value {
         }
         Value::Struct(value) => struct_value_to_json(value),
     }
+}
+
+/// A JSON assignment as the structure OpenFeature resolves JSON flags into, or
+/// `None` when it cannot be one.
+///
+/// Only an object can be a structure, so a bare array or scalar is `None` and
+/// the caller reports a type mismatch. A top-level `null` is an empty
+/// structure: OpenFeature has no absent value for a structure read, and an
+/// empty object is how an OpenFeature backend spells "nothing configured" —
+/// the readers of SPACE's JSON flags already treat it that way.
+///
+/// OpenFeature values have no null either, so a `null` member of an object is
+/// omitted and a `null` array element is dropped. An integer beyond `i64`
+/// becomes a float, which is what `serde_json` itself would read it back as.
+#[cfg(feature = "eppo")]
+pub(crate) fn json_to_struct_value(value: &serde_json::Value) -> Option<StructValue> {
+    match value {
+        serde_json::Value::Object(fields) => Some(json_object_to_struct_value(fields)),
+        serde_json::Value::Null => Some(StructValue::default()),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "eppo")]
+fn json_object_to_struct_value(fields: &serde_json::Map<String, serde_json::Value>) -> StructValue {
+    StructValue {
+        fields: fields
+            .iter()
+            .filter_map(|(key, value)| Some((key.clone(), json_to_value(value)?)))
+            .collect(),
+    }
+}
+
+#[cfg(feature = "eppo")]
+fn json_to_value(value: &serde_json::Value) -> Option<Value> {
+    Some(match value {
+        serde_json::Value::Null => return None,
+        serde_json::Value::Bool(value) => Value::Bool(*value),
+        serde_json::Value::Number(number) => match number.as_i64() {
+            Some(value) => Value::Int(value),
+            None => Value::Float(number.as_f64()?),
+        },
+        serde_json::Value::String(value) => Value::String(value.clone()),
+        serde_json::Value::Array(values) => {
+            Value::Array(values.iter().filter_map(json_to_value).collect())
+        }
+        serde_json::Value::Object(fields) => Value::Struct(json_object_to_struct_value(fields)),
+    })
 }

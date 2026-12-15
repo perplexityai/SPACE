@@ -14,11 +14,14 @@ Four deployment shapes are supported:
 | No provider | `--no-default-features` | none | a deployment whose flags are fixed at build time |
 | OpenFeature (injected provider) | `openfeature` (default) | injected in `main` via `OpenFeatureProvider::new` | deployments supplying their own OpenFeature provider |
 | flagd, via OpenFeature | `flagd` | `SPACE_FLAGD_ENABLED=true`, plus `FLAGD_*` | an OSS SPACE cluster using flagd |
-| Eppo | `eppo` | `EPPO_SDK_KEY` | deployments using Eppo |
+| Eppo, via OpenFeature | `eppo` | `EPPO_SDK_KEY` | deployments using Eppo |
 
 The crate builds and passes its tests in each. Nothing in the evaluation path
 names a vendor: `FeatureFlagProvider` carries plain scalars and one typed read
 per flag type, and each backend converts to its own SDK inside its own module.
+Eppo and flagd are both OpenFeature providers behind the same adapter, so
+replacing either with another OpenFeature provider changes what `main` injects
+and nothing else.
 
 ## Choosing a provider
 
@@ -280,14 +283,18 @@ Name individual hosts:
 Two shapes have no OpenFeature equivalent. Both fail quietly — the flag reads
 as its declared fallback rather than erroring visibly — so they are worth
 knowing before writing definitions. Both are properties of OpenFeature itself, so they apply
-to every backend reached through the adapter, not just flagd.
+to every backend reached through the adapter — flagd, Eppo, or an injected
+provider.
 
 **A JSON flag must be a JSON object.** OpenFeature resolves JSON as a
 *structure* type, so a flag whose value is a bare number, a string, or a
 top-level array cannot be resolved at all. This is why
 `space-net-gateway-known-egress-domains` is defined as
-`{"domains": [...]}` rather than as the bare array Eppo serves; its reader
-accepts either.
+`{"domains": [...]}` rather than as a bare array; its reader accepts either.
+Eppo is reached through the adapter too, so an Eppo JSON variation that is not
+an object counts as an `error` and reads as the fallback; republish such a flag
+in the object form. A top-level `null` resolves as the empty object, and `null`
+members or array elements are omitted, since OpenFeature has no null value.
 
 **flagd 0.2.2 stringifies anything nested inside a JSON flag.** Its in-process
 resolvers convert a nested array or object to that value's JSON *text*, so
@@ -347,7 +354,7 @@ construction, so a tally owned by the providers would have shown the absence of
 a series both for "no backend on purpose" and for "the backend broke".
 
 The Eppo provider emits one more, `feature_flags.unassigned_diagnostic`, which
-the OpenFeature adapter does not. It carries Eppo's own reason for an
+no other OpenFeature provider does. It carries Eppo's own reason for an
 unassignment, obtained from a second SDK call; OpenFeature reports a missing
 flag as one undifferentiated `FlagNotFound`, so there is no equivalent detail
 to report and inventing a mapping onto Eppo's vocabulary would misattribute it.

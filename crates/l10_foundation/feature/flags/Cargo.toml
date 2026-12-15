@@ -18,7 +18,9 @@ workspace = true
 # a provider-free deployment emits no provider telemetry by construction.
 [features]
 default = ["openfeature"]
-eppo = ["dep:eppo"]
+# Eppo is an OpenFeature provider, installed through the `openfeature`
+# adapter, so enabling it enables that too.
+eppo = ["openfeature", "dep:eppo"]
 # The OpenFeature adapter is vendor-neutral: it takes any OpenFeature provider
 # and is enabled by default so custom service entrypoints can inject one without
 # linking a vendor SDK. `flagd` adds the reference backend on top; enabling it

@@ -1,5 +1,6 @@
 //! The vendor-neutral evaluation contract. Nothing here names a flag vendor or
-//! depends on a vendor SDK; [`crate::eppo`] is one implementation of it.
+//! depends on a vendor SDK; the OpenFeature adapter is the implementation every
+//! shipped backend, Eppo included, is served through.
 
 use std::collections::HashMap;
 
@@ -218,7 +219,8 @@ impl FeatureFlagProvider for UnavailableProvider {
 /// a coerced value: a JSON assignment that happens to be a JSON boolean is not
 /// a boolean flag. Which [`Unresolved`] a mismatch is belongs to the backend,
 /// because only it knows whether its store treats one as an absence or as an
-/// error — Eppo answers [`Unresolved::EvaluationFailed`], since its SDK raises;
+/// error — OpenFeature answers [`Unresolved::EvaluationFailed`] for its
+/// `TypeMismatch`;
 /// a backend holding one map per type answers
 /// [`Unresolved::NoAssignment`].
 ///
@@ -229,8 +231,9 @@ impl FeatureFlagProvider for UnavailableProvider {
 /// attributes when forwarding to a targeting SDK. Providers own their
 /// background work and stop it when dropped; client clones share one provider.
 ///
-/// A provider still owns its *backend-specific* diagnostics — the Eppo provider
-/// warns once per flag with the SDK's own evaluation code. What it no longer
+/// A provider still owns its *backend-specific* diagnostics — the Eppo
+/// OpenFeature provider warns once per unassigned flag with the SDK's own
+/// evaluation code. What it no longer
 /// owns is the shared tally: the client counts every read, so a provider-free
 /// deployment is counted too.
 ///

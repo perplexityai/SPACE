@@ -87,7 +87,7 @@
 //! asynchronous SDK under a synchronous contract, and the reason to configure
 //! the backend for local evaluation rather than for a network round trip.
 
-mod convert;
+pub(crate) mod convert;
 mod worker;
 
 #[cfg(feature = "flagd")]
@@ -208,6 +208,27 @@ impl OpenFeatureProvider {
                 Unresolved::EvaluationFailed
             }),
             Ok(Outcome::Unassigned) => Err(Unresolved::NoAssignment),
+            // The one error code that is about the backend rather than about
+            // this flag: OpenFeature defines `ProviderNotReady` as a value
+            // resolved before the provider was initialized. Keeping it out of
+            // `EvaluationFailed` is what stops the first seconds of a process
+            // from landing in the error rate, where an operator is watching
+            // for a backend that broke.
+            //
+            // Not warned per read, either. A provider that never becomes ready
+            // — Eppo with a wrong key is the common case — answers this on
+            // every read for the life of the process, and a warning each time
+            // would flood the log with one line per flag read. The
+            // `outcome:provider_unready` counter and `provider_state` already
+            // carry it, and the provider says why once, in its own words.
+            Ok(Outcome::Failed(error)) if error.code == EvaluationErrorCode::ProviderNotReady => {
+                tracing::debug!(
+                    flag_key,
+                    message = error.message.as_deref().unwrap_or_default(),
+                    "feature flag provider is not ready; resolving nothing"
+                );
+                Err(Unresolved::ProviderUnready)
+            }
             Ok(Outcome::Failed(error)) => {
                 tracing::warn!(
                     flag_key,
@@ -221,17 +242,7 @@ impl OpenFeatureProvider {
                     // does with it.
                     "feature flag evaluation failed; resolving nothing"
                 );
-                // The one error code that is about the backend rather than
-                // about this flag: OpenFeature defines `ProviderNotReady` as
-                // a value resolved before the provider was initialized.
-                // Keeping it out of `EvaluationFailed` is what stops the
-                // first seconds of a process from landing in the error rate,
-                // where an operator is watching for a backend that broke.
-                Err(if error.code == EvaluationErrorCode::ProviderNotReady {
-                    Unresolved::ProviderUnready
-                } else {
-                    Unresolved::EvaluationFailed
-                })
+                Err(Unresolved::EvaluationFailed)
             }
             Err(unavailable) => {
                 tracing::warn!(

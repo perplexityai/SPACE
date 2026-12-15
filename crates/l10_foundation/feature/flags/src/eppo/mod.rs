@@ -1,6 +1,33 @@
-//! Eppo provider, compiled when the default `eppo` Cargo feature is enabled.
-//! Every Eppo SDK type in this crate is confined to this module: the rest of the
-//! crate speaks only [`FeatureFlagProvider`]'s vocabulary.
+//! Eppo, as an OpenFeature provider. Compiled when the opt-in `eppo` Cargo
+//! feature is enabled, which pulls in `openfeature` with it.
+//!
+//! [`EppoProvider`] implements OpenFeature's provider SPI rather than
+//! [`crate::FeatureFlagProvider`], so SPACE reaches Eppo exactly the way it
+//! reaches any other backend: through [`crate::openfeature::OpenFeatureProvider`].
+//! That leaves the adapter as the only vendor implementation of the SPACE
+//! contract, and replacing Eppo is a matter of injecting a different
+//! OpenFeature provider — nothing outside this module changes.
+//!
+//! Every Eppo SDK type in this crate is confined to this module. What stays
+//! here is what only an Eppo backend can produce: readiness observed from
+//! evaluations, and the SDK's own evaluation code for an unassigned read.
+//!
+//! # What crossing OpenFeature changes for Eppo
+//!
+//! * **A JSON flag must be an object.** OpenFeature resolves JSON as a
+//!   structure, so an Eppo JSON assignment that is a bare array or a scalar
+//!   resolves as a type mismatch (`outcome:error`, declared fallback). A
+//!   top-level JSON `null` resolves as an empty object, which is how an
+//!   OpenFeature backend spells "nothing configured". Inside an object, a
+//!   `null` member is omitted, because OpenFeature values have no null.
+//! * **A null attribute is omitted.** The adapter drops
+//!   [`crate::AttributeValue::Null`] before it reaches this module. Eppo
+//!   already computes `IS_NULL` as absent-or-null (`eppo_core`
+//!   `eval/eval_rules.rs:71-75`) and fails every other condition on a null
+//!   attribute, so a rule cannot tell the two apart and no assignment changes.
+//! * **Reads hop to the adapter's worker thread.** The SDK evaluates from its
+//!   in-memory configuration either way; the handoff is the adapter's
+//!   documented cost and is bounded by its evaluation timeout.
 
 use std::sync::Arc;
 #[cfg(test)]
@@ -8,10 +35,18 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use open_feature::provider::{
+    FeatureProvider, ProviderMetadata, ProviderStatus, ResolutionDetails,
+};
+use open_feature::{
+    EvaluationContext, EvaluationContextFieldValue, EvaluationError, EvaluationErrorCode,
+    EvaluationResult, StructValue,
+};
+
 use crate::metrics::{self as feature_flag_metrics, DiagnosticCode};
 
 use self::env::{EPPO_BASE_URL_ENV, EPPO_SDK_KEY_ENV, eppo_sdk_key_from_env, non_empty_env};
-use crate::{AttributeValue, Attributes, FeatureFlagProvider, ProviderState, Unresolved};
+use crate::Unresolved;
 
 mod env;
 
@@ -86,11 +121,13 @@ impl EppoClientConfig {
     }
 }
 
-/// Eppo adapter: owns the SDK client, its poller thread, targeting conversion,
-/// and the Eppo-specific evaluation diagnostics. Install it with
-/// [`crate::FeatureFlagClient::from_provider`], or let
-/// [`crate::FeatureFlagClient::from_env`] do it.
+/// Eppo as an OpenFeature provider: owns the SDK client, its poller thread,
+/// targeting conversion, and the Eppo-specific evaluation diagnostics.
+///
+/// Install it by wrapping it in [`crate::openfeature::OpenFeatureProvider`], or
+/// let [`crate::FeatureFlagClient::from_env`] do that.
 pub struct EppoProvider {
+    metadata: ProviderMetadata,
     client: eppo::Client<'static>,
     poller_thread: Option<eppo::PollerThread>,
     /// Set the first time this provider sees evidence that the poller has
@@ -179,7 +216,7 @@ pub enum EppoStartup {
     /// No `EPPO_SDK_KEY`, so no provider was asked for.
     NotConfigured,
     /// A key was set and the poller started. Says nothing about whether a
-    /// configuration has arrived; see [`EppoProvider::state`].
+    /// configuration has arrived; see its `status`.
     ///
     /// Boxed because `EppoProvider` dwarfs the other two variants and
     /// `clippy::large_enum_variant` is denied. The allocation is free in
@@ -229,6 +266,7 @@ impl EppoProvider {
         let poller_thread = client.start_poller_thread()?;
 
         Ok(Self {
+            metadata: ProviderMetadata::new("eppo"),
             client,
             poller_thread: Some(poller_thread),
             configuration_seen: AtomicBool::new(false),
@@ -434,27 +472,44 @@ impl EppoProvider {
     }
 
     /// The shared tail of all five typed reads: hand back the assignment, or
-    /// the reason there wasn't one.
+    /// the OpenFeature error that says why there wasn't one.
     ///
     /// The `feature_flags.evaluation` tally is not emitted here — the client
     /// owns it, so a deployment with no provider at all is counted on the same
     /// metric. What stays here is the part only a backend can produce: the
     /// SDK's own evaluation code for an unassigned read.
+    ///
+    /// The error codes are chosen for how the adapter reads them back.
+    /// `FlagNotFound` is the one code it counts as an unassigned read, and
+    /// `ProviderNotReady` the one it counts as an unready provider, so the
+    /// `outcome` tag splits exactly as it did when this provider spoke
+    /// [`crate::FeatureFlagProvider`] directly.
     fn resolve<T>(
         &self,
         flag_key: &str,
         subject_key: &str,
         attributes: &Arc<eppo::Attributes>,
         result: Result<Option<T>, eppo::EvaluationError>,
-    ) -> Result<T, Unresolved> {
+    ) -> EvaluationResult<ResolutionDetails<T>> {
         match result {
             Ok(Some(value)) => {
                 // An assignment cannot come from an absent configuration, so
                 // this is the cheap readiness observation: no details call.
                 self.configuration_seen.store(true, Ordering::Relaxed);
-                Ok(value)
+                Ok(ResolutionDetails::new(value))
             }
-            Ok(None) => Err(self.classify_unassigned(flag_key, subject_key, attributes)),
+            Ok(None) => Err(
+                match self.classify_unassigned(flag_key, subject_key, attributes) {
+                    Unresolved::ProviderUnready => evaluation_error(
+                        EvaluationErrorCode::ProviderNotReady,
+                        "the Eppo poller has not delivered a configuration yet",
+                    ),
+                    _ => evaluation_error(
+                        EvaluationErrorCode::FlagNotFound,
+                        "Eppo returned no assignment for this subject",
+                    ),
+                },
+            ),
             Err(err) => {
                 // An evaluation error proves a configuration exists: the SDK
                 // maps a missing one to `Ok(None)`
@@ -462,123 +517,205 @@ impl EppoProvider {
                 // `Err` is reachable only after `eval_flag` ran against a
                 // loaded configuration. Without this store, a flag defined
                 // with the wrong variation type — every read erroring — leaves
-                // `state()` reporting `Unready` for the process's life while
+                // `status()` reporting `NotReady` for the process's life while
                 // the counter says `outcome:error`, the exact disagreement the
                 // trait docs ask providers to avoid.
                 self.configuration_seen.store(true, Ordering::Relaxed);
-                // "resolving nothing" rather than "using default": four of the
-                // five reads let the flag's declaration supply a fallback, but
-                // `json_value` has none — its caller owns the fallback. This
-                // one message covers all five, so it states what `resolve`
-                // returns.
-                tracing::warn!(
-                    flag_key,
-                    %err,
-                    "feature flag evaluation failed; resolving nothing"
-                );
-                Err(Unresolved::EvaluationFailed)
+                // No warning here: the adapter logs every failed read once,
+                // with the code and this message, so logging it here too would
+                // double every line.
+                let code = match err {
+                    eppo::EvaluationError::TypeMismatch { .. } => EvaluationErrorCode::TypeMismatch,
+                    eppo::EvaluationError::UnexpectedConfigurationParseError => {
+                        EvaluationErrorCode::ParseError
+                    }
+                    _ => EvaluationErrorCode::General(String::from("eppo")),
+                };
+                Err(evaluation_error(code, err.to_string()))
             }
         }
     }
 
-    /// Convert provider-neutral targeting inputs into the SDK's attribute map.
-    fn sdk_attributes(attributes: &Attributes) -> Arc<eppo::Attributes> {
-        Arc::new(
-            attributes
-                .iter()
-                .map(|(key, value)| {
-                    let value = match value {
-                        AttributeValue::Bool(value) => eppo::AttributeValue::from(*value),
-                        AttributeValue::Number(value) => eppo::AttributeValue::from(*value),
-                        AttributeValue::String(value) => eppo::AttributeValue::from(value.clone()),
-                        AttributeValue::Null => eppo::AttributeValue::null(),
-                    };
-                    (key.as_str().into(), value)
-                })
-                .collect(),
-        )
+    /// Convert OpenFeature's evaluation context into the SDK's subject and
+    /// attribute map.
+    ///
+    /// The targeting key is the subject. SPACE always sets one; a context
+    /// without one evaluates against the empty subject, which is what Eppo
+    /// would hash for it anyway.
+    ///
+    /// Integers arrive from the adapter as floats and Eppo stores every number
+    /// as one, so the two numeric shapes convert to the same attribute. A
+    /// datetime or structure field has no Eppo attribute shape and is dropped;
+    /// the adapter never produces either.
+    fn sdk_attributes(context: &EvaluationContext) -> Arc<eppo::Attributes> {
+        let attributes = context
+            .custom_fields
+            .iter()
+            .filter_map(|(key, value)| {
+                let value = match value {
+                    EvaluationContextFieldValue::Bool(value) => eppo::AttributeValue::from(*value),
+                    #[allow(clippy::cast_precision_loss)]
+                    EvaluationContextFieldValue::Int(value) => {
+                        eppo::AttributeValue::from(*value as f64)
+                    }
+                    EvaluationContextFieldValue::Float(value) => eppo::AttributeValue::from(*value),
+                    EvaluationContextFieldValue::String(value) => {
+                        eppo::AttributeValue::from(value.clone())
+                    }
+                    EvaluationContextFieldValue::DateTime(_)
+                    | EvaluationContextFieldValue::Struct(_) => return None,
+                };
+                Some((key.as_str().into(), value))
+            })
+            .collect();
+        Arc::new(attributes)
+    }
+
+    /// The synchronous body of every typed resolve.
+    ///
+    /// The SPI is async but the SDK is not, so each `resolve_*` below is this
+    /// call and nothing else. It is a method of its own so tests can drive a
+    /// read on their own thread, where the metrics capture can see what the
+    /// provider emits.
+    fn evaluate<T>(
+        &self,
+        flag_key: &str,
+        context: &EvaluationContext,
+        read: impl FnOnce(&str, &Arc<eppo::Attributes>) -> Result<Option<T>, eppo::EvaluationError>,
+    ) -> EvaluationResult<ResolutionDetails<T>> {
+        let subject_key = context.targeting_key.as_deref().unwrap_or_default();
+        let attributes = Self::sdk_attributes(context);
+        let result = read(subject_key, &attributes);
+        self.resolve(flag_key, subject_key, &attributes, result)
+    }
+
+    fn evaluate_bool(
+        &self,
+        flag_key: &str,
+        context: &EvaluationContext,
+    ) -> EvaluationResult<ResolutionDetails<bool>> {
+        self.evaluate(flag_key, context, |subject, attributes| {
+            self.client
+                .get_boolean_assignment(flag_key, &subject.into(), attributes)
+        })
+    }
+
+    fn evaluate_int(
+        &self,
+        flag_key: &str,
+        context: &EvaluationContext,
+    ) -> EvaluationResult<ResolutionDetails<i64>> {
+        self.evaluate(flag_key, context, |subject, attributes| {
+            self.client
+                .get_integer_assignment(flag_key, &subject.into(), attributes)
+        })
+    }
+
+    fn evaluate_float(
+        &self,
+        flag_key: &str,
+        context: &EvaluationContext,
+    ) -> EvaluationResult<ResolutionDetails<f64>> {
+        self.evaluate(flag_key, context, |subject, attributes| {
+            self.client
+                .get_numeric_assignment(flag_key, &subject.into(), attributes)
+        })
+    }
+
+    fn evaluate_string(
+        &self,
+        flag_key: &str,
+        context: &EvaluationContext,
+    ) -> EvaluationResult<ResolutionDetails<String>> {
+        self.evaluate(flag_key, context, |subject, attributes| {
+            self.client
+                .get_string_assignment(flag_key, &subject.into(), attributes)
+                .map(|value| value.map(|value| value.to_string()))
+        })
+    }
+
+    fn evaluate_struct(
+        &self,
+        flag_key: &str,
+        context: &EvaluationContext,
+    ) -> EvaluationResult<ResolutionDetails<StructValue>> {
+        let details = self.evaluate(flag_key, context, |subject, attributes| {
+            self.client
+                .get_json_assignment(flag_key, &subject.into(), attributes)
+        })?;
+        let value =
+            crate::openfeature::convert::json_to_struct_value(&details.value).ok_or_else(|| {
+                evaluation_error(
+                    EvaluationErrorCode::TypeMismatch,
+                    "Eppo returned a JSON assignment that is not an object; OpenFeature \
+                 resolves JSON flags as objects, so wrap the value in one",
+                )
+            })?;
+        Ok(ResolutionDetails::new(value))
     }
 }
 
-impl FeatureFlagProvider for EppoProvider {
-    fn state(&self) -> ProviderState {
+fn evaluation_error(code: EvaluationErrorCode, message: impl Into<String>) -> EvaluationError {
+    EvaluationError::builder()
+        .code(code)
+        .message(message)
+        .build()
+}
+
+#[open_feature::async_trait]
+impl FeatureProvider for EppoProvider {
+    fn metadata(&self) -> &ProviderMetadata {
+        &self.metadata
+    }
+
+    /// `Ready` once a configuration has been observed, `NotReady` until then.
+    /// The adapter narrows `NotReady` to [`crate::ProviderState::Unready`].
+    fn status(&self) -> ProviderStatus {
         if self.configuration_seen.load(Ordering::Relaxed) {
-            ProviderState::Ready
+            ProviderStatus::Ready
         } else {
-            ProviderState::Unready
+            ProviderStatus::NotReady
         }
     }
 
-    fn bool_value(
+    async fn resolve_bool_value(
         &self,
         flag_key: &str,
-        subject_key: &str,
-        attributes: &Attributes,
-    ) -> Result<bool, Unresolved> {
-        let subject = subject_key.into();
-        let attributes = Self::sdk_attributes(attributes);
-        let result = self
-            .client
-            .get_boolean_assignment(flag_key, &subject, &attributes);
-        self.resolve(flag_key, subject_key, &attributes, result)
+        context: &EvaluationContext,
+    ) -> EvaluationResult<ResolutionDetails<bool>> {
+        self.evaluate_bool(flag_key, context)
     }
 
-    fn integer_value(
+    async fn resolve_int_value(
         &self,
         flag_key: &str,
-        subject_key: &str,
-        attributes: &Attributes,
-    ) -> Result<i64, Unresolved> {
-        let subject = subject_key.into();
-        let attributes = Self::sdk_attributes(attributes);
-        let result = self
-            .client
-            .get_integer_assignment(flag_key, &subject, &attributes);
-        self.resolve(flag_key, subject_key, &attributes, result)
+        context: &EvaluationContext,
+    ) -> EvaluationResult<ResolutionDetails<i64>> {
+        self.evaluate_int(flag_key, context)
     }
 
-    fn float_value(
+    async fn resolve_float_value(
         &self,
         flag_key: &str,
-        subject_key: &str,
-        attributes: &Attributes,
-    ) -> Result<f64, Unresolved> {
-        let subject = subject_key.into();
-        let attributes = Self::sdk_attributes(attributes);
-        let result = self
-            .client
-            .get_numeric_assignment(flag_key, &subject, &attributes);
-        self.resolve(flag_key, subject_key, &attributes, result)
+        context: &EvaluationContext,
+    ) -> EvaluationResult<ResolutionDetails<f64>> {
+        self.evaluate_float(flag_key, context)
     }
 
-    fn string_value(
+    async fn resolve_string_value(
         &self,
         flag_key: &str,
-        subject_key: &str,
-        attributes: &Attributes,
-    ) -> Result<String, Unresolved> {
-        let subject = subject_key.into();
-        let attributes = Self::sdk_attributes(attributes);
-        let result = self
-            .client
-            .get_string_assignment(flag_key, &subject, &attributes);
-        self.resolve(flag_key, subject_key, &attributes, result)
-            .map(|value| value.to_string())
+        context: &EvaluationContext,
+    ) -> EvaluationResult<ResolutionDetails<String>> {
+        self.evaluate_string(flag_key, context)
     }
 
-    fn json_value(
+    async fn resolve_struct_value(
         &self,
         flag_key: &str,
-        subject_key: &str,
-        attributes: &Attributes,
-    ) -> Result<serde_json::Value, Unresolved> {
-        let subject = subject_key.into();
-        let attributes = Self::sdk_attributes(attributes);
-        let result = self
-            .client
-            .get_json_assignment(flag_key, &subject, &attributes);
-        self.resolve(flag_key, subject_key, &attributes, result)
-            .map(|value| (*value).clone())
+        context: &EvaluationContext,
+    ) -> EvaluationResult<ResolutionDetails<StructValue>> {
+        self.evaluate_struct(flag_key, context)
     }
 }
 

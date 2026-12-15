@@ -262,7 +262,8 @@ impl FeatureFlagClient {
     /// of a deployment that named no backend at all.
     ///
     /// With the opt-in `eppo` feature, `EPPO_SDK_KEY` decides between all
-    /// three [`ProviderState`]s (see [`crate::eppo::EppoProvider::from_env`]):
+    /// three [`ProviderState`]s (see [`crate::eppo::EppoProvider::from_env`]),
+    /// installing Eppo as an OpenFeature provider behind the adapter:
     /// unset is [`ProviderState::Absent`], set and started is
     /// [`ProviderState::Unready`] until the first configuration lands, and set
     /// but failed to start is [`ProviderState::Unready`] permanently, via
@@ -389,7 +390,19 @@ impl FeatureFlagClient {
     #[cfg(feature = "eppo")]
     pub(crate) fn for_eppo_startup(startup: crate::eppo::EppoStartup) -> Self {
         match startup {
-            crate::eppo::EppoStartup::Started(provider) => Self::from_provider(*provider),
+            // Eppo is an OpenFeature provider like any other, so it is
+            // installed through the same adapter an injected provider is.
+            crate::eppo::EppoStartup::Started(provider) => {
+                match crate::openfeature::OpenFeatureProvider::new(*provider) {
+                    Ok(provider) => Self::from_provider(provider),
+                    // The adapter's worker thread or runtime could not start.
+                    // Configured and broken, like a failed poller below.
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to start the OpenFeature adapter for Eppo; every flag will resolve to its declared fallback");
+                        Self::from_provider(crate::UnavailableProvider)
+                    }
+                }
+            }
             // Configured and broken is *not* the empty slot. An operator who
             // set `EPPO_SDK_KEY` and got nothing wants each flag's declared
             // failure behavior, where a deployment that set nothing wants its
