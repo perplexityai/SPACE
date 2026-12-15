@@ -617,8 +617,8 @@ async fn a_restoring_route_stops_waiting_once_nothing_will_restore_it()
 #[test]
 fn any_sign_of_life_keeps_a_route_waiting() {
     let stalled = i64::try_from(ROUTE_STALL_AFTER.as_secs()).unwrap();
-    let observation =
-        |restore, attempt, settled, idle| pplx_space_sandbox_store::SandboxActivationObservation {
+    let observation = |restore: bool, attempt: bool, settled: i64, idle: Option<i64>| {
+        pplx_space_sandbox_store::SandboxActivationObservation {
             lifecycle: SandboxLifecycle::Suspended.as_str().to_string(),
             activation_pending: idle.is_some(),
             auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
@@ -626,7 +626,8 @@ fn any_sign_of_life_keeps_a_route_waiting() {
             activation_attempt_active: attempt,
             settled_secs: settled,
             activation_idle_secs: idle,
-        };
+        }
+    };
     for (restore, attempt, settled, idle, expected) in [
         (false, false, stalled, None, true),
         (false, false, stalled, Some(stalled), true),
