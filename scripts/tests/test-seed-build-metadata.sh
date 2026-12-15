@@ -345,7 +345,8 @@ EOF
 
   build_git_sha_file="${prebuilt_dir}/build-git-sha"
   printf 'deadbeef1234567890\n' >"$build_git_sha_file"
-  prebuilt_pubkey="${prebuilt_dir}/sandbox_ed25519.pub"
+  mkdir -p "${prebuilt_dir}/key dir with spaces"
+  prebuilt_pubkey="${prebuilt_dir}/key dir with spaces/sandbox_ed25519.pub"
   printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestPrebuiltSeedKey test@space\n' >"$prebuilt_pubkey"
 
   # 1. Missing sha256 fails closed.
@@ -431,13 +432,54 @@ EOF
     exit 1
   }
 
-  # Verify SSH key content and permissions.
+  # Verify SSH key content and permissions for both root and default user.
   "$debugfs_bin" -R "stat /root/.ssh/authorized_keys" "${prebuilt_out}/rootfs.ext4" 2>/dev/null | grep -q "Mode:  0600" || {
     echo "prebuilt: expected /root/.ssh/authorized_keys mode 0600" >&2
     exit 1
   }
   "$debugfs_bin" -R "cat /root/.ssh/authorized_keys" "${prebuilt_out}/rootfs.ext4" 2>/dev/null | grep -q "AAAAC3NzaC1lZDI1NTE5AAAAITestPrebuiltSeedKey" || {
     echo "prebuilt: SSH public key missing from /root/.ssh/authorized_keys" >&2
+    exit 1
+  }
+  user_key_stat="$("$debugfs_bin" -R "stat /home/user/.ssh/authorized_keys" "${prebuilt_out}/rootfs.ext4" 2>/dev/null)"
+  printf '%s\n' "$user_key_stat" | grep -q "Mode:  0600" || {
+    echo "prebuilt: expected /home/user/.ssh/authorized_keys mode 0600" >&2
+    exit 1
+  }
+  printf '%s\n' "$user_key_stat" | grep -Eq "User:[[:space:]]+2000[[:space:]]+Group:[[:space:]]+2000" || {
+    echo "prebuilt: expected /home/user/.ssh/authorized_keys owned by 2000:2000" >&2
+    exit 1
+  }
+  "$debugfs_bin" -R "cat /home/user/.ssh/authorized_keys" "${prebuilt_out}/rootfs.ext4" 2>/dev/null | grep -q "AAAAC3NzaC1lZDI1NTE5AAAAITestPrebuiltSeedKey" || {
+    echo "prebuilt: SSH public key missing from /home/user/.ssh/authorized_keys" >&2
+    exit 1
+  }
+
+  # 4. Prebuilt image already containing a SPACE MITM root CA fails closed.
+  dirty_sha256="$(sha256sum "${prebuilt_out}/rootfs.ext4" | awk '{print $1}')"
+  dirty_err="${prebuilt_dir}/dirty-ca.stderr"
+  set +e
+  PATH="${no_ctr_bin}:${PATH}" \
+    SPACE_SEED_OUTPUT_DIR="${prebuilt_dir}/out-dirty" \
+    SPACE_SEED_CACHE_DIR="${prebuilt_dir}/cache" \
+    SPACE_SEED_STAGE_ROOT="${prebuilt_dir}/stage" \
+    SPACE_SEED_PREBUILT_ROOTFS="${prebuilt_out}/rootfs.ext4" \
+    SPACE_SEED_PREBUILT_ROOTFS_SHA256="$dirty_sha256" \
+    SPACE_SEED_MITM_ROOT_CA_MOUNT="${prebuilt_dir}/absent-root-ca.pem" \
+    SPACE_SEED_RUNTIME=firecracker \
+    SPACE_SEED_RUNTIME_VERSION=1.15.1 \
+    SPACE_SEED_STATE_FORMAT_VERSION=9.0.0 \
+    SPACE_SEED_SPACED_VERSION=0.4.2 \
+    SPACE_SEED_DEBUGFS="$debugfs_bin" \
+    SPACE_SEED_E2FSCK="$e2fsck_bin" \
+    bash "$script" --id prebuilt-dirty --pubkey "$prebuilt_pubkey" \
+    >"${prebuilt_dir}/dirty-ca.stdout" 2>"$dirty_err"
+  dirty_rc=$?
+  set -e
+  [[ "$dirty_rc" -ne 0 ]] || { echo "prebuilt: expected failure for image with pre-baked SPACE MITM CA" >&2; exit 1; }
+  grep -F "prebuilt seeds must start from a clean trust baseline" "$dirty_err" >/dev/null || {
+    echo "prebuilt: unexpected dirty-ca error" >&2
+    cat "$dirty_err" >&2
     exit 1
   }
 

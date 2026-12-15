@@ -255,7 +255,7 @@ debugfs_path_exists() {
   local img="$1"
   local target="$2"
   local out
-  out="$("$DEBUGFS_BIN" -R "stat ${target}" "$img" 2>&1 || true)"
+  out="$("$DEBUGFS_BIN" -R "stat \"${target}\"" "$img" 2>&1 || true)"
   [[ "$out" == *"Inode:"* ]]
 }
 
@@ -263,13 +263,15 @@ debugfs_ensure_dir() {
   local img="$1"
   local dir="$2"
   local mode="$3"
+  local uid="${4:-0}"
+  local gid="${5:-0}"
   if ! debugfs_path_exists "$img" "$dir"; then
-    "$DEBUGFS_BIN" -w -R "mkdir ${dir}" "$img" >/dev/null
+    "$DEBUGFS_BIN" -w -R "mkdir \"${dir}\"" "$img" >/dev/null
   fi
   "$DEBUGFS_BIN" -w "$img" >/dev/null <<EOF
-set_inode_field ${dir} mode ${mode}
-set_inode_field ${dir} uid 0
-set_inode_field ${dir} gid 0
+set_inode_field "${dir}" mode ${mode}
+set_inode_field "${dir}" uid ${uid}
+set_inode_field "${dir}" gid ${gid}
 EOF
   debugfs_path_exists "$img" "$dir" || {
     echo "ERROR: debugfs failed to ensure directory ${dir}" >&2
@@ -282,14 +284,16 @@ debugfs_write_file() {
   local src="$2"
   local dst="$3"
   local mode="$4"
+  local uid="${5:-0}"
+  local gid="${6:-0}"
   if debugfs_path_exists "$img" "$dst"; then
-    "$DEBUGFS_BIN" -w -R "rm ${dst}" "$img" >/dev/null
+    "$DEBUGFS_BIN" -w -R "rm \"${dst}\"" "$img" >/dev/null
   fi
   "$DEBUGFS_BIN" -w "$img" >/dev/null <<EOF
-write ${src} ${dst}
-set_inode_field ${dst} mode ${mode}
-set_inode_field ${dst} uid 0
-set_inode_field ${dst} gid 0
+write "${src}" "${dst}"
+set_inode_field "${dst}" mode ${mode}
+set_inode_field "${dst}" uid ${uid}
+set_inode_field "${dst}" gid ${gid}
 EOF
   debugfs_path_exists "$img" "$dst" || {
     echo "ERROR: debugfs failed to write ${dst}" >&2
@@ -302,17 +306,44 @@ debugfs_create_symlink() {
   local link_path="$2"
   local target="$3"
   if debugfs_path_exists "$img" "$link_path"; then
-    "$DEBUGFS_BIN" -w -R "rm ${link_path}" "$img" >/dev/null
+    "$DEBUGFS_BIN" -w -R "rm \"${link_path}\"" "$img" >/dev/null
   fi
   "$DEBUGFS_BIN" -w "$img" >/dev/null <<EOF
-symlink ${link_path} ${target}
-set_inode_field ${link_path} uid 0
-set_inode_field ${link_path} gid 0
+symlink "${link_path}" "${target}"
+set_inode_field "${link_path}" uid 0
+set_inode_field "${link_path}" gid 0
 EOF
   debugfs_path_exists "$img" "$link_path" || {
     echo "ERROR: debugfs failed to create symlink ${link_path} -> ${target}" >&2
     exit 1
   }
+}
+
+debugfs_resolve_default_user_ids() {
+  local img="$1"
+  local passwd_line=""
+  if debugfs_path_exists "$img" /etc/passwd; then
+    passwd_line="$("$DEBUGFS_BIN" -R "cat /etc/passwd" "$img" 2>/dev/null | awk -F: '$1 == "user" { print $3 ":" $4; exit }' || true)"
+  fi
+  if [[ "$passwd_line" =~ ^[0-9]+:[0-9]+$ ]]; then
+    printf '%s' "$passwd_line"
+  else
+    printf '2000:2000'
+  fi
+}
+
+debugfs_assert_clean_mitm_ca_baseline() {
+  local img="$1"
+  local dir listing
+  for dir in /usr/local/share/ca-certificates /etc/ssl/certs; do
+    if debugfs_path_exists "$img" "$dir"; then
+      listing="$("$DEBUGFS_BIN" -R "ls -p \"${dir}\"" "$img" 2>/dev/null || true)"
+      if printf '%s\n' "$listing" | grep -E '/space-mitm-root-[0-9]+\.(crt|pem)/' >/dev/null; then
+        echo "ERROR: prebuilt seed rootfs already contains SPACE MITM root CA files in ${dir}; prebuilt seeds must start from a clean trust baseline" >&2
+        exit 1
+      fi
+    fi
+  done
 }
 
 PREBUILT_ROOTFS="${SPACE_SEED_PREBUILT_ROOTFS:-}"
@@ -367,12 +398,27 @@ if [[ -n "$PREBUILT_ROOTFS" ]]; then
 
   WORK_ROOTFS="${BUNDLE_DIR}/rootfs.ext4"
   cp "$PREBUILT_ROOTFS" "$WORK_ROOTFS"
+  COPY_SHA256="$(sha256sum "$WORK_ROOTFS" | awk '{print tolower($1)}')"
+  if [[ "$COPY_SHA256" != "$PREBUILT_SHA256" ]]; then
+    echo "ERROR: prebuilt seed rootfs sha256 mismatch after copy" >&2
+    echo "  expected: ${PREBUILT_SHA256}" >&2
+    echo "  actual:   ${COPY_SHA256}" >&2
+    exit 1
+  fi
   chmod 0644 "$WORK_ROOTFS"
 
+  debugfs_assert_clean_mitm_ca_baseline "$WORK_ROOTFS"
+
   echo "Injecting sandbox SSH public key: ${BUILDER_PUBKEY}"
-  debugfs_ensure_dir "$WORK_ROOTFS" /root 0040700
-  debugfs_ensure_dir "$WORK_ROOTFS" /root/.ssh 0040700
-  debugfs_write_file "$WORK_ROOTFS" "$BUILDER_PUBKEY" /root/.ssh/authorized_keys 0100600
+  debugfs_ensure_dir "$WORK_ROOTFS" /root 0040700 0 0
+  debugfs_ensure_dir "$WORK_ROOTFS" /root/.ssh 0040700 0 0
+  debugfs_write_file "$WORK_ROOTFS" "$BUILDER_PUBKEY" /root/.ssh/authorized_keys 0100600 0 0
+
+  IFS=':' read -r DEFAULT_USER_UID DEFAULT_USER_GID <<< "$(debugfs_resolve_default_user_ids "$WORK_ROOTFS")"
+  debugfs_ensure_dir "$WORK_ROOTFS" /home 0040755 0 0
+  debugfs_ensure_dir "$WORK_ROOTFS" /home/user 0040755 "$DEFAULT_USER_UID" "$DEFAULT_USER_GID"
+  debugfs_ensure_dir "$WORK_ROOTFS" /home/user/.ssh 0040700 "$DEFAULT_USER_UID" "$DEFAULT_USER_GID"
+  debugfs_write_file "$WORK_ROOTFS" "$BUILDER_PUBKEY" /home/user/.ssh/authorized_keys 0100600 "$DEFAULT_USER_UID" "$DEFAULT_USER_GID"
 
   if [[ -f "$MITM_ROOT_CA_MOUNT" ]]; then
     echo "Injecting SPACE MITM root CA: ${MITM_ROOT_CA_MOUNT}"

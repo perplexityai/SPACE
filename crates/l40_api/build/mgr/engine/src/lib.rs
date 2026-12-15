@@ -1380,19 +1380,16 @@ impl TemplateBuilder {
         };
         let prebuilt_seed = prebuilt_seed_config_from_env()?;
         let workspace_cargo_toml = scratch_workspace_cargo_toml();
-        let (guest_bin_dir, spaced_version) = match scratch_guest_bin_dir() {
-            Ok(dir) => {
-                let version = guest_binary_version(&dir).await?;
-                (Some(dir), Some(version))
-            }
-            Err(_) if prebuilt_seed.is_some() => {
-                let env_version = std::env::var("SPACE_SEED_SPACED_VERSION")
-                    .ok()
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty());
-                (None, env_version)
-            }
-            Err(error) => return Err(error),
+        let (guest_bin_dir, spaced_version) = if prebuilt_seed.is_some() {
+            let env_version = std::env::var("SPACE_SEED_SPACED_VERSION")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            (None, env_version)
+        } else {
+            let dir = scratch_guest_bin_dir()?;
+            let version = guest_binary_version(&dir).await?;
+            (Some(dir), Some(version))
         };
         let cache_dir = format!(
             "{}/builds/seed-cache",
