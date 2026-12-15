@@ -73,20 +73,40 @@ export SPACE_API_URL
 export SPACE_DATA_PLANE_URL
 export KUBECONFIG
 
+log_dir="${TEST_UNDECLARED_OUTPUTS_DIR:-${TEST_TMPDIR:-/tmp}}"
+
+collect_failure_telemetry() {
+  local log_file="${1:-}"
+  if [[ -f "infra/space/kind/scripts/collect-failure-telemetry.py" ]]; then
+    local -a telemetry_args=(--out "${log_dir}/kind-node-diagnostics/telemetry")
+    if [[ -n "${log_file}" && -f "${log_file}" ]]; then
+      telemetry_args+=(--log "${log_file}")
+    fi
+    python3 infra/space/kind/scripts/collect-failure-telemetry.py "${telemetry_args[@]}" || true
+  fi
+}
+
 # 1. Run the baseline Kind E2E smoke once per matrix (shard 1/N) against the
 # already-bootstrapped cluster. Shards 2..N and single-scenario runs skip it
 # because the rules_systemtest Kind fixture already ran up.sh + full 68-container
 # image provenance verification on this fresh cluster.
 if [[ "${SMOKE_SHARD:-}" == 1/* ]]; then
+  baseline_log="${log_dir}/smoke-kind-e2e.log"
+  set +e
   SKIP_BOOTSTRAP=1 \
     API_URL="${SPACE_API_URL}" \
     DATA_PLANE_URL="${SPACE_DATA_PLANE_URL}" \
     BOOTSTRAP_TIMEOUT=1800 \
-    bash scripts/tests/smoke-kind-e2e.sh
+    bash scripts/tests/smoke-kind-e2e.sh 2>&1 | tee "${baseline_log}"
+  baseline_rc=${PIPESTATUS[0]}
+  set -e
+  if [[ "${baseline_rc}" -ne 0 ]]; then
+    collect_failure_telemetry "${baseline_log}"
+    exit "${baseline_rc}"
+  fi
 fi
 
 # 2. Run the assigned typed Kind smoke shard or firewall-rules scenario.
-log_dir="${TEST_UNDECLARED_OUTPUTS_DIR:-${TEST_TMPDIR:-/tmp}}"
 smoke_tmp="$(mktemp -d "${TEST_TMPDIR:-/tmp}/space-smoke-XXXXXX")"
 trap 'rm -rf "${smoke_tmp}"' EXIT
 export SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE="${smoke_tmp}/space-smoke-admin-token"
@@ -103,10 +123,6 @@ smoke_rc=$?
 set -e
 
 if [[ "${smoke_rc}" -ne 0 ]]; then
-  if [[ -f "infra/space/kind/scripts/collect-failure-telemetry.py" ]]; then
-    python3 infra/space/kind/scripts/collect-failure-telemetry.py \
-      --out "${log_dir}/kind-node-diagnostics/telemetry" \
-      --log "${smoke_log}" || true
-  fi
+  collect_failure_telemetry "${smoke_log}"
   exit "${smoke_rc}"
 fi
