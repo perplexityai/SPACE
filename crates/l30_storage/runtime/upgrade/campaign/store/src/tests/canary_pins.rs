@@ -987,6 +987,28 @@ async fn template_canary_upgrade_preserves_legacy_retry_over_newer_untouched_rel
         leased_after[0].subject_id, rel_a,
         "cursor-positioned lease_items_after must still prioritize legacy template canary retry A"
     );
+
+    // While another campaign holds a live lease on legacy retry A, the canary must not lease untouched B.
+    reset_all(pool, cid).await?;
+    set_mark(pool, (cid, rel_a), (false, 1, Some("timeout"))).await?;
+    let holder = seed_cmp(pool, (2, 1, 2, 2), Tpl, Rolling).await?;
+    insert_pending(&db, holder, SubjectKind::TemplateRelease, &[rel_a], 5).await?;
+    let held = lease_items_after(&db, holder, &mut None, LEASE, 1).await?;
+    assert_eq!(held.len(), 1);
+    assert!(
+        lease_items_after(&db, cid, &mut None, LEASE, 3)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        lease_items_after(&db, cid, &mut Some(rel_a), LEASE, 3)
+            .await?
+            .is_empty()
+    );
+    assert!(finish_item(pool, &held[0], &ItemOutcome::Done).await?);
+    let unblocked = lease_items_after(&db, cid, &mut None, LEASE, 3).await?;
+    assert_eq!(unblocked.len(), 1);
+    assert_eq!(unblocked[0].subject_id, rel_a);
     Ok(())
 }
 
