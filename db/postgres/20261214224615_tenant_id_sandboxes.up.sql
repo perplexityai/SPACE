@@ -14,6 +14,3 @@ SET LOCAL statement_timeout = '5s';
 --
 -- Nullable with no default: adding it changes only the catalog.
 ALTER TABLE sandboxes ADD COLUMN tenant_id uuid;
-
-COMMENT ON COLUMN sandboxes.tenant_id IS
-    'The owning tenant (tenant identity RFC): x-tenant-id as the caller sent it, or the nil UUID when it sent none. NULL on rows that predate it or whose writer does not set it. Not read yet.';
