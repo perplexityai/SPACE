@@ -3,7 +3,7 @@ mod connected_command_ready;
 mod fallback_gate;
 mod proxy_reresolve;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use confirm::{DeferredPodMetadata, should_defer_pre_probe_metadata};
 pub(super) use connected_command_ready::CommandReadyPod;
