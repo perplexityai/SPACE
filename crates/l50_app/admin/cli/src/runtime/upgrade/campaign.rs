@@ -2,16 +2,19 @@
 //! (`canary` -> `rolling` -> `completed`, failure budget, silent-hold detection,
 //! and local `0600` rollback state persistence).
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 
 use pplx_space_execution_spec::EnvironmentReference;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use self::report::{
-    CampaignRunReport, CampaignSummaryEntry, WireCampaign, WireCampaignPage,
-    collect_campaign_warnings, held_reason, passed_canary_gate, past_canary_reason,
-    render_campaign_report, timeout_reason,
+use self::{
+    plan::{scan_campaigns_for_target, validate_adopted_campaigns},
+    report::{
+        CampaignRunReport, CampaignSummaryEntry, WireCampaign, WireCampaignPage,
+        collect_campaign_warnings, held_reason, passed_canary_gate, past_canary_reason,
+        render_campaign_report, timeout_reason,
+    },
 };
 use super::{
     UpgradeStateStore, decode, render_output,
@@ -32,8 +35,7 @@ use crate::{
         with_query,
     },
 };
-#[allow(dead_code, reason = "consumed by stacked command")]
-pub(super) mod plan;
+mod plan;
 pub(super) mod report;
 const STALE_BASE: &str = ": saved rollback baseline no longer matches current release inventory";
 const MIN_ZERO_SCAN_WINDOW: Duration = Duration::from_secs(30);
@@ -49,8 +51,7 @@ pub(super) fn terminal_successor_block(
     pause_at_canary: bool,
 ) -> Option<String> {
     let c = prior.items;
-    let clean =
-        prior.phase == CampaignPhase::Completed && c.done > 0 && c.failed == 0 && c.skipped == 0;
+    let clean = prior.phase == CampaignPhase::Completed && c.failed == 0 && c.skipped == 0;
     if !clean {
         return Some(format!(
             "refusing to start successor template campaign for source {src}: prior campaign {} targeting {to} finished with phase={}, done={}, failed={}/{}, skipped={}; inspect with `runtime campaign show {}` and use `runtime campaign start` to authorize a new attempt",
@@ -127,12 +128,20 @@ impl AdminClient {
             .baseline_policy
             .as_ref()
             .and_then(|b| b.default_environment_ref);
+        let mut adopt_ids = Vec::new();
+        extend_unique(&mut adopt_ids, args.adopt_campaign.iter().copied());
+        let to = args.to;
+        if !args.dry_run && !adopt_ids.is_empty() {
+            let confirm = self.confirm_same_cluster(&cluster, store.path());
+            dl.run("confirming cluster identity", confirm).await?;
+        }
+        validate_adopted_campaigns(&adopt_ids, &camps_after, &initial_state, &cluster, to)?;
         let (mut sources, mut skipped_empty_sources) =
             discover_sources(&args.from, args.to, &policy, &population, prior_default);
         if args.from.is_empty() {
             for c in &camps_after {
                 if c.from_environment_ref != args.to
-                    && !c.phase.is_finished()
+                    && (!c.phase.is_finished() || adopt_ids.contains(&c.id))
                     && c.to_environment_ref == args.to
                 {
                     extend_unique(&mut sources, [c.from_environment_ref]);
@@ -147,68 +156,41 @@ impl AdminClient {
             .map(|p| p.template_release_id);
         extend_unique(&mut encrypted_releases, enc_ids);
         let encryptable_pool_releases = encrypted_releases.len();
-        let to = args.to;
         collect_campaign_warnings(&population, encryptable_pool_releases, to, &mut warnings);
-        let mut attached_by_source: BTreeMap<EnvironmentReference, WireCampaign> = BTreeMap::new();
-        let mut terminal_by_source: BTreeMap<EnvironmentReference, WireCampaign> = BTreeMap::new();
         let saved_srcs = &initial_state.campaign.source_environments;
-        for camp in &camps_after {
-            if camp.phase == CampaignPhase::Aborted
-                && camp.to_environment_ref == to
-                && camp.items.in_flight > 0
-            {
-                return Err(CliError::Argument(format!(
-                    "aborted template campaign {} targeting {to} still has {} item(s) in flight; wait for active leases to finish before re-running",
-                    camp.id, camp.items.in_flight
-                )));
-            }
-            let (id, ph) = (camp.id, camp.phase);
-            let (from, c_to) = (camp.from_environment_ref, camp.to_environment_ref);
-            let in_scope = sources.contains(&from);
-            if !in_scope && !ph.is_finished() && c_to == to {
-                return Err(CliError::Argument(format!(
-                    "source {from} still has unfinished template campaign {id} targeting {to} (phase={ph}); include --from {from} or omit --from"
-                )));
-            }
-            if ph.is_finished() || !in_scope {
-                if in_scope && ph.is_finished() && c_to == to {
-                    terminal_by_source.insert(from, camp.clone());
-                }
-                continue;
-            }
-            if c_to != to {
-                return Err(CliError::Argument(format!(
-                    "source {from} already has unfinished template campaign {id} targeting {c_to} (phase={ph}); wait for it or abort it before targeting {to}"
-                )));
-            }
-            attached_by_source
-                .entry(from)
-                .or_insert_with(|| camp.clone());
-        }
+        let (attached_by_source, terminal_by_source) =
+            scan_campaigns_for_target(&camps_after, &sources, to, true)?;
         let (mut fresh_start_block, mut keep): (Option<String>, bool) = (None, true);
-        if !args.dry_run && !sources.is_empty() {
+        let prior_target_work = [&camps_before, &camps_after]
+            .into_iter()
+            .flatten()
+            .any(|c| c.to_environment_ref == to);
+        let no_twins = initial_state.campaign_ids.is_empty()
+            && initial_state.campaign.twin_release_ids.is_empty();
+        let can_capture =
+            initial_state.campaign.baseline.is_none() || (!prior_target_work && no_twins);
+        if !sources.is_empty() {
+            if can_capture && prior_target_work {
+                warnings.push("template campaign activity targeting the destination predates or overlapped this run without a prior rollback baseline; pre-campaign release snapshot skipped so existing twins aren't misclassified".into());
+                fresh_start_block = Some(format!(
+                    "without a saved rollback baseline (prior campaign activity already targeted {to})"
+                ));
+            } else if !can_capture {
+                let (nt, is) = (non_target_release_count(&population, to), &initial_state);
+                let pp = (&pre_releases[..], &pre_pools[..]);
+                if !target_twins_confirmed(pp, is, saved_srcs, (nt, true)) {
+                    fresh_start_block = Some(STALE_BASE.into());
+                }
+            }
+        }
+        if !args.dry_run && (!sources.is_empty() || !adopt_ids.is_empty()) {
             let confirm = self.confirm_same_cluster(&cluster, store.path());
             dl.run("confirming cluster identity", confirm).await?;
-            let prior_target_work = [&camps_before, &camps_after]
-                .into_iter()
-                .flatten()
-                .any(|c| c.to_environment_ref == to);
             let concurrent = camps_before.iter().any(|c| !c.phase.is_finished())
                 || camps_after.iter().any(|c| !c.phase.is_finished())
                 || campaign_inventory_sig(&camps_before) != campaign_inventory_sig(&camps_after);
-            let no_twins = initial_state.campaign_ids.is_empty()
-                && initial_state.campaign.twin_release_ids.is_empty();
-            let no_prior_twins = !prior_target_work && no_twins;
-            let can_capture = initial_state.campaign.baseline.is_none() || no_prior_twins;
-            let baseline = if !sources.is_empty() && can_capture {
-                if prior_target_work {
-                    warnings.push("template campaign activity targeting the destination predates or overlapped this run without a prior rollback baseline; pre-campaign release snapshot skipped so existing twins aren't misclassified".into());
-                    let msg = format!(
-                        "without a saved rollback baseline (prior campaign activity already targeted {to})"
-                    );
-                    fresh_start_block = Some(msg);
-                    None
-                } else if concurrent {
+            let baseline = if !sources.is_empty() && can_capture && !prior_target_work {
+                if concurrent {
                     return Err(CliError::Argument(format!(
                         "unrelated template campaign activity overlapped pre-campaign baseline capture for {to}; wait for unfinished campaigns to settle or abort them, then re-run"
                     )));
@@ -217,7 +199,7 @@ impl AdminClient {
                         "release inventory changed while capturing pre-campaign baseline; re-run once cluster state stabilizes".into(),
                     ));
                 } else {
-                    let mut all_srcs = initial_state.campaign.source_environments.clone();
+                    let mut all_srcs = saved_srcs.clone();
                     extend_unique(&mut all_srcs, sources.iter().copied());
                     Some(collect_baseline(
                         &population,
@@ -229,13 +211,6 @@ impl AdminClient {
                     ))
                 }
             } else {
-                let (nt, is) = (non_target_release_count(&population, to), &initial_state);
-                let pp = (&pre_releases[..], &pre_pools[..]);
-                let ok =
-                    target_twins_confirmed(pp, is, &is.campaign.source_environments, (nt, true));
-                if !sources.is_empty() && !ok {
-                    fresh_start_block = Some(STALE_BASE.into());
-                }
                 None
             };
             keep = baseline.is_some() || initial_state.campaign.baseline.is_none();
@@ -248,20 +223,32 @@ impl AdminClient {
             store.update_for_target(args.to, lock.as_ref(), |st| {
                 let s_ch = !srcs.is_empty() && st.campaign.record_sources(srcs);
                 let b_ch = baseline.is_some_and(|b| st.campaign.record_baseline(b));
-                s_ch || b_ch
+                let a_ch = extend_unique(&mut st.campaign_ids, adopt_ids.iter().copied());
+                s_ch || b_ch || a_ch
             })?;
         }
-        let has_saved_campaigns = !initial_state.campaign_ids.is_empty();
-        let mut campaign_ids: Vec<Uuid> = Vec::new();
+        let has_saved_campaigns = !initial_state.campaign_ids.is_empty() || !adopt_ids.is_empty();
+        let mut campaign_ids: Vec<Uuid> = adopt_ids;
         let mut started_or_attached = false;
         let (mut entries, mut paused_at_canary, mut ambiguous_source) = (Vec::new(), false, None);
         let (mut failure, mut fatal_err) = (None, None);
         let (mut ran_any_source, mut blocked_starts) = (false, Vec::new());
+        let fmt_block = |src: EnvironmentReference, why: &str| {
+            let s = if why.starts_with(':') { "" } else { " " };
+            format!("refusing to start new template campaign for source {src}{s}{why}")
+        };
         for &src in &sources {
             let initial_obs = attached_by_source.get(&src).cloned();
             if args.dry_run {
                 match initial_obs {
                     Some(campaign) => {
+                        if initial_state.campaign.baseline.is_some() && !saved_srcs.contains(&src) {
+                            blocked_starts.push(format!(
+                                "refusing to adopt unfinished template campaign {} for source {src}: source was not part of the saved rollback baseline",
+                                campaign.id
+                            ));
+                            continue;
+                        }
                         extend_unique(&mut campaign_ids, [campaign.id]);
                         let past_can = args.pause_at_canary && passed_canary_gate(&campaign);
                         let reason = held_reason(&campaign)
@@ -283,9 +270,12 @@ impl AdminClient {
                                 break;
                             }
                         }
-                        None => entries.push(CampaignSummaryEntry::Planned {
-                            from_environment_ref: src,
-                        }),
+                        None => match &fresh_start_block {
+                            Some(why) => blocked_starts.push(fmt_block(src, why)),
+                            None => entries.push(CampaignSummaryEntry::Planned {
+                                from_environment_ref: src,
+                            }),
+                        },
                     },
                 }
                 continue;
@@ -301,9 +291,7 @@ impl AdminClient {
                 continue;
             }
             if let (true, Some(why)) = (fresh_start, &fresh_start_block) {
-                let p = format!("refusing to start new template campaign for source {src}");
-                let s = if why.starts_with(':') { "" } else { " " };
-                blocked_starts.push(format!("{p}{s}{why}"));
+                blocked_starts.push(fmt_block(src, why));
                 continue;
             }
             let rc = std::mem::replace(&mut ran_any_source, true);
@@ -320,6 +308,14 @@ impl AdminClient {
                         paused_at_canary = true;
                         break;
                     }
+                }
+                Err(PollStop::SettledBeforeStart(prior)) => {
+                    extend_unique(&mut campaign_ids, [prior.id]);
+                    if let Some(r) = terminal_successor_block(src, to, &prior, args.pause_at_canary)
+                    {
+                        blocked_starts.push(r);
+                    }
+                    entries.push(CampaignSummaryEntry::observed(true, *prior));
                 }
                 Err(PollStop::RefusedStart(reason)) => {
                     if reason.contains("no longer matches") {
@@ -405,7 +401,7 @@ impl AdminClient {
                             let strs: Vec<_> = recovered.iter().map(Uuid::to_string).collect();
                             let list = strs.join(", ");
                             rec_msgs.push(format!(
-                                "observed matching campaign {list} after ambiguous start (request authorship unconfirmed, excluded from rollback journal); run `runtime campaign list` before retrying"
+                                "observed matching campaign {list} after ambiguous start (request authorship unconfirmed, excluded from rollback journal); run `runtime campaign list` before retrying (or pass `--adopt-campaign <id>` if it already finished)"
                             ));
                         }
                     }
@@ -602,6 +598,21 @@ impl AdminClient {
         self.confirm_target_default(args.to, dl)
             .await
             .map_err(pre_err)?;
+        let live = dl
+            .run(
+                "checking source campaign history",
+                self.fetch_template_campaigns(false),
+            )
+            .await
+            .map_err(pre_err)?;
+        let (mut live_att, mut live_term) =
+            scan_campaigns_for_target(&live, &[from], args.to, false).map_err(pre_err)?;
+        if let Some(existing) = live_att.remove(&from) {
+            return Ok((existing.id, true));
+        }
+        if let Some(prior) = live_term.remove(&from) {
+            return Err(PollStop::SettledBeforeStart(Box::new(prior)));
+        }
         let body = StartBody {
             kind: RuntimeCampaignKindArg::Templates.as_str(),
             from_environment_ref: from.to_string(),
@@ -938,6 +949,7 @@ fn poll_write_stop(err: CliError, att: bool, c: &WireCampaign, dl: UpgradeDeadli
     }
 }
 enum PollStop {
+    SettledBeforeStart(Box<WireCampaign>),
     RefusedStart(String),
     AmbiguousStartTimeout(String),
     Stopped(Option<Uuid>, bool, Option<Box<WireCampaign>>, String),

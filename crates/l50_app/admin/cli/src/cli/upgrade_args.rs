@@ -2,6 +2,7 @@ use std::{num::NonZeroUsize, path::PathBuf};
 
 use pplx_space_durations::SimpleDuration;
 use pplx_space_execution_spec::EnvironmentReference;
+use uuid::Uuid;
 
 #[derive(clap::Args)]
 pub(crate) struct RuntimeUpgradeCampaignArgs {
@@ -11,6 +12,9 @@ pub(crate) struct RuntimeUpgradeCampaignArgs {
     /// Source environment(s) to migrate off (defaults to non-blocked populated sources).
     #[arg(long = "from", value_name = "ENVIRONMENT")]
     pub(crate) from: Vec<EnvironmentReference>,
+    /// Explicitly confirm and journal terminal campaign ID(s) onto the saved rollback baseline.
+    #[arg(long = "adopt-campaign", value_name = "CAMPAIGN_ID")]
+    pub(crate) adopt_campaign: Vec<Uuid>,
     /// Items leased before canary verification (`1` or `0`); a derived item whose base lacks a target twin creates the base twin and copies manual warm-pool configs for both before `--pause-at-canary` stops.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(0..=1))]
     pub(crate) canary_size: u64,

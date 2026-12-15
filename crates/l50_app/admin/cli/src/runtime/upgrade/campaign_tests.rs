@@ -43,9 +43,6 @@ const P_CUR: &str = "01900000-0000-7000-8000-000000000505";
 const CAMP_1: &str = "01900000-0000-7000-8000-000000000901";
 const CAMP_2: &str = "01900000-0000-7000-8000-000000000902";
 type SharedMock = Arc<Mutex<UpgradeMock>>;
-fn upgrade_cmd(cmdline: &str) -> RuntimeCommands {
-    upgrade_cmd_with_state(cmdline, None)
-}
 fn upgrade_cmd_with_state(cmdline: &str, state_file: Option<&Path>) -> RuntimeCommands {
     let mut argv: Vec<OsString> = ["space-admin-cli", "runtime", "upgrade"]
         .into_iter()
@@ -60,13 +57,6 @@ fn upgrade_cmd_with_state(cmdline: &str, state_file: Option<&Path>) -> RuntimeCo
         panic!("expected runtime command");
     };
     command
-}
-fn parses(cmdline: &str) -> bool {
-    let base = ["space-admin-cli", "runtime", "upgrade"];
-    Cli::try_parse_from(base.into_iter().chain(cmdline.split_whitespace())).is_ok()
-}
-fn uuid(s: &str) -> Uuid {
-    Uuid::parse_str(s).unwrap()
 }
 struct TestCtx {
     client: AdminClient,
@@ -448,9 +438,12 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     assert!(!ctx.state_path.exists());
     let empty_unf = tmpl_camp(CAMP_2, (E2, E1), "canary", 0, (1, 0, 0, 0));
     ctx.set_unf(vec![empty_unf]);
-    let attached_empty = ctx.json("campaign --dry-run").await;
-    assert_eq!(attached_empty["sources"], json!([E0, E2]));
-    assert_eq!(attached_empty["campaigns"][1]["campaign_id"], CAMP_2);
+    let (_, dry_blk) = ctx
+        .upgrade_err("campaign --dry-run --json", "without a saved rollback")
+        .await;
+    let dbv: Value = serde_json::from_str(&dry_blk).unwrap();
+    assert!(dbv["sources"] == json!([E0, E2]) && dbv["campaigns"].as_array().unwrap().len() == 1);
+    assert!(dbv["campaigns"][0]["campaign_id"] == CAMP_2 && !ctx.state_path.exists());
     let conflict = tmpl_camp(CAMP_2, (E0, E3), "canary", 0, (1, 0, 0, 0));
     ctx.set_unf(vec![conflict]);
     let dry_err = ctx.err("campaign --dry-run").await;
@@ -720,7 +713,8 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     let c_amb = tmpl_camp(R_TAG, (E0, E1), "canary", 0, (1, 0, 0, 0));
     for (rec_list, expect_rec) in [(vec![c_amb], true), (Vec::new(), false)] {
         ctx.edit(|g| {
-            (g.bad_start_response, g.campaign_list_polls) = (true, vec![Vec::new(), rec_list]);
+            (g.bad_start_response, g.campaign_list_polls) =
+                (true, vec![Vec::new(), Vec::new(), rec_list]);
             g.reset_run(CAMP_1, Vec::new(), vec![c1_can.clone()]);
         });
         let needle = [R_TAG, "runtime campaign list"][usize::from(!expect_rec)];

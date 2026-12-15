@@ -578,3 +578,104 @@ pub(super) fn tmpl_camp(
 ) -> Value {
     camp_json(id, "templates", edge, (phase, generation), counts)
 }
+
+fn upgrade_cmd(cmdline: &str) -> RuntimeCommands {
+    upgrade_cmd_with_state(cmdline, None)
+}
+
+fn parses(cmdline: &str) -> bool {
+    let base = ["space-admin-cli", "runtime", "upgrade"];
+    Cli::try_parse_from(base.into_iter().chain(cmdline.split_whitespace())).is_ok()
+}
+
+fn uuid(s: &str) -> Uuid {
+    Uuid::parse_str(s).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_zero_work_dry_run_pre_start_refresh_and_adopt_campaign() {
+    let [e0, e1] = [E0, E1].map(|raw| raw.parse().unwrap());
+    let zero_done: WireCampaign = de(tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 0, 0)));
+    assert!(terminal_successor_block(e0, e1, &zero_done, false).is_none());
+    let mut skipped_only = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 0, 0));
+    skipped_only["items"]["skipped"] = json!(1);
+    assert!(terminal_successor_block(e0, e1, &de(skipped_only), false).is_some());
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("upgrade-state.json");
+    let state = Arc::new(Mutex::new(UpgradeMock::new(E1)));
+    let (app, st) = (mock_app(Arc::clone(&state)), Arc::clone(&state));
+    with_server(app, |client| async move {
+        let ctx = TestCtx { client, state_path, state: st };
+        let c1_done = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 1, 0));
+        ctx.edit(|g| {
+            let e2_pol = json!({ "environment_ref": E2, "state": "allowed", "is_default": false });
+            g.policy["environments"].as_array_mut().unwrap().push(e2_pol);
+            g.population["environments"].as_array_mut().unwrap().push(pop_env(E2, "allowed", false, 1));
+            g.unfinished_pages = vec![(None, vec![c1_done.clone()], None)];
+        });
+        let dry_cmd = format!("campaign --from {E2} --dry-run --json");
+        let (_, dry_ref) = ctx.upgrade_err(&dry_cmd, "without a saved rollback baseline").await;
+        let dry_v: Value = serde_json::from_str(&dry_ref).unwrap();
+        assert!(dry_v["campaigns"] == json!([]) && !ctx.state_path.exists());
+        let no_base_adopt = ctx.err(&format!("campaign --adopt-campaign {CAMP_1}")).await;
+        assert!(matches!(no_base_adopt, CliError::Argument(m) if m.contains("requires a saved rollback baseline")));
+
+        let z_done = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 0, 0));
+        ctx.edit(|g| g.reset_run(CAMP_1, Vec::new(), vec![z_done.clone()]));
+        let live_z = ctx.json(&format!("campaign --from {E0}")).await;
+        assert!(live_z["completed"] == true && state.lock().unwrap().started_bodies.len() == 1);
+        ctx.set_unf(vec![z_done]);
+        let rec_z = ctx.json(&format!("campaign --from {E0}")).await;
+        assert!(rec_z["completed"] == true && state.lock().unwrap().started_bodies.len() == 1);
+
+        ctx.reset().await.unwrap();
+        let c1_ab = tmpl_camp(CAMP_1, (E0, E1), "aborted", 1, (0, 0, 0, 0));
+        ctx.edit(|g| {
+            g.reset_run(CAMP_1, Vec::new(), vec![c1_done.clone()]);
+            g.campaign_list_polls = vec![Vec::new(), Vec::new(), vec![c1_ab]];
+        });
+        ctx.upgrade_err(&format!("campaign --from {E0} --json"), "refusing to start successor").await;
+        assert!(state.lock().unwrap().started_bodies.is_empty());
+
+        ctx.reset().await.unwrap();
+        ctx.edit(|g| {
+            g.reset_run(CAMP_1, Vec::new(), vec![c1_done.clone()]);
+            let polls = vec![Vec::new(), Vec::new(), Vec::new(), vec![c1_done.clone()]];
+            (g.bad_start_response, g.campaign_list_polls) = (true, polls);
+        });
+        ctx.upgrade_err(&format!("campaign --from {E0} --json"), "adopt-campaign").await;
+        assert!(ctx.read_state()["campaign_ids"].is_null());
+        let bad_rows = vec![
+            c1_done.clone(),
+            tmpl_camp(CAMP_2, (E2, E1), "completed", 1, (0, 0, 0, 0)),
+            tmpl_camp(R_TAG, (E0, E3), "completed", 1, (0, 0, 0, 0)),
+            tmpl_camp(R_POST, (E0, E1), "canary", 0, (1, 0, 0, 0)),
+        ];
+        ctx.edit(|g| {
+            g.unfinished_pages = vec![(None, bad_rows, None)];
+            g.releases.push(release_json(R_TWIN, H_CODE, &[]));
+            g.pools.push(manual_pool(P_TWIN, R_TWIN, H_CODE, true, (4, 0, 4)));
+        });
+        for (bad_id, exp) in [
+            (P_CUR, "not found"),
+            (R_TAG, "targets"),
+            (CAMP_2, "not in the saved rollback baseline"),
+            (R_POST, "still in phase="),
+        ] {
+            let err = ctx.err(&format!("campaign --from {E0} --adopt-campaign {bad_id}")).await;
+            assert!(matches!(err, CliError::Argument(m) if m.contains(exp)));
+        }
+        ctx.set_unf(vec![c1_done]);
+        ctx.edit(|g| g.started_bodies.clear());
+        ctx.upgrade_err(&format!("campaign --from {E0} --json"), "concurrent template campaign").await;
+        let adopted = ctx.json(&format!("campaign --from {E0} --adopt-campaign {CAMP_1}")).await;
+        assert!(adopted["completed"] == true && state.lock().unwrap().started_bodies.is_empty());
+        let st_after = ctx.read_state();
+        assert_eq!(st_after["campaign_ids"], json!([CAMP_1]));
+        assert_eq!(st_after["campaign"]["twin_release_ids"], json!([R_TWIN]));
+        assert_eq!(st_after["created_warm_pool_ids"], json!([P_TWIN]));
+    })
+    .await;
+}
