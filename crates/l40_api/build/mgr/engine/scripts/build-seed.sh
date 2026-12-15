@@ -299,6 +299,14 @@ EOF
     echo "ERROR: debugfs failed to write ${dst}" >&2
     exit 1
   }
+  local readback="${BUNDLE_DIR}/debugfs-readback.tmp"
+  "$DEBUGFS_BIN" -R "cat \"${dst}\"" "$img" >"$readback" 2>/dev/null
+  if ! cmp -s "$src" "$readback"; then
+    rm -f "$readback"
+    echo "ERROR: debugfs readback mismatch for ${dst} (image may be out of free blocks)" >&2
+    exit 1
+  fi
+  rm -f "$readback"
 }
 
 debugfs_create_symlink() {
@@ -448,6 +456,18 @@ if [[ -n "$PREBUILT_ROOTFS" ]]; then
   debugfs_ensure_dir "$WORK_ROOTFS" /home/user 0040755 "$DEFAULT_USER_UID" "$DEFAULT_USER_GID"
   debugfs_ensure_dir "$WORK_ROOTFS" /home/user/.ssh 0040700 "$DEFAULT_USER_UID" "$DEFAULT_USER_GID"
   debugfs_write_file "$WORK_ROOTFS" "$BUILDER_PUBKEY" /home/user/.ssh/authorized_keys 0100600 "$DEFAULT_USER_UID" "$DEFAULT_USER_GID"
+
+  SSHD_AUTH_CONF="${BUNDLE_DIR}/00-space-prebuilt-auth.conf"
+  cat >"$SSHD_AUTH_CONF" <<'EOF'
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+EOF
+  debugfs_ensure_dir "$WORK_ROOTFS" /etc 0040755 0 0
+  debugfs_ensure_dir "$WORK_ROOTFS" /etc/ssh 0040755 0 0
+  debugfs_ensure_dir "$WORK_ROOTFS" /etc/ssh/sshd_config.d 0040755 0 0
+  debugfs_write_file "$WORK_ROOTFS" "$SSHD_AUTH_CONF" /etc/ssh/sshd_config.d/00-space-prebuilt-auth.conf 0100644 0 0
 
   if [[ -f "$MITM_ROOT_CA_MOUNT" ]]; then
     echo "Injecting SPACE MITM root CA: ${MITM_ROOT_CA_MOUNT}"

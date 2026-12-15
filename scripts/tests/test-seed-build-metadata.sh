@@ -448,6 +448,14 @@ EOF
     echo "prebuilt: SSH public key missing from /home/user/.ssh/authorized_keys" >&2
     exit 1
   }
+  "$debugfs_bin" -R "stat /etc/ssh/sshd_config.d/00-space-prebuilt-auth.conf" "${prebuilt_out}/rootfs.ext4" 2>/dev/null | grep -q "Mode:  0644" || {
+    echo "prebuilt: expected /etc/ssh/sshd_config.d/00-space-prebuilt-auth.conf mode 0644" >&2
+    exit 1
+  }
+  "$debugfs_bin" -R "cat /etc/ssh/sshd_config.d/00-space-prebuilt-auth.conf" "${prebuilt_out}/rootfs.ext4" 2>/dev/null | grep -qx "PasswordAuthentication no" || {
+    echo "prebuilt: expected PasswordAuthentication no in /etc/ssh/sshd_config.d/00-space-prebuilt-auth.conf" >&2
+    exit 1
+  }
 
   # 4. Prebuilt image already containing a SPACE MITM root CA fails closed.
   dirty_sha256="$(sha256sum "${prebuilt_out}/rootfs.ext4" | awk '{print $1}')"
