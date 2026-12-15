@@ -32,6 +32,7 @@
 //! - P11 `p11_flip_rechecks_placement_drain_and_lifecycle`
 
 use pplx_space_accounts::NodeId;
+use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_model::SandboxId;
 
 use std::collections::{HashMap, HashSet};
@@ -195,7 +196,7 @@ impl LostStartedSink for Arc<FakeSink> {
         &self,
         _limit: u32,
         after: Option<SandboxId>,
-    ) -> Result<Vec<LostCandidate>, sqlx::Error> {
+    ) -> Result<Vec<LostCandidate>, DbError> {
         let mut state = self.0.lock().unwrap();
         state.list_calls.push(after);
         if state.pages.is_empty() {
@@ -204,10 +205,12 @@ impl LostStartedSink for Arc<FakeSink> {
         Ok(state.pages.remove(0))
     }
 
-    async fn mark_lost(&self, candidate: &LostCandidate) -> Result<bool, sqlx::Error> {
+    async fn mark_lost(&self, candidate: &LostCandidate) -> Result<bool, DbError> {
         let mut state = self.0.lock().unwrap();
         state.mark_calls.push(candidate.sandbox_id);
-        state.mark_result.ok_or(sqlx::Error::PoolTimedOut)
+        state
+            .mark_result
+            .ok_or(DbError::from(sqlx::Error::PoolTimedOut))
     }
 }
 
@@ -466,12 +469,12 @@ impl LostStartedSink for HangingSink {
         &self,
         _limit: u32,
         _after: Option<SandboxId>,
-    ) -> Result<Vec<LostCandidate>, sqlx::Error> {
+    ) -> Result<Vec<LostCandidate>, DbError> {
         *self.scans.lock().unwrap() += 1;
         std::future::pending().await
     }
 
-    async fn mark_lost(&self, _candidate: &LostCandidate) -> Result<bool, sqlx::Error> {
+    async fn mark_lost(&self, _candidate: &LostCandidate) -> Result<bool, DbError> {
         unreachable!("the scan never returns")
     }
 }

@@ -5,6 +5,7 @@ use pplx_space_snapshot_model::SnapshotId;
 
 use pplx_space_events::{SandboxEventDetails, SandboxEventTrigger};
 use pplx_space_node_registration_store::locks;
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_sandbox_store::lost::{
     DEAD_UPLOAD_SETTLE, mark_started_lost, started_lost_candidates, write_off_lost_sandboxes,
 };
@@ -12,18 +13,17 @@ use pplx_space_sandbox_store::row_locks;
 use pplx_space_snapshot_store::lost::{
     fail_quiet_full_uploads_from_node, lock_creating_full_uploads,
 };
-use sqlx::PgPool;
 
 use super::{LostCandidate, LostStartedSink, SourceNode};
 use crate::gone_node_write_off::{emit_lost_and_failed, node_identity_holds};
 
 pub struct LostStartedDbStore {
-    pool: PgPool,
+    pool: Db,
 }
 
 impl LostStartedDbStore {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(pool: impl Into<Db>) -> Self {
+        Self { pool: pool.into() }
     }
 }
 
@@ -32,7 +32,7 @@ impl LostStartedSink for LostStartedDbStore {
         &self,
         limit: u32,
         after: Option<SandboxId>,
-    ) -> Result<Vec<LostCandidate>, sqlx::Error> {
+    ) -> Result<Vec<LostCandidate>, DbError> {
         let rows = started_lost_candidates(&self.pool, after, limit, DEAD_UPLOAD_SETTLE).await?;
         Ok(rows
             .into_iter()
@@ -55,7 +55,7 @@ impl LostStartedSink for LostStartedDbStore {
             .collect())
     }
 
-    async fn mark_lost(&self, candidate: &LostCandidate) -> Result<bool, sqlx::Error> {
+    async fn mark_lost(&self, candidate: &LostCandidate) -> Result<bool, DbError> {
         let node_id = candidate.source_node_id;
         let mut tx = self.pool.begin().await?;
 
@@ -70,13 +70,13 @@ impl LostStartedSink for LostStartedDbStore {
             // can't make the flip wrong. `nodes.id` is derived from the node
             // name and role, so the row is a new instance under the old name,
             // and the sandbox's runtime and local disk went with the old one.
-            SourceNode::RowDeleted => !locks::share_lock_node(&mut *tx, node_id).await?,
+            SourceNode::RowDeleted => !locks::share_lock_node(&mut tx, node_id).await?,
             // Reached only after the tick found the node absent from
             // Kubernetes with no live EC2 instance. The row must still be
             // outside any drain and carry the uid the scan observed, so a
             // same-name replacement refuses.
             SourceNode::Registered { k8s_node_uid, .. } => {
-                node_identity_holds(&mut *tx, node_id, None, k8s_node_uid.as_deref()).await?
+                node_identity_holds(&mut tx, node_id, None, k8s_node_uid.as_deref()).await?
             }
             SourceNode::Unverifiable => false,
         };
@@ -89,7 +89,7 @@ impl LostStartedSink for LostStartedDbStore {
         // the execution, so a wake either commits first (the flip's execution
         // check then refuses) or waits for this transaction, then finds the
         // row `failed` and claims nothing.
-        let locked = row_locks::lock_lifecycle(&mut *tx, candidate.sandbox_id).await?;
+        let locked = row_locks::lock_lifecycle(&mut tx, candidate.sandbox_id).await?;
         if locked.as_deref() != Some("started") {
             tx.rollback().await?;
             return Ok(false);
@@ -105,10 +105,10 @@ impl LostStartedSink for LostStartedDbStore {
         // bytes are left for the storage sweeper: the residual the drained-node
         // give-up accepts for the same race.
         let _locked_uploads: Vec<SnapshotId> =
-            lock_creating_full_uploads(&mut *tx, candidate.sandbox_id).await?;
+            lock_creating_full_uploads(&mut tx, candidate.sandbox_id).await?;
 
         if !mark_started_lost(
-            &mut *tx,
+            &mut tx,
             candidate.sandbox_id,
             node_id,
             candidate.generation,
@@ -120,13 +120,13 @@ impl LostStartedSink for LostStartedDbStore {
             return Ok(false);
         }
         fail_quiet_full_uploads_from_node(
-            &mut *tx,
+            &mut tx,
             node_id,
             &[candidate.sandbox_id],
             DEAD_UPLOAD_SETTLE,
         )
         .await?;
-        write_off_lost_sandboxes(&mut *tx, node_id, &[candidate.sandbox_id]).await?;
+        write_off_lost_sandboxes(&mut tx, node_id, &[candidate.sandbox_id]).await?;
         tx.commit().await?;
 
         let details = SandboxEventDetails::default()
