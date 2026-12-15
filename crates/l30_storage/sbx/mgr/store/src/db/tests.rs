@@ -5882,8 +5882,10 @@ fn quarantine_recovery_stale_claim_cannot_mutate_replacement_episode() {
     );
 }
 
-#[test]
-fn quarantine_adoption_completes_with_the_authority_receipt_id() {
+#[rstest::rstest]
+#[case::retired(1)]
+#[case::successor(2)]
+fn quarantine_adoption_respects_the_floor_and_authority_receipt(#[case] generation: i64) {
     let conn = test_conn();
     let sandbox_id = SandboxId::new();
     let sandbox_id_string = sandbox_id.to_string();
@@ -5896,7 +5898,7 @@ fn quarantine_adoption_completes_with_the_authority_receipt_id() {
         [&sandbox_id_string],
     )
     .unwrap();
-    let successor = ExecutionGeneration::new(2).unwrap();
+    let generation = ExecutionGeneration::new(generation).unwrap();
     let runtime_label = SandboxRuntimeLabel::from_sandbox_id(sandbox_id);
     insert_test_sandbox(
         &conn,
@@ -5927,7 +5929,7 @@ fn quarantine_adoption_completes_with_the_authority_receipt_id() {
         params![
             local_artifact_id.to_string(),
             sandbox_id_string,
-            successor.get()
+            generation.get()
         ],
     )
     .unwrap();
@@ -5951,25 +5953,34 @@ fn quarantine_adoption_completes_with_the_authority_receipt_id() {
             .unwrap();
     let recovery_id = SandboxCleanupEpisodeId::new();
     let execution = ExecutionMetadata::initial_firecracker(Arch::Aarch64, vec![]);
-    assert_eq!(
-        adopt_quarantine_cleanup_episode(
-            &conn,
-            &claimed,
-            adoption_witness(&claimed),
-            successor,
-            recovery_id,
-            &execution,
-            "/space/cache/sandboxes/test/snapshot",
-        )
-        .unwrap(),
-        QuarantineAdoptionOutcome::Adopted
+    let adoption = adopt_quarantine_cleanup_episode(
+        &conn,
+        &claimed,
+        adoption_witness(&claimed),
+        generation,
+        recovery_id,
+        &execution,
+        "/space/cache/sandboxes/test/snapshot",
     );
+    if generation.get() == 1 {
+        assert_eq!(
+            adoption.unwrap_err().to_string(),
+            "execution retired on this node"
+        );
+        assert!(
+            cleanup_episode(&conn, &sandbox_id_string)
+                .unwrap()
+                .is_none()
+        );
+        return;
+    }
+    assert_eq!(adoption.unwrap(), QuarantineAdoptionOutcome::Adopted);
     let episode = cleanup_episode(&conn, &sandbox_id_string).unwrap().unwrap();
     assert_eq!(
         episode.quarantine_recovery,
         Some(QuarantineRecoveryFence {
             local_artifact_id,
-            execution_generation: successor,
+            execution_generation: generation,
         })
     );
     assert!(matches!(
@@ -6015,7 +6026,7 @@ fn quarantine_adoption_completes_with_the_authority_receipt_id() {
                     == Some(&PublishedQuarantineReasonCode::Known(
                         SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed
                     ))
-                && receipt.execution_generation() == successor
+                && receipt.execution_generation() == generation
                 && receipt.activation_attempt_id().is_none()
     ));
     let rejected_artifact_id = LocalArtifactId::new();

@@ -3493,7 +3493,9 @@ class DrainV2Assertions:
 
         bare = self.bare_id(sandbox_id)
         wanted = [lifecycle] if lifecycle in _VM_STATES else []
-        deadline = time.monotonic() + WAKE_SECONDS
+        started = time.monotonic()
+        deadline = started + WAKE_SECONDS
+        paused_samples = 0
         while True:
             states = {
                 node: self._control.node_sandbox_state(node, bare)
@@ -3502,9 +3504,14 @@ class DrainV2Assertions:
             holding = [state for state in states.values() if state in _VM_STATES]
             # State can still report a cached paused observation after wake.
             # Never retry a missing or duplicate VM into a passing count.
+            if holding == ["paused"]:
+                paused_samples += 1
             if lifecycle != "started" or holding != ["paused"] or time.monotonic() >= deadline:
                 break
             self._fixture.wait(2)
+        self._fixture.record(
+            "single_vm_wait", {"paused_samples": paused_samples, "elapsed_seconds": time.monotonic() - started}
+        )
         self._fixture.verify(
             holding == wanted,
             "the sandbox does not hold exactly one VM in its lifecycle",

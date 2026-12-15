@@ -481,6 +481,10 @@ an abandoned successor cannot reopen a replaced execution. A pruned row,
 a higher generation, a missing sandbox or a registration failure alone
 cannot authorize disposal.
 
+The optional retirement check has a separate 15-second budget, including
+up to 5 seconds for the initial control-plane read. If that read cannot
+establish retirement, ordinary pin resolution still has its full 30 seconds.
+
 The worker checks the node execution and the paused plaintext VM's sole
 full suspend pin under its local locks. It needs the original uploader's
 capture-generation evidence and a typed refusal, or the capturing writer's

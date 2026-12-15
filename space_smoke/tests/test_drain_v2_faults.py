@@ -53,12 +53,14 @@ from space_smoke.drain_v2 import (
 )
 from space_smoke.firewall_rules_faults import FirewallRulesFaults
 from space_smoke.fixtures import CommandSandboxFixture
+from space_smoke.model import Verdict
 from space_smoke.runtime import (
     CommandResult,
     InconclusiveSmoke,
     InvariantViolation,
     ResourceScope,
     ScenarioContext,
+    execute_scenario,
 )
 from space_smoke.services import NATIVE_API_SURFACE, SmokeServices
 
@@ -721,9 +723,13 @@ class NoSecondExecution(unittest.TestCase):
         drain = self._drain(other_state=None, pod_node=None)
         with mock.patch.object(drain._control, "node_sandbox_state", side_effect=["paused", None, "started", None]):
             drain.expect_single_vm(self.SANDBOX, "started")
+        wait = drain._fixture.evidence["single_vm_wait"]
+        self.assertEqual(wait["paused_samples"], 1)
+        self.assertGreaterEqual(wait["elapsed_seconds"], 0)
         with mock.patch.object(drain._control, "node_sandbox_state", side_effect=["paused", "started"]):
             with self.assertRaises(InvariantViolation):
                 drain.expect_single_vm(self.SANDBOX, "started")
+        self.assertEqual(drain._fixture.evidence["single_vm_wait"]["paused_samples"], 0)
 
     def test_a_vm_or_a_pod_off_the_drained_worker_fails(self) -> None:
         for other_state, pod_node in (("started", None), (None, "space-local-worker2")):
@@ -1049,14 +1055,29 @@ def _scoped(control: _MutatingControl) -> tuple[DrainV2Assertions, ResourceScope
 
 
 class Compensations(unittest.TestCase):
-    def test_ambiguous_pid_is_not_absence_or_proof_of_the_same_guest(self) -> None:
+    def test_firecracker_probe_distinguishes_duplicates_from_unavailable_evidence(self) -> None:
         harness = _harness(_Executor())
         faults = FirewallRulesFaults(mock.Mock(), mock.Mock(), harness, ResourceScope())
-        with mock.patch.object(harness, "_docker_exec", return_value=CommandResult(("pgrep",), 0, "123\n456\n", "")):
-            with self.assertRaisesRegex(RuntimeError, "ambiguous Firecracker"):
-                harness.firecracker_pid(NODE, NODE_ID)
-            with self.assertRaises(InconclusiveSmoke):
-                faults._confirm_same_guests(NODE, {NODE_ID: 123})
+        drain, _ = _assertions()
+        drain._control = harness
+        with mock.patch.object(harness, "_docker_exec") as probe, mock.patch.object(drain, "node_state", return_value="paused"):
+            probe.return_value = CommandResult(("pgrep",), 1, "", "")
+            self.assertIsNone(harness.firecracker_pid(NODE, NODE_ID))
+            probe.return_value = CommandResult(("pgrep",), 0, "123\n", "")
+            self.assertEqual(harness.firecracker_pid(NODE, NODE_ID), 123)
+            for status, output, verdict in (
+                (0, "123\n456\n", Verdict.FAIL),
+                (0, "123\ninvalid\n", Verdict.INFRA_ERROR),
+                (2, "123\n456\n", Verdict.INFRA_ERROR),
+            ):
+                with self.subTest(status=status, output=output):
+                    probe.return_value = CommandResult(("pgrep",), status, output, "")
+                    before = execute_scenario(title="before", body=lambda _: harness.firecracker_pid(NODE, NODE_ID))
+                    retired = execute_scenario(title="retired", body=lambda _: drain.expect_retired_runtime(NODE_ID, released=False))
+                    self.assertEqual(before.verdict, verdict)
+                    self.assertEqual(retired.verdict, verdict)
+                    with self.assertRaises(InconclusiveSmoke):
+                        faults._confirm_same_guests(NODE, {NODE_ID: 123})
 
     def test_capture_cleanup_waits_for_cancel_and_unseal_before_restoring_and_releasing(self) -> None:
         self._check_capture_cleanup(retire=False)

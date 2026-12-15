@@ -8,6 +8,8 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any, BinaryIO, Generic, Protocol, TypeVar
 
+from space_smoke.runtime import InvariantViolation
+
 
 @dataclass(frozen=True)
 class KindColdCreateConfig:
@@ -2346,6 +2348,10 @@ class NodeCliOutcome:
 
 class AmbiguousFirecrackerProbe(RuntimeError):
     """The probe established neither a unique VM nor confirmed absence."""
+
+
+class DuplicateFirecrackerPids(InvariantViolation):
+    """A successful probe found more than one VM for the same sandbox."""
 
 
 class DrainPreviewRefused(RuntimeError):

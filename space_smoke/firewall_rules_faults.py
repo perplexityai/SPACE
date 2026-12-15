@@ -21,7 +21,7 @@ from datetime import datetime
 from functools import partial
 from typing import Any, Protocol
 
-from space_smoke.capabilities import AmbiguousFirecrackerProbe, HeldProcesses, NodeServiceContainer
+from space_smoke.capabilities import AmbiguousFirecrackerProbe, DuplicateFirecrackerPids, HeldProcesses, NodeServiceContainer
 from space_smoke.execution_environment import Judge
 from space_smoke.firewall_rules import (
     ALLOWED_PORT,
@@ -487,7 +487,7 @@ class FirewallRulesFaults:
     def _confirm_same_guests(self, node: str, before: Mapping[str, int | None]) -> None:
         try:
             after = {sandbox: self._control.firecracker_pid(node, sandbox) for sandbox in before}
-        except AmbiguousFirecrackerProbe as error:
+        except (AmbiguousFirecrackerProbe, DuplicateFirecrackerPids) as error:
             raise InconclusiveSmoke(f"cannot rule out a new guest launch: {error}") from error
         if after != before:
             raise InconclusiveSmoke(f"a guest's Firecracker changed meanwhile ({before} -> {after}); its launch could have applied it")

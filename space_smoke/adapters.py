@@ -49,6 +49,7 @@ from space_smoke.capabilities import (
     PodNetwork,
     FirewallRulesReadback,
     AmbiguousFirecrackerProbe,
+    DuplicateFirecrackerPids,
     HeldProcesses,
     NodeServiceContainer,
     TcpProbe,
@@ -5554,11 +5555,15 @@ class KindHarness:
     def firecracker_pid(self, node_name: str, sandbox_id: str) -> int | None:
         uuid_text = str(uuid.UUID(sandbox_id.removeprefix("sbx_")))
         result = self._docker_exec(node_name, "pgrep", "-f", f"^/firecracker --id {uuid_text}( |$)")
-        pids = result.stdout.split()
+        pids = result.stdout.splitlines()
         if result.returncode == 1 and not pids:
             return None
-        if result.returncode or len(pids) != 1 or not pids[0].isdecimal():
+        if result.returncode or not pids or any(not re.fullmatch(r"[1-9][0-9]*", pid) for pid in pids):
             raise AmbiguousFirecrackerProbe(f"ambiguous Firecracker probe for {uuid_text}: {result.detail()}")
+        if len(set(pids)) > 1:
+            raise DuplicateFirecrackerPids(f"multiple Firecracker PIDs for {uuid_text} on {node_name}: {pids}")
+        if len(pids) != 1:
+            raise AmbiguousFirecrackerProbe(f"repeated Firecracker PID for {uuid_text}: {pids}")
         return int(pids[0])
 
     def firewall_rules_recorded_generation(self, node_name: str) -> int | None:

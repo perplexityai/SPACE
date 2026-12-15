@@ -166,6 +166,18 @@ fn retirement_survives_dispatch_loss_completion_and_old_receipt_pruning() {
     create(None).expect_err("a legacy activation cannot prove its generation");
     create(Some(generation)).expect_err("the retired generation cannot allocate");
     assert!(get_sandbox(&db, &id).unwrap().is_none());
+    // Both numbers clear the floor, but together they name no single successor.
+    let conflict = db.execute(
+        "INSERT INTO sandbox_cleanup_episodes (
+             sandbox_id, cleanup_id, completion, keep_filesystem, phase,
+             activation_state, created_at, execution_generation, recovery_execution_generation
+         ) VALUES (?1, ?2, 'mark_suspended', TRUE, 'armed', 'restoring', 0, 2, 3)",
+        params![id, SandboxCleanupEpisodeId::new().to_string()],
+    );
+    assert_eq!(
+        conflict.unwrap_err().to_string(),
+        "execution retired on this node"
+    );
     for (state, kind) in [
         (SandboxState::Created, ActivationKind::ColdStart),
         (SandboxState::Suspended, ActivationKind::Restore),
