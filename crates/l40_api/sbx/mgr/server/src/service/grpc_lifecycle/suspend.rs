@@ -146,7 +146,7 @@ pub(super) fn emit_suspend_failed_event(
 }
 
 impl SandboxManagerService {
-    /// Both automated writers re-read the resident under the wake and artifact
+    /// Automated writers re-read the resident under the wake and artifact
     /// locks. A publication ahead of either can roll back to the same state
     /// with a new pin. An explicit Suspend remains a separate recovery choice.
     pub(in crate::service) fn automatic_suspend_hold(

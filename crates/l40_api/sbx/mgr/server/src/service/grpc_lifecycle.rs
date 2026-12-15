@@ -426,7 +426,8 @@ impl TeardownSuspendBackup<'_> {
 /// plane refuses the capture of a runtime it has superseded (an orphaned
 /// restore pod's VM idling into auto-suspend, say). A legitimate idle suspend
 /// runs while its execution is still the newest. A refusal can roll a live
-/// VM back to paused. Only the idle caller disarms its own failed stage.
+/// VM back to paused. Idle suspend backs off instead of disarming its
+/// failed stage when a retained pin guards the next attempt.
 /// Runtimes outside Kubernetes have no execution to fence and register
 /// unfenced.
 fn node_local_registration_generation(

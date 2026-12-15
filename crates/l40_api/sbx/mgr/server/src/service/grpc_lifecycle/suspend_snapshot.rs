@@ -1317,7 +1317,7 @@ impl SandboxManagerService {
 
     /// Only the generation the original node-local registration actually
     /// carries. A Direct route generation isn't a Kubernetes execution.
-    pub(super) fn node_local_capture_generation(
+    pub(in crate::service) fn node_local_capture_generation(
         &self,
         row: &crate::db::SandboxRow,
     ) -> Option<pplx_space_sandbox_model::ExecutionGeneration> {

@@ -166,7 +166,7 @@ async fn node_local_suspend_retains_the_published_capture_on_live_rollback(
             refused
                 .metadata()
                 .contains_key(super::super::AUTO_LIFECYCLE_SUSPEND_BACKUP_FENCE_FAILED_METADATA),
-            "a refusal must disarm auto-lifecycle: {refused:?}"
+            "the idle scheduler needs the backup-fence classification: {refused:?}"
         );
         let job =
             crate::db::read::local_artifact_upload(&service.db.lock().unwrap(), local_artifact_id)

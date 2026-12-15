@@ -1040,6 +1040,29 @@ impl SandboxManagerService {
         // suspending row does.
         let result: Result<(), Status> = match (status.state.unowned(), status.artifact) {
             (Some(SandboxState::Started | SandboxState::Paused), _) => {
+                if self.drain_retain_paused_capture {
+                    let row = self.lookup_sandbox(&sandbox_id_string)?;
+                    if let Some(hold) = self.automatic_suspend_hold(&row)? {
+                        // A refusal of the resident's earlier capture isn't
+                        // a teardown refusal. Never offer it to release.
+                        let owner = || {
+                            self.ensure_teardown_suspend_owner(
+                                &sandbox_id_string,
+                                execution_generation,
+                            )
+                        };
+                        if !self
+                            .resolve_retained_capture(&row, hold, owner)
+                            .await
+                            .map_err(|error| {
+                                Status::new(error.code(), error.message().to_owned())
+                            })?
+                        {
+                            return Err(Status::unavailable("resident capture backup pending"));
+                        }
+                        owner()?;
+                    }
+                }
                 let context = SuspendRequestContext::for_teardown(
                     sandbox_id_string.clone(),
                     execution_generation,

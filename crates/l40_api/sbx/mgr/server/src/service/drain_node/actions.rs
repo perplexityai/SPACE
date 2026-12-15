@@ -8,11 +8,10 @@ use std::time::Instant;
 
 use super::planner::*;
 use crate::proto::EnqueueArtifactBackupRequest;
-use crate::service::grpc_lifecycle::{BackupCaller, CaptureHold, SuspendRequestContext};
+use crate::service::grpc_lifecycle::{BackupCaller, SuspendRequestContext};
 use crate::service::write_gate::DrainCompatible;
 use crate::service::*;
 use pplx_space_events::SandboxEventTrigger;
-use pplx_space_snapshot_model::ArtifactKind;
 
 /// How many sandboxes the drain's suspends and publications may hold on the
 /// node at once, from each one's start until the upload it leaves pending
@@ -501,30 +500,18 @@ impl SandboxManagerService {
         let Some(hold) = self.automatic_suspend_hold(&row)? else {
             return Ok(());
         };
-        match hold {
-            CaptureHold::UnknownOwner => return Err(Status::failed_precondition(hold.reason())),
-            // Only a generation-fence verdict can reopen this registration.
-            CaptureHold::Superseded => {}
-            CaptureHold::Unconfirmed => {
-                let pin = crate::sandbox_eviction::PinnedArtifact {
-                    artifact_id: artifact,
-                    artifact_kind: ArtifactKind::Full,
-                    backup_marker: false,
-                };
-                if crate::sandbox_eviction::prove_pinned_backup(self, id, &pin)
-                    .await
-                    .map_err(|_| Status::unavailable("exact suspend backup readiness unknown"))?
-                {
-                    return Ok(());
-                }
-            }
-        }
-        if self.activation_seal.status().sealed_generation != Some(generation) {
+        let gave_up = self.failed_upload(expected)?;
+        let current = || self.activation_seal.status().sealed_generation == Some(generation);
+        let resolved = self
+            .resolve_retained_capture(&row, hold, || {
+                current()
+                    .then_some(())
+                    .ok_or_else(|| Status::aborted("drain cancelled"))
+            })
+            .await;
+        if !current() || resolved? {
             return Ok(());
         }
-        let gave_up = self.failed_upload(expected)?;
-        self.retry_recorded_suspend_backup(&row, artifact, hold)
-            .await?;
         gave_up.map_or(Ok(()), |error| Err(upload_gave_up(error)))
     }
 
