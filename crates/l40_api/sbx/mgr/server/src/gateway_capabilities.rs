@@ -368,6 +368,24 @@ impl ReplaceOutcome {
     }
 }
 
+/// A claim from [`GatewayCapabilityCache::claim_replacement`], ended when
+/// the replacement work that owns it is dropped: after it finishes, and also
+/// when it panics or is dropped without running, so a later check can claim
+/// again.
+struct ReplacementClaim {
+    cache: &'static GatewayCapabilityCache,
+    sandbox_id: String,
+    generation: u64,
+    replaced: bool,
+}
+
+impl Drop for ReplacementClaim {
+    fn drop(&mut self) {
+        self.cache
+            .finish_replacement(&self.sandbox_id, self.generation, self.replaced);
+    }
+}
+
 /// Replace a sandbox's gateway at most once per installed binary, and at
 /// most [`MAX_CONCURRENT_REPLACEMENTS`] at a time: without a free slot it
 /// doesn't wait, it reports [`ReplaceOutcome::NotNow`]. `spawn` runs the
@@ -400,22 +418,27 @@ where
             return ReplaceOutcome::Declined;
         }
     };
-    let owned_id = sandbox_id.to_owned();
+    let mut claim = ReplacementClaim {
+        cache,
+        sandbox_id: sandbox_id.to_owned(),
+        generation,
+        replaced: false,
+    };
     let work: ReplacementWork = Box::pin(async move {
         let _slot = slot;
         let outcome = replace.await;
         if let Err(error) = &outcome {
             tracing::warn!(
-                sandbox_id = %owned_id,
+                sandbox_id = %claim.sandbox_id,
                 %error,
                 "net-gateway replacement for egress forward rules failed"
             );
         }
-        cache.finish_replacement(&owned_id, generation, outcome.is_ok());
+        claim.replaced = outcome.is_ok();
+        drop(claim);
         outcome.ok()
     });
     let Some(task) = spawn(work) else {
-        cache.finish_replacement(sandbox_id, generation, false);
         return ReplaceOutcome::NotNow;
     };
     match task.await {

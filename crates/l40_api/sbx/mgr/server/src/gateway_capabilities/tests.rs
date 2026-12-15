@@ -621,6 +621,35 @@ async fn a_replacement_the_drain_declines_gives_its_claim_back() {
     );
 }
 
+/// A replacement that panics gives its claim back, so a later check may
+/// still replace that sandbox's gateway.
+#[tokio::test]
+async fn a_replacement_that_panics_gives_its_claim_back() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program = script(&dir, "exit 0");
+    let cache: &'static GatewayCapabilityCache = Box::leak(Box::default());
+    assert!(
+        cache
+            .refresh(&program, |_| async {
+                Some(names(&["egress_forward_rules"]))
+            })
+            .await
+    );
+    let replaced = replace_once(
+        cache,
+        &program,
+        "sandbox-a",
+        async { panic!("the replacement panics") },
+        |work| Some(tokio::spawn(work)),
+    )
+    .await;
+    assert_eq!(replaced, ReplaceOutcome::NotNow);
+    assert!(
+        cache.claim_replacement(&program, "sandbox-a").await.is_ok(),
+        "a later check may still replace it"
+    );
+}
+
 #[tokio::test]
 async fn rollback_invalidates_admission_and_replacement_before_the_next_probe() {
     let dir = tempfile::tempdir().unwrap();
@@ -677,6 +706,9 @@ async fn a_sandbox_already_replaced_for_this_binary_is_declined() {
     );
 }
 
+/// At most [`MAX_CONCURRENT_REPLACEMENTS`] replacements run at once. A
+/// replacement without a free slot returns `NotNow` at once, while the others
+/// still hold every slot, rather than waiting for one.
 #[tokio::test]
 async fn automatic_replacements_run_a_few_at_a_time() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -693,21 +725,22 @@ async fn automatic_replacements_run_a_few_at_a_time() {
     let running: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
     let release: &'static tokio::sync::Semaphore =
         Box::leak(Box::new(tokio::sync::Semaphore::new(0)));
-    let callers: Vec<_> = (0..MAX_CONCURRENT_REPLACEMENTS as u32 + 2)
-        .map(|pid| {
-            let sandbox_id: &'static str = Box::leak(format!("sandbox-{pid}").into_boxed_str());
-            tokio::spawn(replace_once(
-                cache,
-                program,
-                sandbox_id,
-                async move {
-                    running.fetch_add(1, Ordering::SeqCst);
-                    release.acquire().await.expect("open").forget();
-                    Ok(pid)
-                },
-                |work| Some(tokio::spawn(work)),
-            ))
-        })
+    let replace = |pid: u32| {
+        let sandbox_id: &'static str = Box::leak(format!("sandbox-{pid}").into_boxed_str());
+        replace_once(
+            cache,
+            program,
+            sandbox_id,
+            async move {
+                running.fetch_add(1, Ordering::SeqCst);
+                release.acquire().await.expect("open").forget();
+                Ok(pid)
+            },
+            |work| Some(tokio::spawn(work)),
+        )
+    };
+    let active: Vec<_> = (0..MAX_CONCURRENT_REPLACEMENTS as u32)
+        .map(|pid| tokio::spawn(replace(pid)))
         .collect();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while running.load(Ordering::SeqCst) < MAX_CONCURRENT_REPLACEMENTS {
@@ -715,27 +748,23 @@ async fn automatic_replacements_run_a_few_at_a_time() {
         }
     })
     .await
-    .expect("the first replacements start");
+    .expect("the first replacements take every slot");
 
-    release.add_permits(callers.len());
-    let mut outcomes = Vec::new();
-    for caller in callers {
-        outcomes.push(caller.await.expect("caller"));
+    for pid in [100, 101] {
+        let overflow = tokio::time::timeout(std::time::Duration::from_secs(5), replace(pid))
+            .await
+            .expect("a replacement without a free slot doesn't wait for one");
+        assert_eq!(overflow, ReplaceOutcome::NotNow);
     }
-    let replaced = outcomes
-        .iter()
-        .filter(|outcome| matches!(outcome, ReplaceOutcome::Replaced(_)))
-        .count();
-    assert_eq!(replaced, MAX_CONCURRENT_REPLACEMENTS, "{outcomes:?}");
     assert_eq!(running.load(Ordering::SeqCst), MAX_CONCURRENT_REPLACEMENTS);
-    assert_eq!(
-        outcomes.len() - replaced,
-        outcomes
-            .iter()
-            .filter(|outcome| **outcome == ReplaceOutcome::NotNow)
-            .count(),
-        "a replacement without a free slot is retried later, not queued"
-    );
+
+    release.add_permits(active.len());
+    for (pid, caller) in active.into_iter().enumerate() {
+        assert_eq!(
+            caller.await.expect("caller"),
+            ReplaceOutcome::Replaced(pid as u32)
+        );
+    }
 }
 
 #[tokio::test]
