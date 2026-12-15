@@ -200,6 +200,7 @@ py_library(
         "scenarios/native_v2_drain_preview_changes_nothing.py",
         "scenarios/native_v2_drain_refused_at_the_cap.py",
         "scenarios/native_v2_drain_refuses_stopped_sandboxes.py",
+        "scenarios/native_v2_drain_releases_a_retired_execution.py",
         "scenarios/native_v2_drain_releases_a_superseded_capture.py",
         "scenarios/native_v2_drain_replaced_while_shutting_down.py",
         "scenarios/native_v2_drain_retains_a_refused_capture.py",
