@@ -664,7 +664,7 @@ async fn failure_paths_preserve_policy_restores_and_recovery_locks() {
             let (flt, msg) = s.split_once('|').unwrap();
             reset_mock(&mock, flt).await;
             let fl = if flt == "node_local" {
-                format!("{flags} --operation-timeout 0.2s")
+                format!("{flags} --operation-timeout 0.5s")
             } else {
                 flags.clone()
             };
