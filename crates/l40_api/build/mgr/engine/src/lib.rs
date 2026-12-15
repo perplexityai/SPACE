@@ -1378,9 +1378,19 @@ impl TemplateBuilder {
         else {
             return Err(BuildError::message("scratch recipe origin is required"));
         };
-        let guest_bin_dir = scratch_guest_bin_dir()?;
-        let spaced_version = guest_binary_version(&guest_bin_dir).await?;
+        let prebuilt_seed = prebuilt_seed_config_from_env()?;
         let workspace_cargo_toml = scratch_workspace_cargo_toml();
+        let (guest_bin_dir, spaced_version) = if prebuilt_seed.is_some() {
+            let env_version = std::env::var("SPACE_SEED_SPACED_VERSION")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            (None, env_version)
+        } else {
+            let dir = scratch_guest_bin_dir()?;
+            let version = guest_binary_version(&dir).await?;
+            (Some(dir), Some(version))
+        };
         let cache_dir = format!(
             "{}/builds/seed-cache",
             pplx_space_host_layout::paths::FIRECRACKER_CACHE_DIR
@@ -1388,10 +1398,17 @@ impl TemplateBuilder {
 
         println!("=== Building template '{template_id}' from recipe '{recipe_label}' ===");
         println!("  From:  scratch");
-        println!(
-            "  Source: {} {} ({})",
-            source.release, source.version, SCRATCH_SOURCE_TYPE_UBUNTU_MINIMAL_CLOUD_SQUASHFS
-        );
+        if let Some(prebuilt) = &prebuilt_seed {
+            println!(
+                "  Source: prebuilt seed rootfs (sha256:{})",
+                prebuilt.sha256
+            );
+        } else {
+            println!(
+                "  Source: {} {} ({})",
+                source.release, source.version, SCRATCH_SOURCE_TYPE_UBUNTU_MINIMAL_CLOUD_SQUASHFS
+            );
+        }
 
         let mut cmd = tokio::process::Command::new(&helper_path);
         cmd.arg("--id").arg(template_id);
@@ -1404,9 +1421,17 @@ impl TemplateBuilder {
         cmd.env("SPACE_SEED_UBUNTU_RELEASE", &source.release);
         cmd.env("SPACE_SEED_UBUNTU_VERSION", &source.version);
         cmd.env("SPACE_SEED_UBUNTU_DATE", &source.date);
-        cmd.env("SPACE_SEED_SPACED_VERSION", &spaced_version);
-        cmd.env("SPACE_SEED_GUEST_BIN_DIR", &guest_bin_dir);
+        if let Some(version) = &spaced_version {
+            cmd.env("SPACE_SEED_SPACED_VERSION", version);
+        }
+        if let Some(dir) = &guest_bin_dir {
+            cmd.env("SPACE_SEED_GUEST_BIN_DIR", dir);
+        }
         cmd.env("SPACE_SEED_ROOTFS_BUILDER_SCRIPT", &rootfs_builder_path);
+        if let Some(prebuilt) = &prebuilt_seed {
+            cmd.env(PREBUILT_SEED_ROOTFS_ENV, &prebuilt.rootfs_path);
+            cmd.env(PREBUILT_SEED_ROOTFS_SHA256_ENV, &prebuilt.sha256);
+        }
         let execution_binding = BuildExecutionBinding::for_scratch(
             self.environment,
             guest_kernel.as_ref(),
@@ -1705,6 +1730,53 @@ pub async fn prune_replaced_template_builds(template_id: &str, keep_hash: &str) 
 
     if pruned > 0 {
         println!("  Pruned old local builds: {pruned}");
+    }
+}
+
+const PREBUILT_SEED_ROOTFS_ENV: &str = "SPACE_SEED_PREBUILT_ROOTFS";
+const PREBUILT_SEED_ROOTFS_SHA256_ENV: &str = "SPACE_SEED_PREBUILT_ROOTFS_SHA256";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrebuiltSeedConfig {
+    rootfs_path: PathBuf,
+    sha256: String,
+}
+
+fn prebuilt_seed_config_from_env() -> Result<Option<PrebuiltSeedConfig>, BuildError> {
+    parse_prebuilt_seed_config_with(|name| std::env::var(name).ok())
+}
+
+fn parse_prebuilt_seed_config_with<F>(lookup: F) -> Result<Option<PrebuiltSeedConfig>, BuildError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw_path = lookup(PREBUILT_SEED_ROOTFS_ENV)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let raw_sha256 = lookup(PREBUILT_SEED_ROOTFS_SHA256_ENV)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    match (raw_path, raw_sha256) {
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => Err(BuildError::message(format!(
+            "{PREBUILT_SEED_ROOTFS_ENV} and {PREBUILT_SEED_ROOTFS_SHA256_ENV} must both be set"
+        ))),
+        (Some(path), Some(digest)) => {
+            let trimmed = digest
+                .strip_prefix("sha256:")
+                .or_else(|| digest.strip_prefix("SHA256:"))
+                .unwrap_or(&digest);
+            if trimmed.len() != 64 || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(BuildError::message(format!(
+                    "{PREBUILT_SEED_ROOTFS_SHA256_ENV} must be a 64-character hex sha256 digest (optional 'sha256:' prefix)"
+                )));
+            }
+            Ok(Some(PrebuiltSeedConfig {
+                rootfs_path: PathBuf::from(path),
+                sha256: trimmed.to_ascii_lowercase(),
+            }))
+        }
     }
 }
 
