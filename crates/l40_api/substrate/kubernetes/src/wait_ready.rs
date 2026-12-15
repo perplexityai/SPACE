@@ -1699,23 +1699,23 @@ impl KubernetesSubstrate {
             })?;
 
         let pod_uid = execution.pod_uid.as_ref().map(PodUid::as_str);
-        let cached_published = self
-            .lookup_sandbox_pod(&execution.pod_name)
-            .filter(|pod| pod_uid.is_none_or(|uid| pod.uid() == Some(uid)))
-            .and_then(|pod| assigned_pod_ip(&pod).ok().flatten());
+        let cached_pod_without_ip =
+            self.lookup_sandbox_pod(&execution.pod_name)
+                .is_some_and(|pod| {
+                    pod_uid.is_some_and(|uid| pod.uid() == Some(uid))
+                        && assigned_pod_ip(&pod).ok().flatten().is_none()
+                });
         let initial_candidate = execution
             .pod_ip
             .as_deref()
             .and_then(|ip| PodIp::parse(ip).ok())
             .map(|ip| {
-                let source = if cached_published != Some(ip)
-                    && pod_uid.is_some()
-                    && execution.state == ActiveExecutionState::Running
-                {
-                    PodIpSource::NodeReported
-                } else {
-                    PodIpSource::Published
-                };
+                let source =
+                    if cached_pod_without_ip && execution.state == ActiveExecutionState::Running {
+                        PodIpSource::NodeReported
+                    } else {
+                        PodIpSource::Published
+                    };
                 (ip, source)
             });
         // Register only when unpopulated so a retained seal cannot preempt a valid IP probe.
