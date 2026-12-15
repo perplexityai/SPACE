@@ -2069,3 +2069,57 @@ async fn a_rule_bearing_template_needs_both_managers_to_accept() {
         "template:held-template-c"
     ));
 }
+
+/// An inheriting sandbox waits while its template's policy is held, since
+/// inheriting would swap its override for the older default the node still
+/// has. A sandbox's own forward rules are held only when Sandbox Manager
+/// doesn't accept them, and a rule-free policy asks nothing.
+#[tokio::test]
+async fn a_sandbox_inheriting_a_held_template_is_held() {
+    use network_policy::{ForwardRuleReaders, sandbox_hold};
+    use pplx_space_net_common::proto::{EgressForwardRuleV1, NetworkPolicyV1};
+    let rules = NetworkPolicyV1 {
+        egress_forward_rules: vec![EgressForwardRuleV1::default()],
+        ..Default::default()
+    };
+    let asked = std::sync::Mutex::new(0);
+    let mut refusing = ForwardRuleReaders::new(|_| {
+        *asked.lock().unwrap() += 1;
+        std::future::ready(false)
+    });
+    assert!(
+        sandbox_hold(None, true, true, &mut refusing)
+            .await
+            .is_some(),
+        "inherits a held template"
+    );
+    assert_eq!(
+        sandbox_hold(None, true, false, &mut refusing).await,
+        None,
+        "inherits a template that isn't held"
+    );
+    assert_eq!(
+        sandbox_hold(
+            Some(&NetworkPolicyV1::default()),
+            false,
+            true,
+            &mut refusing
+        )
+        .await,
+        None,
+        "a rule-free override doesn't wait for its template"
+    );
+    assert_eq!(*asked.lock().unwrap(), 0, "nothing needed asking");
+    assert!(
+        sandbox_hold(Some(&rules), false, false, &mut refusing)
+            .await
+            .is_some(),
+        "forward rules Sandbox Manager doesn't accept"
+    );
+    let mut accepting = ForwardRuleReaders::new(|_| std::future::ready(true));
+    assert_eq!(
+        sandbox_hold(Some(&rules), false, false, &mut accepting).await,
+        None,
+        "forward rules Sandbox Manager accepts"
+    );
+}

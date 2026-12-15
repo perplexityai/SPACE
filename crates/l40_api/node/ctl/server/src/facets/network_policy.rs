@@ -241,6 +241,34 @@ pub(super) async fn manager_accepts_forward_rules(manager: Manager) -> bool {
     .unwrap_or(false)
 }
 
+/// Why a sandbox item is held rather than sent, if it is. An inheriting
+/// sandbox waits while its template's policy is held (`template_held`):
+/// inheriting would swap its override for the older template default this
+/// node still has. Otherwise it is judged by what is sent, its own forward
+/// rules, held only when Sandbox Manager doesn't accept them. A policy
+/// Sandbox Manager accepts but can't enforce is still sent, so it can answer
+/// UNSUPPORTED and keep the gateway's traffic closed.
+pub(super) async fn sandbox_hold<P, Fut>(
+    policy: Option<&ProtoNetworkPolicyV1>,
+    inherit_template: bool,
+    template_held: bool,
+    readers: &mut ForwardRuleReaders<P>,
+) -> Option<&'static str>
+where
+    P: FnMut(Manager) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    if inherit_template && template_held {
+        return Some("its template's network policy is held");
+    }
+    if policy.is_some_and(|policy| !policy.egress_forward_rules.is_empty())
+        && !readers.accepts(Manager::Sandbox).await
+    {
+        return Some("sandbox-manager doesn't accept forward rules");
+    }
+    None
+}
+
 /// Network-policy items held back because a Manager can't accept their egress
 /// forward rules, or answered UNSUPPORTED for them.
 #[derive(Default)]
@@ -271,7 +299,7 @@ impl HeldForwardRules {
 
 static HELD_FORWARD_RULES: LazyLock<Mutex<HeldForwardRules>> = LazyLock::new(Mutex::default);
 
-#[cfg(test)]
+/// Whether `item` is held now, as of this pass or an earlier one.
 pub(super) fn forward_rules_held(item: &str) -> bool {
     HELD_FORWARD_RULES
         .lock()
@@ -384,22 +412,15 @@ where
         } else {
             sandbox.policy
         };
-        // Judged by what is sent: an inheriting sandbox gets no policy here,
-        // and its template's rules are checked with the template. A policy
-        // Sandbox Manager accepts but can't enforce is still sent, so it can
-        // answer UNSUPPORTED and keep the gateway's traffic closed.
-        if policy
-            .as_ref()
-            .is_some_and(|policy| !policy.egress_forward_rules.is_empty())
-            && !readers.accepts(Manager::Sandbox).await
+        // Templates are applied before sandboxes, so a full pass sees this
+        // pass's held templates; a sandbox-only pass sees those an earlier
+        // pass held.
+        let template_held =
+            inherit_template && forward_rules_held(&format!("template:{}", sandbox.template));
+        if let Some(reason) =
+            sandbox_hold(policy.as_ref(), inherit_template, template_held, readers).await
         {
-            note_forward_rules(
-                &item,
-                true,
-                node_id,
-                sandbox.generation,
-                "sandbox-manager doesn't accept forward rules",
-            );
+            note_forward_rules(&item, true, node_id, sandbox.generation, reason);
             continue;
         }
         match apply_sandbox_policy(
