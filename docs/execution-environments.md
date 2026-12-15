@@ -3341,6 +3341,24 @@ never grants deletion authority.
 
 ### Template cache recovery
 
+Before Create, template-manager claims the temporary base-snapshot sandbox
+and journals its ID, template and digest in SQLite. Each GC pass, including
+the first and those with eviction disabled, reads the journal before listing
+sandboxes. For recorded captures, recovery issues nonblocking Delete only
+when no capture holds the claim, the canonical ID, template and digest match,
+the owner is `tmplmgr@local` and the sandbox is not a pool member. It skips
+unknown status, cleanup-owned rows and
+`Creating`, `Checkpointing` or `Deleting` rows. Each List page and recovery
+Delete has a five-second timeout. A definite pre-insert refusal or confirmed
+Delete retires the record. Otherwise a matching Create reply or a listing
+in any state makes absence on a later complete scan conclusive once the
+claim is released. A Create error also makes absence conclusive unless it
+is a client transport failure, `Cancelled`, `DeadlineExceeded`, `Unknown` or
+`Aborted`. Unobserved records stay pending because a delayed Create can
+still insert the row.
+The [legacy opt-in](configuration.md) covers only qualifying unrecorded
+`Created` rows.
+
 A template-manager build directory `{name}/{content_hash}` without a catalog row
 isn't served: a pull doesn't adopt or write into it, and fails retryably
 instead. A pull reads the release's binding before it picks a directory, so

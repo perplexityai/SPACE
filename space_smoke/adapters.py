@@ -12343,13 +12343,30 @@ for proc in /proc/[0-9]*; do
 done
 [[ ${#pids[@]} == 1 ]]
 pid=${pids[0]}
-space-tmplmgr base-snapshot --template "$name" --state true >&2 &
+# Queue behind the current holder before starting the capture. The shell
+# keeps the same open file description after the waiter acquires the lock.
+exec 9</space/run/template-manager/service.mutex
+flock -x -w 210 9 &
+waiter=$!
+release() {
+    if [[ -n "$waiter" ]]; then
+        kill "$waiter" 2>/dev/null || true
+        wait "$waiter" || true
+    fi
+    exec 9<&-
+    if [[ -n "${client:-}" ]]; then
+        kill "$client" 2>/dev/null || true
+        wait "$client" || true
+    fi
+}
+trap release EXIT
+space-tmplmgr base-snapshot --template "$name" --state true 9<&- >&2 &
 client=$!
-trap 'kill "$client" 2>/dev/null || true; wait "$client" || true' EXIT
 capture_label() {
-    space-sbxmgr list | awk -F '┆' -v name="$name" '
+    space-sbxmgr list | awk -F '┆' -v name="$name" -v survived="${1:-}" '
         {gsub(/[[:space:]]/, ""); sub(/^│/, "", $1); sub(/│$/, "", $NF)}
-        $6 == name && $NF == "tmplmgr@local" && $3 ~ /^(created|starting|started|paused)$/ {print $1}'
+        $6 == name && $NF == "tmplmgr@local" &&
+            (survived != "" || $3 ~ /^(created|starting|started|paused)$/) {print $1}'
 }
 until (( SECONDS > 180 )); do
     short=$(capture_label)
@@ -12358,9 +12375,14 @@ until (( SECONDS > 180 )); do
         [[ ${#matches[@]} == 1 && -d ${matches[0]} ]]
         [[ $(cat "/proc/$pid/comm") == space-tmplmgr-s ]]
         kill -KILL "$pid"
+        wait "$waiter"
+        waiter=
         wait "$client" || true
+        client=
+        # A start may finish or fail while the original process exits.
+        [[ $(capture_label survived) == "$short" ]]
+        release
         trap - EXIT
-        [[ $(capture_label) == "$short" ]]
         printf '%s\n' "${matches[0]##*/}"
         exit 0
     fi

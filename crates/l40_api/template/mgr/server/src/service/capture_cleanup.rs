@@ -3,8 +3,8 @@ use super::*;
 use futures_util::{StreamExt, stream};
 use pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER;
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sbx_mgr_client::{lazy_dedicated, list_all_sandboxes};
-use pplx_space_template_mgr_store::snapshots as journal;
+use pplx_space_sbx_mgr_client::{ListSelection, lazy_dedicated, list_sandboxes_by_page};
+use pplx_space_template_mgr_store::capture_sandboxes as journal;
 use sbx_proto::{DeleteRequest, SandboxLifecycleState as State, SandboxListElement};
 use std::time::Duration;
 
@@ -30,7 +30,7 @@ impl TemplateManagerService {
     pub(super) async fn begin_capture(
         &self,
         request: &sbx_proto::CreateRequest,
-    ) -> Result<InFlightGuard, Status> {
+    ) -> Result<(InFlightGuard, String), Status> {
         let id = request
             .sandbox_id
             .clone()
@@ -56,49 +56,59 @@ impl TemplateManagerService {
             set: self.active_captures.clone(),
             key: id.clone(),
         };
-        self.capture_db(move |db| journal::record_capture(db, &id, &template, &hash))
+        let template = self
+            .capture_db(move |db| {
+                journal::record_capture(db, &id, &template, &hash)?;
+                Ok(template)
+            })
             .await?;
-        Ok(claim)
+        Ok((claim, template))
     }
 
-    pub(super) async fn observe_capture(&self, id: &str) {
-        let id = id.to_owned();
+    pub(super) async fn observe_capture(&self, sandbox_id: &str, template: &str) {
+        let id = sandbox_id.to_owned();
         if let Err(error) = self
             .capture_db(move |db| journal::observe_capture(db, &id))
             .await
         {
-            tracing::warn!(%error, "could not mark capture sandbox as observed");
+            tracing::warn!(%sandbox_id, %template, %error, "could not mark capture sandbox as observed");
         }
     }
 
-    pub(super) async fn forget_capture(&self, id: &str) {
-        let id = id.to_owned();
+    pub(super) async fn forget_capture(&self, sandbox_id: &str, template: &str) {
+        let id = sandbox_id.to_owned();
         if let Err(error) = self
             .capture_db(move |db| journal::forget_capture(db, &id))
             .await
         {
-            tracing::warn!(%error, "could not retire capture cleanup record");
+            tracing::warn!(%sandbox_id, %template, %error, "could not retire capture cleanup record");
         }
     }
 
     pub(super) async fn recover_capture_sandboxes(&self) {
+        let client = lazy_dedicated();
         let result = self
             .reconcile_captures(
-                async { list_all_sandboxes(&mut lazy_dedicated()).await },
+                |request| {
+                    let mut client = client.clone();
+                    async move { client.list(request).await }
+                },
                 |request| async move { lazy_dedicated().delete(request).await },
             )
             .await;
         if let Err(error) = result {
-            tracing::warn!(%error, "capture cleanup deferred until the next recovery pass");
+            let pending = self.capture_db(journal::pending_captures).await;
+            tracing::warn!(%error, ?pending, "capture cleanup deferred until the next recovery pass");
         }
     }
 
-    pub(super) async fn reconcile_captures<F>(
+    pub(super) async fn reconcile_captures<L, F>(
         &self,
-        list: impl Future<Output = Result<Vec<SandboxListElement>, Status>>,
+        mut list: impl FnMut(sbx_proto::ListRequest) -> L,
         delete: impl Fn(DeleteRequest) -> F,
     ) -> Result<(), Status>
     where
+        L: Future<Output = Result<Response<sbx_proto::ListResponse>, Status>>,
         F: Future<Output = Result<Response<sbx_proto::DeleteResponse>, Status>>,
     {
         // Read the journal first. A scan begun before Create must never
@@ -107,58 +117,84 @@ impl TemplateManagerService {
         if pending.is_empty() && !self.recover_legacy_captures {
             return Ok(());
         }
-        let rows = tokio::time::timeout(RECOVERY_RPC_TIMEOUT, list)
-            .await
-            .map_err(|_| Status::deadline_exceeded("capture inventory timed out"))??;
+        let rows = list_sandboxes_by_page(ListSelection::All, |request| {
+            let page = list(request);
+            async move {
+                tokio::time::timeout(RECOVERY_RPC_TIMEOUT, page)
+                    .await
+                    .map_err(|_| Status::deadline_exceeded("capture inventory page timed out"))?
+            }
+        })
+        .await?;
         let mut records: HashMap<_, _> = pending
             .into_iter()
             .map(|record| (record.sandbox_id.clone(), record))
             .collect();
         let mut targets = Vec::new();
+        let mut seen = Vec::new();
         {
             let active = self
                 .active_captures
                 .lock()
                 .map_err(|_| Status::internal("capture set poisoned"))?;
-            records.retain(|id, _| !active.contains(id));
             for row in rows {
                 let record = records.remove(&row.sandbox_id);
                 if !active.contains(&row.sandbox_id)
                     && eligible(&row, record.as_ref(), self.recover_legacy_captures)
                 {
-                    targets.push((row, record));
+                    targets.push((row, record.is_some()));
+                }
+                // Even a row still being created or owned by cleanup proves
+                // the insert committed. Its primary key excludes a second insert.
+                if let Some(record) = record.filter(|r| !r.observed) {
+                    seen.push(record);
                 }
             }
+            records.retain(|id, record| !record.observed || !active.contains(id));
+        }
+        for record in seen {
+            self.observe_capture(&record.sandbox_id, &record.template)
+                .await;
         }
         // A missing row before the first positive observation can still be
         // in Create's template lookup. Neither time nor repeated misses fence it.
-        for record in records.into_values().filter(|record| record.observed) {
-            self.forget_capture(&record.sandbox_id).await;
+        let mut unobserved = Vec::new();
+        for record in records.into_values() {
+            if record.observed {
+                self.forget_capture(&record.sandbox_id, &record.template)
+                    .await;
+            } else {
+                unobserved.push(record);
+            }
+        }
+        if !unobserved.is_empty() {
+            tracing::warn!(
+                ?unobserved,
+                "capture records still awaiting a confirmed Create outcome or inventory observation"
+            );
         }
         // Never replay Stop: Delete may already have been admitted. A single
         // nonblocking Delete transfers durable ownership to sandbox-manager.
         stream::iter(targets)
-            .for_each_concurrent(4, |(row, record)| {
+            .for_each_concurrent(4, |(row, recorded)| {
                 let delete = &delete;
                 async move {
                     let id = row.sandbox_id;
-                    if record.as_ref().is_some_and(|r| !r.observed) {
-                        self.observe_capture(&id).await;
-                    }
+                    let Some(template) = row.template else { return };
                     let request = DeleteRequest {
                         sandbox_id: id.clone(),
-                        template_filter: row.template,
+                        template_filter: Some(template.clone()),
                         blocking: false,
                         discard_retained_filesystem_reason: None,
                     };
                     match tokio::time::timeout(RECOVERY_RPC_TIMEOUT, delete(request)).await {
                         Ok(Ok(_)) => {
-                            if record.is_some() {
-                                self.forget_capture(&id).await;
+                            if recorded {
+                                self.forget_capture(&id, &template).await;
                             }
                         }
-                        Ok(Err(error)) => tracing::warn!(%error, "capture cleanup not confirmed"),
-                        Err(_) => tracing::warn!("capture cleanup timed out"),
+                        Ok(Err(error)) => tracing::warn!(sandbox_id = %id, %template, %error, "capture cleanup not confirmed"),
+                        Err(_) => tracing::warn!(sandbox_id = %id, %template, "capture cleanup timed out"),
                     }
                 }
             })
@@ -197,8 +233,9 @@ fn eligible(
                 State::Creating | State::Checkpointing | State::Deleting
             );
     }
-    // The reserved owner can only be created by template-manager. Both
-    // donor creation paths set pool_template; adoption also changes owner.
+    // Legacy inference is limited to unrecorded Created rows without cleanup.
+    // For another state, verify one inactive, non-pool capture and get the node
+    // owner's approval before `space-sbxmgr delete <id> --template <name>`.
     legacy
         && state == State::Created
         && row.cleanup.is_none()

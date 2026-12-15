@@ -17,7 +17,8 @@
 //! [`template_local_state`] reads and deletes a template's rows across
 //! tables, and [`eviction`] holds the cache eviction's pin check, its
 //! `ready → deleting` swap, the reaper's resolutions of a build left
-//! `deleting` and startup recovery's reset of one. [`snapshots`],
+//! `deleting` and startup recovery's reset of one. [`capture_sandboxes`]
+//! journals temporary sandboxes until cleanup is confirmed. [`snapshots`],
 //! [`pools`] and [`template_settings`] hold the statements for those tables.
 //! [`database`] migrates and opens the database, which template-manager does
 //! once at startup.
@@ -51,6 +52,7 @@
 #![forbid(unsafe_code)]
 
 pub mod builds;
+pub mod capture_sandboxes;
 mod codec;
 pub mod database;
 pub mod eviction;

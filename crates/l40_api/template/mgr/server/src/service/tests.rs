@@ -2138,7 +2138,7 @@ async fn temporary_sandbox_cleanup_preserves_capture_result(
                     ..Default::default()
                 }))
             },
-            async |sandbox_id| {
+            async |sandbox_id, _| {
                 assert_eq!(sandbox_id, id);
                 if interrupted {
                     Err(Status::internal("capture interrupted").into())
@@ -2179,9 +2179,11 @@ async fn temporary_sandbox_cleanup_preserves_capture_result(
         "unexpected sandbox presence after capture"
     );
     assert_eq!(
-        pplx_space_template_mgr_store::snapshots::pending_captures(&service.db.lock().unwrap())
-            .unwrap()
-            .len(),
+        pplx_space_template_mgr_store::capture_sandboxes::pending_captures(
+            &service.db.lock().unwrap()
+        )
+        .unwrap()
+        .len(),
         usize::from(row_remains)
     );
     assert_eq!(

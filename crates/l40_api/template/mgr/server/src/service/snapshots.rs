@@ -7,6 +7,7 @@ use std::time::Duration;
 
 pub(super) struct BuildBaseSnapshotArgs<'a> {
     pub(super) sandbox_id: &'a str,
+    pub(super) checkpoint_sent: &'a mut bool,
     pub(super) template_name: &'a str,
     pub(super) content_hash: &'a str,
     pub(super) partition: crate::db::TemplateCachePartition,
@@ -28,6 +29,24 @@ pub(super) enum CaptureError {
     Failed(#[from] Status),
     #[error("create template base snapshot: {0}")]
     CheckpointUnconfirmed(#[source] Status),
+}
+
+impl CaptureError {
+    pub(super) fn checkpoint(error: Status) -> Self {
+        if unconfirmed(&error) {
+            Self::CheckpointUnconfirmed(error)
+        } else {
+            Self::Failed(error)
+        }
+    }
+}
+
+fn unconfirmed(error: &Status) -> bool {
+    pplx_space_common_grpc::is_client_transport_failure(error)
+        || matches!(
+            error.code(),
+            tonic::Code::Cancelled | tonic::Code::DeadlineExceeded | tonic::Code::Unknown
+        )
 }
 
 fn base_snapshot_start_request(
@@ -210,6 +229,7 @@ impl TemplateManagerService {
     ) -> Result<BuiltBaseSnapshot, CaptureError> {
         let BuildBaseSnapshotArgs {
             sandbox_id,
+            checkpoint_sent,
             template_name,
             content_hash,
             partition,
@@ -251,6 +271,7 @@ impl TemplateManagerService {
             .map_err(|e| Status::internal(format!("sbx pause: {e}")))?;
 
         // 4. Ask sbx-manager to authorize and create the template base snapshot.
+        *checkpoint_sent = true;
         let snapshot_resp = sbx_client
             .create_template_base_snapshot(
                 pplx_space_sbx_mgr_client::proto::CreateTemplateBaseSnapshotRequest {
@@ -261,7 +282,7 @@ impl TemplateManagerService {
                 },
             )
             .await
-            .map_err(CaptureError::CheckpointUnconfirmed)?;
+            .map_err(CaptureError::checkpoint)?;
         let snapshot_resp = snapshot_resp.into_inner();
         let snap_hash = snapshot_resp.snapshot_hash;
         let snapshot_memory_mib = if snapshot_resp.memory_mib == 0 {
@@ -633,11 +654,12 @@ impl TemplateManagerService {
             ),
             ready_timeout,
             async |request| creator.create(request).await,
-            async |sandbox_id| {
+            async |sandbox_id, checkpoint_sent| {
                 self.do_build_base_snapshot(
                     &mut sbx_client,
                     BuildBaseSnapshotArgs {
                         sandbox_id,
+                        checkpoint_sent,
                         template_name,
                         content_hash,
                         partition,
@@ -663,7 +685,7 @@ impl TemplateManagerService {
         create: impl AsyncFnOnce(
             sbx_proto::CreateRequest,
         ) -> Result<Response<sbx_proto::CreateResponse>, Status>,
-        build: impl AsyncFnOnce(&str) -> Result<BuiltBaseSnapshot, CaptureError>,
+        build: impl AsyncFnOnce(&str, &mut bool) -> Result<BuiltBaseSnapshot, CaptureError>,
         mut stop: impl FnMut(sbx_proto::StopRequest) -> Stop,
         mut delete: impl FnMut(sbx_proto::DeleteRequest) -> Delete,
     ) -> Result<BuiltBaseSnapshot, Status>
@@ -671,7 +693,7 @@ impl TemplateManagerService {
         Stop: Future<Output = Result<Response<sbx_proto::StopResponse>, Status>>,
         Delete: Future<Output = Result<Response<sbx_proto::DeleteResponse>, Status>>,
     {
-        let claim = self.begin_capture(&request).await?;
+        let (claim, template) = self.begin_capture(&request).await?;
         let sandbox_id = &claim.key;
         let create_resp = match create(request).await {
             Ok(response) => response,
@@ -686,33 +708,52 @@ impl TemplateManagerService {
                         | tonic::Code::FailedPrecondition
                         | tonic::Code::NotFound
                         | tonic::Code::Unimplemented
-                ) {
-                    self.forget_capture(sandbox_id).await;
+                ) || pplx_space_sbx_mgr_client::is_restart_retry_on_successor(&error)
+                {
+                    self.forget_capture(sandbox_id, &template).await;
+                } else if !unconfirmed(&error) && error.code() != tonic::Code::Aborted {
+                    // Create inserts inline. Once the handler has returned,
+                    // no detached task can insert this ID after a missing List.
+                    self.observe_capture(sandbox_id, &template).await;
                 }
                 return Err(Status::internal(format!("sbx create: {error}")));
             }
         };
-        if create_resp.into_inner().sandbox_id != *sandbox_id {
+        let returned_id = create_resp.into_inner().sandbox_id;
+        if returned_id != *sandbox_id {
+            tracing::warn!(%sandbox_id, %returned_id, %template, "Create returned a different capture sandbox");
             return Err(Status::internal("unexpected capture sandbox identity"));
         }
-        self.observe_capture(sandbox_id).await;
+        self.observe_capture(sandbox_id, &template).await;
 
         let build_timeout = Duration::from_secs(
             u64::from(ready_timeout).saturating_add(BASE_SNAPSHOT_BUILD_TIMEOUT_GRACE_SECS),
         );
-        // A checkpoint may still be writing into the sandbox's staging
-        // directory. Recovery checks its lifecycle before requesting Delete.
-        let result = match tokio::time::timeout(build_timeout, build(sandbox_id)).await {
+        // Never race a possibly live checkpoint. Older sandbox-managers
+        // leave a cancelled checkpoint in Checkpointing until they restart.
+        let mut checkpoint_sent = false;
+        let result = match tokio::time::timeout(
+            build_timeout,
+            build(sandbox_id, &mut checkpoint_sent),
+        )
+        .await
+        {
             Ok(Ok(built)) => Ok(built),
             Ok(Err(CaptureError::Failed(error))) => Err(error),
             Ok(Err(error @ CaptureError::CheckpointUnconfirmed(_))) => {
+                tracing::warn!(%sandbox_id, %template, %error, "checkpoint unconfirmed; deferring capture cleanup");
                 return Err(Status::internal(error.to_string()));
             }
             Err(_) => {
-                return Err(Status::deadline_exceeded(format!(
+                let error = Status::deadline_exceeded(format!(
                     "template base snapshot build timed out after {}s",
                     build_timeout.as_secs()
-                )));
+                ));
+                if checkpoint_sent {
+                    tracing::warn!(%sandbox_id, %template, %error, "build timed out after checkpoint dispatch; deferring capture cleanup");
+                    return Err(error);
+                }
+                Err(error)
             }
         };
 
@@ -729,7 +770,7 @@ impl TemplateManagerService {
         .await
         {
             tracing::warn!(
-                %error,
+                %sandbox_id, %template, %error,
                 "could not confirm that the temporary base snapshot sandbox stopped; attempting delete"
             );
         }
@@ -745,11 +786,11 @@ impl TemplateManagerService {
         .await
         {
             tracing::warn!(
-                %error,
+                %sandbox_id, %template, %error,
                 "temporary base snapshot sandbox cleanup deferred to recovery"
             );
         } else {
-            self.forget_capture(sandbox_id).await;
+            self.forget_capture(sandbox_id, &template).await;
         }
 
         result

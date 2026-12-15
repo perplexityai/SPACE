@@ -953,7 +953,7 @@ pub(crate) fn grant_every_claim() -> ClaimDigestFn {
     Arc::new(|_, _| Some(Box::new(())))
 }
 
-/// Test stand-in for the rowless-dir check: does nothing.
+/// Test stand-in that skips capture recovery and the rowless-directory check.
 #[cfg(test)]
 pub(crate) fn noop_reconcile_rowless() -> ReconcileRowlessFn {
     Arc::new(|| Box::pin(async {}))
@@ -972,10 +972,9 @@ pub(crate) fn empty_warm_pool_fetch() -> FetchWarmPoolFn {
 /// Env vars are read once at daemon startup via [`GcConfig::from_env`]. The
 /// loop is enabled with a [`GcConfig::DEFAULT_BUDGET_BYTES`] cache budget;
 /// `SPACE_TEMPLATE_CACHE_BUDGET_BYTES` overrides the budget, and an explicit
-/// `0` disables eviction (the loop then evicts nothing and only checks build
-/// dirs without a row on each tick), as does a value that is not a byte
-/// count (with a warning). The loop only reclaims once the node
-/// is over budget and never within the grace period.
+/// `0` or an invalid byte count disables eviction. Each tick still recovers
+/// capture sandboxes and checks build directories without a row. Eviction
+/// runs only over budget and never within the grace period.
 #[derive(Clone, Debug)]
 pub struct GcConfig {
     pub enabled: bool,
@@ -1314,7 +1313,7 @@ pub struct GcHooks {
     pub disk_size_for: DiskSizeFn,
     pub delete_disk_for: DeleteDiskFn,
     pub reaper_probe: ReaperDiskProbeFn,
-    /// Recovers capture sandboxes and checks a bounded number of build dirs that
+    /// Retries capture sandbox cleanup, then checks a bounded number of build dirs that
     /// have no row, so a dir a reaper, a failed cleanup or a transient read
     /// left behind doesn't block pulls of its build until the next restart.
     pub reconcile_rowless: ReconcileRowlessFn,
@@ -1322,7 +1321,8 @@ pub struct GcHooks {
     pub claim_digest: ClaimDigestFn,
 }
 
-/// Runs recovery independently of cache eviction once per GC tick.
+/// Runs capture recovery and rowless-directory checks once per GC tick,
+/// independently of cache eviction.
 pub type ReconcileRowlessFn =
     Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 

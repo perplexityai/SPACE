@@ -372,6 +372,20 @@ to revert `20261031050126`, and check that `_sqlx_migrations`' `max(version)`
 no longer prints it. 'Template cache partition migration' and
 `docs/execution-environments.md` say when this applies to a partition rollback.
 
+## Template capture journal rollback
+
+An image rollback leaves `template_capture_sandboxes` applied. An explicit
+downgrade refuses to drop a nonempty journal. Let template-manager recover
+pending captures. For an `observed = 0` record, a missing sandbox alone does
+not rule out a late Create. Only after sandbox-manager has restarted since
+the record was written and finished startup recovery, and a successful
+`space-sbxmgr list` still omits that ID, may you consider manual removal.
+Confirm the exact ID, template and digest identify a `tmplmgr@local`
+base-snapshot capture, not a pool member, that no active capture uses it,
+and that the node owner approved removing that specific record. With
+template-manager stopped, remove only that record. Neither age nor a missing
+control-plane row is evidence. If any check is inconclusive, wait for recovery.
+
 ## Template cache partition migration
 
 Template-manager's `20261026220935_template_cache_partitions` was withdrawn
