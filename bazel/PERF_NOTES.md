@@ -99,9 +99,10 @@ tarball linearly once per `fileExistenceTest` entry:
   73 files). Once `pipelined_compilation=True` is enabled, the refactoring
   complexity does not justify the marginal critical-path gain.
 - **`exclusive-if-local` vs. `exclusive`.** Prefer `exclusive-if-local` over
-  `exclusive`: it preserves local test serialization and future-proofs for
-  Bazel 9.4.0+ (`bazelbuild/bazel#29758`), while [`.bazelversion`](../.bazelversion)
-  `9.2.0` still serializes these tests on RBE today.
+  `exclusive`: it preserves local test serialization but allows parallel
+  execution on RBE with the [pinned Bazel](../.bazelversion) 9.4.0rc1
+  ([bazelbuild/bazel#32921](https://github.com/bazelbuild/bazel/pull/32921)).
+  Bazel 9.2.0 serialized these tests even on RBE.
 - **GitHub Actions `--repo_contents_cache` key & cache hygiene.** Keying
   `bazel-repo-contents-cache` by `${{ github.job }}` (see
   [`.github/actions/setup-buildbuddy/action.yml`](../.github/actions/setup-buildbuddy/action.yml))
@@ -136,8 +137,8 @@ tarball linearly once per `fileExistenceTest` entry:
   adds the same `repo_metadata(reproducible = True)` return to `v0.11.2`'s
   `apt/private/deb_filemap.bzl`, dropping `rules_distroless++apt+*` cache
   misses to 0.
-- **Why `--experimental_remote_repo_contents_cache` is NOT enabled on Bazel 9.2.0.**
-  Evaluated and deferred until Bazel 9.3.2+: Bazel 9.2.0 has a known gRPC
+- **Why `--experimental_remote_repo_contents_cache` was deferred on Bazel 9.2.0.**
+  The original evaluation found a gRPC
   ByteStream timeout hang (`bazelbuild/bazel#30780`, fixed in 9.3.2),
   incompatibility with `bazel-diff` external-repo hashing
   (`Tinder/bazel-diff#506` / `bazelbuild/bazel#31244`), and a path-containment
