@@ -42,8 +42,8 @@ flowchart LR
   tenants table and no registry. API keys carry no tenant, and the actor on
   operations and audit records is the API key ID.
 - Child rows (forks, restores, snapshots, archives, releases) take the tenant
-  from their parent row. `tenant_id` never changes after insert, except once
-  off the nil UUID.
+  from their parent row. Writers set `tenant_id` at insert and never update
+  it; the database does not enforce this.
 - Dedicated capacity is a `node_groups` row with that `tenant_id`. BYOK on/off,
   the snapshot base URI and custom quotas are an optional `tenant_settings`
   row keyed by tenant ID; no row means defaults.
@@ -81,8 +81,7 @@ The BYOK key tables move last, after storage vending, and after a dry run of
 every DEK unwrap and every stored credential's `Decrypt` through `tenant_id`
 comes back clean. The RFC lists the four gates on the switch.
 
-Phase 1 is [#3028](https://github.com/perplexityai/SPACE/pull/3028) (the column
-and its update trigger) and [#3189](https://github.com/perplexityai/SPACE/pull/3189)
+Phase 1 is [#3028](https://github.com/perplexityai/SPACE/pull/3028) (the column) and [#3189](https://github.com/perplexityai/SPACE/pull/3189)
 (the `pplx-space-tenant` types, the `require_tenant` layer and the sandbox
 writers). It writes the native-create payload tenant only behind
 `SPACE_NATIVE_CREATE_TENANT_ID_ENABLED`, which is turned on once every

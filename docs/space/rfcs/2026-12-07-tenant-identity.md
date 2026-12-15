@@ -183,9 +183,9 @@ two generic rows cannot share a name. The 15 composite `(x, org_id)` foreign
 keys get `(x, tenant_id)` counterparts before the old ones are dropped, so a
 child cannot point at another tenant's parent.
 
-Write `tenant_id` at insert. A trigger refuses later changes except one move
-off the nil UUID, so Unset rows can be settled once their caller sends the
-header. Children (forks, restores, snapshots, archives, releases) copy the
+Write `tenant_id` at insert. The database does not enforce it after that;
+writers never update it, and Unset or NULL rows can be settled by a backfill.
+Children (forks, restores, snapshots, archives, releases) copy the
 parent's tenant, never the request's; count and log a request whose tenant
 differs from the parent's. Snapshots and archives record the storage URI they
 were written under, so a tenant's storage setting can change without breaking
@@ -253,9 +253,8 @@ instead: on every request that also asserts a federated owner, the
 `space.api.tenant_owner_agreement` counter records whether the tenant equals
 the owner's `upstream_org_id` as a UUID (`match`, `mismatch`,
 `owner_not_uuid`, `tenant_only`, `owner_only`, `neither`), and a mismatch is
-logged with both values. `tenant_id` is fixed once set, so a wrong value
-written now cannot be repaired later; the counter finds it while nothing
-reads the column, and the tenant-against-organization gate below requires
+logged with both values. The counter finds wrong values while nothing reads
+the column, and the tenant-against-organization gate below requires
 `mismatch` and `owner_not_uuid` at zero.
 
 Rows that predate the column (NULL) take the value the credential manager
@@ -332,7 +331,5 @@ until everything it depends on has moved.
 - Do Computer users with no organization stay Unset, or get a
   per-user tenant (for example a v5 UUID over the user ID) so SPACE can count
   them apart?
-- Does the trigger keep its one move off the nil UUID, or is `tenant_id`
-  fixed at insert?
 - Are per-user isolation inside a tenant and the key as a tenant boundary
   needed later? Both can be added on top of this design.
