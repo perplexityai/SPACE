@@ -570,7 +570,6 @@ impl UpgradeStateStore {
         write_state_file_atomic(&self.path, file_name, &bytes, lock)
     }
 
-    #[allow(dead_code)] // Consumed by the `runtime upgrade retire-warm-pools` command handler.
     pub(super) fn update_for_target(
         &self,
         target: EnvironmentReference,
