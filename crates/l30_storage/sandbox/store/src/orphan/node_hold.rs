@@ -42,6 +42,7 @@ pub struct NodeHeldK8sCandidateRow {
     pub pod_uid: Option<String>,
     pub execution_generation: Option<i64>,
     pub active_exec_state: Option<String>,
+    pub active_exec_updated_at_micros: Option<i64>,
     pub active_exec_stale: Option<bool>,
     pub latest_is_forgotten: bool,
 }
@@ -73,6 +74,7 @@ pub async fn list_k8s_candidates_after(
                 NULLIF(BTRIM(e.pod_uid), '') AS pod_uid,
                 COALESCE(e.generation, latest.generation) AS execution_generation,
                 e.state AS active_exec_state,
+                (EXTRACT(EPOCH FROM e.updated_at) * 1000000)::BIGINT AS active_exec_updated_at_micros,
                 (e.updated_at <= NOW() - ($4 * INTERVAL '1 second')) AS active_exec_stale,
                 COALESCE(latest.is_forgotten, FALSE) AS latest_is_forgotten
            FROM sandboxes s
@@ -117,6 +119,8 @@ pub struct CurrentK8sNodeHeldState {
     pub pod_name: Option<String>,
     pub pod_namespace: Option<String>,
     pub pod_uid: Option<String>,
+    pub active_exec_state: Option<String>,
+    pub active_exec_updated_at_micros: Option<i64>,
 }
 
 /// Re-reads `sandbox_id` when it is still Kubernetes-managed and observed by
@@ -136,7 +140,10 @@ pub async fn current_k8s_state(
                         AS restore_lease_live,
                     e.pod_name,
                     e.pod_namespace,
-                    NULLIF(BTRIM(e.pod_uid), '') AS pod_uid
+                    NULLIF(BTRIM(e.pod_uid), '') AS pod_uid,
+                    e.state AS active_exec_state,
+                    (EXTRACT(EPOCH FROM e.updated_at) * 1000000)::BIGINT
+                        AS active_exec_updated_at_micros
                FROM sandboxes s
                LEFT JOIN sandbox_k8s_executions e
                  ON e.sandbox_id = s.id
@@ -440,7 +447,7 @@ where
     {
         return Ok(None);
     }
-    Ok(match guard {
+    let resolution = match guard {
         NodeHeldOrphanGuard::ActiveExecution {
             pod_name,
             pod_uid,
@@ -485,7 +492,18 @@ where
             .fetch_optional(tx.into_sqlx())
             .await?
         }
-    })
+    };
+    // Retire the warm-pool receipt with the execution, as `WarmPoolStore`
+    // requires, so a caller that stops before
+    // `finish_node_held_settlement` can't leave it outliving the execution.
+    if resolution.is_some() {
+        pplx_space_cluster_pool::WarmPoolStore::delete_claimed_slots_for_retired_executions(
+            tx,
+            &[sandbox_id],
+        )
+        .await?;
+    }
+    Ok(resolution)
 }
 
 /// Move a node-held execution-less row whose hold cap expired without a
@@ -681,7 +699,7 @@ where
     {
         return Ok(None);
     }
-    Ok(match guard {
+    let resolution = match guard {
         NodeHeldOrphanGuard::ActiveExecution {
             pod_name,
             pod_uid,
@@ -720,5 +738,16 @@ where
             .fetch_optional(tx.into_sqlx())
             .await?
         }
-    })
+    };
+    // Retire the warm-pool receipt with the execution, as `WarmPoolStore`
+    // requires, so a caller that stops before
+    // `finish_node_held_settlement` can't leave it outliving the execution.
+    if resolution.is_some() {
+        pplx_space_cluster_pool::WarmPoolStore::delete_claimed_slots_for_retired_executions(
+            tx,
+            &[sandbox_id],
+        )
+        .await?;
+    }
+    Ok(resolution)
 }

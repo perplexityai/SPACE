@@ -182,7 +182,7 @@ pub(super) fn terminal_cleanup_phase_after_uncached_check(
     }
 }
 
-pub(super) fn succeeded_pod_publication_grace_remaining(
+pub(crate) fn succeeded_pod_publication_grace_remaining(
     pod: &SandboxPodView,
     now: jiff::Timestamp,
 ) -> Option<Duration> {

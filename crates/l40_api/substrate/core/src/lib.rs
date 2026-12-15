@@ -65,6 +65,7 @@ pub use runtime_rpc::{RuntimeCall, RuntimeRpcError};
 mod execution_fence;
 mod local_artifact;
 pub mod node_api_client;
+mod node_hold;
 mod pool_claims;
 mod recovery_charge;
 pub mod runtime_upgrade;
@@ -75,6 +76,7 @@ mod unscheduled_backlog;
 pub use execution_fence::*;
 pub use local_artifact::*;
 pub use node_api_client::*;
+pub use node_hold::*;
 pub use pool_claims::*;
 pub use recovery_charge::*;
 pub use sandbox_state_probe::*;
@@ -1727,6 +1729,43 @@ pub trait SubstrateAdapter: Send + Sync {
         &self,
         role_filter: Option<&str>,
     ) -> Result<Option<Vec<NodeInventoryEntry>>, SubstrateError>;
+
+    /// List non-terminal sandboxes managed by this substrate that expect a
+    /// live execution, currently lack one in the substrate, and are still
+    /// reported by `holding_node_id` in `sandbox_observed_states`.
+    ///
+    /// Returns `Ok(None)` when the substrate's execution cache is not yet
+    /// warm enough to distinguish missing executions from cold startup.
+    async fn list_node_held_executionless_sandboxes(
+        &self,
+        live_lifecycles: &[&str],
+        pending_lifecycles: &[&str],
+        pending_stale_after: Duration,
+    ) -> Result<Option<Vec<NodeHeldExecutionlessSandbox>>, SubstrateError>;
+
+    /// Authoritatively re-check whether `candidate` still lacks a live
+    /// execution in the substrate before its hold cap settles the row.
+    async fn verify_node_held_execution_absent(
+        &self,
+        candidate: &NodeHeldExecutionlessSandbox,
+    ) -> Result<NodeHeldAbsenceVerdict, SubstrateError>;
+
+    /// Issue one bounded `PrepareTeardownSuspend(BeginOrJoin)` probe against
+    /// `candidate.holding_node_id`.
+    async fn prepare_node_held_teardown_suspend(
+        &self,
+        candidate: &NodeHeldExecutionlessSandbox,
+        rpc_timeout: Duration,
+    ) -> Result<NodeHeldTeardownSuspend, SubstrateError>;
+
+    /// Clean up substrate-specific execution sidecar state (terminal pod
+    /// objects, claimed pool slots, or Direct route identities) after a
+    /// node-held orphan row has been settled to `suspended` or `quarantined`.
+    async fn finish_node_held_settlement(
+        &self,
+        candidate: &NodeHeldExecutionlessSandbox,
+        terminated_pod_to_clean: Option<&TerminatedNodeHeldPod>,
+    ) -> Result<(), SubstrateError>;
 }
 
 pub async fn delete_observed_execution_via_node_api<A>(

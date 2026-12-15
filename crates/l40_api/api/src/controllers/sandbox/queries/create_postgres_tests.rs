@@ -1483,6 +1483,41 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
     ) -> Result<Option<Vec<NodeInventoryEntry>>, SubstrateError> {
         panic!("unused")
     }
+
+    async fn list_node_held_executionless_sandboxes(
+        &self,
+        _live_lifecycles: &[&str],
+        _pending_lifecycles: &[&str],
+        _pending_stale_after: Duration,
+    ) -> Result<
+        Option<Vec<crate::controllers::substrate::NodeHeldExecutionlessSandbox>>,
+        SubstrateError,
+    > {
+        panic!("unused")
+    }
+
+    async fn verify_node_held_execution_absent(
+        &self,
+        _candidate: &crate::controllers::substrate::NodeHeldExecutionlessSandbox,
+    ) -> Result<crate::controllers::substrate::NodeHeldAbsenceVerdict, SubstrateError> {
+        panic!("unused")
+    }
+
+    async fn prepare_node_held_teardown_suspend(
+        &self,
+        _candidate: &crate::controllers::substrate::NodeHeldExecutionlessSandbox,
+        _rpc_timeout: Duration,
+    ) -> Result<crate::controllers::substrate::NodeHeldTeardownSuspend, SubstrateError> {
+        panic!("unused")
+    }
+
+    async fn finish_node_held_settlement(
+        &self,
+        _candidate: &crate::controllers::substrate::NodeHeldExecutionlessSandbox,
+        _terminated_pod_to_clean: Option<&crate::controllers::substrate::TerminatedNodeHeldPod>,
+    ) -> Result<(), SubstrateError> {
+        panic!("unused")
+    }
 }
 
 /// The real Kubernetes substrate with only its node RPC faked: admitted-claim
@@ -1625,6 +1660,41 @@ impl SubstrateAdapter for NodeRpcStubbedKubernetes {
         &self,
         _role_filter: Option<&str>,
     ) -> Result<Option<Vec<NodeInventoryEntry>>, SubstrateError> {
+        panic!("unused")
+    }
+
+    async fn list_node_held_executionless_sandboxes(
+        &self,
+        _live_lifecycles: &[&str],
+        _pending_lifecycles: &[&str],
+        _pending_stale_after: Duration,
+    ) -> Result<
+        Option<Vec<crate::controllers::substrate::NodeHeldExecutionlessSandbox>>,
+        SubstrateError,
+    > {
+        panic!("unused")
+    }
+
+    async fn verify_node_held_execution_absent(
+        &self,
+        _candidate: &crate::controllers::substrate::NodeHeldExecutionlessSandbox,
+    ) -> Result<crate::controllers::substrate::NodeHeldAbsenceVerdict, SubstrateError> {
+        panic!("unused")
+    }
+
+    async fn prepare_node_held_teardown_suspend(
+        &self,
+        _candidate: &crate::controllers::substrate::NodeHeldExecutionlessSandbox,
+        _rpc_timeout: Duration,
+    ) -> Result<crate::controllers::substrate::NodeHeldTeardownSuspend, SubstrateError> {
+        panic!("unused")
+    }
+
+    async fn finish_node_held_settlement(
+        &self,
+        _candidate: &crate::controllers::substrate::NodeHeldExecutionlessSandbox,
+        _terminated_pod_to_clean: Option<&crate::controllers::substrate::TerminatedNodeHeldPod>,
+    ) -> Result<(), SubstrateError> {
         panic!("unused")
     }
 

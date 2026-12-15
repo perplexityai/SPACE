@@ -371,8 +371,8 @@ async fn test_support_provenance_reads_each_sandboxes_stored_generations() -> Te
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn delete_if_unplaced_on_node_requires_unplaced_sandbox_and_matching_node() -> TestDbResult<()>
-{
+async fn delete_if_unplaced_on_node_requires_unplaced_sandbox_matching_node_and_generations()
+-> TestDbResult<()> {
     let db = pg_test_db().await?;
     let pool = &db.pool;
     let sandbox_id = sandbox(pool).await?;
@@ -383,7 +383,10 @@ async fn delete_if_unplaced_on_node_requires_unplaced_sandbox_and_matching_node(
 
     // Losing case 1: wrong holding node leaves the route untouched.
     let mut tx = pool.begin().await?;
-    assert!(!route_identities::delete_if_unplaced_on_node(&mut *tx, sandbox_id, other_node).await?);
+    assert!(
+        !route_identities::delete_if_unplaced_on_node(&mut *tx, sandbox_id, other_node, 2, 3)
+            .await?
+    );
     tx.commit().await?;
     assert_eq!(
         route_identities::get(pool, sandbox_id).await?,
@@ -403,7 +406,8 @@ async fn delete_if_unplaced_on_node_requires_unplaced_sandbox_and_matching_node(
     .await?;
     let mut tx = pool.begin().await?;
     assert!(
-        !route_identities::delete_if_unplaced_on_node(&mut *tx, sandbox_id, holding_node).await?
+        !route_identities::delete_if_unplaced_on_node(&mut *tx, sandbox_id, holding_node, 2, 3)
+            .await?
     );
     tx.commit().await?;
     assert_eq!(
@@ -411,7 +415,8 @@ async fn delete_if_unplaced_on_node_requires_unplaced_sandbox_and_matching_node(
         Some(row(&stored))
     );
 
-    // Winning case: once unplaced (`active_node_id IS NULL`), the matching node's route clears.
+    // Winning case: once unplaced (`active_node_id IS NULL`), the matching
+    // node's route at the observed generations clears.
     sqlx::query(sql!(
         "UPDATE sandboxes
             SET active_node_id = NULL,
@@ -421,11 +426,77 @@ async fn delete_if_unplaced_on_node_requires_unplaced_sandbox_and_matching_node(
     .bind(sandbox_id.as_uuid())
     .execute(pool)
     .await?;
+
+    // Losing case 3: a newer same-node receipt (route generation 4, as a wake
+    // persists before adopting the running VM) survives a delete bound to the
+    // generations observed earlier, and so does a newer execution generation.
+    let newer_route = identity(sandbox_id, 4, holding_node, 3, 2);
+    assert!(store(pool, &newer_route).await?);
+    for (route_generation, execution_generation) in [(2, 3), (4, 2)] {
+        let mut tx = pool.begin().await?;
+        assert!(
+            !route_identities::delete_if_unplaced_on_node(
+                &mut *tx,
+                sandbox_id,
+                holding_node,
+                route_generation,
+                execution_generation,
+            )
+            .await?
+        );
+        tx.commit().await?;
+    }
+    assert_eq!(
+        route_identities::get(pool, sandbox_id).await?,
+        Some(row(&newer_route))
+    );
+
     let mut tx = pool.begin().await?;
     assert!(
-        route_identities::delete_if_unplaced_on_node(&mut *tx, sandbox_id, holding_node).await?
+        route_identities::delete_if_unplaced_on_node(&mut *tx, sandbox_id, holding_node, 4, 3)
+            .await?
     );
     tx.commit().await?;
     assert_eq!(route_identities::get(pool, sandbox_id).await?, None);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn retain_route_identity_generations_locks_the_route_before_the_provenance()
+-> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let sandbox_id = sandbox(pool).await?;
+    assert!(accept(pool, &identity(sandbox_id, 2, NodeId::new(), 3, 1)).await?);
+
+    // A receipt holds the route row and hasn't reached the provenance yet.
+    let mut receipt = pool.begin().await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_direct_route_identities SET route_generation = 4 WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .execute(&mut *receipt)
+    .await?;
+
+    let mut cleanup = pool.begin().await?;
+    sqlx::query(sql!("SET LOCAL lock_timeout = '200ms'"))
+        .execute(&mut *cleanup)
+        .await?;
+    let error = route_provenance::retain_route_identity_generations(&mut *cleanup, sandbox_id)
+        .await
+        .expect_err("the retain waits on the receipt's route row");
+    assert_eq!(error.sqlstate(), Some("55P03"), "unexpected error: {error}");
+    cleanup.rollback().await?;
+
+    // The retain never took the provenance row, so the receipt finishes.
+    route_provenance::retain_generations(
+        &mut *receipt,
+        sandbox_id,
+        RouteGeneration::new(4).expect("positive route generation"),
+        ExecutionGeneration::new(3).expect("positive execution generation"),
+    )
+    .await?;
+    receipt.commit().await?;
+    assert_eq!(provenance(pool, sandbox_id).await?, Some((4, 3)));
     Ok(())
 }

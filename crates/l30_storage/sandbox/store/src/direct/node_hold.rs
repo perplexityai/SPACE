@@ -28,6 +28,8 @@ pub struct NodeHeldDirectCandidateRow {
     pub holding_node_id: NodeId,
     pub active_node_id: Option<NodeId>,
     pub execution_generation: Option<i64>,
+    pub route_generation: Option<i64>,
+    pub route_execution_generation: Option<i64>,
 }
 
 /// Keyset page of Direct-managed rows without a live `node_direct` worker at
@@ -52,7 +54,9 @@ pub async fn list_candidates_after(
                 sos.node_id AS holding_node_id,
                 s.active_node_id,
                 GREATEST(route.execution_generation, prov.last_execution_generation)
-                    AS execution_generation
+                    AS execution_generation,
+                route.route_generation,
+                route.execution_generation AS route_execution_generation
            FROM sandboxes s
            JOIN sandbox_observed_states sos
              ON sos.sandbox_id = s.id

@@ -83,12 +83,24 @@ async fn upsert_generations(
 /// Raises the sandbox's provenance to the generations of its current route
 /// identity, the same way [`retain_generations`] does. Returns `false` when
 /// the sandbox has no route identity, and then writes nothing.
+///
+/// It locks the route identity row (`FOR UPDATE`) before it writes the
+/// provenance, the route-then-provenance order a receipt
+/// (`route_identities::accept_receipt` then [`retain_generations`]) takes, so
+/// a caller that deletes the route identity after it in the same transaction
+/// can't deadlock with a receipt.
 pub async fn retain_route_identity_generations(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<bool, DbError> {
     let retained = sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_provenance (
+        "WITH route AS (
+             SELECT sandbox_id, route_generation, execution_generation
+             FROM sandbox_direct_route_identities
+             WHERE sandbox_id = $1
+             FOR UPDATE
+         )
+         INSERT INTO sandbox_direct_route_provenance (
              sandbox_id,
              last_route_generation,
              last_execution_generation,
@@ -98,8 +110,7 @@ pub async fn retain_route_identity_generations(
                 route_generation,
                 execution_generation,
                 NOW()
-         FROM sandbox_direct_route_identities
-         WHERE sandbox_id = $1
+         FROM route
          ON CONFLICT (sandbox_id) DO UPDATE
          SET last_route_generation = GREATEST(
                  sandbox_direct_route_provenance.last_route_generation,

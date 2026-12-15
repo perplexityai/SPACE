@@ -28,6 +28,7 @@ use sqlx::PgPool;
 mod activating_client;
 mod idle_suspended;
 mod live_adoption;
+mod node_hold;
 mod restore_lease_completion;
 mod substrate_scope;
 

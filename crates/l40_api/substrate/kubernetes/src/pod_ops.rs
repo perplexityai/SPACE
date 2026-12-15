@@ -50,11 +50,10 @@ use delete::{K8S_THROTTLE_RETRY_ATTEMPTS, lingering_sandbox_pod_names};
 use ensure_pod::restore_placement_sample;
 #[cfg(test)]
 use ensure_pod::runtime_upgrade_stale_reason;
-pub(super) use read::{PodGetFailure, ReadinessFallback};
+pub(crate) use read::succeeded_pod_publication_grace_remaining;
 #[cfg(test)]
-use read::{
-    succeeded_pod_publication_grace_remaining, terminal_cleanup_phase_after_uncached_check,
-};
+use read::terminal_cleanup_phase_after_uncached_check;
+pub(super) use read::{PodGetFailure, ReadinessFallback};
 pub(super) use redrive::RedriveOutcome;
 #[cfg(test)]
 use redrive::{PreconditionReread, classify_precondition_reread};
