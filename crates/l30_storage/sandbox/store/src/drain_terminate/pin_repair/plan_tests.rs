@@ -34,19 +34,22 @@ const MAX_BLOCK_GROWTH: f64 = 7.0;
 
 // Record every nth generation, or none. Every backup is a distinct
 // artifact: a missing generation cannot be borrowed from another attempt.
+// Timestamps are distinct within each history, so the bulk inserts can
+// use random IDs instead of calling the UUIDv7 function for every row.
 async fn history(pool: &PgPool, owners: &[Uuid], count: i32, stride: Option<i32>) -> TestResult {
     let inserted = sqlx::query(sql!(
         "WITH backups AS (
              INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id,
                                     artifact_kind, artifact_origin, generation, org_id)
-             SELECT space_uuid_v7(), owner, 'full', 'ready',
-                    NOW() - INTERVAL '10 minutes' - ($2 - g) * INTERVAL '1 second', space_uuid_v7(),
+             SELECT gen_random_uuid(), owner, 'full', 'ready',
+                    NOW() - INTERVAL '10 minutes' - ($2 - g) * INTERVAL '1 second', gen_random_uuid(),
                     'full', 'suspend', CASE WHEN g % $4::int = 0 THEN g END, $3
                FROM unnest($1::uuid[]) owner CROSS JOIN generate_series(1, $2::int) g
              RETURNING id
          )
-         INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
-         SELECT id, 's3://test-bucket/history/' || id || '?region=us-east-1', $3 FROM backups"
+         INSERT INTO snapshot_storage_locations (id, snapshot_id, storage_connection_string, org_id)
+         SELECT gen_random_uuid(), id, 's3://test-bucket/history/' || id || '?region=us-east-1', $3
+           FROM backups"
     ))
     .bind(owners)
     .bind(count)
@@ -67,7 +70,7 @@ async fn unrelated_history(pool: &PgPool) -> TestResult {
     // A per-candidate scan of unrelated owners must not be cheap.
     let others: Vec<Uuid> = sqlx::query_scalar(sql!(
         "INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, network_policy_generation)
-         SELECT space_uuid_v7(), $1, $2, $3, 'suspended', 1 FROM generate_series(1, 500)
+         SELECT gen_random_uuid(), $1, $2, $3, 'suspended', 1 FROM generate_series(1, 500)
          RETURNING id"
     ))
     .bind(SEED_USER_ID)
@@ -83,13 +86,15 @@ async fn unrelated_history(pool: &PgPool) -> TestResult {
 async fn restore_and_locked_repair_scale_with_capture_history() -> TestResult {
     let db = pg_test_db_with_max_connections(6).await?;
     let pool = &db.pool;
-    let node = insert_node(pool).await?;
     let seed = async |stride| -> TestResult<_> {
+        // Each repair locks its node. Independent histories need not queue
+        // behind one another on the same row.
+        let node = insert_node(pool).await?;
         let small = insert_sandbox(pool, "suspended", Some(node), None).await?;
         let large = insert_sandbox(pool, "suspended", Some(node), None).await?;
         history(pool, &[small.as_uuid()], SMALL, stride).await?;
         history(pool, &[large.as_uuid()], SMALL * SCALE, stride).await?;
-        Ok([small, large])
+        Ok((node, [small, large]))
     };
     // Seed the unrelated owners alongside the measured histories. Analyze
     // only after all inserts finish so every plan sees the same population.
@@ -108,17 +113,16 @@ async fn restore_and_locked_repair_scale_with_capture_history() -> TestResult {
     .execute(pool)
     .await?;
     tokio::try_join!(
-        check_history(pool, node, known, Some(1)),
-        check_history(pool, node, missing, None),
-        check_history(pool, node, mixed, Some(2)),
+        check_history(pool, known, Some(1)),
+        check_history(pool, missing, None),
+        check_history(pool, mixed, Some(2)),
     )?;
     Ok(())
 }
 
 async fn check_history(
     pool: &PgPool,
-    node: NodeId,
-    ids: [SandboxId; 2],
+    (node, ids): (NodeId, [SandboxId; 2]),
     stride: Option<i32>,
 ) -> TestResult {
     let mut baseline = HashMap::new();
@@ -251,13 +255,19 @@ async fn explain(pool: &PgPool, mode: &str, probes: &str) -> TestResult<Vec<Plan
     }
 
     let batch = sql!(format!("SET LOCAL plan_cache_mode = {mode};\n{probes}"));
-    sqlx::raw_sql(sqlx::AssertSqlSafe(batch))
+    let fetched = sqlx::raw_sql(sqlx::AssertSqlSafe(batch))
         .fetch_all(pool)
-        .await?
-        .iter()
-        .map(|row| {
-            let Json([Explained { plan }]) = row.try_get(0)?;
-            Ok(plan)
-        })
-        .collect()
+        .await?;
+    // Decoding a batch of nested plans must not stall the other queries
+    // on the single-threaded test runtime.
+    tokio::task::spawn_blocking(move || {
+        fetched
+            .iter()
+            .map(|row| {
+                let Json([Explained { plan }]) = row.try_get(0)?;
+                Ok(plan)
+            })
+            .collect()
+    })
+    .await?
 }
