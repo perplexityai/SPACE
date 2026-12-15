@@ -132,6 +132,28 @@ class VerifySeedRootfsTest(unittest.TestCase):
                 self.assertEqual(st.get("uid"), want_uid, f"{path} uid mismatch: {st}")
                 self.assertEqual(st.get("gid"), want_gid, f"{path} gid mismatch: {st}")
 
+    def test_tmpfiles_matches_cloud_seed(self) -> None:
+        # The /etc override must replace Noble's boot-time /tmp purge.
+        proc = subprocess.run(
+            [self.debugfs, "-R", "cat /etc/tmpfiles.d/tmp.conf", self.rootfs],
+            env=_tool_env(),
+            check=True,
+            text=True,
+            capture_output=True,
+        )
+        rules = [
+            line.split()
+            for line in proc.stdout.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        self.assertEqual(
+            rules,
+            [
+                ["q", "/tmp", "1777", "root", "root", "10d"],
+                ["q", "/var/tmp", "1777", "root", "root", "30d"],
+            ],
+        )
+
     def test_dev_vsock_node(self) -> None:
         st = _stat_inode(self.debugfs, self.rootfs, "/dev/vsock")
         self.assertEqual(st.get("type"), "character")
