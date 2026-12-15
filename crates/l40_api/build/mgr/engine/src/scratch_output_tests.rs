@@ -221,24 +221,34 @@ fn parse_builder_transport_defaults_to_ssh_and_fails_closed() {
 }
 
 #[test]
-fn should_inject_mitm_ca_follows_transport_default_and_explicit_override() {
-    assert!(!should_inject_mitm_ca_with(BuilderTransport::Ssh, |_| None).unwrap());
-    assert!(should_inject_mitm_ca_with(BuilderTransport::Spaced, |_| None).unwrap());
-
+fn should_inject_mitm_ca_requires_explicit_opt_in() {
+    assert!(!should_inject_mitm_ca_with(|_| None).unwrap());
     assert!(
-        should_inject_mitm_ca_with(BuilderTransport::Ssh, |name| {
+        should_inject_mitm_ca_with(|name| {
             (name == BUILDER_INJECT_MITM_CA_ENV).then(|| "1".to_string())
         })
         .unwrap()
     );
     assert!(
-        !should_inject_mitm_ca_with(BuilderTransport::Spaced, |name| {
+        should_inject_mitm_ca_with(|name| {
+            (name == BUILDER_INJECT_MITM_CA_ENV).then(|| "true".to_string())
+        })
+        .unwrap()
+    );
+    assert!(
+        !should_inject_mitm_ca_with(|name| {
             (name == BUILDER_INJECT_MITM_CA_ENV).then(|| "false".to_string())
         })
         .unwrap()
     );
+    assert!(
+        !should_inject_mitm_ca_with(|name| {
+            (name == BUILDER_INJECT_MITM_CA_ENV).then(|| "0".to_string())
+        })
+        .unwrap()
+    );
 
-    let err = should_inject_mitm_ca_with(BuilderTransport::Spaced, |name| {
+    let err = should_inject_mitm_ca_with(|name| {
         (name == BUILDER_INJECT_MITM_CA_ENV).then(|| "maybe".to_string())
     })
     .unwrap_err();
@@ -274,6 +284,11 @@ AxjITV5FRE/Ix1GaCQ==
 ";
 
 fn resolve_mke2fs_bin() -> PathBuf {
+    if let Ok(rlocation) = std::env::var("SPACE_SEED_MKE2FS_RLOCATION")
+        && let Some(path) = resolve_bazel_runfile(&rlocation)
+    {
+        return path;
+    }
     for candidate in ["/usr/sbin/mke2fs", "/sbin/mke2fs"] {
         let path = Path::new(candidate);
         if path.is_file() {
@@ -560,5 +575,74 @@ fn stage_immutable_prebuilt_seed_fails_closed_on_sha256_mismatch() {
     assert!(
         !output_dir.join("metadata.json").exists(),
         "metadata.json must not be written after rootfs verification failure"
+    );
+}
+
+#[test]
+fn inspect_immutable_prebuilt_seed_accepts_empty_ca_bundle_and_rejects_debugfs_errors() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+
+    // 1. A valid ext4 image with an empty ca-certificates.crt file is accepted.
+    let root_dir = tempdir.path().join("ext4-empty-ca");
+    fs::create_dir_all(root_dir.join("etc/spaced")).expect("create etc/spaced");
+    fs::create_dir_all(root_dir.join("etc/ssl/certs")).expect("create etc/ssl/certs");
+    fs::write(root_dir.join("etc/spaced/version"), "0.12.3\n").expect("write version");
+    fs::write(root_dir.join("etc/ssl/certs/ca-certificates.crt"), "").expect("write empty ca");
+    let empty_ca_img = tempdir.path().join("empty-ca.ext4");
+    create_test_ext4_image(&root_dir, &empty_ca_img);
+    let version =
+        inspect_immutable_prebuilt_seed(&empty_ca_img, Some("0.12.3")).expect("empty CA valid");
+    assert_eq!(version, "0.12.3");
+
+    // 2. A corrupt (non-ext4) image fails inspection rather than treating optional paths as absent.
+    let corrupt_img = tempdir.path().join("corrupt.ext4");
+    fs::write(&corrupt_img, b"not an ext4 filesystem").expect("write corrupt image");
+    let err = inspect_immutable_prebuilt_seed(&corrupt_img, None).unwrap_err();
+    assert!(
+        err.to_string().contains("debugfs stat"),
+        "unexpected error: {err}"
+    );
+
+    // 3. A debugfs script that fails `cat` with empty stdout and stderr error (exit 0) fails closed.
+    let fake_debugfs = tempdir.path().join("fake-debugfs.sh");
+    fs::write(
+        &fake_debugfs,
+        r#"#!/bin/sh
+req="$2"
+printf 'debugfs 1.47.4 (1-Jan-2026)\n' >&2
+case "$req" in
+  'stat "/etc/spaced/version"')
+    printf 'Inode: 12   Type: regular\n'
+    ;;
+  'cat "/etc/spaced/version"')
+    printf '0.12.3\n'
+    ;;
+  'stat "/usr/local/share/ca-certificates"')
+    printf '/usr/local/share/ca-certificates: File not found by ext2_lookup\n' >&2
+    ;;
+  'stat "/etc/ssl/certs"')
+    printf 'Inode: 13   Type: directory\n'
+    ;;
+  'ls -p "/etc/ssl/certs"')
+    printf '/13/040755/0/0/.//\n/14/100644/0/0/ca-certificates.crt/123/\n'
+    ;;
+  'stat "/etc/ssl/certs/ca-certificates.crt"')
+    printf 'Inode: 14   Type: regular\n'
+    ;;
+  'cat "/etc/ssl/certs/ca-certificates.crt"')
+    printf 'cat: Input/output error while reading file\n' >&2
+    ;;
+esac
+exit 0
+"#,
+    )
+    .expect("write fake debugfs");
+    fs::set_permissions(&fake_debugfs, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let err = inspect_immutable_prebuilt_seed_with_debugfs(&fake_debugfs, &empty_ca_img, None)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Input/output error"),
+        "unexpected error: {err}"
     );
 }

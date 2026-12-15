@@ -21,7 +21,10 @@ pub(crate) const BUILDER_TRANSPORT_ENV: &str = "SPACE_BUILDER_TRANSPORT";
 const STDIN_CHUNK_SIZE: usize = 64 * 1024;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(90);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+const CLEANUP_CLOSE_STDIN_TIMEOUT: Duration = Duration::from_secs(2);
+const CLEANUP_KILL_TIMEOUT: Duration = Duration::from_secs(3);
+const EXIT_AFTER_CLOSE_NOT_FOUND_TIMEOUT: Duration = Duration::from_secs(10);
+const SEND_AFTER_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BuilderTransport {
@@ -193,6 +196,7 @@ impl SpacedSession {
         options.stdin = !input.is_empty();
         options.timeout = Some(EXCHANGE_TIMEOUT);
 
+        let mut started_process_id: Option<String> = None;
         let operation = async {
             let mut stream = client
                 .start_process_stream_with_options(options)
@@ -200,24 +204,17 @@ impl SpacedSession {
                 .map_err(|status| SshError::SpacedRpc(format!("process start failed: {status}")))?;
 
             let mut stdout_bytes = Vec::new();
-            let mut first_process_id = None;
-            if !input.is_empty() {
-                let first = stream
-                    .message()
-                    .await
-                    .map_err(|status| {
-                        SshError::SpacedRpc(format!("process stream failed: {status}"))
-                    })?
-                    .ok_or_else(|| {
-                        SshError::SpacedRpc(
-                            "guest process stream ended before process start".into(),
-                        )
-                    })?;
-                first_process_id = Some(first.process_id);
-                if let Some(result) = handle_exchange_event(first.event, &mut stdout_bytes, limit)?
-                {
-                    return result.map(|()| stdout_bytes);
-                }
+            let first = stream
+                .message()
+                .await
+                .map_err(|status| SshError::SpacedRpc(format!("process stream failed: {status}")))?
+                .ok_or_else(|| {
+                    SshError::SpacedRpc("guest process stream ended before process start".into())
+                })?;
+            let process_id = first.process_id;
+            started_process_id = Some(process_id.clone());
+            if let Some(result) = handle_exchange_event(first.event, &mut stdout_bytes, limit)? {
+                return result.map(|()| stdout_bytes);
             }
 
             let receive = async {
@@ -236,9 +233,10 @@ impl SpacedSession {
                 ))
             };
 
-            let Some(process_id) = first_process_id else {
+            if input.is_empty() {
                 return receive.await;
-            };
+            }
+
             let send_process_id = process_id.clone();
             let send = async move {
                 for chunk in input.chunks(STDIN_CHUNK_SIZE) {
@@ -249,39 +247,37 @@ impl SpacedSession {
                             SshError::SpacedRpc(format!("send_input failed: {status}"))
                         })?;
                 }
-                client
-                    .close_stdin(send_process_id)
-                    .await
-                    .map_err(|status| {
-                        SshError::SpacedRpc(format!("close_stdin failed: {status}"))
-                    })?;
-                Ok::<(), SshError>(())
+                match client.close_stdin(send_process_id).await {
+                    Ok(_) => Ok(StdinSendOutcome::Closed),
+                    Err(status) if status.code() == tonic::Code::NotFound => {
+                        Ok(StdinSendOutcome::CloseStdinNotFound(status))
+                    }
+                    Err(status) => {
+                        Err(SshError::SpacedRpc(format!("close_stdin failed: {status}")))
+                    }
+                }
             };
 
-            tokio::pin!(send);
-            tokio::pin!(receive);
-            tokio::select! {
-                send_res = &mut send => {
-                    match send_res {
-                        Ok(()) => receive.await,
-                        Err(send_err) => {
-                            cleanup_guest_process(client, &process_id).await;
-                            Err(send_err)
-                        }
-                    }
-                }
-                receive_res = &mut receive => {
-                    if receive_res.is_err() {
-                        cleanup_guest_process(client, &process_id).await;
-                    }
-                    receive_res
-                }
-            }
+            let (result, _) = drive_stdin_and_receive(
+                send,
+                receive,
+                EXIT_AFTER_CLOSE_NOT_FOUND_TIMEOUT,
+                SEND_AFTER_EXIT_TIMEOUT,
+            )
+            .await;
+            result
         };
 
-        tokio::time::timeout(EXCHANGE_TIMEOUT, operation)
-            .await
-            .map_err(|_| SshError::BoundedOperation)?
+        let result = match tokio::time::timeout(EXCHANGE_TIMEOUT, operation).await {
+            Ok(res) => res,
+            Err(_) => Err(SshError::BoundedOperation),
+        };
+        if result.is_err()
+            && let Some(process_id) = started_process_id.as_deref()
+        {
+            cleanup_guest_process(client, process_id).await;
+        }
+        result
     }
 
     pub(crate) async fn copy(&self, source: &str, dest: &str, user: &str) -> Result<(), SshError> {
@@ -314,104 +310,104 @@ impl SpacedSession {
                 SshError::SpacedRpc("copy process stream ended before process start".into())
             })?;
         let process_id = first.process_id;
-        if let Some(proto::process_event::Event::Exit(exit)) = first.event {
-            return interpret_process_exit(exit);
-        }
-        if let Some(proto::process_event::Event::Stderr(output)) = first.event {
-            let mut stderr = std::io::stderr().lock();
-            let _ = stderr.write_all(&output.data);
-            let _ = stderr.flush();
-        }
 
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(8);
-        let source_path = PathBuf::from(source);
-        let pack_handle = tokio::task::spawn_blocking(move || {
-            let mut writer = ChannelChunkWriter::new(tx);
-            pack_copy_archive(&source_path, &mut writer)?;
-            writer.flush()
-        });
-
-        let (transfer_result, send_failed) = {
-            let send_process_id = process_id.clone();
-            let send = async move {
-                let mut rx = rx;
-                while let Some(chunk) = rx.recv().await {
-                    if let Err(status) = client.send_input(send_process_id.clone(), chunk).await {
-                        rx.close();
-                        drop(rx);
-                        return Err(SshError::SpacedRpc(format!(
-                            "copy send_input failed: {status}"
-                        )));
-                    }
-                }
-                drop(rx);
-                client
-                    .close_stdin(send_process_id)
-                    .await
-                    .map_err(|status| {
-                        SshError::SpacedRpc(format!("copy close_stdin failed: {status}"))
-                    })?;
-                Ok::<(), SshError>(())
-            };
-
-            let receive = async {
-                while let Some(event) = stream.message().await.map_err(|status| {
-                    SshError::SpacedRpc(format!("copy stream failed: {status}"))
-                })? {
-                    match event.event {
-                        Some(proto::process_event::Event::Stderr(output)) => {
-                            let mut stderr = std::io::stderr().lock();
-                            let _ = stderr.write_all(&output.data);
-                            let _ = stderr.flush();
-                        }
-                        Some(proto::process_event::Event::Exit(exit)) => {
-                            return interpret_process_exit(exit);
-                        }
-                        _ => {}
-                    }
-                }
-                Err(SshError::SpacedRpc(
-                    "copy process stream ended without exit event".into(),
-                ))
-            };
-
-            tokio::pin!(send);
-            tokio::pin!(receive);
-            tokio::select! {
-                send_res = &mut send => {
-                    match send_res {
-                        Ok(()) => (receive.await, false),
-                        Err(send_err) => {
-                            cleanup_guest_process(client, &process_id).await;
-                            (Err(send_err), true)
-                        }
-                    }
-                }
-                receive_res = &mut receive => {
-                    if receive_res.is_err() {
-                        cleanup_guest_process(client, &process_id).await;
-                    }
-                    (receive_res, false)
-                }
+        let result = async {
+            if let Some(proto::process_event::Event::Exit(exit)) = first.event {
+                return interpret_process_exit(exit);
             }
-        };
-
-        let pack_result = pack_handle
-            .await
-            .map_err(|error| SshError::CopyPayload(format!("copy packer task failed: {error}")))?;
-        if send_failed {
-            return transfer_result;
-        }
-        if let Err(pack_err) = pack_result {
-            if pack_err.kind() != std::io::ErrorKind::BrokenPipe {
-                return Err(SshError::CopyIo(pack_err));
+            if let Some(proto::process_event::Event::Stderr(output)) = first.event {
+                let mut stderr = std::io::stderr().lock();
+                let _ = stderr.write_all(&output.data);
+                let _ = stderr.flush();
             }
-            return match transfer_result {
-                Err(transfer_err) => Err(transfer_err),
-                Ok(()) => Err(SshError::CopyIo(pack_err)),
+
+            let (tx, rx) = mpsc::channel::<Vec<u8>>(8);
+            let source_path = PathBuf::from(source);
+            let pack_handle = tokio::task::spawn_blocking(move || {
+                let mut writer = ChannelChunkWriter::new(tx);
+                pack_copy_archive(&source_path, &mut writer)?;
+                writer.flush()
+            });
+
+            let (transfer_result, send_failed) = {
+                let send_process_id = process_id.clone();
+                let send = async move {
+                    let mut rx = rx;
+                    while let Some(chunk) = rx.recv().await {
+                        if let Err(status) = client.send_input(send_process_id.clone(), chunk).await
+                        {
+                            rx.close();
+                            drop(rx);
+                            return Err(SshError::SpacedRpc(format!(
+                                "copy send_input failed: {status}"
+                            )));
+                        }
+                    }
+                    drop(rx);
+                    match client.close_stdin(send_process_id).await {
+                        Ok(_) => Ok(StdinSendOutcome::Closed),
+                        Err(status) if status.code() == tonic::Code::NotFound => {
+                            Ok(StdinSendOutcome::CloseStdinNotFound(status))
+                        }
+                        Err(status) => Err(SshError::SpacedRpc(format!(
+                            "copy close_stdin failed: {status}"
+                        ))),
+                    }
+                };
+
+                let receive = async {
+                    while let Some(event) = stream.message().await.map_err(|status| {
+                        SshError::SpacedRpc(format!("copy stream failed: {status}"))
+                    })? {
+                        match event.event {
+                            Some(proto::process_event::Event::Stderr(output)) => {
+                                let mut stderr = std::io::stderr().lock();
+                                let _ = stderr.write_all(&output.data);
+                                let _ = stderr.flush();
+                            }
+                            Some(proto::process_event::Event::Exit(exit)) => {
+                                return interpret_process_exit(exit);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(SshError::SpacedRpc(
+                        "copy process stream ended without exit event".into(),
+                    ))
+                };
+
+                drive_stdin_and_receive(
+                    send,
+                    receive,
+                    EXIT_AFTER_CLOSE_NOT_FOUND_TIMEOUT,
+                    SEND_AFTER_EXIT_TIMEOUT,
+                )
+                .await
             };
+
+            let pack_result = pack_handle.await.map_err(|error| {
+                SshError::CopyPayload(format!("copy packer task failed: {error}"))
+            })?;
+            if send_failed {
+                return transfer_result;
+            }
+            if let Err(pack_err) = pack_result {
+                if pack_err.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(SshError::CopyIo(pack_err));
+                }
+                return match transfer_result {
+                    Err(transfer_err) => Err(transfer_err),
+                    Ok(()) => Err(SshError::CopyIo(pack_err)),
+                };
+            }
+            transfer_result
         }
-        transfer_result
+        .await;
+
+        if result.is_err() {
+            cleanup_guest_process(client, &process_id).await;
+        }
+        result
     }
 
     pub(crate) async fn flush(&self) -> Result<(), SshError> {
@@ -425,12 +421,118 @@ impl SpacedSession {
     }
 }
 
+#[derive(Debug)]
+enum StdinSendOutcome {
+    Closed,
+    CloseStdinNotFound(tonic::Status),
+}
+
+async fn drive_stdin_and_receive<T, SendFut, RecvFut>(
+    send: SendFut,
+    receive: RecvFut,
+    close_not_found_exit_timeout: Duration,
+    post_exit_send_timeout: Duration,
+) -> (Result<T, SshError>, bool)
+where
+    SendFut: std::future::Future<Output = Result<StdinSendOutcome, SshError>>,
+    RecvFut: std::future::Future<Output = Result<T, SshError>>,
+{
+    tokio::pin!(send);
+    tokio::pin!(receive);
+
+    tokio::select! {
+        send_res = &mut send => {
+            match send_res {
+                Ok(StdinSendOutcome::Closed) => (receive.await, false),
+                Ok(StdinSendOutcome::CloseStdinNotFound(status)) => {
+                    let recv_res = match tokio::time::timeout(
+                        close_not_found_exit_timeout,
+                        &mut receive,
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(SshError::SpacedRpc(format!(
+                            "close_stdin returned NotFound ({status}) and guest exit event timed out after {}s",
+                            close_not_found_exit_timeout.as_secs()
+                        ))),
+                    };
+                    (recv_res, false)
+                }
+                Err(send_err) => (Err(send_err), true),
+            }
+        }
+        receive_res = &mut receive => {
+            match receive_res {
+                Ok(value) => {
+                    match tokio::time::timeout(post_exit_send_timeout, &mut send).await {
+                        Ok(Ok(
+                            StdinSendOutcome::Closed | StdinSendOutcome::CloseStdinNotFound(_),
+                        )) => (Ok(value), false),
+                        Ok(Err(send_err)) => (Err(send_err), true),
+                        Err(_) => (
+                            Err(SshError::SpacedRpc(format!(
+                                "guest process exited 0 while stdin transfer did not finish within {}s",
+                                post_exit_send_timeout.as_secs()
+                            ))),
+                            true,
+                        ),
+                    }
+                }
+                Err(recv_err) => (Err(recv_err), false),
+            }
+        }
+    }
+}
+
 async fn cleanup_guest_process(client: &SpacedHostClient, process_id: &str) {
-    let _ = tokio::time::timeout(CLEANUP_TIMEOUT, async {
-        let _ = client.close_stdin(process_id.to_string()).await;
-        let _ = client.kill_process(process_id.to_string()).await;
-    })
-    .await;
+    match tokio::time::timeout(
+        CLEANUP_CLOSE_STDIN_TIMEOUT,
+        client.close_stdin(process_id.to_string()),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(status)) if status.code() == tonic::Code::NotFound => {}
+        Ok(Err(status)) => {
+            tracing::warn!(
+                process_id = %process_id,
+                error = %status,
+                "failed to close guest process stdin during cleanup"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                process_id = %process_id,
+                timeout_secs = CLEANUP_CLOSE_STDIN_TIMEOUT.as_secs(),
+                "timed out closing guest process stdin during cleanup"
+            );
+        }
+    }
+
+    match tokio::time::timeout(
+        CLEANUP_KILL_TIMEOUT,
+        client.kill_process(process_id.to_string()),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(status)) if status.code() == tonic::Code::NotFound => {}
+        Ok(Err(status)) => {
+            tracing::warn!(
+                process_id = %process_id,
+                error = %status,
+                "failed to kill guest process during cleanup"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                process_id = %process_id,
+                timeout_secs = CLEANUP_KILL_TIMEOUT.as_secs(),
+                "timed out killing guest process during cleanup"
+            );
+        }
+    }
 }
 
 pub(crate) enum GuestSession {
@@ -582,5 +684,168 @@ impl Write for ChannelChunkWriter {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.send_buf()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn drive_stdin_and_receive_accepts_close_stdin_not_found_when_guest_exits_zero() {
+        let send = async {
+            Ok(StdinSendOutcome::CloseStdinNotFound(
+                tonic::Status::not_found("process already exited"),
+            ))
+        };
+        let receive = async {
+            tokio::task::yield_now().await;
+            Ok::<_, SshError>(b"ok".to_vec())
+        };
+
+        let (result, send_failed) = drive_stdin_and_receive(
+            send,
+            receive,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(!send_failed);
+        assert_eq!(result.expect("exit 0 after CloseStdin NotFound"), b"ok");
+    }
+
+    #[tokio::test]
+    async fn drive_stdin_and_receive_rejects_close_stdin_not_found_when_guest_exits_nonzero() {
+        let send = async {
+            Ok(StdinSendOutcome::CloseStdinNotFound(
+                tonic::Status::not_found("process already exited"),
+            ))
+        };
+        let receive = async {
+            tokio::task::yield_now().await;
+            Err::<(), _>(SshError::SpacedCommandExit { exit_code: 2 })
+        };
+
+        let (result, send_failed) = drive_stdin_and_receive(
+            send,
+            receive,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(!send_failed);
+        assert!(matches!(
+            result,
+            Err(SshError::SpacedCommandExit { exit_code: 2 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn drive_stdin_and_receive_rejects_close_stdin_not_found_when_exit_times_out() {
+        let send = async {
+            Ok(StdinSendOutcome::CloseStdinNotFound(
+                tonic::Status::not_found("process already exited"),
+            ))
+        };
+        let receive = std::future::pending::<Result<(), SshError>>();
+
+        let (result, send_failed) = drive_stdin_and_receive(
+            send,
+            receive,
+            Duration::from_millis(20),
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(!send_failed);
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drive_stdin_and_receive_keeps_chunk_send_failure_fatal() {
+        let send = async { Err(SshError::SpacedRpc("copy send_input failed: broken".into())) };
+        let receive = std::future::pending::<Result<(), SshError>>();
+
+        let (result, send_failed) = drive_stdin_and_receive(
+            send,
+            receive,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(send_failed);
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains("copy send_input failed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drive_stdin_and_receive_propagates_send_error_when_guest_exits_zero_early() {
+        let send = async {
+            tokio::task::yield_now().await;
+            Err(SshError::SpacedRpc("send_input failed: broken pipe".into()))
+        };
+        let receive = async { Ok::<_, SshError>(b"done".to_vec()) };
+
+        let (result, send_failed) = drive_stdin_and_receive(
+            send,
+            receive,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(send_failed);
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains("send_input failed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drive_stdin_and_receive_accepts_early_zero_exit_when_pending_close_stdin_returns_not_found()
+     {
+        let send = async {
+            tokio::task::yield_now().await;
+            Ok(StdinSendOutcome::CloseStdinNotFound(
+                tonic::Status::not_found("process already exited"),
+            ))
+        };
+        let receive = async { Ok::<_, SshError>(()) };
+
+        let (result, send_failed) = drive_stdin_and_receive(
+            send,
+            receive,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(!send_failed);
+        result.expect("pending close_stdin NotFound after exit 0 should succeed");
+    }
+
+    #[tokio::test]
+    async fn drive_stdin_and_receive_fails_when_send_stalls_after_zero_exit() {
+        let send = std::future::pending::<Result<StdinSendOutcome, SshError>>();
+        let receive = async { Ok::<_, SshError>(()) };
+
+        let (result, send_failed) = drive_stdin_and_receive(
+            send,
+            receive,
+            Duration::from_millis(200),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(send_failed);
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains("did not finish"),
+            "unexpected error: {err}"
+        );
     }
 }

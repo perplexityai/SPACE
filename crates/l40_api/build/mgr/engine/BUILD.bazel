@@ -277,6 +277,8 @@ space_rust_test(
     ] + [
         "//:Cargo.toml",
         "//:bundled_recipes",
+        "//bazel/seed:debugfs",
+        "//bazel/seed:mke2fs",
         "//crates/l40_api/sbx/mgr/server:src/service/template_apps/observe.sh",
         "//proto:srcs",
         "//templates/firecracker/seed:rootfs-builder.sh",
@@ -284,6 +286,8 @@ space_rust_test(
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/build/mgr/engine",
+        "SPACE_SEED_DEBUGFS_RLOCATION": "$(rlocationpath //bazel/seed:debugfs)",
+        "SPACE_SEED_MKE2FS_RLOCATION": "$(rlocationpath //bazel/seed:mke2fs)",
     },
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     rustc_env = {

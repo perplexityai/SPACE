@@ -33,8 +33,8 @@ For deployments that eliminate Stage 2 `debugfs` mutation altogether, `//bazel/s
 To consume the immutable seed rootfs in `build-manager` with zero Stage 2 `debugfs` mutation:
 
 1. Extract `rootfs.ext4` (and verify against `rootfs.ext4.sha256` / `seed-manifest.json`) from `//bazel/seed:seed_rootfs_image` or `:rootfs`.
-2. Run `build-manager` with `SPACE_SEED_PREBUILT_IMMUTABLE=1` and `SPACE_BUILDER_TRANSPORT=spaced` (pointing `SPACE_SEED_PREBUILT_ROOTFS` / `SPACE_SEED_PREBUILT_ROOTFS_SHA256` at the immutable image).
-3. In this mode, `build-manager` boots the immutable seed directly over the `spaced` vsock transport with zero `debugfs` invocations and injects the MITM root CA live into the running guest during `ConfigureGuest`.
+2. Run `build-manager` with `SPACE_SEED_PREBUILT_IMMUTABLE=1`, `SPACE_BUILDER_TRANSPORT=spaced`, and (when live MITM CA injection is desired) `SPACE_BUILDER_INJECT_MITM_CA=1`, pointing `SPACE_SEED_PREBUILT_ROOTFS` / `SPACE_SEED_PREBUILT_ROOTFS_SHA256` at the immutable image.
+3. In this mode, immutable staging performs no `debugfs` writes; read-only admission (`inspect_immutable_prebuilt_seed`) still requires `debugfs` to be installed or selected through `SPACE_SEED_DEBUGFS`. `build-manager` then boots the immutable seed directly over the `spaced` vsock transport and, when `SPACE_BUILDER_INJECT_MITM_CA=1` is set, injects the MITM root CA live into the running guest during `ConfigureGuest`.
 
 ## How `apt.install` Is Hermetic
 

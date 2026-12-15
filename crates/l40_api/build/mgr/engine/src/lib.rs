@@ -991,7 +991,7 @@ impl TemplateBuilder {
         let runtime_build = match build_phase(template_id, BuildPhase::ConfigureGuest, async {
             let runtime = runtime::RuntimeBuild::prepare(&session, recipe).await?;
             configure_guest_apt_mirror(&session).await?;
-            configure_guest_mitm_ca(&session, builder_transport).await?;
+            configure_guest_mitm_ca(&session).await?;
             Ok::<_, BuildError>(runtime)
         })
         .await
@@ -2040,12 +2040,54 @@ fn build_immutable_seed_metadata_json(
     })
 }
 
+fn resolve_bazel_runfile(rlocation: &str) -> Option<PathBuf> {
+    let trimmed = rlocation.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = Path::new(trimmed);
+    if direct.is_absolute() && direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
+    for env_var in ["RUNFILES_DIR", "TEST_SRCDIR"] {
+        if let Ok(dir) = std::env::var(env_var) {
+            let dir = dir.trim();
+            if !dir.is_empty() {
+                let candidate = Path::new(dir).join(trimmed);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    if let Ok(manifest_path) = std::env::var("RUNFILES_MANIFEST_FILE")
+        && let Ok(manifest) = fs::read_to_string(manifest_path.trim())
+    {
+        for line in manifest.lines() {
+            if let Some((key, value)) = line.split_once(' ')
+                && key == trimmed
+            {
+                let candidate = PathBuf::from(value.trim());
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn resolve_debugfs_bin() -> Result<PathBuf, BuildError> {
     if let Ok(configured) = std::env::var("SPACE_SEED_DEBUGFS") {
         let trimmed = configured.trim();
         if !trimmed.is_empty() {
             return Ok(PathBuf::from(trimmed));
         }
+    }
+    if let Ok(rlocation) = std::env::var("SPACE_SEED_DEBUGFS_RLOCATION")
+        && let Some(path) = resolve_bazel_runfile(&rlocation)
+    {
+        return Ok(path);
     }
     for candidate in ["/usr/sbin/debugfs", "/sbin/debugfs"] {
         let path = Path::new(candidate);
@@ -2072,15 +2114,102 @@ fn run_debugfs_readonly(
         })
 }
 
-fn debugfs_stat_output(
+fn debugfs_error_lines(stderr: &str) -> Vec<&str> {
+    stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| {
+            !line
+                .strip_prefix("debugfs ")
+                .is_some_and(|rest| rest.starts_with(|ch: char| ch.is_ascii_digit()))
+        })
+        .collect()
+}
+
+fn is_debugfs_not_found(errors: &[&str]) -> bool {
+    !errors.is_empty()
+        && errors.iter().all(|line| {
+            line.contains("File not found by ext2_lookup")
+                || line.to_ascii_lowercase().contains("not found")
+        })
+}
+
+fn debugfs_stat(
     debugfs_bin: &Path,
     image_path: &Path,
     guest_path: &str,
-) -> Result<String, BuildError> {
+) -> Result<Option<String>, BuildError> {
     let output = run_debugfs_readonly(debugfs_bin, image_path, &format!("stat \"{guest_path}\""))?;
-    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-    combined.push_str(&String::from_utf8_lossy(&output.stderr));
-    Ok(combined)
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let errors = debugfs_error_lines(&stderr);
+
+    if !output.status.success() {
+        return Err(BuildError::message(format!(
+            "debugfs stat \"{guest_path}\" failed ({}): {}",
+            output.status,
+            stderr.trim()
+        )));
+    }
+    if stdout.contains("Inode:") && errors.is_empty() {
+        return Ok(Some(stdout));
+    }
+    if is_debugfs_not_found(&errors) {
+        return Ok(None);
+    }
+    Err(BuildError::message(format!(
+        "debugfs stat \"{guest_path}\" failed: {}",
+        if errors.is_empty() {
+            stderr.trim().to_string()
+        } else {
+            errors.join("; ")
+        }
+    )))
+}
+
+fn debugfs_ls_p(
+    debugfs_bin: &Path,
+    image_path: &Path,
+    guest_dir: &str,
+) -> Result<String, BuildError> {
+    let output = run_debugfs_readonly(debugfs_bin, image_path, &format!("ls -p \"{guest_dir}\""))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let errors = debugfs_error_lines(&stderr);
+    if !output.status.success() || !errors.is_empty() {
+        return Err(BuildError::message(format!(
+            "debugfs ls -p \"{guest_dir}\" failed ({}): {}",
+            output.status,
+            if errors.is_empty() {
+                stderr.trim().to_string()
+            } else {
+                errors.join("; ")
+            }
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn debugfs_cat(
+    debugfs_bin: &Path,
+    image_path: &Path,
+    guest_path: &str,
+) -> Result<Vec<u8>, BuildError> {
+    let output = run_debugfs_readonly(debugfs_bin, image_path, &format!("cat \"{guest_path}\""))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let errors = debugfs_error_lines(&stderr);
+    if !output.status.success() || !errors.is_empty() {
+        return Err(BuildError::message(format!(
+            "failed to read {guest_path} from immutable prebuilt seed rootfs ({}): {}",
+            output.status,
+            if errors.is_empty() {
+                stderr.trim().to_string()
+            } else {
+                errors.join("; ")
+            }
+        )));
+    }
+    Ok(output.stdout)
 }
 
 fn is_space_mitm_ca_filename(name: &str) -> bool {
@@ -2160,24 +2289,27 @@ fn inspect_immutable_prebuilt_seed(
     expected_spaced_version: Option<&str>,
 ) -> Result<String, BuildError> {
     let debugfs_bin = resolve_debugfs_bin()?;
+    inspect_immutable_prebuilt_seed_with_debugfs(&debugfs_bin, image_path, expected_spaced_version)
+}
 
+fn inspect_immutable_prebuilt_seed_with_debugfs(
+    debugfs_bin: &Path,
+    image_path: &Path,
+    expected_spaced_version: Option<&str>,
+) -> Result<String, BuildError> {
     // 1. Read guest spaced version from the immutable image itself.
-    let version_stat = debugfs_stat_output(&debugfs_bin, image_path, "/etc/spaced/version")?;
-    if !version_stat.contains("Inode:") || !version_stat.contains("Type: regular") {
+    let Some(version_stat) = debugfs_stat(debugfs_bin, image_path, "/etc/spaced/version")? else {
+        return Err(BuildError::message(
+            "immutable prebuilt seed rootfs is missing regular file /etc/spaced/version",
+        ));
+    };
+    if !version_stat.contains("Type: regular") {
         return Err(BuildError::message(
             "immutable prebuilt seed rootfs is missing regular file /etc/spaced/version",
         ));
     }
-    let version_output = run_debugfs_readonly(&debugfs_bin, image_path, "cat /etc/spaced/version")?;
-    if !version_output.status.success() {
-        return Err(BuildError::message(format!(
-            "failed to read /etc/spaced/version from immutable prebuilt seed rootfs: {}",
-            String::from_utf8_lossy(&version_output.stderr).trim()
-        )));
-    }
-    let guest_spaced_version = String::from_utf8_lossy(&version_output.stdout)
-        .trim()
-        .to_string();
+    let version_bytes = debugfs_cat(debugfs_bin, image_path, "/etc/spaced/version")?;
+    let guest_spaced_version = String::from_utf8_lossy(&version_bytes).trim().to_string();
     if guest_spaced_version.is_empty() {
         return Err(BuildError::message(
             "immutable prebuilt seed rootfs /etc/spaced/version is empty",
@@ -2193,16 +2325,13 @@ fn inspect_immutable_prebuilt_seed(
 
     // 2. Verify clean MITM CA trust baseline without mutating the image.
     for dir in ["/usr/local/share/ca-certificates", "/etc/ssl/certs"] {
-        let stat_out = debugfs_stat_output(&debugfs_bin, image_path, dir)?;
-        if stat_out.contains("Inode:") {
+        if let Some(stat_out) = debugfs_stat(debugfs_bin, image_path, dir)? {
             if !stat_out.contains("Type: directory") {
                 return Err(BuildError::message(format!(
                     "immutable prebuilt seed rootfs {dir} must be a directory, not a symlink or non-directory"
                 )));
             }
-            let listing =
-                run_debugfs_readonly(&debugfs_bin, image_path, &format!("ls -p \"{dir}\""))?;
-            let listing_text = String::from_utf8_lossy(&listing.stdout);
+            let listing_text = debugfs_ls_p(debugfs_bin, image_path, dir)?;
             for line in listing_text.lines() {
                 // `debugfs ls -p` format: `/inode/mode/uid/gid/name/size/`
                 let mut fields = line.split('/');
@@ -2216,29 +2345,22 @@ fn inspect_immutable_prebuilt_seed(
         }
     }
 
-    let bundle_stat = debugfs_stat_output(
-        &debugfs_bin,
+    if let Some(bundle_stat) = debugfs_stat(
+        debugfs_bin,
         image_path,
         "/etc/ssl/certs/ca-certificates.crt",
-    )?;
-    if bundle_stat.contains("Inode:") {
+    )? {
         if !bundle_stat.contains("Type: regular") {
             return Err(BuildError::message(
                 "immutable prebuilt seed rootfs /etc/ssl/certs/ca-certificates.crt must be a regular file, not a symlink or non-regular file",
             ));
         }
-        let bundle_output = run_debugfs_readonly(
-            &debugfs_bin,
+        let bundle_bytes = debugfs_cat(
+            debugfs_bin,
             image_path,
-            "cat /etc/ssl/certs/ca-certificates.crt",
+            "/etc/ssl/certs/ca-certificates.crt",
         )?;
-        if !bundle_output.status.success() {
-            return Err(BuildError::message(format!(
-                "failed to read /etc/ssl/certs/ca-certificates.crt from immutable prebuilt seed rootfs: {}",
-                String::from_utf8_lossy(&bundle_output.stderr).trim()
-            )));
-        }
-        assert_clean_ca_bundle_pem(&bundle_output.stdout)?;
+        assert_clean_ca_bundle_pem(&bundle_bytes)?;
     }
 
     Ok(guest_spaced_version)
@@ -2624,7 +2746,7 @@ async fn configure_guest_apt_mirror(session: &GuestSession) -> Result<(), SshErr
         .await
 }
 
-fn should_inject_mitm_ca_with<F>(transport: BuilderTransport, lookup: F) -> Result<bool, BuildError>
+fn should_inject_mitm_ca_with<F>(lookup: F) -> Result<bool, BuildError>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -2632,7 +2754,7 @@ where
         BUILDER_INJECT_MITM_CA_ENV,
         lookup(BUILDER_INJECT_MITM_CA_ENV),
     )?
-    .unwrap_or(matches!(transport, BuilderTransport::Spaced)))
+    .unwrap_or(false))
 }
 
 fn split_pem_certificates(pem: &str) -> Result<Vec<String>, BuildError> {
@@ -2724,11 +2846,8 @@ fn split_pem_certificates(pem: &str) -> Result<Vec<String>, BuildError> {
     Ok(certs)
 }
 
-async fn configure_guest_mitm_ca(
-    session: &GuestSession,
-    transport: BuilderTransport,
-) -> Result<(), BuildError> {
-    if !should_inject_mitm_ca_with(transport, |name| std::env::var(name).ok())? {
+async fn configure_guest_mitm_ca(session: &GuestSession) -> Result<(), BuildError> {
+    if !should_inject_mitm_ca_with(|name| std::env::var(name).ok())? {
         return Ok(());
     }
 
