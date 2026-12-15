@@ -1,0 +1,124 @@
+use std::{collections::HashMap, ffi::OsString};
+
+use super::*;
+
+struct Vars(HashMap<&'static str, OsString>);
+
+impl Environment for Vars {
+    fn var_os(&self, name: &str) -> Option<OsString> {
+        self.0.get(name).cloned()
+    }
+}
+
+fn config(
+    vars: &[(&'static str, &str)],
+) -> Result<RequestRateLimitConfig, RequestRateLimitConfigError> {
+    RequestRateLimitConfig::from_environment(&Vars(
+        vars.iter()
+            .map(|(name, value)| (*name, OsString::from(value)))
+            .collect(),
+    ))
+}
+
+const LIMITS: &str = r#"{"default": 800, "POST /v1/sandboxes": 200}"#;
+
+fn limits() -> RequestRateLimits {
+    RequestRateLimits::parse(LIMITS).expect("valid")
+}
+
+#[test]
+fn the_settings_resolve_per_variable() {
+    let url = Some("redis://valkey:6379".to_owned());
+    for (vars, expected) in [
+        // Nothing set is off.
+        (vec![], RequestRateLimitConfig::default()),
+        // Off reads nothing else, so a bad document doesn't matter.
+        (
+            vec![
+                (MODE_ENV, "off"),
+                (LIMITS_ENV, "not json"),
+                (STORE_URL_ENV, "x"),
+            ],
+            RequestRateLimitConfig::default(),
+        ),
+        (
+            vec![(MODE_ENV, " "), (LIMITS_ENV, LIMITS)],
+            RequestRateLimitConfig::default(),
+        ),
+        // On with everything set.
+        (
+            vec![
+                (MODE_ENV, "enforce"),
+                (STORE_URL_ENV, " redis://valkey:6379 "),
+                (LIMITS_ENV, LIMITS),
+            ],
+            RequestRateLimitConfig {
+                mode: RateLimitMode::Enforce,
+                store_url: url.clone(),
+                limits: limits(),
+            },
+        ),
+        // Blank limits are the default limits; a blank URL is no store.
+        (
+            vec![
+                (MODE_ENV, "observe"),
+                (STORE_URL_ENV, "  "),
+                (LIMITS_ENV, " \n"),
+            ],
+            RequestRateLimitConfig {
+                mode: RateLimitMode::Observe,
+                store_url: None,
+                limits: RequestRateLimits::default(),
+            },
+        ),
+        (
+            vec![
+                (MODE_ENV, "observe"),
+                (STORE_URL_ENV, "redis://valkey:6379"),
+            ],
+            RequestRateLimitConfig {
+                mode: RateLimitMode::Observe,
+                store_url: url,
+                limits: RequestRateLimits::default(),
+            },
+        ),
+    ] {
+        assert_eq!(config(&vars), Ok(expected), "{vars:?}");
+    }
+}
+
+#[test]
+fn a_setting_that_does_not_parse_names_its_variable() {
+    for (vars, var) in [
+        (vec![(MODE_ENV, "on")], MODE_ENV),
+        (vec![(MODE_ENV, "enforce"), (LIMITS_ENV, "[]")], LIMITS_ENV),
+        (
+            vec![
+                (MODE_ENV, "observe"),
+                (LIMITS_ENV, r#"{"POST /v1/sandboxes": 0}"#),
+            ],
+            LIMITS_ENV,
+        ),
+    ] {
+        let error = config(&vars).expect_err("invalid");
+        assert_eq!(error.var, var, "{vars:?}");
+        assert!(
+            error.to_string().starts_with(&format!("{var}: ")),
+            "{error}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_value_that_is_not_unicode_is_an_error() {
+    use std::os::unix::ffi::OsStringExt as _;
+    let env = Vars(HashMap::from([
+        (MODE_ENV, OsString::from("enforce")),
+        (LIMITS_ENV, OsString::from_vec(vec![0xff])),
+    ]));
+    assert_eq!(
+        RequestRateLimitConfig::from_environment(&env).map_err(|error| error.var),
+        Err(LIMITS_ENV)
+    );
+}

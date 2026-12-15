@@ -159,6 +159,7 @@ members = [
     "crates/l10_foundation/connection/admission",
     "crates/l10_foundation/common/grpc/transport",
     "crates/l10_foundation/span/hook",
+    "crates/l20_domain/request/rate/limits",
     "crates/l20_domain/request/spans",
     "crates/l10_foundation/grpc/lb",
     "crates/l10_foundation/aes/gcm/stream",
