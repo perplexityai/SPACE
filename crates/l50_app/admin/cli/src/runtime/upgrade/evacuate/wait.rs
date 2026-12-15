@@ -246,14 +246,21 @@ impl AdminClient {
                 }
             }
             let now = tokio::time::Instant::now();
-            if now >= deadline {
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
                 return fail_timeout(wave);
             }
-            tokio::time::sleep(
+            // Reserve a short window before `deadline` so `--wait-timeout <= --poll-interval`
+            // still gets a follow-up inventory read inside the same deadline.
+            let final_reserve = Duration::from_millis(250).min(wait_timeout / 4);
+            let sleep_for = if ctx.poll_interval < remaining {
                 ctx.poll_interval
-                    .min(deadline.saturating_duration_since(now)),
-            )
-            .await;
+            } else if remaining > final_reserve {
+                remaining - final_reserve
+            } else {
+                remaining
+            };
+            tokio::time::sleep(sleep_for).await;
         }
     }
 
@@ -447,6 +454,13 @@ impl AdminClient {
                             super::plan::drain_engine_label(Some(expected_engine)),
                             super::plan::drain_engine_label(Some(live_engine))
                         ));
+                        continue;
+                    }
+                    if !ctx.allow_cordon_repair && entry.cordoned == Some(false) {
+                        node.outcome = EvacuateNodeOutcome::Failed;
+                        node.detail = Some(
+                            "Kubernetes cordon is not set on in-flight draining worker".to_string(),
+                        );
                         continue;
                     }
                     if was_settled {

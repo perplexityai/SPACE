@@ -92,6 +92,9 @@ struct EvacMock {
     uncordon_d_on_nodes_call: Option<usize>,
     switch_a_to_v2_on_nodes_call: Option<usize>,
     replace_d_identity_on_nodes_call: Option<usize>,
+    uncordon_a_on_nodes_call: Option<usize>,
+    advance_a_on_nodes_call: Option<usize>,
+    drain_503_with_db_state: Option<bool>,
     drain_returns_replacing: bool,
     v2_only: bool,
     fail_d_drain_409: bool,
@@ -153,6 +156,17 @@ fn evac_router(state: SharedMock) -> Router {
             {
                 d.instance_id = Some("i-replacement");
             }
+            if g.uncordon_a_on_nodes_call == Some(call)
+                && let Some(a) = g.nodes.iter_mut().find(|n| n.id == WORKER_A)
+            {
+                a.cordoned = Some(false);
+            }
+            if g.advance_a_on_nodes_call == Some(call)
+                && let Some(a) = g.nodes.iter_mut().find(|n| n.id == WORKER_A)
+            {
+                a.drain_phase = Some("drained");
+                a.cordoned = Some(true);
+            }
             let rows: Vec<Value> = g.nodes.iter().map(EvacNode::inv).collect();
             ([(header::DATE, HTTP_NOW)], Json(rows)).into_response()
         }))
@@ -204,6 +218,14 @@ fn evac_router(state: SharedMock) -> Router {
                     if g.fail_d_drain_409 && id == WORKER_D {
                         return err_resp(StatusCode::CONFLICT, "heartbeat stale", None);
                     }
+                    if let Some(with_db_state) = g.drain_503_with_db_state {
+                        let body = if with_db_state {
+                            json!({"error": "substrate cordon patch failed", "db_state": {"id": id, "drain_phase": "draining"}, "reconciler_will_retry": true})
+                        } else {
+                            json!({"error": "service unavailable"})
+                        };
+                        return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+                    }
                     let mut dec = parsed.get("replace_after_terminate") == Some(&json!(false));
                     if std::mem::take(&mut g.drain_returns_replacing) {
                         dec = false;
@@ -215,6 +237,7 @@ fn evac_router(state: SharedMock) -> Router {
                         n.drain_mode = Some(if mode == "gentle" { "gentle" } else { "forced" });
                         n.drain_engine = eng;
                         n.terminate_decrement_capacity = dec;
+                        n.cordoned = Some(true);
                     }
                     Json(json!({
                         "id": id, "role": "worker", "managed_by": "k8s", "created_at": OBS_AT,
@@ -531,5 +554,44 @@ async fn evacuate_multiwave_barriers_recheck_and_post_wave_policy() {
         }
         let (ip_rep, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node 10.0.0.10 --max-parallel 1 --environment {E0} --json")).await;
         assert!(ip_rep["evacuated"] == false && ip_rep["nodes"].as_array().unwrap().iter().any(|n| n["node_id"] == WORKER_D && n["outcome"] == "failed") && mock.lock().await.drain_calls.len() == 1, "ip_rep={ip_rep}");
+
+        // No-wait pre-wave barrier rejects an earlier draining worker reported `cordoned: false` before wave 2 POSTs.
+        {
+            let mut g = mock.lock().await;
+            (g.replace_d_identity_on_nodes_call, g.uncordon_a_on_nodes_call, g.nodes_calls) = (None, Some(3), 0);
+            for n in &mut g.nodes {
+                (n.drain_phase, n.drain_engine, n.drain_mode, n.cordoned) = (None, None, None, Some(false));
+            }
+            g.drain_calls.clear();
+        }
+        let (unc_bar, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node {WORKER_D} --max-parallel 1 --environment {E0} --json")).await;
+        assert!(unc_bar["waves"] == 1 && unc_bar["evacuated"] == false && unc_bar["nodes"][0]["outcome"] == "failed" && mock.lock().await.drain_calls.len() == 1, "unc_bar={unc_bar}");
+
+        // Structured 503 with `db_state` reports committed `drain_phase` and incomplete cordon; plain 503 keeps pre-POST phase.
+        for (with_db, expect_phase) in [(true, Some("draining")), (false, None)] {
+            {
+                let mut g = mock.lock().await;
+                (g.uncordon_a_on_nodes_call, g.drain_503_with_db_state, g.nodes_calls) = (None, Some(with_db), 0);
+                (g.nodes[0].drain_phase, g.nodes[0].drain_engine, g.nodes[0].drain_mode, g.nodes[0].cordoned) = (None, None, None, Some(false));
+                g.drain_calls.clear();
+            }
+            let (r503, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --environment {E0} --json")).await;
+            assert_eq!(r503["evacuated"], false);
+            assert_eq!(r503["nodes"][0]["outcome"], "failed");
+            assert_eq!(r503["nodes"][0].get("drain_phase").and_then(Value::as_str), expect_phase, "r503={r503}");
+            assert_eq!(mock.lock().await.drain_calls.len(), 1);
+        }
+
+        // `--wait-timeout` shorter than `--poll-interval` still schedules a follow-up read before the deadline.
+        {
+            let mut g = mock.lock().await;
+            (g.drain_503_with_db_state, g.advance_a_on_nodes_call, g.nodes_calls) = (None, Some(4), 0);
+            (g.nodes[0].drain_phase, g.nodes[0].drain_engine, g.nodes[0].drain_mode, g.nodes[0].cordoned) = (None, None, None, Some(false));
+        }
+        tokio::time::pause();
+        let conv: Value = serde_json::from_str(&run_raw(&c, &format!("evacuate --node {WORKER_A} --wait-timeout 3s --poll-interval 5s --environment {E0} --json")).await.unwrap()).unwrap();
+        tokio::time::resume();
+        assert_eq!(conv["evacuated"], true);
+        assert_eq!(conv["nodes"][0]["outcome"], "drained");
     }).await;
 }

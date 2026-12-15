@@ -778,21 +778,42 @@ impl AdminClient {
                                 }
                             }
                         }
-                        let detail = match (drain_err, cordon_fail_note) {
-                            (CliError::Transport(err), _) => format!(
-                                "drain request outcome unknown ({err}); inspect `space-admin-cli get-node {}` before retrying",
-                                entry.id
+                        let committed_503_phase = match &drain_err {
+                            CliError::Api { status: 503, body } => {
+                                parse_committed_503_drain_phase(body)
+                            }
+                            _ => None,
+                        };
+                        let (reported_phase, detail) = match (drain_err, cordon_fail_note) {
+                            (CliError::Transport(err), _) => (
+                                entry.drain_phase.clone(),
+                                format!(
+                                    "drain request outcome unknown ({err}); inspect `space-admin-cli get-node {}` before retrying",
+                                    entry.id
+                                ),
                             ),
-                            (other, Some(cordon_err)) => format!(
-                                "drain failed ({other}); cordon fallback failed ({cordon_err})"
+                            (other, Some(cordon_err)) => (
+                                entry.drain_phase.clone(),
+                                format!(
+                                    "drain failed ({other}); cordon fallback failed ({cordon_err})"
+                                ),
                             ),
-                            (other, None) => other.to_string(),
+                            (other, None) => match committed_503_phase {
+                                Some(phase) => (
+                                    Some(phase),
+                                    format!(
+                                        "drain committed in DB but Kubernetes cordon is incomplete ({other}); inspect `space-admin-cli get-node {}`",
+                                        entry.id
+                                    ),
+                                ),
+                                None => (entry.drain_phase.clone(), other.to_string()),
+                            },
                         };
                         EvacuateNodeReport::for_entry(
                             entry,
                             Some(engine),
                             EvacuateNodeOutcome::Failed,
-                            entry.drain_phase.clone(),
+                            reported_phase,
                             Some(detail),
                         )
                     }
@@ -852,6 +873,15 @@ impl AdminClient {
         self.refresh_live_containment_policy(spec, policy, warnings, "pre-wave")
             .await
     }
+}
+
+fn parse_committed_503_drain_phase(body: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    parsed
+        .get("db_state")?
+        .get("drain_phase")?
+        .as_str()
+        .map(str::to_string)
 }
 
 fn parse_post_drain_phase(
