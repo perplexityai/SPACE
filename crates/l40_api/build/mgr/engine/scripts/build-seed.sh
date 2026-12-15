@@ -41,7 +41,7 @@ CTR_SNAPSHOTTER="${CTR_SNAPSHOTTER:-native}"
 # Where the space-build-manager chart mounts the SPACE MITM root CA, and the
 # fixed path rootfs-builder.sh reads it from. Keep in sync with the chart's
 # mitmRootCa.mountPath and rootfs-builder.sh.
-MITM_ROOT_CA_MOUNT="/space/etc/space-mitm/root-ca.pem"
+MITM_ROOT_CA_MOUNT="${SPACE_SEED_MITM_ROOT_CA_MOUNT:-/space/etc/space-mitm/root-ca.pem}"
 
 normalize_arch() {
   case "$1" in
@@ -131,6 +131,402 @@ ROOTFS_BUILDER_STAGE_PATH="${BUNDLE_DIR}/rootfs-builder.sh"
 
 mkdir -p "$INPUT_DIR" "$GUEST_BIN_STAGE_DIR"
 
+if [[ -f "${OUTDIR}/rootfs.ext4" && -z "$FORCE" ]]; then
+  echo "Output already exists at ${OUTDIR}/rootfs.ext4. Use --force to overwrite." >&2
+  exit 1
+fi
+
+resolve_builder_pubkey() {
+  local pubkey="$PUBKEY"
+  if [[ -z "$pubkey" ]]; then
+    local -a candidates=("${OUTDIR}/sandbox_ed25519.pub" /space/etc/ssh/sandbox_ed25519.pub)
+    if [[ -n "${HOME:-}" ]]; then
+      candidates+=("${HOME}/.ssh/sandbox_ed25519.pub")
+    fi
+    local candidate
+    for candidate in "${candidates[@]}"; do
+      if [[ -f "$candidate" ]]; then
+        pubkey="$candidate"
+        break
+      fi
+    done
+  fi
+
+  if [[ -n "$pubkey" && -f "$pubkey" ]]; then
+    BUILDER_PUBKEY="$pubkey"
+    return 0
+  fi
+
+  echo "ERROR: No sandbox SSH public key found." >&2
+  echo "  Checked:" >&2
+  echo "    ${OUTDIR}/sandbox_ed25519.pub" >&2
+  echo "    /space/etc/ssh/sandbox_ed25519.pub" >&2
+  if [[ -n "${HOME:-}" ]]; then
+    echo "    ${HOME}/.ssh/sandbox_ed25519.pub" >&2
+  fi
+  echo "  Or provide one manually: --pubkey /path/to/key.pub" >&2
+  exit 1
+}
+
+resolve_cargo_toml_source() {
+  CARGO_TOML_SOURCE=""
+  local candidate
+  for candidate in "${SPACE_SEED_CARGO_TOML:-}" "${REPO_ROOT}/Cargo.toml" /space/Cargo.toml; do
+    [[ -z "$candidate" ]] && continue
+    if [[ -f "$candidate" ]]; then
+      CARGO_TOML_SOURCE="$candidate"
+      break
+    fi
+  done
+}
+
+validate_execution_metadata_env() {
+  : "${SPACE_SEED_RUNTIME:?builder-provided runtime is required}"
+  : "${SPACE_SEED_RUNTIME_VERSION:?builder-provided runtime version is required}"
+  if [[ "$SPACE_SEED_RUNTIME" == "firecracker" ]]; then
+    : "${SPACE_SEED_STATE_FORMAT_VERSION:?builder-provided state format is required}"
+  fi
+  if [[ -n "${SPACE_SEED_KERNEL_VERSION:-}" && -z "${SPACE_SEED_KERNEL_DIGEST:-}" ]] ||
+     [[ -z "${SPACE_SEED_KERNEL_VERSION:-}" && -n "${SPACE_SEED_KERNEL_DIGEST:-}" ]]; then
+    echo "ERROR: seed execution metadata requires both SPACE_SEED_KERNEL_VERSION and SPACE_SEED_KERNEL_DIGEST" >&2
+    exit 1
+  fi
+}
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
+}
+
+spaced_compatibility_family() {
+  local version="$1"
+  local core="${version%%+*}"
+  core="${core%%-*}"
+  local major minor patch
+  IFS='.' read -r major minor patch <<< "$core"
+  if [[ -z "$major" || -z "$minor" || -z "$patch" ]]; then
+    echo "ERROR: invalid spaced version for compatibility family: ${version}" >&2
+    exit 1
+  fi
+  if [[ "$major" == "0" ]]; then
+    if [[ "$minor" == "0" ]]; then
+      printf '0.0.%s' "$patch"
+    else
+      printf '0.%s' "$minor"
+    fi
+  else
+    printf '%s' "$major"
+  fi
+}
+
+resolve_prebuilt_spaced_version() {
+  if [[ -n "${SPACE_SEED_SPACED_VERSION:-}" ]]; then
+    printf '%s' "$SPACE_SEED_SPACED_VERSION"
+    return 0
+  fi
+  resolve_cargo_toml_source
+  if [[ -n "$CARGO_TOML_SOURCE" ]]; then
+    local parsed
+    parsed="$(awk '
+      /^\[workspace\.package\]/ { in_pkg = 1; next }
+      /^\[/ { in_pkg = 0 }
+      in_pkg && /^version[[:space:]]*=/ {
+        sub(/^[^"]*"/, "")
+        sub(/".*$/, "")
+        print
+        exit
+      }
+    ' "$CARGO_TOML_SOURCE")"
+    if [[ -n "$parsed" ]]; then
+      printf '%s' "$parsed"
+      return 0
+    fi
+  fi
+  echo "ERROR: SPACE_SEED_SPACED_VERSION is required (or a workspace Cargo.toml must be present) for prebuilt seed metadata" >&2
+  exit 1
+}
+
+debugfs_path_exists() {
+  local img="$1"
+  local target="$2"
+  local out
+  out="$("$DEBUGFS_BIN" -R "stat ${target}" "$img" 2>&1 || true)"
+  [[ "$out" == *"Inode:"* ]]
+}
+
+debugfs_ensure_dir() {
+  local img="$1"
+  local dir="$2"
+  local mode="$3"
+  if ! debugfs_path_exists "$img" "$dir"; then
+    "$DEBUGFS_BIN" -w -R "mkdir ${dir}" "$img" >/dev/null
+  fi
+  "$DEBUGFS_BIN" -w "$img" >/dev/null <<EOF
+set_inode_field ${dir} mode ${mode}
+set_inode_field ${dir} uid 0
+set_inode_field ${dir} gid 0
+EOF
+  debugfs_path_exists "$img" "$dir" || {
+    echo "ERROR: debugfs failed to ensure directory ${dir}" >&2
+    exit 1
+  }
+}
+
+debugfs_write_file() {
+  local img="$1"
+  local src="$2"
+  local dst="$3"
+  local mode="$4"
+  if debugfs_path_exists "$img" "$dst"; then
+    "$DEBUGFS_BIN" -w -R "rm ${dst}" "$img" >/dev/null
+  fi
+  "$DEBUGFS_BIN" -w "$img" >/dev/null <<EOF
+write ${src} ${dst}
+set_inode_field ${dst} mode ${mode}
+set_inode_field ${dst} uid 0
+set_inode_field ${dst} gid 0
+EOF
+  debugfs_path_exists "$img" "$dst" || {
+    echo "ERROR: debugfs failed to write ${dst}" >&2
+    exit 1
+  }
+}
+
+debugfs_create_symlink() {
+  local img="$1"
+  local link_path="$2"
+  local target="$3"
+  if debugfs_path_exists "$img" "$link_path"; then
+    "$DEBUGFS_BIN" -w -R "rm ${link_path}" "$img" >/dev/null
+  fi
+  "$DEBUGFS_BIN" -w "$img" >/dev/null <<EOF
+symlink ${link_path} ${target}
+set_inode_field ${link_path} uid 0
+set_inode_field ${link_path} gid 0
+EOF
+  debugfs_path_exists "$img" "$link_path" || {
+    echo "ERROR: debugfs failed to create symlink ${link_path} -> ${target}" >&2
+    exit 1
+  }
+}
+
+PREBUILT_ROOTFS="${SPACE_SEED_PREBUILT_ROOTFS:-}"
+PREBUILT_SHA256_RAW="${SPACE_SEED_PREBUILT_ROOTFS_SHA256:-}"
+if [[ -n "$PREBUILT_ROOTFS" && -z "$PREBUILT_SHA256_RAW" ]] ||
+   [[ -z "$PREBUILT_ROOTFS" && -n "$PREBUILT_SHA256_RAW" ]]; then
+  rm -rf "$BUNDLE_DIR"
+  echo "ERROR: SPACE_SEED_PREBUILT_ROOTFS and SPACE_SEED_PREBUILT_ROOTFS_SHA256 must both be set" >&2
+  exit 1
+fi
+
+if [[ -n "$PREBUILT_ROOTFS" ]]; then
+  trap 'rm -rf "$BUNDLE_DIR"' EXIT
+
+  PREBUILT_SHA256="${PREBUILT_SHA256_RAW#sha256:}"
+  PREBUILT_SHA256="${PREBUILT_SHA256#SHA256:}"
+  PREBUILT_SHA256="${PREBUILT_SHA256,,}"
+  if [[ ! "$PREBUILT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: SPACE_SEED_PREBUILT_ROOTFS_SHA256 must be a 64-character hex sha256 digest (optional 'sha256:' prefix)" >&2
+    exit 1
+  fi
+
+  if [[ ! -f "$PREBUILT_ROOTFS" || ! -r "$PREBUILT_ROOTFS" ]]; then
+    echo "ERROR: prebuilt seed rootfs not found or unreadable: ${PREBUILT_ROOTFS}" >&2
+    exit 1
+  fi
+
+  validate_execution_metadata_env
+  resolve_builder_pubkey
+  SPACED_VERSION="$(resolve_prebuilt_spaced_version)"
+  SPACED_COMPATIBILITY_FAMILY="$(spaced_compatibility_family "$SPACED_VERSION")"
+
+  DEBUGFS_BIN="${SPACE_SEED_DEBUGFS:-debugfs}"
+  E2FSCK_BIN="${SPACE_SEED_E2FSCK:-e2fsck}"
+  command -v "$DEBUGFS_BIN" >/dev/null 2>&1 || {
+    echo "ERROR: ${DEBUGFS_BIN} not found on PATH (required for prebuilt seed injection)" >&2
+    exit 1
+  }
+  command -v "$E2FSCK_BIN" >/dev/null 2>&1 || {
+    echo "ERROR: ${E2FSCK_BIN} not found on PATH (required for prebuilt seed verification)" >&2
+    exit 1
+  }
+
+  echo "=== Verifying prebuilt seed rootfs (sha256:${PREBUILT_SHA256}) ==="
+  ACTUAL_SHA256="$(sha256sum "$PREBUILT_ROOTFS" | awk '{print tolower($1)}')"
+  if [[ "$ACTUAL_SHA256" != "$PREBUILT_SHA256" ]]; then
+    echo "ERROR: prebuilt seed rootfs sha256 mismatch" >&2
+    echo "  expected: ${PREBUILT_SHA256}" >&2
+    echo "  actual:   ${ACTUAL_SHA256}" >&2
+    exit 1
+  fi
+
+  WORK_ROOTFS="${BUNDLE_DIR}/rootfs.ext4"
+  cp "$PREBUILT_ROOTFS" "$WORK_ROOTFS"
+  chmod 0644 "$WORK_ROOTFS"
+
+  echo "Injecting sandbox SSH public key: ${BUILDER_PUBKEY}"
+  debugfs_ensure_dir "$WORK_ROOTFS" /root 0040700
+  debugfs_ensure_dir "$WORK_ROOTFS" /root/.ssh 0040700
+  debugfs_write_file "$WORK_ROOTFS" "$BUILDER_PUBKEY" /root/.ssh/authorized_keys 0100600
+
+  if [[ -f "$MITM_ROOT_CA_MOUNT" ]]; then
+    echo "Injecting SPACE MITM root CA: ${MITM_ROOT_CA_MOUNT}"
+    MITM_CA_DIR="${BUNDLE_DIR}/mitm-ca"
+    mkdir -p "$MITM_CA_DIR"
+    CERT_COUNT="$(awk -v out_dir="$MITM_CA_DIR" '
+      /-----BEGIN CERTIFICATE-----/ {
+        in_cert = 1
+        out_file = sprintf("%s/space-mitm-root-%02d.crt", out_dir, count)
+      }
+      in_cert {
+        print > out_file
+      }
+      /-----END CERTIFICATE-----/ {
+        if (in_cert) {
+          close(out_file)
+          count++
+          in_cert = 0
+        }
+      }
+      END {
+        if (in_cert) {
+          exit 2
+        }
+        print count + 0
+      }
+    ' "$MITM_ROOT_CA_MOUNT")" || {
+      echo "ERROR: malformed PEM certificate block in ${MITM_ROOT_CA_MOUNT}" >&2
+      exit 1
+    }
+    if (( CERT_COUNT == 0 )); then
+      echo "ERROR: no PEM certificates found in ${MITM_ROOT_CA_MOUNT}" >&2
+      exit 1
+    fi
+
+    debugfs_ensure_dir "$WORK_ROOTFS" /usr 0040755
+    debugfs_ensure_dir "$WORK_ROOTFS" /usr/local 0040755
+    debugfs_ensure_dir "$WORK_ROOTFS" /usr/local/share 0040755
+    debugfs_ensure_dir "$WORK_ROOTFS" /usr/local/share/ca-certificates 0040755
+    debugfs_ensure_dir "$WORK_ROOTFS" /etc 0040755
+    debugfs_ensure_dir "$WORK_ROOTFS" /etc/ssl 0040755
+    debugfs_ensure_dir "$WORK_ROOTFS" /etc/ssl/certs 0040755
+
+    CA_BUNDLE="${BUNDLE_DIR}/ca-certificates.crt"
+    if debugfs_path_exists "$WORK_ROOTFS" /etc/ssl/certs/ca-certificates.crt; then
+      "$DEBUGFS_BIN" -R "cat /etc/ssl/certs/ca-certificates.crt" "$WORK_ROOTFS" >"$CA_BUNDLE" 2>/dev/null
+    else
+      : >"$CA_BUNDLE"
+    fi
+    if [[ -s "$CA_BUNDLE" ]] && [[ "$(tail -c 1 "$CA_BUNDLE" | wc -l)" -eq 0 ]]; then
+      printf '\n' >>"$CA_BUNDLE"
+    fi
+
+    HAS_OPENSSL=false
+    if command -v openssl >/dev/null 2>&1; then
+      HAS_OPENSSL=true
+    fi
+
+    for cert_path in "${MITM_CA_DIR}"/space-mitm-root-*.crt; do
+      cert_name="$(basename "$cert_path")"
+      pem_name="${cert_name%.crt}.pem"
+      debugfs_write_file "$WORK_ROOTFS" "$cert_path" "/usr/local/share/ca-certificates/${cert_name}" 0100644
+      debugfs_write_file "$WORK_ROOTFS" "$cert_path" "/etc/ssl/certs/${pem_name}" 0100644
+      cat "$cert_path" >>"$CA_BUNDLE"
+      printf '\n' >>"$CA_BUNDLE"
+
+      if [[ "$HAS_OPENSSL" == true ]]; then
+        cert_hash="$(openssl x509 -noout -subject_hash -in "$cert_path" 2>/dev/null || true)"
+        if [[ -n "$cert_hash" ]]; then
+          slot=0
+          while debugfs_path_exists "$WORK_ROOTFS" "/etc/ssl/certs/${cert_hash}.${slot}"; do
+            slot=$((slot + 1))
+          done
+          debugfs_create_symlink "$WORK_ROOTFS" "/etc/ssl/certs/${cert_hash}.${slot}" "$pem_name"
+        fi
+      fi
+    done
+
+    debugfs_write_file "$WORK_ROOTFS" "$CA_BUNDLE" /etc/ssl/certs/ca-certificates.crt 0100644
+    echo "Injected ${CERT_COUNT} SPACE MITM root CA certificate(s) and updated /etc/ssl/certs/ca-certificates.crt"
+  fi
+
+  BUILD_GIT_SHA_SOURCE=""
+  for git_sha_file in "${SPACE_SEED_BUILD_GIT_SHA_FILE:-}" /space/etc/build-git-sha /etc/space/build-git-sha; do
+    [[ -z "$git_sha_file" ]] && continue
+    if [[ -s "$git_sha_file" ]]; then
+      BUILD_GIT_SHA_SOURCE="$git_sha_file"
+      break
+    fi
+  done
+  if [[ -n "$BUILD_GIT_SHA_SOURCE" ]]; then
+    echo "Injecting build git SHA: ${BUILD_GIT_SHA_SOURCE}"
+    debugfs_ensure_dir "$WORK_ROOTFS" /etc 0040755
+    debugfs_ensure_dir "$WORK_ROOTFS" /etc/space 0040755
+    debugfs_write_file "$WORK_ROOTFS" "$BUILD_GIT_SHA_SOURCE" /etc/space/build-git-sha 0100644
+  fi
+
+  echo "=== Checking injected ext4 filesystem integrity ==="
+  "$E2FSCK_BIN" -fn "$WORK_ROOTFS"
+
+  RUNTIME="$SPACE_SEED_RUNTIME"
+  RUNTIME_VERSION="$SPACE_SEED_RUNTIME_VERSION"
+  STATE_FORMAT="${SPACE_SEED_STATE_FORMAT:-firecracker-snapshot}"
+  STATE_FORMAT_VERSION="${SPACE_SEED_STATE_FORMAT_VERSION:-}"
+  if [[ "$RUNTIME" == "firecracker" ]]; then
+    STATE_FORMAT_JSON="{\"format\": \"$(json_escape "$STATE_FORMAT")\", \"version\": \"$(json_escape "$STATE_FORMAT_VERSION")\"}"
+  else
+    STATE_FORMAT_JSON="null"
+  fi
+  KERNEL_COMPONENT=""
+  if [[ -n "${SPACE_SEED_KERNEL_VERSION:-}" ]]; then
+    KERNEL_FORMAT="${SPACE_SEED_KERNEL_FORMAT:-vmlinux}"
+    KERNEL_COMPONENT="{\"kind\": \"kernel\", \"role\": \"boot\", \"version\": \"$(json_escape "$SPACE_SEED_KERNEL_VERSION")\", \"digest\": \"$(json_escape "$SPACE_SEED_KERNEL_DIGEST")\", \"format\": \"$(json_escape "$KERNEL_FORMAT")\"}"
+  fi
+
+  mv -f "$WORK_ROOTFS" "${OUTDIR}/rootfs.ext4"
+  cat > "${OUTDIR}/metadata.json" <<EOF
+{
+  "schema_version": 2,
+  "execution": {
+    "runtime": {
+      "kind": "$(json_escape "$RUNTIME")",
+      "version": "$(json_escape "$RUNTIME_VERSION")"
+    },
+    "guest": {
+      "os": "linux",
+      "architecture": "$(json_escape "$ARCH")"
+    },
+    "state_format": ${STATE_FORMAT_JSON},
+    "components": [${KERNEL_COMPONENT}]
+  },
+  "id": "$(json_escape "$ID")",
+  "name": "seed",
+  "description": "Minimal bootable Ubuntu with SSH and networking",
+  "base": "",
+  "built_at": "$(date -Iseconds)",
+  "base_image": "prebuilt:sha256:${PREBUILT_SHA256}",
+  "arch": "$(json_escape "$ARCH")",
+  "spaced_version": "$(json_escape "$SPACED_VERSION")",
+  "spaced_compatibility_family": "$(json_escape "$SPACED_COMPATIBILITY_FAMILY")",
+  "recipe": "",
+  "steps_count": 0,
+  "vcpu": 0,
+  "memory_mib": 0
+}
+EOF
+
+  echo ""
+  echo "=== Build complete (prebuilt seed) ==="
+  ls -lh "${OUTDIR}/"
+  cat "${OUTDIR}/metadata.json"
+  exit 0
+fi
+
 if [[ ! -f "$ROOTFS_BUILDER_SCRIPT" ]]; then
   echo "ERROR: rootfs builder script not found at ${ROOTFS_BUILDER_SCRIPT}" >&2
   exit 1
@@ -138,11 +534,6 @@ fi
 
 cp "$ROOTFS_BUILDER_SCRIPT" "$ROOTFS_BUILDER_STAGE_PATH"
 chmod 755 "$ROOTFS_BUILDER_STAGE_PATH"
-
-if [[ -f "${OUTDIR}/rootfs.ext4" && -z "$FORCE" ]]; then
-  echo "Output already exists at ${OUTDIR}/rootfs.ext4. Use --force to overwrite." >&2
-  exit 1
-fi
 
 CTR=()
 if [[ $EUID -eq 0 ]]; then
@@ -163,43 +554,11 @@ if ! "${CTR[@]}" version >/dev/null 2>&1; then
   exit 1
 fi
 
-BUILDER_PUBKEY="${PUBKEY}"
-if [[ -z "$BUILDER_PUBKEY" ]]; then
-  PUBKEY_CANDIDATES=("${OUTDIR}/sandbox_ed25519.pub" /space/etc/ssh/sandbox_ed25519.pub)
-  if [[ -n "${HOME:-}" ]]; then
-    PUBKEY_CANDIDATES+=("${HOME}/.ssh/sandbox_ed25519.pub")
-  fi
-  for candidate in "${PUBKEY_CANDIDATES[@]}"; do
-    if [[ -f "$candidate" ]]; then
-      BUILDER_PUBKEY="$candidate"
-      break
-    fi
-  done
-fi
+resolve_builder_pubkey
+echo "Injecting sandbox SSH public key: ${BUILDER_PUBKEY}"
+cp "$BUILDER_PUBKEY" "${INPUT_DIR}/sandbox_ed25519.pub"
 
-if [[ -n "$BUILDER_PUBKEY" && -f "$BUILDER_PUBKEY" ]]; then
-  echo "Injecting sandbox SSH public key: ${BUILDER_PUBKEY}"
-  cp "$BUILDER_PUBKEY" "${INPUT_DIR}/sandbox_ed25519.pub"
-else
-  echo "ERROR: No sandbox SSH public key found." >&2
-  echo "  Checked:" >&2
-  echo "    ${OUTDIR}/sandbox_ed25519.pub" >&2
-  echo "    /space/etc/ssh/sandbox_ed25519.pub" >&2
-  if [[ -n "${HOME:-}" ]]; then
-    echo "    ${HOME}/.ssh/sandbox_ed25519.pub" >&2
-  fi
-  echo "  Or provide one manually: --pubkey /path/to/key.pub" >&2
-  exit 1
-fi
-
-CARGO_TOML_SOURCE=""
-for candidate in "${SPACE_SEED_CARGO_TOML:-}" "${REPO_ROOT}/Cargo.toml" /space/Cargo.toml; do
-  [[ -z "$candidate" ]] && continue
-  if [[ -f "$candidate" ]]; then
-    CARGO_TOML_SOURCE="$candidate"
-    break
-  fi
-done
+resolve_cargo_toml_source
 
 GUEST_BIN_DIR=""
 for candidate in "${SPACE_SEED_GUEST_BIN_DIR:-}" "${REPO_ROOT}/target/${RUST_TARGET}/${PROFILE}" /space/data/spaced; do
@@ -242,16 +601,7 @@ fi
 : "${SPACE_SEED_UBUNTU_VERSION:?SPACE_SEED_UBUNTU_VERSION is required}"
 : "${SPACE_SEED_UBUNTU_DATE:?SPACE_SEED_UBUNTU_DATE is required}"
 
-: "${SPACE_SEED_RUNTIME:?builder-provided runtime is required}"
-: "${SPACE_SEED_RUNTIME_VERSION:?builder-provided runtime version is required}"
-if [[ "$SPACE_SEED_RUNTIME" == "firecracker" ]]; then
-  : "${SPACE_SEED_STATE_FORMAT_VERSION:?builder-provided state format is required}"
-fi
-if [[ -n "${SPACE_SEED_KERNEL_VERSION:-}" && -z "${SPACE_SEED_KERNEL_DIGEST:-}" ]] ||
-   [[ -z "${SPACE_SEED_KERNEL_VERSION:-}" && -n "${SPACE_SEED_KERNEL_DIGEST:-}" ]]; then
-  echo "ERROR: seed execution metadata requires both SPACE_SEED_KERNEL_VERSION and SPACE_SEED_KERNEL_DIGEST" >&2
-  exit 1
-fi
+validate_execution_metadata_env
 
 # The build container sources this file as root, so recipe and host values
 # must stay data: %q quotes each one for bash, whatever characters it holds.

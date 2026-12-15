@@ -45,3 +45,58 @@ async fn installed_guest_versions_come_from_both_binaries_not_the_builder() {
         );
     }
 }
+
+#[test]
+fn prebuilt_seed_config_requires_paired_path_and_valid_sha256() {
+    let digest = "A".repeat(64);
+    let expected_digest = "a".repeat(64);
+
+    assert_eq!(parse_prebuilt_seed_config_with(|_| None).unwrap(), None);
+
+    let err = parse_prebuilt_seed_config_with(|name| match name {
+        PREBUILT_SEED_ROOTFS_ENV => Some("/space/seed/rootfs.ext4".to_string()),
+        _ => None,
+    })
+    .unwrap_err();
+    assert!(
+        err.to_string().contains(PREBUILT_SEED_ROOTFS_SHA256_ENV),
+        "unexpected error: {err}"
+    );
+
+    let err = parse_prebuilt_seed_config_with(|name| match name {
+        PREBUILT_SEED_ROOTFS_SHA256_ENV => Some(digest.clone()),
+        _ => None,
+    })
+    .unwrap_err();
+    assert!(
+        err.to_string().contains(PREBUILT_SEED_ROOTFS_ENV),
+        "unexpected error: {err}"
+    );
+
+    let err = parse_prebuilt_seed_config_with(|name| match name {
+        PREBUILT_SEED_ROOTFS_ENV => Some("/space/seed/rootfs.ext4".to_string()),
+        PREBUILT_SEED_ROOTFS_SHA256_ENV => Some("not-a-sha256".to_string()),
+        _ => None,
+    })
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("64-character hex sha256"),
+        "unexpected error: {err}"
+    );
+
+    let parsed = parse_prebuilt_seed_config_with(|name| match name {
+        PREBUILT_SEED_ROOTFS_ENV => Some(" /space/seed/rootfs.ext4 ".to_string()),
+        PREBUILT_SEED_ROOTFS_SHA256_ENV => Some(format!("sha256:{digest}")),
+        _ => None,
+    })
+    .unwrap()
+    .expect("valid prebuilt seed config");
+    assert_eq!(
+        parsed,
+        PrebuiltSeedConfig {
+            rootfs_path: PathBuf::from("/space/seed/rootfs.ext4"),
+            sha256: expected_digest,
+        }
+    );
+}
+

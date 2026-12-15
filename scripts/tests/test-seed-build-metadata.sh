@@ -305,4 +305,185 @@ grep -F "$kernel_pair_error" "$rootfs_stderr" >/dev/null || {
   exit 1
 }
 
+# ── Prebuilt seed rootfs path (no ctr required) ───────────────────────────────
+prebuilt_dir="${tmp_dir}/prebuilt"
+mkdir -p "$prebuilt_dir"
+prebuilt_rootfs="${prebuilt_dir}/seed-base.ext4"
+truncate -s 4M "$prebuilt_rootfs"
+
+mke2fs_bin="$(command -v mke2fs || command -v /usr/sbin/mke2fs || command -v /sbin/mke2fs || true)"
+debugfs_bin="$(command -v debugfs || command -v /usr/sbin/debugfs || command -v /sbin/debugfs || true)"
+e2fsck_bin="$(command -v e2fsck || command -v /usr/sbin/e2fsck || command -v /sbin/e2fsck || true)"
+
+if [[ -n "$mke2fs_bin" && -n "$debugfs_bin" && -n "$e2fsck_bin" ]]; then
+  "$mke2fs_bin" -q -t ext4 -F "$prebuilt_rootfs"
+  printf '%s\n' '-----BEGIN CERTIFICATE-----' 'BASECERT' '-----END CERTIFICATE-----' >"${prebuilt_dir}/base-ca.crt"
+  "$debugfs_bin" -w "$prebuilt_rootfs" >/dev/null <<EOF
+mkdir /etc
+mkdir /etc/ssl
+mkdir /etc/ssl/certs
+write ${prebuilt_dir}/base-ca.crt /etc/ssl/certs/ca-certificates.crt
+set_inode_field /etc/ssl/certs/ca-certificates.crt mode 0100644
+EOF
+  prebuilt_sha256="$(sha256sum "$prebuilt_rootfs" | awk '{print $1}')"
+
+  # Generate a 2-cert MITM CA bundle (active + next) to exercise split + rehash.
+  mitm_ca_file="${prebuilt_dir}/root-ca.pem"
+  if command -v openssl >/dev/null 2>&1; then
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=Space Test Root A" \
+      -keyout "${prebuilt_dir}/ca-a.key" -out "${prebuilt_dir}/ca-a.crt" 2>/dev/null
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=Space Test Root B" \
+      -keyout "${prebuilt_dir}/ca-b.key" -out "${prebuilt_dir}/ca-b.crt" 2>/dev/null
+    cat "${prebuilt_dir}/ca-a.crt" "${prebuilt_dir}/ca-b.crt" >"$mitm_ca_file"
+    expected_ca_hash_a="$(openssl x509 -noout -subject_hash -in "${prebuilt_dir}/ca-a.crt")"
+  else
+    printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+      '-----BEGIN CERTIFICATE-----' 'MITMCERTA' '-----END CERTIFICATE-----' \
+      '-----BEGIN CERTIFICATE-----' 'MITMCERTB' '-----END CERTIFICATE-----' >"$mitm_ca_file"
+    expected_ca_hash_a=""
+  fi
+
+  build_git_sha_file="${prebuilt_dir}/build-git-sha"
+  printf 'deadbeef1234567890\n' >"$build_git_sha_file"
+  prebuilt_pubkey="${prebuilt_dir}/sandbox_ed25519.pub"
+  printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestPrebuiltSeedKey test@space\n' >"$prebuilt_pubkey"
+
+  # 1. Missing sha256 fails closed.
+  prebuilt_pair_err="${prebuilt_dir}/pair.stderr"
+  set +e
+  env \
+    SPACE_SEED_OUTPUT_DIR="${prebuilt_dir}/out-pair" \
+    SPACE_SEED_CACHE_DIR="${prebuilt_dir}/cache" \
+    SPACE_SEED_STAGE_ROOT="${prebuilt_dir}/stage" \
+    SPACE_SEED_PREBUILT_ROOTFS="$prebuilt_rootfs" \
+    bash "$script" --id prebuilt-pair --pubkey "$prebuilt_pubkey" \
+    >"${prebuilt_dir}/pair.stdout" 2>"$prebuilt_pair_err"
+  pair_rc=$?
+  set -e
+  [[ "$pair_rc" -ne 0 ]] || { echo "prebuilt: expected missing sha256 failure" >&2; exit 1; }
+  grep -F "SPACE_SEED_PREBUILT_ROOTFS and SPACE_SEED_PREBUILT_ROOTFS_SHA256 must both be set" "$prebuilt_pair_err" >/dev/null || {
+    echo "prebuilt: unexpected missing-pair error" >&2
+    cat "$prebuilt_pair_err" >&2
+    exit 1
+  }
+
+  # 2. Digest mismatch fails closed without writing output.
+  prebuilt_bad_err="${prebuilt_dir}/bad-sha.stderr"
+  set +e
+  env \
+    SPACE_SEED_OUTPUT_DIR="${prebuilt_dir}/out-bad" \
+    SPACE_SEED_CACHE_DIR="${prebuilt_dir}/cache" \
+    SPACE_SEED_STAGE_ROOT="${prebuilt_dir}/stage" \
+    SPACE_SEED_PREBUILT_ROOTFS="$prebuilt_rootfs" \
+    SPACE_SEED_PREBUILT_ROOTFS_SHA256="$(printf '0%.0s' {1..64})" \
+    SPACE_SEED_RUNTIME=firecracker \
+    SPACE_SEED_RUNTIME_VERSION=1.15.1 \
+    SPACE_SEED_STATE_FORMAT_VERSION=9.0.0 \
+    SPACE_SEED_SPACED_VERSION=0.4.2 \
+    SPACE_SEED_DEBUGFS="$debugfs_bin" \
+    SPACE_SEED_E2FSCK="$e2fsck_bin" \
+    bash "$script" --id prebuilt-bad --pubkey "$prebuilt_pubkey" \
+    >"${prebuilt_dir}/bad-sha.stdout" 2>"$prebuilt_bad_err"
+  bad_rc=$?
+  set -e
+  [[ "$bad_rc" -ne 0 ]] || { echo "prebuilt: expected sha256 mismatch failure" >&2; exit 1; }
+  grep -F "prebuilt seed rootfs sha256 mismatch" "$prebuilt_bad_err" >/dev/null || {
+    echo "prebuilt: unexpected sha256 mismatch error" >&2
+    cat "$prebuilt_bad_err" >&2
+    exit 1
+  }
+  [[ ! -e "${prebuilt_dir}/out-bad/rootfs.ext4" ]] || {
+    echo "prebuilt: sha256 mismatch must not leave rootfs.ext4 in output dir" >&2
+    exit 1
+  }
+
+  # 3. Full prebuilt seed flow with NO ctr binary on PATH.
+  no_ctr_bin="${prebuilt_dir}/no-ctr-bin"
+  mkdir -p "$no_ctr_bin"
+  cat >"${no_ctr_bin}/ctr" <<'EOF'
+#!/usr/bin/env bash
+echo "ERROR: ctr must not be invoked in prebuilt seed mode" >&2
+exit 99
+EOF
+  chmod +x "${no_ctr_bin}/ctr"
+
+  prebuilt_out="${prebuilt_dir}/out-ok"
+  PATH="${no_ctr_bin}:${PATH}" \
+    SPACE_SEED_OUTPUT_DIR="$prebuilt_out" \
+    SPACE_SEED_CACHE_DIR="${prebuilt_dir}/cache" \
+    SPACE_SEED_STAGE_ROOT="${prebuilt_dir}/stage" \
+    SPACE_SEED_PREBUILT_ROOTFS="$prebuilt_rootfs" \
+    SPACE_SEED_PREBUILT_ROOTFS_SHA256="sha256:${prebuilt_sha256^^}" \
+    SPACE_SEED_MITM_ROOT_CA_MOUNT="$mitm_ca_file" \
+    SPACE_SEED_BUILD_GIT_SHA_FILE="$build_git_sha_file" \
+    SPACE_SEED_RUNTIME=firecracker \
+    SPACE_SEED_RUNTIME_VERSION=1.15.1 \
+    SPACE_SEED_STATE_FORMAT_VERSION=9.0.0 \
+    SPACE_SEED_KERNEL_VERSION="$kernel_version" \
+    SPACE_SEED_KERNEL_DIGEST="$kernel_digest" \
+    SPACE_SEED_SPACED_VERSION=0.4.2 \
+    SPACE_SEED_DEBUGFS="$debugfs_bin" \
+    SPACE_SEED_E2FSCK="$e2fsck_bin" \
+    bash "$script" --id prebuilt-ok --pubkey "$prebuilt_pubkey" >"${prebuilt_dir}/ok.stdout"
+
+  [[ -f "${prebuilt_out}/rootfs.ext4" && -f "${prebuilt_out}/metadata.json" ]] || {
+    echo "prebuilt: expected rootfs.ext4 and metadata.json in ${prebuilt_out}" >&2
+    exit 1
+  }
+
+  # Verify SSH key content and permissions.
+  "$debugfs_bin" -R "stat /root/.ssh/authorized_keys" "${prebuilt_out}/rootfs.ext4" 2>/dev/null | grep -q "Mode:  0600" || {
+    echo "prebuilt: expected /root/.ssh/authorized_keys mode 0600" >&2
+    exit 1
+  }
+  "$debugfs_bin" -R "cat /root/.ssh/authorized_keys" "${prebuilt_out}/rootfs.ext4" 2>/dev/null | grep -q "AAAAC3NzaC1lZDI1NTE5AAAAITestPrebuiltSeedKey" || {
+    echo "prebuilt: SSH public key missing from /root/.ssh/authorized_keys" >&2
+    exit 1
+  }
+
+  # Verify split MITM CA certs, regenerated ca-certificates.crt, and OpenSSL hash symlink.
+  for idx in 00 01; do
+    "$debugfs_bin" -R "stat /usr/local/share/ca-certificates/space-mitm-root-${idx}.crt" "${prebuilt_out}/rootfs.ext4" 2>/dev/null | grep -q "Mode:  0644" || {
+      echo "prebuilt: missing /usr/local/share/ca-certificates/space-mitm-root-${idx}.crt" >&2
+      exit 1
+    }
+  done
+  ca_bundle_out="$("$debugfs_bin" -R "cat /etc/ssl/certs/ca-certificates.crt" "${prebuilt_out}/rootfs.ext4" 2>/dev/null)"
+  cert_blocks="$(printf '%s\n' "$ca_bundle_out" | grep -c -- '-----BEGIN CERTIFICATE-----')"
+  [[ "$cert_blocks" -eq 3 ]] || {
+    echo "prebuilt: expected 3 certificates in ca-certificates.crt (1 base + 2 MITM), got ${cert_blocks}" >&2
+    exit 1
+  }
+  if [[ -n "$expected_ca_hash_a" ]]; then
+    "$debugfs_bin" -R "stat /etc/ssl/certs/${expected_ca_hash_a}.0" "${prebuilt_out}/rootfs.ext4" 2>/dev/null | grep -q "Type: symlink" || {
+      echo "prebuilt: missing OpenSSL subject-hash symlink /etc/ssl/certs/${expected_ca_hash_a}.0" >&2
+      exit 1
+    }
+  fi
+
+  # Verify /etc/space/build-git-sha.
+  "$debugfs_bin" -R "cat /etc/space/build-git-sha" "${prebuilt_out}/rootfs.ext4" 2>/dev/null | grep -qx "deadbeef1234567890" || {
+    echo "prebuilt: /etc/space/build-git-sha missing or mismatched" >&2
+    exit 1
+  }
+
+  # Verify metadata.json schema v2 fields.
+  grep -F '"schema_version": 2' "${prebuilt_out}/metadata.json" >/dev/null || {
+    echo "prebuilt: metadata.json missing schema_version 2" >&2
+    exit 1
+  }
+  grep -F "\"base_image\": \"prebuilt:sha256:${prebuilt_sha256}\"" "${prebuilt_out}/metadata.json" >/dev/null || {
+    echo "prebuilt: metadata.json missing expected prebuilt base_image digest" >&2
+    exit 1
+  }
+  grep -F '"spaced_compatibility_family": "0.4"' "${prebuilt_out}/metadata.json" >/dev/null || {
+    echo "prebuilt: metadata.json missing expected spaced_compatibility_family" >&2
+    exit 1
+  }
+  grep -F "\"digest\": \"${kernel_digest}\"" "${prebuilt_out}/metadata.json" >/dev/null || {
+    echo "prebuilt: metadata.json missing kernel component digest" >&2
+    exit 1
+  }
+fi
+
 echo "seed build metadata tests passed"
