@@ -15,7 +15,7 @@ import {
 import { isNodeSortKey, sortNodes, type NodeSortFacts, type NodeSortKey, type NodeSortOrder } from '@/lib/node-sort';
 import { listedNodes, listedWorkers, shownName, type HeartbeatFilter } from '@/lib/node-filter';
 import { TypedConfirmModal } from '@/components/typed-confirm-modal';
-import { DrainPreviewAll, ReadinessBadge } from '@/components/drain-preview';
+import { DrainPreviewAll, DrainPreviewPanel, ReadinessBadge } from '@/components/drain-preview';
 import {
   DRAIN_CHANGED,
   compactDrainCell,
@@ -951,7 +951,26 @@ export default function NodesPage() {
       render: (_, node) => {
         if (node.role !== 'worker') return null;
         const row = readinessByNode.get(node.id);
-        return <div data-readiness-node={node.id}><ReadinessBadge result={row?.readiness} failure={row?.failure} /></div>;
+        return (
+          <div data-readiness-node={node.id} style={{ minWidth: 144 }}>
+            <ReadinessBadge result={row?.readiness} failure={row?.failure} />
+            {row?.readiness.verdict === 'unknown' && (row.readiness.reasons.length || row.readiness.pending?.length) ? (
+              <Button
+                size="small"
+                type="link"
+                aria-label={`View drain readiness details for ${shownName(node)}`}
+                onClick={() => modal.info({
+                  title: shownName(node),
+                  width: 900,
+                  okText: 'Close',
+                  content: <DrainPreviewPanel preview={null} failure={row.failure} failureReadiness={row.readiness} loading={false} />,
+                })}
+              >
+                View details
+              </Button>
+            ) : null}
+          </div>
+        );
       },
     },
     {

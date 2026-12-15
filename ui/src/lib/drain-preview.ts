@@ -67,7 +67,9 @@ export interface DrainPreview {
   blocked: DrainPreviewBlocked[];
   verdict?: PreviewVerdict;
   checked_at?: string;
+  reason?: string;
   reasons?: PreviewReason[];
+  refusals?: string[];
   warm_pool_evictions?: number;
   orphan_inventory_coverage?: OrphanInventoryCoverage;
 }
@@ -96,6 +98,9 @@ export interface Readiness {
   verdict: PreviewVerdict;
   checkedAt?: string;
   reasons: PreviewReason[];
+  activityOnly?: true;
+  pending?: DrainPreviewPending[];
+  refusals?: string[];
   orphanInventoryCoverage?: OrphanInventoryCoverage;
 }
 
@@ -113,10 +118,30 @@ export function isWait(wait: DrainWait): boolean {
 function isPreviewReason(value: unknown): value is PreviewReason {
   if (typeof value !== 'object' || value === null) return false;
   const { code, source, sandbox_id, detail } = value as Partial<PreviewReason>;
-  return typeof code === 'string' && code.length > 0 &&
+  return typeof code === 'string' && code.trim().length > 0 &&
     (source === 'api' || source === 'node' || source === 'postgres') &&
-    (sandbox_id === undefined || typeof sandbox_id === 'string') &&
+    (sandbox_id === undefined || (typeof sandbox_id === 'string' && sandbox_id.trim().length > 0)) &&
     (detail === undefined || typeof detail === 'string');
+}
+
+function isPending(value: unknown): value is DrainPreviewPending {
+  if (typeof value !== 'object' || value === null) return false;
+  const { sandbox_id, wait, running, reason, since } = value as Partial<DrainPreviewPending>;
+  return typeof sandbox_id === 'string' && sandbox_id.trim().length > 0 &&
+    typeof wait === 'string' && wait.trim().length > 0 && typeof running === 'boolean' &&
+    (reason === undefined || typeof reason === 'string') && (since === undefined || Number.isFinite(since));
+}
+
+const ACTIVITY_CODES = new Set([
+  'activation_in_flight', 'artifact_in_flight', 'recheck_required', 'lifecycle_settling', 'pool_claim_in_flight',
+]);
+
+function absentOrEmpty(value: unknown): boolean {
+  return value === undefined || (Array.isArray(value) && value.length === 0);
+}
+
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((r): r is string => typeof r === 'string') : [];
 }
 
 function orphanInventoryCoverage(value: unknown): OrphanInventoryCoverage | undefined {
@@ -130,47 +155,61 @@ function orphanInventoryCoverage(value: unknown): OrphanInventoryCoverage | unde
 
 // An old API can return 200 and an empty report. Only the explicit,
 // structurally complete readiness response may render a green badge.
-export function previewReadiness(value: unknown, failed = false): Readiness {
+// A transport failure has no status but still passes a failure object.
+export function previewReadiness(value: unknown, failure?: { status?: unknown }): Readiness {
   const fields = (value && typeof value === 'object' ? value : {}) as Partial<DrainPreview>;
   const checkedAt = typeof fields.checked_at === 'string' && Number.isFinite(Date.parse(fields.checked_at))
     ? fields.checked_at : undefined;
   const reasons = Array.isArray(fields.reasons) ? fields.reasons.filter(isPreviewReason) : [];
   const coverage = orphanInventoryCoverage(fields.orphan_inventory_coverage);
+  const pending = Array.isArray(fields.pending) ? fields.pending.filter(isPending) : [];
+  const validPending = fields.pending === undefined || (Array.isArray(fields.pending) && pending.length === fields.pending.length);
+  const noRefusals = absentOrEmpty(fields.refusals) && absentOrEmpty(fields.blocked);
+  // The failure box already lists refusals. A 200 with rejected evidence can carry them too.
+  const refusals = failure ? [] : strings(fields.refusals);
+  const details = {
+    ...(checkedAt ? { checkedAt } : {}),
+    ...(pending.length ? { pending } : {}),
+    ...(refusals.length ? { refusals } : {}),
+  };
   if (!checkedAt || !Array.isArray(fields.reasons) || reasons.length !== fields.reasons.length ||
       (fields.verdict !== 'clean' && fields.verdict !== 'not_clean' && fields.verdict !== 'unknown') ||
-      (fields.verdict === 'clean' && reasons.length !== 0) ||
+      (fields.verdict === 'clean' && (reasons.length !== 0 || !noRefusals || !validPending)) ||
       (fields.verdict === 'not_clean' && reasons.length === 0) ||
-      (!failed && fields.verdict !== 'unknown' && !coverage)) {
+      (!failure && fields.verdict !== 'unknown' && !coverage)) {
     return {
       verdict: 'unknown',
-      reasons: failed ? reasons : [{ source: 'api', code: 'invalid_evidence', detail: 'The API did not return a complete readiness verdict.' }],
+      ...details,
+      reasons: failure ? reasons : [...reasons, { source: 'api', code: 'invalid_evidence', detail: 'The API did not return a complete readiness verdict.' }],
     };
   }
+  // A conflict can outrank a blocker in the API's status. Check every reason.
+  // A node can also ask for a recheck without a report via node_preview_failed.
+  const nodeRecheck = fields.reason === 'node_preview_failed' && reasons.length === 1 &&
+    reasons[0].source === 'node' && reasons[0].code === 'recheck_required';
+  const activityOnly = failure?.status === 409 && fields.verdict === 'unknown' &&
+    noRefusals && validPending && (fields.orphan_inventory_coverage === undefined || coverage) &&
+    reasons.length > 0 && (fields.reason === reasons[0].code || nodeRecheck) &&
+    reasons.every(({ code, sandbox_id }) => ACTIVITY_CODES.has(code) && (sandbox_id || code === 'recheck_required'));
   return {
-    verdict: failed ? 'unknown' : fields.verdict,
-    checkedAt,
+    verdict: failure ? 'unknown' : fields.verdict,
+    ...details,
     reasons,
+    ...(activityOnly ? { activityOnly: true } : {}),
     ...(coverage ? { orphanInventoryCoverage: coverage } : {}),
   };
 }
 
-const ACTIVITY_CODES = new Set([
-  'activation_in_flight', 'artifact_in_flight', 'recheck_required', 'lifecycle_settling', 'pool_claim_in_flight',
-]);
-const INCOMPLETE_CODES = new Set([
-  'unsupported_version', 'missing_report', 'invalid_evidence', 'node_busy',
-  'node_unreachable', 'node_read_failed', 'orphan_inventory_incomplete',
-  'postgres_read_failed', 'evidence_limit', 'node_identity_changed',
-  'drain_in_progress', 'non_v2_drain_in_progress', 'orphaned_seal',
-]);
-
-export function readinessSummary(result: Readiness): string | undefined {
+export function readinessSummary(result: Readiness, failure?: PreviewFailure | null): string | undefined {
   if (result.verdict === 'clean') return;
   if (result.verdict === 'unknown') {
-    return !result.reasons.some(({ code }) => INCOMPLETE_CODES.has(code)) &&
-      result.reasons.some(({ code }) => ACTIVITY_CODES.has(code))
-      ? 'Activity in flight; recheck'
-      : 'Could not verify readiness';
+    if (result.activityOnly) {
+      const activity = result.reasons.some(({ code }) => code !== 'recheck_required');
+      return `${activity ? 'Activity in flight. ' : ''}Readiness not yet established. Recheck later.`;
+    }
+    // The list has only the failure message beside the badge. Name mixed
+    // findings there rather than making the operator open every row.
+    if (!failure || result.reasons.length < 2) return 'Could not verify readiness';
   }
   const counts = new Map<string, number>();
   const seen = new Set<string>();
@@ -205,8 +244,8 @@ export interface PreviewFailure {
 }
 
 export function failedReadiness(err: unknown): Readiness {
-  const body = err && typeof err === 'object' && 'body' in err ? err.body : undefined;
-  return previewReadiness(body, true);
+  const { body, status } = (err && typeof err === 'object' ? err : {}) as { body?: unknown; status?: unknown };
+  return previewReadiness(body, { status });
 }
 
 // A failed preview read as the API answers it (`drain_preview.rs`): its
@@ -219,8 +258,9 @@ export function failedReadiness(err: unknown): Readiness {
 export function previewFailure(err: unknown): PreviewFailure {
   const { body, message } = (typeof err === 'object' && err !== null ? err : {}) as { body?: unknown; message?: unknown };
   const fields = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
-  const refusals = Array.isArray(fields.refusals) ? fields.refusals.filter((r): r is string => typeof r === 'string') : [];
-  const text = typeof message === 'string' && message ? message : 'Preview failed';
+  const refusals = strings(fields.refusals);
+  const blocked = Array.isArray(fields.blocked) ? fields.blocked.map(entry => entry?.reason) : [];
+  const text = [typeof message === 'string' && message ? message : 'Preview failed', ...strings(blocked)].join('; ');
   switch (fields.reason) {
     case 'node_unreachable':
       return { kind: 'unreachable', message: text, refusals };
@@ -292,7 +332,7 @@ export function previewPanel(
   const readiness = loading ? null : preview ? previewReadiness(preview) : failureReadiness;
   return {
     readiness,
-    errorBox: failure ? {
+    errorBox: failure && !readiness?.activityOnly ? {
       type: failure.kind === 'error' ? 'error' : 'warning',
       title: failureTitle(failure.kind),
       message: failure.message,
@@ -344,8 +384,7 @@ export async function runBounded<T, R>(
 export interface PreviewRow {
   nodeId: string;
   readiness: Readiness;
-  // Why the check failed, and what `:drain` would refuse; null when it
-  // answered 200.
+  // Why the check failed, or null for a 200 or an activity-only conflict.
   failure: PreviewFailure | null;
 }
 
@@ -356,9 +395,10 @@ export function previewRow(node: { id: string }, result: Settled<DrainPreview>):
   if (result.ok) {
     return { nodeId: node.id, readiness: previewReadiness(result.value), failure: null };
   }
+  const readiness = failedReadiness(result.error);
   return {
     nodeId: node.id,
-    readiness: failedReadiness(result.error),
-    failure: previewFailure(result.error),
+    readiness,
+    failure: readiness.activityOnly ? null : previewFailure(result.error),
   };
 }

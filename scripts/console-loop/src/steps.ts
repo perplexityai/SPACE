@@ -2069,12 +2069,12 @@ async function consolePreviewVerdict(): Promise<(preview: unknown) => ResultVerd
   return (preview) => previewReadiness(preview).verdict;
 }
 
-// The console's own label for a failed preview's answer (`failureLabel` and
-// `previewFailure` in `ui/src/lib/drain-preview.ts`), loaded as above.
-async function consoleFailureLabel(): Promise<(body: unknown) => string> {
+// A 409 can be activity alone or include a blocker under the same top-level reason.
+async function consoleFailureLabel(status: number | undefined, body: unknown): Promise<string | null> {
   const consoleModule = '../../../ui/src/lib/drain-preview.ts';
-  const { failureLabel, previewFailure } = await import(consoleModule);
-  return (body) => failureLabel(previewFailure({ body, message: 'refused' }).kind);
+  const { failedReadiness, failureLabel, previewFailure } = await import(consoleModule);
+  const error = { status, body };
+  return failedReadiness(error).activityOnly ? null : failureLabel(previewFailure(error).kind);
 }
 
 // The verdict each node's preview answered while the page ran, as the
@@ -2186,11 +2186,13 @@ step('node-drain-preview', ['nodes', 'flows'], async (c) => {
       c.rec.check(codes.length > 0 && listed, `the panel lists every reason the API gave for UNKNOWN, ${shown.length} of ${codes.length} across ${pages} page(s) (${named})`);
     }
   } else if (body && typeof body === 'object') {
-    // An accepted refusal, or another answer the API gave with its reason,
-    // such as a 503 node_unreachable: either way the panel names it.
-    const label = refusal?.label ?? (await consoleFailureLabel())(body);
-    const shown = `Could not check this node (${label})`;
-    c.rec.check(t.includes(shown), `the panel says "${shown}" for ${status} ${body?.reason}`);
+    const label = await consoleFailureLabel(status, body);
+    if (label === null) {
+      c.rec.check(/recheck/i.test(t) && !t.includes('Could not check this node'), 'activity asks for a recheck without a failure box');
+    } else {
+      const shown = `Could not check this node (${refusal?.label ?? label})`;
+      c.rec.check(t.includes(shown), `the panel says "${shown}" for ${status} ${body?.reason}`);
+    }
   }
   await previewCard(c.page).scrollIntoViewIfNeeded().catch(() => {});
   await shot(c, 'panel');

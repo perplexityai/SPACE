@@ -49,6 +49,8 @@ test('legacy successes and malformed verdicts never render as CLEAN', () => {
     preview({ verdict: 'clean' }),
     preview({ verdict: 'clean', checked_at: 'yesterday', reasons: [] }),
     preview({ verdict: 'clean', checked_at: CHECKED, reasons: [{}] }),
+    preview({ verdict: 'clean', checked_at: CHECKED, reasons: [], pending: [null] }),
+    preview({ verdict: 'clean', checked_at: CHECKED, reasons: [], refusals: ['missing instance'] }),
     preview({ verdict: 'future', checked_at: CHECKED, reasons: [] }),
     preview({ verdict: 'clean', checked_at: CHECKED, reasons: [], orphan_inventory_coverage: undefined }),
     preview({ verdict: 'clean', checked_at: CHECKED, reasons: [], orphan_inventory_coverage: { ...COVERAGE, root_forward_chain: 'unrecognized' } }),
@@ -62,9 +64,9 @@ test('ordinary planned work does not override the complete server verdict', () =
     verdict: 'clean', checked_at: CHECKED, reasons: [],
     pending: [pending('a', 'moving', true), pending('b', 'external', true)],
   });
-  assert.deepEqual(previewReadiness(value), {
-    verdict: 'clean', checkedAt: CHECKED, reasons: [], orphanInventoryCoverage: COVERAGE,
-  });
+  const result = previewReadiness(value);
+  assert.equal(result.verdict, 'clean');
+  assert.deepEqual(result.orphanInventoryCoverage, COVERAGE);
 });
 
 test('the readiness badge counts a reason once across sources', () => {
@@ -144,20 +146,73 @@ test("a failed preview keeps every refusal the API reports, whatever the node's 
   );
 });
 
-test('failed checks preserve typed details but never take a green verdict', () => {
-  const reason = { code: 'lifecycle_settling', source: 'node', sandbox_id: 'a' };
-  const error = apiError(409, { verdict: 'unknown', checked_at: CHECKED, reasons: [reason] });
-  const result = failedReadiness(error);
-  assert.deepEqual(result, { verdict: 'unknown', checkedAt: CHECKED, reasons: [reason] });
-  assert.equal(readinessSummary(result), 'Activity in flight; recheck');
-  for (const code of ['postgres_read_failed', 'drain_in_progress']) {
-    assert.equal(readinessSummary({
-      ...result,
-      reasons: [...result.reasons, { code, source: 'postgres' }],
-    }), 'Could not verify readiness');
+const settling = { code: 'lifecycle_settling', source: 'node', sandbox_id: 'a', detail: 'Starting' };
+const conflict = { verdict: 'unknown', checked_at: CHECKED, reason: settling.code, reasons: [settling] };
+
+test('only activity conflicts ask for a recheck without reporting a failed check', () => {
+  const waits = [{ ...pending('a', 'external'), reason: 'Starting' }, { ...pending('b', 'external'), reason: 'Deleting' }];
+  for (const reasons of [
+    [settling, { ...settling, sandbox_id: 'b', detail: 'Deleting' }],
+    [{ code: 'activation_in_flight', source: 'postgres', sandbox_id: 'a' }],
+    [{ code: 'artifact_in_flight', source: 'node', sandbox_id: 'a' }, { code: 'pool_claim_in_flight', source: 'postgres', sandbox_id: 'b' }],
+  ]) {
+    const error = apiError(409, { ...conflict, reason: reasons[0].code, reasons, pending: waits });
+    const panel = previewPanel(null, previewFailure(error), failedReadiness(error));
+    const row = previewRow({ id: NODE }, { ok: false, error });
+    assert.equal(panel.errorBox, null);
+    assert.equal(row.failure, null);
+    assert.deepEqual(panel.readiness, row.readiness);
+    assert.equal(row.readiness.verdict, 'unknown');
+    assert.match(readinessSummary(row.readiness)!, /Readiness not yet established.*recheck/i);
+    assert.deepEqual(row.readiness.reasons, reasons);
+    assert.equal(row.readiness.checkedAt, CHECKED);
+    assert.deepEqual(row.readiness.pending, waits);
   }
-  assert.equal(failedReadiness(apiError(503, { verdict: 'clean', checked_at: CHECKED, reasons: [] })).verdict, 'unknown');
-  assert.equal(previewRow({ id: NODE }, { ok: false, error: new Error('connection reset') }).readiness.verdict, 'unknown');
+  // A node can ask for a recheck without returning a sandbox report.
+  const recheck = apiError(409, { ...conflict, reason: 'node_preview_failed', reasons: [{ code: 'recheck_required', source: 'node' }] });
+  assert.equal(previewRow({ id: NODE }, { ok: false, error: recheck }).failure, null);
+});
+
+test('activity cannot hide a blocker, malformed evidence, refusal or failed read', () => {
+  for (const code of ['stopped', 'future_code', 'invalid_evidence', 'postgres_read_failed', 'drain_in_progress']) {
+    const reasons = [settling, { code, source: 'postgres', sandbox_id: 'b' }];
+    const error = apiError(409, { ...conflict, reasons });
+    const panel = previewPanel(null, previewFailure(error), failedReadiness(error));
+    assert.equal(panel.errorBox?.type, 'error', code);
+    assert.deepEqual(panel.readiness?.reasons, reasons);
+    assert.equal(readinessSummary(panel.readiness!), 'Could not verify readiness', code);
+    const row = previewRow({ id: NODE }, { ok: false, error });
+    assert.ok(readinessSummary(row.readiness, row.failure)?.includes(code.replaceAll('_', ' ')), code);
+  }
+  for (const error of [
+    ...[401, 403, 500, 503].map(status => apiError(status, conflict)),
+    { body: conflict }, new Error('connection reset'),
+    apiError(409, { reason: settling.code }),
+    apiError(409, { ...conflict, reason: undefined }),
+    apiError(409, { ...conflict, reasons: [] }),
+    apiError(409, { ...conflict, reasons: [{ ...settling, sandbox_id: undefined }] }),
+    apiError(503, { verdict: 'clean', checked_at: CHECKED, reasons: [] }),
+    apiError(409, { ...conflict, verdict: 'clean', reasons: [] }),
+    apiError(409, { ...conflict, verdict: 'not_clean' }),
+    apiError(409, { ...conflict, checked_at: 'invalid' }),
+    apiError(409, { ...conflict, reasons: [settling, null] }),
+    apiError(409, { ...conflict, pending: [null] }),
+    apiError(409, { ...conflict, orphan_inventory_coverage: {} }),
+    apiError(409, { ...conflict, reason: 'orphaned_seal' }),
+    apiError(409, { ...conflict, reason: 'node_preview_failed' }),
+    apiError(409, { ...conflict, blocked: [{ reason: 'blocked' }] }),
+    apiError(409, { ...conflict, refusals: [null] }),
+    apiError(409, { ...conflict, refusals: REFUSALS }),
+  ]) {
+    const row = previewRow({ id: NODE }, { ok: false, error });
+    assert.equal(row.readiness.verdict, 'unknown');
+    assert.equal(readinessSummary(row.readiness), 'Could not verify readiness');
+    assert.ok(row.failure);
+  }
+  const refused = apiError(409, { ...conflict, refusals: REFUSALS, blocked: [{ reason: 'scan failed' }] });
+  const panel = previewPanel(null, previewFailure(refused), failedReadiness(refused));
+  assert.equal(panel.errorBox?.refusals, refusalsText(REFUSALS));
+  assert.match(panel.errorBox!.message, /scan failed/);
 });
 
 test('a failed bulk row keeps its readiness UNKNOWN and the failure the API gave', () => {
@@ -190,7 +245,7 @@ const unprovenAnswer = (code: string) => preview({
 
 test('a 200 unknown answer shows UNKNOWN with its reasons and no error box', () => {
   for (const code of ['evidence_limit', 'invalid_evidence', 'orphan_inventory_incomplete']) {
-    const answer = unprovenAnswer(code);
+    const answer = { ...unprovenAnswer(code), refusals: REFUSALS };
     const panel = previewPanel(answer, null, null);
     assert.equal(panel.readiness?.verdict, 'unknown', code);
     assert.deepEqual(panel.readiness?.reasons, [{ code, source: 'node' }], code);
@@ -199,6 +254,7 @@ test('a 200 unknown answer shows UNKNOWN with its reasons and no error box', () 
     const row = previewRow({ id: NODE }, { ok: true, value: answer });
     assert.equal(row.failure, null, code);
     assert.equal(row.readiness.verdict, 'unknown', code);
+    assert.deepEqual(row.readiness.refusals, REFUSALS);
     assert.deepEqual(row.readiness.reasons.map((r) => r.code), [code]);
   }
 });

@@ -190,7 +190,8 @@ export const ACCEPTED_PREVIEW_REFUSALS: readonly PreviewRefusal[] = [
   // states, such as a just-stopped one whose execution row still counts as
   // a restore in flight until the ownership TTL (300 s) ages it out. The step
   // meets it right after seeding. It can't read execution rows, so it accepts
-  // this on any worker; the console shows it as a plain error.
+  // this on any worker. The error label applies only when other evidence
+  // prevents an activity-only presentation.
   { status: 409, reason: 'lifecycle_settling', label: 'error', holds: () => true },
 ];
 
