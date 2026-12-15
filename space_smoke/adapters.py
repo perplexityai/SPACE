@@ -4283,11 +4283,12 @@ class KindHarness:
 
     def restore_start_timed_out(self, pod: SandboxPodPlacement) -> bool:
         events = self.kubectl(
-            "get", "events", "--field-selector", f"involvedObject.uid={pod.pod_uid},reason=Failed",
+            "get", "events", "--field-selector",
+            f"involvedObject.uid={pod.pod_uid},reason=FailedCreatePodSandBox",
             "-o", "json", namespace=KIND_SANDBOX_NAMESPACE, timeout=10,
         )
         return any(
-            "deadline" in event["message"].lower()
+            "DeadlineExceeded" in event["message"]
             for event in json.loads(_require_ok(events, "read restore pod events"))["items"]
         )
 
