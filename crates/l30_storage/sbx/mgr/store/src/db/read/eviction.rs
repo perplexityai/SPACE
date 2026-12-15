@@ -10,14 +10,14 @@ pub fn sealed_store_empty(conn: &Connection, seal: u64) -> Result<bool> {
     if !super::activation_seal(conn)?.is_some_and(|s| s.sealed && s.generation == seal) {
         return Ok(false);
     }
-    Ok(conn.query_row(sql!(
+    conn.query_row(sql!(
         "SELECT NOT EXISTS (SELECT 1 FROM sandboxes)
             AND NOT EXISTS (SELECT 1 FROM local_artifacts)
             AND NOT EXISTS (SELECT 1 FROM sandbox_restore_transfer_scopes)
             AND NOT EXISTS (SELECT 1 FROM sandbox_open_route_activations)
             AND NOT EXISTS (SELECT 1 FROM sandbox_cleanup_episodes)
             AND NOT EXISTS (SELECT 1 FROM jobs WHERE status NOT IN ('completed','cancelled','failed'))"
-    ), [], |row| row.get(0))?)
+    ), [], |row| row.get(0))
 }
 
 /// Redeliver accepted drain work until normal cleanup-job pruning. No
