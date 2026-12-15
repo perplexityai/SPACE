@@ -21,56 +21,34 @@ env:
   BB_RO_KEY: ${{ vars.BB_RO_KEY }}
 
 jobs:
-  gate-timing:
-    name: Diff gate timing probe (${{ matrix.rep }})
+  checkout-timing:
+    name: Checkout probe (${{ matrix.filter }} ${{ matrix.rep }})
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        rep: [1]
+        filter: [none, "blob:none", "tree:0"]
+        rep: [1, 2, 3]
     steps:
+      - name: Mark start
+        run: echo "T0=$(date +%s.%N)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 1
+          fetch-depth: 0
+          filter: ${{ matrix.filter != 'none' && matrix.filter || '' }}
           persist-credentials: false
-      - uses: ./.github/actions/setup-buildbuddy
-        with:
-          repo-cache: "false"
-      - name: Break down cold bazel mod graph
+      - name: Time gate git operations
         shell: bash
         run: |
-          set +e
-          set -uo pipefail
-          s=$(date +%s.%N)
-          bazel mod graph --output=json --curses=no --show_progress_rate_limit=0.2 --profile="${RUNNER_TEMP}/modgraph.profile.gz" > "${RUNNER_TEMP}/graph.json" 2> "${RUNNER_TEMP}/graph.err" || rc=$?
-          echo "PROBE_RC ${rc:-0}"
-          e=$(date +%s.%N)
-          printf 'PROBE_MODGRAPH\t%.1f\n' "$(echo "$e - $s" | bc)"
-          echo PROBE_FETCHED
-          grep -oE 'Fetching (repository|module extension) [^;]*' "${RUNNER_TEMP}/graph.err" | sort | uniq -c | sort -rn | head -150
-          echo PROBE_URLS
-          grep -oE 'https?://[^ ;]+' "${RUNNER_TEMP}/graph.err" | sort -u | head -150
-          echo PROBE_ERRTAIL
-          grep -E 'ERROR|WARNING' "${RUNNER_TEMP}/graph.err" | cut -c1-300 | head -30
-          echo PROBE_DU
-          du -m --max-depth=5 ~/.cache/bazel 2>/dev/null | sort -rn | head -40
-          OB="$(bazel info output_base 2>/dev/null)"
-          du -sm "${OB}" "${RUNNER_TEMP}/bazel-bcr-cache" 2>/dev/null
-          echo PROBE_BIGFILES
-          find ~/.cache/bazel -type f -size +20M -printf '%s\t%p\n' 2>/dev/null | sort -rn | head -40
-          echo PROBE_PROFILE
-          python3 - "${RUNNER_TEMP}/modgraph.profile.gz" <<'PY'
-          import gzip, json, sys, collections
-          try:
-              d = json.load(gzip.open(sys.argv[1]))
-          except Exception as exc:
-              print("no profile", exc); sys.exit(0)
-          ev = [e for e in d.get("traceEvents", []) if e.get("ph") == "X"]
-          agg = collections.Counter()
-          for e in ev:
-              agg[(e.get("cat"), e.get("name", "")[:110])] += e.get("dur", 0)
-          for (cat, name), dur in agg.most_common(60):
-              print("%8.1fs  %-28s %s" % (dur / 1e6, cat, name))
-          PY
+          set -euo pipefail
+          t() { printf 'PROBE\t%s\t%s\t%.1f\n' "${{ matrix.filter }}" "$1" "$(echo "$(date +%s.%N) - $2" | bc)"; }
+          t checkout "$T0"
+          du -sm .git | sed 's/^/PROBE_GIT_MB\t/'
+          base="$(git rev-parse HEAD~15)"
+          s=$(date +%s.%N); git diff --no-renames --name-only "${base}...HEAD" | wc -l; t name_only_diff "$s"
+          s=$(date +%s.%N); git ls-tree -r HEAD | wc -l; git ls-tree -r "${base}" | wc -l; t ls_tree_both "$s"
+          s=$(date +%s.%N); git diff --raw "${base}" HEAD | wc -l; t raw_diff "$s"
+          s=$(date +%s.%N); git worktree add --detach "${RUNNER_TEMP}/base-wt" "${base}" >/dev/null 2>&1; t worktree_add_base "$s"
+          ls "${RUNNER_TEMP}/base-wt" | wc -l
