@@ -32,7 +32,7 @@ use pplx_space_artifact_model::{ExactStorageUri, SnapshotArtifact};
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventType, emit_sandbox_event,
 };
-use pplx_space_host_layout::paths;
+use pplx_space_host_layout::paths::{self, restore_download_witness as download_witness};
 use pplx_space_sandbox_model::{SandboxCleanupEpisodeId, SandboxId};
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use pplx_space_volmgr_client::{
@@ -812,6 +812,7 @@ fn exchange_remote_restore_metadata_to(
                 "canonical restore path contains a NUL byte for sandbox {sandbox_id}"
             ))
         })?;
+    retire_download_witness(stage)?;
     rustix::fs::renameat_with(
         rustix::fs::CWD,
         staging.as_c_str(),
@@ -870,6 +871,7 @@ fn publish_remote_restore_metadata_to(
             canonical_sandbox_dir.display()
         )));
     } else {
+        retire_download_witness(stage)?;
         std::fs::rename(&stage.sandbox_dir, &canonical_sandbox_dir).map_err(|source| {
             RestoreError::RenamePath {
                 from: stage.sandbox_dir.clone(),
@@ -1801,6 +1803,172 @@ async fn restore_pull_metadata_from_source(
         .await
 }
 
+pub(crate) fn download_cleanup_enabled() -> bool {
+    pplx_space_env_vars::env_flag_var("SPACE_RESTORE_DOWNLOAD_CLEANUP_ENABLED", false)
+}
+
+// Never let a runtime inherit evidence that its disk is still disposable.
+// A crash between unlink and publication conservatively holds the instance.
+fn retire_download_witness(stage: &RestoreMetadataStaged) -> Result<(), RestoreError> {
+    if let Some(scope) = stage.transfer_scope_id
+        && let Err(error) = std::fs::remove_file(stage.sandbox_dir.join(download_witness(scope)))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(RestoreError::Other(format!(
+            "retire restore download witness: {error}"
+        )));
+    }
+    Ok(())
+}
+
+// Match the pull writer's scratch names, not arbitrary files with a known prefix.
+fn pull_scratch_destination(name: &str) -> Option<&str> {
+    let v7 = |s: &str| {
+        uuid::Uuid::parse_str(s).is_ok_and(|id| id.get_version_num() == 7 && id.to_string() == s)
+    };
+    if let Some((file, id)) = name
+        .strip_prefix('.')
+        .and_then(|s| s.rsplit_once(".volmgr-replica.json.tmp-"))
+    {
+        return v7(id).then_some(file);
+    }
+    if let Some((file, id)) = name
+        .strip_suffix(".dec.tmp")
+        .and_then(|s| s.rsplit_once('.'))
+    {
+        return v7(id).then_some(file);
+    }
+    name.strip_suffix(".partial")
+        .or_else(|| name.strip_suffix(".partial.plaintext.tmp"))
+}
+
+/// Inventory only writer-known files. An older download without a creation
+/// witness needs verified replica evidence and cannot vouch for an instance:
+/// neither a matching snapshot nor a missing canonical root proves that an
+/// exchanged writable disk has never run.
+pub(crate) fn download_files(
+    root: &Path,
+    sandbox: SandboxId,
+    scope: pplx_space_snapshot_model::TransferScopeId,
+    source: &ExactStorageUri,
+) -> std::io::Result<Vec<PathBuf>> {
+    use std::io::{Error, ErrorKind};
+    let held = || Error::other("unknown or unattributed restore staging contents");
+    match std::fs::symlink_metadata(root) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(held()),
+        Err(error) => return Err(error),
+    }
+    let witness = download_witness(scope);
+    let mut marked = false;
+    let mut instance = false;
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == witness.as_str() && entry.file_type()?.is_file() && entry.metadata()?.len() == 0
+        {
+            marked = true;
+            continue;
+        }
+        if !entry.file_type()?.is_dir() {
+            return Err(held());
+        }
+        match name.to_str() {
+            Some("snapshots") if std::fs::read_dir(entry.path())?.next().is_none() => {}
+            // Node-manager checks contents under the receive/delete gate.
+            Some("instance") => instance = true,
+            Some("snapshot") => {
+                for item in std::fs::read_dir(entry.path())? {
+                    let item = item?;
+                    if !item.file_type()?.is_file() {
+                        return Err(held());
+                    }
+                    files.push(item.path());
+                }
+            }
+            _ => return Err(held()),
+        }
+    }
+    if instance && !marked {
+        return Err(Error::other(
+            "unmarked restore instance may be an exchanged runtime disk",
+        ));
+    }
+    let config = SnapshotUploadConfig::from_uri(source.as_wire()).map_err(|_| held())?;
+    for file in &files {
+        let name = file.file_name().and_then(|s| s.to_str()).ok_or_else(held)?;
+        let scratch = pull_scratch_destination(name);
+        let payload = scratch.unwrap_or_else(|| replacement_artifact_basename(name));
+        let mut known = false;
+        for (artifact, local) in RESTORE_INPUTS {
+            let uri = restore_artifact_uri(&config, artifact.file_name());
+            let replacement = PullReplacementGuard::for_existing(Path::new(local), &uri);
+            if payload != local && Some(payload) != replacement.spare_basename().as_deref() {
+                continue;
+            }
+            if !marked && scratch.is_none() {
+                let proof = read_verified_replica_provenance(file.with_file_name(payload))
+                    .map_err(|_| held())?;
+                if proof.subject_id != pplx_space_subject_model::SubjectId::Sandbox(sandbox)
+                    || proof.storage_uri.as_wire() != uri
+                {
+                    return Err(held());
+                }
+            }
+            known = true;
+            break;
+        }
+        if !known {
+            return Err(held());
+        }
+    }
+    if !marked
+        && files
+            .iter()
+            .any(|path| !path.ends_with(".snapshot.json.volmgr-replica.json"))
+        && reclaimable_published_remote_restore_source_at(root, sandbox)
+            .map_err(|_| held())?
+            .as_ref()
+            != Some(source)
+    {
+        return Err(Error::other(
+            "restore staging lacks matching download provenance",
+        ));
+    }
+    // Leave provenance in place until its data is gone and remove metadata
+    // last, so even an unmarked input-only download can resume after a crash.
+    files.sort_by_key(|path| match path.file_name().and_then(|n| n.to_str()) {
+        Some(".snapshot.json.volmgr-replica.json") => 3,
+        Some("snapshot.json") => 2,
+        Some(name) if name.ends_with(".volmgr-replica.json") => 1,
+        _ => 0,
+    });
+    Ok(files)
+}
+
+/// Node-manager has already joined instance writers and removed subvolumes.
+/// Never recursively delete a directory that could have acquired other data.
+pub(crate) fn remove_download_files(
+    root: &Path,
+    scope: pplx_space_snapshot_model::TransferScopeId,
+    files: Vec<PathBuf>,
+) -> std::io::Result<()> {
+    let absent_ok = |result: std::io::Result<()>| match result {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    };
+    for file in files {
+        std::fs::remove_file(file)?;
+    }
+    for name in ["snapshot", "snapshots"] {
+        absent_ok(std::fs::remove_dir(root.join(name)))?;
+    }
+    absent_ok(std::fs::remove_file(root.join(download_witness(scope))))?;
+    absent_ok(std::fs::remove_dir(root))
+}
+
 /// Create `sandbox_dir`, the directory `destination` restores into.
 /// Volume-manager only traverses it, to write the pulls into `snapshot/`,
 /// which each pull shares itself. A scoped staging root is this service's
@@ -1816,16 +1984,31 @@ fn create_restore_root(
 ) -> std::io::Result<()> {
     match destination {
         RestoreMetadataDestination::InPlace(_) => std::fs::create_dir_all(sandbox_dir),
-        RestoreMetadataDestination::Scoped(_) => {
-            let (Some(cache), Some(name)) = (sandbox_dir.parent(), sandbox_dir.file_name()) else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "restore staging has no parent",
-                ));
-            };
-            crate::transfer_directory::prepare_readable_child(cache, name, group)
+        RestoreMetadataDestination::Scoped(scope) => {
+            create_download_root(sandbox_dir, scope, group, download_cleanup_enabled())
         }
     }
+}
+
+pub(crate) fn create_download_root(
+    sandbox_dir: &Path,
+    scope: pplx_space_snapshot_model::TransferScopeId,
+    group: nix::unistd::Gid,
+    mark: bool,
+) -> std::io::Result<()> {
+    let (Some(cache), Some(name)) = (sandbox_dir.parent(), sandbox_dir.file_name()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "restore staging has no parent",
+        ));
+    };
+    if crate::transfer_directory::prepare_readable_child(cache, name, group)? && mark {
+        // An exchange can put a *previous* runtime's root at this path.
+        // Only mark a directory we just created, never an existing one.
+        // The witness travels with the directory, not with its name.
+        std::fs::File::create_new(sandbox_dir.join(download_witness(scope)))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_restore_metadata_identity(
@@ -2183,19 +2366,21 @@ async fn handle_restore_stage_failure(
     .await;
 }
 
+const RESTORE_INPUTS: [(SnapshotArtifact, &str); 7] = [
+    (SnapshotArtifact::Metadata, "snapshot.json"),
+    (SnapshotArtifact::VmState, "vmstate"),
+    (SnapshotArtifact::Memory, "memory"),
+    (SnapshotArtifact::Rootfs, "rootfs.ext4"),
+    (
+        SnapshotArtifact::RootfsBtrfsSend,
+        crate::snapshot_upload::ROOTFS_BTRFS_SEND_FILENAME,
+    ),
+    (SnapshotArtifact::EncryptedSnapshotVolume, "snapshot.luks"),
+    (SnapshotArtifact::EncryptedRootfsCow, "cow.luks"),
+];
+
 fn preserve_completed_restore_artifacts(stage: &RestoreMetadataStaged) {
-    for (artifact, local_name) in [
-        (SnapshotArtifact::Metadata, "snapshot.json"),
-        (SnapshotArtifact::VmState, "vmstate"),
-        (SnapshotArtifact::Memory, "memory"),
-        (SnapshotArtifact::Rootfs, "rootfs.ext4"),
-        (
-            SnapshotArtifact::RootfsBtrfsSend,
-            crate::snapshot_upload::ROOTFS_BTRFS_SEND_FILENAME,
-        ),
-        (SnapshotArtifact::EncryptedSnapshotVolume, "snapshot.luks"),
-        (SnapshotArtifact::EncryptedRootfsCow, "cow.luks"),
-    ] {
+    for (artifact, local_name) in RESTORE_INPUTS {
         let local_path = stage.snapshot_dir.join(local_name);
         if !local_path.exists() {
             continue;

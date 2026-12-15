@@ -622,12 +622,27 @@ fn same_source_exchange_receipt_recovers_cleanup_after_commit_gap() {
     std::fs::write(staging_dir.join("instance/rootfs.ext4"), b"rootfs").unwrap();
 
     write_test_published_metadata(&canonical_dir, sandbox_id, sandbox_id, &storage_uri);
-    std::fs::write(canonical_dir.join("partial"), b"old incomplete root").unwrap();
+    std::fs::write(
+        canonical_dir.join("snapshot/memory.partial"),
+        b"old incomplete root",
+    )
+    .unwrap();
 
     let transfer_scope_id = pplx_space_snapshot_model::TransferScopeId::new();
     let execution_generation = pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap();
     let activation_attempt_id = pplx_space_sandbox_model::SandboxActivationAttemptId::new();
     let parsed_storage_uri = storage_uri.parse().unwrap();
+    // A pre-witness, inputs-only pull is attributable by its verified
+    // metadata. The same proof cannot make a writable instance disposable.
+    download_files(
+        &canonical_dir,
+        sandbox_id,
+        transfer_scope_id,
+        &parsed_storage_uri,
+    )
+    .unwrap();
+    std::fs::create_dir(canonical_dir.join("instance")).unwrap();
+    std::fs::write(canonical_dir.join("instance/rootfs.ext4"), b"prior writes").unwrap();
     let mut staged = RestoreMetadataStaged {
         sandbox_dir: staging_dir.clone(),
         snapshot_dir: staging_dir.join("snapshot"),
@@ -652,6 +667,24 @@ fn same_source_exchange_receipt_recovers_cleanup_after_commit_gap() {
     .unwrap();
     exchange_remote_restore_metadata_to(&mut staged, sandbox_id, canonical_dir.clone()).unwrap();
 
+    create_download_root(
+        &staging_dir,
+        transfer_scope_id,
+        nix::unistd::getegid(),
+        true,
+    )
+    .unwrap();
+    download_files(
+        &staging_dir,
+        sandbox_id,
+        transfer_scope_id,
+        &parsed_storage_uri,
+    )
+    .unwrap_err();
+    assert_eq!(
+        std::fs::read(staging_dir.join("instance/rootfs.ext4")).unwrap(),
+        b"prior writes"
+    );
     recover_published_remote_restore_at(&canonical_dir, sandbox_id, &parsed_storage_uri, None)
         .unwrap()
         .expect("the complete replacement must be recoverable after restart");

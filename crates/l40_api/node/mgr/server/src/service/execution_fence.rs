@@ -126,7 +126,7 @@ impl NodeManagerService {
     }
 }
 
-fn require_stopped_instance(sandbox_id: &str) -> Result<(), Status> {
+pub(super) fn require_stopped_instance(sandbox_id: &str) -> Result<(), Status> {
     if super::runtime::firecracker_before_jail_rebuild(sandbox_id)?.is_some()
         || !crate::cgroup::sandbox_is_quiescent(sandbox_id).map_err(|error| {
             Status::unavailable(format!("runtime occupancy unavailable: {error}"))

@@ -1680,6 +1680,74 @@ fn inventory_deletion_witness_matches(current: &SandboxRow, observed: &SandboxRo
         && current.current_local_artifact_origin == observed.current_local_artifact_origin
 }
 
+/// A scope can be reused by a later route attempt, even at the same execution
+/// generation. The row inserted for a remote pull has no admitted execution:
+/// its node fence is born retired, before any route claim or runtime binding.
+pub(super) fn owns_restore_download(
+    conn: &Connection,
+    observed: &SandboxRow,
+    scope: &RestoreTransferScopeRow,
+) -> Result<bool> {
+    let id = &observed.id;
+    let Some(row) = get_sandbox(conn, id)? else {
+        return Ok(false);
+    };
+    if scope.execution_generation.is_none()
+        || scope.activation_attempt_id.is_none()
+        || !inventory_deletion_witness_matches(&row, observed)
+        || !row.is_retryable_interrupted_restore()
+        || row.node_execution_id != observed.node_execution_id
+        || !row.space_api_route_identity.is_absent()
+        || row.spaced_endpoint_proof.is_some()
+        || row.execution_metadata.is_some()
+        || row.pool_template.is_some()
+        || restore_transfer_scope(conn, id)?.as_ref() != Some(scope)
+        || has_cleanup_episode(conn, id)?
+        || snapshot_upload_in_flight(conn, id)?
+        || active_teardown_suspend_operation(conn, id)?.is_some()
+    {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM sandboxes
+             WHERE id = ?1 AND node_execution_retired = 1
+               AND previous_node_execution_id IS NULL
+               AND last_observed_route_generation IS NULL
+               AND last_observed_execution_generation IS NULL
+               AND transition_receipt_kind IS NULL
+               AND NOT EXISTS (SELECT 1 FROM sandbox_open_route_activations WHERE sandbox_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM local_artifacts WHERE sandbox_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM sandbox_quarantine_state WHERE sandbox_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM sandbox_runtime_upgrades WHERE sandbox_id = ?1)
+        )",
+        [id],
+        |row| row.get(0),
+    )
+}
+
+/// Retire only local staging and its scope, together. In particular this
+/// isn't an execution delete and must not issue a delete receipt.
+pub fn retire_restore_download(
+    conn: &Connection,
+    observed: &SandboxRow,
+    scope: &RestoreTransferScopeRow,
+) -> Result<bool> {
+    let tx = immediate_transaction(conn)?;
+    if !owns_restore_download(&tx, observed, scope)? {
+        return Ok(false);
+    }
+    delete_sandbox_child_rows(&tx, &observed.id)?;
+    let removed = tx
+        .execute("DELETE FROM sandboxes WHERE id = ?1", [&observed.id])
+        .map_err(auto_lifecycle_delete_receipts::map_pending_receipt_delete_error)?;
+    if removed != 1 {
+        return Ok(false);
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InventoryOwnershipReason {
     DurableCleanupEpisode,

@@ -552,6 +552,7 @@ calls.
 
 | Variable | Default | Notes |
 | --- | --- | --- |
+| `SPACE_RESTORE_DOWNLOAD_CLEANUP_ENABLED` | `false` | Sandbox-manager may reclaim unpublished remote restore downloads after the cluster confirms retirement of the scope's execution on this worker. |
 | `SPACE_OBJECT_STORE_BUCKET`, `SPACE_OBJECT_STORE_REGION` | unset | Set together. |
 | `SPACE_OBJECT_STORE_ENDPOINT` | AWS | A custom endpoint also turns on path-style addressing. |
 | `SPACE_OBJECT_STORE_STATIC_ACCESS_KEY_ID`, `SPACE_OBJECT_STORE_STATIC_SECRET_ACCESS_KEY` | unset | Set both or neither. |
@@ -565,6 +566,29 @@ calls.
 | `SPACE_SNAPSHOT_BUCKET`, `SPACE_SNAPSHOT_REGION`, `SPACE_SNAPSHOT_ENDPOINT` | unset | Unset disables snapshot upload. Give the bucket an abort-incomplete-multipart lifecycle rule; uploads interrupted by process death otherwise keep their parts. |
 | `SPACE_SNAPSHOT_STREAM_BTRFS_SEND` | on | Sandbox-manager retains a read-only source for each btrfs-send suspend and lets volume-manager stream the upload from it instead of writing `rootfs.btrfs-send`; `false` writes the send file. Defers only while volume-manager streams uploads under its own identity. See [snapshot upload streaming](snapshot-upload-streaming.md). |
 | `SPACE_VOLUME_STREAM_PUSH_BUFFER_BUDGET_BYTES` | 1 GiB | Volume-manager streams eligible snapshot uploads with this shared part budget; `0` uploads through temporary files. Whole MiB, at least 64 MiB. See [snapshot upload streaming](snapshot-upload-streaming.md). |
+
+### Abandoned restore downloads
+
+Upgrade node-manager first: it must check the contents of marked instances
+under its filesystem lock. Enable on sandbox-manager only where the cluster
+can confirm execution retirement and volume-manager supports scoped
+cancellation. The worker records the route attempt supplied by the shim, not the
+operation's activation attempt. It checks that exact local owner, excludes
+runtime and publication, joins transfers and removes the scoped btrfs instance
+before unlinking known inputs. Neither retained transfer history nor remote
+storage is required. A later restore downloads again and may report a missing
+source. This does not change snapshot retention or delete the central sandbox.
+
+Older managers ignore the switch. Unknown execution currency, missing attempt
+identity, unknown contents, and older instances without evidence of creation
+in a fresh download directory stay put: an exchange can leave a prior runtime
+disk in staging. Older input-only directories need matching local replica
+provenance. Until removal succeeds the existing Restoring row and transfer
+scope remain the retry record. No whole-sandbox cleanup is queued and existing
+cleanup episodes retain their original owners. Disable the switch and let
+in-flight sweeps finish before downgrade. Old workers leave interrupted
+cleanup to normal restore retry; they do not recreate removed cache files
+until another restore needs them.
 
 ## Authentication, TLS and credentials
 

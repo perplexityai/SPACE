@@ -3,6 +3,15 @@
 use crate::db::inventory::RestoreTransferScopeScan;
 use crate::db::{Connection, RestoreTransferScopeRow, Result};
 
+/// The same bounded sweep, also admitting remote staging for an ownership
+/// check. Neither a scan hit nor the scope's age authorizes cleanup.
+pub fn restore_cleanup_candidates(
+    conn: &Connection,
+    scan: &mut RestoreTransferScopeScan,
+) -> Result<Vec<(String, RestoreTransferScopeRow)>> {
+    scan.cleanup_batch(conn, true)
+}
+
 /// How [`rowless_restore_scopes`] reads.
 #[derive(Debug)]
 pub enum RowlessRestoreScopes<'a> {

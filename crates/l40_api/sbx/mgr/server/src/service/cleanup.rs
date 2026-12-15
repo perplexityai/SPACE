@@ -619,9 +619,29 @@ impl SandboxManagerService {
             ));
         }
 
-        let client = pplx_space_volmgr_client::lazy(std::path::Path::new(
-            pplx_space_volmgr_client::VOLMGR_SOCKET,
-        ));
+        self.cancel_restore_producers(transfer_scope_id).await?;
+        self.remove_restore_instance(sandbox_id, transfer_scope_id)
+            .await?;
+
+        // This disposable scope is distinct from the canonical sandbox root.
+        // Its durable owner excludes new work; both volume-manager cancellation
+        // and node-manager's writer-excluding acknowledgement must precede removal.
+        self.blocking_artifact_io(move |_| match std::fs::remove_dir_all(&staging_dir) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(Status::internal(format!(
+                "remove restore staging {}: {error}",
+                staging_dir.display()
+            ))),
+        })
+        .await
+    }
+
+    async fn cancel_restore_producers(
+        &self,
+        transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
+    ) -> Result<(), Status> {
+        let client = pplx_space_volmgr_client::lazy(&self.volume_manager_socket_path);
         pplx_space_volmgr_client::cancel_transfer_scope(client, transfer_scope_id)
             .await
             .map_err(|error| {
@@ -630,6 +650,14 @@ impl SandboxManagerService {
                 ))
             })?;
 
+        Ok(())
+    }
+
+    async fn remove_restore_instance(
+        &self,
+        sandbox_id: &str,
+        transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
+    ) -> Result<(), Status> {
         crate::btrfs_via_nodemgr::delete_sandbox_instance(
             sandbox_id,
             pplx_space_node_mgr_client::execution_fence::InstanceTarget::RestoreScope(
@@ -644,18 +672,7 @@ impl SandboxManagerService {
             ))
         })?;
 
-        // This disposable scope is distinct from the canonical sandbox root.
-        // Its durable owner excludes new work; both volume-manager cancellation
-        // and node-manager's writer-excluding acknowledgement must precede removal.
-        self.blocking_artifact_io(move |_| match std::fs::remove_dir_all(&staging_dir) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(Status::internal(format!(
-                "remove restore staging {}: {error}",
-                staging_dir.display()
-            ))),
-        })
-        .await
+        Ok(())
     }
 
     pub(super) async fn cancel_restore_transfers_and_remove_staging(
@@ -790,18 +807,23 @@ impl SandboxManagerService {
         }
     }
 
-    pub(super) async fn retire_rowless_restore_transfer_scope_batch(
+    pub(super) async fn retire_restore_transfer_scope_batch(
         &self,
         scan: &mut crate::db::inventory::RestoreTransferScopeScan,
         shutdown: &CancellationToken,
     ) {
         let mut cursor = std::mem::take(scan);
+        let downloads = crate::snapshot_restore::download_cleanup_enabled();
         let batch = self
             .storage(move |db| {
-                let batch = crate::db::scan::rowless_restore_scopes(
-                    db,
-                    crate::db::scan::RowlessRestoreScopes::Cursor(&mut cursor),
-                )
+                let batch = if downloads {
+                    crate::db::scan::restore_cleanup_candidates(db, &mut cursor)
+                } else {
+                    crate::db::scan::rowless_restore_scopes(
+                        db,
+                        crate::db::scan::RowlessRestoreScopes::Cursor(&mut cursor),
+                    )
+                }
                 .map_err(|error| {
                     Status::internal(format!("discover orphan transfer scopes: {error}"))
                 })?;
@@ -822,6 +844,35 @@ impl SandboxManagerService {
             if shutdown.is_cancelled() {
                 break;
             }
+            if downloads {
+                let row = self.db_conn().and_then(|db| {
+                    crate::db::read::sandbox(&db, &sandbox_id).map_err(|error| {
+                        Status::internal(format!("read restore download: {error}"))
+                    })
+                });
+                match row {
+                    Ok(Some(row)) => {
+                        if let Err(error) = self
+                            .retire_restore_download(
+                                row,
+                                &scope,
+                                crate::route_activation_claims::execution_currency_on_cluster,
+                                self.cancel_restore_producers(scope.transfer_scope_id),
+                                self.remove_restore_instance(&sandbox_id, scope.transfer_scope_id),
+                            )
+                            .await
+                        {
+                            tracing::warn!(sandbox_id, %error, "holding remote restore staging");
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(sandbox_id, %error, "holding unreadable restore");
+                        continue;
+                    }
+                    Ok(None) => {}
+                }
+            }
             let Some(_staging_guard) = self.auto_lifecycle.try_staging_guard(&sandbox_id) else {
                 continue;
             };
@@ -832,6 +883,153 @@ impl SandboxManagerService {
                 tracing::warn!(sandbox_id, %error, "orphan transfer retirement failed; will retry");
             }
         }
+    }
+
+    fn require_download_owner(
+        &self,
+        row: &crate::db::SandboxRow,
+        scope: &crate::db::RestoreTransferScopeRow,
+    ) -> Result<(), Status> {
+        let db = self.db_conn()?;
+        let current = crate::db::read::sandbox_view(&db, &row.id)
+            .restore_scope()
+            .owns_download(row, scope)
+            .map_err(|error| Status::internal(format!("read download owner: {error}")))?;
+        if !current {
+            return Err(Status::aborted("restore download ownership changed"));
+        }
+        Ok(())
+    }
+
+    fn require_unpublished_download(&self, id: &str) -> Result<(), Status> {
+        let run = Path::new(RUN_DIR);
+        #[cfg(test)]
+        let run = self.cleanup_run_dir.as_deref().unwrap_or(run);
+        for path in [self.cache_root().join(id), run.join(id)] {
+            match std::fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(Status::unavailable(format!("inspect runtime: {error}"))),
+                Ok(_) => {
+                    return Err(Status::failed_precondition(
+                        "published cache or runtime exists",
+                    ));
+                }
+            }
+        }
+        if (self.sandbox_runtime_live)(id) {
+            return Err(Status::failed_precondition("restore runtime is live"));
+        }
+        Ok(())
+    }
+
+    /// The remote pull is not a local execution. Keep its existing staging
+    /// record through both writer barriers and all filesystem work. A crash
+    /// replays this check, never a whole-sandbox DeleteRow on a successor.
+    pub(super) async fn retire_restore_download(
+        &self,
+        row: crate::db::SandboxRow,
+        scope: &crate::db::RestoreTransferScopeRow,
+        currency: impl AsyncFnOnce(
+            &str,
+            pplx_space_sandbox_model::ExecutionGeneration,
+        ) -> pplx_space_node_api_client::proto::ExecutionCurrency,
+        cancel: impl Future<Output = Result<(), Status>>,
+        remove_instance: impl Future<Output = Result<(), Status>>,
+    ) -> Result<(), Status> {
+        use pplx_space_node_api_client::proto::ExecutionCurrency;
+        let id = row
+            .id
+            .parse::<SandboxId>()
+            .map_err(|error| Status::failed_precondition(format!("invalid restore id: {error}")))?;
+        let (Some(generation), Some(_)) = (scope.execution_generation, scope.activation_attempt_id)
+        else {
+            return Err(Status::failed_precondition(
+                "restore scope lacks generation or route attempt",
+            ));
+        };
+        let root = pplx_space_host_layout::paths::sandbox_restore_staging_dir_in(
+            self.cache_root(),
+            &id.to_string(),
+            &scope.transfer_scope_id.to_string(),
+        );
+        if row.id != id.to_string() || root.as_os_str() != scope.staging_dir.as_str() {
+            return Err(Status::failed_precondition("restore scope path mismatch"));
+        }
+        // Start persists the route attempt, not the operation attempt. Retirement
+        // is terminal for the generation on this node, including all its routes.
+        // An unknown generation (or an unreachable cluster) is not retirement.
+        if !row.is_retryable_interrupted_restore()
+            || currency(&row.id, generation).await != ExecutionCurrency::Retired
+        {
+            return Ok(());
+        }
+        let CleanupLockTryResult::Acquired(cleanup) = self.try_cleanup_fence(&row.id) else {
+            return Ok(());
+        };
+        let Some(staging) = self.auto_lifecycle.try_staging_guard(&row.id) else {
+            return Ok(());
+        };
+        let Some(artifact) = self
+            .write_gate
+            .try_lock(&row.id, DrainCompatible::StagingCleanup)
+        else {
+            return Ok(());
+        };
+        self.require_download_owner(&row, scope)?;
+        let scope = scope.clone();
+        let (row, scope, root) = self
+            .blocking_artifact_io(move |service| {
+                service.require_unpublished_download(&row.id)?;
+                Ok((row, scope, root))
+            })
+            .await?;
+        self.require_download_owner(&row, &scope)?;
+        cancel.await?;
+        let (row, scope, root, files) = self
+            .blocking_artifact_io(move |service| {
+                service.require_unpublished_download(&row.id)?;
+                let source = row
+                    .restore_operation
+                    .as_ref()
+                    .and_then(|op| op.remote_source())
+                    .ok_or_else(|| Status::failed_precondition("no remote restore source"))?;
+                let files = crate::snapshot_restore::download_files(
+                    &root,
+                    id,
+                    scope.transfer_scope_id,
+                    source,
+                )
+                .map_err(|error| {
+                    Status::failed_precondition(format!("inspect restore staging: {error}"))
+                })?;
+                Ok((row, scope, root, files))
+            })
+            .await?;
+        self.require_download_owner(&row, &scope)?;
+        remove_instance.await?;
+        self.blocking_artifact_io(move |service| {
+            let _guards = (cleanup, staging, artifact);
+            service.require_unpublished_download(&row.id)?;
+            service.require_download_owner(&row, &scope)?;
+            crate::snapshot_restore::remove_download_files(&root, scope.transfer_scope_id, files)
+                .map_err(|error| Status::unavailable(format!("remove restore staging: {error}")))?;
+            let retire = service
+                .try_registration_retirement(&row.id)
+                .ok_or_else(|| Status::unavailable("runtime registrations busy"))?;
+            service.require_unpublished_download(&row.id)?;
+            {
+                let db = service.db_conn()?;
+                if !crate::db::retire_restore_download(&db, &row, &scope).map_err(|error| {
+                    Status::internal(format!("retire restore download: {error}"))
+                })? {
+                    return Err(Status::aborted("restore download superseded"));
+                }
+                retire();
+            }
+            mark_sandbox_dirty(&service.db, &row.id);
+            Ok(())
+        })
+        .await
     }
 
     /// Only positive process-exit evidence may stop a Started sandbox. Hold the

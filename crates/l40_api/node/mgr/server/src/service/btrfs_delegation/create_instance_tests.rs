@@ -37,6 +37,30 @@ fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
+#[test]
+fn received_download_rejects_unrecognized_files_before_removal() {
+    let root = tempfile::tempdir().unwrap();
+    let disk = root.path().join("instance");
+    fs::create_dir(&disk).unwrap();
+    for name in ["rootfs.ext4", "metadata.json", "manifest.json"] {
+        fs::write(disk.join(name), b"received").unwrap();
+    }
+    let witness = ".restore-download-test";
+    assert!(download_root(root.path(), witness).unwrap().is_none());
+    fs::write(root.path().join(witness), []).unwrap();
+    let pinned = download_root(root.path(), witness).unwrap().unwrap();
+    fs::write(disk.join("extra"), b"unknown").unwrap();
+    assert_eq!(
+        remove_download_instance(&pinned).unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(fs::read(disk.join("rootfs.ext4")).unwrap(), b"received");
+    fs::remove_file(disk.join("extra")).unwrap();
+    remove_download_instance(&pinned).unwrap();
+    remove_download_instance(&pinned).unwrap();
+    assert!(!disk.exists());
+}
+
 /// A restore that finds no `instance/` gets an empty one it can write its
 /// rootfs into: sandbox-manager's, mode 0755, and reported as a subvolume
 /// exactly when the cache filesystem is btrfs.

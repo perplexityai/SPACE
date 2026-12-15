@@ -119,6 +119,214 @@ async fn periodic_inventory_names_only_rowless_cache_directories_for_inspection(
 }
 
 #[tokio::test]
+async fn retired_restore_releases_downloads_without_a_remote_source() {
+    use pplx_space_node_api_client::proto::ExecutionCurrency;
+    use pplx_space_sandbox_model::{ExecutionGeneration, SandboxActivationAttemptId};
+    use pplx_space_snapshot_model::TransferScopeId;
+
+    let cache = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let db_path = runtime.path().join("sandbox.db");
+    crate::db::create_test_schema_on_disk(&db_path);
+    let conn = crate::db::Connection::open_at(&db_path).unwrap();
+    let id = SandboxId::new();
+    let key = id.to_string();
+    let scope = TransferScopeId::new();
+    let generation = ExecutionGeneration::new(7).unwrap();
+    let attempt = SandboxActivationAttemptId::new();
+    let root = pplx_space_host_layout::paths::sandbox_restore_staging_dir_in(
+        cache.path(),
+        &key,
+        &scope.to_string(),
+    );
+    let source = "s3://snapshots/unavailable?region=us-east-1";
+    assert!(
+        crate::db::insert_restore_transfer_scope(
+            &conn,
+            &key,
+            scope,
+            Some(generation),
+            Some(attempt),
+            root.to_str().unwrap(),
+        )
+        .unwrap()
+    );
+    crate::snapshot_restore::create_download_root(&root, scope, nix::unistd::getegid(), true)
+        .unwrap();
+    let snapshot = root.join("snapshot");
+    std::fs::create_dir(&snapshot).unwrap();
+    std::fs::create_dir(root.join("snapshots")).unwrap();
+    for name in [
+        "memory.partial",
+        "vmstate",
+        "rootfs.btrfs-send",
+        "memory.partial.plaintext.tmp",
+        &format!("memory.{}.dec.tmp", uuid::Uuid::now_v7()),
+        &format!(".vmstate.volmgr-replica.json.tmp-{}", uuid::Uuid::now_v7()),
+    ] {
+        std::fs::write(snapshot.join(name), vec![31; 65536]).unwrap();
+    }
+    crate::service::recovery_cross_node::tests::insert_remote_restoring_row(
+        &conn,
+        &key,
+        &crate::restore_operation::RemoteRestoreOperation::metadata_staging(
+            source.parse().unwrap(),
+        ),
+    );
+    assert!(crate::db::record_remote_restore_artifact_staging(&conn, &key).unwrap());
+    let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let open = |conn| {
+        let probe = live.clone();
+        SandboxManagerService::new_with_options(
+            conn,
+            SandboxManagerServiceOptions {
+                sandbox_runtime_live: std::sync::Arc::new(move |_| {
+                    probe.load(std::sync::atomic::Ordering::Relaxed)
+                }),
+                create_cache_dir: Some(cache.path().to_owned()),
+                ..SandboxManagerServiceOptions::for_test_in(runtime.path())
+            },
+        )
+    };
+    let service = open(conn);
+    let read = |service: &SandboxManagerService| {
+        let db = service.db_conn().unwrap();
+        assert!(
+            crate::db::scan::rowless_restore_scopes(
+                &db,
+                crate::db::scan::RowlessRestoreScopes::Cursor(&mut Default::default()),
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let mut candidates =
+            crate::db::scan::restore_cleanup_candidates(&db, &mut Default::default()).unwrap();
+        let (owner, claim) = candidates.pop().unwrap();
+        assert_eq!(owner, key);
+        (crate::db::get_sandbox(&db, &owner).unwrap().unwrap(), claim)
+    };
+    let (row, claim) = read(&service);
+    let retired = async |_: &str, _: ExecutionGeneration| ExecutionCurrency::Retired;
+    let protected = async |currency| {
+        service
+            .retire_restore_download(
+                row.clone(),
+                &claim,
+                async |_, _| currency,
+                async { panic!("protected pull cancelled") },
+                async { panic!("protected disk removed") },
+            )
+            .await
+    };
+    protected(ExecutionCurrency::Current).await.unwrap();
+    protected(ExecutionCurrency::Unspecified).await.unwrap();
+    live.store(true, std::sync::atomic::Ordering::Relaxed);
+    protected(ExecutionCurrency::Retired).await.unwrap_err();
+    live.store(false, std::sync::atomic::Ordering::Relaxed);
+    for evidence in [cache.path().join(&key), runtime.path().join(&key)] {
+        std::fs::create_dir(&evidence).unwrap();
+        protected(ExecutionCurrency::Retired).await.unwrap_err();
+        std::fs::remove_dir(evidence).unwrap();
+    }
+    let staging = service.auto_lifecycle.try_staging_guard(&key).unwrap();
+    protected(ExecutionCurrency::Retired).await.unwrap();
+    drop(staging);
+    // No producer acknowledgement: losing the waiter must release its
+    // locks but retain both the retry record and every byte.
+    let (started, pending) = tokio::sync::oneshot::channel();
+    {
+        let cleanup = service.retire_restore_download(
+            row.clone(),
+            &claim,
+            retired,
+            async {
+                started.send(()).unwrap();
+                std::future::pending().await
+            },
+            async { panic!("removed before cancellation joined") },
+        );
+        tokio::select! {
+            _ = pending => {}
+            result = cleanup => panic!("unexpected completion: {result:?}"),
+        }
+    }
+    assert!(snapshot.join("memory.partial").exists());
+    let next = ExecutionGeneration::new(8).unwrap();
+    assert!(
+        service
+            .retire_restore_download(
+                row,
+                &claim,
+                async |_, requested| {
+                    assert_eq!(requested, generation);
+                    assert!(
+                        crate::db::claim_retryable_restore_transfer_scope_if_current_or_newer(
+                            &service.db_conn().unwrap(),
+                            &key,
+                            scope,
+                            next,
+                            SandboxActivationAttemptId::new(),
+                        )
+                        .unwrap()
+                    );
+                    ExecutionCurrency::Retired
+                },
+                async { panic!("cancelled the successor") },
+                async { panic!("deleted the successor") },
+            )
+            .await
+            .is_err()
+    );
+    let (row, claim) = read(&service);
+    assert_eq!(claim.execution_generation, Some(next));
+    let disk = root.join("instance");
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::write(disk.join("rootfs.ext4"), b"reconstructed").unwrap();
+    let unknown = root.join("metadata.json");
+    std::fs::write(&unknown, b"runtime").unwrap();
+    assert!(
+        service
+            .retire_restore_download(row.clone(), &claim, retired, async { Ok(()) }, async {
+                panic!("removed a runtime root")
+            },)
+            .await
+            .is_err()
+    );
+    std::fs::remove_file(unknown).unwrap();
+    assert!(
+        service
+            .retire_restore_download(row, &claim, retired, async { Ok(()) }, async {
+                assert!(snapshot.join("vmstate").exists());
+                std::fs::remove_file(disk.join("rootfs.ext4")).unwrap();
+                std::fs::remove_dir(&disk).unwrap();
+                Err(Status::unavailable("lost instance removal reply"))
+            },)
+            .await
+            .is_err()
+    );
+    drop(service);
+    let service = open(crate::db::Connection::open_at(&db_path).unwrap());
+    let (row, current) = read(&service);
+    assert_eq!(current, claim);
+    assert!(snapshot.join("rootfs.btrfs-send").exists());
+    service
+        .retire_restore_download(row, &current, retired, async { Ok(()) }, async { Ok(()) })
+        .await
+        .unwrap();
+    assert!(
+        !root.exists(),
+        "retired download still occupies local cache"
+    );
+    let db = service.db_conn().unwrap();
+    assert!(!crate::db::sandbox_exists(&db, &key).unwrap());
+    assert!(
+        crate::db::restore_transfer_scope(&db, &key)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn periodic_inventory_reclaims_upload_metadata_staging_once_no_upload_needs_it() {
     let cache = tempfile::tempdir().unwrap();
     let runtime = tempfile::tempdir().unwrap();
