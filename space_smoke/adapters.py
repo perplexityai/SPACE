@@ -8772,10 +8772,12 @@ class KindHarness:
     def _refuse_restore_receive(self) -> Iterator[None]:
         """Let volume-manager pull, but deny the allocation before btrfs receive."""
         name = NODE_MANAGER_DAEMONSETS[0]
-        key = "SPACE_NODE_DISK_ADMISSION_MIN_AVAILABLE_BYTES"
+        # A raised node-wide floor can prevent scheduling the replay at all.
+        # Fail only when node-manager tries to reserve the received instance.
+        key = "SPACE_NODE_DISK_ADMISSION_ALLOCATION_RESERVATION_BYTES"
         release = self.acquire_node_manager_mutation()
 
-        def set_floor(value: str | None) -> None:
+        def set_reservation(value: str | None) -> None:
             self._set_daemonset_env(
                 {name: value}, NODE_MANAGER, key, ownership=self._node_manager_lease_ownership,
                 what="restore receive admission",
@@ -8790,11 +8792,13 @@ class KindHarness:
             release()
             raise
         try:
-            set_floor(str(1 << 60))
+            set_reservation(str(1 << 60))
             yield
         finally:
-            set_floor(standing)
-            release()
+            try:
+                set_reservation(standing)
+            finally:
+                release()
 
     @contextlib.contextmanager
     def abandoned_download(
