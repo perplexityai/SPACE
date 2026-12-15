@@ -107,9 +107,11 @@ pub fn stored_report(
     recording: &Recording,
     evacuated_grew_at: i64,
     evacuate_asked_at: Option<i64>,
+    terminate_attempt: Option<i64>,
 ) -> StoredV2Report {
     StoredV2Report {
         reported_at: recording.now,
+        terminate_attempt,
         evacuated_grew_at,
         evacuate_asked_at,
         evacuated: report
@@ -474,7 +476,7 @@ struct Stored {
 /// recorded and the sandboxes it lists running, and what its gauges read.
 /// The draining and the terminating tick store a report the same way, so
 /// the same report reads the same. `Ok(None)` when the row no longer
-/// carries the generation; `Err` with the status when storing failed.
+/// carries the generation or attempt; `Err` with the status when storing failed.
 async fn store<S: DrainV2Sink>(
     sink: &S,
     node: &V2Node,
@@ -484,7 +486,13 @@ async fn store<S: DrainV2Sink>(
 ) -> Result<Option<Stored>, String> {
     let recording = record_evacuations(sink, node, report).await;
     let grew_at = evacuated_grew_at(node, report);
-    let stored = stored_report(report, &recording, grew_at, evacuate_asked_at(node));
+    let stored = stored_report(
+        report,
+        &recording,
+        grew_at,
+        evacuate_asked_at(node),
+        node.terminate_attempt,
+    );
     let stall = stalled(
         stored.finished(),
         node.evacuate,
@@ -711,17 +719,17 @@ async fn terminate<S: DrainV2Sink, A: V2InstanceAuthority>(
     if !authority.terminates() {
         return NodeOutcome::says(super::cleanup::NOT_AWS_TERMINATOR);
     }
-    // A restart must not grant another check after the window. A pending
-    // report predating this request belongs to a previous attempt. A clean
-    // one may be waiting on pin repair or references, which have no such bound.
+    // Expiry stops a recheck, never an attempt's first call. Reports from
+    // another attempt can share the acceptance second; the clock measures
+    // the window, not which request made the call.
     let mut can_recheck = false;
     if config.terminate_recheck
-        && let Some(start) = node.terminate_requested_at
+        && let (Some(start), Some(attempt)) = (node.terminate_requested_at, node.terminate_attempt)
     {
         can_recheck = (0..TERMINATE_RECHECK_SECONDS).contains(&node.db_now.saturating_sub(start));
         if !can_recheck
             && let Some(last) = &node.report
-            && last.reported_at >= start
+            && last.terminate_attempt == Some(attempt)
             && !last.pending.is_empty()
         {
             let why = format!(

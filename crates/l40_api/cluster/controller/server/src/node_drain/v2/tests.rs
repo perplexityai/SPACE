@@ -274,11 +274,11 @@ impl DrainV2Sink for FakeSink {
 
     async fn return_drained(
         &self,
-        node_id: NodeId,
+        node: &V2Node,
         generation: u64,
         refused: &str,
     ) -> Result<bool, String> {
-        self.log(format!("return {node_id} {generation} {refused}"));
+        self.log(format!("return {} {generation} {refused}", node.id));
         self.return_drained.clone().unwrap_or(Ok(true))
     }
 
@@ -540,6 +540,7 @@ fn node(phase: Option<&str>, generation: Option<u64>) -> V2Node {
         instance_id: Some(INSTANCE.to_owned()),
         heartbeat_fresh: true,
         terminate_requested_at: (phase == Some("terminating")).then_some(DB_NOW),
+        terminate_attempt: (phase == Some("terminating")).then_some(1),
         fence: None,
         dispatched_at: None,
         terminated_observed_at: None,
@@ -1327,6 +1328,44 @@ async fn terminate_rechecks_cleanup_before_the_independent_fence() {
     sink.nodes[0].fence = Some(INSTANCE.to_owned());
     assert_eq!(tick(&sink, &authority, &state).await.dispatched, [id]);
     assert_eq!(authority.terminated(), [(INSTANCE.to_owned(), false)]);
+}
+
+#[tokio::test]
+async fn a_same_second_retry_gets_its_first_check_after_restart() {
+    for previous in [None, Some(1)] {
+        let mut sink = terminating_during_cleanup();
+        let id = sink.nodes[0].id;
+        let authority = FakeAuthority::ok();
+        // Rechecks off: refuse, leaving an old peer's unnumbered report
+        // or the previous attempt's numbered one.
+        sink.nodes[0].terminate_attempt = previous;
+        assert_eq!(run_tick(&sink, &authority).await.returned, [id]);
+        assert_eq!(sink.stored().reported_at, DB_NOW);
+        sink.nodes[0].report = Some(sink.stored());
+        sink.nodes[0].terminate_attempt = Some(2);
+        sink.nodes[0].db_now += 65;
+        sink.responses.insert((id, false), Ok(response(5, &[])));
+        let result = tick(&sink, &authority, &cleanup_rechecks()).await;
+        assert_eq!(sink.requests().len(), 2, "lost retry: {:?}", sink.calls());
+        assert_eq!(result.fenced, [id]);
+        assert!(authority.terminated().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn cleanup_pending_in_the_acceptance_second_still_expires() {
+    let mut sink = terminating_during_cleanup();
+    let id = sink.nodes[0].id;
+    let authority = FakeAuthority::ok();
+    let first = tick(&sink, &authority, &cleanup_rechecks()).await;
+    assert!(first.returned.is_empty());
+    sink.nodes[0].report = Some(sink.stored());
+    sink.nodes[0].db_now += 65;
+    sink.responses.insert((id, false), Ok(response(5, &[])));
+    let result = tick(&sink, &authority, &cleanup_rechecks()).await;
+    assert_eq!(result.returned, [id]);
+    assert_eq!(sink.requests().len(), 1, "no late recheck");
+    assert!(authority.terminated().is_empty());
 }
 
 #[tokio::test]
@@ -2318,6 +2357,7 @@ fn the_stored_report_names_the_evacuations_not_yet_recorded() {
         },
         1_000,
         Some(990),
+        None,
     );
     assert_eq!(
         serde_json::to_value(&stored).unwrap(),

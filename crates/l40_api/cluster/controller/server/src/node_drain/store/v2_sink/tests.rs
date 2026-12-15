@@ -1226,6 +1226,7 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
         let name = identity(pool, node_id, (case != "no instance").then_some(INSTANCE)).await?;
         if case == "a report with an entry pending" {
             let mut pending = finished();
+            pending.terminate_attempt = listed(pool, node_id).await?.terminate_attempt;
             pending.pending.push(drain_v2::StoredV2Pending {
                 sandbox_id: SandboxId::new().to_string(),
                 wait: drain_v2::StoredV2Wait::Moving,
@@ -1238,6 +1239,7 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
         }
         if case == "a newer clean report stored since" {
             let newer = StoredV2Report {
+                terminate_attempt: listed(pool, node_id).await?.terminate_attempt,
                 reported_at: finished().reported_at + 1,
                 ..finished()
             };
@@ -1417,6 +1419,7 @@ async fn a_repair_batch_releases_only_under_the_listed_unfenced_clean_drain() ->
         }
         if case == "pending" {
             let mut pending = finished();
+            pending.terminate_attempt = listed(pool, node_id).await?.terminate_attempt;
             pending.pending.push(drain_v2::StoredV2Pending {
                 sandbox_id: SandboxId::new().to_string(),
                 wait: drain_v2::StoredV2Wait::Moving,
@@ -1429,6 +1432,7 @@ async fn a_repair_batch_releases_only_under_the_listed_unfenced_clean_drain() ->
         }
         if case == "a newer clean report" {
             let newer = StoredV2Report {
+                terminate_attempt: listed(pool, node_id).await?.terminate_attempt,
                 reported_at: finished().reported_at + 1,
                 ..finished()
             };

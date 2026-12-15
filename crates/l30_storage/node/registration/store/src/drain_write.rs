@@ -41,7 +41,9 @@ pub struct DrainColumnsUpdate {
 
 /// Write `update` into `node_id`'s drain columns. Only an accepted v2
 /// `drained -> terminating` starts a fresh recheck window, under the same
-/// lock as the phase change. Returns whether a row was written.
+/// lock as the phase change. Number attempts within the drain: a retry
+/// can share a second with the previous request and its retained report.
+/// Returns whether a row was written.
 pub async fn update_drain_columns(
     executor: impl Executor<'_>,
     node_id: NodeId,
@@ -60,7 +62,8 @@ pub async fn update_drain_columns(
                 drain_status = CASE
                     WHEN drain_engine = 'v2' AND drain_phase = 'drained' AND $2 = 'terminating'
                     THEN drain_status || jsonb_build_object(
-                        'terminate_requested_at', FLOOR(EXTRACT(EPOCH FROM statement_timestamp()))::BIGINT
+                        'terminate_requested_at', FLOOR(EXTRACT(EPOCH FROM statement_timestamp()))::BIGINT,
+                        'terminate_attempt', COALESCE((drain_status->>'terminate_attempt')::BIGINT, 0) + 1
                     )
                     ELSE drain_status
                 END,

@@ -606,6 +606,8 @@ pub struct V2Node {
     pub heartbeat_fresh: bool,
     /// Database time of this `:terminate` request in Unix seconds, if known.
     pub terminate_requested_at: Option<i64>,
+    /// The number of the last accepted `:terminate` in this drain.
+    pub terminate_attempt: Option<i64>,
     /// `drain_status.terminate_instance`: the fence, the instance the
     /// terminate transaction chose to terminate.
     pub fence: Option<String>,
@@ -930,7 +932,7 @@ pub trait DrainV2Sink: Send + Sync + 'static {
     /// Store `report` under `generation`, add `running`, the sandboxes it
     /// lists running, to `drain_status.observed_running`, and `evacuated`,
     /// the evacuations recorded, to `drain_status.evacuated_total`; both
-    /// only grow. False when the row's generation moved on.
+    /// only grow. False when the generation or terminate attempt moved on.
     fn record_report(
         &self,
         node_id: NodeId,
@@ -946,11 +948,11 @@ pub trait DrainV2Sink: Send + Sync + 'static {
         node_id: NodeId,
         generation: u64,
     ) -> impl std::future::Future<Output = Result<bool, String>> + Send;
-    /// `terminating -> drained` under `generation`, unfenced, recording
-    /// `refused` in `drain_last_error`.
+    /// `terminating -> drained` under `generation`, still the listed
+    /// unfenced attempt, recording `refused` in `drain_last_error`.
     fn return_drained(
         &self,
-        node_id: NodeId,
+        node: &V2Node,
         generation: u64,
         refused: &str,
     ) -> impl std::future::Future<Output = Result<bool, String>> + Send;

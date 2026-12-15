@@ -214,6 +214,7 @@ pub(crate) async fn list_v2_nodes(pool: &PgPool) -> Result<Vec<V2Node>, sqlx::Er
             instance_id: row.instance_id,
             heartbeat_fresh: row.heartbeat_fresh,
             terminate_requested_at: row.terminate_requested_at,
+            terminate_attempt: row.terminate_attempt,
             fence: row.fence,
             dispatched_at: row.dispatched_at,
             terminated_observed_at: row.terminated_observed_at,
@@ -819,13 +820,19 @@ impl DrainV2Sink for V2Sink {
 
     async fn return_drained(
         &self,
-        node_id: NodeId,
+        node: &V2Node,
         generation: u64,
         refused: &str,
     ) -> Result<bool, String> {
-        return_v2_drained(&self.pool, node_id, generation_i64(generation)?, refused)
-            .await
-            .map_err(|error| error.to_string())
+        return_v2_drained(
+            &self.pool,
+            node.id,
+            generation_i64(generation)?,
+            node.terminate_attempt,
+            refused,
+        )
+        .await
+        .map_err(|error| error.to_string())
     }
 
     async fn finish_cancel(&self, node: &V2Node) -> Result<bool, String> {

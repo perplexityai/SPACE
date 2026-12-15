@@ -38,6 +38,10 @@ pub struct StoredV2Status {
     /// get no extra time on a non-clean report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminate_requested_at: Option<i64>,
+    /// Number of accepted terminate requests in this generation. Retained
+    /// on refusal so a retry never reuses the previous report's number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminate_attempt: Option<i64>,
     /// The fence: the EC2 instance the drain terminates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminate_instance: Option<String>,
@@ -79,6 +83,9 @@ impl StoredV2Status {
 pub struct StoredV2Report {
     /// When the controller stored it.
     pub reported_at: i64,
+    /// The terminate attempt the tick listed before asking the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminate_attempt: Option<i64>,
     /// The one stall stamp: the last time the set of sandboxes the node
     /// reports evacuated grew, or when the evacuation began
     /// ([`Self::evacuate_asked_at`]) if the set hasn't grown since, so this
@@ -455,6 +462,8 @@ pub struct V2NodeRow {
     pub heartbeat_fresh: bool,
     /// `drain_status.terminate_requested_at`.
     pub terminate_requested_at: Option<i64>,
+    /// `drain_status.terminate_attempt`.
+    pub terminate_attempt: Option<i64>,
     /// `drain_status.terminate_instance`.
     pub fence: Option<String>,
     /// `drain_status.dispatched_at`.
@@ -503,6 +512,7 @@ static LIST_V2_NODES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| 
                 k.k8s_node_name, k.k8s_node_uid, k.instance_id,
                 {fresh} AS heartbeat_fresh,
                 (n.drain_status->>'terminate_requested_at')::BIGINT AS terminate_requested_at,
+                (n.drain_status->>'terminate_attempt')::BIGINT AS terminate_attempt,
                 {FENCE} AS fence,
                 (n.drain_status->>'dispatched_at')::BIGINT AS dispatched_at,
                 CASE
@@ -878,7 +888,10 @@ static RECORD_V2_REPORT_STATEMENT: std::sync::LazyLock<String> = std::sync::Lazy
                 )
           WHERE id = $1
             AND drain_engine = 'v2'
-            AND {GENERATION} = $2"
+            AND {GENERATION} = $2
+            AND drain_status->'terminate_attempt' IS NOT DISTINCT FROM ($3::JSONB->'terminate_attempt')
+            AND (NOT drain_status ? 'terminate_attempt'
+                 OR (drain_phase = 'terminating' AND NOT drain_status ? 'terminate_instance'))"
     ))
 });
 
@@ -888,7 +901,7 @@ static RECORD_V2_REPORT_STATEMENT: std::sync::LazyLock<String> = std::sync::Lazy
 /// controller recorded, to `drain_status.evacuated_total`; both sets only
 /// grow. Leaves `drain_last_error` to the loop's status write
 /// ([`write_v2_status`]). Returns false when the row is no longer that
-/// generation's v2 drain.
+/// generation's v2 drain or the listed terminate attempt has moved on.
 pub async fn record_v2_report(
     executor: impl Executor<'_>,
     node_id: NodeId,
@@ -959,6 +972,7 @@ static RETURN_V2_DRAINED_STATEMENT: std::sync::LazyLock<String> = std::sync::Laz
             AND drain_engine = 'v2'
             AND drain_phase = 'terminating'
             AND {GENERATION} = $2
+            AND (drain_status->>'terminate_attempt')::BIGINT IS NOT DISTINCT FROM $4
             AND NOT drain_status ? 'terminate_instance'"
     ))
 });
@@ -966,11 +980,12 @@ static RETURN_V2_DRAINED_STATEMENT: std::sync::LazyLock<String> = std::sync::Laz
 /// `terminating -> drained` for the v2 drain under `generation` whose
 /// terminating tick's fresh check refused the fence, recording `refused`
 /// as its last error: the operator retries `:terminate`. False for a row
-/// that is no longer that generation's unfenced `terminating` node.
+/// that is no longer that generation's unfenced `terminating` attempt.
 pub async fn return_v2_drained(
     executor: impl Executor<'_>,
     node_id: NodeId,
     generation: i64,
+    terminate_attempt: Option<i64>,
     refused: &str,
 ) -> Result<bool, DbError> {
     Ok(
@@ -978,6 +993,7 @@ pub async fn return_v2_drained(
             .bind(node_id)
             .bind(generation)
             .bind(refused)
+            .bind(terminate_attempt)
             .execute(executor.into_sqlx())
             .await?
             .rows_affected()
