@@ -144,6 +144,7 @@ space_rust_library(
         "@crates//:toml-1.1.6+spec-1.1.0",
         "@crates//:tonic-0.14.6",
         "@crates//:tracing-0.1.44",
+        "@crates//:x509-parser-0.18.1",
     ],
 )
 
@@ -363,6 +364,7 @@ space_rust_test(
         "@crates//:tonic-0.14.6",
         "@crates//:tracing-0.1.44",
         "@crates//:uuid-1.26.1",
+        "@crates//:x509-parser-0.18.1",
     ],
 )
 

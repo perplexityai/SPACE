@@ -1388,9 +1388,9 @@ impl TemplateBuilder {
     ) -> Result<BuildOutcome, BuildError> {
         let staging_dir_name = build_staging_dir_name(job_id);
         let final_output_dir = format!("{TEMPLATE_DIR}/{template_id}/{staging_dir_name}");
-        // Bound for its Drop: reaps the staging dir when this function
-        // returns, in every outcome.
-        let _staging_guard = BuildStagingGuard::new(&final_output_dir);
+        // Bound for its Drop: reaps the staging dir when this function (and any
+        // blocking staging worker sharing ownership) finishes, in every outcome.
+        let staging_guard = std::sync::Arc::new(BuildStagingGuard::new(&final_output_dir));
         let Origin::FromScratch {
             source,
             guest_kernel,
@@ -1446,19 +1446,28 @@ impl TemplateBuilder {
                 Some(binding) => binding.scratch_execution_fields(guest_kernel.as_ref())?,
                 None => execution_binding::legacy_scratch_execution_fields(guest_kernel.as_ref()),
             };
-            let resolved_spaced_version = match spaced_version {
-                Some(version) => version,
-                None => detect_spaced_version()?,
-            };
-            build_phase(template_id, BuildPhase::ScratchBuild, async {
-                stage_immutable_prebuilt_seed(
-                    template_id,
-                    prebuilt,
-                    Path::new(&final_output_dir),
-                    std::env::consts::ARCH,
-                    &resolved_spaced_version,
-                    &execution_fields,
-                )
+            let staging_template_id = template_id.to_string();
+            let staging_prebuilt = prebuilt.clone();
+            let staging_output_dir = PathBuf::from(&final_output_dir);
+            let staging_arch = std::env::consts::ARCH.to_string();
+            let staging_expected_spaced_version = spaced_version.clone();
+            let worker_staging_guard = std::sync::Arc::clone(&staging_guard);
+            build_phase(template_id, BuildPhase::ScratchBuild, async move {
+                tokio::task::spawn_blocking(move || {
+                    let _guard = worker_staging_guard;
+                    stage_immutable_prebuilt_seed(
+                        &staging_template_id,
+                        &staging_prebuilt,
+                        &staging_output_dir,
+                        &staging_arch,
+                        staging_expected_spaced_version.as_deref(),
+                        &execution_fields,
+                    )
+                })
+                .await
+                .map_err(|error| {
+                    BuildError::message(format!("immutable seed staging task failed: {error}"))
+                })?
             })
             .await?;
         } else {
@@ -2031,30 +2040,264 @@ fn build_immutable_seed_metadata_json(
     })
 }
 
+fn resolve_debugfs_bin() -> Result<PathBuf, BuildError> {
+    if let Ok(configured) = std::env::var("SPACE_SEED_DEBUGFS") {
+        let trimmed = configured.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    for candidate in ["/usr/sbin/debugfs", "/sbin/debugfs"] {
+        let path = Path::new(candidate);
+        if path.is_file() {
+            return Ok(path.to_path_buf());
+        }
+    }
+    Ok(PathBuf::from("debugfs"))
+}
+
+fn run_debugfs_readonly(
+    debugfs_bin: &Path,
+    image_path: &Path,
+    request: &str,
+) -> Result<std::process::Output, BuildError> {
+    std::process::Command::new(debugfs_bin)
+        .arg("-R")
+        .arg(request)
+        .arg(image_path)
+        .output()
+        .map_err(|source| BuildError::Io {
+            operation: "run read-only debugfs on immutable prebuilt seed",
+            source,
+        })
+}
+
+fn debugfs_stat_output(
+    debugfs_bin: &Path,
+    image_path: &Path,
+    guest_path: &str,
+) -> Result<String, BuildError> {
+    let output = run_debugfs_readonly(debugfs_bin, image_path, &format!("stat \"{guest_path}\""))?;
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    Ok(combined)
+}
+
+fn is_space_mitm_ca_filename(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("space-mitm-root-") else {
+        return false;
+    };
+    let Some(digits) = rest
+        .strip_suffix(".crt")
+        .or_else(|| rest.strip_suffix(".pem"))
+    else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn contains_space_mitm_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for (start, _) in lower.match_indices("space") {
+        let mut cursor = start + "space".len();
+        while cursor < bytes.len()
+            && (bytes[cursor].is_ascii_whitespace() || matches!(bytes[cursor], b'_' | b'-'))
+        {
+            cursor += 1;
+        }
+        if lower[cursor..].starts_with("mitm") {
+            return true;
+        }
+    }
+    for (start, _) in lower.match_indices("mitm") {
+        let mut cursor = start + "mitm".len();
+        while cursor < bytes.len()
+            && (bytes[cursor].is_ascii_whitespace() || matches!(bytes[cursor], b'_' | b'-'))
+        {
+            cursor += 1;
+        }
+        if lower[cursor..].starts_with("space") {
+            return true;
+        }
+    }
+    false
+}
+
+fn assert_clean_ca_bundle_pem(bundle_bytes: &[u8]) -> Result<(), BuildError> {
+    use x509_parser::prelude::FromDer as _;
+
+    if bundle_bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(());
+    }
+
+    let mut parsed_any = false;
+    for pem_result in x509_parser::pem::Pem::iter_from_buffer(bundle_bytes) {
+        let pem = pem_result.map_err(|error| {
+            BuildError::message(format!(
+                "immutable prebuilt seed rootfs /etc/ssl/certs/ca-certificates.crt contains invalid PEM data: {error}"
+            ))
+        })?;
+        let (trailing, cert) =
+            x509_parser::certificate::X509Certificate::from_der(&pem.contents).map_err(|error| {
+                BuildError::message(format!(
+                    "immutable prebuilt seed rootfs /etc/ssl/certs/ca-certificates.crt contains invalid X.509 certificate data: {error}"
+                ))
+            })?;
+        if !trailing.is_empty() {
+            return Err(BuildError::message(
+                "immutable prebuilt seed rootfs /etc/ssl/certs/ca-certificates.crt contains trailing bytes after X.509 DER payload",
+            ));
+        }
+        parsed_any = true;
+        let subject = cert.subject().to_string();
+        let issuer = cert.issuer().to_string();
+        if contains_space_mitm_marker(&subject) || contains_space_mitm_marker(&issuer) {
+            return Err(BuildError::message(
+                "immutable prebuilt seed rootfs /etc/ssl/certs/ca-certificates.crt already contains a SPACE MITM root CA; prebuilt seeds must start from a clean trust baseline",
+            ));
+        }
+    }
+
+    if !parsed_any {
+        return Err(BuildError::message(
+            "immutable prebuilt seed rootfs /etc/ssl/certs/ca-certificates.crt contains non-PEM certificate data",
+        ));
+    }
+
+    Ok(())
+}
+
+fn inspect_immutable_prebuilt_seed(
+    image_path: &Path,
+    expected_spaced_version: Option<&str>,
+) -> Result<String, BuildError> {
+    let debugfs_bin = resolve_debugfs_bin()?;
+
+    // 1. Read guest spaced version from the immutable image itself.
+    let version_stat = debugfs_stat_output(&debugfs_bin, image_path, "/etc/spaced/version")?;
+    if !version_stat.contains("Inode:") || !version_stat.contains("Type: regular") {
+        return Err(BuildError::message(
+            "immutable prebuilt seed rootfs is missing regular file /etc/spaced/version",
+        ));
+    }
+    let version_output = run_debugfs_readonly(&debugfs_bin, image_path, "cat /etc/spaced/version")?;
+    if !version_output.status.success() {
+        return Err(BuildError::message(format!(
+            "failed to read /etc/spaced/version from immutable prebuilt seed rootfs: {}",
+            String::from_utf8_lossy(&version_output.stderr).trim()
+        )));
+    }
+    let guest_spaced_version = String::from_utf8_lossy(&version_output.stdout)
+        .trim()
+        .to_string();
+    if guest_spaced_version.is_empty() {
+        return Err(BuildError::message(
+            "immutable prebuilt seed rootfs /etc/spaced/version is empty",
+        ));
+    }
+    if let Some(expected) = expected_spaced_version
+        && expected != guest_spaced_version
+    {
+        return Err(BuildError::message(format!(
+            "SPACE_SEED_SPACED_VERSION ({expected}) does not match immutable prebuilt seed /etc/spaced/version ({guest_spaced_version})"
+        )));
+    }
+
+    // 2. Verify clean MITM CA trust baseline without mutating the image.
+    for dir in ["/usr/local/share/ca-certificates", "/etc/ssl/certs"] {
+        let stat_out = debugfs_stat_output(&debugfs_bin, image_path, dir)?;
+        if stat_out.contains("Inode:") {
+            if !stat_out.contains("Type: directory") {
+                return Err(BuildError::message(format!(
+                    "immutable prebuilt seed rootfs {dir} must be a directory, not a symlink or non-directory"
+                )));
+            }
+            let listing =
+                run_debugfs_readonly(&debugfs_bin, image_path, &format!("ls -p \"{dir}\""))?;
+            let listing_text = String::from_utf8_lossy(&listing.stdout);
+            for line in listing_text.lines() {
+                // `debugfs ls -p` format: `/inode/mode/uid/gid/name/size/`
+                let mut fields = line.split('/');
+                let name = fields.nth(5).unwrap_or("");
+                if is_space_mitm_ca_filename(name) {
+                    return Err(BuildError::message(format!(
+                        "immutable prebuilt seed rootfs already contains SPACE MITM root CA file {dir}/{name}; prebuilt seeds must start from a clean trust baseline"
+                    )));
+                }
+            }
+        }
+    }
+
+    let bundle_stat = debugfs_stat_output(
+        &debugfs_bin,
+        image_path,
+        "/etc/ssl/certs/ca-certificates.crt",
+    )?;
+    if bundle_stat.contains("Inode:") {
+        if !bundle_stat.contains("Type: regular") {
+            return Err(BuildError::message(
+                "immutable prebuilt seed rootfs /etc/ssl/certs/ca-certificates.crt must be a regular file, not a symlink or non-regular file",
+            ));
+        }
+        let bundle_output = run_debugfs_readonly(
+            &debugfs_bin,
+            image_path,
+            "cat /etc/ssl/certs/ca-certificates.crt",
+        )?;
+        if !bundle_output.status.success() {
+            return Err(BuildError::message(format!(
+                "failed to read /etc/ssl/certs/ca-certificates.crt from immutable prebuilt seed rootfs: {}",
+                String::from_utf8_lossy(&bundle_output.stderr).trim()
+            )));
+        }
+        assert_clean_ca_bundle_pem(&bundle_output.stdout)?;
+    }
+
+    Ok(guest_spaced_version)
+}
+
 fn stage_immutable_prebuilt_seed(
     template_id: &str,
     prebuilt: &PrebuiltSeedConfig,
     output_dir: &Path,
     arch: &str,
-    spaced_version: &str,
+    expected_spaced_version: Option<&str>,
     fields: &execution_binding::ScratchExecutionFields,
 ) -> Result<(), BuildError> {
     use std::io::Write as _;
 
-    let spaced_compatibility_family =
-        pplx_space_spaced_guest_protocol::spaced_compatibility_family_for_version(spaced_version)
-            .map_err(|source| BuildError::InvalidSpacedVersion {
-            version: spaced_version.to_string(),
-            source,
-        })?;
+    let staged_rootfs =
+        copy_and_verify_immutable_rootfs(&prebuilt.rootfs_path, output_dir, &prebuilt.sha256)?;
 
-    copy_and_verify_immutable_rootfs(&prebuilt.rootfs_path, output_dir, &prebuilt.sha256)?;
+    let spaced_version =
+        match inspect_immutable_prebuilt_seed(&staged_rootfs, expected_spaced_version) {
+            Ok(version) => version,
+            Err(error) => {
+                let _ = fs::remove_file(&staged_rootfs);
+                return Err(error);
+            }
+        };
+
+    let spaced_compatibility_family =
+        match pplx_space_spaced_guest_protocol::spaced_compatibility_family_for_version(
+            &spaced_version,
+        ) {
+            Ok(family) => family,
+            Err(source) => {
+                let _ = fs::remove_file(&staged_rootfs);
+                return Err(BuildError::InvalidSpacedVersion {
+                    version: spaced_version,
+                    source,
+                });
+            }
+        };
 
     let metadata = build_immutable_seed_metadata_json(
         template_id,
         &prebuilt.sha256,
         arch,
-        spaced_version,
+        &spaced_version,
         &spaced_compatibility_family,
         &now_iso8601(),
         fields,
@@ -2406,6 +2649,8 @@ where
 }
 
 fn split_pem_certificates(pem: &str) -> Result<Vec<String>, BuildError> {
+    use x509_parser::prelude::FromDer as _;
+
     const BEGIN_CERT: &str = "-----BEGIN CERTIFICATE-----";
     const END_CERT: &str = "-----END CERTIFICATE-----";
 
@@ -2424,6 +2669,29 @@ fn split_pem_certificates(pem: &str) -> Result<Vec<String>, BuildError> {
                 buf.push_str(END_CERT);
                 buf.push('\n');
                 let (finished, _) = current.take().expect("active certificate block");
+                let (trailing, pem_block) = x509_parser::pem::parse_x509_pem(finished.as_bytes())
+                    .map_err(|error| {
+                    BuildError::message(format!(
+                        "MITM root CA PEM CERTIFICATE block is not valid PEM: {error}"
+                    ))
+                })?;
+                if !trailing.iter().all(|byte| byte.is_ascii_whitespace()) {
+                    return Err(BuildError::message(
+                        "MITM root CA PEM CERTIFICATE block contains unexpected trailing data",
+                    ));
+                }
+                let (der_trailing, _cert) =
+                    x509_parser::certificate::X509Certificate::from_der(&pem_block.contents)
+                        .map_err(|error| {
+                            BuildError::message(format!(
+                                "MITM root CA PEM CERTIFICATE block is not a valid X.509 certificate: {error}"
+                            ))
+                        })?;
+                if !der_trailing.is_empty() {
+                    return Err(BuildError::message(
+                        "MITM root CA PEM CERTIFICATE block contains trailing bytes after X.509 DER payload",
+                    ));
+                }
                 certs.push(finished);
             } else if line.starts_with("-----BEGIN ") || line.starts_with("-----END ") {
                 return Err(BuildError::message(format!(
@@ -2509,7 +2777,7 @@ async fn configure_guest_mitm_ca(
             index + 1
         );
         let write_cmd = format!(
-            "set -euo pipefail; cat > {path} && chmod 0644 {path}",
+            "set -eu; cat > {path} && chmod 0644 {path}",
             path = shell_quote(&cert_path)
         );
         session.exchange(&write_cmd, cert.as_bytes(), 0).await?;

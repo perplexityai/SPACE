@@ -248,20 +248,65 @@ fn should_inject_mitm_ca_follows_transport_default_and_explicit_override() {
     );
 }
 
+const TEST_CLEAN_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBSDCB+6ADAgECAhQBjNZwwTqsCmWOEnAemiil9nF7STAFBgMrZXAwGjEYMBYG
+A1UEAwwPRXhhbXBsZSBUZXN0IENBMB4XDTI2MTIxNTAzNDIzOFoXDTM2MTIxMjAz
+NDIzOFowGjEYMBYGA1UEAwwPRXhhbXBsZSBUZXN0IENBMCowBQYDK2VwAyEAoMJk
+/Z/QP1/pOuB2Chd4kzCCF80JakPeZeOM462JpIWjUzBRMB0GA1UdDgQWBBRSAcRi
+lZcb2CP5rIcU2YnAUXtr1zAfBgNVHSMEGDAWgBRSAcRilZcb2CP5rIcU2YnAUXtr
+1zAPBgNVHRMBAf8EBTADAQH/MAUGAytlcANBAO1pIZQkqWfnhTTT7LOFhwJtI31G
+UPll7ARjLYdguwY2kefDMtx2DPjdqGCD1IREztD/Nn44qbuDrnSO0jf9+wI=
+-----END CERTIFICATE-----
+";
+
+const TEST_SPACE_MITM_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBWTCCAQugAwIBAgIUT0tbOY1xaCpI8OKLnMdDJ05A90owBQYDK2VwMCIxIDAe
+BgNVBAMMF1NQQUNFIE1JVE0gVGVzdCBSb290IENBMB4XDTI2MTIxNTAzNDIzOFoX
+DTM2MTIxMjAzNDIzOFowIjEgMB4GA1UEAwwXU1BBQ0UgTUlUTSBUZXN0IFJvb3Qg
+Q0EwKjAFBgMrZXADIQA0YHYn8hvA1RlefW2ntISeSl7fYAz3gZIT3CuSfqh0CaNT
+MFEwHQYDVR0OBBYEFLafPejMQa2QQQpwj+c1ITpmzms7MB8GA1UdIwQYMBaAFLaf
+PejMQa2QQQpwj+c1ITpmzms7MA8GA1UdEwEB/wQFMAMBAf8wBQYDK2VwA0EAeUWD
++mliilBcjJMBH/GoMAOz9XAALRyNSOeiWSeUhq0EGVjHIo3BCAvaDaUBzJK+fOmA
+AxjITV5FRE/Ix1GaCQ==
+-----END CERTIFICATE-----
+";
+
+fn resolve_mke2fs_bin() -> PathBuf {
+    for candidate in ["/usr/sbin/mke2fs", "/sbin/mke2fs"] {
+        let path = Path::new(candidate);
+        if path.is_file() {
+            return path.to_path_buf();
+        }
+    }
+    PathBuf::from("mke2fs")
+}
+
+fn create_test_ext4_image(root_dir: &Path, image_path: &Path) {
+    let status = std::process::Command::new(resolve_mke2fs_bin())
+        .args(["-t", "ext4", "-q", "-d"])
+        .arg(root_dir)
+        .arg(image_path)
+        .arg("2M")
+        .status()
+        .expect("run mke2fs");
+    assert!(status.success(), "mke2fs failed with status {status}");
+}
+
 #[test]
 fn split_pem_certificates_validates_single_multi_and_rejects_invalid() {
-    let single =
-        "-----BEGIN CERTIFICATE-----\nMIIB+jCCAWGgAwIBAgIJAQ==\n-----END CERTIFICATE-----\n";
-    let parsed_single = split_pem_certificates(single).expect("single cert");
-    assert_eq!(parsed_single, vec![single.to_string()]);
+    let parsed_single = split_pem_certificates(TEST_CLEAN_CA_PEM).expect("single cert");
+    assert_eq!(parsed_single, vec![TEST_CLEAN_CA_PEM.to_string()]);
 
-    let multi = "\r\n-----BEGIN CERTIFICATE-----\r\nAAAA\r\nBBBB\r\n-----END CERTIFICATE-----\r\n\r\n-----BEGIN CERTIFICATE-----\nCCCC==\n-----END CERTIFICATE-----\n";
-    let parsed_multi = split_pem_certificates(multi).expect("multi cert");
+    let crlf_single = TEST_CLEAN_CA_PEM.replace('\n', "\r\n");
+    let multi = format!("\r\n{crlf_single}\r\n{TEST_SPACE_MITM_CA_PEM}");
+    let parsed_multi = split_pem_certificates(&multi).expect("multi cert");
     assert_eq!(
         parsed_multi,
         vec![
-            "-----BEGIN CERTIFICATE-----\nAAAA\nBBBB\n-----END CERTIFICATE-----\n".to_string(),
-            "-----BEGIN CERTIFICATE-----\nCCCC==\n-----END CERTIFICATE-----\n".to_string(),
+            TEST_CLEAN_CA_PEM.to_string(),
+            TEST_SPACE_MITM_CA_PEM.to_string(),
         ]
     );
 
@@ -281,6 +326,14 @@ fn split_pem_certificates_validates_single_multi_and_rejects_invalid() {
         "-----BEGIN CERTIFICATE-----\nnot valid base64!\n-----END CERTIFICATE-----\n",
     )
     .unwrap_err();
+    // Syntactically valid base64 that is not a valid X.509 certificate rejected.
+    let err =
+        split_pem_certificates("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+            .unwrap_err();
+    assert!(
+        err.to_string().contains("valid X.509 certificate"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
@@ -288,10 +341,22 @@ fn stage_immutable_prebuilt_seed_preserves_bytes_and_writes_schema_v2_metadata()
     use sha2::{Digest as _, Sha256};
 
     let tempdir = tempfile::tempdir().expect("tempdir");
+    let root_dir = tempdir.path().join("ext4-root");
+    fs::create_dir_all(root_dir.join("etc/spaced")).expect("create etc/spaced");
+    fs::create_dir_all(root_dir.join("etc/ssl/certs")).expect("create etc/ssl/certs");
+    fs::create_dir_all(root_dir.join("usr/local/share/ca-certificates"))
+        .expect("create ca-certificates");
+    fs::write(root_dir.join("etc/spaced/version"), "0.12.3\n").expect("write guest spaced version");
+    fs::write(
+        root_dir.join("etc/ssl/certs/ca-certificates.crt"),
+        TEST_CLEAN_CA_PEM,
+    )
+    .expect("write clean ca bundle");
+
     let source_path = tempdir.path().join("source-seed.ext4");
-    let payload = b"hermetic-immutable-ext4-seed-bytes-0123456789";
-    fs::write(&source_path, payload).expect("write source rootfs");
-    let expected_sha256 = hex::encode(Sha256::digest(payload));
+    create_test_ext4_image(&root_dir, &source_path);
+    let payload = fs::read(&source_path).expect("read source rootfs");
+    let expected_sha256 = hex::encode(Sha256::digest(&payload));
 
     let output_dir = tempdir.path().join("staging");
     let prebuilt = PrebuiltSeedConfig {
@@ -310,7 +375,8 @@ fn stage_immutable_prebuilt_seed_preserves_bytes_and_writes_schema_v2_metadata()
         kernel_digest: Some(format!("sha256:{kernel_digest}")),
     };
 
-    stage_immutable_prebuilt_seed("seed", &prebuilt, &output_dir, "x86_64", "0.12.3", &fields)
+    // With expected_spaced_version = None, guest version comes from /etc/spaced/version inside the image.
+    stage_immutable_prebuilt_seed("seed", &prebuilt, &output_dir, "x86_64", None, &fields)
         .expect("stage immutable seed");
 
     let staged_rootfs = output_dir.join("rootfs.ext4");
@@ -363,6 +429,110 @@ fn stage_immutable_prebuilt_seed_preserves_bytes_and_writes_schema_v2_metadata()
 }
 
 #[test]
+fn stage_immutable_prebuilt_seed_rejects_version_mismatch_and_dirty_mitm_baseline() {
+    use sha2::{Digest as _, Sha256};
+
+    let fields = execution_binding::legacy_scratch_execution_fields(None);
+
+    // 1. Mismatch between SPACE_SEED_SPACED_VERSION and /etc/spaced/version fails closed.
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let root_dir = tempdir.path().join("ext4-version");
+    fs::create_dir_all(root_dir.join("etc/spaced")).expect("create etc/spaced");
+    fs::write(root_dir.join("etc/spaced/version"), "0.12.3\n").expect("write version");
+    let source_path = tempdir.path().join("version.ext4");
+    create_test_ext4_image(&root_dir, &source_path);
+    let sha256 = hex::encode(Sha256::digest(fs::read(&source_path).expect("read")));
+    let prebuilt = PrebuiltSeedConfig {
+        rootfs_path: source_path,
+        sha256,
+        immutable: true,
+    };
+    let out_mismatch = tempdir.path().join("out-mismatch");
+    let err = stage_immutable_prebuilt_seed(
+        "seed",
+        &prebuilt,
+        &out_mismatch,
+        "x86_64",
+        Some("9.9.9"),
+        &fields,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("does not match"),
+        "unexpected error: {err}"
+    );
+    assert!(!out_mismatch.join("rootfs.ext4").exists());
+    assert!(!out_mismatch.join("metadata.json").exists());
+
+    // 2. Dirty space-mitm-root-01.crt file fails closed.
+    let dirty_dir = tempdir.path().join("ext4-dirty-file");
+    fs::create_dir_all(dirty_dir.join("etc/spaced")).expect("create etc/spaced");
+    fs::create_dir_all(dirty_dir.join("usr/local/share/ca-certificates"))
+        .expect("create ca-certificates");
+    fs::write(dirty_dir.join("etc/spaced/version"), "0.12.3\n").expect("write version");
+    fs::write(
+        dirty_dir.join("usr/local/share/ca-certificates/space-mitm-root-01.crt"),
+        TEST_SPACE_MITM_CA_PEM,
+    )
+    .expect("write mitm ca file");
+    let dirty_file_img = tempdir.path().join("dirty-file.ext4");
+    create_test_ext4_image(&dirty_dir, &dirty_file_img);
+    let dirty_file_sha = hex::encode(Sha256::digest(fs::read(&dirty_file_img).expect("read")));
+    let out_dirty_file = tempdir.path().join("out-dirty-file");
+    let err = stage_immutable_prebuilt_seed(
+        "seed",
+        &PrebuiltSeedConfig {
+            rootfs_path: dirty_file_img,
+            sha256: dirty_file_sha,
+            immutable: true,
+        },
+        &out_dirty_file,
+        "x86_64",
+        None,
+        &fields,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("clean trust baseline"),
+        "unexpected error: {err}"
+    );
+    assert!(!out_dirty_file.join("rootfs.ext4").exists());
+
+    // 3. Dirty SPACE MITM cert inside /etc/ssl/certs/ca-certificates.crt fails closed.
+    let dirty_bundle_dir = tempdir.path().join("ext4-dirty-bundle");
+    fs::create_dir_all(dirty_bundle_dir.join("etc/spaced")).expect("create etc/spaced");
+    fs::create_dir_all(dirty_bundle_dir.join("etc/ssl/certs")).expect("create etc/ssl/certs");
+    fs::write(dirty_bundle_dir.join("etc/spaced/version"), "0.12.3\n").expect("write version");
+    fs::write(
+        dirty_bundle_dir.join("etc/ssl/certs/ca-certificates.crt"),
+        format!("{TEST_CLEAN_CA_PEM}{TEST_SPACE_MITM_CA_PEM}"),
+    )
+    .expect("write dirty ca bundle");
+    let dirty_bundle_img = tempdir.path().join("dirty-bundle.ext4");
+    create_test_ext4_image(&dirty_bundle_dir, &dirty_bundle_img);
+    let dirty_bundle_sha = hex::encode(Sha256::digest(fs::read(&dirty_bundle_img).expect("read")));
+    let out_dirty_bundle = tempdir.path().join("out-dirty-bundle");
+    let err = stage_immutable_prebuilt_seed(
+        "seed",
+        &PrebuiltSeedConfig {
+            rootfs_path: dirty_bundle_img,
+            sha256: dirty_bundle_sha,
+            immutable: true,
+        },
+        &out_dirty_bundle,
+        "x86_64",
+        None,
+        &fields,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("clean trust baseline"),
+        "unexpected error: {err}"
+    );
+    assert!(!out_dirty_bundle.join("rootfs.ext4").exists());
+}
+
+#[test]
 fn stage_immutable_prebuilt_seed_fails_closed_on_sha256_mismatch() {
     let tempdir = tempfile::tempdir().expect("tempdir");
     let source_path = tempdir.path().join("source-seed.ext4");
@@ -377,7 +547,7 @@ fn stage_immutable_prebuilt_seed_fails_closed_on_sha256_mismatch() {
     let fields = execution_binding::legacy_scratch_execution_fields(None);
 
     let err =
-        stage_immutable_prebuilt_seed("seed", &prebuilt, &output_dir, "x86_64", "0.12.3", &fields)
+        stage_immutable_prebuilt_seed("seed", &prebuilt, &output_dir, "x86_64", None, &fields)
             .unwrap_err();
     assert!(
         err.to_string().contains("SHA-256 mismatch"),

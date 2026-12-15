@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use pplx_space_guest_process::{EnvMap, GuestUserName, ProcessCommand};
 use pplx_space_host_layout::paths::spaced_host_socket;
@@ -21,6 +21,7 @@ pub(crate) const BUILDER_TRANSPORT_ENV: &str = "SPACE_BUILDER_TRANSPORT";
 const STDIN_CHUNK_SIZE: usize = 64 * 1024;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(90);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BuilderTransport {
@@ -81,34 +82,38 @@ impl SpacedSession {
             "Waiting for spaced guest agent on {}...",
             self.socket_path.display()
         );
-        let start = Instant::now();
-        let client = loop {
-            if start.elapsed() > timeout {
-                return Err(SshError::NotReady {
-                    host: self.socket_path.display().to_string(),
-                    timeout_secs: timeout.as_secs(),
-                });
-            }
-            match self.connect().await {
-                Ok(client) => break client,
-                Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
-            }
+        let not_ready = || SshError::NotReady {
+            host: self.socket_path.display().to_string(),
+            timeout_secs: timeout.as_secs(),
         };
+        let deadline = tokio::time::Instant::now() + timeout;
+        let operation = async {
+            let client = loop {
+                match self.connect().await {
+                    Ok(client) => break client,
+                    Err(_) => {
+                        let Some(remaining) =
+                            deadline.checked_duration_since(tokio::time::Instant::now())
+                        else {
+                            return Err(not_ready());
+                        };
+                        tokio::time::sleep(remaining.min(Duration::from_millis(500))).await;
+                    }
+                }
+            };
 
-        let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
-            return Err(SshError::NotReady {
-                host: self.socket_path.display().to_string(),
-                timeout_secs: timeout.as_secs(),
-            });
+            let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
+            else {
+                return Err(not_ready());
+            };
+            client
+                .wait_ready(remaining.max(Duration::from_millis(1)))
+                .await
+                .map_err(|_| not_ready())
         };
-        let remaining = remaining.max(Duration::from_millis(1));
-        client
-            .wait_ready(remaining)
+        tokio::time::timeout_at(deadline, operation)
             .await
-            .map_err(|_| SshError::NotReady {
-                host: self.socket_path.display().to_string(),
-                timeout_secs: timeout.as_secs(),
-            })?;
+            .map_err(|_| not_ready())??;
         println!("spaced ready.");
         Ok(())
     }
@@ -215,23 +220,6 @@ impl SpacedSession {
                 }
             }
 
-            let send = async {
-                if let Some(process_id) = first_process_id {
-                    for chunk in input.chunks(STDIN_CHUNK_SIZE) {
-                        client
-                            .send_input(process_id.clone(), chunk.to_vec())
-                            .await
-                            .map_err(|status| {
-                                SshError::SpacedRpc(format!("send_input failed: {status}"))
-                            })?;
-                    }
-                    client.close_stdin(process_id).await.map_err(|status| {
-                        SshError::SpacedRpc(format!("close_stdin failed: {status}"))
-                    })?;
-                }
-                Ok::<(), SshError>(())
-            };
-
             let receive = async {
                 while let Some(event) = stream.message().await.map_err(|status| {
                     SshError::SpacedRpc(format!("process stream failed: {status}"))
@@ -248,10 +236,47 @@ impl SpacedSession {
                 ))
             };
 
-            let (send_result, receive_result) = tokio::join!(send, receive);
-            let bytes = receive_result?;
-            send_result?;
-            Ok(bytes)
+            let Some(process_id) = first_process_id else {
+                return receive.await;
+            };
+            let send_process_id = process_id.clone();
+            let send = async move {
+                for chunk in input.chunks(STDIN_CHUNK_SIZE) {
+                    client
+                        .send_input(send_process_id.clone(), chunk.to_vec())
+                        .await
+                        .map_err(|status| {
+                            SshError::SpacedRpc(format!("send_input failed: {status}"))
+                        })?;
+                }
+                client
+                    .close_stdin(send_process_id)
+                    .await
+                    .map_err(|status| {
+                        SshError::SpacedRpc(format!("close_stdin failed: {status}"))
+                    })?;
+                Ok::<(), SshError>(())
+            };
+
+            tokio::pin!(send);
+            tokio::pin!(receive);
+            tokio::select! {
+                send_res = &mut send => {
+                    match send_res {
+                        Ok(()) => receive.await,
+                        Err(send_err) => {
+                            cleanup_guest_process(client, &process_id).await;
+                            Err(send_err)
+                        }
+                    }
+                }
+                receive_res = &mut receive => {
+                    if receive_res.is_err() {
+                        cleanup_guest_process(client, &process_id).await;
+                    }
+                    receive_res
+                }
+            }
         };
 
         tokio::time::timeout(EXCHANGE_TIMEOUT, operation)
@@ -298,7 +323,7 @@ impl SpacedSession {
             let _ = stderr.flush();
         }
 
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(8);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(8);
         let source_path = PathBuf::from(source);
         let pack_handle = tokio::task::spawn_blocking(move || {
             let mut writer = ChannelChunkWriter::new(tx);
@@ -306,23 +331,30 @@ impl SpacedSession {
             writer.flush()
         });
 
-        let send = async {
-            while let Some(chunk) = rx.recv().await {
+        let (transfer_result, send_failed) = {
+            let send_process_id = process_id.clone();
+            let send = async move {
+                let mut rx = rx;
+                while let Some(chunk) = rx.recv().await {
+                    if let Err(status) = client.send_input(send_process_id.clone(), chunk).await {
+                        rx.close();
+                        drop(rx);
+                        return Err(SshError::SpacedRpc(format!(
+                            "copy send_input failed: {status}"
+                        )));
+                    }
+                }
+                drop(rx);
                 client
-                    .send_input(process_id.clone(), chunk)
+                    .close_stdin(send_process_id)
                     .await
                     .map_err(|status| {
-                        SshError::SpacedRpc(format!("copy send_input failed: {status}"))
+                        SshError::SpacedRpc(format!("copy close_stdin failed: {status}"))
                     })?;
-            }
-            client.close_stdin(process_id).await.map_err(|status| {
-                SshError::SpacedRpc(format!("copy close_stdin failed: {status}"))
-            })?;
-            Ok::<(), SshError>(())
-        };
+                Ok::<(), SshError>(())
+            };
 
-        let receive =
-            async {
+            let receive = async {
                 while let Some(event) = stream.message().await.map_err(|status| {
                     SshError::SpacedRpc(format!("copy stream failed: {status}"))
                 })? {
@@ -343,13 +375,43 @@ impl SpacedSession {
                 ))
             };
 
-        let (send_result, receive_result) = tokio::join!(send, receive);
+            tokio::pin!(send);
+            tokio::pin!(receive);
+            tokio::select! {
+                send_res = &mut send => {
+                    match send_res {
+                        Ok(()) => (receive.await, false),
+                        Err(send_err) => {
+                            cleanup_guest_process(client, &process_id).await;
+                            (Err(send_err), true)
+                        }
+                    }
+                }
+                receive_res = &mut receive => {
+                    if receive_res.is_err() {
+                        cleanup_guest_process(client, &process_id).await;
+                    }
+                    (receive_res, false)
+                }
+            }
+        };
+
         let pack_result = pack_handle
             .await
             .map_err(|error| SshError::CopyPayload(format!("copy packer task failed: {error}")))?;
-        pack_result.map_err(SshError::CopyIo)?;
-        receive_result?;
-        send_result
+        if send_failed {
+            return transfer_result;
+        }
+        if let Err(pack_err) = pack_result {
+            if pack_err.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(SshError::CopyIo(pack_err));
+            }
+            return match transfer_result {
+                Err(transfer_err) => Err(transfer_err),
+                Ok(()) => Err(SshError::CopyIo(pack_err)),
+            };
+        }
+        transfer_result
     }
 
     pub(crate) async fn flush(&self) -> Result<(), SshError> {
@@ -361,6 +423,14 @@ impl SpacedSession {
                 SshError::SpacedRpc(format!("flush_guest_filesystems failed: {status}"))
             })
     }
+}
+
+async fn cleanup_guest_process(client: &SpacedHostClient, process_id: &str) {
+    let _ = tokio::time::timeout(CLEANUP_TIMEOUT, async {
+        let _ = client.close_stdin(process_id.to_string()).await;
+        let _ = client.kill_process(process_id.to_string()).await;
+    })
+    .await;
 }
 
 pub(crate) enum GuestSession {
