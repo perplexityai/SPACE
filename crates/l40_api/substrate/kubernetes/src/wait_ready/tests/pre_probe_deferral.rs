@@ -987,9 +987,24 @@ async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable()
         let p = pod.clone();
         move |_| pod_reply(&p)
     });
-    let (mut sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    let (mut sub, _writer, _tx) = build_reflector_substrate(db.pool.clone(), client, None);
     sub.k8s.sandbox_proxy_port = 1;
-    apply_pod(&writer, &tx, pod_name, pod);
+    // Retained seal refusal with an unpopulated reflector must not preempt the
+    // bounded probe of an already-populated `execution.pod_ip`.
+    let seal_event: k8s_openapi::api::core::v1::Event =
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Event",
+            "metadata": { "name": "wake-pop.seal", "namespace": "space" },
+            "involvedObject": { "kind": "Pod", "name": pod_name, "uid": uid },
+            "reason": "FailedCreatePodSandBox",
+            "message": "Failed to create pod sandbox: sbx-manager Start \
+                [space-err=FailedPrecondition]: node activations are sealed (generation 1); \
+                refusing the restore activation of sandbox wake-pop",
+            "type": "Warning",
+        }))?;
+    sub.pod_sandbox_rejections
+        .observe(&seal_event, jiff::Timestamp::now(), Instant::now());
 
     let err = sub
         .ensure_active_execution_pod_proxy_reachable(
