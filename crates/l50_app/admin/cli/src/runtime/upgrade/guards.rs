@@ -751,6 +751,14 @@ impl AdminClient {
         request: reqwest::RequestBuilder,
     ) -> Result<(u16, String), CliError> {
         const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+        self.send_raw_with_timeout(request, REQUEST_TIMEOUT).await
+    }
+
+    pub(super) async fn send_raw_with_timeout(
+        &self,
+        request: reqwest::RequestBuilder,
+        timeout: Duration,
+    ) -> Result<(u16, String), CliError> {
         let map_transport = |err: reqwest::Error| {
             let detail = if err.is_timeout() {
                 format!("request timed out: {err}")
@@ -760,7 +768,7 @@ impl AdminClient {
             CliError::Transport(detail)
         };
         let response = request
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(timeout)
             .send()
             .await
             .map_err(map_transport)?;

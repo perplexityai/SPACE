@@ -151,6 +151,7 @@ struct MockApi {
     releases: Vec<Value>,
     on_job_done: BTreeMap<String, Value>,
     hang_once: bool,
+    cluster_q: Vec<Resp>,
     list_404: bool,
     post_q: Vec<Resp>,
     posts: Vec<(String, String, Value)>,
@@ -165,6 +166,10 @@ async fn mock_router(State(st): MSt, mth: Method, uri: Uri, hdr: HeaderMap, body
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     if mth == Method::GET && p == "/admin/api/v1/cluster" {
+        let mut m = st.lock().unwrap();
+        if !m.cluster_q.is_empty() {
+            return m.cluster_q.remove(0);
+        }
         let c = r#"{"id":"01941234-5678-7abc-8def-0123456789ab","name":"synthetic-cluster"}"#;
         return js(StatusCode::OK, c);
     }
@@ -248,6 +253,29 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
     let (new_id, e1_ref) = (uid(R_NEW), E1.parse().unwrap());
     assert_eq!(st.drill_release_ids, vec![new_id]);
     assert_eq!(st.release_environments.get(&new_id), Some(&e1_ref));
+
+    // Exercise retryable 409 -> 202 (same Idempotency-Key, persists J_TWO) and unknown-outcome 409
+    // with details.job_id (must fail and NOT adopt details.job_id).
+    let posts_before_retry = mock.lock().unwrap().posts.len();
+    let retry_rep = rj(c, format!("{bcmd} --json")).await;
+    assert_eq!(retry_rep["job_id"], J_TWO);
+    assert_eq!(retry_rep["release_id"], R_NEW);
+    {
+        let m = mock.lock().unwrap();
+        assert_eq!(m.posts.len(), posts_before_retry + 2);
+        assert_eq!(
+            m.posts[posts_before_retry].1,
+            m.posts[posts_before_retry + 1].1
+        );
+    }
+    assert!(err_s(c, &bcmd).await.contains("409"));
+    assert_eq!(ld(&store).pending_builds.len(), 1);
+    assert!(ld(&store).pending_builds[0].job_id.is_none());
+    let _ = rj(
+        c,
+        format!("build --clear-pending --force --state-file {sf} --json"),
+    )
+    .await;
 
     let mut reuse_cr = mk_job(&format!("build code-runtime --environment {E0}"));
     (reuse_cr.job_id, reuse_cr.prior_release_ids) =
@@ -498,39 +526,200 @@ async fn build_runner_http_contracts() {
         StatusCode::CONFLICT,
         r#"{"message":"in progress","retryable":true}"#,
     );
-    let (diff, p404) = (
-        err_r(StatusCode::CONFLICT, "different request"),
-        err_r(StatusCode::NOT_FOUND, "not reserved"),
-    );
-    let unk = err_r(StatusCode::CONFLICT, "unknown outcome");
     let dup = js(
         StatusCode::CONFLICT,
         format!(r#"{{"message":"dup","details":[{{"key":"job_id","value":"{J_DUP}"}}]}}"#),
     );
-    let q1 = [
-        acc(J_ONE),
-        p404.clone(),
-        busy.clone(),
-        p404.clone(),
-        diff.clone(),
-        busy,
-        acc(J_TWO),
-    ];
-    let q2 = [
-        diff.clone(),
-        unk.clone(),
-        diff.clone(),
-        unk,
-        p404,
-        dup.clone(),
-        diff.clone(),
-    ];
-    let q3 = [dup.clone(), diff.clone(), dup.clone(), diff, dup];
-    api.post_q.extend(q1.into_iter().chain(q2).chain(q3));
+    api.post_q.extend([acc(J_ONE), busy, acc(J_TWO), dup]);
     let (mock, dir) = (Arc::new(Mutex::new(api)), tempfile::tempdir().unwrap());
     let app = Router::new().fallback(mock_router).with_state(mock.clone());
     with_server(app, |c| async move {
         verify_build(&c, &mock, dir.path().join("build.json")).await;
+    })
+    .await;
+}
+
+#[test]
+fn merge_base_pending_build_fails_closed_on_active_receipt_and_accepts_settled_state() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct MergeBasePendingBuildJob {
+        #[allow(dead_code)]
+        idempotency_key: Uuid,
+        #[allow(dead_code)]
+        template_name: SystemTemplate,
+        #[allow(dead_code)]
+        environment: pplx_space_execution_spec::EnvironmentReference,
+        #[serde(default)]
+        #[allow(dead_code)]
+        base: Option<pplx_space_template_model::TemplateReference>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        force: bool,
+        #[serde(default)]
+        #[allow(dead_code)]
+        publish_tags: Vec<pplx_space_template_model::TemplateTag>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        drill: bool,
+        #[allow(dead_code)]
+        submitted_at: String,
+        #[serde(default)]
+        #[allow(dead_code)]
+        job_id: Option<pplx_space_template_model::BuildRunId>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        terminal_state: Option<TemplateBuildJobState>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        content_hash: Option<pplx_space_content_digest::ContentHash>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        error: Option<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        prior_release_ids: Option<Vec<Uuid>>,
+    }
+
+    let active_json = serde_json::to_string(&seed_drill_job()).unwrap();
+    let err = serde_json::from_str::<MergeBasePendingBuildJob>(&active_json)
+        .err()
+        .expect("merge-base strict struct must reject active pending receipt");
+    assert!(err.to_string().contains("cluster_verified"));
+
+    let cluster: super::state::ClusterIdentity = serde_json::from_str(
+        r#"{"id":"01941234-5678-7abc-8def-0123456789ab","name":"synthetic-cluster"}"#,
+    )
+    .unwrap();
+    let settled = UpgradeState::new(&cluster);
+    let settled_val = serde_json::to_value(&settled).unwrap();
+    assert!(settled_val.get("pending_builds").is_none());
+}
+
+#[tokio::test]
+async fn submission_timeout_unverified_receipt_and_concurrent_settlement() {
+    let mut api = MockApi {
+        list_404: true,
+        releases: vec![rel_row((R_SEED, "seed", H_S0), 0, &[H_S0, "latest"])],
+        ..Default::default()
+    };
+    api.on_job_done
+        .insert(J_ONE.into(), rel_row((R_NEW, "seed", H_S1), 2, &[H_S1]));
+    api.statuses.insert(
+        J_ONE.into(),
+        vec![job_ok(J_ONE, "succeeded", Some(H_S1), None)],
+    );
+    let acc_one = js(
+        StatusCode::ACCEPTED,
+        format!(r#"{{"job_id":"{J_ONE}","template_name":"seed"}}"#),
+    );
+    api.post_q.extend([acc_one.clone(), acc_one]);
+
+    let (mock, dir) = (Arc::new(Mutex::new(api)), tempfile::tempdir().unwrap());
+    let app = Router::new().fallback(mock_router).with_state(mock.clone());
+    with_server(app, |c| async move {
+        // 1. send_raw_with_timeout honors caller timeout rather than hardcoding 30s.
+        mock.lock().unwrap().hang_once = true;
+        let url = c.admin_url("/cluster");
+        let err = c
+            .send_raw_with_timeout(c.http.get(&url), Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+        mock.lock().unwrap().hang_once = true;
+        let (st, _) = c
+            .send_raw_with_timeout(c.http.get(&url), Duration::from_millis(600))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+
+        // 2. Post-202 /cluster 503 preserves job_id with cluster_verified = false;
+        //    --settle-pending verifies /cluster and binds the release.
+        let sp = dir.path().join("unverified.json");
+        let sf = sp.to_str().unwrap();
+        let store = c.open_upgrade_store(Some(&sp), false).await.unwrap();
+        let ok_cl = js(
+            StatusCode::OK,
+            r#"{"id":"01941234-5678-7abc-8def-0123456789ab","name":"synthetic-cluster"}"#,
+        );
+        let other_cl = js(
+            StatusCode::OK,
+            r#"{"id":"01941234-5678-7abc-8def-999999999999","name":"other-cluster"}"#,
+        );
+        let bcmd =
+            format!("build seed --environment {E1} --drill --poll-interval 20ms --state-file {sf}");
+        // Calls to /cluster during run_build: (1) upgrade_build_command open, (2) save_verified_state pre-POST,
+        // (3) post-202 verify_cluster_identity -> 503!
+        mock.lock().unwrap().cluster_q.extend([
+            ok_cl.clone(),
+            ok_cl.clone(),
+            err_r(StatusCode::SERVICE_UNAVAILABLE, "cluster check unavailable"),
+        ]);
+        let _ = run_cli(&c, &bcmd).await.unwrap_err();
+        let pending = &ld(&store).pending_builds;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].job_id, Some(J_ONE.parse().unwrap()));
+        assert!(!pending[0].cluster_verified);
+
+        let settled = rj(
+            &c,
+            format!("build --settle-pending --poll-interval 20ms --state-file {sf} --json"),
+        )
+        .await;
+        assert_eq!(settled["settled_jobs"], 1);
+        assert_eq!(settled["bound_release_ids"][0], R_NEW);
+        assert!(ld(&store).pending_builds.is_empty());
+
+        // 3. Post-202 positive ClusterMismatch must NOT persist job_id to the wrong ledger.
+        let sp2 = dir.path().join("mismatch.json");
+        let sf2 = sp2.to_str().unwrap();
+        let store2 = c.open_upgrade_store(Some(&sp2), false).await.unwrap();
+        mock.lock()
+            .unwrap()
+            .cluster_q
+            .extend([ok_cl.clone(), ok_cl, other_cl]);
+        let bcmd2 = format!(
+            "build seed --environment {E1} --drill --poll-interval 20ms --state-file {sf2}"
+        );
+        assert!(matches!(
+            run_cli(&c, &bcmd2).await.unwrap_err(),
+            CliError::StateFile(super::StateFileError::ClusterMismatch { .. })
+        ));
+        assert_eq!(ld(&store2).pending_builds.len(), 1);
+        assert!(ld(&store2).pending_builds[0].job_id.is_none());
+
+        // 4. Concurrent settlement race: pre-observed matching job disappeared before our
+        //    settlement read; returns settled release with 0 new POSTs when bound, and refuses
+        //    with 0 new POSTs when unbound.
+        let posts_before = mock.lock().unwrap().posts.len();
+        let mut matched = seed_drill_job();
+        matched.job_id = Some(J_ONE.parse().unwrap());
+        let ctx = super::build_runner::BuildRunnerContext {
+            client: &c,
+            store: &store,
+            deadline: std::time::Instant::now() + Duration::from_secs(5),
+            poll_interval: Duration::from_millis(20),
+            dry_run: false,
+        };
+        let recovered = pjson(
+            super::build_runner::recover_concurrently_removed_match(&ctx, matched.clone(), true)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(recovered["release_id"], R_NEW);
+        assert_eq!(recovered["resumed_existing"], true);
+        assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
+
+        upd(&store, |s| {
+            s.drill_release_ids.clear();
+            s.release_environments.clear();
+        });
+        let err = super::build_runner::recover_concurrently_removed_match(&ctx, matched, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("concurrently removed"));
+        assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
     })
     .await;
 }

@@ -150,6 +150,18 @@ unknown-environment population bindings. It exits 1 when any gate fails unless
 on stdout. Deployment-side configuration outside those Admin API endpoints isn't
 checked here.
 
+`runtime upgrade build` submits an idempotent `seed` or `code-runtime` build
+bound to `--environment`, records its pending receipt in the selected state
+file, and binds the completed release ID once the job finishes. Use
+`--settle-pending` to resume and bind an interrupted build receipt (verifying
+cluster identity before polling if the post-submit check did not complete).
+`--clear-pending --force` clears all pending records in the selected state
+file, does not record releases for discarded jobs, and should only be used
+after verifying that no build is running. Settle or clear all pending builds
+before downgrading `space-admin-cli` to an earlier binary: active pending
+records fail closed on older CLIs so an older `state --reset` cannot delete
+unsettled receipts.
+
 `firewall` reads the cluster's firewall rules and runs their rollouts through
 `/admin/api/v1/firewall-rules` and `/admin/api/v1/firewall-rollouts`. `rules
 show` prints the adopted revision, the default a push is reviewed against, and

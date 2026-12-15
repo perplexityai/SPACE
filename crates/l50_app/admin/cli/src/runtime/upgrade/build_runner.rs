@@ -64,12 +64,12 @@ pub(crate) struct RuntimeUpgradeBuildArgs {
 }
 
 #[derive(Clone, Copy)]
-struct BuildRunnerContext<'a> {
-    client: &'a AdminClient,
-    store: &'a UpgradeStateStore,
-    deadline: Instant,
-    poll_interval: Duration,
-    dry_run: bool,
+pub(super) struct BuildRunnerContext<'a> {
+    pub(super) client: &'a AdminClient,
+    pub(super) store: &'a UpgradeStateStore,
+    pub(super) deadline: Instant,
+    pub(super) poll_interval: Duration,
+    pub(super) dry_run: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -140,6 +140,7 @@ impl PendingBuildJob {
             content_hash: None,
             error: None,
             prior_release_ids: None,
+            cluster_verified: true,
         })
     }
 
@@ -185,15 +186,29 @@ fn remaining_until_deadline(deadline: Instant) -> Result<Duration, CliError> {
         .ok_or_else(|| CliError::Transport("build operation timed out".into()))
 }
 
+async fn send_before_deadline_with_timeout(
+    client: &AdminClient,
+    request: reqwest::RequestBuilder,
+    deadline: Instant,
+    max_request_timeout: Duration,
+) -> Result<(u16, String), CliError> {
+    let remaining = remaining_until_deadline(deadline)?;
+    let request_timeout = remaining.min(max_request_timeout);
+    tokio::time::timeout(
+        remaining,
+        client.send_raw_with_timeout(request, request_timeout),
+    )
+    .await
+    .map_err(|_| CliError::Transport("build operation timed out".into()))?
+}
+
 async fn send_before_deadline(
     client: &AdminClient,
     request: reqwest::RequestBuilder,
     deadline: Instant,
 ) -> Result<(u16, String), CliError> {
-    let remaining = remaining_until_deadline(deadline)?;
-    tokio::time::timeout(remaining, client.send_raw(request.timeout(remaining)))
-        .await
-        .map_err(|_| CliError::Transport("build operation timed out".into()))?
+    const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+    send_before_deadline_with_timeout(client, request, deadline, DEFAULT_REQUEST_TIMEOUT).await
 }
 
 async fn sleep_before_deadline(duration: Duration, deadline: Instant) -> Result<(), CliError> {
@@ -315,7 +330,9 @@ async fn post_with_idempotency_key(
             .post(url)
             .header("Idempotency-Key", request.header_value.clone())
             .json(&request.payload);
-        let (status, body) = send_before_deadline(client, http_req, options.deadline).await?;
+        let (status, body) =
+            send_before_deadline_with_timeout(client, http_req, options.deadline, Duration::MAX)
+                .await?;
         attempts += 1;
         let retryable_409 = status == 409
             && extract_conflict_job_id(&body).is_none()
@@ -397,12 +414,18 @@ async fn save_verified_state(
     Ok(ctx.store.save(state, held_lock)?)
 }
 
-async fn save_pending_job(
+fn is_cluster_mismatch(err: &CliError) -> bool {
+    matches!(
+        err,
+        CliError::StateFile(StateFileError::ClusterMismatch { .. })
+    )
+}
+
+fn save_pending_job_unchecked(
     ctx: &BuildRunnerContext<'_>,
     held_lock: Option<&StateFileLock>,
     job: &PendingBuildJob,
 ) -> Result<(), CliError> {
-    verify_cluster_identity(ctx).await?;
     if held_lock.is_none() {
         return Ok(ctx.store.update(|s| s.upsert_pending_build(job.clone()))?);
     }
@@ -412,6 +435,15 @@ async fn save_pending_job(
         .unwrap_or_else(|| UpgradeState::new(ctx.store.cluster()));
     state.upsert_pending_build(job.clone());
     Ok(ctx.store.save(&state, held_lock)?)
+}
+
+async fn save_pending_job(
+    ctx: &BuildRunnerContext<'_>,
+    held_lock: Option<&StateFileLock>,
+    job: &PendingBuildJob,
+) -> Result<(), CliError> {
+    verify_cluster_identity(ctx).await?;
+    save_pending_job_unchecked(ctx, held_lock, job)
 }
 
 async fn submit_job(
@@ -443,8 +475,23 @@ async fn submit_job(
             return Err(CliError::Decode("template mismatch".into()));
         }
         job.job_id = Some(env.job_id);
-        save_pending_job(ctx, held_lock, job).await?;
-        return Ok(env.job_id);
+        match verify_cluster_identity(ctx).await {
+            Ok(()) => {
+                job.cluster_verified = true;
+                save_pending_job_unchecked(ctx, held_lock, job)?;
+                return Ok(env.job_id);
+            }
+            Err(err) if is_cluster_mismatch(&err) => {
+                job.job_id = None;
+                return Err(err);
+            }
+            Err(err) => {
+                job.cluster_verified = false;
+                job.error = Some(err.to_string());
+                save_pending_job_unchecked(ctx, held_lock, job)?;
+                return Err(err);
+            }
+        }
     }
     // Never adopt `details.job_id` from a 409 `OutcomeUnknown` response: the
     // server records `MaybeAccepted { job_id }` both when job persistence failed
@@ -463,6 +510,20 @@ async fn drive_to_completion(
     let job_id = match job.job_id {
         Some(existing_id) => {
             drop(submission_lock);
+            if !job.cluster_verified {
+                verify_cluster_identity(ctx).await?;
+                job.cluster_verified = true;
+                let lock = ctx.store.lock_for_capture()?;
+                if let Some(mut state) = ctx.store.load_with_lock(lock.as_ref())?
+                    && state
+                        .pending_builds
+                        .iter()
+                        .any(|e| e.idempotency_key == key && e.job_id == Some(existing_id))
+                {
+                    state.upsert_pending_build(job.clone());
+                    ctx.store.save(&state, lock.as_ref())?;
+                }
+            }
             existing_id
         }
         None => {
@@ -728,6 +789,67 @@ fn verify_target_environment(
     Ok(())
 }
 
+pub(super) async fn recover_concurrently_removed_match(
+    ctx: &BuildRunnerContext<'_>,
+    mut matched: PendingBuildJob,
+    json_output: bool,
+) -> Result<String, CliError> {
+    if !matched.cluster_verified {
+        verify_cluster_identity(ctx).await?;
+        matched.cluster_verified = true;
+    }
+    let concurrent_err = || {
+        CliError::Argument(format!(
+            "pending build {} was concurrently removed before settlement completed; inspect state before retrying",
+            matched.idempotency_key
+        ))
+    };
+    let Some(job_id) = matched.job_id else {
+        return Err(concurrent_err());
+    };
+    let (terminal_state, final_env) =
+        poll_until_terminal(ctx, matched.template_name, job_id).await?;
+    if terminal_state != TemplateBuildJobState::Succeeded {
+        return Err(concurrent_err());
+    }
+    let Some(content_hash) = final_env.content_hash else {
+        return Err(concurrent_err());
+    };
+    let releases = fetch_releases_before_deadline(ctx).await?;
+    let Some(state) = ctx.store.load()? else {
+        return Err(concurrent_err());
+    };
+    let release_id = resolve_built_release_id(
+        &releases,
+        &state.release_environments,
+        &matched,
+        &content_hash,
+    )?;
+    let bound = state.release_environments.get(&release_id) == Some(&matched.environment)
+        && (state.rebuilt_release_ids.contains(&release_id)
+            || state.drill_release_ids.contains(&release_id)
+            || (matched.drill
+                && matched
+                    .prior_release_ids
+                    .as_ref()
+                    .is_some_and(|priors| priors.contains(&release_id))));
+    if !bound {
+        return Err(concurrent_err());
+    }
+    matched.terminal_state = Some(terminal_state);
+    matched.content_hash = Some(content_hash);
+    matched.error = None;
+    render_build_report(
+        &BuildReport {
+            job: matched,
+            dry_run: false,
+            release_id: Some(release_id),
+            resumed_existing: true,
+        },
+        json_output,
+    )
+}
+
 fn render_build_report(report: &BuildReport, json_output: bool) -> Result<String, CliError> {
     render_output(report, json_output, |r| {
         let verb = if r.dry_run {
@@ -788,19 +910,21 @@ async fn run_build(
             ..*ctx
         };
         let (_, mut completed_by_key) = settle_pending_builds(&live_ctx).await?;
-        if let Some(matched) = &matched_existing
-            && let Some((settled_job, release_id)) =
+        if let Some(matched) = matched_existing {
+            if let Some((settled_job, release_id)) =
                 completed_by_key.remove(&matched.idempotency_key)
-        {
-            return render_build_report(
-                &BuildReport {
-                    job: settled_job,
-                    dry_run: false,
-                    release_id: Some(release_id),
-                    resumed_existing: true,
-                },
-                json_output,
-            );
+            {
+                return render_build_report(
+                    &BuildReport {
+                        job: settled_job,
+                        dry_run: false,
+                        release_id: Some(release_id),
+                        resumed_existing: true,
+                    },
+                    json_output,
+                );
+            }
+            return recover_concurrently_removed_match(&live_ctx, matched, json_output).await;
         }
     }
     let release_name = job.release_template_name();
@@ -834,6 +958,9 @@ async fn run_build(
             .find(|e| e.matches_active(&job))
             .cloned()
         {
+            if existing.job_id.is_none() {
+                return Err(missing_job_id_error(&existing));
+            }
             (lock, existing, true)
         } else if !state.pending_builds.is_empty() {
             return Err(CliError::Argument(format!(
