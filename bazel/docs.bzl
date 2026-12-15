@@ -3,7 +3,7 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
-_DOCS_TOOL_SRCS = [
+_DOCS_TOOLS = [
     "//bazel:mdbook_bin",
     "//:node_modules/esbuild",
     "@rules_nodejs//nodejs:current_node_runtime",
@@ -24,7 +24,7 @@ def docs_mermaid_bundle(name, srcs, visibility = None):
     ]
     run_binary(
         name = name,
-        srcs = list(srcs) + _DOCS_TOOL_SRCS,
+        srcs = list(srcs),
         outs = outs,
         args = [
             "--mode",
@@ -41,6 +41,7 @@ def docs_mermaid_bundle(name, srcs, visibility = None):
         mnemonic = "DocsMermaidBundle",
         progress_message = "Bundling offline Mermaid diagram runtime %{label}",
         tool = "//bazel:docs_runner",
+        tools = _DOCS_TOOLS,
         visibility = visibility,
     )
 
@@ -48,7 +49,7 @@ def docs_guide(name, out, mermaid_bundle, repo_inputs, visibility = None):
     """Builds the SPACE Guide into a deterministic tar archive."""
     run_binary(
         name = name,
-        srcs = list(repo_inputs) + [mermaid_bundle] + _DOCS_TOOL_SRCS,
+        srcs = list(repo_inputs) + [mermaid_bundle],
         outs = [out],
         args = [
             "--mode",
@@ -63,6 +64,7 @@ def docs_guide(name, out, mermaid_bundle, repo_inputs, visibility = None):
         mnemonic = "DocsGuideBuild",
         progress_message = "Building SPACE Guide %{label}",
         tool = "//bazel:docs_runner",
+        tools = _DOCS_TOOLS,
         visibility = visibility,
     )
 
@@ -70,7 +72,7 @@ def docs_api_reference(name, out, openapi_spec, repo_inputs, visibility = None):
     """Builds the SPACE API Reference into a deterministic tar archive."""
     run_binary(
         name = name,
-        srcs = list(repo_inputs) + [openapi_spec] + _DOCS_TOOL_SRCS,
+        srcs = list(repo_inputs) + [openapi_spec],
         outs = [out],
         args = [
             "--mode",
@@ -85,6 +87,7 @@ def docs_api_reference(name, out, openapi_spec, repo_inputs, visibility = None):
         mnemonic = "DocsApiReferenceBuild",
         progress_message = "Building SPACE API Reference %{label}",
         tool = "//bazel:docs_runner",
+        tools = _DOCS_TOOLS,
         visibility = visibility,
     )
 
@@ -92,7 +95,7 @@ def docs_site(name, out, guide, api_reference, repo_inputs, visibility = None):
     """Assembles the combined SPACE documentation site into a deterministic tar archive."""
     run_binary(
         name = name,
-        srcs = list(repo_inputs) + [guide, api_reference] + _DOCS_TOOL_SRCS,
+        srcs = list(repo_inputs) + [guide, api_reference],
         outs = [out],
         args = [
             "--mode",
@@ -105,7 +108,6 @@ def docs_site(name, out, guide, api_reference, repo_inputs, visibility = None):
             "$(execpath %s)" % api_reference,
             "--repo-inputs",
         ] + ["$(execpaths %s)" % r for r in repo_inputs],
-        env = _DOCS_TOOL_ENV,
         mnemonic = "DocsSiteAssemble",
         progress_message = "Assembling SPACE documentation site %{label}",
         tool = "//bazel:docs_runner",
@@ -132,7 +134,7 @@ def docs_guide_test(name, guide, mermaid_bundle, repo_inputs, **kwargs):
             "//bazel:docs_runner",
             guide,
             mermaid_bundle,
-        ] + list(repo_inputs) + _DOCS_TOOL_SRCS,
+        ] + list(repo_inputs) + _DOCS_TOOLS,
         env = env,
         deps = ["@rules_shell//shell/runfiles"],
         **kwargs
