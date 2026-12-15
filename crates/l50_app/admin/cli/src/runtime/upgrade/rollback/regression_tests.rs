@@ -294,22 +294,36 @@ async fn rollback_skips_retire_and_fence_when_planned_pool_changes_during_abort(
 
 #[tokio::test]
 async fn rollback_skips_fence_when_unplanned_candidate_pool_changes_before_final_read() {
-    let mut mock = allowed_mock("allowed");
-    mock.campaigns = vec![camp(CAMP_E1, "templates", E0, E1, "rolling")];
-    mock.releases = vec![
-        rel(REL_ORIG, HASH_ORIG, &["latest"]),
-        rel(REL_E1, HASH_E1, &[]),
-    ];
-    let mut auto_pool = pool_row(POOL_E1, REL_E1, HASH_E1, 0, false);
-    auto_pool["managed_by"] = json!("autoscaler");
-    mock.pools = vec![auto_pool];
-    mock.pool_policies = vec![policy_row(2, 2048, 1, 4, 2, true)];
-    mock.bump_pool_on_abort = Some((POOL_E1, "2026-01-02T00:00:00Z"));
-    let mut st = new_state();
-    st.rebuilt_release_ids = vec![uid(REL_E1)];
+    let base_fixture = || {
+        let mut mock = allowed_mock("allowed");
+        mock.releases = vec![
+            rel(REL_ORIG, HASH_ORIG, &["latest"]),
+            rel(REL_E1, HASH_E1, &[]),
+        ];
+        let mut auto_pool = pool_row(POOL_E1, REL_E1, HASH_E1, 0, false);
+        auto_pool["managed_by"] = json!("autoscaler");
+        mock.pools = vec![auto_pool];
+        mock.pool_policies = vec![policy_row(2, 2048, 1, 4, 2, false)];
+        let mut st = new_state();
+        st.rebuilt_release_ids = vec![uid(REL_E1)];
+        (mock, st)
+    };
     let cmd = format!("rollback --target {E1} --reason r --json");
-    let (res, final_mock) = run_mock_json(mock, &st, &cmd).await;
-    let body = preflight_json(res.unwrap_err());
+    // Unedited fence-only case sends the 0-slot manual fence PUT.
+    let (mock_ok, st_ok) = base_fixture();
+    let (res_ok, final_ok) = run_mock_json(mock_ok, &st_ok, &cmd).await;
+    assert_eq!(res_ok.unwrap()["complete"], true);
+    assert!(
+        final_ok
+            .mutations
+            .iter()
+            .any(|(m, _)| m == "PUT /warm-pools")
+    );
+    // Fence-only edit after initial read is caught by the pre-fence refresh; no PUT is sent.
+    let (mut mock_edit, st_edit) = base_fixture();
+    mock_edit.reenable_pool_on_get = 1;
+    let (res_edit, final_edit) = run_mock_json(mock_edit, &st_edit, &cmd).await;
+    let body = preflight_json(res_edit.unwrap_err());
     assert_conflict_no_fence(&body);
     assert!(
         body["warnings"]
@@ -319,10 +333,44 @@ async fn rollback_skips_fence_when_unplanned_candidate_pool_changes_before_final
             .any(|w| w.as_str().unwrap().contains("skipping fence"))
     );
     assert!(
-        !final_mock
+        !final_edit
             .mutations
             .iter()
             .any(|(m, _)| m == "PUT /warm-pools")
+    );
+    // Pool appearing on an empty fence shape after planning is also caught; no PUT is sent.
+    let (mut mock_new, st_new) = base_fixture();
+    mock_new.pools.clear();
+    mock_new.reenable_pool_on_get = 1;
+    mock_new.spawn_pool_on_abort = Some(pool_row(POOL_E1, REL_E1, HASH_E1, 2, true));
+    let (res_new, final_new) = run_mock_json(mock_new, &st_new, &cmd).await;
+    assert_conflict_no_fence(&preflight_json(res_new.unwrap_err()));
+    assert!(
+        !final_new
+            .mutations
+            .iter()
+            .any(|(m, _)| m == "PUT /warm-pools")
+    );
+    // Draining template campaign when restored default is E1 (even if live default is E0) marks Blocked.
+    let mut mock_drain = allowed_mock("allowed");
+    mock_drain.default_env = Some(E0.into());
+    mock_drain.campaigns = vec![camp(CAMP_E1, "templates", E0, E1, "rolling")];
+    mock_drain.releases = vec![rel(REL_ORIG, HASH_ORIG, &["latest"])];
+    let mut st_drain = new_state();
+    st_drain.baseline_policy = Some(snap(
+        Some(E1),
+        false,
+        &[(E0, Allowed, false), (E1, Allowed, false)],
+    ));
+    let (res_drain, _) = run_mock_json(mock_drain, &st_drain, &cmd).await;
+    let drain_body = preflight_json(res_drain.unwrap_err());
+    assert_eq!(drain_body["campaigns"][0]["outcome"], "blocked");
+    assert!(
+        drain_body["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("draining item(s)"))
     );
 }
 

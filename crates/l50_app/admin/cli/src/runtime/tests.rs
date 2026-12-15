@@ -52,10 +52,18 @@ where
         "synthetic-token",
     )
     .unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stop_rx.await;
+            })
+            .await
+            .unwrap();
+    });
     run(client).await;
-    server.abort();
-    assert!(server.await.unwrap_err().is_cancelled());
+    let _ = stop_tx.send(());
+    server.await.unwrap();
 }
 
 #[tokio::test]

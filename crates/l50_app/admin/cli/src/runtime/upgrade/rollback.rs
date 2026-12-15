@@ -402,8 +402,9 @@ impl AdminClient {
             .map(|p| (p.id, (p.updated_at.clone(), p.managed_by)))
             .collect();
         let had_unfinished_campaigns = report.campaigns.iter().any(|c| c.outcome == Planned);
-        let default_stays_on_target = live_default_is_target
-            && policy_plan.is_none_or(|p| p.restored_default == report.target_environment);
+        let restored_default = policy_plan
+            .and_then(|p| p.restored_default)
+            .or_else(|| live_policy.as_ref().and_then(|p| p.default_environment_ref));
         for entry in &mut report.campaigns {
             if entry.outcome == Planned {
                 entry.draining_items = self
@@ -415,7 +416,10 @@ impl AdminClient {
                     Unchanged
                 };
             }
-            if default_stays_on_target && pools_supported && entry.campaign.kind == "templates" {
+            let dest_is_default = restored_default.is_some_and(|def| {
+                Some(def) == report.target_environment || def == entry.campaign.to_environment_ref
+            });
+            if dest_is_default && entry.campaign.kind == "templates" {
                 let mut draining = entry.draining_items.unwrap_or(0);
                 if draining == 0
                     && entry.outcome == Unchanged
@@ -568,6 +572,7 @@ impl AdminClient {
         }
         let mut retired_ids = BTreeSet::new();
         let mut conflicted_fence_shapes = BTreeSet::new();
+        let mut refreshed_pools_pre_fence = false;
         let check_settled_conflicts = !state.rollback_conflicted_pool_ids.is_empty()
             && report.disabled_warm_pools.iter().any(|e| {
                 e.outcome == Unchanged && state.rollback_conflicted_pool_ids.contains(&e.id)
@@ -654,16 +659,30 @@ impl AdminClient {
                 }
             }
             live_pools = fresh_pools;
+            refreshed_pools_pre_fence = true;
         }
         clear_retired_inferred_candidates(store, state_lock, state, &report.disabled_warm_pools)?;
         // Fence standalone candidates with 0-slot manual configs before blocking `--target`.
         if pools_supported {
+            if !refreshed_pools_pre_fence
+                && !build_fences(
+                    &scope,
+                    &releases,
+                    &live_pools,
+                    &retired_ids,
+                    &effective_policies,
+                    &live_policies,
+                )
+                .is_empty()
+            {
+                live_pools = self.get_admin_json("/warm-pools", "warm pools").await?;
+            }
             for p in &live_pools {
                 if scope.release_ids.contains(&p.template_release_id)
                     && !retired_ids.contains(&p.id)
                     && planned_pool_meta
                         .get(&p.id)
-                        .is_some_and(|(u, m)| *u != p.updated_at || *m != p.managed_by)
+                        .is_none_or(|(u, m)| *u != p.updated_at || *m != p.managed_by)
                     && !report
                         .disabled_warm_pools
                         .iter()

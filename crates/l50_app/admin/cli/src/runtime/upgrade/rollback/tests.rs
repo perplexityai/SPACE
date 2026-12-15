@@ -147,8 +147,13 @@ async fn handle_admin(State(s): State<Shared>, req: Request) -> Response {
                 if g.reenable_pool_on_get > 0 {
                     g.reenable_pool_on_get -= 1;
                     if g.reenable_pool_on_get == 0 {
-                        g.pools[0]["enabled"] = json!(true);
-                        g.pools[0]["target_ready_slots"] = json!(2);
+                        if let Some(p) = g.pools.first_mut() {
+                            p["enabled"] = json!(true);
+                            p["target_ready_slots"] = json!(2);
+                            p["updated_at"] = json!("2026-01-02T00:00:00Z");
+                        } else if let Some(sp) = g.spawn_pool_on_abort.take() {
+                            g.pools.push(sp);
+                        }
                     }
                 }
                 resp
