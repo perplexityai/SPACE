@@ -330,6 +330,39 @@ async fn an_aborted_campaign_holds_its_live_leases() -> TestResult {
 }
 
 #[tokio::test]
+async fn subjects_held_elsewhere_hold_the_scan_back_for_one_call() -> TestResult {
+    let Some((fixture, db)) = database().await? else {
+        return Ok(());
+    };
+    // Another campaign holds more subjects than one call scans, all sorting
+    // ahead of a free one.
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        held.push(node(&fixture, true).await?.as_uuid());
+    }
+    let free = node(&fixture, true).await?.as_uuid();
+    let other = create_campaign(&db, &nodes_campaign()).await?;
+    insert_pending(&db, other, &held, MAX_ATTEMPTS).await?;
+    assert_eq!(
+        lease_items(&db, other, &mut None, LEASE, SCAN).await?.len(),
+        2
+    );
+    abort_campaign(&db, other, &PhaseChange::default()).await?;
+
+    let id = create_campaign(&db, &nodes_campaign()).await?;
+    insert_pending(&db, id, &held, MAX_ATTEMPTS).await?;
+    insert_pending(&db, id, &[free], MAX_ATTEMPTS).await?;
+    // The first call reads only held subjects and moves the cursor past
+    // them; the second reaches the free one.
+    let mut after = None;
+    assert!(lease_items(&db, id, &mut after, LEASE, 2).await?.is_empty());
+    assert_eq!(after, Some(held[1]));
+    let leased = lease_items(&db, id, &mut after, LEASE, 2).await?;
+    assert_eq!(subjects(&leased), HashSet::from([free]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_lease_that_lapses_behind_a_row_lock_isnt_marked_started() -> TestResult {
     let Some((fixture, db)) = database().await? else {
         return Ok(());

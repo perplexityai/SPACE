@@ -130,15 +130,14 @@ pub enum LeaseError {
 /// * never a subject another unfinished or aborted campaign holds in flight
 ///   under a live lease; the item stays pending until that lease lapses.
 ///
-/// Each call considers at most `scan_limit` pending items (a canary's
-/// started items, then the rest), walking them as a ring in `subject_id`
-/// order from just after `*after`, and leaves `*after` at the last item it
-/// got to. So items that can't lease, on a node that isn't eligible or one
-/// at its cap, hold the scan back for one call, not for good: the next
-/// starts past them. Start with `None` and pass the same cursor to every
-/// call for the campaign. A scan that leases nothing while some item could
-/// have leased, because subjects other campaigns hold took its whole page,
-/// leaves `*after` where it was until their leases lapse. Each lease runs
+/// Each call reads at most `scan_limit` pending items as a ring in
+/// `subject_id` order from just after `*after` (in `canary`, up to
+/// `scan_limit` started items first as well), and leaves `*after` at the
+/// last ring item it got to. So items that can't lease, on a node that
+/// isn't eligible or one at its cap, or a subject another campaign holds,
+/// hold the scan back for one call, not for good: the next starts past
+/// them. Start with `None` and pass the same cursor to every call for the
+/// campaign. Each lease runs
 /// from the moment it's written (`clock_timestamp()`), not from the
 /// transaction's start.
 ///
@@ -202,6 +201,7 @@ async fn lease_in<P: PublishingNodes>(
         has_publishing,
         on_node: HashMap::new(),
         after: *after,
+        held: HashSet::new(),
         scan: Scan::default(),
     };
     let leased = pplx_space_rollout_queue::claim(&mut claiming, lease, scan_limit).await;
@@ -268,6 +268,7 @@ pub(crate) const CANDIDATES: &str = sql!(
                AND NOT ($5 AND started)
              ORDER BY subject_id
              LIMIT $4)) ring
+      ORDER BY subject_id <= $6, subject_id
       LIMIT $4)"
 );
 const IN_FLIGHT: i16 = 0;
@@ -279,7 +280,8 @@ struct Scan {
     /// The ring items read, and the last of them in ring order.
     ring: HashSet<uuid::Uuid>,
     read_last: Option<uuid::Uuid>,
-    /// Whether any item read could lease: on no node, or an eligible one.
+    /// Whether any item read could lease: on no node or an eligible one,
+    /// and not held by another campaign.
     any_leasable: bool,
     /// The last ring item offered to [`ClaimStore::claim`]. The claim stops
     /// offering once the campaign is at its cluster cap, so items after it
@@ -316,6 +318,9 @@ struct Claiming<'c, 't, 'p, P> {
     /// reads as the nil UUID, `Uuid`'s default, which sorts before every
     /// subject.
     after: Option<uuid::Uuid>,
+    /// The subjects other campaigns hold, as [`ClaimStore::held_elsewhere`]
+    /// read them just before [`ClaimStore::candidates`].
+    held: HashSet<uuid::Uuid>,
     scan: Scan,
 }
 
@@ -409,7 +414,11 @@ impl<P: PublishingNodes> ClaimStore for Claiming<'_, '_, '_, P> {
             .fetch_all((&mut *self.tx).into_sqlx())
             .await
             .map_err(DbError::from)?;
-        Ok(held.into_iter().collect())
+        let held: HashSet<uuid::Uuid> = held.into_iter().collect();
+        // The shared claim skips these itself; `candidates` needs them too,
+        // so a page of held subjects moves the cursor on.
+        self.held.clone_from(&held);
+        Ok(held)
     }
 
     async fn candidates(
@@ -470,6 +479,7 @@ impl<P: PublishingNodes> ClaimStore for Claiming<'_, '_, '_, P> {
                         eligible: false, ..
                     },
                 ) => {}
+                _ if self.held.contains(&subject) => {}
                 (_, placed) => {
                     self.scan.any_leasable |= ring;
                     pending.push((subject, placed));

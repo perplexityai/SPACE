@@ -19,11 +19,11 @@ pub enum Placement {
     /// driver's business, not this store's.
     PublishingNode,
     /// The subject is the node itself. Items count against
-    /// `max_in_flight_per_node` on it, and lease while the node is
-    /// registered, not fenced for termination, and its status is fresh and
-    /// reachable. A subject no node row names any more leases, counting
-    /// toward the cluster cap only, for the driver to skip: pending, it
-    /// would hold the campaign open for good.
+    /// `max_in_flight_per_node` on it, and lease while the node isn't
+    /// draining (by either drain path) and its status is fresh and
+    /// reachable. A subject no node row names any more, or a soft-deleted
+    /// node, leases counting toward the cluster cap only, for the driver to
+    /// skip: pending, it would hold the campaign open for good.
     SubjectNode,
 }
 
