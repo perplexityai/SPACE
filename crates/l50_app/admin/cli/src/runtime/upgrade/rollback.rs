@@ -655,7 +655,8 @@ impl AdminClient {
                 &mut generation,
                 &mut policy_steps,
             )
-            .await?;
+            .await
+            .map_err(|err| attach_warnings(err, &report.warnings))?;
             let outcome = if policy_steps.is_empty() {
                 Unchanged
             } else {
@@ -861,11 +862,41 @@ impl AdminClient {
                 &releases,
                 &report.warm_pools,
             )?;
-            let _ = self
+            let synced = self
                 .sync_saved_warm_pools(&mut report.warm_pools, &mut report.warnings)
                 .await?;
+            if !synced.is_empty() {
+                self.refresh_saved_warm_pools(&mut report.warm_pools, &multi, &mut report.warnings)
+                    .await?;
+                for e in &mut report.warm_pools {
+                    if e.upsert.take().is_some() {
+                        e.outcome = Conflict;
+                        let msg = format!(
+                            "saved warm pool {} ({}) drifted after final multi-pool sync; re-run rollback or reconcile manually",
+                            e.saved.template_name, e.saved.template_release_id
+                        );
+                        if !report.warnings.contains(&msg) {
+                            report.warnings.push(msg);
+                        }
+                    }
+                }
+            }
         }
         Ok(())
+    }
+}
+
+fn attach_warnings(err: CliError, warnings: &[String]) -> CliError {
+    if warnings.is_empty() {
+        return err;
+    }
+    let suffix = format!("\nrollback warnings:\n- {}", warnings.join("\n- "));
+    match err {
+        CliError::Api { status, body } => CliError::Api {
+            status,
+            body: format!("{body}{suffix}"),
+        },
+        other => CliError::Argument(format!("{other}{suffix}")),
     }
 }
 
