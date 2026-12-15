@@ -208,6 +208,17 @@ pub(crate) async fn resolve_session_route(
                 RouteWait::AtRest(lifecycle)
                     if !implicit_wake_queued(activation, sandbox_id, activity, deadline).await =>
                 {
+                    // The data plane reads the at-rest marker only on
+                    // FAILED_PRECONDITION; a restoring refusal read before
+                    // the row came to rest is `Unavailable`.
+                    let error = if error.code() == tonic::Code::FailedPrecondition {
+                        error
+                    } else {
+                        Status::failed_precondition(format!(
+                            "data-plane session sandbox is {}",
+                            lifecycle.as_str()
+                        ))
+                    };
                     return Err(pplx_space_sandbox_grpc::mark_session_route_at_rest(
                         error, sandbox_id, lifecycle,
                     ));
@@ -261,10 +272,11 @@ pub(crate) async fn resolve_session_route(
 
 /// How long the lifecycle and the placement of a sandbox heading to running
 /// with no node may stand still, with no restore lease or activation attempt
-/// held and no start, resume, restore or wake queued or running for it,
-/// before a session route stops waiting for it. A restore or an activation
-/// that is still working holds its lease or attempt, so this only outlasts
-/// the seconds between one owner letting go and the next taking over.
+/// held, no start, resume, restore or wake queued or running for it and no
+/// active execution, before a session route stops waiting for it. A restore
+/// or an activation that is still working holds its lease or attempt, so
+/// this only outlasts the seconds between one owner letting go and the next
+/// taking over.
 pub(super) const ROUTE_STALL_AFTER: Duration = Duration::from_secs(300);
 
 /// How long a `restoring` sandbox's placement must have stood still before
@@ -295,7 +307,8 @@ pub(super) enum RouteStall {
     Unrestorable,
     /// Its lifecycle and placement have stood still for
     /// [`ROUTE_STALL_AFTER`] with nothing holding its restore lease or an
-    /// activation attempt, and no activation is queued or running for it.
+    /// activation attempt, no activation queued or running for it, and no
+    /// active execution the lifecycle sweeper could still converge.
     Lifecycle,
     /// It is restoring from a usable source and has stalled as
     /// [`Self::Lifecycle`], but its policy wakes it on access, so an
@@ -392,7 +405,23 @@ pub(super) async fn route_wait(db: &Db, org_id: OrgId, sandbox_id: SandboxId) ->
         && !observed.activation_pending
         && !observed.activation_attempt_active
     {
-        return RouteWait::Stalled(lifecycle, RouteStall::Unrestorable);
+        // Read the sources again, so a source or upload registered while
+        // the observation ran is not overruled by the first read.
+        return match pplx_space_sandbox_store::sweeper::restoring_unrestorable(
+            db,
+            org_id,
+            sandbox_id,
+            pplx_space_durations::PositiveDuration::new_panic(ROUTE_UNRESTORABLE_AFTER),
+        )
+        .await
+        {
+            Ok(true) => RouteWait::Stalled(lifecycle, RouteStall::Unrestorable),
+            Ok(false) => RouteWait::Coming,
+            Err(error) => {
+                tracing::warn!(%sandbox_id, %error, "could not read a session route's restore sources");
+                RouteWait::Coming
+            }
+        };
     }
     if lifecycle_stalled(&observed) {
         // The activation owner re-drives a restore nobody owns through the
@@ -411,8 +440,9 @@ pub(super) async fn route_wait(db: &Db, org_id: OrgId, sandbox_id: SandboxId) ->
 
 /// Nothing that would bring the sandbox up has shown a sign of life for
 /// [`ROUTE_STALL_AFTER`]: no restore lease or activation attempt is held, no
-/// activation is queued or running, and neither its lifecycle nor its
-/// placement has moved.
+/// activation is queued or running, no execution is active for the sweeper
+/// to probe and converge, and neither its lifecycle nor its placement has
+/// moved.
 pub(super) fn lifecycle_stalled(
     observed: &pplx_space_sandbox_store::SandboxActivationObservation,
 ) -> bool {
@@ -420,6 +450,7 @@ pub(super) fn lifecycle_stalled(
     !observed.restore_owner_active
         && !observed.activation_attempt_active
         && !observed.activation_pending
+        && !observed.execution_active
         && observed.settled_secs >= after
 }
 

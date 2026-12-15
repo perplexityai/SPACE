@@ -511,9 +511,14 @@ enum StuckRestore {
     /// Its restore still holds the lease, but it has no source to restore
     /// from and its placement has not moved for an hour.
     NoSourceUnderLiveLease,
-    /// It has an execution to restore, but its restore's lease lapsed an
-    /// hour ago and nothing has moved for ten minutes.
+    /// It has a past execution's node to restore from but no active
+    /// execution, its restore's lease lapsed an hour ago and nothing has
+    /// moved for ten minutes.
     LeaseLapsedAndSettled,
+    /// As [`Self::LeaseLapsedAndSettled`], but its execution is still
+    /// active, so the lifecycle sweeper may probe it and converge the
+    /// restore.
+    LiveExecutionLeaseLapsedAndSettled,
     /// It has an execution to restore and its restore holds the lease,
     /// however long ago the lifecycle and placement moved.
     LiveLeaseSettled,
@@ -526,20 +531,22 @@ enum StuckRestore {
 }
 
 impl StuckRestore {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Fresh,
         Self::NoSourceUnderLiveLease,
         Self::LeaseLapsedAndSettled,
         Self::LiveLeaseSettled,
         Self::LeaseLapsedAndSettledWakesOnAccess,
         Self::NoSourceWithQueuedRestore,
+        Self::LiveExecutionLeaseLapsedAndSettled,
     ];
 
     fn expected(self) -> RouteWait {
         match self {
-            Self::Fresh | Self::LiveLeaseSettled | Self::NoSourceWithQueuedRestore => {
-                RouteWait::Coming
-            }
+            Self::Fresh
+            | Self::LiveLeaseSettled
+            | Self::NoSourceWithQueuedRestore
+            | Self::LiveExecutionLeaseLapsedAndSettled => RouteWait::Coming,
             Self::NoSourceUnderLiveLease => {
                 RouteWait::Stalled(SandboxLifecycle::Restoring, RouteStall::Unrestorable)
             }
@@ -561,6 +568,7 @@ impl StuckRestore {
                 | Self::LiveLeaseSettled
                 | Self::LeaseLapsedAndSettledWakesOnAccess
                 | Self::NoSourceWithQueuedRestore
+                | Self::LiveExecutionLeaseLapsedAndSettled
         )
     }
 
@@ -581,6 +589,7 @@ impl StuckRestore {
             Self::LeaseLapsedAndSettled
                 | Self::LiveLeaseSettled
                 | Self::LeaseLapsedAndSettledWakesOnAccess
+                | Self::LiveExecutionLeaseLapsedAndSettled
         ) {
             crate::tests::insert_active_execution(pool, sandbox_id, "10.80.0.49", 1).await?;
         }
@@ -595,13 +604,25 @@ impl StuckRestore {
         let operation = matches!(self, Self::NoSourceWithQueuedRestore)
             .then_some(("restore_sandbox", "queued"));
         rest_sandbox(pool, sandbox_id, SandboxLifecycle::Restoring, operation).await?;
+        if matches!(
+            self,
+            Self::LeaseLapsedAndSettled | Self::LeaseLapsedAndSettledWakesOnAccess
+        ) {
+            use sandbox_store::k8s_executions::{materialize, pod_less_giveup};
+            materialize::record_node_name(pool, sandbox_id, "synthetic-node-a").await?;
+            let mut tx = pool.begin().await?;
+            pod_less_giveup::retire_active_executions(&mut *tx, sandbox_id).await?;
+            tx.commit().await?;
+        }
         let ten_minutes = Duration::from_secs(600);
         match self {
             Self::Fresh => {}
             Self::NoSourceUnderLiveLease | Self::NoSourceWithQueuedRestore => {
                 aged::placement_changed_ago(pool, sandbox_id, Duration::from_secs(3600)).await?;
             }
-            Self::LeaseLapsedAndSettled | Self::LeaseLapsedAndSettledWakesOnAccess => {
+            Self::LeaseLapsedAndSettled
+            | Self::LeaseLapsedAndSettledWakesOnAccess
+            | Self::LiveExecutionLeaseLapsedAndSettled => {
                 aged::settled_with_lease_lapsed_an_hour_ago(pool, sandbox_id, ten_minutes).await?;
             }
             Self::LiveLeaseSettled => {
@@ -683,15 +704,61 @@ async fn a_restoring_route_stops_waiting_once_nothing_will_restore_it()
     Ok(())
 }
 
+/// Run `judged` while another connection holds `table`, and once `judged`
+/// waits on it, run `meanwhile` on a third connection and let the table go:
+/// whatever `meanwhile` changes lands between the reads `judged` made before
+/// the table and those it makes after.
+async fn judged_while_held<T>(
+    pool: &sqlx::PgPool,
+    table: &'static str,
+    judged: impl std::future::Future<Output = T>,
+    meanwhile: impl std::future::Future<Output = pplx_space_test_env::TestResult>,
+) -> pplx_space_test_env::TestResult<T> {
+    let mut holder = pool.begin().await?;
+    sqlx::query(sqlx::AssertSqlSafe(pplx_space_sql_locator::sql!(format!(
+        "LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"
+    ))))
+    .execute(&mut *holder)
+    .await?;
+    let (judged, released) = tokio::join!(judged, async move {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(pplx_space_sql_locator::sql!(
+                    "SELECT EXISTS (
+                         SELECT 1
+                           FROM pg_locks
+                          WHERE relation = $1::TEXT::regclass
+                            AND NOT granted
+                     )"
+                ))
+                .bind(table)
+                .fetch_one(pool)
+                .await?;
+                if waiting {
+                    return pplx_space_test_env::TestResult::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| format!("the judgement never read {table}"))??;
+        meanwhile.await?;
+        holder.commit().await?;
+        pplx_space_test_env::TestResult::Ok(())
+    });
+    released?;
+    Ok(judged)
+}
+
 /// A restore that takes the lease while the route is being judged is waited
 /// on: ownership is read after the restore sources, so a lease taken between
 /// the two reads is seen rather than judged by the stale "nobody owns it".
-/// The test holds the table only the source read touches, takes the lease
-/// while the judgement waits on it, then lets it go.
 #[tokio::test(flavor = "current_thread")]
 async fn a_restore_that_takes_its_lease_mid_judgement_keeps_the_route_waiting()
 -> pplx_space_test_env::TestResult {
-    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(3).await?
+    // One connection holds the table, one judges, one watches the judgement
+    // wait, one changes the row.
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(4).await?
     else {
         return Ok(());
     };
@@ -704,50 +771,153 @@ async fn a_restore_that_takes_its_lease_mid_judgement_keeps_the_route_waiting()
         .rest(pool, node_id, &session_id)
         .await?;
 
-    // One connection holds the table, one judges, one watches the judgement
-    // wait.
-    let mut source_reads = pool.begin().await?;
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "LOCK TABLE snapshot_storage_locations IN ACCESS EXCLUSIVE MODE"
-    ))
-    .execute(&mut *source_reads)
-    .await?;
     let judged = Db::from(pool.clone());
-    let (wait, redriven) = tokio::join!(route_wait(&judged, org_id, sandbox_id), async move {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let blocked: bool = sqlx::query_scalar(pplx_space_sql_locator::sql!(
-                    "SELECT EXISTS (
-                         SELECT 1
-                           FROM pg_locks
-                          WHERE relation = 'snapshot_storage_locations'::regclass
-                            AND NOT granted
-                     )"
-                ))
-                .fetch_one(pool)
-                .await?;
-                if blocked {
-                    return pplx_space_test_env::TestResult::Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .map_err(|_| "the route never read the restore sources")??;
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "UPDATE sandboxes
-                SET restore_lease_expires_at = NOW() + INTERVAL '1 hour'
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .execute(&mut *source_reads)
-        .await?;
-        source_reads.commit().await?;
-        pplx_space_test_env::TestResult::Ok(())
-    });
-    redriven?;
+    // Only the restore-source read touches the snapshot locations.
+    let wait = judged_while_held(
+        pool,
+        "snapshot_storage_locations",
+        route_wait(&judged, org_id, sandbox_id),
+        async {
+            sqlx::query(pplx_space_sql_locator::sql!(
+                "UPDATE sandboxes
+                    SET restore_lease_expires_at = NOW() + INTERVAL '1 hour'
+                  WHERE id = $1"
+            ))
+            .bind(sandbox_id)
+            .execute(pool)
+            .await?;
+            Ok(())
+        },
+    )
+    .await?;
     assert_eq!(wait, RouteWait::Coming);
     Ok(())
+}
+
+/// A source registered while the route observes ownership is not overruled
+/// by the first, sourceless read: the sources are read again before the row
+/// is answered as unrestorable.
+#[tokio::test(flavor = "current_thread")]
+async fn a_source_registered_mid_judgement_keeps_the_route_waiting()
+-> pplx_space_test_env::TestResult {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(4).await?
+    else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node_id = NodeId::new();
+    let org_id = OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
+    crate::tests::insert_data_plane_worker_node(pool, node_id, "10.0.0.51").await?;
+    let session_id = format!("term_{}", uuid::Uuid::now_v7());
+    let sandbox_id = StuckRestore::NoSourceUnderLiveLease
+        .rest(pool, node_id, &session_id)
+        .await?;
+
+    let judged = Db::from(pool.clone());
+    // Only the observation touches the operations.
+    let wait = judged_while_held(
+        pool,
+        "public_operations",
+        route_wait(&judged, org_id, sandbox_id),
+        async {
+            // A claimed execution, before any activation attempt: a source
+            // the observation shows only as an active execution.
+            let pod_name = format!("sandbox-pod-{}-1", sandbox_id.as_uuid().simple());
+            sandbox_store::k8s_executions::claim::insert_creating_claim(
+                pool, sandbox_id, 1, &pod_name, "space",
+            )
+            .await?
+            .ok_or("the sandbox takes its execution claim")?;
+            Ok(())
+        },
+    )
+    .await?;
+    assert_eq!(wait, RouteWait::Coming);
+    Ok(())
+}
+
+/// A restoring refusal whose sandbox comes to rest before the route judges
+/// it, with no wake to queue, is answered at rest as a FAILED_PRECONDITION:
+/// the data plane reads the at-rest marker on nothing else.
+#[tokio::test(flavor = "current_thread")]
+async fn a_restoring_refusal_that_comes_to_rest_mid_judgement_is_answered_at_rest()
+-> pplx_space_test_env::TestResult {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(4).await?
+    else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let authority = crate::tests::test_route_ed25519_authority();
+    let node_id = NodeId::new();
+    crate::tests::insert_data_plane_worker_node(pool, node_id, "10.0.0.52").await?;
+    let session_id = format!("term_{}", uuid::Uuid::now_v7());
+    let sandbox_id = StuckRestore::Fresh.rest(pool, node_id, &session_id).await?;
+
+    let owner = NoWakeOwner;
+    let judged = Db::from(pool.clone());
+    let error = judged_while_held(
+        pool,
+        "snapshot_storage_locations",
+        Box::pin(resolve_session_route(
+            Duration::from_secs(5),
+            Some(&owner),
+            &judged,
+            Some(&authority),
+            Some(DataPlaneSessionRefreshAuthority::Granted),
+            ResolveDataPlaneSessionRouteRequest {
+                session_id,
+                protocol_session_id: None,
+                token_sha256: None,
+                required_scope: None,
+                requested_transport: None,
+            },
+        )),
+        async {
+            sqlx::query(pplx_space_sql_locator::sql!(
+                "UPDATE sandboxes
+                    SET lifecycle = 'suspended',
+                        restore_lease_token = NULL,
+                        restore_lease_expires_at = NULL
+                  WHERE id = $1"
+            ))
+            .bind(sandbox_id)
+            .execute(pool)
+            .await?;
+            Ok(())
+        },
+    )
+    .await?
+    .expect_err("a sandbox at rest must not be routed to");
+    assert_eq!(error.code(), Code::FailedPrecondition, "{error:?}");
+    assert_eq!(
+        pplx_space_sandbox_grpc::session_route_at_rest(&error),
+        Some(pplx_space_sandbox_grpc::SessionRouteAtRest {
+            sandbox_id: Some(sandbox_id),
+            state: Some(SandboxLifecycle::Suspended),
+        }),
+        "{error:?}"
+    );
+    Ok(())
+}
+
+/// An activation owner that queues no wake and finishes no restore.
+struct NoWakeOwner;
+
+#[tonic::async_trait]
+impl crate::ingress_activation::IngressActivation for NoWakeOwner {
+    async fn prepare(&self, _: SandboxId, _: std::time::Duration) -> Result<(), Status> {
+        Err(Status::unavailable(
+            "synthetic restore that does not finish",
+        ))
+    }
+    async fn queue_implicit_wake(
+        &self,
+        _: SandboxId,
+        _: ImplicitWakeActivity,
+        _: std::time::Duration,
+    ) -> Result<bool, Status> {
+        Ok(false)
+    }
 }
 
 /// The stall rule alone, on every sign of life the observation carries: any
@@ -755,27 +925,31 @@ async fn a_restore_that_takes_its_lease_mid_judgement_keeps_the_route_waiting()
 #[test]
 fn any_sign_of_life_keeps_a_route_waiting() {
     let stalled = i64::try_from(ROUTE_STALL_AFTER.as_secs()).unwrap();
-    let observation = |restore: bool, attempt: bool, pending: bool, settled: i64| {
-        pplx_space_sandbox_store::SandboxActivationObservation {
-            lifecycle: SandboxLifecycle::Starting.as_str().to_string(),
-            activation_pending: pending,
-            auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
-            restore_owner_active: restore,
-            activation_attempt_active: attempt,
-            settled_secs: settled,
-        }
-    };
-    for (restore, attempt, pending, settled, expected) in [
-        (false, false, false, stalled, true),
-        (false, false, false, stalled - 1, false),
-        (true, false, false, stalled, false),
-        (false, true, false, stalled, false),
-        (false, false, true, stalled, false),
+    let observation =
+        |restore: bool, attempt: bool, pending: bool, execution: bool, settled: i64| {
+            pplx_space_sandbox_store::SandboxActivationObservation {
+                lifecycle: SandboxLifecycle::Starting.as_str().to_string(),
+                activation_pending: pending,
+                auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+                restore_owner_active: restore,
+                activation_attempt_active: attempt,
+                execution_active: execution,
+                settled_secs: settled,
+            }
+        };
+    for (restore, attempt, pending, execution, settled, expected) in [
+        (false, false, false, false, stalled, true),
+        (false, false, false, false, stalled - 1, false),
+        (true, false, false, false, stalled, false),
+        (false, true, false, false, stalled, false),
+        (false, false, true, false, stalled, false),
+        (false, false, false, true, stalled, false),
     ] {
         assert_eq!(
-            lifecycle_stalled(&observation(restore, attempt, pending, settled)),
+            lifecycle_stalled(&observation(restore, attempt, pending, execution, settled)),
             expected,
-            "restore lease {restore}, attempt {attempt}, pending {pending}, settled {settled}s"
+            "restore lease {restore}, attempt {attempt}, pending {pending}, \
+             execution {execution}, settled {settled}s"
         );
     }
 }
