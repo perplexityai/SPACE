@@ -1899,11 +1899,6 @@ async fn native_port_proxy_blames_the_sandbox_only_for_a_guest_refusal() {
             true,
         ),
         (
-            "proxied request failed",
-            ProxyError::SandboxServiceUnreachable,
-            true,
-        ),
-        (
             "backend channel could not be acquired",
             open_error(ServicePortIngressOpenReason::OpenError, None),
             false,

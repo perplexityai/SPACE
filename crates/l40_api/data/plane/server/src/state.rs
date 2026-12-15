@@ -1476,9 +1476,9 @@ pub(super) enum ProxyError {
     Route(RouteResolutionError),
     Upstream(&'static str),
     /// The guest refused the connection to the service a port session
-    /// targets, or the proxied HTTP exchange with it failed. ECW classifies
-    /// the same failure as sandbox traffic: a guest app not listening on the
-    /// port, as right after a wake, is not a node fault.
+    /// targets. ECW classifies the same failure as sandbox traffic: a guest
+    /// app not listening on the port, as right after a wake, is not a node
+    /// fault.
     SandboxServiceUnreachable,
     Internal(&'static str),
 }

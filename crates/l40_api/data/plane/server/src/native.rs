@@ -296,7 +296,9 @@ pub(super) fn native_service_port_ingress_open_error(
 /// right after a wake, counts as sandbox traffic, as it does for ECW. Every
 /// other open failure (the backend channel, a node without the RPC, a node
 /// transport error) happened on the platform side and keeps the node
-/// attribution. The client sees the same 502 either way.
+/// attribution, as does a failure after the open: a successful open does not
+/// show that the node's ingress stream stayed healthy. The client sees the
+/// same 502 either way.
 pub(super) fn native_proxy_ingress_open_error(
     attached: &AttachedSession,
     error: ServicePortIngressOpenError,
@@ -779,7 +781,7 @@ pub(super) async fn proxy_session(
                     %error,
                     "failed to open native service ingress HTTP connection",
                 );
-                ProxyError::SandboxServiceUnreachable
+                ProxyError::Upstream("session service is not reachable")
             })?;
     let connection_tasks = state.upgrade_tasks.clone();
     connection_tasks.spawn(async move {
@@ -797,7 +799,7 @@ pub(super) async fn proxy_session(
             %error,
             "failed to proxy public port session request",
         );
-        ProxyError::SandboxServiceUnreachable
+        ProxyError::Upstream("session service is not reachable")
     })?;
     let upstream_upgrade =
         if downstream_upgrade.is_some() && response.status() == StatusCode::SWITCHING_PROTOCOLS {
