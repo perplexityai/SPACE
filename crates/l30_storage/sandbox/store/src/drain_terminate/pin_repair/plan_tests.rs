@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use pplx_space_accounts::NodeId;
-use pplx_space_db_test_fixtures::plan::{PLAN_CACHE_MODES, explain_prepared};
+use pplx_space_db_test_fixtures::plan::{PLAN_CACHE_MODES, PlanNode};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db_with_max_connections};
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_sandbox_model::SandboxId;
@@ -13,7 +13,7 @@ use pplx_space_sandbox_portability::retry_restore_history;
 use pplx_space_snapshot_model::SnapshotId;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
-use sqlx::PgPool;
+use sqlx::{PgPool, Row as _, types::Json};
 use uuid::Uuid;
 
 use super::super::tests::{TTL_SECS, insert_node, insert_sandbox};
@@ -61,15 +61,13 @@ async fn history(pool: &PgPool, owners: &[Uuid], count: i32, stride: Option<i32>
     Ok(())
 }
 
-#[tokio::test]
-async fn restore_and_locked_repair_scale_with_capture_history() -> TestResult {
-    let db = pg_test_db_with_max_connections(6).await?;
-    let pool = &db.pool;
-    let node = insert_node(pool).await?;
+// Split the 2,000 unrelated owners into four batches so their inserts can
+// overlap the measured histories on the same pool.
+async fn unrelated_history(pool: &PgPool) -> TestResult {
     // A per-candidate scan of unrelated owners must not be cheap.
     let others: Vec<Uuid> = sqlx::query_scalar(sql!(
         "INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, network_policy_generation)
-         SELECT space_uuid_v7(), $1, $2, $3, 'suspended', 1 FROM generate_series(1, 2000)
+         SELECT space_uuid_v7(), $1, $2, $3, 'suspended', 1 FROM generate_series(1, 500)
          RETURNING id"
     ))
     .bind(SEED_USER_ID)
@@ -77,6 +75,15 @@ async fn restore_and_locked_repair_scale_with_capture_history() -> TestResult {
     .bind(SubstrateKind::Kubernetes)
     .fetch_all(pool)
     .await?;
+    assert_eq!(others.len(), 500);
+    history(pool, &others, 4, Some(1)).await
+}
+
+#[tokio::test]
+async fn restore_and_locked_repair_scale_with_capture_history() -> TestResult {
+    let db = pg_test_db_with_max_connections(6).await?;
+    let pool = &db.pool;
+    let node = insert_node(pool).await?;
     let seed = async |stride| -> TestResult<_> {
         let small = insert_sandbox(pool, "suspended", Some(node), None).await?;
         let large = insert_sandbox(pool, "suspended", Some(node), None).await?;
@@ -86,13 +93,14 @@ async fn restore_and_locked_repair_scale_with_capture_history() -> TestResult {
     };
     // Seed the unrelated owners alongside the measured histories. Analyze
     // only after all inserts finish so every plan sees the same population.
-    let (left, right) = others.split_at(others.len() / 2);
-    let (known, missing, mixed, (), ()) = tokio::try_join!(
+    let (known, missing, mixed, (), (), (), ()) = tokio::try_join!(
         seed(Some(1)),
         seed(None),
         seed(Some(2)),
-        history(pool, left, 4, Some(1)),
-        history(pool, right, 4, Some(1)),
+        unrelated_history(pool),
+        unrelated_history(pool),
+        unrelated_history(pool),
+        unrelated_history(pool),
     )?;
     sqlx::query(sql!(
         "VACUUM (ANALYZE) snapshots, snapshot_storage_locations, sandboxes"
@@ -193,15 +201,22 @@ async fn check_history(
                 format!("ARRAY['{id}'::uuid], {TTL_SECS}"),
             ));
 
-            for (label, query, types, args) in cases {
-                let prepare = format!("PREPARE probe({types}) AS {query}");
-                let execute = format!("EXECUTE probe({args})");
-                let [custom, generic] = PLAN_CACHE_MODES;
-                let (custom_plan, generic_plan) = tokio::try_join!(
-                    explain_prepared(pool, &prepare, &execute, custom),
-                    explain_prepared(pool, &prepare, &execute, generic),
-                )?;
-                for (mode, plan) in [(custom, custom_plan), (generic, generic_plan)] {
+            let mut probes = String::new();
+            for (_, query, types, args) in &cases {
+                probes.push_str(&format!(
+                    "PREPARE probe({types}) AS {query}\n;\n\
+                     EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) EXECUTE probe({args});\n\
+                     DEALLOCATE probe;\n"
+                ));
+            }
+            let [custom, generic] = PLAN_CACHE_MODES;
+            let (custom_plans, generic_plans) = tokio::try_join!(
+                explain(pool, custom, &probes),
+                explain(pool, generic, &probes),
+            )?;
+            for (mode, plans) in [(custom, custom_plans), (generic, generic_plans)] {
+                assert_eq!(plans.len(), cases.len(), "{mode}");
+                for ((label, ..), plan) in cases.iter().zip(plans) {
                     let rows = plan.repeated_rows_handled();
                     let blocks = plan.blocks_touched();
                     let key = (label.clone(), mode, pinned, stride);
@@ -222,4 +237,27 @@ async fn check_history(
         }
     }
     Ok(())
+}
+
+// One round trip per mode instead of a new connection per plan. A simple
+// query runs the batch in one implicit transaction, so SET LOCAL expires
+// before the connection returns to the pool. Only the probe is deallocated,
+// not the prepared statements cached by sqlx.
+async fn explain(pool: &PgPool, mode: &str, probes: &str) -> TestResult<Vec<PlanNode>> {
+    #[derive(serde::Deserialize)]
+    struct Explained {
+        #[serde(rename = "Plan")]
+        plan: PlanNode,
+    }
+
+    let batch = sql!(format!("SET LOCAL plan_cache_mode = {mode};\n{probes}"));
+    sqlx::raw_sql(sqlx::AssertSqlSafe(batch))
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .map(|row| {
+            let Json([Explained { plan }]) = row.try_get(0)?;
+            Ok(plan)
+        })
+        .collect()
 }
