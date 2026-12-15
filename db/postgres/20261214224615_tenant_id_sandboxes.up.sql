@@ -15,27 +15,5 @@ SET LOCAL statement_timeout = '5s';
 -- Nullable with no default: adding it changes only the catalog.
 ALTER TABLE sandboxes ADD COLUMN tenant_id uuid;
 
--- A tenant, once set, never changes, with one exception: a row tagged with
--- the nil tenant may move to a real tenant, so rows created before their
--- caller sent the header can be settled later. NULL to a value stays allowed
--- for the same reason.
-CREATE FUNCTION public.refuse_tenant_id_change() RETURNS trigger
-    LANGUAGE plpgsql
-    AS $$
-BEGIN
-    IF OLD.tenant_id IS NOT NULL
-       AND OLD.tenant_id <> '00000000-0000-0000-0000-000000000000'::uuid
-       AND NEW.tenant_id IS DISTINCT FROM OLD.tenant_id THEN
-        RAISE EXCEPTION 'tenant_id of a % row cannot change', TG_TABLE_NAME
-            USING ERRCODE = 'check_violation';
-    END IF;
-    RETURN NEW;
-END;
-$$;
-
-CREATE TRIGGER sandboxes_refuse_tenant_id_change
-    BEFORE UPDATE OF tenant_id ON public.sandboxes
-    FOR EACH ROW EXECUTE FUNCTION public.refuse_tenant_id_change();
-
 COMMENT ON COLUMN sandboxes.tenant_id IS
-    'The owning tenant (tenant identity RFC): x-tenant-id as the caller sent it, or the nil UUID when it sent none. NULL on rows that predate it or whose writer does not set it. Never changes once set, except from the nil UUID. Not read yet.';
+    'The owning tenant (tenant identity RFC): x-tenant-id as the caller sent it, or the nil UUID when it sent none. NULL on rows that predate it or whose writer does not set it. Not read yet.';
