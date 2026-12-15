@@ -975,6 +975,9 @@ async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> Test
             "a newer marked Y"
                 | "a marked Y older than X"
                 | "the evacuation-restore marker, a newer Y ready"
+                | "an older generation uploads last"
+                | "X pinned before placement"
+                | "X marked, ready at the same time as an unmarked Y"
         );
         for &home in if cross_homes { &homes[..] } else { &homes[..1] } {
             let id = insert_sandbox(pool, "suspended", home).await?;
