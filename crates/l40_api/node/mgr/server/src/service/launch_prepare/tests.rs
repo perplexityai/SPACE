@@ -3,7 +3,11 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_cpu_arch::Arch;
 use pplx_space_execution_spec::{ExecutionMetadata, RuntimeKind};
 
-use super::{parse_runtime_request, prepare_sandbox_cache_paths, prepare_sandbox_owned_paths};
+use super::{
+    parse_runtime_request, prepare_sandbox_allocation, prepare_sandbox_cache_paths,
+    prepare_sandbox_owned_paths,
+};
+use crate::disk_admission::DiskAllocationOperation;
 
 #[test]
 fn oversized_rootfs_resize_is_rejected_before_touching_disk() {
@@ -90,6 +94,29 @@ fn materialized_rootfs_policy_counts_sparse_logical_size() {
         assert_eq!(
             super::validate_materialized_rootfs(&rootfs).is_ok(),
             accepted
+        );
+    }
+}
+
+/// A retry of a template prepare whose first run already cloned the rootfs
+/// reuses it, so the `Warning` band must not refuse it as a new placement.
+#[test]
+fn template_prepare_over_an_existing_rootfs_is_not_a_new_placement() {
+    let directory = tempfile::tempdir().unwrap();
+    let rootfs = directory.path().join("rootfs.ext4");
+    assert_eq!(
+        prepare_sandbox_allocation(true, &rootfs),
+        DiskAllocationOperation::PrepareSandbox
+    );
+    assert_eq!(
+        prepare_sandbox_allocation(false, &rootfs),
+        DiskAllocationOperation::PrepareRetainedSandbox
+    );
+    std::fs::write(&rootfs, b"cloned").unwrap();
+    for has_template in [true, false] {
+        assert_eq!(
+            prepare_sandbox_allocation(has_template, &rootfs),
+            DiskAllocationOperation::PrepareRetainedSandbox
         );
     }
 }

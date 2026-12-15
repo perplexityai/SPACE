@@ -254,6 +254,24 @@ fn prepare_sandbox_cache_paths(sandbox_id: &str) -> PrepareSandboxCachePaths {
     }
 }
 
+/// Only a template clone is a new placement. With no template, or when an
+/// earlier preparation already cloned the rootfs (a retry whose first waiter
+/// went away), the rootfs is already here: preparing over it, even with a
+/// resize, must not be refused in the `Warning` band.
+fn prepare_sandbox_allocation(
+    has_template: bool,
+    rootfs_path: &Path,
+) -> crate::disk_admission::DiskAllocationOperation {
+    use crate::disk_admission::DiskAllocationOperation;
+    let rootfs_present =
+        std::fs::symlink_metadata(rootfs_path).is_ok_and(|metadata| metadata.is_file());
+    if has_template && !rootfs_present {
+        DiskAllocationOperation::PrepareSandbox
+    } else {
+        DiskAllocationOperation::PrepareRetainedSandbox
+    }
+}
+
 fn log_resolved_execution(
     operation: &'static str,
     sandbox_id: &str,
@@ -922,16 +940,11 @@ impl NodeManagerService {
         let disk_reservation = if prepared_rootfs {
             None
         } else {
-            // Only a template clone is a new placement; with no template the
-            // rootfs is already here and may be the sandbox's only copy.
-            let operation = if master_rootfs.is_some() {
-                crate::disk_admission::DiskAllocationOperation::PrepareSandbox
-            } else {
-                crate::disk_admission::DiskAllocationOperation::PrepareRetainedSandbox
-            };
+            // Preparation ownership is held, so the rootfs cannot appear or
+            // vanish before the clone below decides whether to copy it.
             Some(
                 self.disk_admission.reserve(
-                    operation,
+                    prepare_sandbox_allocation(master_rootfs.is_some(), Path::new(&rootfs_path)),
                     req.rootfs_size_mb
                         .map(|mib| u64::from(mib).saturating_mul(1024 * 1024)),
                 )?,
