@@ -23,8 +23,8 @@ impl ExecutionDbStore {
 
 impl RetireSink for ExecutionDbStore {
     /// Candidate scan: suspended sandboxes that still carry an active
-    /// execution row and have a durable full suspend snapshot that the
-    /// markerless restore selector would choose after repair. Both the
+    /// execution row and pass the legacy suspend snapshot freshness guard.
+    /// The retire transaction separately checks any pin. Both the
     /// suspend itself (`lifecycle_changed_at`) and the execution row
     /// (`created_at`) must be older than `min_age`: the former keeps the
     /// scan clear of the suspend-publish convergence window, the latter
@@ -70,30 +70,28 @@ impl RetireSink for ExecutionDbStore {
     }
 
     /// One transaction, mirroring the API-driven suspend's
-    /// `finish_suspended_execution` bookkeeping but only after re-proving a
-    /// durable full suspend artifact that markerless restore will select:
+    /// `finish_suspended_execution` bookkeeping without choosing a new
+    /// recovery artifact:
     ///
     /// 1. Lock the sandbox row `FOR UPDATE` — the same lock execution
     ///    claims take — and re-check `lifecycle = 'suspended'` under it,
     ///    so the whole transaction is serialized against a concurrent
     ///    wake's `suspended -> restoring` CAS and against claim inserts.
-    /// 2. Retire the execution row, guarded on the exact
+    /// 2. Retire the execution and clear its pod IP, guarded on the exact
     ///    `(generation, pod_name, pod_uid)` the scan observed and the pod
     ///    check verified missing.
     /// 3. Invalidate open port-exposure observations (the node state they
     ///    described died with the pod).
-    /// 4. Clear the compat pod IP.
+    /// 4. Recheck freshness. Any pin needs a durable full suspend backup
+    ///    matching step 2's generation and the first-registration cutoff,
+    ///    or the transaction rolls back. Neither check dates the capture
+    ///    to a specific suspend.
     /// 5. Mark the sandbox unplaced, preserving the wake-affinity pin:
     ///    `target_node_id` is backfilled from `active_node_id` when unset
     ///    so `COALESCE(target_node_id, active_node_id)` is unchanged.
     ///    `placement_changed_at` is deliberately NOT bumped (the legacy
     ///    snapshot-portability branch compares snapshot timestamps against
-    ///    it). Artifact identity columns are cleared: preserving a marker
-    ///    would require node-local evidence that the marker names this exact
-    ///    suspend cycle's artifact, and this reaper only has Postgres/S3
-    ///    evidence. Before clearing the marker, the transaction re-proves
-    ///    that markerless restore would select a ready durable full suspend
-    ///    snapshot for this lifecycle cycle.
+    ///    it). The artifact identity columns are left untouched.
     async fn retire_stale_execution(
         &self,
         candidate: &StaleExecutionCandidate,
@@ -125,8 +123,12 @@ impl RetireSink for ExecutionDbStore {
         )
         .await?;
 
-        let projected =
-            unplace_suspended_after_execution_retired(&mut tx, candidate.sandbox_id).await?;
+        let projected = unplace_suspended_after_execution_retired(
+            &mut tx,
+            candidate.sandbox_id,
+            candidate.generation,
+        )
+        .await?;
         if !projected {
             tx.rollback().await?;
             return Ok(RetireOutcome::SkippedSnapshotNotCurrent);
