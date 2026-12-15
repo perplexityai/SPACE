@@ -374,17 +374,30 @@ no longer prints it. 'Template cache partition migration' and
 
 ## Template capture journal rollback
 
-An image rollback leaves `template_capture_sandboxes` applied. An explicit
-downgrade refuses to drop a nonempty journal. Let template-manager recover
-pending captures. For an `observed = 0` record, a missing sandbox alone does
-not rule out a late Create. Only after sandbox-manager has restarted since
-the record was written and finished startup recovery, and a successful
-`space-sbxmgr list` still omits that ID, may you consider manual removal.
-Confirm the exact ID, template and digest identify a `tmplmgr@local`
-base-snapshot capture, not a pool member, that no active capture uses it,
-and that the node owner approved removing that specific record. With
-template-manager stopped, remove only that record. Neither age nor a missing
-control-plane row is evidence. If any check is inconclusive, wait for recovery.
+An older template-manager that accepts newer migrations by default leaves
+`template_capture_sandboxes` applied but does not process it. For targets
+that refuse unknown migrations, follow the
+[per-migration allowance and downgrade procedure](#rolling-back-past-a-newer-sqlite-migration).
+An explicit downgrade refuses to drop a nonempty journal. Let a release
+that understands the journal recover pending captures before downgrading.
+
+For an `observed = 0` record, a missing sandbox does not rule out a late
+Create: template-manager can dispatch it after committing the record.
+Neither age nor a missing control-plane row is evidence. Never remove
+records in bulk. For manual retirement of one record:
+
+1. Stop template-manager on the node and keep it stopped through removal.
+2. Restart sandbox-manager, wait for startup recovery to finish and confirm
+   no predecessor Create is still in flight.
+3. Run a complete `space-sbxmgr list` inventory and confirm the ID is absent.
+   Verify that the exact ID, template and digest identify a `tmplmgr@local`
+   base-snapshot capture, not a pool member, and no active capture uses it.
+   Obtain the node owner's approval for that specific record.
+4. Remove only the approved record.
+5. Start template-manager.
+
+Restarting template-manager before removal reopens the dispatch window.
+If any check is inconclusive, leave the record in place and let recovery run.
 
 ## Template cache partition migration
 
