@@ -484,6 +484,26 @@ fn refetch_ref(
     }
 }
 
+/// What a close does, given the stats of the gateway that answers, which may
+/// have replaced the one the caller checked: leave alone one that enforces
+/// forward rules, since a later pass delivers to it, and one already refused;
+/// otherwise the ref to ask it to fetch.
+fn close_step(
+    stats: &pplx_space_net_gateway_client::proto::GetStatsResponse,
+    refused: &pplx_space_net_common::EffectiveNetworkPolicyRef,
+) -> Result<pplx_space_net_common::EffectiveNetworkPolicyRef, GatewayClose> {
+    use pplx_space_net_gateway_client::proto::{NetworkPolicyErrorKind, NetworkState};
+    if stats.supports_egress_forward_rules {
+        return Err(GatewayClose::Recheck);
+    }
+    if stats.network_state() == NetworkState::PolicyError
+        && stats.last_network_error_kind() == NetworkPolicyErrorKind::LoaderError
+    {
+        return Err(GatewayClose::AlreadyClosed);
+    }
+    Ok(refetch_ref(refused, &stats.installed_policy_ref))
+}
+
 /// Whether a close decided for gateway process `decided_pid` and the refused
 /// policy still applies: the same process, and the sandbox's current refused
 /// policy (`None` once it has no forward rules) is that one.
@@ -535,7 +555,9 @@ impl SandboxManagerService {
 /// refused one, by [`refetch_ref`]. Host-control refuses it forward rules it
 /// doesn't enforce, so it clears its policy and the sandbox's traffic stays
 /// closed until a gateway that enforces them takes over. A gateway already
-/// refused is left alone. The caller holds the sandbox's wake lock.
+/// refused, or one that enforces forward rules because it replaced the one
+/// the caller checked, is left alone. The caller holds the sandbox's wake
+/// lock.
 pub(super) async fn close_gateway_without_forward_rules(
     sandbox_id: &str,
     pid: Option<u32>,
@@ -555,16 +577,14 @@ pub(super) async fn close_gateway_without_forward_rules(
             .await
             .ok()?
             .into_inner();
-        if stats.network_state() == NetworkState::PolicyError
-            && stats.last_network_error_kind() == NetworkPolicyErrorKind::LoaderError
-        {
-            return Some(GatewayClose::AlreadyClosed);
-        }
+        let expected = match close_step(&stats, refused) {
+            Ok(expected) => expected,
+            Err(outcome) => return Some(outcome),
+        };
         let reply = client
             .refresh_network_policy(
                 pplx_space_net_gateway_client::proto::RefreshNetworkPolicyRequest {
-                    expected_policy_ref: refetch_ref(refused, &stats.installed_policy_ref)
-                        .to_string(),
+                    expected_policy_ref: expected.to_string(),
                     reason: "reconcile".to_owned(),
                 },
             )

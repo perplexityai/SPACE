@@ -178,3 +178,33 @@ fn a_stale_close_is_abandoned() {
         "policy no longer refused"
     );
 }
+
+/// A close is decided from the gateway that answers, which may have replaced
+/// the one the caller checked. One that enforces forward rules is not asked to
+/// re-fetch, since a later pass delivers to it; one already refused is left
+/// alone; any other is asked to fetch the refused policy.
+#[test]
+fn a_close_leaves_a_gateway_that_enforces_forward_rules_alone() {
+    use pplx_space_net_gateway_client::proto::{
+        GetStatsResponse, NetworkPolicyErrorKind, NetworkState,
+    };
+    let refused = policy_ref('a');
+    let enforcing = GetStatsResponse {
+        supports_egress_forward_rules: true,
+        installed_policy_ref: refused.to_string(),
+        ..Default::default()
+    };
+    assert_eq!(close_step(&enforcing, &refused), Err(GatewayClose::Recheck));
+    let mut refused_already = GetStatsResponse::default();
+    refused_already.set_network_state(NetworkState::PolicyError);
+    refused_already.set_last_network_error_kind(NetworkPolicyErrorKind::LoaderError);
+    assert_eq!(
+        close_step(&refused_already, &refused),
+        Err(GatewayClose::AlreadyClosed)
+    );
+    let older = GetStatsResponse {
+        installed_policy_ref: policy_ref('b').to_string(),
+        ..Default::default()
+    };
+    assert_eq!(close_step(&older, &refused), Ok(refused.clone()));
+}
