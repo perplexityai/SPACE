@@ -85,6 +85,9 @@ pub(super) use self::teardown_suspend::{
     teardown_suspend_event_trigger,
 };
 
+/// One locked attempt, including any proof and destination lookups.
+const SUSPEND_BACKUP_HANDOFF_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Outcome of [`SandboxManagerService::submit_artifact_backup`].
 /// `Enqueued` carries the durable-worker job id and the backup attempt id
 /// owned by that job. The attempt may differ from the caller's candidate when

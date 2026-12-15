@@ -1060,12 +1060,106 @@ async fn idle_rechecks_the_backup_of_a_restored_resident(#[case] ready: bool) {
     .await;
 }
 
+/// Stall both staging calls after registration. The caller and the worker
+/// it launches share a controlled clock, but not a cancellation scope.
+async fn expire_idle_handoff(
+    service: &SandboxManagerService,
+    id: &str,
+    volume: &FakeVolumeManager,
+) {
+    use crate::service::write_gate::DrainCompatible;
+    use tokio::time::{advance, pause, resume, timeout};
+
+    // Separate sockets distinguish the two submissions of the same attempt.
+    let mut caller = service.clone();
+    let staging = FakeVolumeManager::serve(Transfers::Completed);
+    caller.volume_manager_socket_path = staging.socket.clone();
+    let (pushing, release) = staging.hold_next_push();
+    let (working, finish) = volume.hold_next_push();
+    let admission = Arc::new(tokio::sync::Barrier::new(2));
+    let slot = &service.auto_lifecycle.backup_admission_barrier;
+    *slot.lock().unwrap() = Some(admission.clone());
+    let observer = service.clone();
+    let id = id.to_owned();
+    let exercise = async move {
+        let sandbox = id.clone();
+        let idle = tokio::spawn(async move { caller.run_due_auto_lifecycle(&sandbox).await });
+        let wait = Duration::from_secs(5);
+        timeout(wait, admission.wait()).await.unwrap();
+        // Neither phase alone consumes the whole attempt budget.
+        pause();
+        advance(Duration::from_secs(18)).await;
+        resume();
+        timeout(wait, admission.wait()).await.unwrap();
+        timeout(wait, pushing).await.unwrap().unwrap();
+        timeout(wait, working).await.unwrap().unwrap();
+        pause();
+        advance(Duration::from_secs(13)).await;
+        let result = timeout(Duration::from_secs(1), idle).await;
+        resume();
+        let _ = release.send(());
+        let error = result
+            .expect("idle still holds the locks during staging")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+        drop(observer.auto_lifecycle.wake_lock(&id).try_lock().unwrap());
+        drop(
+            observer
+                .write_gate
+                .try_lock(&id, DrainCompatible::IdleSuspend)
+                .unwrap(),
+        );
+        let job = uploads(&observer, &id)
+            .into_iter()
+            .find(|job| !job.is_terminal())
+            .unwrap();
+        finish.send(()).unwrap();
+        ended(
+            &observer,
+            &job.job_id,
+            pplx_space_common_jobs::JobStatus::Completed,
+        )
+        .await;
+    };
+    // The environment fixture needs a multi-thread runtime to serve RPCs.
+    // Only a current-thread runtime can advance Tokio time.
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(exercise)
+    })
+    .await
+    .unwrap();
+    *slot.lock().unwrap() = None;
+}
+
+#[derive(Clone, Copy)]
+enum IdleRetry {
+    Unsealed,
+    Sealed,
+    LookupError,
+    Timeout,
+}
+
+#[rstest::rstest]
+#[case::unsealed(IdleRetry::Unsealed)]
+#[case::sealed(IdleRetry::Sealed)]
+#[case::lookup_error(IdleRetry::LookupError)]
+#[case::timeout(IdleRetry::Timeout)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn idle_retries_its_failed_handoff_without_a_drain() {
+async fn idle_retries_its_failed_handoff(#[case] retry: IdleRetry) {
     use super::retired_teardown_tests::{drain, with_cluster_api};
     use pplx_space_common_jobs::JobStatus;
+    let fault = match retry {
+        IdleRetry::LookupError => CaptureFault::StorageLookup(tonic::Code::Aborted),
+        IdleRetry::Timeout => CaptureFault::Lapsed,
+        _ => CaptureFault::Unregistered,
+    };
     let plane = BackupControlPlane {
-        capture_fault: Some((CaptureFault::Unregistered, Arc::default())),
+        capture_fault: Some((fault, Arc::default())),
         ..Default::default()
     };
     with_cluster_api(plane, async || {
@@ -1089,7 +1183,45 @@ async fn idle_retries_its_failed_handoff_without_a_drain() {
             "retry disarmed"
         );
         assert_eq!(before.auto_lifecycle_state.auto_error_streak, 1);
-        service.run_due_auto_lifecycle(&id).await.unwrap();
+        if matches!(retry, IdleRetry::Sealed | IdleRetry::LookupError) {
+            let mut idle = Box::pin(service.run_due_auto_lifecycle(&id));
+            assert!(futures_util::poll!(&mut idle).is_pending());
+            assert!(service.write_gate.artifact_lock_handles(&id) > 0);
+            service.activation_seal.seal(&service.db, 1).unwrap();
+            let outcome = idle.await;
+            if let Err(error) = &outcome {
+                service
+                    .handle_auto_lifecycle_error(&id, sandbox, error)
+                    .await;
+            }
+            let held = service.lookup_sandbox(&id).unwrap();
+            assert_eq!(only_upload(&service, &id).job_id, first.job_id);
+            assert_eq!(held.current_local_artifact_id, Some(pin));
+            if matches!(retry, IdleRetry::Sealed) {
+                assert_eq!(
+                    held.auto_lifecycle_state.auto_error_streak, 1,
+                    "{outcome:?}"
+                );
+                outcome.unwrap();
+                assert!(held.next_auto_event_at > before.next_auto_event_at);
+            } else {
+                assert_eq!(outcome.unwrap_err().code(), tonic::Code::Internal);
+                assert_eq!(held.auto_lifecycle_state.auto_error_streak, 2);
+            }
+            service.activation_seal.unseal(&service.db, 1).unwrap();
+        }
+        if matches!(retry, IdleRetry::Timeout) {
+            expire_idle_handoff(&service, &id, &volume).await;
+            assert_eq!(
+                crate::capture_record::superseded_generation(&dir, pin)
+                    .unwrap()
+                    .unwrap()
+                    .get(),
+                GENERATION
+            );
+        } else {
+            service.run_due_auto_lifecycle(&id).await.unwrap();
+        }
         let jobs = uploads(&service, &id);
         assert_eq!(jobs.len(), 2);
         let retry = jobs.iter().find(|j| j.job_id != first.job_id).unwrap();

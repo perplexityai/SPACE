@@ -1372,7 +1372,7 @@ impl SandboxManagerService {
         if !sandbox.volume_encryption
             && (self.sandbox_runtime_live)(&sandbox.id)
             && let Err(error) = tokio::time::timeout(
-                Duration::from_secs(30),
+                SUSPEND_BACKUP_HANDOFF_TIMEOUT,
                 self.enqueue_node_local_suspend_backup(
                     sandbox,
                     artifact,
@@ -1409,7 +1409,7 @@ impl SandboxManagerService {
             // best-effort here to preserve foreground priority before cleanup
             // runs.
             if let Err(error) = tokio::time::timeout(
-                Duration::from_secs(30),
+                SUSPEND_BACKUP_HANDOFF_TIMEOUT,
                 self.enqueue_node_local_suspend_backup(
                     sandbox,
                     artifact,

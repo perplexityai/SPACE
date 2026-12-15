@@ -579,13 +579,15 @@ impl SandboxManagerService {
                     let resolved = unsealed()
                         && match self
                             .resolve_retained_capture(&row, hold, || {
+                                // Losing idle admission is a hold, not a
+                                // failed attempt on the suspend retry ladder.
                                 unsealed()
                                     .then_some(())
-                                    .ok_or_else(|| Status::aborted("node sealed"))
+                                    .ok_or_else(|| Status::failed_precondition("node sealed"))
                             })
                             .await
                         {
-                            Ok(ready) => ready,
+                            Ok(ready) => ready && unsealed(),
                             Err(error) if error.code() == tonic::Code::FailedPrecondition => false,
                             Err(error) => return Err(error),
                         };

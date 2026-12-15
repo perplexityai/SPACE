@@ -1436,6 +1436,23 @@ impl SandboxManagerService {
         hold: CaptureHold,
         recheck_owner: impl Fn() -> Result<(), Status>,
     ) -> Result<bool, Status> {
+        // Bound the whole wait, not each RPC. Dropping the handoff leaves
+        // the pin in place: failure replay is idempotent and the worker owns
+        // a durable job before a new registration or transfer can start.
+        tokio::time::timeout(
+            SUSPEND_BACKUP_HANDOFF_TIMEOUT,
+            self.resolve_retained_capture_inner(row, hold, recheck_owner),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("retained capture resolution timed out"))?
+    }
+
+    async fn resolve_retained_capture_inner(
+        &self,
+        row: &crate::db::SandboxRow,
+        hold: CaptureHold,
+        recheck_owner: impl Fn() -> Result<(), Status>,
+    ) -> Result<bool, Status> {
         use crate::snapshot_upload_jobs::{
             RegistrationProbe, confirm_exhausted_registration, probe_prepared_begin,
         };
