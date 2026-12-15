@@ -1959,10 +1959,17 @@ impl SandboxManagerService {
             (sandbox, content_hash, partition)
         };
 
-        let staging_dir = format!(
-            "{CACHE_DIR}/{}/template-snapshot-staging/{}vcpu-{}mib",
-            sandbox.id, req.vcpu, req.memory_mib
-        );
+        let staging_dir_path = self
+            .cache_root()
+            .join(&sandbox.id)
+            .join("template-snapshot-staging")
+            .join(format!("{}vcpu-{}mib", req.vcpu, req.memory_mib));
+        let mut checkpoint = TemplateCheckpointGuard {
+            db: &self.db,
+            sandbox_id: &sandbox.id,
+            template: &sandbox.template,
+            staging: Some(&staging_dir_path),
+        };
         let checkpoint_started = Instant::now();
         tracing::debug!(
             sandbox_id = %sandbox.id,
@@ -1970,12 +1977,11 @@ impl SandboxManagerService {
             content_hash = %content_hash,
             vcpu = req.vcpu,
             requested_memory_mib = req.memory_mib,
-            staging_dir = %staging_dir,
+            staging_dir = %staging_dir_path.display(),
             "template base snapshot checkpoint started"
         );
 
         let snapshot_result: Result<(String, u32), Status> = async {
-            let staging_dir_path = PathBuf::from(&staging_dir);
             let _ = std::fs::remove_dir_all(&staging_dir_path);
             std::fs::create_dir_all(&staging_dir_path).map_err(|e| {
                 Status::internal(format!("create template snapshot staging dir: {e}"))
@@ -1992,7 +1998,7 @@ impl SandboxManagerService {
                         sandbox_id: sandbox.id.clone(),
                         artifacts: crate::service::snapshot_capture::artifacts(),
                         storage: Some(pplx_space_node_mgr_client::proto::VmStateStorage {
-                            directory: Some(staging_dir.clone()),
+                            directory: Some(staging_dir_path.to_string_lossy().into_owned()),
                             encrypted_volume_mount: None,
                         }),
                         environment_reference: None,
@@ -2074,6 +2080,7 @@ impl SandboxManagerService {
         match snapshot_result {
             Ok((snapshot_hash, snapshot_memory_mib)) => {
                 complete_template_base_snapshot_state(&*self.db_conn()?, &sandbox.id)?;
+                checkpoint.staging = None;
                 tracing::debug!(
                     sandbox_id = %sandbox.id,
                     template = %sandbox.template,
@@ -2102,11 +2109,31 @@ impl SandboxManagerService {
                     elapsed_ms = checkpoint_started.elapsed().as_millis(),
                     "template base snapshot checkpoint failed"
                 );
-                let _ = std::fs::remove_dir_all(&staging_dir);
-                rollback_template_base_snapshot_state(&self.db, &sandbox.id);
                 Err(status)
             }
         }
+    }
+}
+
+/// RPC cancellation drops the handler without returning a status. Roll back
+/// under the wake lock, touching only staging: publication renames it away.
+struct TemplateCheckpointGuard<'a> {
+    db: &'a crate::db::SharedConnection,
+    sandbox_id: &'a str,
+    template: &'a str,
+    staging: Option<&'a Path>,
+}
+
+impl Drop for TemplateCheckpointGuard<'_> {
+    fn drop(&mut self) {
+        let Some(staging) = self.staging else { return };
+        if let Err(error) = std::fs::remove_dir_all(staging)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(sandbox_id = %self.sandbox_id, template = %self.template, %error,
+                "could not remove template checkpoint staging directory");
+        }
+        rollback_template_base_snapshot_state(self.db, self.sandbox_id);
     }
 }
 

@@ -237,6 +237,66 @@ async fn template_snapshot_refuses_its_partition_before_checkpointing() {
     );
 }
 
+#[tokio::test]
+async fn dropped_template_checkpoint_removes_staging_and_restores_paused() {
+    use crate::node_manager_transport::fake::FakeNodeManager;
+    use crate::service::tests::service_tests::insert_test_sandbox;
+    use pplx_space_node_mgr_client::proto::CaptureVmStateResponse;
+
+    let root = tempfile::tempdir().unwrap();
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Paused);
+    crate::db::update_user(
+        &conn,
+        &id,
+        pplx_space_accounts::SandboxOwnerKind::TemplateManager
+            .reserved_owner()
+            .unwrap(),
+    )
+    .unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let node = FakeNodeManager::default()
+        .unary_async("CaptureVmState", {
+            let entered = entered.clone();
+            move |_: CaptureVmStateRequest| {
+                entered.notify_one();
+                std::future::pending::<Result<CaptureVmStateResponse, Status>>()
+            }
+        })
+        .serve();
+    let mut service = SandboxManagerService::for_test(conn);
+    service.create_cache_dir = Some(root.path().to_owned());
+    service.node_manager = node.connector();
+    let staging = root
+        .path()
+        .join(&id)
+        .join("template-snapshot-staging/1vcpu-128mib");
+    let mut handler = Box::pin(service.create_template_base_snapshot(internal_request(
+        CreateTemplateBaseSnapshotRequest {
+            sandbox_id: id.clone(),
+            vcpu: 1,
+            memory_mib: 128,
+            cache_partition: None,
+        },
+    )));
+    tokio::select! {
+        result = &mut handler => panic!("checkpoint returned early: {result:?}"),
+        () = entered.notified() => {}
+    }
+    assert!(staging.is_dir());
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().state,
+        SandboxState::Checkpointing.into()
+    );
+    drop(handler);
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().state,
+        SandboxState::Paused.into()
+    );
+    assert!(!staging.try_exists().unwrap());
+}
+
 fn sandbox_state(conn: &crate::db::Connection, id: &str) -> SandboxStatus {
     crate::db::get_sandbox(conn, id).unwrap().unwrap().state
 }
