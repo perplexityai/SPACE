@@ -48,7 +48,8 @@ use pplx_space_node_api_client::cluster::{
     connect_from_env as connect_cluster_api_from_env,
 };
 use pplx_space_node_api_client::proto::{
-    FindTemplateReleaseRequest, RegisterTemplateReleaseRequest, RegisterTemplateRequest,
+    FindTemplateReleaseRequest, FindTemplateReleaseResponse, RegisterTemplateReleaseRequest,
+    RegisterTemplateReleaseResponse, RegisterTemplateRequest, RegisterTemplateResponse,
 };
 use pplx_space_object_store::{
     ObjectCredentials, ObjectCredentialsError, ObjectStore, ObjectStoreError, ObjectTarget,
@@ -544,8 +545,54 @@ impl Credentials {
     }
 }
 
+trait TemplateReleaseRegistry {
+    async fn find_template_release(
+        &mut self,
+        request: FindTemplateReleaseRequest,
+    ) -> Result<FindTemplateReleaseResponse, tonic::Status>;
+
+    async fn register_template(
+        &mut self,
+        request: RegisterTemplateRequest,
+    ) -> Result<RegisterTemplateResponse, tonic::Status>;
+
+    async fn register_template_release(
+        &mut self,
+        request: RegisterTemplateReleaseRequest,
+    ) -> Result<RegisterTemplateReleaseResponse, tonic::Status>;
+}
+
+impl TemplateReleaseRegistry for AuthenticatedClusterApiClient {
+    async fn find_template_release(
+        &mut self,
+        request: FindTemplateReleaseRequest,
+    ) -> Result<FindTemplateReleaseResponse, tonic::Status> {
+        AuthenticatedClusterApiClient::find_template_release(self, request)
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
+    async fn register_template(
+        &mut self,
+        request: RegisterTemplateRequest,
+    ) -> Result<RegisterTemplateResponse, tonic::Status> {
+        AuthenticatedClusterApiClient::register_template(self, request)
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
+    async fn register_template_release(
+        &mut self,
+        request: RegisterTemplateReleaseRequest,
+    ) -> Result<RegisterTemplateReleaseResponse, tonic::Status> {
+        AuthenticatedClusterApiClient::register_template_release(self, request)
+            .await
+            .map(tonic::Response::into_inner)
+    }
+}
+
 async fn publish_pin(
-    cluster_api: &mut AuthenticatedClusterApiClient,
+    cluster_api: &mut impl TemplateReleaseRegistry,
     store: &impl ObjectStore,
     credentials: &Credentials,
     destination: &BucketLocation,
@@ -646,7 +693,7 @@ fn should_register_tag(
 /// other than `pin.content_hash` returns [`RunTemplatePublishError::TagConflict`],
 /// in both default mode and `--no-latest` mode.
 async fn missing_target_tags(
-    cluster_api: &mut AuthenticatedClusterApiClient,
+    cluster_api: &mut impl TemplateReleaseRegistry,
     pin: &TemplatePin,
     target_tags: &[TemplateTag],
 ) -> Result<Vec<TemplateTag>, RunTemplatePublishError> {
@@ -663,7 +710,7 @@ async fn missing_target_tags(
 /// Content hash `tag` currently resolves to, or `None` when the template has
 /// no release for `tag` yet.
 async fn resolved_tag_hash(
-    cluster_api: &mut AuthenticatedClusterApiClient,
+    cluster_api: &mut impl TemplateReleaseRegistry,
     template: &TemplateName,
     tag: &TemplateTag,
 ) -> Result<Option<String>, RunTemplatePublishError> {
@@ -676,7 +723,7 @@ async fn resolved_tag_hash(
         tag: tag.as_str().to_string(),
     };
     match cluster_api.find_template_release(request).await {
-        Ok(response) => match response.into_inner().release {
+        Ok(response) => match response.release {
             Some(release) => Ok(Some(release.hash)),
             // An OK response carrying no release is undocumented (the server
             // answers NOT_FOUND). Treat it as absent only for mutable `latest`;
@@ -974,7 +1021,7 @@ fn split_release_tags(
 }
 
 async fn register(
-    cluster_api: &mut AuthenticatedClusterApiClient,
+    cluster_api: &mut impl TemplateReleaseRegistry,
     destination: &BucketLocation,
     pin: &TemplatePin,
     execution: Option<ExecutionMetadata>,
@@ -1042,8 +1089,7 @@ async fn register(
         .map_err(|source| RunTemplatePublishError::RegisterTemplateRelease {
             template: pin.template.clone(),
             source,
-        })?
-        .into_inner();
+        })?;
 
     // Fail closed if an older server ignored unknown proto field `immutable_tags`.
     for expected in &immutable_tags {

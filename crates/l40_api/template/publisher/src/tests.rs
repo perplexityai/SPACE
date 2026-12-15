@@ -684,3 +684,127 @@ async fn verify_manifest_rejects_a_body_that_is_not_json() {
         "got {error:?}",
     );
 }
+
+#[derive(Default)]
+struct FakeRegistry {
+    latest_hash: Option<String>,
+    register_requests: Vec<RegisterTemplateReleaseRequest>,
+    lookup_tags: Vec<String>,
+}
+
+impl TemplateReleaseRegistry for FakeRegistry {
+    async fn find_template_release(
+        &mut self,
+        request: FindTemplateReleaseRequest,
+    ) -> Result<FindTemplateReleaseResponse, tonic::Status> {
+        self.lookup_tags.push(request.tag.clone());
+        if request.tag == DEFAULT_TEMPLATE_TAG
+            && let Some(hash) = &self.latest_hash
+        {
+            return Ok(FindTemplateReleaseResponse {
+                release: Some(pplx_space_node_api_client::proto::TemplateRelease {
+                    hash: hash.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        Err(tonic::Status::not_found("tag not bound"))
+    }
+
+    async fn register_template(
+        &mut self,
+        _request: RegisterTemplateRequest,
+    ) -> Result<RegisterTemplateResponse, tonic::Status> {
+        Ok(RegisterTemplateResponse::default())
+    }
+
+    async fn register_template_release(
+        &mut self,
+        request: RegisterTemplateReleaseRequest,
+    ) -> Result<RegisterTemplateReleaseResponse, tonic::Status> {
+        let tags: Vec<pplx_space_node_api_client::proto::TemplateReleaseTag> = request
+            .tags
+            .iter()
+            .chain(request.immutable_tags.iter())
+            .map(
+                |tag| pplx_space_node_api_client::proto::TemplateReleaseTag {
+                    tag: tag.clone(),
+                    ..Default::default()
+                },
+            )
+            .collect();
+        self.register_requests.push(request);
+        Ok(RegisterTemplateReleaseResponse {
+            tags,
+            ..Default::default()
+        })
+    }
+}
+
+/// Publishing with `--tag` when the server registers a twin (no-op for
+/// `bind_latest_if_absent`) and the original release has no `latest` must fail
+/// closed with `FAILED_PRECONDITION` instead of reporting success.
+#[tokio::test]
+async fn register_with_tag_fails_when_twin_registration_leaves_latest_unbound() {
+    let pin = test_pin();
+    let (destination, _) = locations("dest");
+    let mut registry = FakeRegistry::default();
+    let target_tags = vec![
+        TemplateTag::parse("r2").expect("tag"),
+        TemplateTag::latest(),
+    ];
+
+    let error = register(&mut registry, &destination, &pin, None, &target_tags, true)
+        .await
+        .expect_err("twin registration leaving latest unbound must fail");
+
+    assert!(
+        matches!(
+            error,
+            RunTemplatePublishError::RegisterTemplateRelease { ref source, .. }
+                if source.code() == Code::FailedPrecondition
+        ),
+        "expected FAILED_PRECONDITION, got {error:?}",
+    );
+    assert_eq!(registry.register_requests.len(), 1);
+    assert!(registry.register_requests[0].tags.is_empty());
+    assert!(registry.register_requests[0].bind_latest_if_absent);
+    assert_eq!(registry.lookup_tags, vec![DEFAULT_TEMPLATE_TAG.to_string()]);
+}
+
+/// When `latest` already resolves (even to a different digest), a twin
+/// registration with `--tag` succeeds without moving `latest`.
+#[tokio::test]
+async fn register_with_tag_succeeds_when_latest_resolves_to_another_hash() {
+    let pin = test_pin();
+    let (destination, _) = locations("dest");
+    let mut registry = FakeRegistry {
+        latest_hash: Some(format!("sha256:{}", "cd".repeat(32))),
+        ..Default::default()
+    };
+    let target_tags = vec![
+        TemplateTag::parse("r2").expect("tag"),
+        TemplateTag::latest(),
+    ];
+
+    register(&mut registry, &destination, &pin, None, &target_tags, true)
+        .await
+        .expect("existing latest pointing at another hash satisfies register_latest");
+    assert_eq!(registry.lookup_tags, vec![DEFAULT_TEMPLATE_TAG.to_string()]);
+}
+
+/// With `--no-latest`, `register` succeeds even when `latest` is unbound and
+/// does not query `latest`.
+#[tokio::test]
+async fn register_with_tag_and_no_latest_does_not_require_latest() {
+    let pin = test_pin();
+    let (destination, _) = locations("dest");
+    let mut registry = FakeRegistry::default();
+    let target_tags = vec![TemplateTag::parse("r2").expect("tag")];
+
+    register(&mut registry, &destination, &pin, None, &target_tags, false)
+        .await
+        .expect("--no-latest must not require latest to resolve");
+    assert!(registry.lookup_tags.is_empty());
+}
