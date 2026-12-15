@@ -918,7 +918,7 @@ async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable()
     let no_ip_pod = sandbox_pod(pod_name, uid, sbx, 1, "Running", None);
     let (worker, probes) = start_counting_worker(
         sbx,
-        Some(uid),
+        None,
         ip_s,
         true,
         Some(Arc::new(move || {
