@@ -48,7 +48,7 @@ pub use operator::{
     ChangePhaseError, PhaseChange, PhaseChanged, abort_campaign, pause_campaign, resume_campaign,
 };
 pub use phase::{complete_if_drained, pause_if_over_budget};
-pub use placement::{NoPublishingNodes, Placed, PublishingNodes};
+pub use placement::{Placed, PublishingNodes};
 pub use pplx_space_rollout_queue::{LEASE_EXPIRED, MAX_LEASE, RedriveReport};
 pub use read::{Campaign, ReadCampaignError, read_campaign};
 

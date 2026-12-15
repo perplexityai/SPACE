@@ -246,3 +246,40 @@ async fn an_aborted_campaign_holds_its_live_leases() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_lease_that_lapses_behind_a_row_lock_isnt_marked_started() -> TestResult {
+    let Some((fixture, db)) = database().await? else {
+        return Ok(());
+    };
+    let subject = node(&fixture, true).await?.as_uuid();
+    let id = create_campaign(&db, &nodes_campaign()).await?;
+    insert_pending(&db, id, &[subject], MAX_ATTEMPTS).await?;
+    let leased = lease_items(&db, id, LEASE, SCAN).await?;
+    sqlx::query(sql!(
+        "UPDATE rollout_campaign_items
+         SET lease_expires_at = clock_timestamp() + interval '1 second'
+         WHERE campaign_id = $1"
+    ))
+    .bind(id)
+    .execute(&fixture.pool)
+    .await?;
+
+    // Another transaction holds the row without changing it, as
+    // `insert_pending`'s conflict check does, until the lease has lapsed.
+    let mut holder = fixture.pool.begin().await?;
+    sqlx::query(sql!(
+        "SELECT 1 FROM rollout_campaign_items WHERE campaign_id = $1 FOR UPDATE"
+    ))
+    .bind(id)
+    .execute(&mut *holder)
+    .await?;
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        holder.commit().await
+    };
+    let (marked, released) = tokio::join!(mark_started(&db, &leased[0]), release);
+    released?;
+    assert!(!marked?);
+    Ok(())
+}

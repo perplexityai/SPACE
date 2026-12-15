@@ -37,9 +37,11 @@ pub trait PublishingNodes: Send {
     ) -> impl Future<Output = Result<HashMap<uuid::Uuid, Placed>, DbError>> + Send;
 }
 
-/// No reading of publishing nodes: leasing a [`Placement::PublishingNode`]
-/// kind's items with it is an error ([`LeaseError::NoPublishingNodes`]).
-pub struct NoPublishingNodes;
+/// No reading of publishing nodes, for [`crate::lease_items`], which refuses
+/// a [`Placement::PublishingNode`] kind ([`LeaseError::NoPublishingNodes`])
+/// before asking it. Private, so a caller of [`crate::lease_items_placed`]
+/// can't pass it and lease sandboxes as if they had no node.
+pub(crate) struct NoPublishingNodes;
 
 impl PublishingNodes for NoPublishingNodes {
     async fn place(

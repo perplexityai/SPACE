@@ -502,20 +502,7 @@ impl RenewStore for Renewing<'_, '_, '_> {
     }
 
     async fn lock_item(&mut self) -> Result<(), DbError> {
-        sqlx::query(sql!(
-            "SELECT 1
-             FROM rollout_campaign_items
-             WHERE campaign_id = $1
-               AND subject_kind = $2
-               AND subject_id = $3
-             FOR UPDATE"
-        ))
-        .bind(self.item.campaign_id)
-        .bind(self.item.subject_kind.as_str())
-        .bind(self.item.subject_id)
-        .fetch_optional((&mut *self.tx).into_sqlx())
-        .await?;
-        Ok(())
+        lock_item(self.tx, self.item).await
     }
 
     async fn extend(&mut self, lease: Duration) -> Result<bool, DbError> {
@@ -542,10 +529,40 @@ impl RenewStore for Renewing<'_, '_, '_> {
     }
 }
 
+/// Lock `item`'s row on `tx`, so a statement after it reads the clock only
+/// once no other transaction holds the row. A single `UPDATE` that waits on
+/// a lock-only holder (such as [`insert_pending`]'s conflict check) keeps
+/// the clock it read before waiting, so an expiry check in it can pass for
+/// a lease that lapsed during the wait.
+async fn lock_item(tx: &mut Tx<'_>, item: &LeasedItem) -> Result<(), DbError> {
+    sqlx::query(sql!(
+        "SELECT 1
+         FROM rollout_campaign_items
+         WHERE campaign_id = $1
+           AND subject_kind = $2
+           AND subject_id = $3
+         FOR UPDATE"
+    ))
+    .bind(item.campaign_id)
+    .bind(item.subject_kind.as_str())
+    .bind(item.subject_id)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await?;
+    Ok(())
+}
+
 /// Record that `item`'s lease began real work on its subject, so a later
 /// lease knows ([`LeasedItem::started`]) and a canary prefers it. `false`
-/// when the lease is no longer the caller's.
-pub async fn mark_started(executor: impl Executor<'_>, item: &LeasedItem) -> Result<bool, DbError> {
+/// when the lease is no longer the caller's, judged on the database clock
+/// after taking the item's row lock. Opens a transaction on `db`.
+pub async fn mark_started(db: &Db, item: &LeasedItem) -> Result<bool, DbError> {
+    let mut tx = db.begin().await?;
+    let marked = mark_started_in(&mut tx, item).await;
+    end_transaction(tx, marked).await
+}
+
+async fn mark_started_in(tx: &mut Tx<'_>, item: &LeasedItem) -> Result<bool, DbError> {
+    lock_item(tx, item).await?;
     let marked = sqlx::query(sql!(
         "UPDATE rollout_campaign_items
          SET started = true
@@ -561,7 +578,7 @@ pub async fn mark_started(executor: impl Executor<'_>, item: &LeasedItem) -> Res
     .bind(item.subject_id)
     .bind(item.lease_token)
     .bind(ItemPhase::InFlight.as_str())
-    .execute(executor.into_sqlx())
+    .execute(tx.into_sqlx())
     .await?
     .rows_affected();
     Ok(marked == 1)
