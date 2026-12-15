@@ -736,7 +736,7 @@ impl K8sStore {
             });
         };
         if let Some(owner_attempt_id) = current_attempt_id
-            && lease_remaining_secs > 0.0
+            && (lease_remaining_secs > 0.0 || current_target.is_none())
         {
             return Err(SubstrateError::ActivationInFlight {
                 message: format!(

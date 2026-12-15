@@ -820,4 +820,88 @@ mod postgres_backed {
         }
         Ok(())
     }
+
+    /// A disarmed `creating` execution is retired to `failed` by `classify` +
+    /// `fail_aged_candidate(..., FailGuard::NoPendingReceipt)` both when
+    /// `pod_ip IS NULL` (`state = 'created'`) and when an `other_release` raw
+    /// SQL write restored `pod_ip = '10.0.0.9', state = 'running'` while
+    /// `activation_attempt_target_state IS NULL`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn disarmed_crashed_create_retires_even_if_other_release_restored_pod_ip() -> TestResult {
+        let db = pg_test_db().await?;
+        let pool = &db.pool;
+        let sink = kubernetes_sink(pool)?;
+
+        let (disarmed_unroutable, att_a) =
+            insert_row_managed_by(pool, "creating", "k8s", "created", Lease::Expired).await?;
+        let (disarmed_other_release_routable, att_b) =
+            insert_row_managed_by(pool, "creating", "k8s", "created", Lease::Expired).await?;
+        assert_eq!(
+            pplx_space_sandbox_store::k8s_executions::activation_fence::disarm_attempt_completion(
+                pool,
+                disarmed_unroutable,
+                1,
+                att_a.expect("seeded attempt"),
+            )
+            .await?,
+            1
+        );
+        assert_eq!(
+            pplx_space_sandbox_store::k8s_executions::activation_fence::disarm_attempt_completion(
+                pool,
+                disarmed_other_release_routable,
+                1,
+                att_b.expect("seeded attempt"),
+            )
+            .await?,
+            1
+        );
+        // Simulate an unguarded other_release writer repopulating pod_ip + running.
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+                SET pod_ip = '10.0.0.9'::INET,
+                    state = 'running'
+              WHERE sandbox_id = $1 AND active"
+        ))
+        .bind(disarmed_other_release_routable)
+        .execute(pool)
+        .await?;
+
+        let listed = sink
+            .list_aged_transient(SandboxLifecycle::Creating, age())
+            .await?;
+        for (case, id, expected_routable) in [
+            ("disarmed non-routable", disarmed_unroutable, false),
+            (
+                "disarmed + other_release restored pod_ip",
+                disarmed_other_release_routable,
+                true,
+            ),
+        ] {
+            let candidate = listed
+                .iter()
+                .find(|c| c.sandbox_id == id)
+                .unwrap_or_else(|| panic!("missing candidate for {case}"));
+            assert!(candidate.activation_abandoned, "{case}");
+            assert_eq!(candidate.routable_execution, expected_routable, "{case}");
+            assert!(!candidate.activation_attempt_held, "{case}");
+            assert_eq!(
+                super::classify::decide(candidate, super::ProbeVerdict::AliveOnNode),
+                super::SweepAction::FailAndRetire,
+                "{case}"
+            );
+            let failed = sink
+                .fail_aged_candidate(
+                    id,
+                    SandboxLifecycle::Creating,
+                    age(),
+                    FailGuard::NoPendingReceipt,
+                )
+                .await?
+                .is_some();
+            assert!(failed, "{case}");
+            assert_eq!(lifecycle_of(pool, id).await?, "failed", "{case}");
+        }
+        Ok(())
+    }
 }

@@ -487,6 +487,7 @@ pub fn list_aged_transient_query(lifecycle: SandboxLifecycle) -> String {
                 e.k8s_node_name,
                 e.pod_name,
                 e.activation_attempt_id,
+                (e.activation_attempt_id IS NOT NULL AND e.activation_attempt_target_state IS NOT NULL) AS activation_attempt_held,
                 NULLIF(BTRIM(e.pod_uid), '') AS pod_uid,
                 e.route_activation_id,
                 e.generation,
@@ -526,6 +527,7 @@ pub struct AgedTransientRow {
     pub episode_overdue: bool,
     pub pod_name: Option<String>,
     pub activation_attempt_id: Option<SandboxActivationAttemptId>,
+    pub activation_attempt_held: bool,
     pub generation: Option<i64>,
     pub pod_uid: Option<PodUid>,
     pub route_activation_id: Option<SandboxActivationAttemptId>,
@@ -547,6 +549,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for AgedTransientRow {
             episode_overdue: row.try_get("episode_overdue")?,
             pod_name: row.try_get("pod_name")?,
             activation_attempt_id: row.try_get("activation_attempt_id")?,
+            activation_attempt_held: row.try_get("activation_attempt_held")?,
             generation: row.try_get("generation")?,
             pod_uid: row.try_get("pod_uid")?,
             route_activation_id: row.try_get("route_activation_id")?,
@@ -826,6 +829,7 @@ pub(crate) fn fail_candidate_query(lifecycle: SandboxLifecycle, guard: FailGuard
              \n                 WHERE held.sandbox_id = sandboxes.id\
              \n                   AND held.active\
              \n                   AND held.activation_attempt_id IS NOT NULL\
+             \n                   AND held.activation_attempt_target_state IS NOT NULL\
              \n            ))",
             routable_k8s_execution_exists("sandboxes")
         ),
