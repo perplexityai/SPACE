@@ -955,10 +955,6 @@ impl K8sStore {
         Ok(allow)
     }
 
-    #[expect(
-        dead_code,
-        reason = "staged K8sStore cleanup primitive consumed by the stacked failed-create cleanup PR"
-    )]
     pub(crate) async fn check_created_pod_cleanup_ownership(
         &self,
         (id, g, att): (SandboxId, i64, AttId),

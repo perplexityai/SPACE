@@ -610,13 +610,22 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                         (true, PodAfterFailure::ScheduledOnUncachedNode) => {
                             pod_reply(&running_pod(&pod_name, sandbox_id, Some(UNCACHED_NODE)))
                         }
-                        _ => pod_reply(&running_pod(&pod_name, sandbox_id, Some(WORKER_NODE))),
+                        _ => {
+                            let mut pod = running_pod(&pod_name, sandbox_id, Some(WORKER_NODE));
+                            if after_failure
+                                && matches!(cleanup_delete, CleanupDelete::SupersededUidBeforeDb)
+                            {
+                                pod.metadata.uid = Some("successor-uid".to_owned());
+                            }
+                            pod_reply(&pod)
+                        }
                     }
                 }
                 Method::GET if request.path == format!("/api/v1/nodes/{UNCACHED_NODE}") => {
                     KubeReply::Hang
                 }
                 Method::DELETE if Some(&request.path) == at_pod.as_ref() => {
+                    state.readiness_failed.store(true, Ordering::SeqCst);
                     state.release_table_lock().await;
                     match cleanup_delete {
                         CleanupDelete::Accepted | CleanupDelete::SupersededUidAccepted => {
@@ -751,10 +760,17 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
             "the create's own wait ends it: {elapsed:?}"
         );
     }
-    assert!(
-        substrate.task_tracker.is_empty(),
-        "no cleanup is left running in the background"
-    );
+    if matches!(expected, ExpectedEnd::ContendedCleanup(_)) {
+        substrate.task_tracker.close();
+        tokio::time::timeout(Duration::from_secs(10), substrate.task_tracker.wait())
+            .await
+            .map_err(|_| "contended cleanup cancel guard must complete after lock release")?;
+    } else {
+        assert!(
+            substrate.task_tracker.is_empty(),
+            "no cleanup is left running in the background"
+        );
+    }
     let pod_name = state
         .pod_name
         .lock()
@@ -814,6 +830,13 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                     ),
                     (1, Some("successor-uid"))
                 );
+            } else if matches!(cleanup_delete, CleanupDelete::Rejected) {
+                // Rejected DELETE leaves the pod's fate unknown, so the active
+                // execution row stays in place as the durable cleanup owner.
+                assert_eq!(
+                    active, 1,
+                    "rejected DELETE must retain the active execution for reconciliation"
+                );
             } else {
                 assert_eq!(active, 0, "the execution must be retired");
             }
@@ -823,7 +846,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                 "a synchronous cleanup is not a cancellation"
             );
         }
-        ExpectedEnd::Deferred(error) | ExpectedEnd::ContendedCleanup(error) => {
+        ExpectedEnd::Deferred(error) => {
             let outcome = outcome.err().ok_or("expected the create to fail")?;
             assert!(
                 error.matches(&outcome),
@@ -834,8 +857,36 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                 active, 1,
                 "the claim is left for reconciliation when cleanup does not run"
             );
-            let want_cancels = u64::from(matches!(expected, ExpectedEnd::Deferred(_)));
-            assert_eq!(substrate.cancel_tracker.current_count(), want_cancels);
+            assert_eq!(substrate.cancel_tracker.current_count(), 1);
+        }
+        ExpectedEnd::ContendedCleanup(error) => {
+            let outcome = outcome.err().ok_or("expected the create to fail")?;
+            assert!(
+                error.matches(&outcome),
+                "expected {error:?}, got {outcome:?}"
+            );
+            assert_eq!(
+                deletes.len(),
+                1,
+                "cancel guard retry deletes the pod once the lock clears"
+            );
+            let lc: String =
+                sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
+                    .bind(sandbox_id.as_uuid())
+                    .fetch_one(&db.pool)
+                    .await?;
+            let target: Option<String> = sqlx::query_scalar(sql!(
+                "SELECT activation_attempt_target_state FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+            ))
+            .bind(sandbox_id.as_uuid())
+            .fetch_optional(&db.pool)
+            .await?
+            .flatten();
+            assert!(
+                active == 0 || target.is_none() || lc == "deleting",
+                "cancel guard retry must retire, disarm, or mark deleting (active={active}, target={target:?}, lifecycle={lc})"
+            );
+            assert_eq!(substrate.cancel_tracker.current_count(), 1);
         }
     }
     Ok(())
@@ -1031,17 +1082,20 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
     assert_eq!(sub.cancel_tracker.current_count(), 0);
     let expected = match post_pod {
         PostCreatePod::TakenOverBySuspend => ((true, 1, 0), 2, 1),
-        PostCreatePod::StaleSameUidDegradedWatch => ((false, 0, 1), 1, 1),
+        PostCreatePod::StaleSameUidDegradedWatch => ((false, 0, 1), 2, 2),
         PostCreatePod::PreScheduledSupersededUid => {
             assert_eq!(
                 cur.and_then(|r| r.pod_uid.map(|u| u.to_string()))
                     .as_deref(),
                 Some("successor-uid")
             );
-            ((true, 1, 1), 2, 1)
+            ((true, 1, 1), 3, 2)
         }
         PostCreatePod::PreScheduledUnregisteredNode => ((false, 0, 1), 0, 0),
-        _ => ((false, 0, 1), 2, 1),
+        PostCreatePod::PostGetUnavailableDeleteConflict | PostCreatePod::TerminatingSameUid => {
+            ((true, 1, 1), 3, 2)
+        }
+        _ => ((false, 0, 1), 3, 2),
     };
     assert_eq!(
         (

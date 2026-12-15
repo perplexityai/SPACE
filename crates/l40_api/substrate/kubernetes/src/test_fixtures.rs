@@ -2194,6 +2194,7 @@ pub mod adapter_characterization_tests {
                 template_network_policy: &self.template_policy,
                 template_network_policy_generation: 1,
                 restore_from: None,
+                restore_lease_token: None,
                 wait_until_ready: false,
                 command_ready_wait: None,
                 volume_encryption: false,

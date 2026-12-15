@@ -1780,6 +1780,7 @@ impl SandboxController {
                 template_network_policy: &template_network_policy,
                 template_network_policy_generation,
                 restore_from,
+                restore_lease_token: restore_operation_id.map(|id| id.as_uuid()),
                 wait_until_ready: req.wait_until_ready,
                 command_ready_wait: req.command_ready_wait,
                 volume_encryption,

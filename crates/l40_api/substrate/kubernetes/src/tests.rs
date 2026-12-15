@@ -10856,6 +10856,7 @@ mod kubernetes_tests {
                     source_sandbox_id: SandboxId::new(),
                 },
             ),
+            restore_lease_token: None,
             wait_until_ready: false,
             command_ready_wait: None,
             volume_encryption: false,

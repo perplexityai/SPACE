@@ -1041,10 +1041,6 @@ impl K8sStore {
         (remaining >= std::time::Duration::from_millis(1)).then_some(remaining)
     }
 
-    #[expect(
-        dead_code,
-        reason = "staged K8sStore cleanup primitive consumed by the stacked failed-create cleanup PR"
-    )]
     pub(crate) async fn mark_failed_create_sandbox_deleting_for_cleanup(
         &self,
         sandbox_id: SandboxId,
@@ -1078,10 +1074,6 @@ impl K8sStore {
         Ok(outcome)
     }
 
-    #[expect(
-        dead_code,
-        reason = "staged K8sStore cleanup primitive consumed by the stacked failed-create cleanup PR"
-    )]
     pub(crate) async fn disarm_created_pod_attempt(
         &self,
         sandbox_id: SandboxId,
