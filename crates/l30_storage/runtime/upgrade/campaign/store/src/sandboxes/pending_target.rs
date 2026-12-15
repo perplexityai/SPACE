@@ -107,7 +107,7 @@ pub(crate) static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
          in_flight_cluster AS (SELECT COALESCE(sum(items), 0)::bigint AS total FROM in_flight),
          campaign_gate AS (
              SELECT c.id, c.kind, c.phase, c.to_environment_ref, c.max_in_flight_per_node, c.max_in_flight_per_cluster, ifc.total AS cluster_in_flight,
-                    (c.phase = $16 AND EXISTS (SELECT 1 FROM (SELECT sp.subject_id FROM runtime_upgrade_items sp WHERE sp.campaign_id = $1 AND sp.phase = $9 AND sp.started = TRUE ORDER BY sp.subject_id LIMIT 1) sp_probe)) AS canary_pinned
+                    (c.phase = $16 AND EXISTS (SELECT 1 FROM (SELECT sp.subject_id FROM runtime_upgrade_items sp WHERE sp.campaign_id = $1 AND sp.phase = $9 AND sp.started = TRUE AND CASE WHEN sp.last_error IS NULL OR starts_with(sp.last_error, $11) THEN FALSE WHEN sp.attempts > 0 OR sp.last_error = 'run started' OR starts_with(sp.last_error, $31) OR sp.last_error = $20 OR starts_with(sp.last_error, $21) OR sp.last_error = $22 OR starts_with(sp.last_error, $23) OR starts_with(sp.last_error, $26) OR starts_with(sp.last_error, $27) THEN TRUE ELSE FALSE END ORDER BY sp.subject_id LIMIT 1) sp_probe)) AS canary_pinned
              FROM runtime_upgrade_campaigns c CROSS JOIN in_flight_cluster ifc
              WHERE c.id = $1 AND c.phase = ANY($15)
                AND ifc.total < (CASE WHEN c.phase = $16 THEN 1 ELSE c.max_in_flight_per_cluster END)
@@ -115,7 +115,7 @@ pub(crate) static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
                AND (SELECT count(*) FROM (SELECT failed_i.subject_id FROM runtime_upgrade_items failed_i WHERE failed_i.campaign_id = $1 AND failed_i.phase = $18 ORDER BY failed_i.subject_id LIMIT GREATEST(c.failure_budget, 0)) capped_failed) < c.failure_budget
          ),
          pending_window AS MATERIALIZED (
-             SELECT i.subject_id, i.last_error, i.started FROM runtime_upgrade_items i
+             SELECT i.subject_id, i.last_error, i.attempts, i.started FROM runtime_upgrade_items i
              WHERE EXISTS (SELECT 1 FROM campaign_gate) AND $30 AND i.campaign_id = $1 AND i.phase = $9 AND i.subject_id >= $29
              ORDER BY i.subject_id LIMIT $19
          ),
@@ -164,7 +164,7 @@ pub(crate) static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
                          OR (s.lifecycle = ANY($25) AND {published} AND o.execution_metadata ->> 'environment' IS NOT DISTINCT FROM cg.to_environment_ref)))))
                  )) AS nodeless
              ) ts
-             WHERE (NOT cg.canary_pinned OR pw.started = TRUE)
+             WHERE (NOT cg.canary_pinned OR (pw.started = TRUE AND CASE WHEN pw.last_error IS NULL OR starts_with(pw.last_error, $11) THEN FALSE WHEN pw.attempts > 0 OR pw.last_error = 'run started' OR starts_with(pw.last_error, $31) OR pw.last_error = $20 OR starts_with(pw.last_error, $21) OR pw.last_error = $22 OR starts_with(pw.last_error, $23) OR starts_with(pw.last_error, $26) OR starts_with(pw.last_error, $27) THEN TRUE ELSE FALSE END))
                AND (NOT $24 OR (pw.last_error IS NOT NULL AND NOT starts_with(pw.last_error, $11)))
                AND (ts.nodeless OR o.node_id IS NULL OR (nss.reachable IS TRUE AND {node_evidence} AND COALESCE(ifn.items, 0) < cg.max_in_flight_per_node AND NOT (o.node_id = ANY($14))))
                AND (((rec.settled_rec OR rec.cleanup_rec OR rec.starting_rec) AND (s.id IS NULL OR s.managed_by = $2))

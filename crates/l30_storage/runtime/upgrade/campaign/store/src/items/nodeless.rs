@@ -1,6 +1,7 @@
 //! Nodeless candidate selection queries for [`super::lease_items`],
 //! [`super::lease_items_after`], and [`super::lease_selected_items`].
 
+use super::receipts::{RUN_STARTED, STARTED_HOLD_PREFIX, UNSTARTED_PREFIX};
 use pplx_space_postgres_pool::{DbError, Executor, Tx};
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
@@ -133,7 +134,7 @@ pub(crate) const TEMPLATES_CANARY_FIRST: &str = sql!(
              WHERE (SELECT total FROM in_flight) < $5
                AND i.campaign_id = $1
                AND i.phase = $2
-               AND i.started = TRUE
+               AND i.started = TRUE AND CASE WHEN i.last_error IS NULL OR starts_with(i.last_error, 'before fresh run started: ') THEN FALSE WHEN i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: ') THEN TRUE ELSE FALSE END
          ) c
          ORDER BY c.vca DESC, c.ca DESC, c.subject_id DESC
          LIMIT $3)"
@@ -169,7 +170,7 @@ pub(crate) const TEMPLATES_CANARY_AFTER: &str = sql!(
              WHERE (SELECT total FROM in_flight) < $5
                AND i.campaign_id = $1
                AND i.phase = $2
-               AND i.started = TRUE
+               AND i.started = TRUE AND CASE WHEN i.last_error IS NULL OR starts_with(i.last_error, 'before fresh run started: ') THEN FALSE WHEN i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: ') THEN TRUE ELSE FALSE END
          ) c
          ORDER BY ((c.vca, c.ca, c.subject_id) >= (
                       COALESCE((SELECT vca FROM cursor_key), '-infinity'::timestamptz),
@@ -201,8 +202,8 @@ const NODELESS_SELECTED: &str = sql!(
     "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4)
      SELECT (SELECT total FROM in_flight), ARRAY(SELECT i.subject_id FROM runtime_upgrade_items i
          WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.subject_kind = $6 AND i.phase = $2 AND i.subject_id = ANY($7)
-           AND (NOT $8 OR i.started = TRUE
-                OR NOT EXISTS (SELECT 1 FROM runtime_upgrade_items s WHERE s.campaign_id = $1 AND s.phase = $2 AND s.started = TRUE))
+           AND (NOT $8 OR (i.started = TRUE AND CASE WHEN i.last_error IS NULL OR starts_with(i.last_error, 'before fresh run started: ') THEN FALSE WHEN i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: ') THEN TRUE ELSE FALSE END)
+                OR NOT EXISTS (SELECT 1 FROM runtime_upgrade_items s WHERE s.campaign_id = $1 AND s.phase = $2 AND s.started = TRUE AND CASE WHEN s.last_error IS NULL OR starts_with(s.last_error, 'before fresh run started: ') THEN FALSE WHEN s.attempts > 0 OR s.last_error = 'run started' OR starts_with(s.last_error, 'after partial move: ') THEN TRUE ELSE FALSE END))
          ORDER BY array_position($7, i.subject_id), i.subject_id LIMIT $3)"
 );
 
@@ -210,7 +211,7 @@ pub(crate) const NODELESS_CANARY_FIRST: &str = sql!(
     "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4),
      started_pending AS MATERIALIZED (
          SELECT i.subject_id FROM runtime_upgrade_items i
-         WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2 AND i.started = TRUE
+         WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2 AND i.started = TRUE AND CASE WHEN i.last_error IS NULL OR starts_with(i.last_error, 'before fresh run started: ') THEN FALSE WHEN i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: ') THEN TRUE ELSE FALSE END
          ORDER BY i.subject_id LIMIT $3),
      untouched_pending AS (
          SELECT i.subject_id FROM runtime_upgrade_items i
@@ -226,13 +227,13 @@ pub(crate) const NODELESS_CANARY_AFTER: &str = sql!(
     "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4),
      started_forward AS MATERIALIZED (
          SELECT i.subject_id FROM runtime_upgrade_items i
-         WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2 AND i.started = TRUE AND i.subject_id > $6
+         WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2 AND i.started = TRUE AND CASE WHEN i.last_error IS NULL OR starts_with(i.last_error, 'before fresh run started: ') THEN FALSE WHEN i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: ') THEN TRUE ELSE FALSE END AND i.subject_id > $6
          ORDER BY i.subject_id LIMIT $3),
      started_forward_stats AS MATERIALIZED (SELECT count(*)::bigint AS scanned FROM started_forward),
      started_wrap AS MATERIALIZED (
          SELECT i.subject_id FROM runtime_upgrade_items i
          WHERE (SELECT total FROM in_flight) < $5 AND (SELECT scanned FROM started_forward_stats) < $3
-           AND i.campaign_id = $1 AND i.phase = $2 AND i.started = TRUE AND i.subject_id <= $6
+           AND i.campaign_id = $1 AND i.phase = $2 AND i.started = TRUE AND CASE WHEN i.last_error IS NULL OR starts_with(i.last_error, 'before fresh run started: ') THEN FALSE WHEN i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: ') THEN TRUE ELSE FALSE END AND i.subject_id <= $6
          ORDER BY i.subject_id LIMIT GREATEST($3 - (SELECT scanned FROM started_forward_stats), 0)),
      has_started AS MATERIALIZED (SELECT ((SELECT scanned FROM started_forward_stats) > 0 OR EXISTS (SELECT 1 FROM started_wrap)) AS yes),
      untouched_forward AS MATERIALIZED (
@@ -306,20 +307,46 @@ pub(super) async fn nodeless_candidates(
             let _ = fast_complete_twinned_in_tx(tx, id, &h.to_environment_ref, false).await?;
         }
     }
-    let tpl_pinned = if is_templates && h.canary && sel.is_none() {
-        sqlx::query_scalar::<_, bool>(sql!(
+    let tpl_pinned = if is_templates && h.canary {
+        let mut pinned = sqlx::query_scalar::<_, bool>(sql!(
             "SELECT EXISTS (
                  SELECT 1 FROM (
                      SELECT subject_id FROM runtime_upgrade_items
                      WHERE campaign_id = $1 AND phase = $2 AND started = TRUE
+                       AND CASE WHEN last_error IS NULL OR starts_with(last_error, $3) THEN FALSE
+                                WHEN attempts > 0 OR last_error = $4 OR starts_with(last_error, $5) THEN TRUE
+                                ELSE FALSE END
                      ORDER BY subject_id LIMIT 1
                  ) s
              )"
         ))
         .bind(id)
         .bind(ItemPhase::Pending.as_str())
+        .bind(UNSTARTED_PREFIX)
+        .bind(RUN_STARTED)
+        .bind(STARTED_HOLD_PREFIX)
         .fetch_one((&mut *tx).into_sqlx())
-        .await?
+        .await?;
+        if !pinned {
+            pinned = sqlx::query(sql!(
+                "UPDATE runtime_upgrade_items
+                 SET started = TRUE
+                 WHERE campaign_id = $1 AND phase = $2 AND started = FALSE
+                   AND last_error IS NOT NULL
+                   AND NOT starts_with(last_error, $3)
+                   AND (attempts > 0 OR last_error = $4 OR starts_with(last_error, $5))"
+            ))
+            .bind(id)
+            .bind(ItemPhase::Pending.as_str())
+            .bind(UNSTARTED_PREFIX)
+            .bind(RUN_STARTED)
+            .bind(STARTED_HOLD_PREFIX)
+            .execute((&mut *tx).into_sqlx())
+            .await?
+            .rows_affected()
+                > 0;
+        }
+        pinned
     } else {
         false
     };

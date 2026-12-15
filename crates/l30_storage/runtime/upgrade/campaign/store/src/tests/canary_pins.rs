@@ -866,6 +866,38 @@ async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receip
             "{kind:?}: committed receipt + release must stay pinned"
         );
         reset_all(pool, cid).await?;
+
+        // 4. Legacy Templates canary retry (started=FALSE, attempts=1, last_error="timeout")
+        // promotes started=TRUE on lease so upgrade does not replace the canary subject.
+        if kind == CampaignKind::Templates {
+            set_mark(pool, (cid, ids[1]), (false, 1, Some("timeout"))).await?;
+            let got = lease_items(&db, cid, LEASE, 1).await?;
+            assert_eq!(
+                got[0].subject_id, ids[1],
+                "Templates upgrade must prioritize legacy progressed canary retry"
+            );
+            reset_all(pool, cid).await?;
+        }
+
+        // 5. Rollback stale pin from base Failed + base retry_failed (started=TRUE, attempts=0,
+        // non-receipt last_error="boom") must not pin canary on roll-forward.
+        set_mark(pool, (cid, ids[1]), (true, 0, Some("boom"))).await?;
+        let got = lease_items(&db, cid, LEASE, 1).await?;
+        assert_eq!(
+            got[0].subject_id, untouched,
+            "{kind:?}: stale started=TRUE after base retry_failed must not pin canary"
+        );
+        reset_all(pool, cid).await?;
+
+        // 6. Rollback stale pin from base Skipped + base insert_pending (started=TRUE, attempts=1,
+        // last_error=NULL) must not pin canary on roll-forward.
+        set_mark(pool, (cid, ids[1]), (true, 1, None)).await?;
+        let got = lease_items(&db, cid, LEASE, 1).await?;
+        assert_eq!(
+            got[0].subject_id, untouched,
+            "{kind:?}: stale started=TRUE after base insert_pending must not pin canary"
+        );
+        reset_all(pool, cid).await?;
     }
     Ok(())
 }

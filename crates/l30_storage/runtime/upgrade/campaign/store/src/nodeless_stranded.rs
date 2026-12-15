@@ -40,7 +40,7 @@ pub(crate) const PENDING_NODELESS_FIRST: &str = sql!(
            AND (SELECT count(*) FROM (SELECT failed_i.subject_id FROM runtime_upgrade_items failed_i WHERE failed_i.campaign_id = $1 AND failed_i.phase = $9 ORDER BY failed_i.subject_id LIMIT GREATEST(c.failure_budget, 0)) f) < c.failure_budget),
      started_canary AS MATERIALIZED (
          SELECT i.subject_id, COALESCE(starts_with(i.last_error, $10), false) AS has_partial_move FROM runtime_upgrade_items i
-         WHERE EXISTS (SELECT 1 FROM campaign_gate cg WHERE cg.phase = $7) AND i.campaign_id = $1 AND i.phase = $3 AND i.started = TRUE ORDER BY i.subject_id LIMIT $11),
+         WHERE EXISTS (SELECT 1 FROM campaign_gate cg WHERE cg.phase = $7) AND i.campaign_id = $1 AND i.phase = $3 AND i.started = TRUE AND CASE WHEN i.last_error IS NULL OR starts_with(i.last_error, 'before fresh run started: ') THEN FALSE WHEN i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: ') THEN TRUE ELSE FALSE END ORDER BY i.subject_id LIMIT $11),
      untouched_window AS MATERIALIZED (
          SELECT i.subject_id, COALESCE(starts_with(i.last_error, $10), false) AS has_partial_move FROM runtime_upgrade_items i
          WHERE EXISTS (SELECT 1 FROM campaign_gate) AND NOT EXISTS (SELECT 1 FROM started_canary) AND i.campaign_id = $1 AND i.phase = $3 ORDER BY i.subject_id LIMIT $11),
@@ -68,10 +68,10 @@ pub(crate) const PENDING_NODELESS_AFTER: &str = sql!(
            AND (c.phase <> $7 OR (SELECT count(*) FROM (SELECT done_i.subject_id FROM runtime_upgrade_items done_i WHERE done_i.campaign_id = $1 AND done_i.phase = $8 ORDER BY done_i.subject_id LIMIT 1) d) = 0)
            AND (SELECT count(*) FROM (SELECT failed_i.subject_id FROM runtime_upgrade_items failed_i WHERE failed_i.campaign_id = $1 AND failed_i.phase = $9 ORDER BY failed_i.subject_id LIMIT GREATEST(c.failure_budget, 0)) f) < c.failure_budget),
      started_canary AS MATERIALIZED (
-         SELECT i.subject_id FROM runtime_upgrade_items i WHERE EXISTS (SELECT 1 FROM campaign_gate cg WHERE cg.phase = $7) AND i.campaign_id = $1 AND i.phase = $3 AND i.started = TRUE ORDER BY i.subject_id LIMIT 1),
+         SELECT i.subject_id FROM runtime_upgrade_items i WHERE EXISTS (SELECT 1 FROM campaign_gate cg WHERE cg.phase = $7) AND i.campaign_id = $1 AND i.phase = $3 AND i.started = TRUE AND CASE WHEN i.last_error IS NULL OR starts_with(i.last_error, 'before fresh run started: ') THEN FALSE WHEN i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: ') THEN TRUE ELSE FALSE END ORDER BY i.subject_id LIMIT 1),
      started_window AS MATERIALIZED (
          SELECT i.subject_id, COALESCE(starts_with(i.last_error, $10), false) AS has_partial_move FROM runtime_upgrade_items i
-         WHERE EXISTS (SELECT 1 FROM started_canary) AND i.campaign_id = $1 AND i.phase = $3 AND i.started = TRUE AND i.subject_id > $12 ORDER BY i.subject_id LIMIT $11),
+         WHERE EXISTS (SELECT 1 FROM started_canary) AND i.campaign_id = $1 AND i.phase = $3 AND i.started = TRUE AND CASE WHEN i.last_error IS NULL OR starts_with(i.last_error, 'before fresh run started: ') THEN FALSE WHEN i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: ') THEN TRUE ELSE FALSE END AND i.subject_id > $12 ORDER BY i.subject_id LIMIT $11),
      untouched_window AS MATERIALIZED (
          SELECT i.subject_id, COALESCE(starts_with(i.last_error, $10), false) AS has_partial_move FROM runtime_upgrade_items i
          WHERE EXISTS (SELECT 1 FROM campaign_gate) AND NOT EXISTS (SELECT 1 FROM started_canary) AND i.campaign_id = $1 AND i.phase = $3 AND i.subject_id > $12 ORDER BY i.subject_id LIMIT $11),

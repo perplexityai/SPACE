@@ -11,6 +11,7 @@
 //! Kept in dedicated submodules so rolling-phase hot-path statements remain
 //! syntactically whole and directly inspectable by `crate::plan_tests`.
 
+use super::receipts::{RUN_STARTED, UNSTARTED_PREFIX};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -43,6 +44,15 @@ pub(super) type NodeCandidates = (
 );
 
 const _: () = assert!(STARTED_HOLD_PREFIX.is_ascii());
+const _: () = assert!(UNSTARTED_PREFIX.is_ascii());
+const _: () = assert!(RUN_STARTED.is_ascii());
+
+fn valid_started(b: u8, alias: &str) -> String {
+    let (s0, sp, g0, gp, c0, cr) = (b + 1, b + 2, b + 3, b + 4, b + 7, b + 8);
+    format!(
+        "{alias}.started = TRUE AND CASE          WHEN {alias}.last_error IS NULL OR starts_with({alias}.last_error, '{UNSTARTED_PREFIX}') THEN FALSE          WHEN {alias}.attempts > 0 OR {alias}.last_error = '{RUN_STARTED}'            OR starts_with({alias}.last_error, '{STARTED_HOLD_PREFIX}')            OR {alias}.last_error = ${s0} OR starts_with({alias}.last_error, ${sp})            OR {alias}.last_error = ${g0} OR starts_with({alias}.last_error, ${gp})            OR starts_with({alias}.last_error, ${c0}) OR starts_with({alias}.last_error, ${cr}) THEN TRUE          ELSE FALSE END"
+    )
+}
 
 fn detached_receipt(b: u8, err: &str, subj: &str, obs: &str) -> String {
     const HOLD_REST: usize = STARTED_HOLD_PREFIX.len() + 1;
@@ -175,6 +185,8 @@ pub(crate) static NODE_BOUND_ROLLING_AFTER: LazyLock<String> = LazyLock::new(|| 
 static NODE_BOUND_SELECTED: LazyLock<String> = LazyLock::new(|| {
     let evidence = pplx_space_node_status_store::environment_evidence("nss");
     let det = detached_receipt(9, "i.last_error", "i.subject_id", "o");
+    let vs_i = valid_started(9, "i");
+    let vs_st = valid_started(9, "started");
     sql!(format!(
         "WITH in_flight AS (
              SELECT CASE WHEN {det} THEN NULL::uuid ELSE o.node_id END AS node_id, count(*) AS items
@@ -184,7 +196,7 @@ static NODE_BOUND_SELECTED: LazyLock<String> = LazyLock::new(|| {
          pending AS (
              SELECT i.subject_id,
                     CASE WHEN {det} THEN NULL::uuid ELSE o.node_id END AS node_id,
-                    CASE WHEN $8 AND i.started = TRUE THEN 0 ELSE 1 END AS priority
+                    CASE WHEN $8 AND ({vs_i}) THEN 0 ELSE 1 END AS priority
              FROM runtime_upgrade_items i
              LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id
              LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
@@ -192,10 +204,10 @@ static NODE_BOUND_SELECTED: LazyLock<String> = LazyLock::new(|| {
                AND i.campaign_id = $1 AND i.subject_kind = $6 AND i.phase = $2 AND i.subject_id = ANY($7)
                AND ({det} OR o.node_id IS NULL OR (nss.reachable IS TRUE AND {evidence}))
                AND (NOT $8
-                    OR i.started = TRUE
+                    OR ({vs_i})
                     OR NOT EXISTS (
                         SELECT 1 FROM runtime_upgrade_items started
-                        WHERE started.campaign_id = $1 AND started.phase = $2 AND started.started = TRUE))
+                        WHERE started.campaign_id = $1 AND started.phase = $2 AND {vs_st}))
              ORDER BY priority, array_position($7, i.subject_id), i.subject_id LIMIT $3)
          SELECT node_id, items, NULL::uuid AS subject_id, NULL::int4 AS priority FROM in_flight
          UNION ALL SELECT node_id, NULL::bigint, subject_id, priority FROM pending",
@@ -207,6 +219,8 @@ pub(crate) static NODE_BOUND_CANARY_FIRST: LazyLock<String> = LazyLock::new(|| {
     let det_if = detached_receipt(6, "i.last_error", "i.subject_id", "o_row");
     let det_sp = detached_receipt(6, "sp.last_error", "sp.subject_id", "o");
     let det_w = detached_receipt(6, "w.last_error", "w.subject_id", "o");
+    let vs_i = valid_started(6, "i");
+    let vs_sp = valid_started(6, "sp");
     sql!(format!(
         "WITH RECURSIVE in_flight AS (
              SELECT o.node_id, count(*) AS items FROM runtime_upgrade_items i
@@ -219,7 +233,7 @@ pub(crate) static NODE_BOUND_CANARY_FIRST: LazyLock<String> = LazyLock::new(|| {
          started_probe AS MATERIALIZED (
              SELECT i.subject_id FROM runtime_upgrade_items i
              WHERE (SELECT total FROM in_flight_cluster) < $5 AND i.campaign_id = $1 AND i.phase = $2
-               AND i.started = TRUE
+               AND {vs_i}
              ORDER BY i.subject_id LIMIT 1),
          has_started AS MATERIALIZED (SELECT EXISTS (SELECT 1 FROM started_probe) AS yes),
          ready_started AS (
@@ -230,7 +244,7 @@ pub(crate) static NODE_BOUND_CANARY_FIRST: LazyLock<String> = LazyLock::new(|| {
                  WHERE NOT {det_sp} AND o.sandbox_id = sp.subject_id LIMIT 1
              ) obs ON TRUE
              WHERE (SELECT yes FROM has_started)
-               AND sp.campaign_id = $1 AND sp.phase = $2 AND sp.started = TRUE
+               AND sp.campaign_id = $1 AND sp.phase = $2 AND {vs_sp}
                AND (obs.node_id IS NULL OR obs.node_ready)
              ORDER BY sp.subject_id LIMIT $3),
          first_untouched AS MATERIALIZED (
@@ -280,6 +294,8 @@ pub(crate) static NODE_BOUND_CANARY_AFTER: LazyLock<String> = LazyLock::new(|| {
     let det_if = detached_receipt(7, "i.last_error", "i.subject_id", "o_row");
     let det_sw = detached_receipt(7, "sw.last_error", "sw.subject_id", "o");
     let det_uw = detached_receipt(7, "uw.last_error", "uw.subject_id", "o");
+    let vs_i = valid_started(7, "i");
+    let vs_sw = valid_started(7, "sw");
     sql!(format!(
         "WITH in_flight AS (
              SELECT o.node_id, count(*) AS items FROM runtime_upgrade_items i
@@ -292,7 +308,7 @@ pub(crate) static NODE_BOUND_CANARY_AFTER: LazyLock<String> = LazyLock::new(|| {
          started_probe AS MATERIALIZED (
              SELECT i.subject_id FROM runtime_upgrade_items i
              WHERE (SELECT total FROM in_flight_cluster) < $5 AND i.campaign_id = $1 AND i.phase = $2
-               AND i.started = TRUE
+               AND {vs_i}
              ORDER BY i.subject_id LIMIT 1),
          has_started AS MATERIALIZED (SELECT EXISTS (SELECT 1 FROM started_probe) AS yes),
          ready_started_forward AS MATERIALIZED (
@@ -303,7 +319,7 @@ pub(crate) static NODE_BOUND_CANARY_AFTER: LazyLock<String> = LazyLock::new(|| {
                  WHERE NOT {det_sw} AND o.sandbox_id = sw.subject_id LIMIT 1
              ) obs ON TRUE
              WHERE (SELECT yes FROM has_started)
-               AND sw.campaign_id = $1 AND sw.phase = $2 AND sw.started = TRUE AND sw.subject_id > $6
+               AND sw.campaign_id = $1 AND sw.phase = $2 AND {vs_sw} AND sw.subject_id > $6
                AND (obs.node_id IS NULL OR obs.node_ready)
              ORDER BY sw.subject_id LIMIT $3),
          ready_started_wrap AS (
@@ -315,7 +331,7 @@ pub(crate) static NODE_BOUND_CANARY_AFTER: LazyLock<String> = LazyLock::new(|| {
              ) obs ON TRUE
              WHERE (SELECT yes FROM has_started)
                AND (SELECT count(*)::bigint FROM ready_started_forward) < $3
-               AND sw.campaign_id = $1 AND sw.phase = $2 AND sw.started = TRUE AND sw.subject_id <= $6
+               AND sw.campaign_id = $1 AND sw.phase = $2 AND {vs_sw} AND sw.subject_id <= $6
                AND (obs.node_id IS NULL OR obs.node_ready)
              ORDER BY sw.subject_id
              LIMIT GREATEST($3 - (SELECT count(*)::bigint FROM ready_started_forward), 0)),
