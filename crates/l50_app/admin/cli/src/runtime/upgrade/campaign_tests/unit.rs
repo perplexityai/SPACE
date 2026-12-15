@@ -5,10 +5,16 @@ use pplx_space_execution_catalog::catalog::initial_environment_reference;
 use super::{
     super::{
         Paged as _, UpgradePolicy, UpgradePopulation, UpgradeState,
-        campaign::report::{
-            CampaignRunReport, CampaignSummaryEntry, WireCampaign, WireCampaignPage,
-            collect_campaign_warnings, held_reason, passed_canary_gate, past_canary_reason,
-            render_campaign_report, timeout_reason,
+        campaign::{
+            plan::{
+                attached_preview_refusal, paused_reason, scan_campaigns_for_target,
+                stored_limits_reason, terminal_successor_block, validate_adopted_campaigns,
+            },
+            report::{
+                CampaignRunReport, CampaignSummaryEntry, WireCampaign, WireCampaignPage,
+                collect_campaign_warnings, held_reason, passed_canary_gate, past_canary_reason,
+                render_campaign_report, timeout_reason,
+            },
         },
         rollback::report::CampaignPhase,
         state::ClusterIdentity,
@@ -16,7 +22,10 @@ use super::{
     },
     *,
 };
-use crate::{admin_client::WarmPoolConfigResponse, runtime::campaign::ItemCounts};
+use crate::{
+    admin_client::{CliError, WarmPoolConfigResponse},
+    runtime::campaign::ItemCounts,
+};
 
 fn de<T: serde::de::DeserializeOwned>(value: Value) -> T {
     serde_json::from_value(value).unwrap()
@@ -213,4 +222,219 @@ async fn source_ranking_baseline_twin_discovery_and_campaign_report_invariants()
     assert!(
         rendered.contains("DRY RUN") && rendered.contains("(dry-run)") && rendered.contains("0/5")
     );
+}
+
+type Counts = (u64, u64, u64, u64);
+
+pub(super) fn camp_json(
+    id: &str,
+    kind: &str,
+    (from, to): (&str, &str),
+    (phase, generation): (&str, u64),
+    counts: Counts,
+) -> Value {
+    json!({
+        "id": id,
+        "kind": kind,
+        "from_environment_ref": from,
+        "to_environment_ref": to,
+        "phase": phase,
+        "generation": generation,
+        "max_in_flight_per_cluster": 10,
+        "failure_budget": 5,
+        "updated_by_user_id": null,
+        "items": {
+            "pending": counts.0,
+            "in_flight": counts.1,
+            "done": counts.2,
+            "failed": counts.3,
+            "skipped": 0,
+        },
+    })
+}
+
+pub(super) fn tmpl_camp(
+    id: &str,
+    edge: (&str, &str),
+    phase: &str,
+    generation: u64,
+    counts: Counts,
+) -> Value {
+    camp_json(id, "templates", edge, (phase, generation), counts)
+}
+
+#[test]
+fn campaign_planning_adoption_and_preview_refusal_invariants() {
+    let [e0, e1, e2] = [E0, E1, E2].map(|raw| raw.parse().unwrap());
+    let clean: WireCampaign = de(tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 2, 0)));
+    let zero_done: WireCampaign = de(tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 0, 0)));
+    let partial: WireCampaign = de(tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 1, 1)));
+    let aborted: WireCampaign = de(tmpl_camp(CAMP_1, (E0, E1), "aborted", 1, (0, 0, 1, 0)));
+    let mut skipped_raw = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 0, 0));
+    skipped_raw["items"]["skipped"] = json!(1);
+    let skipped_only: WireCampaign = de(skipped_raw);
+
+    assert_eq!(terminal_successor_block(e0, e1, &clean, false), None);
+    assert_eq!(terminal_successor_block(e0, e1, &zero_done, false), None);
+    assert!(
+        terminal_successor_block(e0, e1, &clean, true)
+            .unwrap()
+            .contains("passed the canary gate")
+    );
+    assert_eq!(terminal_successor_block(e0, e1, &zero_done, true), None);
+    for blocked in [&partial, &aborted, &skipped_only] {
+        assert!(
+            terminal_successor_block(e0, e1, blocked, false)
+                .unwrap()
+                .contains("refusing to start successor")
+        );
+    }
+
+    let paused: WireCampaign = de(tmpl_camp(CAMP_1, (E0, E1), "paused", 3, (2, 0, 1, 5)));
+    assert!(paused_reason(&paused).contains("--if-generation 3"));
+    assert!(stored_limits_reason(&paused, 4, 2).contains("--wave-size 4, --failure-budget 2"));
+    assert!(
+        attached_preview_refusal(&paused, (false, 10, 5))
+            .unwrap()
+            .contains("stopped in phase=paused")
+    );
+    let ready_canary: WireCampaign = de(tmpl_camp(P_AUTO, (E0, E1), "canary", 0, (1, 0, 1, 0)));
+    assert_eq!(
+        attached_preview_refusal(&ready_canary, (false, 10, 5)),
+        None
+    );
+    assert_eq!(attached_preview_refusal(&ready_canary, (true, 4, 2)), None);
+    assert!(
+        attached_preview_refusal(&ready_canary, (false, 4, 5))
+            .unwrap()
+            .contains("stored limits")
+    );
+    assert!(
+        attached_preview_refusal(&ready_canary, (false, 10, 2))
+            .unwrap()
+            .contains("stored limits")
+    );
+    let inflight_canary: WireCampaign = de(tmpl_camp(CAMP_1, (E0, E1), "canary", 0, (1, 1, 1, 0)));
+    assert_eq!(
+        attached_preview_refusal(&inflight_canary, (false, 4, 2)),
+        None
+    );
+    let rolling: WireCampaign = de(tmpl_camp(CAMP_1, (E0, E1), "rolling", 1, (1, 1, 1, 0)));
+    assert!(
+        attached_preview_refusal(&rolling, (true, 10, 5))
+            .unwrap()
+            .contains("passed the canary gate")
+    );
+    let mut held_raw = tmpl_camp(CAMP_1, (E0, E1), "canary", 0, (1, 0, 0, 0));
+    held_raw["held"] = json!({ "reason": "target_not_default", "detail": "not default" });
+    let held_canary: WireCampaign = de(held_raw);
+    assert!(
+        attached_preview_refusal(&held_canary, (false, 10, 5))
+            .unwrap()
+            .contains("target_not_default")
+    );
+
+    let aborted_inflight: WireCampaign =
+        de(tmpl_camp(CAMP_1, (E2, E1), "aborted", 1, (0, 1, 0, 0)));
+    assert!(matches!(
+        scan_campaigns_for_target(&[aborted_inflight], &[e0], e1, false),
+        Err(CliError::Argument(msg)) if msg.contains("in flight")
+    ));
+    let out_of_scope_unf: WireCampaign =
+        de(tmpl_camp(CAMP_2, (E2, E1), "rolling", 1, (1, 0, 0, 0)));
+    let (att_oos, term_oos) =
+        scan_campaigns_for_target(std::slice::from_ref(&out_of_scope_unf), &[e0], e1, false)
+            .unwrap();
+    assert!(att_oos.is_empty() && term_oos.is_empty());
+    assert!(matches!(
+        scan_campaigns_for_target(&[out_of_scope_unf], &[e0], e1, true),
+        Err(CliError::Argument(msg)) if msg.contains("still has unfinished")
+    ));
+    let wrong_target_unf: WireCampaign = de(tmpl_camp(CAMP_2, (E0, E3), "canary", 0, (1, 0, 0, 0)));
+    assert!(matches!(
+        scan_campaigns_for_target(&[wrong_target_unf], &[e0], e1, true),
+        Err(CliError::Argument(msg)) if msg.contains("already has unfinished")
+    ));
+    let second_unf: WireCampaign = de(tmpl_camp(CAMP_2, (E0, E1), "rolling", 1, (1, 0, 0, 0)));
+    let newer_done: WireCampaign = de(tmpl_camp(CAMP_2, (E0, E1), "completed", 1, (0, 0, 0, 0)));
+    let (attached, terminal) = scan_campaigns_for_target(
+        &[
+            aborted.clone(),
+            ready_canary.clone(),
+            second_unf,
+            newer_done.clone(),
+        ],
+        &[e0],
+        e1,
+        true,
+    )
+    .unwrap();
+    assert_eq!(attached[&e0].id, ready_canary.id);
+    assert_eq!(terminal[&e0].id, newer_done.id);
+
+    let cluster = ClusterIdentity {
+        id: uuid(CLUSTER_ID),
+        name: "alpha".into(),
+    };
+    let mut state = UpgradeState::new(&cluster);
+    state
+        .bind_target(std::path::Path::new("upgrade-state.json"), true, e1)
+        .unwrap();
+    let (empty_srcs, empty_camps) =
+        validate_adopted_campaigns(&[], &[], &[], &state, &cluster, e1).unwrap();
+    assert!(empty_srcs.is_empty() && empty_camps.is_empty());
+    assert!(matches!(
+        validate_adopted_campaigns(&[clean.id], &[], std::slice::from_ref(&clean), &state, &cluster, e1),
+        Err(CliError::Argument(msg)) if msg.contains("requires a saved rollback baseline")
+    ));
+    state.campaign.record_sources([e0, e2]);
+    state.campaign.record_baseline(PreCampaignBaseline {
+        exclusively_on_sources: true,
+        non_target_releases: Some(1),
+        release_ids: vec![uuid(R_SRC)],
+        pool_ids: Vec::new(),
+        build_keys: Vec::new(),
+    });
+    let wrong_target_done: WireCampaign =
+        de(tmpl_camp(R_TAG, (E0, E3), "completed", 1, (0, 0, 0, 0)));
+    let out_base_done: WireCampaign = de(tmpl_camp(R_POST, (E3, E1), "completed", 1, (0, 0, 0, 0)));
+    let camps = vec![
+        clean.clone(),
+        newer_done.clone(),
+        wrong_target_done.clone(),
+        out_base_done.clone(),
+    ];
+    for (bad_id, expected) in [
+        (uuid(P_SRC), "not found"),
+        (wrong_target_done.id, "targets"),
+        (out_base_done.id, "not in the saved rollback baseline"),
+    ] {
+        assert!(matches!(
+            validate_adopted_campaigns(&[bad_id], &[], &camps, &state, &cluster, e1),
+            Err(CliError::Argument(msg)) if msg.contains(expected)
+        ));
+    }
+    let mut with_unf = camps.clone();
+    with_unf.push(ready_canary.clone());
+    assert!(matches!(
+        validate_adopted_campaigns(&[ready_canary.id], &[], &with_unf, &state, &cluster, e1),
+        Err(CliError::Argument(msg)) if msg.contains("still in phase=")
+    ));
+    assert!(matches!(
+        validate_adopted_campaigns(&[clean.id], &[], &with_unf, &state, &cluster, e1),
+        Err(CliError::Argument(msg)) if msg.contains("also has unfinished")
+    ));
+    assert!(matches!(
+        validate_adopted_campaigns(&[clean.id], &[e0, e2], &camps, &state, &cluster, e1),
+        Err(CliError::Argument(msg)) if msg.contains("recovery-only")
+    ));
+    let (srcs_imp, camps_imp) =
+        validate_adopted_campaigns(&[clean.id], &[], &camps, &state, &cluster, e1).unwrap();
+    assert_eq!(srcs_imp, vec![e0]);
+    assert_eq!(camps_imp.len(), 1);
+    assert_eq!(camps_imp[0].id, clean.id);
+    let (srcs_exp, camps_exp) =
+        validate_adopted_campaigns(&[clean.id], &[e0], &camps, &state, &cluster, e1).unwrap();
+    assert_eq!(srcs_exp, vec![e0]);
+    assert_eq!(camps_exp[0].id, clean.id);
 }
