@@ -1436,9 +1436,11 @@ impl SandboxManagerService {
         hold: CaptureHold,
         recheck_owner: impl Fn() -> Result<(), Status>,
     ) -> Result<bool, Status> {
-        // Bound the whole wait, not each RPC. Dropping the handoff leaves
-        // the pin in place: failure replay is idempotent and the worker owns
-        // a durable job before a new registration or transfer can start.
+        // Bound the whole wait, not each RPC. The worker owns a durable job
+        // before the actual upload handoff calls Begin or stages transfers.
+        // An older server may register the prior attempt on a verdict-only
+        // probe. In that case, probe_prepared_begin tries to mark it failed;
+        // the stuck-attempt reaper is the backstop.
         tokio::time::timeout(
             SUSPEND_BACKUP_HANDOFF_TIMEOUT,
             self.resolve_retained_capture_inner(row, hold, recheck_owner),
