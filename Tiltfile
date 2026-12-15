@@ -869,7 +869,7 @@ k8s_resource(
     "space-db-migrate",
     labels = ["data"],
     resource_deps = ["space-postgres", "label-kind-infra"] + (
-        ["preload-prebuilt-images"] if PRELOAD_PREBUILT_IMAGES else []
+        ["preload-space-api-image"] if "space-api" in PRELOAD_PREBUILT_IMAGES else []
     ),
 )
 # The dedicated admin API, its own process (--surface admin).
@@ -975,7 +975,9 @@ deploy_yaml(helm_release("space", "infra/space/kind/charts/space-data-plane-loca
 k8s_resource(
     "space-data-plane",
     labels = ["control-plane"],
-    resource_deps = ["space-api", "space-internal-api", "label-kind-infra"],
+    resource_deps = ["space-api", "space-internal-api", "label-kind-infra"] + (
+        ["preload-space-data-plane-image"] if "space-data-plane" in PRELOAD_PREBUILT_IMAGES else []
+    ),
 )
 
 # The cluster-controller materializes per-sandbox pods under the
@@ -988,7 +990,9 @@ deploy_yaml(helm_release("space", "infra/space/kind/charts/space-cluster-control
 k8s_resource(
     "space-cluster-controller",
     labels = ["control-plane"],
-    resource_deps = ["space-api", "label-kind-infra"],
+    resource_deps = ["space-api", "label-kind-infra"] + (
+        ["preload-space-cluster-controller-image"] if "space-cluster-controller" in PRELOAD_PREBUILT_IMAGES else []
+    ),
 )
 # Kind-only fake EC2 endpoint: the cluster-controller reconcile-queue GC's
 # DescribeInstances, answered from the cluster's Nodes. Its leaf comes from
@@ -1149,7 +1153,7 @@ k8s_resource(
     "space-seed-publish",
     labels = ["bootstrap"],
     resource_deps = (
-        ["seed-artifacts", "preload-seed-publish-image", "space-internal-api", "space-object-store-bucket-init"]
+        ["seed-artifacts", "preload-space-seed-publish-image", "space-internal-api", "space-object-store-bucket-init"]
         if SEED_PUBLISH_PREBUILT else
         ["space-internal-api", "space-object-store-bucket-init"]
     ),
@@ -1178,42 +1182,39 @@ IMAGE_REF_DIR = "{}/image-refs/{}".format(
 # Preload prebuilt Bazel image tarballs onto their target Kind nodes as soon as
 # node labels are ready instead of waiting behind pod readiness gates
 # (space-postgres -> space-db-migrate -> space-api -> space-cluster-controller /
-# space-data-plane, and space-internal-api -> space-seed-publish). Each
-# custom_build still runs kind-load-image.py, which sees the exact :tilt-<hash>
-# config digest already present on every target node and finishes as a fast
-# no-op. Adding these preload resources to space-db-migrate and
-# space-seed-publish resource_deps prevents concurrent ctr imports of the same
-# image.
-if PRELOAD_PREBUILT_IMAGES:
-    preload_steps = []
-    for preload_name in PRELOAD_PREBUILT_IMAGES:
-        preload_steps.append(
-            "SPACE_KIND_IMAGE_PLACEMENT='{}' python3 infra/space/kind/scripts/kind-load-image.py "
-            "--cluster {} --image {} --tarball-manifest \"$SPACE_KIND_PREBUILT_TARBALLS_MANIFEST\" "
-            "--ref-file '{}/{}.preload' & pids=\"$pids $!\"".format(
-                str(encode_json(POD_PLACEMENT.get(preload_name, []))).replace("'", "'\"'\"'"),
-                KIND_CLUSTER,
-                preload_name,
-                IMAGE_REF_DIR,
-                preload_name,
-            )
-        )
+# space-data-plane, and space-internal-api -> space-seed-publish). Each preload
+# validates provenance via prebuilt_import_cmd before invoking
+# kind-load-image.py, and each image gets its own local_resource wired only to
+# its consuming workload so an unrelated preload failure stays isolated and no
+# two resources run concurrent ctr imports of the same image.
+for preload_name in PRELOAD_PREBUILT_IMAGES:
     local_resource(
-        "preload-prebuilt-images",
-        cmd = "pids=''; " + "; ".join(preload_steps) + "; rc=0; for p in $pids; do wait \"$p\" || rc=1; done; exit \"$rc\"",
+        "preload-{}-image".format(preload_name),
+        cmd = " && ".join([
+            prebuilt_import_cmd(preload_name, rust_build = RUST_BUILD),
+            (
+                "python3 infra/space/kind/scripts/kind-load-image.py --cluster {} --image {} " +
+                '--tarball-manifest "$SPACE_KIND_PREBUILT_TARBALLS_MANIFEST" ' +
+                "--ref-file '{}/{}.preload'"
+            ).format(KIND_CLUSTER, preload_name, IMAGE_REF_DIR, preload_name),
+        ]),
         allow_parallel = True,
         resource_deps = ["label-kind-workers", "label-kind-infra"],
+        env = {"SPACE_KIND_IMAGE_PLACEMENT": str(encode_json(POD_PLACEMENT.get(preload_name, [])))},
         labels = ["build"],
     )
 
 if SEED_PUBLISH_PREBUILT:
     local_resource(
-        "preload-seed-publish-image",
-        cmd = (
-            "python3 infra/space/kind/scripts/kind-load-image.py --cluster {} --image space-seed-publish "
-            "--tarball-manifest \"$SPACE_KIND_PREBUILT_TARBALLS_MANIFEST\" "
-            "--ref-file '{}/space-seed-publish.preload' --tag-salt-file '{}'"
-        ).format(KIND_CLUSTER, IMAGE_REF_DIR, SEED_STAGE_GENERATION_FILE),
+        "preload-space-seed-publish-image",
+        cmd = " && ".join([
+            prebuilt_import_cmd("space-seed-publish"),
+            (
+                "python3 infra/space/kind/scripts/kind-load-image.py --cluster {} --image space-seed-publish " +
+                '--tarball-manifest "$SPACE_KIND_PREBUILT_TARBALLS_MANIFEST" ' +
+                "--ref-file '{}/space-seed-publish.preload' --tag-salt-file '{}'"
+            ).format(KIND_CLUSTER, IMAGE_REF_DIR, SEED_STAGE_GENERATION_FILE),
+        ]),
         allow_parallel = True,
         resource_deps = ["seed-artifacts", "label-kind-infra"],
         env = {"SPACE_KIND_IMAGE_PLACEMENT": str(encode_json(POD_PLACEMENT.get("space-seed-publish", [])))},

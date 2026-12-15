@@ -48,9 +48,17 @@ fi
 
 # Pre-pull observability images in parallel with cluster creation so
 # install-observability.sh finds them already present locally once the nodes
-# are up. Use the caller's mirror setting, not --prepare-mirror.
+# are up. Use the caller's mirror setting, not --prepare-mirror. Run in its own
+# process group so early exit terminates and reaps all child pull workers too.
 obs_pull_pid=""
-trap '[[ -z "${obs_pull_pid:-}" ]] || kill "$obs_pull_pid" 2>/dev/null || true' EXIT
+cleanup_obs_pull() {
+  if [[ -n "${obs_pull_pid:-}" ]]; then
+    kill -- -"$obs_pull_pid" 2>/dev/null || kill "$obs_pull_pid" 2>/dev/null || true
+    wait "$obs_pull_pid" 2>/dev/null || true
+    obs_pull_pid=""
+  fi
+}
+trap cleanup_obs_pull EXIT
 (
   if [[ -n "$caller_mirror_set" ]]; then
     export SPACE_CI_IMAGE_MIRROR="$caller_mirror"
@@ -58,7 +66,8 @@ trap '[[ -z "${obs_pull_pid:-}" ]] || kill "$obs_pull_pid" 2>/dev/null || true' 
     unset SPACE_CI_IMAGE_MIRROR
   fi
   cd "$REPO_ROOT"
-  SPACE_KIND_CLUSTER="$KIND_CLUSTER" bash "$REPO_ROOT/infra/space/kind/scripts/install-observability.sh" --pull-only
+  export SPACE_KIND_CLUSTER="$KIND_CLUSTER"
+  exec setsid bash "$REPO_ROOT/infra/space/kind/scripts/install-observability.sh" --pull-only
 ) &
 obs_pull_pid=$!
 
