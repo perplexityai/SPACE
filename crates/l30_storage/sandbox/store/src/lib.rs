@@ -820,31 +820,17 @@ pub struct SandboxActivationObservation {
     /// The sandbox's stored lifecycle policy, read with the lifecycle.
     #[sqlx(json)]
     pub auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy,
-    /// A restore holds the sandbox's restore lease, unexpired by the
-    /// database clock.
-    pub restore_owner_active: bool,
     /// The sandbox's active Kubernetes execution carries an activation
     /// attempt whose lease has not expired by the database clock.
     pub activation_attempt_active: bool,
-    /// The sandbox has an active Kubernetes execution, whatever its
-    /// activation attempt.
-    pub execution_active: bool,
-    /// The node drain has marked the sandbox for an evacuation restore,
-    /// which its cohort reconciler resumes.
-    pub evacuation_restore_pending: bool,
-    /// Whole seconds since the lifecycle or the placement last changed,
-    /// whichever is later, by the database clock.
-    pub settled_secs: i64,
 }
 
 /// Observe the org's sandbox's lifecycle, policy and pending activation, the
-/// sandbox also named by its operation `target_id`, with the signs of life of
-/// whatever would bring it up: its restore lease, its active execution and
-/// that execution's activation attempt, its evacuation restore marker, and
-/// how long its lifecycle and placement have stood still. One statement, so an activation that finishes
-/// meanwhile is seen with the lifecycle it left behind, never as an old
-/// lifecycle with no activation coming. `None` when the org has no such
-/// sandbox. Observation only: it never claims the work.
+/// sandbox also named by its operation `target_id`, and whether its active
+/// execution holds an activation attempt. One statement, so an activation
+/// that finishes meanwhile is seen with the lifecycle it left behind, never
+/// as an old lifecycle with no activation coming. `None` when the org has no
+/// such sandbox. Observation only: it never claims the work.
 pub async fn activation_observation(
     executor: impl Executor<'_>,
     org_id: OrgId,
@@ -863,24 +849,13 @@ pub async fn activation_observation(
                        AND kind IN ('start_sandbox', 'resume_sandbox', 'restore_sandbox', 'wake_sandbox')
                        AND state IN ('queued', 'running')
                 ) AS activation_pending,
-                COALESCE(s.restore_lease_expires_at > NOW(), false) AS restore_owner_active,
                 EXISTS (
                     SELECT 1
                       FROM sandbox_k8s_executions e
                      WHERE e.sandbox_id = s.id
                        AND e.active
                        AND e.activation_attempt_expires_at > NOW()
-                ) AS activation_attempt_active,
-                EXISTS (
-                    SELECT 1
-                      FROM sandbox_k8s_executions e
-                     WHERE e.sandbox_id = s.id
-                       AND e.active
-                ) AS execution_active,
-                s.evacuation_restore_target IS NOT NULL AS evacuation_restore_pending,
-                FLOOR(EXTRACT(EPOCH FROM (
-                    NOW() - GREATEST(s.lifecycle_changed_at, s.placement_changed_at)
-                )))::BIGINT AS settled_secs
+                ) AS activation_attempt_active
            FROM sandboxes s
           WHERE s.id = $1
             AND s.org_id = $2"

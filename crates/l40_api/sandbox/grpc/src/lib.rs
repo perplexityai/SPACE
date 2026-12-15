@@ -14,7 +14,7 @@ mod trace;
 
 pub use session_route::{
     SessionRouteAtRest, SessionRouteNotReady, SessionRouteNotReadyReason,
-    mark_session_route_at_rest, mark_session_route_not_ready, session_route_at_rest,
-    session_route_not_ready,
+    mark_session_route_at_rest, mark_session_route_not_ready, mark_session_route_unrestorable,
+    session_route_at_rest, session_route_not_ready,
 };
 pub use trace::{SandboxTraceContext, record_sandbox_id};

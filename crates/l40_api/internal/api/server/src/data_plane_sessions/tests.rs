@@ -460,62 +460,6 @@ async fn a_route_is_at_rest_only_when_nothing_is_about_to_place_the_sandbox()
             "{lifecycle:?} with a queued {kind}"
         );
     }
-    // Work the dispatcher still owns keeps the route waiting however long
-    // it and the sandbox have stood still: a wake queued behind its
-    // organization's lifecycle limits is claimed or expired by the
-    // dispatcher, and a running one whose claim stopped renewing is
-    // reclaimed by it.
-    for state in ["queued", "running"] {
-        let sandbox_id = SandboxId::new();
-        crate::tests::insert_data_plane_active_sandbox(pool, sandbox_id, node_id).await?;
-        let wake = rest_sandbox(pool, sandbox_id, Suspended, Some(("wake_sandbox", state)))
-            .await?
-            .ok_or("the rested sandbox has its wake")?;
-        pplx_space_sandbox_test_fixtures::aged::lifecycle_and_placement_changed_ago(
-            pool,
-            sandbox_id,
-            Duration::from_secs(3600),
-        )
-        .await?;
-        sqlx::query(pplx_space_sql_locator::sql!(
-            "UPDATE public_operations
-                SET requested_at = NOW() - INTERVAL '1 hour',
-                    updated_at = NOW() - INTERVAL '1 hour',
-                    claimed_at = CASE WHEN claimed_at IS NOT NULL THEN NOW() - INTERVAL '1 hour' END
-              WHERE operation_id = $1"
-        ))
-        .bind(wake.as_uuid())
-        .execute(pool)
-        .await?;
-        assert_eq!(
-            route_wait(&Db::from(pool.clone()), org_id, sandbox_id).await,
-            RouteWait::Coming,
-            "with a {state} wake untouched for an hour"
-        );
-    }
-    // A creating sandbox with no node is left to the create making it,
-    // however long it has stood still.
-    let sandbox_id = SandboxId::new();
-    crate::tests::insert_data_plane_active_sandbox(pool, sandbox_id, node_id).await?;
-    sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'creating', active_node_id = NULL, target_node_id = NULL
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
-    pplx_space_sandbox_test_fixtures::aged::lifecycle_and_placement_changed_ago(
-        pool,
-        sandbox_id,
-        Duration::from_secs(3600),
-    )
-    .await?;
-    assert_eq!(
-        route_wait(&Db::from(pool.clone()), org_id, sandbox_id).await,
-        RouteWait::Coming,
-        "a creating sandbox with no node"
-    );
     // An operation that leaves it at rest gives it no node.
     let sandbox_id = rested(Stopped, Some(("stop_sandbox", "queued"))).await?;
     assert_eq!(
@@ -534,71 +478,29 @@ enum StuckRestore {
     /// Its restore still holds the lease, but it has no source to restore
     /// from and its placement has not moved for an hour.
     NoSourceUnderLiveLease,
-    /// It has a past execution's node to restore from but no active
-    /// execution, its restore's lease lapsed an hour ago and nothing has
-    /// moved for ten minutes.
-    LeaseLapsedAndSettled,
-    /// As [`Self::LeaseLapsedAndSettled`], but the node drain marked it
-    /// for an evacuation restore its cohort reconciler can resume.
-    EvacuationMarkedLeaseLapsedAndSettled,
-    /// As [`Self::LeaseLapsedAndSettled`], but its execution is still
-    /// active, so the lifecycle sweeper may probe it and converge the
-    /// restore.
-    LiveExecutionLeaseLapsedAndSettled,
-    /// It has an execution to restore and its restore holds the lease,
-    /// however long ago the lifecycle and placement moved.
-    LiveLeaseSettled,
     /// As [`Self::NoSourceUnderLiveLease`], but a restore is queued for it,
     /// which the dispatcher still owns.
     NoSourceWithQueuedRestore,
-    /// As [`Self::LeaseLapsedAndSettled`], but its policy wakes it on
-    /// access, so the activation owner may re-drive the restore.
-    LeaseLapsedAndSettledWakesOnAccess,
+    /// It has an execution to restore, but its restore's lease lapsed an
+    /// hour ago and nothing has moved for ten minutes.
+    LeaseLapsedAndSettled,
 }
 
 impl StuckRestore {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 4] = [
         Self::Fresh,
         Self::NoSourceUnderLiveLease,
-        Self::LeaseLapsedAndSettled,
-        Self::LiveLeaseSettled,
-        Self::LeaseLapsedAndSettledWakesOnAccess,
         Self::NoSourceWithQueuedRestore,
-        Self::LiveExecutionLeaseLapsedAndSettled,
-        Self::EvacuationMarkedLeaseLapsedAndSettled,
+        Self::LeaseLapsedAndSettled,
     ];
 
     fn expected(self) -> RouteWait {
         match self {
-            Self::Fresh
-            | Self::LiveLeaseSettled
-            | Self::NoSourceWithQueuedRestore
-            | Self::LiveExecutionLeaseLapsedAndSettled
-            | Self::EvacuationMarkedLeaseLapsedAndSettled => RouteWait::Coming,
-            Self::NoSourceUnderLiveLease => {
-                RouteWait::Stalled(SandboxLifecycle::Restoring, RouteStall::Unrestorable)
-            }
-            Self::LeaseLapsedAndSettled => {
-                RouteWait::Stalled(SandboxLifecycle::Restoring, RouteStall::Lifecycle)
-            }
-            Self::LeaseLapsedAndSettledWakesOnAccess => {
-                RouteWait::Stalled(SandboxLifecycle::Restoring, RouteStall::UnownedRestore)
+            Self::NoSourceUnderLiveLease => RouteWait::Unrestorable,
+            Self::Fresh | Self::NoSourceWithQueuedRestore | Self::LeaseLapsedAndSettled => {
+                RouteWait::Coming
             }
         }
-    }
-
-    /// The full resolver hands the restore to the activation owner, and its
-    /// refusal stays a retryable restoring one.
-    fn waits_on_owner(self) -> bool {
-        matches!(
-            self,
-            Self::Fresh
-                | Self::LiveLeaseSettled
-                | Self::LeaseLapsedAndSettledWakesOnAccess
-                | Self::NoSourceWithQueuedRestore
-                | Self::LiveExecutionLeaseLapsedAndSettled
-                | Self::EvacuationMarkedLeaseLapsedAndSettled
-        )
     }
 
     /// Rest a new sandbox on `node_id` as `restoring` with no node, in this
@@ -613,73 +515,35 @@ impl StuckRestore {
         let sandbox_id = SandboxId::new();
         crate::tests::insert_data_plane_active_sandbox(pool, sandbox_id, node_id).await?;
         crate::tests::insert_data_plane_session(pool, session_id, sandbox_id).await?;
-        if matches!(
-            self,
-            Self::LeaseLapsedAndSettled
-                | Self::LiveLeaseSettled
-                | Self::LeaseLapsedAndSettledWakesOnAccess
-                | Self::LiveExecutionLeaseLapsedAndSettled
-                | Self::EvacuationMarkedLeaseLapsedAndSettled
-        ) {
+        if matches!(self, Self::LeaseLapsedAndSettled) {
             crate::tests::insert_active_execution(pool, sandbox_id, "10.80.0.49", 1).await?;
-        }
-        if matches!(self, Self::LeaseLapsedAndSettledWakesOnAccess) {
-            let mut policy = pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled();
-            policy.wake.on = vec![pplx_space_auto_lifecycle::AutoLifecycleWakeSource::Access];
-            sandbox_store::set_auto_lifecycle_policy(pool, sandbox_id, &policy)
-                .await?
-                .then_some(())
-                .ok_or("the sandbox takes its policy")?;
         }
         let operation = matches!(self, Self::NoSourceWithQueuedRestore)
             .then_some(("restore_sandbox", "queued"));
         rest_sandbox(pool, sandbox_id, SandboxLifecycle::Restoring, operation).await?;
-        if matches!(
-            self,
-            Self::LeaseLapsedAndSettled
-                | Self::LeaseLapsedAndSettledWakesOnAccess
-                | Self::EvacuationMarkedLeaseLapsedAndSettled
-        ) {
-            use sandbox_store::k8s_executions::{materialize, pod_less_giveup};
-            materialize::record_node_name(pool, sandbox_id, "synthetic-node-a").await?;
-            let mut tx = pool.begin().await?;
-            pod_less_giveup::retire_active_executions(&mut *tx, sandbox_id).await?;
-            tx.commit().await?;
-        }
-        if matches!(self, Self::EvacuationMarkedLeaseLapsedAndSettled) {
-            // Stands in for an evacuation restore claim the node drain made
-            // and was interrupted before it created an execution.
-            sqlx::query(pplx_space_sql_locator::sql!(
-                "UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .execute(pool)
-            .await?;
-        }
-        let ten_minutes = Duration::from_secs(600);
         match self {
             Self::Fresh => {}
             Self::NoSourceUnderLiveLease | Self::NoSourceWithQueuedRestore => {
                 aged::placement_changed_ago(pool, sandbox_id, Duration::from_secs(3600)).await?;
             }
-            Self::LeaseLapsedAndSettled
-            | Self::LeaseLapsedAndSettledWakesOnAccess
-            | Self::LiveExecutionLeaseLapsedAndSettled
-            | Self::EvacuationMarkedLeaseLapsedAndSettled => {
-                aged::settled_with_lease_lapsed_an_hour_ago(pool, sandbox_id, ten_minutes).await?;
-            }
-            Self::LiveLeaseSettled => {
-                aged::lifecycle_and_placement_changed_ago(pool, sandbox_id, ten_minutes).await?;
+            Self::LeaseLapsedAndSettled => {
+                aged::settled_with_lease_lapsed_an_hour_ago(
+                    pool,
+                    sandbox_id,
+                    Duration::from_secs(600),
+                )
+                .await?;
             }
         }
         Ok(sandbox_id)
     }
 }
 
-/// A `restoring` sandbox with no node waits for its restore only while the
-/// restore can still place it: one with no source to restore from, or whose
-/// restore stopped holding its lease long ago with nothing moving since, is
-/// answered as at rest at once, and its restore is not waited on.
+/// A `restoring` sandbox with no node waits for its restore unless no
+/// restore can ever succeed for it: one with no source to restore from and
+/// nothing queued to settle it is answered as at rest at once, without a
+/// wake to offer, and its restore is not waited on. One that has merely
+/// stood still is still waited on; the sweeper owns giving it up.
 #[tokio::test(flavor = "current_thread")]
 async fn a_restoring_route_stops_waiting_once_nothing_will_restore_it()
 -> pplx_space_test_env::TestResult {
@@ -718,7 +582,7 @@ async fn a_restoring_route_stops_waiting_once_nothing_will_restore_it()
         .await
         .expect_err("a restoring sandbox must not be routed to");
         let prepared = owner.0.load(std::sync::atomic::Ordering::SeqCst);
-        if case.waits_on_owner() {
+        if case.expected() == RouteWait::Coming {
             assert_eq!(error.code(), Code::Unavailable, "{case:?}: {error:?}");
             assert_eq!(
                 pplx_space_sandbox_grpc::session_route_not_ready(&error),
@@ -738,10 +602,14 @@ async fn a_restoring_route_stops_waiting_once_nothing_will_restore_it()
                 Some(pplx_space_sandbox_grpc::SessionRouteAtRest {
                     sandbox_id: Some(sandbox_id),
                     state: Some(SandboxLifecycle::Restoring),
+                    unrestorable: true,
                 }),
                 "{case:?}: {error:?}"
             );
-            assert_eq!(prepared, 0, "{case:?}: a stalled restore is not waited on");
+            assert_eq!(
+                prepared, 0,
+                "{case:?}: an unrestorable restore is not waited on"
+            );
         }
     }
     Ok(())
@@ -791,50 +659,6 @@ async fn judged_while_held<T>(
     });
     released?;
     Ok(judged)
-}
-
-/// A restore that takes the lease while the route is being judged is waited
-/// on: ownership is read after the restore sources, so a lease taken between
-/// the two reads is seen rather than judged by the stale "nobody owns it".
-#[tokio::test(flavor = "current_thread")]
-async fn a_restore_that_takes_its_lease_mid_judgement_keeps_the_route_waiting()
--> pplx_space_test_env::TestResult {
-    // One connection holds the table, one judges, one watches the judgement
-    // wait, one changes the row.
-    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(4).await?
-    else {
-        return Ok(());
-    };
-    let pool = &db.pool;
-    let node_id = NodeId::new();
-    let org_id = OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
-    crate::tests::insert_data_plane_worker_node(pool, node_id, "10.0.0.50").await?;
-    let session_id = format!("term_{}", uuid::Uuid::now_v7());
-    let sandbox_id = StuckRestore::LeaseLapsedAndSettled
-        .rest(pool, node_id, &session_id)
-        .await?;
-
-    let judged = Db::from(pool.clone());
-    // Only the restore-source read touches the snapshot locations.
-    let wait = judged_while_held(
-        pool,
-        "snapshot_storage_locations",
-        route_wait(&judged, org_id, sandbox_id),
-        async {
-            sqlx::query(pplx_space_sql_locator::sql!(
-                "UPDATE sandboxes
-                    SET restore_lease_expires_at = NOW() + INTERVAL '1 hour'
-                  WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .execute(pool)
-            .await?;
-            Ok(())
-        },
-    )
-    .await?;
-    assert_eq!(wait, RouteWait::Coming);
-    Ok(())
 }
 
 /// A source registered while the route observes ownership is not overruled
@@ -937,6 +761,7 @@ async fn a_restoring_refusal_that_comes_to_rest_mid_judgement_is_answered_at_res
         Some(pplx_space_sandbox_grpc::SessionRouteAtRest {
             sandbox_id: Some(sandbox_id),
             state: Some(SandboxLifecycle::Suspended),
+            unrestorable: false,
         }),
         "{error:?}"
     );
@@ -960,83 +785,6 @@ impl crate::ingress_activation::IngressActivation for NoWakeOwner {
         _: std::time::Duration,
     ) -> Result<bool, Status> {
         Ok(false)
-    }
-}
-
-/// The stall rule alone, on every sign of life the observation carries: any
-/// one of them keeps the route waiting.
-#[test]
-fn any_sign_of_life_keeps_a_route_waiting() {
-    #[derive(Clone, Copy, Debug, Default)]
-    struct Signs {
-        restore_lease: bool,
-        attempt: bool,
-        pending: bool,
-        execution: bool,
-        evacuation: bool,
-    }
-    let stalled = i64::try_from(ROUTE_STALL_AFTER.as_secs()).unwrap();
-    let observation =
-        |signs: Signs, settled: i64| pplx_space_sandbox_store::SandboxActivationObservation {
-            lifecycle: SandboxLifecycle::Starting.as_str().to_string(),
-            activation_pending: signs.pending,
-            auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
-            restore_owner_active: signs.restore_lease,
-            activation_attempt_active: signs.attempt,
-            execution_active: signs.execution,
-            evacuation_restore_pending: signs.evacuation,
-            settled_secs: settled,
-        };
-    let none = Signs::default();
-    for (signs, settled, expected) in [
-        (none, stalled, true),
-        (none, stalled - 1, false),
-        (
-            Signs {
-                restore_lease: true,
-                ..none
-            },
-            stalled,
-            false,
-        ),
-        (
-            Signs {
-                attempt: true,
-                ..none
-            },
-            stalled,
-            false,
-        ),
-        (
-            Signs {
-                pending: true,
-                ..none
-            },
-            stalled,
-            false,
-        ),
-        (
-            Signs {
-                execution: true,
-                ..none
-            },
-            stalled,
-            false,
-        ),
-        (
-            Signs {
-                evacuation: true,
-                ..none
-            },
-            stalled,
-            false,
-        ),
-    ] {
-        assert_eq!(
-            lifecycle_stalled(&observation(signs, settled)),
-            expected,
-            "{signs:?}, settled {settled}s"
-        );
     }
 }
 

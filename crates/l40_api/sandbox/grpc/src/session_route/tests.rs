@@ -13,6 +13,17 @@ fn an_at_rest_session_route_round_trips_its_sandbox_and_state() {
         Some(SessionRouteAtRest {
             sandbox_id: Some(sandbox_id),
             state: Some(SandboxLifecycle::Paused),
+            unrestorable: false,
+        })
+    );
+    let unrestorable =
+        mark_session_route_unrestorable(Status::failed_precondition("no source"), sandbox_id);
+    assert_eq!(
+        session_route_at_rest(&unrestorable),
+        Some(SessionRouteAtRest {
+            sandbox_id: Some(sandbox_id),
+            state: Some(SandboxLifecycle::Restoring),
+            unrestorable: true,
         })
     );
     assert_eq!(

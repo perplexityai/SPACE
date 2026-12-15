@@ -4723,6 +4723,7 @@ async fn an_at_rest_route_answers_as_the_node_refusal_does() {
             RouteResolutionError::SessionAtRest(pplx_space_sandbox_grpc::SessionRouteAtRest {
                 sandbox_id: Some(sandbox_id),
                 state: Some(lifecycle),
+                unrestorable: false,
             });
         let refused = StreamBridgeError::BackendStatus(
             pplx_space_rpc_status_protocol::mark_sandbox_not_running(
@@ -4761,11 +4762,39 @@ async fn an_at_rest_route_answers_as_the_node_refusal_does() {
         assert_eq!(frame["retryable"], false, "{frame}");
     }
 
+    // A restore no source can restore is final, and offers no wake: a wake
+    // would only start another restore with nothing to restore.
+    let unrestorable =
+        RouteResolutionError::SessionAtRest(pplx_space_sandbox_grpc::SessionRouteAtRest {
+            sandbox_id: Some(sandbox_id),
+            state: Some(pplx_space_sandbox_model::SandboxLifecycle::Restoring),
+            unrestorable: true,
+        });
+    let (status, retry_after, answer) = body(route_resolution_http_error(unrestorable)).await;
+    assert_eq!(
+        (status, retry_after),
+        (StatusCode::CONFLICT, None),
+        "{answer}"
+    );
+    assert_eq!(
+        answer,
+        serde_json::json!({"error": {
+            "code": "conflict",
+            "message": "sandbox is restoring, and no restore source can restore it",
+            "retryable": false,
+            "details": [
+                {"key": "reason", "value": "sandbox_not_running"},
+                {"key": "state", "value": "restoring"},
+            ],
+        }})
+    );
+
     // A mark that lost its sandbox or state is still final, with no details.
     let unnamed =
         RouteResolutionError::SessionAtRest(pplx_space_sandbox_grpc::SessionRouteAtRest {
             sandbox_id: None,
             state: None,
+            unrestorable: false,
         });
     let (status, _, answer) = body(route_resolution_http_error(unnamed)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{answer}");
@@ -4820,6 +4849,7 @@ async fn an_attach_waits_for_a_route_within_its_deadline() {
         RouteResolutionError::SessionAtRest(pplx_space_sandbox_grpc::SessionRouteAtRest {
             sandbox_id: None,
             state: None,
+            unrestorable: false,
         });
     let waited: Result<(), _> =
         retry_not_ready_until(tokio::time::Instant::now() + Duration::from_secs(5), || {
@@ -5091,6 +5121,7 @@ fn a_route_refusal_marked_at_rest_is_not_a_route_that_is_coming() {
         RouteResolutionError::SessionAtRest(pplx_space_sandbox_grpc::SessionRouteAtRest {
             sandbox_id: Some(sandbox_id),
             state: Some(suspended),
+            unrestorable: false,
         })
     );
     let other = pplx_space_sandbox_grpc::mark_session_route_at_rest(

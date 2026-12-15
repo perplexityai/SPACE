@@ -8,6 +8,7 @@ use tonic::{Code, Status};
 const SESSION_ROUTE_AT_REST: &str = "session_route_at_rest";
 const SANDBOX_ID_METADATA: &str = "space-sandbox-id";
 const SESSION_ROUTE_NOT_READY_REASON_METADATA: &str = "space-session-route-not-ready-reason";
+const SESSION_ROUTE_UNRESTORABLE_METADATA: &str = "space-session-route-unrestorable";
 
 /// Why a session route is not ready yet, from the resolver's own checks: a
 /// closed vocabulary, so the reason can travel to the client without the
@@ -103,8 +104,7 @@ pub fn session_route_not_ready(status: &Status) -> SessionRouteNotReady {
 
 /// Mark a FAILED_PRECONDITION for a session route the sandbox has no node
 /// for as one nothing is about to give it: the sandbox is not heading to
-/// running, no wake is queued, and none could be queued for it; or what was
-/// bringing it up has stalled, or its restore can never succeed. The marker
+/// running, no wake is queued, and none could be queued for it. The marker
 /// names the sandbox and its state, so the answer can say how to wake it.
 /// Absence keeps the old meaning, a route that is not ready yet, so a client
 /// may wait and attach again.
@@ -129,12 +129,28 @@ pub fn mark_session_route_at_rest(
     status
 }
 
+/// [`mark_session_route_at_rest`] for a `restoring` sandbox no restore can
+/// ever succeed for: it has no source to restore from. The answer must not
+/// offer a wake, which would only start another restore with nothing to
+/// restore.
+pub fn mark_session_route_unrestorable(status: Status, sandbox_id: SandboxId) -> Status {
+    let mut status = mark_session_route_at_rest(status, sandbox_id, SandboxLifecycle::Restoring);
+    status.metadata_mut().insert(
+        SESSION_ROUTE_UNRESTORABLE_METADATA,
+        MetadataValue::from_static("true"),
+    );
+    status
+}
+
 /// What [`mark_session_route_at_rest`] recorded, each part `None` when it did
 /// not survive.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionRouteAtRest {
     pub sandbox_id: Option<SandboxId>,
     pub state: Option<SandboxLifecycle>,
+    /// [`mark_session_route_unrestorable`] marked it: no restore source can
+    /// restore the sandbox.
+    pub unrestorable: bool,
 }
 
 /// The at-rest mark on `status`, or `None` when it has none.
@@ -154,6 +170,10 @@ pub fn session_route_at_rest(status: &Status) -> Option<SessionRouteAtRest> {
             .get(SANDBOX_STATE_METADATA)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse().ok()),
+        unrestorable: metadata
+            .get(SESSION_ROUTE_UNRESTORABLE_METADATA)
+            .and_then(|value| value.to_str().ok())
+            == Some("true"),
     })
 }
 

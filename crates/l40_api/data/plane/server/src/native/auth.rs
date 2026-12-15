@@ -256,6 +256,22 @@ impl SandboxNotRunning {
     /// or state.
     pub(crate) fn at_rest(at_rest: pplx_space_sandbox_grpc::SessionRouteAtRest) -> Self {
         match (at_rest.sandbox_id, at_rest.state) {
+            // A wake would only start another restore with nothing to
+            // restore, so the answer offers none.
+            (Some(sandbox_id), Some(state)) if at_rest.unrestorable => {
+                let mut refusal = Self::new(
+                    sandbox_id,
+                    &pplx_space_public_api::SandboxLifecycleState::from(state),
+                );
+                refusal.message = format!(
+                    "sandbox is {}, and no restore source can restore it",
+                    state.as_str()
+                );
+                refusal
+                    .details
+                    .retain(|detail| detail.key != pplx_space_public_api::SANDBOX_WAKE_DETAIL_KEY);
+                refusal
+            }
             (Some(sandbox_id), Some(state)) => Self::new(
                 sandbox_id,
                 &pplx_space_public_api::SandboxLifecycleState::from(state),
