@@ -211,6 +211,10 @@ skip a required test:
 - **Cache-miss worktree fallback.** If `bazel-diff-v83-${BASE_SHA}` is not yet
   cached, the gate computes `BASE_SHA` hashes in a temporary detached git
   worktree (seeded by any fallback `bazel-diff-v83-` cache entry if present).
+  After a successful evaluation it saves those hashes under the same exact key,
+  in the pull request's own cache scope, so later runs of that pull request hit.
+  This is the normal path for a stacked pull request, whose base is its parent
+  branch and never a published `main` commit.
 - **Fail open on any error.** Shallow git history, missing base commit,
   download/checksum failure, Bazel setup failure, or any non-zero `bazel-diff`
   exit emits `should_run=true` (and `"true"` for every group) with a workflow
