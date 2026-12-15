@@ -309,6 +309,7 @@ space_rust_test(
         "src/quarantine_recovery_authority.rs",
         "src/quarantine_recovery_candidates.rs",
         "src/ready_suspend_projection.rs",
+        "src/ready_suspend_projection/plan_tests.rs",
         "src/repair.rs",
         "src/restore_dispatch_fence.rs",
         "src/restore_lease.rs",

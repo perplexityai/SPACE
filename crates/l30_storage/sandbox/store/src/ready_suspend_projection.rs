@@ -34,30 +34,7 @@ pub struct ReadySuspendProjectionCandidate {
     pub captured_artifact: Option<LocalArtifactId>,
 }
 
-/// Lock the sandbox that the ready full suspend snapshot `snapshot_id`
-/// may project to `suspended`, and return it: the snapshot has a storage
-/// location, its sandbox is still active on its source node, the sandbox's
-/// lifecycle admits the projection ([`suspended_projection_lifecycle_eligible`],
-/// with the row's suspend-origin marker on this snapshot's artifact as
-/// committed evidence), and [`started_suspend_finalize_eligibility`] holds:
-/// finalizing records the node's suspend and chooses no restore source.
-/// The snapshot's capture must also have first registered at or after the
-/// row's last lifecycle change ([`capture_registered_at`]): a later backup of
-/// an earlier capture (a re-upload of an earlier cycle's capture, or of a
-/// restore's source) isn't evidence that the row suspended since. Empty when
-/// nothing qualifies.
-///
-/// `FOR UPDATE OF s`: the sandbox row lock lasts until the caller's
-/// transaction ends, so the caller's projection in the same transaction
-/// writes the row this read decided on. The caller must pass its open
-/// transaction.
-pub async fn lock_candidates<C>(
-    tx: &mut C,
-    snapshot_id: SnapshotId,
-) -> Result<Vec<ReadySuspendProjectionCandidate>, DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
+fn projection_query() -> &'static str {
     /// Built once: every input is a literal or a bind placeholder.
     static QUERY: LazyLock<String> = LazyLock::new(|| {
         let eligibility = started_suspend_finalize_eligibility("s");
@@ -100,6 +77,33 @@ where
             eligible = eligibility.eligible,
         ))
     });
+    QUERY.as_str()
+}
+
+/// Lock the sandbox that the ready full suspend snapshot `snapshot_id`
+/// may project to `suspended`, and return it: the snapshot has a storage
+/// location, its sandbox is still active on its source node, the sandbox's
+/// lifecycle admits the projection ([`suspended_projection_lifecycle_eligible`],
+/// with the row's suspend-origin marker on this snapshot's artifact as
+/// committed evidence), and [`started_suspend_finalize_eligibility`] holds:
+/// finalizing records the node's suspend and chooses no restore source.
+/// The snapshot's capture must also have first registered at or after the
+/// row's last lifecycle change ([`capture_registered_at`]): a later backup of
+/// an earlier capture (a re-upload of an earlier cycle's capture, or of a
+/// restore's source) isn't evidence that the row suspended since. Empty when
+/// nothing qualifies.
+///
+/// `FOR UPDATE OF s`: the sandbox row lock lasts until the caller's
+/// transaction ends, so the caller's projection in the same transaction
+/// writes the row this read decided on. The caller must pass its open
+/// transaction.
+pub async fn lock_candidates<C>(
+    tx: &mut C,
+    snapshot_id: SnapshotId,
+) -> Result<Vec<ReadySuspendProjectionCandidate>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let lock_query = sql!(
         "SELECT s.id
            FROM snapshots sn
@@ -122,8 +126,11 @@ where
     if locked.is_none() {
         return Ok(Vec::new());
     }
-    Ok(sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(projection_query()))
         .bind(snapshot_id)
         .fetch_all(tx.into_sqlx())
         .await?)
 }
+
+#[cfg(test)]
+mod plan_tests;

@@ -114,7 +114,7 @@ pub struct SuspendedProjectionBinds {
     pub exact_or_pre_quarantine_policy: SandboxQuarantineRecoveryPolicy,
 }
 
-fn suspended_projection_candidates_query() -> String {
+pub(super) fn suspended_projection_candidates_query() -> String {
     // Finalizing records the node's suspend; it chooses no restore source.
     let eligibility = started_suspend_finalize_eligibility("s");
     let k8s_current = newest_suspend_capture_agreed("s", true);
