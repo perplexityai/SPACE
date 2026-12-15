@@ -1448,3 +1448,51 @@ async fn delete_admitted_during_auto_lifecycle_stop_keeps_its_row() {
         )
     );
 }
+
+/// A policy with forward rules is withheld from a gateway that can't take
+/// it, and the gateway is asked to drop the policy it holds: for good when
+/// it can't enforce them, and also while the check is unanswered, since the
+/// running gateway may have refused them while its replacement couldn't be
+/// checked or made. The close asks the gateway again before acting, so one
+/// that enforces them or doesn't answer is left alone. Only a confirmed
+/// Unsupported ends the pass; the rest is retried.
+#[tokio::test]
+async fn a_withheld_policy_asks_the_gateway_to_drop_what_it_holds() {
+    use super::super::grpc_net_gateway::GatewayClose;
+    use crate::gateway_capabilities::ForwardRulesGate;
+    let closes = std::sync::atomic::AtomicUsize::new(0);
+    let close = |answer| {
+        let closes = &closes;
+        move || {
+            closes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::future::ready(answer)
+        }
+    };
+    let retried = |result: Result<Option<ApplyDecisionKind>, NetworkPolicyReconcileError>| {
+        matches!(
+            result,
+            Err(NetworkPolicyReconcileError::Operation(status))
+                if status.code() == tonic::Code::Unavailable
+        )
+    };
+
+    assert!(matches!(
+        withhold_forward_rules(ForwardRulesGate::Deliver, close(GatewayClose::Closed)).await,
+        Ok(None)
+    ));
+    assert!(matches!(
+        withhold_forward_rules(ForwardRulesGate::Unsupported, close(GatewayClose::Closed)).await,
+        Ok(Some(ApplyDecisionKind::Unsupported))
+    ));
+    assert!(retried(
+        withhold_forward_rules(ForwardRulesGate::Unsupported, close(GatewayClose::Recheck)).await
+    ));
+    assert!(retried(
+        withhold_forward_rules(ForwardRulesGate::Unanswered, close(GatewayClose::Closed)).await
+    ));
+    assert_eq!(
+        closes.load(std::sync::atomic::Ordering::Relaxed),
+        3,
+        "every withheld policy asks for a close"
+    );
+}

@@ -93,6 +93,45 @@ fn queued_network_policy_result(
     }
 }
 
+/// What the per-sandbox reconcile does with the forward-rules gate's answer
+/// for its policy: `None` to deliver it, or the decision to return without
+/// delivering it. A gateway that can't enforce the rules is asked, by
+/// `close`, to drop the policy it holds. So is one whose check went
+/// unanswered: the running gateway may have refused the rules while its
+/// replacement couldn't be checked or made, and the close asks it again
+/// first, leaving alone one that enforces them or doesn't answer.
+/// Unsupported then ends the pass. An unanswered check, or a close that
+/// couldn't be confirmed, is an error, so the queue retries with backoff
+/// rather than waiting for the next periodic pass.
+async fn withhold_forward_rules<C, F>(
+    gate: crate::gateway_capabilities::ForwardRulesGate,
+    close: C,
+) -> Result<Option<ApplyDecisionKind>, NetworkPolicyReconcileError>
+where
+    C: FnOnce() -> F,
+    F: std::future::Future<Output = super::grpc_net_gateway::GatewayClose>,
+{
+    use crate::gateway_capabilities::ForwardRulesGate;
+    match gate {
+        ForwardRulesGate::Deliver => Ok(None),
+        ForwardRulesGate::Unsupported => {
+            crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "unsupported");
+            if close().await == super::grpc_net_gateway::GatewayClose::Recheck {
+                return Err(Status::unavailable(
+                    "could not confirm the net-gateway dropped a policy it cannot enforce; retrying",
+                )
+                .into());
+            }
+            Ok(Some(ApplyDecisionKind::Unsupported))
+        }
+        ForwardRulesGate::Unanswered => {
+            crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "gateway");
+            close().await;
+            Err(Status::unavailable(crate::gateway_capabilities::FORWARD_RULES_UNANSWERED).into())
+        }
+    }
+}
+
 async fn reconcile_policy_and_route_security<I, P, R, F>(
     state: impl Into<SandboxStatus>,
     identity: &SpaceApiRouteIdentity,
@@ -1180,33 +1219,15 @@ impl SandboxManagerService {
         // Every queued and periodic delivery passes here, so a policy the
         // gateway cannot enforce stays unapplied until a later pass finds it
         // can.
-        match self
+        let gate = self
             .forward_rules_gate(sandbox, effective_policy.policy.has_egress_forward_rules())
-            .await
+            .await;
+        if let Some(withheld) = withhold_forward_rules(gate, || {
+            self.close_unenforceable_gateway(sandbox, &effective_policy_ref)
+        })
+        .await?
         {
-            crate::gateway_capabilities::ForwardRulesGate::Deliver => {}
-            crate::gateway_capabilities::ForwardRulesGate::Unsupported => {
-                crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "unsupported");
-                let closed = self
-                    .close_unenforceable_gateway(sandbox, &effective_policy_ref)
-                    .await;
-                if closed == super::grpc_net_gateway::GatewayClose::Recheck {
-                    return Err(Status::unavailable(
-                        "could not confirm the net-gateway dropped a policy it cannot enforce; retrying",
-                    )
-                    .into());
-                }
-                return Ok(ApplyDecisionKind::Unsupported);
-            }
-            // An error, so the queue retries with backoff rather than waiting
-            // for the next periodic pass.
-            crate::gateway_capabilities::ForwardRulesGate::Unanswered => {
-                crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "gateway");
-                return Err(Status::unavailable(
-                    crate::gateway_capabilities::FORWARD_RULES_UNANSWERED,
-                )
-                .into());
-            }
+            return Ok(withheld);
         }
         refresh_network_policy(
             &self.db,
