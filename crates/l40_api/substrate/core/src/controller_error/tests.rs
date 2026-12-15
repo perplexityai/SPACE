@@ -87,13 +87,11 @@ async fn db_lock_wait_error_answers_a_statement_timeout_as_contention()
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
         return Ok(());
     };
-    let canceled = || async {
-        pplx_space_postgres_pool::DbError::from(
-            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "57014").await,
-        )
-    };
+    let canceled = pplx_space_postgres_pool::DbError::from(
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "57014").await,
+    );
 
-    let lock_wait = db_lock_wait_error("failed to lock something", &canceled().await);
+    let lock_wait = db_lock_wait_error("failed to lock something", &canceled);
     assert!(lock_wait.is_lock_contention());
     assert_eq!(lock_wait.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
@@ -102,7 +100,7 @@ async fn db_lock_wait_error_answers_a_statement_timeout_as_contention()
     );
     assert!(!lock_wait.to_string().contains("57014"), "{lock_wait}");
 
-    let slow = db_contention_error("failed to read something", &canceled().await);
+    let slow = db_contention_error("failed to read something", &canceled);
     assert!(!slow.is_lock_contention());
     assert_eq!(slow.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
