@@ -108,7 +108,7 @@ class VerifySeedRootfsTest(unittest.TestCase):
 
     def test_critical_permissions_and_ownership(self) -> None:
         checks = [
-            ("/usr/bin/sudo", "regular", "04755", "0", "0"),
+            ("/usr/lib/cargo/bin/sudo", "regular", "04755", "0", "0"),
             ("/etc/sudoers", "regular", "0440", "0", "0"),
             ("/etc/sudoers.d/user", "regular", "0440", "0", "0"),
             ("/home/user", "directory", "0755", "2000", "2000"),
@@ -164,6 +164,9 @@ class VerifySeedRootfsTest(unittest.TestCase):
             "/usr/bin/tar",
             "/usr/bin/python3",
             "/usr/bin/sleep",
+            "/usr/bin/gnusleep",
+            "/usr/bin/sudo",
+            "/etc/alternatives/sudo",
             "/usr/bin/ip",
             "/usr/bin/ss",
             "/usr/bin/curl",

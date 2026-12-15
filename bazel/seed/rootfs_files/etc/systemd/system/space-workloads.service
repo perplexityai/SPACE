@@ -8,7 +8,7 @@ Conflicts=shutdown.target
 
 [Service]
 Slice=space.slice
-ExecStart=/usr/bin/sleep infinity
+ExecStart=/usr/bin/gnusleep infinity
 Delegate=yes
 DelegateSubgroup=holder
 Restart=always
