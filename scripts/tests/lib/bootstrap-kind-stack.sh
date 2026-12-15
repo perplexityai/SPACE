@@ -809,6 +809,32 @@ bootstrap_kind_stack__timing() { # label start-ms
         $(( (now - since) / 1000 )) $(( (now - since) % 1000 / 100 ))
 }
 
+# Each Tilt resource's last update, from Tilt's own build history: when it
+# began and how long it took, relative to the first, one
+# "[bootstrap-timing] tilt <resource> ..." line each, so the time the waits
+# above spent on Tilt shows which builds and deploys it went to. Output only:
+# an unreadable Tilt prints nothing.
+bootstrap_kind_stack__report_tilt_timeline() {
+    timeout 10s tilt get uiresources --port 10350 -o json 2>/dev/null | python3 -c '
+import json, sys
+from datetime import datetime
+def ts(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
+rows = []
+for item in json.load(sys.stdin).get("items") or []:
+    for build in (item.get("status") or {}).get("buildHistory") or []:
+        start, finish = ts(build.get("startTime")), ts(build.get("finishTime"))
+        if start and finish:
+            rows.append((start, finish, item["metadata"]["name"]))
+if rows:
+    first = min(start for start, _, _ in rows)
+    for start, finish, name in sorted(rows):
+        print("[bootstrap-timing] tilt %s %.1fs (start +%.1fs, end +%.1fs)" % (
+            name, (finish - start).total_seconds(), (start - first).total_seconds(),
+            (finish - first).total_seconds()))
+' 2>/dev/null || true
+}
+
 bootstrap_kind_stack__wait_for_api() {
     local deadline=$(( $(date +%s) + BOOTSTRAP_TIMEOUT ))
     local last_log_at=0
@@ -2082,6 +2108,7 @@ bootstrap_kind_stack__bring_up() {
         while [[ $(date +%s) -lt $data_plane_deadline ]]; do
             if curl -sf -m 2 "$DATA_PLANE_URL/healthz" >/dev/null 2>&1; then
                 bootstrap_kind_stack__timing data-plane-healthz "$phase_ms"
+                bootstrap_kind_stack__report_tilt_timeline
                 return 0
             fi
             sleep 1
