@@ -992,14 +992,13 @@ pub(super) async fn connect_sandbox_inner(
         }
         match state
             .sandbox_controller
-            .action(
+            .connect_wake(
                 &state.pool,
-                sandbox.id,
-                Some(&sandbox),
+                &sandbox,
                 reconnect_identity,
-                SandboxAction::Wake,
                 connect_activation_request(),
                 request_activation_client(client_id.as_deref()),
+                reconnect_started_at,
             )
             .await
         {
@@ -1076,14 +1075,13 @@ pub(super) async fn connect_sandbox_inner(
                     }
                     state
                         .sandbox_controller
-                        .action(
+                        .connect_wake(
                             &state.pool,
-                            sandbox.id,
-                            Some(&sandbox),
+                            &sandbox,
                             reconnect_identity,
-                            SandboxAction::Wake,
                             None,
                             request_activation_client(client_id.as_deref()),
+                            reconnect_started_at,
                         )
                         .await
                         .map_err(|err| {

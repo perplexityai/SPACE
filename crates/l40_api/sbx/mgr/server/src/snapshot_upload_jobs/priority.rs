@@ -28,16 +28,23 @@ pub(super) fn refresh(
 
 /// The promoter writes priority before re-reading IDs. We publish IDs
 /// before re-reading priority, so whichever arrives last sees the other.
-pub(crate) async fn record_transfers(
+pub(crate) fn checkpoint(
+    db: &SharedConnection,
+    id: &JobId,
+    payload: &SnapshotUploadJobs,
+) -> Result<bool, JobError> {
+    persist_submitted_transfer_ids(db, id, payload)?;
+    Ok(payload.push_priority < FOREGROUND_PUSH_PRIORITY
+        && priority(db, id)? >= FOREGROUND_PUSH_PRIORITY)
+}
+
+pub(super) async fn record_transfers(
     db: &SharedConnection,
     id: &JobId,
     payload: &SnapshotUploadJobs,
     socket: &Path,
 ) -> Result<(), JobError> {
-    persist_submitted_transfer_ids(db, id, payload)?;
-    if payload.push_priority < FOREGROUND_PUSH_PRIORITY
-        && priority(db, id)? >= FOREGROUND_PUSH_PRIORITY
-    {
+    if checkpoint(db, id, payload)? {
         promote_pushes(socket, &payload.job_ids).await;
     }
     Ok(())

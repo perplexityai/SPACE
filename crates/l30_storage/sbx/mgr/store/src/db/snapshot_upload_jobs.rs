@@ -12,14 +12,14 @@ pub const SNAPSHOT_UPLOAD_JOB_KIND: &str = "snapshot_upload";
 /// The scheduler promotes waiting jobs. A running upload also needs the
 /// higher priority for transfers it hasn't submitted yet. Don't change
 /// its lease, retry deadline, payload or current execution slot.
-pub fn promote_running_upload(
+pub fn promote_active_upload(
     conn: &Connection,
     job_id: &JobId,
     priority: crate::db::jobs::JobPriority,
 ) -> Result<()> {
     conn.execute(
         "UPDATE jobs SET priority = ?3
-         WHERE job_id = ?1 AND kind = ?2 AND status = 'running' AND priority < ?3",
+         WHERE job_id = ?1 AND kind = ?2 AND status IN ('pending', 'running') AND priority < ?3",
         params![job_id, SNAPSHOT_UPLOAD_JOB_KIND, priority.get()],
     )?;
     Ok(())

@@ -1223,6 +1223,31 @@ impl super::lifecycle_controller::LifecycleController {
         activation: Option<SandboxActivationRequest>,
         activating_client: ActivationClient,
     ) -> Result<serde_json::Value, ControllerError> {
+        self.action_with_connect_start(
+            db,
+            id,
+            sandbox,
+            metric_identity,
+            action,
+            activation,
+            activating_client,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn action_with_connect_start(
+        &self,
+        db: &Db,
+        id: SandboxId,
+        sandbox: Option<&Sandbox>,
+        metric_identity: SandboxApiMetricIdentity,
+        action: SandboxAction,
+        activation: Option<SandboxActivationRequest>,
+        activating_client: ActivationClient,
+        connect_start: Option<std::time::Instant>,
+    ) -> Result<serde_json::Value, ControllerError> {
         admit_user_lifecycle(id, UserLifecycleRequest::Action(action));
         let Some(sandbox) = sandbox else {
             return self
@@ -1452,6 +1477,16 @@ impl super::lifecycle_controller::LifecycleController {
                     // node finishes the restore whether or not the caller
                     // stays connected — but the `restoring -> started` CAS
                     // below lives in this request future and dies with it.
+                    // Charge the fence and admission to the same request, keeping
+                    // the response margin for the access idle deadline update.
+                    let remaining = DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(
+                        connect_start.map_or(std::time::Duration::ZERO, |start| start.elapsed()),
+                    );
+                    if remaining.is_zero() {
+                        return Err(ControllerError::service_unavailable(
+                            "connect deadline elapsed",
+                        ));
+                    }
                     // Armed here, defused on every explicit exit; a Drop
                     // while armed is a cancelled request, and the guard
                     // spawns a bounded redrive that hydrates the execution
@@ -1480,7 +1515,7 @@ impl super::lifecycle_controller::LifecycleController {
                         .wake_execution(
                             metric_identity,
                             sandbox,
-                            DEFAULT_BLOCKING_WAIT_TIMEOUT,
+                            remaining,
                             action.wake_activity(),
                             self.action_charge(
                                 action,

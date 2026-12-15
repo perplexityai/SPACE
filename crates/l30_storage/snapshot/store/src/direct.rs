@@ -21,11 +21,13 @@ pub async fn suspend_still_pending(
                AND s.lifecycle IN ('started', 'suspending', 'paused')
                AND NOT EXISTS (
                    SELECT 1 FROM sandbox_k8s_executions e
-                    WHERE e.sandbox_id = s.id AND e.active AND e.generation > $3
+                    WHERE e.sandbox_id = s.id AND e.active
+                      AND ($3::bigint IS NULL OR e.generation > $3)
                )
                AND NOT EXISTS (
                    SELECT 1 FROM sandbox_direct_route_identities r
-                    WHERE r.sandbox_id = s.id AND r.execution_generation > $3
+                    WHERE r.sandbox_id = s.id AND r.execution_generation IS NOT NULL
+                      AND ($3::bigint IS NULL OR r.execution_generation > $3)
                )
         )"
     ))

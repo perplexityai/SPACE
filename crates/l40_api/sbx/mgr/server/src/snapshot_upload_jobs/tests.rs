@@ -937,7 +937,7 @@ fn submitted_transfer_ids_replace_the_durable_prepared_intent() {
         // poll this handle instead of recreating the sidecar after teardown.
         let mut finalized = recovered;
         if job_id == running {
-            crate::db::snapshot_upload_jobs::promote_running_upload(
+            crate::db::snapshot_upload_jobs::promote_active_upload(
                 &db.lock().unwrap(),
                 &job_id,
                 crate::db::jobs::JobPriority::new(

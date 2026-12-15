@@ -88,6 +88,29 @@ impl SandboxController {
             .await
     }
 
+    pub(crate) async fn connect_wake(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        identity: SandboxApiMetricIdentity,
+        activation: Option<SandboxActivationRequest>,
+        client: ActivationClient,
+        started: std::time::Instant,
+    ) -> Result<serde_json::Value, ControllerError> {
+        self.lifecycle
+            .action_with_connect_start(
+                db,
+                sandbox.id,
+                Some(sandbox),
+                identity,
+                SandboxAction::Wake,
+                activation,
+                client,
+                Some(started),
+            )
+            .await
+    }
+
     /// Forwards to `LifecycleController::stats`.
     pub async fn stats(
         &self,

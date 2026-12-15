@@ -38,17 +38,18 @@ impl SandboxManagerService {
             return Err(Status::failed_precondition("suspend attempt changed"));
         }
         let priority = crate::db::jobs::JobPriority::new(FOREGROUND_PUSH_PRIORITY);
-        self.snapshot_upload_worker.promote_pending_job(
-            SNAPSHOT_UPLOAD_JOB_KIND,
-            &job.job_id,
-            priority,
-        )?;
-        crate::db::snapshot_upload_jobs::promote_running_upload(
+        // Cover both sides of a retry in one write, then notify the scheduler.
+        crate::db::snapshot_upload_jobs::promote_active_upload(
             &*self.db_conn()?,
             &job.job_id,
             priority,
         )
         .map_err(|error| Status::internal(format!("persist upload priority: {error}")))?;
+        self.snapshot_upload_worker.promote_pending_job(
+            SNAPSHOT_UPLOAD_JOB_KIND,
+            &job.job_id,
+            priority,
+        )?;
         // Read again after publishing priority: a handoff can have persisted
         // new transfer IDs since the identity check above.
         if let Some(current) = self.snapshot_upload_worker.get_job(&job.job_id)? {
