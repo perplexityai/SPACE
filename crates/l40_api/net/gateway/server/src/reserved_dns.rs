@@ -123,9 +123,13 @@ impl fmt::Debug for ReservedDnsCore {
 
 impl ReservedDnsCore {
     pub fn new() -> Result<Self, BuildReservedDnsCoreError> {
+        Self::with_outbound_mark(Some(pplx_space_net_gateway_client::OUTBOUND_MARK))
+    }
+
+    pub(crate) fn with_outbound_mark(mark: Option<u32>) -> Result<Self, BuildReservedDnsCoreError> {
         let lookup_slots = ResolverSlots::new(MAX_CONCURRENT_LOOKUPS);
         Ok(Self {
-            resolver: Arc::new(HickoryResolverSet::new(&lookup_slots)?),
+            resolver: Arc::new(HickoryResolverSet::new(&lookup_slots, mark)?),
             lookup_slots,
             inflight: Arc::default(),
         })
@@ -466,8 +470,12 @@ struct HickoryResolverSet {
 }
 
 impl HickoryResolverSet {
-    fn new(lookup_slots: &ResolverSlots) -> Result<Self, BuildReservedDnsCoreError> {
-        let build = |resolver| build_hickory_resolver(resolver, lookup_slots.get(resolver).clone());
+    fn new(
+        lookup_slots: &ResolverSlots,
+        mark: Option<u32>,
+    ) -> Result<Self, BuildReservedDnsCoreError> {
+        let build =
+            |resolver| build_hickory_resolver(resolver, lookup_slots.get(resolver).clone(), mark);
         Ok(Self {
             cloudflare: build(ReservedResolver::Cloudflare)?,
             google: build(ReservedResolver::Google)?,
@@ -532,6 +540,7 @@ impl ResolverBackend for HickoryResolverSet {
 fn build_hickory_resolver(
     resolver: ReservedResolver,
     lookup_slots: Arc<Semaphore>,
+    mark: Option<u32>,
 ) -> Result<RecoveringResolver, BuildReservedDnsCoreError> {
     let (expected_ip, servers) = match resolver {
         ReservedResolver::Cloudflare => (CLOUDFLARE_DNS, &CLOUDFLARE),
@@ -558,7 +567,11 @@ fn build_hickory_resolver(
     RecoveringResolver::new(
         config,
         options,
-        GatewayRuntimeProvider::marked(lookup_slots),
+        GatewayRuntimeProvider {
+            handle: TokioHandle::default(),
+            outbound_mark: mark,
+            lookup_slots,
+        },
         resolver,
     )
 }
@@ -572,16 +585,6 @@ struct GatewayRuntimeProvider {
     handle: TokioHandle,
     outbound_mark: Option<u32>,
     lookup_slots: Arc<Semaphore>,
-}
-
-impl GatewayRuntimeProvider {
-    fn marked(lookup_slots: Arc<Semaphore>) -> Self {
-        Self {
-            handle: TokioHandle::default(),
-            outbound_mark: Some(pplx_space_net_gateway_client::OUTBOUND_MARK),
-            lookup_slots,
-        }
-    }
 }
 
 impl RuntimeProvider for GatewayRuntimeProvider {

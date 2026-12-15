@@ -1,0 +1,19 @@
+[package]
+name = "pplx-space-local-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+tonic = { workspace = true }
+tonic-health = { workspace = true }
+pplx-space-common-grpc = { workspace = true }
+pplx-space-local-protocol = { workspace = true }
+pplx-space-unix-socket-path = { workspace = true }

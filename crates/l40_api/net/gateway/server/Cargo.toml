@@ -86,3 +86,8 @@ pplx-space-observability = { workspace = true, features = ["test-capture"] }
 # Devbox validation (`#[ignore]`d): capture the proxy's real tracing output to
 # assert the SNI was extracted end-to-end through `tcp_proxy::run`.
 tracing-subscriber = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+smoltcp = { workspace = true, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"] }
+serde_json = { workspace = true }
+pplx-space-net-common = { workspace = true, features = ["serde"] }

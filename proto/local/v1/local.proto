@@ -1,0 +1,278 @@
+syntax = "proto3";
+package space.local.v1;
+
+import "net/policy/v1/policy.proto";
+
+// Application-facing API for a single local deployment. Worker control-plane
+// authority is not part of this contract. Only GetSandbox exposes the
+// operator-facing local sandbox storage path, never worker control endpoints.
+//
+// Lifecycle success means convergence, not admission. Lifecycle mutations use durable
+// operations with the same idempotency-key semantics as the Native cloud API:
+// identical retries return the original operation; reusing a key for different
+// input fails with ALREADY_EXISTS. Keys are scoped to a caller and RPC.
+// A host without a configured backend refuses requests rather than simulating
+// sandboxes or executing unconfined host processes.
+service LocalService {
+  rpc CreateSandbox(CreateSandboxRequest) returns (SandboxOperation);
+  // A separate method prevents an old controller from ignoring an override.
+  rpc CreateSandboxWithNetworkPolicy(CreateSandboxWithNetworkPolicyRequest) returns (SandboxOperation);
+  rpc GetNetworkPolicy(NetworkPolicyTarget) returns (NetworkPolicyView);
+  // Success records desired state; compare applied_revision for live enforcement.
+  rpc SetNetworkPolicy(SetNetworkPolicyRequest) returns (NetworkPolicyView);
+  rpc GetSandbox(GetSandboxRequest) returns (Sandbox);
+  // SSH only, for this activation. Does not wake the sandbox or proxy the session.
+  rpc ResolveSshEndpoint(ResolveSshEndpointRequest) returns (ResolveSshEndpointResponse);
+  rpc ListSandboxes(ListSandboxesRequest) returns (ListSandboxesResponse);
+  rpc DeleteSandbox(SandboxMutationRequest) returns (SandboxOperation);
+  rpc StartSandbox(SandboxMutationRequest) returns (SandboxOperation);
+  rpc StopSandbox(SandboxMutationRequest) returns (SandboxOperation);
+  rpc GetOperation(GetOperationRequest) returns (Operation);
+  rpc Exec(ExecRequest) returns (stream ExecEvent);
+  rpc ConnectExec(ConnectExecRequest) returns (stream ExecEvent);
+  rpc ListRuntimes(ListRuntimesRequest) returns (ListRuntimesResponse);
+}
+
+message CreateSandboxRequest {
+  // Native template reference; interpretation belongs to the selected backend.
+  string template = 1;
+  // Optional constraint. Empty resolves the template's runtime on current services.
+  string runtime = 2;
+  // Required, using the Native API's Idempotency-Key validation rules.
+  string idempotency_key = 3;
+  // With explicit-start, unset preserves legacy create-and-start. With
+  // exec-on-demand, unset or false prepares the workspace; true is invalid.
+  optional bool autostart = 4;
+  // Unspecified preserves the explicit-start lifecycle of older clients.
+  ActivationMode activation_mode = 5;
+}
+
+message CreateSandboxWithNetworkPolicyRequest {
+  CreateSandboxRequest create = 1;
+  space.net.policy.v1.NetworkPolicyV1 policy = 2;
+}
+message NetworkPolicyTarget {
+  oneof target { string sandbox_id = 1; string template = 2; }
+}
+message SetNetworkPolicyRequest {
+  NetworkPolicyTarget target = 1;
+  oneof change {
+    space.net.policy.v1.NetworkPolicyV1 policy = 2;
+    // Must be true. Only a sandbox can clear its override.
+    bool clear = 3;
+  }
+}
+message NetworkPolicyView {
+  space.net.policy.v1.NetworkPolicyV1 effective = 1;
+  space.net.policy.v1.NetworkPolicySource source = 2;
+  int64 desired_revision = 3;
+  // Only present for a verified, live gateway of the current activation.
+  optional int64 applied_revision = 4;
+}
+
+message GetSandboxRequest {
+  // Native public sandbox identity: sbx_<UUID>.
+  string sandbox_id = 1;
+  // Inspect managed executions without starting a worker or VM.
+  bool include_processes = 2;
+}
+
+message ResolveSshEndpointRequest { string sandbox_id = 1; }
+message ResolveSshEndpointResponse { string unix_socket = 1; }
+
+message ListSandboxesRequest {}
+
+message ListSandboxesResponse {
+  // All non-deleted sandboxes in this deployment, sorted by sandbox_id.
+  // State is the last lifecycle state recorded by the controller, not a live probe.
+  repeated Sandbox sandboxes = 1;
+}
+
+message SandboxMutationRequest {
+  string sandbox_id = 1;
+  string idempotency_key = 2;
+}
+
+message GetOperationRequest {
+  // Native public operation identity: op_<UUID>.
+  string operation_id = 1;
+}
+
+message SandboxOperation {
+  string sandbox_id = 1;
+  Operation operation = 2;
+}
+
+message Sandbox {
+  string sandbox_id = 1;
+  string runtime = 2;
+  // Native lifecycle vocabulary plus local "created" (prepared, never started)
+  // and "ready" (exec admissible regardless of the number of active commands).
+  // Never a backend-specific VM state.
+  string state = 3;
+  // GetSandbox only: absolute host workspace directory (Seatbelt) or private
+  // root disk file (libkrun). This is the assigned location, not an existence
+  // check. Omitted in lists, by older services, or for non-UTF-8 paths.
+  optional string host_path = 4;
+  // Advisory host PID for explicit-start only: legacy Seatbelt worker or the
+  // libkrun VM host, never an exec command or guest PID. Absent if not running
+  // or not verifiable. Use sandbox_id, not this PID, for lifecycle operations.
+  optional uint32 host_runtime_pid = 5;
+  ActivationMode activation_mode = 6;
+  // Only on requested GetSandbox: present and empty means verified idle;
+  // absent means not requested, unsupported, or unavailable.
+  ProcessSnapshot running_processes = 7;
+  // Observed host supervision, not guest responsiveness or an egress probe.
+  // Absent on older services. Kept separate from the durable lifecycle state.
+  optional SandboxHealth health = 8;
+  // GetSandbox only. Absent if unsupported; present and empty if not applicable.
+  HostComponentSnapshot host_components = 9;
+}
+
+enum SandboxHealth {
+  SANDBOX_HEALTH_UNSPECIFIED = 0;
+  SANDBOX_HEALTH_NOT_APPLICABLE = 1;
+  SANDBOX_HEALTH_INITIALIZING = 2;
+  SANDBOX_HEALTH_HEALTHY = 3;
+  SANDBOX_HEALTH_DEGRADED = 4;
+}
+
+message HostComponentSnapshot {
+  repeated HostComponent components = 1;
+}
+
+message HostComponent {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_WORKER = 1;
+    KIND_LIBKRUN = 2;
+    KIND_NET_GATEWAY = 3;
+  }
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    STATUS_RUNNING = 1;
+    STATUS_INITIALIZING = 2;
+    STATUS_RESTARTING = 3;
+    STATUS_NOT_CONFIGURED = 4;
+    // The supervisor granted a policy-loaded gateway access to the NIC.
+    STATUS_READY = 5;
+  }
+  Kind kind = 1;
+  Status status = 2;
+  optional uint32 host_pid = 3;
+}
+
+enum ActivationMode {
+  ACTIVATION_MODE_UNSPECIFIED = 0;
+  ACTIVATION_MODE_EXPLICIT_START = 1;
+  ACTIVATION_MODE_EXEC_ON_DEMAND = 2;
+}
+
+message ProcessSnapshot {
+  repeated RunningProcess processes = 1;
+}
+
+message RunningProcess {
+  string process_id = 1; // SPACE execution identity, suitable for ConnectExec.
+  optional uint32 pid = 2; // Host PID for Seatbelt, guest PID for libkrun.
+  repeated string argv = 3; // Only SPACE-managed executions, not OS descendants.
+}
+
+message Operation {
+  string operation_id = 1;
+  string sandbox_id = 2;
+  // Canonical Native OperationKind, e.g. create_sandbox or stop_sandbox.
+  string kind = 3;
+  // Canonical Native OperationState: queued, running, succeeded, failed,
+  // canceled, or expired. A sandbox's state is independent of this field.
+  string state = 4;
+  // Present on failed operations; no credentials or sensitive host paths.
+  optional OperationError error = 5;
+}
+
+message OperationError {
+  string code = 1;
+  string message = 2;
+}
+
+message ExecRequest {
+  string sandbox_id = 1;
+  // Argument vector; no implicit host shell. argv[0] must be non-empty.
+  repeated string argv = 2;
+  // Path within the sandbox, never an authority to access a host path.
+  optional string cwd = 3;
+  map<string, string> env = 4;
+  // Positive maximum command duration; absent uses deployment default.
+  optional uint64 timeout_ms = 5;
+  // Initial non-interactive input, at most 128 KiB. The service closes stdin
+  // after delivering these bytes. Never logged or placed in argv.
+  bytes stdin = 6;
+  // When supplied, the command survives disconnect. Never retry Exec to attach.
+  optional string process_id = 7;
+}
+
+message ConnectExecRequest {
+  string sandbox_id = 1;
+  string process_id = 2;
+  // Count of guest output events already received; omitted replays from zero.
+  optional uint64 output_cursor = 3;
+}
+
+// Ordered output with exactly one terminal exit result for a completed
+// command. A gRPC error or EOF without an exit event is not command success.
+// Exec is not replay-safe: clients must not retry it automatically. Stream
+// disconnection does not prove termination. The backend owns process cleanup
+// and must enforce the command timeout and sandbox stop/delete.
+// No PTY or interactive stdin. ConnectExec uses the same activation's bounded
+// worker journal; it does not start a process or retransmit initial stdin.
+message ExecEvent {
+  // Resume after this output event. Counts worker journal records, not bytes.
+  optional uint64 next_output_cursor = 4;
+  oneof event {
+    bytes stdout = 1;
+    bytes stderr = 2;
+    ExecExit exit = 3;
+  }
+}
+
+message ExecExit {
+  bool output_truncated = 4;
+  // Distinguishes ordinary exit, signal termination, and enforced timeout.
+  oneof outcome {
+    int32 exit_code = 1;
+    int32 signal = 2;
+    ExecTimeout timed_out = 3;
+  }
+}
+
+message ExecTimeout {}
+
+message ListRuntimesRequest {}
+
+message ListRuntimesResponse {
+  repeated Runtime runtimes = 1;
+  // False when discovery cannot establish a complete inventory. An empty,
+  // incomplete result must not be interpreted as "no runtimes installed".
+  bool complete = 2;
+}
+
+message Runtime {
+  string runtime = 1;
+  // Canonical isolation class, separate from the runtime identifier.
+  string isolation_class = 2;
+  RuntimeStatus status = 3;
+  // Diagnostic explanation, especially for unavailable/detected runtimes.
+  string reason = 4;
+  // Operations supported by this deployed adapter, not upstream VMM features.
+  repeated string capabilities = 5;
+  repeated string templates = 6;
+}
+
+enum RuntimeStatus {
+  RUNTIME_STATUS_UNSPECIFIED = 0;
+  RUNTIME_STATUS_UNAVAILABLE = 1;
+  // Host facility or runtime artifact found; execution is not yet qualified.
+  RUNTIME_STATUS_DETECTED = 2;
+  // Host prerequisites and the configured SPACE adapter allow creation.
+  RUNTIME_STATUS_READY = 3;
+}

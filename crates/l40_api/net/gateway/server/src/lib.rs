@@ -7,6 +7,8 @@ pub mod ingress;
 pub mod inherited;
 pub mod known_egress;
 pub mod metrics;
+#[cfg(target_os = "macos")]
+pub mod packet;
 pub mod reserved_dns;
 pub mod resource_budget;
 pub mod route_verification;

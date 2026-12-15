@@ -1,0 +1,11 @@
+{
+  "version": "v1",
+  "egress": {
+    "default_action": "deny",
+    "allow": [
+      { "ip": "1.1.1.1" },
+      { "ip": "8.8.8.8" },
+      { "domain": "example.com" }
+    ]
+  }
+}

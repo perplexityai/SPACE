@@ -46,6 +46,14 @@ mod placement;
 mod process;
 mod worker_executable;
 pub use execution::{CreateExecutionServiceError, ExecutionService, ExecutionServiceConfig};
+
+/// Trusted host-side command construction. The execution service still owns
+/// identity setup, pipes, process groups, deadlines, output and shutdown.
+/// Implementations must preserve argv boundaries and fail closed if their
+/// confinement mechanism is unavailable. This hook is never request-supplied.
+pub trait ProcessLauncher: std::fmt::Debug + Send + Sync {
+    fn command(&self, argv: &[String]) -> Result<tokio::process::Command, tonic::Status>;
+}
 use idempotency::IdempotencyStore;
 pub use identity_policy::IdentityPolicy;
 pub use placement::ExecutionCgroups;

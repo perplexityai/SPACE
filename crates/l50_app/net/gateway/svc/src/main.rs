@@ -152,8 +152,37 @@ impl Cli {
     }
 }
 
-#[tokio::main]
+// The macOS packet backend has one private NIC and stack per process. Do not
+// allocate a worker thread per host core for each VM.
+#[cfg_attr(target_os = "macos", tokio::main(flavor = "current_thread"))]
+#[cfg_attr(not(target_os = "macos"), tokio::main)]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("libkrun-dgram")) {
+        #[derive(Parser)]
+        #[command(
+            name = "space-netgtw-svc libkrun-dgram",
+            about = "Worker-inherited Ethernet datagram NIC (stdin) and duplex owner socket (stdout)"
+        )]
+        struct PacketCli {
+            #[arg(long)]
+            sandbox_id: String,
+        }
+        use std::os::fd::AsFd;
+        let cli = PacketCli::parse_from(std::env::args_os().skip(1));
+        let nic =
+            std::os::unix::net::UnixDatagram::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+        let owner =
+            std::os::unix::net::UnixStream::from(std::io::stdout().as_fd().try_clone_to_owned()?);
+        nic.set_nonblocking(true)?;
+        owner.set_nonblocking(true)?;
+        return Ok(pplx_space_net_gateway::packet::PacketGateway::serve(
+            tokio::net::UnixDatagram::from_std(nic)?,
+            tokio::net::UnixStream::from_std(owner)?,
+            cli.sandbox_id,
+        )
+        .await?);
+    }
     let config = Cli::parse().into_config()?;
     let telemetry = pplx_space_service_host::init_service_with_log_context(
         SERVICE_NAME,

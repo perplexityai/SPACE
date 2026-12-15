@@ -39,9 +39,21 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub(super) struct HostBinding {
-    sandbox_id: &'static str,
+    sandbox_id: std::borrow::Cow<'static, str>,
     destination: SocketAddr,
-    network_state: GatewayNetworkState,
+    source: PolicySource,
+}
+
+#[derive(Clone)]
+enum PolicySource {
+    Live(GatewayNetworkState),
+    // A packet gateway owns exactly one revision. The worker revokes its NIC
+    // and terminates the process before granting the replacement revision.
+    #[cfg(target_os = "macos")]
+    Snapshot(
+        Arc<pplx_space_net_common::NetworkPolicyV1>,
+        crate::dns::DnsAllowCache,
+    ),
 }
 
 impl HostBinding {
@@ -51,25 +63,23 @@ impl HostBinding {
         network_state: GatewayNetworkState,
     ) -> Self {
         Self {
-            sandbox_id,
+            sandbox_id: sandbox_id.into(),
             destination,
-            network_state,
+            source: PolicySource::Live(network_state),
         }
     }
 
     pub(super) async fn authorize(&self, host: &DomainName) -> Result<(), BindingOutcome> {
         // Established requests retain the bounded PendingPolicy grace.
-        let policy = match self.network_state.wait_for_tcp_policy().await {
-            TrafficPolicy::Ready(policy) => policy,
-            TrafficPolicy::NotReady(_) => return Err(BindingOutcome::PolicyUnavailable),
+        let (policy, cache) = match &self.source {
+            PolicySource::Live(state) => match state.wait_for_tcp_policy().await {
+                TrafficPolicy::Ready(policy) => (policy, state.dns_allow_cache()),
+                TrafficPolicy::NotReady(_) => return Err(BindingOutcome::PolicyUnavailable),
+            },
+            #[cfg(target_os = "macos")]
+            PolicySource::Snapshot(policy, cache) => (policy.clone(), cache),
         };
-        authorize_host(
-            &policy,
-            self.destination,
-            host,
-            self.network_state.dns_allow_cache(),
-        )
-        .map_err(|error| match error {
+        authorize_host(&policy, self.destination, host, cache).map_err(|error| match error {
             HostBindingError::HostNotAllowed => BindingOutcome::HostNotAllowed,
             HostBindingError::HostUnattributed => BindingOutcome::HostUnattributed,
             HostBindingError::PolicyDenied(_) => BindingOutcome::PolicyDenied,
@@ -151,6 +161,27 @@ pub(super) struct Served {
 }
 
 type ForwardBody = Either<Incoming, Empty<hyper::body::Bytes>>;
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn serve_snapshot_http<C, F, Fut>(
+    guest: C,
+    destination: SocketAddr,
+    sandbox_id: &str,
+    policy: Arc<pplx_space_net_common::NetworkPolicyV1>,
+    cache: crate::dns::DnsAllowCache,
+    connect: F,
+) where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = std::io::Result<tokio::net::TcpStream>> + Send + 'static,
+{
+    let binding = HostBinding {
+        sandbox_id: sandbox_id.to_owned().into(),
+        destination,
+        source: PolicySource::Snapshot(policy, cache),
+    };
+    let _ = serve(guest, binding, |_| async move { Ok(connect().await?) }).await;
+}
 
 pub(super) async fn serve<C, F, Fut, U>(
     guest: C,
@@ -286,7 +317,7 @@ where
                 upstream::Error::Tls(_) | upstream::Error::Cancelled => ("setup", None),
             };
             tracing::debug!(
-                sandbox_id = binding.sandbox_id,
+                sandbox_id = binding.sandbox_id.as_ref(),
                 dst_port = binding.destination.port(),
                 address_family = if binding.destination.is_ipv6() {
                     "ipv6"

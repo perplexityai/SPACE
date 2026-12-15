@@ -369,6 +369,7 @@ l20_domain = [
 # and use the store today, directly or through a legacy crate's re-exports
 # (see `legacy` below).
 [rules.layers.store_users]
+pplx-space-local-store = ["pplx-space-local-server"]
 pplx-space-cluster-pool = [
   "pplx-space-api",
   "pplx-space-cluster-controller-server",

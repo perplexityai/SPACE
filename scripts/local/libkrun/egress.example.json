@@ -1,0 +1,8 @@
+{
+  "version": "v1",
+  "egress": {
+    "default_action": "deny",
+    "allow": [],
+    "deny": []
+  }
+}

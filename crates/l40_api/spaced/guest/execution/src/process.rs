@@ -107,9 +107,43 @@ type ExitObserver = ProcessExitObserver;
 #[cfg(not(target_os = "linux"))]
 type ExitObserver = ();
 
+/// Observe a local confined leader without reaping it, so group cleanup cannot
+/// address a recycled PID. Guest Linux execution uses its existing pidfd path.
+#[cfg(target_os = "macos")]
+async fn observe_confined_exit(pid: u32) -> io::Result<()> {
+    loop {
+        {
+            // waitid with WNOHANG never blocks the executor. WNOWAIT leaves the
+            // leader waitable until the supervisor has terminated its descendants.
+            // SAFETY: siginfo_t is a C data record; zero initializes its scalar fields.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: info points to writable storage and pid is our unreaped child.
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                )
+            };
+            if result != 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            // SAFETY: a successful waitid initialized info, including si_pid.
+            } else if unsafe { info.si_pid() } != 0 {
+                return Ok(());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// A published process, owned by the start's tracked task until its exit is
 /// recorded. The registry's reaper ends its record's retention.
 struct ProcessSupervision {
+    confined: bool,
     child: tokio::process::Child,
     exit_observer: ExitObserver,
     output_tasks: VecDeque<ProcessOutputTask>,
@@ -126,6 +160,7 @@ struct ProcessSupervision {
 impl ProcessSupervision {
     async fn run(self) {
         let ProcessSupervision {
+            confined,
             mut child,
             exit_observer,
             mut output_tasks,
@@ -139,6 +174,11 @@ impl ProcessSupervision {
             closed,
         } = self;
         let completion = async {
+            #[cfg(target_os = "macos")]
+            if confined {
+                observe_confined_exit(pid).await?;
+                return Ok(None);
+            }
             #[cfg(target_os = "linux")]
             match exit_observer.exited().await {
                 // Preserve the leader's identity until descendants have
@@ -160,10 +200,14 @@ impl ProcessSupervision {
             biased;
             status = completion => Ok(status),
             _ = shutdown.cancelled() => Err(ProcessExitOutcome::Signaled(libc::SIGKILL)),
+            _ = record.cancel.cancelled() => Err(ProcessExitOutcome::Signaled(libc::SIGKILL)),
             _ = deadline => Err(ProcessExitOutcome::TimedOut(libc::SIGKILL)),
         };
         let outcome = match waited {
             Ok(Ok(None)) => {
+                if confined && let Err(error) = record.signal_handle.terminate_group() {
+                    tracing::warn!(%error, pid, "failed to terminate confined process descendants");
+                }
                 let drained = tokio::select! {
                     drained = drain_process_output_tasks(
                         &mut output_tasks, &process_id, pid, false,
@@ -173,6 +217,11 @@ impl ProcessSupervision {
                 if !drained && let Err(error) = record.signal_handle.terminate_group() {
                     tracing::warn!(%error, pid, "failed to terminate descendants holding output open");
                 }
+                process_status_outcome(child.wait().await.ok())
+            }
+            Ok(Err(error)) if confined => {
+                tracing::warn!(%error, pid, "confined process exit observation failed");
+                let _ = record.signal_handle.terminate_group();
                 process_status_outcome(child.wait().await.ok())
             }
             Ok(status) => process_status_outcome(status.ok().flatten()),
@@ -491,6 +540,7 @@ impl ProcessLaunch {
             ));
         }
         let supervision = ProcessSupervision {
+            confined: inner.process_launcher.is_some(),
             child,
             exit_observer,
             output_tasks,
@@ -621,6 +671,7 @@ impl Drop for ProcessIdClaim {
 }
 
 struct ProcessRecord {
+    cancel: CancellationToken,
     // RPCs can retain a completed record beyond registry eviction.
     _record_slot: OwnedSemaphorePermit,
     started: ProcessEvent,
@@ -645,6 +696,7 @@ impl ProcessRecord {
         let env = std::mem::take(&mut info.env);
         Self {
             _record_slot: reservation.record_slot,
+            cancel: CancellationToken::new(),
             started,
             info,
             env: std::sync::Mutex::new(env),
@@ -2324,8 +2376,14 @@ impl Process for ExecutionService {
         let Some((program, args)) = argv.split_first() else {
             return Err(Status::invalid_argument("command argv must not be empty"));
         };
-        let mut command = Command::new(program);
-        command.args(args);
+        let mut command = match &self.inner.process_launcher {
+            Some(launcher) => launcher.command(argv)?,
+            None => {
+                let mut command = Command::new(program);
+                command.args(args);
+                command
+            }
+        };
         command.env_clear();
         command.env("PATH", DEFAULT_LOGIN_PATH);
         command.env("HOME", account.home());
@@ -2609,6 +2667,13 @@ impl Process for ExecutionService {
             .get_running(&process_id)
             .ok_or_else(|| Status::not_found("process not found"))?;
         let kill = signal.as_i32() == libc::SIGKILL;
+        if kill && self.inner.process_launcher.is_some() {
+            // Let the supervisor signal the group before reaping its leader.
+            // A late RPC never sends a numeric signal to a recycled PID.
+            handle.cancel.cancel();
+            handle.journal.release_backpressure();
+            return Ok(Response::new(SendSignalResponse {}));
+        }
         match handle.signal_handle.signal(signal) {
             Ok(()) => {}
             // The leader can be reaped while buffered output still awaits its reader.

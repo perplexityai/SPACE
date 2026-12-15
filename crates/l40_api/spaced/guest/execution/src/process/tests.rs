@@ -158,6 +158,33 @@ fn cancellation_service() -> ExecutionService {
 }
 
 #[tokio::test]
+async fn idle_process_endpoint_fences_admission_and_unpublished_starts() {
+    let service = cancellation_service();
+    let dispatch = service.admit_external_operation().unwrap();
+    assert!(service.hold_idle_process_endpoint().is_none());
+    drop(dispatch);
+    let hold = service.hold_idle_process_endpoint().expect("idle endpoint");
+    assert_eq!(
+        service.admit_external_operation().unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+    drop(hold);
+    let claim = service
+        .inner
+        .processes
+        .claim(&ProcessId::new())
+        .ok()
+        .unwrap();
+    assert!(service.inner.processes.list(true, None).is_empty());
+    assert!(
+        service.hold_idle_process_endpoint().is_none(),
+        "an empty list does not imply no starts are pending"
+    );
+    drop(claim);
+    assert!(service.hold_idle_process_endpoint().is_some());
+}
+
+#[tokio::test]
 async fn process_payload_admission_rejects_before_decode_and_releases_at_headers() {
     use pplx_space_spaced_guest_protocol::process_limits;
     use tonic::codegen::{Service, http};

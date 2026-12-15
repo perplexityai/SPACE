@@ -259,3 +259,18 @@ a complete sandbox isolation policy.
 The proposed support profile, ownership contract, and implementation acceptance
 criteria are in the [embedding RFC](../../../../../docs/space/rfcs/2026-10-06-guest-execution-embedding.md).
 It is a proposal; the requirements above describe current behavior.
+
+## Trusted command launch adapters
+
+`ExecutionServiceConfig::process_launcher` optionally supplies host-side command
+construction. The local Seatbelt worker uses this hook to wrap argv in a fixed
+policy while retaining this service's process supervision and streams. The hook
+is trusted configuration, never a field in a guest request. With no hook, guest
+command construction is unchanged.
+
+A launcher does not confine the filesystem service: a host-process sandbox must
+expose only the process service, choose a fixed identity and workspace, and
+validate its public requests. The local controller performs those duties before
+calling its private worker. Confined commands terminate their process group on
+leader exit as well as cancellation; the macOS supervisor observes exit without
+reaping the leader before group cleanup, so it cannot signal a recycled PID.

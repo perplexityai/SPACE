@@ -21,5 +21,6 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 # internal
 pplx-space-common-cli = { workspace = true }
+pplx-space-local-client = { workspace = true }
 pplx-space-common-core = { workspace = true }
 pplx-space-sbx-mgr-client = { workspace = true }

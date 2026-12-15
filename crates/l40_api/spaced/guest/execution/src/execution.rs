@@ -24,6 +24,9 @@ pub(crate) fn require_running(shutdown: &CancellationToken) -> Result<(), Status
 /// Other platforms default to Direct filesystem execution with the guest policy.
 #[derive(Clone, Debug)]
 pub struct ExecutionServiceConfig {
+    /// Optional confinement wrapper for process starts. None preserves native
+    /// execution inside an already isolated guest.
+    pub process_launcher: Option<Arc<dyn crate::ProcessLauncher>>,
     pub default_operation_user: GuestUserName,
     /// Image WORKDIR for commands without an explicit cwd; None uses the account home.
     pub default_working_dir: Option<std::path::PathBuf>,
@@ -47,6 +50,7 @@ pub struct ExecutionServiceConfig {
 impl Default for ExecutionServiceConfig {
     fn default() -> Self {
         Self {
+            process_launcher: None,
             default_working_dir: None,
             default_operation_user: GuestUserName::parse(DEFAULT_GUEST_USER)
                 .expect("default guest user constant is valid"),
@@ -88,6 +92,7 @@ pub struct ExecutionService {
 }
 
 pub(super) struct ExecutionServiceInner {
+    pub(super) process_launcher: Option<Arc<dyn crate::ProcessLauncher>>,
     pub(super) shutdown: CancellationToken,
     pub(super) lifecycle: crate::lifecycle::Lifecycle,
     drain_gate: Mutex<()>,
@@ -115,6 +120,23 @@ impl ExecutionService {
     }
     pub fn hold_for_update(&self, owner: uuid::Uuid) -> Result<crate::MaintenanceHold, Status> {
         self.inner.lifecycle.hold(owner)
+    }
+
+    /// Fence new admission only if this process-only endpoint can retire.
+    /// Valid for hosts exposing Process alone, not a full guest or filesystem
+    /// service. A start can be admitted before its registry record is visible;
+    /// completed records and retry receipts also outlive the output stream.
+    pub fn hold_idle_process_endpoint(&self) -> Option<crate::MaintenanceHold> {
+        // Don't momentarily close admission to an attach for a retained command.
+        // This is only a fast path: recheck under the hold before retiring.
+        if self.inner.processes.has_records() {
+            return None;
+        }
+        let hold = self.inner.lifecycle.hold(uuid::Uuid::now_v7()).ok()?;
+        (self.inner.lifecycle.admitted_count() == 0
+            && !self.inner.processes.has_records()
+            && !self.inner.idempotency.has_live_records())
+        .then_some(hold)
     }
 
     /// Advisory until called under the reversible admission hold. Retained
@@ -200,6 +222,7 @@ impl ExecutionService {
             .validate(config.filesystem_execution)?;
         Ok(Self {
             inner: Arc::new(ExecutionServiceInner {
+                process_launcher: config.process_launcher,
                 lifecycle: filesystem.lifecycle.clone(),
                 drain_gate: Mutex::new(()),
                 shutdown,

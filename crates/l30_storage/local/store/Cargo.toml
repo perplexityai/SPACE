@@ -1,0 +1,24 @@
+[package]
+name = "pplx-space-local-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.space.state]
+sqlite.local = ["local_sandboxes", "local_operations", "local_template_policies"]
+
+[lints]
+workspace = true
+
+[dependencies]
+pplx-space-public-api = { workspace = true }
+pplx-space-sql-locator = { workspace = true }
+sqlx = { workspace = true, features = ["sqlite", "runtime-tokio", "macros", "migrate"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }

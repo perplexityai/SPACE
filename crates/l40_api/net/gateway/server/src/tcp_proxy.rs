@@ -34,6 +34,8 @@ use crate::tls_interception::{TlsInterception, TlsInterceptionError};
 mod accounting;
 mod admission;
 mod http_host;
+#[cfg(target_os = "macos")]
+pub(crate) use http_host::serve_snapshot_http;
 mod inspected;
 mod relay;
 mod reserved_dns;

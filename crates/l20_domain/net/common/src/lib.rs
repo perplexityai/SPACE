@@ -400,6 +400,13 @@ pub fn network_policy_hash(policy: &NetworkPolicy) -> String {
 }
 
 impl NetworkPolicyV1 {
+    /// Whether egress can be enforced without interception or a credential authority.
+    pub fn egress_rules_only(&self) -> bool {
+        self.tls_interception.is_off()
+            && self.tls_interception_exemptions.is_empty()
+            && self.network_credential_rules.is_empty()
+    }
+
     pub fn allow_all() -> Self {
         Self {
             version: NetworkPolicyVersion::V1,

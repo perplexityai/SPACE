@@ -11,6 +11,7 @@ use pplx_space_common_core::types::{
 };
 
 const SSH_KEY: &str = "/root/.ssh/sandbox_ed25519";
+mod local;
 const GUEST_IP: std::net::Ipv4Addr = pplx_space_net_common::guest_link::GUEST;
 
 #[derive(Parser)]
@@ -25,8 +26,8 @@ struct Cli {
     #[arg(short = 'v', long = "version", action = clap::ArgAction::Version)]
     _version: (),
 
-    /// Sandbox ID, long UUID prefix, or short random label
-    id: SandboxSelector,
+    /// Local sandbox ID with SPACE_LOCAL_SOCKET; otherwise cloud ID, prefix or label
+    id: String,
 
     /// SSH user (Linux: user; Windows: Administrator; otherwise SSH configuration)
     #[arg(long)]
@@ -45,6 +46,16 @@ struct Cli {
 async fn main() {
     pplx_space_common_cli::init_logging("space-ssh");
     let cli = Cli::parse();
+    if let Some(socket) = std::env::var_os("SPACE_LOCAL_SOCKET") {
+        let mut command = local::command(&cli, socket.into())
+            .await
+            .unwrap_or_else(|error| pplx_space_common_cli::exit_error(error));
+        exit_with_command(&mut command);
+    }
+    let selector: SandboxSelector = cli
+        .id
+        .parse()
+        .unwrap_or_else(|error| pplx_space_common_cli::exit_error(error));
 
     let mut client = pplx_space_common_cli::unwrap_or_exit(
         pplx_space_sbx_mgr_client::connect().await,
@@ -59,7 +70,7 @@ async fn main() {
         pplx_space_common_cli::exit_message("No sandboxes found.");
     }
 
-    let listed = match cli.id.find(sandboxes.iter(), |sandbox| {
+    let listed = match selector.find(sandboxes.iter(), |sandbox| {
         sandbox
             .sandbox_id
             .parse::<SandboxId>()

@@ -20,7 +20,7 @@ use crate::tls_sni::{
 /// Bytes peeked looking for a ClientHello. This covers a maximum-size legal
 /// plaintext handshake record plus framing while bounding transient memory per
 /// flow.
-const PEEK_MAX_BYTES: usize = 16_640;
+pub(crate) const PEEK_MAX_BYTES: usize = 16_640;
 /// How long to wait for the client's *first* bytes when a flow without a
 /// ClientHello still proceeds. A server-speaks-first flow (SSH, SMTP) or an
 /// idle one pays at most this before proceeding with no SNI.
