@@ -922,9 +922,16 @@ impl NodeManagerService {
         let disk_reservation = if prepared_rootfs {
             None
         } else {
+            // Only a template clone is a new placement; with no template the
+            // rootfs is already here and may be the sandbox's only copy.
+            let operation = if master_rootfs.is_some() {
+                crate::disk_admission::DiskAllocationOperation::PrepareSandbox
+            } else {
+                crate::disk_admission::DiskAllocationOperation::PrepareRetainedSandbox
+            };
             Some(
                 self.disk_admission.reserve(
-                    crate::disk_admission::DiskAllocationOperation::PrepareSandbox,
+                    operation,
                     req.rootfs_size_mb
                         .map(|mib| u64::from(mib).saturating_mul(1024 * 1024)),
                 )?,
