@@ -8,7 +8,7 @@ Seed creation is split into a cacheable build-time stage and an unprivileged run
 
 ### Stage 1: Build Time (Hermetic, Secret-Free)
 
-`bazel build //bazel/seed:rootfs` produces `rootfs.ext4` (along with its SHA-256 digest):
+`bazel build //bazel/seed:rootfs` produces `bazel-bin/bazel/seed/rootfs.ext4` (the target outputs only the ext4 image, not a digest file; compute its SHA-256 separately with `sha256sum bazel-bin/bazel/seed/rootfs.ext4`, as `//docker:kind_service_images_manifest` in `docker/BUILD.bazel` does):
 
 1. Extracts `@seed_noble_apt//:flat` (Ubuntu 24.04 `noble` packages from `rules_distroless`) with `usrmerge` normalization (`/bin`, `/sbin`, `/lib`, `/lib64` normalized under `/usr/*`).
 2. Installs the Bazel-built guest binaries (`//crates/l50_app/spaced/guest/cli:spaced` and `//crates/l50_app/spaced/guest/svc:spaced-svc`), CA certificate bundle (`:seed_cacerts`), and synthesized Debian `postinst` / SPACE systemd configuration (`/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/gshadow`, PAM, OpenSSH, `space.target`, `spaced.service`, `ssh.socket`).

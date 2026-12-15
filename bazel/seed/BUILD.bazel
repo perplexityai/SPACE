@@ -8,8 +8,12 @@ _LINUX_AMD64_ONLY = [
     "@platforms//cpu:x86_64",
 ]
 
-# Expose individual hermetic e2fsprogs v1.47.4 binaries for both the seed
-# rootfs builder action and Kind runtime SSH key injection (build-seed.sh).
+# Expose individual hermetic e2fsprogs binaries from upstream BCR
+# e2fsprogs@1.47.4.bcr.1 for both the seed rootfs builder action and Kind
+# runtime SSH key injection (build-seed.sh). The temporary local
+# bazel/patches/e2fsprogs-tools.patch (including e2fsprogs_tools_test) was
+# upstreamed into e2fsprogs@1.47.4.bcr.1 (bazelbuild/bazel-central-registry#12374),
+# and :verify_seed_rootfs_test exercises these binaries end-to-end on :rootfs.
 [
     alias(
         name = name,
