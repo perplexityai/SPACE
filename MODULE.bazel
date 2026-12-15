@@ -730,5 +730,5 @@ http_archive(
     dev_dependency = True,
     sha256 = "5c1daf733b04e9859afdc3bd87cc481180ee0f88b5c0946b16fdec931975fb79",
     strip_prefix = "util-linux-2.40.4",
-    urls = ["https://mirrors.edge.kernel.org/pub/linux/utils/util-linux/v2.40/util-linux-2.40.4.tar.xz"],
+    urls = ["https://www.kernel.org/pub/linux/utils/util-linux/v2.40/util-linux-2.40.4.tar.xz"],
 )
