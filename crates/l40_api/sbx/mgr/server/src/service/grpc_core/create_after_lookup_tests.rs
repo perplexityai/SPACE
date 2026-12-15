@@ -236,6 +236,65 @@ pub(super) fn create_request() -> CreateRequest {
     }
 }
 
+impl SandboxManagerService {
+    pub(in crate::service) async fn replay_first_activation(
+        &mut self,
+        row: &crate::db::SandboxRow,
+        expected: tonic::Code,
+    ) {
+        let build = TemplateBuild::new();
+        let response = build.response(BUILD);
+        let scope = template_lookup_scope(&row.user, Some(&row.id)).unwrap();
+        self.template_resolver = Arc::new(FakeTemplateResolver::new(move || {
+            let mut reply = Response::new(response.clone());
+            scope.receipt(&mut reply);
+            Ok(reply)
+        }));
+        let route = space_api_route_identity_to_wire(&row.space_api_route_identity).unwrap();
+        let create = CreateRequest {
+            owner: row.user.to_string(),
+            sandbox_id: Some(row.id.clone()),
+            route_identity: Some(route.clone()),
+            ..create_request()
+        };
+        let error = self
+            .create(internal_request(create.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), expected, "{error}");
+        assert!(error.message().contains("execution"), "{error}");
+        let mut incomplete = create;
+        incomplete.route_identity.as_mut().unwrap().pod_uid = None;
+        let error = self.create(internal_request(incomplete)).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+        for checkpoint in [None, Some("suspend".to_owned())] {
+            let missing = checkpoint.is_none();
+            let error = self
+                .start(internal_request(StartRequest {
+                    sandbox_id: row.id.clone(),
+                    checkpoint,
+                    route_identity: Some(route.clone()),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            if missing {
+                assert_eq!(error.code(), tonic::Code::NotFound, "{error}");
+            } else {
+                assert_eq!(error.code(), expected, "{error}");
+                assert!(error.message().contains("execution"), "{error}");
+            }
+        }
+        assert!(self.lookup_sandbox(&row.id).is_err());
+        assert!(
+            crate::db::restore_transfer_scope(&self.db_conn().unwrap(), &row.id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!self.cache_root().join(&row.id).exists());
+    }
+}
+
 /// Insert a row the way create writes one, with [`row_env`], before the fence
 /// is installed.
 pub(super) fn insert_created_row(

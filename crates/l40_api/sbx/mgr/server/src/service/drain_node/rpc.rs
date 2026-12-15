@@ -129,20 +129,42 @@ impl SandboxManagerService {
         let timeout = self.drain_actions.call_timeout;
         let answer = tokio::time::timeout(timeout, async {
             match op {
-                Op::Drain(Drain { evacuate }) => {
+                Op::Drain(Drain {
+                    evacuate,
+                    worker_id,
+                }) => {
+                    if let Some(expected) = worker_id.as_deref()
+                        && !self
+                            .local_node_id
+                            .is_some_and(|node| node.to_string() == expected)
+                    {
+                        return Err(Status::failed_precondition("drain names another worker"));
+                    }
                     let first = self.begin_drain(generation, evacuate)?;
+                    self.drain_actions.set_cleanup_generation(
+                        (evacuate
+                            && worker_id.is_some()
+                            && self.node_managed_by == Some(NodeManagedBy::Kubernetes))
+                        .then_some(generation),
+                    );
                     let scans = self.read_drain_scans().await;
                     let work = self.read_drain_work().await;
+                    let report = self.finish_drain(generation, &first, scans, work).await;
+                    let retired_pods = if report.pending.is_empty() && report.blocked.is_empty() {
+                        self.retired_drain_pods(generation).await
+                    } else {
+                        Vec::new()
+                    };
                     Ok(DrainNodeResponse {
                         generation,
-                        result: Some(DrainResult::Drain(
-                            self.finish_drain(generation, &first, scans, work).await,
-                        )),
+                        result: Some(DrainResult::Drain(report)),
+                        retired_pods,
                     })
                 }
                 Op::Cancel(Cancel {}) => Ok(DrainNodeResponse {
                     generation: self.cancel_drain(generation)?,
                     result: Some(DrainResult::Cancel(CancelResult {})),
+                    retired_pods: self.retired_drain_pods(generation).await,
                 }),
             }
         })
@@ -154,6 +176,36 @@ impl SandboxManagerService {
             ))
         })?;
         answer.map(Response::new)
+    }
+
+    async fn retired_drain_pods(
+        &self,
+        generation: u64,
+    ) -> Vec<crate::proto::drain_node_response::RetiredPod> {
+        let jobs = self
+            .storage(move |db| {
+                crate::db::read::retired_drain_pods(db, generation)
+                    .map_err(|e| Status::internal(format!("list retired pods: {e}")))
+            })
+            .await;
+        match jobs {
+            Err(error) => {
+                tracing::warn!(%error, "could not report retired pods");
+                Vec::new()
+            }
+            Ok(jobs) => jobs
+                .into_iter()
+                .filter_map(|job| {
+                    let pod = job.retired_pod?;
+                    Some(crate::proto::drain_node_response::RetiredPod {
+                        sandbox_id: job.sandbox_id.to_string(),
+                        execution_generation: job.execution_generation?.get(),
+                        pod_uid: pod.uid.to_string(),
+                        route_activation_id: pod.route.to_string(),
+                    })
+                })
+                .collect(),
+        }
     }
 
     /// A drain call's seal: under `generation`, and evacuating under it from
@@ -584,6 +636,8 @@ impl SandboxManagerService {
             mut inputs,
         } = self.read_plan_reads()?.with_work(work);
         inputs.hold_running = !(sealed && self.drain_actions.evacuating(generation));
+        inputs.dispose_downloads = sealed && self.drain_actions.cleaning(generation);
+        inputs.dispose_suspended = inputs.dispose_downloads && self.drain_retain_paused_capture;
         if sealed {
             // Read after the work's running actions: `DrainActions::finish`
             // records a failure before its action leaves `running`, and
@@ -1011,6 +1065,11 @@ impl SandboxManagerService {
             return Err(abandoned());
         }
         let inputs = PlanInputs {
+            interrupted_downloads: sandboxes
+                .iter()
+                .filter(|r| r.is_retryable_interrupted_restore())
+                .map(|r| r.id.clone())
+                .collect(),
             pending_backups,
             local_only,
             window: self.drain_actions.window,

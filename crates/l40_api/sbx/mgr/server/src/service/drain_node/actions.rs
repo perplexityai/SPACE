@@ -149,6 +149,9 @@ pub(in crate::service) struct DrainActions {
     /// generation, whatever a later call under it says. In memory only, so
     /// after a restart the drain holds again until a call says to evacuate.
     evacuating: Mutex<Option<u64>>,
+    /// The last live call named this worker for the generation. An older
+    /// controller or a restart provides no such placement.
+    cleanup_generation: Mutex<Option<u64>>,
     /// The action running for each sandbox, with the disk its suspend
     /// reserves.
     running: Mutex<BTreeMap<String, RunningAction>>,
@@ -175,6 +178,7 @@ impl DrainActions {
             full_preview: CallSlot::default(),
             call_timeout: DRAIN_CALL_TIMEOUT,
             evacuating: Mutex::default(),
+            cleanup_generation: Mutex::default(),
             running: Mutex::default(),
             failures: Mutex::default(),
             #[cfg(test)]
@@ -235,6 +239,15 @@ impl DrainActions {
     /// Forget the evacuating, at a cancel.
     pub(super) fn stop_evacuating(&self) {
         *lock(&self.evacuating) = None;
+        self.set_cleanup_generation(None);
+    }
+
+    pub(in crate::service) fn set_cleanup_generation(&self, generation: Option<u64>) {
+        *lock(&self.cleanup_generation) = generation;
+    }
+
+    pub(super) fn cleaning(&self, generation: u64) -> bool {
+        self.evacuating(generation) && *lock(&self.cleanup_generation) == Some(generation)
     }
 
     pub(super) fn running(&self) -> BTreeMap<String, RunningAction> {
@@ -437,6 +450,16 @@ impl SandboxManagerService {
             return Ok(());
         }
         match action {
+            PlannedAction::DisposeDownload { sandbox_id } => {
+                self.drain_restore_download(generation, &sandbox_id).await
+            }
+            PlannedAction::Dispose {
+                sandbox_id,
+                artifact_id,
+            } => {
+                self.dispose_suspended_copy(generation, &sandbox_id, &artifact_id)
+                    .await
+            }
             PlannedAction::Suspend {
                 sandbox_id, from, ..
             } => self.drain_suspend(generation, &sandbox_id, from).await,
@@ -479,13 +502,21 @@ impl SandboxManagerService {
 
     /// A location lookup is placement-scoped. Use eviction's exact readiness
     /// proof instead, even on a former host. A definite miss may permit a
-    /// fenced retry of the same bytes, never disposal of a resident.
+    /// fenced retry of the same bytes. Disposal requires independent proof
+    /// of permanent retirement, not a miss.
     async fn check_retained_capture(
         &self,
         generation: u64,
         id: &str,
         expected: &str,
     ) -> Result<(), Status> {
+        // As for suspend, exclude resident Resume before taking publication
+        // ownership. A seal alone doesn't cover a request already admitted.
+        let _wake = if self.drain_actions.cleaning(generation) {
+            Some(self.auto_lifecycle.wake_lock(id).lock_owned().await)
+        } else {
+            None
+        };
         let (row, _guard) = self
             .lock_artifact_for_sandbox(id, DrainCompatible::DrainPublication)
             .await?;
@@ -500,6 +531,14 @@ impl SandboxManagerService {
         let Some(hold) = self.automatic_suspend_hold(&row)? else {
             return Ok(());
         };
+        if _wake.is_some()
+            && self.drain_retain_paused_capture
+            && self.drain_actions.cleaning(generation)
+            && row.state.is_unowned(SandboxState::Paused)
+            && Box::pin(self.reclaim_retired_capture(generation, &row, artifact)).await?
+        {
+            return Ok(());
+        }
         let gave_up = self.failed_upload(expected)?;
         let current = || self.activation_seal.status().sealed_generation == Some(generation);
         let resolved = self

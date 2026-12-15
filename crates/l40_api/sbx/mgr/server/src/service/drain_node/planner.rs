@@ -46,6 +46,7 @@ pub(super) fn drain_disk_headroom(
 /// What the drain is doing for a sandbox.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum DrainAction {
+    Dispose,
     /// The node-originated suspend of a started or paused VM.
     Suspend,
     /// The adoption and upload of the snapshot of a suspended sandbox whose
@@ -58,6 +59,7 @@ pub(super) enum DrainAction {
 impl DrainAction {
     pub(super) const fn as_str(self) -> &'static str {
         match self {
+            Self::Dispose => "dispose",
             Self::Suspend => "suspend",
             Self::PublishSnapshot => "publish_snapshot",
             Self::Upload => "upload",
@@ -67,6 +69,7 @@ impl DrainAction {
     /// The work as a pending row's reason names it.
     const fn noun(self) -> &'static str {
         match self {
+            Self::Dispose => "local copy cleanup",
             Self::Suspend => "suspend",
             Self::PublishSnapshot => "snapshot publication",
             Self::Upload => "upload",
@@ -78,6 +81,7 @@ impl DrainAction {
 /// while it runs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum RunningAction {
+    Dispose,
     /// A suspend, holding the cache disk the planner sized for its snapshot
     /// when it started it, until the suspend ends: from then on the snapshot
     /// is on the disk, and the next measurement sees it.
@@ -96,12 +100,13 @@ impl RunningAction {
     pub(super) fn artifact(&self) -> Option<&str> {
         match self {
             Self::Upload { artifact_id } => Some(artifact_id),
-            Self::Suspend { .. } | Self::PublishSnapshot => None,
+            Self::Suspend { .. } | Self::PublishSnapshot | Self::Dispose => None,
         }
     }
 
     pub(super) const fn kind(&self) -> DrainAction {
         match self {
+            Self::Dispose => DrainAction::Dispose,
             Self::Suspend { .. } => DrainAction::Suspend,
             Self::PublishSnapshot => DrainAction::PublishSnapshot,
             Self::Upload { .. } => DrainAction::Upload,
@@ -160,6 +165,13 @@ impl DrainRow {
 /// Something the planner wants started.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum PlannedAction {
+    DisposeDownload {
+        sandbox_id: String,
+    },
+    Dispose {
+        sandbox_id: String,
+        artifact_id: String,
+    },
     Suspend {
         sandbox_id: String,
         /// The lifecycles it may suspend from, checked again under the wake
@@ -410,6 +422,10 @@ pub(super) struct PlanInputs {
     pub(super) active_uploads: BTreeSet<String>,
     /// The drain holds: keep every sandbox in `started` running.
     pub(super) hold_running: bool,
+    /// Only on a live, opted-in evacuating pass, never a preview.
+    pub(super) dispose_suspended: bool,
+    pub(super) dispose_downloads: bool,
+    pub(super) interrupted_downloads: BTreeSet<String>,
     /// The pass's time, against which a failed action's retry backoff runs.
     pub(super) now: Instant,
 }
@@ -425,6 +441,9 @@ impl Default for PlanInputs {
             disk_headroom: None,
             active_uploads: BTreeSet::new(),
             hold_running: false,
+            dispose_suspended: false,
+            dispose_downloads: false,
+            interrupted_downloads: BTreeSet::new(),
             now: Instant::now(),
         }
     }
@@ -703,7 +722,7 @@ impl Stage {
         match running {
             Some(RunningAction::Suspend { .. }) => return Step::Suspending,
             Some(RunningAction::PublishSnapshot) => return Step::Publishing,
-            Some(RunningAction::Upload { .. }) | None => {}
+            Some(RunningAction::Upload { .. } | RunningAction::Dispose) | None => {}
         }
         let pin_pending = *pin != PinUpload::None;
         if let Some(hold) = row.capture_hold {
@@ -755,7 +774,11 @@ impl Stage {
     pub(super) fn holds_slot(&self) -> bool {
         matches!(
             self.running,
-            Some(RunningAction::Suspend { .. } | RunningAction::PublishSnapshot)
+            Some(
+                RunningAction::Suspend { .. }
+                    | RunningAction::PublishSnapshot
+                    | RunningAction::Dispose
+            )
         ) || matches!(self.pin, PinUpload::Uploading(_))
     }
 
@@ -1153,6 +1176,9 @@ impl DrainPlan {
 impl PlannedAction {
     pub(super) fn target(&self) -> (&str, DrainAction) {
         match self {
+            Self::Dispose { sandbox_id, .. } | Self::DisposeDownload { sandbox_id } => {
+                (sandbox_id, DrainAction::Dispose)
+            }
             Self::Suspend { sandbox_id, .. } => (sandbox_id, DrainAction::Suspend),
             Self::PublishSnapshot { sandbox_id } => (sandbox_id, DrainAction::PublishSnapshot),
             Self::Upload { sandbox_id, .. } | Self::CheckCapture { sandbox_id, .. } => {
@@ -1167,13 +1193,17 @@ impl PlannedAction {
             Self::Upload { artifact_id, .. } | Self::CheckCapture { artifact_id, .. } => {
                 Some(artifact_id)
             }
-            Self::Suspend { .. } | Self::PublishSnapshot { .. } => None,
+            Self::Suspend { .. }
+            | Self::PublishSnapshot { .. }
+            | Self::Dispose { .. }
+            | Self::DisposeDownload { .. } => None,
         }
     }
 
     /// The action as it runs, with what it holds.
     pub(super) fn running(&self) -> RunningAction {
         match self {
+            Self::Dispose { .. } | Self::DisposeDownload { .. } => RunningAction::Dispose,
             Self::Suspend { snapshot_bytes, .. } => RunningAction::Suspend {
                 reserved_bytes: *snapshot_bytes,
             },
@@ -1248,9 +1278,51 @@ pub(super) fn plan_with_findings(
     let mut windowed = Vec::new();
     for (row, stage) in &stages {
         let id = &row.sandbox_id;
+        if inputs.dispose_downloads
+            && inputs.interrupted_downloads.contains(id)
+            && row.lifecycle.is_unowned(SandboxState::Restoring)
+            && !row.pool_member
+            && row.erase_safety == SandboxEraseSafety::Safe
+            && row.pin.is_none()
+            && stage.other_artifacts(inputs, row).next().is_none()
+        {
+            if let Some(running) = &stage.running {
+                plan.wait(id, Wait::Work(running.kind()), None);
+            } else {
+                windowed.push(Windowed {
+                    order: WindowOrder::Artifact,
+                    action: PlannedAction::DisposeDownload {
+                        sandbox_id: id.clone(),
+                    },
+                    reported: true,
+                    holds_slot: false,
+                    instead: None,
+                });
+            }
+            continue;
+        }
         if let Step::Evacuated(artifact) = &stage.step {
-            plan.evacuated
-                .push((id.clone(), ArtifactKind::Full, artifact.clone()));
+            if !inputs.dispose_suspended {
+                plan.evacuated
+                    .push((id.clone(), ArtifactKind::Full, artifact.clone()));
+            } else if stage.other_artifacts(inputs, row).next().is_none() {
+                // Work is sampled before the rows. Even a refused handoff
+                // can release its lock before the finished-row recheck.
+                if let Some(running) = &stage.running {
+                    plan.wait(id, Wait::Work(running.kind()), None);
+                    continue;
+                }
+                windowed.push(Windowed {
+                    order: WindowOrder::Artifact,
+                    action: PlannedAction::Dispose {
+                        sandbox_id: id.clone(),
+                        artifact_id: artifact.clone(),
+                    },
+                    reported: true,
+                    holds_slot: false,
+                    instead: None,
+                });
+            }
         }
         for (wait, reason) in stage
             .wait(inputs, id)

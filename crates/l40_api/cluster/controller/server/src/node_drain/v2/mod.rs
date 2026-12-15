@@ -654,6 +654,7 @@ pub fn drain_request(generation: u64, evacuate: bool) -> DrainNodeRequest {
         generation,
         op: Some(drain_node_request::Op::Drain(drain_node_request::Drain {
             evacuate,
+            worker_id: None,
         })),
     }
 }

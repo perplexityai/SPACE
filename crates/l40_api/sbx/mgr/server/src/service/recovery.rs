@@ -2555,7 +2555,7 @@ impl SandboxManagerService {
             };
             super::drain::with_state_writer(
                 state_writer.clone(),
-                service.retire_rowless_restore_transfer_scope_batch(&mut transfer_scan, &shutdown_token),
+                service.retire_restore_transfer_scope_batch(&mut transfer_scan, &shutdown_token),
             ).await;
             if shutdown_token.is_cancelled() { break; }
             match service.storage(move |db| {

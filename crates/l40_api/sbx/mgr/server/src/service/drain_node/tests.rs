@@ -18,6 +18,266 @@ use pplx_space_snapshot_model::ArtifactKind;
 
 mod retry_backoff;
 
+#[tokio::test]
+async fn retired_restore_releases_downloads_without_a_remote_source() {
+    use pplx_space_sandbox_model::{ExecutionGeneration, SandboxActivationAttemptId};
+    use pplx_space_snapshot_model::TransferScopeId;
+
+    let cache = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let db_path = runtime.path().join("sandbox.db");
+    crate::db::create_test_schema_on_disk(&db_path);
+    let conn = crate::db::Connection::open_at(&db_path).unwrap();
+    let id = SandboxId::new();
+    let key = id.to_string();
+    let scope = TransferScopeId::new();
+    let generation = ExecutionGeneration::new(7).unwrap();
+    let attempt = SandboxActivationAttemptId::new();
+    let root = pplx_space_host_layout::paths::sandbox_restore_staging_dir_in(
+        cache.path(),
+        &key,
+        &scope.to_string(),
+    );
+    let source = "s3://snapshots/unavailable?region=us-east-1";
+    assert!(
+        crate::db::insert_restore_transfer_scope(
+            &conn,
+            &key,
+            scope,
+            Some(generation),
+            Some(attempt),
+            root.to_str().unwrap(),
+        )
+        .unwrap()
+    );
+    crate::snapshot_restore::create_download_root(&root, scope, nix::unistd::getegid()).unwrap();
+    let snapshot = root.join("snapshot");
+    std::fs::create_dir(&snapshot).unwrap();
+    std::fs::create_dir(root.join("snapshots")).unwrap();
+    for name in [
+        "memory.partial",
+        "memory.partial.dl-2-35-0.tmp",
+        "vmstate",
+        "rootfs.btrfs-send",
+        "memory.partial.plaintext.tmp",
+        &format!("memory.{}.dec.tmp", uuid::Uuid::now_v7()),
+        &format!(".vmstate.volmgr-replica.json.tmp-{}", uuid::Uuid::now_v7()),
+    ] {
+        std::fs::write(snapshot.join(name), vec![31; 65536]).unwrap();
+    }
+    crate::service::recovery_cross_node::tests::insert_remote_restoring_row(
+        &conn,
+        &key,
+        &crate::restore_operation::RemoteRestoreOperation::metadata_staging(
+            source.parse().unwrap(),
+        ),
+    );
+    assert!(crate::db::record_remote_restore_artifact_staging(&conn, &key).unwrap());
+    let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let open = |conn| {
+        let probe = live.clone();
+        SandboxManagerService::new_with_options(
+            conn,
+            SandboxManagerServiceOptions {
+                sandbox_runtime_live: std::sync::Arc::new(move |_| {
+                    probe.load(std::sync::atomic::Ordering::Relaxed)
+                }),
+                create_cache_dir: Some(cache.path().to_owned()),
+                ..SandboxManagerServiceOptions::for_test_in(runtime.path())
+            },
+        )
+    };
+    let service = open(conn);
+    let read = |service: &SandboxManagerService| {
+        let db = service.db_conn().unwrap();
+        assert!(
+            crate::db::scan::rowless_restore_scopes(
+                &db,
+                crate::db::scan::RowlessRestoreScopes::Cursor(&mut Default::default()),
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let claim = crate::db::restore_transfer_scope(&db, &key)
+            .unwrap()
+            .unwrap();
+        (crate::db::get_sandbox(&db, &key).unwrap().unwrap(), claim)
+    };
+    let (row, claim) = read(&service);
+    let retired = async |_: &str, _: ExecutionGeneration, _: SandboxActivationAttemptId| Ok(());
+    let protected = async |authorized| {
+        service
+            .retire_restore_download(
+                Some(1),
+                row.clone(),
+                &claim,
+                async |_, _, _| authorized,
+                async { panic!("protected pull cancelled") },
+                async { panic!("protected disk removed") },
+            )
+            .await
+    };
+    assert_eq!(
+        protected(Ok(())).await.unwrap_err().code(),
+        tonic::Code::Aborted
+    );
+    service.begin_drain(1, true).unwrap();
+    service.drain_actions.set_cleanup_generation(Some(1));
+    for error in [
+        tonic::Status::failed_precondition("still current"),
+        tonic::Status::unimplemented("old server"),
+    ] {
+        let code = error.code();
+        assert_eq!(protected(Err(error)).await.unwrap_err().code(), code);
+    }
+    live.store(true, std::sync::atomic::Ordering::Relaxed);
+    let refusal = protected(Ok(())).await.unwrap_err();
+    assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(refusal.message(), "restore runtime is live");
+    live.store(false, std::sync::atomic::Ordering::Relaxed);
+    for evidence in [cache.path().join(&key), runtime.path().join(&key)] {
+        std::fs::create_dir(&evidence).unwrap();
+        let refusal = protected(Ok(())).await.unwrap_err();
+        assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(refusal.message(), "published cache or runtime exists");
+        std::fs::remove_dir(evidence).unwrap();
+    }
+    let staging = service.auto_lifecycle.try_staging_guard(&key).unwrap();
+    service
+        .retire_restore_download(
+            Some(1),
+            row.clone(),
+            &claim,
+            async |_, _, _| panic!("asked to dispose of an active download"),
+            async { panic!("cancelled an active download") },
+            async { panic!("removed an active download") },
+        )
+        .await
+        .unwrap();
+    drop(staging);
+    // No producer acknowledgement: losing the waiter must release its
+    // locks but retain both the retry record and every byte.
+    let (started, pending) = tokio::sync::oneshot::channel();
+    {
+        let cleanup = service.retire_restore_download(
+            Some(1),
+            row.clone(),
+            &claim,
+            retired,
+            async {
+                started.send(()).unwrap();
+                std::future::pending().await
+            },
+            async { panic!("removed before cancellation joined") },
+        );
+        tokio::select! {
+            _ = pending => {}
+            result = cleanup => panic!("unexpected completion: {result:?}"),
+        }
+    }
+    assert!(snapshot.join("memory.partial").exists());
+    let next = ExecutionGeneration::new(8).unwrap();
+    assert!(
+        service
+            .retire_restore_download(
+                Some(1),
+                row,
+                &claim,
+                async |_, requested, route| {
+                    assert_eq!(requested, generation);
+                    assert_eq!(Some(route), claim.activation_attempt_id);
+                    assert!(
+                        crate::db::claim_retryable_restore_transfer_scope_if_current_or_newer(
+                            &service.db_conn().unwrap(),
+                            &key,
+                            scope,
+                            next,
+                            SandboxActivationAttemptId::new(),
+                        )
+                        .unwrap()
+                    );
+                    Ok(())
+                },
+                async { panic!("cancelled the successor") },
+                async { panic!("deleted the successor") },
+            )
+            .await
+            .is_err()
+    );
+    let (row, claim) = read(&service);
+    assert_eq!(claim.execution_generation, Some(next));
+    // Cancellation after receive, before the rename to instance.
+    let disk = root.join("instance.ro");
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::write(disk.join("rootfs.ext4"), b"reconstructed").unwrap();
+    let unknown = root.join("metadata.json");
+    std::fs::write(&unknown, b"runtime").unwrap();
+    let refusal = service
+        .retire_restore_download(
+            Some(1),
+            row.clone(),
+            &claim,
+            retired,
+            async { Ok(()) },
+            async { panic!("removed a runtime root") },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        refusal.message(),
+        "inspect restore staging: unknown or unattributed restore staging contents"
+    );
+    std::fs::remove_file(unknown).unwrap();
+    assert!(
+        service
+            .retire_restore_download(Some(1), row, &claim, retired, async { Ok(()) }, async {
+                assert!(snapshot.join("vmstate").exists());
+                std::fs::remove_file(disk.join("rootfs.ext4")).unwrap();
+                std::fs::remove_dir(&disk).unwrap();
+                Err(Status::unavailable("lost instance removal reply"))
+            },)
+            .await
+            .is_err()
+    );
+    service.cancel_drain(1).unwrap();
+    drop(service);
+    let service = open(crate::db::Connection::open_at(&db_path).unwrap());
+    let (row, current) = read(&service);
+    assert_eq!(
+        crate::db::scan::restore_cleanup_obligations(
+            &service.db_conn().unwrap(),
+            &mut Default::default()
+        )
+        .unwrap(),
+        [(key.clone(), current.clone())]
+    );
+    assert_eq!(current, claim);
+    assert!(snapshot.join("rootfs.btrfs-send").exists());
+    service
+        .retire_restore_download(
+            None,
+            row,
+            &current,
+            async |_, _, _| panic!("recovery issued a new grant"),
+            async { Ok(()) },
+            async { Ok(()) },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !root.exists(),
+        "retired download still occupies local cache"
+    );
+    let db = service.db_conn().unwrap();
+    assert!(!crate::db::sandbox_exists(&db, &key).unwrap());
+    assert!(
+        crate::db::restore_transfer_scope(&db, &key)
+            .unwrap()
+            .is_none()
+    );
+}
+
 impl SandboxManagerService {
     pub(in crate::service) async fn refuse_first_drain_suspend(&self, id: &str) -> Status {
         self.begin_drain(1, EVACUATE).unwrap();
@@ -138,6 +398,7 @@ const UNPINNED_ARTIFACT: &str = "01939e3e-9005-7000-8000-000000000001";
 /// [`UNPINNED_ARTIFACT`].
 fn runs(kind: DrainAction) -> RunningAction {
     match kind {
+        DrainAction::Dispose => RunningAction::Dispose,
         DrainAction::Suspend => RunningAction::Suspend { reserved_bytes: 0 },
         DrainAction::PublishSnapshot => RunningAction::PublishSnapshot,
         DrainAction::Upload => RunningAction::Upload {
@@ -476,6 +737,30 @@ fn a_suspended_sandbox_is_evacuated_once_its_snapshot_is_durable() {
         assert!(durable.pending.is_empty() && durable.actions.is_empty());
     }
 
+    let disposing = plan(
+        std::slice::from_ref(&suspended),
+        &PlanInputs {
+            dispose_suspended: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        matches!(disposing.actions.as_slice(), [PlannedAction::Dispose { artifact_id, .. }] if artifact_id == FULL_ARTIFACT)
+    );
+    assert!(disposing.evacuated.is_empty() && !disposing.pending.is_empty());
+    for action in [DrainAction::Upload, DrainAction::Dispose] {
+        let in_flight = plan(
+            std::slice::from_ref(&suspended),
+            &PlanInputs {
+                dispose_suspended: true,
+                running: running(&[("a", action)]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(waits(&in_flight), expect(&[("a", action.as_str())]));
+        assert!(in_flight.evacuated.is_empty() && in_flight.actions.is_empty());
+    }
+
     let uploading = plan_one(suspended.clone(), &pending("a", FULL_ARTIFACT), &[]);
     assert_eq!(waits(&uploading), expect(&[("a", "upload")]));
     assert_eq!(
@@ -697,15 +982,68 @@ fn a_failure_is_the_reason_of_its_work_which_is_retried() {
     assert_eq!(reason_of(&other_kind, "a", "upload"), None);
 }
 
-/// A row in a transition the drain doesn't drive waits for it to settle,
-/// pending with its state however long it sits there: the control plane
-/// judges how long from the row's state stamp.
-#[test]
-fn a_row_in_a_transition_waits_for_it_to_settle() {
-    let plan = plan(&[row("a", SandboxState::Created)], &PlanInputs::default());
-    assert_eq!(waits(&plan), expect(&[("a", "settle:created")]));
-    assert_eq!(reason_of(&plan, "a", "settle:created"), None);
-    assert!(plan.blocked.is_empty() && plan.actions.is_empty());
+/// Multiple workers can retain a Created row without a capture. Neither
+/// another copy nor its generation makes this an abandoned download or
+/// an unregistered resident capture. Leave both for the create owner.
+#[tokio::test]
+async fn created_copies_without_capture_wait_on_each_worker() {
+    use crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance;
+    use pplx_space_sandbox_model::{
+        ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SpaceApiRouteIdentity,
+    };
+    let sandbox = SandboxId::new();
+    let id = sandbox.to_string();
+    for generation in [1, 2] {
+        let worker = pplx_space_accounts::NodeId::new();
+        let conn = crate::db::test_conn();
+        // Seed the route through the existing writer for resident rows,
+        // then model the stranded logical row without runtime or capture.
+        crate::db::fixture::insert_test_sandbox(&conn, &id, SandboxState::Paused);
+        crate::db::update_user(
+            &conn,
+            &id,
+            &pplx_space_accounts::SandboxOwner::platform_user(pplx_space_accounts::UserId::new()),
+        )
+        .unwrap();
+        let identity = SpaceApiRouteIdentity {
+            sandbox_id: Some(sandbox),
+            current_node_id: Some(worker),
+            execution_generation: Some(ExecutionGeneration::new(generation).unwrap()),
+            route_generation: Some(RouteGeneration::new(generation.unsigned_abs()).unwrap()),
+            pod_uid: Some(format!("pod-{generation}").parse().unwrap()),
+            activation_attempt_id: Some(SandboxActivationAttemptId::new()),
+            substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
+        };
+        crate::db::update_space_api_route_identity(
+            &conn,
+            sandbox,
+            &identity,
+            RouteIdentityProvenance::ClusterFenced,
+        )
+        .unwrap();
+        crate::db::test_fixtures::state_write_fixtures::force_state(
+            &conn,
+            &id,
+            SandboxState::Created,
+        );
+        let (mut service, first) = sealed_service_with(conn, 7);
+        service.local_node_id = Some(worker);
+        service.node_managed_by = Some(pplx_space_node_model::NodeManagedBy::Kubernetes);
+        service.drain_retain_paused_capture = true;
+        service.drain_actions.set_cleanup_generation(Some(7));
+        let report = service
+            .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+            .await;
+        assert!(report.evacuated.is_empty() && report.blocked.is_empty());
+        assert_eq!(report.pending.len(), 1);
+        assert_eq!(report.pending[0].sandbox_id, id);
+        assert_eq!(report.pending[0].wait(), WireWait::External);
+        assert!(service.drain_actions.running().is_empty());
+        let row = service.lookup_sandbox(&id).unwrap();
+        assert!(row.state.is_unowned(SandboxState::Created));
+        assert!(row.current_local_artifact_id.is_none());
+        assert_eq!(row.space_api_route_identity, identity);
+    }
 }
 
 const MIB: u64 = 1024 * 1024;
@@ -2719,7 +3057,10 @@ const HOLD: bool = false;
 fn drain_request(generation: u64, evacuate: bool) -> Request<DrainNodeRequest> {
     crate::service::activation_support::internal_request(DrainNodeRequest {
         generation,
-        op: Some(Op::Drain(Drain { evacuate })),
+        op: Some(Op::Drain(Drain {
+            evacuate,
+            worker_id: None,
+        })),
     })
 }
 
@@ -2897,11 +3238,14 @@ async fn only_root_and_node_api_drain_the_node() {
     let service = service_with_node_manager(crate::db::test_conn(), &clean);
     let request = DrainNodeRequest {
         generation: 7,
-        op: Some(Op::Drain(Drain { evacuate: true })),
+        op: Some(Op::Drain(Drain {
+            evacuate: true,
+            worker_id: None,
+        })),
     };
     let refused = service
         .drain_node(crate::service::tests::service_tests::node_ctl_request(
-            request,
+            request.clone(),
         ))
         .await
         .unwrap_err();

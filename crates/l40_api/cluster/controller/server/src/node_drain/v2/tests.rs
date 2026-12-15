@@ -203,12 +203,12 @@ impl DrainV2Sink for FakeSink {
                 .expect("the gate stays open")
                 .forget();
         }
-        self.requests.lock().unwrap().push(request);
         let cancel = matches!(request.op, Some(drain_node_request::Op::Cancel(_)));
         self.log(format!(
             "drain_node {node_id} {} cancel={cancel}",
             request.generation
         ));
+        self.requests.lock().unwrap().push(request);
         if let Some(barrier) = &self.barrier {
             barrier.wait().await;
         }
@@ -587,6 +587,7 @@ fn blocked(reason: &str) -> DrainBlocked {
 fn answer(generation: u64, report: DrainReport) -> DrainNodeResponse {
     DrainNodeResponse {
         generation,
+        retired_pods: Vec::new(),
         result: Some(drain_node_response::Result::Drain(report)),
     }
 }
@@ -607,6 +608,7 @@ fn response(generation: u64, evacuated_ids: &[&str]) -> DrainNodeResponse {
 fn cancelled(generation: u64) -> DrainNodeResponse {
     DrainNodeResponse {
         generation,
+        retired_pods: Vec::new(),
         result: Some(drain_node_response::Result::Cancel(CancelResult {})),
     }
 }
@@ -2201,7 +2203,8 @@ async fn a_drain_call_evacuates_from_the_deadline() {
         assert_eq!(
             drain_request(5, evacuate).op,
             Some(drain_node_request::Op::Drain(drain_node_request::Drain {
-                evacuate
+                evacuate,
+                worker_id: None
             }))
         );
     }
@@ -2238,6 +2241,7 @@ async fn an_answer_not_under_the_drains_generation_records_nothing() {
             "no result",
             DrainNodeResponse {
                 generation: 5,
+                retired_pods: Vec::new(),
                 result: None,
             },
             "with no result",

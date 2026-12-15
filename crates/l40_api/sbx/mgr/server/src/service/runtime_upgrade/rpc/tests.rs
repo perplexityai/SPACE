@@ -4981,7 +4981,10 @@ async fn drain_pass(service: &SandboxManagerService) -> crate::proto::DrainRepor
     let response = service
         .drain_node(internal_request(crate::proto::DrainNodeRequest {
             generation: 7,
-            op: Some(Op::Drain(Drain { evacuate: false })),
+            op: Some(Op::Drain(Drain {
+                evacuate: false,
+                worker_id: None,
+            })),
         }))
         .await
         .unwrap()

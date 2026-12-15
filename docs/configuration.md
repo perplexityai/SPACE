@@ -566,6 +566,42 @@ calls.
 | `SPACE_SNAPSHOT_STREAM_BTRFS_SEND` | on | Sandbox-manager retains a read-only source for each btrfs-send suspend and lets volume-manager stream the upload from it instead of writing `rootfs.btrfs-send`; `false` writes the send file. Defers only while volume-manager streams uploads under its own identity. See [snapshot upload streaming](snapshot-upload-streaming.md). |
 | `SPACE_VOLUME_STREAM_PUSH_BUFFER_BUDGET_BYTES` | 1 GiB | Volume-manager streams eligible snapshot uploads with this shared part budget; `0` uploads through temporary files. Whole MiB, at least 64 MiB. See [snapshot upload streaming](snapshot-upload-streaming.md). |
 
+### Local copies during a v2 drain
+
+Only an explicitly requested, evacuating v2 drain can select new copies
+for cleanup. The existing `SPACE_DRAIN_V2_ENABLED` switch gates new drains.
+Switching it off does not cancel an accepted drain. Undrain stops new
+selection; accepted cleanup keeps its retry owner. Preview is read-only. Neither
+an idle worker nor a periodic inventory scan starts this cleanup.
+
+An exact settled suspend must have its own ready recovery artifact, original
+capture evidence and exclusive local ownership. Committing the recovery pin
+and retiring that execution precede local disposal. A paused resident instead
+needs an exact replaced execution, a permanently refused unregistered capture
+and a joined producer. Keep the existing `SPACE_DRAIN_RETAIN_PAUSED_CAPTURE`
+prerequisite; missing provenance is not permission. Do not use a prior
+snapshot to release a live or quarantined copy.
+
+Unpublished remote restore inputs are cache. The worker checks the original
+route and transfer scope, joins transfers, and removes only attributed
+staging files. It does not require the source to remain available. A later
+restore may report a missing source. A newly created staging root carries
+a temporary scope witness that is removed before exchange or publication.
+An unmarked instance could be an exchanged runtime disk and is held.
+Unmarked input-only files require local replica evidence for the exact source.
+
+Upgrade the internal API before workers. Verify exact Kubernetes placement
+admission, the backup registration fence, recovery-pin retention and readers,
+node-manager's marked-instance checks and volume-manager's scoped cancellation
+on all serving and rollback versions before using the new drain behavior.
+Keep new drains off during the transition and settle existing ones before
+upgrading their controller. An old controller does not request new cleanup.
+Do not put a worker that has discarded data back in service with an older
+binary that admits an unknown first activation. Disable new drains, keep
+the worker sealed, finish accepted cleanup and replace the worker if a
+downgrade below the admission prerequisite is unavoidable. Neither pod
+deletion nor a completed local cleanup certifies a machine for termination.
+
 ## Authentication, TLS and credentials
 
 | Variable | Default | Notes |

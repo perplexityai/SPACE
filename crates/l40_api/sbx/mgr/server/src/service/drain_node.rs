@@ -38,7 +38,9 @@
 //!
 //! The report is rebuilt from the rows on every call, so it survives a
 //! restart: a suspended sandbox whose pinned full snapshot is durable is
-//! `evacuated` with that artifact, whatever suspended it. Every reason the node isn't finished
+//! `evacuated` with that artifact, whatever suspended it. An evacuating node
+//! opted into suspend disposal instead reports the handoff pending until a
+//! later sealed scan finds the copy gone. Every reason the node isn't finished
 //! is an entry, so the drain is finished exactly when `pending` and
 //! `blocked` are both empty. Each pending entry names its kind (held, being
 //! moved by the drain, or waiting on work the drain doesn't drive), whether
@@ -147,7 +149,9 @@
 //! and the same marker as a `DrainNode` call.
 
 mod actions;
+mod disposal;
 mod planner;
+mod retired;
 mod rpc;
 
 pub(super) use actions::{DrainActions, drain_node_window_from_env};

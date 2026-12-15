@@ -2149,6 +2149,9 @@ message DrainNodeRequest {
     // a generation, the node keeps evacuating for it (in memory; after a restart it holds
     // until the next call).
     bool evacuate = 1;
+    // The exact worker selected for evacuation. Absent on older callers.
+    // Without that exact binding the worker starts no local-copy cleanup.
+    optional string worker_id = 2;
   }
   message Cancel {}        // unseal; remember `generation`; start, stop and hand back nothing
 }
@@ -2159,6 +2162,15 @@ message DrainNodeResponse {
   oneof result {           // matches the request's `op`
     DrainReport drain = 2;
     CancelResult cancel = 3;
+  }
+  // Accepted local cleanup jobs, including on cancellation. Redelivery is
+  // harmless. Not evidence of pod absence, VM release or node readiness.
+  repeated RetiredPod retired_pods = 4;
+  message RetiredPod {
+    string sandbox_id = 1;
+    int64 execution_generation = 2;
+    string pod_uid = 3;
+    string route_activation_id = 4;
   }
 }
 // Rebuilt from the node's rows on every call. Invariant: every reason the node isn't finished

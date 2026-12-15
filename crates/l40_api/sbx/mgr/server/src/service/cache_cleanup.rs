@@ -1576,7 +1576,7 @@ impl SandboxManagerService {
         Ok(report)
     }
 
-    fn try_registration_retirement<'a>(
+    pub(super) fn try_registration_retirement<'a>(
         &'a self,
         sandbox_id: &str,
     ) -> Option<impl FnOnce() + use<'a>> {

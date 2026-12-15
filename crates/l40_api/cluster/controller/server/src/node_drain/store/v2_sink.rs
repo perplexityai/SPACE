@@ -43,11 +43,52 @@ const NODE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct V2Sink {
     pool: PgPool,
     substrate: Arc<KubernetesSubstrate>,
+    pod_deletes: std::sync::Mutex<tokio::task::JoinSet<()>>,
 }
 
 impl V2Sink {
     pub fn new(pool: PgPool, substrate: Arc<KubernetesSubstrate>) -> Self {
-        Self { pool, substrate }
+        Self {
+            pool,
+            substrate,
+            pod_deletes: Default::default(),
+        }
+    }
+
+    /// A worker reply names only accepted cleanup jobs. Redrive on the
+    /// terminal report and on cancel, even if that cleanup is still running.
+    /// Don't delay a tick, let alone make pod absence a termination gate.
+    fn release_retired_pods(&self, node: NodeId, reply: &mut DrainNodeResponse) {
+        use futures_util::{StreamExt, stream};
+        use pplx_space_sbx_mgr_client::proto::drain_node_response::Result;
+        let mut tasks = self
+            .pod_deletes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(result) = tasks.try_join_next() {
+            if let Err(error) = result {
+                tracing::warn!(%error, "retired pod cleanup task failed");
+            }
+        }
+        if reply.retired_pods.is_empty()
+            || !match &reply.result {
+                Some(Result::Drain(report)) => {
+                    report.pending.is_empty() && report.blocked.is_empty()
+                }
+                Some(Result::Cancel(_)) => true,
+                None => false,
+            }
+        {
+            return;
+        }
+        let pool = self.pool.clone();
+        let substrate = self.substrate.clone();
+        let pods = std::mem::take(&mut reply.retired_pods);
+        tasks.spawn(async move {
+            stream::iter(pods)
+                .for_each_concurrent(8, |pod| release_retired_pod(&pool, &substrate, node, pod))
+                .await;
+        });
     }
 
     /// Whether `node`'s row still reads as the tick listed it: its v2 drain
@@ -60,6 +101,57 @@ impl V2Sink {
 
     fn nodes(&self) -> kube::Api<Node> {
         kube::Api::all(self.substrate.k8s.client.clone())
+    }
+}
+
+async fn release_retired_pod(
+    pool: &PgPool,
+    substrate: &KubernetesSubstrate,
+    node: NodeId,
+    pod: pplx_space_sbx_mgr_client::proto::drain_node_response::RetiredPod,
+) {
+    use pplx_space_api::controllers::substrate::kubernetes::K8sBlockingDeleteOutcome as Outcome;
+    use pplx_space_k8s_ids::PodUid;
+    let (Ok(sandbox), Ok(generation), Ok(uid), Ok(route)) = (
+        pod.sandbox_id.parse(),
+        ExecutionGeneration::new(pod.execution_generation),
+        PodUid::parse(&pod.pod_uid),
+        pod.route_activation_id.parse(),
+    ) else {
+        tracing::warn!(%node, "ignored malformed retired pod identity");
+        return;
+    };
+    for delay in [0, 1, 4] {
+        if delay != 0 {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+        }
+        let name = match pplx_space_sandbox_store::k8s_executions::retired_copy_pod(
+            pool,
+            sandbox,
+            generation,
+            node,
+            &uid,
+            route,
+            &substrate.k8s.sandbox_namespace,
+        )
+        .await
+        {
+            Ok(Some(name)) => name,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%node, %sandbox, %error, "retired pod lookup failed");
+                continue;
+            }
+        };
+        match substrate
+            .delete_sandbox_pod_for_projection_cleanup_if_uid(&name, &uid)
+            .await
+        {
+            Ok(Outcome::Deleted | Outcome::NotFound | Outcome::PreconditionFailed) => return,
+            result => {
+                tracing::warn!(%node, %sandbox, %uid, ?result, "pod retirement not confirmed")
+            }
+        }
     }
 }
 
@@ -738,7 +830,7 @@ impl DrainV2Sink for V2Sink {
     async fn drain_node(
         &self,
         node: &V2Node,
-        request: DrainNodeRequest,
+        mut request: DrainNodeRequest,
     ) -> Result<DrainNodeResponse, DrainCallError> {
         if !self
             .still_listed(node)
@@ -770,11 +862,23 @@ impl DrainV2Sink for V2Sink {
         {
             return Err(DrainCallError::moved());
         }
-        client
+        // The accepted drain, not the switch for starting new drains,
+        // owns this worker until cancellation.
+        if let Some(pplx_space_sbx_mgr_client::proto::drain_node_request::Op::Drain(drain)) =
+            &mut request.op
+        {
+            drain.worker_id = drain.evacuate.then(|| node.id.to_string());
+        }
+        let generation = request.generation;
+        let mut reply = client
             .drain_node(request)
             .await
             .map(tonic::Response::into_inner)
-            .map_err(|status| DrainCallError::status(&status))
+            .map_err(|status| DrainCallError::status(&status))?;
+        if reply.generation == generation {
+            self.release_retired_pods(node_id, &mut reply);
+        }
+        Ok(reply)
     }
 
     async fn record_evacuations(

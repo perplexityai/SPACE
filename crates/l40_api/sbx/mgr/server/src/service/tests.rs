@@ -9149,12 +9149,16 @@ pub(crate) mod service_tests {
 
     #[tokio::test]
     async fn evict_cluster_deleted_sandbox_refuses_local_provenance_owners() {
+        let sandbox_id = SandboxId::new().to_string();
         for state in [SandboxState::Suspended, SandboxState::Quarantined] {
             // The fixture default owner is not a `user:<uuid>` platform user:
             // rows the cluster never minted must survive a deleted report.
             let conn = crate::db::test_conn();
-            let sandbox_id = SandboxId::new().to_string();
-            insert_test_sandbox(&conn, &sandbox_id, state);
+            if state == SandboxState::Quarantined {
+                insert_orphaned_test_sandbox(&conn, &sandbox_id, state);
+            } else {
+                insert_test_sandbox(&conn, &sandbox_id, state);
+            }
             let service = service_with_runtime_probe(conn, false);
 
             assert_evict_refused_and_row_untouched(

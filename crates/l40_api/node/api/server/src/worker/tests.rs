@@ -531,14 +531,31 @@ async fn the_internal_wake_forwards_a_runtime_upgrade_only_for_the_control_plane
 #[tokio::test]
 async fn the_internal_drain_is_forwarded_only_for_the_control_plane() {
     use pplx_space_node_api_client::proto::worker_api_internal_server::WorkerApiInternal;
-    let service =
-        service_with_limiter(UdsPerSandboxLimiter::for_tests_with_reserved(1, 1, 8)).await;
+    use prost::Message as _;
+    let answer = proto::DrainNodeResponse {
+        generation: 7,
+        retired_pods: vec![proto::drain_node_response::RetiredPod {
+            sandbox_id: "sandbox".into(),
+            execution_generation: 3,
+            pod_uid: "old-pod".into(),
+            route_activation_id: "route".into(),
+        }],
+        ..Default::default()
+    };
+    let (clients, received) = recording_sandbox_manager(Ok(answer.encode_to_vec())).await;
+    let service = WorkerApiService {
+        clients,
+        ..service_with_limiter(UdsPerSandboxLimiter::for_tests_with_reserved(1, 1, 8)).await
+    };
     let drain = || {
         Request::new(proto::DrainNodeRequest {
             generation: 7,
             // Suspend the running sandboxes now.
             op: Some(proto::drain_node_request::Op::Drain(
-                proto::drain_node_request::Drain { evacuate: true },
+                proto::drain_node_request::Drain {
+                    evacuate: true,
+                    worker_id: Some("worker".into()),
+                },
             )),
         })
     };
@@ -556,10 +573,17 @@ async fn the_internal_drain_is_forwarded_only_for_the_control_plane() {
         "caller is not authorized to call DrainNode: only the control plane drains a node"
     );
 
+    assert!(received.lock().unwrap().is_empty());
     let forwarded = WorkerApiInternal::drain_node(&service, drain())
         .await
-        .unwrap_err();
-    assert_eq!(forwarded.code(), tonic::Code::Unimplemented, "{forwarded}");
+        .unwrap();
+    assert_eq!(forwarded.into_inner(), answer);
+    let received = received.lock().unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(
+        proto::DrainNodeRequest::decode(received[0].1.clone()).unwrap(),
+        drain().into_inner(),
+    );
 }
 
 /// A drain preview answers what a drain would find on the whole node, so
