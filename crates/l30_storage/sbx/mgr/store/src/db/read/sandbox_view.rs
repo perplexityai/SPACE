@@ -155,6 +155,27 @@ impl SandboxView<'_> {
         crate::db::activation_route_provenance(self.conn, self.id)
     }
 
+    /// The shim may have completed the very start a Wake just joined. This
+    /// proves completion of one operation, never currency of its placement.
+    pub fn completed_resident_start(
+        &self,
+        generation: ExecutionGeneration,
+        operation: SandboxActivationAttemptId,
+    ) -> Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sandboxes
+              WHERE id = ?1 AND unowned_state = 'started'
+                AND space_api_route_execution_generation = ?2
+                AND transition_receipt_kind = 'activation_completed'
+                AND transition_receipt_target_state = 'started'
+                AND transition_receipt_execution_generation = ?2
+                AND transition_receipt_activation_attempt_id = ?3
+                AND NOT EXISTS (SELECT 1 FROM sandbox_cleanup_episodes WHERE sandbox_id = ?1))",
+            params![self.id, generation.get(), operation.to_string()],
+            |row| row.get(0),
+        )
+    }
+
     /// Whether a row exists, whatever it holds.
     pub fn exists(&self) -> Result<bool> {
         crate::db::sandbox_exists(self.conn, self.id)

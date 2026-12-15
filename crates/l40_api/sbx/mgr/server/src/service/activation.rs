@@ -175,12 +175,29 @@ impl SandboxManagerService {
                 .requested_space_api_route_identity
                 .as_ref()
                 .unwrap_or(&sandbox.space_api_route_identity);
-            self.require_execution_admission(
-                &sandbox.id,
-                Some(route),
-                start.operation_activation_attempt_id,
-            )
-            .await?;
+            // The shim can finish a start while Wake waits for this lock.
+            // Ingest releases that operation's lease on the exact receipt.
+            // Only a no-op join of the same started runtime can use it;
+            // still verify the live worker, generation, pod and route.
+            let mut operation = start.operation_activation_attempt_id;
+            let resident = &sandbox.space_api_route_identity;
+            if self.cluster_activation()
+                && start.target_state == SandboxState::Started
+                && sandbox.state.is_unowned(SandboxState::Started)
+                && let (Some(generation), Some(attempt)) = (route.execution_generation, operation)
+                && resident.current_node_id == self.local_node_id
+                && resident.execution_generation == Some(generation)
+                && resident.route_generation == route.route_generation
+                && resident.activation_attempt_id == route.activation_attempt_id
+                && resident.pod_uid == route.pod_uid
+                && crate::db::read::sandbox_view(&*self.db_conn()?, &sandbox.id)
+                    .completed_resident_start(generation, attempt)
+                    .map_err(|e| Status::internal(format!("read completed start: {e}")))?
+            {
+                operation = None;
+            }
+            self.require_execution_admission(&sandbox.id, Some(route), operation)
+                .await?;
         }
         Ok(())
     }

@@ -3513,6 +3513,29 @@ pub(crate) mod service_tests {
                     )
                     .await;
                 assert_eq!(result.is_err(), gateway_fails);
+                {
+                    let db = service.db_conn().unwrap();
+                    let view = crate::db::read::sandbox_view(&db, &id);
+                    let generation = route.execution_generation.unwrap();
+                    assert_eq!(
+                        view.completed_resident_start(generation, operation)
+                            .unwrap(),
+                        resident == SandboxState::Started && target == SandboxState::Started
+                    );
+                    assert!(
+                        !view
+                            .completed_resident_start(generation, route_attempt)
+                            .unwrap()
+                    );
+                    assert!(
+                        !view
+                            .completed_resident_start(
+                                ExecutionGeneration::new(5).unwrap(),
+                                operation
+                            )
+                            .unwrap()
+                    );
+                }
                 assert_eq!(
                     service
                         .lookup_sandbox(&id)

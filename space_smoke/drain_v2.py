@@ -1674,10 +1674,20 @@ class DrainV2Assertions:
             )
             self._fixture.record("retired_download_generation", before[1][-1].generation)
             # Neither a read-only preview nor a cancelled hold may select the inputs.
-            self.preview()
+            def expect_interrupted_preview(when: str) -> None:
+                try:
+                    self.preview()
+                except DrainPreviewRefused as refusal:
+                    if refusal.status != 409 or refusal.reason != "lifecycle_settling":
+                        raise
+                    self._fixture.record(f"download_preview_{when}", refusal.reason)
+                else:
+                    raise InvariantViolation("an interrupted restore did not leave readiness unknown")
+
+            expect_interrupted_preview("before")
             self.drain(hold=3600)
             self.undrain_and_expect_cancelled()
-            self.expect_uncordoned_unsealed()
+            expect_interrupted_preview("after_cancel")
             self._fixture.verify(
                 self.node_state(sandbox) == "restoring"
                 and self._control.restore_download_sizes(self.node_name, sandbox) == sizes,
