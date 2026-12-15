@@ -31,46 +31,29 @@ use uuid::Uuid;
 
 use crate::{DbError, Executor, whole_secs, wrote_a_row};
 
-/// Suspended sandboxes targeting their last node, each with a stored full
-/// capture newer than its placement.
+/// Suspended, unplaced sandboxes targeting their last node, each pinned
+/// to its own full suspend artifact.
 ///
-/// Stands in for `finalize_suspended_with_captures` in
-/// `crates/l30_storage/sandbox/store/src/ingest.rs`, `insert` in
-/// `crates/l30_storage/snapshot/store/src/lib.rs` and `finalize_attempt` in
-/// `crates/l30_storage/snapshot/store/src/upload.rs`. A bulk seed gives every
-/// pin the same backdated placement and capture clocks without a separate
-/// sequence of writes per sandbox in a multi-page read test.
+/// Stands in for `pplx_space_sandbox_store::ingest::finalize_suspended_with_captures`
+/// on sandboxes placed an hour ago. Finalization keeps the placement clock;
+/// the placement writer stamps it with `NOW()`.
 pub async fn insert_suspended_pins(
     executor: impl Executor<'_>,
     node: NodeId,
-    stored: &[(SandboxId, Uuid)],
+    pins: &[(SandboxId, Uuid)],
 ) -> Result<(), DbError> {
-    let (ids, artifacts): (Vec<_>, Vec<_>) = stored
+    let (ids, artifacts): (Vec<_>, Vec<_>) = pins
         .iter()
         .map(|(id, artifact)| (id.as_uuid(), *artifact))
         .unzip();
     sqlx::query(sql!(
-        "WITH pins AS (
-             INSERT INTO sandboxes
-                 (id, user_id, org_id, managed_by, lifecycle, placement,
-                  target_node_id, placement_changed_at, current_local_artifact_id,
-                  current_local_artifact_kind, current_local_artifact_origin, network_policy_generation)
-             SELECT id, $1, $2, $3, 'suspended', 'unplaced',
-                    $4, NOW() - INTERVAL '1 hour', artifact, 'full', 'suspend', 1
-               FROM UNNEST($5::UUID[], $6::UUID[]) AS rows(id, artifact)
-             RETURNING id, current_local_artifact_id, org_id
-         ), captures AS (
-             INSERT INTO snapshots
-                 (id, sandbox_id, source_node_id, type, state, timestamp, local_artifact_id, artifact_kind,
-                  artifact_origin, org_id)
-             SELECT space_uuid_v7(), id, $4, 'full', 'ready', NOW() - INTERVAL '1 minute',
-                    current_local_artifact_id, 'full', 'suspend', org_id
-               FROM pins
-             RETURNING id, sandbox_id, org_id
-         )
-         INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
-         SELECT id, 's3://test-bucket/readiness/' || sandbox_id || '?region=us-east-1', org_id
-           FROM captures"
+        "INSERT INTO sandboxes
+             (id, user_id, org_id, managed_by, lifecycle, placement,
+              target_node_id, placement_changed_at, current_local_artifact_id,
+              current_local_artifact_kind, current_local_artifact_origin, network_policy_generation)
+         SELECT id, $1, $2, $3, 'suspended', 'unplaced',
+                $4, NOW() - INTERVAL '1 hour', artifact, 'full', 'suspend', 1
+           FROM UNNEST($5::UUID[], $6::UUID[]) AS rows(id, artifact)"
     ))
     .bind(SEED_USER_ID)
     .bind(SEED_ORG_ID)

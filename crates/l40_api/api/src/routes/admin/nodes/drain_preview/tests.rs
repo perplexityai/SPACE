@@ -1972,6 +1972,10 @@ async fn readiness_checks_the_tail_of_a_large_receipt_and_reference_set() -> Tes
         .map(|&id| (id, uuid::Uuid::now_v7()))
         .collect();
     pplx_space_sandbox_test_fixtures::aged::insert_suspended_pins(pool, node, &stored).await?;
+    pplx_space_snapshot_test_fixtures::aged::insert_ready_full_captures_a_minute_ago(
+        pool, node, durable,
+    )
+    .await?;
     for &id in pending {
         placed_running_resident(pool, node, "busy", id).await?;
     }
