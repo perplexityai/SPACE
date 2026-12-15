@@ -517,23 +517,29 @@ enum StuckRestore {
     /// It has an execution to restore and its restore holds the lease,
     /// however long ago the lifecycle and placement moved.
     LiveLeaseSettled,
+    /// As [`Self::NoSourceUnderLiveLease`], but a restore is queued for it,
+    /// which the dispatcher still owns.
+    NoSourceWithQueuedRestore,
     /// As [`Self::LeaseLapsedAndSettled`], but its policy wakes it on
     /// access, so the activation owner may re-drive the restore.
     LeaseLapsedAndSettledWakesOnAccess,
 }
 
 impl StuckRestore {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Fresh,
         Self::NoSourceUnderLiveLease,
         Self::LeaseLapsedAndSettled,
         Self::LiveLeaseSettled,
         Self::LeaseLapsedAndSettledWakesOnAccess,
+        Self::NoSourceWithQueuedRestore,
     ];
 
     fn expected(self) -> RouteWait {
         match self {
-            Self::Fresh | Self::LiveLeaseSettled => RouteWait::Coming,
+            Self::Fresh | Self::LiveLeaseSettled | Self::NoSourceWithQueuedRestore => {
+                RouteWait::Coming
+            }
             Self::NoSourceUnderLiveLease => {
                 RouteWait::Stalled(SandboxLifecycle::Restoring, RouteStall::Unrestorable)
             }
@@ -551,7 +557,10 @@ impl StuckRestore {
     fn waits_on_owner(self) -> bool {
         matches!(
             self,
-            Self::Fresh | Self::LiveLeaseSettled | Self::LeaseLapsedAndSettledWakesOnAccess
+            Self::Fresh
+                | Self::LiveLeaseSettled
+                | Self::LeaseLapsedAndSettledWakesOnAccess
+                | Self::NoSourceWithQueuedRestore
         )
     }
 
@@ -583,11 +592,13 @@ impl StuckRestore {
                 .then_some(())
                 .ok_or("the sandbox takes its policy")?;
         }
-        rest_sandbox(pool, sandbox_id, SandboxLifecycle::Restoring, None).await?;
+        let operation = matches!(self, Self::NoSourceWithQueuedRestore)
+            .then_some(("restore_sandbox", "queued"));
+        rest_sandbox(pool, sandbox_id, SandboxLifecycle::Restoring, operation).await?;
         let ten_minutes = Duration::from_secs(600);
         match self {
             Self::Fresh => {}
-            Self::NoSourceUnderLiveLease => {
+            Self::NoSourceUnderLiveLease | Self::NoSourceWithQueuedRestore => {
                 aged::placement_changed_ago(pool, sandbox_id, Duration::from_secs(3600)).await?;
             }
             Self::LeaseLapsedAndSettled | Self::LeaseLapsedAndSettledWakesOnAccess => {

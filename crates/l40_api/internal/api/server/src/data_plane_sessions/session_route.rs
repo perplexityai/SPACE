@@ -382,7 +382,16 @@ pub(super) async fn route_wait(db: &Db, org_id: OrgId, sandbox_id: SandboxId) ->
     if lifecycle == SandboxLifecycle::Started {
         return RouteWait::Coming;
     }
-    if lifecycle == SandboxLifecycle::Restoring && unrestorable {
+    // The source read came first, so it stands only if the newer observation
+    // agrees nothing has started since: a queued or running activation is the
+    // dispatcher's to settle, and an activation attempt means an execution
+    // the source read did not see. A lease alone does not count, because a
+    // wedged row can hold one with no source behind it.
+    if lifecycle == SandboxLifecycle::Restoring
+        && unrestorable
+        && !observed.activation_pending
+        && !observed.activation_attempt_active
+    {
         return RouteWait::Stalled(lifecycle, RouteStall::Unrestorable);
     }
     if lifecycle_stalled(&observed) {
