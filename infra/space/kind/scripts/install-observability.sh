@@ -71,16 +71,20 @@ pull_pinned_images() {
   mapfile -t pinned < <(grep -hoE '[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}' \
     "${values[@]}" | sort -u)
   local to_pull=()
-  for name in "${pinned[@]}"; do
-    tag="${name%%@*}"
-    if listed="$(bash "$repo_root/ci/scripts/mirror-images.sh" pinned "$name" 2>/dev/null)"; then
-      digest="${listed##*@}"
-      if image_has_digest "$tag" "$digest"; then
-        continue
+  if (( pull_only )) || [[ "${SPACE_KIND_PREPULL_OBSERVABILITY:-0}" == "1" ]]; then
+    for name in "${pinned[@]}"; do
+      tag="${name%%@*}"
+      if listed="$(bash "$repo_root/ci/scripts/mirror-images.sh" pinned "$name" 2>/dev/null)"; then
+        digest="${listed##*@}"
+        if image_has_digest "$tag" "$digest"; then
+          continue
+        fi
       fi
-    fi
-    to_pull+=("$name")
-  done
+      to_pull+=("$name")
+    done
+  else
+    to_pull=("${pinned[@]}")
+  fi
   if (( ${#to_pull[@]} == 0 )); then
     return 0
   fi
