@@ -473,4 +473,108 @@ async fn campaign_cli_flags_and_validation_rules() {
         let result = client.runtime_command(upgrade_cmd(&invalid_cmd)).await;
         assert!(matches!(result, Err(CliError::Argument(_))));
     }
+    let [e0, e1] = [E0, E1].map(|raw| raw.parse().unwrap());
+    let clean: WireCampaign = de(tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 2, 0)));
+    let partial: WireCampaign = de(tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 1, 1)));
+    let aborted: WireCampaign = de(tmpl_camp(CAMP_1, (E0, E1), "aborted", 1, (0, 0, 1, 0)));
+    assert_eq!(terminal_successor_block(e0, e1, &clean, false), None);
+    assert!(
+        terminal_successor_block(e0, e1, &clean, true)
+            .unwrap()
+            .contains("passed the canary gate")
+    );
+    assert!(
+        terminal_successor_block(e0, e1, &partial, false)
+            .unwrap()
+            .contains("refusing to start successor")
+    );
+    assert!(
+        terminal_successor_block(e0, e1, &aborted, false)
+            .unwrap()
+            .contains("refusing to start successor")
+    );
+}
+
+fn pool_json(
+    id: &str,
+    release_id: &str,
+    hash: &str,
+    enabled: bool,
+    owner: &str,
+    slots: (u32, u32, u32),
+) -> Value {
+    json!({
+        "id": id,
+        "template_release_id": release_id,
+        "template_name": "code-runtime",
+        "content_hash": hash,
+        "vcpu": 2,
+        "memory_mib": 2048,
+        "disk_mib": 10240,
+        "target_ready_slots": slots.0,
+        "refill_per_tick": 2,
+        "max_warming_slots": 4,
+        "namespace": "space",
+        "enabled": enabled,
+        "encryptable": false,
+        "managed_by": owner,
+        "warming_slots": slots.1,
+        "ready_slots": slots.2,
+        "claimed_slots": 0,
+        "created_at": "2026-12-07T00:00:00Z",
+        "updated_at": "2026-12-07T00:00:00Z",
+    })
+}
+
+pub(super) fn manual_pool(
+    id: &str,
+    release_id: &str,
+    hash: &str,
+    enabled: bool,
+    slots: (u32, u32, u32),
+) -> Value {
+    pool_json(id, release_id, hash, enabled, "manual", slots)
+}
+
+pub(super) fn auto_pool(id: &str, rel_id: &str, enabled: bool) -> Value {
+    pool_json(id, rel_id, H_CODE, enabled, "autoscaler", (2, 0, 2))
+}
+
+type Counts = (u64, u64, u64, u64);
+
+pub(super) fn camp_json(
+    id: &str,
+    kind: &str,
+    (from, to): (&str, &str),
+    (phase, generation): (&str, u64),
+    counts: Counts,
+) -> Value {
+    json!({
+        "id": id,
+        "kind": kind,
+        "from_environment_ref": from,
+        "to_environment_ref": to,
+        "phase": phase,
+        "generation": generation,
+        "max_in_flight_per_cluster": 10,
+        "failure_budget": 5,
+        "updated_by_user_id": null,
+        "items": {
+            "pending": counts.0,
+            "in_flight": counts.1,
+            "done": counts.2,
+            "failed": counts.3,
+            "skipped": 0,
+        },
+    })
+}
+
+pub(super) fn tmpl_camp(
+    id: &str,
+    edge: (&str, &str),
+    phase: &str,
+    generation: u64,
+    counts: Counts,
+) -> Value {
+    camp_json(id, "templates", edge, (phase, generation), counts)
 }

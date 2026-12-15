@@ -24,6 +24,7 @@ use crate::{
     cli::{Cli, Commands, RuntimeCommands},
     runtime::tests::{E0, E1, if_match, with_server},
 };
+use unit::{auto_pool, camp_json, manual_pool, tmpl_camp};
 const E2: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
 const E3: &str = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
 const E4: &str = "sha256:4444444444444444444444444444444444444444444444444444444444444444";
@@ -141,33 +142,6 @@ fn pop_env(env: &str, state: &str, is_default: bool, n: u64) -> Value {
         "sandboxes": 0, "sandboxes_by_lifecycle": {}, "sandboxes_not_runnable": 0,
         "template_releases": n, "template_releases_in_use": n,
     })
-}
-fn pool_json(id: &str, rel_id: &str, hash: &str, on: bool, own: &str, s: (u32, u32, u32)) -> Value {
-    json!({
-        "id": id, "template_release_id": rel_id, "template_name": "code-runtime",
-        "content_hash": hash, "vcpu": 2, "memory_mib": 2048, "disk_mib": 10240,
-        "target_ready_slots": s.0, "refill_per_tick": 2, "max_warming_slots": 4,
-        "namespace": "space", "enabled": on, "encryptable": false, "managed_by": own,
-        "warming_slots": s.1, "ready_slots": s.2, "claimed_slots": 0,
-        "created_at": "2026-12-07T00:00:00Z", "updated_at": "2026-12-07T00:00:00Z",
-    })
-}
-fn manual_pool(id: &str, rel_id: &str, hash: &str, enabled: bool, s: (u32, u32, u32)) -> Value {
-    pool_json(id, rel_id, hash, enabled, "manual", s)
-}
-fn auto_pool(id: &str, rel_id: &str, enabled: bool) -> Value {
-    pool_json(id, rel_id, H_CODE, enabled, "autoscaler", (2, 0, 2))
-}
-type Cts = (u64, u64, u64, u64);
-fn camp_json(id: &str, k: &str, (f, t): (&str, &str), (ph, g): (&str, u64), c: Cts) -> Value {
-    json!({
-        "id": id, "kind": k, "from_environment_ref": f, "to_environment_ref": t,
-        "phase": ph, "generation": g, "max_in_flight_per_cluster": 10, "failure_budget": 5, "updated_by_user_id": null,
-        "items": { "pending": c.0, "in_flight": c.1, "done": c.2, "failed": c.3, "skipped": 0 },
-    })
-}
-fn tmpl_camp(id: &str, edge: (&str, &str), ph: &str, g: u64, c: Cts) -> Value {
-    camp_json(id, "templates", edge, (ph, g), c)
 }
 #[derive(Default)]
 struct UpgradeMock {
@@ -960,15 +934,25 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     assert_eq!(tw0, &json!([R_TWIN, CAMP_2]));
     let done_c2 = tmpl_camp(CAMP_2, (E0, E1), "completed", 1, (0, 0, 1, 0));
     ctx.edit(|g| {
+        g.policy["environments"][0]["state"] = json!("deprecated");
         g.unfinished_pages = vec![(None, vec![done_c2], None)];
         g.releases.push(release_json(P_CUR, H_CODE, &[]));
     });
-    assert_eq!(ctx.json("campaign").await["campaign_ids"], json!([CAMP_2]));
+    let rec_done = ctx.json("campaign").await;
+    assert!(rec_done["sources"] == json!([E0]) && rec_done["campaign_ids"] == json!([CAMP_2]));
     let synced = ctx.read_state();
     assert!(state.lock().unwrap().started_bodies.is_empty());
     assert_eq!(synced["campaign_ids"], json!([CAMP_1, CAMP_2]));
-    let tw1 = &synced["campaign"]["twin_release_ids"];
-    assert_eq!(tw1, &json!([R_TWIN, CAMP_2, P_CUR]));
+    assert_eq!(
+        synced["campaign"]["twin_release_ids"],
+        json!([R_TWIN, CAMP_2, P_CUR])
+    );
+    let part_c2 = tmpl_camp(CAMP_2, (E0, E1), "completed", 1, (0, 0, 1, 1));
+    ctx.edit(|g| g.unfinished_pages = vec![(None, vec![part_c2], None)]);
+    ctx.upgrade_err("campaign --json", "refusing to start successor")
+        .await;
+    assert!(state.lock().unwrap().started_bodies.is_empty());
+    ctx.edit(|g| g.policy["environments"][0]["state"] = json!("blocked"));
     // Stable-but-unconfirmed `sync_campaign_twins` fails immediately on the first snapshot; persistent tag drift fails on deadline.
     ctx.edit(|g| (g.population["invalid"], g.release_gets) = (pop_bucket(1), 0));
     let t_unconf = tokio::time::Instant::now();

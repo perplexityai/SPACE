@@ -42,6 +42,23 @@ fn campaign_inventory_sig(cs: &[WireCampaign]) -> Vec<(Uuid, CampaignPhase, u64,
         .map(|c| (c.id, c.phase, c.generation, c.items))
         .collect()
 }
+pub(super) fn terminal_successor_block(
+    src: EnvironmentReference,
+    to: EnvironmentReference,
+    prior: &WireCampaign,
+    pause_at_canary: bool,
+) -> Option<String> {
+    let c = prior.items;
+    let clean =
+        prior.phase == CampaignPhase::Completed && c.done > 0 && c.failed == 0 && c.skipped == 0;
+    if !clean {
+        return Some(format!(
+            "refusing to start successor template campaign for source {src}: prior campaign {} targeting {to} finished with phase={}, done={}, failed={}/{}, skipped={}; inspect with `runtime campaign show {}` and use `runtime campaign start` to authorize a new attempt",
+            prior.id, prior.phase, c.done, c.failed, prior.failure_budget, c.skipped, prior.id
+        ));
+    }
+    (pause_at_canary && passed_canary_gate(prior)).then(|| past_canary_reason(prior))
+}
 impl AdminClient {
     /// Drive template twin campaigns from `canary` through `rolling` to `completed`.
     pub(super) async fn upgrade_campaign_command(
@@ -133,6 +150,7 @@ impl AdminClient {
         let to = args.to;
         collect_campaign_warnings(&population, encryptable_pool_releases, to, &mut warnings);
         let mut attached_by_source: BTreeMap<EnvironmentReference, WireCampaign> = BTreeMap::new();
+        let mut terminal_by_source: BTreeMap<EnvironmentReference, WireCampaign> = BTreeMap::new();
         let mut reconciled: Vec<(EnvironmentReference, Uuid)> = Vec::new();
         let saved_srcs = &initial_state.campaign.source_environments;
         for camp in &camps_after {
@@ -154,6 +172,9 @@ impl AdminClient {
                 )));
             }
             if ph.is_finished() || !in_scope {
+                if in_scope && ph.is_finished() && c_to == to {
+                    terminal_by_source.insert(from, camp.clone());
+                }
                 if (in_scope || saved) && ph.is_finished() && c_to == to && camp.items.total() > 0 {
                     extend_unique(&mut reconciled, [(from, id)]);
                 }
@@ -258,9 +279,21 @@ impl AdminClient {
                             break;
                         }
                     }
-                    None => entries.push(CampaignSummaryEntry::Planned {
-                        from_environment_ref: src,
-                    }),
+                    None => match terminal_by_source.get(&src) {
+                        Some(prior) => {
+                            extend_unique(&mut campaign_ids, [prior.id]);
+                            let reason =
+                                terminal_successor_block(src, to, prior, args.pause_at_canary);
+                            entries.push(CampaignSummaryEntry::observed(true, prior.clone()));
+                            if let Some(reason) = reason {
+                                failure = Some(reason);
+                                break;
+                            }
+                        }
+                        None => entries.push(CampaignSummaryEntry::Planned {
+                            from_environment_ref: src,
+                        }),
+                    },
                 }
                 continue;
             }
@@ -269,6 +302,15 @@ impl AdminClient {
                 let p = format!("refusing to start new template campaign for source {src}");
                 let s = if why.starts_with(':') { "" } else { " " };
                 blocked_starts.push(format!("{p}{s}{why}"));
+                continue;
+            }
+            if let (true, Some(prior)) = (fresh_start, terminal_by_source.get(&src)) {
+                extend_unique(&mut campaign_ids, [prior.id]);
+                if let Some(reason) = terminal_successor_block(src, to, prior, args.pause_at_canary)
+                {
+                    blocked_starts.push(reason);
+                }
+                entries.push(CampaignSummaryEntry::observed(true, prior.clone()));
                 continue;
             }
             let rc = std::mem::replace(&mut ran_any_source, true);
