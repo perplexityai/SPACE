@@ -55,5 +55,26 @@
       "claim_id": "01930000-0000-7000-8000-000000000022",
       "pool_slot_id": "01930000-0000-7000-8000-000000000023"
     }
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "request": {
+      "template": "seed:latest",
+      "runtime": null,
+      "name": null,
+      "env": {},
+      "metadata": {},
+      "resources": {
+        "vcpu": 2,
+        "memory_mib": 2048,
+        "disk_mib": null
+      },
+      "network_policy": null,
+      "auto_lifecycle": null
+    },
+    "size": {
+      "template": "tier-b",
+      "alias": "B"
+    }
   }
 ]

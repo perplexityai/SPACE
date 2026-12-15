@@ -1246,6 +1246,16 @@ or `default`. A partial request reports the fallback that filled the gap. The
 fell back to the platform default shape; those events omit `vcpu` and
 `memory_mib`. Direct creates and forks omit `shape_source`.
 
+A create that named a catalog size (`size` on native and admin create,
+`space.resources.size` on ECW) also carries `size_template`, the canonical
+name such as `tier-b`, and `size_alias`, the size's first catalog alias such
+as `B`, on its API create events: `create_requested`, `create_completed`,
+`create_failed`, `create_pending` and, when the claimed slot runs at that
+size's shape, `pool_slot_claimed`. A warm-pool miss reports the pool's shape
+and omits them. Node-side events such as `runtime_activated` don't carry the
+name; join them to the create by `sandbox_id` for the size together with the
+provisioned `effective_vcpu` and `effective_memory_mib`.
+
 ## Requested sandbox size
 
 The API records the vCPU and guest memory each sandbox will run with, after

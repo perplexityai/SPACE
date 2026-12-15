@@ -53,7 +53,7 @@ use crate::{
     },
     inline_operations::{InlineLifecycle, InlineOperations, InlineRefusal, count_not_offered},
     middleware::auth::{AuthFederatedOwner, AuthOrg, AuthUser},
-    models::Sandbox,
+    models::{Sandbox, SandboxSizeTag},
     public_operations::{
         ApiProduct, CreateInlinePublicOperationResult, CreatePublicOperation,
         CreatePublicOperationIdempotency, CreatePublicOperationResult, HttpOperationMethod,
@@ -266,24 +266,27 @@ pub(crate) async fn create_native_sandbox_operation(
         key: idempotency_key,
         request_fingerprint: &fingerprint,
     };
-    if let Err(refusal) = resolve_native_create_size(&mut request, sizes) {
-        // A retry of a create recorded while its size was offered and
-        // within its tenant's cap still replays after either changes; only a
-        // new create needs the size admitted now.
-        let Some(operation_id) = recorded_create(&store, org_id, &idempotency).await? else {
-            return Err(match refusal {
-                CreateSizeRefusal::Size(_) => PublicApiError::bad_request(refusal.to_string()),
-                CreateSizeRefusal::Cap(_) => PublicApiError::forbidden(refusal.to_string())
-                    .with_classification(ResponseOrigin::Client, ResponseKind::Admission),
-            });
-        };
-        if let Some(context) = &federated_create {
-            store
-                .renew_queued_native_create_grant(org_id, actor_user_id, operation_id, context)
-                .await?;
+    let size = match resolve_native_create_size(&mut request, sizes) {
+        Ok(size) => size,
+        Err(refusal) => {
+            // A retry of a create recorded while its size was offered and
+            // within its tenant's cap still replays after either changes; only a
+            // new create needs the size admitted now.
+            let Some(operation_id) = recorded_create(&store, org_id, &idempotency).await? else {
+                return Err(match refusal {
+                    CreateSizeRefusal::Size(_) => PublicApiError::bad_request(refusal.to_string()),
+                    CreateSizeRefusal::Cap(_) => PublicApiError::forbidden(refusal.to_string())
+                        .with_classification(ResponseOrigin::Client, ResponseKind::Admission),
+                });
+            };
+            if let Some(context) = &federated_create {
+                store
+                    .renew_queued_native_create_grant(org_id, actor_user_id, operation_id, context)
+                    .await?;
+            }
+            return sandbox_operation_response(&store, org_id, operation_id).await;
         }
-        return sandbox_operation_response(&store, org_id, operation_id).await;
-    }
+    };
     let cold_inline = inline;
     let inline = pool_claims
         .as_ref()
@@ -339,6 +342,7 @@ pub(crate) async fn create_native_sandbox_operation(
                     federated_create: federated_create.clone(),
                     pool_claim: pool_claim.map(|claim| claim.claim.into()),
                     requested_by_user_id: None,
+                    size: size.clone(),
                 }
                 .into_json(),
                 idempotency: Some(idempotency.clone()),
@@ -696,18 +700,18 @@ fn prepare_native_create_request(
 
 /// Holds the create to its tenant's size cap and replaces a named size with
 /// the resources it stands for, so the recorded request carries an ordinary
-/// declared shape and no name. The fingerprint is taken before this, over the
-/// size the client sent.
+/// declared shape and no name; the name is returned for the create events.
+/// The fingerprint is taken before this, over the size the client sent.
 fn resolve_native_create_size(
     request: &mut CreateSandboxRequest,
     sizes: &CreateSizePolicy,
-) -> Result<(), CreateSizeRefusal> {
+) -> Result<Option<SandboxSizeTag>, CreateSizeRefusal> {
     let Some(size) = sizes.admit(request.size.as_deref(), request.resources.as_ref())? else {
-        return Ok(());
+        return Ok(None);
     };
     request.resources = Some(size.resources.clone());
     request.size = None;
-    Ok(())
+    Ok(Some(size.tag()))
 }
 
 /// The create this idempotency key already recorded with this request body,

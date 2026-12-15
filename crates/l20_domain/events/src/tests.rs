@@ -508,3 +508,21 @@ fn transition_cleanup_states_reach_the_emitted_event() {
         assert!(emitted.contains(value), "{field} carried {emitted:?}");
     }
 }
+
+#[test]
+fn create_size_tag_reaches_the_emitted_event() {
+    let captured = emitted_fields(
+        SandboxEventType::CreateCompleted,
+        SandboxEventDetails::default()
+            .size_template("tier-b")
+            .size_alias("B"),
+    );
+
+    let template = emitted_field(&captured, "size_template");
+    let alias = emitted_field(&captured, "size_alias");
+    assert!(
+        template.contains("tier-b"),
+        "size_template carried {template:?}"
+    );
+    assert!(alias.contains("\"B\""), "size_alias carried {alias:?}");
+}

@@ -57,6 +57,7 @@ fn assert_same_create(
         federated_create,
         pool_claim,
         requested_by_user_id,
+        size,
     } = got;
     assert_eq!(sandbox_id, &want.sandbox_id, "{case}: sandbox_id");
     assert_eq!(request, &want.request, "{case}: request");
@@ -74,6 +75,7 @@ fn assert_same_create(
         requested_by_user_id, &want.requested_by_user_id,
         "{case}: requested_by_user_id"
     );
+    assert_eq!(size, &want.size, "{case}: size");
 }
 
 fn create_request() -> TestResult<CreateSandboxRequest> {
@@ -125,6 +127,7 @@ fn create_payload_fixture_decodes_and_re_encodes() -> TestResult {
         federated_create: None,
         pool_claim: None,
         requested_by_user_id: None,
+        size: None,
     };
     // The admin route pins placement and records who asked; it sets nothing
     // the native route sets.
@@ -145,6 +148,23 @@ fn create_payload_fixture_decodes_and_re_encodes() -> TestResult {
         }),
         ..minimal.clone()
     };
+    // A create that named a catalog size records the shape it stands for in
+    // `request.resources`, and the name beside it for the create events.
+    let native_sized = CreateSandboxOperationPayload {
+        request: CreateSandboxRequest {
+            resources: Some(SandboxResources {
+                vcpu: Some(2),
+                memory_mib: Some(2048),
+                disk_mib: None,
+            }),
+            ..create_request()?
+        },
+        size: Some(crate::models::SandboxSizeTag {
+            template: "tier-b".to_owned(),
+            alias: Some("B".to_owned()),
+        }),
+        ..minimal.clone()
+    };
     assert_payload_fixture(
         "create-sandbox.json",
         include_str!("fixtures/create-sandbox.json"),
@@ -155,6 +175,7 @@ fn create_payload_fixture_decodes_and_re_encodes() -> TestResult {
                 "native federated with client attribution and pool claim",
                 native_federated,
             ),
+            ("native named size", native_sized),
         ],
         assert_same_create,
     )

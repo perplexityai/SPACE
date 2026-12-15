@@ -961,6 +961,7 @@ async fn an_admin_create_reports_its_requester_apart_from_the_owner() -> TestRes
                 pool_claim: None,
                 metric_client_id: None,
                 requested_by_user_id: None,
+                size: None,
             }
             .into_json(),
             idempotency: None,
@@ -1995,6 +1996,14 @@ async fn admin_create_records_a_named_size_as_resources()
             .ok_or("the create's operation exists")?,
     )?;
     assert_eq!(payload.request.size, None);
+    assert_eq!(
+        payload.size,
+        Some(crate::models::SandboxSizeTag {
+            template: "tier-b".to_owned(),
+            alias: Some("b".to_owned()),
+        }),
+        "the executor's create events need the size the request named"
+    );
     assert_eq!(
         payload.request.resources,
         Some(pplx_space_public_api::SandboxResources {

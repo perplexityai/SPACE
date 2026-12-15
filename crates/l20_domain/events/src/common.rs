@@ -87,6 +87,8 @@ macro_rules! sandbox_event {
             effective_vcpu = detail_str(&$details.effective_vcpu),
             effective_memory_mib = detail_str(&$details.effective_memory_mib),
             shape_source = detail_str(&$details.shape_source),
+            size_template = detail_str(&$details.size_template),
+            size_alias = detail_str(&$details.size_alias),
             guest_cid = detail_str(&$details.guest_cid),
             guest_ip = detail_str(&$details.guest_ip),
             guest_gateway = detail_str(&$details.guest_gateway),

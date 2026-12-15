@@ -24,6 +24,7 @@ fn pool_event_details(
         federated_owner: None,
         volume_encryption: false,
         tls_interception: TlsInterception::Off,
+        size: None,
     };
     match event_type {
         SandboxEventType::PoolSlotMissed => context.details().result("miss"),
@@ -95,6 +96,7 @@ fn pool_slot_claimed_event_details_preserve_federated_owner() {
         federated_owner: Some(&owner),
         volume_encryption: false,
         tls_interception: TlsInterception::Off,
+        size: None,
     };
 
     let details = pool_slot_claimed_event_details(&claim, &create_event_context);
@@ -198,6 +200,7 @@ fn create_event_details_carry_volume_encryption_stamp() {
                 federated_owner: None,
                 volume_encryption,
                 tls_interception: TlsInterception::Off,
+                size: None,
             }
             .details()
         );
@@ -231,6 +234,7 @@ fn create_event_details_carry_effective_tls_interception_mode() {
                 federated_owner: None,
                 volume_encryption: false,
                 tls_interception,
+                size: None,
             }
             .details()
         );
@@ -260,4 +264,47 @@ fn effective_tls_interception_prefers_sandbox_override_over_template_default() {
         effective_tls_interception(Some(&override_on), &template),
         TlsInterception::On
     );
+}
+
+/// A sized create's events name its size, but a warm slot of another shape
+/// must not be reported as that size.
+#[test]
+fn a_create_size_tags_its_events_only_at_its_own_shape() {
+    let mut req: CreateSandboxRequest =
+        serde_json::from_value(serde_json::json!({ "vcpu": 2, "memory_mib": 2048 }))
+            .expect("request decodes");
+    req.size = Some(crate::models::SandboxSizeTag {
+        template: "tier-b".to_owned(),
+        alias: Some("B".to_owned()),
+    });
+    let at_size = pool_attempt_resources(Some(PooledExecutionPoolShape {
+        vcpu: 2,
+        memory_mib: 2048,
+        disk_mib: None,
+        disk_io_limits: Default::default(),
+    }));
+    let other_shape = pool_attempt_resources(Some(PooledExecutionPoolShape {
+        vcpu: 1,
+        memory_mib: 1024,
+        disk_mib: None,
+        disk_io_limits: Default::default(),
+    }));
+    assert_eq!(create_size_on_pool_shape(&req, &other_shape), None);
+
+    let requested_template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
+    let details = SandboxCreateEventContext {
+        requested_template: &requested_template,
+        template: "seed",
+        content_hash: "sha256:pooled",
+        runtime: "fc",
+        boot_mode: CreateBootMode::Fallthrough,
+        resources: &at_size,
+        federated_owner: None,
+        volume_encryption: false,
+        tls_interception: TlsInterception::Off,
+        size: create_size_on_pool_shape(&req, &at_size),
+    }
+    .details();
+    assert_eq!(details.size_template.as_deref(), Some("tier-b"));
+    assert_eq!(details.size_alias.as_deref(), Some("B"));
 }

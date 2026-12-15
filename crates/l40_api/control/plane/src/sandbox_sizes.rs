@@ -9,13 +9,16 @@
 //!
 //! A size resolves to an ordinary resources block before the create is
 //! recorded, so everything downstream (pool matching, placement, the
-//! sandbox's stored shape) sees a declared shape and never a name.
+//! sandbox's stored shape) sees a declared shape and never a name. Only the
+//! API's create events carry the name, as a [`SandboxSizeTag`].
 
 use std::collections::BTreeMap;
 
 use pplx_space_feature_flags::{Attributes, FeatureFlagClient, SPACE_API_SANDBOX_SIZES_FLAG};
 use pplx_space_public_api::{SandboxResources, limits::validate_resources};
 use serde::Deserialize;
+
+use crate::models::SandboxSizeTag;
 
 #[cfg(test)]
 mod tests;
@@ -47,7 +50,20 @@ struct SizeEntry {
 pub struct SandboxSize {
     /// The canonical name, which the catalog keys the entry by.
     pub name: String,
+    /// The first alias the catalog lists, as it spells it, which is the
+    /// size's short display name (e.g. `B`).
+    pub primary_alias: Option<String>,
     pub resources: SandboxResources,
+}
+
+impl SandboxSize {
+    /// The tag a create naming this size carries onto its create events.
+    pub fn tag(&self) -> SandboxSizeTag {
+        SandboxSizeTag {
+            template: self.name.clone(),
+            alias: self.primary_alias.clone(),
+        }
+    }
 }
 
 /// The sizes a create may name. Lookup is case-insensitive over canonical
@@ -127,6 +143,7 @@ impl SandboxSizeCatalog {
         validate_resources(&resources).map_err(|error| error.to_string())?;
         let size = SandboxSize {
             name: name.to_owned(),
+            primary_alias: entry.aliases.first().cloned(),
             resources,
         };
         let mut lookup_names = Vec::with_capacity(entry.aliases.len() + 1);

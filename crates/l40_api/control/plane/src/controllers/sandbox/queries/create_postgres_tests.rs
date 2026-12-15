@@ -854,6 +854,7 @@ fn pooled_create_request(
         command_ready_wait: None,
         network_policy,
         node_pool: None,
+        size: None,
     }
 }
 

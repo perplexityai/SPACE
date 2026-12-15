@@ -676,6 +676,14 @@ async fn native_create_records_a_named_size_as_resources_and_replays_after_remov
         serde_json::from_value(create_payload(&db.pool, created.operation_id).await?)?;
     assert_eq!(payload.request.size, None);
     assert_eq!(
+        payload.size,
+        Some(crate::models::SandboxSizeTag {
+            template: "tier-b".to_owned(),
+            alias: Some("b".to_owned()),
+        }),
+        "the executor's create events need the size the request named"
+    );
+    assert_eq!(
         payload.request.resources,
         Some(SandboxResources {
             vcpu: Some(2),

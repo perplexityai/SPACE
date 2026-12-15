@@ -920,6 +920,9 @@ struct SandboxCreateEventContext<'a> {
     federated_owner: Option<&'a crate::federated_identity::FederatedOwner>,
     volume_encryption: bool,
     tls_interception: TlsInterception,
+    /// The catalog size the create named. `None` where `resources` is not the
+    /// create's own shape, such as a warm-pool miss reporting the pool's.
+    size: Option<&'a crate::models::SandboxSizeTag>,
 }
 
 impl SandboxCreateEventContext<'_> {
@@ -960,6 +963,12 @@ impl SandboxCreateEventContext<'_> {
         }
         if let Some(disk_mib) = self.resources.disk_mib {
             details = details.disk_mib(disk_mib.to_string());
+        }
+        if let Some(size) = self.size {
+            details = details.size_template(&size.template);
+            if let Some(alias) = &size.alias {
+                details = details.size_alias(alias);
+            }
         }
 
         details
@@ -1030,6 +1039,17 @@ struct SandboxCreateExecutionMode<'a> {
     /// inheriting create (a fork queued before forks carried their client)
     /// has no client id to label or record.
     attribution: ActivationAttribution,
+}
+
+/// The size a create named, for an event that reports a warm slot's shape:
+/// only when the slot runs at that size's vCPU and memory.
+fn create_size_on_pool_shape<'a>(
+    req: &'a CreateSandboxRequest,
+    pool_resources: &SandboxResources,
+) -> Option<&'a crate::models::SandboxSizeTag> {
+    req.size
+        .as_ref()
+        .filter(|_| pool_resources.vcpu == req.vcpu && pool_resources.memory_mib == req.memory_mib)
 }
 
 fn pool_attempt_resources(pool_shape: Option<PooledExecutionPoolShape>) -> SandboxResources {
@@ -1741,6 +1761,7 @@ impl SandboxController {
             federated_owner,
             volume_encryption,
             tls_interception,
+            size: req.size.as_ref(),
         };
         let create_event_details = || create_event_context.details();
         emit_create_sandbox_event(
@@ -2331,6 +2352,7 @@ impl SandboxController {
                             federated_owner: input.federated_owner,
                             volume_encryption: input.volume_encryption,
                             tls_interception: input.tls_interception(),
+                            size: None,
                         }
                         .details()
                         .result("miss"),
@@ -2487,6 +2509,7 @@ impl SandboxController {
                 federated_owner: input.federated_owner,
                 volume_encryption: input.volume_encryption,
                 tls_interception: input.tls_interception(),
+                size: create_size_on_pool_shape(input.req, &resources),
             };
             let create_event_details = || create_event_context.details();
             emit_create_sandbox_event(
@@ -2916,6 +2939,7 @@ impl SandboxController {
             federated_owner: input.federated_owner,
             volume_encryption: input.volume_encryption,
             tls_interception: input.tls_interception(),
+            size: create_size_on_pool_shape(input.req, &resources),
         };
         let create_event_details = || create_event_context.details();
         emit_create_sandbox_event(

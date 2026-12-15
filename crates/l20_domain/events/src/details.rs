@@ -76,6 +76,12 @@ pub struct SandboxEventDetails {
     /// `runtime_activated`.
     pub effective_memory_mib: Option<String>,
     pub shape_source: Option<String>,
+    /// The canonical catalog size a create named (e.g. `tier-b`), so billing
+    /// can aggregate by box size without reverse-mapping `vcpu`/`memory_mib`.
+    /// API create events only; absent when the create named no size.
+    pub size_template: Option<String>,
+    /// The named size's primary alias (e.g. `B`), when the catalog gives one.
+    pub size_alias: Option<String>,
     pub guest_cid: Option<String>,
     pub guest_ip: Option<String>,
     pub guest_gateway: Option<String>,
@@ -221,6 +227,8 @@ impl SandboxEventDetails {
         disk_mib,
         effective_vcpu,
         effective_memory_mib,
+        size_template,
+        size_alias,
         guest_cid,
         guest_ip,
         guest_gateway,

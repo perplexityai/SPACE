@@ -436,10 +436,11 @@ pub(super) async fn create_sandbox(
                 .with_classification(ResponseOrigin::Client, ResponseKind::Admission)
         }
     })?;
-    if let Some(resources) = admitted.map(|size| &size.resources) {
-        request.vcpu = resources.vcpu;
-        request.memory_mib = resources.memory_mib;
-        request.disk_mib = resources.disk_mib;
+    if let Some(size) = admitted {
+        request.vcpu = size.resources.vcpu;
+        request.memory_mib = size.resources.memory_mib;
+        request.disk_mib = size.resources.disk_mib;
+        request.size = Some(size.tag());
     }
     let template_name = request
         .template

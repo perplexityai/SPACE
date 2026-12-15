@@ -215,6 +215,7 @@ pub(super) fn translate_create_request(
             network_policy,
             // Placement is an internal/operator-only knob; ECW/E2B never pins.
             node_pool: None,
+            size: None,
         },
         template_id,
         size: resources.size,

@@ -321,9 +321,13 @@ async fn create_sandbox_for_org(
         key: idempotency_key,
         request_fingerprint: &fingerprint,
     };
+    let mut size_tag = None;
     if let Some(size) = request.sandbox.size.take() {
         match sizes.resolve(&size, request.sandbox.resources.as_ref()) {
-            Ok(size) => request.sandbox.resources = Some(size.resources.clone()),
+            Ok(size) => {
+                request.sandbox.resources = Some(size.resources.clone());
+                size_tag = Some(size.tag());
+            }
             Err(refusal) => {
                 // As on the public create, a retry of a create recorded while
                 // its size was offered replays after the catalog drops it.
@@ -349,6 +353,7 @@ async fn create_sandbox_for_org(
         pool_claim: None,
         metric_client_id: None,
         requested_by_user_id: requested_by,
+        size: size_tag,
     }
     .into_json();
 

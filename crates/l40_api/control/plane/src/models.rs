@@ -451,6 +451,22 @@ pub struct CreateSandboxRequest {
     /// via the admin surface. Not exposed on the public or ECW/E2B surfaces.
     #[serde(default)]
     pub node_pool: Option<NodePoolName>,
+    /// The catalog size this create named, already resolved into `vcpu`,
+    /// `memory_mib` and `disk_mib`; only the create events read it. Set by
+    /// the caller; never read from a request body.
+    #[serde(skip)]
+    pub size: Option<SandboxSizeTag>,
+}
+
+/// The catalog size a create named, as its create events report it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxSizeTag {
+    /// The canonical size name, e.g. `tier-b`.
+    pub template: String,
+    /// The size's primary alias, e.g. `B`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

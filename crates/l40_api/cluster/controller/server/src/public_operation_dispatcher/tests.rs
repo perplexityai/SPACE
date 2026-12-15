@@ -887,6 +887,7 @@ async fn native_executor_requeues_create_when_cluster_admission_rejects() -> Tes
             node_pool: None,
             metric_client_id: None,
             requested_by_user_id: None,
+            size: None,
         }
         .into_json(),
         attempts: 1,

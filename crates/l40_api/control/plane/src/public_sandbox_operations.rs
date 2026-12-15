@@ -119,6 +119,23 @@ pub struct CreateSandboxOperationPayload {
     /// create sets it unless [`ADMIN_CREATE_REQUESTED_BY_ENV`] is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by_user_id: Option<UserId>,
+    /// The catalog size the create named, already resolved into
+    /// `request.resources`, so the executor's create events can report it.
+    ///
+    /// Same mixed-version rule as `node_pool`: absent payloads serialize
+    /// byte-identically and old payloads parse unchanged, while a present key
+    /// is rejected by an older executor's `deny_unknown_fields`. A size is
+    /// named only once the `space-api-sandbox-sizes` catalog offers one, so
+    /// every `space-cluster-controller` replica must run this release before
+    /// that flag is turned on.
+    ///
+    /// Rolling back is the reverse, and draining is required: an older
+    /// executor fails a tagged payload as a terminal `InvalidRequest`, not a
+    /// retry. Before rolling `space-cluster-controller` back, stop tagged
+    /// producers (turn the catalog off, or roll `space-api` back first) and
+    /// wait until no tagged create is queued or in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<crate::models::SandboxSizeTag>,
 }
 
 /// Identifies the warm-pool slot claim recorded on an admitted native create.
@@ -155,6 +172,7 @@ impl std::fmt::Debug for CreateSandboxOperationPayload {
             .field("federated", &self.federated_create.is_some())
             .field("pool_claim", &self.pool_claim)
             .field("requested_by_user_id", &self.requested_by_user_id)
+            .field("size", &self.size)
             .finish_non_exhaustive()
     }
 }
@@ -530,7 +548,8 @@ impl CreateSandboxOperationExecutor {
             }
         }
         let planned_sandbox_id = SandboxId::from(payload.sandbox_id);
-        let controller_request = controller_create_request(payload.request, payload.node_pool);
+        let mut controller_request = controller_create_request(payload.request, payload.node_pool);
+        controller_request.size = payload.size;
         // Legacy queued creates predate profiles; never apply execution-time defaults.
         let empty_profiles = crate::egress_profiles::EgressProfileSelection::default();
         let federated_context = FederatedSandboxCreateContext::new(
@@ -974,6 +993,7 @@ pub(crate) fn controller_create_request(
         // Placement pin carried from the operator (admin) create surface; the
         // public API never sets it.
         node_pool,
+        size: None,
     }
 }
 
