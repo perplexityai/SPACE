@@ -827,7 +827,9 @@ impl SandboxManagerService {
             ctx.identity_free_direct_authority,
         )?;
         ctx.space_api_route_identity = resolved_route_identity.identity;
-        ctx.open_activation_claim_eligible = resolved_route_identity.open_activation_claim_eligible;
+        // A second normalization must not promote synthesized wire evidence.
+        ctx.open_activation_claim_eligible &=
+            resolved_route_identity.open_activation_claim_eligible;
         ctx.execution_generation = ctx.space_api_route_identity.execution_generation;
         Ok(())
     }
@@ -1107,6 +1109,10 @@ impl SandboxManagerService {
         match self
             .run_cross_node_restore(CrossNodeRestoreRequest {
                 sandbox_id,
+                admission_route: ctx
+                    .open_activation_claim_eligible
+                    .then_some(&ctx.space_api_route_identity),
+                operation: ctx.operation_activation_attempt_id,
                 storage_uri: ctx.suspend_restore_storage_uri.as_deref(),
                 execution_generation: ctx.execution_generation,
                 activation_attempt_id: ctx.space_api_route_identity.activation_attempt_id,
@@ -1422,6 +1428,10 @@ impl SandboxManagerService {
             &sandbox.id,
             self.run_cross_node_restore(CrossNodeRestoreRequest {
                 sandbox_id: &sandbox.id,
+                admission_route: ctx
+                    .open_activation_claim_eligible
+                    .then_some(&ctx.space_api_route_identity),
+                operation: ctx.operation_activation_attempt_id,
                 storage_uri: ctx.suspend_restore_storage_uri.as_deref(),
                 execution_generation: ctx.execution_generation,
                 activation_attempt_id: ctx.space_api_route_identity.activation_attempt_id,
@@ -1505,6 +1515,15 @@ impl SandboxManagerService {
         // runtime upgrade inserts its fence under this lock.
         self.refuse_unretired_runtime_upgrade(&sandbox.id)?;
         let mut sandbox = self.lookup_sandbox(&sandbox.id)?;
+        if sandbox.user.is_platform_user() {
+            self.require_execution_admission(
+                &sandbox.id,
+                ctx.open_activation_claim_eligible
+                    .then_some(&ctx.space_api_route_identity),
+                ctx.operation_activation_attempt_id,
+            )
+            .await?;
+        }
         let mut remote_stage_completed = false;
 
         if sandbox.state.is_unowned(SandboxState::Restoring) {
@@ -1855,6 +1874,15 @@ impl SandboxManagerService {
         // pending.
         self.write_gate
             .check_activation(ActivationAdmissionKind::Restore, &sandbox.id)?;
+        if sandbox.user.is_platform_user() {
+            self.require_execution_admission(
+                &sandbox.id,
+                ctx.open_activation_claim_eligible
+                    .then_some(&ctx.space_api_route_identity),
+                ctx.operation_activation_attempt_id,
+            )
+            .await?;
+        }
         tracing::Span::current().record(
             "start_execution_path",
             SandboxStartExecutionPath::WarmSnapshot.as_str(),
@@ -2111,6 +2139,21 @@ impl SandboxManagerService {
                 .await?;
         }
         let sandbox = start_lookup.sandbox;
+        // Stopped-only materialization and reattachment can return without
+        // entering either launch path. Check the original request there too.
+        if sandbox.user.is_platform_user()
+            && (target_state == SandboxState::Stopped
+                || sandbox.state.is_unowned(SandboxState::Started))
+        {
+            self.require_execution_admission(
+                &sandbox.id,
+                start_ctx
+                    .open_activation_claim_eligible
+                    .then_some(&start_ctx.space_api_route_identity),
+                start_ctx.operation_activation_attempt_id,
+            )
+            .await?;
+        }
         if !sandbox.state.is_unowned(SandboxState::Started) {
             self.guest_auto_updates.activation(&sandbox.id);
         }
@@ -2328,10 +2371,20 @@ impl SandboxManagerService {
         // Under the activation lock, so a rollback cleanup of this claim has
         // either finished, leaving its receipt for the check to see, or can't
         // finish before this start claims the row.
-        if let Err(error) = self
-            .refuse_retired_activation_retry(id, open_route_activation.as_ref())
+        let placement = if self.cluster_activation() && sandbox.user.is_platform_user() {
+            self.require_execution_admission(
+                id,
+                start_ctx
+                    .open_activation_claim_eligible
+                    .then_some(&start_ctx.space_api_route_identity),
+                start_ctx.operation_activation_attempt_id,
+            )
             .await
-        {
+        } else {
+            self.refuse_retired_activation_retry(id, open_route_activation.as_ref())
+                .await
+        };
+        if let Err(error) = placement {
             activation_admission_permit.finish(if error.code() == tonic::Code::Cancelled {
                 AdmissionPermitOutcome::Cancelled
             } else {

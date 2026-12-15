@@ -443,6 +443,14 @@ impl SandboxManagerService {
                 if let Some(mut existing) = self.lookup_requested_sandbox(requested_id)? {
                     let identity = super::activation_support::space_api_route_identity_from_create_request(req)?;
                     super::activation_support::validate_route_identity_sandbox(&identity, &existing.id)?;
+                    let _admission = if existing.user.is_platform_user()
+                        && self.cluster_activation()
+                    {
+                        let wake = self.auto_lifecycle.wake_lock(&existing.id).lock_owned().await;
+                        self.require_execution_admission(&existing.id, Some(&identity), None).await?;
+                        existing = self.lookup_sandbox(&existing.id)?;
+                        Some(wake)
+                    } else { None };
                     let requested = RequestedSandboxCreateSpec {
                         template,
                         template_hash: &template_hash,
@@ -481,8 +489,9 @@ impl SandboxManagerService {
 
                     if auto_lifecycle_changed {
                         let sandbox_id = existing.id.clone();
-                        let wake_lock = self.auto_lifecycle.wake_lock(&sandbox_id);
-                        let _guard = wake_lock.lock().await;
+                        let _guard = if _admission.is_none() {
+                            Some(self.auto_lifecycle.wake_lock(&sandbox_id).lock_owned().await)
+                        } else { None };
                         {
                             let db = self.db_conn()?;
                             existing = crate::db::read::sandbox(&db, &sandbox_id)

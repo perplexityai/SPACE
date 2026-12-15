@@ -157,6 +157,34 @@ impl WakeStartConfig {
 }
 
 impl SandboxManagerService {
+    async fn check_resident_admission(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+        start: &WakeStartConfig,
+    ) -> Result<(), Status> {
+        if sandbox.user.is_platform_user()
+            && matches!(
+                sandbox.state.unowned(),
+                Some(SandboxState::Started | SandboxState::Paused)
+            )
+            && (start.requested_space_api_route_identity.is_some()
+                || sandbox.state.is_unowned(SandboxState::Paused)
+                || start.operation_activation_attempt_id.is_some())
+        {
+            let route = start
+                .requested_space_api_route_identity
+                .as_ref()
+                .unwrap_or(&sandbox.space_api_route_identity);
+            self.require_execution_admission(
+                &sandbox.id,
+                Some(route),
+                start.operation_activation_attempt_id,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     pub(super) fn authenticated_host_control_sandbox<T>(
         &self,
         request: &Request<T>,
@@ -660,6 +688,7 @@ impl SandboxManagerService {
             if let Some(route_auth) = route_auth {
                 route_auth.authorize_sandbox(&sandbox)?;
             }
+            self.check_resident_admission(&sandbox, &start).await?;
             if let Some(operation) = start.operation_activation_attempt_id {
                 crate::db::bind_activation_operation(
                     &*self.db_conn()?,
@@ -908,6 +937,7 @@ impl SandboxManagerService {
 
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         let transition = wake_transition_for_state(sandbox.state)?;
+        self.check_resident_admission(&sandbox, &start).await?;
         if let Some(operation) = start.operation_activation_attempt_id {
             crate::db::bind_activation_operation(
                 &*self.db_conn()?,

@@ -341,14 +341,98 @@ pub(super) fn open_route_activation_claim(
 }
 
 impl SandboxManagerService {
+    pub(super) fn cluster_activation(&self) -> bool {
+        self.node_managed_by == Some(NodeManagedBy::Kubernetes)
+            || (self.node_managed_by.is_none() && self.node_role == Some(SpaceNodeRole::Worker))
+    }
+
+    /// A claim, receipt or higher generation in SQLite can disprove admission
+    /// but their absence cannot grant it. Ask even for the first placement.
+    /// Call under the lock also taken by disposal, before the first effect;
+    /// the final VM claim rechecks after staging. Never hold a DB connection
+    /// over the network. Standalone and Direct have no Kubernetes execution.
+    pub(super) async fn require_execution_admission(
+        &self,
+        sandbox_id: &str,
+        identity: Option<&SpaceApiRouteIdentity>,
+        operation: Option<SandboxActivationAttemptId>,
+    ) -> Result<(), Status> {
+        use pplx_space_node_api_client::proto::CheckExecutionAdmissionRequest;
+        if !self.cluster_activation() {
+            return Ok(());
+        }
+        if self.node_managed_by.is_none() {
+            return Err(Status::failed_precondition(
+                "unknown worker activation authority",
+            ));
+        }
+        let incomplete = || {
+            Status::failed_precondition(
+                "Kubernetes activation requires an exact worker, generation, pod and route",
+            )
+        };
+        let identity = identity
+            .filter(|i| runtime_activation_wire_identity_can_open_claim(i))
+            .ok_or_else(incomplete)?;
+        validate_route_identity_sandbox(identity, sandbox_id)?;
+        self.require_identity_on_this_node(identity)?;
+        let node = self.local_node_id.ok_or_else(incomplete)?;
+        let generation = identity.execution_generation.ok_or_else(incomplete)?;
+        if identity.route_generation.map(RouteGeneration::get)
+            != Some(generation.get().unsigned_abs())
+        {
+            return Err(incomplete());
+        }
+        let request = CheckExecutionAdmissionRequest {
+            sandbox_id: sandbox_id.to_owned(),
+            node_id: node.to_string(),
+            execution_generation: generation.get(),
+            pod_uid: identity
+                .pod_uid
+                .as_ref()
+                .ok_or_else(incomplete)?
+                .to_string(),
+            route_activation_id: identity
+                .activation_attempt_id
+                .ok_or_else(incomplete)?
+                .to_string(),
+            operation_activation_attempt_id: operation.map(|op| op.to_string()),
+        };
+        let ask = async {
+            let mut api = pplx_space_node_api_client::cluster::connect_from_env()
+                .await
+                .map_err(|e| {
+                    Status::unavailable(format!("connect for execution admission: {e}"))
+                })?;
+            api.check_execution_admission(request)
+                .await
+                .map(|r| r.into_inner().current)
+                .map_err(|e| {
+                    Status::unavailable(format!("cannot confirm execution placement: {e}"))
+                })
+        };
+        let current = Box::pin(super::restart_admission::observe_unless_caller_cancelled(
+            sandbox_id,
+            tokio::time::timeout(std::time::Duration::from_secs(5), ask),
+        ))
+        .await?
+        .map_err(|_| Status::unavailable("execution admission timed out"))??;
+        if !current {
+            return Err(Status::failed_precondition(
+                "cluster did not confirm this execution on this worker",
+            ));
+        }
+        Ok(())
+    }
+
     /// Refuse to start the runtime of an activation this node already began
     /// for `claim` once the control plane has retired its execution. Kubelet
     /// retries a pod whose first launch failed with the same route identity,
     /// which still matches the claim the failure kept open, so only the
     /// control plane can tell that a newer execution replaced it; started
     /// anyway, the runtime is an orphan.
-    /// A first activation isn't asked: its execution was current when the
-    /// control plane made its pod.
+    /// This compatibility check is separate from first and repeat Kubernetes
+    /// admission, which requires an exact answer even without a local claim.
     ///
     /// A retry of an activation this node rolled back (the row still carries
     /// the rollback receipt for the claim's generation) starts only when the

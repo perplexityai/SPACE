@@ -200,17 +200,22 @@ impl NodeManagerService {
         validate_sandbox_id(&request.get_ref().sandbox_id)?;
         // Claim before admission can queue. Cleanup must not retire an
         // execution while an accepted allocation can still bind it later.
-        let claim = self
-            .wait_for_sandbox_work(&request.get_ref().sandbox_id)
-            .await?;
+        let id = &request.get_ref().sandbox_id;
+        let (claim, waited) = match self.pool.try_claim_sandbox_work(id) {
+            Some(claim) => (claim, false),
+            None => (self.wait_for_sandbox_work(id).await?, true),
+        };
         let service = self.clone();
-        self.run_claimed_sandbox_work(claim, async move { service.allocate_inner(request).await })
-            .await
+        self.run_claimed_sandbox_work(claim, async move {
+            service.allocate_inner(request, waited).await
+        })
+        .await
     }
 
     async fn allocate_inner(
         &self,
         request: Request<AllocateRequest>,
+        waited: bool,
     ) -> Result<Response<AllocateResponse>, Status> {
         let caller = super::execution_fence::pin_caller(
             &request,
@@ -265,6 +270,20 @@ impl NodeManagerService {
         // applying new-VM admission.
         let _cgroup_guard = self.lock_sandbox_cgroups(sandbox_id).await;
         super::execution_fence::check_caller(caller.as_ref())?;
+        // A reset can leave the binding intact, but a cleanup can retire it.
+        // Never let a request queued behind that cleanup rebind its now
+        // empty slot as a first allocation. Return to activation admission.
+        if waited
+            && self
+                .pool
+                .execution_fence(sandbox_id)
+                .map_err(slot_store_status)?
+                .is_none()
+        {
+            return Err(Status::unavailable(
+                "execution unbound while waiting for cleanup; retry activation",
+            ));
+        }
         self.bind_execution_for_allocation(sandbox_id, req.execution_fence.as_ref())
             .await?;
         let allocation = if self

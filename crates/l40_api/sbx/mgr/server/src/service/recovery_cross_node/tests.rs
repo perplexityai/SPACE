@@ -1910,6 +1910,8 @@ async fn cross_node_restore_rejects_malformed_identity_and_source_before_any_wri
     let error = restore_error(
         service
             .run_cross_node_restore(CrossNodeRestoreRequest {
+                admission_route: None,
+                operation: None,
                 sandbox_id: "not-a-sandbox-id",
                 storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
                 execution_generation: None,
@@ -1935,6 +1937,8 @@ async fn cross_node_restore_rejects_malformed_identity_and_source_before_any_wri
     let error = restore_error(
         service
             .run_cross_node_restore(CrossNodeRestoreRequest {
+                admission_route: None,
+                operation: None,
                 sandbox_id: &valid_id,
                 storage_uri: Some("not a storage uri"),
                 execution_generation: None,
@@ -2075,6 +2079,8 @@ async fn cross_node_restore_declines_an_existing_row_that_is_not_an_interrupted_
 
         let outcome = service
             .run_cross_node_restore(CrossNodeRestoreRequest {
+                admission_route: None,
+                operation: None,
                 sandbox_id: &sandbox_id,
                 storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
                 execution_generation: Some(generation(7)),
@@ -2114,6 +2120,8 @@ async fn foreground_cross_node_restore_refuses_while_staging_is_held() {
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(3600),
         service.run_cross_node_restore(CrossNodeRestoreRequest {
+            admission_route: None,
+            operation: None,
             sandbox_id: &sandbox_id,
             storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
             execution_generation: Some(generation(7)),
@@ -2294,6 +2302,8 @@ async fn rowless_restore_keeps_a_superseded_scope_it_cannot_retire() {
     let error = restore_error(
         service
             .run_cross_node_restore(CrossNodeRestoreRequest {
+                admission_route: None,
+                operation: None,
                 sandbox_id: &sandbox_id,
                 storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
                 execution_generation: Some(generation(7)),

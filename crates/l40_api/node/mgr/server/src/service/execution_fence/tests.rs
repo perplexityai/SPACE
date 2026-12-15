@@ -207,6 +207,41 @@ async fn allocation_waits_for_previous_cleanup_before_entering_activation() {
 }
 
 #[tokio::test]
+async fn allocation_queued_behind_retirement_cannot_rebind_the_empty_slot() {
+    let service = crate::service::tests::service_tests::service_for_unit_tests().await;
+    let sandbox = SandboxId::new().to_string();
+    let fence = ExecutionFence::new(SandboxActivationAttemptId::new(), None);
+    service.pool.bind_execution(&sandbox, fence).unwrap();
+    let cleanup = service.claim_sandbox_mutation(&sandbox).unwrap();
+    let mut request = Request::new(AllocateRequest {
+        sandbox_id: sandbox.clone(),
+        execution_fence: Some(fence.into()),
+        sandbox_cgroup_memory_mib: 512,
+        ..Default::default()
+    });
+    request
+        .extensions_mut()
+        .insert(pplx_space_uds_peer_auth::PeerIdentity::new(
+            0,
+            0,
+            Some(std::process::id().try_into().unwrap()),
+        ));
+    let mut allocation = Box::pin(service.allocate(request));
+    assert!(futures_util::poll!(allocation.as_mut()).is_pending());
+    service
+        .pool
+        .retire_execution(&sandbox, fence.current())
+        .unwrap();
+    drop(cleanup);
+    assert_eq!(
+        allocation.await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+    assert!(service.pool.execution_fence(&sandbox).unwrap().is_none());
+    assert!(service.pool.get(&sandbox).unwrap().is_none());
+}
+
+#[tokio::test]
 async fn cancelled_allocation_keeps_cleanup_excluded_while_queued() {
     let service = crate::service::tests::service_tests::service_for_unit_tests().await;
     let sandbox = SandboxId::new().to_string();

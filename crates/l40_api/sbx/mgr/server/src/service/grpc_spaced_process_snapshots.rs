@@ -1350,6 +1350,14 @@ impl SandboxManagerService {
         if auto_restart {
             self.write_gate
                 .check_activation(restart_activation, &sandbox.id)?;
+            if sandbox.user.is_platform_user() {
+                self.require_execution_admission(
+                    &sandbox.id,
+                    Some(&requested_route_identity),
+                    None,
+                )
+                .await?;
+            }
         }
 
         // Check every required input before stopping the VM. A published full

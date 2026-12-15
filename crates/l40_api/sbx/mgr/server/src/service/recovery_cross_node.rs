@@ -353,6 +353,8 @@ pub(super) enum CrossNodeRestoreTarget {
 
 pub(super) struct CrossNodeRestoreRequest<'a> {
     pub(super) sandbox_id: &'a str,
+    pub(super) admission_route: Option<&'a pplx_space_sandbox_model::SpaceApiRouteIdentity>,
+    pub(super) operation: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     pub(super) storage_uri: Option<&'a str>,
     pub(super) execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     pub(super) activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
@@ -1186,6 +1188,8 @@ impl SandboxManagerService {
         let sandbox_id = claimed.candidate.sandbox_id.to_string();
         let restore = self.run_cross_node_restore(CrossNodeRestoreRequest {
             sandbox_id: &sandbox_id,
+            admission_route: None,
+            operation: None,
             storage_uri: Some(&plan.storage_uri),
             execution_generation: Some(plan.execution_generation),
             activation_attempt_id: None,
@@ -1358,6 +1362,8 @@ impl SandboxManagerService {
 
         let CrossNodeRestoreRequest {
             sandbox_id,
+            admission_route,
+            operation,
             storage_uri,
             execution_generation,
             activation_attempt_id,
@@ -1404,6 +1410,11 @@ impl SandboxManagerService {
         // restore state and filesystem work; exact claim CASes additionally
         // fence recovery-specific mutations.
         self.ensure_quarantine_recovery_claim_current(recovery.map(|context| context.claim))?;
+        if recovery.is_none() {
+            self.require_execution_admission(&canonical_id, admission_route, operation)
+                .await
+                .map_err(RestoreError::AdmissionRejected)?;
+        }
         let existing_row = {
             let db = self
                 .db_conn()
@@ -2058,6 +2069,11 @@ impl SandboxManagerService {
                 acquire_canonical_reclamation_fences(cleanup_owner, Arc::clone(&staging_lock))
                     .await;
             _staging_guard = Some(staging_guard);
+            if recovery.is_none() {
+                self.require_execution_admission(&canonical_id, admission_route, operation)
+                    .await
+                    .map_err(RestoreError::AdmissionRejected)?;
+            }
 
             let attempt_is_current = {
                 let db = self.db_conn().map_err(|_| {

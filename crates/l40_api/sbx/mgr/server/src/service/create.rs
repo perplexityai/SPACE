@@ -427,6 +427,25 @@ impl SandboxManagerService {
 
         let create_cleanup_id = SandboxCleanupEpisodeId::new();
         {
+            // Count before the read and serialize the read through the first
+            // insert. A logical Create may never enter launch admission.
+            let _fence = if sandbox_owner.is_platform_user() && self.cluster_activation() {
+                let super::cleanup_support::CleanupLockTryResult::Acquired(fence) =
+                    self.try_cleanup_fence(&id)
+                else {
+                    return Err(Status::unavailable("create cleanup busy; retry"));
+                };
+                self.require_execution_admission(
+                    &id,
+                    requested_create_route_identity_can_open_claim
+                        .then_some(&create_route_identity),
+                    None,
+                )
+                .await?;
+                Some(fence)
+            } else {
+                None
+            };
             let db = self.create_db_conn()?;
             crate::db::insert_sandbox_with_cleanup_episode_and_route_evidence(
                 &db,
@@ -839,8 +858,17 @@ impl SandboxManagerService {
         // only here. It asks under the activation lock, so a rollback cleanup
         // of this claim has either finished, leaving its receipt for the check
         // to see, or can't finish before this restore claims the row.
-        self.refuse_retired_activation_retry(id, open_route_activation.as_ref())
+        if self.cluster_activation() && sandbox.user.is_platform_user() {
+            self.require_execution_admission(
+                id,
+                open_activation_claim_eligible.then_some(&space_api_route_identity),
+                operation_activation_attempt_id,
+            )
             .await?;
+        } else {
+            self.refuse_retired_activation_retry(id, open_route_activation.as_ref())
+                .await?;
+        }
         // A node that refuses activations, sealed or with an unreadable seal,
         // refuses the restore here, before its claim, its network allocation
         // or its cleanup episode: the row stays as it was. The admission

@@ -293,6 +293,13 @@ impl SandboxManagerService {
         )?;
         let requested_route_identity =
             space_api_route_identity_from_wire(req.route_identity.as_ref())?;
+        // Local donors have their own IDs. They cannot materialize an
+        // identified Kubernetes generation under another sandbox's ID.
+        if self.cluster_activation() && sandbox_owner.is_platform_user() {
+            return Ok(PoolAdoption::NoUsableDonor(Status::failed_precondition(
+                "Kubernetes placements require an execution-bound sandbox",
+            )));
+        }
 
         if let Some(policy) = template_network_policy.as_ref() {
             self.template_network_policies
