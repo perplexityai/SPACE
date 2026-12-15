@@ -1722,12 +1722,26 @@ impl KubernetesSubstrate {
                 message: "sandbox has no active Kubernetes execution".to_string(),
             })?;
 
+        let pod_uid = execution.pod_uid.as_ref().map(PodUid::as_str);
+        let cached_published = self
+            .lookup_sandbox_pod(&execution.pod_name)
+            .filter(|pod| pod_uid.is_none_or(|uid| pod.uid() == Some(uid)))
+            .and_then(|pod| assigned_pod_ip(&pod).ok().flatten());
         let initial_candidate = execution
             .pod_ip
             .as_deref()
             .and_then(|ip| PodIp::parse(ip).ok())
-            .map(|ip| (ip, PodIpSource::Published));
-        let pod_uid = execution.pod_uid.as_ref().map(PodUid::as_str);
+            .map(|ip| {
+                let source = if cached_published != Some(ip)
+                    && pod_uid.is_some()
+                    && execution.state == ActiveExecutionState::Running
+                {
+                    PodIpSource::NodeReported
+                } else {
+                    PodIpSource::Published
+                };
+                (ip, source)
+            });
         // Register only when unpopulated so a retained seal cannot preempt a valid IP probe.
         let sealed = pod_uid
             .filter(|_| initial_candidate.is_none())
