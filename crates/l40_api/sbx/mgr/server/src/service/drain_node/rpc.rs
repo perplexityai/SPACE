@@ -783,13 +783,15 @@ impl SandboxManagerService {
             })
     }
 
-    /// A diagnostic walk fails at its first refusal, except that it asks
-    /// again, within the same deadline, after node-manager's two retryable
-    /// refusals; one that times out still refused names the refusal.
+    /// Both walks share one deadline across the dial, pages and retries.
+    /// A failed live walk keeps its findings and blocks the drain; a
+    /// diagnostic returns the error instead of a partial receipt.
     async fn read_orphan_inventory_mode(
         &self,
         mode: InventoryMode,
     ) -> Result<OrphanFindings, Status> {
+        use pplx_space_node_mgr_client::proto::DIAGNOSTIC_ORPHAN_START;
+
         let mut findings = OrphanFindings {
             evidence: (mode == InventoryMode::Diagnostic).then(Vec::new),
             ..OrphanFindings::default()
@@ -807,11 +809,10 @@ impl SandboxManagerService {
             })?;
             let mut page_token = match mode {
                 InventoryMode::Live => String::new(),
-                InventoryMode::Diagnostic => {
-                    pplx_space_node_mgr_client::proto::DIAGNOSTIC_ORPHAN_START.to_owned()
-                }
+                InventoryMode::Diagnostic => DIAGNOSTIC_ORPHAN_START.to_owned(),
             };
             let mut seen = BTreeSet::new();
+            let mut saw_warning = false;
             loop {
                 let page = match client
                     .list_orphan_candidates(
@@ -825,19 +826,11 @@ impl SandboxManagerService {
                         last_refusal = None;
                         page.into_inner()
                     }
-                    // Node-manager serves one inventory page at a time and
-                    // answers a page asked while another caller's (an
-                    // overlapping `:terminate` probe, or node-ctl) is served
-                    // busy: ask again within the deadline, with the same
-                    // token. A diagnostic asks again only after the two
-                    // refusals node-manager makes before it touches any
-                    // cursor, so the token still names the same page; any
-                    // other exhaustion, such as a full scan table, fails at
-                    // once.
+                    // Only refusals before cursor access leave the same
+                    // single-use token safe to ask for again.
                     Err(status)
                         if status.code() == tonic::Code::ResourceExhausted
-                            && (mode == InventoryMode::Live
-                                || is_retryable_diagnostic_refusal(status.message())) =>
+                            && is_retryable_inventory_refusal(status.message()) =>
                     {
                         last_refusal = Some(status.message().to_owned());
                         tokio::time::sleep(ORPHAN_INVENTORY_BUSY_RETRY).await;
@@ -851,32 +844,42 @@ impl SandboxManagerService {
                         ));
                     }
                 };
-                if mode == InventoryMode::Diagnostic {
-                    if !page.warnings.is_empty()
-                        || (page.next_page_token.is_empty() && !page.complete)
-                    {
+                saw_warning |= !page.warnings.is_empty();
+                classify_orphan_page(&page, gateway_run_root, &mut findings);
+                if saw_warning && mode == InventoryMode::Diagnostic {
+                    return Err(Status::unavailable(
+                        "orphan inventory incomplete or warning-bearing",
+                    ));
+                }
+                if saw_warning && page.complete {
+                    return Err(Status::unavailable(
+                        "contradictory orphan inventory: marked complete despite a scanner warning",
+                    ));
+                }
+                if page.next_page_token.is_empty() {
+                    // A scanner failure clears `complete` for the entire walk.
+                    // Warnings are capped per page; we rely on node-manager
+                    // emitting the first warning of a failed scan.
+                    // The classifier decides which warnings block a live drain.
+                    if !page.complete && !saw_warning {
                         return Err(Status::unavailable(
-                            "orphan inventory incomplete or warning-bearing",
+                            "orphan inventory incomplete without a warning",
                         ));
                     }
-                    if (!page.next_page_token.is_empty() && page.complete)
-                        || (!page.next_page_token.is_empty()
-                            && !seen.insert(page.next_page_token.clone()))
-                        || page.next_page_token
-                            == pplx_space_node_mgr_client::proto::DIAGNOSTIC_ORPHAN_START
-                    {
-                        return Err(Status::data_loss("malformed orphan inventory page"));
-                    }
-                    if page.next_page_token.is_empty() {
+                    if mode == InventoryMode::Diagnostic {
                         findings.coverage =
                             Some(map_orphan_coverage(page.orphan_inventory_coverage)?);
-                    } else if page.orphan_inventory_coverage.is_some() {
-                        return Err(Status::data_loss("orphan coverage on nonterminal page"));
                     }
-                }
-                classify_orphan_page(&page, gateway_run_root, &mut findings);
-                if page.next_page_token.is_empty() {
                     return Ok(());
+                }
+                if page.complete
+                    || page.next_page_token == DIAGNOSTIC_ORPHAN_START
+                    || !seen.insert(page.next_page_token.clone())
+                {
+                    return Err(Status::data_loss("malformed orphan inventory page"));
+                }
+                if page.orphan_inventory_coverage.is_some() {
+                    return Err(Status::data_loss("orphan coverage on nonterminal page"));
                 }
                 page_token = page.next_page_token;
             }
@@ -1204,7 +1207,7 @@ pub(super) fn report(
 /// Whether a `ResourceExhausted` message is one of node-manager's two
 /// refusals that run no page. The wire carries no other signal, so the
 /// whole message must match: old node-managers send these texts too.
-fn is_retryable_diagnostic_refusal(message: &str) -> bool {
+fn is_retryable_inventory_refusal(message: &str) -> bool {
     use pplx_space_node_mgr_client::proto::{
         NODE_DIAGNOSTIC_CAPACITY_REFUSAL, ORPHAN_INVENTORY_BUSY_REFUSAL,
     };
