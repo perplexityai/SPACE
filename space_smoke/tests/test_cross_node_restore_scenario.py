@@ -176,6 +176,7 @@ class CordonChoreography(unittest.TestCase):
             expect_retained_source_without_send_file=lambda _worker: None,
             expect_suspend_codec=lambda: None,
             expect_streamed_upload=lambda _worker: None,
+            reconnect_cross_node=lambda _worker, _snapshot: test_double.reconnect_by_id(),
         )
 
         scenario.verify(test_double)

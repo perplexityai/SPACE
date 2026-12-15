@@ -1533,6 +1533,11 @@ message GetExecutionCurrencyRequest {
 
 message GetExecutionCurrencyResponse {
   ExecutionCurrency currency = 1;
+  // Observed with CURRENT on the caller's node. A generation alone cannot
+  // authorize delayed work for a replacement pod or route. Older servers
+  // and executions without a recorded binding omit the missing evidence.
+  optional string pod_uid = 2;
+  optional string route_activation_id = 3;
 }
 
 message GetSuspendSnapshotLocationRequest {

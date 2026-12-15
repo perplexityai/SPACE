@@ -273,6 +273,7 @@ pub(super) enum SuspendRestorePlacement {
 
 #[derive(Debug, Clone)]
 pub(super) struct CrossNodeRestoreProvenance {
+    pub(super) preparation: Option<super::restore_preparation::Preparation>,
     pub(super) storage_uri: String,
     pub(super) local_artifact_id: Option<String>,
 }
@@ -352,6 +353,8 @@ pub(super) enum CrossNodeRestoreTarget {
 }
 
 pub(super) struct CrossNodeRestoreRequest<'a> {
+    pub(super) preparation_claim:
+        Option<crate::db::route_activation_claims::OpenRouteActivationClaim>,
     pub(super) sandbox_id: &'a str,
     pub(super) storage_uri: Option<&'a str>,
     pub(super) execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
@@ -1185,6 +1188,7 @@ impl SandboxManagerService {
     ) -> Result<Option<CrossNodeRestoreProvenance>, crate::snapshot_restore::RestoreError> {
         let sandbox_id = claimed.candidate.sandbox_id.to_string();
         let restore = self.run_cross_node_restore(CrossNodeRestoreRequest {
+            preparation_claim: None,
             sandbox_id: &sandbox_id,
             storage_uri: Some(&plan.storage_uri),
             execution_generation: Some(plan.execution_generation),
@@ -1357,6 +1361,7 @@ impl SandboxManagerService {
         };
 
         let CrossNodeRestoreRequest {
+            preparation_claim,
             sandbox_id,
             storage_uri,
             execution_generation,
@@ -1414,7 +1419,7 @@ impl SandboxManagerService {
         let mut recovering_orphan_quarantine = false;
         let mut retrying_interrupted_restore = false;
         let mut interrupted_restore_source = None;
-        if let Some(row) = existing_row {
+        if let Some(row) = existing_row.as_ref() {
             if let Some(recovery) = recovery {
                 if recovery.plan.reason_code
                     != pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing
@@ -1497,6 +1502,30 @@ impl SandboxManagerService {
 
         let expected_restore_source =
             select_interrupted_restore_source(storage_uri, interrupted_restore_source.clone())?;
+        if let Some(claim) = preparation_claim.as_ref()
+            && existing_row
+                .as_ref()
+                .is_some_and(|row| !row.volume_encryption)
+        {
+            super::restore_preparation::require_current(&canonical_id, claim)
+                .await
+                .map_err(RestoreError::AdmissionRejected)?;
+            if let (Some(row), Some(source)) =
+                (existing_row.as_ref(), expected_restore_source.as_ref())
+                && !row.volume_encryption
+                && interrupted_restore_source.as_ref() == Some(source)
+                && let Some(prepared) = self
+                    .prepared_restore(row, claim, source)
+                    .await
+                    .map_err(RestoreError::AdmissionRejected)?
+            {
+                return Ok(Some(CrossNodeRestoreProvenance {
+                    storage_uri: source.as_wire().to_owned(),
+                    local_artifact_id: Some(prepared.artifact.to_string()),
+                    preparation: Some(prepared),
+                }));
+            }
+        }
         if retrying_interrupted_restore
             && let (Some(persisted_source), Some(selected_source)) = (
                 interrupted_restore_source.as_ref(),
@@ -1534,6 +1563,20 @@ impl SandboxManagerService {
                     .map(|context| (context.source_sandbox_id, context.artifact_kind)),
             )
             .await;
+            // A pre-receipt release could publish this root without proving
+            // that it belongs to the current activation. Stage and exchange
+            // it under the existing reclamation fences, never adopt it.
+            let recovered = match recovered {
+                Ok(Some(published))
+                    if preparation_claim.is_some()
+                        && !published.meta.encrypted
+                        && published.meta.rootfs_diff_format.as_deref()
+                            == Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1) =>
+                {
+                    Err(RestoreError::CanonicalRootConflict { sandbox_id })
+                }
+                other => other,
+            };
             let published = match recovered {
                 Ok(published) => published,
                 Err(RestoreError::CanonicalRootConflict { .. })
@@ -1672,6 +1715,7 @@ impl SandboxManagerService {
                 }
                 log_interrupted_restore_completion(&canonical_id, &published.storage_uri);
                 return Ok(Some(CrossNodeRestoreProvenance {
+                    preparation: None,
                     storage_uri: published.storage_uri,
                     local_artifact_id: published.meta.local_artifact_id.map(|id| id.to_string()),
                 }));
@@ -1866,6 +1910,14 @@ impl SandboxManagerService {
             );
         }
 
+        if let Some(claim) = preparation_claim.as_ref()
+            && !staged.meta.encrypted
+            && staged.codec == crate::snapshot_restore::RestoreCodec::BtrfsSendV1
+        {
+            super::restore_preparation::require_current(&canonical_id, claim)
+                .await
+                .map_err(RestoreError::AdmissionRejected)?;
+        }
         let repopulate_started_at = std::time::Instant::now();
         self.apply_route_identity_mutation(sandbox_id, "cross_node_restore_row_adoption", || {
             let span = tracing::info_span!(
@@ -2011,6 +2063,30 @@ impl SandboxManagerService {
         }
         phase2_result?;
 
+        let preparation = if let Some(claim) = preparation_claim.as_ref()
+            && !staged.meta.encrypted
+            && staged.codec == crate::snapshot_restore::RestoreCodec::BtrfsSendV1
+        {
+            let artifact = staged
+                .meta
+                .local_artifact_id
+                .ok_or_else(|| RestoreError::Other("restore has no artifact identity".into()))?;
+            let prepared = super::restore_preparation::Preparation::new(
+                sandbox_id,
+                transfer_scope_id,
+                claim,
+                execution_fence.current(),
+                restore_source.clone(),
+                artifact,
+            );
+            self.seal_preparation(&prepared, &staged.sandbox_dir, SandboxState::Restoring)
+                .await
+                .map_err(RestoreError::AdmissionRejected)?;
+            Some(prepared)
+        } else {
+            None
+        };
+
         let mut canonical_reclaim_fence = None;
         let mut exchanged_canonical_scope = None;
         if let Some(initially_observed_source) = conflicting_canonical_source.as_ref() {
@@ -2032,21 +2108,8 @@ impl SandboxManagerService {
             // restore, or a concurrent inventory pass can win the gap, but the exact
             // scope/attempt/source/presence checks below then fail closed before
             // touching the canonical root.
-            // Both acquisitions below block, and the wait is on the per-sandbox
-            // staging lock that another restore of the same sandbox can hold for as
-            // long as its own pull takes. Neither `Start` call site into
-            // `run_cross_node_restore` wraps it in a `tokio::time::timeout`; the
-            // bound is the transport's, since sandbox-manager serves this through
-            // `pplx_space_grpc_server::grpc_server_builder` and tonic applies
-            // `min(the caller's grpc-timeout, 120s)`, surfacing on elapse as
-            // `CANCELLED "Timeout expired"`. Nothing here records a fence failure
-            // when that fires, so the only evidence is on the calling side.
-            //
-            // That deadline is one budget shared with the transfer, not a second
-            // bound on this wait: tonic arms a single sleep when the request
-            // arrives, covering the whole handler. Since these fences come after the
-            // transfer, this reclamation only ever runs on an attempt whose transfer
-            // already fit inside the deadline, and the wait gets what is left.
+            // The tracked state writer can outlive the response deadline.
+            // Recheck authority after waiting for these locks.
             drop(_staging_guard.take());
             let cleanup_lock = self.cleanup_lock(&canonical_id);
             let cleanup_owner = crate::service::cleanup_support::CleanupLockGuard::new(
@@ -2089,6 +2152,17 @@ impl SandboxManagerService {
 
             let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
             let current_source = reclaimable_published_remote_restore_source(sandbox_id).await?;
+            if let Some(prepared) = preparation.as_ref() {
+                super::restore_preparation::require_current(&canonical_id, &prepared.claim)
+                    .await
+                    .map_err(RestoreError::AdmissionRejected)?;
+                prepared
+                    .check_owner(
+                        &*self.db_conn().map_err(RestoreError::AdmissionRejected)?,
+                        SandboxState::Restoring,
+                    )
+                    .map_err(RestoreError::AdmissionRejected)?;
+            }
             match canonical_root_reclaim_decision(
                 initially_observed_source,
                 current_source.as_ref(),
@@ -2187,7 +2261,9 @@ impl SandboxManagerService {
         );
 
         let finalize_restore = |db: &crate::db::Connection| {
-            if let Some(recovery) = recovery {
+            if let Some(prepared) = preparation.as_ref() {
+                prepared.publish(db, &staged.sandbox_dir)?;
+            } else if let Some(recovery) = recovery {
                 let local_artifact_id = validate_quarantine_recovery_artifact_identity(
                     &canonical_id,
                     recovery.plan.local_artifact_id,
@@ -2277,6 +2353,7 @@ impl SandboxManagerService {
         }
 
         let provenance = CrossNodeRestoreProvenance {
+            preparation,
             storage_uri: staged.storage_uri.clone(),
             local_artifact_id: staged.meta.local_artifact_id.map(|id| id.to_string()),
         };

@@ -28,6 +28,7 @@ impl tonic::server::UnaryService<GetExecutionCurrencyRequest> for CurrencyCluste
     fn call(&mut self, _: tonic::Request<GetExecutionCurrencyRequest>) -> Self::Future {
         std::future::ready(Ok(tonic::Response::new(GetExecutionCurrencyResponse {
             currency: self.currency.into(),
+            ..Default::default()
         })))
     }
 }
@@ -194,6 +195,36 @@ async fn a_retried_activation_of_a_retired_execution_does_not_start() {
             .await
             .expect_err("the retired execution's runtime must not start");
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_restore_refuses_retirement_after_receive() {
+    refused_after_receive(ExecutionCurrency::Retired, tonic::Code::FailedPrecondition).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_restore_refuses_generation_only_peer() {
+    refused_after_receive(ExecutionCurrency::Current, tonic::Code::Unavailable).await;
+}
+
+async fn refused_after_receive(currency: ExecutionCurrency, expected: tonic::Code) {
+    with_cluster_api(CurrencyClusterApi { currency }, async || {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::test_conn();
+        let (id, prepared) =
+            crate::service::recovery_cross_node::tests::reconstructed_checkpoint(&conn, dir.path());
+        let service = SandboxManagerService::for_test(conn);
+        let refused = service
+            .seal_preparation(&prepared, dir.path(), SandboxState::Restoring)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), expected, "{refused}");
+        assert!(prepared.matches(dir.path()), "the receive really completed");
+        let row = service.lookup_sandbox(&id).unwrap();
+        assert!(row.is_retryable_interrupted_restore());
+        assert_eq!(row.node_execution_id, Some(prepared.node_execution));
     })
     .await;
 }

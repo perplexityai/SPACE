@@ -443,12 +443,10 @@ async fn run_selected_remote_stage_for_test(
                     .push((sandbox_id, storage_uri.clone()));
                 let storage_uri = storage_uri.expect("selected restore URI");
                 async move {
-                    Ok(crate::snapshot_restore::RestorePrepared {
-                        snapshot_dir: std::path::PathBuf::from("/unused/snapshot"),
-                        storage_uri,
-                        local_artifact_id: stage_local_artifact_id,
-                        artifact_kind: stage_local_artifact_id
-                            .map(|_| pplx_space_snapshot_model::ArtifactKind::Full),
+                    Ok(RestoredSnapshotProvenance {
+                        preparation: None,
+                        storage_uri: Some(storage_uri),
+                        local_artifact_id: stage_local_artifact_id.map(|id| id.to_string()),
                     })
                 }
             }
@@ -546,6 +544,7 @@ async fn selected_remote_stage_skips_when_cross_node_encrypted_snapshot_already_
         &encrypted_artifacts,
     );
     let restored_snapshot = RestoredSnapshotProvenance {
+        preparation: None,
         storage_uri: Some(storage_uri.clone()),
         local_artifact_id: Some(local_artifact_id.to_string()),
     };
@@ -688,6 +687,7 @@ async fn selected_remote_stage_runs_when_selected_uri_differs_from_staged_uri() 
         crate::snapshot_upload::COMMON_VM_ARTIFACTS,
     );
     let restored_snapshot = RestoredSnapshotProvenance {
+        preparation: None,
         storage_uri: Some(staged_uri),
         local_artifact_id: None,
     };
@@ -722,6 +722,7 @@ async fn selected_remote_stage_runs_when_already_staged_snapshot_is_partial() {
         &format!("{LOCAL_SNAPSHOT_DIR}/{}", first_artifact.local_name),
     );
     let restored_snapshot = RestoredSnapshotProvenance {
+        preparation: None,
         storage_uri: Some(storage_uri.clone()),
         local_artifact_id: None,
     };
@@ -1198,6 +1199,7 @@ async fn suspend_restore_dir_keeps_a_previous_scope_it_cannot_cancel() {
         Some("s3://snapshots/suspend/synthetic?region=us-east-1".to_owned()),
         Some(ExecutionGeneration::new(3).unwrap()),
         Some(SandboxActivationAttemptId::new()),
+        None,
     )
     .await
     .expect_err("an uncancelled previous scope must stop the restore");

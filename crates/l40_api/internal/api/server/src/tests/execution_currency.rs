@@ -5,6 +5,7 @@
 use super::*;
 
 use crate::proto::{ExecutionCurrency, GetExecutionCurrencyRequest};
+use pplx_space_sandbox_model::SandboxActivationAttemptId;
 use pplx_space_sandbox_store::k8s_executions;
 
 /// A sandbox started on a Kubernetes worker named `worker-a`, beside another
@@ -34,7 +35,7 @@ async fn insert_execution_on(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
     generation: i64,
-    active: bool,
+    route: Option<SandboxActivationAttemptId>,
     k8s_node_name: &str,
 ) -> TestResult {
     let pod_name = format!("space-sbx-{}-g{generation}", sandbox_id.as_uuid().simple());
@@ -45,7 +46,17 @@ async fn insert_execution_on(
         .await?
         .then_some(())
         .ok_or("no active execution to record the node on")?;
-    let recorded = if active {
+    let recorded = if let Some(route) = route {
+        let mut tx = Db::from(pool.clone()).begin().await?;
+        k8s_executions::activation_fence::lock_attempt_owner(&mut tx, sandbox_id, generation)
+            .await?
+            .ok_or("missing attempt owner")?;
+        k8s_executions::activation_fence::claim_attempt_initializing_route(
+            &mut tx, sandbox_id, generation, route, "started", 60,
+        )
+        .await?
+        .ok_or("route not initialized")?;
+        tx.commit().await?;
         k8s_executions::materialize::record_pod_metadata(
             pool,
             sandbox_id,
@@ -73,8 +84,9 @@ async fn execution_currency_is_answered_to_the_execution_node() -> TestResult {
     };
     let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, other_ip) = seed_sandbox_on_named_nodes(pool).await?;
-    insert_execution_on(pool, sandbox_id, 1, false, "worker-a").await?;
-    insert_execution_on(pool, sandbox_id, 2, true, "worker-a").await?;
+    let route = SandboxActivationAttemptId::new();
+    insert_execution_on(pool, sandbox_id, 1, None, "worker-a").await?;
+    insert_execution_on(pool, sandbox_id, 2, Some(route), "worker-a").await?;
     let currency = |generation, node_ip| {
         fixture.service.get_execution_currency(request_from_node(
             GetExecutionCurrencyRequest {
@@ -89,9 +101,19 @@ async fn execution_currency_is_answered_to_the_execution_node() -> TestResult {
         currency(1, source_ip).await?.into_inner().currency(),
         ExecutionCurrency::Retired
     );
+    let reply = currency(2, source_ip).await?.into_inner();
+    assert_eq!(reply.currency(), ExecutionCurrency::Current);
+    assert_eq!(reply.route_activation_id, Some(route.to_string()));
     assert_eq!(
-        currency(2, source_ip).await?.into_inner().currency(),
-        ExecutionCurrency::Current
+        reply.pod_uid,
+        Some(format!(
+            "space-sbx-{}-g2-uid",
+            sandbox_id.as_uuid().simple()
+        ))
+    );
+    assert_eq!(
+        currency(2, other_ip).await?.into_inner(),
+        Default::default()
     );
     assert_eq!(
         currency(3, source_ip).await?.into_inner().currency(),

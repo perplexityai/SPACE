@@ -11,6 +11,7 @@ use crate::service::create_support::RestoredSnapshotProvenance;
 use crate::service::recovery_cross_node::{
     RestoreSourceSelection, SuspendRestoreDecision, SuspendRestorePlacement, decide_suspend_restore,
 };
+use crate::service::restore_preparation;
 use crate::service::suspend_snapshot_publication::canonical_suspend_snapshot_dir;
 
 pub(super) const LOCAL_INSTANCE_DIR: &str = "instance";
@@ -50,7 +51,9 @@ pub(super) async fn prepare_suspend_restore_dir(
     storage_uri: Option<String>,
     execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
-) -> Result<crate::snapshot_restore::RestorePrepared, crate::snapshot_restore::RestoreError> {
+    claim: Option<&crate::db::route_activation_claims::OpenRouteActivationClaim>,
+) -> Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError> {
+    use crate::snapshot_restore::RestoreError;
     let retire_scope = |
         transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
     | -> Result<(), crate::snapshot_restore::RestoreError> {
@@ -167,8 +170,41 @@ pub(super) async fn prepare_suspend_restore_dir(
         }
     };
 
-    retire_scope(transfer_scope_id)?;
-    Ok(prepared)
+    let preparation = if let Some(claim) = claim
+        && prepared.codec == crate::snapshot_restore::RestoreCodec::BtrfsSendV1
+    {
+        let source = pplx_space_artifact_model::ExactStorageUri::parse(&prepared.storage_uri)
+            .map_err(|e| RestoreError::Other(e.to_string()))?;
+        let handoff = restore_preparation::Preparation::new(
+            sandbox_id
+                .parse()
+                .map_err(|_| RestoreError::Other("invalid restore sandbox".into()))?,
+            transfer_scope_id,
+            claim,
+            execution_fence.current(),
+            source,
+            prepared
+                .local_artifact_id
+                .ok_or_else(|| RestoreError::Other("missing restore artifact identity".into()))?,
+        );
+        service
+            .seal_preparation(
+                &handoff,
+                &service.cache_root().join(&sandbox_id),
+                crate::state::SandboxState::Suspended,
+            )
+            .await
+            .map_err(RestoreError::AdmissionRejected)?;
+        Some(handoff)
+    } else {
+        retire_scope(transfer_scope_id)?;
+        None
+    };
+    Ok(RestoredSnapshotProvenance {
+        preparation,
+        storage_uri: Some(prepared.storage_uri),
+        local_artifact_id: prepared.local_artifact_id.map(|id| id.to_string()),
+    })
 }
 
 pub(super) async fn stage_remote_suspend_restore_if_needed<F, Fut>(
@@ -182,10 +218,7 @@ pub(super) async fn stage_remote_suspend_restore_if_needed<F, Fut>(
 where
     F: FnOnce(String, Option<String>) -> Fut,
     Fut: std::future::Future<
-            Output = Result<
-                crate::snapshot_restore::RestorePrepared,
-                crate::snapshot_restore::RestoreError,
-            >,
+            Output = Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError>,
         >,
 {
     let local_snapshot_missing = !local_suspend_snapshot_materialized(cache_dir, sandbox_id);
@@ -230,9 +263,7 @@ where
         let prepared = stage(sandbox_id.to_string(), selected_uri.map(ToOwned::to_owned)).await;
         match prepared {
             Ok(prepared) => {
-                restored_snapshot.storage_uri = Some(prepared.storage_uri);
-                restored_snapshot.local_artifact_id =
-                    prepared.local_artifact_id.map(|id| id.to_string());
+                *restored_snapshot = prepared;
                 tracing::info!(
                     sandbox_id,
                     reason = %remote_stage_reason,

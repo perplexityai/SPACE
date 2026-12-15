@@ -64,6 +64,7 @@ struct CanonicalRestoreExchangeReceipt {
 /// Outcome of a successful [`prepare_restore_dir`] call.
 #[derive(Clone, Debug)]
 pub struct RestorePrepared {
+    pub(crate) codec: RestoreCodec,
     /// Directory where the artifacts were placed
     /// (`/space/cache/sandboxes/<id>/snapshot`).
     pub snapshot_dir: PathBuf,
@@ -870,19 +871,39 @@ fn publish_remote_restore_metadata_to(
             canonical_sandbox_dir.display()
         )));
     } else {
-        std::fs::rename(&stage.sandbox_dir, &canonical_sandbox_dir).map_err(|source| {
-            RestoreError::RenamePath {
-                from: stage.sandbox_dir.clone(),
-                to: canonical_sandbox_dir.clone(),
-                source,
-            }
-        })?;
+        publish_staged_root(&stage.sandbox_dir, &canonical_sandbox_dir)?;
     }
 
     stage.sandbox_dir = canonical_sandbox_dir;
     stage.snapshot_dir = stage.sandbox_dir.join("snapshot");
     stage.instance_dir = stage.sandbox_dir.join("instance");
     Ok(())
+}
+
+pub(crate) fn publish_staged_root(from: &Path, to: &Path) -> Result<(), RestoreError> {
+    #[cfg(target_os = "linux")]
+    let published = rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        from,
+        rustix::fs::CWD,
+        to,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map_err(std::io::Error::from);
+    #[cfg(not(target_os = "linux"))]
+    let published = {
+        if to.try_exists().unwrap_or(true) {
+            return Err(RestoreError::Other(
+                "restore destination already occupied".into(),
+            ));
+        }
+        std::fs::rename(from, to)
+    };
+    published.map_err(|source| RestoreError::RenamePath {
+        from: from.to_owned(),
+        to: to.to_owned(),
+        source,
+    })
 }
 
 pub(crate) async fn recover_published_remote_restore(
@@ -1389,6 +1410,7 @@ pub async fn prepare_restore_dir(
     )
     .await?;
     Ok(RestorePrepared {
+        codec: staged.codec,
         snapshot_dir: staged.snapshot_dir,
         storage_uri: staged.storage_uri,
         local_artifact_id: staged.meta.local_artifact_id,
@@ -1426,6 +1448,7 @@ pub async fn prepare_restore_dir_from_uri(
     )
     .await?;
     Ok(RestorePrepared {
+        codec: staged.codec,
         snapshot_dir: staged.snapshot_dir,
         storage_uri: staged.storage_uri,
         local_artifact_id: staged.meta.local_artifact_id,
@@ -3068,4 +3091,4 @@ fn template_pull_error(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

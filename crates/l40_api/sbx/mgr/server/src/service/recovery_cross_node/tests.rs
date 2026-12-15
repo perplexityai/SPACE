@@ -1853,6 +1853,182 @@ fn insert_interrupted_remote_restore(conn: &crate::db::Connection) -> (String, E
     (sandbox_id, source)
 }
 
+/// Model the point after all pulls and receive have returned, before
+/// sandbox-manager seals and publishes the private root.
+pub(in crate::service) fn reconstructed_checkpoint(
+    conn: &crate::db::Connection,
+    root: &std::path::Path,
+) -> (String, crate::service::restore_preparation::Preparation) {
+    use pplx_space_artifact_model::SnapshotArtifact;
+    use pplx_space_sandbox_model::{
+        ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId,
+    };
+    use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, TransferScopeId};
+
+    let sandbox_id = SandboxId::new();
+    let id = sandbox_id.to_string();
+    let uri = ExactStorageUri::parse(&format!(
+        "s3://snapshots/suspend/{id}/{}?region=us-east-1",
+        SnapshotId::new()
+    ))
+    .unwrap();
+    let config = crate::snapshot_upload::SnapshotUploadConfig::from_uri(uri.as_wire()).unwrap();
+    let (mut meta, _) = disk_artifact_meta();
+    meta.sandbox_id = id.clone();
+    meta.artifact_kind = Some(ArtifactKind::Full);
+    meta.artifact_origin = Some(ArtifactOrigin::Suspend);
+    meta.artifact_snapshot_name = None;
+    meta.rootfs_diff_format =
+        Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1.to_owned());
+    meta.source.content_hash = Some(format!("sha256:{}", "ab".repeat(32)));
+    super::insert_restoring_sandbox_row_from_snapshot(conn, &id, &meta, &uri, None).unwrap();
+    assert!(crate::db::record_remote_restore_artifact_staging(conn, &id).unwrap());
+    let row = crate::db::get_sandbox(conn, &id).unwrap().unwrap();
+    let route = pplx_space_sandbox_model::SpaceApiRouteIdentity {
+        sandbox_id: Some(sandbox_id),
+        route_generation: Some(RouteGeneration::new(3).unwrap()),
+        execution_generation: Some(ExecutionGeneration::new(3).unwrap()),
+        current_node_id: Some(crate::service::test_options::test_node_id()),
+        substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
+        activation_attempt_id: Some(SandboxActivationAttemptId::new()),
+        pod_uid: Some("restore-pod".parse().unwrap()),
+    };
+    let claim =
+        crate::db::route_activation_claims::OpenRouteActivationClaim::for_cluster_fenced_identity(
+            &route,
+            crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+        )
+        .unwrap();
+    let prepared = crate::service::restore_preparation::Preparation::new(
+        sandbox_id,
+        TransferScopeId::new(),
+        &claim,
+        row.node_execution_id.unwrap(),
+        uri,
+        meta.local_artifact_id.unwrap(),
+    );
+    assert!(
+        crate::db::insert_restore_transfer_scope(
+            conn,
+            &id,
+            prepared.scope.transfer_scope_id,
+            route.execution_generation,
+            route.activation_attempt_id,
+            &prepared.scope.staging_dir
+        )
+        .unwrap()
+    );
+    let snapshot = root.join("snapshot");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::create_dir_all(root.join("instance")).unwrap();
+    std::fs::write(root.join("instance/rootfs.ext4"), b"disk").unwrap();
+    for (name, kind, bytes) in [
+        (
+            "snapshot.json",
+            SnapshotArtifact::Metadata,
+            serde_json::to_vec(&meta).unwrap(),
+        ),
+        ("vmstate", SnapshotArtifact::VmState, b"state".to_vec()),
+        ("memory", SnapshotArtifact::Memory, b"memory".to_vec()),
+        (
+            "rootfs.btrfs-send",
+            SnapshotArtifact::RootfsBtrfsSend,
+            b"stream".to_vec(),
+        ),
+    ] {
+        let path = snapshot.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        crate::snapshot_restore::tests::write_test_replica_provenance(
+            &path, sandbox_id, &config, kind,
+        );
+    }
+    (id, prepared)
+}
+
+#[test]
+fn prepared_restore_survives_publication_crashes_but_not_a_writer_or_a_new_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("sandbox.sqlite");
+    crate::db::create_test_schema_on_disk(&path);
+    let open = || crate::db::Connection::open_at(&path).unwrap();
+    let staging = temp.path().join("staging");
+    let (id, prepared) = reconstructed_checkpoint(&open(), &staging);
+    let root = temp.path().join(&id);
+    assert!(
+        !prepared.matches(&staging),
+        "files without completion are partial"
+    );
+    prepared
+        .check_owner(&open(), SandboxState::Restoring)
+        .unwrap();
+    prepared.seal(&staging).unwrap();
+    std::fs::remove_file(staging.join("snapshot/rootfs.btrfs-send")).unwrap();
+    assert!(
+        prepared.matches(&staging),
+        "a discarded receive input is not a dependency"
+    );
+    crate::snapshot_restore::publish_staged_root(&staging, &root).unwrap();
+    assert!(prepared.matches(&root));
+    prepared.publish(&open(), &root).unwrap();
+    prepared
+        .check_owner(&open(), SandboxState::Suspended)
+        .unwrap();
+    let mut other = prepared.clone();
+    other.source = ExactStorageUri::parse(&format!(
+        "s3://snapshots/suspend/{id}/{}?region=us-east-1",
+        SnapshotId::new()
+    ))
+    .unwrap();
+    assert!(!other.matches(&root));
+    let mut successor = prepared.clone();
+    successor.scope.execution_generation =
+        Some(pplx_space_sandbox_model::ExecutionGeneration::new(4).unwrap());
+    assert!(successor.consume(&open()).is_err());
+    successor.scope.execution_generation = prepared.scope.execution_generation;
+    successor.scope.activation_attempt_id =
+        Some(pplx_space_sandbox_model::SandboxActivationAttemptId::new());
+    assert!(successor.consume(&open()).is_err());
+    let disk = root.join("instance/rootfs.ext4");
+    std::fs::write(disk, b"other").unwrap();
+    assert!(
+        !prepared.matches(&root),
+        "a concurrent writer invalidates completion"
+    );
+    crate::db::mark_cleanup_required(
+        &open(),
+        &id,
+        false,
+        crate::db::CleanupCompletion::DeleteRow,
+        "delete",
+    )
+    .unwrap();
+    assert!(prepared.consume(&open()).is_err());
+    assert_eq!(
+        crate::db::restore_transfer_scope(&open(), &id).unwrap(),
+        Some(prepared.scope)
+    );
+}
+
+#[test]
+fn prepared_restore_consumption_precedes_guest_writes_and_survives_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("sandbox.sqlite");
+    crate::db::create_test_schema_on_disk(&path);
+    let conn = crate::db::Connection::open_at(&path).unwrap();
+    let root = temp.path().join("prepared");
+    let (_, prepared) = reconstructed_checkpoint(&conn, &root);
+    prepared.seal(&root).unwrap();
+    prepared.publish(&conn, &root).unwrap();
+    prepared.consume(&conn).unwrap();
+    drop(conn);
+    let reopened = crate::db::Connection::open_at(&path).unwrap();
+    assert!(prepared.matches(&root));
+    assert!(
+        prepared.consume(&reopened).is_err(),
+        "even unchanged files cannot be launched twice"
+    );
+}
+
 fn transfer_scope(
     service: &SandboxManagerService,
     sandbox_id: &str,
@@ -1910,6 +2086,7 @@ async fn cross_node_restore_rejects_malformed_identity_and_source_before_any_wri
     let error = restore_error(
         service
             .run_cross_node_restore(CrossNodeRestoreRequest {
+                preparation_claim: None,
                 sandbox_id: "not-a-sandbox-id",
                 storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
                 execution_generation: None,
@@ -1935,6 +2112,7 @@ async fn cross_node_restore_rejects_malformed_identity_and_source_before_any_wri
     let error = restore_error(
         service
             .run_cross_node_restore(CrossNodeRestoreRequest {
+                preparation_claim: None,
                 sandbox_id: &valid_id,
                 storage_uri: Some("not a storage uri"),
                 execution_generation: None,
@@ -2075,6 +2253,7 @@ async fn cross_node_restore_declines_an_existing_row_that_is_not_an_interrupted_
 
         let outcome = service
             .run_cross_node_restore(CrossNodeRestoreRequest {
+                preparation_claim: None,
                 sandbox_id: &sandbox_id,
                 storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
                 execution_generation: Some(generation(7)),
@@ -2114,6 +2293,7 @@ async fn foreground_cross_node_restore_refuses_while_staging_is_held() {
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(3600),
         service.run_cross_node_restore(CrossNodeRestoreRequest {
+            preparation_claim: None,
             sandbox_id: &sandbox_id,
             storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
             execution_generation: Some(generation(7)),
@@ -2294,6 +2474,7 @@ async fn rowless_restore_keeps_a_superseded_scope_it_cannot_retire() {
     let error = restore_error(
         service
             .run_cross_node_restore(CrossNodeRestoreRequest {
+                preparation_claim: None,
                 sandbox_id: &sandbox_id,
                 storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
                 execution_generation: Some(generation(7)),

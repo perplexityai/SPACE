@@ -841,6 +841,31 @@ impl SandboxManagerService {
         // to see, or can't finish before this restore claims the row.
         self.refuse_retired_activation_retry(id, open_route_activation.as_ref())
             .await?;
+        let prepared = restored_snapshot.preparation.as_ref();
+        let staging_lock = self.auto_lifecycle.staging_lock(id);
+        let staging_guard = if let Some(handoff) = prepared {
+            if open_route_activation.as_ref() != Some(&handoff.claim) {
+                return Err(Status::aborted("restore activation changed before launch"));
+            }
+            // Cleanup takes these locks in the same order. Do not wait for
+            // a competing writer under the activation fence.
+            let guard = staging_lock
+                .try_lock()
+                .map_err(|_| Status::unavailable("restore writer is active"))?;
+            let proof = handoff.clone();
+            let root = cache_root.join(id);
+            if (self.sandbox_runtime_live)(id)
+                || !self
+                    .blocking_artifact_io(move |_| Ok(proof.matches(&root)))
+                    .await?
+            {
+                return Err(Status::aborted("prepared restore changed before launch"));
+            }
+            super::restore_preparation::require_current(id, &handoff.claim).await?;
+            Some(guard)
+        } else {
+            None
+        };
         // A node that refuses activations, sealed or with an unreadable seal,
         // refuses the restore here, before its claim, its network allocation
         // or its cleanup episode: the row stays as it was. The admission
@@ -850,6 +875,11 @@ impl SandboxManagerService {
 
         let cleanup_episode = {
             let db = self.db_conn()?;
+            if let Some(handoff) = prepared {
+                // Consume before Prepare or launch can touch the instance.
+                // Losing the process here costs a restage, never an unsafe hit.
+                handoff.consume(&db)?;
+            }
             crate::db::begin_activation_with_route_evidence(
                 &db,
                 id,
@@ -866,7 +896,8 @@ impl SandboxManagerService {
                     ),
                     open_claim: open_route_activation.as_ref(),
                     runtime_upgrade: None,
-                    expected_node_execution,
+                    expected_node_execution: expected_node_execution
+                        .or_else(|| prepared.map(|p| Some(p.node_execution))),
                 },
             )
             .map_err(|error| {
@@ -876,6 +907,7 @@ impl SandboxManagerService {
                 )
             })?
         };
+        drop(staging_guard);
         let Some(cleanup_episode) = cleanup_episode else {
             emit_sandbox_event(
                 id,
@@ -894,6 +926,10 @@ impl SandboxManagerService {
             )));
         };
         let cleanup_id = cleanup_episode.id;
+        let completion = super::activation_support::RestoreCompletion {
+            cleanup_id: Some(cleanup_id),
+            prepared_claim: prepared.map(|p| p.claim.clone()),
+        };
         let cleanup_completion = cleanup_episode.completion;
 
         let mut activation_cleanup = self.activation_cleanup_guard(
@@ -1204,6 +1240,10 @@ impl SandboxManagerService {
             space_api_route_identity_for_runtime_activation(space_api_route_identity.clone());
         let route_identity = normalized_route_identity.identity;
         let gateway_launch_config = net_gateway_launch_config(&self.feature_flags, id);
+        completion
+            .revalidate(id)
+            .await
+            .map_err(|e| activation_cleanup.failure(e))?;
         let (jailer_result, netgtw_result) = {
             let mut jailer_client = node_client.clone();
             let mut netgtw_client = node_client.clone();
@@ -1298,6 +1338,10 @@ impl SandboxManagerService {
         // Load the snapshot and start spaced-host concurrently. spaced-host only
         // binds its local socket at startup; guest bridge connections happen on
         // demand and are no longer part of the default blocking restore gate.
+        completion
+            .revalidate(id)
+            .await
+            .map_err(|e| activation_cleanup.failure(e))?;
         let (load_snapshot_result, spaced_host_result) = {
             let mut snapshot_client = node_client.clone();
             let mut spaced_host_client = node_client.clone();
@@ -1370,6 +1414,10 @@ impl SandboxManagerService {
         if target_state != SandboxState::Paused {
             let mut resume_err = None;
             for attempt in 0..3 {
+                completion
+                    .revalidate(id)
+                    .await
+                    .map_err(|e| activation_cleanup.failure(e))?;
                 match node_client
                     .resume_sandbox(ResumeSandboxRequest {
                         execution_fence: Some(execution_fence.into()),
@@ -1454,6 +1502,10 @@ impl SandboxManagerService {
         // snapshot restore contract is accepted).
         let log_path = format!("{RUN_DIR}/{id}/fc.log");
         let response_route_identity = space_api_route_identity_to_wire(&route_identity);
+        completion
+            .revalidate(id)
+            .await
+            .map_err(|e| activation_cleanup.failure(e))?;
         self.update_runtime_fields_for_activation(
             id.parse::<SandboxId>().map_err(|error| {
                 Status::invalid_argument(format!("invalid sandbox id: {error}"))
@@ -1527,7 +1579,7 @@ impl SandboxManagerService {
                 id,
                 &sandbox.process_env,
                 final_state,
-                Some(cleanup_id),
+                completion,
             )
             .await
             {
@@ -1545,7 +1597,7 @@ impl SandboxManagerService {
                 final_state,
                 sandbox.pool_template.is_none().then_some(snapshot_dir),
                 activation_cleanup,
-                cleanup_id,
+                completion,
             )?;
         }
         Ok(Response::new(StartResponse {

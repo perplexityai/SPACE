@@ -238,12 +238,26 @@ pub fn publish_restored_suspended_artifact(
     local_artifact_id: LocalArtifactId,
     local_path: &str,
 ) -> Result<()> {
+    publish_suspended_checkpoint(conn, id, local_artifact_id, local_path, None)
+}
+
+/// A prepared checkpoint keeps the transfer owner until activation. Its
+/// completion receipt is unusable without that exact row. Other publications
+/// retire the transfer as before.
+pub fn publish_suspended_checkpoint(
+    conn: &Connection,
+    id: &str,
+    local_artifact_id: LocalArtifactId,
+    local_path: &str,
+    prepared: Option<&RestoreTransferScopeRow>,
+) -> Result<()> {
     publish_restored_artifact_impl(
         conn,
         id,
         local_artifact_id,
         local_path,
         RestoredArtifactPublication {
+            prepared,
             state: "suspended",
             kind: ArtifactKind::Full,
             origin: ArtifactOrigin::Suspend,
@@ -284,6 +298,7 @@ pub fn publish_restored_stopped_artifact(
         local_artifact_id,
         local_path,
         RestoredArtifactPublication {
+            prepared: None,
             state: "stopped",
             kind: ArtifactKind::Disk,
             origin: ArtifactOrigin::Stop,
@@ -299,7 +314,8 @@ pub fn publish_restored_stopped_artifact(
 
 /// The lifecycle a restore finalize publishes, and what it does to the row
 /// besides pinning the artifact.
-struct RestoredArtifactPublication {
+struct RestoredArtifactPublication<'a> {
+    prepared: Option<&'a RestoreTransferScopeRow>,
     state: &'static str,
     kind: ArtifactKind,
     origin: ArtifactOrigin,
@@ -355,7 +371,7 @@ enum StaleArtifactDedupe {
 /// Both publications open an immediate transaction, delete the stale row the
 /// arm's `StaleArtifactDedupe` names (same origin, or same path or id), insert the new
 /// artifact, CAS the sandbox row out of `restoring` while it is still unpinned,
-/// and retire the transfer scope. Keeping one copy is what makes a change to
+/// and settle the transfer scope. Keeping one copy is what makes a change to
 /// the CAS or the dedupe land on both arms instead of only the one the author
 /// happened to be looking at.
 fn publish_restored_artifact_impl(
@@ -363,9 +379,16 @@ fn publish_restored_artifact_impl(
     id: &str,
     local_artifact_id: LocalArtifactId,
     local_path: &str,
-    publication: RestoredArtifactPublication,
+    publication: RestoredArtifactPublication<'_>,
 ) -> Result<()> {
     let tx = immediate_transaction(conn)?;
+    if let Some(scope) = publication.prepared
+        && (restore_transfer_scope(&tx, id)?.as_ref() != Some(scope)
+            || !get_sandbox(&tx, id)?.is_some_and(|row| row.is_retryable_interrupted_restore())
+            || has_cleanup_episode(&tx, id)?)
+    {
+        return Err(Error::no_rows());
+    }
     // Remove the predecessor that would collide on the path or the primary key
     // this is about to claim; see `StaleArtifactDedupe` for why the predicate
     // differs per arm. A row at the same path no longer owns bytes the restore
@@ -426,7 +449,9 @@ fn publish_restored_artifact_impl(
     if publication.clear_runtime {
         clear_runtime_fields(&tx, id)?;
     }
-    retire_restore_transfer_scope(&tx, id)?;
+    if publication.prepared.is_none() {
+        retire_restore_transfer_scope(&tx, id)?;
+    }
     tx.commit()?;
     Ok(())
 }

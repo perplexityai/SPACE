@@ -1702,6 +1702,21 @@ fn emit_guest_observed_specs(
     crate::metrics::sandbox::worker::guest_observed_specs(template, mem_total_bytes, vcpu_count);
 }
 
+#[derive(Default)]
+pub(super) struct RestoreCompletion {
+    pub(super) cleanup_id: Option<SandboxCleanupEpisodeId>,
+    pub(super) prepared_claim: Option<crate::db::route_activation_claims::OpenRouteActivationClaim>,
+}
+
+impl RestoreCompletion {
+    pub(super) async fn revalidate(&self, id: &str) -> Result<(), Status> {
+        if let Some(claim) = self.prepared_claim.as_ref() {
+            super::restore_preparation::require_current(id, claim).await?;
+        }
+        Ok(())
+    }
+}
+
 /// Check the restored guest against this host before publishing Started, with a
 /// 30s readiness budget followed by the existing 60s network budget. A paused
 /// restore cannot answer guest RPCs; its guest check runs on resident resume.
@@ -1710,7 +1725,7 @@ pub(super) async fn complete_restore_and_mark_final(
     sandbox_id: &str,
     process_env: &BTreeMap<String, String>,
     final_state: SandboxState,
-    cleanup_id: Option<SandboxCleanupEpisodeId>,
+    completion: RestoreCompletion,
 ) -> Result<(), Status> {
     // Boxed because the readiness wait and the response kept for its event
     // would otherwise sit in every restore path's future, past the stack of
@@ -1720,7 +1735,7 @@ pub(super) async fn complete_restore_and_mark_final(
         sandbox_id,
         process_env,
         final_state,
-        cleanup_id,
+        completion,
         wait_ready_via_spaced_host(
             sandbox_id,
             Duration::from_secs(u64::from(DEFAULT_BLOCKING_READY_TIMEOUT_SECS)),
@@ -1737,11 +1752,12 @@ async fn complete_restore_after_guest_ready(
     sandbox_id: &str,
     process_env: &BTreeMap<String, String>,
     final_state: SandboxState,
-    cleanup_id: Option<SandboxCleanupEpisodeId>,
+    completion: RestoreCompletion,
     wait_ready: impl std::future::Future<
         Output = Result<pplx_space_spaced_host_client::proto::WaitReadyResponse, Status>,
     >,
 ) -> Result<(), Status> {
+    let cleanup_id = completion.cleanup_id;
     tracing::info!(
         sandbox_id,
         final_state = final_state.as_str(),
@@ -1793,7 +1809,7 @@ async fn complete_restore_after_guest_ready(
         );
     }
 
-    mark_restore_after_network_ready(&db, sandbox_id, final_state, cleanup_id, async {
+    mark_restore_after_network_ready(&db, sandbox_id, final_state, completion, async {
         refresh_network_policy(&db, sandbox_id, None, "snapshot-restore")
             .await
             .map_err(network_policy_refresh_error_to_status)
@@ -1818,9 +1834,10 @@ async fn mark_restore_after_network_ready(
     db: &crate::db::SharedConnection,
     sandbox_id: &str,
     final_state: SandboxState,
-    cleanup_id: Option<SandboxCleanupEpisodeId>,
+    completion: RestoreCompletion,
     network_ready: impl std::future::Future<Output = Result<(), Status>>,
 ) -> Result<(), Status> {
+    let cleanup_id = completion.cleanup_id;
     if final_state == SandboxState::Started {
         let assigned = {
             let db = db
@@ -1845,6 +1862,7 @@ async fn mark_restore_after_network_ready(
         }
     }
 
+    completion.revalidate(sandbox_id).await?;
     {
         let db = db
             .lock()
@@ -1985,7 +2003,7 @@ pub(super) fn spawn_restore_state_transition(
     final_state: SandboxState,
     snapshot_dir: Option<String>,
     mut cleanup_guard: ActivationCleanupGuard,
-    cleanup_id: SandboxCleanupEpisodeId,
+    completion: RestoreCompletion,
 ) -> Result<(), Status> {
     let db = service.db.clone();
     let node_manager = service.node_manager.clone();
@@ -1996,7 +2014,7 @@ pub(super) fn spawn_restore_state_transition(
             &sandbox_id,
             &process_env,
             final_state,
-            Some(cleanup_id),
+            completion,
         )
         .await
         {

@@ -43,7 +43,8 @@ def deferred_btrfs_send_capture_restores_cross_node(test: smoke.KindEcw) -> None
 
     with test.phase("write state and record the source node before suspend"):
         written = test.run_command_when_ready(
-            f"printf %s {shlex.quote(marker)} > {shlex.quote(PATH)}"
+            f"printf %s {shlex.quote(marker)} > {shlex.quote(PATH)} && "
+            f"printf %s {shlex.quote(marker)} > /dev/shm/restore-marker"
         )
         test.verify(
             written.exit_code == 0,
@@ -59,7 +60,7 @@ def deferred_btrfs_send_capture_restores_cross_node(test: smoke.KindEcw) -> None
         codec.expect_retained_source_without_send_file(source.node_name)
 
     with test.phase("the durable snapshot was sealed as btrfs-send-v1"):
-        codec.expect_suspend_codec()
+        snapshot = codec.expect_suspend_codec()
 
     with test.phase("wait until the durable snapshot is what a restore would select"):
         restore.wait_until_restore_portable()
@@ -72,12 +73,12 @@ def deferred_btrfs_send_capture_restores_cross_node(test: smoke.KindEcw) -> None
 
     with restore.cordoned(source.node_name):
         with test.phase("restore while the source worker is unschedulable"):
-            test.reconnect_by_id()
+            codec.reconnect_cross_node(source.node_name, snapshot)
 
         with test.phase("the restore pulled its snapshot from object storage"):
             landed = restore.current_placement()
             restore.expect_restored_from_object_storage(source=source, landed=landed)
 
     with test.phase("state survives the cross-node restore of a deferred capture"):
-        observed = test.run_command_when_ready(f"cat {shlex.quote(PATH)}")
-        test.expect_command(observed, stdout=marker)
+        observed = test.run_command_when_ready(f"cat {shlex.quote(PATH)} /dev/shm/restore-marker")
+        test.expect_command(observed, stdout=marker + marker)
