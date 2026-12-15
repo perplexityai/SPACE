@@ -423,8 +423,9 @@ pub(super) fn plan_node_drain(
         entry.drain_phase.as_deref(),
         entry.drain_mode.as_deref(),
     );
-    let target_engine = forced_engine.unwrap_or_else(|| {
-        if hold.is_some() || existing.is_some_and(NodeDrain::is_v2) {
+    let effective_required_engine = forced_engine.or_else(|| hold.map(|_| NodeDrainEngine::V2));
+    let target_engine = effective_required_engine.unwrap_or_else(|| {
+        if existing.is_some_and(NodeDrain::is_v2) {
             NodeDrainEngine::V2
         } else {
             NodeDrainEngine::V1
@@ -450,7 +451,7 @@ pub(super) fn plan_node_drain(
         Some(d) if d.phase() == Some(NodeDrainPhase::Drained) => {
             return complete_or_repair_cordon(
                 entry,
-                forced_engine,
+                effective_required_engine,
                 gentle,
                 no_replace_after_terminate,
                 EvacuateNodeOutcome::AlreadyDrained,
@@ -459,7 +460,7 @@ pub(super) fn plan_node_drain(
         Some(d) if d.phase() == Some(NodeDrainPhase::Terminating) => {
             return complete_or_repair_cordon(
                 entry,
-                forced_engine,
+                effective_required_engine,
                 gentle,
                 no_replace_after_terminate,
                 EvacuateNodeOutcome::AlreadyTerminating,

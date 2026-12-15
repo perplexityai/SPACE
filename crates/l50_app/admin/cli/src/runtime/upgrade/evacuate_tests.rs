@@ -724,14 +724,21 @@ async fn evacuate_multiwave_barriers_recheck_and_post_wave_policy() {
             );
         }
 
-        // Explicit `--engine v2` rejects an already-drained v1 worker in dry-run and live runs.
+        // Explicit `--engine v2` or `--hold` (implies v2) rejects an already-drained v1 worker.
         {
             let mut g = mock.lock().await;
             (g.set_a_applied_gen_on_nodes_call, g.nodes[0].applied_generation, g.nodes[0].drain_phase, g.nodes[0].drain_engine, g.nodes[0].cordoned) =
                 (None, 6, Some("drained"), None, Some(true));
         }
-        let (eng_term, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --engine v2 --environment {E0} --dry-run --json")).await;
-        assert_eq!(eng_term["nodes"][0]["outcome"], "ineligible", "eng_term={eng_term}");
+        for flag in ["--engine v2", "--hold 30s"] {
+            let (eng_term, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} {flag} --environment {E0} --dry-run --json")).await;
+            assert_eq!(eng_term["nodes"][0]["outcome"], "ineligible", "flag={flag} eng_term={eng_term}");
+        }
+        let node_id = uuid::Uuid::parse_str(WORKER_A).unwrap();
+        let term_v2 = json!({"id": WORKER_A, "role": "worker", "managed_by": "k8s", "created_at": OBS_AT, "drain_phase": "drained", "drain_engine": "v2", "terminate_decrement_capacity": false}).to_string();
+        let (_, err_msg) = super::evacuate::parse_post_drain_phase(&term_v2, node_id, pplx_space_node_drain::NodeDrainEngine::V1, pplx_space_node_model::NodeDrainMode::Forced, false).unwrap_err();
+        assert!(err_msg.contains("returned drain engine `v2` instead of `v1`"), "err={err_msg}");
+        assert_eq!(super::evacuate::parse_post_drain_phase(&term_v2, node_id, pplx_space_node_drain::NodeDrainEngine::V2, pplx_space_node_model::NodeDrainMode::Gentle, false).unwrap(), pplx_space_node_model::NodeDrainPhase::Drained);
 
         // Wave barrier stops before wave 2 when wave 1's repaired cordon stays unobserved (`cordoned=false`).
         {

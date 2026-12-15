@@ -1005,7 +1005,7 @@ fn parse_committed_503_drain_phase(body: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn parse_post_drain_phase(
+pub(super) fn parse_post_drain_phase(
     body: &str,
     node_id: Uuid,
     expected_engine: NodeDrainEngine,
@@ -1021,24 +1021,30 @@ fn parse_post_drain_phase(
             ),
         ));
     }
-    if phase == NodeDrainPhase::Draining {
-        let actual_engine = plan::require_active_engine(
-            resp.drain_engine.as_deref(),
-            resp.drain_phase.as_deref(),
-            resp.drain_mode.map(|m| m.as_str()),
-            "`:drain`",
-        )
-        .map_err(|msg| (Some(phase.as_str().to_string()), msg))?;
+    let actual_engine = plan::require_active_engine(
+        resp.drain_engine.as_deref(),
+        resp.drain_phase.as_deref(),
+        resp.drain_mode.map(|m| m.as_str()),
+        "`:drain`",
+    )
+    .map_err(|msg| (Some(phase.as_str().to_string()), msg))?;
+    if actual_engine != expected_engine {
+        return Err((
+            Some(phase.as_str().to_string()),
+            format!(
+                "`:drain` returned drain engine `{}` instead of `{}`; inspect `space-admin-cli get-node {node_id}`",
+                drain_engine_label(Some(actual_engine)),
+                drain_engine_label(Some(expected_engine)),
+            ),
+        ));
+    }
+    if phase == NodeDrainPhase::Draining && expected_engine == NodeDrainEngine::V1 {
         let actual_mode = resp.drain_mode.unwrap_or_default();
-        if actual_engine != expected_engine
-            || (expected_engine == NodeDrainEngine::V1 && actual_mode != expected_mode)
-        {
+        if actual_mode != expected_mode {
             return Err((
                 Some(phase.as_str().to_string()),
                 format!(
-                    "`:drain` returned unconfirmed in-flight state (engine={}, mode={actual_mode}; expected engine={}, mode={expected_mode}); inspect `space-admin-cli get-node {node_id}`",
-                    drain_engine_label(Some(actual_engine)),
-                    drain_engine_label(Some(expected_engine)),
+                    "`:drain` returned unconfirmed in-flight state (engine=v1, mode={actual_mode}; expected engine=v1, mode={expected_mode}); inspect `space-admin-cli get-node {node_id}`",
                 ),
             ));
         }
