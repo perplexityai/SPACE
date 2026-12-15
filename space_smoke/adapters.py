@@ -1164,6 +1164,7 @@ CONTAINERD_BUILDS_NAMESPACE = "space-builds"
 CORDONED_NODE_ANNOTATION = "space.pplx.net/smoke-cordoned-node"
 CAPTURE_CLEANUP_ANNOTATION = "space.pplx.net/smoke-capture-cleanup"
 CAPTURE_RETENTION_KEY = "SPACE_DRAIN_RETAIN_PAUSED_CAPTURE"
+RECLAIM_RETIRED_KEY = "SPACE_DRAIN_RECLAIM_RETIRED_EXECUTIONS"
 # The public-API mutation Lease records what the rate-limiter scenario is about
 # to change before it changes it: the limiter env the public API Deployment
 # held (JSON, null for unset) and the Redis replica count it scales down from.
@@ -5553,7 +5554,11 @@ class KindHarness:
         uuid_text = str(uuid.UUID(sandbox_id.removeprefix("sbx_")))
         result = self._docker_exec(node_name, "pgrep", "-f", f"^/firecracker --id {uuid_text}( |$)")
         pids = result.stdout.split()
-        return int(pids[0]) if len(pids) == 1 else None
+        if result.returncode == 1 and not pids:
+            return None
+        if result.returncode or len(pids) != 1:
+            raise RuntimeError(f"ambiguous Firecracker probe for {uuid_text}: {result.detail()}")
+        return int(pids[0])
 
     def firewall_rules_recorded_generation(self, node_name: str) -> int | None:
         """The generation node-manager's saved firewall assignment record holds, None without one."""
@@ -8736,7 +8741,7 @@ class KindHarness:
         _require_ok(result, "delete the pod-count quota")
 
     def paused_capture_retention(
-        self, cancel_and_confirm: Callable[[], None]
+        self, cancel_and_confirm: Callable[[], None], *, retire: bool = False
     ) -> PausedCaptureRetention:
         """Capture the Lease and standing value before arming the run's cleanup."""
         self._require_isolated_kind("paused capture retention")
@@ -8746,10 +8751,14 @@ class KindHarness:
         if ownership is None:
             raise SmokeConfigurationError("paused capture retention needs the worker-cordon Lease")
         daemonset = f"space-{NODE_SANDBOX_MANAGER}"
-        key = CAPTURE_RETENTION_KEY
+        key = RECLAIM_RETIRED_KEY if retire else CAPTURE_RETENTION_KEY
         standing = self._daemonset_env_literal(daemonset, NODE_SANDBOX_MANAGER, key)
+        if retire and (standing is not None or self._daemonset_env_literal(
+            daemonset, NODE_SANDBOX_MANAGER, CAPTURE_RETENTION_KEY
+        ) is not None):
+            raise SmokeConfigurationError("the legacy capture must start with both worker flags unset")
         restore_setting = f"restore {key} to {standing!r} on {daemonset}"
-        cleanup = _PausedCaptureCleanup(ownership, restore_setting, standing, secrets.token_hex(16))
+        cleanup = _PausedCaptureCleanup(ownership, restore_setting, standing, secrets.token_hex(16), key)
         write_dispatched = False
         enabled = False
         successor: tuple[str, str] | None = None
@@ -8785,7 +8794,8 @@ class KindHarness:
             # No worker write, including a compensating one, on a lost arm reply.
             self._renew_lease(ownership, "recording pending capture cleanup", cleanup.arm)
             self._paused_capture_cleanup = cleanup
-            apply("true")
+            if not retire:
+                apply("true")
             enabled = True
 
         def require_ready() -> None:
@@ -8798,6 +8808,8 @@ class KindHarness:
             nonlocal needs_unseal
             require_ready()
             self._renew_lease(ownership, "starting the recovery drain")
+            if retire:
+                apply("true")
             needs_unseal = True
             cleanup.remaining = f"confirm undrain and unseal; then {restore_setting}"
 
@@ -8805,6 +8817,12 @@ class KindHarness:
             nonlocal successor, needs_unseal, insert_confirmed
             require_ready()
             sandbox = _sql_uuid(sandbox_id)
+            if retire:
+                self._renew_lease(ownership, "retiring the paused generation")
+                self._retire_paused_execution(sandbox)
+                needs_unseal = True
+                cleanup.remaining = f"confirm undrain and unseal; then {restore_setting}"
+                return
             pod = f"smoke-inactive-{secrets.token_hex(12)}"
             self._renew_lease(ownership, "seeding an inactive successor")
             # Even if the INSERT reply is lost, remove only this run's row.
@@ -8895,6 +8913,54 @@ class KindHarness:
             self._paused_capture_cleanup = None
 
         return PausedCaptureRetention(enable, arm_refusal, arm_recovery, clear_fault, restore)
+
+    def _retire_paused_execution(self, sandbox_id: str) -> None:
+        """Inject a rollback receipt's effects, not a new execution or a local capture.
+
+        No public operation delivers a delayed rollback while preserving a
+        paused VM. Model claim_attempt_with_published_route, then the
+        Created branch of retire_rolled_back_execution and
+        converge_activation_rollback under their sandbox/execution locks.
+        """
+        sandbox = _sql_uuid(sandbox_id)
+        self._psql(
+            f"""DO $$
+                DECLARE attempt uuid := space_uuid_v7(); worker uuid;
+                BEGIN
+                  SELECT active_node_id INTO STRICT worker FROM sandboxes
+                   WHERE id = '{sandbox}' AND lifecycle = 'paused' AND active_node_id IS NOT NULL
+                     AND NOT EXISTS (SELECT 1 FROM snapshots WHERE sandbox_id = '{sandbox}')
+                   FOR UPDATE;
+                  UPDATE sandbox_k8s_executions e SET activation_attempt_id = attempt,
+                         activation_attempt_target_state = 'started',
+                         activation_attempt_expires_at = now() + interval '1 minute', updated_at = now()
+                   WHERE e.sandbox_id = '{sandbox}' AND generation = 1 AND active
+                     AND pod_uid IS NOT NULL AND route_activation_id IS NOT NULL
+                     AND activation_attempt_id IS NULL AND runtime_upgrade_operation_id IS NULL
+                     AND EXISTS (SELECT 1 FROM node_k8s n WHERE n.node_id = worker
+                                 AND n.k8s_node_name = e.k8s_node_name)
+                     AND NOT EXISTS (SELECT 1 FROM sandbox_k8s_executions x
+                                     WHERE x.sandbox_id = '{sandbox}' AND x.generation <> 1);
+                  IF NOT FOUND THEN RAISE EXCEPTION 'no exclusive resident route'; END IF;
+                  UPDATE sandbox_k8s_executions SET active = false, state = 'replaced', pod_ip = NULL,
+                         terminated_at = coalesce(terminated_at, now()), updated_at = now()
+                   WHERE sandbox_id = '{sandbox}' AND generation = 1 AND active
+                     AND activation_attempt_id = attempt AND route_activation_id <> attempt;
+                  IF NOT FOUND THEN RAISE EXCEPTION 'execution changed'; END IF;
+                  UPDATE sandboxes SET lifecycle = 'created', placement = 'unplaced',
+                         target_node_id = coalesce(target_node_id, active_node_id), active_node_id = NULL,
+                         command_ready_pending = false, lifecycle_changed_at = now()
+                   WHERE id = '{sandbox}' AND active_node_id = worker AND lifecycle = 'paused';
+                  IF NOT FOUND THEN RAISE EXCEPTION 'placement changed'; END IF;
+                END $$;""",
+            action="model activation rollback with a surviving paused runtime",
+        )
+
+    def retired_capture_backups(self, sandbox_id: str) -> list[str]:
+        return self._psql(
+            f"SELECT id FROM snapshots WHERE sandbox_id = '{_sql_uuid(sandbox_id)}' ORDER BY id;",
+            action="check every backup attempt including unacknowledged registration",
+        ).splitlines()
 
     def published_suspend(self, node_name: str, sandbox_id: str) -> PublishedSuspend:
         path = f"{SANDBOX_CACHE_ROOT}/{_sql_uuid(sandbox_id)}/snapshot/snapshot.json"
@@ -13674,6 +13740,7 @@ class _PausedCaptureCleanup:
     remaining: str
     standing: str | None
     run: str
+    key: str = CAPTURE_RETENTION_KEY
 
     @property
     def token(self) -> str:
@@ -13689,7 +13756,7 @@ class _PausedCaptureCleanup:
                 "holder": self.owner.holder,
                 "daemonset": f"space-{NODE_SANDBOX_MANAGER}",
                 "container": NODE_SANDBOX_MANAGER,
-                "key": CAPTURE_RETENTION_KEY,
+                "key": self.key,
                 "standing": self.standing,
             }
         )

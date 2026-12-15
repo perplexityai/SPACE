@@ -1350,6 +1350,8 @@ class DrainV2Assertions:
     @contextmanager
     def paused_capture_retention(
         self,
+        *,
+        retire: bool = False,
     ) -> Generator[
         tuple[Callable[[str], AbstractContextManager[None]], Callable[[], AbstractContextManager[None]]],
         None, None,
@@ -1372,7 +1374,10 @@ class DrainV2Assertions:
                 cancel_pending = False
             self.expect_uncordoned_unsealed()
 
-        retention = self._control.paused_capture_retention(cancel_and_confirm)
+        retention = (
+            self._control.paused_capture_retention(cancel_and_confirm, retire=True)
+            if retire else self._control.paused_capture_retention(cancel_and_confirm)
+        )
         cleanup = self._scope.defer(
             f"cancel the capture drain on {self.node_name}, remove its successor and restore workers",
             retention.restore,
@@ -1411,6 +1416,27 @@ class DrainV2Assertions:
 
     def published_suspend(self, sandbox_id: str) -> PublishedSuspend:
         return self._control.published_suspend(self.node_name, self.bare_id(sandbox_id))
+
+    def expect_retired_runtime(self, sandbox_id: str, *, released: bool) -> None:
+        """The refused capture and its Firecracker microVM are both present, then both gone."""
+        bare = self.bare_id(sandbox_id)
+        end = time.monotonic() + 90
+        while True:
+            local = self.node_state(bare)
+            pid = self._control.firecracker_pid(self.node_name, bare)
+            cached = self._control.sandbox_cache_dir_present(self.node_name, bare)
+            entries = self._control.sandbox_canonical_snapshot_entries(self.node_name, bare)
+            if released:
+                if local is None and pid is None and not cached:
+                    break
+            elif local == "paused" and pid and "snapshot.json" in entries:
+                self._fixture.verify("capture.json" not in entries, "expected the legacy, unmarked capture")
+                break
+            self._fixture.verify(time.monotonic() < end, "retired execution did not converge",
+                                 local=local, pid=pid, cached=cached, entries=entries, report=self.report())
+            self._fixture.wait(2)
+        self._fixture.record(f"retired_runtime_released_{released}", {"pid": pid, "local": local, "cache": cached, "files": entries})
+        self._fixture.verify(not self._control.retired_capture_backups(bare), "retired capture registered")
 
     def pause_all(self, sandboxes: Iterable[DurableLifecycleSandbox]) -> None:
         """Pause each sandbox, a few at a time."""
