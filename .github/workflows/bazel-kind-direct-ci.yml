@@ -224,6 +224,22 @@ jobs:
               cp -a "$f" bazel-kind-diagnostics/ || true
             fi
           done
+          # Probe only (not for merge): read-only cluster state for bring-up timing.
+          if command -v kubectl >/dev/null 2>&1; then
+            mkdir -p bazel-kind-diagnostics/probe
+            k="kubectl --context kind-space-local"
+            $k get events -A -o json >bazel-kind-diagnostics/probe/events.json 2>&1 || true
+            $k get pods -A -o json >bazel-kind-diagnostics/probe/pods.json 2>&1 || true
+            $k get pvc,pv -A -o json >bazel-kind-diagnostics/probe/pvc.json 2>&1 || true
+            $k get jobs -A -o json >bazel-kind-diagnostics/probe/jobs.json 2>&1 || true
+            $k get nodes -o json >bazel-kind-diagnostics/probe/nodes.json 2>&1 || true
+            $k get storageclass -o yaml >bazel-kind-diagnostics/probe/storageclass.yaml 2>&1 || true
+            $k -n local-path-storage get configmap local-path-config -o yaml >bazel-kind-diagnostics/probe/local-path-config.yaml 2>&1 || true
+            $k -n local-path-storage logs deploy/local-path-provisioner --timestamps >bazel-kind-diagnostics/probe/local-path-provisioner.log 2>&1 || true
+            $k -n space logs job/space-db-migrate --all-containers --timestamps >bazel-kind-diagnostics/probe/db-migrate.log 2>&1 || true
+            $k -n space logs statefulset/space-postgres --timestamps >bazel-kind-diagnostics/probe/postgres.log 2>&1 || true
+            timeout 10s tilt get uiresources --port 10350 -o json >bazel-kind-diagnostics/probe/uiresources.json 2>&1 || true
+          fi
           if [[ "${{ job.status }}" == "failure" ]]; then
             for f in bazel-kind-diagnostics/precreate-cluster.log bazel-kind-diagnostics/seed-builder.log bazel-kind-diagnostics/plugin-provision-*.log bazel-kind-diagnostics/tilt-*.log; do
               if [[ -f "$f" ]]; then
