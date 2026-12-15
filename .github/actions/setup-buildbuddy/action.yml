@@ -30,13 +30,13 @@ runs:
     # saved BEFORE any bazel command runs so large archive downloads never
     # enter the saved cache.
     - id: bcr-cache-restore-save
-      if: ${{ inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' }}
+      if: ${{ inputs.save-repo-cache == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/bazel/measure-94rc1-kind-warm' && inputs.repo-cache-prefix == 'bazel-repo-contents-kind-v1')) && github.repository == 'perplexityai/SPACE' }}
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/bazel-bcr-cache
         key: bazel-bcr-cache-v1-${{ hashFiles('MODULE.bazel.lock') }}
     - id: bcr-cache-populate
-      if: ${{ steps.bcr-cache-restore-save.outputs.cache-hit != 'true' && inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' }}
+      if: ${{ steps.bcr-cache-restore-save.outputs.cache-hit != 'true' && inputs.save-repo-cache == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/bazel/measure-94rc1-kind-warm' && inputs.repo-cache-prefix == 'bazel-repo-contents-kind-v1')) && github.repository == 'perplexityai/SPACE' }}
       continue-on-error: true
       shell: bash
       run: |
@@ -44,13 +44,13 @@ runs:
         timeout 30 python3 "${{ github.action_path }}/populate_bcr_cache.py" \
           "${{ github.workspace }}/MODULE.bazel.lock" \
           "${{ runner.temp }}/bazel-bcr-cache"
-    - if: ${{ steps.bcr-cache-restore-save.outputs.cache-hit != 'true' && steps.bcr-cache-populate.outcome == 'success' && inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' }}
+    - if: ${{ steps.bcr-cache-restore-save.outputs.cache-hit != 'true' && steps.bcr-cache-populate.outcome == 'success' && inputs.save-repo-cache == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/bazel/measure-94rc1-kind-warm' && inputs.repo-cache-prefix == 'bazel-repo-contents-kind-v1')) && github.repository == 'perplexityai/SPACE' }}
       continue-on-error: true
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/bazel-bcr-cache
         key: bazel-bcr-cache-v1-${{ hashFiles('MODULE.bazel.lock') }}
-    - if: ${{ !(inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE') }}
+    - if: ${{ !(inputs.save-repo-cache == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/bazel/measure-94rc1-kind-warm' && inputs.repo-cache-prefix == 'bazel-repo-contents-kind-v1')) && github.repository == 'perplexityai/SPACE') }}
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/bazel-bcr-cache
@@ -61,12 +61,12 @@ runs:
     # (5m idle delay, 14d max age) never triggers on ephemeral CI runners, so
     # restoring an older lockfile's cache before saving causes unbounded
     # multi-GB growth across lockfile bumps.
-    - if: ${{ inputs.repo-cache == 'true' && inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' }}
+    - if: ${{ inputs.repo-cache == 'true' && inputs.save-repo-cache == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/bazel/measure-94rc1-kind-warm' && inputs.repo-cache-prefix == 'bazel-repo-contents-kind-v1')) && github.repository == 'perplexityai/SPACE' }}
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ runner.temp }}/bazel-repo-contents-cache
         key: ${{ inputs.repo-cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
-    - if: ${{ inputs.repo-cache == 'true' && !(inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE') }}
+    - if: ${{ inputs.repo-cache == 'true' && !(inputs.save-repo-cache == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/bazel/measure-94rc1-kind-warm' && inputs.repo-cache-prefix == 'bazel-repo-contents-kind-v1')) && github.repository == 'perplexityai/SPACE') }}
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/bazel-repo-contents-cache

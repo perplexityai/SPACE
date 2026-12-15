@@ -34,15 +34,15 @@ jobs:
     name: Warm BuildBuddy cache (Kind smoke, Bazel systemtest shadow)
     if: >-
       github.repository == 'perplexityai/SPACE' &&
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/main'
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/bazel/measure-94rc1-kind-warm'))
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 45
     # Shadow lane: non-blocking cache warmup so the 14 Kind smoke shards read
     # pre-built RBE artifacts without receiving `BB_RW_KEY` during host bootstrap.
     # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
     continue-on-error: true
-    environment: ci
+    environment: ${{ github.event_name == 'push' && 'ci' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,7 +57,7 @@ jobs:
       - name: Warm BuildBuddy cache for Kind smoke targets
         shell: bash
         env:
-          BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+          BB_RW_KEY: ${{ github.event_name == 'push' && secrets.BB_RW_KEY || '' }}
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles
