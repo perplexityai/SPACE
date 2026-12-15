@@ -396,6 +396,7 @@ struct ApiserverState {
     pod_name: Mutex<Option<String>>,
     readiness_failed: AtomicBool,
     contended_acquires: std::sync::atomic::AtomicUsize,
+    delete_during_table_lock: std::sync::atomic::AtomicUsize,
     /// Held from the pod create to the cleanup ownership check in the contention case.
     table_lock: tokio::sync::Mutex<Option<Transaction<'static, Postgres>>>,
 }
@@ -625,6 +626,11 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                     KubeReply::Hang
                 }
                 Method::DELETE if Some(&request.path) == at_pod.as_ref() => {
+                    if state.table_lock.lock().await.is_some() {
+                        state
+                            .delete_during_table_lock
+                            .fetch_add(1, Ordering::SeqCst);
+                    }
                     state.readiness_failed.store(true, Ordering::SeqCst);
                     state.release_table_lock().await;
                     match cleanup_delete {
@@ -864,6 +870,11 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
             assert!(
                 error.matches(&outcome),
                 "expected {error:?}, got {outcome:?}"
+            );
+            assert_eq!(
+                state.delete_during_table_lock.load(Ordering::SeqCst),
+                0,
+                "no DELETE may arrive while the table lock is held"
             );
             assert_eq!(
                 deletes.len(),

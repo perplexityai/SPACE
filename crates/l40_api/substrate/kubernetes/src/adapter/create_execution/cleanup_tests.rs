@@ -256,6 +256,8 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                             std::future::pending::<KubeReply>().await
                         } else if is_409_same || is_409_replaced {
                             kube_status(StatusCode::CONFLICT, "Conflict")
+                        } else if is_sandbox_row_lock {
+                            kube_status(StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
                         } else if is_throttled_delete && attempt == 0 {
                             kube_status(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests")
                         } else {
@@ -632,11 +634,25 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                     matches!(err, SubstrateError::Failed { .. })
                         && ControllerError::from(err).status() == StatusCode::INTERNAL_SERVER_ERROR
                 );
+                let (gen_id, orig_att): (i64, Option<Uuid>) = sqlx::query_as(sql!(
+                    "SELECT generation, activation_attempt_id FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+                ))
+                .bind(sandbox_id.as_uuid())
+                .fetch_one(&db.pool)
+                .await?;
+                let orig_att = orig_att.expect("active execution keeps original attempt id");
                 substrate.task_tracker.close();
                 tokio::time::timeout(Duration::from_secs(10), substrate.task_tracker.wait())
                     .await
                     .expect("cancel guard retry completes after sandbox lock release");
                 assert_eq!(h.dels.load(Ordering::SeqCst), 1);
+                assert!(
+                    substrate
+                        .store
+                        .active_execution_status(sandbox_id)
+                        .await?
+                        .is_some()
+                );
                 let node_id = pplx_space_accounts::NodeId::new();
                 sqlx::query(sql!(
                     "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
@@ -645,29 +661,31 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                 .bind(node_id.as_uuid())
                 .execute(&db.pool)
                 .await?;
-                let active_att: Option<(i64, Option<Uuid>)> = sqlx::query_as(sql!(
-                    "SELECT generation, activation_attempt_id FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+                sqlx::query(sql!(
+                    "UPDATE sandbox_k8s_executions
+                        SET state = 'running',
+                            pod_ip = '10.0.0.42'::INET,
+                            route_activation_id = COALESCE(route_activation_id, gen_random_uuid())
+                      WHERE sandbox_id = $1 AND active"
                 ))
                 .bind(sandbox_id.as_uuid())
-                .fetch_optional(&db.pool)
+                .execute(&db.pool)
                 .await?;
-                if let Some((gen_id, Some(att_id))) = active_att {
-                    let rows = serde_json::json!([{
-                        "sandbox_id": sandbox_id.as_uuid(),
-                        "published_lifecycle": "started",
-                        "transition_receipt_kind": "activation_completed",
-                        "transition_receipt_execution_generation": gen_id,
-                        "transition_receipt_activation_attempt_id": att_id,
-                        "transition_receipt_target_state": "started"
-                    }]);
-                    assert!(
-                        pplx_space_sandbox_store::ingest::release_completed_activations(
-                            &db.pool, node_id, rows,
-                        )
-                        .await?
-                        .is_empty()
-                    );
-                }
+                let rows = serde_json::json!([{
+                    "sandbox_id": sandbox_id.as_uuid(),
+                    "published_lifecycle": "started",
+                    "transition_receipt_kind": "activation_completed",
+                    "transition_receipt_execution_generation": gen_id,
+                    "transition_receipt_activation_attempt_id": orig_att,
+                    "transition_receipt_target_state": "started"
+                }]);
+                assert!(
+                    pplx_space_sandbox_store::ingest::release_completed_activations(
+                        &db.pool, node_id, rows,
+                    )
+                    .await?
+                    .is_empty()
+                );
                 let lc: String =
                     sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
                         .bind(sandbox_id.as_uuid())

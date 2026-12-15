@@ -1300,8 +1300,8 @@ impl Drop for CancelGuard {
                 let now = tokio::time::Instant::now();
                 let del_dl = match lease_dl {
                     Some(dl) if now >= dl => None,
-                    Some(dl) => Some(dl.min(now + CANCEL_DELETE_TIMEOUT)),
-                    None => Some(now + CANCEL_DELETE_TIMEOUT),
+                    Some(dl) => Some(dl.min(overall_dl)),
+                    None => Some(overall_dl),
                 };
                 let delete_confirmed = match del_dl {
                     None => { tracing::warn!(%sandbox_id, %pod_name, "cancel cleanup: lease expired before DELETE"); false }
