@@ -12,11 +12,14 @@ from pathlib import Path
 
 import build_seed_rootfs
 import extract_spaced_version
+import usrmerge_lib
 import write_seed_manifest
 
 
 class BuildSeedRootfsTest(unittest.TestCase):
     def test_rewrite_usrmerge_path(self) -> None:
+        self.assertIs(build_seed_rootfs.rewrite_usrmerge_path, usrmerge_lib.rewrite_usrmerge_path)
+        self.assertIs(build_seed_rootfs.is_pruned_path, usrmerge_lib.is_pruned_path)
         self.assertEqual(build_seed_rootfs.rewrite_usrmerge_path("./bin/ip"), "./usr/bin/ip")
         self.assertEqual(build_seed_rootfs.rewrite_usrmerge_path("./sbin/tc"), "./usr/sbin/tc")
         self.assertEqual(
@@ -28,6 +31,24 @@ class BuildSeedRootfsTest(unittest.TestCase):
             "./usr/lib64/ld-linux-x86-64.so.2",
         )
         self.assertEqual(build_seed_rootfs.rewrite_usrmerge_path("./etc/sudoers"), "./etc/sudoers")
+
+    def test_static_rootfs_files_manifest_matches_disk(self) -> None:
+        files_dir = build_seed_rootfs.default_rootfs_files_dir()
+        on_disk = {
+            p.relative_to(files_dir).as_posix()
+            for p in files_dir.rglob("*")
+            if p.is_file()
+        }
+        in_manifest = {rel for rel, _, _, _ in build_seed_rootfs._STATIC_ROOTFS_FILES}
+        self.assertEqual(on_disk, in_manifest)
+        self.assertIn(
+            "Subsystem\tsftp\t/usr/lib/openssh/sftp-server\n",
+            (files_dir / "etc/ssh/sshd_config").read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            "auth\t[success=1 default=ignore]\tpam_unix.so nullok\n",
+            (files_dir / "etc/pam.d/common-auth").read_text(encoding="utf-8"),
+        )
 
     def test_parse_workspace_version_and_compat_family(self) -> None:
         cargo_toml = """
@@ -113,24 +134,19 @@ version = "0.8.2"
                 doc_info.size = len(doc_data)
                 tf.addfile(doc_info, io.BytesIO(doc_data))
 
-            spaced = tmp_path / "spaced"
-            spaced.write_bytes(b"ELF-spaced")
-            spaced_svc = tmp_path / "spaced-svc"
-            spaced_svc.write_bytes(b"ELF-spaced-svc")
-
             staging = tmp_path / "staging"
             staging.mkdir()
             meta: dict[str, build_seed_rootfs.InodeMeta] = {}
 
             build_seed_rootfs.extract_tar_usrmerge(apt_tar, staging, meta)
-            build_seed_rootfs.populate_overlay(
-                staging,
-                meta,
-                spaced_bin=spaced,
-                spaced_svc_bin=spaced_svc,
-                spaced_version="0.8.2",
-                spaced_compat_family="0.8",
-            )
+            build_seed_rootfs.populate_base_overlay(staging, meta)
+
+            # Base overlay must not embed spaced binaries or version metadata.
+            self.assertFalse((staging / "usr/local/bin/spaced").exists())
+            self.assertFalse((staging / "usr/local/bin/spaced-svc").exists())
+            self.assertFalse((staging / "etc/spaced/version").exists())
+            self.assertTrue((staging / "usr/local/bin").is_dir())
+            self.assertTrue((staging / "etc/spaced").is_dir())
 
             # Usrmerge symlink intact and /bin/ip moved to /usr/bin/ip
             self.assertTrue((staging / "bin").is_symlink())
@@ -292,6 +308,45 @@ version = "0.8.2"
                 {"mke2fs", "debugfs", "e2fsck", "resize2fs", "dumpe2fs", "tune2fs"},
             )
             self.assertEqual(found["mke2fs"], tmp_path / "mkfs.ext4")
+
+            overlay_only = build_seed_rootfs._find_e2fsprogs_bins(
+                [p for p in paths if not p.endswith("mkfs.ext4")],
+                required=build_seed_rootfs._OVERLAY_REQUIRED_E2FSPROGS,
+            )
+            self.assertEqual(
+                set(overlay_only.keys()),
+                {"debugfs", "e2fsck", "resize2fs", "dumpe2fs", "tune2fs"},
+            )
+
+    def test_overlay_debugfs_commands_and_sizing(self) -> None:
+        cmds = build_seed_rootfs.generate_overlay_debugfs_commands(
+            spaced_bin=Path("/tmp/spaced"),
+            spaced_svc_bin=Path("/tmp/spaced-svc"),
+            version_file=Path("/tmp/version"),
+            compat_family_file=Path("/tmp/compatibility-family"),
+        )
+        joined = "\n".join(cmds)
+        self.assertIn('write "/tmp/spaced" "/usr/local/bin/spaced"', joined)
+        self.assertIn('sif "/usr/local/bin/spaced" mode 0100755', joined)
+        self.assertIn('write "/tmp/spaced-svc" "/usr/local/bin/spaced-svc"', joined)
+        self.assertIn('sif "/usr/local/bin/spaced-svc" mode 0100755', joined)
+        self.assertIn('write "/tmp/version" "/etc/spaced/version"', joined)
+        self.assertIn('sif "/etc/spaced/version" mode 0100644', joined)
+        self.assertIn(
+            'write "/tmp/compatibility-family" "/etc/spaced/compatibility-family"',
+            joined,
+        )
+        self.assertIn('sif "/etc/spaced/compatibility-family" mode 0100644', joined)
+
+        # Target size must be block-aligned and include base + payload + headroom.
+        target = build_seed_rootfs.compute_overlay_target_size(
+            block_count=1000,
+            block_size=4096,
+            payload_bytes=5000,
+            headroom_bytes=4096 * 10,
+        )
+        self.assertEqual(target % 4096, 0)
+        self.assertEqual(target, (1000 + 12) * 4096)
 
 
 if __name__ == "__main__":

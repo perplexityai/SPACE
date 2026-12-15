@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import MarkdownIt from 'markdown-it';
@@ -37,7 +37,25 @@ function checkRefs(value) {
 }
 checkRefs(spec);
 
-const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+const docsCommit = process.env.SPACE_DOCS_COMMIT;
+const git = (...args) => {
+  if (docsCommit) {
+    if (args.length === 2 && args[0] === 'rev-parse' && args[1] === 'HEAD') return docsCommit;
+    if (args[0] === 'status') return '';
+    if (args.length === 3 && args[0] === 'ls-files' && args[1] === '--error-unmatch') {
+      const rel = args[2];
+      const full = resolve(root, rel);
+      assert.ok(
+        rel && !isAbsolute(rel) && !rel.split('/').includes('..') && !rel.split('/').includes('.git')
+        && existsSync(full) && statSync(full).isFile(),
+        `Untracked or missing file: ${rel}`,
+      );
+      return rel;
+    }
+    throw new Error(`Unsupported git command in SPACE_DOCS_COMMIT mode: ${args.join(' ')}`);
+  }
+  return execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+};
 const commit = git('rev-parse', 'HEAD');
 const metadata = {
   commit,

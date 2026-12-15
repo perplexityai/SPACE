@@ -4,6 +4,7 @@ from html import escape
 from html.parser import HTMLParser
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -56,6 +57,31 @@ def chapter_markdown(chapter):
 
 
 def git(*args):
+    commit = os.environ.get("SPACE_DOCS_COMMIT")
+    if commit:
+        if args == ("rev-parse", "HEAD"):
+            return commit
+        if args and args[0] == "status":
+            return ""
+        if len(args) == 3 and args[:2] == ("ls-files", "--error-unmatch"):
+            rel = Path(args[2])
+            candidate = (ROOT / rel).resolve()
+            if (
+                rel.is_absolute()
+                or ".." in rel.parts
+                or ".git" in rel.parts
+                or not candidate.is_relative_to(ROOT.resolve())
+                or not candidate.is_file()
+            ):
+                raise ValueError(f"Untracked or missing file: {args[2]}")
+            return rel.as_posix()
+        if args == ("ls-files", "docs/*.md"):
+            return "\n".join(
+                p.relative_to(ROOT).as_posix()
+                for p in sorted((ROOT / "docs").glob("*.md"))
+                if p.is_file()
+            )
+        raise ValueError(f"Unsupported git command in SPACE_DOCS_COMMIT mode: {args!r}")
     return subprocess.check_output(
         ["git", *args], cwd=ROOT, text=True
     ).strip()

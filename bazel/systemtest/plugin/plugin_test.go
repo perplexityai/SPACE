@@ -579,6 +579,32 @@ func TestExtractDockerTarballDiffIDs(t *testing.T) {
 	}
 }
 
+func TestProvisionLogPathPrefersUndeclaredOutputsDir(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+
+	outputsDir := t.TempDir()
+	t.Setenv("TEST_UNDECLARED_OUTPUTS_DIR", outputsDir)
+	got := provisionLogPath("space-local")
+	want := filepath.Join(outputsDir, "plugin-provision-space-local.log")
+	if got != want {
+		t.Fatalf("provisionLogPath with TEST_UNDECLARED_OUTPUTS_DIR = %q, want %q", got, want)
+	}
+
+	// Cluster mutex lock must remain host-scoped under kindStateDir().
+	wantLockDir := filepath.Join(homeDir, ".space-devbox", "kind")
+	if gotStateDir := kindStateDir(); gotStateDir != wantLockDir {
+		t.Fatalf("kindStateDir() = %q, want %q", gotStateDir, wantLockDir)
+	}
+
+	t.Setenv("TEST_UNDECLARED_OUTPUTS_DIR", "")
+	gotFallback := provisionLogPath("space-local")
+	wantFallback := filepath.Join(wantLockDir, "plugin-provision-space-local.log")
+	if gotFallback != wantFallback {
+		t.Fatalf("provisionLogPath fallback = %q, want %q", gotFallback, wantFallback)
+	}
+}
+
 func TestAcquireClusterLockSerializesAccess(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 

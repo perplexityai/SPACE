@@ -58,6 +58,11 @@ run_binary(
     tool = ":extract_spaced_version_bin",
 )
 
+filegroup(
+    name = "rootfs_files",
+    srcs = glob(["rootfs_files/**"]),
+)
+
 py_binary(
     name = "build_seed_rootfs_bin",
     srcs = ["build_seed_rootfs.py"],
@@ -70,35 +75,33 @@ py_binary(
         ":tune2fs",
     ],
     main = "build_seed_rootfs.py",
-    deps = ["@rules_python//python/runfiles"],
+    deps = [
+        "//bazel/worker:usrmerge_lib",
+        "@rules_python//python/runfiles",
+    ],
 )
 
-# Hermetic Firecracker seed rootfs (Ubuntu 24.04 noble + spaced + systemd).
-# Built unprivileged with hermetic e2fsprogs (mke2fs -d + debugfs -w) so it
-# runs cleanly in Bazel sandboxes and BuildBuddy RBE without root or Docker.
+# Stage 1a: Cached Ubuntu 24.04 base ext4 rootfs (apt packages + CA bundle +
+# static guest config). Has zero dependency on spaced/spaced-svc or Cargo.toml
+# so Rust edits reuse this cached base image without re-unpacking .debs.
 run_binary(
-    name = "rootfs",
+    name = "base_rootfs",
     srcs = [
         "e2fsck.conf",
         "mke2fs.conf",
+        ":rootfs_files",
         ":seed_cacerts",
-        ":spaced_version",
-        "//crates/l50_app/spaced/guest/cli:spaced",
-        "//crates/l50_app/spaced/guest/svc:spaced-svc",
         "@seed_noble_apt//:flat",
     ],
-    outs = ["rootfs.ext4"],
+    outs = ["base_rootfs.ext4"],
     args = [
+        "base",
         "--apt-tar",
         "$(execpath @seed_noble_apt//:flat)",
         "--cacerts-tar",
         "$(execpath :seed_cacerts)",
-        "--spaced-version-file",
-        "$(execpath :spaced_version)",
-        "--spaced",
-        "$(execpath //crates/l50_app/spaced/guest/cli:spaced)",
-        "--spaced-svc",
-        "$(execpath //crates/l50_app/spaced/guest/svc:spaced-svc)",
+        "--rootfs-files-dir",
+        "bazel/seed/rootfs_files",
         "--mke2fs-config",
         "$(execpath mke2fs.conf)",
         "--e2fsck-config",
@@ -112,7 +115,55 @@ run_binary(
         "--e2fsprogs-bin",
         "$(rlocationpath :resize2fs)",
         "--e2fsprogs-bin",
+        "$(rlocationpath :tune2fs)",
+        "--output",
+        "$(execpath base_rootfs.ext4)",
+    ],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tool = ":build_seed_rootfs_bin",
+    tools = [
+        ":debugfs",
+        ":e2fsck",
+        ":mke2fs",
+        ":resize2fs",
+        ":tune2fs",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Stage 1b: Fast hermetic overlay that copies :base_rootfs, expands it with
+# payload + runtime headroom, and injects spaced, spaced-svc, and version
+# metadata via debugfs -w + tune2fs -T + e2fsck -fn.
+run_binary(
+    name = "rootfs",
+    srcs = [
+        "e2fsck.conf",
+        ":base_rootfs",
+        ":spaced_version",
+        "//crates/l50_app/spaced/guest/cli:spaced",
+        "//crates/l50_app/spaced/guest/svc:spaced-svc",
+    ],
+    outs = ["rootfs.ext4"],
+    args = [
+        "overlay",
+        "--base-rootfs",
+        "$(execpath :base_rootfs)",
+        "--spaced-version-file",
+        "$(execpath :spaced_version)",
+        "--spaced",
+        "$(execpath //crates/l50_app/spaced/guest/cli:spaced)",
+        "--spaced-svc",
+        "$(execpath //crates/l50_app/spaced/guest/svc:spaced-svc)",
+        "--e2fsck-config",
+        "$(execpath e2fsck.conf)",
+        "--e2fsprogs-bin",
+        "$(rlocationpath :debugfs)",
+        "--e2fsprogs-bin",
         "$(rlocationpath :dumpe2fs)",
+        "--e2fsprogs-bin",
+        "$(rlocationpath :e2fsck)",
+        "--e2fsprogs-bin",
+        "$(rlocationpath :resize2fs)",
         "--e2fsprogs-bin",
         "$(rlocationpath :tune2fs)",
         "--output",
@@ -124,7 +175,6 @@ run_binary(
         ":debugfs",
         ":dumpe2fs",
         ":e2fsck",
-        ":mke2fs",
         ":resize2fs",
         ":tune2fs",
     ],
@@ -225,8 +275,12 @@ space_py_test(
         "extract_spaced_version.py",
         "write_seed_manifest.py",
     ],
+    data = [":rootfs_files"],
     imports = ["."],
-    deps = ["@rules_python//python/runfiles"],
+    deps = [
+        "//bazel/worker:usrmerge_lib",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 space_oci_image_test(

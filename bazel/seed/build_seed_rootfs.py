@@ -1,13 +1,20 @@
 """Build a hermetic, unprivileged Firecracker seed ext4 rootfs image.
 
-Assembles an Ubuntu 24.04 (noble) minimal bootable rootfs from Bazel-managed
-rules_distroless apt layers, CA certificates, guest binaries (spaced,
-spaced-svc), and synthesized Debian postinst / SPACE systemd configuration.
+Split into two cacheable stages:
+1. ``base`` (``//bazel/seed:base_rootfs``): assembles the Ubuntu 24.04 (noble)
+   minimal bootable ext4 image from Bazel-managed ``rules_distroless`` apt
+   layers, CA certificates, and checked-in static guest configuration under
+   ``bazel/seed/rootfs_files/``. Has zero dependency on ``spaced`` or
+   ``spaced-svc`` so Rust edits reuse the cached base image.
+2. ``overlay`` (``//bazel/seed:rootfs``): fast overlay that copies
+   ``base_rootfs.ext4``, expands it with payload + runtime headroom, and
+   injects ``spaced``, ``spaced-svc``, ``/etc/spaced/version``, and
+   ``/etc/spaced/compatibility-family`` via hermetic ``debugfs -w``,
+   ``tune2fs -T``, and ``e2fsck -fn``.
 
-Uses hermetic e2fsprogs (mke2fs -d + debugfs -w + e2fsck + resize2fs) so the
-action runs completely unprivileged (no root, no loop mount, no fakeroot, no
-network access) while preserving exact root/user ownership, setuid/setgid bits,
-special permissions, and /dev/vsock.
+Both stages run completely unprivileged (no root, no loop mount, no fakeroot,
+no network access) while preserving exact root/user ownership, setuid/setgid
+bits, special permissions, and ``/dev/vsock``.
 """
 
 from __future__ import annotations
@@ -24,22 +31,17 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from usrmerge_lib import (
+    PRUNED_PREFIXES as _PRUNED_PREFIXES,
+    USRMERGE_PREFIXES as _USRMERGE_PREFIXES,
+    is_pruned_path,
+    rewrite_usrmerge_path,
+)
+
 try:
     from python.runfiles import Runfiles
 except ImportError:  # pragma: no cover - allows standalone invocation outside Bazel
     Runfiles = None
-
-_USRMERGE_PREFIXES = ("bin", "sbin", "lib", "lib64")
-
-_PRUNED_PREFIXES = (
-    "./usr/share/doc/",
-    "./usr/share/man/",
-    "./usr/share/info/",
-    "./usr/share/locale/",
-    "./usr/share/lintian/",
-    "./usr/share/bash-completion/",
-    "./var/lib/apt/lists/",
-)
 
 # Fixed UUID, directory hash seed, and fake timestamp for deterministic ext4 images.
 _FIXED_EXT4_UUID = "57a0e5e1-5e3d-4000-8000-000000000001"
@@ -51,413 +53,47 @@ _FIXED_EXT4_LAST_CHECK = datetime.fromtimestamp(
 _INITIAL_IMG_BYTES = 1024 * 1024 * 1024  # 1024 MiB sparse staging image
 _HEADROOM_BYTES = 100 * 1024 * 1024  # 100 MiB headroom (SSH host keys, logs, journal)
 
-# ---------------------------------------------------------------------------
-# Synthesized Debian postinst & SPACE guest configuration files
-# ---------------------------------------------------------------------------
+_BASE_REQUIRED_E2FSPROGS = frozenset({"mke2fs", "debugfs", "e2fsck", "resize2fs", "tune2fs"})
+_OVERLAY_REQUIRED_E2FSPROGS = frozenset({"debugfs", "dumpe2fs", "e2fsck", "resize2fs", "tune2fs"})
+_ALL_E2FSPROGS = _BASE_REQUIRED_E2FSPROGS | _OVERLAY_REQUIRED_E2FSPROGS
 
-_ETC_PASSWD = """\
-root:x:0:0:root:/root:/bin/bash
-daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
-bin:x:2:2:bin:/bin:/usr/sbin/nologin
-sys:x:3:3:sys:/dev:/usr/sbin/nologin
-sync:x:4:65534:sync:/bin:/bin/sync
-games:x:5:60:games:/usr/games:/usr/sbin/nologin
-man:x:6:12:man:/var/cache/man:/usr/sbin/nologin
-lp:x:7:7:lp:/var/spool/lpd:/usr/sbin/nologin
-mail:x:8:8:mail:/var/mail:/usr/sbin/nologin
-news:x:9:9:news:/var/spool/news:/usr/sbin/nologin
-uucp:x:10:10:uucp:/var/spool/uucp:/usr/sbin/nologin
-proxy:x:13:13:proxy:/bin:/usr/sbin/nologin
-www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin
-backup:x:34:34:backup:/var/backups:/usr/sbin/nologin
-list:x:38:38:Mailing List Manager:/var/list:/usr/sbin/nologin
-irc:x:39:39:ircd:/run/ircd:/usr/sbin/nologin
-_apt:x:42:65534::/nonexistent:/usr/sbin/nologin
-sshd:x:100:65534::/run/sshd:/usr/sbin/nologin
-messagebus:x:101:101::/nonexistent:/usr/sbin/nologin
-systemd-network:x:998:998:systemd Network Management:/:/usr/sbin/nologin
-systemd-resolve:x:997:997:systemd Resolver:/:/usr/sbin/nologin
-nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
-user:x:2000:2000:SPACE Sandbox User:/home/user:/bin/bash
-"""
-
-_ETC_GROUP = """\
-root:x:0:
-daemon:x:1:
-bin:x:2:
-sys:x:3:
-adm:x:4:
-tty:x:5:
-disk:x:6:
-lp:x:7:
-mail:x:8:
-news:x:9:
-uucp:x:10:
-man:x:12:
-proxy:x:13:
-kmem:x:15:
-dialout:x:20:
-fax:x:21:
-voice:x:22:
-cdrom:x:24:
-floppy:x:25:
-tape:x:26:
-sudo:x:27:user
-audio:x:29:
-dip:x:30:
-www-data:x:33:
-backup:x:34:
-operator:x:37:
-list:x:38:
-irc:x:39:
-src:x:40:
-shadow:x:42:
-utmp:x:43:
-video:x:44:
-sasl:x:45:
-plugdev:x:46:
-staff:x:50:
-games:x:60:
-users:x:100:
-messagebus:x:101:
-systemd-journal:x:999:
-systemd-network:x:998:
-systemd-resolve:x:997:
-nogroup:x:65534:
-user:x:2000:
-"""
-
-_ETC_SHADOW = """\
-root:*:19800:0:99999:7:::
-daemon:*:19800:0:99999:7:::
-bin:*:19800:0:99999:7:::
-sys:*:19800:0:99999:7:::
-sync:*:19800:0:99999:7:::
-games:*:19800:0:99999:7:::
-man:*:19800:0:99999:7:::
-lp:*:19800:0:99999:7:::
-mail:*:19800:0:99999:7:::
-news:*:19800:0:99999:7:::
-uucp:*:19800:0:99999:7:::
-proxy:*:19800:0:99999:7:::
-www-data:*:19800:0:99999:7:::
-backup:*:19800:0:99999:7:::
-list:*:19800:0:99999:7:::
-irc:*:19800:0:99999:7:::
-_apt:*:19800:0:99999:7:::
-sshd:*:19800:0:99999:7:::
-messagebus:*:19800:0:99999:7:::
-systemd-network:*:19800:0:99999:7:::
-systemd-resolve:*:19800:0:99999:7:::
-nobody:*:19800:0:99999:7:::
-user:!:19800:0:99999:7:::
-"""
-
-_ETC_GSHADOW = """\
-root:*::
-daemon:*::
-bin:*::
-sys:*::
-adm:*::
-tty:*::
-disk:*::
-lp:*::
-mail:*::
-news:*::
-uucp:*::
-man:*::
-proxy:*::
-kmem:*::
-dialout:*::
-fax:*::
-voice:*::
-cdrom:*::
-floppy:*::
-tape:*::
-sudo:*::user
-audio:*::
-dip:*::
-www-data:*::
-backup:*::
-operator:*::
-list:*::
-irc:*::
-src:*::
-shadow:*::
-utmp:*::
-video:*::
-sasl:*::
-plugdev:*::
-staff:*::
-games:*::
-users:*::
-messagebus:*::
-systemd-journal:!::
-systemd-network:!::
-systemd-resolve:!::
-nogroup:*::
-user:!::
-"""
-
-_ETC_NSSWITCH = """\
-passwd:         files
-group:          files
-shadow:         files
-gshadow:        files
-
-hosts:          files dns
-networks:       files
-
-protocols:      db files
-services:       db files
-ethers:         db files
-rpc:            db files
-"""
-
-_ETC_SHELLS = """\
-/bin/sh
-/usr/bin/sh
-/bin/dash
-/usr/bin/dash
-/bin/bash
-/usr/bin/bash
-"""
-
-_PAM_COMMON_AUTH = """\
-auth\t[success=1 default=ignore]\tpam_unix.so nullok
-auth\trequisite\t\t\tpam_deny.so
-auth\trequired\t\t\tpam_permit.so
-"""
-
-_PAM_COMMON_ACCOUNT = """\
-account\t[success=1 new_authtok_reqd=done default=ignore]\tpam_unix.so
-account\trequisite\t\t\tpam_deny.so
-account\trequired\t\t\tpam_permit.so
-"""
-
-_PAM_COMMON_SESSION = """\
-session\t[default=1]\t\t\tpam_permit.so
-session\trequisite\t\t\tpam_deny.so
-session\trequired\t\t\tpam_permit.so
-session\toptional\t\t\tpam_umask.so
-session\trequired\t\t\tpam_unix.so
-"""
-
-_PAM_COMMON_SESSION_NONINTERACTIVE = """\
-session\t[default=1]\t\t\tpam_permit.so
-session\trequisite\t\t\tpam_deny.so
-session\trequired\t\t\tpam_permit.so
-session\toptional\t\t\tpam_umask.so
-session\trequired\t\t\tpam_unix.so
-"""
-
-_PAM_COMMON_PASSWORD = """\
-password\t[success=1 default=ignore]\tpam_unix.so obscure yescrypt
-password\trequisite\t\t\tpam_deny.so
-password\trequired\t\t\tpam_permit.so
-"""
-
-_SSHD_CONFIG = """\
-Include /etc/ssh/sshd_config.d/*.conf
-PermitRootLogin prohibit-password
-PubkeyAuthentication yes
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-UsePAM yes
-X11Forwarding no
-PrintMotd no
-AcceptEnv *
-Subsystem\tsftp\t/usr/lib/openssh/sftp-server
-"""
-
-_UBUNTU_SOURCES = """\
-Types: deb
-URIs: http://archive.ubuntu.com/ubuntu/
-Suites: noble noble-updates noble-backports
-Components: main universe restricted multiverse
-Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
-
-Types: deb
-URIs: http://security.ubuntu.com/ubuntu/
-Suites: noble-security
-Components: main universe restricted multiverse
-Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
-"""
-
-_SPACE_CONFIGURE_APT_MIRROR = """\
-#!/usr/bin/env bash
-set -euo pipefail
-
-mirror="${SPACE_UBUNTU_APT_MIRROR:-https://archive.ubuntu.com/ubuntu}"
-mkdir -p /etc/apt/apt.conf.d
-cat > /etc/apt/apt.conf.d/99space-apt-mirror <<'APTCONF'
-Acquire::GzipIndexes "true";
-APTCONF
-
-mapfile -t files < <(find /etc/apt -type f \\( -name '*.sources' -o -name 'sources.list' \\) 2>/dev/null || true)
-if ((${#files[@]} == 0)); then
-  exit 0
-fi
-
-sed -i -E "s#https?://(archive|security)\\.ubuntu\\.com/ubuntu/?#${mirror}#g" "${files[@]}"
-"""
-
-_ETH_NETWORK = """\
-[Match]
-Name=eth0
-
-[Network]
-Address=169.254.0.21/30
-DNS=8.8.8.8 1.1.1.1
-
-[Route]
-Gateway=169.254.0.22
-PreferredSource=169.254.0.21
-"""
-
-_SSH_SOCKET_DROPIN = """\
-[Unit]
-DefaultDependencies=no
-"""
-
-_SSH_SERVICE_DROPIN = """\
-[Service]
-# Generate host keys lazily on first socket-activated SSH start so the
-# hermetic RBE-cached seed image does not embed static private keys.
-ExecStartPre=
-ExecStartPre=/usr/bin/ssh-keygen -A
-ExecStartPre=/usr/sbin/sshd -t
-Slice=space-sessions.slice
-# space.slice's limit, set by spaced from the task partition, is what binds,
-# not systemd's per-unit default.
-TasksMax=infinity
-# A session killed for running out of memory must not stop or restart sshd
-# for every other session.
-OOMPolicy=continue
-"""
-
-_SPACE_SLICE = """\
-[Unit]
-Description=SPACE sandbox user work (API workloads, SSH sessions, template start command)
-DefaultDependencies=no
-Before=slices.target shutdown.target
-Conflicts=shutdown.target
-
-[Slice]
-CPUWeight=1
-IOWeight=1
-MemoryMax=90%
-TasksMax=90%
-"""
-
-_SPACE_SESSIONS_SLICE = """\
-[Unit]
-Description=SPACE sandbox sessions (SSH, template start command)
-DefaultDependencies=no
-Before=slices.target shutdown.target
-Conflicts=shutdown.target
-
-[Slice]
-TasksMax=80%
-"""
-
-_TMPFILES_NOLOGIN = """\
-# SPACE boots to space.target instead of multi-user.target. The vendor tmpfiles
-# rule creates /run/nologin for the normal boot path and expects
-# systemd-user-sessions.service to remove it later; space.target intentionally
-# skips that service, so do not create /run/nologin in sandbox guests.
-"""
-
-_SPACE_USER_SESSIONS_SERVICE = """\
-[Unit]
-Description=Permit SPACE Sandbox User Sessions
-DefaultDependencies=no
-After=local-fs.target
-Before=space.target ssh.socket ssh.service shutdown.target
-Conflicts=shutdown.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/bin/rm -f /run/nologin /etc/nologin
-"""
-
-_SPACE_TARGET = """\
-[Unit]
-Description=SPACE Sandbox Target
-DefaultDependencies=no
-Requires=local-fs.target spaced.service space-user-sessions.service
-Wants=ssh.socket
-After=local-fs.target spaced.service space-user-sessions.service
-Conflicts=shutdown.target
-Before=shutdown.target
-AllowIsolate=yes
-
-[Install]
-Alias=default.target
-"""
-
-_SPACE_WORKLOADS_SERVICE = """\
-[Unit]
-Description=SPACE API workloads (started by spaced)
-DefaultDependencies=no
-PartOf=spaced.service
-StartLimitIntervalSec=0
-Before=shutdown.target
-Conflicts=shutdown.target
-
-[Service]
-Slice=space.slice
-ExecStart=/usr/bin/sleep infinity
-Delegate=yes
-DelegateSubgroup=holder
-Restart=always
-RestartSec=1
-OOMPolicy=continue
-TasksMax=infinity
-TimeoutStopSec=10
-"""
-
-_SPACED_SERVICE = """\
-[Unit]
-Description=SPACE Guest Daemon
-DefaultDependencies=no
-After=local-fs.target
-Before=space.target basic.target shutdown.target
-Conflicts=shutdown.target
-Requires=space-workloads.service
-After=space-workloads.service
-StartLimitIntervalSec=0
-
-[Service]
-Type=notify
-NotifyAccess=main
-TimeoutStartSec=30
-OOMScoreAdjust=-900
-OOMPolicy=continue
-Delegate=yes
-TasksMax=infinity
-LimitNOFILE=4096
-WatchdogSec=0
-ExecStartPre=-/bin/mknod -m 666 /dev/vsock c 10 241
-ExecStartPre=/bin/sh -c 'test -d /sys/kernel/mm/transparent_hugepage || exit 0; echo madvise > /sys/kernel/mm/transparent_hugepage/enabled && echo never > /sys/kernel/mm/transparent_hugepage/defrag && echo 0 > /sys/kernel/mm/transparent_hugepage/khugepaged/defrag'
-ExecStart=/usr/local/bin/spaced-svc
-Restart=always
-RestartSec=2
-TimeoutStopSec=30
-StandardOutput=journal+console
-StandardError=journal+console
-
-[Install]
-WantedBy=space.target
-"""
-
-_JOURNALD_VOLATILE = """\
-[Journal]
-Storage=volatile
-RuntimeMaxUse=16M
-RuntimeMaxFileSize=2M
-"""
+# Static guest configuration files checked in under bazel/seed/rootfs_files/.
+# Tuple fields: (guest_rel_path, mode, uid, gid).
+# Explicit metadata is kept here because Git only tracks 0644/0755 bits.
+_STATIC_ROOTFS_FILES: tuple[tuple[str, int, int, int], ...] = (
+    ("etc/passwd", 0o644, 0, 0),
+    ("etc/group", 0o644, 0, 0),
+    ("etc/shadow", 0o640, 0, 42),
+    ("etc/gshadow", 0o640, 0, 42),
+    ("etc/nsswitch.conf", 0o644, 0, 0),
+    ("etc/shells", 0o644, 0, 0),
+    ("etc/machine-id", 0o444, 0, 0),
+    ("etc/timezone", 0o644, 0, 0),
+    ("etc/pam.d/common-auth", 0o644, 0, 0),
+    ("etc/pam.d/common-account", 0o644, 0, 0),
+    ("etc/pam.d/common-session", 0o644, 0, 0),
+    ("etc/pam.d/common-session-noninteractive", 0o644, 0, 0),
+    ("etc/pam.d/common-password", 0o644, 0, 0),
+    ("etc/sudoers.d/user", 0o440, 0, 0),
+    ("etc/ssh/sshd_config", 0o644, 0, 0),
+    ("etc/fstab", 0o644, 0, 0),
+    ("etc/hostname", 0o644, 0, 0),
+    ("etc/hosts", 0o644, 0, 0),
+    ("etc/resolv.conf", 0o644, 0, 0),
+    ("etc/apt/sources.list.d/ubuntu.sources", 0o644, 0, 0),
+    ("usr/local/sbin/space-configure-apt-mirror", 0o755, 0, 0),
+    ("etc/systemd/network/10-eth.network", 0o644, 0, 0),
+    ("etc/systemd/system/ssh.socket.d/00-space-fast-boot.conf", 0o644, 0, 0),
+    ("etc/systemd/system/ssh.service.d/00-space-sessions.conf", 0o644, 0, 0),
+    ("etc/systemd/system/space.slice", 0o644, 0, 0),
+    ("etc/systemd/system/space-sessions.slice", 0o644, 0, 0),
+    ("etc/tmpfiles.d/systemd-nologin.conf", 0o644, 0, 0),
+    ("etc/systemd/system/space-user-sessions.service", 0o644, 0, 0),
+    ("etc/systemd/system/space.target", 0o644, 0, 0),
+    ("etc/systemd/system/space-workloads.service", 0o644, 0, 0),
+    ("etc/systemd/system/spaced.service", 0o644, 0, 0),
+    ("etc/systemd/journald.conf.d/00-volatile.conf", 0o644, 0, 0),
+)
 
 # Units masked to /dev/null (mirrors templates/firecracker/seed/rootfs-builder.sh).
 MASKED_SYSTEMD_UNITS = (
@@ -530,24 +166,6 @@ class InodeMeta:
     kind: str  # "file", "dir", "symlink"
 
 
-def is_pruned_path(path: str) -> bool:
-    """Return True if a normalized merged-usr tar path should be pruned."""
-    normalized = path.rstrip("/") + "/"
-    return any(normalized.startswith(prefix) for prefix in _PRUNED_PREFIXES)
-
-
-def rewrite_usrmerge_path(path: str) -> str:
-    """Rewrite leading bin/sbin/lib/lib64 paths into usr/."""
-    normalized = path.lstrip("./")
-    if not normalized:
-        return "."
-    parts = normalized.split("/", 1)
-    if parts[0] in _USRMERGE_PREFIXES:
-        rest = parts[1] if len(parts) > 1 else ""
-        return f"./usr/{parts[0]}/{rest}".rstrip("/") if rest else f"./usr/{parts[0]}"
-    return f"./{normalized}"
-
-
 def parse_workspace_version(cargo_toml_text: str) -> str:
     """Extract [workspace.package] version from Cargo.toml."""
     in_workspace_pkg = False
@@ -581,8 +199,7 @@ def spaced_compatibility_family(version: str) -> str:
 
 
 def _normalize_rel(path: str) -> str:
-    rel = path.lstrip("./").rstrip("/")
-    return rel
+    return path.lstrip("./").rstrip("/")
 
 
 def _ensure_parent_dirs(
@@ -615,7 +232,7 @@ def extract_tar_usrmerge(
             raw_rel = _normalize_rel(raw_name)
             # Skip top-level usrmerge symlinks (e.g. ./lib -> ./usr/lib from
             # base-files); rewriting them to ./usr/lib would create a
-            # self-referential symlink. populate_overlay creates them cleanly.
+            # self-referential symlink. populate_base_overlay creates them cleanly.
             if apply_usrmerge and raw_rel in _USRMERGE_PREFIXES and member.issym():
                 continue
             if apply_usrmerge:
@@ -772,34 +389,26 @@ def _symlink(
     meta[rel] = InodeMeta(uid=uid, gid=gid, mode=0o777, kind="symlink")
 
 
-def _copy_binary(
-    staging: Path,
-    meta: dict[str, InodeMeta],
-    src: Path,
-    rel: str,
-    *,
-    mode: int = 0o755,
-) -> None:
-    rel = _normalize_rel(rel)
-    _ensure_parent_dirs(staging, rel, meta)
-    dest = staging / rel
-    if dest.exists() or dest.is_symlink():
-        dest.unlink()
-    shutil.copyfile(src, dest)
-    os.chmod(dest, (mode & 0o0777) | 0o0600)
-    meta[rel] = InodeMeta(uid=0, gid=0, mode=mode & 0o7777, kind="file")
+def default_rootfs_files_dir() -> Path:
+    """Locate the checked-in bazel/seed/rootfs_files directory."""
+    sibling = Path(__file__).parent / "rootfs_files"
+    if sibling.is_dir():
+        return sibling
+    marker = _resolve_runfile("_main/bazel/seed/rootfs_files/etc/passwd")
+    return marker.parent.parent
 
 
-def populate_overlay(
+def populate_base_overlay(
     staging: Path,
     meta: dict[str, InodeMeta],
     *,
-    spaced_bin: Path,
-    spaced_svc_bin: Path,
-    spaced_version: str,
-    spaced_compat_family: str,
+    rootfs_files_dir: Path | None = None,
 ) -> None:
-    """Apply usrmerge symlinks, Debian postinst essentials, and SPACE guest config."""
+    """Apply usrmerge symlinks, Debian postinst essentials, and static SPACE config."""
+    files_dir = default_rootfs_files_dir() if rootfs_files_dir is None else rootfs_files_dir
+    if not files_dir.is_dir():
+        raise FileNotFoundError(f"rootfs_files directory not found: {files_dir}")
+
     # 1. Top-level merged-usr symlinks.
     for top in _USRMERGE_PREFIXES:
         _symlink(staging, meta, top, f"usr/{top}")
@@ -864,139 +473,23 @@ def populate_overlay(
             _symlink(staging, meta, f"etc/alternatives/{alt_name}", target)
             _symlink(staging, meta, link_rel, f"/etc/alternatives/{alt_name}")
 
-    # 3. Account databases & NSS / PAM / shells / timezone.
-    _write_file(staging, meta, "etc/passwd", _ETC_PASSWD, mode=0o644)
-    _write_file(staging, meta, "etc/group", _ETC_GROUP, mode=0o644)
-    _write_file(staging, meta, "etc/shadow", _ETC_SHADOW, mode=0o640, uid=0, gid=42)
-    _write_file(staging, meta, "etc/gshadow", _ETC_GSHADOW, mode=0o640, uid=0, gid=42)
-    _write_file(staging, meta, "etc/nsswitch.conf", _ETC_NSSWITCH, mode=0o644)
-    _write_file(staging, meta, "etc/shells", _ETC_SHELLS, mode=0o644)
-    _write_file(staging, meta, "etc/machine-id", "", mode=0o444)
-    _write_file(staging, meta, "etc/timezone", "UTC\n", mode=0o644)
-    _symlink(staging, meta, "etc/localtime", "/usr/share/zoneinfo/UTC")
+    # 3. Static guest configuration files from bazel/seed/rootfs_files/.
+    for rel, mode, uid, gid in _STATIC_ROOTFS_FILES:
+        src = files_dir / rel
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing static rootfs file: {src}")
+        _write_file(staging, meta, rel, src.read_bytes(), mode=mode, uid=uid, gid=gid)
 
-    # PAM common-* (normally generated by pam-auth-update in libpam-runtime postinst).
-    _write_file(staging, meta, "etc/pam.d/common-auth", _PAM_COMMON_AUTH, mode=0o644)
-    _write_file(staging, meta, "etc/pam.d/common-account", _PAM_COMMON_ACCOUNT, mode=0o644)
-    _write_file(staging, meta, "etc/pam.d/common-session", _PAM_COMMON_SESSION, mode=0o644)
-    _write_file(
-        staging,
-        meta,
-        "etc/pam.d/common-session-noninteractive",
-        _PAM_COMMON_SESSION_NONINTERACTIVE,
-        mode=0o644,
-    )
-    _write_file(staging, meta, "etc/pam.d/common-password", _PAM_COMMON_PASSWORD, mode=0o644)
+    _symlink(staging, meta, "etc/localtime", "/usr/share/zoneinfo/UTC")
 
     # 4. Sudo permissions (sudo package ships /etc/sudoers as 0644 before postinst).
     if "etc/sudoers" in meta:
         meta["etc/sudoers"] = InodeMeta(uid=0, gid=0, mode=0o440, kind="file")
-    _write_file(
-        staging,
-        meta,
-        "etc/sudoers.d/user",
-        "user ALL=(ALL) NOPASSWD:ALL\n",
-        mode=0o440,
-    )
 
-    # 5. OpenSSH server configuration.
-    _write_file(staging, meta, "etc/ssh/sshd_config", _SSHD_CONFIG, mode=0o644)
-
-    # 6. Networking, filesystem, and identity files.
-    _write_file(staging, meta, "etc/fstab", "/dev/vda / ext4 defaults,noatime 0 1\n", mode=0o644)
-    _write_file(staging, meta, "etc/hostname", "space-sandbox\n", mode=0o644)
-    _write_file(
-        staging,
-        meta,
-        "etc/hosts",
-        "127.0.0.1 localhost\n127.0.0.1 space-sandbox\n::1 localhost ip6-localhost ip6-loopback\n",
-        mode=0o644,
-    )
-    _write_file(
-        staging,
-        meta,
-        "etc/resolv.conf",
-        "nameserver 8.8.8.8\nnameserver 1.1.1.1\n",
-        mode=0o644,
-    )
-    _write_file(
-        staging,
-        meta,
-        "etc/apt/sources.list.d/ubuntu.sources",
-        _UBUNTU_SOURCES,
-        mode=0o644,
-    )
     if not (staging / "var/lib/dpkg/status").exists():
         _write_file(staging, meta, "var/lib/dpkg/status", "", mode=0o644)
-    _write_file(
-        staging,
-        meta,
-        "usr/local/sbin/space-configure-apt-mirror",
-        _SPACE_CONFIGURE_APT_MIRROR,
-        mode=0o755,
-    )
 
-    # 7. Guest binaries (spaced + spaced-svc) and version metadata.
-    _copy_binary(staging, meta, spaced_bin, "usr/local/bin/spaced", mode=0o755)
-    _copy_binary(staging, meta, spaced_svc_bin, "usr/local/bin/spaced-svc", mode=0o755)
-    _write_file(staging, meta, "etc/spaced/version", f"{spaced_version}\n", mode=0o644)
-    _write_file(
-        staging,
-        meta,
-        "etc/spaced/compatibility-family",
-        f"{spaced_compat_family}\n",
-        mode=0o644,
-    )
-
-    # 8. Systemd units, drop-ins, enablement symlinks, journald, and masks.
-    _write_file(staging, meta, "etc/systemd/network/10-eth.network", _ETH_NETWORK, mode=0o644)
-    _write_file(
-        staging,
-        meta,
-        "etc/systemd/system/ssh.socket.d/00-space-fast-boot.conf",
-        _SSH_SOCKET_DROPIN,
-        mode=0o644,
-    )
-    _write_file(
-        staging,
-        meta,
-        "etc/systemd/system/ssh.service.d/00-space-sessions.conf",
-        _SSH_SERVICE_DROPIN,
-        mode=0o644,
-    )
-    _write_file(staging, meta, "etc/systemd/system/space.slice", _SPACE_SLICE, mode=0o644)
-    _write_file(
-        staging,
-        meta,
-        "etc/systemd/system/space-sessions.slice",
-        _SPACE_SESSIONS_SLICE,
-        mode=0o644,
-    )
-    _write_file(staging, meta, "etc/tmpfiles.d/systemd-nologin.conf", _TMPFILES_NOLOGIN, mode=0o644)
-    _write_file(
-        staging,
-        meta,
-        "etc/systemd/system/space-user-sessions.service",
-        _SPACE_USER_SESSIONS_SERVICE,
-        mode=0o644,
-    )
-    _write_file(staging, meta, "etc/systemd/system/space.target", _SPACE_TARGET, mode=0o644)
-    _write_file(
-        staging,
-        meta,
-        "etc/systemd/system/space-workloads.service",
-        _SPACE_WORKLOADS_SERVICE,
-        mode=0o644,
-    )
-    _write_file(staging, meta, "etc/systemd/system/spaced.service", _SPACED_SERVICE, mode=0o644)
-    _write_file(
-        staging,
-        meta,
-        "etc/systemd/journald.conf.d/00-volatile.conf",
-        _JOURNALD_VOLATILE,
-        mode=0o644,
-    )
-
+    # 5. Systemd enablement symlinks and masks.
     _symlink(staging, meta, "etc/systemd/system/default.target", "space.target")
     _symlink(
         staging,
@@ -1083,6 +576,47 @@ def generate_debugfs_fixups(staging: Path, meta: dict[str, InodeMeta]) -> list[s
     return cmds
 
 
+def generate_overlay_debugfs_commands(
+    *,
+    spaced_bin: Path,
+    spaced_svc_bin: Path,
+    version_file: Path,
+    compat_family_file: Path,
+) -> list[str]:
+    """Generate debugfs -w commands to inject spaced binaries and version metadata."""
+    entries = (
+        (spaced_bin, "/usr/local/bin/spaced", 0o755),
+        (spaced_svc_bin, "/usr/local/bin/spaced-svc", 0o755),
+        (version_file, "/etc/spaced/version", 0o644),
+        (compat_family_file, "/etc/spaced/compatibility-family", 0o644),
+    )
+    cmds: list[str] = []
+    for host_path, guest_path, mode in entries:
+        qhost = _quote_debugfs_path(str(host_path))
+        qguest = _quote_debugfs_path(guest_path)
+        full_mode = stat.S_IFREG | (mode & 0o7777)
+        cmds.extend(
+            [
+                f"write {qhost} {qguest}",
+                f"sif {qguest} uid 0",
+                f"sif {qguest} gid 0",
+                f"sif {qguest} mode 0{full_mode:o}",
+            ]
+        )
+    return cmds
+
+
+def compute_overlay_target_size(
+    block_count: int,
+    block_size: int,
+    payload_bytes: int,
+    headroom_bytes: int = _HEADROOM_BYTES,
+) -> int:
+    """Compute block-aligned target ext4 size for base + payload + runtime headroom."""
+    extra_blocks = (payload_bytes + headroom_bytes + block_size - 1) // block_size
+    return (block_count + extra_blocks) * block_size
+
+
 def _run(cmd: list[str], *, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, env=env, check=True, text=True, capture_output=True)
 
@@ -1109,14 +643,18 @@ def _resolve_runfile(raw_path: str) -> Path:
     raise FileNotFoundError(f"failed to resolve Bazel runfile '{raw_path}'")
 
 
-def _find_e2fsprogs_bins(e2fsprogs_bins: list[str]) -> dict[str, Path]:
+def _find_e2fsprogs_bins(
+    e2fsprogs_bins: list[str],
+    *,
+    required: frozenset[str] = _ALL_E2FSPROGS,
+) -> dict[str, Path]:
     found: dict[str, Path] = {}
     for p_str in e2fsprogs_bins:
         p = _resolve_runfile(p_str)
         name = "mke2fs" if p.name == "mkfs.ext4" else p.name
-        if name in ("mke2fs", "debugfs", "e2fsck", "resize2fs", "dumpe2fs", "tune2fs"):
+        if name in _ALL_E2FSPROGS:
             found[name] = p
-    missing = {"mke2fs", "debugfs", "e2fsck", "resize2fs", "dumpe2fs", "tune2fs"} - set(found)
+    missing = set(required) - set(found)
     if missing:
         raise RuntimeError(f"Missing e2fsprogs binaries: {sorted(missing)}")
     return found
@@ -1164,33 +702,20 @@ def mke2fs_command(mke2fs_bin: Path, staging: Path, img_path: Path) -> list[str]
     ]
 
 
-def build_ext4_image(
+def build_base_ext4_image(
     *,
     apt_tar: Path,
     cacerts_tar: Path,
-    spaced_bin: Path,
-    spaced_svc_bin: Path,
     e2fsprogs_bins: dict[str, Path],
     output_path: Path,
-    spaced_version_file: Path | None = None,
-    cargo_toml: Path | None = None,
+    rootfs_files_dir: Path | None = None,
     mke2fs_config: Path | None = None,
     e2fsck_config: Path | None = None,
 ) -> None:
-    """Assemble staging tree and pack a verified, shrunk ext4 rootfs image."""
-    if spaced_version_file is not None:
-        spaced_version = spaced_version_file.read_text(encoding="utf-8").strip()
-        if not spaced_version:
-            raise ValueError(f"Empty spaced version file: {spaced_version_file}")
-    elif cargo_toml is not None:
-        spaced_version = parse_workspace_version(cargo_toml.read_text(encoding="utf-8"))
-    else:
-        raise ValueError("Either spaced_version_file or cargo_toml must be provided")
-    spaced_compat = spaced_compatibility_family(spaced_version)
-
+    """Assemble base Ubuntu 24.04 + static config tree and pack a shrunk ext4 image."""
     env = mke2fs_env(mke2fs_config=mke2fs_config, e2fsck_config=e2fsck_config)
 
-    with tempfile.TemporaryDirectory(prefix="space-seed-rootfs-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="space-seed-base-rootfs-") as tmp:
         tmp_dir = Path(tmp)
         staging = tmp_dir / "rootfs"
         staging.mkdir(mode=0o755)
@@ -1198,14 +723,7 @@ def build_ext4_image(
 
         extract_tar_usrmerge(apt_tar, staging, meta, apply_usrmerge=True, prune=True)
         extract_tar_usrmerge(cacerts_tar, staging, meta, apply_usrmerge=False, prune=False)
-        populate_overlay(
-            staging,
-            meta,
-            spaced_bin=spaced_bin,
-            spaced_svc_bin=spaced_svc_bin,
-            spaced_version=spaced_version,
-            spaced_compat_family=spaced_compat,
-        )
+        populate_base_overlay(staging, meta, rootfs_files_dir=rootfs_files_dir)
 
         fixups_path = tmp_dir / "fixups.cmd"
         fixups_path.write_text(
@@ -1213,7 +731,7 @@ def build_ext4_image(
             encoding="utf-8",
         )
 
-        img_path = tmp_dir / "rootfs.ext4"
+        img_path = tmp_dir / "base_rootfs.ext4"
         with open(img_path, "wb") as f:
             f.truncate(_INITIAL_IMG_BYTES)
 
@@ -1236,12 +754,46 @@ def build_ext4_image(
             env=env,
         )
 
-        # Verify, shrink to minimum, then expand by 100 MiB headroom.
+        # Verify and shrink to minimum size so the cached base image is compact.
         _run([str(e2fsprogs_bins["e2fsck"]), "-fn", str(img_path)], env=env)
         _run([str(e2fsprogs_bins["tune2fs"]), "-T", _FIXED_EXT4_LAST_CHECK, str(img_path)], env=env)
         _run([str(e2fsprogs_bins["resize2fs"]), "-M", str(img_path)], env=env)
         _run([str(e2fsprogs_bins["e2fsck"]), "-fn", str(img_path)], env=env)
         _run([str(e2fsprogs_bins["tune2fs"]), "-T", _FIXED_EXT4_LAST_CHECK, str(img_path)], env=env)
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(img_path), str(output_path))
+
+
+def overlay_ext4_image(
+    *,
+    base_rootfs: Path,
+    spaced_bin: Path,
+    spaced_svc_bin: Path,
+    e2fsprogs_bins: dict[str, Path],
+    output_path: Path,
+    spaced_version_file: Path | None = None,
+    cargo_toml: Path | None = None,
+    e2fsck_config: Path | None = None,
+) -> None:
+    """Copy base_rootfs, expand with headroom, and inject spaced binaries + version."""
+    if spaced_version_file is not None:
+        spaced_version = spaced_version_file.read_text(encoding="utf-8").strip()
+        if not spaced_version:
+            raise ValueError(f"Empty spaced version file: {spaced_version_file}")
+    elif cargo_toml is not None:
+        spaced_version = parse_workspace_version(cargo_toml.read_text(encoding="utf-8"))
+    else:
+        raise ValueError("Either spaced_version_file or cargo_toml must be provided")
+    spaced_compat = spaced_compatibility_family(spaced_version)
+
+    env = mke2fs_env(e2fsck_config=e2fsck_config)
+
+    with tempfile.TemporaryDirectory(prefix="space-seed-overlay-") as tmp:
+        tmp_dir = Path(tmp)
+        img_path = tmp_dir / "rootfs.ext4"
+        shutil.copyfile(base_rootfs, img_path)
+        os.chmod(img_path, 0o644)
 
         dump = _run([str(e2fsprogs_bins["dumpe2fs"]), "-h", str(img_path)], env=env).stdout
         block_count = None
@@ -1254,9 +806,41 @@ def build_ext4_image(
         if not block_count or not block_size:
             raise RuntimeError("Failed to parse Block count / Block size from dumpe2fs -h")
 
-        target_size = block_count * block_size + _HEADROOM_BYTES
+        payload_bytes = spaced_bin.stat().st_size + spaced_svc_bin.stat().st_size
+        target_size = compute_overlay_target_size(block_count, block_size, payload_bytes)
         os.truncate(img_path, target_size)
         _run([str(e2fsprogs_bins["resize2fs"]), str(img_path)], env=env)
+
+        version_file = tmp_dir / "version"
+        version_file.write_text(f"{spaced_version}\n", encoding="utf-8")
+        compat_file = tmp_dir / "compatibility-family"
+        compat_file.write_text(f"{spaced_compat}\n", encoding="utf-8")
+
+        overlay_cmd_path = tmp_dir / "overlay.cmd"
+        overlay_cmd_path.write_text(
+            "\n".join(
+                generate_overlay_debugfs_commands(
+                    spaced_bin=spaced_bin,
+                    spaced_svc_bin=spaced_svc_bin,
+                    version_file=version_file,
+                    compat_family_file=compat_file,
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        _run(
+            [
+                str(e2fsprogs_bins["debugfs"]),
+                "-w",
+                "-f",
+                str(overlay_cmd_path),
+                str(img_path),
+            ],
+            env=env,
+        )
+        _run([str(e2fsprogs_bins["tune2fs"]), "-T", _FIXED_EXT4_LAST_CHECK, str(img_path)], env=env)
         _run([str(e2fsprogs_bins["e2fsck"]), "-fn", str(img_path)], env=env)
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1265,32 +849,59 @@ def build_ext4_image(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--apt-tar", required=True, type=Path)
-    parser.add_argument("--cacerts-tar", required=True, type=Path)
-    version_group = parser.add_mutually_exclusive_group(required=True)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    base_parser = subparsers.add_parser("base", help="Build the cached base Ubuntu 24.04 ext4 image")
+    base_parser.add_argument("--apt-tar", required=True, type=Path)
+    base_parser.add_argument("--cacerts-tar", required=True, type=Path)
+    base_parser.add_argument("--rootfs-files-dir", type=Path, default=None)
+    base_parser.add_argument("--mke2fs-config", type=Path, default=None)
+    base_parser.add_argument("--e2fsck-config", type=Path, default=None)
+    base_parser.add_argument("--e2fsprogs-bin", action="append", required=True)
+    base_parser.add_argument("--output", required=True, type=Path)
+
+    overlay_parser = subparsers.add_parser(
+        "overlay", help="Inject spaced binaries and version metadata onto base_rootfs"
+    )
+    overlay_parser.add_argument("--base-rootfs", required=True, type=Path)
+    version_group = overlay_parser.add_mutually_exclusive_group(required=True)
     version_group.add_argument("--spaced-version-file", type=Path, default=None)
     version_group.add_argument("--cargo-toml", type=Path, default=None)
-    parser.add_argument("--spaced", required=True, type=Path)
-    parser.add_argument("--spaced-svc", required=True, type=Path)
-    parser.add_argument("--mke2fs-config", type=Path, default=None)
-    parser.add_argument("--e2fsck-config", type=Path, default=None)
-    parser.add_argument("--e2fsprogs-bin", action="append", required=True)
-    parser.add_argument("--output", required=True, type=Path)
+    overlay_parser.add_argument("--spaced", required=True, type=Path)
+    overlay_parser.add_argument("--spaced-svc", required=True, type=Path)
+    overlay_parser.add_argument("--e2fsck-config", type=Path, default=None)
+    overlay_parser.add_argument("--e2fsprogs-bin", action="append", required=True)
+    overlay_parser.add_argument("--output", required=True, type=Path)
+
     args = parser.parse_args()
 
-    e2fsprogs_bins = _find_e2fsprogs_bins(args.e2fsprogs_bin)
-    build_ext4_image(
-        apt_tar=args.apt_tar,
-        cacerts_tar=args.cacerts_tar,
-        spaced_version_file=args.spaced_version_file,
-        cargo_toml=args.cargo_toml,
-        spaced_bin=args.spaced,
-        spaced_svc_bin=args.spaced_svc,
-        e2fsprogs_bins=e2fsprogs_bins,
-        output_path=args.output,
-        mke2fs_config=args.mke2fs_config,
-        e2fsck_config=args.e2fsck_config,
-    )
+    if args.command == "base":
+        e2fsprogs_bins = _find_e2fsprogs_bins(
+            args.e2fsprogs_bin, required=_BASE_REQUIRED_E2FSPROGS
+        )
+        build_base_ext4_image(
+            apt_tar=args.apt_tar,
+            cacerts_tar=args.cacerts_tar,
+            rootfs_files_dir=args.rootfs_files_dir,
+            e2fsprogs_bins=e2fsprogs_bins,
+            output_path=args.output,
+            mke2fs_config=args.mke2fs_config,
+            e2fsck_config=args.e2fsck_config,
+        )
+    elif args.command == "overlay":
+        e2fsprogs_bins = _find_e2fsprogs_bins(
+            args.e2fsprogs_bin, required=_OVERLAY_REQUIRED_E2FSPROGS
+        )
+        overlay_ext4_image(
+            base_rootfs=args.base_rootfs,
+            spaced_version_file=args.spaced_version_file,
+            cargo_toml=args.cargo_toml,
+            spaced_bin=args.spaced,
+            spaced_svc_bin=args.spaced_svc,
+            e2fsprogs_bins=e2fsprogs_bins,
+            output_path=args.output,
+            e2fsck_config=args.e2fsck_config,
+        )
 
 
 if __name__ == "__main__":

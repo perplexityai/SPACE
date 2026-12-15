@@ -34,6 +34,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
       - name: Build and verify stamped Main CI OCI images and shim artifact
         shell: bash
         env:

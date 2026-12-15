@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -45,10 +46,15 @@ def refresh_manifest(directory, metadata):
 
 
 def assemble(commit):
-    if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() != commit:
-        raise ValueError("Source revision changed during the build")
-    if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip():
-        raise ValueError("Source changed during the build; use a clean checkout")
+    docs_commit = os.environ.get("SPACE_DOCS_COMMIT")
+    if docs_commit:
+        if docs_commit != commit:
+            raise ValueError("Source revision changed during the build")
+    else:
+        if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() != commit:
+            raise ValueError("Source revision changed during the build")
+        if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip():
+            raise ValueError("Source changed during the build; use a clean checkout")
     with tempfile.TemporaryDirectory(prefix="site-", dir=DOCS) as temp:
         site = Path(temp)
         api = copy_bundle(DOCS / "api", site / "api", commit)

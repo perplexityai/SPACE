@@ -288,21 +288,34 @@ _PARITY_CARGO_TOMLS = sorted({
     for label in PRIVILEGED_RUST_TESTS + REDIS_BACKED_RUST_TESTS
 })
 
+py_binary(
+    name = "rust_error_policy_test_runner",
+    srcs = ["rust_error_policy_test.py"],
+    main = "rust_error_policy_test.py",
+    visibility = ["//visibility:public"],
+    deps = ["@rules_python//python/runfiles"],
+)
+
 py_test(
     name = "suite_parity_test",
     size = "small",
     srcs = ["verify_suite_parity.py"],
     args = [
         "--nextest-toml",
-        "$(rootpath //:.config/nextest.toml)",
+        "$(rlocationpath //:.config/nextest.toml)",
         "--rust-suites-bzl",
-        "$(rootpath :rust_suites.bzl)",
+        "$(rlocationpath :rust_suites.bzl)",
+    ] + [
+        arg
+        for label in _PARITY_CARGO_TOMLS
+        for arg in ("--cargo-toml", "$(rlocationpath %s)" % label)
     ],
     data = [
         ":rust_suites.bzl",
         "//:.config/nextest.toml",
     ] + _PARITY_CARGO_TOMLS,
     main = "verify_suite_parity.py",
+    deps = ["@rules_python//python/runfiles"],
 )
 
 py_test(
@@ -311,10 +324,13 @@ py_test(
     srcs = ["postgres_migrations_policy_test.py"],
     data = ["//:postgres_migrations"],
     env = {
-        "POSTGRES_MIGRATIONS": "$(rootpaths //:postgres_migrations)",
+        "POSTGRES_MIGRATIONS": "$(rlocationpaths //:postgres_migrations)",
     },
     main = "postgres_migrations_policy_test.py",
-    deps = ["@pip//pglast"],
+    deps = [
+        "@pip//pglast",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 # ---------------------------------------------------------------------------
@@ -443,22 +459,10 @@ exports_files([
     "docs_guide_test.sh",
 ])
 
-genrule(
-    name = "docs_runner_tool_paths",
-    srcs = [
-        ":mdbook_bin",
-        "//:node_modules/esbuild",
-        "@rules_nodejs//nodejs:current_node_runtime",
-    ],
-    outs = ["docs_runner_tool_paths.txt"],
-    cmd = "printf 'node_runtime=%s\\nmdbook=%s\\nesbuild=%s\\n' '$(rlocationpaths @rules_nodejs//nodejs:current_node_runtime)' '$(rlocationpath :mdbook_bin)' '$(rlocationpaths //:node_modules/esbuild)' > $@",
-)
-
 py_binary(
     name = "docs_runner",
     srcs = ["docs_runner.py"],
     data = [
-        ":docs_runner_tool_paths",
         ":mdbook_bin",
         "//:node_modules/esbuild",
         "//:node_modules/markdown-it",

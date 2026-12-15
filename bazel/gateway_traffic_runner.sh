@@ -105,9 +105,13 @@ fi
 # so system `git` continues to work across `sudo` PATH resets; fall back to a
 # PATH `git` shim only if `git` is not installed.
 runner_tmp=""
+venv_tmp=""
 cleanup_tmp() {
   if [[ -n "${runner_tmp}" ]]; then
     rm -rf "${runner_tmp}" 2>/dev/null || true
+  fi
+  if [[ -n "${venv_tmp}" ]]; then
+    rm -rf "${venv_tmp}" 2>/dev/null || true
   fi
 }
 
@@ -206,7 +210,13 @@ done
 
 uv_bin="$(command -v uv)"
 export UV_CACHE_DIR="${UV_CACHE_DIR:-${TMPDIR:-/tmp}/space-uv-cache}"
-environment="${PWD}/target/gateway-traffic/venv"
+if [[ -n "${TEST_TMPDIR:-}" ]]; then
+  environment="${TEST_TMPDIR}/gateway-traffic-venv"
+else
+  venv_tmp="$(mktemp -d)"
+  trap cleanup_tmp EXIT
+  environment="${venv_tmp}/venv"
+fi
 if [[ ! -x "${environment}/bin/python" ]]; then
   "$uv_bin" venv --python python3 "$environment"
 fi

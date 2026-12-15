@@ -1086,7 +1086,11 @@ func kindStateDir() string {
 }
 
 func provisionLogPath(clusterName string) string {
-	return filepath.Join(kindStateDir(), fmt.Sprintf("plugin-provision-%s.log", clusterName))
+	dir := strings.TrimSpace(os.Getenv("TEST_UNDECLARED_OUTPUTS_DIR"))
+	if dir == "" {
+		dir = kindStateDir()
+	}
+	return filepath.Join(dir, fmt.Sprintf("plugin-provision-%s.log", clusterName))
 }
 
 // acquireClusterLock takes a cross-process advisory flock scoped to clusterName
