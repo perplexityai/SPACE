@@ -286,12 +286,13 @@ fn the_resumer_skips_a_suspending_row_without_one_readable_teardown() {
     let newer = SandboxId::new();
     insert_newer_teardown(&conn, newer);
 
-    let rows = crate::db::scan::teardown_owned_suspending(&conn).unwrap();
+    let rows = crate::db::scan::resumable_teardown_suspends(&conn, true).unwrap();
     assert_eq!(
         rows,
-        vec![crate::db::TeardownOwnedSuspendingRow {
+        vec![crate::db::ResumableTeardownSuspend {
             sandbox_id: owned.to_string(),
             execution_generation: generation(GENERATION),
+            resident: None,
         }]
     );
 }

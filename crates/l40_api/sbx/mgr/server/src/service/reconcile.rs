@@ -575,7 +575,7 @@ impl SandboxManagerService {
                 if let Some(hold) = self.automatic_suspend_hold(&row)? {
                     // While sealed the drain already paces this work. Never
                     // start an idle retry behind one of its queued actions.
-                    let unsealed = || self.activation_seal.status().sealed_generation.is_none();
+                    let unsealed = || self.activation_seal.is_known_unsealed();
                     let resolved = unsealed()
                         && match self
                             .resolve_retained_capture(&row, hold, || {

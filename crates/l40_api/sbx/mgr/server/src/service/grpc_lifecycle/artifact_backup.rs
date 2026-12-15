@@ -1463,10 +1463,10 @@ impl SandboxManagerService {
         let id = row.current_local_artifact_id.ok_or_else(held)?;
         match hold {
             CaptureHold::UnknownOwner => return Err(Status::failed_precondition(hold.reason())),
-            CaptureHold::Superseded => {}
-            CaptureHold::Unconfirmed => {
-                // A restored pin can have neither a stamp nor a local job.
-                // Use the exact-artifact proof, never a placement lookup.
+            CaptureHold::Unconfirmed | CaptureHold::Superseded => {
+                // The refusal survives a later admission. If READY committed
+                // but its reply was lost, even a failed local job can have
+                // an exact backup. Prove it before asking for a destination.
                 let pin = crate::sandbox_eviction::PinnedArtifact {
                     artifact_id: id,
                     artifact_kind: ArtifactKind::Full,

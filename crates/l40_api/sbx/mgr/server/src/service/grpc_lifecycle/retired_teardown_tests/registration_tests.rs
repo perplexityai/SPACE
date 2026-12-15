@@ -77,6 +77,22 @@ fn node_local_suspend_registers_under_its_kubernetes_execution() {
     assert_eq!(super::super::node_local_registration_generation(&row), None);
 }
 
+async fn wake_live_rollback(service: &SandboxManagerService, sandbox_id: String) {
+    service
+        .wake_with_start_config(
+            sandbox_id,
+            Some(Duration::from_millis(20)),
+            crate::service::activation_support::WakeStartConfig {
+                target_state: SandboxState::Paused,
+                ..Default::default()
+            },
+            true,
+            None,
+        )
+        .await
+        .expect("live rollback must remain wakeable");
+}
+
 /// The node-local suspend path end to end, up to the runtime it keeps: the
 /// upload it persists carries the sandbox's Kubernetes execution generation
 /// as the capture's own,
@@ -198,6 +214,7 @@ async fn node_local_suspend_retains_the_published_capture_on_live_rollback(
                 None
             );
             service.assert_drain_would_suspend();
+            Box::pin(wake_live_rollback(&service, sandbox_id)).await;
             drain(&service).await;
             return;
         }
@@ -296,19 +313,7 @@ async fn node_local_suspend_retains_the_published_capture_on_live_rollback(
                 .is_none()
         );
         assert_eq!(begun_attempts(), attempts);
-        service
-            .wake_with_start_config(
-                sandbox_id.clone(),
-                Some(Duration::from_millis(20)),
-                crate::service::activation_support::WakeStartConfig {
-                    target_state: SandboxState::Paused,
-                    ..Default::default()
-                },
-                true,
-                None,
-            )
-            .await
-            .expect("live rollback must remain wakeable");
+        Box::pin(wake_live_rollback(&service, sandbox_id)).await;
         drain(&service).await;
     })
     .await;

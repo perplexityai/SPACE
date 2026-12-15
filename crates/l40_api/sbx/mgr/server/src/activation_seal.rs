@@ -552,6 +552,11 @@ impl ActivationSeal {
         Ok(record.generation)
     }
 
+    /// A missing sealed generation alone can also mean an unreadable row.
+    pub(crate) fn is_known_unsealed(&self) -> bool {
+        self.lock_state().reading() == SealReading::Unsealed
+    }
+
     /// Why the seal row couldn't be read, while the last read failed and no
     /// seal or cancel has read it since; a preview can't report it then.
     pub(crate) fn read_error(&self) -> Option<String> {
