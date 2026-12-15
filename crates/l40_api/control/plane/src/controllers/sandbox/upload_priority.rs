@@ -76,21 +76,9 @@ impl SandboxController {
     /// The execution is already retired. Even a stalled catalog read must
     /// only cost the hint budget, never refuse a local restore or lease join.
     pub(crate) async fn promote_committed_suspend(&self, db: &Db, id: SandboxId) {
-        let hint = async {
-            if let Some(upload) =
-                pplx_space_snapshot_store::upload::reconnect_upload(db, id, None).await?
-            {
-                self.lifecycle
-                    .promote_suspend_upload(db, id, upload, None)
-                    .await;
-            }
-            Ok::<_, pplx_space_postgres_pool::DbError>(())
-        };
-        match tokio::time::timeout(HINT_BUDGET, hint).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%id, %error, "committed suspend lookup unavailable"),
-            Err(_) => tracing::debug!(%id, "committed suspend promotion budget exhausted"),
-        }
+        self.lifecycle
+            .promote_without_probe(db, id, Hint::Committed)
+            .await;
     }
 
     pub(crate) async fn promote_suspend_upload(
@@ -105,12 +93,21 @@ impl SandboxController {
     }
 }
 
+pub(super) enum Hint {
+    Committed,
+    Delete,
+}
+
 impl LifecycleController {
-    pub(super) async fn promote_before_delete(&self, db: &Db, id: SandboxId) {
+    pub(super) async fn promote_without_probe(&self, db: &Db, id: SandboxId, hint: Hint) {
         // The locked delete gate remains authoritative, even if the node
         // disappeared or doesn't implement promotion yet.
         let promote = async {
-            let uploads = pending_suspends(db, id).await?;
+            use pplx_space_snapshot_store::upload::reconnect_upload;
+            let uploads = match hint {
+                Hint::Delete => pending_suspends(db, id).await?,
+                Hint::Committed => reconnect_upload(db, id, None).await?.into_iter().collect(),
+            };
             stream::iter(uploads)
                 .for_each_concurrent(4, |upload| async move {
                     self.promote_suspend_upload(db, id, upload, None).await;
@@ -121,7 +118,7 @@ impl LifecycleController {
         match tokio::time::timeout(HINT_BUDGET, promote).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(%id, %error, "failed to look up suspend uploads"),
-            Err(_) => tracing::debug!(%id, "delete promotion budget exhausted"),
+            Err(_) => tracing::debug!(%id, "suspend promotion budget exhausted"),
         }
     }
 

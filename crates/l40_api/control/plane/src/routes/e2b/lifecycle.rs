@@ -940,19 +940,13 @@ pub(super) async fn connect_sandbox_inner(
     if let Some(err) = teardown_lifecycle_connect_error(&sandbox) {
         return Err(err);
     }
+    let context = (reconnect_identity, reconnect_started_at);
+    let fence = |row, view| fenced_connect(&state, &scope, row, view, context);
     let (sandbox, native, in_place) =
         if matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
             || should_wake_on_connect(&sandbox, &native)
         {
-            fenced_connect(
-                &state,
-                &scope,
-                sandbox,
-                native,
-                reconnect_identity,
-                reconnect_started_at,
-            )
-            .await?
+            fence(sandbox, native).await?
         } else {
             (sandbox, native, None)
         };
@@ -1053,15 +1047,7 @@ pub(super) async fn connect_sandbox_inner(
             };
             match connect_touch_recovery(touch_outcome, &sandbox, &native, retries_remaining) {
                 ConnectTouchRecovery::Wake => {
-                    let (sandbox, _, in_place) = fenced_connect(
-                        &state,
-                        &scope,
-                        sandbox,
-                        native,
-                        reconnect_identity,
-                        reconnect_started_at,
-                    )
-                    .await?;
+                    let (sandbox, _, in_place) = fence(sandbox, native).await?;
                     wake_attempted = true;
                     wake_trace.wake_required();
                     if let Err(err) =

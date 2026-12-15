@@ -95,6 +95,12 @@ fn test_ecw_credential_keyring() -> EcwCredentialKeyring {
     EcwCredentialKeyring::from_current_key_for_test(TEST_ECW_CREDENTIAL_KEY)
 }
 
+#[cfg(feature = "kubernetes")]
+const EMPTY_CONNECT: ConnectRouteRequestShape = ConnectRouteRequestShape {
+    label: "empty body",
+    body: None,
+};
+
 fn configure_test_ecw_credential_keyring(state: &mut AppState) {
     state.ecw_credential_keyring = Arc::new(test_ecw_credential_keyring());
 }
@@ -4897,13 +4903,8 @@ async fn connect_route_recovers_missing_pod_after_current_suspend_snapshot(
     let fixture = missing_pod_suspend_fixture.await?;
 
     // Act.
-    let connect = fixture.app.clone().oneshot(connect_route_request(
-        fixture.sandbox_id,
-        ConnectRouteRequestShape {
-            label: "empty body",
-            body: None,
-        },
-    )?);
+    let request = connect_route_request(fixture.sandbox_id, EMPTY_CONNECT)?;
+    let connect = fixture.app.clone().oneshot(request);
     let response = if initial == "creating" {
         let entered = std::sync::Arc::new(tokio::sync::Notify::new());
         let pending = tokio::spawn(super::FENCE_ENTERED.scope(entered.clone(), connect));
@@ -5274,13 +5275,8 @@ async fn connect_route_preserves_missing_pod_while_suspend_snapshot_is_not_ready
     let fixture = missing_pod_suspend_fixture.await?;
 
     // Act.
-    let connect = fixture.app.clone().oneshot(connect_route_request(
-        fixture.sandbox_id,
-        ConnectRouteRequestShape {
-            label: "empty body",
-            body: None,
-        },
-    )?);
+    let request = connect_route_request(fixture.sandbox_id, EMPTY_CONNECT)?;
+    let connect = fixture.app.clone().oneshot(request);
     let entered = std::sync::Arc::new(tokio::sync::Notify::new());
     let pending = tokio::spawn(super::FENCE_ENTERED.scope(entered.clone(), connect));
     tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;

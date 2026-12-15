@@ -118,7 +118,14 @@ impl SandboxController {
                     )),
                 }),
             Some(SandboxLifecycleState::Paused) => {
-                Box::pin(run(SandboxAction::Resume)).await.map(drop)
+                let budget = super::DEFAULT_BLOCKING_WAIT_TIMEOUT;
+                let remaining = budget.saturating_sub(started.elapsed());
+                let resume = Box::pin(run(SandboxAction::Resume));
+                let elapsed = ControllerError::service_unavailable("connect deadline elapsed");
+                tokio::time::timeout(remaining, resume)
+                    .await
+                    .unwrap_or(Err(elapsed))
+                    .map(drop)
             }
             _ => return Box::pin(run(SandboxAction::Wake)).await.map(drop),
         };

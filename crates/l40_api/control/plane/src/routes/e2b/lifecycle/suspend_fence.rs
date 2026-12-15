@@ -31,8 +31,7 @@ pub(super) async fn fenced_connect(
     scope: &SandboxAccessScope,
     sandbox: Sandbox,
     native: SandboxResponse,
-    identity: SandboxApiMetricIdentity,
-    started: std::time::Instant,
+    (identity, started): (SandboxApiMetricIdentity, std::time::Instant),
 ) -> Result<ConnectRows, E2bApiError> {
     if matches!(
         sandbox.lifecycle.parse(),
