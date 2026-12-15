@@ -162,8 +162,11 @@ moved.
     `tenant_id`, and moves the admin visibility route to take a tenant UUID.
   - Until phase 3, a private template is visible to every tenant served by
     the same key's organization.
-- **Caller's job.** Sharing a template between its own tenants. Whether SPACE
-  keeps cross-tenant publication is an open question in the RFC.
+- **Admin and system templates.** Templates an admin creates, and reserved
+  system templates, are owned by `clusters.managing_org_id` today. They become
+  generic, with `tenant_id` NULL, and `managing_org_id` is deleted.
+- **Caller's job.** Sharing a template between its own tenants. Nothing shares
+  a template between organizations today, and nothing will between tenants.
 
 ### Organization-scoped node groups
 
@@ -242,8 +245,3 @@ moved.
   phase 3 has moved those readers.
 - **Rollback order.** Each phase's down migration drops columns that its code
   writes, so the code is rolled back first.
-
-## Open questions
-
-- Do template publication grants between tenants survive?
-- What does `clusters.managing_org_id` become?

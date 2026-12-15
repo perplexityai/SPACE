@@ -85,7 +85,10 @@ by change plan.
   records no end-user ID. Queued operations store the key ID and run as the
   operation's tenant plus that key; no executor loads a user.
 - Console and password login are removed, with `sessions` and the console
-  branding settings. Operators reach admin routes with an admin API key.
+  branding settings. The admin API authenticates only through them today,
+  gated on the caller's organization being `clusters.managing_org_id`. It
+  moves to an admin kind of API key before they go, and `managing_org_id` is
+  deleted.
 - Admin routes that act for a tenant take its UUID. With no registry there is
   nothing to check it against, so an unknown UUID is accepted, the same as on
   the public surfaces.
@@ -227,7 +230,8 @@ keys on today and whether keying it on a trusted, caller-supplied tenant works.
 
 `x-space-federated-org-id`, `x-space-federated-user-id`, the federated service
 grant headers, `organizations`, `users`, `sessions`, console and password
-login, organization and user admin routes, the organization hierarchy, the
+login, organization and user admin routes, the organization hierarchy,
+`clusters.managing_org_id`, the
 federated owner and federated grant tables, the issuer columns and every
 `org_id` and `*_user_id` owner column.
 
@@ -303,8 +307,6 @@ not change.
 - Should Computer users with no organization stay on the nil tenant, or get a
   per-user tenant (for example a v5 UUID over the user ID) so SPACE can count
   them apart?
-- Do template publication grants between tenants survive, or is a template
-  only generic or owned by one tenant?
 - Do existing wrapped keys keep their legacy organization and user UUIDs for
   their associated data, or are they rewrapped under `tenant_id` before the
   drop?
