@@ -60,13 +60,14 @@ test('legacy successes and malformed verdicts never render as CLEAN', () => {
 });
 
 test('ordinary planned work does not override the complete server verdict', () => {
+  const planned = [pending('a', 'moving', true), pending('b', 'external', true)];
   const value = preview({
     verdict: 'clean', checked_at: CHECKED, reasons: [],
-    pending: [pending('a', 'moving', true), pending('b', 'external', true)],
+    pending: planned,
   });
-  const result = previewReadiness(value);
-  assert.equal(result.verdict, 'clean');
-  assert.deepEqual(result.orphanInventoryCoverage, COVERAGE);
+  assert.deepEqual(previewReadiness(value), {
+    verdict: 'clean', checkedAt: CHECKED, reasons: [], pending: planned, orphanInventoryCoverage: COVERAGE,
+  });
 });
 
 test('the readiness badge counts a reason once across sources', () => {
@@ -241,7 +242,7 @@ test('a failed bulk row keeps its readiness UNKNOWN and the failure the API gave
 
 // The API's answer for a node whose evidence can't establish readiness
 // (`drain_preview.rs`): a 200 with the verdict `unknown`, the reasons, and
-// `error` and `reason` naming the first.
+// `reason` naming the deciding rejection.
 const unprovenAnswer = (code: string) => preview({
   verdict: 'unknown',
   checked_at: CHECKED,
@@ -251,7 +252,7 @@ const unprovenAnswer = (code: string) => preview({
   orphan_inventory_coverage: undefined,
 });
 
-test('a 200 unknown answer shows UNKNOWN with its reasons and no error box', () => {
+test('a 200 unknown answer shows UNKNOWN with its reasons, distinct reported blockers and no error box', () => {
   for (const code of ['evidence_limit', 'invalid_evidence', 'orphan_inventory_incomplete']) {
     const answer = { ...unprovenAnswer(code), refusals: REFUSALS };
     const panel = previewPanel(answer, null, null);
@@ -265,6 +266,20 @@ test('a 200 unknown answer shows UNKNOWN with its reasons and no error box', () 
     assert.deepEqual(row.readiness.refusals, REFUSALS);
     assert.deepEqual(row.readiness.reasons.map((r) => r.code), [code]);
   }
+  // The API prepends the deciding rejection to the worker's own blockers.
+  const reported = { reason: 'volume still attached' };
+  const reasons = [
+    { code: 'orphan_process', source: 'node' as const, detail: 'untracked process' },
+    { code: 'invalid_evidence', source: 'node' as const },
+  ];
+  const value = {
+    ...unprovenAnswer('invalid_evidence'), reasons,
+    blocked: [{ reason: 'invalid evidence' }, { reason: 'untracked process' }, reported, reported],
+  };
+  assert.deepEqual(previewRow({ id: NODE }, { ok: true, value }), {
+    nodeId: NODE, failure: null,
+    readiness: { verdict: 'unknown', checkedAt: CHECKED, reasons, blocked: [reported] },
+  });
 });
 
 test('a 503 node_unreachable shows the unreachable label with its message and refusals', () => {

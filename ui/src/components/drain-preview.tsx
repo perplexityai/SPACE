@@ -15,6 +15,7 @@ import {
 import { publicSandboxIdFromAny } from '@/lib/sandbox-id';
 
 const { Text, Title } = Typography;
+const evidenceTableStyles = { body: { cell: { overflowWrap: 'anywhere' } } } as const;
 
 // A sandbox the node names, linked to its page.
 function SandboxRef({ id }: { id: string }) {
@@ -120,6 +121,7 @@ export function DrainPreviewPanel({
           <Title level={5}>Reasons</Title>
           <Table
             size="small"
+            styles={evidenceTableStyles}
             dataSource={byPosition(result.reasons)}
             pagination={result.reasons.length > 20 ? { pageSize: 20 } : false}
             columns={[
@@ -134,6 +136,7 @@ export function DrainPreviewPanel({
       {result?.blocked?.length ? (
         <Table
           size="small"
+          styles={evidenceTableStyles}
           dataSource={byPosition(result.blocked)}
           pagination={result.blocked.length > 20 ? { pageSize: 20 } : false}
           columns={[{ title: 'Reported blockers', dataIndex: 'reason' }]}
@@ -173,6 +176,7 @@ export function DrainPreviewPanel({
           <Title level={5} style={{ marginTop: 12 }}>Planned evacuation and waits ({pending.length})</Title>
           <Table
             size="small"
+            styles={evidenceTableStyles}
             dataSource={byPosition(pending)}
             pagination={pending.length > 20 ? { pageSize: 20 } : false}
             locale={{ emptyText: 'Nothing to do or wait for' }}

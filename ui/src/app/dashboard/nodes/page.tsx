@@ -956,7 +956,9 @@ export default function NodesPage() {
         return (
           <div data-readiness-node={node.id} style={{ minWidth: 144 }}>
             <ReadinessBadge result={row?.readiness} failure={row?.failure} />
-            {row?.readiness.verdict === 'unknown' && (row.failure || row.readiness.reasons.length || row.readiness.pending?.length) ? (
+            {row?.readiness.verdict === 'unknown' && (
+              row.failure || row.readiness.reasons.length || row.readiness.pending?.length || row.readiness.blocked?.length
+            ) ? (
               <Button
                 size="small"
                 type="link"

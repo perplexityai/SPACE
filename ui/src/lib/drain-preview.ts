@@ -166,11 +166,18 @@ export function previewReadiness(value: unknown, failure?: { status?: unknown })
   const pending = Array.isArray(fields.pending) ? fields.pending.filter(isPending) : [];
   const validPending = fields.pending === undefined || (Array.isArray(fields.pending) && pending.length === fields.pending.length);
   const noRefusals = absentOrEmpty(fields.refusals) && absentOrEmpty(fields.blocked);
-  // An older worker's blocked list may be the only explanation. Keep entries
-  // not already shown verbatim in the reasons table out of the list badge.
-  const shown = new Set(reasons.map(reason => reason.detail));
-  const blocked = failure && Array.isArray(fields.blocked)
-    ? fields.blocked.filter(entry => typeof entry?.reason === 'string' && !shown.has(entry.reason)) : [];
+  // A 200 UNKNOWN prepends the deciding reason (detail or code in words)
+  // to the worker's blockers. Keep distinct reports for display only.
+  const blocked: DrainPreviewBlocked[] = [];
+  if ((failure || fields.verdict === 'unknown') && Array.isArray(fields.blocked)) {
+    const shown = new Set(reasons.map(({ code, detail }) => detail ?? code.replaceAll('_', ' ')));
+    for (const entry of fields.blocked) {
+      const reason = entry?.reason;
+      if (typeof reason !== 'string' || !reason.trim() || shown.has(reason)) continue;
+      shown.add(reason);
+      blocked.push({ reason });
+    }
+  }
   // The failure box already lists refusals. A 200 with rejected evidence can carry them too.
   const refusals = failure ? [] : strings(fields.refusals);
   const details = {
