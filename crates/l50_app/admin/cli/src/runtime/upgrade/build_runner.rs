@@ -840,13 +840,17 @@ pub(super) async fn recover_concurrently_removed_match(
         &content_hash,
     )?;
     let bound = state.release_environments.get(&release_id) == Some(&matched.environment)
-        && (state.rebuilt_release_ids.contains(&release_id)
-            || state.drill_release_ids.contains(&release_id)
-            || (matched.drill
-                && matched
+        && if !matched.drill {
+            state.rebuilt_release_ids.contains(&release_id)
+                && !state.drill_release_ids.contains(&release_id)
+        } else {
+            state.rebuilt_release_ids.contains(&release_id)
+                || state.drill_release_ids.contains(&release_id)
+                || matched
                     .prior_release_ids
                     .as_ref()
-                    .is_some_and(|priors| priors.contains(&release_id))));
+                    .is_some_and(|priors| priors.contains(&release_id))
+        };
     if !bound {
         return Err(concurrent_err());
     }

@@ -738,6 +738,17 @@ async fn submission_timeout_unverified_receipt_and_concurrent_settlement() {
         assert_eq!(recovered["resumed_existing"], true);
         assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
 
+        // Non-drill recovery must not treat a drill-owned release as settled.
+        let mut non_drill_matched = matched.clone();
+        non_drill_matched.drill = false;
+        let non_drill_err =
+            super::build_runner::recover_concurrently_removed_match(&ctx, non_drill_matched, true)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(non_drill_err.contains("concurrently removed"));
+        assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
+
         upd(&store, |s| {
             s.drill_release_ids.clear();
             s.release_environments.clear();
