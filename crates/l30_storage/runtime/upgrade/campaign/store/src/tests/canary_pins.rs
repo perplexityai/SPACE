@@ -546,6 +546,36 @@ async fn force_restart_target_markers_detach_from_source_node_and_node_slots() -
             .await?
             .is_empty()
     );
+    sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
+        .bind(can_b)
+        .bind(Stopped.as_str())
+        .execute(pool)
+        .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_observed_states SET execution_metadata = jsonb_build_object('environment', $2::text) WHERE sandbox_id = $1"
+    )).bind(can_b).bind(environment(91).to_string()).execute(pool).await?;
+    let (sp_hit, st_hit) = (
+        stopped_pending_target_sandboxes(
+            pool,
+            can_cid,
+            SubstrateKind::Kubernetes,
+            &[],
+            Some(can_a),
+            1,
+        )
+        .await?,
+        started_pending_target_sandboxes(
+            pool,
+            can_cid,
+            SubstrateKind::Kubernetes,
+            &[],
+            Some(can_a),
+            1,
+        )
+        .await?,
+    );
+    assert_eq!((sp_hit.items.len(), sp_hit.items[0].sandbox_id), (1, can_b));
+    assert_eq!((st_hit.items.len(), st_hit.items[0].sandbox_id), (1, can_b));
     Ok(())
 }
 

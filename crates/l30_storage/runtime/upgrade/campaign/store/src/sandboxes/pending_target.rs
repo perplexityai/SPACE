@@ -107,7 +107,7 @@ pub(crate) static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
          in_flight_cluster AS (SELECT COALESCE(sum(items), 0)::bigint AS total FROM in_flight),
          campaign_gate AS (
              SELECT c.id, c.kind, c.phase, c.to_environment_ref, c.max_in_flight_per_node, c.max_in_flight_per_cluster, ifc.total AS cluster_in_flight,
-                    (c.phase = $16 AND EXISTS (SELECT 1 FROM runtime_upgrade_items sp WHERE sp.campaign_id = $1 AND sp.phase = $9 AND sp.started = TRUE)) AS canary_pinned
+                    (c.phase = $16 AND EXISTS (SELECT 1 FROM (SELECT sp.subject_id FROM runtime_upgrade_items sp WHERE sp.campaign_id = $1 AND sp.phase = $9 AND sp.started = TRUE ORDER BY sp.subject_id LIMIT 1) sp_probe)) AS canary_pinned
              FROM runtime_upgrade_campaigns c CROSS JOIN in_flight_cluster ifc
              WHERE c.id = $1 AND c.phase = ANY($15)
                AND ifc.total < (CASE WHEN c.phase = $16 THEN 1 ELSE c.max_in_flight_per_cluster END)
