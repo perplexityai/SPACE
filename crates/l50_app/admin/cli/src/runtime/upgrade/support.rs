@@ -2,12 +2,14 @@
 //! template-release queries for `space-admin-cli runtime upgrade` subcommands.
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     future::Future,
     path::Path,
     time::Duration,
 };
 
+use jiff::Timestamp;
 use pplx_space_execution_catalog::catalog::initial_environment_reference;
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_template_model::TemplateName;
@@ -17,10 +19,13 @@ use uuid::Uuid;
 
 pub(super) use super::records::{FencedPoolShape, SavedWarmPoolConfig};
 use super::{
-    Counts, UpgradePolicy, UpgradePopulation, UpgradeState, UpgradeStateStore, decode, opt_env,
+    Counts, PolicyEnvironmentState, UpgradePolicy, UpgradePopulation, UpgradeState,
+    UpgradeStateStore, decode, opt_env,
     state::{ClusterIdentity, StateFileLock},
 };
-use crate::admin_client::{ADMIN_API_PREFIX, AdminClient, CliError, WarmPoolConfigResponse};
+use crate::admin_client::{
+    ADMIN_API_PREFIX, AdminClient, CliError, WarmPoolConfigOwner, WarmPoolConfigResponse,
+};
 
 /// Atomic pre-campaign cluster inventory captured once before starting template campaigns.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -59,6 +64,17 @@ impl CampaignRollbackState {
         sources: impl IntoIterator<Item = EnvironmentReference>,
     ) -> bool {
         extend_unique(&mut self.source_environments, sources)
+    }
+
+    // Consumed by the stacked `runtime upgrade campaign` command handler.
+    #[allow(
+        dead_code,
+        reason = "consumed by the stacked `runtime upgrade campaign` command handler"
+    )]
+    pub(crate) fn record_baseline(&mut self, baseline: PreCampaignBaseline) -> bool {
+        let changed = self.baseline.as_ref() != Some(&baseline);
+        self.baseline = Some(baseline);
+        changed
     }
 }
 
@@ -133,6 +149,72 @@ pub(super) fn to_saved_config(
     saved.pending_retirement = true;
     saved.replacement_twin_pool_id = replacement_twin_pool_id;
     Ok(saved)
+}
+
+// Consumed by the stacked `runtime upgrade campaign` command handler.
+#[allow(
+    dead_code,
+    reason = "consumed by the stacked `runtime upgrade campaign` command handler"
+)]
+pub(super) fn discover_sources(
+    explicit_from: &[EnvironmentReference],
+    to: EnvironmentReference,
+    policy: &UpgradePolicy,
+    population: &UpgradePopulation,
+    prior_default: Option<EnvironmentReference>,
+) -> (Vec<EnvironmentReference>, Vec<EnvironmentReference>) {
+    if !explicit_from.is_empty() {
+        let mut deduped = Vec::new();
+        extend_unique(&mut deduped, explicit_from.iter().copied());
+        return (deduped, Vec::new());
+    }
+
+    let mut counts: BTreeMap<EnvironmentReference, u64> = population
+        .environments
+        .iter()
+        .map(|e| (e.environment_ref, e.counts.template_releases))
+        .collect();
+    let initial = initial_environment_reference();
+    if population.unbound.template_releases > 0 {
+        *counts.entry(initial).or_default() += population.unbound.template_releases;
+    }
+
+    let mut candidates = Vec::new();
+    for env in policy
+        .environments
+        .iter()
+        .map(|e| e.environment_ref)
+        .chain(counts.keys().copied())
+    {
+        if env != to && policy.entry(env).map(|e| e.state) != Some(PolicyEnvironmentState::Blocked)
+        {
+            extend_unique(&mut candidates, [env]);
+        }
+    }
+
+    // Rank active/prior default first and `allowed` ahead of `deprecated` so
+    // `copy_pools` copies manual pool configs from the active source first.
+    candidates.sort_by_key(|&env| {
+        let default_rank = match Some(env) {
+            x if x == policy.default_environment_ref => 0u8,
+            x if x == prior_default => 1,
+            _ => 2,
+        };
+        let state_rank = match policy.entry(env).map(|e| e.state) {
+            Some(PolicyEnvironmentState::Allowed) => 0u8,
+            None => 1,
+            Some(PolicyEnvironmentState::Deprecated | PolicyEnvironmentState::Blocked) => 2,
+        };
+        (
+            default_rank,
+            state_rank,
+            Reverse(counts.get(&env).copied().unwrap_or(0)),
+            env,
+        )
+    });
+    candidates
+        .into_iter()
+        .partition(|env| counts.get(env).copied().unwrap_or(0) > 0)
 }
 
 pub(super) fn campaign_sources_match(
@@ -256,6 +338,145 @@ pub(super) fn same_release_population(a: &UpgradePopulation, b: &UpgradePopulati
         && envs(a) == envs(b)
 }
 
+// Consumed by the stacked `runtime upgrade campaign` command handler.
+#[allow(
+    dead_code,
+    reason = "consumed by the stacked `runtime upgrade campaign` command handler"
+)]
+pub(super) fn collect_baseline(
+    population: &UpgradePopulation,
+    target: EnvironmentReference,
+    sources: &[EnvironmentReference],
+    releases: &[WireTemplateRelease],
+    pools: &[WarmPoolConfigResponse],
+    population_stable: bool,
+) -> PreCampaignBaseline {
+    let initial = initial_environment_reference();
+    let exclusively_on_sources = population.invalid.template_releases == 0
+        && population.unrecorded.template_releases == 0
+        && (population.unbound.template_releases == 0 || sources.contains(&initial))
+        && population
+            .environments
+            .iter()
+            .all(|e| e.counts.template_releases == 0 || sources.contains(&e.environment_ref));
+    let non_target_releases =
+        population_stable.then(|| non_target_release_count(population, target));
+    let (mut release_ids, mut pool_ids, mut build_keys) = (Vec::new(), Vec::new(), Vec::new());
+    extend_unique(&mut release_ids, releases.iter().map(|r| r.id));
+    extend_unique(
+        &mut release_ids,
+        pools.iter().map(|p| p.template_release_id),
+    );
+    extend_unique(&mut pool_ids, pools.iter().map(|p| p.id));
+    let release_keys = releases
+        .iter()
+        .filter_map(|r| build_key(r.template_name.as_str(), &r.content_hash));
+    let pool_keys = pools
+        .iter()
+        .filter_map(|p| build_key(&p.template_name, &p.content_hash));
+    extend_unique(&mut build_keys, release_keys.chain(pool_keys));
+    PreCampaignBaseline {
+        exclusively_on_sources,
+        non_target_releases,
+        release_ids,
+        pool_ids,
+        build_keys,
+    }
+}
+
+// Consumed by the stacked `runtime upgrade campaign` command handler.
+#[allow(
+    dead_code,
+    reason = "consumed by the stacked `runtime upgrade campaign` command handler"
+)]
+pub(super) fn discover_twins(
+    releases: &[WireTemplateRelease],
+    pools: &[WarmPoolConfigResponse],
+    state: &UpgradeState,
+    target_confirmed: bool,
+) -> (Vec<Uuid>, Vec<Uuid>) {
+    if !target_confirmed {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(base) = state.campaign.baseline.as_ref() else {
+        return (Vec::new(), Vec::new());
+    };
+    let base_rels: BTreeSet<Uuid> = base.release_ids.iter().copied().collect();
+    let base_pools: BTreeSet<Uuid> = base.pool_ids.iter().copied().collect();
+    let base_keys: BTreeSet<&str> = base.build_keys.iter().map(String::as_str).collect();
+    let rel_by_id: BTreeMap<Uuid, &WireTemplateRelease> =
+        releases.iter().map(|r| (r.id, r)).collect();
+    let (mut post_originals, mut missing_ts_keys) = (BTreeMap::new(), BTreeSet::new());
+    for rel in releases {
+        if base_rels.contains(&rel.id) {
+            continue;
+        }
+        let Some(key) = build_key(rel.template_name.as_str(), &rel.content_hash) else {
+            continue;
+        };
+        if base_keys.contains(key.as_str()) {
+            continue;
+        }
+        match rel.parsed_created_at() {
+            Some(ts) => {
+                let candidate = (ts, rel.id);
+                post_originals
+                    .entry(key)
+                    .and_modify(|current| {
+                        if candidate < *current {
+                            *current = candidate;
+                        }
+                    })
+                    .or_insert(candidate);
+            }
+            None => {
+                missing_ts_keys.insert(key);
+            }
+        }
+    }
+
+    let mut new_twins = Vec::new();
+    for rel in releases {
+        if base_rels.contains(&rel.id) || !rel.tags.is_empty() {
+            continue;
+        }
+        let Some(key) = build_key(rel.template_name.as_str(), &rel.content_hash) else {
+            continue;
+        };
+        let post_twin = !missing_ts_keys.contains(&key)
+            && post_originals
+                .get(&key)
+                .is_some_and(|&(_, orig_id)| orig_id != rel.id);
+        if base_keys.contains(key.as_str()) || post_twin {
+            extend_unique(&mut new_twins, [rel.id]);
+        }
+    }
+    for pool in pools {
+        let release_id = pool.template_release_id;
+        if !base_rels.contains(&release_id)
+            && !rel_by_id.contains_key(&release_id)
+            && build_key(&pool.template_name, &pool.content_hash)
+                .is_some_and(|key| base_keys.contains(key.as_str()))
+        {
+            extend_unique(&mut new_twins, [release_id]);
+        }
+    }
+
+    let mut all_twins: BTreeSet<Uuid> = state.campaign.twin_release_ids.iter().copied().collect();
+    all_twins.extend(new_twins.iter().copied());
+    let new_pools = pools
+        .iter()
+        .filter(|p| {
+            p.managed_by == WarmPoolConfigOwner::Manual
+                && !p.encryptable
+                && !base_pools.contains(&p.id)
+                && all_twins.contains(&p.template_release_id)
+        })
+        .map(|p| p.id)
+        .collect();
+    (new_twins, new_pools)
+}
+
 pub(super) fn extend_unique<T: PartialEq>(
     target: &mut Vec<T>,
     items: impl IntoIterator<Item = T>,
@@ -358,6 +579,18 @@ impl UpgradeDeadline {
         Ok(Self { at, budget })
     }
 
+    // Consumed by the stacked `runtime upgrade campaign` command handler.
+    #[allow(
+        dead_code,
+        reason = "consumed by the stacked `runtime upgrade campaign` command handler"
+    )]
+    pub(super) fn capped(self, max: Duration) -> Self {
+        match Instant::now().checked_add(max) {
+            Some(at) if at < self.at => Self { at, budget: max },
+            _ => self,
+        }
+    }
+
     pub(super) fn expired(self) -> bool {
         Instant::now() >= self.at
     }
@@ -398,7 +631,28 @@ pub(super) struct WireTemplateRelease {
     pub(super) content_hash: String,
     #[serde(default)]
     pub(super) tags: Vec<String>,
+    #[serde(default)]
+    pub(super) created_at: Option<String>,
 }
+
+impl WireTemplateRelease {
+    fn parsed_created_at(&self) -> Option<Timestamp> {
+        self.created_at.as_deref()?.parse().ok()
+    }
+}
+
+// Consumed by the stacked `runtime upgrade campaign` command handler.
+#[allow(
+    dead_code,
+    reason = "consumed by the stacked `runtime upgrade campaign` command handler"
+)]
+pub(super) type TwinSyncSnapshot = (
+    UpgradePopulation,
+    Vec<WireTemplateRelease>,
+    Vec<WarmPoolConfigResponse>,
+    Vec<WireTemplateRelease>,
+    UpgradePopulation,
+);
 
 pub(super) struct OpenedUpgradeTarget {
     pub(super) cluster: ClusterIdentity,
@@ -519,5 +773,28 @@ impl AdminClient {
     ) -> Result<Vec<WireTemplateRelease>, CliError> {
         let url = format!("{}{ADMIN_API_PREFIX}/template-releases", self.base_url);
         decode(&self.send(self.http.get(url)).await?, "template releases")
+    }
+
+    // Consumed by the stacked `runtime upgrade campaign` command handler.
+    #[allow(
+        dead_code,
+        reason = "consumed by the stacked `runtime upgrade campaign` command handler"
+    )]
+    pub(super) async fn fetch_twin_sync_snapshot(
+        &self,
+        cluster: &ClusterIdentity,
+        state_path: &Path,
+        dl: UpgradeDeadline,
+    ) -> Result<TwinSyncSnapshot, CliError> {
+        dl.run("syncing campaign twins", async {
+            let pop0 = self.fetch_upgrade_population().await?;
+            let rel0 = self.fetch_wire_template_releases().await?;
+            let pools = self.fetch_warm_pool_configs().await?;
+            let releases = self.fetch_wire_template_releases().await?;
+            let pop1 = self.fetch_upgrade_population().await?;
+            self.confirm_same_cluster(cluster, state_path).await?;
+            Ok((pop0, rel0, pools, releases, pop1))
+        })
+        .await
     }
 }

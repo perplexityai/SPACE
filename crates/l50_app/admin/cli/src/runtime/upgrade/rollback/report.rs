@@ -460,7 +460,7 @@ impl RollbackReport {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::runtime::upgrade) enum CampaignPhase {
     Canary,
@@ -481,7 +481,7 @@ impl CampaignPhase {
         }
     }
 
-    pub(super) const fn is_finished(self) -> bool {
+    pub(in crate::runtime::upgrade) const fn is_finished(self) -> bool {
         matches!(self, Self::Completed | Self::Aborted)
     }
 }
