@@ -216,20 +216,27 @@ fn rollback_candidate_conflict_state_persists_and_clears_when_settled() {
         outcome: Planned,
     }];
     record_inferred_candidates(&store, None, &mut st, Some(env_ref(E1)), &planned).unwrap();
-    assert_eq!(st.rollback_inferred_pool_ids, vec![uid(POOL_E1)]);
-    assert!(st.has_pool_state());
+    let reloaded = store.load().unwrap().unwrap();
+    assert_eq!(reloaded.rollback_inferred_pool_ids, vec![uid(POOL_E1)]);
+    assert!(reloaded.has_pool_state());
 
     record_conflicted_candidate(&store, None, &mut st, uid(POOL_E1)).unwrap();
-    assert!(st.rollback_inferred_pool_ids.is_empty());
-    assert_eq!(st.rollback_conflicted_pool_ids, vec![uid(POOL_E1)]);
-    assert_eq!(st.recorded_candidate_pool_ids(), vec![uid(POOL_E1)]);
-    assert!(st.summary_lines().iter().any(|l| l.contains("1 candidate")));
+    let reloaded = store.load().unwrap().unwrap();
+    assert!(reloaded.rollback_inferred_pool_ids.is_empty());
+    assert_eq!(reloaded.rollback_conflicted_pool_ids, vec![uid(POOL_E1)]);
+    assert_eq!(reloaded.recorded_candidate_pool_ids(), vec![uid(POOL_E1)]);
+    assert!(
+        reloaded
+            .summary_lines()
+            .iter()
+            .any(|l| l.contains("1 candidate"))
+    );
 
     let live: Vec<WarmPoolConfigResponse> =
         jv(json!([pool_row(POOL_E1, REL_E1, HASH_E1, 2, true)]));
     let mut warnings = Vec::new();
     let (disabled, _) = plan_warm_pools(
-        &st,
+        &reloaded,
         &CandidatePoolScope::default(),
         &[],
         &live,
@@ -244,7 +251,8 @@ fn rollback_candidate_conflict_state_persists_and_clears_when_settled() {
         outcome: Unchanged,
     }];
     clear_retired_inferred_candidates(&store, None, &mut st, &settled).unwrap();
-    assert!(st.rollback_conflicted_pool_ids.is_empty());
+    let reloaded = store.load().unwrap().unwrap();
+    assert!(reloaded.rollback_conflicted_pool_ids.is_empty());
 }
 
 type MockPools = (Arc<Mutex<Vec<Value>>>, Arc<Mutex<usize>>);
@@ -295,23 +303,80 @@ async fn sync_and_refresh_saved_warm_pools_detects_drift_and_namespace_mismatch(
             assert_eq!(entries[0].outcome, Applied);
             assert!(upserted.contains(&"seed".parse().unwrap()));
 
-            // Drift live pool and refresh: queues Pass 2 upsert, which catches namespace mismatch.
+            // Drift live pool and refresh: queues Pass 2 upsert when namespace still matches.
             pools.lock().await[0]["target_ready_slots"] = json!(9);
             let tpls = BTreeSet::from(["seed".parse().unwrap()]);
-            cli.refresh_saved_warm_pools(&mut entries, &tpls)
+            cli.refresh_saved_warm_pools(&mut entries, &tpls, &mut warnings)
                 .await
                 .unwrap();
             assert!(entries[0].upsert.is_some());
-            let _ = cli
-                .sync_saved_warm_pools(&mut entries, &mut warnings)
+
+            // If a fresh read shows another namespace, refresh blocks BEFORE issuing a PUT.
+            entries[0].upsert = None;
+            pools.lock().await[0]["namespace"] = json!("other-ns");
+            cli.refresh_saved_warm_pools(&mut entries, &tpls, &mut warnings)
                 .await
                 .unwrap();
+            assert!(entries[0].upsert.is_none());
             assert_eq!(entries[0].outcome, Blocked);
+            assert_eq!(*put_count.lock().await, 1);
             assert!(
                 warnings
                     .iter()
                     .any(|w| w.contains("differs from cluster namespace"))
             );
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn delete_planned_temp_tags_reports_conflict_when_tag_moved() {
+    let releases = Arc::new(Mutex::new(vec![
+        json!({"id": REL_ORIG, "template_name": "seed", "runtime": "fc", "content_hash": HASH_ORIG, "tags": [], "created_at": "2026-01-01T00:00:00Z"}),
+        json!({"id": REL_E1, "template_name": "seed", "runtime": "fc", "content_hash": HASH_E1, "tags": ["tmp-moved"], "created_at": "2026-01-02T00:00:00Z"}),
+    ]));
+    let rel_hook = releases.clone();
+    with_server(
+        Router::new()
+            .fallback(
+                move |State(rels): State<Arc<Mutex<Vec<Value>>>>, req: Request| async move {
+                    let path = req.uri().path().strip_prefix(ADMIN_API_PREFIX).unwrap();
+                    if req.method() == Method::DELETE && path.starts_with("/template-releases/") {
+                        return StatusCode::NO_CONTENT.into_response();
+                    }
+                    if req.method() == Method::GET && path == "/template-releases" {
+                        return Json(json!(*rels.lock().await)).into_response();
+                    }
+                    StatusCode::NOT_FOUND.into_response()
+                },
+            )
+            .with_state(rel_hook),
+        |cli| async move {
+            let mut entries = vec![
+                TagRollbackEntry {
+                    saved: saved_tag("tmp-moved", REL_ORIG),
+                    previous_release_id: Some(uid(REL_ORIG)),
+                    outcome: Planned,
+                },
+                TagRollbackEntry {
+                    saved: saved_tag("tmp-gone", REL_ORIG),
+                    previous_release_id: Some(uid(REL_ORIG)),
+                    outcome: Planned,
+                },
+            ];
+            let mut warnings = Vec::new();
+            cli.delete_planned_temp_tags(&mut entries, |_| true, &mut warnings)
+                .await
+                .unwrap();
+            assert_eq!(entries[0].outcome, Conflict);
+            assert_eq!(entries[0].previous_release_id, Some(uid(REL_E1)));
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("moved from recorded release"))
+            );
+            assert_eq!(entries[1].outcome, Applied);
         },
     )
     .await;

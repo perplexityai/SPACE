@@ -240,25 +240,56 @@ impl AdminClient {
         &self,
         entries: &mut [TagRollbackEntry],
         allow: impl Fn(Uuid) -> bool,
+        warnings: &mut Vec<String>,
     ) -> Result<(), CliError> {
-        for e in entries
-            .iter_mut()
-            .filter(|e| e.outcome == Planned && allow(e.saved.release_id))
-        {
+        let mut deleted_indices = Vec::new();
+        for (idx, e) in entries.iter_mut().enumerate() {
+            if e.outcome != Planned || !allow(e.saved.release_id) {
+                continue;
+            }
             let url = format!(
                 "{}{ADMIN_API_PREFIX}/template-releases/{}/tags/{}",
                 self.base_url,
                 e.saved.release_id,
                 e.saved.tag.as_str()
             );
-            e.outcome = match self
+            match self
                 .send_write(self.http.delete(url), None, ROLLBACK_CHECK)
                 .await
             {
-                Ok(_) => Applied,
-                Err(CliError::Api { status: 404, .. }) => Unchanged,
+                Ok(_) => deleted_indices.push(idx),
+                Err(CliError::Api { status: 404, .. }) => e.outcome = Unchanged,
                 Err(other) => return Err(other),
+            }
+        }
+        if deleted_indices.is_empty() {
+            return Ok(());
+        }
+        // Release-scoped DELETE returns 204 even when 0 rows matched (for example,
+        // if the tag moved concurrently to another release); verify the tag is gone.
+        let releases: Vec<WireTemplateRelease> = self
+            .get_admin_json("/template-releases", "template releases")
+            .await?;
+        for idx in deleted_indices {
+            let Some(e) = entries.get_mut(idx) else {
+                continue;
             };
+            if let Some(holder) = releases.iter().find(|r| {
+                r.template_name == e.saved.template_name
+                    && r.tags.iter().any(|t| t == e.saved.tag.as_str())
+            }) {
+                e.previous_release_id = Some(holder.id);
+                e.outcome = Conflict;
+                let msg = format!(
+                    "temporary tag {}:{} moved from recorded release {} to release {} during deletion; leaving tag in place",
+                    e.saved.template_name, e.saved.tag, e.saved.release_id, holder.id
+                );
+                if !warnings.contains(&msg) {
+                    warnings.push(msg);
+                }
+            } else {
+                e.outcome = Applied;
+            }
         }
         Ok(())
     }

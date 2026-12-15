@@ -798,18 +798,38 @@ impl AdminClient {
         &self,
         entries: &mut [WarmPoolRollbackEntry],
         refresh_tpls: &BTreeSet<TemplateName>,
+        warnings: &mut Vec<String>,
     ) -> Result<(), CliError> {
         let refreshed: Vec<WarmPoolConfigResponse> =
             self.get_admin_json("/warm-pools", "warm pools").await?;
+        let cluster_ns = refreshed
+            .iter()
+            .map(|p| p.namespace.as_str())
+            .find(|ns| !ns.is_empty());
         for e in entries
             .iter_mut()
             .filter(|e| refresh_tpls.contains(&e.saved.template_name))
         {
-            if !e.outcome.is_incomplete()
-                && e.upsert.is_none()
-                && !matches_saved_warm_pool(&e.saved, e.require_manual, &refreshed)
-            {
-                e.upsert = Some(e.saved.to_rollback_upsert_body());
+            if !e.outcome.is_incomplete() && e.upsert.is_none() {
+                let observed_ns = find_matching_live_pool(&e.saved, &refreshed)
+                    .map(|l| l.namespace.as_str())
+                    .or(cluster_ns);
+                if let (Some(saved_ns), Some(live_ns)) = (e.saved.saved_namespace(), observed_ns)
+                    && saved_ns != live_ns
+                {
+                    e.outcome = Blocked;
+                    push_warn(
+                        warnings,
+                        ns_mismatch_msg(
+                            &e.saved.template_name,
+                            e.saved.template_release_id,
+                            saved_ns,
+                            live_ns,
+                        ),
+                    );
+                } else if !matches_saved_warm_pool(&e.saved, e.require_manual, &refreshed) {
+                    e.upsert = Some(e.saved.to_rollback_upsert_body());
+                }
             }
         }
         Ok(())
