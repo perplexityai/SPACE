@@ -2449,3 +2449,5 @@ impl From<RequestFingerprint> for String {
 pub mod credential_references;
 #[cfg(test)]
 mod tests;
+/// Declared after the wire-enum macros, which it uses.
+pub mod volumes;

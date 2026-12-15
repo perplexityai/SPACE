@@ -288,3 +288,71 @@ async fn unhandled_429_keeps_its_retry_after_when_normalized() {
     assert!(envelope.retryable);
     assert_eq!(envelope.request_id.as_deref(), Some(REQUEST_ID));
 }
+
+/// Every volume refusal answers the contract's status, code, `retryable`,
+/// message and `reason` detail, inside the usual envelope.
+#[tokio::test]
+async fn volume_errors_answer_their_contract_rows() {
+    use pplx_space_public_api::volumes::VolumeApiError;
+
+    let rows = [
+        (VolumeApiError::InvalidSize, 400, "invalid_request", false),
+        (VolumeApiError::PathOverlap, 400, "invalid_request", false),
+        (
+            VolumeApiError::MissingVolumeId,
+            422,
+            "invalid_request",
+            false,
+        ),
+        (VolumeApiError::NotFound, 404, "not_found", false),
+        (VolumeApiError::VolumeInUse, 409, "conflict", false),
+        (VolumeApiError::SandboxNotRunning, 409, "conflict", false),
+        (
+            VolumeApiError::IdempotencyConflict,
+            409,
+            "idempotency_conflict",
+            false,
+        ),
+        (
+            VolumeApiError::LiveAttachUnsupported,
+            412,
+            "failed_precondition",
+            false,
+        ),
+        (
+            VolumeApiError::StorageUnavailable,
+            503,
+            "service_unavailable",
+            true,
+        ),
+    ];
+    assert_eq!(
+        rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+        VolumeApiError::ALL
+    );
+    for (error, status, code, retryable) in rows {
+        let response = scope_request_id(REQUEST_ID.to_string(), async {
+            axum::response::IntoResponse::into_response(PublicApiError::volume(error))
+        })
+        .await;
+        assert_eq!(response.status().as_u16(), status, "{error:?}");
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let details = match error.reason() {
+            Some(reason) => serde_json::json!([{"key": "reason", "value": reason}]),
+            None => serde_json::json!([]),
+        };
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "code": code,
+                "message": error.to_string(),
+                "request_id": REQUEST_ID,
+                "retryable": retryable,
+                "details": details,
+            }),
+            "{error:?}"
+        );
+    }
+}

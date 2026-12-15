@@ -8402,6 +8402,7 @@ dependencies = [
  "pplx-space-sandbox-model",
  "pplx-space-snapshot-model",
  "pplx-space-template-model",
+ "pplx-space-volume-model",
  "regex",
  "schemars 1.2.2",
  "serde",
@@ -10928,6 +10929,16 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tower",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-volume-model"
+version = "0.8.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
  "uuid",
 ]
 

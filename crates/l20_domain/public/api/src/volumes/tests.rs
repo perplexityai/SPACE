@@ -1,0 +1,903 @@
+use super::*;
+
+const VOLUME_UUID: &str = "0193c5a8-7d00-7000-8000-000000000001";
+const SANDBOX_UUID: &str = "0193c5a8-7d00-7000-8000-000000000002";
+#[cfg(feature = "serde")]
+const OPERATION_UUID: &str = "0193c5a8-7d00-7000-8000-000000000003";
+
+#[cfg(feature = "serde")]
+fn created_at() -> time::OffsetDateTime {
+    time::OffsetDateTime::parse(
+        "2026-12-14T20:00:00Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("valid timestamp")
+}
+
+fn volume_id() -> PublicVolumeId {
+    format!("vol_{VOLUME_UUID}")
+        .parse()
+        .expect("valid volume id")
+}
+
+#[cfg(feature = "serde")]
+fn sandbox_id() -> PublicSandboxId {
+    format!("sbx_{SANDBOX_UUID}")
+        .parse()
+        .expect("valid sandbox id")
+}
+
+#[cfg(feature = "serde")]
+fn operation_id() -> OperationId {
+    format!("op_{OPERATION_UUID}")
+        .parse()
+        .expect("valid operation id")
+}
+
+#[test]
+fn volume_id_is_the_model_uuid_behind_the_vol_prefix() {
+    let id = volume_id();
+    assert_eq!(id.to_string(), format!("vol_{VOLUME_UUID}"));
+    assert_eq!(
+        format!("{id:?}"),
+        format!("PublicVolumeId(\"vol_{VOLUME_UUID}\")")
+    );
+
+    let model = VolumeId::from(id);
+    assert_eq!(model.to_string(), VOLUME_UUID);
+    assert_eq!(PublicVolumeId::from(model), id);
+
+    let fresh = PublicVolumeId::new();
+    assert_eq!(fresh.to_string().parse::<PublicVolumeId>(), Ok(fresh));
+}
+
+#[test]
+fn volume_id_rejects_other_prefixes_and_bad_uuids() {
+    assert_eq!(
+        VOLUME_UUID.parse::<PublicVolumeId>(),
+        Err(PublicIdParseError::MissingPrefix { expected: "vol_" })
+    );
+    assert_eq!(
+        format!("sbx_{SANDBOX_UUID}").parse::<PublicVolumeId>(),
+        Err(PublicIdParseError::MissingPrefix { expected: "vol_" })
+    );
+    assert!(matches!(
+        "vol_not-a-uuid".parse::<PublicVolumeId>(),
+        Err(PublicIdParseError::InvalidUuid { prefix: "vol_", .. })
+    ));
+}
+
+#[test]
+fn access_and_failure_reason_follow_the_model() {
+    for access in VolumeAccess::ALL {
+        let public = PublicVolumeAccess::from(*access);
+        assert_eq!(public.as_str(), access.as_str());
+        assert_eq!(VolumeAccess::from(public), *access);
+    }
+    assert_eq!(PublicVolumeAccess::KNOWN_VALUES, ["write"]);
+
+    for reason in VolumeFailureReason::ALL {
+        assert_eq!(
+            PublicVolumeFailureReason::from(*reason).as_str(),
+            reason.as_str()
+        );
+    }
+    assert_eq!(
+        PublicVolumeFailureReason::KNOWN_VALUES,
+        [
+            "device_attach_failed",
+            "mount_failed",
+            "attach_outcome_unknown"
+        ]
+    );
+}
+
+#[test]
+fn state_and_lifetime_vocabularies_are_the_contract_values() {
+    assert_eq!(
+        VolumeState::KNOWN_VALUES,
+        ["available", "attaching", "attached", "failed_bound"]
+    );
+    assert_eq!(VolumeLifetime::KNOWN_VALUES, ["sandbox"]);
+}
+
+#[test]
+fn volume_paths_are_not_in_the_public_operation_manifest() {
+    for operation in crate::routes::NATIVE_V1_OPERATIONS {
+        assert!(
+            ![VOLUMES_PATH, VOLUME_PATH, SANDBOX_MOUNTS_PATH].contains(&operation.path()),
+            "{:?} {} must not be published by this change",
+            operation.method(),
+            operation.path()
+        );
+    }
+    assert!(
+        !crate::OperationKind::KNOWN_VALUES.contains(&ATTACH_VOLUME_OPERATION_KIND),
+        "attach_volume would appear in the OpenAPI examples of operation kind"
+    );
+}
+
+/// Each refusal: code, message and `reason`, exactly as the contract lists it.
+#[test]
+fn every_error_row_matches_the_contract() {
+    let rows = [
+        (
+            VolumeApiError::InvalidSize,
+            PublicErrorCode::InvalidRequest,
+            "Size must be positive.",
+            None,
+        ),
+        (
+            VolumeApiError::PathOverlap,
+            PublicErrorCode::InvalidRequest,
+            "Path overlaps another mount.",
+            Some("volume_path_overlap"),
+        ),
+        (
+            VolumeApiError::MissingVolumeId,
+            PublicErrorCode::InvalidRequest,
+            "Missing volume_id.",
+            None,
+        ),
+        (
+            VolumeApiError::NotFound,
+            PublicErrorCode::NotFound,
+            "Resource not found.",
+            None,
+        ),
+        (
+            VolumeApiError::VolumeInUse,
+            PublicErrorCode::Conflict,
+            "Volume is already reserved or attached.",
+            Some("volume_in_use"),
+        ),
+        (
+            VolumeApiError::SandboxNotRunning,
+            PublicErrorCode::Conflict,
+            "Sandbox is not running.",
+            Some("sandbox_not_running"),
+        ),
+        (
+            VolumeApiError::IdempotencyConflict,
+            PublicErrorCode::IdempotencyConflict,
+            "Key reused with different input.",
+            None,
+        ),
+        (
+            VolumeApiError::LiveAttachUnsupported,
+            PublicErrorCode::FailedPrecondition,
+            "Runtime does not support live mounts.",
+            Some("live_attach_unsupported"),
+        ),
+        (
+            VolumeApiError::StorageUnavailable,
+            PublicErrorCode::ServiceUnavailable,
+            "Storage temporarily unavailable.",
+            None,
+        ),
+    ];
+    assert_eq!(
+        rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+        VolumeApiError::ALL
+    );
+    for (error, code, message, reason) in rows {
+        assert_eq!(error.code(), code, "{error:?}");
+        assert_eq!(error.to_string(), message, "{error:?}");
+        assert_eq!(error.reason(), reason, "{error:?}");
+        let details = error.details();
+        match reason {
+            Some(reason) => assert_eq!(
+                details,
+                [PublicErrorDetail {
+                    key: "reason".to_string(),
+                    value: reason.to_string(),
+                }]
+            ),
+            None => assert!(details.is_empty(), "{error:?}"),
+        }
+    }
+}
+
+#[test]
+fn terminal_errors_name_the_reason_and_the_operation_failed_code() {
+    assert_eq!(
+        VolumeAttachTerminalError::terminal_error_code(),
+        PublicErrorCode::OperationFailed
+    );
+    let cases = [
+        (
+            VolumeFailureReason::DeviceAttachFailed,
+            "Could not connect the volume to the sandbox.",
+        ),
+        (
+            VolumeFailureReason::MountFailed,
+            "Could not mount the volume at /data.",
+        ),
+        (
+            VolumeFailureReason::AttachOutcomeUnknown,
+            "Could not confirm whether the volume was attached.",
+        ),
+    ];
+    for (reason, message) in cases {
+        let error = VolumeAttachTerminalError::new(reason, "/data");
+        assert_eq!(error.failure_reason, reason.into());
+        assert_eq!(error.message, message);
+    }
+}
+
+#[test]
+fn mount_paths_overlap_on_whole_components() {
+    for (left, right) in [
+        ("/data", "/data"),
+        ("/data", "/data/"),
+        ("/data", "//data"),
+        ("/data", "/data/cache"),
+        ("/data/cache", "/data"),
+        ("/", "/data"),
+        ("/data", "/./data"),
+        ("/data/.", "/data"),
+        ("/./data/cache", "/data/./"),
+    ] {
+        assert!(mount_paths_overlap(left, right), "{left} vs {right}");
+    }
+    for (left, right) in [
+        ("/data", "/database"),
+        ("/data/a", "/data/b"),
+        ("/data", "/srv"),
+        ("/data", "/./srv"),
+        ("/data/.hidden", "/data/hidden"),
+    ] {
+        assert!(!mount_paths_overlap(left, right), "{left} vs {right}");
+    }
+}
+
+#[cfg(feature = "serde")]
+mod wire {
+    use serde_json::json;
+
+    use super::*;
+
+    fn volume(state: VolumeState) -> PublicVolume {
+        PublicVolume {
+            id: volume_id(),
+            tenant_id: "tenant_T".to_string(),
+            limit_mib: 51200,
+            lifetime: VolumeLifetime::Sandbox,
+            state,
+            failure_reason: None,
+            created_at: created_at(),
+            attachments: Vec::new(),
+        }
+    }
+
+    fn assert_wire<T>(value: &T, expected: serde_json::Value)
+    where
+        T: Serialize + serde::de::DeserializeOwned + PartialEq + fmt::Debug,
+    {
+        assert_eq!(serde_json::to_value(value).expect("serializes"), expected);
+        assert_eq!(
+            &serde_json::from_value::<T>(expected).expect("deserializes"),
+            value
+        );
+    }
+
+    #[test]
+    fn available_volume_keeps_null_reason_and_empty_attachments() {
+        assert_wire(
+            &volume(VolumeState::Available),
+            json!({
+                "id": format!("vol_{VOLUME_UUID}"),
+                "tenant_id": "tenant_T",
+                "limit_mib": 51200,
+                "lifetime": "sandbox",
+                "state": "available",
+                "failure_reason": null,
+                "created_at": "2026-12-14T20:00:00Z",
+                "attachments": [],
+            }),
+        );
+    }
+
+    #[test]
+    fn attaching_volume_lists_its_pending_mount() {
+        let mut volume = volume(VolumeState::Attaching);
+        volume.attachments.push(PublicVolumeAttachment {
+            sandbox_id: sandbox_id(),
+            path: "/data".to_string(),
+            access: PublicVolumeAccess::Write,
+            operation_id: operation_id(),
+        });
+        let json = serde_json::to_value(&volume).expect("serializes");
+        assert_eq!(json["state"], "attaching");
+        assert_eq!(
+            json["attachments"],
+            json!([{
+                "sandbox_id": format!("sbx_{SANDBOX_UUID}"),
+                "path": "/data",
+                "access": "write",
+                "operation_id": format!("op_{OPERATION_UUID}"),
+            }])
+        );
+        assert_eq!(
+            serde_json::from_value::<PublicVolume>(json).expect("deserializes"),
+            volume
+        );
+    }
+
+    #[test]
+    fn failed_bound_volume_mirrors_the_failure_reason() {
+        let mut volume = volume(VolumeState::FailedBound);
+        volume.failure_reason = Some(PublicVolumeFailureReason::MountFailed);
+        let json = serde_json::to_value(&volume).expect("serializes");
+        assert_eq!(json["state"], "failed_bound");
+        assert_eq!(json["failure_reason"], "mount_failed");
+    }
+
+    #[test]
+    fn unknown_response_values_survive_an_older_reader() {
+        let mut json = serde_json::to_value(volume(VolumeState::Available)).expect("serializes");
+        json["state"] = json!("detaching");
+        json["lifetime"] = json!("tenant");
+        json["failure_reason"] = json!("quota_exceeded");
+        let read: PublicVolume = serde_json::from_value(json.clone()).expect("deserializes");
+        assert_eq!(read.state, VolumeState::Other("detaching".to_string()));
+        assert_eq!(serde_json::to_value(&read).expect("serializes"), json);
+    }
+
+    #[test]
+    fn create_request_is_only_the_size() {
+        assert_wire(
+            &CreateVolumeRequest { limit_mib: 51200 },
+            json!({"limit_mib": 51200}),
+        );
+        serde_json::from_value::<CreateVolumeRequest>(json!({})).unwrap_err();
+        serde_json::from_value::<CreateVolumeRequest>(json!({"limit_mib": -1})).unwrap_err();
+    }
+
+    #[test]
+    fn mount_request_round_trips_and_tolerates_a_missing_volume_id() {
+        assert_wire(
+            &MountVolumeRequest {
+                volume_id: Some(volume_id()),
+                path: "/data".to_string(),
+                access: PublicVolumeAccess::Write,
+            },
+            json!({
+                "volume_id": format!("vol_{VOLUME_UUID}"),
+                "path": "/data",
+                "access": "write",
+            }),
+        );
+        let missing: MountVolumeRequest =
+            serde_json::from_value(json!({"path": "/data", "access": "write"}))
+                .expect("a missing volume_id is the contract's 422, not a decode error");
+        assert_eq!(missing.volume_id, None);
+    }
+
+    #[test]
+    fn mount_request_refuses_other_access_modes_and_ids() {
+        let read_only = json!({
+            "volume_id": format!("vol_{VOLUME_UUID}"),
+            "path": "/data",
+            "access": "read",
+        });
+        serde_json::from_value::<MountVolumeRequest>(read_only).unwrap_err();
+        let sandbox_as_volume = json!({
+            "volume_id": format!("sbx_{SANDBOX_UUID}"),
+            "path": "/data",
+            "access": "write",
+        });
+        serde_json::from_value::<MountVolumeRequest>(sandbox_as_volume).unwrap_err();
+    }
+
+    #[test]
+    fn mount_failure_terminal_error_is_the_contract_example() {
+        assert_wire(
+            &VolumeAttachTerminalError::new(VolumeFailureReason::MountFailed, "/data"),
+            json!({
+                "failure_reason": "mount_failed",
+                "message": "Could not mount the volume at /data.",
+            }),
+        );
+    }
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn volume_id_schema_pattern_accepts_only_volume_ids() {
+    let mut generator = schemars::generate::SchemaSettings::draft2020_12().into_generator();
+    let schema =
+        serde_json::to_value(crate::schema::public_volume_id(&mut generator)).expect("serializes");
+    let pattern = regex::Regex::new(schema["pattern"].as_str().expect("has a pattern"))
+        .expect("pattern compiles");
+    assert!(pattern.is_match(&PublicVolumeId::new().to_string()));
+    assert!(!pattern.is_match(&PublicSandboxId::new().to_string()));
+    assert!(!pattern.is_match(VOLUME_UUID));
+}
+
+#[cfg(feature = "serde")]
+mod in_memory {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+    use crate::volumes::fake::{FakeSandbox, InMemoryVolumeApi};
+    use crate::{OperationState, SandboxLifecycleState};
+
+    const TENANT: &str = "tenant_T";
+
+    /// The fake never awaits, so one poll finishes every call.
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("the in-memory fake should never wait"),
+        }
+    }
+
+    fn key(value: &str) -> IdempotencyKey {
+        value.parse().expect("valid idempotency key")
+    }
+
+    fn now() -> time::OffsetDateTime {
+        super::created_at()
+    }
+
+    fn sandbox(state: SandboxLifecycleState, live_attach: bool) -> FakeSandbox {
+        FakeSandbox {
+            tenant_id: TENANT.to_string(),
+            state,
+            live_attach,
+        }
+    }
+
+    fn mount(volume_id: Option<PublicVolumeId>, path: &str) -> MountVolumeRequest {
+        MountVolumeRequest {
+            volume_id,
+            path: path.to_string(),
+            access: PublicVolumeAccess::Write,
+        }
+    }
+
+    /// A fake with one running sandbox that can attach live, and one volume.
+    fn setup() -> (InMemoryVolumeApi, PublicSandboxId, PublicVolume) {
+        let api = InMemoryVolumeApi::new(now());
+        let sandbox_id = PublicSandboxId::new();
+        api.put_sandbox(sandbox_id, sandbox(SandboxLifecycleState::Running, true));
+        let volume = ready(api.create_volume(
+            TENANT,
+            &key("create-1"),
+            CreateVolumeRequest { limit_mib: 51200 },
+        ))
+        .expect("creates");
+        (api, sandbox_id, volume)
+    }
+
+    #[test]
+    fn create_returns_an_available_volume_for_the_caller() {
+        let (api, _, volume) = setup();
+        assert_eq!(volume.tenant_id, TENANT);
+        assert_eq!(volume.limit_mib, 51200);
+        assert_eq!(volume.lifetime, VolumeLifetime::Sandbox);
+        assert_eq!(volume.state, VolumeState::Available);
+        assert_eq!(volume.failure_reason, None);
+        assert_eq!(volume.created_at, now());
+        assert!(volume.attachments.is_empty());
+        assert_eq!(ready(api.get_volume(TENANT, volume.id)), Ok(volume));
+    }
+
+    #[test]
+    fn create_refuses_a_zero_size() {
+        let api = InMemoryVolumeApi::new(now());
+        assert_eq!(
+            ready(api.create_volume(TENANT, &key("k"), CreateVolumeRequest { limit_mib: 0 })),
+            Err(VolumeApiError::InvalidSize)
+        );
+    }
+
+    #[test]
+    fn create_replays_the_same_input_and_refuses_different_input() {
+        let (api, _, volume) = setup();
+        let replay = ready(api.create_volume(
+            TENANT,
+            &key("create-1"),
+            CreateVolumeRequest { limit_mib: 51200 },
+        ));
+        assert_eq!(replay, Ok(volume));
+        assert_eq!(
+            ready(api.create_volume(
+                TENANT,
+                &key("create-1"),
+                CreateVolumeRequest { limit_mib: 1 }
+            )),
+            Err(VolumeApiError::IdempotencyConflict)
+        );
+        let other_tenant = ready(api.create_volume(
+            "tenant_U",
+            &key("create-1"),
+            CreateVolumeRequest { limit_mib: 1 },
+        ))
+        .expect("keys are scoped to the tenant");
+        assert_eq!(other_tenant.tenant_id, "tenant_U");
+    }
+
+    #[test]
+    fn another_tenant_cannot_see_or_use_the_volume() {
+        let (api, sandbox_id, volume) = setup();
+        assert_eq!(
+            ready(api.get_volume("tenant_U", volume.id)),
+            Err(VolumeApiError::NotFound)
+        );
+        assert_eq!(
+            ready(api.delete_volume("tenant_U", volume.id)),
+            Err(VolumeApiError::NotFound)
+        );
+        let other_sandbox = PublicSandboxId::new();
+        api.put_sandbox(
+            other_sandbox,
+            FakeSandbox {
+                tenant_id: "tenant_U".to_string(),
+                ..sandbox(SandboxLifecycleState::Running, true)
+            },
+        );
+        assert_eq!(
+            ready(api.mount_volume(
+                "tenant_U",
+                &key("m"),
+                other_sandbox,
+                mount(Some(volume.id), "/data")
+            )),
+            Err(VolumeApiError::NotFound)
+        );
+        assert_eq!(
+            ready(api.mount_volume(
+                "tenant_U",
+                &key("m2"),
+                sandbox_id,
+                mount(Some(volume.id), "/data")
+            )),
+            Err(VolumeApiError::NotFound)
+        );
+    }
+
+    #[test]
+    fn unknown_ids_are_not_found() {
+        let (api, sandbox_id, volume) = setup();
+        let missing = PublicVolumeId::new();
+        assert_eq!(
+            ready(api.get_volume(TENANT, missing)),
+            Err(VolumeApiError::NotFound)
+        );
+        assert_eq!(
+            ready(api.mount_volume(TENANT, &key("m"), sandbox_id, mount(Some(missing), "/data"))),
+            Err(VolumeApiError::NotFound)
+        );
+        assert_eq!(
+            ready(api.mount_volume(
+                TENANT,
+                &key("m2"),
+                PublicSandboxId::new(),
+                mount(Some(volume.id), "/data")
+            )),
+            Err(VolumeApiError::NotFound)
+        );
+        assert_eq!(api.operation(TENANT, OperationId::new()), None);
+    }
+
+    #[test]
+    fn delete_removes_an_available_volume() {
+        let (api, _, volume) = setup();
+        assert_eq!(ready(api.delete_volume(TENANT, volume.id)), Ok(()));
+        assert_eq!(
+            ready(api.get_volume(TENANT, volume.id)),
+            Err(VolumeApiError::NotFound)
+        );
+    }
+
+    #[test]
+    fn an_unused_volume_expires_thirty_days_after_creation() {
+        let (api, sandbox_id, volume) = setup();
+        api.set_now(now() + time::Duration::days(30) - time::Duration::seconds(1));
+        ready(api.get_volume(TENANT, volume.id)).expect("still visible");
+        api.set_now(now() + time::Duration::days(30));
+        assert_eq!(
+            ready(api.get_volume(TENANT, volume.id)),
+            Err(VolumeApiError::NotFound)
+        );
+        assert_eq!(
+            ready(api.mount_volume(
+                TENANT,
+                &key("m"),
+                sandbox_id,
+                mount(Some(volume.id), "/data")
+            )),
+            Err(VolumeApiError::NotFound)
+        );
+    }
+
+    #[test]
+    fn a_mount_reserves_the_volume_and_starts_an_attach_operation() {
+        let (api, sandbox_id, volume) = setup();
+        let accepted = ready(api.mount_volume(
+            TENANT,
+            &key("m"),
+            sandbox_id,
+            mount(Some(volume.id), "/data"),
+        ))
+        .expect("accepted");
+        assert_eq!(accepted.sandbox_id, sandbox_id);
+
+        let reserved = ready(api.get_volume(TENANT, volume.id)).expect("still visible");
+        assert_eq!(reserved.state, VolumeState::Attaching);
+        assert_eq!(
+            reserved.attachments,
+            [PublicVolumeAttachment {
+                sandbox_id,
+                path: "/data".to_string(),
+                access: PublicVolumeAccess::Write,
+                operation_id: accepted.operation_id,
+            }]
+        );
+
+        let operation = api
+            .operation(TENANT, accepted.operation_id)
+            .expect("operation exists");
+        assert_eq!(operation.state, OperationState::Running);
+        assert_eq!(api.operation("tenant_U", accepted.operation_id), None);
+        let record = operation.record_json();
+        assert_eq!(record["kind"], "attach_volume");
+        assert_eq!(record["state"], "running");
+        assert_eq!(record["target_type"], "volume");
+        assert_eq!(record["target_id"], volume.id.to_string());
+        assert_eq!(record["terminal_error_code"], serde_json::Value::Null);
+        assert_eq!(record["completed_at"], serde_json::Value::Null);
+        assert_eq!(record["updated_at"], "2026-12-14T20:00:00Z");
+
+        // A reserved volume neither expires nor can be deleted.
+        api.set_now(now() + UNUSED_VOLUME_EXPIRY);
+        assert_eq!(
+            ready(api.delete_volume(TENANT, volume.id)),
+            Err(VolumeApiError::VolumeInUse)
+        );
+    }
+
+    #[test]
+    fn a_mount_replays_the_same_input_and_refuses_different_input() {
+        let (api, sandbox_id, volume) = setup();
+        let request = mount(Some(volume.id), "/data");
+        let first =
+            ready(api.mount_volume(TENANT, &key("m"), sandbox_id, request.clone())).expect("ok");
+        assert_eq!(
+            ready(api.mount_volume(TENANT, &key("m"), sandbox_id, request.clone())),
+            Ok(first)
+        );
+        assert_eq!(
+            ready(api.mount_volume(
+                TENANT,
+                &key("m"),
+                sandbox_id,
+                mount(Some(volume.id), "/srv")
+            )),
+            Err(VolumeApiError::IdempotencyConflict)
+        );
+        assert_eq!(
+            ready(api.mount_volume(TENANT, &key("m"), PublicSandboxId::new(), request)),
+            Err(VolumeApiError::IdempotencyConflict)
+        );
+    }
+
+    #[test]
+    fn a_second_attachment_is_refused() {
+        let (api, sandbox_id, volume) = setup();
+        ready(api.mount_volume(
+            TENANT,
+            &key("m"),
+            sandbox_id,
+            mount(Some(volume.id), "/data"),
+        ))
+        .expect("first mount");
+        let other = PublicSandboxId::new();
+        api.put_sandbox(other, sandbox(SandboxLifecycleState::Running, true));
+        assert_eq!(
+            ready(api.mount_volume(TENANT, &key("m2"), other, mount(Some(volume.id), "/data"))),
+            Err(VolumeApiError::VolumeInUse)
+        );
+    }
+
+    #[test]
+    fn a_mount_path_may_not_overlap_another_mount_in_the_sandbox() {
+        let (api, sandbox_id, first) = setup();
+        ready(api.mount_volume(
+            TENANT,
+            &key("m"),
+            sandbox_id,
+            mount(Some(first.id), "/data"),
+        ))
+        .expect("first mount");
+        let second = ready(api.create_volume(
+            TENANT,
+            &key("create-2"),
+            CreateVolumeRequest { limit_mib: 1 },
+        ))
+        .expect("creates");
+        assert_eq!(
+            ready(api.mount_volume(
+                TENANT,
+                &key("m2"),
+                sandbox_id,
+                mount(Some(second.id), "/data/cache")
+            )),
+            Err(VolumeApiError::PathOverlap)
+        );
+        ready(api.mount_volume(
+            TENANT,
+            &key("m3"),
+            sandbox_id,
+            mount(Some(second.id), "/database"),
+        ))
+        .expect("a sibling path does not overlap");
+
+        // The same path in another sandbox is fine.
+        let third = ready(api.create_volume(
+            TENANT,
+            &key("create-3"),
+            CreateVolumeRequest { limit_mib: 1 },
+        ))
+        .expect("creates");
+        let other = PublicSandboxId::new();
+        api.put_sandbox(other, sandbox(SandboxLifecycleState::Running, true));
+        ready(api.mount_volume(TENANT, &key("m4"), other, mount(Some(third.id), "/data")))
+            .expect("paths are per sandbox");
+    }
+
+    #[test]
+    fn a_mount_needs_a_volume_id() {
+        let (api, sandbox_id, _) = setup();
+        assert_eq!(
+            ready(api.mount_volume(TENANT, &key("m"), sandbox_id, mount(None, "/data"))),
+            Err(VolumeApiError::MissingVolumeId)
+        );
+    }
+
+    #[test]
+    fn a_mount_needs_a_running_sandbox() {
+        let (api, sandbox_id, volume) = setup();
+        api.put_sandbox(sandbox_id, sandbox(SandboxLifecycleState::Paused, true));
+        assert_eq!(
+            ready(api.mount_volume(
+                TENANT,
+                &key("m"),
+                sandbox_id,
+                mount(Some(volume.id), "/data")
+            )),
+            Err(VolumeApiError::SandboxNotRunning)
+        );
+    }
+
+    #[test]
+    fn a_mount_needs_a_runtime_that_attaches_live() {
+        let (api, sandbox_id, volume) = setup();
+        api.put_sandbox(sandbox_id, sandbox(SandboxLifecycleState::Running, false));
+        assert_eq!(
+            ready(api.mount_volume(
+                TENANT,
+                &key("m"),
+                sandbox_id,
+                mount(Some(volume.id), "/data")
+            )),
+            Err(VolumeApiError::LiveAttachUnsupported)
+        );
+    }
+
+    #[test]
+    fn storage_outages_refuse_every_call_until_they_end() {
+        let (api, sandbox_id, volume) = setup();
+        api.set_storage_unavailable(true);
+        let unavailable = Err(VolumeApiError::StorageUnavailable);
+        assert_eq!(
+            ready(api.create_volume(TENANT, &key("c"), CreateVolumeRequest { limit_mib: 1 }))
+                .map(|_| ()),
+            unavailable
+        );
+        assert_eq!(
+            ready(api.get_volume(TENANT, volume.id)).map(|_| ()),
+            unavailable
+        );
+        assert_eq!(ready(api.delete_volume(TENANT, volume.id)), unavailable);
+        assert_eq!(
+            ready(api.mount_volume(
+                TENANT,
+                &key("m"),
+                sandbox_id,
+                mount(Some(volume.id), "/data")
+            ))
+            .map(|_| ()),
+            unavailable
+        );
+        api.set_storage_unavailable(false);
+        ready(api.get_volume(TENANT, volume.id)).expect("still visible");
+    }
+
+    #[test]
+    fn a_successful_mount_attaches_the_volume() {
+        let (api, sandbox_id, volume) = setup();
+        let accepted = ready(api.mount_volume(
+            TENANT,
+            &key("m"),
+            sandbox_id,
+            mount(Some(volume.id), "/data"),
+        ))
+        .expect("accepted");
+        api.set_now(now() + time::Duration::minutes(1));
+        assert!(api.finish_mount(accepted.operation_id, Ok(())));
+
+        let attached = ready(api.get_volume(TENANT, volume.id)).expect("visible");
+        assert_eq!(attached.state, VolumeState::Attached);
+        assert_eq!(attached.failure_reason, None);
+        assert_eq!(attached.attachments.len(), 1);
+
+        let record = api
+            .operation(TENANT, accepted.operation_id)
+            .expect("exists")
+            .record_json();
+        assert_eq!(record["state"], "succeeded");
+        assert_eq!(record["terminal_error"], serde_json::Value::Null);
+        assert_eq!(record["completed_at"], "2026-12-14T20:01:00Z");
+        assert_eq!(record["updated_at"], "2026-12-14T20:01:00Z");
+
+        assert!(
+            !api.finish_mount(accepted.operation_id, Ok(())),
+            "a finished mount stays finished"
+        );
+        assert!(!api.finish_mount(OperationId::new(), Ok(())));
+    }
+
+    #[test]
+    fn a_failed_mount_leaves_the_volume_failed_bound_and_reserved() {
+        let (api, sandbox_id, volume) = setup();
+        let accepted = ready(api.mount_volume(
+            TENANT,
+            &key("m"),
+            sandbox_id,
+            mount(Some(volume.id), "/data"),
+        ))
+        .expect("accepted");
+        assert!(api.finish_mount(accepted.operation_id, Err(VolumeFailureReason::MountFailed)));
+
+        let failed = ready(api.get_volume(TENANT, volume.id)).expect("visible");
+        assert_eq!(failed.state, VolumeState::FailedBound);
+        assert_eq!(
+            failed.failure_reason,
+            Some(PublicVolumeFailureReason::MountFailed)
+        );
+        assert_eq!(failed.attachments.len(), 1, "the reservation is kept");
+
+        let record = api
+            .operation(TENANT, accepted.operation_id)
+            .expect("exists")
+            .record_json();
+        assert_eq!(record["state"], "failed");
+        assert_eq!(record["terminal_error_code"], "operation_failed");
+        assert_eq!(
+            record["terminal_error"],
+            serde_json::json!({
+                "failure_reason": "mount_failed",
+                "message": "Could not mount the volume at /data.",
+            })
+        );
+
+        // No reuse: neither another mount nor a delete while failed bound.
+        assert_eq!(
+            ready(api.mount_volume(
+                TENANT,
+                &key("m2"),
+                sandbox_id,
+                mount(Some(volume.id), "/srv")
+            )),
+            Err(VolumeApiError::VolumeInUse)
+        );
+        assert_eq!(
+            ready(api.delete_volume(TENANT, volume.id)),
+            Err(VolumeApiError::VolumeInUse)
+        );
+    }
+}
