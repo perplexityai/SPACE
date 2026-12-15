@@ -614,9 +614,16 @@ impl RollbackReport {
                     continue;
                 }
                 let rank = (r.created_at.parse::<Timestamp>().ok(), r.id);
+                // `RETAINED_POLICY_RELEASES` ranks each digest by its earliest
+                // original release, so keep the minimum `(created_at, id)` (with
+                // unparseable timestamps kept conservatively as `None`).
                 untagged_map
                     .entry(d)
-                    .and_modify(|c| *c = (*c).max(rank))
+                    .and_modify(|c| {
+                        if rank.0.is_none() || (c.0.is_some() && rank < *c) {
+                            *c = rank;
+                        }
+                    })
                     .or_insert(rank);
             }
             let mut untagged_ranks: Vec<_> = untagged_map.into_values().collect();
