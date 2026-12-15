@@ -268,4 +268,7 @@ async fn drain_gate_expiry_uses_observed_disabled_twin_under_virtual_time() {
     assert!(summary.contains("timed out"), "{summary}");
     let body: serde_json::Value = serde_json::from_str(&output).unwrap();
     assert!(body.get("open_retired_slots").is_none(), "{output}");
+    let f = super::is_definitive_pre_retire_refusal;
+    assert!(f(&CliError::Transport(super::PRE_WRITE_TIMEOUT.into())));
+    assert!(!f(&CliError::Transport("in-flight".into())));
 }

@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::{
     UpgradeState, render_output, short_ref,
     support::{
-        OpenedUpgradeTarget, PoolShapeKey, SavedWarmPoolConfig, UpgradeDeadline,
+        OpenedUpgradeTarget, PRE_WRITE_TIMEOUT, PoolShapeKey, SavedWarmPoolConfig, UpgradeDeadline,
         WireTemplateRelease, build_key, campaign_sources_match, extend_unique,
         mark_warm_pools_retired, missing_baseline_reason, pool_shape_key, population_counts,
         record_saved_warm_pools, release_tags_sig, same_release_population, saved_pool_shape_key,
@@ -863,19 +863,19 @@ impl AdminClient {
     }
 }
 
-/// HTTP statuses where `POST /warm-pools/{id}:retire` definitively refused the
-/// request before mutating the pool, so any rollback journal entry written by
-/// the current run can be undone. Ambiguous outcomes (timeouts, dropped
-/// responses, `408`, `429`, `5xx`) return `false` so the entry is preserved.
+/// Returns `true` when `POST /warm-pools/{id}:retire` definitely did not mutate
+/// the pool (pre-dispatch timeout or definitive HTTP refusal) so journal cleanup
+/// is safe; ambiguous outcomes (`408`, `429`, `5xx`, in-flight timeout) return `false`.
 fn is_definitive_pre_retire_refusal(err: &CliError) -> bool {
-    matches!(
-        err,
+    match err {
         CliError::Unsupported(_)
-            | CliError::Api {
-                status: 400 | 401 | 403 | 404 | 405 | 409 | 412 | 422,
-                ..
-            }
-    )
+        | CliError::Api {
+            status: 400 | 401 | 403 | 404 | 405 | 409 | 412 | 422,
+            ..
+        } => true,
+        CliError::Transport(msg) => msg == PRE_WRITE_TIMEOUT,
+        _ => false,
+    }
 }
 
 fn render_retire_report(report: &RetireWarmPoolsReport) -> String {
