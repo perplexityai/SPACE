@@ -183,8 +183,8 @@ impl SandboxManagerService {
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         let effective_policy = self.effective_network_policy(&sandbox).await?;
         // A policy with forward rules reaches only a gateway that enforces
-        // them. Otherwise it stays unapplied, the gateway drops the policy it
-        // had, and the reply says UNSUPPORTED.
+        // them. Otherwise it stays unapplied, the gateway is asked to drop the
+        // policy it had, and the reply says UNSUPPORTED.
         // A pool member's policy reaches its gateway only at adoption, which
         // checks again, so its gateway is left alone here.
         let check = async {
