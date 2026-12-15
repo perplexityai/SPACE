@@ -56,7 +56,9 @@ class PrivateTemplateBuildAssertions:
         self.prefix = f"smoke-base-{uuid.uuid4().hex[:16]}"
         self.base = self.prefix + "-private"
         self.marker = secrets.token_hex(16)
-        self.marker_path = "/tmp/private-build-sentinel"
+        # The marker must survive guest boots for both child builds and their
+        # sandboxes. /tmp may be cleared on boot, unlike the template's /opt.
+        self.marker_path = "/opt/private-build-sentinel"
         self.resources = ResourceScope()
         self.cleanup_guard = context.scope.defer(
             "clean up multi-tenant build resources", self._cleanup, critical=True
