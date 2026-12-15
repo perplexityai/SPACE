@@ -2282,7 +2282,6 @@ async fn admission_rejections_are_retryable_with_a_retry_after_hint() {
 /// Kubernetes substrate's pool store and synthetic slots.
 #[cfg(feature = "kubernetes")]
 mod admission_pool_claim {
-    use pplx_space_feature_flags::{FeatureFlagClient, SPACE_NATIVE_CREATE_POOL_CLAIM_FLAG};
     use pplx_space_public_api::PublicSandboxId;
 
     use super::super::admission_test_fixture::AdmissionPoolFixture;
@@ -2301,20 +2300,8 @@ mod admission_pool_claim {
     }
 
     #[test]
-    fn the_gate_is_off_unless_both_the_env_master_and_the_flag_are_on() {
-        let flag_on =
-            FeatureFlagClient::fixed_bools([(SPACE_NATIVE_CREATE_POOL_CLAIM_FLAG.key(), true)]);
-        let flag_off =
-            FeatureFlagClient::fixed_bools([(SPACE_NATIVE_CREATE_POOL_CLAIM_FLAG.key(), false)]);
-        let no_provider = FeatureFlagClient::disabled();
-
+    fn admission_pool_claim_defaults_off() {
         const { assert!(!DEFAULT_NATIVE_CREATE_POOL_CLAIM_ENABLED) };
-        assert!(native_create_pool_claim_gate(true, &flag_on));
-        assert!(!native_create_pool_claim_gate(false, &flag_on));
-        assert!(!native_create_pool_claim_gate(true, &flag_off));
-        // A rollout gate: no provider means no rollout.
-        assert!(!native_create_pool_claim_gate(true, &no_provider));
-        assert!(!native_create_pool_claim_gate(false, &no_provider));
     }
 
     /// Off is today's path: a fresh ID, no claim in the payload, and the

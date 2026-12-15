@@ -136,16 +136,15 @@ impl SandboxController {
 
     /// Forwards to `LifecycleController::set_access_idle_timeout`.
     ///
-    /// Persist timeout intent. With `space-api-timeout-lock-bypass` on, a call
-    /// that leaves the normalized policy unchanged and matches any
-    /// `expected_policy` is decided from one unlocked read when that read
-    /// settles runtime presence: created, paused or suspended (stored only),
-    /// or started with a known execution generation (runtime reset). Such a
-    /// call is ordered before any writer still holding the sandbox row lock.
-    /// Every other call reads under the row lock, so its absence decision
-    /// serializes with execution acquisition. The request budget includes
-    /// the transaction and any observation of an already-owned activation;
-    /// this never starts one.
+    /// Persist timeout intent. A call that leaves the normalized policy
+    /// unchanged and matches any `expected_policy` is decided from one unlocked
+    /// read when that read settles runtime presence: created, paused or
+    /// suspended (stored only), or started with a known execution generation
+    /// (runtime reset). Such a call is ordered before any writer still holding
+    /// the sandbox row lock. Every other call reads under the row lock, so its
+    /// absence decision serializes with execution acquisition. The request
+    /// budget includes the transaction and any observation of an already-owned
+    /// activation; this never starts one.
     pub(crate) async fn set_access_idle_timeout(
         &self,
         db: &Db,

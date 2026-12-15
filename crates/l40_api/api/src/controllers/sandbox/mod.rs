@@ -546,7 +546,6 @@ impl SandboxController {
             lifecycle: lifecycle_controller::LifecycleController {
                 substrate,
                 cluster_admission: None,
-                feature_flags: pplx_space_feature_flags::FeatureFlagClient::disabled(),
                 rollback_settle_base_delay: std::time::Duration::from_millis(50),
             },
             twin_worker_reader,
@@ -571,14 +570,6 @@ impl SandboxController {
         let mut controller = Self::new(substrate);
         controller.lifecycle.cluster_admission = Some(std::sync::Arc::new(cluster_admission));
         controller
-    }
-
-    pub fn with_feature_flags(
-        mut self,
-        flags: pplx_space_feature_flags::FeatureFlagClient,
-    ) -> Self {
-        self.lifecycle.feature_flags = flags;
-        self
     }
 
     pub fn with_route_ed25519_authority(

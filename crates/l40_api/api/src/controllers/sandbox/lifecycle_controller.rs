@@ -37,6 +37,5 @@ use crate::controllers::substrate::Substrate;
 pub(crate) struct LifecycleController {
     pub(super) substrate: Substrate,
     pub(super) cluster_admission: Option<std::sync::Arc<ClusterSandboxAdmission>>,
-    pub(super) feature_flags: pplx_space_feature_flags::FeatureFlagClient,
     pub(super) rollback_settle_base_delay: std::time::Duration,
 }

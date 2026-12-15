@@ -220,11 +220,8 @@ failed delete's key returns that failed operation and starts nothing.
 ## Native API creates
 
 On Kubernetes, native `POST /v1/sandboxes` creates cold-boot unless
-admission-time claiming is on. To turn it on:
-
-1. Set `SPACE_NATIVE_CREATE_POOL_CLAIM_ENABLED=true` on the API service.
-2. Have your feature-flag provider return `true` for
-   `space-native-create-pool-claim`. Without a provider, the flag is off.
+admission-time claiming is on. To turn it on, set
+`SPACE_NATIVE_CREATE_POOL_CLAIM_ENABLED=true` on the API service.
 
 Upgrade every `space-cluster-controller` replica before turning this on; see
 [configuration](configuration.md).
