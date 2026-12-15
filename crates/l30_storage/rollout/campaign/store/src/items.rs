@@ -312,7 +312,9 @@ struct Claiming<'c, 't, 'p, P> {
     has_publishing: bool,
     /// Items in flight on each node, counting those this lease takes.
     on_node: HashMap<NodeId, u64>,
-    /// Where the walk of the pending ring starts ([`lease_items`]).
+    /// Where the walk of the pending ring starts ([`lease_items`]). `None`
+    /// reads as the nil UUID, `Uuid`'s default, which sorts before every
+    /// subject.
     after: Option<uuid::Uuid>,
     scan: Scan,
 }
@@ -423,7 +425,7 @@ impl<P: PublishingNodes> ClaimStore for Claiming<'_, '_, '_, P> {
             .bind(ItemPhase::Pending.as_str())
             .bind(i64::from(scan_limit))
             .bind(header.canary)
-            .bind(self.after.unwrap_or(uuid::Uuid::nil()))
+            .bind(self.after.unwrap_or_default())
             .fetch_all((&mut *self.tx).into_sqlx())
             .await
             .map_err(DbError::from)?;
@@ -439,7 +441,7 @@ impl<P: PublishingNodes> ClaimStore for Claiming<'_, '_, '_, P> {
         )
         .await?;
         let place = |subject: &uuid::Uuid| placed.get(subject).copied().unwrap_or(Placed::Cluster);
-        let after = self.after.unwrap_or(uuid::Uuid::nil());
+        let after = self.after.unwrap_or_default();
         // `UNION ALL` doesn't promise its branches' order, so restore it: a
         // canary's started items first, then the ring from past the cursor,
         // wrapping. Sorting by a tuple compares it field by field, and
