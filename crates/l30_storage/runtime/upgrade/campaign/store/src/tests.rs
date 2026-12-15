@@ -23,6 +23,7 @@ mod fences;
 mod kinds;
 mod memory_drops;
 mod operator;
+mod receipts;
 mod sandboxes;
 mod stored_items;
 mod twin_readers;
