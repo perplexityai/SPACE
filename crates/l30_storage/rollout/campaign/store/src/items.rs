@@ -14,6 +14,7 @@ use pplx_space_rollout_queue::{
 };
 use pplx_space_sql_locator::sql;
 
+use crate::kinds::Placement;
 use crate::placement::{self, NoPublishingNodes, Placed, PublishingNodes};
 use crate::{
     CampaignId, CampaignKind, CampaignPhase, ItemPhase, SubjectKind, count, end_transaction, stored,
@@ -129,10 +130,17 @@ pub enum LeaseError {
 /// * never a subject another unfinished or aborted campaign holds in flight
 ///   under a live lease; the item stays pending until that lease lapses.
 ///
-/// Only the first `scan_limit` pending items are considered, so items on a
-/// saturated node can hold back items behind them until the node drains.
-/// Each lease runs from the moment it's written (`clock_timestamp()`), not
-/// from the transaction's start.
+/// Each call considers at most `scan_limit` pending items (a canary's
+/// started items, then the rest), walking them as a ring in `subject_id`
+/// order from just after `*after`, and leaves `*after` at the last item it
+/// got to. So items that can't lease, on a node that isn't eligible or one
+/// at its cap, hold the scan back for one call, not for good: the next
+/// starts past them. Start with `None` and pass the same cursor to every
+/// call for the campaign. A scan that leases nothing while some item could
+/// have leased, because subjects other campaigns hold took its whole page,
+/// leaves `*after` where it was until their leases lapse. Each lease runs
+/// from the moment it's written (`clock_timestamp()`), not from the
+/// transaction's start.
 ///
 /// Locks the campaign row for the whole lease, so concurrent leasers are
 /// serialized and a pause committed first is seen, and then the lease
@@ -140,10 +148,16 @@ pub enum LeaseError {
 /// take shared. Opens a transaction on `db`.
 ///
 /// A kind placed on publishing nodes needs the caller's reading of them:
-/// [`lease_items_placed`]. Here it's an error.
+/// [`lease_items_placed`]. Here it's an error, whatever else would stop the
+/// lease.
+///
+/// In-flight items of a finished campaign stay in flight until
+/// [`redrive_expired`] moves them, so a reconciler runs it on aborted
+/// campaigns too.
 pub async fn lease_items(
     db: &Db,
     campaign_id: CampaignId,
+    after: &mut Option<uuid::Uuid>,
     lease: Duration,
     scan_limit: u32,
 ) -> Result<Vec<LeasedItem>, LeaseError> {
@@ -152,6 +166,7 @@ pub async fn lease_items(
         campaign_id,
         &mut NoPublishingNodes,
         false,
+        after,
         lease,
         scan_limit,
     )
@@ -163,10 +178,11 @@ pub async fn lease_items_placed<P: PublishingNodes>(
     db: &Db,
     campaign_id: CampaignId,
     publishing: &mut P,
+    after: &mut Option<uuid::Uuid>,
     lease: Duration,
     scan_limit: u32,
 ) -> Result<Vec<LeasedItem>, LeaseError> {
-    lease_in(db, campaign_id, publishing, true, lease, scan_limit).await
+    lease_in(db, campaign_id, publishing, true, after, lease, scan_limit).await
 }
 
 async fn lease_in<P: PublishingNodes>(
@@ -174,6 +190,7 @@ async fn lease_in<P: PublishingNodes>(
     campaign_id: CampaignId,
     publishing: &mut P,
     has_publishing: bool,
+    after: &mut Option<uuid::Uuid>,
     lease: Duration,
     scan_limit: u32,
 ) -> Result<Vec<LeasedItem>, LeaseError> {
@@ -184,9 +201,103 @@ async fn lease_in<P: PublishingNodes>(
         publishing,
         has_publishing,
         on_node: HashMap::new(),
+        after: *after,
+        scan: Scan::default(),
     };
     let leased = pplx_space_rollout_queue::claim(&mut claiming, lease, scan_limit).await;
-    end_transaction(tx, leased).await
+    let next = claiming.scan.next();
+    let leased = end_transaction(tx, leased).await?;
+    if let Some(next) = next {
+        *after = Some(next);
+    }
+    Ok(leased)
+}
+
+/// [`ClaimStore::held_elsewhere`]' statement: the subjects of one kind
+/// other unfinished or aborted campaigns hold under a live lease. A
+/// completed campaign holds none: completion needs no item in flight. It
+/// reads in-flight items only, whichever index the planner walks for them,
+/// so its cost follows the subjects in flight, not the pending ones.
+pub(crate) const HELD_ELSEWHERE: &str = sql!(
+    "SELECT i.subject_id
+     FROM rollout_campaigns c
+     JOIN rollout_campaign_items i ON i.campaign_id = c.id AND i.phase = $3
+     WHERE c.id <> $1
+       AND c.phase <> $4
+       AND i.subject_kind = $2
+       AND i.lease_expires_at > clock_timestamp()"
+);
+
+/// [`ClaimStore::candidates`]' statement. Each row is a subject and its
+/// branch: [`IN_FLIGHT`], 1 (a canary's started pending items,
+/// from the `(campaign_id, phase, started, subject_id)` index) or [`RING`]
+/// (the other pending items, from `$6` on and then wrapping, from the
+/// `(campaign_id, phase, subject_id)` index). Each pending branch is its own
+/// indexed walk in `subject_id` order under a `LIMIT`, so neither sorts the
+/// campaign's pending items, however many there are.
+pub(crate) const CANDIDATES: &str = sql!(
+    "(SELECT subject_id, 0::smallint
+      FROM rollout_campaign_items
+      WHERE campaign_id = $1
+        AND phase = $2)
+     UNION ALL
+     (SELECT subject_id, 1::smallint
+      FROM rollout_campaign_items
+      WHERE campaign_id = $1
+        AND phase = $3
+        AND started
+        AND $5
+      ORDER BY subject_id
+      LIMIT $4)
+     UNION ALL
+     (SELECT subject_id, 2::smallint
+      FROM ((SELECT subject_id
+             FROM rollout_campaign_items
+             WHERE campaign_id = $1
+               AND phase = $3
+               AND subject_id > $6
+               AND NOT ($5 AND started)
+             ORDER BY subject_id
+             LIMIT $4)
+            UNION ALL
+            (SELECT subject_id
+             FROM rollout_campaign_items
+             WHERE campaign_id = $1
+               AND phase = $3
+               AND subject_id <= $6
+               AND NOT ($5 AND started)
+             ORDER BY subject_id
+             LIMIT $4)) ring
+      LIMIT $4)"
+);
+const IN_FLIGHT: i16 = 0;
+const RING: i16 = 2;
+
+/// How far one lease's walk of the pending ring got, for the next.
+#[derive(Default)]
+struct Scan {
+    /// The ring items read, and the last of them in ring order.
+    ring: HashSet<uuid::Uuid>,
+    read_last: Option<uuid::Uuid>,
+    /// Whether any item read could lease: on no node, or an eligible one.
+    any_leasable: bool,
+    /// The last ring item offered to [`ClaimStore::claim`]. The claim stops
+    /// offering once the campaign is at its cluster cap, so items after it
+    /// weren't considered.
+    offered_last: Option<uuid::Uuid>,
+}
+
+impl Scan {
+    /// Where the next lease starts: past the last item this one considered,
+    /// or past all it read if none of them could lease. `None` leaves the
+    /// cursor where it was.
+    fn next(&self) -> Option<uuid::Uuid> {
+        self.offered_last.or(if self.any_leasable {
+            None
+        } else {
+            self.read_last
+        })
+    }
 }
 
 /// [`lease_items`]'s steps. The shared claim paces by the cluster cap; the
@@ -201,6 +312,9 @@ struct Claiming<'c, 't, 'p, P> {
     has_publishing: bool,
     /// Items in flight on each node, counting those this lease takes.
     on_node: HashMap<NodeId, u64>,
+    /// Where the walk of the pending ring starts ([`lease_items`]).
+    after: Option<uuid::Uuid>,
+    scan: Scan,
 }
 
 /// What [`lease_items`] read of the campaign under its lock that it needs
@@ -243,9 +357,13 @@ impl<P: PublishingNodes> ClaimStore for Claiming<'_, '_, '_, P> {
         let Some((kind, canary, per_node, per_cluster, failure_budget)) = row else {
             return Ok(None);
         };
+        let kind: CampaignKind = kind.parse()?;
+        if kind.placement() == Placement::PublishingNode && !self.has_publishing {
+            return Err(LeaseError::NoPublishingNodes(kind));
+        }
         Ok(Some((
             LeaseHeader {
-                kind: kind.parse()?,
+                kind,
                 canary,
                 per_node: count(per_node),
             },
@@ -281,25 +399,14 @@ impl<P: PublishingNodes> ClaimStore for Claiming<'_, '_, '_, P> {
         &mut self,
         header: &LeaseHeader,
     ) -> Result<HashSet<uuid::Uuid>, LeaseError> {
-        // Campaigns first, so each one's in-flight items come from the
-        // (campaign_id, phase, subject_id) index. A completed campaign has
-        // none: completion needs no item in flight.
-        let held = sqlx::query_scalar::<_, uuid::Uuid>(sql!(
-            "SELECT i.subject_id
-             FROM rollout_campaigns c
-             JOIN rollout_campaign_items i ON i.campaign_id = c.id AND i.phase = $3
-             WHERE c.id <> $1
-               AND c.phase <> $4
-               AND i.subject_kind = $2
-               AND i.lease_expires_at > clock_timestamp()"
-        ))
-        .bind(self.campaign_id)
-        .bind(header.kind.subject_kind().as_str())
-        .bind(ItemPhase::InFlight.as_str())
-        .bind(CampaignPhase::Completed.as_str())
-        .fetch_all((&mut *self.tx).into_sqlx())
-        .await
-        .map_err(DbError::from)?;
+        let held = sqlx::query_scalar::<_, uuid::Uuid>(HELD_ELSEWHERE)
+            .bind(self.campaign_id)
+            .bind(header.kind.subject_kind().as_str())
+            .bind(ItemPhase::InFlight.as_str())
+            .bind(CampaignPhase::Completed.as_str())
+            .fetch_all((&mut *self.tx).into_sqlx())
+            .await
+            .map_err(DbError::from)?;
         Ok(held.into_iter().collect())
     }
 
@@ -308,29 +415,18 @@ impl<P: PublishingNodes> ClaimStore for Claiming<'_, '_, '_, P> {
         header: &LeaseHeader,
         scan_limit: u32,
     ) -> Result<Candidates<uuid::Uuid, Placed>, LeaseError> {
-        // One statement: the in-flight items, then the first `scan_limit`
-        // pending ones, a canary's started items first.
-        let rows = sqlx::query_as::<_, (uuid::Uuid, bool, bool)>(sql!(
-            "(SELECT subject_id, true, started
-              FROM rollout_campaign_items
-              WHERE campaign_id = $1
-                AND phase = $2)
-             UNION ALL
-             (SELECT subject_id, false, started
-              FROM rollout_campaign_items
-              WHERE campaign_id = $1
-                AND phase = $3
-              ORDER BY CASE WHEN $5 THEN started END DESC NULLS LAST, subject_id
-              LIMIT $4)"
-        ))
-        .bind(self.campaign_id)
-        .bind(ItemPhase::InFlight.as_str())
-        .bind(ItemPhase::Pending.as_str())
-        .bind(i64::from(scan_limit))
-        .bind(header.canary)
-        .fetch_all((&mut *self.tx).into_sqlx())
-        .await
-        .map_err(DbError::from)?;
+        // One statement: the in-flight items, a canary's started items, then
+        // the pending ring from just past the cursor.
+        let rows = sqlx::query_as::<_, (uuid::Uuid, i16)>(CANDIDATES)
+            .bind(self.campaign_id)
+            .bind(ItemPhase::InFlight.as_str())
+            .bind(ItemPhase::Pending.as_str())
+            .bind(i64::from(scan_limit))
+            .bind(header.canary)
+            .bind(self.after.unwrap_or(uuid::Uuid::nil()))
+            .fetch_all((&mut *self.tx).into_sqlx())
+            .await
+            .map_err(DbError::from)?;
         // Placed in one call, so in-flight and pending items see each
         // subject on the same node.
         let subjects: Vec<uuid::Uuid> = rows.iter().map(|(subject, ..)| *subject).collect();
@@ -343,33 +439,41 @@ impl<P: PublishingNodes> ClaimStore for Claiming<'_, '_, '_, P> {
         )
         .await?;
         let place = |subject: &uuid::Uuid| placed.get(subject).copied().unwrap_or(Placed::Cluster);
+        let after = self.after.unwrap_or(uuid::Uuid::nil());
+        // `UNION ALL` doesn't promise its branches' order, so restore it: a
+        // canary's started items first, then the ring from past the cursor,
+        // wrapping. Sorting by a tuple compares it field by field, and
+        // `false` sorts before `true`.
+        let mut rows = rows;
+        rows.sort_unstable_by_key(|(subject, branch)| {
+            (*branch, *branch == RING && *subject <= after, *subject)
+        });
         let mut in_flight = 0;
         let mut pending = Vec::new();
-        for (subject, leased, started) in rows {
-            match (leased, place(&subject)) {
+        for (subject, branch) in rows {
+            let ring = branch == RING;
+            if ring {
+                self.scan.read_last = Some(subject);
+                self.scan.ring.insert(subject);
+            }
+            match (branch == IN_FLIGHT, place(&subject)) {
                 (true, Placed::Node { node, .. }) => {
                     in_flight += 1;
                     *self.on_node.entry(node).or_default() += 1;
                 }
                 (true, Placed::Cluster) => in_flight += 1,
                 (
-                    false,
+                    _,
                     Placed::Node {
                         eligible: false, ..
                     },
                 ) => {}
-                (false, placed) => pending.push((header.canary && !started, subject, placed)),
+                (_, placed) => {
+                    self.scan.any_leasable |= ring;
+                    pending.push((subject, placed));
+                }
             }
         }
-        // `UNION ALL` doesn't promise its branches' order, so restore the
-        // pending branch's: a canary's started items first, then by subject.
-        // Sorting by a tuple compares it field by field, and `false` sorts
-        // before `true`.
-        pending.sort_unstable_by_key(|(unstarted, subject, _)| (*unstarted, *subject));
-        let pending = pending
-            .into_iter()
-            .map(|(_, subject, placed)| (subject, placed))
-            .collect();
         Ok(Candidates { in_flight, pending })
     }
 
@@ -381,6 +485,9 @@ impl<P: PublishingNodes> ClaimStore for Claiming<'_, '_, '_, P> {
         lease_token: uuid::Uuid,
         lease: Duration,
     ) -> Result<Option<LeasedItem>, LeaseError> {
+        if self.scan.ring.contains(&subject_id) {
+            self.scan.offered_last = Some(subject_id);
+        }
         let node_id = match *placed {
             Placed::Node { node, .. } => Some(node),
             Placed::Cluster => None,

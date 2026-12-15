@@ -2,10 +2,8 @@
 //! ([`crate::kinds::Placement`]).
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
 
 use pplx_space_accounts::NodeId;
-use pplx_space_node_registration_store::drain_v2;
 use pplx_space_postgres_pool::{DbError, Executor, Tx};
 use pplx_space_sql_locator::sql;
 
@@ -72,31 +70,30 @@ pub(crate) async fn place<P: PublishingNodes>(
     }
 }
 
-/// [`Placement::SubjectNode`]: each subject is a node, eligible while it's
-/// registered, not fenced for termination by a drain, and its status is
-/// fresh and reachable. A subject no `nodes` row names is
-/// [`Placed::Cluster`], so it leases for the driver to skip.
+/// [`Placement::SubjectNode`]: each subject is a node, eligible while no
+/// drain of either engine is under way on it (`drain_phase IS NULL`, the
+/// rule every "may take work" read of `nodes` uses) and its status is fresh
+/// and reachable. A subject no live `nodes` row names, including a
+/// soft-deleted one waiting to be pruned, is [`Placed::Cluster`], so it
+/// leases for the driver to skip.
 async fn subject_nodes(
     tx: &mut Tx<'_>,
     subjects: &[uuid::Uuid],
 ) -> Result<HashMap<uuid::Uuid, Placed>, DbError> {
     // Freshness at the statement's own time, so a snapshot that went stale
     // while this lease waited for its locks doesn't count.
-    static PLACED: LazyLock<String> = LazyLock::new(|| {
-        sql!(format!(
-            "SELECT n.id,
-                    coalesce(nss.reachable AND nss.stale_after > clock_timestamp(), false)
-                        AND {fence} IS NULL
-             FROM nodes n
-             LEFT JOIN node_status_snapshots nss ON nss.node_id = n.id
-             WHERE n.id = ANY($1)",
-            fence = drain_v2::FENCE,
-        ))
-    });
-    let rows = sqlx::query_as::<_, (uuid::Uuid, bool)>(sqlx::AssertSqlSafe(PLACED.as_str()))
-        .bind(subjects)
-        .fetch_all(tx.into_sqlx())
-        .await?;
+    let rows = sqlx::query_as::<_, (uuid::Uuid, bool)>(sql!(
+        "SELECT n.id,
+                n.drain_phase IS NULL
+                    AND coalesce(nss.reachable AND nss.stale_after > clock_timestamp(), false)
+         FROM nodes n
+         LEFT JOIN node_status_snapshots nss ON nss.node_id = n.id
+         WHERE n.id = ANY($1)
+           AND COALESCE(n.state, 'registered') != 'deleted'"
+    ))
+    .bind(subjects)
+    .fetch_all(tx.into_sqlx())
+    .await?;
     Ok(rows
         .into_iter()
         .map(|(id, eligible)| {

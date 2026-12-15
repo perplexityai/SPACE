@@ -8580,7 +8580,6 @@ dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
  "pplx-space-execution-spec",
- "pplx-space-node-registration-store",
  "pplx-space-node-status-store",
  "pplx-space-postgres-pool",
  "pplx-space-rollout-queue",

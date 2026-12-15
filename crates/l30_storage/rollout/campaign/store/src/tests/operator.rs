@@ -29,7 +29,7 @@ async fn the_failure_budget_pauses_and_a_retry_resumes() -> TestResult {
     }
     insert_pending(&db, id, &nodes, MAX_ATTEMPTS).await?;
 
-    let leased = lease_items(&db, id, LEASE, SCAN).await?;
+    let leased = lease_items(&db, id, &mut None, LEASE, SCAN).await?;
     assert_eq!(leased.len(), 3);
     assert!(record_outcome(&db, &leased[0], &ItemOutcome::Retry("busy".to_owned())).await?);
     lapse(&fixture, id).await?;
@@ -39,7 +39,11 @@ async fn the_failure_budget_pauses_and_a_retry_resumes() -> TestResult {
     assert_eq!((report.requeued, report.failed), (0, 2));
 
     assert!(pause_if_over_budget(&db, id).await?);
-    assert!(lease_items(&db, id, LEASE, SCAN).await?.is_empty());
+    assert!(
+        lease_items(&db, id, &mut None, LEASE, SCAN)
+            .await?
+            .is_empty()
+    );
     assert!(matches!(
         resume_campaign(&db, id, &PhaseChange::default(), false).await,
         Err(ChangePhaseError::AtFailureBudget {
@@ -51,7 +55,7 @@ async fn the_failure_budget_pauses_and_a_retry_resumes() -> TestResult {
     assert_eq!(resumed.retried, 2);
     // Nothing is done yet, so the campaign proves itself on one item first.
     assert_eq!(resumed.phase, CampaignPhase::Canary);
-    assert_eq!(lease_items(&db, id, LEASE, SCAN).await?.len(), 1);
+    assert_eq!(lease_items(&db, id, &mut None, LEASE, SCAN).await?.len(), 1);
     Ok(())
 }
 
@@ -64,7 +68,7 @@ async fn a_drained_campaign_completes() -> TestResult {
     let subject = node(&fixture, true).await?.as_uuid();
     insert_pending(&db, id, &[subject], MAX_ATTEMPTS).await?;
     assert!(!complete_if_drained(&db, id).await?);
-    let leased = lease_items(&db, id, LEASE, SCAN).await?;
+    let leased = lease_items(&db, id, &mut None, LEASE, SCAN).await?;
     assert!(!complete_if_drained(&db, id).await?);
     let error = "x".repeat(5000);
     assert!(record_outcome(&db, &leased[0], &ItemOutcome::Failed(error)).await?);

@@ -16,6 +16,7 @@ use super::*;
 mod create;
 mod leasing;
 mod operator;
+mod plan;
 
 const LEASE: Duration = Duration::from_secs(600);
 const MAX_ATTEMPTS: u64 = 3;
@@ -266,7 +267,7 @@ async fn insert_pending_revives_skipped_items_within_their_attempts() -> TestRes
         insert_pending(&db, id, &[subject, subject], MAX_ATTEMPTS).await?,
         1
     );
-    let leased = lease_items(&db, id, LEASE, SCAN).await?;
+    let leased = lease_items(&db, id, &mut None, LEASE, SCAN).await?;
     assert_eq!(leased.len(), 1);
     assert_eq!(leased[0].subject_kind, SubjectKind::Node);
     assert!(record_outcome(&db, &leased[0], &ItemOutcome::Skipped("gone".to_owned())).await?);

@@ -25,7 +25,6 @@ uuid = { workspace = true, features = ["v7"] }
 # internal
 pplx-space-accounts = { workspace = true, features = ["sqlx"] }
 pplx-space-execution-spec = { workspace = true }
-pplx-space-node-registration-store = { workspace = true }
 pplx-space-postgres-pool = { workspace = true }
 pplx-space-rollout-queue = { workspace = true }
 pplx-space-sql-locator = { workspace = true }
