@@ -1182,7 +1182,7 @@ fn common_policy_to_proto(policy: &AutoLifecyclePolicy) -> sbx_proto::AutoLifecy
 pub(crate) const STORES_EGRESS_FORWARD_RULES: bool = false;
 
 /// Template registration and settings updates decode here. Forward rules are
-/// refused until the gateway can enforce them.
+/// refused while [`STORES_EGRESS_FORWARD_RULES`] is false.
 fn proto_network_policy_to_common(policy: &NetworkPolicyProto) -> Result<NetworkPolicyV1, Status> {
     let policy = NetworkPolicyV1::try_from(policy)
         .map_err(|err| Status::invalid_argument(err.to_string()))?;

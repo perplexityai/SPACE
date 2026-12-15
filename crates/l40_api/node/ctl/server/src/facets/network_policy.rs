@@ -96,7 +96,14 @@ pub(super) async fn refresh_network_policy(
     sandbox_listing: &InboundSandboxListing,
 ) -> Result<ReconcileStats, String> {
     let full_pass = matches!(scope, FacetScope::Full);
-    let (templates, sandbox_ids) = resolve_network_policy_scope(scope, sandbox_listing).await?;
+    let (templates, sandbox_ids) = match resolve_network_policy_scope(scope, sandbox_listing).await
+    {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            finish_forward_rules_pass(None);
+            return Err(error);
+        }
+    };
     let mut stats = ReconcileStats {
         templates_seen: templates.len() as u64,
         sandboxes_seen: sandbox_ids.len() as u64,
