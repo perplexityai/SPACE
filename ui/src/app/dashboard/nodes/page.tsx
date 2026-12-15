@@ -13,7 +13,7 @@ import {
   type StaleLevel,
 } from '@/lib/node-drain';
 import { isNodeSortKey, sortNodes, type NodeSortFacts, type NodeSortKey, type NodeSortOrder } from '@/lib/node-sort';
-import { listedNodes, listedWorkers, type HeartbeatFilter } from '@/lib/node-filter';
+import { listedNodes, listedWorkers, shownName, type HeartbeatFilter } from '@/lib/node-filter';
 import { TypedConfirmModal } from '@/components/typed-confirm-modal';
 import { DrainPreviewAll, ReadinessBadge } from '@/components/drain-preview';
 import {
@@ -458,18 +458,20 @@ export default function NodesPage() {
   // out of either filter.
   const [heartbeatFilter, setHeartbeatFilter] = useState<HeartbeatFilter>('all');
   // The filter box's text, and the text the loaded rows are filtered by: the
-  // box's once typing pauses, so a keystroke that changes the page's rows
-  // does not restart their sandbox counts. The matches start on the first
-  // page.
+  // box's, trimmed, once typing has paused for TEXT_FILTER_PAUSE_MS, so the
+  // page's sandbox counts restart at most once per pause rather than on
+  // every keystroke. A new text takes the table to its first page.
   const [textInput, setTextInput] = useState('');
   const [textFilter, setTextFilter] = useState('');
   useEffect(() => {
+    const wanted = textInput.trim();
+    if (wanted === textFilter) return;
     const timer = setTimeout(() => {
-      setTextFilter(textInput);
-      setTablePage((prev) => (prev.current === 1 ? prev : { ...prev, current: 1 }));
+      setTextFilter(wanted);
+      setTablePage((prev) => ({ ...prev, current: 1 }));
     }, TEXT_FILTER_PAUSE_MS);
     return () => clearTimeout(timer);
-  }, [textInput]);
+  }, [textInput, textFilter]);
   // The column sort; null keeps the API's order.
   const [sort, setSort] = useState<{ key: NodeSortKey; order: NodeSortOrder } | null>(null);
   // A forced drain or terminate waiting on its typed confirmation.
@@ -782,6 +784,8 @@ export default function NodesPage() {
     }
   };
 
+  // A node's liveness as the list shows it, which the sort and the heartbeat
+  // filter both read: none for a cluster node, which has no heartbeat.
   const sortFacts = (node: NodeView): NodeSortFacts => ({
     liveness: node.role === 'cluster' ? null : nodeLiveness(node, nodeAgeReferenceMs),
   });
@@ -793,7 +797,7 @@ export default function NodesPage() {
     { heartbeat: heartbeatFilter, text: textFilter },
     (node) => sortFacts(node).liveness,
   );
-  const filtersNarrow = heartbeatFilter !== 'all' || textFilter.trim() !== '';
+  const filtersNarrow = heartbeatFilter !== 'all' || textFilter !== '';
   const previewTargets = listedWorkers(visibleNodes);
   // Display order, and with it which rows are on the table's page and
   // counted.
@@ -872,9 +876,9 @@ export default function NodesPage() {
       dataIndex: 'name',
       width: 180,
       ...sortable('name'),
-      render: (name: string | null, record) => (
+      render: (_, record) => (
         <Space orientation="vertical" size={0}>
-          <Link href={`/dashboard/nodes/${record.id}`}>{name || record.id.slice(0, 8)}</Link>
+          <Link href={`/dashboard/nodes/${record.id}`}>{shownName(record)}</Link>
           {record.node_group_id ? (
             <Tooltip title={`Node group ${record.node_group_id}`}>
               <Text type="secondary" style={{ fontSize: 12 }}>group {record.node_group_id.slice(0, 8)}</Text>
@@ -1243,14 +1247,18 @@ export default function NodesPage() {
       <Space align="center" style={{ width: '100%', justifyContent: 'space-between' }}>
         <Title level={3}>Nodes</Title>
         <Space>
+          <Text type="secondary" id="nodes-listed-workers">
+            {previewTargets.length} listed {previewTargets.length === 1 ? 'worker' : 'workers'}
+          </Text>
           <Tooltip title={PREVIEW_TOOLTIP}>
             <Button
               icon={<EyeOutlined />}
               loading={previewAll?.running}
               disabled={previewTargets.length === 0}
+              aria-describedby="nodes-listed-workers"
               onClick={startPreviewAll}
             >
-              Check all listed workers ({previewTargets.length})
+              Check all listed workers
             </Button>
           </Tooltip>
           <Button

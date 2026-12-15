@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { liveness } from './node-drain.ts';
-import { listedNodes, listedWorkers, matchesNodeText } from './node-filter.ts';
+import { listedNodes, listedWorkers, matchesNodeText, shownName } from './node-filter.ts';
 import type { HeartbeatFilter } from './node-filter.ts';
 
 const NOW = Date.parse('2026-01-01T12:00:00Z');
@@ -44,23 +44,43 @@ const list = (rows: readonly TestNode[], heartbeat: HeartbeatFilter, text: strin
 const ids = (rows: readonly { id: string }[]) => rows.map((row) => row.id);
 
 test('the text matches part of the name, address or instance ID, ignoring case and the spaces around it', () => {
-  const row = { name: 'ip-10-0-12-34.example.internal', address: '10.0.12.34', instance_id: 'i-0abc12345678def90' };
+  const row = {
+    id: '7c1e5a90-1111-4222-8333-444455556666',
+    name: 'ip-10-0-12-34.example.internal',
+    address: '10.0.12.34',
+    instance_id: 'i-0abc12345678def90',
+  };
   for (const text of ['10-0-12', 'EXAMPLE.Internal', '0.12.3', '10.0.12.34', 'i-0abc', '5678DEF', '  i-0abc12345678def90  ']) {
     assert.equal(matchesNodeText(row, text), true, text);
   }
-  for (const text of ['10.0.12.35', 'i-0abd', '10 0 12']) {
+  // The last is the start of the node's ID, which the list does not show for a named node.
+  for (const text of ['10.0.12.35', 'i-0abd', '10 0 12', '7c1e5a90']) {
     assert.equal(matchesNodeText(row, text), false, text);
   }
 });
 
 test('empty text matches every node, and a field the node does not have matches nothing', () => {
-  // An API that predates the instance ID sends none.
-  const blank = { name: null, address: null };
+  // No name or address, and no instance ID at all, as an API that predates it sends.
+  const blank = { id: '3f9a1c2e-1111-4222-8333-444455556666', name: null, address: null };
   assert.equal(matchesNodeText(blank, ''), true);
   assert.equal(matchesNodeText(blank, '   '), true);
   assert.equal(matchesNodeText(blank, 'null'), false);
-  assert.equal(matchesNodeText({ ...blank, instance_id: null }, 'undefined'), false);
+  assert.equal(matchesNodeText(blank, 'undefined'), false);
+  assert.equal(matchesNodeText({ ...blank, instance_id: null }, 'null'), false);
   assert.equal(matchesNodeText({ ...blank, instance_id: 'i-0abc12345678def90' }, 'I-0ABC'), true);
+});
+
+test('a node with no name matches by the start of its ID, which the list shows as its name', () => {
+  const nameless = { id: '3f9a1c2e-1111-4222-8333-444455556666', name: null, address: null };
+  assert.equal(shownName(nameless), '3f9a1c2e');
+  assert.equal(shownName({ ...nameless, name: 'worker-a' }), 'worker-a');
+  for (const text of ['3f9a1c2e', '9A1C', ' 3f9a ']) {
+    assert.equal(matchesNodeText(nameless, text), true, text);
+  }
+  // Only the part the list shows: not the rest of the ID.
+  for (const text of ['3f9a1c2e-1', '4222', '444455556666']) {
+    assert.equal(matchesNodeText(nameless, text), false, text);
+  }
 });
 
 test('the heartbeat and text filters narrow the loaded rows together, in the order loaded', () => {
@@ -82,8 +102,7 @@ test('the heartbeat and text filters narrow the loaded rows together, in the ord
   assert.deepEqual(ids(list(rows, 'fresh', '10.0.9.')), []);
 });
 
-test('the check targets are the listed workers on every page, whichever roles the role filter loaded', () => {
-  // More workers than one page of the table (25) shows.
+test('the check targets are every worker the filters leave, whichever roles the role filter loaded', () => {
   const workers = Array.from({ length: 30 }, (_, i) => node(`worker-${i}`, {
     address: `10.0.${i < 20 ? 1 : 2}.${i}`,
     ...(i === 3 ? STALE : {}),

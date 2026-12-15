@@ -14,17 +14,24 @@ export interface NodeListFilters {
   text: string;
 }
 
-export type TextFilterableNode = Pick<AdminNodeResponse, 'name' | 'address'> & {
+export type TextFilterableNode = Pick<AdminNodeResponse, 'id' | 'name' | 'address'> & {
   instance_id?: string | null;
 };
 
-// Whether the node's name, address or instance ID contains `text`, ignoring
-// case and the spaces around `text`. Empty text matches every node; a field
-// the node does not have matches nothing.
+// The name the list shows for a node: its own, or the start of its ID when
+// it has none.
+export function shownName(node: Pick<AdminNodeResponse, 'id' | 'name'>): string {
+  return node.name || node.id.slice(0, 8);
+}
+
+// Whether the node's name as the list shows it, its address or its instance
+// ID contains `text`, ignoring case and the spaces around `text`. Empty text
+// matches every node; an address or instance ID the node does not have
+// matches nothing.
 export function matchesNodeText(node: TextFilterableNode, text: string): boolean {
   const wanted = text.trim().toLowerCase();
   if (!wanted) return true;
-  return [node.name, node.address, node.instance_id].some((field) => !!field && field.toLowerCase().includes(wanted));
+  return [shownName(node), node.address, node.instance_id].some((field) => !!field && field.toLowerCase().includes(wanted));
 }
 
 // The loaded rows that pass both filters, in the order given. `livenessOf`
