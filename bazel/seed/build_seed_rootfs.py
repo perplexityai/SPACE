@@ -21,6 +21,7 @@ import subprocess
 import tarfile
 import tempfile
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 _USRMERGE_PREFIXES = ("bin", "sbin", "lib", "lib64")
@@ -39,6 +40,9 @@ _PRUNED_PREFIXES = (
 _FIXED_EXT4_UUID = "57a0e5e1-5e3d-4000-8000-000000000001"
 _FIXED_EXT4_HASH_SEED = "57a0e5e1-5e3d-4000-8000-000000000002"
 _FIXED_EXT4_TIME = "1700000000"
+_FIXED_EXT4_LAST_CHECK = datetime.fromtimestamp(
+    int(_FIXED_EXT4_TIME), tz=timezone.utc
+).strftime("%Y%m%d%H%M%S")
 _INITIAL_IMG_BYTES = 1024 * 1024 * 1024  # 1024 MiB sparse staging image
 _HEADROOM_BYTES = 100 * 1024 * 1024  # 100 MiB headroom (SSH host keys, logs, journal)
 
@@ -1013,7 +1017,7 @@ def populate_overlay(
 
 
 def _quote_debugfs_path(path: str) -> str:
-    escaped = path.replace("\\", "\\\\").replace('"', '\\"')
+    escaped = path.replace('"', '""')
     return f'"{escaped}"'
 
 
@@ -1091,11 +1095,21 @@ def _find_e2fsprogs_bins(e2fsprogs_bins: list[str]) -> dict[str, Path]:
     return found
 
 
-def mke2fs_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
-    """Return environment variables enforcing deterministic e2fsprogs timestamps."""
+def mke2fs_env(
+    base_env: dict[str, str] | None = None,
+    *,
+    mke2fs_config: Path | None = None,
+    e2fsck_config: Path | None = None,
+) -> dict[str, str]:
+    """Return environment variables enforcing deterministic e2fsprogs timestamps and config."""
     env = dict(os.environ if base_env is None else base_env)
     env["E2FSPROGS_FAKE_TIME"] = _FIXED_EXT4_TIME
     env["SOURCE_DATE_EPOCH"] = str(_FIXED_EXT4_TIME)
+    env["TZ"] = "UTC"
+    if mke2fs_config is not None:
+        env["MKE2FS_CONFIG"] = str(mke2fs_config)
+    if e2fsck_config is not None:
+        env["E2FSCK_CONFIG"] = str(e2fsck_config)
     return env
 
 
@@ -1131,12 +1145,14 @@ def build_ext4_image(
     spaced_svc_bin: Path,
     e2fsprogs_bins: dict[str, Path],
     output_path: Path,
+    mke2fs_config: Path | None = None,
+    e2fsck_config: Path | None = None,
 ) -> None:
     """Assemble staging tree and pack a verified, shrunk ext4 rootfs image."""
     spaced_version = parse_workspace_version(cargo_toml.read_text(encoding="utf-8"))
     spaced_compat = spaced_compatibility_family(spaced_version)
 
-    env = mke2fs_env()
+    env = mke2fs_env(mke2fs_config=mke2fs_config, e2fsck_config=e2fsck_config)
 
     with tempfile.TemporaryDirectory(prefix="space-seed-rootfs-") as tmp:
         tmp_dir = Path(tmp)
@@ -1186,10 +1202,10 @@ def build_ext4_image(
 
         # Verify, shrink to minimum, then expand by 100 MiB headroom.
         _run([str(e2fsprogs_bins["e2fsck"]), "-fn", str(img_path)], env=env)
-        _run([str(e2fsprogs_bins["tune2fs"]), "-T", "now", str(img_path)], env=env)
+        _run([str(e2fsprogs_bins["tune2fs"]), "-T", _FIXED_EXT4_LAST_CHECK, str(img_path)], env=env)
         _run([str(e2fsprogs_bins["resize2fs"]), "-M", str(img_path)], env=env)
         _run([str(e2fsprogs_bins["e2fsck"]), "-fn", str(img_path)], env=env)
-        _run([str(e2fsprogs_bins["tune2fs"]), "-T", "now", str(img_path)], env=env)
+        _run([str(e2fsprogs_bins["tune2fs"]), "-T", _FIXED_EXT4_LAST_CHECK, str(img_path)], env=env)
 
         dump = _run([str(e2fsprogs_bins["dumpe2fs"]), "-h", str(img_path)], env=env).stdout
         block_count = None
@@ -1218,6 +1234,8 @@ def main() -> None:
     parser.add_argument("--cargo-toml", required=True, type=Path)
     parser.add_argument("--spaced", required=True, type=Path)
     parser.add_argument("--spaced-svc", required=True, type=Path)
+    parser.add_argument("--mke2fs-config", type=Path, default=None)
+    parser.add_argument("--e2fsck-config", type=Path, default=None)
     parser.add_argument("--e2fsprogs-bin", action="append", required=True)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
@@ -1231,6 +1249,8 @@ def main() -> None:
         spaced_svc_bin=args.spaced_svc,
         e2fsprogs_bins=e2fsprogs_bins,
         output_path=args.output,
+        mke2fs_config=args.mke2fs_config,
+        e2fsck_config=args.e2fsck_config,
     )
 
 

@@ -43,6 +43,8 @@ py_binary(
 run_binary(
     name = "rootfs",
     srcs = [
+        "e2fsck.conf",
+        "mke2fs.conf",
         ":debugfs",
         ":dumpe2fs",
         ":e2fsck",
@@ -67,6 +69,10 @@ run_binary(
         "$(execpath //crates/l50_app/spaced/guest/cli:spaced)",
         "--spaced-svc",
         "$(execpath //crates/l50_app/spaced/guest/svc:spaced-svc)",
+        "--mke2fs-config",
+        "$(execpath mke2fs.conf)",
+        "--e2fsck-config",
+        "$(execpath e2fsck.conf)",
         "--e2fsprogs-bin",
         "$(execpath :mke2fs)",
         "--e2fsprogs-bin",

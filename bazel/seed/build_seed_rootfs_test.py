@@ -171,9 +171,26 @@ version = "0.8.2"
             self.assertIn("sif /dev/vsock mode 020666", joined)
 
     def test_mke2fs_determinism_settings(self) -> None:
-        env = build_seed_rootfs.mke2fs_env({"PATH": "/usr/bin"})
+        env = build_seed_rootfs.mke2fs_env(
+            {"PATH": "/usr/bin"},
+            mke2fs_config=Path("/tmp/mke2fs.conf"),
+            e2fsck_config=Path("/tmp/e2fsck.conf"),
+        )
         self.assertEqual(env["E2FSPROGS_FAKE_TIME"], build_seed_rootfs._FIXED_EXT4_TIME)
         self.assertEqual(env["SOURCE_DATE_EPOCH"], str(build_seed_rootfs._FIXED_EXT4_TIME))
+        self.assertEqual(env["TZ"], "UTC")
+        self.assertEqual(env["MKE2FS_CONFIG"], "/tmp/mke2fs.conf")
+        self.assertEqual(env["E2FSCK_CONFIG"], "/tmp/e2fsck.conf")
+        self.assertEqual(build_seed_rootfs._FIXED_EXT4_LAST_CHECK, "20231114221320")
+
+        self.assertEqual(
+            build_seed_rootfs._quote_debugfs_path(r'/etc/system-systemd\x2dcryptsetup.slice'),
+            r'"/etc/system-systemd\x2dcryptsetup.slice"',
+        )
+        self.assertEqual(
+            build_seed_rootfs._quote_debugfs_path('/tmp/a"b'),
+            '"/tmp/a""b"',
+        )
 
         cmd = build_seed_rootfs.mke2fs_command(
             Path("/bin/mke2fs"), Path("/tmp/staging"), Path("/tmp/rootfs.ext4")
