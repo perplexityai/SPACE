@@ -115,6 +115,7 @@ pub(super) async fn refresh_network_policy(
         return Ok(stats);
     }
     let mut readers = ForwardRuleReaders::new(manager_accepts_forward_rules);
+    let mut asked: BTreeSet<String> = templates.iter().cloned().collect();
 
     let requests = network_policy_state_requests(
         node_id,
@@ -128,11 +129,29 @@ pub(super) async fn refresh_network_policy(
             .await
             .map_err(|error| error.to_string())?;
         for request in requests {
-            let response = client
+            let mut response = client
                 .get_node_network_policy_state(request)
                 .await
                 .map_err(|error| format!("cluster network policy refresh failed: {error}"))?
                 .into_inner();
+            let client = &mut client;
+            let added =
+                add_inherited_templates(&mut response, &mut asked, |templates| async move {
+                    let request = GetNodeNetworkPolicyStateRequest {
+                        node_id: node_id.to_owned(),
+                        templates,
+                        sandbox_ids: Vec::new(),
+                        role: proto_node_role(node_role),
+                    };
+                    Ok(client
+                        .get_node_network_policy_state(request)
+                        .await
+                        .map_err(|error| format!("cluster network policy refresh failed: {error}"))?
+                        .into_inner()
+                        .templates)
+                })
+                .await?;
+            stats.templates_seen = stats.templates_seen.saturating_add(added);
             apply_network_policy_state(response, &mut stats, node_id, &mut readers, &mut seen)
                 .await?;
             // Each fetched-and-applied batch is forward progress; the facet
@@ -335,6 +354,38 @@ fn finish_forward_rules_pass(seen: Option<&BTreeSet<String>>) {
     crate::metrics::reconcile::forward_rules_held(held);
 }
 
+/// Add to `response` the templates its inheriting sandboxes take their
+/// policy from that this pass hasn't asked for (`asked`), by `fetch`, and
+/// return how many it added. An inheriting sandbox takes whatever default
+/// the node has, so its template is applied, or held, before it in the same
+/// pass, even in a sandbox-only pass that runs before its template's.
+pub(super) async fn add_inherited_templates<F, Fut>(
+    response: &mut GetNodeNetworkPolicyStateResponse,
+    asked: &mut BTreeSet<String>,
+    fetch: F,
+) -> Result<u64, String>
+where
+    F: FnOnce(Vec<String>) -> Fut,
+    Fut: Future<
+        Output = Result<Vec<pplx_space_node_api_client::proto::TemplateNetworkPolicyState>, String>,
+    >,
+{
+    let unasked: Vec<String> = response
+        .sandboxes
+        .iter()
+        .filter(|sandbox| sandbox.source == NetworkPolicySource::Template as i32)
+        .map(|sandbox| sandbox.template.clone())
+        .filter(|template| asked.insert(template.clone()))
+        .collect();
+    if unasked.is_empty() {
+        return Ok(0);
+    }
+    let templates = fetch(unasked).await?;
+    let added = templates.len() as u64;
+    response.templates.extend(templates);
+    Ok(added)
+}
+
 pub(super) async fn apply_network_policy_state<P, Fut>(
     response: GetNodeNetworkPolicyStateResponse,
     stats: &mut ReconcileStats,
@@ -412,9 +463,9 @@ where
         } else {
             sandbox.policy
         };
-        // Templates are applied before sandboxes, so a full pass sees this
-        // pass's held templates; a sandbox-only pass sees those an earlier
-        // pass held.
+        // Every pass applies or holds an inheriting sandbox's template before
+        // the sandbox (`add_inherited_templates`), so this is this pass's
+        // answer.
         let template_held =
             inherit_template && forward_rules_held(&format!("template:{}", sandbox.template));
         if let Some(reason) =

@@ -2123,3 +2123,78 @@ async fn a_sandbox_inheriting_a_held_template_is_held() {
         "forward rules Sandbox Manager accepts"
     );
 }
+
+/// A sandbox-only pass can run before the pass for its template's update.
+/// It fetches an inheriting sandbox's template first, once per pass, so a
+/// template held for its forward rules holds the sandbox too, instead of the
+/// sandbox swapping its override for the older default the node still has.
+#[tokio::test]
+async fn a_sandbox_only_pass_reconciles_the_inherited_template_first() {
+    use network_policy::{ForwardRuleReaders, add_inherited_templates, sandbox_hold};
+    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
+    let sandbox = |template: &str, source: NetworkPolicySource| SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: source as i32,
+        policy: None,
+        generation: 2,
+        template: template.to_owned(),
+    };
+    let mut response = GetNodeNetworkPolicyStateResponse {
+        templates: Vec::new(),
+        sandboxes: vec![
+            sandbox("late-template", NetworkPolicySource::Template),
+            sandbox("late-template", NetworkPolicySource::Template),
+            sandbox("own-policy-template", NetworkPolicySource::Override),
+            sandbox("asked-template", NetworkPolicySource::Template),
+        ],
+    };
+    let mut asked = BTreeSet::from(["asked-template".to_owned()]);
+    let fetched = std::sync::Mutex::new(Vec::new());
+    let added = add_inherited_templates(&mut response, &mut asked, |templates| {
+        fetched.lock().unwrap().push(templates);
+        std::future::ready(Ok(vec![TemplateNetworkPolicyState {
+            template: "late-template".to_owned(),
+            policy: Some(ProtoNetworkPolicyV1 {
+                egress_forward_rules: vec![
+                    pplx_space_net_common::proto::EgressForwardRuleV1::default(),
+                ],
+                ..ProtoNetworkPolicyV1::default()
+            }),
+            generation: 4,
+        }]))
+    })
+    .await
+    .unwrap();
+    assert_eq!(*fetched.lock().unwrap(), [vec!["late-template".to_owned()]]);
+    assert_eq!(added, 1);
+    let mut later_batch = GetNodeNetworkPolicyStateResponse {
+        templates: Vec::new(),
+        sandboxes: vec![sandbox("late-template", NetworkPolicySource::Template)],
+    };
+    add_inherited_templates(&mut later_batch, &mut asked, |_| async {
+        panic!("a later batch asks again")
+    })
+    .await
+    .unwrap();
+
+    let mut refusing = ForwardRuleReaders::new(|_| std::future::ready(false));
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: response.templates,
+            sandboxes: Vec::new(),
+        },
+        &mut ReconcileStats::default(),
+        "node-1",
+        &mut refusing,
+        &mut BTreeSet::new(),
+    )
+    .await
+    .unwrap();
+    let template_held = network_policy::forward_rules_held("template:late-template");
+    assert!(template_held);
+    assert!(
+        sandbox_hold(None, true, template_held, &mut refusing)
+            .await
+            .is_some()
+    );
+}
