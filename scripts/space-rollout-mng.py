@@ -1385,6 +1385,7 @@ def run_terminate_pass(
             state.retry_after.pop(node_id, None)
             emit_event(
                 Event.TERMINATE_STARTED,
+                **identity,
                 cohort=cohort,
                 node_id=node_id,
                 k8s_node_name=ns.admin.k8s_node_name,
