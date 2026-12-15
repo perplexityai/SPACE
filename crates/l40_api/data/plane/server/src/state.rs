@@ -1487,7 +1487,7 @@ impl IntoResponse for ProxyError {
     fn into_response(self) -> Response {
         let retryable = matches!(
             self,
-            Self::Route(RouteResolutionError::SessionNotReady)
+            Self::Route(RouteResolutionError::SessionNotReady(_))
                 | Self::Route(RouteResolutionError::ResolutionFailed)
                 | Self::Upstream(_)
                 | Self::SandboxServiceUnreachable
@@ -1531,7 +1531,7 @@ impl IntoResponse for ProxyError {
                         origin,
                         kind,
                     ),
-                    RouteResolutionError::SessionNotReady
+                    RouteResolutionError::SessionNotReady(_)
                     | RouteResolutionError::SessionAtRest(_) => (
                         StatusCode::SERVICE_UNAVAILABLE,
                         DataPlaneHttpErrorCode::NotReady,

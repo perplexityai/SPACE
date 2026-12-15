@@ -820,13 +820,17 @@ pub struct SandboxActivationObservation {
     /// The sandbox's stored lifecycle policy, read with the lifecycle.
     #[sqlx(json)]
     pub auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy,
+    /// The sandbox's active Kubernetes execution carries an activation
+    /// attempt whose lease has not expired by the database clock.
+    pub activation_attempt_active: bool,
 }
 
 /// Observe the org's sandbox's lifecycle, policy and pending activation, the
-/// sandbox also named by its operation `target_id`. One statement, so an
-/// activation that finishes meanwhile is seen with the lifecycle it left
-/// behind, never as an old lifecycle with no activation coming. `None` when
-/// the org has no such sandbox. Observation only: it never claims the work.
+/// sandbox also named by its operation `target_id`, and whether its active
+/// execution holds an activation attempt. One statement, so an activation
+/// that finishes meanwhile is seen with the lifecycle it left behind, never
+/// as an old lifecycle with no activation coming. `None` when the org has no
+/// such sandbox. Observation only: it never claims the work.
 pub async fn activation_observation(
     executor: impl Executor<'_>,
     org_id: OrgId,
@@ -844,7 +848,14 @@ pub async fn activation_observation(
                        AND target_id = $3
                        AND kind IN ('start_sandbox', 'resume_sandbox', 'restore_sandbox', 'wake_sandbox')
                        AND state IN ('queued', 'running')
-                ) AS activation_pending
+                ) AS activation_pending,
+                EXISTS (
+                    SELECT 1
+                      FROM sandbox_k8s_executions e
+                     WHERE e.sandbox_id = s.id
+                       AND e.active
+                       AND e.activation_attempt_expires_at > NOW()
+                ) AS activation_attempt_active
            FROM sandboxes s
           WHERE s.id = $1
             AND s.org_id = $2"
