@@ -103,6 +103,7 @@ pub(super) struct ReconcileCtx<'a> {
     pub(super) repaired_cordons: &'a mut BTreeMap<Uuid, RepairedCordonState>,
     pub(super) poll_deadline: Option<tokio::time::Instant>,
     pub(super) wait_timeout: Option<Duration>,
+    pub(super) require_cordon_for_draining_prefix: usize,
 }
 
 impl<'a> ReconcileCtx<'a> {
@@ -118,6 +119,7 @@ impl<'a> ReconcileCtx<'a> {
             repaired_cordons,
             poll_deadline: None,
             wait_timeout: None,
+            require_cordon_for_draining_prefix: 0,
         }
     }
 }
@@ -205,6 +207,7 @@ impl AdminClient {
                         repaired_cordons: ctx.repaired_cordons,
                         poll_deadline: Some(deadline),
                         wait_timeout: Some(wait_timeout),
+                        require_cordon_for_draining_prefix: 0,
                     },
                 )
                 .await;
@@ -238,6 +241,7 @@ impl AdminClient {
                             repaired_cordons: ctx.repaired_cordons,
                             poll_deadline: Some(deadline),
                             wait_timeout: Some(wait_timeout),
+                            require_cordon_for_draining_prefix: 0,
                         },
                     )
                     .await;
@@ -250,15 +254,16 @@ impl AdminClient {
             if remaining.is_zero() {
                 return fail_timeout(wave);
             }
-            // Reserve a short window before `deadline` so `--wait-timeout <= --poll-interval`
-            // still gets a follow-up inventory read inside the same deadline.
+            // Reserve a short window before `deadline` on long sleeps so a final
+            // inventory read fits inside the same deadline; once inside the reserve,
+            // keep polling at `poll_interval` until `deadline` if another poll fits.
             let final_reserve = Duration::from_millis(250).min(wait_timeout / 4);
-            let sleep_for = if ctx.poll_interval < remaining {
+            let sleep_for = if remaining > final_reserve {
+                ctx.poll_interval.min(remaining - final_reserve)
+            } else if ctx.poll_interval < remaining {
                 ctx.poll_interval
-            } else if remaining > final_reserve {
-                remaining - final_reserve
             } else {
-                remaining
+                return fail_timeout(wave);
             };
             tokio::time::sleep(sleep_for).await;
         }
@@ -274,7 +279,7 @@ impl AdminClient {
         let mut repaired_any = false;
         let mut repair_refusal: Option<String> = None;
         let mut repair_timed_out: Option<String> = None;
-        for node in reports.iter_mut() {
+        for (idx, node) in reports.iter_mut().enumerate() {
             if !node.needs_drain_wait() && !node.is_settled_drain() {
                 continue;
             }
@@ -456,7 +461,9 @@ impl AdminClient {
                         ));
                         continue;
                     }
-                    if !ctx.allow_cordon_repair && entry.cordoned == Some(false) {
+                    if (!ctx.allow_cordon_repair || idx < ctx.require_cordon_for_draining_prefix)
+                        && entry.cordoned == Some(false)
+                    {
                         node.outcome = EvacuateNodeOutcome::Failed;
                         node.detail = Some(
                             "Kubernetes cordon is not set on in-flight draining worker".to_string(),

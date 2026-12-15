@@ -95,6 +95,7 @@ struct EvacMock {
     uncordon_a_on_nodes_call: Option<usize>,
     advance_a_on_nodes_call: Option<usize>,
     drain_503_with_db_state: Option<bool>,
+    drain_returns_drained: bool,
     drain_returns_replacing: bool,
     v2_only: bool,
     fail_d_drain_409: bool,
@@ -232,8 +233,13 @@ fn evac_router(state: SharedMock) -> Router {
                     }
                     let eng = is_v2.then_some("v2");
                     let mode = parsed.get("mode").and_then(Value::as_str).unwrap_or("forced");
+                    let resp_phase = if std::mem::take(&mut g.drain_returns_drained) {
+                        "drained"
+                    } else {
+                        "draining"
+                    };
                     if let Some(n) = g.nodes.iter_mut().find(|n| n.id == id) {
-                        n.drain_phase = Some("draining");
+                        n.drain_phase = Some(resp_phase);
                         n.drain_mode = Some(if mode == "gentle" { "gentle" } else { "forced" });
                         n.drain_engine = eng;
                         n.terminate_decrement_capacity = dec;
@@ -241,7 +247,7 @@ fn evac_router(state: SharedMock) -> Router {
                     }
                     Json(json!({
                         "id": id, "role": "worker", "managed_by": "k8s", "created_at": OBS_AT,
-                        "drain_phase": "draining", "drain_engine": eng, "drain_mode": mode,
+                        "drain_phase": resp_phase, "drain_engine": eng, "drain_mode": mode,
                         "terminate_decrement_capacity": dec,
                     })).into_response()
                 }
@@ -567,6 +573,18 @@ async fn evacuate_multiwave_barriers_recheck_and_post_wave_policy() {
         let (unc_bar, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node {WORKER_D} --max-parallel 1 --environment {E0} --json")).await;
         assert!(unc_bar["waves"] == 1 && unc_bar["evacuated"] == false && unc_bar["nodes"][0]["outcome"] == "failed" && mock.lock().await.drain_calls.len() == 1, "unc_bar={unc_bar}");
 
+        // Final no-wait post-wave pass also fails an earlier-wave draining worker reported `cordoned: false`.
+        {
+            let mut g = mock.lock().await;
+            (g.uncordon_a_on_nodes_call, g.nodes_calls) = (Some(4), 0);
+            for n in &mut g.nodes {
+                (n.drain_phase, n.drain_engine, n.drain_mode, n.cordoned) = (None, None, None, Some(false));
+            }
+            g.drain_calls.clear();
+        }
+        let (final_unc, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node {WORKER_D} --max-parallel 1 --environment {E0} --json")).await;
+        assert!(final_unc["waves"] == 2 && final_unc["evacuated"] == false && final_unc["nodes"][0]["outcome"] == "failed", "final_unc={final_unc}");
+
         // Structured 503 with `db_state` reports committed `drain_phase` and incomplete cordon; plain 503 keeps pre-POST phase.
         for (with_db, expect_phase) in [(true, Some("draining")), (false, None)] {
             {
@@ -593,5 +611,16 @@ async fn evacuate_multiwave_barriers_recheck_and_post_wave_policy() {
         tokio::time::resume();
         assert_eq!(conv["evacuated"], true);
         assert_eq!(conv["nodes"][0]["outcome"], "drained");
+
+        // Single wave with `--wait-timeout` where `:drain` returns terminal `drained` still rechecks
+        // fresh inventory so a concurrently undrained pre-drained peer fails the gate.
+        {
+            let mut g = mock.lock().await;
+            (g.advance_a_on_nodes_call, g.undrain_a_on_nodes_call, g.drain_returns_drained, g.nodes_calls) = (None, Some(3), true, 0);
+            (g.nodes[0].drain_phase, g.nodes[0].drain_engine, g.nodes[0].drain_mode, g.nodes[0].cordoned) = (Some("drained"), Some("v2"), None, Some(true));
+            (g.nodes[1].drain_phase, g.nodes[1].drain_engine, g.nodes[1].drain_mode, g.nodes[1].cordoned) = (None, None, None, Some(false));
+        }
+        let (sw_recheck, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node {WORKER_D} --wait-timeout 500ms --poll-interval 10ms --environment {E0} --json")).await;
+        assert!(sw_recheck["evacuated"] == false && sw_recheck["nodes"].as_array().unwrap().iter().any(|n| n["node_id"] == WORKER_A && n["outcome"] == "failed"), "sw_recheck={sw_recheck}");
     }).await;
 }

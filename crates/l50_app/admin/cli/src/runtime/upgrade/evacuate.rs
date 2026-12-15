@@ -308,6 +308,7 @@ impl AdminClient {
         let mut waves = 0usize;
         let mut pre_wave_failed = false;
         let mut any_wave_repaired_cordon = false;
+        let mut prior_wave_report_count = 0usize;
 
         let containment = EvacuateContainmentSpec {
             environments: &environments,
@@ -388,8 +389,17 @@ impl AdminClient {
                         .collect()
                         .await;
                 let mut wave_repaired_cordon = false;
+                let mut wave_posted_drain = false;
                 let mut wave_reports = Vec::with_capacity(wave_results.len());
                 for (r, repair_state) in wave_results {
+                    if matches!(
+                        r.outcome,
+                        EvacuateNodeOutcome::Drained
+                            | EvacuateNodeOutcome::StartedDrain
+                            | EvacuateNodeOutcome::EscalatedDrain
+                    ) {
+                        wave_posted_drain = true;
+                    }
                     if r.outcome == EvacuateNodeOutcome::RepairedCordon {
                         wave_repaired_cordon = true;
                         any_wave_repaired_cordon = true;
@@ -399,6 +409,7 @@ impl AdminClient {
                     }
                     wave_reports.push(r);
                 }
+                prior_wave_report_count = node_reports.len();
                 node_reports.extend(wave_reports);
                 if let Some(wait_timeout) = args.wait_timeout
                     && !args.dry_run
@@ -406,7 +417,9 @@ impl AdminClient {
                         .wait_for_wave_drains(
                             &mut node_reports,
                             WaveWaitCtx {
-                                force_recheck: waves > 1 || wave_repaired_cordon,
+                                force_recheck: waves > 1
+                                    || wave_repaired_cordon
+                                    || wave_posted_drain,
                                 expectation: wait_expectation,
                                 wait_timeout,
                                 poll_interval: args.poll_interval,
@@ -477,6 +490,7 @@ impl AdminClient {
                     let mut ctx =
                         ReconcileCtx::simple(wait_expectation, true, &mut repaired_cordons);
                     ctx.containment = Some((containment, &mut policy, &mut warnings));
+                    ctx.require_cordon_for_draining_prefix = prior_wave_report_count;
                     let (_, repaired_any) = self
                         .reconcile_reports_with_snapshot(&mut node_reports, &snap, ctx)
                         .await;
