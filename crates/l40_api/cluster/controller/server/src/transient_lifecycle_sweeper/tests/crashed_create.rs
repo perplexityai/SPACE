@@ -901,6 +901,40 @@ mod postgres_backed {
                 .is_some();
             assert!(failed, "{case}");
             assert_eq!(lifecycle_of(pool, id).await?, "failed", "{case}");
+
+            let reported = pplx_space_sandbox_store::k8s_executions::first_activation(
+                pool,
+                id,
+                SubstrateKind::Kubernetes,
+            )
+            .await?
+            .map(|row| {
+                (
+                    row.first_activation_unfinished,
+                    row.first_activation_abandoned,
+                )
+            });
+            assert_eq!(reported, Some((true, true)), "{case} first_activation");
+            let listed_failed = sink
+                .list_failed_active_executions(10_000)
+                .await?
+                .into_iter()
+                .find(|candidate| candidate.sandbox_id == id)
+                .map(|candidate| candidate.first_activation);
+            assert_eq!(
+                listed_failed,
+                Some(FirstActivation::Abandoned),
+                "{case} failed-cleanup list"
+            );
+            assert!(
+                !repair_failed_active_execution(pool, id, SubstrateKind::Kubernetes).await?,
+                "{case} must stay ineligible for repair"
+            );
+            assert_eq!(
+                lifecycle_of(pool, id).await?,
+                "failed",
+                "{case} post-repair"
+            );
         }
         Ok(())
     }
