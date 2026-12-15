@@ -10503,6 +10503,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic",
+ "tonic-health",
  "tracing",
  "tracing-subscriber",
  "uuid",

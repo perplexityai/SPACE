@@ -278,7 +278,8 @@ async fn run_service(
     // queued until the drain ends.
     let production_shutdown_token = CancellationToken::new();
 
-    let (_, health_service) = pplx_space_grpc_server::grpc_health_service();
+    let (health_reporter, health_service) = pplx_space_grpc_server::grpc_health_service();
+    advertise_capabilities(&health_reporter).await;
     let server_handle = tokio::spawn(
         pplx_space_grpc_server::grpc_server_builder()
             .timeout(crate::GRPC_REQUEST_TIMEOUT)
@@ -346,6 +347,21 @@ async fn drain_service(
             false
         }
     }
+}
+
+/// Advertise what this Template Manager can store, for node-controller to
+/// check before handing it a template policy that needs it.
+pub(crate) async fn advertise_capabilities(reporter: &tonic_health::server::HealthReporter) {
+    reporter
+        .set_service_status(
+            pplx_space_template_mgr_client::EGRESS_FORWARD_RULES_HEALTH_SERVICE,
+            if crate::service::STORES_EGRESS_FORWARD_RULES {
+                tonic_health::ServingStatus::Serving
+            } else {
+                tonic_health::ServingStatus::NotServing
+            },
+        )
+        .await;
 }
 
 #[cfg(test)]
