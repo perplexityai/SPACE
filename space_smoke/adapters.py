@@ -48,6 +48,8 @@ from space_smoke.capabilities import (
     LimiterProbeOutcome,
     PodNetwork,
     FirewallRulesReadback,
+    AmbiguousFirecrackerProbe,
+    DuplicateFirecrackerPids,
     HeldProcesses,
     NodeServiceContainer,
     TcpProbe,
@@ -181,6 +183,8 @@ from space_smoke.orphaned_restore_pod_gc import (
     GC_LOG_NEEDLE,
     PLANTED_ORPHAN_LABEL,
     build_planted_orphan,
+    new_plant_token,
+    planted_pod_name,
     validate_gc_keys,
     validate_gc_overrides,
 )
@@ -5552,8 +5556,16 @@ class KindHarness:
     def firecracker_pid(self, node_name: str, sandbox_id: str) -> int | None:
         uuid_text = str(uuid.UUID(sandbox_id.removeprefix("sbx_")))
         result = self._docker_exec(node_name, "pgrep", "-f", f"^/firecracker --id {uuid_text}( |$)")
-        pids = result.stdout.split()
-        return int(pids[0]) if len(pids) == 1 else None
+        pids = result.stdout.splitlines()
+        if result.returncode == 1 and not pids:
+            return None
+        if result.returncode or not pids or any(not re.fullmatch(r"[1-9][0-9]*", pid) for pid in pids):
+            raise AmbiguousFirecrackerProbe(f"ambiguous Firecracker probe for {uuid_text}: {result.detail()}")
+        if len(set(pids)) > 1:
+            raise DuplicateFirecrackerPids(f"multiple Firecracker PIDs for {uuid_text} on {node_name}: {pids}")
+        if len(pids) != 1:
+            raise AmbiguousFirecrackerProbe(f"repeated Firecracker PID for {uuid_text}: {pids}")
+        return int(pids[0])
 
     def firewall_rules_recorded_generation(self, node_name: str) -> int | None:
         """The generation node-manager's saved firewall assignment record holds, None without one."""
@@ -8735,19 +8747,243 @@ class KindHarness:
         )
         _require_ok(result, "delete the pod-count quota")
 
+    def restore_download_sizes(self, node_name: str, sandbox_id: str) -> dict[str, int]:
+        """Staged restore inputs, including retry names, and any received instance."""
+        sandbox = _sql_uuid(sandbox_id)
+        script = f"""
+            set -eu
+            shopt -s nullglob
+            for dir in {SANDBOX_CACHE_ROOT}/.{sandbox}.restore-*; do
+                echo scope 1
+                for file in snapshot.json memory vmstate rootfs.btrfs-send; do
+                    for path in "$dir/snapshot/$file" "$dir/snapshot/.$file.restore-"*; do
+                        if test -f "$path"; then stat -c "$file %s" "$path"; fi
+                    done
+                done
+                if btrfs subvolume show "$dir/instance" >/dev/null 2>&1; then
+                    stat -c 'instance %s' "$dir/instance/rootfs.ext4"
+                fi
+            done
+        """
+        out = _require_ok(self._node_shell_exec(node_name, script), "inspect restore download")
+        return {key: int(size) for key, size in (line.split() for line in out.splitlines())}
+
+    @contextlib.contextmanager
+    def _refuse_restore_receive(self) -> Iterator[None]:
+        """Let volume-manager pull, but deny the allocation before btrfs receive."""
+        name = NODE_MANAGER_DAEMONSETS[0]
+        key = "SPACE_NODE_DISK_ADMISSION_MIN_AVAILABLE_BYTES"
+        release = self.acquire_node_manager_mutation()
+
+        def set_floor(value: str | None) -> None:
+            self._set_daemonset_env(
+                {name: value}, NODE_MANAGER, key, ownership=self._node_manager_lease_ownership,
+                what="restore receive admission",
+            )
+            for worker in self.sandbox_pool_nodes():
+                if self._node_service_env(worker, NODE_MANAGER, key).get(key) != value:
+                    raise RuntimeError(f"{worker} did not take the restore receive setting")
+
+        try:
+            standing = self._daemonset_env_literal(name, NODE_MANAGER, key)
+        except BaseException:
+            release()
+            raise
+        try:
+            set_floor(str(1 << 60))
+            yield
+        finally:
+            set_floor(standing)
+            release()
+
+    @contextlib.contextmanager
+    def abandoned_download(
+        self, node_name: str, sandbox_id: str, suspend: Callable[[], SnapshotRecord],
+        isolate: Callable[[], None], *, retry_inputs: bool,
+    ) -> Iterator[tuple[dict[str, int], int]]:
+        """Replay one pod through the shim, without a wake operation retrying it."""
+        self._require_isolated_kind("abandoned restore download")
+        ownership = self._cordon_lease_ownership
+        if ownership is None or node_name not in self.sandbox_pool_nodes():
+            raise SmokeConfigurationError("restore fault requires a leased sandbox worker")
+        node = validate_node_name(node_name)
+        sandbox = _sql_uuid(sandbox_id)
+        placement = self.sandbox_pod_placement(sandbox)
+        if placement is None or placement.node_name == node or self.node_sandbox_state(node, sandbox):
+            raise RuntimeError("expected a running source and an unused destination")
+        template = self.restore_pod_document(placement.pod_name)
+        if not template or template["metadata"]["uid"] != placement.pod_uid:
+            raise RuntimeError("source pod changed")
+        snapshot = suspend()
+        generation = int(placement.execution_generation) + 1
+        token = new_plant_token()
+        pod = planted_pod_name(sandbox, generation, token)
+        route = _sql_uuid(self._psql("SELECT space_uuid_v7()", action="allocate route attempt").strip())
+        labels = template["metadata"]["labels"]
+        labels[PLANTED_ORPHAN_LABEL] = token
+        labels[EXECUTION_GENERATION_ANNOTATION] = str(generation)
+        annotations = template["metadata"]["annotations"]
+        annotations.update({
+            EXECUTION_GENERATION_ANNOTATION: str(generation),
+            "space.pplx.net/route-generation": str(generation),
+            "space.pplx.net/activation-attempt-id": route,
+            CHECKPOINT_ANNOTATION: "suspend",
+            RESTORE_STORAGE_URI_ANNOTATION: snapshot.storage_uri,
+        })
+        manifest = {
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": pod, "labels": labels, "annotations": annotations},
+            "spec": {**template["spec"], "nodeName": node, "restartPolicy": "Never"},
+        }
+        spec = manifest["spec"]
+        spec.pop("nodeName")
+        spec["nodeSelector"] = {"kubernetes.io/hostname": node}
+        spec["schedulingGates"] = [{"name": "space.pplx.net/test-route"}]
+        root = f"{SANDBOX_CACHE_ROOT}/{sandbox}"
+        with contextlib.ExitStack() as cleanup:
+            receive = cleanup.enter_context(contextlib.ExitStack())
+            if retry_inputs:
+                receive.enter_context(self._refuse_restore_receive())
+            # A directory we own wins the no-replace publication check. Only
+            # rmdir it after the pod is gone: an unexpected entry is a failure.
+            _require_ok(self._node_shell_exec(node, f"mkdir {root}"), "obstruct publication")
+            try:
+                created = _require_ok(
+                    self.kubectl("create", "-f", "-", "-o", "json", input_text=json.dumps(manifest),
+                                 namespace=KIND_SANDBOX_NAMESPACE, timeout=30),
+                    "hold the restore until its placement is committed",
+                )
+                uid = _sql_uuid(json.loads(created)["metadata"]["uid"])
+                self._renew_lease(ownership, "register the gated restore")
+                identity = (f"sandbox_id = '{sandbox}' AND pod_name = '{pod}' AND generation = {generation} "
+                            f"AND route_activation_id = '{route}' AND pod_uid = '{uid}'")
+                cleanup.callback(
+                    self._psql, f"DELETE FROM sandbox_k8s_executions WHERE {identity}",
+                    action="remove only the test replay after its pod is gone",
+                )
+                result = self._psql(
+                    f"""INSERT INTO sandbox_k8s_executions
+                        (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, pod_uid, state,
+                         active, activation_attempt_id, route_activation_id, pod_materialized_at)
+                        SELECT id, {generation}, '{pod}', '{KIND_SANDBOX_NAMESPACE}', '{node}', '{uid}',
+                               'creating', true, space_uuid_v7(), '{route}', now()
+                          FROM sandboxes WHERE id = '{sandbox}' AND lifecycle = 'suspended'
+                           AND active_node_id IS NULL AND NOT EXISTS (
+                               SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = '{sandbox}'
+                                AND (active OR generation >= {generation}))
+                        RETURNING pod_name""",
+                    action="bind the interrupted restore to its exact worker, pod and route",
+                )
+                if pod not in result.splitlines():
+                    raise RuntimeError("the sandbox advanced during the restore fault")
+                patch = [{"op": "test", "path": "/metadata/uid", "value": uid},
+                         {"op": "remove", "path": "/spec/schedulingGates"}]
+                _require_ok(
+                    self.kubectl("patch", "pod", pod, "--type=json", "-p", json.dumps(patch),
+                                 namespace=KIND_SANDBOX_NAMESPACE, timeout=30),
+                    "release the exact restore replay",
+                )
+                deadline = time.monotonic() + 120
+                while True:
+                    sizes = self.restore_download_sizes(node, sandbox)
+                    if {"memory", "vmstate", "rootfs.btrfs-send", "snapshot.json"} <= sizes.keys() and (
+                        retry_inputs or "instance" in sizes
+                    ):
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"restore did not stage the expected download: {sizes}")
+                    time.sleep(1)
+            finally:
+                _require_ok(
+                    self.kubectl("delete", "pods", "-l", f"{PLANTED_ORPHAN_LABEL}={token}",
+                                 "--wait=true", "--timeout=90s", namespace=KIND_SANDBOX_NAMESPACE, timeout=100),
+                    "stop only the restore replay",
+                )
+                _require_ok(self._node_shell_exec(node, f"rmdir {root}"), "release publication fault")
+            retired = self._psql(
+                f"UPDATE sandbox_k8s_executions SET active=false, state='forgotten', "
+                f"terminated_at=now(), pod_ip=NULL WHERE active AND {identity} RETURNING pod_name",
+                action="retire the stopped test route",
+            )
+            if pod not in retired.splitlines():
+                raise RuntimeError("the replay execution changed before retirement")
+            receive.close()
+            self._renew_lease(ownership, "expire completed download history")
+            # Read the scope from the shim's durable route claim, not the
+            # directory name. Model the terminal-job pruner's end state.
+            prune = """
+import json, os, pathlib, sqlite3, sys, uuid
+sandbox, generation, route, canonical, layout = sys.argv[1:]
+local = sqlite3.connect("file:/space/run/sandbox-manager/sbx-manager.db?mode=ro", uri=True)
+(scope, staging), = local.execute(
+    "SELECT transfer_scope_id, staging_dir FROM sandbox_restore_transfer_scopes "
+    "WHERE sandbox_id=? AND execution_generation=? AND activation_attempt_id=?",
+    (sandbox, generation, route),
+)
+jobs = sqlite3.connect("file:/space/run/volume-manager/volume-manager.db?mode=rw", uri=True)
+with jobs:
+    match_scope = "json_extract(payload, '$.transfer_scope_id') = ?"
+    removed = jobs.execute(
+        "DELETE FROM jobs WHERE kind='pull' AND status='completed' AND subject_id=? AND " + match_scope,
+        ("sandbox:" + sandbox, scope),
+    ).rowcount
+    if not removed or jobs.execute("SELECT 1 FROM jobs WHERE " + match_scope, (scope,)).fetchone():
+        raise RuntimeError("expected only completed pulls in the replay scope")
+if layout == "retry":
+    # Model the old admission-rejection writer on the stopped replay's
+    # actual verified pairs. No instance may ever have been received.
+    root = pathlib.Path(staging)
+    if root != pathlib.Path(canonical).with_name(f".{sandbox}.restore-{uuid.UUID(scope)}") or (
+        os.path.lexists(canonical) or root.is_symlink()
+        or {p.name for p in root.iterdir()} != {"snapshot", "snapshots", f".restore-download-{scope}"}
+    ):
+        raise RuntimeError("expected an unpublished input-only scope")
+    inputs = root / "snapshot"
+    names = ("snapshot.json", "memory", "vmstate", "rootfs.btrfs-send")
+    pairs = [(inputs / name, inputs / f".{name}.volmgr-replica.json") for name in names]
+    if inputs.is_symlink() or set(inputs.iterdir()) != {p for pair in pairs for p in pair}:
+        raise RuntimeError("expected only completed restore inputs and their proofs")
+    namespace = uuid.UUID("3b1f8e52-9d4a-4c6e-8f2b-5a7d90c41e83")
+    for data, proof in pairs:
+        if any(p.is_symlink() or not p.is_file() for p in (data, proof)):
+            raise RuntimeError("unexpected restore input")
+        suffix = uuid.uuid5(namespace, json.loads(proof.read_bytes())["s3_uri"])
+        retry = inputs / f".{data.name}.restore-{suffix}"
+        data.rename(retry)
+        proof.rename(inputs / f".{retry.name}.volmgr-replica.json")
+    marker = root / f".restore-download-{scope}"
+    if marker.is_symlink() or not marker.is_file() or marker.stat().st_size:
+        raise RuntimeError("unexpected download witness")
+    marker.unlink()
+scratch = pathlib.Path(staging) / "snapshot" / "memory.partial.dl-17-345-2.tmp"
+with scratch.open("xb") as out:
+    out.write(b"partial")
+print(removed)
+"""
+            expired = _require_ok(
+                self._docker_exec(node, "python3", "-c", prune, sandbox, str(generation), route,
+                                  root, "retry" if retry_inputs else "received"),
+                "expire only the completed replay pulls",
+            )
+            isolate()
+            yield self.restore_download_sizes(node, sandbox), int(expired)
+
     def paused_capture_retention(
-        self, cancel_and_confirm: Callable[[], None]
+        self, cancel_and_confirm: Callable[[], None], *, retire: bool = False
     ) -> PausedCaptureRetention:
         """Capture the Lease and standing value before arming the run's cleanup."""
-        self._require_isolated_kind("paused capture retention")
+        mode = "retired execution reclamation" if retire else "paused capture retention"
+        self._require_isolated_kind(mode)
         if self._paused_capture_cleanup is not None:
             raise SmokeConfigurationError("a capture drain already holds the worker-cordon Lease")
         ownership = self._cordon_lease_ownership
         if ownership is None:
-            raise SmokeConfigurationError("paused capture retention needs the worker-cordon Lease")
+            raise SmokeConfigurationError(f"{mode} needs the worker-cordon Lease")
         daemonset = f"space-{NODE_SANDBOX_MANAGER}"
         key = CAPTURE_RETENTION_KEY
         standing = self._daemonset_env_literal(daemonset, NODE_SANDBOX_MANAGER, key)
+        if retire and standing is not None:
+            raise SmokeConfigurationError("the legacy capture must start with retention unset")
         restore_setting = f"restore {key} to {standing!r} on {daemonset}"
         cleanup = _PausedCaptureCleanup(ownership, restore_setting, standing, secrets.token_hex(16))
         write_dispatched = False
@@ -8785,19 +9021,23 @@ class KindHarness:
             # No worker write, including a compensating one, on a lost arm reply.
             self._renew_lease(ownership, "recording pending capture cleanup", cleanup.arm)
             self._paused_capture_cleanup = cleanup
-            apply("true")
-            enabled = True
+            if not retire:
+                apply("true")
+                enabled = True
 
         def require_ready() -> None:
-            if self._paused_capture_cleanup is not cleanup or not enabled:
-                raise SmokeConfigurationError("capture retention is not enabled by this run")
+            if self._paused_capture_cleanup is not cleanup:
+                raise SmokeConfigurationError(f"{mode} cleanup is not armed by this run")
             if successor is not None or needs_unseal:
                 raise RuntimeError("the previous capture drain has not cleared")
 
         def arm_recovery() -> None:
-            nonlocal needs_unseal
+            nonlocal enabled, needs_unseal
             require_ready()
             self._renew_lease(ownership, "starting the recovery drain")
+            if retire:
+                apply("true")
+                enabled = True
             needs_unseal = True
             cleanup.remaining = f"confirm undrain and unseal; then {restore_setting}"
 
@@ -8805,6 +9045,12 @@ class KindHarness:
             nonlocal successor, needs_unseal, insert_confirmed
             require_ready()
             sandbox = _sql_uuid(sandbox_id)
+            if retire:
+                self._renew_lease(ownership, "retiring the paused generation")
+                self._retire_paused_execution(sandbox)
+                needs_unseal = True
+                cleanup.remaining = f"confirm undrain and unseal; then {restore_setting}"
+                return
             pod = f"smoke-inactive-{secrets.token_hex(12)}"
             self._renew_lease(ownership, "seeding an inactive successor")
             # Even if the INSERT reply is lost, remove only this run's row.
@@ -8867,7 +9113,7 @@ class KindHarness:
                 cleanup.remaining = restore_setting
             except Exception as error:
                 raise RuntimeError(
-                    f"{error}; retention left enabled; cleanup outstanding: {cleanup.remaining}"
+                    f"{error}; {mode} cleanup outstanding: {cleanup.remaining}"
                 ) from error
 
         def restore() -> None:
@@ -8895,6 +9141,121 @@ class KindHarness:
             self._paused_capture_cleanup = None
 
         return PausedCaptureRetention(enable, arm_refusal, arm_recovery, clear_fault, restore)
+
+    def _retire_paused_execution(self, sandbox_id: str) -> None:
+        """Inject a rollback receipt's effects, not a new execution or a local capture.
+
+        No public operation delivers a delayed rollback while preserving a
+        paused VM. Model claim_attempt_with_published_route, then the
+        Created branch of retire_rolled_back_execution and
+        converge_activation_rollback under their sandbox/execution locks.
+        """
+        sandbox = _sql_uuid(sandbox_id)
+        self._psql(
+            f"""DO $$
+                DECLARE attempt uuid := space_uuid_v7(); worker uuid;
+                BEGIN
+                  SELECT active_node_id INTO STRICT worker FROM sandboxes
+                   WHERE id = '{sandbox}' AND lifecycle = 'paused' AND active_node_id IS NOT NULL
+                     AND NOT EXISTS (SELECT 1 FROM snapshots WHERE sandbox_id = '{sandbox}')
+                   FOR UPDATE;
+                  UPDATE sandbox_k8s_executions e SET activation_attempt_id = attempt,
+                         activation_attempt_target_state = 'started',
+                         activation_attempt_expires_at = now() + interval '1 minute', updated_at = now()
+                   WHERE e.sandbox_id = '{sandbox}' AND generation = 1 AND active
+                     AND pod_uid IS NOT NULL AND route_activation_id IS NOT NULL
+                     AND activation_attempt_id IS NULL AND runtime_upgrade_operation_id IS NULL
+                     AND EXISTS (SELECT 1 FROM node_k8s n WHERE n.node_id = worker
+                                 AND n.k8s_node_name = e.k8s_node_name)
+                     AND NOT EXISTS (SELECT 1 FROM sandbox_k8s_executions x
+                                     WHERE x.sandbox_id = '{sandbox}' AND x.generation <> 1);
+                  IF NOT FOUND THEN RAISE EXCEPTION 'no exclusive resident route'; END IF;
+                  UPDATE sandbox_k8s_executions SET active = false, state = 'replaced', pod_ip = NULL,
+                         terminated_at = coalesce(terminated_at, now()), updated_at = now()
+                   WHERE sandbox_id = '{sandbox}' AND generation = 1 AND active
+                     AND activation_attempt_id = attempt AND route_activation_id <> attempt;
+                  IF NOT FOUND THEN RAISE EXCEPTION 'execution changed'; END IF;
+                  UPDATE sandboxes SET lifecycle = 'created', placement = 'unplaced',
+                         target_node_id = coalesce(target_node_id, active_node_id), active_node_id = NULL,
+                         command_ready_pending = false, lifecycle_changed_at = now()
+                   WHERE id = '{sandbox}' AND active_node_id = worker AND lifecycle = 'paused';
+                  IF NOT FOUND THEN RAISE EXCEPTION 'placement changed'; END IF;
+                END $$;""",
+            action="model activation rollback with a surviving paused runtime",
+        )
+
+    def retired_capture_backups(self, sandbox_id: str) -> list[str]:
+        return self._psql(
+            f"SELECT id FROM snapshots WHERE sandbox_id = '{_sql_uuid(sandbox_id)}' ORDER BY id;",
+            action="check every backup attempt including unacknowledged registration",
+        ).splitlines()
+
+    def lag_paused_projection(self, sandbox_id: str, node_id: str) -> None:
+        self._require_isolated_kind("lagging the paused projection")
+        ownership = self._cordon_lease_ownership
+        if ownership is None:
+            raise SmokeConfigurationError("the worker-cordon Lease is required")
+        self._renew_lease(ownership, "lagging the paused test projection")
+        subject, home = _sql_uuid(sandbox_id), _sql_uuid(node_id)
+        changed = self._psql(
+            f"""UPDATE sandboxes s SET lifecycle = 'started', lifecycle_changed_at = now(),
+                                      target_node_id = s.active_node_id
+                 WHERE s.id = '{subject}' AND s.lifecycle = 'paused' AND s.active_node_id = '{home}'
+                   AND (s.target_node_id IS NULL OR s.target_node_id = s.active_node_id)
+                   AND s.current_local_artifact_id IS NULL
+                   AND EXISTS (SELECT FROM sandbox_k8s_executions e JOIN node_k8s n
+                                 ON n.k8s_node_name = e.k8s_node_name
+                                WHERE e.sandbox_id = s.id AND e.active AND e.state = 'running'
+                                  AND n.node_id = s.active_node_id AND e.activation_attempt_id IS NULL
+                                  AND e.pod_uid IS NOT NULL AND e.route_activation_id IS NOT NULL)
+                RETURNING s.id""",
+            action="leave the paused worker behind a running projection",
+        )
+        if subject not in changed.splitlines():
+            raise RuntimeError("no matching active execution on the test worker")
+
+    def retire_paused_resident(self, sandbox_id: str, node_id: str) -> str:
+        self._require_isolated_kind("retiring a paused resident")
+        ownership = self._cordon_lease_ownership
+        if ownership is None:
+            raise SmokeConfigurationError("retiring a resident requires the worker-cordon Lease")
+        self._renew_lease(ownership, "retiring the paused test execution")
+        subject, home = _sql_uuid(sandbox_id), _sql_uuid(node_id)
+        # Only catalog history is synthetic. The old location deliberately
+        # contains no bytes: a successful restore must load the new upload.
+        result = self._psql(
+            f"""WITH resident AS (
+                    SELECT s.id, s.org_id FROM sandboxes s
+                     WHERE s.id = '{subject}' AND s.active_node_id = '{home}'
+                       AND s.lifecycle = 'paused' AND s.current_local_artifact_id IS NULL
+                       AND NOT EXISTS (SELECT FROM snapshots WHERE sandbox_id = s.id)
+                       AND NOT EXISTS (SELECT FROM sandbox_k8s_executions
+                                        WHERE sandbox_id = s.id AND generation <> 1)
+                     FOR UPDATE
+                ), retired AS (
+                    UPDATE sandbox_k8s_executions e
+                       SET active = false, state = 'suspended', terminated_at = now(), pod_ip = NULL
+                      FROM resident r
+                     WHERE e.sandbox_id = r.id AND e.active AND e.generation = 1 AND e.pod_uid IS NOT NULL
+                    RETURNING e.sandbox_id
+                ), suspended AS (
+                    UPDATE sandboxes s
+                       SET lifecycle = 'suspended', placement = 'unplaced',
+                           active_node_id = NULL, target_node_id = '{home}'
+                      FROM retired WHERE s.id = retired.sandbox_id
+                    RETURNING s.id, s.org_id
+                ), old AS (
+                    INSERT INTO snapshots (sandbox_id, org_id, source_node_id, type, state,
+                                           local_artifact_id, artifact_kind, artifact_origin)
+                    SELECT id, org_id, '{home}', 'full', 'ready', space_uuid_v7(), 'full', 'suspend'
+                      FROM suspended RETURNING id, org_id, local_artifact_id
+                ), location AS (
+                    INSERT INTO snapshot_storage_locations (snapshot_id, org_id, storage_connection_string)
+                    SELECT id, org_id, 's3://test/legacy/' || id || '?region=us-east-1' FROM old
+                ) SELECT local_artifact_id FROM old;""",
+            action="seed the legacy catalog state of one paused resident",
+        )
+        return _sql_uuid(result.strip())
 
     def published_suspend(self, node_name: str, sandbox_id: str) -> PublishedSuspend:
         path = f"{SANDBOX_CACHE_ROOT}/{_sql_uuid(sandbox_id)}/snapshot/snapshot.json"

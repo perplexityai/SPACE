@@ -112,6 +112,7 @@ from space_smoke.capabilities import (
 from space_smoke.runtime import (
     Compensation,
     InconclusiveSmoke,
+    InvariantViolation,
     ResourceScope,
     ScenarioTimedOut,
     primary_failure,
@@ -1350,11 +1351,13 @@ class DrainV2Assertions:
     @contextmanager
     def paused_capture_retention(
         self,
+        *,
+        retire: bool = False,
     ) -> Generator[
         tuple[Callable[[str], AbstractContextManager[None]], Callable[[], AbstractContextManager[None]]],
         None, None,
     ]:
-        """One compensation owns the drain, synthetic successor and worker setting."""
+        """One compensation owns the drain, injected fault and worker setting."""
         node_id = self.node_id
         if self._cordon_release is None or not self._cordon_release.armed:
             raise RuntimeError("the capture drain requires the worker-cordon Lease")
@@ -1372,9 +1375,10 @@ class DrainV2Assertions:
                 cancel_pending = False
             self.expect_uncordoned_unsealed()
 
-        retention = self._control.paused_capture_retention(cancel_and_confirm)
+        retention = self._control.paused_capture_retention(cancel_and_confirm, retire=retire)
+        restoration = "restore reclamation" if retire else "remove its successor and restore retention"
         cleanup = self._scope.defer(
-            f"cancel the capture drain on {self.node_name}, remove its successor and restore workers",
+            f"cancel the capture drain on {self.node_name}, confirm unseal and {restoration}",
             retention.restore,
             critical=True,
             # Leave the usual cleanup allowance for the resident, fixture and Lease.
@@ -1411,6 +1415,55 @@ class DrainV2Assertions:
 
     def published_suspend(self, sandbox_id: str) -> PublishedSuspend:
         return self._control.published_suspend(self.node_name, self.bare_id(sandbox_id))
+
+    def expect_retired_runtime(self, sandbox_id: str, *, released: bool) -> None:
+        """The refused capture and its Firecracker microVM are both present, then both gone."""
+        bare = self.bare_id(sandbox_id)
+        end = time.monotonic() + 90
+        while True:
+            local = self.node_state(bare)
+            pid = self._control.firecracker_pid(self.node_name, bare)
+            cached = self._control.sandbox_cache_dir_present(self.node_name, bare)
+            entries = self._control.sandbox_canonical_snapshot_entries(self.node_name, bare)
+            if released:
+                if local is None and pid is None and not cached:
+                    break
+            elif local == "paused" and pid and "snapshot.json" in entries:
+                self._fixture.verify("capture.json" not in entries, "expected the legacy, unmarked capture")
+                break
+            self._fixture.verify(time.monotonic() < end, "retired execution did not converge",
+                                 local=local, pid=pid, cached=cached, entries=entries, report=self.report())
+            self._fixture.wait(2)
+        self._fixture.record(f"retired_runtime_released_{released}", {"pid": pid, "local": local, "cache": cached, "files": entries})
+        self._fixture.verify(not self._control.retired_capture_backups(bare), "retired capture registered")
+
+    def lag_paused_projection(self, sandbox_id: str) -> None:
+        self.expect_node_lifecycles({sandbox_id: "paused"})
+        self._control.lag_paused_projection(self.bare_id(sandbox_id), self.node_id)
+        self.expect_node_lifecycles({sandbox_id: "paused"})
+
+    def resident_pod(self, sandbox_id: str) -> tuple[str, str]:
+        placement = self._control.sandbox_pod_placement(self.bare_id(sandbox_id))
+        if not placement or not placement.pod_uid or placement.node_name != self.node_name:
+            raise InvariantViolation("expected one identified resident pod")
+        return placement.pod_name, placement.pod_uid
+
+    def expect_retired_pod_gone(self, pod: tuple[str, str]) -> None:
+        name, uid = pod
+        deadline = time.monotonic() + 120
+        while True:
+            document = self._control.restore_pod_document(name)
+            if document is None or document["metadata"]["uid"] != uid:
+                self._fixture.record("retired_pod_gone", uid)
+                return
+            self._fixture.verify(time.monotonic() < deadline, "retired pod still present", uid=uid)
+            self._fixture.wait(2)
+
+    def retire_paused_resident(self, sandbox_id: str) -> str:
+        self.expect_node_lifecycles({sandbox_id: "paused"})
+        legacy = self._control.retire_paused_resident(self.bare_id(sandbox_id), self.node_id)
+        self.expect_node_lifecycles({sandbox_id: "paused"})
+        return legacy
 
     def pause_all(self, sandboxes: Iterable[DurableLifecycleSandbox]) -> None:
         """Pause each sandbox, a few at a time."""
@@ -1585,6 +1638,58 @@ class DrainV2Assertions:
         pod = self._control.restart_node_service(self.node_name, "sandbox-manager", timeout=300)
         self._fixture.record("restarted_sandbox_manager", pod)
         return pod
+
+    @contextmanager
+    def abandoned_download(self, resident: DurableLifecycleSandbox, *, retry_inputs: bool) -> Iterator[None]:
+        """Stop before receive or publication, then cut the worker off from storage."""
+        sandbox = self.bare_id(resident.sandbox_id)
+
+        def suspend() -> SnapshotRecord:
+            resident.suspend()
+            self.expect_suspended_unplaced(sandbox)
+            return self.expect_new_capture(sandbox)
+
+        def isolate() -> None:
+            self.block("object-store")
+
+        with self._control.abandoned_download(
+            self.node_name, sandbox, suspend, isolate, retry_inputs=retry_inputs,
+        ) as (sizes, expired):
+            self._fixture.record("download_layout", "unmarked retry inputs" if retry_inputs else "witnessed instance")
+            self._fixture.record("expired_download_jobs", expired)
+            self._fixture.record("restore_download_bytes", sizes)
+            self._fixture.verify(
+                sizes.get("memory", 0) >= 16 * 1024 * 1024 and sizes.get("vmstate", 0) > 0
+                and sizes.get("rootfs.btrfs-send", 0) > 0 and sizes.get("snapshot.json", 0) > 0
+                and ("instance" not in sizes if retry_inputs else sizes.get("instance", 0) > 0)
+                and self.node_state(sandbox) == "restoring",
+                "the fault did not retain the expected restore download",
+                sizes=sizes,
+            )
+            before = self.pins(resident)
+            self._fixture.verify(
+                before[0].lifecycle == "suspended" and before[0].active_node_id is None
+                and before[1][-1].state == "forgotten" and not any(e.active for e in before[1]),
+                "an execution still owns the download",
+            )
+            self._fixture.record("retired_download_generation", before[1][-1].generation)
+            # Neither a read-only preview nor a cancelled hold may select the inputs.
+            self.preview()
+            self.drain(hold=3600)
+            self.undrain_and_expect_cancelled()
+            self.expect_uncordoned_unsealed()
+            self._fixture.verify(
+                self.node_state(sandbox) == "restoring"
+                and self._control.restore_download_sizes(self.node_name, sandbox) == sizes,
+                "the unrequested or cancelled pass selected a download",
+            )
+            yield
+            remaining = self._control.restore_download_sizes(self.node_name, sandbox)
+            self._fixture.record("remaining_download_bytes", remaining)
+            self._fixture.verify(
+                not remaining and self.node_state(sandbox) is None and self.pins(resident) == before,
+                "drain left restore bytes or a local row, or changed the suspended sandbox",
+            )
 
     # --- where the drain leaves each resident -----------------------------------
 
@@ -3468,12 +3573,26 @@ class DrainV2Assertions:
         `lifecycle`; for a lifecycle without a VM, neither holds one."""
 
         bare = self.bare_id(sandbox_id)
-        states = {
-            node: self._control.node_sandbox_state(node, bare)
-            for node in (self.node_name, self.other_node_name)
-        }
-        holding = [state for state in states.values() if state in _VM_STATES]
         wanted = [lifecycle] if lifecycle in _VM_STATES else []
+        started = time.monotonic()
+        deadline = started + WAKE_SECONDS
+        paused_samples = 0
+        while True:
+            states = {
+                node: self._control.node_sandbox_state(node, bare)
+                for node in (self.node_name, self.other_node_name)
+            }
+            holding = [state for state in states.values() if state in _VM_STATES]
+            # State can still report a cached paused observation after wake.
+            # Never retry a missing or duplicate VM into a passing count.
+            if holding == ["paused"]:
+                paused_samples += 1
+            if lifecycle != "started" or holding != ["paused"] or time.monotonic() >= deadline:
+                break
+            self._fixture.wait(2)
+        self._fixture.record(
+            "single_vm_wait", {"paused_samples": paused_samples, "elapsed_seconds": time.monotonic() - started}
+        )
         self._fixture.verify(
             holding == wanted,
             "the sandbox does not hold exactly one VM in its lifecycle",

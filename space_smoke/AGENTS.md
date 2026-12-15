@@ -60,6 +60,15 @@ fixtures) fall under the rule above and are not listed here.
 
 Postgres rows:
 
+- A paused VM behind a still-active started execution
+  (`lag_paused_projection`), or a created row after exact activation rollback
+  (`paused_capture_retention`): normal pause does not leave either mismatch.
+- One test restore's execution bound to its gated pod, then retired after
+  interruption (`abandoned_download`); normal wake would retry the download.
+- One scenario-owned paused VM's execution retired as suspended, its
+  placement unassigned and one synthetic legacy catalog entry inserted
+  (`retire_paused_resident`). No API leaves that VM paused while reporting
+  an old suspend. The sandbox owns the fixture rows.
 - One inactive, materialized successor in `sandbox_k8s_executions` for a
   scenario-owned paused resident (`paused_capture_retention`, through
   `PausedCaptureRetention.arm_refusal`): no API
@@ -94,12 +103,16 @@ Postgres rows:
 
 Node database files:
 
+- Completed volume-manager pulls for the exact stopped replay scope
+  (`abandoned_download`), modeling expiry of terminal job history.
 - sandbox-manager's database files removed from a stopped worker as it starts
   again as a same-name replacement (`start_kind_worker`): a replacement
   machine starts with an empty disk.
 
 Kubernetes objects:
 
+- A gated, run-labelled clone of one sandbox pod, scheduled only after its
+  exact UID has a route, then removed by that run (`abandoned_download`).
 - Node writes made with node-ctl's own token, and the admin Node writes that
   set them up and revert them (`patch_node_as`): the admission policy over
   Node writes is what the scenario tests. The admin writes are `apply_as`,

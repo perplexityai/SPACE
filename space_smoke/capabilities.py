@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, BinaryIO, Generic, Protocol, TypeVar
+
+from space_smoke.runtime import InvariantViolation
 
 
 @dataclass(frozen=True)
@@ -2344,6 +2347,14 @@ class NodeCliOutcome:
     stderr: str
 
 
+class AmbiguousFirecrackerProbe(RuntimeError):
+    """The probe established neither a unique VM nor confirmed absence."""
+
+
+class DuplicateFirecrackerPids(InvariantViolation):
+    """A successful probe found more than one VM for the same sandbox."""
+
+
 class DrainPreviewRefused(RuntimeError):
     """A drain preview the API answered with an error status: the status,
     and the body's `reason` (None when it has none)."""
@@ -2385,8 +2396,31 @@ class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
     drain env and the Kind worker's instance, stop and replacement."""
 
     def paused_capture_retention(
-        self, cancel_and_confirm: Callable[[], None]
+        self, cancel_and_confirm: Callable[[], None], *, retire: bool = False
     ) -> PausedCaptureRetention: ...
+
+    def firecracker_pid(self, node_name: str, sandbox_id: str) -> int | None: ...
+
+    def sandbox_cache_dir_present(self, node_name: str, sandbox_id: str) -> bool: ...
+
+    def sandbox_canonical_snapshot_entries(self, node_name: str, sandbox_id: str) -> tuple[str, ...]: ...
+
+    def retired_capture_backups(self, sandbox_id: str) -> list[str]: ...
+
+    def lag_paused_projection(self, sandbox_id: str, node_id: str) -> None: ...
+
+    def restore_pod_document(self, pod_name: str) -> dict[str, Any] | None: ...
+
+    def abandoned_download(
+        self, node_name: str, sandbox_id: str, suspend: Callable[[], SnapshotRecord],
+        isolate: Callable[[], None], *, retry_inputs: bool,
+    ) -> AbstractContextManager[tuple[dict[str, int], int]]: ...
+
+    def restore_download_sizes(self, node_name: str, sandbox_id: str) -> dict[str, int]: ...
+
+    def retire_paused_resident(self, sandbox_id: str, node_id: str) -> str:
+        """Leave the VM paused behind an unplaced suspended row; return the legacy artifact."""
+        ...
 
     def published_suspend(self, node_name: str, sandbox_id: str) -> PublishedSuspend: ...
 
