@@ -412,6 +412,7 @@ const TOUCH_RELEASED_SANDBOX: uuid::Uuid =
 struct BackupControlPlane {
     /// The handoff and its worker can race to register the same attempt.
     capture_fault: Option<(CaptureFault, Arc<std::sync::OnceLock<String>>)>,
+    storage_lookups: Arc<std::sync::atomic::AtomicUsize>,
     recovering_begins: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     unavailable_begins: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     late_registering_begins: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -425,6 +426,27 @@ struct BackupControlPlane {
 }
 
 impl BackupControlPlane {
+    fn storage_uri(&self) -> Result<Option<String>, Status> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some((fault, _)) = &self.capture_fault else {
+            return Ok(None);
+        };
+        // The initial publication resolves its override. On re-upload it
+        // can be removed, changed, or unreadable for one drain pass.
+        let bucket = match (fault, self.storage_lookups.fetch_add(1, SeqCst)) {
+            (CaptureFault::StorageLookup(code), 1) => {
+                return Err(Status::new(*code, "storage lookup failed"));
+            }
+            (CaptureFault::StorageChanged, 1..) => "new-bucket",
+            (CaptureFault::Unregistered, 0)
+            | (CaptureFault::StorageLookup(_) | CaptureFault::StorageChanged, _) => {
+                "original-bucket"
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(format!("s3://{bucket}/prefix?region=us-east-1")))
+    }
+
     async fn begin_artifact_backup(
         self,
         request: pplx_space_node_api_client::proto::BeginArtifactBackupRequest,
@@ -598,9 +620,14 @@ where
                     .await
                 }
                 "GetSandboxSnapshotStorageUri" => {
-                    answer(request, |_: api::GetSandboxSnapshotStorageUriRequest| {
-                        Ok(api::GetSandboxSnapshotStorageUriResponse { storage_uri: None })
-                    })
+                    answer(
+                        request,
+                        move |_: api::GetSandboxSnapshotStorageUriRequest| {
+                            Ok(api::GetSandboxSnapshotStorageUriResponse {
+                                storage_uri: plane.storage_uri()?,
+                            })
+                        },
+                    )
                     .await
                 }
                 "GetArtifactBackupLocation" => {
@@ -850,6 +877,8 @@ enum CaptureFault {
     Lapsed,
     SupersededAgain,
     Unregistered,
+    StorageLookup(tonic::Code),
+    StorageChanged,
     SupersededOnRetry,
     MissingRecord,
 }
@@ -873,6 +902,9 @@ impl CaptureFault {
 #[case::unregistered(CaptureFault::Unregistered)]
 #[case::superseded_on_retry(CaptureFault::SupersededOnRetry)]
 #[case::missing_record(CaptureFault::MissingRecord)]
+#[case::storage_unavailable(CaptureFault::StorageLookup(tonic::Code::Unavailable))]
+#[case::storage_row_missing(CaptureFault::StorageLookup(tonic::Code::NotFound))]
+#[case::storage_changed(CaptureFault::StorageChanged)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_suspend_queued_behind_refused_drain_keeps_the_original_capture(
     #[case] fault: CaptureFault,
@@ -980,7 +1012,25 @@ async fn idle_suspend_queued_behind_refused_drain_keeps_the_original_capture(
             superseded
         );
 
+        let default_bucket = &service.snapshot_upload_config.as_ref().unwrap().bucket;
+        if matches!(
+            fault,
+            CaptureFault::Unregistered
+                | CaptureFault::StorageLookup(_)
+                | CaptureFault::StorageChanged
+        ) {
+            let payload = original
+                .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
+                .unwrap();
+            assert_eq!(payload.config.bucket, "original-bucket");
+            assert_ne!(&payload.config.bucket, default_bucket);
+        }
         let result = idle.await;
+        if let CaptureFault::StorageLookup(_) = fault {
+            // Registration would now succeed. Neither the node default nor
+            // the previous override is authorized by a failed lookup.
+            service.run_retained_upload_pass().await;
+        }
         let after = service.lookup_sandbox(&id).unwrap();
         assert_eq!(
             after.current_local_artifact_id,
@@ -1023,10 +1073,11 @@ async fn idle_suspend_queued_behind_refused_drain_keeps_the_original_capture(
             assert!(payload.execution_generation_names_capture);
             assert_ne!(backup_attempt(&original), payload.snapshot_id);
             use pplx_space_common_jobs::JobStatus;
-            let status = if matches!(fault, CaptureFault::Unregistered | CaptureFault::Lapsed) {
-                JobStatus::Completed
-            } else {
-                JobStatus::Failed
+            let status = match fault {
+                CaptureFault::SupersededAgain | CaptureFault::SupersededOnRetry => {
+                    JobStatus::Failed
+                }
+                _ => JobStatus::Completed,
             };
             ended(&service, &retry.job_id, status).await;
             assert_eq!(
@@ -1038,6 +1089,17 @@ async fn idle_suspend_queued_behind_refused_drain_keeps_the_original_capture(
             );
             assert_eq!(std::fs::read(dir.join("memory")).unwrap(), memory);
             if status == JobStatus::Completed {
+                let expected = match fault {
+                    CaptureFault::StorageLookup(_) => "original-bucket",
+                    CaptureFault::StorageChanged => "new-bucket",
+                    _ => default_bucket,
+                };
+                assert_eq!(payload.config.bucket, expected);
+                assert!(
+                    payload
+                        .storage_uri
+                        .starts_with(&format!("s3://{expected}/"))
+                );
                 assert_eq!(
                     crate::capture_record::superseded_generation(&dir, pin).unwrap(),
                     superseded

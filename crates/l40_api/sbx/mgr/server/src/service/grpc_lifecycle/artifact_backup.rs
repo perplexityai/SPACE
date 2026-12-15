@@ -1524,14 +1524,27 @@ impl SandboxManagerService {
             },
         )
         .await?;
+        // This is a re-upload, not an initial suspend. Resolve the current
+        // destination before creating an attempt; only a confirmed absence
+        // of an override permits the node default.
+        let request_override = reupload_resolution_to_config(
+            self.resolve_org_snapshot_upload_config(&row.id).await,
+            self.snapshot_upload_config.is_some(),
+        )?;
         let submission = self
-            .enqueue_suspend_artifact_backup(
+            .submit_artifact_backup(
                 row,
-                super::backup_submission::SuspendArtifactBackup {
+                ArtifactBackupSubmission {
                     local_artifact_id: id,
+                    artifact_kind: ArtifactKind::Full,
+                    artifact_origin: ArtifactOrigin::Suspend,
+                    snapshot_name: None,
+                    backup_attempt_id: pplx_space_snapshot_model::BackupAttemptId::new(),
                     snapshot_dir: &artifact.local_path,
+                    request_override: request_override.as_ref(),
                     format,
-                    registration_generation: Some(generation),
+                    handoff: ArtifactBackupHandoff::TeardownFence,
+                    execution_generation: Some(generation),
                     capture_vouched: true,
                     push_priority: 0,
                 },
