@@ -163,8 +163,7 @@ jobs:
         env:
           SPACE_KIND_CLUSTER: space-local
           SPACE_KIND_OBSERVABILITY_LAYOUT: ci
-          # Match `_KIND_SMOKE_OTEL_SHARDS` in bazel/systemtest/BUILD.bazel
-          # (verified by space_smoke/tests/test_sharding.py).
+          # Match `_KIND_SMOKE_OTEL_SHARDS` in bazel/systemtest/BUILD.bazel.
           SPACE_KIND_TELEMETRY_MODE: ${{ (matrix.shard == 4 || matrix.shard == 10 || matrix.shard == 12) && 'otel' || 'off' }}
           SPACE_CI_IMAGE_MIRROR: ghcr
           SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache

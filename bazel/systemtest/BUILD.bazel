@@ -240,8 +240,8 @@ _KIND_SMOKE_SHARD_COUNT = 14
 
 # Only shards containing `telemetry_mode="otel"` routine scenarios need the
 # local OTel observability stack (Alloy/Loki/Tempo/Prometheus/OTel Collector).
-# Enforced by `space_smoke/tests/test_sharding.py` so any shard shift fails
-# unit tests before CI can silently drop an OTel scenario.
+# Keep in sync with `SPACE_KIND_TELEMETRY_MODE` in
+# `.github/workflows/bazel-kind-matrix-ci.yml`.
 _KIND_SMOKE_OTEL_SHARDS = (
     4,
     10,
