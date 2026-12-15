@@ -85,7 +85,7 @@ fn node_local_suspend_registers_under_its_kubernetes_execution() {
 /// the newly published capture instead of its retired predecessor.
 #[rstest::rstest]
 #[case::superseded(None, false, false)]
-#[case::alternate_is_not_release_authority(None, true, false)]
+#[case::default_off(None, true, false)]
 #[case::unmarked(Some::<fn() -> tonic::Status>(|| tonic::Status::failed_precondition("retired")), false, false)]
 #[case::missing(Some::<fn() -> tonic::Status>(|| tonic::Status::not_found("retired")), false, false)]
 #[case::transient_then_ready(Some::<fn() -> tonic::Status>(|| tonic::Status::unavailable("retired")), false, true)]
@@ -95,13 +95,11 @@ fn node_local_suspend_registers_under_its_kubernetes_execution() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn node_local_suspend_retains_the_published_capture_on_live_rollback(
     #[case] begin_refusal: Option<fn() -> tonic::Status>,
-    #[case] backed_copy: bool,
+    #[case] disabled: bool,
     #[case] artifact_backed: bool,
 ) {
     let cluster = RetiringClusterApi {
         begin_refusal,
-        report_retired: true,
-        backed_copy,
         artifact_backed,
         ..RETIRING
     };
@@ -119,7 +117,7 @@ async fn node_local_suspend_retains_the_published_capture_on_live_rollback(
             Some(pplx_space_node_model::NodeManagedBy::Kubernetes);
         crate::db::update_runtime_fields(&conn, sandbox_id.parse().unwrap(), fields).unwrap();
         let mut service = service_with_runtime_probe(conn, true);
-        service.drain_retain_paused_capture = true;
+        service.drain_retain_paused_capture = !disabled;
         let sandbox = service.lookup_sandbox(&sandbox_id).unwrap();
         let local_artifact_id = LocalArtifactId::new();
         let dir = snapshot_root.path().join(&sandbox_id);
@@ -140,7 +138,7 @@ async fn node_local_suspend_retains_the_published_capture_on_live_rollback(
             &staging,
             &snapshot_dir,
             local_artifact_id,
-            service.retained_capture_generation(&sandbox),
+            service.node_local_capture_generation(&sandbox),
             &Default::default(),
         )
         .unwrap();
@@ -154,7 +152,7 @@ async fn node_local_suspend_retains_the_published_capture_on_live_rollback(
             )
             .await
             .expect_err("the cluster refuses this registration");
-        let superseded = begin_refusal.is_none().then_some(generation(GENERATION));
+        let superseded = (!disabled && begin_refusal.is_none()).then_some(generation(GENERATION));
         assert_eq!(
             super::super::teardown_suspend::teardown_backup_drive_verdict(&refused),
             superseded.map(RegistrationProbe::Superseded)
@@ -194,9 +192,25 @@ async fn node_local_suspend_retains_the_published_capture_on_live_rollback(
         assert_eq!(row.current_local_artifact_id, Some(local_artifact_id));
         let attempts = begun_attempts();
         assert!(!attempts.is_empty());
-        service
-            .assert_drain_retains_capture(&sandbox_id, local_artifact_id, 1)
-            .await;
+        if disabled {
+            assert_eq!(
+                crate::capture_record::read(&snapshot_dir, local_artifact_id).unwrap(),
+                None
+            );
+            service.assert_drain_would_suspend();
+            drain(&service).await;
+            return;
+        }
+        if superseded.is_some() {
+            service
+                .assert_drain_retains_capture(&sandbox_id, local_artifact_id, 1)
+                .await;
+        } else if !artifact_backed {
+            // A legacy pin without capture-time evidence remains lookup-only
+            // even after the job which carried its fence has been pruned.
+            std::fs::remove_file(snapshot_dir.join(crate::capture_record::CAPTURE_RECORD_FILENAME))
+                .unwrap();
+        }
         // Drop the process-local drain history and let normal job retention
         // remove even the failed attempt. Only the row and bytes survive.
         drain(&service).await;
@@ -246,14 +260,20 @@ async fn node_local_suspend_retains_the_published_capture_on_live_rollback(
                 successor.space_api_route_identity.execution_generation,
                 Some(generation(GENERATION + 1))
             );
-            service.drain_retain_paused_capture = false;
-            assert_eq!(
+            if superseded.is_some() {
+                service.drain_retain_paused_capture = false;
+                assert_eq!(
+                    service
+                        .capture_execution_generation(&successor, &artifact, None)
+                        .unwrap(),
+                    superseded
+                );
+                service.drain_retain_paused_capture = true;
+            } else {
                 service
                     .capture_execution_generation(&successor, &artifact, None)
-                    .unwrap(),
-                Some(generation(GENERATION))
-            );
-            service.drain_retain_paused_capture = true;
+                    .unwrap_err();
+            }
         }
         assert_eq!(
             std::fs::read(snapshot_dir.join("memory")).unwrap(),
@@ -977,9 +997,13 @@ fn an_earlier_upload_vouches_only_for_the_generation_it_marked() {
 /// that generation, as before. That record doesn't make A the capture of the
 /// later execution: the drive's upload doesn't mark the generation as A's
 /// own, so cluster-api records no capture generation for it and A can't order
-/// as newer than a capture taken between the two executions.
+/// as newer than a capture taken between the two executions. If A carries
+/// a refusal, it keeps its original fence and the successor must hold.
+#[rstest::rstest]
+#[case::unmarked(false)]
+#[case::refused(true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_capture_recovery_adopts_without_inventing_capture_order() {
+async fn legacy_capture_recovery_adopts_without_inventing_capture_order(#[case] refused: bool) {
     with_cluster_api(
         RetiringClusterApi {
             supersession_lapsed: true,
@@ -1014,6 +1038,14 @@ async fn legacy_capture_recovery_adopts_without_inventing_capture_order() {
                 crate::capture_record::RecordWriter::CapturingTeardown,
             )
             .unwrap();
+            if refused {
+                crate::capture_record::mark_superseded(
+                    &snapshot_dir,
+                    earlier,
+                    generation(GENERATION - 1),
+                )
+                .unwrap();
+            }
             // This execution's teardown began, then the node went down before
             // its capture was published.
             crate::db::begin_teardown_suspend(
@@ -1037,6 +1069,58 @@ async fn legacy_capture_recovery_adopts_without_inventing_capture_order() {
 
             let row = service.lookup_sandbox(&sandbox_id).unwrap();
             assert_eq!(row.current_local_artifact_id, Some(earlier));
+            if refused {
+                assert!(row.state.is_unowned(SandboxState::Suspending));
+                let artifact = service.local_artifacts.get(earlier).unwrap().unwrap();
+                use super::super::TeardownBackupOrigin::{Captured, PreviouslySuspended};
+                for origin in [Captured, PreviouslySuspended] {
+                    if origin == PreviouslySuspended {
+                        // On a subsequent startup, a gone runtime lets
+                        // cleanup finish the row before the drive resumes.
+                        let targets = SandboxManagerService::recover_required_cleanup_targets_with(
+                            &service.db,
+                            crate::service::recovery::CleanupRecoveryAuthority::Startup,
+                            &|_| false,
+                        )
+                        .unwrap();
+                        assert!(
+                            targets
+                                .iter()
+                                .any(|t| t.sandbox_id.to_string() == sandbox_id
+                                    && t.completion == crate::db::CleanupCompletion::MarkSuspended)
+                        );
+                        mark_suspended_by_startup_recovery(
+                            &service.db.lock().unwrap(),
+                            &sandbox_id,
+                        );
+                    }
+                    let row = service.lookup_sandbox(&sandbox_id).unwrap();
+                    let result = answered_or_admitted(
+                        earlier,
+                        service.ensure_teardown_suspend_backup(
+                            &row,
+                            TeardownSuspendBackup {
+                                execution_generation: generation(GENERATION),
+                                artifact: &artifact,
+                                format: SuspendSnapshotFormat::Full,
+                                origin,
+                            },
+                        ),
+                    )
+                    .await;
+                    assert!(
+                        begun_attempts().is_empty(),
+                        "{origin:?}: successor registered the refused capture"
+                    );
+                    assert!(matches!(result, Drive::Answered(Err(_))));
+                }
+                assert_eq!(
+                    crate::capture_record::read_capture_order(&snapshot_dir, earlier).unwrap(),
+                    Some(generation(GENERATION - 1))
+                );
+                drain(&service).await;
+                return;
+            }
             assert_eq!(
                 crate::capture_record::read(&snapshot_dir, earlier).unwrap(),
                 Some(generation(GENERATION)),

@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use super::actions::DEFAULT_DRAIN_NODE_WINDOW;
 use crate::db::SandboxEraseSafety;
+use crate::service::grpc_lifecycle::CaptureHold;
 use crate::service::*;
 use pplx_space_snapshot_model::ArtifactKind;
 
@@ -125,30 +126,6 @@ pub(super) struct DrainFailure {
 /// The last failure of each kind of the drain's work on each sandbox.
 pub(super) type DrainFailures = BTreeMap<(String, DrainAction), DrainFailure>;
 
-/// All veto replacement. Only a typed refusal names an execution to check.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::service) enum CaptureHold {
-    UnknownOwner,
-    Unconfirmed,
-    Superseded(pplx_space_sandbox_model::ExecutionGeneration),
-}
-
-impl CaptureHold {
-    pub(in crate::service) fn reason(self) -> &'static str {
-        match self {
-            Self::UnknownOwner => {
-                "suspend capture ownership unknown; operator must verify the pin and its provenance"
-            }
-            Self::Unconfirmed => {
-                "unconfirmed suspend capture retained; operator must verify its source and backup"
-            }
-            Self::Superseded(_) => {
-                "superseded execution capture retained; operator must resolve recovery and local ownership"
-            }
-        }
-    }
-}
-
 /// One row as the planner reads it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct DrainRow {
@@ -196,7 +173,7 @@ pub(super) enum PlannedAction {
     PublishSnapshot {
         sandbox_id: String,
     },
-    /// Shares the upload window and backoff, but never starts a registration.
+    /// Recheck exact readiness or a lapsed fence before a same-artifact retry.
     CheckCapture {
         sandbox_id: String,
         artifact_id: String,

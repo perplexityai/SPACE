@@ -2055,7 +2055,8 @@ class NodeFaultControl(Protocol):
         bench would starve restore placement; a competing smoke fails closed.
         Taking over an *expired* lease first uncordons whatever node its
         previous holder recorded, so a smoke killed mid-cordon cannot leave a
-        worker unschedulable for the next run. Returns a release callback.
+        worker unschedulable for the next run. Returns a release callback
+        that requires the same live Lease and completed fault cleanup.
         """
         ...
 
@@ -2071,7 +2072,8 @@ class NodeFaultControl(Protocol):
         """Mark the kube node schedulable again and clear the Lease record.
 
         Idempotent: compensation may run this for a cordon that never reached
-        the apiserver.
+        the apiserver. Renew the held Lease before uncordoning and check its
+        ownership again before clearing the recorded node.
         """
         ...
 
@@ -2365,9 +2367,17 @@ class PausedCaptureRetention:
     """One worker override and its temporary registration fault, under the original Lease."""
 
     enable: Callable[[], None]
-    arm_drain: Callable[[str | None], None]
+    arm_refusal: Callable[[str], None]
+    arm_recovery: Callable[[], None]
     clear_fault: Callable[[], None]
     restore: Callable[[], None]
+
+
+@dataclass(frozen=True)
+class PublishedSuspend:
+    artifact_id: str
+    execution_generation: int
+    registration_superseded: bool
 
 
 class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
@@ -2378,7 +2388,7 @@ class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
         self, cancel_and_confirm: Callable[[], None]
     ) -> PausedCaptureRetention: ...
 
-    def published_suspend_id(self, node_name: str, sandbox_id: str) -> str: ...
+    def published_suspend(self, node_name: str, sandbox_id: str) -> PublishedSuspend: ...
 
     def drain_node_v2(self, node_id: str, *, hold_seconds: int) -> None:
         """`POST :drain` with `engine: v2` and the hold, in seconds (0: due

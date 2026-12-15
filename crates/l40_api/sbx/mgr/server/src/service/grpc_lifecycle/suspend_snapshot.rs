@@ -637,7 +637,7 @@ impl SandboxManagerService {
             sync_started_at,
         );
 
-        let sandbox_dir = std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
+        let sandbox_dir = self.cache_root().join(&sandbox.id);
         let snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
         let staging_parent = suspend_snapshot_staging_parent_dir(&sandbox_dir);
         let staging_dir = suspend_snapshot_staging_dir(&sandbox_dir, local_artifact_id);
@@ -1109,7 +1109,7 @@ impl SandboxManagerService {
                 &staging_dir,
                 &snapshot_dir,
                 local_artifact_id,
-                durability.execution_generation().or_else(|| self.retained_capture_generation(&sandbox)),
+                durability.execution_generation().or_else(|| self.node_local_capture_generation(&sandbox)),
                 &verdicts,
             );
             let publish_error = match published {
@@ -1317,7 +1317,7 @@ impl SandboxManagerService {
 
     /// Only the generation the original node-local registration actually
     /// carries. A Direct route generation isn't a Kubernetes execution.
-    pub(in crate::service) fn retained_capture_generation(
+    pub(super) fn node_local_capture_generation(
         &self,
         row: &crate::db::SandboxRow,
     ) -> Option<pplx_space_sandbox_model::ExecutionGeneration> {
@@ -1326,6 +1326,35 @@ impl SandboxManagerService {
         } else {
             None
         }
+    }
+
+    /// The initial handoff and a retry of the same bytes must preserve the
+    /// same typed verdict. A crash before the record update leaves the pin
+    /// unconfirmed, never a license to submit without its generation.
+    pub(super) fn suspend_handoff_failure(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+        artifact: LocalArtifactId,
+        path: &str,
+        error: ArtifactBackupSubmissionError,
+    ) -> Status {
+        if let ArtifactBackupSubmissionError::Begin {
+            error: ref failure,
+            superseded_generation: Some(generation),
+        } = error
+            && failure.kind() == crate::db::jobs::JobFailureKind::Permanent
+            && self.node_local_capture_generation(sandbox) == Some(generation)
+        {
+            if let Err(cause) = crate::capture_record::mark_superseded(
+                std::path::Path::new(path),
+                artifact,
+                generation,
+            ) {
+                tracing::warn!(%artifact, %cause, "could not record the capture refusal");
+            }
+            return teardown_suspend::teardown_artifact_backup_status(error, artifact);
+        }
+        artifact_backup_fence_status(error.to_string())
     }
 
     /// Publication is already validated under wake, artifact and cleanup fences.
@@ -1373,27 +1402,7 @@ impl SandboxManagerService {
                 return Err(Status::aborted("published suspend rollback superseded"));
             }
             mark_sandbox_dirty(&self.db, &sandbox.id);
-            if let ArtifactBackupSubmissionError::Begin {
-                error: ref failure,
-                superseded_generation: Some(generation),
-            } = error
-                && failure.kind() == crate::db::jobs::JobFailureKind::Permanent
-                && self.retained_capture_generation(sandbox) == Some(generation)
-            {
-                // A crash or failed write leaves an unconfirmed pin, which
-                // drain also holds. Keep the auto-lifecycle disarm either way.
-                if let Err(cause) = crate::capture_record::mark_superseded(
-                    std::path::Path::new(path),
-                    artifact,
-                    generation,
-                ) {
-                    tracing::warn!(%artifact, %cause, "could not record the capture refusal");
-                }
-                return Err(teardown_suspend::teardown_artifact_backup_status(
-                    error, artifact,
-                ));
-            }
-            return Err(artifact_backup_fence_status(error.to_string()));
+            return Err(self.suspend_handoff_failure(sandbox, artifact, path, error));
         } else if sandbox.volume_encryption && push_priority > 0 {
             // Encrypted node-local suspends don't roll back to paused on
             // backup handoff failure (cleanup retries instead), so submit

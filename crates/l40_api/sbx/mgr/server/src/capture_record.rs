@@ -2,8 +2,8 @@
 //!
 //! A backup requested again by local artifact id registers under the
 //! execution generation whose suspend captured the artifact, so the
-//! control plane's fence refuses the capture of an execution it superseded
-//! for as long as the bytes are on the node. The record is a file of its own
+//! control plane can check the original generation even if an earlier
+//! refusal has lapsed. The record is a file of its own
 //! in the capture's directory, beside the artifact's files, and names the
 //! capture's local artifact id: a reader asking about any other artifact
 //! (another identity adopting the directory, or bytes a restore pulled into
@@ -51,8 +51,8 @@ struct CaptureRecord {
     /// writes, and in every record written before the field existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     written_at_capture: bool,
-    /// A generation-specific refusal is a reason to keep these bytes, never
-    /// authority to discard them. Older readers still see their original fence.
+    /// Historical, even after the same generation later registers. Replacing
+    /// an attempt never releases the original capture's fence.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     registration_superseded: bool,
 }

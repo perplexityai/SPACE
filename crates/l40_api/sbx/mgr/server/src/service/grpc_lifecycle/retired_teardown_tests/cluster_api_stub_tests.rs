@@ -149,7 +149,6 @@ pub(in crate::service::grpc_lifecycle) fn record_finalized_backup(
 #[derive(Clone, Copy)]
 pub(super) struct RetiringClusterApi {
     pub(super) begin_refusal: Option<fn() -> tonic::Status>,
-    pub(super) report_retired: bool,
     pub(super) unavailable: bool,
     pub(super) placed: bool,
     pub(super) backed_copy: bool,
@@ -163,7 +162,6 @@ pub(super) struct RetiringClusterApi {
 
 pub(super) const RETIRING: RetiringClusterApi = RetiringClusterApi {
     begin_refusal: None,
-    report_retired: false,
     unavailable: false,
     placed: false,
     backed_copy: true,
@@ -322,17 +320,6 @@ where
             if path.ends_with("/BeginArtifactBackup") {
                 let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
                 Ok(grpc.unary(stub, request).await)
-            } else if stub.report_retired && path.ends_with("/GetExecutionCurrency") {
-                use pplx_space_node_api_client::proto::{
-                    ExecutionCurrency, GetExecutionCurrencyRequest, GetExecutionCurrencyResponse,
-                };
-                Ok(answer(request, |req: GetExecutionCurrencyRequest| {
-                    assert_eq!(req.execution_generation, GENERATION);
-                    Ok(GetExecutionCurrencyResponse {
-                        currency: ExecutionCurrency::Retired as i32,
-                    })
-                })
-                .await)
             } else if path.ends_with("/GetSandboxSnapshotStorageUri") && stub.placed {
                 let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
                 Ok(grpc.unary(PlacedStorageLookup, request).await)
@@ -408,6 +395,8 @@ where
         ),
         ("SPACE_SNAPSHOT_BUCKET", Some(OsStr::new("test-bucket"))),
         ("SPACE_SNAPSHOT_REGION", Some(OsStr::new("us-east-1"))),
+        // These fixtures serve full captures, not the host's btrfs codec.
+        ("SPACE_SUSPEND_DEFAULT_FORMAT", Some(OsStr::new("full"))),
         // Service construction reads its feature-flag provider from the
         // environment; keep the child off any provider the host configures.
         ("EPPO_SDK_KEY", None),

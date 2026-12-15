@@ -8,11 +8,11 @@ use std::time::Instant;
 
 use super::planner::*;
 use crate::proto::EnqueueArtifactBackupRequest;
-use crate::service::grpc_lifecycle::{BackupCaller, SuspendRequestContext};
+use crate::service::grpc_lifecycle::{BackupCaller, CaptureHold, SuspendRequestContext};
 use crate::service::write_gate::DrainCompatible;
 use crate::service::*;
 use pplx_space_events::SandboxEventTrigger;
-use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin};
+use pplx_space_snapshot_model::ArtifactKind;
 
 /// How many sandboxes the drain's suspends and publications may hold on the
 /// node at once, from each one's start until the upload it leaves pending
@@ -478,53 +478,9 @@ impl SandboxManagerService {
         }
     }
 
-    /// A wake need not clear the pin. Never infer the capture's owner from
-    /// the current route, or infer disposal from a backup or a missing row.
-    pub(in crate::service) fn drain_capture_hold(
-        &self,
-        row: &crate::db::SandboxRow,
-        pending: bool,
-    ) -> Option<CaptureHold> {
-        if !self.drain_retain_paused_capture
-            || !matches!(
-                row.state.unowned(),
-                Some(SandboxState::Paused | SandboxState::Started)
-            )
-            || row.current_local_artifact_kind != Some(ArtifactKind::Full)
-            || row.current_local_artifact_origin != Some(ArtifactOrigin::Suspend)
-        {
-            return None;
-        }
-        let id = row.current_local_artifact_id?;
-        let artifact = match self.local_artifacts.get(id) {
-            Ok(Some(artifact))
-                if artifact.sandbox_id == row.id
-                    && artifact.artifact_kind == ArtifactKind::Full
-                    && artifact.artifact_origin == ArtifactOrigin::Suspend =>
-            {
-                artifact
-            }
-            _ => return Some(CaptureHold::UnknownOwner),
-        };
-        match crate::capture_record::superseded_generation(
-            std::path::Path::new(&artifact.local_path),
-            id,
-        ) {
-            Ok(Some(generation)) => Some(CaptureHold::Superseded(generation)),
-            Err(_) => Some(CaptureHold::UnknownOwner),
-            // An unstamped restore and a legacy rollback can be indistinguishable.
-            // Do not take a missing route or generation as proof of Direct ownership.
-            Ok(None) => (pending
-                && !row.volume_encryption
-                && row.space_api_route_identity.effective_substrate_kind()
-                    != Some(pplx_space_node_model::NodeManagedBy::Space))
-            .then_some(CaptureHold::Unconfirmed),
-        }
-    }
-
     /// A location lookup is placement-scoped. Use eviction's exact readiness
-    /// proof instead, even on a former host. Neither that proof nor a selected
-    /// alternate authorizes the teardown-only eviction claim over a resident.
+    /// proof instead, even on a former host. A definite miss may permit a
+    /// fenced retry of the same bytes, never disposal of a resident.
     async fn check_retained_capture(
         &self,
         generation: u64,
@@ -542,39 +498,34 @@ impl SandboxManagerService {
         {
             return Ok(());
         }
-        let Some(hold) = self.drain_capture_hold(&row, true) else {
+        let Some(hold) = self.automatic_suspend_hold(&row)? else {
             return Ok(());
         };
-        if hold == CaptureHold::UnknownOwner {
-            return Err(Status::failed_precondition(hold.reason()));
-        }
-        let pin = crate::sandbox_eviction::PinnedArtifact {
-            artifact_id: artifact,
-            artifact_kind: ArtifactKind::Full,
-            backup_marker: false,
-        };
-        let ready = crate::sandbox_eviction::prove_pinned_backup(self, id, &pin).await;
-        if let CaptureHold::Superseded(execution) = hold {
-            if self.retained_capture_generation(&row) != Some(execution) {
-                return Err(Status::failed_precondition(
-                    "retained capture belongs to another execution",
-                ));
-            }
-            let (currency, alternate) = tokio::join!(
-                crate::route_activation_claims::execution_currency_on_cluster(id, execution),
-                crate::sandbox_eviction::sandbox_has_backed_copy(id),
-            );
-            return Err(Status::failed_precondition(match (currency, alternate) {
-                (pplx_space_node_api_client::proto::ExecutionCurrency::Retired, Ok(true)) => {
-                    "retired execution has a recovery source; conditional resident retirement required"
+        match hold {
+            CaptureHold::UnknownOwner => return Err(Status::failed_precondition(hold.reason())),
+            // Only a generation-fence verdict can reopen this registration.
+            CaptureHold::Superseded => {}
+            CaptureHold::Unconfirmed => {
+                let pin = crate::sandbox_eviction::PinnedArtifact {
+                    artifact_id: artifact,
+                    artifact_kind: ArtifactKind::Full,
+                    backup_marker: false,
+                };
+                if crate::sandbox_eviction::prove_pinned_backup(self, id, &pin)
+                    .await
+                    .map_err(|_| Status::unavailable("exact suspend backup readiness unknown"))?
+                {
+                    return Ok(());
                 }
-                _ => hold.reason(),
-            }));
+            }
         }
-        if ready != Ok(true) {
-            return Err(Status::failed_precondition(hold.reason()));
+        if self.activation_seal.status().sealed_generation != Some(generation) {
+            return Ok(());
         }
-        Ok(())
+        let gave_up = self.failed_upload(expected)?;
+        self.retry_recorded_suspend_backup(&row, artifact, hold)
+            .await?;
+        gave_up.map_or(Ok(()), |error| Err(upload_gave_up(error)))
     }
 
     /// `EnqueueArtifactBackup` of suspended `sandbox_id`'s current instance
@@ -672,20 +623,8 @@ impl SandboxManagerService {
         {
             return Ok(());
         }
-        // Both locks are held: a publication that beat this queued suspend
-        // may have rolled back to the same lifecycle with a different pin.
-        if self.drain_retain_paused_capture
-            && let Some(pin) = sandbox.current_local_artifact_id
-        {
-            let owned = crate::db::read::sandbox_view(&*self.db_conn()?, sandbox_id)
-                .pinned_artifact()
-                .owned_evidence(&pin.to_string())
-                .map_err(|e| Status::internal(format!("read drain pin: {e}")))?;
-            if let Some(hold) =
-                self.drain_capture_hold(&sandbox, !matches!(owned, Some((_, _, true))))
-            {
-                return Err(Status::failed_precondition(hold.reason()));
-            }
+        if let Some(hold) = self.automatic_suspend_hold(&sandbox)? {
+            return Err(Status::failed_precondition(hold.reason()));
         }
         let context = SuspendRequestContext::new(
             sandbox.id.clone(),

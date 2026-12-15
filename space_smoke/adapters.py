@@ -40,6 +40,7 @@ from space_smoke.capabilities import (
     DrainPreviewRefused,
     DrainV2Status,
     PausedCaptureRetention,
+    PublishedSuspend,
     NodeCliOutcome,
     ControllerLease,
     ControllerPod,
@@ -8738,15 +8739,18 @@ class KindHarness:
             self._paused_capture_cleanup = cleanup
             apply("true")
 
-        def arm_drain(sandbox_id: str | None) -> None:
+        def arm_recovery() -> None:
+            nonlocal needs_unseal
+            if successor is not None or needs_unseal:
+                raise RuntimeError("the previous capture drain has not cleared")
+            self._renew_lease(ownership, "starting the recovery drain")
+            needs_unseal = True
+            cleanup.remaining = f"confirm undrain and unseal; then {restore_setting}"
+
+        def arm_refusal(sandbox_id: str) -> None:
             nonlocal successor, needs_unseal
             if successor is not None or needs_unseal:
                 raise RuntimeError("the previous capture drain has not cleared")
-            if sandbox_id is None:
-                self._renew_lease(ownership, "starting the recovery drain")
-                needs_unseal = True
-                cleanup.remaining = f"confirm undrain and unseal; then {restore_setting}"
-                return
             sandbox = _sql_uuid(sandbox_id)
             pod = f"smoke-inactive-{secrets.token_hex(12)}"
             self._renew_lease(ownership, "seeding an inactive successor")
@@ -8814,9 +8818,9 @@ class KindHarness:
                 raise RuntimeError(f"{error}; cleanup outstanding: {restore_setting}") from error
             cleanup.remaining = None
 
-        return PausedCaptureRetention(enable, arm_drain, clear_fault, restore)
+        return PausedCaptureRetention(enable, arm_refusal, arm_recovery, clear_fault, restore)
 
-    def published_suspend_id(self, node_name: str, sandbox_id: str) -> str:
+    def published_suspend(self, node_name: str, sandbox_id: str) -> PublishedSuspend:
         path = f"{SANDBOX_CACHE_ROOT}/{_sql_uuid(sandbox_id)}/snapshot/snapshot.json"
         result = self._node_shell_exec(node_name, f"cat {path}", timeout=30)
         if result.returncode:
@@ -8826,9 +8830,15 @@ class KindHarness:
             raise RuntimeError("the published snapshot belongs to another resident")
         record = self._node_shell_exec(node_name, f"cat {SANDBOX_CACHE_ROOT}/{_sql_uuid(sandbox_id)}/snapshot/capture.json", timeout=30)
         refusal = json.loads(_require_ok(record, "read the resident's capture record"))
-        if refusal["local_artifact_id"] != metadata["local_artifact_id"] or refusal.get("registration_superseded") is not True:
-            raise RuntimeError("the pinned capture lacks a generation-specific refusal")
-        return _sql_uuid(metadata["local_artifact_id"])
+        if refusal["local_artifact_id"] != metadata["local_artifact_id"] or refusal.get("written_at_capture") is not True:
+            raise RuntimeError("the published suspend lacks matching capture-time provenance")
+        generation = refusal["execution_generation"]
+        active = [row.generation for row in self.sandbox_executions(sandbox_id) if row.active]
+        if type(generation) is not int or active != [generation]:
+            raise RuntimeError("the capture does not belong to the active resident")
+        return PublishedSuspend(
+            _sql_uuid(metadata["local_artifact_id"]), generation, refusal.get("registration_superseded") is True
+        )
 
     def sandbox_executions(self, sandbox_id: str) -> list[ExecutionRow]:
         rows = self._psql(

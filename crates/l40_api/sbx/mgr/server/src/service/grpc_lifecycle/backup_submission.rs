@@ -454,6 +454,22 @@ impl SandboxManagerService {
         // set below resolves to the encrypted shape. Nothing to refuse.
         let meta_path = std::path::Path::new(snapshot_dir)
             .join(crate::snapshot_upload::SNAPSHOT_METADATA_FILENAME);
+        // Legacy recovery can stage a predecessor under a newer teardown.
+        // Neither that teardown's own fence nor an unfenced binding may
+        // replace the refused generation. Joining a handoff is unchanged.
+        if artifact_kind == ArtifactKind::Full
+            && artifact_origin == ArtifactOrigin::Suspend
+            && let Some(original) = crate::capture_record::superseded_generation(
+                std::path::Path::new(snapshot_dir),
+                local_artifact_id,
+            )
+            .map_err(|error| format!("read suspend capture provenance: {error}"))?
+            && execution_generation != Some(original)
+        {
+            return Err("refused capture belongs to another execution"
+                .to_owned()
+                .into());
+        }
         let mut meta = match std::fs::read(&meta_path) {
             Ok(bytes) => serde_json::from_slice::<crate::snapshot_upload::SnapshotMeta>(&bytes)
                 .map_err(|err| {
@@ -515,7 +531,7 @@ impl SandboxManagerService {
         .map_err(|error| format!("prepare snapshot upload intent failed: {error}"))?;
         jobs.execution_generation = execution_generation;
         // Ordered by only on evidence: the caller's, or the record the
-        // capturing teardown published beside the bytes, naming this
+        // capturing suspend published beside the bytes, naming this
         // generation for this artifact.
         jobs.execution_generation_names_capture = execution_generation.is_some_and(|generation| {
             capture_vouched

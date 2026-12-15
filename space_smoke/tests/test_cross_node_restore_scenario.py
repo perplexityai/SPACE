@@ -209,7 +209,11 @@ class _ScriptedKubectl:
                 # Another contender won the resourceVersion race.
                 return CommandResult(argv, 1, "", "the object has been modified")
             body = dict(self.lease or {})
-            body["spec"] = json.loads(argv[10])[2]["value"]
+            operations = json.loads(argv[10])
+            if operations[2]["path"] == "/spec":
+                body["spec"] = operations[2]["value"]
+            else:
+                body["spec"]["renewTime"] = operations[3]["value"]
             self.lease = body  # the fence re-reads the Lease after the patch
             return CommandResult(argv, 0, json.dumps(body), "")
         if verb == "create":
@@ -233,6 +237,39 @@ def _expired_lease(*, cordoned_node: str | None) -> dict:
 
 
 class OrphanedCordonRecovery(unittest.TestCase):
+    def test_lost_or_replaced_lease_cannot_uncordon_or_release_for_its_successor(self) -> None:
+        for lost in ("absent", "recreated", "taken", "during uncordon"):
+            with self.subTest(lost=lost):
+                kubectl = _ScriptedKubectl(_expired_lease(cordoned_node=None))
+                harness = KindHarness(kubectl, KindConfig())
+                release = harness.acquire_worker_cordon_mutation()
+                assert kubectl.lease is not None
+                kubectl.lease["metadata"]["annotations"] = {CORDONED_NODE_ANNOTATION: "worker-a"}
+                if lost == "absent":
+                    kubectl.lease = None
+                elif lost == "recreated":
+                    kubectl.lease["metadata"]["uid"] = "new-lease"
+                elif lost == "taken":
+                    kubectl.lease["spec"]["holderIdentity"] = "new-holder"
+                else:
+                    run = kubectl.run
+
+                    def replace_holder(command, **options):
+                        answer = run(command, **options)
+                        if command[5] == "uncordon":
+                            assert kubectl.lease is not None
+                            kubectl.lease["spec"]["holderIdentity"] = "new-holder"
+                        return answer
+
+                    kubectl.run = replace_holder
+                kubectl.calls.clear()
+                with self.assertRaises(adapters.SmokeConfigurationError):
+                    harness.uncordon_kube_node("worker-a")
+                with self.assertRaises(adapters.SmokeConfigurationError):
+                    release()
+                writes = [cmd[5] for cmd in kubectl.calls if cmd[5] != "get"]
+                self.assertEqual(writes, ["patch", "uncordon"] if lost == "during uncordon" else [])
+
     def test_taking_over_an_expired_lease_uncordons_the_recorded_node(self) -> None:
         kubectl = _ScriptedKubectl(_expired_lease(cordoned_node="space-local-worker"))
         harness = KindHarness(kubectl, KindConfig())

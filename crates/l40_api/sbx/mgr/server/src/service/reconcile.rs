@@ -528,7 +528,8 @@ impl SandboxManagerService {
         // it takes only the wake lock, which a drain's artifact-lock confirm
         // doesn't exclude, so a drain that seals the node meanwhile reports
         // the sandbox pending instead of finding it where it was. An
-        // idle suspend isn't held, since the drain wants it. The node's Stop
+        // idle suspend is compatible with the seal, but still checks the
+        // resident's capture under both locks below. The node's Stop
         // RPC isn't refused: the Kubernetes teardown calls it first in every
         // delete.
         let idle_stop = if action == AutoLifecycleIdleAction::Stop
@@ -588,6 +589,15 @@ impl SandboxManagerService {
                         .write_gate
                         .lock(&sandbox.id, DrainCompatible::IdleSuspend)
                         .await;
+                    if self.drain_retain_paused_capture
+                        && let Some(hold) = self.automatic_suspend_hold(
+                            &self.lookup_auto_lifecycle_sandbox(&sandbox.id)?,
+                        )?
+                    {
+                        tracing::debug!(sandbox_id = %sandbox.id, reason = hold.reason(),
+                            "deferring idle suspend to retain the current capture");
+                        return self.defer_gated_auto_lifecycle_row(&sandbox.id, now_secs());
+                    }
                     let context = SuspendRequestContext::new(
                         sandbox.id.clone(),
                         true,

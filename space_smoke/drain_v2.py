@@ -101,6 +101,7 @@ from space_smoke.capabilities import (
     ExecutionRow,
     KindWarmPoolConfig,
     KindWorkerControl,
+    PublishedSuspend,
     RawCallSandbox,
     ResidentLifecycleSandbox,
     SandboxRowState,
@@ -1349,7 +1350,10 @@ class DrainV2Assertions:
     @contextmanager
     def paused_capture_retention(
         self,
-    ) -> Generator[Callable[[str | None], AbstractContextManager[None]], None, None]:
+    ) -> Generator[
+        tuple[Callable[[str], AbstractContextManager[None]], Callable[[], AbstractContextManager[None]]],
+        None, None,
+    ]:
         """One compensation owns the drain, synthetic successor and worker setting."""
         node_id = self.node_id
         if self._cordon_release is None or not self._cordon_release.armed:
@@ -1376,11 +1380,11 @@ class DrainV2Assertions:
         clearing = False
 
         @contextmanager
-        def capture_drain(supersede: str | None) -> Generator[None, None, None]:
+        def capture_drain(arm: Callable[[], None]) -> Generator[None, None, None]:
             nonlocal cancel_pending, clearing
             # Run before the resident's deletion, even on a lost drain reply.
             self._scope.redefer(cleanup)
-            retention.arm_drain(self.bare_id(supersede) if supersede is not None else None)
+            arm()
             cancel_pending = True
             self._start_drain(hold=0, replace_after_terminate=True)
             yield
@@ -1392,13 +1396,16 @@ class DrainV2Assertions:
 
         try:
             retention.enable()
-            yield capture_drain
+            yield (
+                lambda subject: capture_drain(lambda: retention.arm_refusal(self.bare_id(subject))),
+                lambda: capture_drain(retention.arm_recovery),
+            )
         finally:
             if not clearing:
                 cleanup.release()
 
-    def published_suspend_id(self, sandbox_id: str) -> str:
-        return self._control.published_suspend_id(self.node_name, self.bare_id(sandbox_id))
+    def published_suspend(self, sandbox_id: str) -> PublishedSuspend:
+        return self._control.published_suspend(self.node_name, self.bare_id(sandbox_id))
 
     def pause_all(self, sandboxes: Iterable[DurableLifecycleSandbox]) -> None:
         """Pause each sandbox, a few at a time."""

@@ -1290,7 +1290,9 @@ impl SandboxManagerService {
         // the generation, so the fence that refused it keeps refusing it,
         // whether the attempt follows a retriable failure, an admission, or
         // the refused upload's pruning. A capture an earlier execution took
-        // keeps registering unfenced (see `TeardownBackupOrigin`). A record or
+        // normally registers unfenced (see `TeardownBackupOrigin`). A marked
+        // refusal instead vetoes a mismatched or unfenced new submission,
+        // including a predecessor staged by legacy recovery. A record or
         // upload that can't be read can't vouch for its generation: the drive
         // still joins an upload already registered, which registers nothing
         // new, but refuses to start an unfenced attempt, as eviction's
@@ -1321,7 +1323,7 @@ impl SandboxManagerService {
             backup.registration_generation(),
         );
         let joined = match persisted_job {
-            Some(job) => match self.teardown_use_of_upload(&backup, &job)? {
+            Some(job) => match self.keyed_upload_use(backup.artifact.local_artifact_id, &job)? {
                 KeyedUploadUse::Join => {
                     use crate::snapshot_upload_jobs::RegistrationProbe;
                     match self.teardown_backup_refusal_verdict(&backup, &job).await {
@@ -1422,7 +1424,7 @@ impl SandboxManagerService {
                 job.failure,
                 Some(crate::db::jobs::JobFailure::Permanent { .. })
             ) && self
-                .teardown_use_of_upload(&backup, &job)
+                .keyed_upload_use(backup.artifact.local_artifact_id, &job)
                 .is_ok_and(|then| then == KeyedUploadUse::Join)
             {
                 self.record_teardown_suspend_backup_permanent_failure(
@@ -1460,9 +1462,9 @@ impl SandboxManagerService {
 
     /// [`teardown_keyed_upload_use`] for `job`, the newest upload under the
     /// artifact's key.
-    pub(super) fn teardown_use_of_upload(
+    pub(super) fn keyed_upload_use(
         &self,
-        backup: &TeardownSuspendBackup<'_>,
+        artifact_id: LocalArtifactId,
         job: &crate::db::jobs::Job,
     ) -> Result<KeyedUploadUse, Status> {
         #[derive(serde::Deserialize)]
@@ -1476,7 +1478,7 @@ impl SandboxManagerService {
             .map_err(|error| {
                 Status::internal(format!(
                     "persisted artifact backup status is invalid for {}: {error}",
-                    backup.artifact.local_artifact_id
+                    artifact_id
                 ))
             })?;
         // Unreadable means unrecorded, and an unrecorded scope is the attempt's.
@@ -1487,9 +1489,7 @@ impl SandboxManagerService {
             let db = self.db_conn()?;
             crate::db::snapshot_upload_jobs::count_permanent_upload_failures_outside_scope(
                 &db,
-                &crate::snapshot_upload_jobs::artifact_backup_dedup_key(
-                    backup.artifact.local_artifact_id,
-                ),
+                &crate::snapshot_upload_jobs::artifact_backup_dedup_key(artifact_id),
                 crate::snapshot_upload::UploadFailureScope::Artifact.as_str(),
             )
             .map_err(|error| Status::internal(format!("db error: {error}")))?

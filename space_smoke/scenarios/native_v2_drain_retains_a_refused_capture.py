@@ -22,7 +22,7 @@ def v2_drain_retains_a_refused_capture(test: smoke.CommandSandboxFixture) -> Non
     with drain.v2_controller():
         drain.pin_to_resident_worker(away_from_fixture=True)
         drain.give_fake_instance()
-        with drain.paused_capture_retention() as capture_drain:
+        with drain.paused_capture_retention() as (refusal_drain, recovery_drain):
             with test.phase("pause a resident with unique guest memory"):
                 resident = drain.create_resident()
                 subject = resident.sandbox_id
@@ -31,7 +31,7 @@ def v2_drain_retains_a_refused_capture(test: smoke.CommandSandboxFixture) -> Non
                 drain.pause_all([resident])
                 drain.release_other_worker()
 
-            with capture_drain(subject):
+            with refusal_drain(subject):
                 with test.phase("two drain passes retain the same refused capture and paused runtime"):
                     last = None
                     captures: list[str] = []
@@ -45,7 +45,14 @@ def v2_drain_retains_a_refused_capture(test: smoke.CommandSandboxFixture) -> Non
                         )
                         last = report[VIEW_REPORTED_FIELD]
                         drain.expect_node_lifecycles({subject: "paused"})
-                        captures.append(drain.published_suspend_id(subject))
+                        capture = drain.published_suspend(subject)
+                        test.verify(
+                            capture.registration_superseded,
+                            "the published capture lacks a typed refusal for the resident execution",
+                            artifact=capture.artifact_id,
+                            generation=capture.execution_generation,
+                        )
+                        captures.append(capture.artifact_id)
                     test.verify(captures[0] == captures[1], "the drain recaptured the VM", captures=captures)
                     test.verify(not drain.ready_snapshots(subject), "the refused capture registered as ready")
 
@@ -56,7 +63,7 @@ def v2_drain_retains_a_refused_capture(test: smoke.CommandSandboxFixture) -> Non
                 drain.expect_memory(resident, digest)
                 resident.suspend()
                 ready = drain.expect_new_capture(subject, besides=captures)
-            with capture_drain(None):
+            with recovery_drain():
                 with test.phase("drain the ready capture and verify its memory on the other worker"):
                     drain.expect_listed_evacuated(subject, ready.artifact_id)
                     drain.expect_evacuated(drain.expect_drained(), [subject])

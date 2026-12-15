@@ -62,7 +62,7 @@ Postgres rows:
 
 - One inactive, materialized successor in `sandbox_k8s_executions` for a
   scenario-owned paused resident (`paused_capture_retention`, through
-  `PausedCaptureRetention.arm_drain`): no API
+  `PausedCaptureRetention.arm_refusal`): no API
   can make the backup fence refuse its generation while leaving its pod
   and active execution untouched. Only the synthetic successor is removed.
 - `snapshots.state` moved from `ready` to `deleting`

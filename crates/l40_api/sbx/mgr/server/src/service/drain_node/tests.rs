@@ -19,6 +19,27 @@ use pplx_space_snapshot_model::ArtifactKind;
 mod retry_backoff;
 
 impl SandboxManagerService {
+    pub(in crate::service) async fn refuse_first_drain_suspend(&self, id: &str) -> Status {
+        self.begin_drain(1, EVACUATE).unwrap();
+        self.drain_suspend(1, id, SuspendFrom::StartedOrPaused)
+            .await
+            .unwrap_err()
+    }
+
+    pub(in crate::service) async fn run_retained_upload_pass(&self) {
+        let reads = self.read_plan_reads().unwrap();
+        let mut pass = plan(&reads.rows, &reads.inputs);
+        assert!(
+            matches!(
+                pass.actions.as_slice(),
+                [PlannedAction::CheckCapture { .. }]
+            ),
+            "{pass:?}"
+        );
+        self.start_actions(1, &mut pass);
+        self.drain_actions.wait_idle().await;
+    }
+
     pub(in crate::service) fn assert_drain_would_suspend(&self) {
         let reads = self.read_plan_reads().unwrap();
         let pass = plan(&reads.rows, &reads.inputs);
