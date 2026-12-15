@@ -120,10 +120,17 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 		BootstrapTimeout:         "1800",
 		PrebuiltTarballsManifest: "/tmp/prebuilt-tarballs.json",
 		SeedGuestBinDir:          "/tmp/guest-bins",
+		ShimPath:                 "/tmp/containerd-shim-space-v2",
 		PrecreatedCluster:        true,
 	})
 	if err != nil {
 		t.Fatalf("buildProvisionPlan(SeedGuestBinDir) failed: %v", err)
+	}
+	if got := guestEnv["SPACE_SHIM_BIN"]; got != "/tmp/containerd-shim-space-v2" {
+		t.Fatalf("SPACE_SHIM_BIN = %q, want /tmp/containerd-shim-space-v2", got)
+	}
+	if _, ok := env["SPACE_SHIM_BIN"]; ok {
+		t.Fatalf("expected SPACE_SHIM_BIN to be omitted without ShimPath")
 	}
 	if !reflect.DeepEqual(guestSteps, wantPreSteps) {
 		t.Fatalf("guestSteps = %#v, want %#v", guestSteps, wantPreSteps)
@@ -303,7 +310,7 @@ func TestKindPluginRefusesExistingCluster(t *testing.T) {
 			loadCalled = true
 			return &loadedImagesResult{}, nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
 			provisionCalled = true
 			return false, nil
 		},
@@ -352,7 +359,7 @@ func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
 		loadImagesFn:    func(context.Context, *imagesManifest) (*loadedImagesResult, error) { return &loadedImagesResult{RustImageID: "sha256:abc"}, nil },
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
 			cancel()
 			return true, errors.New("tilt up timed out")
 		},
@@ -412,7 +419,7 @@ func TestKindPluginFailsOnClusterLookupError(t *testing.T) {
 			loadCalled = true
 			return &loadedImagesResult{}, nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
 			provisionCalled = true
 			return false, nil
 		},
@@ -472,7 +479,7 @@ func TestKindPluginSkipsRollbackBeforeClusterCreation(t *testing.T) {
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
 		loadImagesFn:    func(context.Context, *imagesManifest) (*loadedImagesResult, error) { return &loadedImagesResult{RustImageID: "sha256:loaded"}, nil },
-		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, rustImageID, _, _ string, _ *seedRootfsPaths, _ bool) (bool, error) {
+		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, rustImageID, _, _, _ string, _ *seedRootfsPaths, _ bool) (bool, error) {
 			observedKubeconfigDir = filepath.Dir(kubeconfigPath)
 			observedRustImageID = rustImageID
 			return false, errors.New("inspecting space-rust-build-kind:local image ID: not found")
@@ -783,7 +790,7 @@ func TestKindPluginPrecreatedCluster(t *testing.T) {
 				},
 			}, nil
 		},
-		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, _, tarballsManifest, seedGuestBinDir string, seedRootfs *seedRootfsPaths, precreated bool) (bool, error) {
+		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, _, tarballsManifest, seedGuestBinDir, _ string, seedRootfs *seedRootfsPaths, precreated bool) (bool, error) {
 			sawPrecreated = precreated
 			sawTarballsManifest = tarballsManifest
 			sawSeedGuestBinDir = seedGuestBinDir
