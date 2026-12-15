@@ -40,6 +40,9 @@ const ACTIVE_BUILD_WINDOW: SignedDuration = SignedDuration::from_hours(2);
 // Safe margin inside the server's 24-hour idempotency reservation TTL; key-only
 // receipts older than this are refused rather than replayed as fresh builds.
 const KEY_REPLAY_RETENTION_WINDOW: SignedDuration = SignedDuration::from_hours(23);
+// Wait safely past the server's 24-hour idempotency reservation TTL + admission timeout
+// before allowing `--clear-pending --force` to discard a key-only (`job_id: None`) receipt.
+const KEY_CLEAR_QUARANTINE_WINDOW: SignedDuration = SignedDuration::from_hours(25);
 
 #[derive(Args)]
 #[command(group(ArgGroup::new("pending_op").args(["settle_pending", "clear_pending"]).conflicts_with_all(["template", "environment", "base", "publish_tags", "drill"])))]
@@ -736,6 +739,20 @@ async fn clear_pending_builds(
                 if !force {
                     return Err(missing_job_id_error(job));
                 }
+                let age = Timestamp::now().duration_since(job.submitted_at);
+                if age < KEY_REPLAY_RETENTION_WINDOW {
+                    return Err(CliError::Argument(format!(
+                        "pending build {} has no recorded job_id and is still within the 23h replay window (submitted_at={}); rerun `runtime upgrade build {}` with the original arguments to resolve its job_id before clearing",
+                        job.idempotency_key, job.submitted_at, job.template_name
+                    )));
+                }
+                if age < KEY_CLEAR_QUARANTINE_WINDOW {
+                    return Err(CliError::Argument(format!(
+                        "pending build {} has no recorded job_id and its 25h reservation quarantine has not elapsed (submitted_at={}); wait until 25h after submission before running --clear-pending --force",
+                        job.idempotency_key, job.submitted_at
+                    )));
+                }
+                ensure_no_live_builds(ctx, &job.release_template_name()).await?;
                 if ctx.dry_run {
                     unverified_count += 1;
                 }
@@ -771,7 +788,7 @@ async fn clear_pending_builds(
                 return Err(api_error(status, body));
             }
         }
-        if !force {
+        if !force && resolved_job_id.is_some() {
             ensure_no_live_builds(ctx, &job.release_template_name()).await?;
         }
     }

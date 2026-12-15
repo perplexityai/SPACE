@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    ffi::OsString,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -54,14 +55,32 @@ fn js(c: StatusCode, s: impl AsRef<str>) -> Resp {
 fn err_r(c: StatusCode, msg: &str) -> Resp {
     (c, Json(json!({"error": msg, "message": msg})))
 }
-fn parse_cmd(cmd: &str) -> Result<RuntimeCommands, clap::Error> {
-    let base = ["space-admin-cli", "runtime", "upgrade"];
+fn parse_cmd_args<I, T>(args: I) -> Result<RuntimeCommands, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let base = ["space-admin-cli", "runtime", "upgrade"]
+        .into_iter()
+        .map(OsString::from);
     let Commands::Runtime { command } =
-        Cli::try_parse_from(base.into_iter().chain(cmd.split_whitespace()))?.command
+        Cli::try_parse_from(base.chain(args.into_iter().map(Into::into)))?.command
     else {
         panic!()
     };
     Ok(command)
+}
+fn parse_cmd(cmd: &str) -> Result<RuntimeCommands, clap::Error> {
+    parse_cmd_args(cmd.split_whitespace())
+}
+fn args_with_state_file(cmd: &str, sp: &Path) -> Vec<OsString> {
+    cmd.split_whitespace()
+        .map(OsString::from)
+        .chain([
+            OsString::from("--state-file"),
+            sp.as_os_str().to_os_string(),
+        ])
+        .collect()
 }
 fn parse_build(cmd: &str) -> RuntimeUpgradeBuildArgs {
     let RuntimeCommands::Upgrade {
@@ -75,11 +94,15 @@ fn parse_build(cmd: &str) -> RuntimeUpgradeBuildArgs {
 async fn run_cli(c: &AdminClient, cmd: impl AsRef<str>) -> Result<String, CliError> {
     c.runtime_command(parse_cmd(cmd.as_ref()).unwrap()).await
 }
-async fn rj(c: &AdminClient, cmd: impl AsRef<str>) -> Value {
-    pjson(run_cli(c, cmd).await.unwrap())
+async fn run_cli_sf(c: &AdminClient, cmd: impl AsRef<str>, sp: &Path) -> Result<String, CliError> {
+    c.runtime_command(parse_cmd_args(args_with_state_file(cmd.as_ref(), sp)).unwrap())
+        .await
 }
-async fn err_s(c: &AdminClient, cmd: impl AsRef<str>) -> String {
-    run_cli(c, cmd).await.unwrap_err().to_string()
+async fn rj_sf(c: &AdminClient, cmd: impl AsRef<str>, sp: &Path) -> Value {
+    pjson(run_cli_sf(c, cmd, sp).await.unwrap())
+}
+async fn err_s_sf(c: &AdminClient, cmd: impl AsRef<str>, sp: &Path) -> String {
+    run_cli_sf(c, cmd, sp).await.unwrap_err().to_string()
 }
 fn ld(st: &UpgradeStateStore) -> UpgradeState {
     st.load().unwrap().unwrap()
@@ -152,6 +175,10 @@ struct MockApi {
     on_job_done: BTreeMap<String, Value>,
     hang_once: bool,
     cluster_q: Vec<Resp>,
+    cluster_gates: Vec<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     on_cluster_fail_job: Option<(usize, PathBuf, Uuid)>,
     list_404: bool,
     post_q: Vec<Resp>,
@@ -167,6 +194,18 @@ async fn mock_router(State(st): MSt, mth: Method, uri: Uri, hdr: HeaderMap, body
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     if mth == Method::GET && p == "/admin/api/v1/cluster" {
+        let gate = {
+            let mut m = st.lock().unwrap();
+            if !m.cluster_gates.is_empty() {
+                Some(m.cluster_gates.remove(0))
+            } else {
+                None
+            }
+        };
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        }
         let mut m = st.lock().unwrap();
         if let Some((skip, sf, key)) = m.on_cluster_fail_job.take() {
             if skip > 0 {
@@ -257,20 +296,21 @@ async fn mock_router(State(st): MSt, mth: Method, uri: Uri, hdr: HeaderMap, body
 }
 
 async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
-    let sf = sp.to_str().unwrap();
     let store = c.open_upgrade_store(Some(&sp), false).await.unwrap();
-    let bcmd =
-        format!("build seed --environment {E1} --drill --poll-interval 20ms --state-file {sf}");
+    let bcmd = format!("build seed --environment {E1} --drill --poll-interval 20ms");
     for bad in [
         format!("build seed --environment {E0} --drill --publish-tag latest"),
         format!("build seed --environment {E0} --base seed@{H_S0}"),
     ] {
         let _ = run_cli(c, bad).await.unwrap_err();
     }
-    let dry_j = rj(c, format!("{bcmd} --dry-run --json")).await;
+    let dry_j = rj_sf(c, format!("{bcmd} --dry-run --json"), &sp).await;
     assert!(dry_j["dry_run"] == true && mock.lock().unwrap().posts.is_empty());
 
-    assert_eq!(rj(c, format!("{bcmd} --json")).await["release_id"], R_NEW);
+    assert_eq!(
+        rj_sf(c, format!("{bcmd} --json"), &sp).await["release_id"],
+        R_NEW
+    );
     let p0 = mock.lock().unwrap().posts[0].2.clone();
     assert!(p0["environment"] == E1 && p0["force"] == true);
     let st = store.load().unwrap().unwrap();
@@ -281,7 +321,7 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
     // Exercise retryable 409 -> 202 (same Idempotency-Key, persists J_TWO) and unknown-outcome 409
     // with details.job_id (must fail and NOT adopt details.job_id).
     let posts_before_retry = mock.lock().unwrap().posts.len();
-    let retry_rep = rj(c, format!("{bcmd} --json")).await;
+    let retry_rep = rj_sf(c, format!("{bcmd} --json"), &sp).await;
     assert_eq!(retry_rep["job_id"], J_TWO);
     assert_eq!(retry_rep["release_id"], R_NEW);
     {
@@ -292,24 +332,22 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
             m.posts[posts_before_retry + 1].1
         );
     }
-    assert!(err_s(c, &bcmd).await.contains("409"));
+    assert!(err_s_sf(c, &bcmd, &sp).await.contains("409"));
     assert_eq!(ld(&store).pending_builds.len(), 1);
     assert!(ld(&store).pending_builds[0].job_id.is_none());
-    let _ = rj(
-        c,
-        format!("build --clear-pending --force --state-file {sf} --json"),
-    )
-    .await;
+    upd(&store, |s| s.pending_builds.clear());
 
     let mut reuse_cr = mk_job(&format!("build code-runtime --environment {E0}"));
     (reuse_cr.job_id, reuse_cr.prior_release_ids) =
         (Some(J_CR.parse().unwrap()), Some(vec![uid(R_UNTAG)]));
     upd(&store, |s| s.upsert_pending_build(reuse_cr.clone()));
-    let set_cmd = format!("build --settle-pending --poll-interval 20ms --state-file {sf} --json");
-    let _ = run_cli(c, &set_cmd).await.unwrap_err();
-    let clr_cmd = format!("build --clear-pending --state-file {sf}");
-    let _ = run_cli(c, &clr_cmd).await.unwrap_err();
-    let clr_txt = run_cli(c, format!("{clr_cmd} --force")).await.unwrap();
+    let set_cmd = "build --settle-pending --poll-interval 20ms --json";
+    let _ = run_cli_sf(c, set_cmd, &sp).await.unwrap_err();
+    let clr_cmd = "build --clear-pending";
+    let _ = run_cli_sf(c, clr_cmd, &sp).await.unwrap_err();
+    let clr_txt = run_cli_sf(c, format!("{clr_cmd} --force"), &sp)
+        .await
+        .unwrap();
     assert!(clr_txt.contains("cleared 1 pending build record(s)"));
     upd(&store, |s| {
         s.drill_release_ids.push(uid(R_UNTAG));
@@ -317,11 +355,9 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
             .insert(uid(R_UNTAG), E0.parse().unwrap());
         s.upsert_pending_build(reuse_cr);
     });
-    let settled = rj(c, &set_cmd).await;
+    let settled = rj_sf(c, set_cmd, &sp).await;
     assert!(settled["settled_jobs"] == 1 && settled["bound_release_ids"][0] == R_UNTAG);
-    let settle_noop_txt = run_cli(c, format!("build --settle-pending --state-file {sf}"))
-        .await
-        .unwrap();
+    let settle_noop_txt = run_cli_sf(c, "build --settle-pending", &sp).await.unwrap();
     assert!(settle_noop_txt.contains("settled 0 pending build job(s)"));
     assert!(
         !store
@@ -335,58 +371,89 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
     (bad_cr.job_id, bad_cr.prior_release_ids) =
         (Some(J_CR.parse().unwrap()), Some(vec![uid(R_UNTAG)]));
     upd(&store, |s| s.upsert_pending_build(bad_cr));
-    let _ = run_cli(c, &set_cmd).await.unwrap_err();
-    let _ = rj(c, format!("{clr_cmd} --force --json")).await;
+    let _ = run_cli_sf(c, set_cmd, &sp).await.unwrap_err();
+    let _ = rj_sf(c, format!("{clr_cmd} --force --json"), &sp).await;
     let unverified = seed_drill_job();
     let unverified_key = unverified.idempotency_key;
     let posts_before = mock.lock().unwrap().posts.len();
     upd(&store, |s| s.upsert_pending_build(unverified));
     assert!(
-        err_s(c, format!("state --reset --dry-run --state-file {sf}"))
+        err_s_sf(c, "state --reset --dry-run", &sp)
             .await
             .contains("pending build")
     );
     assert!(
-        err_s(c, format!("state --reset --state-file {sf}"))
+        err_s_sf(c, "state --reset", &sp)
             .await
             .contains("pending build")
     );
     let clr_js = format!("{clr_cmd} --json");
     for cmd in [
-        set_cmd.clone(),
+        set_cmd.to_string(),
         format!("{set_cmd} --dry-run"),
         clr_js.clone(),
         format!("{clr_cmd} --dry-run"),
     ] {
-        let msg = err_s(c, cmd).await;
+        let msg = err_s_sf(c, cmd, &sp).await;
         assert!(msg.contains("no recorded job_id") && msg.contains("runtime upgrade build"));
     }
+    // Fresh (< 23h) and in-quarantine (23h..25h) key-only receipts are refused even with --force.
+    assert!(
+        err_s_sf(c, format!("{clr_cmd} --force --dry-run"), &sp)
+            .await
+            .contains("23h replay window")
+    );
+    assert!(
+        err_s_sf(c, format!("{clr_cmd} --force"), &sp)
+            .await
+            .contains("23h replay window")
+    );
+    upd(&store, |s| {
+        s.pending_builds[0].submitted_at = jiff::Timestamp::now()
+            .checked_sub(jiff::SignedDuration::from_hours(24))
+            .unwrap();
+    });
+    assert!(
+        err_s_sf(c, format!("{clr_cmd} --force --dry-run"), &sp)
+            .await
+            .contains("25h reservation quarantine")
+    );
+    assert!(
+        err_s_sf(c, format!("{clr_cmd} --force"), &sp)
+            .await
+            .contains("25h reservation quarantine")
+    );
+    // Restore fresh timestamp to verify --dry-run resume and different-request refusal.
+    upd(&store, |s| {
+        s.pending_builds[0].submitted_at = jiff::Timestamp::now();
+    });
     assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
-    let dry_resume = rj(c, format!("{bcmd} --dry-run --json")).await;
+    let dry_resume = rj_sf(c, format!("{bcmd} --dry-run --json"), &sp).await;
     assert!(dry_resume["dry_run"] == true && dry_resume["resumed_existing"] == true);
     assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
     assert!(
-        err_s(
-            c,
-            format!("build code-runtime --environment {E1} --state-file {sf}")
-        )
-        .await
-        .contains("refusing build")
+        err_s_sf(c, format!("build code-runtime --environment {E1}"), &sp)
+            .await
+            .contains("refusing build")
     );
     assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
-    let dry_clr = rj(c, format!("{clr_cmd} --force --dry-run --json")).await;
+    // Past the 25h quarantine window, --clear-pending --force succeeds with 0 POSTs.
+    upd(&store, |s| {
+        s.pending_builds[0].submitted_at = jiff::Timestamp::now()
+            .checked_sub(jiff::SignedDuration::from_hours(26))
+            .unwrap();
+    });
+    let dry_clr = rj_sf(c, format!("{clr_cmd} --force --dry-run --json"), &sp).await;
     assert_eq!(dry_clr["unverified_pending_builds"], 1);
     assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
     assert_eq!(ld(&store).pending_builds[0].idempotency_key, unverified_key);
     assert_eq!(
-        rj(c, format!("{clr_cmd} --force --json")).await["cleared_pending_builds"],
+        rj_sf(c, format!("{clr_cmd} --force --json"), &sp).await["cleared_pending_builds"],
         1
     );
     assert_eq!(mock.lock().unwrap().posts.len(), posts_before);
     assert!(ld(&store).pending_builds.is_empty());
-    let _ = run_cli(c, format!("state --reset --dry-run --state-file {sf}"))
-        .await
-        .unwrap();
+    let _ = run_cli_sf(c, "state --reset --dry-run", &sp).await.unwrap();
     {
         let mut m = mock.lock().unwrap();
         m.list_404 = false;
@@ -406,7 +473,7 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
         s.release_environments.clear();
         s.upsert_pending_build(fresh_twin);
     });
-    assert_eq!(rj(c, &set_cmd).await["bound_release_ids"][0], R_TWIN);
+    assert_eq!(rj_sf(c, set_cmd, &sp).await["bound_release_ids"][0], R_TWIN);
     upd(&store, |s| {
         s.drill_release_ids.retain(|id| *id != uid(R_TWIN));
         s.release_environments.clear();
@@ -417,42 +484,38 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
         Some(vec![uid(R_SEED), uid(R_TWIN)]),
     );
     upd(&store, |s| s.upsert_pending_build(reused_vs_twin));
-    let _ = err_s(c, &set_cmd).await;
+    let _ = err_s_sf(c, set_cmd, &sp).await;
     assert!(!ld(&store).drill_release_ids.contains(&uid(R_TWIN)));
-    let _ = rj(c, format!("{clr_cmd} --force --json")).await;
+    let _ = rj_sf(c, format!("{clr_cmd} --force --json"), &sp).await;
     let mut fail = seed_drill_job();
     fail.job_id = Some(J_FAIL.parse().unwrap());
     upd(&store, |s| s.upsert_pending_build(fail));
-    let _ = err_s(c, &bcmd).await;
+    let _ = err_s_sf(c, &bcmd, &sp).await;
     assert_eq!(
         ld(&store).pending_builds[0].terminal_state,
         Some(TemplateBuildJobState::Failed)
     );
     assert!(
-        err_s(c, format!("{bcmd} --dry-run"))
+        err_s_sf(c, format!("{bcmd} --dry-run"), &sp)
             .await
             .contains("refusing build")
     );
-    assert!(err_s(c, &bcmd).await.contains("refusing build"));
+    assert!(err_s_sf(c, &bcmd, &sp).await.contains("refusing build"));
+    assert!(err_s_sf(c, "guards cleanup", &sp).await.contains("pending"));
     assert!(
-        err_s(c, format!("guards cleanup --state-file {sf}"))
-            .await
-            .contains("pending")
-    );
-    assert!(
-        err_s(c, format!("{clr_cmd} --timeout 9223372036854775807s"))
+        err_s_sf(c, format!("{clr_cmd} --timeout 9223372036854775807s"), &sp)
             .await
             .contains("clock range")
     );
     mock.lock().unwrap().hang_once = true;
     assert!(
-        err_s(c, format!("{clr_cmd} --timeout 40ms"))
+        err_s_sf(c, format!("{clr_cmd} --timeout 40ms"), &sp)
             .await
             .contains("timed out")
     );
     mock.lock().unwrap().on_list_upsert = Some((sp.clone(), seed_drill_job()));
     assert_eq!(
-        rj(c, format!("{clr_cmd} --json")).await["cleared_pending_builds"],
+        rj_sf(c, format!("{clr_cmd} --json"), &sp).await["cleared_pending_builds"],
         1
     );
     assert!(store.load().unwrap().unwrap().pending_builds.is_empty());
@@ -461,7 +524,7 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
         m.listed = vec![json!({"job_id": J_TWO, "state": "running"})];
     }
     assert!(
-        err_s(c, format!("{bcmd} --dry-run"))
+        err_s_sf(c, format!("{bcmd} --dry-run"), &sp)
             .await
             .contains("active job")
     );
@@ -472,7 +535,7 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
             .collect();
     }
     assert!(
-        err_s(c, format!("{bcmd} --dry-run"))
+        err_s_sf(c, format!("{bcmd} --dry-run"), &sp)
             .await
             .contains("page limit")
     );
@@ -491,28 +554,31 @@ async fn verify_build(c: &AdminClient, mock: &SharedMock, sp: PathBuf) {
         })
         .collect();
     assert_eq!(
-        rj(c, format!("{bcmd} --dry-run --json")).await["dry_run"],
+        rj_sf(c, format!("{bcmd} --dry-run --json"), &sp).await["dry_run"],
         true
     );
+    // Even past the 25h quarantine, key-only --clear-pending --force refuses while a live build is visible.
     mock.lock().unwrap().listed = vec![json!({"job_id": J_TWO, "state": "running"})];
     let mut force_clear = seed_drill_job();
     force_clear.submitted_at = jiff::Timestamp::now()
-        .checked_sub(jiff::SignedDuration::from_mins(23 * 60 + 30))
+        .checked_sub(jiff::SignedDuration::from_hours(26))
         .unwrap();
     upd(&store, |s| s.upsert_pending_build(force_clear));
-    assert_eq!(
-        rj(c, format!("{clr_cmd} --force --json")).await["cleared_pending_builds"],
-        1
+    assert!(
+        err_s_sf(c, format!("{clr_cmd} --force --json"), &sp)
+            .await
+            .contains("active job")
     );
     mock.lock().unwrap().listed.clear();
+    assert_eq!(
+        rj_sf(c, format!("{clr_cmd} --force --json"), &sp).await["cleared_pending_builds"],
+        1
+    );
     upd(&store, |s| s.target_environment = Some(E0.parse().unwrap()));
     assert!(
-        err_s(
-            c,
-            format!("build seed --environment {E1} --state-file {sf} --dry-run")
-        )
-        .await
-        .contains(E0)
+        err_s_sf(c, format!("build seed --environment {E1} --dry-run"), &sp)
+            .await
+            .contains(E0)
     );
 }
 
@@ -646,25 +712,44 @@ async fn submission_timeout_unverified_receipt_and_concurrent_settlement() {
     let (mock, dir) = (Arc::new(Mutex::new(api)), tempfile::tempdir().unwrap());
     let app = Router::new().fallback(mock_router).with_state(mock.clone());
     with_server(app, |c| async move {
-        // 1. send_raw_with_timeout honors caller timeout rather than hardcoding 30s.
-        mock.lock().unwrap().hang_once = true;
+        // 1. send_raw_with_timeout honors caller timeout with explicit per-request synchronization.
         let url = c.admin_url("/cluster");
-        let err = c
-            .send_raw_with_timeout(c.http.get(&url), Duration::from_millis(50))
-            .await
-            .unwrap_err();
+        let (entered_tx1, entered_rx1) = tokio::sync::oneshot::channel();
+        let (release_tx1, release_rx1) = tokio::sync::oneshot::channel();
+        mock.lock()
+            .unwrap()
+            .cluster_gates
+            .push((entered_tx1, release_rx1));
+        let timeout_fut = c.send_raw_with_timeout(c.http.get(&url), Duration::from_millis(50));
+        let (entered_res, timeout_res) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), entered_rx1),
+            timeout_fut,
+        );
+        entered_res.unwrap().unwrap();
+        let err = timeout_res.unwrap_err();
         assert!(err.to_string().contains("timed out"));
-        mock.lock().unwrap().hang_once = true;
-        let (st, _) = c
-            .send_raw_with_timeout(c.http.get(&url), Duration::from_millis(600))
-            .await
-            .unwrap();
-        assert_eq!(st, 200);
+        let _ = release_tx1.send(());
+
+        let (entered_tx2, entered_rx2) = tokio::sync::oneshot::channel();
+        let (release_tx2, release_rx2) = tokio::sync::oneshot::channel();
+        mock.lock()
+            .unwrap()
+            .cluster_gates
+            .push((entered_tx2, release_rx2));
+        let ok_fut = c.send_raw_with_timeout(c.http.get(&url), Duration::from_secs(2));
+        let release_fut = async {
+            tokio::time::timeout(Duration::from_secs(2), entered_rx2)
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = release_tx2.send(());
+        };
+        let (ok_res, ()) = tokio::join!(ok_fut, release_fut);
+        assert_eq!(ok_res.unwrap().0, 200);
 
         // 2. Post-202 /cluster 503 preserves job_id with cluster_verified = false;
         //    --settle-pending verifies /cluster and binds the release.
         let sp = dir.path().join("unverified.json");
-        let sf = sp.to_str().unwrap();
         let store = c.open_upgrade_store(Some(&sp), false).await.unwrap();
         let ok_cl = js(
             StatusCode::OK,
@@ -674,8 +759,7 @@ async fn submission_timeout_unverified_receipt_and_concurrent_settlement() {
             StatusCode::OK,
             r#"{"id":"01941234-5678-7abc-8def-999999999999","name":"other-cluster"}"#,
         );
-        let bcmd =
-            format!("build seed --environment {E1} --drill --poll-interval 20ms --state-file {sf}");
+        let bcmd = format!("build seed --environment {E1} --drill --poll-interval 20ms");
         // Calls to /cluster during run_build: (1) upgrade_build_command open, (2) save_verified_state pre-POST,
         // (3) post-202 verify_cluster_identity -> 503!
         mock.lock().unwrap().cluster_q.extend([
@@ -683,15 +767,16 @@ async fn submission_timeout_unverified_receipt_and_concurrent_settlement() {
             ok_cl.clone(),
             err_r(StatusCode::SERVICE_UNAVAILABLE, "cluster check unavailable"),
         ]);
-        let _ = run_cli(&c, &bcmd).await.unwrap_err();
+        let _ = run_cli_sf(&c, &bcmd, &sp).await.unwrap_err();
         let pending = &ld(&store).pending_builds;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].job_id, Some(J_ONE.parse().unwrap()));
         assert!(!pending[0].cluster_verified);
 
-        let settled = rj(
+        let settled = rj_sf(
             &c,
-            format!("build --settle-pending --poll-interval 20ms --state-file {sf} --json"),
+            "build --settle-pending --poll-interval 20ms --json",
+            &sp,
         )
         .await;
         assert_eq!(settled["settled_jobs"], 1);
@@ -700,17 +785,13 @@ async fn submission_timeout_unverified_receipt_and_concurrent_settlement() {
 
         // 3. Post-202 positive ClusterMismatch must NOT persist job_id to the wrong ledger.
         let sp2 = dir.path().join("mismatch.json");
-        let sf2 = sp2.to_str().unwrap();
         let store2 = c.open_upgrade_store(Some(&sp2), false).await.unwrap();
         mock.lock()
             .unwrap()
             .cluster_q
             .extend([ok_cl.clone(), ok_cl, other_cl]);
-        let bcmd2 = format!(
-            "build seed --environment {E1} --drill --poll-interval 20ms --state-file {sf2}"
-        );
         assert!(matches!(
-            run_cli(&c, &bcmd2).await.unwrap_err(),
+            run_cli_sf(&c, &bcmd, &sp2).await.unwrap_err(),
             CliError::StateFile(super::StateFileError::ClusterMismatch { .. })
         ));
         assert_eq!(ld(&store2).pending_builds.len(), 1);
@@ -770,14 +851,10 @@ async fn submission_timeout_unverified_receipt_and_concurrent_settlement() {
             s.upsert_pending_build(key_only);
         });
         let posts_before_replay = mock.lock().unwrap().posts.len();
-        let settle_err = err_s(
-            &c,
-            format!("build --settle-pending --poll-interval 20ms --state-file {sf}"),
-        )
-        .await;
+        let settle_err = err_s_sf(&c, "build --settle-pending --poll-interval 20ms", &sp).await;
         assert!(settle_err.contains("runtime upgrade build"));
         assert_eq!(mock.lock().unwrap().posts.len(), posts_before_replay);
-        let replayed = rj(&c, format!("{bcmd} --json")).await;
+        let replayed = rj_sf(&c, format!("{bcmd} --json"), &sp).await;
         assert_eq!(replayed["resumed_existing"], true);
         assert_eq!(replayed["job_id"], J_ONE);
         assert_eq!(replayed["release_id"], R_NEW);
@@ -785,6 +862,10 @@ async fn submission_timeout_unverified_receipt_and_concurrent_settlement() {
             let m = mock.lock().unwrap();
             assert_eq!(m.posts.len(), posts_before_replay + 1);
             assert_eq!(m.posts[posts_before_replay].1, saved_key.to_string());
+            assert_eq!(
+                m.posts[posts_before_replay].2,
+                json!({"environment": E1, "base": null, "force": true, "publish_tags": []})
+            );
         }
         assert!(ld(&store).pending_builds.is_empty());
 
@@ -798,11 +879,15 @@ async fn submission_timeout_unverified_receipt_and_concurrent_settlement() {
         upd(&store, |s| s.upsert_pending_build(expired));
         let posts_before_expired = mock.lock().unwrap().posts.len();
         assert!(
-            err_s(&c, format!("{bcmd} --dry-run"))
+            err_s_sf(&c, format!("{bcmd} --dry-run"), &sp)
                 .await
                 .contains("replay window expired")
         );
-        assert!(err_s(&c, &bcmd).await.contains("replay window expired"));
+        assert!(
+            err_s_sf(&c, &bcmd, &sp)
+                .await
+                .contains("replay window expired")
+        );
         assert_eq!(mock.lock().unwrap().posts.len(), posts_before_expired);
         assert_eq!(ld(&store).pending_builds.len(), 1);
         assert_eq!(ld(&store).pending_builds[0].idempotency_key, expired_key);
@@ -817,12 +902,9 @@ async fn submission_timeout_unverified_receipt_and_concurrent_settlement() {
         upd(&store, |s| s.upsert_pending_build(unverified_row));
         mock.lock().unwrap().on_cluster_fail_job = Some((1, sp.clone(), ukey));
         // Poll on J_FAIL returns 404 (not in statuses), exiting right after cluster_verified update.
-        let _ = run_cli(
-            &c,
-            format!("build --settle-pending --poll-interval 20ms --state-file {sf}"),
-        )
-        .await
-        .unwrap_err();
+        let _ = run_cli_sf(&c, "build --settle-pending --poll-interval 20ms", &sp)
+            .await
+            .unwrap_err();
         let row = &ld(&store).pending_builds[0];
         assert!(row.cluster_verified);
         assert_eq!(row.terminal_state, Some(TemplateBuildJobState::Failed));

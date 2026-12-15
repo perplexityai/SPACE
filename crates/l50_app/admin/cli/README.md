@@ -163,7 +163,10 @@ receipts are refused without replaying or deleting so you can reconcile build
 history and releases before `--clear-pending --force`). Before running `--clear-pending --force`, inspect
 build history (`/templates/{name}/builds`) and published releases as well as
 active builds: `--clear-pending --force` clears all pending records in the
-selected state file and does not record releases for discarded jobs. Settle or
+selected state file and does not record releases for discarded jobs. For a
+key-only receipt with no `job_id`, `--clear-pending --force` also requires that
+the 25-hour reservation quarantine has elapsed and that no live build is
+visible on `/templates/{name}/builds`. Settle or
 clear all pending builds before downgrading `space-admin-cli` to an earlier
 binary: active pending records fail closed on older CLIs so an older `state
 --reset` cannot delete unsettled receipts.
