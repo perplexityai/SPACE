@@ -519,3 +519,45 @@ async fn open_streams_keep_the_whole_drain_without_a_grace() {
     .await;
     assert!(!drain.is_cancelled());
 }
+
+/// node-api passes a policy with egress forward rules to Sandbox Manager only
+/// while it advertises enforcing them; a rule-free policy is never checked.
+#[tokio::test]
+async fn forward_rules_need_the_sandbox_managers_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("sandbox-manager.sock");
+    let (reporter, shutdown_token, server) =
+        spawn_sandbox_manager_health(&socket_path, true, true).await;
+
+    require_forward_rules_capability(&dir.path().join("absent.sock"), false)
+        .await
+        .expect("a rule-free policy is not checked");
+    let unregistered = require_forward_rules_capability(&socket_path, true)
+        .await
+        .expect_err("an older Sandbox Manager doesn't advertise it");
+    assert_eq!(unregistered.code(), tonic::Code::FailedPrecondition);
+
+    reporter
+        .set_service_status(
+            pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_HEALTH_SERVICE,
+            ReporterServingStatus::NotServing,
+        )
+        .await;
+    let refused = require_forward_rules_capability(&socket_path, true)
+        .await
+        .expect_err("not served");
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+
+    reporter
+        .set_service_status(
+            pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_HEALTH_SERVICE,
+            ReporterServingStatus::Serving,
+        )
+        .await;
+    require_forward_rules_capability(&socket_path, true)
+        .await
+        .expect("served");
+
+    shutdown_token.cancel();
+    server.await.unwrap();
+}

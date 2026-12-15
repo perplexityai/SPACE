@@ -1002,6 +1002,16 @@ impl WorkerApi for WorkerApiService {
         // Include the sandbox permit wait and any restart handoff in the
         // deadline that Sandbox Manager sees on each attempt.
         let budget = GrpcRetryContext::none().with_grpc_timeout_metadata(r.metadata());
+        let has_forward_rules = r
+            .get_ref()
+            .policy
+            .as_ref()
+            .is_some_and(|policy| !policy.egress_forward_rules.is_empty());
+        crate::run::require_forward_rules_capability(
+            std::path::Path::new(pplx_space_sbx_mgr_client::SOCKET_PATH),
+            has_forward_rules,
+        )
+        .await?;
         self.limited_sbx_unary(
             SandboxBudget::Shared,
             RpcReplaySafety::RequiresProof,
