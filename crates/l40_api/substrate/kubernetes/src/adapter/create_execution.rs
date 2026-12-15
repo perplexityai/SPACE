@@ -4,15 +4,23 @@ use super::*;
 
 #[derive(Debug)]
 pub(crate) enum KueueTimeoutResolution {
-    /// The UID+`resourceVersion`-fenced delete did not commit (either 409
-    /// `PreconditionFailed` because Kueue admitted/mutated the pod, or a
-    /// transient Kubernetes delete error). The execution remains active so the
-    /// create resumes readiness within its remaining budget while suppressing
-    /// the already-refused `resourceVersion`.
-    ResumeReadiness,
+    /// The UID+`resourceVersion`-fenced delete returned 409/412
+    /// `PreconditionFailed` because Kueue admitted or mutated the pod. The
+    /// execution remains active so the create resumes readiness within its
+    /// remaining budget while suppressing the stale `resourceVersion`.
+    PreconditionConflict,
+    /// The fenced delete failed with a transient error (e.g. HTTP 503). The
+    /// execution remains active without suppressing `resourceVersion` so the
+    /// caller can retry the fenced delete with backoff within its remaining
+    /// budget.
+    TransientDeleteFailure,
     /// Timeout cleanup completed with a terminal create error.
     Finished(SubstrateError),
 }
+
+const MAX_TRANSIENT_KUEUE_DELETE_RETRIES: u32 = 3;
+const TRANSIENT_KUEUE_DELETE_BASE_BACKOFF: Duration = Duration::from_millis(100);
+const TRANSIENT_KUEUE_DELETE_MAX_BACKOFF: Duration = Duration::from_secs(1);
 
 impl KubernetesSubstrate {
     pub(super) async fn execute_create_execution<'a>(
@@ -497,14 +505,17 @@ impl KubernetesSubstrate {
                 .checked_add(self.k8s.create_data_plane_ready_timeout)
                 .map_or(phase_deadline, |d| d.min(phase_deadline));
             let mut refused_kueue_rvs = std::collections::HashSet::<String>::new();
+            let mut kueue_gate_timer = crate::wait_ready::KueueGateTimer::default();
+            let mut transient_kueue_delete_retries: u32 = 0;
             let proxy_outcome = loop {
-                // Bound only the readiness wait by `create_deadline`. Running
-                // `cleanup_kueue_admission_timed_out_create` outside this
-                // timeout prevents mid-flight cancellation of the
-                // resourceVersion-fenced delete; if `create_deadline` expires
-                // before cleanup yields `ResumeReadiness`, we break out to
-                // ordinary create teardown so no admitted pod is left without a
-                // cleanup owner.
+                // Bound the readiness wait by `create_deadline` and the
+                // synchronous Kueue cleanup by `self.budgets.kueue_cleanup`.
+                // Keeping cleanup outside `create_deadline` prevents mid-flight
+                // cancellation of an in-progress fenced delete when readiness
+                // expires right as a 409 returns; bounding cleanup by
+                // `kueue_cleanup` ensures a stalled DELETE returns boundedly
+                // without retiring the active execution so the reconciler
+                // remains its durable UID-fenced cleanup owner.
                 match tokio::time::timeout_at(
                     create_deadline,
                     self.wait_for_owned_create_pod_proxy_reachable(
@@ -517,7 +528,11 @@ impl KubernetesSubstrate {
                         },
                         "create",
                         data_plane_deadline,
-                        (!refused_kueue_rvs.is_empty()).then_some(&refused_kueue_rvs),
+                        crate::wait_ready::OwnedCreateKueueWait {
+                            refused_rvs: (!refused_kueue_rvs.is_empty())
+                                .then_some(&refused_kueue_rvs),
+                            gate_timer: &mut kueue_gate_timer,
+                        },
                     )
                     .instrument(tracing::info_span!(
                         "substrate.k8s.wait_pod_proxy_reachable",
@@ -536,20 +551,83 @@ impl KubernetesSubstrate {
                         break Ok(Ok((pod_ip, *binding)));
                     }
                     Ok(Ok(OwnedCreatePodProxyOutcome::KueueAdmissionTimedOut(kueue_timeout))) => {
-                        match self
-                            .cleanup_kueue_admission_timed_out_create(
+                        let cleanup_budget = self.budgets.kueue_cleanup;
+                        let resolution = match tokio::time::timeout(
+                            cleanup_budget,
+                            self.cleanup_kueue_admission_timed_out_create(
                                 sandbox_id,
                                 &pod_name,
                                 execution.generation,
                                 activation_attempt_id,
                                 execution.updated_at,
                                 &kueue_timeout,
-                            )
-                            .await
+                            ),
+                        )
+                        .await
                         {
-                            KueueTimeoutResolution::ResumeReadiness => {
+                            Ok(resolution) => resolution,
+                            Err(_elapsed) => {
+                                tracing::warn!(
+                                    sandbox_id = %sandbox_id,
+                                    pod_name = %pod_name,
+                                    pod_uid = %kueue_timeout.pod_uid,
+                                    resource_version = %kueue_timeout.resource_version,
+                                    cleanup_budget_ms = cleanup_budget.as_millis() as u64,
+                                    "Kueue admission timeout cleanup exceeded budget with unknown delete outcome; preserving active execution for reconciler"
+                                );
+                                break Ok(Err(SubstrateError::Failed {
+                                    message: format!(
+                                        "sandbox pod {pod_name} Kueue admission timeout cleanup did not complete within {cleanup_budget:?}; preserving active execution"
+                                    ),
+                                }));
+                            }
+                        };
+                        match resolution {
+                            KueueTimeoutResolution::PreconditionConflict => {
+                                transient_kueue_delete_retries = 0;
                                 refused_kueue_rvs
                                     .insert(kueue_timeout.resource_version.as_str().to_owned());
+                                if Instant::now() >= create_deadline {
+                                    break Err(create_ready_timeout_error(
+                                        self.budgets.create_ready,
+                                    ));
+                                }
+                            }
+                            KueueTimeoutResolution::TransientDeleteFailure => {
+                                if Instant::now() >= create_deadline {
+                                    break Err(create_ready_timeout_error(
+                                        self.budgets.create_ready,
+                                    ));
+                                }
+                                if transient_kueue_delete_retries
+                                    >= MAX_TRANSIENT_KUEUE_DELETE_RETRIES
+                                {
+                                    tracing::warn!(
+                                        sandbox_id = %sandbox_id,
+                                        pod_name = %pod_name,
+                                        pod_uid = %kueue_timeout.pod_uid,
+                                        resource_version = %kueue_timeout.resource_version,
+                                        retries = transient_kueue_delete_retries,
+                                        "exhausted transient retries for Kueue admission timeout delete; preserving active execution for reconciler"
+                                    );
+                                    break Ok(Err(SubstrateError::Failed {
+                                        message: format!(
+                                            "failed to delete Kueue scheduling-gated sandbox pod {pod_name} after {transient_kueue_delete_retries} transient retries"
+                                        ),
+                                    }));
+                                }
+                                let backoff = TRANSIENT_KUEUE_DELETE_BASE_BACKOFF
+                                    .saturating_mul(1u32 << transient_kueue_delete_retries)
+                                    .min(TRANSIENT_KUEUE_DELETE_MAX_BACKOFF);
+                                transient_kueue_delete_retries += 1;
+                                let remaining =
+                                    create_deadline.saturating_duration_since(Instant::now());
+                                if remaining.is_zero() {
+                                    break Err(create_ready_timeout_error(
+                                        self.budgets.create_ready,
+                                    ));
+                                }
+                                tokio::time::sleep(backoff.min(remaining)).await;
                                 if Instant::now() >= create_deadline {
                                     break Err(create_ready_timeout_error(
                                         self.budgets.create_ready,
@@ -928,7 +1006,7 @@ impl KubernetesSubstrate {
                     timeout_ms = kueue_timeout.timeout.as_millis() as u64,
                     "Kueue admission timeout delete rejected by precondition; preserving execution and resuming readiness"
                 );
-                return KueueTimeoutResolution::ResumeReadiness;
+                return KueueTimeoutResolution::PreconditionConflict;
             }
             Err(delete_err) => {
                 tracing::warn!(
@@ -938,9 +1016,9 @@ impl KubernetesSubstrate {
                     resource_version = %kueue_timeout.resource_version,
                     error = %delete_err,
                     timeout_ms = kueue_timeout.timeout.as_millis() as u64,
-                    "failed to delete Kueue scheduling-gated GPU pod; preserving execution and resuming readiness"
+                    "failed to delete Kueue scheduling-gated GPU pod; preserving execution for retry"
                 );
-                return KueueTimeoutResolution::ResumeReadiness;
+                return KueueTimeoutResolution::TransientDeleteFailure;
             }
         };
 
