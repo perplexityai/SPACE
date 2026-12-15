@@ -2344,6 +2344,10 @@ class NodeCliOutcome:
     stderr: str
 
 
+class AmbiguousFirecrackerProbe(RuntimeError):
+    """The probe established neither a unique VM nor confirmed absence."""
+
+
 class DrainPreviewRefused(RuntimeError):
     """A drain preview the API answered with an error status: the status,
     and the body's `reason` (None when it has none)."""

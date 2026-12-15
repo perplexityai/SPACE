@@ -1356,7 +1356,7 @@ class DrainV2Assertions:
         tuple[Callable[[str], AbstractContextManager[None]], Callable[[], AbstractContextManager[None]]],
         None, None,
     ]:
-        """One compensation owns the drain, synthetic successor and worker setting."""
+        """One compensation owns the drain, injected fault and worker setting."""
         node_id = self.node_id
         if self._cordon_release is None or not self._cordon_release.armed:
             raise RuntimeError("the capture drain requires the worker-cordon Lease")
@@ -1374,12 +1374,10 @@ class DrainV2Assertions:
                 cancel_pending = False
             self.expect_uncordoned_unsealed()
 
-        retention = (
-            self._control.paused_capture_retention(cancel_and_confirm, retire=True)
-            if retire else self._control.paused_capture_retention(cancel_and_confirm)
-        )
+        retention = self._control.paused_capture_retention(cancel_and_confirm, retire=retire)
+        restoration = "restore reclamation" if retire else "remove its successor and restore retention"
         cleanup = self._scope.defer(
-            f"cancel the capture drain on {self.node_name}, remove its successor and restore workers",
+            f"cancel the capture drain on {self.node_name}, confirm unseal and {restoration}",
             retention.restore,
             critical=True,
             # Leave the usual cleanup allowance for the resident, fixture and Lease.

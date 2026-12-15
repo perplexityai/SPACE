@@ -21,7 +21,7 @@ from datetime import datetime
 from functools import partial
 from typing import Any, Protocol
 
-from space_smoke.capabilities import HeldProcesses, NodeServiceContainer
+from space_smoke.capabilities import AmbiguousFirecrackerProbe, HeldProcesses, NodeServiceContainer
 from space_smoke.execution_environment import Judge
 from space_smoke.firewall_rules import (
     ALLOWED_PORT,
@@ -478,13 +478,19 @@ class FirewallRulesFaults:
                             slots=slots,
                         )
                         self._wait(POLL_SECONDS)
-                    after = {g.sandbox.sandbox_id: self._control.firecracker_pid(on.name, g.sandbox.sandbox_id) for g in guests}
-                    if after != pids:
-                        raise InconclusiveSmoke(f"a guest's Firecracker changed meanwhile ({pids} -> {after}); its launch could have applied it")
+                    self._confirm_same_guests(on.name, pids)
                     self.await_settled_slots(on)
             self.finish_case(pushed, before, on, guests, default=default)
             return
         raise InconclusiveSmoke(f"no stop landed mid-pass in {ATTEMPTS} attempts")
+
+    def _confirm_same_guests(self, node: str, before: Mapping[str, int | None]) -> None:
+        try:
+            after = {sandbox: self._control.firecracker_pid(node, sandbox) for sandbox in before}
+        except AmbiguousFirecrackerProbe as error:
+            raise InconclusiveSmoke(f"cannot rule out a new guest launch: {error}") from error
+        if after != before:
+            raise InconclusiveSmoke(f"a guest's Firecracker changed meanwhile ({before} -> {after}); its launch could have applied it")
 
     def await_settled_slots(self, on: Worker) -> None:
         """Every slot on `on` leased, or ready and healthy: a pass will list them all."""

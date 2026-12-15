@@ -48,6 +48,7 @@ from space_smoke.capabilities import (
     LimiterProbeOutcome,
     PodNetwork,
     FirewallRulesReadback,
+    AmbiguousFirecrackerProbe,
     HeldProcesses,
     NodeServiceContainer,
     TcpProbe,
@@ -5556,8 +5557,8 @@ class KindHarness:
         pids = result.stdout.split()
         if result.returncode == 1 and not pids:
             return None
-        if result.returncode or len(pids) != 1:
-            raise RuntimeError(f"ambiguous Firecracker probe for {uuid_text}: {result.detail()}")
+        if result.returncode or len(pids) != 1 or not pids[0].isdecimal():
+            raise AmbiguousFirecrackerProbe(f"ambiguous Firecracker probe for {uuid_text}: {result.detail()}")
         return int(pids[0])
 
     def firewall_rules_recorded_generation(self, node_name: str) -> int | None:
@@ -8744,12 +8745,13 @@ class KindHarness:
         self, cancel_and_confirm: Callable[[], None], *, retire: bool = False
     ) -> PausedCaptureRetention:
         """Capture the Lease and standing value before arming the run's cleanup."""
-        self._require_isolated_kind("paused capture retention")
+        mode = "retired execution reclamation" if retire else "paused capture retention"
+        self._require_isolated_kind(mode)
         if self._paused_capture_cleanup is not None:
             raise SmokeConfigurationError("a capture drain already holds the worker-cordon Lease")
         ownership = self._cordon_lease_ownership
         if ownership is None:
-            raise SmokeConfigurationError("paused capture retention needs the worker-cordon Lease")
+            raise SmokeConfigurationError(f"{mode} needs the worker-cordon Lease")
         daemonset = f"space-{NODE_SANDBOX_MANAGER}"
         key = RECLAIM_RETIRED_KEY if retire else CAPTURE_RETENTION_KEY
         standing = self._daemonset_env_literal(daemonset, NODE_SANDBOX_MANAGER, key)
@@ -8796,20 +8798,21 @@ class KindHarness:
             self._paused_capture_cleanup = cleanup
             if not retire:
                 apply("true")
-            enabled = True
+                enabled = True
 
         def require_ready() -> None:
-            if self._paused_capture_cleanup is not cleanup or not enabled:
-                raise SmokeConfigurationError("capture retention is not enabled by this run")
+            if self._paused_capture_cleanup is not cleanup:
+                raise SmokeConfigurationError(f"{mode} cleanup is not armed by this run")
             if successor is not None or needs_unseal:
                 raise RuntimeError("the previous capture drain has not cleared")
 
         def arm_recovery() -> None:
-            nonlocal needs_unseal
+            nonlocal enabled, needs_unseal
             require_ready()
             self._renew_lease(ownership, "starting the recovery drain")
             if retire:
                 apply("true")
+                enabled = True
             needs_unseal = True
             cleanup.remaining = f"confirm undrain and unseal; then {restore_setting}"
 
@@ -8885,7 +8888,7 @@ class KindHarness:
                 cleanup.remaining = restore_setting
             except Exception as error:
                 raise RuntimeError(
-                    f"{error}; retention left enabled; cleanup outstanding: {cleanup.remaining}"
+                    f"{error}; {mode} cleanup outstanding: {cleanup.remaining}"
                 ) from error
 
         def restore() -> None:
