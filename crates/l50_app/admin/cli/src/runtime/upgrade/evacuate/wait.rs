@@ -256,14 +256,16 @@ impl AdminClient {
             }
             // Reserve a short window before `deadline` on long sleeps so a final
             // inventory read fits inside the same deadline; once inside the reserve,
-            // keep polling at `poll_interval` until `deadline` if another poll fits.
+            // keep deadline-bounded polling at a bounded sub-reserve cadence until
+            // `deadline` expires.
             let final_reserve = Duration::from_millis(250).min(wait_timeout / 4);
             let sleep_for = if remaining > final_reserve {
                 ctx.poll_interval.min(remaining - final_reserve)
-            } else if ctx.poll_interval < remaining {
-                ctx.poll_interval
             } else {
-                return fail_timeout(wave);
+                let reserve_step = ctx
+                    .poll_interval
+                    .min((final_reserve / 4).max(Duration::from_millis(1)));
+                reserve_step.min(remaining)
             };
             tokio::time::sleep(sleep_for).await;
         }
@@ -462,12 +464,15 @@ impl AdminClient {
                         continue;
                     }
                     if (!ctx.allow_cordon_repair || idx < ctx.require_cordon_for_draining_prefix)
-                        && entry.cordoned == Some(false)
+                        && entry.cordoned != Some(true)
                     {
                         node.outcome = EvacuateNodeOutcome::Failed;
-                        node.detail = Some(
-                            "Kubernetes cordon is not set on in-flight draining worker".to_string(),
-                        );
+                        node.detail = Some(if entry.cordoned == Some(false) {
+                            "Kubernetes cordon is not set on in-flight draining worker".to_string()
+                        } else {
+                            "Kubernetes cordon state is unavailable on in-flight draining worker"
+                                .to_string()
+                        });
                         continue;
                     }
                     if was_settled {

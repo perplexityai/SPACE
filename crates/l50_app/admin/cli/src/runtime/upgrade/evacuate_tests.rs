@@ -92,7 +92,7 @@ struct EvacMock {
     uncordon_d_on_nodes_call: Option<usize>,
     switch_a_to_v2_on_nodes_call: Option<usize>,
     replace_d_identity_on_nodes_call: Option<usize>,
-    uncordon_a_on_nodes_call: Option<usize>,
+    uncordon_a_on_nodes_call: Option<(usize, Option<bool>)>,
     advance_a_on_nodes_call: Option<usize>,
     drain_503_with_db_state: Option<bool>,
     drain_returns_drained: bool,
@@ -157,10 +157,11 @@ fn evac_router(state: SharedMock) -> Router {
             {
                 d.instance_id = Some("i-replacement");
             }
-            if g.uncordon_a_on_nodes_call == Some(call)
+            if let Some((target_call, val)) = g.uncordon_a_on_nodes_call
+                && target_call == call
                 && let Some(a) = g.nodes.iter_mut().find(|n| n.id == WORKER_A)
             {
-                a.cordoned = Some(false);
+                a.cordoned = val;
             }
             if g.advance_a_on_nodes_call == Some(call)
                 && let Some(a) = g.nodes.iter_mut().find(|n| n.id == WORKER_A)
@@ -561,29 +562,31 @@ async fn evacuate_multiwave_barriers_recheck_and_post_wave_policy() {
         let (ip_rep, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node 10.0.0.10 --max-parallel 1 --environment {E0} --json")).await;
         assert!(ip_rep["evacuated"] == false && ip_rep["nodes"].as_array().unwrap().iter().any(|n| n["node_id"] == WORKER_D && n["outcome"] == "failed") && mock.lock().await.drain_calls.len() == 1, "ip_rep={ip_rep}");
 
-        // No-wait pre-wave barrier rejects an earlier draining worker reported `cordoned: false` before wave 2 POSTs.
-        {
-            let mut g = mock.lock().await;
-            (g.replace_d_identity_on_nodes_call, g.uncordon_a_on_nodes_call, g.nodes_calls) = (None, Some(3), 0);
-            for n in &mut g.nodes {
-                (n.drain_phase, n.drain_engine, n.drain_mode, n.cordoned) = (None, None, None, Some(false));
+        // No-wait pre-wave barrier and final post-wave pass both reject an earlier draining worker
+        // with `cordoned: false` or unavailable (`None`) cordon state.
+        for cordoned in [Some(false), None] {
+            {
+                let mut g = mock.lock().await;
+                (g.replace_d_identity_on_nodes_call, g.uncordon_a_on_nodes_call, g.nodes_calls) = (None, Some((3, cordoned)), 0);
+                for n in &mut g.nodes {
+                    (n.drain_phase, n.drain_engine, n.drain_mode, n.cordoned) = (None, None, None, Some(false));
+                }
+                g.drain_calls.clear();
             }
-            g.drain_calls.clear();
-        }
-        let (unc_bar, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node {WORKER_D} --max-parallel 1 --environment {E0} --json")).await;
-        assert!(unc_bar["waves"] == 1 && unc_bar["evacuated"] == false && unc_bar["nodes"][0]["outcome"] == "failed" && mock.lock().await.drain_calls.len() == 1, "unc_bar={unc_bar}");
+            let (unc_bar, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node {WORKER_D} --max-parallel 1 --environment {E0} --json")).await;
+            assert!(unc_bar["waves"] == 1 && unc_bar["evacuated"] == false && unc_bar["nodes"][0]["outcome"] == "failed" && mock.lock().await.drain_calls.len() == 1, "unc_bar={unc_bar}");
 
-        // Final no-wait post-wave pass also fails an earlier-wave draining worker reported `cordoned: false`.
-        {
-            let mut g = mock.lock().await;
-            (g.uncordon_a_on_nodes_call, g.nodes_calls) = (Some(4), 0);
-            for n in &mut g.nodes {
-                (n.drain_phase, n.drain_engine, n.drain_mode, n.cordoned) = (None, None, None, Some(false));
+            {
+                let mut g = mock.lock().await;
+                (g.uncordon_a_on_nodes_call, g.nodes_calls) = (Some((4, cordoned)), 0);
+                for n in &mut g.nodes {
+                    (n.drain_phase, n.drain_engine, n.drain_mode, n.cordoned) = (None, None, None, Some(false));
+                }
+                g.drain_calls.clear();
             }
-            g.drain_calls.clear();
+            let (final_unc, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node {WORKER_D} --max-parallel 1 --environment {E0} --json")).await;
+            assert!(final_unc["waves"] == 2 && final_unc["evacuated"] == false && final_unc["nodes"][0]["outcome"] == "failed", "final_unc={final_unc}");
         }
-        let (final_unc, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node {WORKER_D} --max-parallel 1 --environment {E0} --json")).await;
-        assert!(final_unc["waves"] == 2 && final_unc["evacuated"] == false && final_unc["nodes"][0]["outcome"] == "failed", "final_unc={final_unc}");
 
         // Structured 503 with `db_state` reports committed `drain_phase` and incomplete cordon; plain 503 keeps pre-POST phase.
         for (with_db, expect_phase) in [(true, Some("draining")), (false, None)] {
@@ -600,10 +603,10 @@ async fn evacuate_multiwave_barriers_recheck_and_post_wave_policy() {
             assert_eq!(mock.lock().await.drain_calls.len(), 1);
         }
 
-        // `--wait-timeout` shorter than `--poll-interval` still schedules a follow-up read before the deadline.
+        // `--wait-timeout` shorter than `--poll-interval` keeps polling through the final reserve until deadline.
         {
             let mut g = mock.lock().await;
-            (g.drain_503_with_db_state, g.advance_a_on_nodes_call, g.nodes_calls) = (None, Some(4), 0);
+            (g.drain_503_with_db_state, g.advance_a_on_nodes_call, g.nodes_calls) = (None, Some(5), 0);
             (g.nodes[0].drain_phase, g.nodes[0].drain_engine, g.nodes[0].drain_mode, g.nodes[0].cordoned) = (None, None, None, Some(false));
         }
         tokio::time::pause();
