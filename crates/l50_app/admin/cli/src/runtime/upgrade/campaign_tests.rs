@@ -743,20 +743,27 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     let (att_s, _) = ctx.upgrade_err(t2, "looking up existing").await;
     assert!(att_s.contains("409") && att_s.contains("conflict"));
     assert!(!att_s.contains("before starting") && !att_s.contains("while starting"));
-    for (rec_list, expect_rec) in [(vec![c1_can.clone()], true), (Vec::new(), false)] {
+    let c_amb = tmpl_camp(R_TAG, (E0, E1), "canary", 0, (1, 0, 0, 0));
+    for (rec_list, expect_rec) in [(vec![c_amb], true), (Vec::new(), false)] {
         ctx.edit(|g| {
             (g.bad_start_response, g.campaign_list_polls) = (true, vec![Vec::new(), rec_list]);
             g.reset_run(CAMP_1, Vec::new(), vec![c1_can.clone()]);
         });
-        let needle = [CAMP_1, "runtime campaign list"][usize::from(!expect_rec)];
+        let needle = [R_TAG, "runtime campaign list"][usize::from(!expect_rec)];
         let (_, dec_out) = ctx.upgrade_err("campaign --json", needle).await;
         let dec_v: Value = serde_json::from_str(&dec_out).unwrap();
         let dec_f = dec_v["failure"].as_str().unwrap();
         assert_eq!(dec_v["completed"], false);
         assert!(dec_f.contains("decode"));
+        assert!(
+            !ctx.read_state()["campaign_ids"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(R_TAG))
+        );
         if expect_rec {
             let ids = dec_v["campaign_ids"].as_array().unwrap();
-            assert!(dec_f.contains(CAMP_1) && ids.contains(&json!(CAMP_1)));
+            assert!(dec_f.contains(R_TAG) && ids.contains(&json!(R_TAG)));
         } else {
             assert!(dec_f.contains("unknown") && dec_f.contains("runtime campaign list"));
         }

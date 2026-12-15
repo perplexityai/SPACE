@@ -328,6 +328,7 @@ impl AdminClient {
             Some(CliError::StateFile(StateFileError::ClusterMismatch { .. }))
         );
         if !args.dry_run && !cluster_mismatch {
+            let has_confirmed_campaigns = !campaign_ids.is_empty() || has_saved_campaigns;
             let mut rec_msgs = Vec::new();
             if let Some(amb_src) = ambiguous_source {
                 let rec_dl = dl.capped(Duration::from_secs(5));
@@ -353,25 +354,18 @@ impl AdminClient {
                                 extend_unique(&mut recovered, [c.id]);
                             }
                         }
+                        // Report observed IDs without saving them to `UpgradeState.campaign_ids`
+                        // until an operator confirms authorship and re-runs to attach.
                         extend_unique(&mut campaign_ids, recovered.iter().copied());
-                        let upd = store.update_for_target(to, lock.as_ref(), |st| {
-                            extend_unique(&mut st.campaign_ids, recovered.iter().copied())
-                        });
                         if recovered.is_empty() {
-                            let extra = upd
-                                .err()
-                                .map_or_else(String::new, |e| format!(" (state save failed: {e})"));
-                            rec_msgs.push(format!(
-                                "campaign start outcome remains unknown (no matching campaign found){extra}; run `runtime campaign list` before retrying"
-                            ));
+                            rec_msgs.push(
+                                "campaign start outcome remains unknown (no matching campaign found); run `runtime campaign list` before retrying".into(),
+                            );
                         } else {
                             let strs: Vec<_> = recovered.iter().map(Uuid::to_string).collect();
                             let list = strs.join(", ");
-                            let err = upd
-                                .err()
-                                .map_or(String::new(), |e| format!(", and failed to persist ({e})"));
                             rec_msgs.push(format!(
-                                "observed matching campaign {list} after ambiguous start (request authorship unconfirmed){err}; run `runtime campaign list` before retrying"
+                                "observed matching campaign {list} after ambiguous start (request authorship unconfirmed, excluded from rollback journal); run `runtime campaign list` before retrying"
                             ));
                         }
                     }
@@ -380,7 +374,7 @@ impl AdminClient {
                     )),
                 }
             }
-            if !campaign_ids.is_empty() || has_saved_campaigns {
+            if has_confirmed_campaigns {
                 let recovering = failure.is_some() || fatal_err.is_some();
                 let sync_dl = if recovering {
                     dl.capped(Duration::from_secs(5))
