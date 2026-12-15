@@ -140,6 +140,20 @@ jobs:
           mkdir -p bazel-kind-diagnostics/probe
           nproc >bazel-kind-diagnostics/probe/nproc.txt
           (set -m; nohup vmstat -t -w 1 >bazel-kind-diagnostics/probe/vmstat.log 2>&1 &)
+          # Probe only: raise the infra node's kubelet log verbosity to 4 at
+          # runtime (kubelet /debug/flags/v), re-applied every 5 s in case the
+          # kubelet restarts during cluster preparation.
+          (set -m; nohup bash -c '
+            for i in $(seq 1 240); do
+              if kubectl --context kind-space-local get node space-local-worker3 >/dev/null 2>&1; then
+                kubectl --context kind-space-local get --raw /api/v1/nodes/space-local-worker3/proxy/healthz >/dev/null 2>&1 || true
+                kubectl --context kind-space-local proxy --port 8011 >/dev/null 2>&1 & pp=$!
+                sleep 1
+                echo "$(date -u +%FT%T.%N) $(curl -s -X PUT --data 4 http://127.0.0.1:8011/api/v1/nodes/space-local-worker3/proxy/debug/flags/v)"
+                kill $pp 2>/dev/null || true
+              fi
+              sleep 5
+            done' >bazel-kind-diagnostics/probe/kubelet-verbosity.log 2>&1 &)
 
           # Overlap Kind node image ensure + cluster creation and seed-builder
           # warmup with setup-buildbuddy and the single `bazel test` build phase.
@@ -243,7 +257,7 @@ jobs:
             $k -n local-path-storage logs deploy/local-path-provisioner --timestamps >bazel-kind-diagnostics/probe/local-path-provisioner.log 2>&1 || true
             $k -n space logs job/space-db-migrate --all-containers --timestamps >bazel-kind-diagnostics/probe/db-migrate.log 2>&1 || true
             $k -n space logs statefulset/space-postgres --timestamps >bazel-kind-diagnostics/probe/postgres.log 2>&1 || true
-            for n in $(kind get nodes --name space-local 2>/dev/null); do
+            for n in $(docker ps --filter label=io.x-k8s.kind.cluster=space-local --format "{{.Names}}"); do
               docker exec "$n" journalctl -u kubelet -u containerd -o short-iso-precise --no-pager 2>&1 | gzip >"bazel-kind-diagnostics/probe/journal-${n}.log.gz" || true
             done
             pkill vmstat || true
