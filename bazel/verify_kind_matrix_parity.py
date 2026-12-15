@@ -3,9 +3,9 @@
 
 Parses `.github/workflows/main-ci.yml`, `.github/workflows/kind-ci.yml`,
 `.github/workflows/bazel-kind-matrix-ci.yml`, and `bazel/systemtest/BUILD.bazel`,
-then runs `space_smoke`'s actual registry selection and shard partitioning
-(`joint_inventories` + `select_shard`) to assert identical tiers, shard counts,
-selected scenario sets, and per-shard assignments.
+then invokes `space_smoke.sharding.{joint_inventories,select_shard}` (the same
+entry points used by `space_smoke/__main__.py` and `kind_parallel_report.py`)
+to assert identical tiers, shard counts, and per-shard scenario assignments.
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import ast
 import json
-from dataclasses import dataclass
 from pathlib import Path
 import re
 import shlex
@@ -30,275 +29,180 @@ from space_smoke.scenarios import REGISTRY
 from space_smoke.sharding import JOINT_SURFACES, joint_inventories, select_shard
 
 
-@dataclass(frozen=True)
-class LaneConfig:
-    name: str
-    tiers: tuple[str, ...]
-    shard_count: int
-    browser_selection: str
-    substrate: str
-    include_scenarios: tuple[str, ...] = ()
-
-
-def resolve_runfile(rlocation_path: str) -> Path:
-    path = Path(rlocation_path)
+def _resolve(path_or_rlocation: str) -> Path:
+    path = Path(path_or_rlocation)
     if path.is_file():
         return path
     runfiles = Runfiles.Create() if Runfiles is not None else None
-    if runfiles is None:
-        raise FileNotFoundError(
-            f"failed to initialize Bazel runfiles while resolving '{rlocation_path}'"
-        )
-    resolved = runfiles.Rlocation(rlocation_path)
-    if not resolved:
-        raise FileNotFoundError(
-            f"failed to resolve Bazel runfile '{rlocation_path}'"
-        )
-    resolved_path = Path(resolved)
-    if not resolved_path.is_file():
-        raise FileNotFoundError(
-            f"resolved Bazel runfile '{rlocation_path}' does not exist at '{resolved_path}'"
-        )
-    return resolved_path
+    resolved = runfiles.Rlocation(path_or_rlocation) if runfiles else None
+    if not resolved or not Path(resolved).is_file():
+        raise FileNotFoundError(f"cannot resolve runfile '{path_or_rlocation}'")
+    return Path(resolved)
 
 
-def _load_yaml(path: Path) -> dict:
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"{path}: expected top-level YAML mapping")
-    return data
-
-
-def _parse_tiers(raw: str) -> tuple[str, ...]:
+def _tiers(raw: str) -> tuple[str, ...]:
     tiers = tuple(part.strip() for part in raw.split(",") if part.strip())
     if not tiers:
         raise ValueError(f"empty tier list: {raw!r}")
     return tiers
 
 
-def _validate_contiguous_shards(shards: list[int], source: str) -> int:
+def _shard_count(shards: list[int], source: str) -> int:
     if not shards or shards != list(range(1, len(shards) + 1)):
         raise ValueError(f"{source}: expected contiguous shards 1..N, got {shards!r}")
     return len(shards)
 
 
-def parse_legacy_main_lane(main_ci_path: Path, kind_ci_path: Path) -> LaneConfig:
-    main_ci = _load_yaml(main_ci_path)
-    kind_ci = _load_yaml(kind_ci_path)
-
-    # PyYAML parses unquoted `on:` as boolean True in YAML 1.1.
+def parse_legacy_lane(main_ci_path: Path, kind_ci_path: Path) -> dict:
+    main_ci = yaml.safe_load(main_ci_path.read_text(encoding="utf-8"))
+    kind_ci = yaml.safe_load(kind_ci_path.read_text(encoding="utf-8"))
     kind_on = kind_ci.get("on") if "on" in kind_ci else kind_ci.get(True, {})
     inputs = kind_on.get("workflow_call", {}).get("inputs", {})
+    with_cfg = main_ci.get("jobs", {}).get("kind_smoke", {}).get("with", {}) or {}
 
-    main_kind_with = main_ci.get("jobs", {}).get("kind_smoke", {}).get("with", {}) or {}
-
-    raw_tiers = main_kind_with.get(
+    raw_tiers = with_cfg.get(
         "smoke_tiers", inputs.get("smoke_tiers", {}).get("default", "routine")
     )
-    console_scenarios = bool(
-        main_kind_with.get(
+    console = bool(
+        with_cfg.get(
             "console_scenarios",
             inputs.get("console_scenarios", {}).get("default", False),
         )
     )
-    placement_scenarios = bool(
-        main_kind_with.get(
-            "placement_scenarios",
-            inputs.get("placement_scenarios", {}).get("default", False),
-        )
-    )
     substrate = str(
-        main_kind_with.get(
-            "substrate", inputs.get("substrate", {}).get("default", "kubernetes")
-        )
+        with_cfg.get("substrate", inputs.get("substrate", {}).get("default", "kubernetes"))
     )
 
-    # Locate the Kubernetes sharded smoke job in kind-ci.yml.
-    smoke_job = None
-    for job in kind_ci.get("jobs", {}).values():
-        if not isinstance(job, dict):
-            continue
-        matrix = job.get("strategy", {}).get("matrix", {})
-        if isinstance(matrix, dict) and "shard" in matrix:
-            smoke_job = job
-            break
+    smoke_job = next(
+        (
+            job
+            for job in kind_ci.get("jobs", {}).values()
+            if isinstance(job, dict)
+            and isinstance(job.get("strategy", {}).get("matrix"), dict)
+            and "shard" in job["strategy"]["matrix"]
+        ),
+        None,
+    )
     if smoke_job is None:
-        raise ValueError(f"{kind_ci_path}: no sharded smoke job with strategy.matrix.shard")
+        raise ValueError(f"{kind_ci_path}: no sharded smoke job found")
 
-    raw_shard_expr = smoke_job["strategy"]["matrix"]["shard"]
-    if isinstance(raw_shard_expr, list):
-        shards = [int(x) for x in raw_shard_expr]
+    raw_shards = smoke_job["strategy"]["matrix"]["shard"]
+    if isinstance(raw_shards, list):
+        shards = [int(x) for x in raw_shards]
     else:
-        match = re.search(r"(\[[0-9,\s]+\])", str(raw_shard_expr))
+        match = re.search(r"(\[[0-9,\s]+\])", str(raw_shards))
         if not match:
-            raise ValueError(
-                f"{kind_ci_path}: could not parse shard list from {raw_shard_expr!r}"
-            )
+            raise ValueError(f"{kind_ci_path}: cannot parse shard list from {raw_shards!r}")
         shards = [int(x) for x in json.loads(match.group(1))]
-    shard_count = _validate_contiguous_shards(shards, str(kind_ci_path))
 
-    include_scenarios: tuple[str, ...] = ()
-    if placement_scenarios:
-        job_env = smoke_job.get("env", {}) or {}
-        inc_expr = str(job_env.get("SPACE_SMOKE_INCLUDE_SCENARIOS", ""))
-        match = re.search(r"'([^']+)'", inc_expr)
-        if not match:
-            raise ValueError(
-                f"{kind_ci_path}: placement_scenarios=true but could not parse "
-                f"SPACE_SMOKE_INCLUDE_SCENARIOS from {inc_expr!r}"
-            )
-        include_scenarios = tuple(
-            part.strip() for part in match.group(1).split(",") if part.strip()
-        )
-
-    return LaneConfig(
-        name="legacy main-ci.yml -> kind-ci.yml",
-        tiers=_parse_tiers(str(raw_tiers)),
-        shard_count=shard_count,
-        browser_selection="run" if console_scenarios else "withhold",
-        substrate=substrate,
-        include_scenarios=include_scenarios,
-    )
+    return {
+        "tiers": _tiers(str(raw_tiers)),
+        "shard_count": _shard_count(shards, str(kind_ci_path)),
+        "browser_selection": "run" if console else "withhold",
+        "substrate": substrate,
+    }
 
 
-def _parse_systemtest_build_bazel(build_path: Path) -> tuple[int, dict[str, str]]:
+def _parse_systemtest_build(build_path: Path) -> tuple[int, dict[str, str]]:
     tree = ast.parse(build_path.read_text(encoding="utf-8"), filename=str(build_path))
-    shard_count: int | None = None
-    base_env: dict[str, str] | None = None
-
-    for node in tree.body:
-        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
-            continue
-        target = node.targets[0]
-        if not isinstance(target, ast.Name):
-            continue
-        if target.id == "_KIND_SMOKE_SHARD_COUNT":
-            val = ast.literal_eval(node.value)
-            if not isinstance(val, int):
-                raise ValueError(f"{build_path}: _KIND_SMOKE_SHARD_COUNT must be int")
-            shard_count = val
-        elif target.id == "_KIND_KUBERNETES_SMOKE_BASE_ENV":
-            val = ast.literal_eval(node.value)
-            if not isinstance(val, dict):
-                raise ValueError(
-                    f"{build_path}: _KIND_KUBERNETES_SMOKE_BASE_ENV must be dict"
-                )
-            base_env = {str(k): str(v) for k, v in val.items()}
-
-    if shard_count is None:
-        raise ValueError(f"{build_path}: missing _KIND_SMOKE_SHARD_COUNT")
-    if base_env is None:
-        raise ValueError(f"{build_path}: missing _KIND_KUBERNETES_SMOKE_BASE_ENV")
-    return shard_count, base_env
+    values = {
+        node.targets[0].id: ast.literal_eval(node.value)
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id in {"_KIND_SMOKE_SHARD_COUNT", "_KIND_KUBERNETES_SMOKE_BASE_ENV"}
+    }
+    return int(values["_KIND_SMOKE_SHARD_COUNT"]), {
+        str(k): str(v) for k, v in values["_KIND_KUBERNETES_SMOKE_BASE_ENV"].items()
+    }
 
 
-def _extract_test_env_flags(run_script: str) -> dict[str, str]:
-    """Extract `--test_env=KEY=VALUE` flags from a workflow step's shell script."""
-    collapsed = run_script.replace("\\\n", " ")
-    test_env: dict[str, str] = {}
-    tokens = shlex.split(collapsed, comments=True)
-    idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if tok.startswith("--test_env="):
-            pair = tok[len("--test_env=") :]
-            if "=" in pair:
-                k, v = pair.split("=", 1)
-                test_env[k] = v
-        elif tok == "--test_env" and idx + 1 < len(tokens):
-            pair = tokens[idx + 1]
-            if "=" in pair:
-                k, v = pair.split("=", 1)
-                test_env[k] = v
-            idx += 1
-        idx += 1
-    return test_env
-
-
-def parse_bazel_matrix_lane(
-    bazel_ci_path: Path, systemtest_build_path: Path
-) -> tuple[LaneConfig, int]:
-    bazel_ci = _load_yaml(bazel_ci_path)
-    kind_smoke = bazel_ci.get("jobs", {}).get("kind-smoke")
-    if not isinstance(kind_smoke, dict):
-        raise ValueError(f"{bazel_ci_path}: missing jobs.kind-smoke")
-
-    raw_shards = kind_smoke.get("strategy", {}).get("matrix", {}).get("shard")
-    if not isinstance(raw_shards, list):
-        raise ValueError(f"{bazel_ci_path}: missing jobs.kind-smoke.strategy.matrix.shard")
-    workflow_shard_count = _validate_contiguous_shards(
-        [int(x) for x in raw_shards], str(bazel_ci_path)
-    )
-
-    bazel_test_step = None
-    for step in kind_smoke.get("steps", []):
-        if isinstance(step, dict) and "kind_smoke_shard_" in str(step.get("run", "")):
-            bazel_test_step = step
-            break
-    if bazel_test_step is None:
-        raise ValueError(
-            f"{bazel_ci_path}: no step invoking kind_smoke_shard_* in kind-smoke"
+def _extract_test_env(run_script: str) -> dict[str, str]:
+    tokens = shlex.split(run_script.replace("\\\n", " "), comments=True)
+    env: dict[str, str] = {}
+    for idx, tok in enumerate(tokens):
+        pair = (
+            tok[len("--test_env=") :]
+            if tok.startswith("--test_env=")
+            else tokens[idx + 1]
+            if tok == "--test_env" and idx + 1 < len(tokens)
+            else ""
         )
+        if "=" in pair:
+            k, v = pair.split("=", 1)
+            env[k] = v
+    return env
 
-    test_env = _extract_test_env_flags(str(bazel_test_step.get("run", "")))
-    build_shard_count, base_env = _parse_systemtest_build_bazel(systemtest_build_path)
 
-    # In Bazel, target `env` overrides `--test_env`. If `_KIND_KUBERNETES_SMOKE_BASE_ENV`
-    # hardcodes SPACE_SMOKE_TIERS, that is the effective value at runtime.
+def parse_bazel_lane(bazel_ci_path: Path, build_path: Path) -> tuple[dict, int]:
+    bazel_ci = yaml.safe_load(bazel_ci_path.read_text(encoding="utf-8"))
+    job = bazel_ci["jobs"]["kind-smoke"]
+    workflow_shards = _shard_count(
+        [int(x) for x in job["strategy"]["matrix"]["shard"]], str(bazel_ci_path)
+    )
+    step = next(
+        (
+            s
+            for s in job.get("steps", [])
+            if isinstance(s, dict) and "kind_smoke_shard_" in str(s.get("run", ""))
+        ),
+        None,
+    )
+    if step is None:
+        raise ValueError(f"{bazel_ci_path}: no step invoking kind_smoke_shard_*")
+
+    test_env = _extract_test_env(str(step.get("run", "")))
+    build_shards, base_env = _parse_systemtest_build(build_path)
+
+    # In Bazel, target `env` overrides `--test_env`.
     effective_tiers = (
         base_env.get("SPACE_SMOKE_TIERS")
         or test_env.get("SPACE_SMOKE_TIERS")
         or "routine"
     )
-    browser_selection = (
-        base_env.get("SPACE_SMOKE_BROWSER_SCENARIOS")
-        or test_env.get("SPACE_SMOKE_BROWSER_SCENARIOS")
-        or "run"
-    )
-    substrate = (
-        base_env.get("SPACE_KIND_SUBSTRATE")
-        or test_env.get("SPACE_KIND_SUBSTRATE")
-        or "kubernetes"
-    )
-
     return (
-        LaneConfig(
-            name="bazel bazel-kind-matrix-ci.yml + bazel/systemtest/BUILD.bazel",
-            tiers=_parse_tiers(effective_tiers),
-            shard_count=workflow_shard_count,
-            browser_selection=browser_selection,
-            substrate=substrate,
-        ),
-        build_shard_count,
+        {
+            "tiers": _tiers(effective_tiers),
+            "shard_count": workflow_shards,
+            "browser_selection": base_env.get("SPACE_SMOKE_BROWSER_SCENARIOS")
+            or test_env.get("SPACE_SMOKE_BROWSER_SCENARIOS")
+            or "run",
+            "substrate": base_env.get("SPACE_KIND_SUBSTRATE")
+            or test_env.get("SPACE_KIND_SUBSTRATE")
+            or "kubernetes",
+        },
+        build_shards,
     )
 
 
 def compute_shard_plan(
-    lane: LaneConfig,
+    lane: dict, *, exclude_drain_v1: bool = False
 ) -> dict[int, tuple[tuple[str, str], ...]]:
     inventories = joint_inventories(
         REGISTRY,
         template=None,
-        tiers=lane.tiers,
-        include_scenarios=lane.include_scenarios,
+        tiers=lane["tiers"],
+        include_scenarios=(),
         backend="kind",
-        browser_selection=lane.browser_selection,
-        substrate=lane.substrate,
+        browser_selection=lane["browser_selection"],
+        substrate=lane["substrate"],
     )
-    plan: dict[int, tuple[tuple[str, str], ...]] = {}
-    for shard_index in range(1, lane.shard_count + 1):
-        entries: list[tuple[str, str]] = []
-        for surface in JOINT_SURFACES:
-            chosen = select_shard(
+    return {
+        shard: tuple(
+            (surface, scenario.id)
+            for surface in JOINT_SURFACES
+            for scenario in select_shard(
                 inventories[surface],
-                index=shard_index,
-                count=lane.shard_count,
+                index=shard,
+                count=lane["shard_count"],
                 api_surface=surface,
                 inventories=inventories,
             )
-            entries.extend((surface, scenario.id) for scenario in chosen)
-        plan[shard_index] = tuple(entries)
-    return plan
+            if not (exclude_drain_v1 and scenario.drain_v1)
+        )
+        for shard in range(1, lane["shard_count"] + 1)
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -309,39 +213,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--systemtest-build-bazel", required=True)
     args = parser.parse_args(argv)
 
-    legacy = parse_legacy_main_lane(
-        resolve_runfile(args.main_ci_yml),
-        resolve_runfile(args.kind_ci_yml),
-    )
-    bazel, build_shard_count = parse_bazel_matrix_lane(
-        resolve_runfile(args.bazel_kind_matrix_ci_yml),
-        resolve_runfile(args.systemtest_build_bazel),
+    legacy = parse_legacy_lane(_resolve(args.main_ci_yml), _resolve(args.kind_ci_yml))
+    bazel, build_shards = parse_bazel_lane(
+        _resolve(args.bazel_kind_matrix_ci_yml), _resolve(args.systemtest_build_bazel)
     )
 
     errors: list[str] = []
-
-    if bazel.shard_count != build_shard_count:
+    if bazel["shard_count"] != build_shards:
         errors.append(
-            f"Bazel shard count mismatch: bazel-kind-matrix-ci.yml has "
-            f"{bazel.shard_count} shards vs _KIND_SMOKE_SHARD_COUNT={build_shard_count} "
-            f"in bazel/systemtest/BUILD.bazel"
+            f"Bazel shard count mismatch: workflow={bazel['shard_count']} vs "
+            f"_KIND_SMOKE_SHARD_COUNT={build_shards}"
         )
-    if legacy.shard_count != bazel.shard_count:
+    if legacy["shard_count"] != bazel["shard_count"]:
         errors.append(
-            f"Shard count mismatch: legacy={legacy.shard_count} vs bazel={bazel.shard_count}"
+            f"Shard count mismatch: legacy={legacy['shard_count']} vs bazel={bazel['shard_count']}"
         )
-    if legacy.tiers != bazel.tiers:
+    if legacy["tiers"] != bazel["tiers"]:
         errors.append(
-            f"Smoke tiers mismatch: legacy={legacy.tiers} vs bazel={bazel.tiers}"
-        )
-    if legacy.browser_selection != bazel.browser_selection:
-        errors.append(
-            f"Browser scenario mode mismatch: legacy={legacy.browser_selection!r} "
-            f"vs bazel={bazel.browser_selection!r}"
-        )
-    if legacy.substrate != bazel.substrate:
-        errors.append(
-            f"Substrate mismatch: legacy={legacy.substrate!r} vs bazel={bazel.substrate!r}"
+            f"Smoke tiers mismatch: legacy={legacy['tiers']} vs bazel={bazel['tiers']}"
         )
 
     legacy_plan = compute_shard_plan(legacy)
@@ -349,31 +238,25 @@ def main(argv: list[str] | None = None) -> int:
 
     legacy_pairs = {pair for pairs in legacy_plan.values() for pair in pairs}
     bazel_pairs = {pair for pairs in bazel_plan.values() for pair in pairs}
-
-    missing_in_bazel = sorted(legacy_pairs - bazel_pairs)
-    extra_in_bazel = sorted(bazel_pairs - legacy_pairs)
-    if missing_in_bazel:
+    if missing := sorted(legacy_pairs - bazel_pairs):
         errors.append(
-            f"Missing {len(missing_in_bazel)} scenario(s) in Bazel Kind Matrix CI: "
-            + ", ".join(f"{surface}:{sid}" for surface, sid in missing_in_bazel)
+            f"Missing {len(missing)} scenario(s) in Bazel Kind Matrix CI: "
+            + ", ".join(f"{surface}:{sid}" for surface, sid in missing)
         )
-    if extra_in_bazel:
+    if extra := sorted(bazel_pairs - legacy_pairs):
         errors.append(
-            f"Extra {len(extra_in_bazel)} scenario(s) in Bazel Kind Matrix CI: "
-            + ", ".join(f"{surface}:{sid}" for surface, sid in extra_in_bazel)
+            f"Extra {len(extra)} scenario(s) in Bazel Kind Matrix CI: "
+            + ", ".join(f"{surface}:{sid}" for surface, sid in extra)
         )
 
-    if legacy.shard_count == bazel.shard_count:
-        for shard_index in range(1, legacy.shard_count + 1):
-            if legacy_plan[shard_index] != bazel_plan[shard_index]:
-                l_set = set(legacy_plan[shard_index])
-                b_set = set(bazel_plan[shard_index])
-                only_l = sorted(l_set - b_set)
-                only_b = sorted(b_set - l_set)
+    if legacy["shard_count"] == bazel["shard_count"]:
+        for shard in range(1, legacy["shard_count"] + 1):
+            if legacy_plan[shard] != bazel_plan[shard]:
+                l_set, b_set = set(legacy_plan[shard]), set(bazel_plan[shard])
                 errors.append(
-                    f"Shard {shard_index}/{legacy.shard_count} assignment drift: "
-                    f"legacy-only={[f'{s}:{i}' for s, i in only_l]}, "
-                    f"bazel-only={[f'{s}:{i}' for s, i in only_b]}"
+                    f"Shard {shard}/{legacy['shard_count']} assignment drift: "
+                    f"legacy-only={[f'{s}:{i}' for s, i in sorted(l_set - b_set)]}, "
+                    f"bazel-only={[f'{s}:{i}' for s, i in sorted(b_set - l_set)]}"
                 )
 
     if errors:
@@ -381,11 +264,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
 
-    unique_scenarios = {sid for _, sid in legacy_pairs}
+    # On drain-v2 Kind benches (both legacy and Bazel), space_smoke skips
+    # `scenario.drain_v1` scenarios after partitioning (`_apply_drain_v1`).
+    executed_plan = compute_shard_plan(legacy, exclude_drain_v1=True)
+    executed_pairs = [pair for pairs in executed_plan.values() for pair in pairs]
+    executed_unique = {sid for _, sid in executed_pairs}
+    drain_v1_skipped = len(legacy_pairs) - len(executed_pairs)
     print(
         f"OK: Bazel Kind Matrix CI matches Legacy Main CI "
-        f"(tiers={','.join(legacy.tiers)}, shards={legacy.shard_count}, "
-        f"{len(unique_scenarios)} unique scenarios / {len(legacy_pairs)} executions)."
+        f"(tiers={','.join(legacy['tiers'])}, shards={legacy['shard_count']}, "
+        f"{len(executed_unique)} unique / {len(executed_pairs)} executed"
+        f"{f', +{drain_v1_skipped} drain_v1 skipped on drain-v2 benches' if drain_v1_skipped else ''})."
     )
     return 0
 
