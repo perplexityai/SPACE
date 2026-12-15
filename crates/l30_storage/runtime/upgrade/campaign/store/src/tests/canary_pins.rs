@@ -835,6 +835,25 @@ async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receip
         );
         reset_all(pool, cid).await?;
 
+        // 2b. Legacy progressed row (started=FALSE, attempts=1, non-empty last_error) -> Release("busy")
+        // promotes started=TRUE so Canary stays pinned on the previously-attempted subject.
+        set_mark(pool, (cid, ids[1]), (false, 1, Some("timeout"))).await?;
+        let l_leg = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        assert!(
+            finish_item(
+                pool,
+                &l_leg[0],
+                &ItemOutcome::Release(ItemError::new("busy"))
+            )
+            .await?
+        );
+        assert_eq!(
+            sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?,
+            vec![ids[1]],
+            "{kind:?}: legacy progressed item released must stay pinned"
+        );
+        reset_all(pool, cid).await?;
+
         // 3. Adjacent control: committed receipt (mark_leased_partial_move) + Release("held") preserves started=TRUE.
         let l5 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
         let mut tx = pool.begin().await?;

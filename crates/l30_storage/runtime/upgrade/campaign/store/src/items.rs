@@ -927,6 +927,7 @@ pub async fn finish_item_phase(
                  ELSE COALESCE(
                      started
                      OR $27
+                     OR ($8 > 0 AND attempts > $8 AND last_error IS NOT NULL AND NOT starts_with(last_error, $12))
                      OR ($16 AND last_error IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10))
                          AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14))
                      OR ($11 IS NOT NULL AND last_error IS NOT NULL
