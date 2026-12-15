@@ -6321,6 +6321,22 @@ fn retryable_restore_scope_handoff_rejects_a_after_b_and_admits_c() {
         Some(attempt_c)
     );
 
+    // B and C share a physical scope. B's delayed upgrade stage must not
+    // publish its pin or retire C's transfer.
+    let before = database_rows(&conn);
+    assert!(
+        publish_suspended_checkpoint(
+            &conn,
+            &sandbox_id_string,
+            LocalArtifactId::new(),
+            "/cache/snapshot",
+            CheckpointTransfer::StageOnly(&claimed_b),
+        )
+        .unwrap_err()
+        .is_no_rows()
+    );
+    assert_eq!(database_rows(&conn), before);
+
     publish_restored_suspended_without_artifact(&conn, &sandbox_id_string).unwrap();
     assert_eq!(
         get_sandbox(&conn, &sandbox_id_string)

@@ -336,8 +336,10 @@ async fn acquire_canonical_reclamation_fences(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CrossNodeRestoreTarget {
     /// Stage a full suspend checkpoint and leave the row `Suspended` for the
-    /// caller to resume. Every caller that predates the stopped evacuation.
+    /// caller to resume.
     SuspendedCheckpoint,
+    /// A runtime upgrade stages the same checkpoint but cold-boots its disk.
+    UpgradeCheckpoint,
     /// Stage an evacuated `stop`-origin disk artifact and leave the row
     /// `Stopped` with that artifact pinned as its current one. Requested by
     /// `WAKE_TARGET_STATE_STOPPED`; the sandbox never boots.
@@ -1041,7 +1043,7 @@ fn transition_restored_sandbox(
     target: CrossNodeRestoreTarget,
 ) -> Result<(), crate::snapshot_restore::RestoreError> {
     match target {
-        CrossNodeRestoreTarget::SuspendedCheckpoint => {
+        CrossNodeRestoreTarget::SuspendedCheckpoint | CrossNodeRestoreTarget::UpgradeCheckpoint => {
             transition_restored_sandbox_to_suspended(conn, canonical_id, meta)
         }
         CrossNodeRestoreTarget::StoppedDiskArtifact { expected } => {
@@ -1515,7 +1517,7 @@ impl SandboxManagerService {
                 && !row.volume_encryption
                 && interrupted_restore_source.as_ref() == Some(source)
                 && let Some(prepared) = self
-                    .prepared_restore(row, claim, source)
+                    .prepared_restore(row, claim, source, target)
                     .await
                     .map_err(RestoreError::AdmissionRejected)?
             {
@@ -1989,7 +1991,8 @@ impl SandboxManagerService {
                 CrossNodeRestoreTarget::StoppedDiskArtifact { .. } => {
                     crate::snapshot_restore::InstanceRequirement::Snapshottable
                 }
-                CrossNodeRestoreTarget::SuspendedCheckpoint => {
+                CrossNodeRestoreTarget::SuspendedCheckpoint
+                | CrossNodeRestoreTarget::UpgradeCheckpoint => {
                     crate::snapshot_restore::InstanceRequirement::Bootable
                 }
             },
@@ -2250,7 +2253,7 @@ impl SandboxManagerService {
 
         let finalize_restore = |db: &crate::db::Connection| {
             if let Some(prepared) = preparation.as_ref() {
-                prepared.publish(db, &staged.sandbox_dir)?;
+                prepared.publish(db, &staged.sandbox_dir, target)?;
             } else if let Some(recovery) = recovery {
                 let local_artifact_id = validate_quarantine_recovery_artifact_identity(
                     &canonical_id,

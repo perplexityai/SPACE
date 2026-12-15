@@ -1117,15 +1117,11 @@ impl SandboxManagerService {
     /// stage is admitted sealed too, since a drain already waits on its row.
     pub(super) async fn stage_missing_checkpoint(&self, req: StartRequest) -> Result<(), Status> {
         let mut start_ctx = StartSandboxContext::from_request(&req)?;
-        // An upgrade cold-boots the disk, bypassing checkpoint activation.
-        // Retire only the handoff this stage published: its retained scope
-        // would otherwise block resident recovery after the upgrade.
-        let finish = |handoff: Option<super::restore_preparation::Preparation>| {
-            if let Some(prepared) = handoff {
-                prepared.consume(&*self.db_conn()?)?;
-            }
-            Ok(())
-        };
+        // A cold boot won't consume a checkpoint handoff. Retire the exact
+        // transfer at publication: a retry leaves an already suspended row alone.
+        if start_ctx.restore_target == CrossNodeRestoreTarget::SuspendedCheckpoint {
+            start_ctx.restore_target = CrossNodeRestoreTarget::UpgradeCheckpoint;
+        }
         match self.resolve_start_sandbox_target(&req.sandbox_id, &start_ctx, false)? {
             // A stage interrupted after adopting the row: finish it, as a
             // restore's retry would, and still launch nothing.
@@ -1157,10 +1153,8 @@ impl SandboxManagerService {
                 match checkpoint_restore_retry_action(&sandbox, SandboxState::Started, runtime_live)
                 {
                     CheckpointRestoreRetryAction::ResumeRestoring => {
-                        let staged =
-                            Box::pin(self.resume_interrupted_stage(&sandbox, &mut start_ctx))
-                                .await?;
-                        finish(staged.preparation)
+                        Box::pin(self.resume_interrupted_stage(&sandbox, &mut start_ctx)).await?;
+                        Ok(())
                     }
                     // Only a restore's own retry, or the transient-lifecycle
                     // sweep, retires one with runtime, pin or cleanup
@@ -1181,18 +1175,17 @@ impl SandboxManagerService {
                 let stage = self
                     .write_gate
                     .admit(&sandbox_id, UnlockedWriter::FirstMaterialization)?;
-                let staged = self
-                    .materialize_missing_checkpoint_restore(
-                        &sandbox_id,
-                        &mut start_ctx,
-                        Some(&stage),
-                    )
-                    .instrument(tracing::info_span!(
-                        "sbxmgr.start.runtime_upgrade_stage",
-                        sandbox_id = %sandbox_id
-                    ))
-                    .await?;
-                finish(staged.restored_snapshot.preparation)
+                self.materialize_missing_checkpoint_restore(
+                    &sandbox_id,
+                    &mut start_ctx,
+                    Some(&stage),
+                )
+                .instrument(tracing::info_span!(
+                    "sbxmgr.start.runtime_upgrade_stage",
+                    sandbox_id = %sandbox_id
+                ))
+                .await?;
+                Ok(())
             }
         }
     }
@@ -1506,7 +1499,10 @@ impl SandboxManagerService {
                         "refusing to stage over a live instance",
                     ));
                 }
-                if let Some(prepared) = self.prepared_restore(&sandbox, claim, &source).await? {
+                if let Some(prepared) = self
+                    .prepared_restore(&sandbox, claim, &source, ctx.restore_target)
+                    .await?
+                {
                     restored_snapshot.storage_uri = Some(uri.to_owned());
                     restored_snapshot.local_artifact_id = Some(prepared.artifact.to_string());
                     restored_snapshot.preparation = Some(prepared);

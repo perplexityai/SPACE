@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use tonic::Status;
 
 use super::SandboxManagerService;
+use super::recovery_cross_node::CrossNodeRestoreTarget;
 use crate::db::{self, RestoreTransferScopeRow, route_activation_claims::OpenRouteActivationClaim};
 use crate::snapshot_restore::{
     RestoreError, remote_restore_metadata_staging_dir, restore_source_from_artifact_location,
@@ -123,6 +124,7 @@ impl Preparation {
         &self,
         conn: &db::Connection,
         canonical: &Path,
+        target: CrossNodeRestoreTarget,
     ) -> Result<(), RestoreError> {
         self.check_owner(conn, SandboxState::Restoring)
             .map_err(RestoreError::AdmissionRejected)?;
@@ -131,7 +133,19 @@ impl Preparation {
             &self.id.to_string(),
             self.artifact,
             &canonical.join("snapshot").to_string_lossy(),
-            Some(&self.scope),
+            match target {
+                CrossNodeRestoreTarget::SuspendedCheckpoint => {
+                    db::CheckpointTransfer::ForActivation(&self.scope)
+                }
+                CrossNodeRestoreTarget::UpgradeCheckpoint => {
+                    db::CheckpointTransfer::StageOnly(&self.scope)
+                }
+                CrossNodeRestoreTarget::StoppedDiskArtifact { .. } => {
+                    return Err(RestoreError::Other(
+                        "a stopped disk cannot publish a prepared checkpoint".into(),
+                    ));
+                }
+            },
         )
         .map_err(|source| RestoreError::AdvanceRestorePhase { source })
     }
@@ -336,6 +350,7 @@ impl SandboxManagerService {
         row: &db::SandboxRow,
         claim: &OpenRouteActivationClaim,
         source: &ExactStorageUri,
+        target: CrossNodeRestoreTarget,
     ) -> Result<Option<Preparation>, Status> {
         let id: SandboxId = row
             .id
@@ -430,7 +445,7 @@ impl SandboxManagerService {
                     .map_err(|e| Status::internal(format!("publish prepared root: {e}")))?;
             }
             prepared
-                .publish(&db, &canonical)
+                .publish(&db, &canonical, target)
                 .map_err(|e| Status::internal(e.to_string()))?;
         }
         Ok(Some(prepared))

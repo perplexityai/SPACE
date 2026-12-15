@@ -258,7 +258,7 @@ async fn prepared_restore_replaces_the_previous_suspend_pin() {
                 id,
                 previous,
                 &staged.snapshot_dir.to_string_lossy(),
-                Some(&received.scope),
+                crate::db::CheckpointTransfer::ForActivation(&received.scope),
             )
             .unwrap();
         }
@@ -311,7 +311,12 @@ async fn prepared_restore_replaces_the_previous_suspend_pin() {
         let retry = with_completed_restore_scope(
             &service,
             scope,
-            service.prepared_restore(&row, &received.claim, &received.source),
+            service.prepared_restore(
+                &row,
+                &received.claim,
+                &received.source,
+                crate::service::recovery_cross_node::CrossNodeRestoreTarget::SuspendedCheckpoint,
+            ),
         )
         .await
         .unwrap()
@@ -370,23 +375,44 @@ async fn prepared_restore_upgrade_stage_retires_the_scope_before_cold_boot() {
             .seal_preparation(&received, &service.cache_root().join(&id), None)
             .await
             .unwrap();
-        with_completed_restore_scope(
-            &service,
-            received.scope.transfer_scope_id,
-            service.stage_missing_checkpoint(request),
-        )
-        .await
-        .unwrap();
+        // Interrupt retirement. A retry leaves a suspended row alone, so it
+        // must not be possible to commit that row with the stage still open.
+        service.db_conn().unwrap().execute_batch(
+            "CREATE TEMP TRIGGER interrupt_stage BEFORE DELETE ON sandbox_restore_transfer_scopes
+             BEGIN SELECT RAISE(ABORT, 'interrupted retirement'); END;",
+        ).unwrap();
+        let interrupted =
+            with_completed_restore_scope(&service, received.scope.transfer_scope_id, async {
+                service
+                    .stage_missing_checkpoint(request.clone())
+                    .await
+                    .unwrap_err();
+                let interrupted = service.lookup_sandbox(&id).unwrap();
+                {
+                    let db = service.db_conn().unwrap();
+                    db.execute_batch("DROP TRIGGER interrupt_stage").unwrap();
+                    assert_eq!(
+                        crate::db::restore_transfer_scope(&db, &id)
+                            .unwrap()
+                            .as_ref(),
+                        Some(&received.scope)
+                    );
+                }
+                service.stage_missing_checkpoint(request).await.unwrap();
+                interrupted
+            })
+            .await;
         let row = service.lookup_sandbox(&id).unwrap();
         assert!(row.state.is_unowned(SandboxState::Suspended));
         assert_eq!(row.current_local_artifact_id, Some(received.artifact));
         let db = service.db_conn().unwrap();
+        assert!(crate::db::startup_resident_witness_current(&db, &row).unwrap());
+        assert!(interrupted.is_retryable_interrupted_restore());
         assert!(
             crate::db::restore_transfer_scope(&db, &id)
                 .unwrap()
                 .is_none()
         );
-        assert!(crate::db::startup_resident_witness_current(&db, &row).unwrap());
         assert!(received.consume(&db).is_err());
     })
     .await;

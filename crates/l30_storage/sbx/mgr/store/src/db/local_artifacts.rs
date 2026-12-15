@@ -238,7 +238,13 @@ pub fn publish_restored_suspended_artifact(
     local_artifact_id: LocalArtifactId,
     local_path: &str,
 ) -> Result<()> {
-    publish_suspended_checkpoint(conn, id, local_artifact_id, local_path, None)
+    publish_suspended_checkpoint(
+        conn,
+        id,
+        local_artifact_id,
+        local_path,
+        CheckpointTransfer::Ordinary,
+    )
 }
 
 /// An in-place receive overwrote the canonical checkpoint, not the sandbox
@@ -292,15 +298,20 @@ pub fn repin_received_checkpoint(
     Ok(true)
 }
 
-/// A prepared checkpoint keeps the transfer owner until activation. Its
-/// completion receipt is unusable without that exact row. Other publications
-/// retire the transfer as before.
+/// Both prepared paths must still own the exact transfer at publication.
+/// Only a checkpoint activation needs to consume it in a later transaction.
+pub enum CheckpointTransfer<'a> {
+    Ordinary,
+    ForActivation(&'a RestoreTransferScopeRow),
+    StageOnly(&'a RestoreTransferScopeRow),
+}
+
 pub fn publish_suspended_checkpoint(
     conn: &Connection,
     id: &str,
     local_artifact_id: LocalArtifactId,
     local_path: &str,
-    prepared: Option<&RestoreTransferScopeRow>,
+    transfer: CheckpointTransfer<'_>,
 ) -> Result<()> {
     publish_restored_artifact_impl(
         conn,
@@ -308,7 +319,7 @@ pub fn publish_suspended_checkpoint(
         local_artifact_id,
         local_path,
         RestoredArtifactPublication {
-            prepared,
+            transfer,
             state: "suspended",
             kind: ArtifactKind::Full,
             origin: ArtifactOrigin::Suspend,
@@ -349,7 +360,7 @@ pub fn publish_restored_stopped_artifact(
         local_artifact_id,
         local_path,
         RestoredArtifactPublication {
-            prepared: None,
+            transfer: CheckpointTransfer::Ordinary,
             state: "stopped",
             kind: ArtifactKind::Disk,
             origin: ArtifactOrigin::Stop,
@@ -366,7 +377,7 @@ pub fn publish_restored_stopped_artifact(
 /// The lifecycle a restore finalize publishes, and what it does to the row
 /// besides pinning the artifact.
 struct RestoredArtifactPublication<'a> {
-    prepared: Option<&'a RestoreTransferScopeRow>,
+    transfer: CheckpointTransfer<'a>,
     state: &'static str,
     kind: ArtifactKind,
     origin: ArtifactOrigin,
@@ -433,7 +444,8 @@ fn publish_restored_artifact_impl(
     publication: RestoredArtifactPublication<'_>,
 ) -> Result<()> {
     let tx = immediate_transaction(conn)?;
-    if let Some(scope) = publication.prepared
+    if let CheckpointTransfer::ForActivation(scope) | CheckpointTransfer::StageOnly(scope) =
+        publication.transfer
         && (restore_transfer_scope(&tx, id)?.as_ref() != Some(scope)
             || !get_sandbox(&tx, id)?.is_some_and(|row| row.is_retryable_interrupted_restore())
             || has_cleanup_episode(&tx, id)?)
@@ -500,7 +512,7 @@ fn publish_restored_artifact_impl(
     if publication.clear_runtime {
         clear_runtime_fields(&tx, id)?;
     }
-    if publication.prepared.is_none() {
+    if !matches!(publication.transfer, CheckpointTransfer::ForActivation(_)) {
         retire_restore_transfer_scope(&tx, id)?;
     }
     tx.commit()?;
