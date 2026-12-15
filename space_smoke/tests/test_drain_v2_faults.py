@@ -717,6 +717,14 @@ class NoSecondExecution(unittest.TestCase):
         for pod_node in (None, NODE):
             self._drain(other_state=None, pod_node=pod_node).expect_no_second_execution(self.SANDBOX, watch_seconds=0)
 
+    def test_wake_waits_out_one_paused_observation_but_never_two_vms(self) -> None:
+        drain = self._drain(other_state=None, pod_node=None)
+        with mock.patch.object(drain._control, "node_sandbox_state", side_effect=["paused", None, "started", None]):
+            drain.expect_single_vm(self.SANDBOX, "started")
+        with mock.patch.object(drain._control, "node_sandbox_state", side_effect=["paused", "started"]):
+            with self.assertRaises(InvariantViolation):
+                drain.expect_single_vm(self.SANDBOX, "started")
+
     def test_a_vm_or_a_pod_off_the_drained_worker_fails(self) -> None:
         for other_state, pod_node in (("started", None), (None, "space-local-worker2")):
             with self.subTest(other=other_state, pod=pod_node), self.assertRaises(InvariantViolation):

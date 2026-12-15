@@ -3492,12 +3492,19 @@ class DrainV2Assertions:
         `lifecycle`; for a lifecycle without a VM, neither holds one."""
 
         bare = self.bare_id(sandbox_id)
-        states = {
-            node: self._control.node_sandbox_state(node, bare)
-            for node in (self.node_name, self.other_node_name)
-        }
-        holding = [state for state in states.values() if state in _VM_STATES]
         wanted = [lifecycle] if lifecycle in _VM_STATES else []
+        deadline = time.monotonic() + WAKE_SECONDS
+        while True:
+            states = {
+                node: self._control.node_sandbox_state(node, bare)
+                for node in (self.node_name, self.other_node_name)
+            }
+            holding = [state for state in states.values() if state in _VM_STATES]
+            # State can still report a cached paused observation after wake.
+            # Never retry a missing or duplicate VM into a passing count.
+            if lifecycle != "started" or holding != ["paused"] or time.monotonic() >= deadline:
+                break
+            self._fixture.wait(2)
         self._fixture.verify(
             holding == wanted,
             "the sandbox does not hold exactly one VM in its lifecycle",
