@@ -307,7 +307,14 @@ impl KubernetesSubstrate {
                     state.allows_placement =
                         crate::store::sandbox_allows_fenced_node_placement(&row.lifecycle);
                     if row.pod_uid.is_none() && row.state == ActiveExecutionState::Recovering {
-                        state.reset_for_replaced_pod(None, row.placed_worker_node());
+                        let staged_matches = state.candidate == Some(next)
+                            && state
+                                .deferred_metadata
+                                .as_ref()
+                                .is_some_and(|d| d.pod_ip == ip && d.pod.uid() == pod.uid());
+                        if !staged_matches {
+                            state.reset_for_replaced_pod(None, row.placed_worker_node());
+                        }
                         return Ok(state.clear_pending_reconfirm());
                     }
                     let row_uid = row.pod_uid.as_ref().map(PodUid::as_str);
@@ -859,7 +866,7 @@ impl KubernetesSubstrate {
                     return Ok(());
                 }
                 Ok((
-                    fb @ (ReadinessFallback::Ip(..) | ReadinessFallback::PendingAlive(_)),
+                    fb @ (ReadinessFallback::Ip(..) | ReadinessFallback::PendingAlive { .. }),
                     persisted_state,
                     deferred_metadata,
                 )) => {
@@ -871,7 +878,12 @@ impl KubernetesSubstrate {
                     }
                     state.unconfirmed_cached_uid = None;
                     state.verified_terminal_or_absent = false;
-                    state.next_ownership_recheck_at = None;
+                    state.next_ownership_recheck_at = match fb {
+                        ReadinessFallback::PendingAlive {
+                            observe_only_absent_or_terminal: true,
+                        } if target.pod_uid.is_some() => Some(retry_at()),
+                        _ => None,
+                    };
                     state.terminal_retry_at = None;
                     let prev_uid = state.tracked_uid.clone();
                     if let Some(ReadinessPersistedState(pn, tu, ku, ap)) = persisted_state {
@@ -885,7 +897,7 @@ impl KubernetesSubstrate {
                             state.live_published = (resolved.1 == PodIpSource::Published)
                                 .then_some((Some(resolved.0), rv));
                         }
-                        ReadinessFallback::PendingAlive(_)
+                        ReadinessFallback::PendingAlive { .. }
                             if term_unconfirmed
                                 || (prev_uid.is_some() && state.tracked_uid != prev_uid)
                                 || state
