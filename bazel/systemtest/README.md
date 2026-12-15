@@ -42,12 +42,13 @@ and reproducible:
 
 Configured in [`.bazelrc`](../../.bazelrc):
 
-- `--config=kind-release`: optimized `opt` compilation matching
-  `docker/Dockerfile.rust-build-kind` (`lto=off`, `codegen_units=64`,
-  `pipelined_compilation=True`, `-Copt-level=1`, `-Cstrip=symbols`, and fast
-  unoptimized exec-configuration build scripts) while skipping redundant
-  opt-mode Clippy and `rustfmt` aspects (already enforced by the primary Bazel
-  CI job).
+- `--config=kind-release`: optimized `opt` compilation using Bazel-specific
+  Kind settings — matching `docker/Dockerfile.rust-build-kind` on `lto=off`
+  and `-Cstrip=symbols`, while overriding `codegen_units=64` (vs. 16 in the
+  Docker build) and `-Copt-level=1` (vs. Cargo's release profile default) with
+  `pipelined_compilation=True` and fast unoptimized exec-configuration build
+  scripts to cut Kind CI compile time — and skipping redundant opt-mode Clippy
+  and `rustfmt` aspects (already enforced by the primary Bazel CI job).
 - `--config=kind`: composes `--config=release` (workspace status stamping for
   `STABLE_GIT_SHA`), `--config=kind-release`,
   `--remote_download_outputs=toplevel`, and `--strategy=TestRunner=local`.
