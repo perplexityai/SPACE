@@ -950,6 +950,14 @@ impl SandboxManagerService {
                 artifact.artifact_kind
             )));
         }
+        // A normal upload queued before a rollback must not bypass the
+        // planner's lookup-only decision after it acquires the artifact lock.
+        if caller == BackupCaller::NodeDrain
+            && sandbox.current_local_artifact_id == Some(artifact.local_artifact_id)
+            && let Some(hold) = self.drain_capture_hold(&sandbox, true)
+        {
+            return Err(Status::failed_precondition(hold.reason()));
+        }
         let existing_ready_backup = if skip_ready_lookup {
             None
         } else {
@@ -1130,7 +1138,7 @@ impl SandboxManagerService {
 
     /// `selector`'s sandbox, read again under its artifact lock, which
     /// `writer` holds.
-    pub(super) async fn lock_artifact_for_sandbox(
+    pub(in crate::service) async fn lock_artifact_for_sandbox(
         &self,
         selector: &str,
         writer: DrainCompatible,
@@ -1393,6 +1401,13 @@ impl SandboxManagerService {
             if let Some(generation) = payload.execution_generation {
                 return Ok(Some(generation));
             }
+        }
+        if sandbox.current_local_artifact_id == Some(artifact.local_artifact_id)
+            && self.drain_capture_hold(sandbox, true).is_some()
+        {
+            return Err(Status::failed_precondition(
+                "retained suspend capture has no execution evidence; cannot register unfenced",
+            ));
         }
         let pinned_by_teardown = (sandbox.state.is_unowned(SandboxState::Suspending)
             || sandbox.state.is_cleanup_owned())

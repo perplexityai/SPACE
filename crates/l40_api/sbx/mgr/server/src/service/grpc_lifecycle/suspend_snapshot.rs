@@ -1099,7 +1099,7 @@ impl SandboxManagerService {
                     return Err(Status::internal(reason));
                 }
             }
-            // A teardown suspend's capture records the execution that took it,
+            // A fenced suspend's capture records the execution that took it,
             // so a backup requested again by artifact id stays fenced however
             // long the capture outlives its upload job and its teardown. A
             // capture that can't be recorded isn't published, as one whose
@@ -1109,7 +1109,7 @@ impl SandboxManagerService {
                 &staging_dir,
                 &snapshot_dir,
                 local_artifact_id,
-                durability.execution_generation(),
+                durability.execution_generation().or_else(|| self.retained_capture_generation(&sandbox)),
                 &verdicts,
             );
             let publish_error = match published {
@@ -1315,6 +1315,19 @@ impl SandboxManagerService {
         result
     }
 
+    /// Only the generation the original node-local registration actually
+    /// carries. A Direct route generation isn't a Kubernetes execution.
+    pub(in crate::service) fn retained_capture_generation(
+        &self,
+        row: &crate::db::SandboxRow,
+    ) -> Option<pplx_space_sandbox_model::ExecutionGeneration> {
+        if self.drain_retain_paused_capture && !row.volume_encryption {
+            node_local_registration_generation(row)
+        } else {
+            None
+        }
+    }
+
     /// Publication is already validated under wake, artifact and cleanup fences.
     /// A live plaintext VM can roll back, but must keep the newly published
     /// artifact: publication retired its predecessor. Otherwise cleanup owns
@@ -1360,6 +1373,26 @@ impl SandboxManagerService {
                 return Err(Status::aborted("published suspend rollback superseded"));
             }
             mark_sandbox_dirty(&self.db, &sandbox.id);
+            if let ArtifactBackupSubmissionError::Begin {
+                error: ref failure,
+                superseded_generation: Some(generation),
+            } = error
+                && failure.kind() == crate::db::jobs::JobFailureKind::Permanent
+                && self.retained_capture_generation(sandbox) == Some(generation)
+            {
+                // A crash or failed write leaves an unconfirmed pin, which
+                // drain also holds. Keep the auto-lifecycle disarm either way.
+                if let Err(cause) = crate::capture_record::mark_superseded(
+                    std::path::Path::new(path),
+                    artifact,
+                    generation,
+                ) {
+                    tracing::warn!(%artifact, %cause, "could not record the capture refusal");
+                }
+                return Err(teardown_suspend::teardown_artifact_backup_status(
+                    error, artifact,
+                ));
+            }
             return Err(artifact_backup_fence_status(error.to_string()));
         } else if sandbox.volume_encryption && push_priority > 0 {
             // Encrypted node-local suspends don't roll back to paused on

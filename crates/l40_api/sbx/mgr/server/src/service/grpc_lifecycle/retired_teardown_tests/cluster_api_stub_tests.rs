@@ -148,6 +148,8 @@ pub(in crate::service::grpc_lifecycle) fn record_finalized_backup(
 /// verdict-only requests and the fence's admission does: it echoes neither.
 #[derive(Clone, Copy)]
 pub(super) struct RetiringClusterApi {
+    pub(super) begin_refusal: Option<fn() -> tonic::Status>,
+    pub(super) report_retired: bool,
     pub(super) unavailable: bool,
     pub(super) placed: bool,
     pub(super) backed_copy: bool,
@@ -160,6 +162,8 @@ pub(super) struct RetiringClusterApi {
 }
 
 pub(super) const RETIRING: RetiringClusterApi = RetiringClusterApi {
+    begin_refusal: None,
+    report_retired: false,
     unavailable: false,
     placed: false,
     backed_copy: true,
@@ -254,6 +258,12 @@ impl tonic::server::UnaryService<pplx_space_node_api_client::proto::BeginArtifac
         request: tonic::Request<pplx_space_node_api_client::proto::BeginArtifactBackupRequest>,
     ) -> Self::Future {
         let request = request.into_inner();
+        if !request.fence_verdict_only {
+            record_begun_attempt(&request.backup_attempt_id);
+        }
+        if let Some(refuse) = self.begin_refusal {
+            return std::future::ready(Err(refuse()));
+        }
         if self.unavailable {
             return std::future::ready(Err(tonic::Status::unavailable(
                 "cluster-api is restarting",
@@ -312,6 +322,17 @@ where
             if path.ends_with("/BeginArtifactBackup") {
                 let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
                 Ok(grpc.unary(stub, request).await)
+            } else if stub.report_retired && path.ends_with("/GetExecutionCurrency") {
+                use pplx_space_node_api_client::proto::{
+                    ExecutionCurrency, GetExecutionCurrencyRequest, GetExecutionCurrencyResponse,
+                };
+                Ok(answer(request, |req: GetExecutionCurrencyRequest| {
+                    assert_eq!(req.execution_generation, GENERATION);
+                    Ok(GetExecutionCurrencyResponse {
+                        currency: ExecutionCurrency::Retired as i32,
+                    })
+                })
+                .await)
             } else if path.ends_with("/GetSandboxSnapshotStorageUri") && stub.placed {
                 let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
                 Ok(grpc.unary(PlacedStorageLookup, request).await)

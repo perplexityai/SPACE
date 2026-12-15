@@ -86,8 +86,8 @@ import secrets
 import shlex
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -881,6 +881,7 @@ class DrainV2Assertions:
         self._node_name: str | None = None
         self._node_id: str | None = None
         self._other: str | None = None
+        self._cordon_release: Compensation | None = None
         self._uncordon_other: Compensation | None = None
         # The one cleanup uncordon of each worker this run cordons or drains,
         # by Kubernetes Node name, shared with `companion()`s
@@ -977,7 +978,7 @@ class DrainV2Assertions:
         )
         self._expect_no_leftovers(workers, self.bare_id(self._fixture.sandbox.sandbox_id))
         release = self._control.acquire_worker_cordon_mutation()
-        self._scope.defer("release the worker cordon lease", release)
+        self._cordon_release = self._scope.defer("release the worker cordon lease", release)
         other = others[0]
         if away_from_fixture:
             other, pinned = placement.node_name, others[0]
@@ -1344,6 +1345,60 @@ class DrainV2Assertions:
             [lambda sandbox=sandbox: self.fill_memory(sandbox, mib=mib) for sandbox in sandboxes]
         )
         return {sandbox.sandbox_id: digest for sandbox, digest in zip(sandboxes, digests)}
+
+    @contextmanager
+    def paused_capture_retention(
+        self,
+    ) -> Generator[Callable[[str | None], AbstractContextManager[None]], None, None]:
+        """One compensation owns the drain, synthetic successor and worker setting."""
+        node_id = self.node_id
+        if self._cordon_release is None or not self._cordon_release.armed:
+            raise RuntimeError("the capture drain requires the worker-cordon Lease")
+        # The original release stays last, after the run's other resources.
+        self._cordon_release.critical = True
+        cancel_pending = False
+
+        def cancel_and_confirm() -> None:
+            nonlocal cancel_pending
+            if cancel_pending:
+                self._undrain_if_draining(node_id)
+                cancel_pending = False
+            self.expect_uncordoned_unsealed()
+
+        retention = self._control.paused_capture_retention(cancel_and_confirm)
+        cleanup = self._scope.defer(
+            f"cancel the capture drain on {self.node_name}, remove its successor and restore workers",
+            retention.restore,
+            critical=True,
+            # Leave the usual cleanup allowance for the resident, fixture and Lease.
+            reserve_after_seconds=120,
+        )
+        clearing = False
+
+        @contextmanager
+        def capture_drain(supersede: str | None) -> Generator[None, None, None]:
+            nonlocal cancel_pending, clearing
+            # Run before the resident's deletion, even on a lost drain reply.
+            self._scope.redefer(cleanup)
+            retention.arm_drain(self.bare_id(supersede) if supersede is not None else None)
+            cancel_pending = True
+            self._start_drain(hold=0, replace_after_terminate=True)
+            yield
+            # The wake needs the fault gone but the workers must not roll
+            # until after the memory checks. A failed step stays armed.
+            clearing = True
+            retention.clear_fault()
+            clearing = False
+
+        try:
+            retention.enable()
+            yield capture_drain
+        finally:
+            if not clearing:
+                cleanup.release()
+
+    def published_suspend_id(self, sandbox_id: str) -> str:
+        return self._control.published_suspend_id(self.node_name, self.bare_id(sandbox_id))
 
     def pause_all(self, sandboxes: Iterable[DurableLifecycleSandbox]) -> None:
         """Pause each sandbox, a few at a time."""
@@ -1923,8 +1978,12 @@ class DrainV2Assertions:
         generation and the deadline, `drain_started_at` plus the hold;
         returns the generation."""
 
-        node_id = self.node_id
         self._arm_undrain()
+        return self._start_drain(hold=hold, replace_after_terminate=replace_after_terminate)
+
+    def _start_drain(self, *, hold: int, replace_after_terminate: bool) -> int:
+        """Start after the caller has armed the compensation that owns cancellation."""
+        node_id = self.node_id
         if replace_after_terminate:
             self._control.drain_node_v2(node_id, hold_seconds=hold)
         else:

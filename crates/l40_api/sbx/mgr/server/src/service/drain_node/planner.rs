@@ -125,6 +125,30 @@ pub(super) struct DrainFailure {
 /// The last failure of each kind of the drain's work on each sandbox.
 pub(super) type DrainFailures = BTreeMap<(String, DrainAction), DrainFailure>;
 
+/// All veto replacement. Only a typed refusal names an execution to check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::service) enum CaptureHold {
+    UnknownOwner,
+    Unconfirmed,
+    Superseded(pplx_space_sandbox_model::ExecutionGeneration),
+}
+
+impl CaptureHold {
+    pub(in crate::service) fn reason(self) -> &'static str {
+        match self {
+            Self::UnknownOwner => {
+                "suspend capture ownership unknown; operator must verify the pin and its provenance"
+            }
+            Self::Unconfirmed => {
+                "unconfirmed suspend capture retained; operator must verify its source and backup"
+            }
+            Self::Superseded(_) => {
+                "superseded execution capture retained; operator must resolve recovery and local ownership"
+            }
+        }
+    }
+}
+
 /// One row as the planner reads it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct DrainRow {
@@ -139,6 +163,7 @@ pub(super) struct DrainRow {
     pub(super) pin: Option<(String, ArtifactKind)>,
     /// Why a suspend would be refused, if it would.
     pub(super) suspend_refusal: Option<String>,
+    pub(super) capture_hold: Option<CaptureHold>,
     /// What a suspend's snapshot would take of the cache disk: the guest's
     /// memory, for a started or paused row.
     pub(super) snapshot_bytes: u64,
@@ -170,6 +195,11 @@ pub(super) enum PlannedAction {
     },
     PublishSnapshot {
         sandbox_id: String,
+    },
+    /// Shares the upload window and backoff, but never starts a registration.
+    CheckCapture {
+        sandbox_id: String,
+        artifact_id: String,
     },
     Upload {
         sandbox_id: String,
@@ -699,6 +729,9 @@ impl Stage {
             Some(RunningAction::Upload { .. }) | None => {}
         }
         let pin_pending = *pin != PinUpload::None;
+        if let Some(hold) = row.capture_hold {
+            return Step::Refused(hold.reason().to_owned());
+        }
         match row.lifecycle {
             Unowned(S::Started | S::Paused) => match &row.suspend_refusal {
                 Some(refusal) => Step::Refused(refusal.clone()),
@@ -765,6 +798,13 @@ impl Stage {
         }
         let id = &row.sandbox_id;
         let pin_upload = match &self.pin {
+            PinUpload::Idle(..) if row.capture_hold == Some(CaptureHold::UnknownOwner) => None,
+            PinUpload::Idle(artifact_id, _) if row.capture_hold.is_some() => {
+                Some(PlannedAction::CheckCapture {
+                    sandbox_id: id.clone(),
+                    artifact_id: artifact_id.clone(),
+                })
+            }
             PinUpload::Idle(artifact_id, kind) => Some(PlannedAction::Upload {
                 sandbox_id: id.clone(),
                 artifact_id: artifact_id.clone(),
@@ -1138,14 +1178,18 @@ impl PlannedAction {
         match self {
             Self::Suspend { sandbox_id, .. } => (sandbox_id, DrainAction::Suspend),
             Self::PublishSnapshot { sandbox_id } => (sandbox_id, DrainAction::PublishSnapshot),
-            Self::Upload { sandbox_id, .. } => (sandbox_id, DrainAction::Upload),
+            Self::Upload { sandbox_id, .. } | Self::CheckCapture { sandbox_id, .. } => {
+                (sandbox_id, DrainAction::Upload)
+            }
         }
     }
 
     /// The artifact an upload uploads.
     pub(super) fn artifact(&self) -> Option<&str> {
         match self {
-            Self::Upload { artifact_id, .. } => Some(artifact_id),
+            Self::Upload { artifact_id, .. } | Self::CheckCapture { artifact_id, .. } => {
+                Some(artifact_id)
+            }
             Self::Suspend { .. } | Self::PublishSnapshot { .. } => None,
         }
     }
@@ -1157,9 +1201,11 @@ impl PlannedAction {
                 reserved_bytes: *snapshot_bytes,
             },
             Self::PublishSnapshot { .. } => RunningAction::PublishSnapshot,
-            Self::Upload { artifact_id, .. } => RunningAction::Upload {
-                artifact_id: artifact_id.clone(),
-            },
+            Self::Upload { artifact_id, .. } | Self::CheckCapture { artifact_id, .. } => {
+                RunningAction::Upload {
+                    artifact_id: artifact_id.clone(),
+                }
+            }
         }
     }
 }

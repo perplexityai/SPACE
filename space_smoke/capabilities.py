@@ -2360,9 +2360,25 @@ class DrainV2Status:
     status: dict[str, Any] | None
 
 
+@dataclass(frozen=True)
+class PausedCaptureRetention:
+    """One worker override and its temporary registration fault, under the original Lease."""
+
+    enable: Callable[[], None]
+    arm_drain: Callable[[str | None], None]
+    clear_fault: Callable[[], None]
+    restore: Callable[[], None]
+
+
 class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
     """Kind-only operations for the drain v2 scenarios, with the controller's
     drain env and the Kind worker's instance, stop and replacement."""
+
+    def paused_capture_retention(
+        self, cancel_and_confirm: Callable[[], None]
+    ) -> PausedCaptureRetention: ...
+
+    def published_suspend_id(self, node_name: str, sandbox_id: str) -> str: ...
 
     def drain_node_v2(self, node_id: str, *, hold_seconds: int) -> None:
         """`POST :drain` with `engine: v2` and the hold, in seconds (0: due

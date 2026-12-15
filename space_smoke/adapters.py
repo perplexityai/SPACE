@@ -39,6 +39,7 @@ from space_smoke.capabilities import (
     CallAnswer,
     DrainPreviewRefused,
     DrainV2Status,
+    PausedCaptureRetention,
     NodeCliOutcome,
     ControllerLease,
     ControllerPod,
@@ -1976,6 +1977,7 @@ class KindHarness:
         # was written to, so its restore needs no lookup.
         self._liveness_budget_target: tuple[str, str] | None = None
         self._cordon_lease_ownership: _LeaseOwnership | None = None
+        self._paused_capture_cleanup: _PausedCaptureCleanup | None = None
         self._public_api_lease_ownership: _LeaseOwnership | None = None
         self._redis_fault_clear_ready: bool = False
         self._node_ctl_lease_ownership: _LeaseOwnership | None = None
@@ -3185,9 +3187,18 @@ class KindHarness:
         self._cordon_lease_ownership = ownership
 
         def release() -> None:
+            # ResourceScope runs this even when an earlier compensation failed.
+            capture = self._paused_capture_cleanup
+            if capture is not None:
+                if capture.owner is not ownership:
+                    raise SmokeConfigurationError("the capture drain holds another worker-cordon Lease")
+                if capture.remaining is not None:
+                    raise RuntimeError(f"worker cordon Lease release withheld: {capture.remaining}")
+            self._assert_lease_owned(ownership, "releasing the worker-cordon Lease", timeout=CLEANUP_REQUEST_SECONDS)
             self._release_lease(ownership)
             if self._cordon_lease_ownership is ownership:
                 self._cordon_lease_ownership = None
+                self._paused_capture_cleanup = None
 
         return release
 
@@ -3207,16 +3218,26 @@ class KindHarness:
 
     def uncordon_kube_node(self, node_name: str) -> None:
         node = _kube_node_name(node_name)
+        ownership = self._cordon_lease_ownership
+        # Placement cleanup is armed before the capture override reads its standing value.
+        if self._paused_capture_cleanup is not None and self._paused_capture_cleanup.owner is not ownership:
+            raise SmokeConfigurationError("the capture drain lost its worker-cordon Lease")
+        if ownership is not None:
+            self._renew_lease(ownership, f"uncordoning {node}")
         _require_ok(
             self.kubectl("uncordon", node, timeout=30), f"uncordon kube node {node}"
         )
-        ownership = self._cordon_lease_ownership
         if ownership is not None:
-            lease = _require_ok(
-                self.kubectl("get", "lease", ownership.name, "-o", "json", timeout=15), f"read Lease {ownership.name}"
+            # Never clear a successor's record if ownership changed during the uncordon.
+            metadata, spec = self._assert_lease_owned(ownership, f"clearing the cordon of {node}", timeout=15)
+            recorded = _cordoned_nodes(metadata)
+            if node not in recorded:
+                return
+            left = [n for n in recorded if n != node]
+            self._replace_lease_spec(
+                ownership.name, metadata, spec, subject=ownership.subject,
+                annotations={CORDONED_NODE_ANNOTATION: ",".join(left) or None}, timeout=15,
             )
-            left = [n for n in _cordoned_nodes(_lease_parts(_lease_document(lease))[0]) if n != node]
-            self._annotate_lease(ownership.name, CORDONED_NODE_ANNOTATION, ",".join(left) or None)
 
     def sandbox_pod_placement(self, sandbox_id: str) -> SandboxPodPlacement | None:
         """Read the sandbox pod's bound kube node and execution generation."""
@@ -8683,6 +8704,132 @@ class KindHarness:
         )
         _require_ok(result, "delete the pod-count quota")
 
+    def paused_capture_retention(
+        self, cancel_and_confirm: Callable[[], None]
+    ) -> PausedCaptureRetention:
+        """Capture the Lease and standing value before arming the run's cleanup."""
+        self._require_isolated_kind("paused capture retention")
+        if self._paused_capture_cleanup is not None:
+            raise SmokeConfigurationError("a capture drain already holds the worker-cordon Lease")
+        ownership = self._cordon_lease_ownership
+        if ownership is None:
+            raise SmokeConfigurationError("paused capture retention needs the worker-cordon Lease")
+        daemonset = f"space-{NODE_SANDBOX_MANAGER}"
+        key = "SPACE_DRAIN_RETAIN_PAUSED_CAPTURE"
+        standing = self._daemonset_env_literal(daemonset, NODE_SANDBOX_MANAGER, key)
+        restore_setting = f"restore {key} to {standing!r} on {daemonset}"
+        cleanup = _PausedCaptureCleanup(ownership, restore_setting)
+        successor: tuple[str, str] | None = None
+        needs_unseal = False
+
+        def apply(value: str | None) -> None:
+            # The setter renews this captured Lease immediately before the write.
+            self._set_daemonset_env(
+                {daemonset: value}, NODE_SANDBOX_MANAGER, key,
+                ownership=ownership, what="worker sandbox-manager",
+            )
+            if any(
+                self._node_service_env(node, NODE_SANDBOX_MANAGER).get(key) != value
+                for node in self.sandbox_pool_nodes()
+            ):
+                raise RuntimeError("worker sandbox-manager did not take the capture setting")
+
+        def enable() -> None:
+            self._paused_capture_cleanup = cleanup
+            apply("true")
+
+        def arm_drain(sandbox_id: str | None) -> None:
+            nonlocal successor, needs_unseal
+            if successor is not None or needs_unseal:
+                raise RuntimeError("the previous capture drain has not cleared")
+            if sandbox_id is None:
+                self._renew_lease(ownership, "starting the recovery drain")
+                needs_unseal = True
+                cleanup.remaining = f"confirm undrain and unseal; then {restore_setting}"
+                return
+            sandbox = _sql_uuid(sandbox_id)
+            pod = f"smoke-inactive-{secrets.token_hex(12)}"
+            self._renew_lease(ownership, "seeding an inactive successor")
+            # Even if the INSERT reply is lost, remove only this run's row.
+            successor = sandbox, pod
+            remove = f"remove synthetic successor {pod} for {sandbox}; then {restore_setting}"
+            cleanup.remaining = remove
+            result = self._psql(
+                f"""INSERT INTO sandbox_k8s_executions
+                    (sandbox_id, generation, pod_name, pod_namespace, state, active,
+                     pod_materialized_at, terminated_at)
+                    SELECT sandbox_id, generation + 1, '{pod}', pod_namespace, 'replaced', false,
+                           now(), now()
+                    FROM sandbox_k8s_executions
+                    WHERE sandbox_id = '{sandbox}' AND active AND pod_uid IS NOT NULL
+                    RETURNING pod_name;""",
+                action="seed an inactive successor to refuse the resident's capture",
+            )
+            if pod not in result.splitlines():
+                raise RuntimeError("no materialized active resident to supersede")
+            needs_unseal = True
+            cleanup.remaining = f"confirm undrain and unseal before attempting to {remove}"
+
+        def clear_fault() -> None:
+            nonlocal needs_unseal, successor
+            try:
+                if needs_unseal:
+                    self._renew_lease(ownership, "cancelling the capture drain")
+                    cancel_and_confirm()
+                    needs_unseal = False
+                    cleanup.remaining = restore_setting
+                if successor is None:
+                    return
+                sandbox, pod = successor
+                # Removing the successor lets the original registration through.
+                remove = f"remove synthetic successor {pod} for {sandbox}"
+                cleanup.remaining = f"{remove}; then {restore_setting}"
+                self._renew_lease(ownership, remove)
+                identity = f"sandbox_id = '{sandbox}' AND pod_name = '{pod}'"
+                removed = self._psql(
+                    f"""DELETE FROM sandbox_k8s_executions
+                        WHERE {identity} AND NOT active AND state = 'replaced' AND pod_uid IS NULL
+                        RETURNING pod_name;""",
+                    action="remove only the synthetic inactive successor",
+                )
+                # A previous DELETE may have committed without its reply.
+                # Absence must include rows that no longer match the delete guard.
+                if pod not in removed.splitlines() and self._psql(
+                    f"SELECT count(*) FROM sandbox_k8s_executions WHERE {identity};",
+                    action="verify the synthetic successor is absent",
+                ).strip() != "0":
+                    raise RuntimeError(f"could not confirm cleanup: {remove}")
+                successor = None
+                cleanup.remaining = restore_setting
+            except Exception as error:
+                raise RuntimeError(
+                    f"{error}; retention left enabled; cleanup outstanding: {cleanup.remaining}"
+                ) from error
+
+        def restore() -> None:
+            clear_fault()
+            try:
+                apply(standing)
+            except Exception as error:
+                raise RuntimeError(f"{error}; cleanup outstanding: {restore_setting}") from error
+            cleanup.remaining = None
+
+        return PausedCaptureRetention(enable, arm_drain, clear_fault, restore)
+
+    def published_suspend_id(self, node_name: str, sandbox_id: str) -> str:
+        path = f"{SANDBOX_CACHE_ROOT}/{_sql_uuid(sandbox_id)}/snapshot/snapshot.json"
+        result = self._node_shell_exec(node_name, f"cat {path}", timeout=30)
+        if result.returncode:
+            raise RuntimeError("could not read the resident's published snapshot")
+        metadata = json.loads(result.stdout)
+        if metadata["sandbox_id"] != sandbox_id:
+            raise RuntimeError("the published snapshot belongs to another resident")
+        record = self._node_shell_exec(node_name, f"cat {SANDBOX_CACHE_ROOT}/{_sql_uuid(sandbox_id)}/snapshot/capture.json", timeout=30)
+        refusal = json.loads(_require_ok(record, "read the resident's capture record"))
+        if refusal["local_artifact_id"] != metadata["local_artifact_id"] or refusal.get("registration_superseded") is not True:
+            raise RuntimeError("the pinned capture lacks a generation-specific refusal")
+        return _sql_uuid(metadata["local_artifact_id"])
+
     def sandbox_executions(self, sandbox_id: str) -> list[ExecutionRow]:
         rows = self._psql(
             SANDBOX_EXECUTIONS_SQL.format(sandbox_id=_sql_uuid(sandbox_id)),
@@ -13424,6 +13571,12 @@ class _LeaseOwnership:
     holder: str
     subject: str
     clear_annotations: tuple[str, ...] = ()
+
+
+@dataclass
+class _PausedCaptureCleanup:
+    owner: _LeaseOwnership
+    remaining: str | None
 
 
 def _cordoned_nodes(metadata: object) -> list[str]:

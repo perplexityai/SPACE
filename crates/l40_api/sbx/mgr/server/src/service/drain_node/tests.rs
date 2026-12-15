@@ -18,6 +18,76 @@ use pplx_space_snapshot_model::ArtifactKind;
 
 mod retry_backoff;
 
+impl SandboxManagerService {
+    pub(in crate::service) fn assert_drain_would_suspend(&self) {
+        let reads = self.read_plan_reads().unwrap();
+        let pass = plan(&reads.rows, &reads.inputs);
+        assert!(
+            matches!(pass.actions.as_slice(), [PlannedAction::Suspend { .. }]),
+            "{pass:?}"
+        );
+        assert!(pass.evacuated.is_empty());
+    }
+
+    pub(in crate::service) async fn assert_exact_ready_pin_progresses(&self) {
+        self.begin_drain(2, EVACUATE).unwrap();
+        let reads = self.read_plan_reads().unwrap();
+        let pass = plan(&reads.rows, &reads.inputs);
+        let [check @ PlannedAction::CheckCapture { .. }] = pass.actions.as_slice() else {
+            panic!("expected only a readiness check, not another upload: {pass:?}");
+        };
+        self.run_drain_action(2, check.clone()).await.unwrap();
+        self.assert_drain_would_suspend();
+        self.cancel_drain(2).unwrap();
+    }
+
+    pub(in crate::service) async fn assert_drain_retains_capture(
+        &self,
+        id: &str,
+        artifact: pplx_space_snapshot_model::LocalArtifactId,
+        generation: u64,
+    ) {
+        self.begin_drain(generation, EVACUATE).unwrap();
+        for _ in 0..2 {
+            let reads = self.read_plan_reads().unwrap();
+            let pass = plan(&reads.rows, &reads.inputs);
+            assert_eq!(waits(&pass), expect(&[(id, "refused")]), "{pass:?}");
+            assert!(pass.evacuated.is_empty());
+            assert_eq!(
+                pass.actions.is_empty(),
+                reads.inputs.active_uploads.contains(&artifact.to_string())
+            );
+            for action in pass.actions {
+                assert_eq!(action.artifact(), Some(artifact.to_string().as_str()));
+                self.run_drain_action(generation, action).await.unwrap_err();
+            }
+            let queued = PlannedAction::Upload {
+                sandbox_id: id.to_owned(),
+                artifact_id: artifact.to_string(),
+                kind: ArtifactKind::Full,
+            };
+            assert_eq!(
+                self.run_drain_action(generation, queued)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::FailedPrecondition
+            );
+            // A suspend already queued before the publication must recheck too.
+            self.drain_suspend(generation, id, SuspendFrom::StartedOrPaused)
+                .await
+                .unwrap_err();
+            let row = self.lookup_sandbox(id).unwrap();
+            assert!(row.state.is_unowned(SandboxState::Paused));
+            assert_eq!(row.current_local_artifact_id, Some(artifact));
+        }
+        self.cancel_drain(generation).unwrap();
+        self.drain_suspend(generation, id, SuspendFrom::StartedOrPaused)
+            .await
+            .unwrap();
+    }
+}
+
 const FULL_ARTIFACT: &str = "01939e3e-9001-7000-8000-000000000001";
 const DISK_ARTIFACT: &str = "01939e3e-9002-7000-8000-000000000001";
 
@@ -30,6 +100,7 @@ fn row(id: &str, lifecycle: impl Into<SandboxStatus>) -> DrainRow {
         pool_member: false,
         pin: None,
         suspend_refusal: None,
+        capture_hold: None,
         snapshot_bytes: 0,
     }
 }

@@ -83,25 +83,50 @@ fn node_local_suspend_registers_under_its_kubernetes_execution() {
 /// the cluster's refusal of that generation comes back as a backup-fence
 /// failure, and that failure rolls back to a wakeable paused VM while retaining
 /// the newly published capture instead of its retired predecessor.
+#[rstest::rstest]
+#[case::superseded(None, false, false)]
+#[case::alternate_is_not_release_authority(None, true, false)]
+#[case::unmarked(Some::<fn() -> tonic::Status>(|| tonic::Status::failed_precondition("retired")), false, false)]
+#[case::missing(Some::<fn() -> tonic::Status>(|| tonic::Status::not_found("retired")), false, false)]
+#[case::transient_then_ready(Some::<fn() -> tonic::Status>(|| tonic::Status::unavailable("retired")), false, true)]
+#[case::other_execution(Some::<fn() -> tonic::Status>(|| pplx_space_node_api_client::cluster::backup_execution_superseded_status(
+    "retired", generation(GENERATION + 1)
+)), false, false)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn node_local_suspend_of_a_superseded_execution_retains_the_published_capture_on_live_rollback()
- {
-    with_cluster_api(RETIRING, async || {
+async fn node_local_suspend_retains_the_published_capture_on_live_rollback(
+    #[case] begin_refusal: Option<fn() -> tonic::Status>,
+    #[case] backed_copy: bool,
+    #[case] artifact_backed: bool,
+) {
+    let cluster = RetiringClusterApi {
+        begin_refusal,
+        report_retired: true,
+        backed_copy,
+        artifact_backed,
+        ..RETIRING
+    };
+    with_cluster_api(cluster, async || {
+        use crate::service::suspend_snapshot_publication as publication;
         use crate::service::tests::service_tests::{insert_test_sandbox, runtime_fields};
-        let conn = crate::db::test_conn();
+        let snapshot_root = tempfile::tempdir().unwrap();
+        let db_path = snapshot_root.path().join("sandbox.db");
+        crate::db::create_test_schema_on_disk(&db_path);
+        let conn = crate::db::Connection::open_at(&db_path).unwrap();
         let sandbox_id = SandboxId::new().to_string();
         insert_test_sandbox(&conn, &sandbox_id, SandboxState::Paused);
         let mut fields = runtime_fields(generation(GENERATION), 7);
         fields.space_api_route_identity.substrate_kind =
             Some(pplx_space_node_model::NodeManagedBy::Kubernetes);
         crate::db::update_runtime_fields(&conn, sandbox_id.parse().unwrap(), fields).unwrap();
-        let service = service_with_runtime_probe(conn, true);
+        let mut service = service_with_runtime_probe(conn, true);
+        service.drain_retain_paused_capture = true;
         let sandbox = service.lookup_sandbox(&sandbox_id).unwrap();
-        let snapshot_root = tempfile::tempdir().unwrap();
         let local_artifact_id = LocalArtifactId::new();
-        let snapshot_dir = snapshot_root.path().join("snapshot");
-        crate::service::suspend_snapshot_publication::write_full_suspend_artifact(
-            &snapshot_dir,
+        let dir = snapshot_root.path().join(&sandbox_id);
+        let snapshot_dir = publication::canonical_suspend_snapshot_dir(&dir);
+        let staging = publication::suspend_snapshot_staging_dir(&dir, local_artifact_id);
+        publication::write_full_suspend_artifact(
+            &staging,
             &sandbox_id,
             local_artifact_id,
             b"node-local-capture",
@@ -111,6 +136,14 @@ async fn node_local_suspend_of_a_superseded_execution_retains_the_published_capt
             crate::db::begin_suspend(&service.db.lock().unwrap(), &sandbox_id, local_artifact_id)
                 .unwrap()
         );
+        publication::publish_recorded_suspend_snapshot_dir(
+            &staging,
+            &snapshot_dir,
+            local_artifact_id,
+            service.retained_capture_generation(&sandbox),
+            &Default::default(),
+        )
+        .unwrap();
         let refused = service
             .prepare_node_local_suspend_cleanup(
                 &sandbox,
@@ -120,7 +153,16 @@ async fn node_local_suspend_of_a_superseded_execution_retains_the_published_capt
                 0,
             )
             .await
-            .expect_err("the cluster refuses a superseded execution's capture");
+            .expect_err("the cluster refuses this registration");
+        let superseded = begin_refusal.is_none().then_some(generation(GENERATION));
+        assert_eq!(
+            super::super::teardown_suspend::teardown_backup_drive_verdict(&refused),
+            superseded.map(RegistrationProbe::Superseded)
+        );
+        assert_eq!(
+            crate::capture_record::superseded_generation(&snapshot_dir, local_artifact_id).unwrap(),
+            superseded
+        );
         assert_eq!(refused.code(), tonic::Code::Internal);
         assert!(
             refused
@@ -128,15 +170,15 @@ async fn node_local_suspend_of_a_superseded_execution_retains_the_published_capt
                 .contains_key(super::super::AUTO_LIFECYCLE_SUSPEND_BACKUP_FENCE_FAILED_METADATA),
             "a refusal must disarm auto-lifecycle: {refused:?}"
         );
-        let payload =
+        let job =
             crate::db::read::local_artifact_upload(&service.db.lock().unwrap(), local_artifact_id)
                 .unwrap()
                 .filter(|upload| upload.subject_id.as_deref() == Some(sandbox_id.as_str()))
-                .expect("the suspend persists the sandbox's upload of its capture")
-                .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
-                .unwrap();
+                .expect("the suspend persists the sandbox's upload of its capture");
+        let payload = job
+            .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
+            .unwrap();
         assert_eq!(payload.execution_generation, Some(generation(GENERATION)));
-        // The running execution took this capture, with no record beside it.
         assert!(payload.execution_generation_names_capture);
 
         let row = service.lookup_sandbox(&sandbox_id).unwrap();
@@ -150,6 +192,79 @@ async fn node_local_suspend_of_a_superseded_execution_retains_the_published_capt
             Some(generation(GENERATION))
         );
         assert_eq!(row.current_local_artifact_id, Some(local_artifact_id));
+        let attempts = begun_attempts();
+        assert!(!attempts.is_empty());
+        service
+            .assert_drain_retains_capture(&sandbox_id, local_artifact_id, 1)
+            .await;
+        // Drop the process-local drain history and let normal job retention
+        // remove even the failed attempt. Only the row and bytes survive.
+        drain(&service).await;
+        drop(service);
+        let db = crate::db::Connection::open_at(&db_path).unwrap();
+        pplx_space_common_jobs::db::fail_job_permanent(db.raw(), &job.job_id, "refused", None)
+            .unwrap();
+        crate::db::test_fixtures::aged::job_completed_in_2000(&db, &job.job_id.to_string());
+        let day = Duration::from_secs(86400);
+        assert_eq!(
+            pplx_space_common_jobs::db::prune_terminal_jobs(db.raw(), day, day).unwrap(),
+            1
+        );
+        let mut service = service_with_runtime_probe(db, true);
+        service.drain_retain_paused_capture = false;
+        service.assert_drain_would_suspend();
+        let artifact = service
+            .local_artifacts
+            .get(local_artifact_id)
+            .unwrap()
+            .unwrap();
+        service.drain_retain_paused_capture = true;
+        if artifact_backed {
+            // A concurrent owner finished the exact attempt after transport
+            // loss. Location is still NotFound on this former host.
+            service.assert_exact_ready_pin_progresses().await;
+        } else {
+            service
+                .assert_drain_retains_capture(&sandbox_id, local_artifact_id, 2)
+                .await;
+            // A new activation may still have the old pin. Neither the
+            // new route nor pruning the old upload may relabel those bytes.
+            let mut next = runtime_fields(generation(GENERATION + 1), 8);
+            next.space_api_route_identity.substrate_kind =
+                Some(pplx_space_node_model::NodeManagedBy::Kubernetes);
+            crate::db::update_runtime_fields(
+                &service.db.lock().unwrap(),
+                sandbox_id.parse().unwrap(),
+                next,
+            )
+            .unwrap();
+            service
+                .assert_drain_retains_capture(&sandbox_id, local_artifact_id, 3)
+                .await;
+            let successor = service.lookup_sandbox(&sandbox_id).unwrap();
+            assert_eq!(
+                successor.space_api_route_identity.execution_generation,
+                Some(generation(GENERATION + 1))
+            );
+            service.drain_retain_paused_capture = false;
+            assert_eq!(
+                service
+                    .capture_execution_generation(&successor, &artifact, None)
+                    .unwrap(),
+                Some(generation(GENERATION))
+            );
+            service.drain_retain_paused_capture = true;
+        }
+        assert_eq!(
+            std::fs::read(snapshot_dir.join("memory")).unwrap(),
+            b"node-local-capture"
+        );
+        assert!(
+            crate::db::read::local_artifact_upload(&service.db.lock().unwrap(), local_artifact_id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(begun_attempts(), attempts);
         service
             .wake_with_start_config(
                 sandbox_id.clone(),
