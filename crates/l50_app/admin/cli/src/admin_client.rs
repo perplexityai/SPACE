@@ -372,9 +372,8 @@ pub(crate) enum CliError {
     /// alongside the concise summary for stderr.
     #[error("{summary}")]
     Preflight { output: String, summary: String },
-    /// `runtime upgrade retire-warm-pools` halted on a gate or failure;
-    /// carries the rendered report for stdout alongside the concise summary
-    /// for stderr.
+    /// `runtime upgrade campaign` or `retire-warm-pools` halted on a gate or failure;
+    /// carries the rendered report for stdout alongside the summary for stderr.
     #[error("{summary}")]
     Upgrade { output: String, summary: String },
     /// Local per-cluster rollback state file validation or I/O failed.

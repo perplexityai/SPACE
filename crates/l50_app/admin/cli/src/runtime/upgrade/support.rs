@@ -66,11 +66,6 @@ impl CampaignRollbackState {
         extend_unique(&mut self.source_environments, sources)
     }
 
-    // Consumed by the stacked `runtime upgrade campaign` command handler.
-    #[allow(
-        dead_code,
-        reason = "consumed by the stacked `runtime upgrade campaign` command handler"
-    )]
     pub(crate) fn record_baseline(&mut self, baseline: PreCampaignBaseline) -> bool {
         let changed = self.baseline.as_ref() != Some(&baseline);
         self.baseline = Some(baseline);
@@ -151,11 +146,6 @@ pub(super) fn to_saved_config(
     Ok(saved)
 }
 
-// Consumed by the stacked `runtime upgrade campaign` command handler.
-#[allow(
-    dead_code,
-    reason = "consumed by the stacked `runtime upgrade campaign` command handler"
-)]
 pub(super) fn discover_sources(
     explicit_from: &[EnvironmentReference],
     to: EnvironmentReference,
@@ -338,11 +328,6 @@ pub(super) fn same_release_population(a: &UpgradePopulation, b: &UpgradePopulati
         && envs(a) == envs(b)
 }
 
-// Consumed by the stacked `runtime upgrade campaign` command handler.
-#[allow(
-    dead_code,
-    reason = "consumed by the stacked `runtime upgrade campaign` command handler"
-)]
 pub(super) fn collect_baseline(
     population: &UpgradePopulation,
     target: EnvironmentReference,
@@ -384,11 +369,6 @@ pub(super) fn collect_baseline(
     }
 }
 
-// Consumed by the stacked `runtime upgrade campaign` command handler.
-#[allow(
-    dead_code,
-    reason = "consumed by the stacked `runtime upgrade campaign` command handler"
-)]
 pub(super) fn discover_twins(
     releases: &[WireTemplateRelease],
     pools: &[WarmPoolConfigResponse],
@@ -579,11 +559,6 @@ impl UpgradeDeadline {
         Ok(Self { at, budget })
     }
 
-    // Consumed by the stacked `runtime upgrade campaign` command handler.
-    #[allow(
-        dead_code,
-        reason = "consumed by the stacked `runtime upgrade campaign` command handler"
-    )]
     pub(super) fn capped(self, max: Duration) -> Self {
         match Instant::now().checked_add(max) {
             Some(at) if at < self.at => Self { at, budget: max },
@@ -641,11 +616,6 @@ impl WireTemplateRelease {
     }
 }
 
-// Consumed by the stacked `runtime upgrade campaign` command handler.
-#[allow(
-    dead_code,
-    reason = "consumed by the stacked `runtime upgrade campaign` command handler"
-)]
 pub(super) type TwinSyncSnapshot = (
     UpgradePopulation,
     Vec<WireTemplateRelease>,
@@ -775,11 +745,6 @@ impl AdminClient {
         decode(&self.send(self.http.get(url)).await?, "template releases")
     }
 
-    // Consumed by the stacked `runtime upgrade campaign` command handler.
-    #[allow(
-        dead_code,
-        reason = "consumed by the stacked `runtime upgrade campaign` command handler"
-    )]
     pub(super) async fn fetch_twin_sync_snapshot(
         &self,
         cluster: &ClusterIdentity,

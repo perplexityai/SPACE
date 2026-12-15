@@ -438,3 +438,39 @@ fn campaign_planning_adoption_and_preview_refusal_invariants() {
     assert_eq!(srcs_exp, vec![e0]);
     assert_eq!(camps_exp[0].id, clean.id);
 }
+
+#[tokio::test]
+async fn campaign_cli_flags_and_validation_rules() {
+    let (max_i64, over_i64) = (i64::MAX as u64, i64::MAX as u64 + 1);
+    let campaign_flag = |flag: &str| format!("campaign --to {E1} {flag}");
+    let retire_allow = format!("retire-warm-pools --to {E1} --allow-twinless-disable");
+    for (cmdline, valid) in [
+        (campaign_flag(""), true),
+        (campaign_flag("--canary-size 0"), true),
+        (campaign_flag("--canary-size 2"), false),
+        (campaign_flag("--wave-size 0"), false),
+        (campaign_flag(&format!("--wave-size {max_i64}")), true),
+        (campaign_flag(&format!("--wave-size {over_i64}")), false),
+        (campaign_flag("--failure-budget 0"), false),
+        (campaign_flag(&format!("--failure-budget {max_i64}")), true),
+        (
+            campaign_flag(&format!("--failure-budget {over_i64}")),
+            false,
+        ),
+        (campaign_flag("--max-zero-scan-polls 0"), false),
+        (retire_allow, true),
+        ("retire-warm-pools".into(), false),
+    ] {
+        assert_eq!(parses(&cmdline), valid, "cmdline: {cmdline}");
+    }
+    let client = AdminClient::new("http://127.0.0.1:9", "synthetic-token").unwrap();
+    for invalid_cmd in [
+        format!("campaign --from {E0} --to {E0}"),
+        format!("campaign --to {E1} --canary-size 0 --pause-at-canary"),
+        format!("campaign --to {E1} --reason {}", "x".repeat(981)),
+        format!("retire-warm-pools --from {E0} --to {E0}"),
+    ] {
+        let result = client.runtime_command(upgrade_cmd(&invalid_cmd)).await;
+        assert!(matches!(result, Err(CliError::Argument(_))));
+    }
+}

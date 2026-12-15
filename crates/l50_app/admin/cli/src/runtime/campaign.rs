@@ -43,11 +43,6 @@ pub(super) struct ItemCounts {
 }
 
 impl ItemCounts {
-    // Consumed by the stacked `runtime upgrade campaign` command handler.
-    #[allow(
-        dead_code,
-        reason = "consumed by the stacked `runtime upgrade campaign` command handler"
-    )]
     pub(super) const fn total(self) -> u64 {
         self.pending + self.in_flight + self.done + self.failed + self.skipped
     }
