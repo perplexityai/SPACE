@@ -262,16 +262,32 @@ pub async fn list_failed_active_executions(
         "SELECT s.id, e.k8s_node_name, e.pod_name, e.activation_attempt_id, e.generation,
                 NULLIF(BTRIM(e.pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') AS pod_uid, e.route_activation_id,
                 COALESCE(
-                    e.state IN ('creating', 'created')
-                        AND (e.activation_attempt_id IS NOT NULL
-                             OR e.activation_attempt_expires_at IS NOT NULL),
+                    (
+                        e.state IN ('creating', 'created')
+                            AND (e.activation_attempt_id IS NOT NULL
+                                 OR e.activation_attempt_expires_at IS NOT NULL)
+                    )
+                    OR (
+                        e.activation_attempt_id IS NOT NULL
+                            AND e.activation_attempt_expires_at IS NOT NULL
+                            AND e.activation_attempt_target_state IS NULL
+                    ),
                     FALSE
                 ) AS first_activation_unfinished,
                 COALESCE(
-                    e.state IN ('creating', 'created')
-                        AND (e.activation_attempt_id IS NOT NULL
-                             OR e.activation_attempt_expires_at IS NOT NULL)
-                        AND e.activation_attempt_expires_at < NOW(),
+                    (
+                        (
+                            e.state IN ('creating', 'created')
+                                AND (e.activation_attempt_id IS NOT NULL
+                                     OR e.activation_attempt_expires_at IS NOT NULL)
+                        )
+                        OR (
+                            e.activation_attempt_id IS NOT NULL
+                                AND e.activation_attempt_expires_at IS NOT NULL
+                                AND e.activation_attempt_target_state IS NULL
+                        )
+                    )
+                    AND e.activation_attempt_expires_at < NOW(),
                     FALSE
                 ) AS first_activation_abandoned
          FROM sandboxes s
@@ -301,16 +317,32 @@ pub async fn first_activation(
 ) -> Result<Option<FirstActivationRecord>, DbError> {
     Ok(sqlx::query_as::<_, FirstActivationRecord>(sql!(
         "SELECT COALESCE(
-                    e.state IN ('creating', 'created')
-                        AND (e.activation_attempt_id IS NOT NULL
-                             OR e.activation_attempt_expires_at IS NOT NULL),
+                    (
+                        e.state IN ('creating', 'created')
+                            AND (e.activation_attempt_id IS NOT NULL
+                                 OR e.activation_attempt_expires_at IS NOT NULL)
+                    )
+                    OR (
+                        e.activation_attempt_id IS NOT NULL
+                            AND e.activation_attempt_expires_at IS NOT NULL
+                            AND e.activation_attempt_target_state IS NULL
+                    ),
                     FALSE
                 ) AS first_activation_unfinished,
                 COALESCE(
-                    e.state IN ('creating', 'created')
-                        AND (e.activation_attempt_id IS NOT NULL
-                             OR e.activation_attempt_expires_at IS NOT NULL)
-                        AND e.activation_attempt_expires_at < NOW(),
+                    (
+                        (
+                            e.state IN ('creating', 'created')
+                                AND (e.activation_attempt_id IS NOT NULL
+                                     OR e.activation_attempt_expires_at IS NOT NULL)
+                        )
+                        OR (
+                            e.activation_attempt_id IS NOT NULL
+                                AND e.activation_attempt_expires_at IS NOT NULL
+                                AND e.activation_attempt_target_state IS NULL
+                        )
+                    )
+                    AND e.activation_attempt_expires_at < NOW(),
                     FALSE
                 ) AS first_activation_abandoned
          FROM sandboxes s

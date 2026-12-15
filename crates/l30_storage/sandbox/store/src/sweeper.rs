@@ -1458,6 +1458,11 @@ pub(crate) const REPAIR_FAILED_ACTIVE_EXECUTION_SQL: &str = sql!(
                 AND (e.activation_attempt_id IS NOT NULL
                      OR e.activation_attempt_expires_at IS NOT NULL)
             )
+            AND NOT (
+                e.activation_attempt_id IS NOT NULL
+                AND e.activation_attempt_expires_at IS NOT NULL
+                AND e.activation_attempt_target_state IS NULL
+            )
      )
    RETURNING s.id"
 );
