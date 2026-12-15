@@ -413,31 +413,31 @@ async fn a_route_is_at_rest_only_when_nothing_is_about_to_place_the_sandbox()
     };
 
     assert_eq!(
-        route_at_rest(&Db::from(pool.clone()), org_id, SandboxId::new()).await,
-        None
+        route_wait(&Db::from(pool.clone()), org_id, SandboxId::new()).await,
+        RouteWait::Coming
     );
     for lifecycle in [Restoring, Started] {
         let sandbox_id = rested(lifecycle, None).await?;
         assert_eq!(
-            route_at_rest(&Db::from(pool.clone()), org_id, sandbox_id).await,
-            None,
+            route_wait(&Db::from(pool.clone()), org_id, sandbox_id).await,
+            RouteWait::Coming,
             "{lifecycle:?}"
         );
     }
     let sandbox_id = rested(Suspended, None).await?;
     assert_eq!(
-        route_at_rest(&Db::from(pool.clone()), org_id, sandbox_id).await,
-        Some(Suspended)
+        route_wait(&Db::from(pool.clone()), org_id, sandbox_id).await,
+        RouteWait::AtRest(Suspended)
     );
 
     for (state, at_rest) in [
-        ("queued", None),
-        ("running", None),
-        ("succeeded", Some(Suspended)),
+        ("queued", RouteWait::Coming),
+        ("running", RouteWait::Coming),
+        ("succeeded", RouteWait::AtRest(Suspended)),
     ] {
         let sandbox_id = rested(Suspended, Some(("wake_sandbox", state))).await?;
         assert_eq!(
-            route_at_rest(&Db::from(pool.clone()), org_id, sandbox_id).await,
+            route_wait(&Db::from(pool.clone()), org_id, sandbox_id).await,
             at_rest,
             "with a {state} wake"
         );
@@ -455,18 +455,215 @@ async fn a_route_is_at_rest_only_when_nothing_is_about_to_place_the_sandbox()
     ] {
         let sandbox_id = rested(lifecycle, Some((kind, "queued"))).await?;
         assert_eq!(
-            route_at_rest(&Db::from(pool.clone()), org_id, sandbox_id).await,
-            None,
+            route_wait(&Db::from(pool.clone()), org_id, sandbox_id).await,
+            RouteWait::Coming,
             "{lifecycle:?} with a queued {kind}"
         );
     }
     // An operation that leaves it at rest gives it no node.
     let sandbox_id = rested(Stopped, Some(("stop_sandbox", "queued"))).await?;
     assert_eq!(
-        route_at_rest(&Db::from(pool.clone()), org_id, sandbox_id).await,
-        Some(Stopped)
+        route_wait(&Db::from(pool.clone()), org_id, sandbox_id).await,
+        RouteWait::AtRest(Stopped)
     );
     Ok(())
+}
+
+/// How a `restoring` sandbox with no node got there, for
+/// [`a_restoring_route_stops_waiting_once_nothing_will_restore_it`].
+#[derive(Clone, Copy, Debug)]
+enum StuckRestore {
+    /// Its restore was just claimed.
+    Fresh,
+    /// Its restore still holds the lease, but it has no source to restore
+    /// from and its placement has not moved for an hour.
+    NoSourceUnderLiveLease,
+    /// It has an execution to restore, but its restore's lease lapsed an
+    /// hour ago and nothing has moved for ten minutes.
+    LeaseLapsedAndSettled,
+    /// It has an execution to restore and its restore holds the lease,
+    /// however long ago the lifecycle and placement moved.
+    LiveLeaseSettled,
+}
+
+impl StuckRestore {
+    const ALL: [Self; 4] = [
+        Self::Fresh,
+        Self::NoSourceUnderLiveLease,
+        Self::LeaseLapsedAndSettled,
+        Self::LiveLeaseSettled,
+    ];
+
+    fn expected(self) -> RouteWait {
+        match self {
+            Self::Fresh | Self::LiveLeaseSettled => RouteWait::Coming,
+            Self::NoSourceUnderLiveLease => {
+                RouteWait::Stalled(SandboxLifecycle::Restoring, RouteStall::Unrestorable)
+            }
+            Self::LeaseLapsedAndSettled => {
+                RouteWait::Stalled(SandboxLifecycle::Restoring, RouteStall::Lifecycle)
+            }
+        }
+    }
+
+    /// Rest a new sandbox on `node_id` as `restoring` with no node, in this
+    /// case's state.
+    async fn rest(
+        self,
+        pool: &sqlx::PgPool,
+        node_id: NodeId,
+        session_id: &str,
+    ) -> pplx_space_test_env::TestResult<SandboxId> {
+        use pplx_space_sandbox_test_fixtures::aged;
+        let sandbox_id = SandboxId::new();
+        crate::tests::insert_data_plane_active_sandbox(pool, sandbox_id, node_id).await?;
+        crate::tests::insert_data_plane_session(pool, session_id, sandbox_id).await?;
+        if matches!(self, Self::LeaseLapsedAndSettled | Self::LiveLeaseSettled) {
+            crate::tests::insert_active_execution(pool, sandbox_id, "10.80.0.49", 1).await?;
+        }
+        rest_sandbox(pool, sandbox_id, SandboxLifecycle::Restoring, None).await?;
+        let ten_minutes = Duration::from_secs(600);
+        match self {
+            Self::Fresh => {}
+            Self::NoSourceUnderLiveLease => {
+                aged::placement_changed_ago(pool, sandbox_id, Duration::from_secs(3600)).await?;
+            }
+            Self::LeaseLapsedAndSettled => {
+                aged::settled_with_lease_lapsed_an_hour_ago(pool, sandbox_id, ten_minutes).await?;
+            }
+            Self::LiveLeaseSettled => {
+                aged::lifecycle_and_placement_changed_ago(pool, sandbox_id, ten_minutes).await?;
+            }
+        }
+        Ok(sandbox_id)
+    }
+}
+
+/// A `restoring` sandbox with no node waits for its restore only while the
+/// restore can still place it: one with no source to restore from, or whose
+/// restore stopped holding its lease long ago with nothing moving since, is
+/// answered as at rest at once, and its restore is not waited on.
+#[tokio::test(flavor = "current_thread")]
+async fn a_restoring_route_stops_waiting_once_nothing_will_restore_it()
+-> pplx_space_test_env::TestResult {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let authority = crate::tests::test_route_ed25519_authority();
+    let node_id = NodeId::new();
+    let org_id = OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
+    crate::tests::insert_data_plane_worker_node(pool, node_id, "10.0.0.49").await?;
+    for case in StuckRestore::ALL {
+        let session_id = format!("term_{}", uuid::Uuid::now_v7());
+        let sandbox_id = case.rest(pool, node_id, &session_id).await?;
+        assert_eq!(
+            route_wait(&Db::from(pool.clone()), org_id, sandbox_id).await,
+            case.expected(),
+            "{case:?}"
+        );
+
+        let owner = PreparingOwner::default();
+        let error = Box::pin(resolve_session_route(
+            Duration::from_secs(5),
+            Some(&owner),
+            &Db::from(pool.clone()),
+            Some(&authority),
+            Some(DataPlaneSessionRefreshAuthority::Granted),
+            ResolveDataPlaneSessionRouteRequest {
+                session_id,
+                protocol_session_id: None,
+                token_sha256: None,
+                required_scope: None,
+                requested_transport: None,
+            },
+        ))
+        .await
+        .expect_err("a restoring sandbox must not be routed to");
+        let prepared = owner.0.load(std::sync::atomic::Ordering::SeqCst);
+        match case.expected() {
+            RouteWait::Coming => {
+                assert_eq!(error.code(), Code::Unavailable, "{case:?}: {error:?}");
+                assert_eq!(
+                    pplx_space_sandbox_grpc::session_route_not_ready(&error),
+                    pplx_space_sandbox_grpc::SessionRouteNotReady {
+                        sandbox_id: Some(sandbox_id),
+                        reason: Some(
+                            pplx_space_sandbox_grpc::SessionRouteNotReadyReason::Restoring
+                        ),
+                    },
+                    "{case:?}: the refusal says why it is not ready"
+                );
+                assert_eq!(prepared, 1, "{case:?}: a live restore is waited on");
+            }
+            RouteWait::Stalled(..) | RouteWait::AtRest(_) => {
+                assert_eq!(
+                    pplx_space_sandbox_grpc::session_route_at_rest(&error),
+                    Some(pplx_space_sandbox_grpc::SessionRouteAtRest {
+                        sandbox_id: Some(sandbox_id),
+                        state: Some(SandboxLifecycle::Restoring),
+                    }),
+                    "{case:?}: {error:?}"
+                );
+                assert_eq!(prepared, 0, "{case:?}: a stalled restore is not waited on");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The stall rule alone, on every sign of life the observation carries: any
+/// one of them keeps the route waiting.
+#[test]
+fn any_sign_of_life_keeps_a_route_waiting() {
+    let stalled = i64::try_from(ROUTE_STALL_AFTER.as_secs()).unwrap();
+    let observation =
+        |restore, attempt, settled, idle| pplx_space_sandbox_store::SandboxActivationObservation {
+            lifecycle: SandboxLifecycle::Suspended.as_str().to_string(),
+            activation_pending: idle.is_some(),
+            auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            restore_owner_active: restore,
+            activation_attempt_active: attempt,
+            settled_secs: settled,
+            activation_idle_secs: idle,
+        };
+    for (restore, attempt, settled, idle, expected) in [
+        (false, false, stalled, None, true),
+        (false, false, stalled, Some(stalled), true),
+        (false, false, stalled - 1, None, false),
+        (false, false, stalled, Some(stalled - 1), false),
+        (true, false, stalled, None, false),
+        (false, true, stalled, Some(stalled), false),
+    ] {
+        assert_eq!(
+            activation_stalled(&observation(restore, attempt, settled, idle)),
+            expected,
+            "restore lease {restore}, attempt {attempt}, settled {settled}s, idle {idle:?}"
+        );
+    }
+}
+
+/// An activation owner that counts the restores it is asked to wait on and
+/// finishes none.
+#[derive(Default)]
+struct PreparingOwner(std::sync::atomic::AtomicUsize);
+
+#[tonic::async_trait]
+impl crate::ingress_activation::IngressActivation for PreparingOwner {
+    async fn prepare(&self, _: SandboxId, _: std::time::Duration) -> Result<(), Status> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(Status::unavailable(
+            "synthetic restore that does not finish",
+        ))
+    }
+    async fn queue_implicit_wake(
+        &self,
+        _: SandboxId,
+        _: ImplicitWakeActivity,
+        _: std::time::Duration,
+    ) -> Result<bool, Status> {
+        Ok(true)
+    }
 }
 
 /// The resolver reads the route row, then the pending activations. A wake
@@ -508,8 +705,8 @@ async fn a_wake_finishing_after_the_route_row_was_read_leaves_the_route_retryabl
     complete_operation(pool, wake.ok_or("the rested sandbox has its wake")?).await?;
 
     assert_eq!(
-        route_at_rest(&Db::from(pool.clone()), row.org_id, row.sandbox_id).await,
-        None
+        route_wait(&Db::from(pool.clone()), row.org_id, row.sandbox_id).await,
+        RouteWait::Coming
     );
     Ok(())
 }

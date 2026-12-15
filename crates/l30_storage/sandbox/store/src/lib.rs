@@ -820,13 +820,29 @@ pub struct SandboxActivationObservation {
     /// The sandbox's stored lifecycle policy, read with the lifecycle.
     #[sqlx(json)]
     pub auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy,
+    /// A restore holds the sandbox's restore lease, unexpired by the
+    /// database clock.
+    pub restore_owner_active: bool,
+    /// The sandbox's active Kubernetes execution carries an activation
+    /// attempt whose lease has not expired by the database clock.
+    pub activation_attempt_active: bool,
+    /// Whole seconds since the lifecycle or the placement last changed,
+    /// whichever is later, by the database clock.
+    pub settled_secs: i64,
+    /// Whole seconds since the most recent sign of life of the pending
+    /// activations (queued, claimed or updated, whichever is latest), by the
+    /// database clock; `None` when none is pending.
+    pub activation_idle_secs: Option<i64>,
 }
 
 /// Observe the org's sandbox's lifecycle, policy and pending activation, the
-/// sandbox also named by its operation `target_id`. One statement, so an
-/// activation that finishes meanwhile is seen with the lifecycle it left
-/// behind, never as an old lifecycle with no activation coming. `None` when
-/// the org has no such sandbox. Observation only: it never claims the work.
+/// sandbox also named by its operation `target_id`, with the signs of life of
+/// whatever would bring it up: its restore lease, its execution's activation
+/// attempt, and how long its lifecycle, placement and pending activations
+/// have stood still. One statement, so an activation that finishes meanwhile
+/// is seen with the lifecycle it left behind, never as an old lifecycle with
+/// no activation coming. `None` when the org has no such sandbox. Observation
+/// only: it never claims the work.
 pub async fn activation_observation(
     executor: impl Executor<'_>,
     org_id: OrgId,
@@ -836,16 +852,30 @@ pub async fn activation_observation(
     Ok(sqlx::query_as::<_, SandboxActivationObservation>(sql!(
         "SELECT s.lifecycle,
                 s.auto_lifecycle_json AS auto_lifecycle,
+                pending.last_alive_at IS NOT NULL AS activation_pending,
+                COALESCE(s.restore_lease_expires_at > NOW(), false) AS restore_owner_active,
                 EXISTS (
                     SELECT 1
-                      FROM public_operations
-                     WHERE org_id = s.org_id
-                       AND target_type = 'sandbox'
-                       AND target_id = $3
-                       AND kind IN ('start_sandbox', 'resume_sandbox', 'restore_sandbox', 'wake_sandbox')
-                       AND state IN ('queued', 'running')
-                ) AS activation_pending
+                      FROM sandbox_k8s_executions e
+                     WHERE e.sandbox_id = s.id
+                       AND e.active
+                       AND e.activation_attempt_expires_at > NOW()
+                ) AS activation_attempt_active,
+                FLOOR(EXTRACT(EPOCH FROM (
+                    NOW() - GREATEST(s.lifecycle_changed_at, s.placement_changed_at)
+                )))::BIGINT AS settled_secs,
+                FLOOR(EXTRACT(EPOCH FROM (NOW() - pending.last_alive_at)))::BIGINT
+                    AS activation_idle_secs
            FROM sandboxes s
+           CROSS JOIN LATERAL (
+               SELECT MAX(GREATEST(requested_at, updated_at, claimed_at)) AS last_alive_at
+                 FROM public_operations
+                WHERE org_id = s.org_id
+                  AND target_type = 'sandbox'
+                  AND target_id = $3
+                  AND kind IN ('start_sandbox', 'resume_sandbox', 'restore_sandbox', 'wake_sandbox')
+                  AND state IN ('queued', 'running')
+           ) pending
           WHERE s.id = $1
             AND s.org_id = $2"
     ))

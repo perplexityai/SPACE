@@ -26,3 +26,37 @@ fn an_at_rest_session_route_round_trips_its_sandbox_and_state() {
     );
     assert_eq!(session_route_at_rest(&unavailable), None);
 }
+
+#[test]
+fn a_not_ready_session_route_round_trips_its_sandbox_and_every_reason() {
+    use SessionRouteNotReadyReason::{
+        ActivationPending, BackendEndpointMissing, Restoring, Unplaced,
+    };
+    let sandbox_id = SandboxId::new();
+    for reason in [
+        Unplaced,
+        ActivationPending,
+        Restoring,
+        BackendEndpointMissing,
+    ] {
+        let marked = mark_session_route_not_ready(
+            Status::failed_precondition("not yet"),
+            sandbox_id,
+            reason,
+        );
+        assert_eq!(
+            session_route_not_ready(&marked),
+            SessionRouteNotReady {
+                sandbox_id: Some(sandbox_id),
+                reason: Some(reason),
+            },
+            "{reason}"
+        );
+        // Not ready is not at rest: the attach keeps waiting.
+        assert_eq!(session_route_at_rest(&marked), None, "{reason}");
+    }
+    assert_eq!(
+        session_route_not_ready(&Status::failed_precondition("not yet")),
+        SessionRouteNotReady::default()
+    );
+}

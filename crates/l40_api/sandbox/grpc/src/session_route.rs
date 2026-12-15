@@ -7,10 +7,104 @@ use tonic::{Code, Status};
 
 const SESSION_ROUTE_AT_REST: &str = "session_route_at_rest";
 const SANDBOX_ID_METADATA: &str = "space-sandbox-id";
+const SESSION_ROUTE_NOT_READY_REASON_METADATA: &str = "space-session-route-not-ready-reason";
+
+/// Why a session route is not ready yet, from the resolver's own checks: a
+/// closed vocabulary, so the reason can travel to the client without the
+/// resolver's message, which can name nodes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionRouteNotReadyReason {
+    /// The sandbox is not assigned to a node.
+    Unplaced,
+    /// A start, resume, restore or wake is queued or running for it.
+    ActivationPending,
+    /// It is restoring.
+    Restoring,
+    /// Its node has no backend endpoint for the session.
+    BackendEndpointMissing,
+}
+
+impl SessionRouteNotReadyReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unplaced => "sandbox_unplaced",
+            Self::ActivationPending => "activation_pending",
+            Self::Restoring => "sandbox_restoring",
+            Self::BackendEndpointMissing => "backend_endpoint_missing",
+        }
+    }
+}
+
+impl std::fmt::Display for SessionRouteNotReadyReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SessionRouteNotReadyReason {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        [
+            Self::Unplaced,
+            Self::ActivationPending,
+            Self::Restoring,
+            Self::BackendEndpointMissing,
+        ]
+        .into_iter()
+        .find(|reason| reason.as_str() == value)
+        .ok_or(())
+    }
+}
+
+/// Record on a session route refusal that is not final which sandbox it is
+/// for and why the route is not ready, so the attach that gives up waiting
+/// can say so.
+pub fn mark_session_route_not_ready(
+    mut status: Status,
+    sandbox_id: SandboxId,
+    reason: SessionRouteNotReadyReason,
+) -> Status {
+    status.metadata_mut().insert(
+        SESSION_ROUTE_NOT_READY_REASON_METADATA,
+        MetadataValue::from_static(reason.as_str()),
+    );
+    if let Ok(sandbox_id) = MetadataValue::try_from(sandbox_id.to_string()) {
+        status
+            .metadata_mut()
+            .insert(SANDBOX_ID_METADATA, sandbox_id);
+    }
+    status
+}
+
+/// What [`mark_session_route_not_ready`] recorded, each part `None` when it
+/// did not survive or the refusal was not marked.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SessionRouteNotReady {
+    pub sandbox_id: Option<SandboxId>,
+    pub reason: Option<SessionRouteNotReadyReason>,
+}
+
+/// The not-ready mark on `status`; both parts `None` when it has none.
+pub fn session_route_not_ready(status: &Status) -> SessionRouteNotReady {
+    let metadata = status.metadata();
+    let reason = metadata
+        .get(SESSION_ROUTE_NOT_READY_REASON_METADATA)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok());
+    SessionRouteNotReady {
+        sandbox_id: reason
+            .and(metadata.get(SANDBOX_ID_METADATA))
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok()),
+        reason,
+    }
+}
 
 /// Mark a FAILED_PRECONDITION for a session route the sandbox has no node
 /// for as one nothing is about to give it: the sandbox is not heading to
-/// running, no wake is queued, and none could be queued for it. The marker
+/// running, no wake is queued, and none could be queued for it; or what was
+/// bringing it up has stalled, or its restore can never succeed. The marker
 /// names the sandbox and its state, so the answer can say how to wake it.
 /// Absence keeps the old meaning, a route that is not ready yet, so a client
 /// may wait and attach again.

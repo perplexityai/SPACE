@@ -41,14 +41,18 @@ pub(super) fn route_resolution_error(status: &tonic::Status) -> RouteResolutionE
         {
             RouteResolutionError::SessionAtRest(at_rest)
         }
-        tonic::Code::FailedPrecondition => RouteResolutionError::SessionNotReady,
+        tonic::Code::FailedPrecondition => RouteResolutionError::SessionNotReady(
+            pplx_space_sandbox_grpc::session_route_not_ready(status),
+        ),
         // ClusterApi routes no session to a sandbox that is restoring, and
         // marks that refusal: the restore is the wake on its way.
         tonic::Code::Unavailable
             if pplx_space_rpc_status_protocol::SandboxServiceRouteNotReady::from_status(status)
                 .is_some() =>
         {
-            RouteResolutionError::SessionNotReady
+            RouteResolutionError::SessionNotReady(pplx_space_sandbox_grpc::session_route_not_ready(
+                status,
+            ))
         }
         _ => RouteResolutionError::ResolutionFailed,
     }
@@ -67,24 +71,60 @@ const SESSION_NOT_READY_POLL: Duration = Duration::from_millis(500);
 /// attach's own answer rather than the proxy's.
 const ATTACH_ROUTE_WAIT: Duration = Duration::from_secs(45);
 
-/// [`resolve_session_route`] for a client attach, which waits up to
-/// [`ATTACH_ROUTE_WAIT`] while the session's sandbox has no route but is
+/// [`resolve_session_route`] for a client attach, which waits up to `wait`
+/// ([`attach_route_wait`]) while the session's sandbox has no route but is
 /// about to: it is placing, waking or restoring, as after the wake
 /// `createCommand` starts for a sandbox at rest.
 pub(super) async fn resolve_attach_route(
     state: &DataPlaneState,
     session_id: DataPlaneSessionId,
     token: &str,
+    wait: Duration,
 ) -> Result<AttachedSession, RouteResolutionError> {
-    retry_not_ready_until(tokio::time::Instant::now() + ATTACH_ROUTE_WAIT, || {
+    retry_not_ready_until(tokio::time::Instant::now() + wait, || {
         resolve_session_route(state, session_id, token)
     })
     .await
 }
 
+/// The least an attach waits for its route, whatever it asks for: long
+/// enough for one route resolve to answer.
+const MIN_ATTACH_ROUTE_WAIT: Duration = Duration::from_secs(1);
+
+/// How long an attach waits for its route: what it asked for with
+/// `Prefer: wait=<seconds>` ([RFC 7240]), between [`MIN_ATTACH_ROUTE_WAIT`]
+/// and [`ATTACH_ROUTE_WAIT`], and [`ATTACH_ROUTE_WAIT`] when it asked for
+/// nothing it could have. A caller
+/// that has a better answer than a long wait, as `createCommand` has in the
+/// command handle, asks for a short one; asking for less never costs another
+/// caller anything.
+///
+/// [RFC 7240]: https://www.rfc-editor.org/rfc/rfc7240#section-4.3
+pub(super) fn attach_route_wait(headers: &HeaderMap) -> Duration {
+    headers
+        .get_all(axum::http::header::HeaderName::from_static("prefer"))
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|preference| {
+            let preference = preference.split(';').next()?.trim();
+            let (name, value) = preference.split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case("wait")
+                .then(|| value.trim().trim_matches('"').parse::<u64>().ok())
+                .flatten()
+        })
+        .next()
+        .map_or(ATTACH_ROUTE_WAIT, |seconds| {
+            Duration::from_secs(seconds).clamp(MIN_ATTACH_ROUTE_WAIT, ATTACH_ROUTE_WAIT)
+        })
+}
+
 /// Resolve until the route is anything but not ready, or until `deadline`.
 /// A resolve still running at the deadline, such as one ClusterApi holds on
-/// a restore, ends there as not ready: the attach answers by its deadline.
+/// a restore, ends there as not ready: the attach answers by its deadline,
+/// with the last reason the resolver gave. An attach that ends not ready or
+/// at rest is logged with the sandbox and the reason the resolver named.
 pub(super) async fn retry_not_ready_until<T, F, Fut>(
     deadline: tokio::time::Instant,
     mut resolve: F,
@@ -93,17 +133,33 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, RouteResolutionError>>,
 {
-    loop {
+    let mut last = pplx_space_sandbox_grpc::SessionRouteNotReady::default();
+    let result = loop {
         match tokio::time::timeout_at(deadline, resolve()).await {
-            Err(_) => return Err(RouteResolutionError::SessionNotReady),
-            Ok(Err(RouteResolutionError::SessionNotReady))
+            Err(_) => break Err(RouteResolutionError::SessionNotReady(last)),
+            Ok(Err(RouteResolutionError::SessionNotReady(not_ready)))
                 if tokio::time::Instant::now() + SESSION_NOT_READY_POLL < deadline =>
             {
+                last = not_ready;
                 tokio::time::sleep(SESSION_NOT_READY_POLL).await;
             }
-            Ok(result) => return result,
+            Ok(result) => break result,
         }
+    };
+    match &result {
+        Err(RouteResolutionError::SessionNotReady(not_ready)) => tracing::info!(
+            sandbox_id = ?not_ready.sandbox_id,
+            reason = not_ready.reason.map(|reason| reason.as_str()),
+            "session route still not ready at the attach deadline"
+        ),
+        Err(RouteResolutionError::SessionAtRest(at_rest)) => tracing::info!(
+            sandbox_id = ?at_rest.sandbox_id,
+            state = at_rest.state.map(|state| state.as_str()),
+            "session route at rest: nothing is bringing its sandbox up"
+        ),
+        _ => {}
     }
+    result
 }
 
 async fn resolve_session_route_with_cache(
@@ -843,7 +899,7 @@ pub(super) fn route_resolution_error_json(error: RouteResolutionError) -> String
     server_frame_json(&DataPlaneServerFrame::Error {
         message: code.as_str().to_string(),
         code,
-        retryable: error == RouteResolutionError::SessionNotReady,
+        retryable: matches!(error, RouteResolutionError::SessionNotReady(_)),
         details: Vec::new(),
     })
 }

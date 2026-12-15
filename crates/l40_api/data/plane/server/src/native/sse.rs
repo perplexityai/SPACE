@@ -75,7 +75,12 @@ pub(crate) async fn session_events(
         () = state.drain_started.cancelled() => {
             return native_draining_response(session_id.kind().as_str());
         }
-        attached = resolve_attach_route(&state, session_id, &token) => attached,
+        attached = resolve_attach_route(
+            &state,
+            session_id,
+            &token,
+            attach_route_wait(&headers),
+        ) => attached,
     };
     let attached = match attached {
         Ok(attached) => attached,
