@@ -256,12 +256,12 @@ pub(crate) async fn resolve_session_route(
     }
 }
 
-/// How long the lifecycle, the placement and every pending activation of a
-/// sandbox with no node may all stand still, with no restore lease and no
-/// activation attempt held, before a session route stops waiting for them.
-/// A wake queued behind its organization's lifecycle limits is claimed in
-/// tens of seconds, and a running operation renews its claim well inside a
-/// minute, so this is several of either.
+/// How long the lifecycle and the placement of a sandbox heading to running
+/// with no node may stand still, with no restore lease or activation attempt
+/// held and no start, resume, restore or wake queued or running for it,
+/// before a session route stops waiting for it. A restore or an activation
+/// that is still working holds its lease or attempt, so this only outlasts
+/// the seconds between one owner letting go and the next taking over.
 pub(super) const ROUTE_STALL_AFTER: Duration = Duration::from_secs(300);
 
 /// How long a `restoring` sandbox's placement must have stood still before
@@ -279,8 +279,8 @@ pub(super) enum RouteWait {
     /// or wake is queued or running for it. A wake for the session may still
     /// be queued.
     AtRest(SandboxLifecycle),
-    /// What was bringing it up has stopped: nothing will on its own, and
-    /// queueing a wake would only join the one that stalled.
+    /// It is heading to running, but nothing will bring it there on its own,
+    /// and queueing a wake would not either.
     Stalled(SandboxLifecycle, RouteStall),
 }
 
@@ -290,13 +290,10 @@ pub(super) enum RouteStall {
     /// It is restoring, and no restore can ever succeed for it: no source
     /// node, no eligible snapshot and no upload in flight.
     Unrestorable,
-    /// It is heading to running, but its lifecycle and placement have stood
-    /// still for [`ROUTE_STALL_AFTER`] with nothing holding its restore lease
-    /// or an activation attempt, and no pending activation has moved.
+    /// Its lifecycle and placement have stood still for
+    /// [`ROUTE_STALL_AFTER`] with nothing holding its restore lease or an
+    /// activation attempt, and no activation is queued or running for it.
     Lifecycle,
-    /// An activation is pending, but it has not moved for
-    /// [`ROUTE_STALL_AFTER`], nor has the sandbox.
-    Activation,
 }
 
 impl RouteStall {
@@ -304,7 +301,6 @@ impl RouteStall {
         match self {
             Self::Unrestorable => "unrestorable",
             Self::Lifecycle => "lifecycle_stalled",
-            Self::Activation => "activation_stalled",
         }
     }
 
@@ -312,19 +308,41 @@ impl RouteStall {
         match self {
             Self::Unrestorable => "no restore source can restore it",
             Self::Lifecycle => "nothing is bringing it up",
-            Self::Activation => "its pending activation has stalled",
         }
     }
 }
 
-/// What is about to give the session's sandbox a node, read with the
-/// sandbox's lifecycle in one statement, so an activation that just finished
-/// is not paired with the state it left. A failed read answers
-/// [`RouteWait::Coming`], which keeps the attach retryable as it always was.
+/// What is about to give the session's sandbox a node. A failed read
+/// answers [`RouteWait::Coming`], which keeps the attach retryable as it
+/// always was.
 ///
-/// A `started` row with no node is left to started recovery, which owns
-/// giving it up.
+/// The lifecycle, the pending activations and every owner are read in one
+/// statement, so an activation that just finished is not paired with the
+/// state it left. That statement runs after the restore-source read, so a
+/// restore that takes the lease between the two is seen holding it rather
+/// than judged by an older "nobody owns it". Being unrestorable does not
+/// depend on the lease, and no restore can make an unrestorable row
+/// restorable again.
+///
+/// Work the lifecycle dispatcher still owns, a start, resume, restore or
+/// wake queued or running, keeps the route waiting however long it has
+/// waited: the dispatcher claims, reclaims or expires it. A `started` row
+/// with no node is left to started recovery, which owns giving it up.
 pub(super) async fn route_wait(db: &Db, org_id: OrgId, sandbox_id: SandboxId) -> RouteWait {
+    let unrestorable = match pplx_space_sandbox_store::sweeper::restoring_unrestorable(
+        db,
+        org_id,
+        sandbox_id,
+        pplx_space_durations::PositiveDuration::new_panic(ROUTE_UNRESTORABLE_AFTER),
+    )
+    .await
+    {
+        Ok(unrestorable) => unrestorable,
+        Err(error) => {
+            tracing::warn!(%sandbox_id, %error, "could not read a session route's restore sources");
+            return RouteWait::Coming;
+        }
+    };
     let target_id = pplx_space_public_api::PublicSandboxId::from(sandbox_id).to_string();
     let observed = match pplx_space_sandbox_store::activation_observation(
         db, org_id, sandbox_id, &target_id,
@@ -341,55 +359,37 @@ pub(super) async fn route_wait(db: &Db, org_id: OrgId, sandbox_id: SandboxId) ->
     let Ok(lifecycle) = observed.lifecycle.parse::<SandboxLifecycle>() else {
         return RouteWait::Coming;
     };
-    let heading = heading_to_running(lifecycle);
-    if !heading && !observed.activation_pending {
-        return RouteWait::AtRest(lifecycle);
+    if !heading_to_running(lifecycle) {
+        return if observed.activation_pending {
+            RouteWait::Coming
+        } else {
+            RouteWait::AtRest(lifecycle)
+        };
     }
     if lifecycle == SandboxLifecycle::Started {
         return RouteWait::Coming;
     }
-    if lifecycle == SandboxLifecycle::Restoring {
-        match pplx_space_sandbox_store::sweeper::restoring_unrestorable(
-            db,
-            org_id,
-            sandbox_id,
-            pplx_space_durations::PositiveDuration::new_panic(ROUTE_UNRESTORABLE_AFTER),
-        )
-        .await
-        {
-            Ok(true) => return RouteWait::Stalled(lifecycle, RouteStall::Unrestorable),
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(%sandbox_id, %error, "could not read a restoring session route's restore sources");
-                return RouteWait::Coming;
-            }
-        }
+    if lifecycle == SandboxLifecycle::Restoring && unrestorable {
+        return RouteWait::Stalled(lifecycle, RouteStall::Unrestorable);
     }
-    if activation_stalled(&observed) {
-        let stall = if heading {
-            RouteStall::Lifecycle
-        } else {
-            RouteStall::Activation
-        };
-        return RouteWait::Stalled(lifecycle, stall);
+    if lifecycle_stalled(&observed) {
+        return RouteWait::Stalled(lifecycle, RouteStall::Lifecycle);
     }
     RouteWait::Coming
 }
 
 /// Nothing that would bring the sandbox up has shown a sign of life for
-/// [`ROUTE_STALL_AFTER`]: no restore lease or activation attempt is held,
-/// and neither its lifecycle, its placement nor any pending activation has
-/// moved.
-pub(super) fn activation_stalled(
+/// [`ROUTE_STALL_AFTER`]: no restore lease or activation attempt is held, no
+/// activation is queued or running, and neither its lifecycle nor its
+/// placement has moved.
+pub(super) fn lifecycle_stalled(
     observed: &pplx_space_sandbox_store::SandboxActivationObservation,
 ) -> bool {
     let after = i64::try_from(ROUTE_STALL_AFTER.as_secs()).unwrap_or(i64::MAX);
     !observed.restore_owner_active
         && !observed.activation_attempt_active
+        && !observed.activation_pending
         && observed.settled_secs >= after
-        && observed
-            .activation_idle_secs
-            .is_none_or(|idle| idle >= after)
 }
 
 /// Running, or on its way there with nothing more to ask for.

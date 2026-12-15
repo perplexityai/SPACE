@@ -460,6 +460,39 @@ async fn a_route_is_at_rest_only_when_nothing_is_about_to_place_the_sandbox()
             "{lifecycle:?} with a queued {kind}"
         );
     }
+    // Work the dispatcher still owns keeps the route waiting however long
+    // it and the sandbox have stood still: a wake queued behind its
+    // organization's lifecycle limits is claimed or expired by the
+    // dispatcher, and a running one whose claim stopped renewing is
+    // reclaimed by it.
+    for state in ["queued", "running"] {
+        let sandbox_id = SandboxId::new();
+        crate::tests::insert_data_plane_active_sandbox(pool, sandbox_id, node_id).await?;
+        let wake = rest_sandbox(pool, sandbox_id, Suspended, Some(("wake_sandbox", state)))
+            .await?
+            .ok_or("the rested sandbox has its wake")?;
+        pplx_space_sandbox_test_fixtures::aged::lifecycle_and_placement_changed_ago(
+            pool,
+            sandbox_id,
+            Duration::from_secs(3600),
+        )
+        .await?;
+        sqlx::query(pplx_space_sql_locator::sql!(
+            "UPDATE public_operations
+                SET requested_at = NOW() - INTERVAL '1 hour',
+                    updated_at = NOW() - INTERVAL '1 hour',
+                    claimed_at = CASE WHEN claimed_at IS NOT NULL THEN NOW() - INTERVAL '1 hour' END
+              WHERE operation_id = $1"
+        ))
+        .bind(wake.as_uuid())
+        .execute(pool)
+        .await?;
+        assert_eq!(
+            route_wait(&Db::from(pool.clone()), org_id, sandbox_id).await,
+            RouteWait::Coming,
+            "with a {state} wake untouched for an hour"
+        );
+    }
     // An operation that leaves it at rest gives it no node.
     let sandbox_id = rested(Stopped, Some(("stop_sandbox", "queued"))).await?;
     assert_eq!(
@@ -612,34 +645,98 @@ async fn a_restoring_route_stops_waiting_once_nothing_will_restore_it()
     Ok(())
 }
 
+/// A restore that takes the lease while the route is being judged is waited
+/// on: ownership is read after the restore sources, so a lease taken between
+/// the two reads is seen rather than judged by the stale "nobody owns it".
+/// The test holds the table only the source read touches, takes the lease
+/// while the judgement waits on it, then lets it go.
+#[tokio::test(flavor = "current_thread")]
+async fn a_restore_that_takes_its_lease_mid_judgement_keeps_the_route_waiting()
+-> pplx_space_test_env::TestResult {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(3).await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node_id = NodeId::new();
+    let org_id = OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
+    crate::tests::insert_data_plane_worker_node(pool, node_id, "10.0.0.50").await?;
+    let session_id = format!("term_{}", uuid::Uuid::now_v7());
+    let sandbox_id = StuckRestore::LeaseLapsedAndSettled
+        .rest(pool, node_id, &session_id)
+        .await?;
+
+    // One connection holds the table, one judges, one watches the judgement
+    // wait.
+    let mut source_reads = pool.begin().await?;
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "LOCK TABLE snapshot_storage_locations IN ACCESS EXCLUSIVE MODE"
+    ))
+    .execute(&mut *source_reads)
+    .await?;
+    let judged = Db::from(pool.clone());
+    let (wait, redriven) = tokio::join!(route_wait(&judged, org_id, sandbox_id), async move {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(pplx_space_sql_locator::sql!(
+                    "SELECT EXISTS (
+                         SELECT 1
+                           FROM pg_locks
+                          WHERE relation = 'snapshot_storage_locations'::regclass
+                            AND NOT granted
+                     )"
+                ))
+                .fetch_one(pool)
+                .await?;
+                if blocked {
+                    return pplx_space_test_env::TestResult::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| "the route never read the restore sources")??;
+        sqlx::query(pplx_space_sql_locator::sql!(
+            "UPDATE sandboxes
+                SET restore_lease_expires_at = NOW() + INTERVAL '1 hour'
+              WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .execute(&mut *source_reads)
+        .await?;
+        source_reads.commit().await?;
+        pplx_space_test_env::TestResult::Ok(())
+    });
+    redriven?;
+    assert_eq!(wait, RouteWait::Coming);
+    Ok(())
+}
+
 /// The stall rule alone, on every sign of life the observation carries: any
 /// one of them keeps the route waiting.
 #[test]
 fn any_sign_of_life_keeps_a_route_waiting() {
     let stalled = i64::try_from(ROUTE_STALL_AFTER.as_secs()).unwrap();
-    let observation = |restore: bool, attempt: bool, settled: i64, idle: Option<i64>| {
+    let observation = |restore: bool, attempt: bool, pending: bool, settled: i64| {
         pplx_space_sandbox_store::SandboxActivationObservation {
-            lifecycle: SandboxLifecycle::Suspended.as_str().to_string(),
-            activation_pending: idle.is_some(),
+            lifecycle: SandboxLifecycle::Starting.as_str().to_string(),
+            activation_pending: pending,
             auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
             restore_owner_active: restore,
             activation_attempt_active: attempt,
             settled_secs: settled,
-            activation_idle_secs: idle,
         }
     };
-    for (restore, attempt, settled, idle, expected) in [
-        (false, false, stalled, None, true),
-        (false, false, stalled, Some(stalled), true),
-        (false, false, stalled - 1, None, false),
-        (false, false, stalled, Some(stalled - 1), false),
-        (true, false, stalled, None, false),
-        (false, true, stalled, Some(stalled), false),
+    for (restore, attempt, pending, settled, expected) in [
+        (false, false, false, stalled, true),
+        (false, false, false, stalled - 1, false),
+        (true, false, false, stalled, false),
+        (false, true, false, stalled, false),
+        (false, false, true, stalled, false),
     ] {
         assert_eq!(
-            activation_stalled(&observation(restore, attempt, settled, idle)),
+            lifecycle_stalled(&observation(restore, attempt, pending, settled)),
             expected,
-            "restore lease {restore}, attempt {attempt}, settled {settled}s, idle {idle:?}"
+            "restore lease {restore}, attempt {attempt}, pending {pending}, settled {settled}s"
         );
     }
 }
