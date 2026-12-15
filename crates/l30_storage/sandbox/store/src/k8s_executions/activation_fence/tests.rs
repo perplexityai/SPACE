@@ -666,3 +666,259 @@ async fn locking_the_attempt_owner_holds_the_active_generation_until_the_transac
     step![sqlx::query(sql!("UPDATE sandbox_k8s_executions SET activation_attempt_expires_at = NOW() + INTERVAL '15 milliseconds' WHERE sandbox_id = $1 AND generation = 1")).bind(expired).execute(&mut *tx).await?; let (wait_q, dl) = (sql!("SELECT NOW() < activation_attempt_expires_at, clock_timestamp() >= activation_attempt_expires_at FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 1"), std::time::Instant::now() + std::time::Duration::from_secs(2)); let live = loop { let (l, past): (bool, bool) = sqlx::query_as(wait_q).bind(expired).fetch_one(&mut *tx).await?; assert!(past || std::time::Instant::now() < dl); if past { break l; } tokio::time::sleep(std::time::Duration::from_millis(2)).await; }; let locked = lock_attempt_owner(&mut *tx, expired, 1).await?; tx.rollback().await?; assert!(live && locked.map(|o| o.lease_remaining_secs) == Some(0.0));];
     Ok(())
 }
+
+#[tokio::test]
+async fn disarmed_attempt_fences_claims_and_metadata_writers_before_and_after_expiry() -> TestResult
+{
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+
+    let owner = SandboxActivationAttemptId::new();
+    let contender = SandboxActivationAttemptId::new();
+    let sandbox = insert_sandbox(pool, "creating").await?;
+    insert_execution(
+        pool,
+        sandbox,
+        1,
+        true,
+        &Fence {
+            state: "running".into(),
+            pod_uid: Some("pod-uid-disarm".into()),
+            activation_attempt_id: Some(owner.as_uuid()),
+            activation_attempt_target_state: Some("started".into()),
+            route_activation_id: Some(owner.as_uuid()),
+            lease_live: Some(true),
+        },
+    )
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET pod_ip = '10.0.0.7'::INET WHERE sandbox_id = $1 AND generation = 1"
+    ))
+    .bind(sandbox)
+    .execute(pool)
+    .await?;
+    let ts_before = exec_ts!(pool, sandbox).await?;
+
+    // Disarming clears target_state + pod_ip, demotes running -> created, and preserves attempt_id + expiry + updated_at.
+    assert_eq!(
+        disarm_attempt_completion(pool, sandbox, 1, contender).await?,
+        0
+    );
+    assert_eq!(disarm_attempt_completion(pool, sandbox, 1, owner).await?, 1);
+    assert_eq!(exec_ts!(pool, sandbox).await?, ts_before);
+    let (state, pod_ip, target): (String, Option<String>, Option<String>) = sqlx::query_as(sql!(
+        "SELECT state, host(pod_ip), activation_attempt_target_state
+           FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 1"
+    ))
+    .bind(sandbox)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!((state.as_str(), pod_ip, target), ("created", None, None));
+
+    // (a) Live lease: both unmodified base predicate (attempt_id.is_some() && lease_remaining_secs > 0.0)
+    // and new writers observe a live lease on the disarmed row.
+    {
+        let mut tx = pool.begin().await?;
+        let locked = lock_attempt_owner(&mut *tx, sandbox, 1)
+            .await?
+            .expect("disarmed active row");
+        assert_eq!(locked.activation_attempt_id, Some(owner.as_uuid()));
+        assert_eq!(locked.activation_attempt_target_state, None);
+        assert!(locked.lease_remaining_secs > 0.0);
+        tx.rollback().await?;
+    }
+
+    // (c) Materialization and pod_placement writers must not re-promote a disarmed row.
+    let pod_name: String = sqlx::query_scalar(sql!(
+        "SELECT pod_name FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 1"
+    ))
+    .bind(sandbox)
+    .fetch_one(pool)
+    .await?;
+    assert!(
+        !crate::k8s_executions::materialize::record_pod_metadata(
+            pool,
+            sandbox,
+            1,
+            Some("pod-uid-disarm"),
+            Some("10.0.0.8"),
+        )
+        .await?
+    );
+    assert!(
+        !crate::k8s_executions::materialize::record_pod_metadata_if_pod_uid(
+            pool,
+            sandbox,
+            1,
+            Some("pod-uid-disarm"),
+            None,
+            None,
+            Some("pod-uid-disarm"),
+            Some("10.0.0.8"),
+        )
+        .await?
+    );
+    assert!(
+        !crate::k8s_executions::pod_placement::refresh_selected_route_pod_ip(
+            pool,
+            sandbox,
+            1,
+            &pod_name,
+            owner,
+            "pod-uid-disarm",
+            "10.0.0.8",
+        )
+        .await?
+    );
+    assert!(
+        !crate::k8s_executions::pod_placement::record_confirmed_pod_ip(
+            pool,
+            sandbox,
+            1,
+            "pod-uid-disarm",
+            "10.0.0.8",
+        )
+        .await?
+    );
+    let (state_after, ip_after): (String, Option<String>) = sqlx::query_as(sql!(
+        "SELECT state, host(pod_ip) FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 1"
+    ))
+    .bind(sandbox)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!((state_after.as_str(), ip_after), ("created", None));
+
+    // (b) Post-expiry: disarmed rows stay unclaimable across all three claim verbs, while a normal
+    // expired attempt (target_state IS NOT NULL) remains claimable.
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+          WHERE sandbox_id = $1 AND generation = 1"
+    ))
+    .bind(sandbox)
+    .execute(pool)
+    .await?;
+    {
+        let mut tx = pool.begin().await?;
+        let locked = lock_attempt_owner(&mut *tx, sandbox, 1)
+            .await?
+            .expect("expired disarmed row");
+        assert_eq!(locked.lease_remaining_secs, 0.0);
+        assert_eq!(locked.activation_attempt_target_state, None);
+        assert_eq!(
+            claim_attempt_with_published_route(
+                &mut *tx,
+                sandbox,
+                1,
+                contender,
+                "started",
+                LEASE_TTL_SECS
+            )
+            .await?,
+            None
+        );
+        tx.rollback().await?;
+    }
+
+    let legacy_disarmed = insert_sandbox(pool, "creating").await?;
+    insert_execution(
+        pool,
+        legacy_disarmed,
+        1,
+        true,
+        &Fence {
+            state: "created".into(),
+            pod_uid: Some("pod-uid-legacy".into()),
+            activation_attempt_id: Some(owner.as_uuid()),
+            activation_attempt_target_state: None,
+            route_activation_id: None,
+            lease_live: Some(false),
+        },
+    )
+    .await?;
+    {
+        let mut tx = pool.begin().await?;
+        assert_eq!(
+            claim_attempt_adopting_legacy_route(
+                &mut *tx,
+                legacy_disarmed,
+                1,
+                contender,
+                "started",
+                LEASE_TTL_SECS
+            )
+            .await?,
+            None
+        );
+        tx.rollback().await?;
+    }
+
+    let init_disarmed = insert_sandbox(pool, "creating").await?;
+    insert_execution(
+        pool,
+        init_disarmed,
+        1,
+        true,
+        &Fence {
+            state: "creating".into(),
+            pod_uid: None,
+            activation_attempt_id: Some(owner.as_uuid()),
+            activation_attempt_target_state: None,
+            route_activation_id: None,
+            lease_live: Some(false),
+        },
+    )
+    .await?;
+    {
+        let mut tx = pool.begin().await?;
+        assert_eq!(
+            claim_attempt_initializing_route(
+                &mut *tx,
+                init_disarmed,
+                1,
+                contender,
+                "started",
+                LEASE_TTL_SECS
+            )
+            .await?,
+            None
+        );
+        tx.rollback().await?;
+    }
+
+    // Normal expired attempt (target_state IS NOT NULL) is still claimable.
+    let normal_expired = insert_sandbox(pool, "starting").await?;
+    insert_execution(
+        pool,
+        normal_expired,
+        1,
+        true,
+        &Fence {
+            state: "created".into(),
+            pod_uid: Some("pod-uid-normal".into()),
+            activation_attempt_id: Some(owner.as_uuid()),
+            activation_attempt_target_state: Some("started".into()),
+            route_activation_id: Some(owner.as_uuid()),
+            lease_live: Some(false),
+        },
+    )
+    .await?;
+    {
+        let mut tx = pool.begin().await?;
+        let claimed = claim_attempt_with_published_route(
+            &mut *tx,
+            normal_expired,
+            1,
+            contender,
+            "started",
+            LEASE_TTL_SECS,
+        )
+        .await?;
+        assert_eq!(claimed.map(|(id, _)| id), Some(contender.as_uuid()));
+        tx.rollback().await?;
+    }
+
+    Ok(())
+}
