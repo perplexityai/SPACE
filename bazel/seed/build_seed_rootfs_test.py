@@ -171,6 +171,13 @@ version = "0.8.2"
             self.assertIn("sif /dev/vsock mode 020666", joined)
 
     def test_mke2fs_determinism_settings(self) -> None:
+        default_env = build_seed_rootfs.mke2fs_env({"PATH": "/usr/bin"})
+        self.assertEqual(default_env["E2FSPROGS_FAKE_TIME"], build_seed_rootfs._FIXED_EXT4_TIME)
+        self.assertEqual(default_env["SOURCE_DATE_EPOCH"], str(build_seed_rootfs._FIXED_EXT4_TIME))
+        self.assertEqual(default_env["TZ"], "UTC")
+        self.assertNotIn("MKE2FS_CONFIG", default_env)
+        self.assertNotIn("E2FSCK_CONFIG", default_env)
+
         env = build_seed_rootfs.mke2fs_env(
             {"PATH": "/usr/bin"},
             mke2fs_config=Path("/tmp/mke2fs.conf"),
