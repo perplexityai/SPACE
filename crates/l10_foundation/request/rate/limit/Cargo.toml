@@ -10,8 +10,5 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[dependencies]
-blake3 = { workspace = true }
-
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

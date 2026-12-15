@@ -3,7 +3,7 @@
 //! [`ActivationBucket`] is the cluster-wide sandbox activation token bucket,
 //! under one fixed key. [`RequestRateBucket`] is the Redis
 //! [`TokenBucket`](pplx_space_request_rate_limit::TokenBucket) behind the
-//! request-rate limiter; its keys are the limiter's.
+//! request-rate limiter; its keys are the caller's.
 //! [`ConcurrencySlots`] holds each client's in-flight
 //! slots, under a key per client bucket that [`slot_key`] names.
 //! [`LivePendingSet`] holds the sandboxes each client is starting, which the

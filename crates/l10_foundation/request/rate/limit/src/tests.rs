@@ -1,8 +1,9 @@
-use std::sync::Mutex;
+use std::{collections::HashMap, sync::Mutex};
 
 use super::*;
 
-/// Buckets that hold `tokens` each and never refill, or always fail.
+/// Buckets that hold `tokens` each and never refill, or always fail. A
+/// refusal waits one second per missing token at the quota's rate.
 #[derive(Default)]
 struct FakeBucket {
     tokens: u32,
@@ -18,17 +19,20 @@ impl FakeBucket {
         }
     }
 
-    fn keys(&self) -> Vec<String> {
-        let mut keys: Vec<_> = self.taken.lock().unwrap().keys().cloned().collect();
-        keys.sort();
-        keys
+    fn taken(&self, key: &str) -> u32 {
+        self.taken
+            .lock()
+            .unwrap()
+            .get(key)
+            .copied()
+            .unwrap_or_default()
     }
 }
 
 impl TokenBucket for FakeBucket {
     type Error = &'static str;
 
-    async fn take(&self, key: &str, _rps: f64, _burst: f64) -> Result<Taken, Self::Error> {
+    async fn take(&self, key: &str, quota: Quota, cost: f64) -> Result<Taken, Self::Error> {
         if self.fail {
             return Err("down");
         }
@@ -38,149 +42,80 @@ impl TokenBucket for FakeBucket {
             *count += 1;
             Ok(Taken::Admitted)
         } else {
-            Ok(Taken::Refused { remaining: 0.0 })
+            Ok(Taken::Refused {
+                wait: Duration::from_secs_f64(cost / quota.rate),
+            })
         }
     }
 }
 
-const ROUTE: &str = "POST /v2/sandboxes/{sandboxID}/connect";
-
-fn limits(limit: RouteLimit) -> RateLimits {
-    RateLimits {
-        default: RouteLimit::per_caller(1.0),
-        routes: HashMap::from([(ROUTE.to_string(), limit)]),
-    }
-}
-
-fn limiter(mode: RateLimitMode, bucket: FakeBucket) -> RequestRateLimiter<FakeBucket> {
-    RequestRateLimiter::new(mode, "test", bucket)
-}
+const QUOTA: Quota = Quota {
+    rate: 0.5,
+    burst: 1.0,
+};
 
 #[tokio::test]
-async fn a_caller_limit_is_per_route_and_per_caller() {
-    let limiter = limiter(RateLimitMode::Enforce, FakeBucket::holding(1));
-    let limits = limits(RouteLimit::per_caller(0.5));
+async fn every_key_is_charged_in_order() {
+    let bucket = FakeBucket::holding(1);
     assert_eq!(
-        limiter.check(&limits, ROUTE, Some("key-1")).await,
-        Decision::Admitted
+        charge(&bucket, &[("a", QUOTA), ("b", QUOTA)]).await,
+        Ok(Taken::Admitted)
     );
-    // One token short at 0.5 rps is two seconds.
+    assert_eq!((bucket.taken("a"), bucket.taken("b")), (1, 1));
+    // One token short at 0.5 per second is two seconds.
     assert_eq!(
-        limiter.check(&limits, ROUTE, Some("key-1")).await,
-        Decision::Refused {
-            retry_after: Duration::from_secs(2)
-        }
+        charge(&bucket, &[("a", QUOTA)]).await,
+        Ok(Taken::Refused {
+            wait: Duration::from_secs(2)
+        })
     );
-    assert_eq!(
-        limiter.check(&limits, ROUTE, Some("key-2")).await,
-        Decision::Admitted
-    );
-    assert_eq!(
-        limiter.check(&limits, "GET /other", Some("key-1")).await,
-        Decision::Admitted
-    );
-    // No credential, no caller bucket.
-    for _ in 0..3 {
-        assert_eq!(
-            limiter.check(&limits, ROUTE, None).await,
-            Decision::Admitted
-        );
-    }
 }
 
+/// A refusal stops the charge, so a key after it keeps its token for
+/// another charge.
 #[tokio::test]
-async fn a_cluster_limit_caps_the_total_across_callers() {
-    let limiter = limiter(RateLimitMode::Enforce, FakeBucket::holding(1));
-    let limits = limits(RouteLimit {
-        caller: None,
-        cluster: Some(1.0),
-    });
-    assert_eq!(
-        limiter.check(&limits, ROUTE, Some("key-1")).await,
-        Decision::Admitted
-    );
-    for credential in [Some("key-2"), None] {
-        assert!(matches!(
-            limiter.check(&limits, ROUTE, credential).await,
-            Decision::Refused { .. }
-        ));
-    }
-}
-
-#[tokio::test]
-async fn a_caller_refusal_does_not_charge_the_cluster() {
-    let limiter = limiter(RateLimitMode::Enforce, FakeBucket::holding(1));
-    // Spend key-1's caller token only, leaving the cluster token.
-    assert_eq!(
-        limiter
-            .check(&limits(RouteLimit::per_caller(1.0)), ROUTE, Some("key-1"))
-            .await,
-        Decision::Admitted
-    );
-    let limits = limits(RouteLimit {
-        caller: Some(1.0),
-        cluster: Some(1.0),
-    });
+async fn a_refusal_leaves_later_keys_alone() {
+    let bucket = FakeBucket::holding(1);
+    assert_eq!(charge(&bucket, &[("a", QUOTA)]).await, Ok(Taken::Admitted));
     assert!(matches!(
-        limiter.check(&limits, ROUTE, Some("key-1")).await,
-        Decision::Refused { .. }
+        charge(&bucket, &[("a", QUOTA), ("shared", QUOTA)]).await,
+        Ok(Taken::Refused { .. })
     ));
-    // The cluster token is still there for another caller.
     assert_eq!(
-        limiter.check(&limits, ROUTE, Some("key-2")).await,
-        Decision::Admitted
+        charge(&bucket, &[("b", QUOTA), ("shared", QUOTA)]).await,
+        Ok(Taken::Admitted)
     );
 }
 
+/// Keys before a refusal keep the tokens they gave.
 #[tokio::test]
-async fn observe_charges_but_admits_and_off_charges_nothing() {
-    let observe = limiter(RateLimitMode::Observe, FakeBucket::holding(0));
+async fn earlier_keys_keep_their_tokens() {
+    let bucket = FakeBucket::holding(1);
     assert_eq!(
-        observe
-            .check(&RateLimits::default(), ROUTE, Some("key-1"))
-            .await,
-        Decision::WouldRefuse
+        charge(&bucket, &[("shared", QUOTA)]).await,
+        Ok(Taken::Admitted)
     );
-    let off = limiter(RateLimitMode::Off, FakeBucket::holding(0));
-    assert_eq!(
-        off.check(&RateLimits::default(), ROUTE, Some("key-1"))
-            .await,
-        Decision::Off
-    );
-    assert!(off.bucket.keys().is_empty());
+    assert!(matches!(
+        charge(&bucket, &[("a", QUOTA), ("shared", QUOTA)]).await,
+        Ok(Taken::Refused { .. })
+    ));
+    assert_eq!(bucket.taken("a"), 1);
 }
 
 #[tokio::test]
-async fn a_bucket_error_admits() {
-    let limiter = limiter(
-        RateLimitMode::Enforce,
-        FakeBucket {
-            fail: true,
-            ..FakeBucket::default()
-        },
-    );
-    assert_eq!(
-        limiter
-            .check(&RateLimits::default(), ROUTE, Some("key-1"))
-            .await,
-        Decision::BucketError("down".to_string())
-    );
+async fn a_bucket_error_is_the_callers() {
+    let bucket = FakeBucket {
+        fail: true,
+        ..FakeBucket::default()
+    };
+    assert_eq!(charge(&bucket, &[("a", QUOTA)]).await, Err("down"));
 }
 
 #[tokio::test]
-async fn keys_carry_the_prefix_a_hashed_caller_and_no_hash_tag() {
-    let limiter = limiter(RateLimitMode::Enforce, FakeBucket::holding(1));
-    let limits = limits(RouteLimit {
-        caller: Some(1.0),
-        cluster: Some(1.0),
-    });
-    limiter.check(&limits, ROUTE, Some("key-1")).await;
-    let caller = blake3::hash(b"key-1").to_hex();
-    assert_eq!(
-        limiter.bucket.keys(),
-        [
-            format!("test:caller:{caller}:POST /v2/sandboxes/<sandboxID>/connect"),
-            "test:cluster:POST /v2/sandboxes/<sandboxID>/connect".to_string(),
-        ]
-    );
+async fn no_charges_admit() {
+    let bucket = FakeBucket {
+        fail: true,
+        ..FakeBucket::default()
+    };
+    assert_eq!(charge(&bucket, &[]).await, Ok(Taken::Admitted));
 }

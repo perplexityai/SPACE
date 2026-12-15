@@ -12,7 +12,6 @@ space_rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = ["//visibility:public"],
-    deps = ["@crates//:blake3-1.8.7"],
 )
 
 space_rust_test(
@@ -25,8 +24,5 @@ space_rust_test(
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = ["//visibility:public"],
-    deps = [
-        "@crates//:blake3-1.8.7",
-        "@crates//:tokio-1.53.3",
-    ],
+    deps = ["@crates//:tokio-1.53.3"],
 )
