@@ -72,6 +72,20 @@ pub(super) async fn run_err(client: &AdminClient, args: &[&str]) -> CliError {
     client.runtime_command(upgrade(args)).await.unwrap_err()
 }
 
+pub(super) fn ws(cmd: &str) -> Vec<&str> {
+    cmd.split_whitespace().collect()
+}
+
+pub(super) async fn run_arg_err(c: &AdminClient, args: &[&str]) {
+    assert!(matches!(run_err(c, args).await, CliError::Argument(_)));
+}
+
+pub(super) fn save_state(path: &std::path::Path, state: &UpgradeState) {
+    let store = UpgradeStateStore::new(Some(path), cluster_a(), false).unwrap();
+    let lock = store.lock_for_capture().unwrap();
+    store.save(state, lock.as_ref()).unwrap();
+}
+
 #[tokio::test]
 async fn upgrade_cli_argument_and_path_validation() {
     for (args, expected) in [
