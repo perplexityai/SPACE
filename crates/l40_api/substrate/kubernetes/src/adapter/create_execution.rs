@@ -914,6 +914,9 @@ impl KubernetesSubstrate {
                     PodDeleteOutcome::Unconfirmed
                 };
                 if matches!(pod_delete_outcome, PodDeleteOutcome::Unconfirmed) {
+                    if matches!(pre_delete_plan, PreDeletePlan::RetireAfterDelete(_)) {
+                        return Err(demote_unconfirmed_failed_create_error(err));
+                    }
                     return bail(cancel_guard, err);
                 }
                 let preserve_retryable_err =

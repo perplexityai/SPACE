@@ -770,7 +770,9 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
             "the create's own wait ends it: {elapsed:?}"
         );
     }
-    if matches!(expected, ExpectedEnd::ContendedCleanup(_)) {
+    if matches!(expected, ExpectedEnd::ContendedCleanup(_))
+        || matches!(cleanup_delete, CleanupDelete::Rejected)
+    {
         substrate.task_tracker.close();
         tokio::time::timeout(Duration::from_secs(10), substrate.task_tracker.wait())
             .await
@@ -821,9 +823,16 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                 error.matches(&outcome),
                 "expected {error:?}, got {outcome:?}"
             );
-            let [delete] = deletes.as_slice() else {
-                panic!("expected one pod delete, got {deletes:?}");
-            };
+            let rejected = matches!(cleanup_delete, CleanupDelete::Rejected);
+            assert!(
+                if rejected {
+                    !deletes.is_empty()
+                } else {
+                    deletes.len() == 1
+                },
+                "unexpected pod deletes: {deletes:?}"
+            );
+            let delete = &deletes[0];
             assert_eq!(delete.path, pod_path(&pod_name));
             assert_eq!(
                 delete
@@ -852,8 +861,8 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
             }
             assert_eq!(
                 substrate.cancel_tracker.current_count(),
-                0,
-                "a synchronous cleanup is not a cancellation"
+                u64::from(rejected),
+                "unconfirmed rejected DELETE hands off to cancel guard; confirmed cleanups do not"
             );
         }
         ExpectedEnd::Deferred(error) => {
@@ -1098,7 +1107,13 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
     let cur = sub.store.active_execution_status(sid).await?;
     let active = usize::from(cur.is_some());
     assert!(matches!(res, Err(SubstrateError::Failed { .. })));
-    assert_eq!(sub.cancel_tracker.current_count(), 0);
+    assert_eq!(
+        sub.cancel_tracker.current_count(),
+        u64::from(matches!(
+            post_pod,
+            PostCreatePod::PostGetUnavailableDeleteConflict | PostCreatePod::TerminatingSameUid
+        ))
+    );
     let expected = match post_pod {
         PostCreatePod::TakenOverBySuspend => ((true, 1, 0), 2, 1),
         PostCreatePod::StaleSameUidDegradedWatch => ((false, 0, 1), 2, 2),
