@@ -105,14 +105,17 @@ pub enum NodeHeldTeardownSuspend {
     /// `node_hold_teardown_settle` like `InProgress`, and settles to
     /// `quarantined` only once that window passes.
     Unconfirmed(String),
-    /// This probe can't yield a durable suspend artifact for this row: the
-    /// node answered superseded or deleted, the row has no execution
+    /// The node answered that the generation is superseded or its local copy
+    /// is deleted, which proves its work for the generation is over. Settles
+    /// to `quarantined` even after an earlier `InProgress` or `Unconfirmed`.
+    Terminated(String),
+    /// This probe can't yield a durable suspend artifact for this row, but
+    /// doesn't prove the node's work is over: the row has no execution
     /// generation, the holding node has no `node_k8s` row or active
     /// `node_direct` endpoint, or the reply is unusable (an unspecified
-    /// outcome, or `Durable` without a valid artifact). Only the node's
-    /// superseded or deleted answer proves its work for the generation is
-    /// over; after an earlier `InProgress` or `Unconfirmed`, any other cause
-    /// defers within `node_hold_teardown_settle` like `WorkerUnreachable`.
+    /// outcome, a non-transient error status, or `Durable` without a valid
+    /// artifact). After an earlier `InProgress` or `Unconfirmed`, it defers
+    /// within `node_hold_teardown_settle` like `WorkerUnreachable`.
     Unrecoverable(String),
 }
 
@@ -174,14 +177,14 @@ pub(crate) fn classify_teardown_suspend_response(
         TeardownSuspendOutcome::Superseded => {
             let detail = truncate_optional_reason(response.reason.as_deref())
                 .unwrap_or_else(|| "superseded".to_string());
-            NodeHeldTeardownSuspend::Unrecoverable(format!(
+            NodeHeldTeardownSuspend::Terminated(format!(
                 "node-api reported generation superseded: {detail}"
             ))
         }
         TeardownSuspendOutcome::Deleted => {
             let detail = truncate_optional_reason(response.reason.as_deref())
                 .unwrap_or_else(|| "deleted".to_string());
-            NodeHeldTeardownSuspend::Unrecoverable(format!(
+            NodeHeldTeardownSuspend::Terminated(format!(
                 "node-api reported local copy deleted: {detail}"
             ))
         }

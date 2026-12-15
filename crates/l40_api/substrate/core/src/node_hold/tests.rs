@@ -68,9 +68,9 @@ fn classify_teardown_suspend_response_maps_all_outcomes() {
         );
     }
 
-    // Every other outcome, including an unknown one, is Unrecoverable so the
-    // caller quarantines rather than spinning forever. The match makes a new
-    // outcome fail to compile until it's classified here.
+    // Superseded and Deleted prove the node's work is over; an unknown outcome
+    // or a malformed Durable is Unrecoverable. The match makes a new outcome
+    // fail to compile until it's classified here.
     for outcome in [
         TeardownSuspendOutcome::Unspecified,
         TeardownSuspendOutcome::Superseded,
@@ -90,12 +90,18 @@ fn classify_teardown_suspend_response_maps_all_outcomes() {
             // A Durable without its artifact is malformed.
             published_artifact: None,
         };
+        let classified = classify_teardown_suspend_response(response, "127.0.0.1:50051");
+        let terminated = matches!(
+            outcome,
+            TeardownSuspendOutcome::Superseded | TeardownSuspendOutcome::Deleted
+        );
         assert!(
-            matches!(
-                classify_teardown_suspend_response(response, "127.0.0.1:50051"),
-                NodeHeldTeardownSuspend::Unrecoverable(_)
-            ),
-            "expected Unrecoverable for {outcome:?}"
+            if terminated {
+                matches!(classified, NodeHeldTeardownSuspend::Terminated(_))
+            } else {
+                matches!(classified, NodeHeldTeardownSuspend::Unrecoverable(_))
+            },
+            "unexpected {classified:?} for {outcome:?}"
         );
     }
 }
