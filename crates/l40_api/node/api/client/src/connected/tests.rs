@@ -5,6 +5,33 @@ use pplx_space_common_grpc::ConnectionWatch;
 use super::*;
 
 #[test]
+fn volume_rpc_maps_only_terminal_failures_to_operation_reasons() {
+    use crate::proto::{AttachVolumeResponse, VolumeAccess, attach_volume_response::Outcome};
+    use pplx_space_volume_model::VolumeAccess as Access;
+
+    assert_eq!(VolumeAccess::from(Access::Write), VolumeAccess::Write);
+    for (outcome, reason) in [
+        (Outcome::Attached, None),
+        (Outcome::DeviceAttachFailed, Some("device_attach_failed")),
+        (Outcome::MountFailed, Some("mount_failed")),
+        (
+            Outcome::AttachOutcomeUnknown,
+            Some("attach_outcome_unknown"),
+        ),
+        (Outcome::Unspecified, Some("attach_outcome_unknown")),
+        (Outcome::LiveAttachUnsupported, None),
+        (Outcome::SandboxNotRunning, None),
+        (Outcome::NoFreeSlot, None),
+    ] {
+        let reply = AttachVolumeResponse {
+            outcome: outcome.into(),
+            cleanup: None,
+        };
+        assert_eq!(reply.failure_reason().map(|reason| reason.as_str()), reason);
+    }
+}
+
+#[test]
 fn node_api_endpoint_is_scheme_aware() {
     if !pplx_space_test_env::enter_test_process(&[("SPACE_INTERNAL_RPC_INSECURE_DEV", None)]) {
         return;

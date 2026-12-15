@@ -7336,6 +7336,7 @@ dependencies = [
  "pplx-space-sbx-mgr-client",
  "pplx-space-template-mgr-client",
  "pplx-space-test-env",
+ "pplx-space-volume-model",
  "prost",
  "prost-types",
  "rcgen",

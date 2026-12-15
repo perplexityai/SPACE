@@ -19,6 +19,7 @@ use pplx_space_net_gateway_client::proto::{ServicePortIngressFrame, service_port
 use pplx_space_node_api_client::proto::worker_api_internal_server::WorkerApiInternal;
 use pplx_space_node_api_client::proto::worker_api_server::WorkerApi;
 use pplx_space_node_api_client::proto::{
+    AttachVolumeRequest, AttachVolumeResponse, DetachVolumeRequest, DetachVolumeResponse,
     ListNodeTemplatesRequest, ListNodeTemplatesResponse, PullTemplateRequest, PullTemplateResponse,
     TriggerStateReconciliationRequest, TriggerStateReconciliationResponse,
 };
@@ -667,6 +668,30 @@ impl WorkerApi for SimWorkerApiService {
     }
 
     // ── Sandbox state management ─────────────────────────────────────────────
+
+    async fn attach_volume(
+        &self,
+        request: Request<AttachVolumeRequest>,
+    ) -> Result<Response<AttachVolumeResponse>, Status> {
+        let request = request.into_inner();
+        self.state
+            .volume_attaches
+            .lock()
+            .await
+            .apply(request.operation_id.clone(), request)
+    }
+
+    async fn detach_volume(
+        &self,
+        request: Request<DetachVolumeRequest>,
+    ) -> Result<Response<DetachVolumeResponse>, Status> {
+        let request = request.into_inner();
+        self.state
+            .volume_detaches
+            .lock()
+            .await
+            .apply(request.operation_id.clone(), request)
+    }
 
     async fn pause_sandbox(
         &self,

@@ -40,6 +40,7 @@ space_rust_library(
         "src/connected.rs",
         "src/lib.rs",
         "src/node_status_freshness.rs",
+        "src/volume.rs",
     ],
     aliases = {
         "//crates/l10_foundation/bearer/token:lib": "pplx_space_bearer_token",
@@ -51,6 +52,7 @@ space_rust_library(
         "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
         "//crates/l20_domain/rpc/contracts:lib": "pplx_space_rpc_contracts",
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+        "//crates/l20_domain/volume/model:lib": "pplx_space_volume_model",
         "//crates/l40_api/build/mgr/client:lib": "pplx_space_build_mgr_client",
         "//crates/l40_api/net/gateway/client:lib": "pplx_space_net_gateway_client",
         "//crates/l40_api/node/mgr/client:lib": "pplx_space_node_mgr_client",
@@ -77,6 +79,7 @@ space_rust_library(
         "//crates/l20_domain/net/common:lib",  # keep
         "//crates/l20_domain/rpc/contracts:lib",
         "//crates/l20_domain/sandbox/model:lib",
+        "//crates/l20_domain/volume/model:lib",
         "//crates/l40_api/build/mgr/client:lib",  # keep
         "//crates/l40_api/net/gateway/client:lib",  # keep
         "//crates/l40_api/node/mgr/client:lib",  # keep
@@ -109,6 +112,7 @@ space_rust_test(
         "src/node_status_freshness_tests.rs",
         "src/pending_local_backup_wire_tests.rs",
         "src/tests.rs",
+        "src/volume.rs",
     ],
     aliases = {
         "//crates/l10_foundation/bearer/token:lib": "pplx_space_bearer_token",
@@ -120,6 +124,7 @@ space_rust_test(
         "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
         "//crates/l20_domain/rpc/contracts:lib": "pplx_space_rpc_contracts",
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+        "//crates/l20_domain/volume/model:lib": "pplx_space_volume_model",
         "//crates/l40_api/build/mgr/client:lib": "pplx_space_build_mgr_client",
         "//crates/l40_api/net/gateway/client:lib": "pplx_space_net_gateway_client",
         "//crates/l40_api/node/mgr/client:lib": "pplx_space_node_mgr_client",
@@ -150,6 +155,7 @@ space_rust_test(
         "//crates/l20_domain/net/common:lib",  # keep
         "//crates/l20_domain/rpc/contracts:lib",
         "//crates/l20_domain/sandbox/model:lib",
+        "//crates/l20_domain/volume/model:lib",
         "//crates/l40_api/build/mgr/client:lib",  # keep
         "//crates/l40_api/net/gateway/client:lib",  # keep
         "//crates/l40_api/node/mgr/client:lib",  # keep
@@ -185,6 +191,7 @@ space_rust_test(
         "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
         "//crates/l20_domain/rpc/contracts:lib": "pplx_space_rpc_contracts",
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+        "//crates/l20_domain/volume/model:lib": "pplx_space_volume_model",
         "//crates/l40_api/build/mgr/client:lib": "pplx_space_build_mgr_client",
         "//crates/l40_api/net/gateway/client:lib": "pplx_space_net_gateway_client",
         "//crates/l40_api/node/mgr/client:lib": "pplx_space_node_mgr_client",
@@ -241,6 +248,7 @@ space_rust_test(
         "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
         "//crates/l20_domain/rpc/contracts:lib": "pplx_space_rpc_contracts",
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+        "//crates/l20_domain/volume/model:lib": "pplx_space_volume_model",
         "//crates/l40_api/build/mgr/client:lib": "pplx_space_build_mgr_client",
         "//crates/l40_api/net/gateway/client:lib": "pplx_space_net_gateway_client",
         "//crates/l40_api/node/mgr/client:lib": "pplx_space_node_mgr_client",

@@ -17,6 +17,26 @@ use std::{
 use tonic::{Request, Status};
 use tower::Service;
 
+#[tokio::test]
+async fn live_volume_calls_are_explicitly_unsupported() {
+    let worker = WorkerApiService::new(clients());
+    let attach = worker.attach_volume(Request::new(Default::default())).await;
+    let detach = worker.detach_volume(Request::new(Default::default())).await;
+    let attach = attach.unwrap().into_inner();
+    assert_eq!(
+        attach.outcome(),
+        crate::proto::attach_volume_response::Outcome::LiveAttachUnsupported
+    );
+    assert!(attach.safe_to_reuse());
+    let cleanup = detach.unwrap().into_inner();
+    assert_eq!(
+        cleanup.outcome(),
+        crate::proto::detach_volume_response::Outcome::LiveAttachUnsupported
+    );
+    assert_eq!(cleanup.cleanup, None);
+    assert!(!cleanup.safe_to_reuse());
+}
+
 struct SilentBody {
     dropped: Arc<AtomicBool>,
     polled: Arc<AtomicBool>,

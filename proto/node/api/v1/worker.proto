@@ -32,6 +32,12 @@ service WorkerApi {
 
   rpc PauseSandbox(space.sandbox.manager.v1.PauseRequest) returns (space.sandbox.manager.v1.PauseResponse);
   rpc ResumeSandbox(space.sandbox.manager.v1.ResumeRequest) returns (space.sandbox.manager.v1.ResumeResponse);
+  // Replay an identical request by operation_id, never repeat its effects.
+  // Changed input under the same ID is rejected. After a lost reply verify
+  // the binding rather than retrying on another worker.
+  rpc AttachVolume(AttachVolumeRequest) returns (AttachVolumeResponse);
+  // Unmount first, then disconnect only the specified attachment.
+  rpc DetachVolume(DetachVolumeRequest) returns (DetachVolumeResponse);
   rpc CreateSandboxSnapshot(space.sandbox.manager.v1.CreateSnapshotRequest) returns (space.sandbox.manager.v1.CreateSnapshotResponse);
   rpc SuspendSandbox(space.sandbox.manager.v1.SuspendRequest) returns (space.sandbox.manager.v1.SuspendResponse);
   rpc PrepareTeardownSuspend(space.sandbox.manager.v1.PrepareTeardownSuspendRequest) returns (space.sandbox.manager.v1.PrepareTeardownSuspendResponse);
@@ -112,6 +118,66 @@ service WorkerApi {
   // ── Node-level orchestration ───────────────────────────────────────────────
 
   rpc TriggerStateReconciliation(TriggerStateReconciliationRequest) returns (TriggerStateReconciliationResponse);
+}
+
+// Both calls use bare volume UUIDs, not public IDs. Mount at the absolute
+// guest path only after connecting the device. Only WRITE is valid.
+message AttachVolumeRequest {
+  string operation_id = 1;
+  string sandbox_id = 2;
+  string volume_id = 3;
+  string path = 4;
+  VolumeAccess access = 5;
+}
+
+enum VolumeAccess {
+  VOLUME_ACCESS_UNSPECIFIED = 0;
+  VOLUME_ACCESS_WRITE = 1;
+}
+
+message AttachVolumeResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_ATTACHED = 1;
+    OUTCOME_DEVICE_ATTACH_FAILED = 2;
+    OUTCOME_MOUNT_FAILED = 3;
+    OUTCOME_ATTACH_OUTCOME_UNKNOWN = 4;
+    OUTCOME_LIVE_ATTACH_UNSUPPORTED = 5;
+    OUTCOME_SANDBOX_NOT_RUNNING = 6;
+    OUTCOME_NO_FREE_SLOT = 7;
+  }
+  Outcome outcome = 1;
+  VolumeCleanupEvidence cleanup = 2;
+}
+
+message DetachVolumeRequest {
+  string operation_id = 1;
+  string sandbox_id = 2;
+  string volume_id = 3;
+  // Fence stale cleanup from a later attachment at the same path.
+  string attach_operation_id = 4;
+  string path = 5;
+}
+
+message DetachVolumeResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_DETACHED = 1;
+    OUTCOME_UNMOUNT_FAILED = 2;
+    OUTCOME_DEVICE_DETACH_FAILED = 3;
+    OUTCOME_DETACH_OUTCOME_UNKNOWN = 4;
+    OUTCOME_LIVE_ATTACH_UNSUPPORTED = 5;
+    OUTCOME_SANDBOX_NOT_RUNNING = 6;
+  }
+  Outcome outcome = 1;
+  VolumeCleanupEvidence cleanup = 2;
+}
+
+// Positive evidence only. Missing fields prove nothing. Exposure covers
+// the attachment's entire history, not just the state after unmount.
+message VolumeCleanupEvidence {
+  bool disconnected = 1;
+  bool never_exposed_to_workload = 2;
 }
 
 // WorkerApiInternal is the worker's control-plane surface, served on the same

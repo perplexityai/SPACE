@@ -895,6 +895,33 @@ impl WorkerApi for WorkerApiService {
 
     // ── Sandbox state management (sandbox-manager) ───────────────────────────
 
+    async fn attach_volume(
+        &self,
+        _: Request<crate::proto::AttachVolumeRequest>,
+    ) -> Result<Response<crate::proto::AttachVolumeResponse>, Status> {
+        // Refused before touching any device, so this call connected and
+        // exposed nothing.
+        Ok(Response::new(crate::proto::AttachVolumeResponse {
+            outcome: crate::proto::attach_volume_response::Outcome::LiveAttachUnsupported.into(),
+            cleanup: Some(crate::proto::VolumeCleanupEvidence {
+                disconnected: true,
+                never_exposed_to_workload: true,
+            }),
+        }))
+    }
+
+    async fn detach_volume(
+        &self,
+        _: Request<crate::proto::DetachVolumeRequest>,
+    ) -> Result<Response<crate::proto::DetachVolumeResponse>, Status> {
+        // No proof: this stub does not inspect the attachment, so it cannot
+        // say the device is disconnected or was never exposed.
+        Ok(Response::new(crate::proto::DetachVolumeResponse {
+            outcome: crate::proto::detach_volume_response::Outcome::LiveAttachUnsupported.into(),
+            cleanup: None,
+        }))
+    }
+
     async fn pause_sandbox(
         &self,
         r: Request<pplx_space_sbx_mgr_client::proto::PauseRequest>,

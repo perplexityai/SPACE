@@ -2,7 +2,244 @@ use super::*;
 use pplx_space_guest_process::MAX_ENV_VALUE_BYTES;
 use pplx_space_node_api_client::proto::worker_api_internal_server::WorkerApiInternal;
 use pplx_space_node_api_client::proto::worker_api_server::WorkerApi;
+use pplx_space_node_api_client::proto::{
+    VolumeAccess, VolumeCleanupEvidence, attach_volume_response::Outcome as Attach,
+    detach_volume_response::Outcome as Detach,
+};
 use pplx_space_sbx_mgr_client::operations as ops;
+
+fn volume_attach(id: &str) -> AttachVolumeRequest {
+    AttachVolumeRequest {
+        sandbox_id: "sandbox-a".into(),
+        volume_id: "00000000-0000-4000-8000-000000000001".into(),
+        operation_id: id.into(),
+        path: "/data".into(),
+        access: VolumeAccess::Write.into(),
+    }
+}
+
+fn volume_detach(id: &str) -> DetachVolumeRequest {
+    DetachVolumeRequest {
+        operation_id: id.into(),
+        attach_operation_id: "bind".into(),
+        sandbox_id: "sandbox-a".into(),
+        volume_id: "00000000-0000-4000-8000-000000000001".into(),
+        path: "/data".into(),
+    }
+}
+
+#[tokio::test]
+async fn volume_replay_preserves_the_original_binding_and_cleanup_outcome() {
+    let (_dir, worker, _, state) = fresh_pair("worker");
+    let attached = AttachVolumeResponse {
+        outcome: Attach::Attached.into(),
+        cleanup: None,
+    };
+    state.script_volume_attach(Ok(attached)).await;
+    let bind = || worker.attach_volume(Request::new(volume_attach("bind")));
+    let (first, replay) = tokio::join!(bind(), bind());
+    assert_eq!(first.unwrap().into_inner(), attached);
+    assert_eq!(replay.unwrap().into_inner(), attached);
+    let mut changed = volume_attach("bind");
+    changed.path = "/other".into();
+    assert_eq!(
+        worker
+            .attach_volume(Request::new(changed))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::AlreadyExists
+    );
+    assert_eq!(
+        worker
+            .attach_volume(Request::new(volume_attach("")))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+
+    let detached = DetachVolumeResponse {
+        outcome: Detach::Detached.into(),
+        cleanup: Some(VolumeCleanupEvidence {
+            disconnected: true,
+            never_exposed_to_workload: false,
+        }),
+    };
+    state.script_volume_detach(Ok(detached)).await;
+    for _ in 0..2 {
+        let response = worker
+            .detach_volume(Request::new(volume_detach("unbind")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response, detached);
+        assert!(!response.safe_to_reuse());
+    }
+    let mut stale = volume_detach("unbind");
+    stale.attach_operation_id = "other".into();
+    assert_eq!(
+        worker
+            .detach_volume(Request::new(stale))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::AlreadyExists
+    );
+}
+
+#[tokio::test]
+async fn volume_client_requires_proof_and_never_retries_a_lost_reply() {
+    use pplx_space_node_api_client::connected::{connect_worker, node_api_endpoint};
+    if !crate::enter_sim_worker_process_with_owned_token_files() {
+        return;
+    }
+    let worker = crate::start_sim_worker().await.unwrap();
+    let timeout = std::time::Duration::from_secs(5);
+    let mut client =
+        connect_worker(node_api_endpoint(worker.endpoint(), timeout, timeout).unwrap())
+            .await
+            .unwrap();
+    let state = worker.state();
+    let proof = VolumeCleanupEvidence {
+        disconnected: true,
+        never_exposed_to_workload: true,
+    };
+    for (i, (outcome, cleanup, reusable)) in [
+        (Attach::Attached, Some(proof), false),
+        (Attach::DeviceAttachFailed, Some(proof), true),
+        (
+            Attach::MountFailed,
+            Some(VolumeCleanupEvidence {
+                disconnected: false,
+                ..proof
+            }),
+            false,
+        ),
+        (
+            Attach::MountFailed,
+            Some(VolumeCleanupEvidence {
+                never_exposed_to_workload: false,
+                ..proof
+            }),
+            false,
+        ),
+        (Attach::MountFailed, Some(proof), true),
+        (Attach::AttachOutcomeUnknown, Some(proof), false),
+        (Attach::SandboxNotRunning, None, false),
+        (Attach::NoFreeSlot, None, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state
+            .script_volume_attach(Ok(AttachVolumeResponse {
+                outcome: outcome.into(),
+                cleanup,
+            }))
+            .await;
+        let reply = client
+            .attach_volume_once(volume_attach(&i.to_string()))
+            .await;
+        assert_eq!(reply.outcome(), outcome);
+        assert_eq!(reply.safe_to_reuse(), reusable);
+    }
+    state
+        .script_volume_detach(Ok(DetachVolumeResponse {
+            outcome: Detach::Detached.into(),
+            cleanup: Some(proof),
+        }))
+        .await;
+    assert!(
+        client
+            .detach_volume_once(volume_detach("cleanup"))
+            .await
+            .safe_to_reuse()
+    );
+    // Reuse needs both halves of the proof and a clean detach.
+    for (i, (outcome, cleanup)) in [
+        (
+            Detach::Detached,
+            VolumeCleanupEvidence {
+                disconnected: false,
+                ..proof
+            },
+        ),
+        (
+            Detach::Detached,
+            VolumeCleanupEvidence {
+                never_exposed_to_workload: false,
+                ..proof
+            },
+        ),
+        (Detach::UnmountFailed, proof),
+        (Detach::DeviceDetachFailed, proof),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state
+            .script_volume_detach(Ok(DetachVolumeResponse {
+                outcome: outcome.into(),
+                cleanup: Some(cleanup),
+            }))
+            .await;
+        let reply = client
+            .detach_volume_once(volume_detach(&format!("unsafe-{i}")))
+            .await;
+        assert_eq!(reply.outcome(), outcome);
+        assert!(!reply.safe_to_reuse());
+    }
+
+    for op in ["lost", "future"] {
+        if op == "lost" {
+            state
+                .script_volume_attach(Err(Status::unavailable("reply lost")))
+                .await;
+            state
+                .script_volume_detach(Err(Status::unavailable("reply lost")))
+                .await;
+        } else {
+            state
+                .script_volume_attach(Ok(AttachVolumeResponse {
+                    outcome: 999,
+                    cleanup: Some(proof),
+                }))
+                .await;
+            state
+                .script_volume_detach(Ok(DetachVolumeResponse {
+                    outcome: 999,
+                    cleanup: Some(proof),
+                }))
+                .await;
+        }
+        let attaches = state.volume_attaches.lock().await.calls;
+        let detaches = state.volume_detaches.lock().await.calls;
+        let attach = client.attach_volume_once(volume_attach(op)).await;
+        let detach = client.detach_volume_once(volume_detach(op)).await;
+        assert_eq!(state.volume_attaches.lock().await.calls, attaches + 1);
+        assert_eq!(state.volume_detaches.lock().await.calls, detaches + 1);
+        assert_eq!(attach.outcome(), Attach::AttachOutcomeUnknown);
+        assert_eq!(detach.outcome(), Detach::DetachOutcomeUnknown);
+        assert!(!attach.safe_to_reuse());
+        assert!(!detach.safe_to_reuse());
+    }
+    // A worker without either RPC is not an ambiguous transport failure.
+    assert_eq!(
+        client
+            .attach_volume_once(volume_attach("old"))
+            .await
+            .outcome(),
+        Attach::LiveAttachUnsupported
+    );
+    assert_eq!(
+        client
+            .detach_volume_once(volume_detach("old"))
+            .await
+            .outcome(),
+        Detach::LiveAttachUnsupported
+    );
+}
 
 fn fresh_pair(
     node_id: &str,

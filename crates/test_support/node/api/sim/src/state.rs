@@ -5,6 +5,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
+use pplx_space_node_api_client::proto::{
+    AttachVolumeRequest, AttachVolumeResponse, DetachVolumeRequest, DetachVolumeResponse,
+};
 use pplx_space_node_model::NodeManagedBy;
 use pplx_space_sbx_mgr_client::proto::WakeTransition;
 
@@ -141,6 +144,10 @@ const SNAPSHOT_VERSION: u32 = 1;
 /// directory used to simulate suspend/restore across sim nodes.
 #[derive(Clone)]
 pub struct SimState {
+    pub(crate) volume_attaches:
+        Arc<Mutex<VolumeJournal<AttachVolumeRequest, AttachVolumeResponse>>>,
+    pub(crate) volume_detaches:
+        Arc<Mutex<VolumeJournal<DetachVolumeRequest, DetachVolumeResponse>>>,
     inner: Arc<Mutex<HashMap<String, SandboxRecord>>>,
     transition_after_state_read: Arc<Mutex<HashMap<String, String>>>,
     failing_wakes: Arc<Mutex<HashSet<String>>>,
@@ -154,6 +161,42 @@ pub struct SimState {
     last_wait_ready_route_token: Arc<Mutex<Option<String>>>,
     processes: crate::processes::SimProcessTable,
     sandbox_pod: bool,
+}
+
+/// Each script entry is consumed once, even on concurrent replay.
+/// Without a script the worker behaves like a pre-volume peer.
+#[derive(Default)]
+pub(crate) struct VolumeJournal<Q, R> {
+    pub(crate) calls: usize,
+    script: std::collections::VecDeque<Result<R, tonic::Status>>,
+    completed: HashMap<String, (Q, Result<R, tonic::Status>)>,
+}
+
+impl<Q: PartialEq, R: Clone> VolumeJournal<Q, R> {
+    pub(crate) fn apply(
+        &mut self,
+        id: String,
+        request: Q,
+    ) -> Result<tonic::Response<R>, tonic::Status> {
+        self.calls += 1;
+        if id.is_empty() {
+            return Err(tonic::Status::invalid_argument("missing operation_id"));
+        }
+        if let Some((original, result)) = self.completed.get(&id) {
+            if original != &request {
+                return Err(tonic::Status::already_exists(
+                    "operation_id reused with different input",
+                ));
+            }
+            return result.clone().map(tonic::Response::new);
+        }
+        let result = self
+            .script
+            .pop_front()
+            .ok_or_else(|| tonic::Status::unimplemented("volume RPC unavailable"))?;
+        self.completed.insert(id, (request, result.clone()));
+        result.map(tonic::Response::new)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -187,8 +230,18 @@ pub enum SimStateError {
 }
 
 impl SimState {
+    pub async fn script_volume_attach(&self, reply: Result<AttachVolumeResponse, tonic::Status>) {
+        self.volume_attaches.lock().await.script.push_back(reply);
+    }
+
+    pub async fn script_volume_detach(&self, reply: Result<DetachVolumeResponse, tonic::Status>) {
+        self.volume_detaches.lock().await.script.push_back(reply);
+    }
+
     pub fn new(snapshot_dir: PathBuf, sandbox_fs_dir: PathBuf, node_id: String) -> Self {
         Self {
+            volume_attaches: Default::default(),
+            volume_detaches: Default::default(),
             inner: Arc::new(Mutex::new(HashMap::new())),
             transition_after_state_read: Default::default(),
             failing_wakes: Default::default(),
