@@ -653,7 +653,8 @@ async fn a_restoring_route_stops_waiting_once_nothing_will_restore_it()
 #[tokio::test(flavor = "current_thread")]
 async fn a_restore_that_takes_its_lease_mid_judgement_keeps_the_route_waiting()
 -> pplx_space_test_env::TestResult {
-    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(3).await? else {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(3).await?
+    else {
         return Ok(());
     };
     let pool = &db.pool;
