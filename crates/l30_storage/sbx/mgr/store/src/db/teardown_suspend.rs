@@ -382,10 +382,10 @@ pub(super) fn active_teardown_suspend_operation(
         .map_err(Error::from)
 }
 
-/// Whether an active teardown-suspend job owns its `suspending` row's
+/// Whether an active teardown-suspend job owns its row's
 /// completion: it's `running`, for the generation the row's runtime belongs
 /// to. That's the job a poll resumes, and the one the resumer drives (see
-/// [`teardown_owned_suspending_rows`]), so startup leaves only such a row to
+/// [`resumable_teardown_suspend_rows`]), so startup leaves only such a row to
 /// its teardown (see [`startup_cleanup_intent`]).
 fn teardown_job_owns_row(
     status: TeardownSuspendOperationStatus,
@@ -413,55 +413,71 @@ pub(super) fn teardown_owns_suspending_row(conn: &Connection, row: &SandboxRow) 
     )
 }
 
-/// A `suspending` row an active teardown-suspend job owns, with the job's
-/// execution generation (see [`scan::teardown_owned_suspending`]).
+/// The resident's job and pin to recheck after waiting for the writer locks.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TeardownOwnedSuspendingRow {
-    pub sandbox_id: String,
-    pub execution_generation: ExecutionGeneration,
+pub struct ResidentTeardownCapture {
+    pub job_id: JobId,
+    pub artifact_id: LocalArtifactId,
 }
 
-/// Every `suspending` row under exactly one active teardown-suspend job, in id
-/// order, when that job is `running` for the generation the row's runtime
-/// belongs to: the job a poll would resume. A row whose job doesn't decode, or
-/// that has more than one active job, is skipped, as is a `pending` job or one
-/// for another generation, which no poll would resume either.
-pub(crate) fn teardown_owned_suspending_rows(
+/// A row an active teardown-suspend job owns (see [`scan::resumable_teardown_suspends`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResumableTeardownSuspend {
+    pub sandbox_id: String,
+    pub execution_generation: ExecutionGeneration,
+    pub resident: Option<ResidentTeardownCapture>,
+}
+
+/// Only a single readable, running job for the runtime's generation can
+/// resume. With resident captures enabled, visit never-deferred jobs first,
+/// then the earliest retries, breaking ties by sandbox id. A blocked driver
+/// defers itself for less than one scan interval, so id order alone could
+/// give the same residents every permit on every pass.
+pub(crate) fn resumable_teardown_suspend_rows(
     conn: &Connection,
-) -> Result<Vec<TeardownOwnedSuspendingRow>> {
+    include_resident_captures: bool,
+) -> Result<Vec<ResumableTeardownSuspend>> {
+    // Count all active jobs before checking their timestamps or decoding
+    // them. Only a singleton supplies the selected columns. Never treat a
+    // malformed deadline as a NULL (immediately eligible) retry.
     let mut statement = conn.prepare(sql!(
-        "SELECT s.id, j.payload, j.status, s.space_api_route_execution_generation
+        "SELECT s.id, j.payload, j.status, s.space_api_route_execution_generation,
+                j.job_id, a.local_artifact_id
            FROM sandboxes AS s
            JOIN jobs AS j ON j.subject_id = s.id
-          WHERE s.unowned_state = 'suspending'
+           LEFT JOIN local_artifacts AS a
+             ON ?2 AND s.unowned_state IN ('paused', 'started')
+            AND s.current_local_artifact_kind = 'full'
+            AND s.current_local_artifact_origin = 'suspend'
+            AND a.local_artifact_id = s.current_local_artifact_id
+            AND a.sandbox_id = s.id
+            AND a.artifact_kind = 'full' AND a.artifact_origin = 'suspend'
+          WHERE (s.unowned_state = 'suspending' OR a.local_artifact_id IS NOT NULL)
             AND j.kind = ?1
             AND j.status IN ('pending', 'running')
-          ORDER BY s.id, j.created_at, j.job_id"
+          GROUP BY s.id
+         HAVING COUNT(*) = 1
+            AND (NOT ?2 OR j.next_attempt_at IS NULL
+                 OR j.next_attempt_at = datetime(j.next_attempt_at))
+          ORDER BY CASE WHEN ?2 THEN j.next_attempt_at END, s.id"
     ))?;
     let jobs = statement
-        .query_map(params![TEARDOWN_SUSPEND_JOB_KIND], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                (
+        .query_map(
+            params![TEARDOWN_SUSPEND_JOB_KIND, include_resident_captures],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<i64>>(3)?,
-                ),
-            ))
-        })?
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    // Count each row's active jobs before decoding any: a row with two is
-    // ambiguous even when one of them doesn't decode.
-    let mut by_row: std::collections::BTreeMap<String, Vec<_>> = Default::default();
-    for (sandbox_id, job) in jobs {
-        by_row.entry(sandbox_id).or_default().push(job);
-    }
     let mut owned = Vec::new();
-    for (sandbox_id, mut jobs) in by_row {
-        let (payload, status, route_generation) = match jobs.pop() {
-            Some(job) if jobs.is_empty() => job,
-            _ => continue,
-        };
+    for (sandbox_id, payload, status, route_generation, job_id, pin) in jobs {
         let status = TeardownSuspendOperationStatus::from_str(&status).ok();
         let route_generation =
             route_generation.and_then(|value| ExecutionGeneration::new(value).ok());
@@ -471,15 +487,28 @@ pub(crate) fn teardown_owned_suspending_rows(
                     teardown_job_owns_row(status, payload.execution_generation, route_generation)
                 }) =>
             {
-                owned.push(TeardownOwnedSuspendingRow {
+                let resident = if let Some(pin) = pin {
+                    let (Ok(job_id), Ok(artifact_id)) = (job_id.parse(), pin.parse()) else {
+                        tracing::warn!(%sandbox_id, "skipping invalid resident teardown identity");
+                        continue;
+                    };
+                    Some(ResidentTeardownCapture {
+                        job_id,
+                        artifact_id,
+                    })
+                } else {
+                    None
+                };
+                owned.push(ResumableTeardownSuspend {
                     sandbox_id,
                     execution_generation: payload.execution_generation,
+                    resident,
                 });
             }
             Ok(_) => {}
             Err(error) => {
                 tracing::warn!(%sandbox_id, %error,
-                    "skipping a suspending row whose teardown job doesn't decode");
+                    "skipping a row whose teardown job doesn't decode");
             }
         }
     }

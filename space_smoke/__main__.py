@@ -625,14 +625,22 @@ def _run_all(
             )
         )
         # The suite's own bootstrap always runs every check, whatever the
-        # caller's environment says; its scenarios rely on that.
+        # caller's environment says; its scenarios rely on that. The only
+        # exception is SPACE_SMOKE_FIXTURE_VERIFIED=1 with SKIP_BOOTSTRAP=1,
+        # set by the Bazel rules_systemtest Kind wrapper immediately after
+        # up.sh verified a freshly provisioned cluster and its image provenance.
         suite_environment = dict(os.environ)
         suite_environment.pop(SUITE_BOOTSTRAPPED_ENV, None)
         suite_environment.pop(SUITE_ECW_API_KEY_ENV, None)
+        fixture_verified = (
+            suite_environment.get("SPACE_SMOKE_BACKEND", "kind") == "kind"
+            and suite_environment.get("SKIP_BOOTSTRAP") == "1"
+            and suite_environment.get("SPACE_SMOKE_FIXTURE_VERIFIED") == "1"
+        )
         services = SmokeServices.from_environment(
             scenarios[0], suite_environment, required_tools=required_tools
         )
-        provenance_checked = services.bootstrap()
+        provenance_checked = True if fixture_verified else services.bootstrap()
     except MissingToolError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

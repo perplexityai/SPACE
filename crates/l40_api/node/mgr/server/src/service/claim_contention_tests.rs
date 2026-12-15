@@ -90,6 +90,15 @@ fn assert_refused(result: Result<(), Status>, message: &str, context: &str) {
     let error = result.expect_err(context);
     assert_eq!(error.code(), tonic::Code::Unavailable, "{context}: {error}");
     assert_eq!(error.message(), message, "{context}");
+    // A cleanup-held refusal carries the hint the public surfaces answer as
+    // `Retry-After`.
+    if message == WORK_REFUSED {
+        assert_eq!(
+            pplx_space_common_grpc::retry_after(&error),
+            Some(SANDBOX_WORK_REFUSED_RETRY_AFTER),
+            "{context}"
+        );
+    }
 }
 
 /// The RPC returned; neither a refused nor an admitted call may keep a share.

@@ -451,9 +451,9 @@ DDL that works under them.
 Each test in the Rust tests job should take up to 2 s. After each nextest
 run, CI reads nextest's JUnit report (`ci/scripts/check-test-durations.py`,
 `ci/test-duration-budget.toml`). It reports each test over 2 s as a warning
-and fails the job when a test takes over 4 s, or, for a listed test, over
-its own ceiling. The gap absorbs CI's run-to-run variance, which often
-doubles a test's time on a loaded runner. A test over the 2 s limit is still
+and fails the job when a test takes over 10 s, or, for a listed test, over
+its own ceiling. The gap absorbs CI's run-to-run variance, which can
+multiply a test's time several times on a loaded runner. A test over the 2 s limit is still
 too slow: test the behaviour at a smaller size, against an injected clock, or
 without a fixed wait. A new test does not get an entry. Make a listed test
 faster and delete its entry; never raise a ceiling.

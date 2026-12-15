@@ -298,3 +298,64 @@ async fn a_release_tagged_in_its_registration_is_marked_after_it_was_created() -
     assert_eq!(marked.as_deref(), Some(created.as_str()));
     Ok(())
 }
+
+#[tokio::test]
+async fn insert_or_confirm_same_digest_enforces_immutability() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let hash_a = digest("aa");
+    let bare_a = "aa".repeat(32);
+    let hash_b = digest("bb");
+    let bare_b = "bb".repeat(32);
+    let release_a = insert_release(pool, &hash_a).await?;
+    let release_b = insert_release(pool, &hash_b).await?;
+
+    // Absent tag is inserted and bound.
+    let mut tx = pool.begin().await?;
+    let first = release_tags::insert_or_confirm_same_digest(
+        &mut *tx, release_a, TEMPLATE, "r1", &hash_a, &bare_a,
+    )
+    .await?;
+    let first_id = match first {
+        release_tags::ImmutableTagOutcome::Bound(row) => {
+            assert_eq!(row.tag, "r1");
+            row.id
+        }
+        other => panic!("expected Bound on insert, got {other:?}"),
+    };
+    tx.commit().await?;
+
+    // Re-binding the same digest is idempotent and preserves the existing tag row.
+    let mut tx = pool.begin().await?;
+    let second = release_tags::insert_or_confirm_same_digest(
+        &mut *tx, release_a, TEMPLATE, "r1", &hash_a, &bare_a,
+    )
+    .await?;
+    match second {
+        release_tags::ImmutableTagOutcome::Bound(row) => assert_eq!(row.id, first_id),
+        other => panic!("expected idempotent Bound, got {other:?}"),
+    }
+    tx.commit().await?;
+
+    // Binding the same tag to a different digest returns Conflict without overwriting.
+    let mut tx = pool.begin().await?;
+    let conflict = release_tags::insert_or_confirm_same_digest(
+        &mut *tx, release_b, TEMPLATE, "r1", &hash_b, &bare_b,
+    )
+    .await?;
+    match conflict {
+        release_tags::ImmutableTagOutcome::Conflict { existing_hash } => {
+            assert_eq!(existing_hash, hash_a);
+        }
+        other => panic!("expected Conflict on different digest, got {other:?}"),
+    }
+    tx.rollback().await?;
+
+    // Confirm the original binding is untouched.
+    let mut tx = pool.begin().await?;
+    assert_eq!(
+        release_tags::current_release_locked(&mut *tx, TEMPLATE, "r1").await?,
+        Some(release_a)
+    );
+    Ok(())
+}

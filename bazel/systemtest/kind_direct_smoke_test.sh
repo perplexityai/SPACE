@@ -13,6 +13,9 @@ source "${RUNFILES_DIR:-/dev/null}/$f" 2>/dev/null || \
   { echo>&2 "ERROR: cannot find $f"; exit 1; }; f=; set -e
 # --- end runfiles.bash initialization v3 ---
 
+: "${IMAGES_MANIFEST_RLOCATION:=@@IMAGES_MANIFEST_RLOCATION@@}"
+: "${SPACE_SMOKE_BIN_RLOCATION:=@@SPACE_SMOKE_BIN_RLOCATION@@}"
+
 manifest_path="$(rlocation "${IMAGES_MANIFEST_RLOCATION:?IMAGES_MANIFEST_RLOCATION must be set}")"
 if [[ ! -f "${manifest_path}" ]]; then
   echo "ERROR: Kind service image manifest not found at ${manifest_path}" >&2

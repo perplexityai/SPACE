@@ -68,7 +68,9 @@ pub(super) use self::suspend::classify_suspend_after_wake;
 use self::suspend::emit_suspend_failed_event;
 #[cfg(test)]
 use self::suspend::ensure_completed_suspend_retry_format;
-pub(super) use self::suspend::{suspend_superseded_by_wake, suspend_wake_arbitration_enabled};
+pub(super) use self::suspend::{
+    CaptureHold, suspend_superseded_by_wake, suspend_wake_arbitration_enabled,
+};
 #[cfg(test)]
 pub(super) use self::suspend_snapshot::SuspendSnapshotStagingDisposition;
 #[cfg(test)]
@@ -82,6 +84,9 @@ pub(super) use self::teardown_suspend::{
     KeyedUploadUse, SUSPEND_TRIGGER_METADATA, TerminalTeardownSuspend, teardown_keyed_upload_use,
     teardown_suspend_event_trigger,
 };
+
+/// One locked attempt, including any proof and destination lookups.
+const SUSPEND_BACKUP_HANDOFF_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Outcome of [`SandboxManagerService::submit_artifact_backup`].
 /// `Enqueued` carries the durable-worker job id and the backup attempt id
@@ -423,8 +428,9 @@ impl TeardownSuspendBackup<'_> {
 /// under: the Kubernetes execution its runtime belongs to, so the control
 /// plane refuses the capture of a runtime it has superseded (an orphaned
 /// restore pod's VM idling into auto-suspend, say). A legitimate idle suspend
-/// runs while its execution is still the newest. A refusal rolls the suspend back and
-/// disarms auto-lifecycle, and the pod's teardown later releases the runtime.
+/// runs while its execution is still the newest. A refusal can roll a live
+/// VM back to paused. Idle suspend backs off instead of disarming its
+/// failed stage when a retained pin guards the next attempt.
 /// Runtimes outside Kubernetes have no execution to fence and register
 /// unfenced.
 fn node_local_registration_generation(

@@ -1,0 +1,18 @@
+[Unit]
+Description=SPACE API workloads (started by spaced)
+DefaultDependencies=no
+PartOf=spaced.service
+StartLimitIntervalSec=0
+Before=shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Slice=space.slice
+ExecStart=/usr/bin/sleep infinity
+Delegate=yes
+DelegateSubgroup=holder
+Restart=always
+RestartSec=1
+OOMPolicy=continue
+TasksMax=infinity
+TimeoutStopSec=10

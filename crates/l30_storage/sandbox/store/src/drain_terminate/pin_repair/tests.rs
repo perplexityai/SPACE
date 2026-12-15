@@ -82,7 +82,7 @@ async fn same_time(pool: &PgPool, snapshot: Uuid, like: Uuid) -> TestResult {
     Ok(())
 }
 
-async fn mark(pool: &PgPool, id: SandboxId, artifact: Uuid) -> TestResult {
+pub(super) async fn mark(pool: &PgPool, id: SandboxId, artifact: Uuid) -> TestResult {
     sqlx::query(sql!(
         "UPDATE sandboxes
             SET current_local_artifact_id = $2,
@@ -240,6 +240,33 @@ async fn a_batch_releases_only_the_rows_a_wake_restores_elsewhere() -> TestResul
     let unrelated = execution_on(pool, listed_ok, OTHER_NODE_NAME).await?;
 
     let no_copy = no_copy(pool, node).await?;
+    let (uploading, _) = proven(pool, node).await?;
+    snapshot(
+        pool,
+        uploading,
+        Uuid::now_v7(),
+        "creating",
+        30,
+        &uri("new"),
+        false,
+    )
+    .await?;
+    // Both current selections pick the middle capture; the timestamp
+    // reader picks the last backup of the older one, even after unplacing.
+    let late = insert_sandbox(pool, "suspended", None, Some(node)).await?;
+    let older = Uuid::now_v7();
+    snapshot(pool, late, older, "ready", 120, &uri("older"), false).await?;
+    snapshot(
+        pool,
+        late,
+        Uuid::now_v7(),
+        "ready",
+        60,
+        &uri("latest"),
+        false,
+    )
+    .await?;
+    snapshot(pool, late, older, "ready", 30, &uri("retry"), false).await?;
     let orphaned = insert_sandbox(pool, "suspended", None, Some(node)).await?;
     snapshot(
         pool,
@@ -319,14 +346,14 @@ async fn a_batch_releases_only_the_rows_a_wake_restores_elsewhere() -> TestResul
     .execute(&mut *tx)
     .await?;
     let preview =
-        preview_node_references(&mut *tx, node, Some(NODE_NAME), &listed, TTL_SECS, 100).await?;
+        preview_node_references(&mut *tx, node, Some(NODE_NAME), &listed, TTL_SECS, None).await?;
     tx.rollback().await?;
     assert_eq!(
         table_digest(pool).await?,
         before,
         "the preview writes nothing"
     );
-    assert!(!preview.overflow);
+    assert_eq!(preview.next, None);
     let previewed = |id: SandboxId| {
         preview
             .rows
@@ -379,6 +406,8 @@ async fn a_batch_releases_only_the_rows_a_wake_restores_elsewhere() -> TestResul
     for (id, why) in [
         (listed_other, "not the capture"),
         (no_copy, "loads no ready full snapshot"),
+        (uploading, "newer suspend upload"),
+        (late, "legacy restore reader"),
         (orphaned, "loads no ready full snapshot"),
         (malformed, "storage URI"),
         (tied, "same time"),
@@ -394,7 +423,7 @@ async fn a_batch_releases_only_the_rows_a_wake_restores_elsewhere() -> TestResul
             "{id} keeps naming the node"
         );
     }
-    assert_eq!(held.len(), 9, "{held:?}");
+    assert_eq!(held.len(), 11, "{held:?}");
     assert!(execution_active(pool, live_restore).await?);
     assert!(execution_active(pool, live_activation).await?);
     assert_eq!(placement(pool, started).await?.2, Some(node));
@@ -405,7 +434,7 @@ async fn a_batch_releases_only_the_rows_a_wake_restores_elsewhere() -> TestResul
     // What still names the node is the held rows and the started one: the
     // terminate's check names them.
     let references = node_references(pool, node, Some(NODE_NAME), 20).await?;
-    assert_eq!(references.target.len(), 10, "{references}");
+    assert_eq!(references.target.len(), 12, "{references}");
     Ok(())
 }
 
@@ -829,6 +858,10 @@ fn decide_holds_every_row_short_of_the_proof() {
         target_node_id: Some(node),
         restore_in_flight: false,
         activation_in_flight: false,
+        unordered: false,
+        newer_upload: false,
+        claim_clock_blocked: false,
+        legacy_disagrees: false,
         fresh: picked(capture),
         retry: picked(capture),
         after: picked(capture),
@@ -1389,18 +1422,48 @@ fn guarded_sample() -> u32 {
     10
 }
 
-/// Preview holds exactly the terminate union, including PG-only stopped
-/// rows and execution-only rows with a proven capture; its prefix cannot
-/// claim completeness. Only the row the repair proves releases its
-/// placement, as the batch then does.
+/// Preview pages cover exactly the terminate union, including PG-only
+/// stopped rows and execution-only rows with a proven capture. Only the row
+/// the repair proves releases its placement, as the batch then does.
 #[tokio::test(flavor = "current_thread")]
-async fn preview_preserves_fence_holders_scope_and_overflow() -> TestResult {
+async fn preview_node_references_preserves_fence_holders_from_the_cursor() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let pool = &db.pool;
     let node = insert_node(pool).await?;
     let other = insert_node(pool).await?;
+    // Assign guards in ID order: both placements, active only, execution
+    // only, then target only. Each cursor must include a different guard's
+    // first ID, and the last page must not repeat the executions.
+    let page = MAX_REPAIR_BATCH as usize;
+    let mut ids: Vec<_> = (0..3 * page + 2).map(|_| Uuid::now_v7()).collect();
+    ids.sort_unstable();
+    sqlx::query(sql!(
+        "WITH holders AS (
+             INSERT INTO sandboxes
+                 (id, user_id, org_id, managed_by, lifecycle, placement,
+                  active_node_id, target_node_id, network_policy_generation)
+             SELECT id, $1, $2, $3, 'stopped', 'on_node',
+                    CASE WHEN n <= 2 * $6 THEN $4::UUID END,
+                    CASE WHEN n <= $6 OR n > 3 * $6 THEN $4::UUID END, 1
+               FROM UNNEST($5::UUID[]) WITH ORDINALITY AS ids(id, n)
+             RETURNING id, active_node_id, target_node_id
+         )
+         INSERT INTO sandbox_k8s_executions
+             (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
+         SELECT id, 1, 'space-sbx-' || id, 'sandboxes', $7, 'suspended', TRUE
+           FROM holders WHERE active_node_id IS NULL AND target_node_id IS NULL"
+    ))
+    .bind(pplx_space_db_test_fixtures::SEED_USER_ID)
+    .bind(SEED_ORG_ID)
+    .bind(pplx_space_node_model::SubstrateKind::Kubernetes)
+    .bind(node)
+    .bind(&ids)
+    .bind(i64::from(MAX_REPAIR_BATCH))
+    .bind(NODE_NAME)
+    .execute(pool)
+    .await?;
     let stopped = insert_sandbox(pool, "stopped", Some(node), None).await?;
     let (target, _) = proven(pool, node).await?;
     let (execution_only, _) = proven(pool, other).await?;
@@ -1435,46 +1498,45 @@ async fn preview_preserves_fence_holders_scope_and_overflow() -> TestResult {
     .await?;
     let listed = HashMap::new();
     for name in [Some(NODE_NAME), Some("mismatched-worker"), None] {
-        let preview = preview_node_references(&mut *tx, node, name, &listed, TTL_SECS, 100).await?;
-        let refs = node_references(&mut *tx, node, name, 100).await?;
-        let mut expected = vec![stopped, target];
+        let refs = node_references(&mut *tx, node, name, 4 * MAX_REPAIR_BATCH).await?;
+        let mut expected = refs.active;
+        expected.extend(refs.target);
+        expected.extend(refs.executions);
+        expected.sort_unstable();
+        expected.dedup();
+        let mut seeded: Vec<_> = ids.iter().copied().map(SandboxId::from_uuid).collect();
+        seeded.extend([stopped, target]);
         if name == Some(NODE_NAME) {
-            expected.extend([terminal, execution_only]);
+            seeded.extend([terminal, execution_only]);
+        } else {
+            seeded.drain(2 * page..3 * page);
         }
-        expected.sort();
-        let mut terminate_ids = refs.active;
-        terminate_ids.extend(refs.target);
-        terminate_ids.extend(refs.executions);
-        terminate_ids.sort();
-        terminate_ids.dedup();
-        assert_eq!(terminate_ids, expected);
+        seeded.sort_unstable();
+        assert_eq!(expected, seeded);
+        let mut preview = Vec::new();
+        let mut from = None;
+        loop {
+            let page =
+                preview_node_references(&mut *tx, node, name, &listed, TTL_SECS, from).await?;
+            assert!(!page.rows.is_empty());
+            preview.extend(page.rows);
+            assert_eq!(page.next, expected.get(preview.len()).copied());
+            from = page.next;
+            if from.is_none() {
+                break;
+            }
+        }
         assert_eq!(
-            preview
-                .rows
-                .iter()
-                .map(|row| row.sandbox_id)
-                .collect::<Vec<_>>(),
+            preview.iter().map(|row| row.sandbox_id).collect::<Vec<_>>(),
             expected
         );
-        assert!(!preview.overflow);
-        for limit in [0, 1, expected.len() as u32] {
-            let bounded =
-                preview_node_references(&mut *tx, node, name, &listed, TTL_SECS, limit).await?;
-            assert_eq!(bounded.rows, preview.rows[..limit as usize]);
-            assert_eq!(bounded.overflow, (limit as usize) < expected.len());
-        }
         let stopped_row = preview
-            .rows
             .iter()
             .find(|row| row.sandbox_id == stopped)
             .unwrap();
         assert!(!stopped_row.releases_placement);
         assert_eq!(stopped_row.executions_without_node, 1);
-        let target_row = preview
-            .rows
-            .iter()
-            .find(|row| row.sandbox_id == target)
-            .unwrap();
+        let target_row = preview.iter().find(|row| row.sandbox_id == target).unwrap();
         assert!(target_row.releases_placement);
         assert_eq!(target_row.source_execution_id, None);
         assert_eq!(target_row.active_executions, 1);
@@ -1484,7 +1546,6 @@ async fn preview_preserves_fence_holders_scope_and_overflow() -> TestResult {
         );
         if name == Some(NODE_NAME) {
             let row = preview
-                .rows
                 .iter()
                 .find(|row| row.sandbox_id == execution_only)
                 .unwrap();

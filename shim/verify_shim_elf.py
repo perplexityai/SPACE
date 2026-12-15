@@ -8,13 +8,33 @@ import struct
 import sys
 from pathlib import Path
 
+try:
+    from python.runfiles import Runfiles
+except ImportError:  # pragma: no cover - allows standalone invocation outside Bazel
+    Runfiles = None
+
+
+def _resolve_runfile(raw_path: str) -> Path:
+    direct = Path(raw_path)
+    if direct.exists():
+        return direct
+    if Runfiles is not None:
+        rf = Runfiles.Create()
+        if rf is not None:
+            resolved = rf.Rlocation(raw_path)
+            if resolved:
+                candidate = Path(resolved)
+                if candidate.exists():
+                    return candidate
+    raise FileNotFoundError(f"failed to resolve runfile path: {raw_path}")
+
 
 def main(argv: list[str]) -> int:
     if len(argv) != 3:
         raise SystemExit(f"usage: {argv[0]} <shim-bin> <shim-sha256>")
 
-    shim_bin = Path(argv[1])
-    shim_sha256 = Path(argv[2])
+    shim_bin = _resolve_runfile(argv[1])
+    shim_sha256 = _resolve_runfile(argv[2])
 
     data = shim_bin.read_bytes()
     if len(data) < 64 or data[:4] != b"\x7fELF":

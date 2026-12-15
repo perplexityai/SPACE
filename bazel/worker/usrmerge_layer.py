@@ -13,38 +13,12 @@ import argparse
 import os
 import tarfile
 
-_USRMERGE_PREFIXES = ("bin", "sbin", "lib", "lib64")
-
-# Documentation, man pages, locales, and packaging metadata that are never read
-# at runtime by worker services (matching slim container hygiene while keeping
-# every runtime binary, shared library, config file, and CA bundle intact).
-_PRUNED_PREFIXES = (
-    "./usr/share/doc/",
-    "./usr/share/man/",
-    "./usr/share/info/",
-    "./usr/share/locale/",
-    "./usr/share/lintian/",
-    "./usr/share/bash-completion/",
-    "./var/lib/apt/lists/",
+from usrmerge_lib import (
+    PRUNED_PREFIXES as _PRUNED_PREFIXES,
+    USRMERGE_PREFIXES as _USRMERGE_PREFIXES,
+    is_pruned_path,
+    rewrite_usrmerge_path as rewrite_path,
 )
-
-
-def is_pruned_path(path: str) -> bool:
-    """Return True if a normalized merged-usr tar path should be pruned."""
-    normalized = path.rstrip("/") + "/"
-    return any(normalized.startswith(prefix) for prefix in _PRUNED_PREFIXES)
-
-
-def rewrite_path(path: str) -> str:
-    """Rewrite leading bin/sbin/lib/lib64 paths into usr/."""
-    normalized = path.lstrip("./")
-    if not normalized:
-        return "."
-    parts = normalized.split("/", 1)
-    if parts[0] in _USRMERGE_PREFIXES:
-        rest = parts[1] if len(parts) > 1 else ""
-        return f"./usr/{parts[0]}/{rest}".rstrip("/") if rest else f"./usr/{parts[0]}"
-    return f"./{normalized}"
 
 
 def normalize_tar(src_path: str, dst_path: str) -> None:

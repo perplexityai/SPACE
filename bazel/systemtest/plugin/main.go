@@ -69,11 +69,30 @@ type guestBinsEntry struct {
 	SpacedSvc string `json:"spaced_svc"`
 }
 
+// seedRootfsEntry mirrors the optional `seed_rootfs` field in
+// `//docker:kind_service_images_manifest`.
+type seedRootfsEntry struct {
+	Rootfs  string `json:"rootfs"`
+	Debugfs string `json:"debugfs,omitempty"`
+	E2fsck  string `json:"e2fsck,omitempty"`
+	SHA256  string `json:"sha256,omitempty"`
+}
+
+// seedRootfsPaths holds resolved host paths for the Bazel-built seed rootfs
+// and optional hermetic e2fsprogs helpers passed to `build-seed.sh`.
+type seedRootfsPaths struct {
+	RootfsPath  string
+	DebugfsPath string
+	E2fsckPath  string
+	SHA256      string
+}
+
 // imagesManifest mirrors `//docker:kind_service_images_manifest`.
 type imagesManifest struct {
-	RustBuild string          `json:"rust_build"`
-	GuestBins *guestBinsEntry `json:"guest_bins,omitempty"`
-	Images    []imageEntry    `json:"images"`
+	RustBuild  string           `json:"rust_build"`
+	GuestBins  *guestBinsEntry  `json:"guest_bins,omitempty"`
+	SeedRootfs *seedRootfsEntry `json:"seed_rootfs,omitempty"`
+	Images     []imageEntry     `json:"images"`
 }
 
 // instanceState is serialized into CreateResponse.InstanceData so
@@ -116,6 +135,7 @@ type loadedImagesResult struct {
 	ServiceTarballs map[string]string
 	SpacedPath      string
 	SpacedSvcPath   string
+	SeedRootfs      *seedRootfsPaths
 }
 
 type kindPlugin struct {
@@ -126,7 +146,7 @@ type kindPlugin struct {
 	lockClusterFn   func(clusterName string) (func(), error)
 	clusterExistsFn func(ctx context.Context, clusterName string) (bool, error)
 	loadImagesFn    func(ctx context.Context, manifest *imagesManifest) (*loadedImagesResult, error)
-	provisionFn     func(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir string, precreatedCluster bool) (bool, error)
+	provisionFn     func(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir string, seedRootfs *seedRootfsPaths, precreatedCluster bool) (bool, error)
 	teardownFn      func(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error
 }
 
@@ -151,11 +171,11 @@ func (p *kindPlugin) loadImages(ctx context.Context, manifest *imagesManifest) (
 	return loadOCIImages(ctx, manifest)
 }
 
-func (p *kindPlugin) provision(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir string, precreatedCluster bool) (bool, error) {
+func (p *kindPlugin) provision(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir string, seedRootfs *seedRootfsPaths, precreatedCluster bool) (bool, error) {
 	if p.provisionFn != nil {
-		return p.provisionFn(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, precreatedCluster)
+		return p.provisionFn(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, seedRootfs, precreatedCluster)
 	}
-	return provisionKindCluster(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, precreatedCluster, p.clusterExists)
+	return provisionKindCluster(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, seedRootfs, precreatedCluster, p.clusterExists)
 }
 
 func (p *kindPlugin) teardown(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error {
@@ -345,6 +365,7 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 		var loadedRustImageID string
 		var tarballsManifestPath string
 		var seedGuestBinDir string
+		var seedRootfs *seedRootfsPaths
 		if loaded != nil {
 			loadedRustImageID = loaded.RustImageID
 			if len(loaded.ServiceTarballs) > 0 {
@@ -363,10 +384,11 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 					return nil, status.Errorf(codes.Internal, "staging guest binaries: %v", err)
 				}
 			}
+			seedRootfs = loaded.SeedRootfs
 		}
 
 		provisionStart := time.Now()
-		clusterTouched, err := p.provision(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, tarballsManifestPath, seedGuestBinDir, precreatedCluster)
+		clusterTouched, err := p.provision(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, tarballsManifestPath, seedGuestBinDir, seedRootfs, precreatedCluster)
 		log.Printf("provisioned Kind cluster %q (precreated=%t) in %s (err=%v)", clusterName, precreatedCluster, time.Since(provisionStart).Round(time.Millisecond), err)
 		if err != nil {
 			if clusterTouched {
@@ -837,6 +859,52 @@ func loadOCIImages(ctx context.Context, manifest *imagesManifest) (*loadedImages
 		res.SpacedPath = absSpaced
 		res.SpacedSvcPath = absSpacedSvc
 	}
+	if manifest.SeedRootfs != nil {
+		if manifest.SeedRootfs.Rootfs == "" {
+			return nil, errors.New("seed_rootfs must specify a rootfs rlocation")
+		}
+		rootfsPath, err := rf.Rlocation(manifest.SeedRootfs.Rootfs)
+		if err != nil {
+			return nil, fmt.Errorf("resolving seed rootfs (%q): %w", manifest.SeedRootfs.Rootfs, err)
+		}
+		absRootfs, err := filepath.Abs(rootfsPath)
+		if err != nil {
+			return nil, fmt.Errorf("resolving absolute path for %s: %w", rootfsPath, err)
+		}
+		wantSHA := strings.TrimSpace(manifest.SeedRootfs.SHA256)
+		if wantSHA != "" {
+			if err := verifyFileSHA256(absRootfs, wantSHA); err != nil {
+				return nil, fmt.Errorf("verifying Bazel seed rootfs: %w", err)
+			}
+		}
+		sr := &seedRootfsPaths{
+			RootfsPath: absRootfs,
+			SHA256:     wantSHA,
+		}
+		if manifest.SeedRootfs.Debugfs != "" {
+			p, err := rf.Rlocation(manifest.SeedRootfs.Debugfs)
+			if err != nil {
+				return nil, fmt.Errorf("resolving seed debugfs (%q): %w", manifest.SeedRootfs.Debugfs, err)
+			}
+			absP, err := filepath.Abs(p)
+			if err != nil {
+				return nil, fmt.Errorf("resolving absolute path for %s: %w", p, err)
+			}
+			sr.DebugfsPath = absP
+		}
+		if manifest.SeedRootfs.E2fsck != "" {
+			p, err := rf.Rlocation(manifest.SeedRootfs.E2fsck)
+			if err != nil {
+				return nil, fmt.Errorf("resolving seed e2fsck (%q): %w", manifest.SeedRootfs.E2fsck, err)
+			}
+			absP, err := filepath.Abs(p)
+			if err != nil {
+				return nil, fmt.Errorf("resolving absolute path for %s: %w", p, err)
+			}
+			sr.E2fsckPath = absP
+		}
+		res.SeedRootfs = sr
+	}
 	return res, nil
 }
 
@@ -887,12 +955,14 @@ type provisionConfig struct {
 	PrebuiltRustSHA          string
 	PrebuiltTarballsManifest string
 	SeedGuestBinDir          string
+	SeedRootfs               *seedRootfsPaths
 	PrecreatedCluster        bool
 }
 
 func buildProvisionPlan(cfg provisionConfig) ([][]string, map[string]string, error) {
 	seedGuestBinDir := strings.TrimSpace(cfg.SeedGuestBinDir)
-	if seedGuestBinDir == "" {
+	hasPrebuiltSeed := cfg.SeedRootfs != nil && strings.TrimSpace(cfg.SeedRootfs.RootfsPath) != ""
+	if seedGuestBinDir == "" && !hasPrebuiltSeed {
 		if strings.TrimSpace(cfg.PrebuiltRustImageID) == "" {
 			return nil, nil, errors.New("SPACE_KIND_PREBUILT_RUST_IMAGE_ID must be populated from the loaded space-rust-build-kind:local image")
 		}
@@ -916,10 +986,22 @@ func buildProvisionPlan(cfg provisionConfig) ([][]string, map[string]string, err
 	}
 	if seedGuestBinDir != "" {
 		env["SPACE_SEED_GUEST_BIN_DIR"] = seedGuestBinDir
-	} else {
+	} else if !hasPrebuiltSeed {
 		env["SPACE_KIND_RUST_ARTIFACTS"] = "prebuilt"
 		env["SPACE_KIND_PREBUILT_RUST_IMAGE_ID"] = cfg.PrebuiltRustImageID
 		env["SPACE_KIND_PREBUILT_RUST_SHA"] = cfg.PrebuiltRustSHA
+	}
+	if hasPrebuiltSeed {
+		env["SPACE_KIND_PREBUILT_SEED_ROOTFS"] = strings.TrimSpace(cfg.SeedRootfs.RootfsPath)
+		if sha := strings.TrimSpace(cfg.SeedRootfs.SHA256); sha != "" {
+			env["SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256"] = sha
+		}
+		if p := strings.TrimSpace(cfg.SeedRootfs.DebugfsPath); p != "" {
+			env["SPACE_KIND_PREBUILT_SEED_DEBUGFS"] = p
+		}
+		if p := strings.TrimSpace(cfg.SeedRootfs.E2fsckPath); p != "" {
+			env["SPACE_KIND_PREBUILT_SEED_E2FSCK"] = p
+		}
 	}
 	if strings.TrimSpace(cfg.PrebuiltTarballsManifest) != "" {
 		env["SPACE_KIND_PREBUILT_TARBALLS_MANIFEST"] = cfg.PrebuiltTarballsManifest
@@ -1004,7 +1086,11 @@ func kindStateDir() string {
 }
 
 func provisionLogPath(clusterName string) string {
-	return filepath.Join(kindStateDir(), fmt.Sprintf("plugin-provision-%s.log", clusterName))
+	dir := strings.TrimSpace(os.Getenv("TEST_UNDECLARED_OUTPUTS_DIR"))
+	if dir == "" {
+		dir = kindStateDir()
+	}
+	return filepath.Join(dir, fmt.Sprintf("plugin-provision-%s.log", clusterName))
 }
 
 // acquireClusterLock takes a cross-process advisory flock scoped to clusterName
@@ -1062,11 +1148,13 @@ func isClusterCreatingStep(argv []string) bool {
 func provisionKindCluster(
 	ctx context.Context,
 	repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir string,
+	seedRootfs *seedRootfsPaths,
 	precreatedCluster bool,
 	clusterExists func(ctx context.Context, clusterName string) (bool, error),
 ) (bool, error) {
 	var rustImageID, rustSHA string
-	if strings.TrimSpace(seedGuestBinDir) == "" {
+	hasPrebuiltSeed := seedRootfs != nil && strings.TrimSpace(seedRootfs.RootfsPath) != ""
+	if strings.TrimSpace(seedGuestBinDir) == "" && !hasPrebuiltSeed {
 		var err error
 		rustImageID, rustSHA, err = inspectPrebuiltRustHandoff(ctx, repoRoot, loadedRustImageID)
 		if err != nil {
@@ -1086,6 +1174,7 @@ func provisionKindCluster(
 		PrebuiltRustSHA:          rustSHA,
 		PrebuiltTarballsManifest: prebuiltTarballsManifest,
 		SeedGuestBinDir:          seedGuestBinDir,
+		SeedRootfs:               seedRootfs,
 		PrecreatedCluster:        precreatedCluster,
 	})
 	if err != nil {

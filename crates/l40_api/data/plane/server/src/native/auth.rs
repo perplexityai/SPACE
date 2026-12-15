@@ -176,8 +176,9 @@ pub(crate) enum RouteResolutionError {
     Unauthenticated,
     Forbidden,
     SessionNotFound,
-    /// The sandbox has no route yet, and something is about to give it one.
-    SessionNotReady,
+    /// The sandbox has no route yet, and something is about to give it one:
+    /// with the sandbox and the reason, when the resolver named them.
+    SessionNotReady(pplx_space_sandbox_grpc::SessionRouteNotReady),
     /// The sandbox has no route and nothing is about to give it one: it is
     /// at rest, no wake is queued for it, and none could be queued.
     SessionAtRest(pplx_space_sandbox_grpc::SessionRouteAtRest),
@@ -191,7 +192,7 @@ impl RouteResolutionError {
             Self::Unauthenticated => "unauthenticated",
             Self::Forbidden => "forbidden",
             Self::SessionNotFound => "session_not_found",
-            Self::SessionNotReady => "session_not_ready",
+            Self::SessionNotReady(_) => "session_not_ready",
             Self::SessionAtRest(_) => "sandbox_not_running",
             Self::ResolutionFailed => "route_resolution_failed",
             Self::RouteStateInvalid => "route_state_invalid",
@@ -203,7 +204,7 @@ impl RouteResolutionError {
             Self::Unauthenticated => DataPlaneErrorCode::Unauthenticated,
             Self::Forbidden => DataPlaneErrorCode::Forbidden,
             Self::SessionNotFound => DataPlaneErrorCode::SessionNotFound,
-            Self::SessionNotReady => DataPlaneErrorCode::SessionNotReady,
+            Self::SessionNotReady(_) => DataPlaneErrorCode::SessionNotReady,
             // As the node's refusal to start work on a sandbox not running.
             Self::SessionAtRest(_) => DataPlaneErrorCode::BackendStreamError,
             Self::ResolutionFailed => DataPlaneErrorCode::RouteResolutionFailed,
@@ -215,7 +216,7 @@ impl RouteResolutionError {
         match self {
             Self::Unauthenticated | Self::Forbidden => (ResponseOrigin::Client, ResponseKind::Auth),
             Self::SessionNotFound => (ResponseOrigin::Client, ResponseKind::Validation),
-            Self::SessionNotReady => (ResponseOrigin::Cluster, ResponseKind::RouteNotReady),
+            Self::SessionNotReady(_) => (ResponseOrigin::Cluster, ResponseKind::RouteNotReady),
             Self::SessionAtRest(_) => (ResponseOrigin::Cluster, ResponseKind::RouteUnavailable),
             Self::ResolutionFailed => (ResponseOrigin::Cluster, ResponseKind::RouteResolution),
             Self::RouteStateInvalid => (ResponseOrigin::DataPlane, ResponseKind::Internal),
@@ -255,6 +256,22 @@ impl SandboxNotRunning {
     /// or state.
     pub(crate) fn at_rest(at_rest: pplx_space_sandbox_grpc::SessionRouteAtRest) -> Self {
         match (at_rest.sandbox_id, at_rest.state) {
+            // A wake would only start another restore with nothing to
+            // restore, so the answer offers none.
+            (Some(sandbox_id), Some(state)) if at_rest.unrestorable => {
+                let mut refusal = Self::new(
+                    sandbox_id,
+                    &pplx_space_public_api::SandboxLifecycleState::from(state),
+                );
+                refusal.message = format!(
+                    "sandbox is {}, and no restore source can restore it",
+                    state.as_str()
+                );
+                refusal
+                    .details
+                    .retain(|detail| detail.key != pplx_space_public_api::SANDBOX_WAKE_DETAIL_KEY);
+                refusal
+            }
             (Some(sandbox_id), Some(state)) => Self::new(
                 sandbox_id,
                 &pplx_space_public_api::SandboxLifecycleState::from(state),
@@ -321,15 +338,20 @@ pub(crate) fn route_resolution_http_error(error: RouteResolutionError) -> Respon
             origin,
             kind,
         ),
-        RouteResolutionError::SessionNotReady => {
-            let mut response = data_plane_http_error(
+        RouteResolutionError::SessionNotReady(not_ready) => {
+            observe_data_plane_http_error(StatusCode::SERVICE_UNAVAILABLE, origin, kind);
+            let mut response = (
                 StatusCode::SERVICE_UNAVAILABLE,
-                DataPlaneHttpErrorCode::NotReady,
-                "session route is not ready",
-                true,
-                origin,
-                kind,
-            );
+                Json(DataPlaneHttpErrorEnvelope {
+                    error: DataPlaneHttpError {
+                        code: DataPlaneHttpErrorCode::NotReady,
+                        message: "session route is not ready".to_string(),
+                        retryable: true,
+                        details: session_route_not_ready_details(not_ready),
+                    },
+                }),
+            )
+                .into_response();
             insert_retry_after(&mut response, Some(SESSION_NOT_READY_RETRY_AFTER));
             response
         }
@@ -353,6 +375,39 @@ pub(crate) fn route_resolution_http_error(error: RouteResolutionError) -> Respon
             kind,
         ),
     }
+}
+
+/// Detail key naming why a session route is not ready yet.
+pub(crate) const ROUTE_NOT_READY_REASON_DETAIL_KEY: &str = "route_not_ready_reason";
+/// Detail key naming the sandbox a session route is not ready for.
+pub(crate) const SANDBOX_ID_DETAIL_KEY: &str = "sandbox_id";
+
+/// The details of a route that is not ready: the sandbox and why, each when
+/// the resolver named it, so the answer can be triaged without traces.
+pub(crate) fn session_route_not_ready_details(
+    not_ready: pplx_space_sandbox_grpc::SessionRouteNotReady,
+) -> Vec<pplx_space_public_api::PublicErrorDetail> {
+    [
+        not_ready.reason.map(|reason| {
+            (
+                ROUTE_NOT_READY_REASON_DETAIL_KEY,
+                reason.as_str().to_string(),
+            )
+        }),
+        not_ready.sandbox_id.map(|sandbox_id| {
+            (
+                SANDBOX_ID_DETAIL_KEY,
+                pplx_space_public_api::PublicSandboxId::from(sandbox_id).to_string(),
+            )
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|(key, value)| pplx_space_public_api::PublicErrorDetail {
+        key: key.to_string(),
+        value,
+    })
+    .collect()
 }
 
 pub(crate) fn data_plane_http_error(

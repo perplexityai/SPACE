@@ -14,7 +14,7 @@ actions:
     resource_requests:
       cpu: 8
       memory: "16GB"
-      disk: "40GB"
+      disk: "64GB"
     platform_properties:
       remote-snapshot-save-policy: none-available
       snapshot-read-policy: local-first
@@ -48,7 +48,7 @@ actions:
     resource_requests:
       cpu: 8
       memory: "16GB"
-      disk: "40GB"
+      disk: "64GB"
     platform_properties:
       remote-snapshot-save-policy: none-available
       snapshot-read-policy: local-first
@@ -130,7 +130,7 @@ actions:
     resource_requests:
       cpu: 8
       memory: "16GB"
-      disk: "40GB"
+      disk: "64GB"
     platform_properties:
       remote-snapshot-save-policy: none-available
       snapshot-read-policy: local-first
@@ -161,7 +161,7 @@ actions:
     resource_requests:
       cpu: 8
       memory: "16GB"
-      disk: "40GB"
+      disk: "64GB"
     platform_properties:
       remote-snapshot-save-policy: none-available
       snapshot-read-policy: local-first
@@ -194,7 +194,7 @@ actions:
     resource_requests:
       cpu: 8
       memory: "16GB"
-      disk: "40GB"
+      disk: "64GB"
     platform_properties:
       remote-snapshot-save-policy: none-available
       snapshot-read-policy: local-first

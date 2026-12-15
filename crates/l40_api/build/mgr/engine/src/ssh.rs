@@ -37,13 +37,23 @@ pub enum SshError {
     CopyIo(#[source] std::io::Error),
     #[error("copy payload error: {0}")]
     CopyPayload(String),
+    #[error("spaced host connection failed: {0}")]
+    SpacedConnect(String),
+    #[error("spaced guest RPC failed: {0}")]
+    SpacedRpc(String),
+    #[error("guest command exited with status {exit_code}")]
+    SpacedCommandExit { exit_code: i32 },
+    #[error("guest command terminated by signal {signal:?}")]
+    SpacedCommandSignaled { signal: Option<i32> },
+    #[error("guest command timed out")]
+    SpacedCommandTimedOut,
 }
 
 impl SshError {
     /// The bounded cause metrics report for a guest operation's failure.
     pub fn error_kind(&self) -> crate::TemplateBuildErrorKind {
         match self {
-            Self::NotReady { .. } | Self::BoundedOperation => {
+            Self::NotReady { .. } | Self::BoundedOperation | Self::SpacedCommandTimedOut => {
                 crate::TemplateBuildErrorKind::Timeout
             }
             Self::MissingKey { .. }
@@ -53,7 +63,11 @@ impl SshError {
             | Self::CommandInput(_)
             | Self::CommandRetries
             | Self::CopyIo(_)
-            | Self::CopyPayload(_) => crate::TemplateBuildErrorKind::Other,
+            | Self::CopyPayload(_)
+            | Self::SpacedConnect(_)
+            | Self::SpacedRpc(_)
+            | Self::SpacedCommandExit { .. }
+            | Self::SpacedCommandSignaled { .. } => crate::TemplateBuildErrorKind::Other,
         }
     }
 
@@ -61,7 +75,10 @@ impl SshError {
     /// payload it could not copy, is the recipe's own failure.
     pub fn recipe_step_error_kind(&self) -> crate::TemplateBuildErrorKind {
         match self {
-            Self::CommandStatus(_) | Self::CopyPayload(_) => crate::TemplateBuildErrorKind::Recipe,
+            Self::CommandStatus(_)
+            | Self::CopyPayload(_)
+            | Self::SpacedCommandExit { .. }
+            | Self::SpacedCommandSignaled { .. } => crate::TemplateBuildErrorKind::Recipe,
             error => error.error_kind(),
         }
     }
@@ -309,7 +326,7 @@ fn send_command_script(mut command: Command, script: &str) -> Result<(), SshErro
     written.map_err(SshError::CommandInput)
 }
 
-fn copy_unpack_command(dest: &str) -> String {
+pub(crate) fn copy_unpack_command(dest: &str) -> String {
     format!("tar -xpf - -C {}", shell_quote(dest))
 }
 
@@ -329,7 +346,7 @@ fn send_copy_archive(source: &Path, mut command: Command) -> Result<(), SshError
     Ok(())
 }
 
-fn pack_copy_archive(source: &Path, writer: impl std::io::Write) -> std::io::Result<()> {
+pub(crate) fn pack_copy_archive(source: &Path, writer: impl std::io::Write) -> std::io::Result<()> {
     let name = source.file_name().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,

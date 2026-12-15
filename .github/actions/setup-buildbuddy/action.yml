@@ -9,6 +9,10 @@ inputs:
     description: Save Bazel repo_contents_cache on main push misses
     required: false
     default: "false"
+  repo-cache-prefix:
+    description: Cache key prefix for Bazel repo_contents_cache
+    required: false
+    default: "bazel-repo-contents-v2"
 runs:
   using: composite
   steps:
@@ -61,14 +65,14 @@ runs:
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ runner.temp }}/bazel-repo-contents-cache
-        key: bazel-repo-contents-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
+        key: ${{ inputs.repo-cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
     - if: ${{ inputs.repo-cache == 'true' && !(inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE') }}
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/bazel-repo-contents-cache
-        key: bazel-repo-contents-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
+        key: ${{ inputs.repo-cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
         restore-keys: |
-          bazel-repo-contents-v2-${{ runner.os }}-${{ runner.arch }}-
+          ${{ inputs.repo-cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-
     - shell: bash
       env:
         REPO_CACHE: ${{ inputs.repo-cache }}

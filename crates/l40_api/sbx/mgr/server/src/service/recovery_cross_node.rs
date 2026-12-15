@@ -356,6 +356,9 @@ pub(super) struct CrossNodeRestoreRequest<'a> {
     pub(super) storage_uri: Option<&'a str>,
     pub(super) execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     pub(super) activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    /// A foreground caller may insert a missing row only while it holds
+    /// the producer admission it acquired before staging.
+    pub(super) first_materialization: Option<&'a super::write_gate::WriteAdmission>,
     pub(super) recovery: Option<QuarantineRecoveryContext<'a>>,
     pub(super) restore_artifact_as_new: Option<&'a RestoreArtifactAsNewContext>,
     pub(super) target: CrossNodeRestoreTarget,
@@ -1186,6 +1189,7 @@ impl SandboxManagerService {
             storage_uri: Some(&plan.storage_uri),
             execution_generation: Some(plan.execution_generation),
             activation_attempt_id: None,
+            first_materialization: None,
             recovery: Some(QuarantineRecoveryContext {
                 plan,
                 claim: claimed,
@@ -1357,6 +1361,7 @@ impl SandboxManagerService {
             storage_uri,
             execution_generation,
             activation_attempt_id,
+            first_materialization,
             recovery,
             restore_artifact_as_new,
             target,
@@ -1483,6 +1488,11 @@ impl SandboxManagerService {
             } else {
                 return Ok(None);
             }
+        } else if first_materialization.is_none() && recovery.is_none() {
+            // Delete can remove the row while a resume waits for staging.
+            // Without that row the drain no longer sees the work. Only a
+            // counted first materialization or a claimed orphan may insert.
+            return Err(RestoreError::RestorePhaseTransitionLost { sandbox_id });
         };
 
         let expected_restore_source =
@@ -2471,4 +2481,4 @@ fn rebind_artifact_snapshot_owner(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

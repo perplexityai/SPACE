@@ -31,8 +31,8 @@ use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId, SandboxLifecycle};
 
 use pplx_space_sandbox_portability::{
-    restore_retry_source_agreed, restore_retry_suspended_revert_agreed,
-    restore_revert_forfeits_window_agreed,
+    fresh_restore_claim_blocked_by_clock, restore_retry_source_agreed,
+    restore_retry_suspended_revert_agreed, restore_revert_forfeits_window_agreed,
 };
 use pplx_space_sandbox_routability::routable_execution_or_non_k8s;
 use pplx_space_sql_locator::sql;
@@ -122,10 +122,24 @@ pub(crate) async fn advance_fresh_restore_claim_cutoff(
     executor: impl sqlx::PgExecutor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<(), RestoreClaimError> {
-    let q = sqlx::query_scalar(sql!(
-        "WITH clock AS MATERIALIZED (SELECT s.id, clock_timestamp() AS at, s.placement_changed_at AS placed_at FROM sandboxes s WHERE s.id = $1), newest AS (SELECT MAX(sn.\"timestamp\") AS at FROM snapshots sn JOIN sandboxes s ON s.id = sn.sandbox_id WHERE sn.sandbox_id = $1 AND sn.type = 'full' AND (s.current_local_artifact_id IS NULL OR (sn.local_artifact_id = s.current_local_artifact_id AND sn.artifact_kind = s.current_local_artifact_kind))), advanced AS (UPDATE sandboxes s SET lifecycle_changed_at = GREATEST(clock.at, COALESCE(newest.at + INTERVAL '1 microsecond', '-infinity'::timestamptz)) FROM clock, newest WHERE s.id = clock.id AND NOT COALESCE(newest.at >= clock.at, FALSE) AND NOT COALESCE(clock.placed_at >= clock.at, FALSE)) SELECT COALESCE(newest.at >= clock.at, FALSE) OR COALESCE(clock.placed_at >= clock.at, FALSE) FROM clock, newest"
-    ));
-    if q.bind(sandbox_id)
+    // An admitted sample is already strictly later than every applicable
+    // attempt. Write that same sample so the retry window cannot move.
+    static ADVANCE: LazyLock<String> = LazyLock::new(|| {
+        let blocked = fresh_restore_claim_blocked_by_clock("s", "clock.at");
+        sql!(format!(
+            "WITH clock AS MATERIALIZED (SELECT clock_timestamp() AS at),
+                  checked AS MATERIALIZED (
+                      SELECT s.id, clock.at, {blocked} AS blocked
+                        FROM sandboxes s CROSS JOIN clock WHERE s.id = $1
+                  ), advanced AS (
+                      UPDATE sandboxes s SET lifecycle_changed_at = checked.at
+                        FROM checked WHERE s.id = checked.id AND NOT checked.blocked
+                  )
+             SELECT blocked FROM checked"
+        ))
+    });
+    if sqlx::query_scalar(sqlx::AssertSqlSafe(ADVANCE.as_str()))
+        .bind(sandbox_id)
         .fetch_optional(executor)
         .await
         .map_err(DbError::from)?

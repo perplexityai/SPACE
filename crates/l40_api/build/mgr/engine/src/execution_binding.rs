@@ -59,6 +59,17 @@ pub enum BuildExecutionBindingError {
     Schema(#[from] pplx_space_template_manifest::TemplateMetadataSchemaError),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ScratchExecutionFields {
+    pub runtime_kind: String,
+    pub runtime_version: String,
+    pub state_format: String,
+    pub state_format_version: String,
+    pub kernel_format: String,
+    pub kernel_version: Option<String>,
+    pub kernel_digest: Option<String>,
+}
+
 #[derive(Debug)]
 pub(super) struct BuildExecutionBinding {
     definition: EnvironmentDefinition,
@@ -309,11 +320,10 @@ impl BuildExecutionBinding {
         Ok(bound)
     }
 
-    pub(super) fn configure_scratch(
+    pub(super) fn scratch_execution_fields(
         &self,
-        command: &mut tokio::process::Command,
         pin: Option<&super::GuestKernelPin>,
-    ) -> Result<(), BuildExecutionBindingError> {
+    ) -> Result<ScratchExecutionFields, BuildExecutionBindingError> {
         use pplx_space_execution_common::environment::{
             FIRECRACKER_BOOT_CONTRACT, FIRECRACKER_MACHINE_CONTRACT,
         };
@@ -385,23 +395,42 @@ impl BuildExecutionBinding {
         if pin.is_some_and(|pin| &pin.version != version || pin.digest != digest) {
             return Err(BuildExecutionBindingError::KernelPin);
         }
+        Ok(ScratchExecutionFields {
+            runtime_kind: self.execution.runtime().kind.as_str().to_string(),
+            runtime_version: self.execution.runtime().version.as_str().to_string(),
+            state_format: state_format
+                .as_ref()
+                .map_or_else(String::new, |s| s.format.as_str().to_string()),
+            state_format_version: state_format
+                .as_ref()
+                .map_or_else(String::new, |s| s.version.as_str().to_string()),
+            kernel_format: boot.format().as_str().to_string(),
+            kernel_version: Some(version.as_str().to_string()),
+            kernel_digest: Some(digest.to_string()),
+        })
+    }
+
+    pub(super) fn configure_scratch(
+        &self,
+        command: &mut tokio::process::Command,
+        pin: Option<&super::GuestKernelPin>,
+    ) -> Result<(), BuildExecutionBindingError> {
+        let fields = self.scratch_execution_fields(pin)?;
         // Values are resolved observations, never inherited selector ENV values.
-        command.env("SPACE_SEED_RUNTIME", self.execution.runtime().kind.as_str());
-        command.env(
-            "SPACE_SEED_RUNTIME_VERSION",
-            self.execution.runtime().version.as_str(),
-        );
-        command.env(
-            "SPACE_SEED_STATE_FORMAT",
-            state_format.as_ref().map_or("", |s| s.format.as_str()),
-        );
+        command.env("SPACE_SEED_RUNTIME", &fields.runtime_kind);
+        command.env("SPACE_SEED_RUNTIME_VERSION", &fields.runtime_version);
+        command.env("SPACE_SEED_STATE_FORMAT", &fields.state_format);
         command.env(
             "SPACE_SEED_STATE_FORMAT_VERSION",
-            state_format.as_ref().map_or("", |s| s.version.as_str()),
+            &fields.state_format_version,
         );
-        command.env("SPACE_SEED_KERNEL_FORMAT", boot.format().as_str());
-        command.env("SPACE_SEED_KERNEL_VERSION", version.as_str());
-        command.env("SPACE_SEED_KERNEL_DIGEST", digest.to_string());
+        command.env("SPACE_SEED_KERNEL_FORMAT", &fields.kernel_format);
+        if let Some(version) = &fields.kernel_version {
+            command.env("SPACE_SEED_KERNEL_VERSION", version);
+        }
+        if let Some(digest) = &fields.kernel_digest {
+            command.env("SPACE_SEED_KERNEL_DIGEST", digest);
+        }
         Ok(())
     }
 
@@ -440,31 +469,43 @@ impl BuildExecutionBinding {
     }
 }
 
+pub(super) fn legacy_scratch_execution_fields(
+    pin: Option<&super::GuestKernelPin>,
+) -> ScratchExecutionFields {
+    use pplx_space_execution_spec::{
+        INITIAL_FIRECRACKER_RUNTIME_VERSION, INITIAL_FIRECRACKER_STATE_FORMAT_VERSION,
+    };
+    ScratchExecutionFields {
+        runtime_kind: "firecracker".to_string(),
+        runtime_version: INITIAL_FIRECRACKER_RUNTIME_VERSION.to_string(),
+        state_format: "firecracker-snapshot".to_string(),
+        state_format_version: INITIAL_FIRECRACKER_STATE_FORMAT_VERSION.to_string(),
+        kernel_format: "vmlinux".to_string(),
+        kernel_version: pin.map(|pin| pin.version.as_str().to_string()),
+        kernel_digest: pin.map(|pin| pin.digest.to_string()),
+    }
+}
+
 /// Unbound scratch recipes keep the established runtime/state format and their
 /// own optional kernel pin. Inherited process variables cannot select artifacts.
 pub(super) fn configure_legacy_scratch(
     command: &mut tokio::process::Command,
     pin: Option<&super::GuestKernelPin>,
 ) {
-    use pplx_space_execution_spec::{
-        INITIAL_FIRECRACKER_RUNTIME_VERSION, INITIAL_FIRECRACKER_STATE_FORMAT_VERSION,
-    };
-    command.env("SPACE_SEED_RUNTIME", "firecracker");
-    command.env("SPACE_SEED_STATE_FORMAT", "firecracker-snapshot");
-    command.env("SPACE_SEED_KERNEL_FORMAT", "vmlinux");
-    command.env(
-        "SPACE_SEED_RUNTIME_VERSION",
-        INITIAL_FIRECRACKER_RUNTIME_VERSION,
-    );
+    let fields = legacy_scratch_execution_fields(pin);
+    command.env("SPACE_SEED_RUNTIME", &fields.runtime_kind);
+    command.env("SPACE_SEED_STATE_FORMAT", &fields.state_format);
+    command.env("SPACE_SEED_KERNEL_FORMAT", &fields.kernel_format);
+    command.env("SPACE_SEED_RUNTIME_VERSION", &fields.runtime_version);
     command.env(
         "SPACE_SEED_STATE_FORMAT_VERSION",
-        INITIAL_FIRECRACKER_STATE_FORMAT_VERSION,
+        &fields.state_format_version,
     );
     command.env_remove("SPACE_SEED_KERNEL_VERSION");
     command.env_remove("SPACE_SEED_KERNEL_DIGEST");
-    if let Some(pin) = pin {
-        command.env("SPACE_SEED_KERNEL_VERSION", pin.version.as_str());
-        command.env("SPACE_SEED_KERNEL_DIGEST", pin.digest.to_string());
+    if let (Some(version), Some(digest)) = (&fields.kernel_version, &fields.kernel_digest) {
+        command.env("SPACE_SEED_KERNEL_VERSION", version);
+        command.env("SPACE_SEED_KERNEL_DIGEST", digest);
     }
 }
 

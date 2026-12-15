@@ -14,6 +14,7 @@ use super::start_support::{
     persist_allocated_runtime_label, start_stage, start_stage_timeout,
 };
 use super::tail_support::*;
+use super::write_gate::UnlockedWriter;
 use super::*;
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
@@ -411,6 +412,11 @@ impl SandboxManagerService {
             auto_lifecycle_authority
         };
 
+        // Reuse has already returned. Count this fresh sandbox before its
+        // first insert: a logical Create never reaches launch admission.
+        let _materialization = self
+            .write_gate
+            .admit(&id, UnlockedWriter::FirstMaterialization)?;
         if req.autostart {
             let mut node_client = connect_node(&self.node_manager)
                 .await

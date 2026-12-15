@@ -1,0 +1,28 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//bazel:__pkg__"],
+)
+
+space_rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    crate_name = "pplx_space_rate_limit",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    crate_name = "pplx_space_rate_limit",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["@crates//:tokio-1.53.3"],
+)

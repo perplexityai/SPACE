@@ -77,6 +77,20 @@ tarball linearly once per `fileExistenceTest` entry:
   for Linux targets, but must be disabled inside `_configure_windows_guest`
   ([`bazel/windows_guest.bzl`](./windows_guest.bzl)) because Windows MSVC
   cross-compilation hits `E0463` under `experimental_use_cc_common_link`.
+- **Rejected: parallel rustc front end with pipelining.** We tried
+  `RUSTC_BOOTSTRAP=<crate>`, `-Zthreads=4` and `-Zallow-features=` on
+  `api`, `sbx/mgr/server` and `cluster/controller/server` (including tests and
+  test hooks). In fastbuild ([baseline](https://app.buildbuddy.io/invocation/977b160f-8a09-4d14-bc9a-697a6b70e57f)
+  vs. [trial](https://app.buildbuddy.io/invocation/90e88cbd-4674-4117-94aa-dcb05abec86f)),
+  API metadata, library and unit-test compiles fell from 55.6/71.3/98.8 s to
+  46.7/57.1/81.8 s but used roughly 35–70% more CPU-seconds. In Kind opt
+  ([baseline](https://app.buildbuddy.io/invocation/d645c9ef-f382-4638-aab3-35a7c1f40b78)
+  vs. [trial](https://app.buildbuddy.io/invocation/a277c1a1-3966-43ca-a2e6-894e7179536d)),
+  library compiles in the order above rose from 84.7/101.5/44.7 s to
+  104.7/131.9/59.1 s. These are individual RBE executions, not end-to-end
+  comparisons. With pipelined metadata, both trials failed downstream with
+  `E0463` for `pplx_space_cluster_controller_server` (Clippy in fastbuild,
+  rustc in Kind). Keep the default front end.
 - **`sbx/mgr/server:unit_test` must stay `no-remote-exec`.** Standard UID-0 RBE
   containers trigger `root_or_skip` and `volmgr` retry loops; keep
   `no-remote-exec` on this target rather than trying to run it on default RBE.
@@ -85,9 +99,10 @@ tarball linearly once per `fileExistenceTest` entry:
   73 files). Once `pipelined_compilation=True` is enabled, the refactoring
   complexity does not justify the marginal critical-path gain.
 - **`exclusive-if-local` vs. `exclusive`.** Prefer `exclusive-if-local` over
-  `exclusive`: it preserves local test serialization and future-proofs for
-  Bazel 9.4.0+ (`bazelbuild/bazel#29758`), while [`.bazelversion`](../.bazelversion)
-  `9.2.0` still serializes these tests on RBE today.
+  `exclusive`: it preserves local test serialization but allows parallel
+  execution on RBE with the [pinned Bazel](../.bazelversion) 9.4.0rc1
+  ([bazelbuild/bazel#32921](https://github.com/bazelbuild/bazel/pull/32921)).
+  Bazel 9.2.0 serialized these tests even on RBE.
 - **GitHub Actions `--repo_contents_cache` key & cache hygiene.** Keying
   `bazel-repo-contents-cache` by `${{ github.job }}` (see
   [`.github/actions/setup-buildbuddy/action.yml`](../.github/actions/setup-buildbuddy/action.yml))
@@ -122,8 +137,8 @@ tarball linearly once per `fileExistenceTest` entry:
   adds the same `repo_metadata(reproducible = True)` return to `v0.11.2`'s
   `apt/private/deb_filemap.bzl`, dropping `rules_distroless++apt+*` cache
   misses to 0.
-- **Why `--experimental_remote_repo_contents_cache` is NOT enabled on Bazel 9.2.0.**
-  Evaluated and deferred until Bazel 9.3.2+: Bazel 9.2.0 has a known gRPC
+- **Why `--experimental_remote_repo_contents_cache` was deferred on Bazel 9.2.0.**
+  The original evaluation found a gRPC
   ByteStream timeout hang (`bazelbuild/bazel#30780`, fixed in 9.3.2),
   incompatibility with `bazel-diff` external-repo hashing
   (`Tinder/bazel-diff#506` / `bazelbuild/bazel#31244`), and a path-containment

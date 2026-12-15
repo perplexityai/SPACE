@@ -63,6 +63,7 @@ space_rust_test(
     tags = [
         "service-postgres",
         "service-redis",
+        "service-redis-cluster",
     ],
     visibility = ["//visibility:public"],
     deps = [

@@ -1,6 +1,0 @@
-Name: lzo2
-Description: LZO compression library
-Version: 2.10
-Libs: -llzo
-Libs.private: -llzo
-Cflags:

@@ -3,6 +3,18 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
+_DOCS_TOOLS = [
+    "//bazel:mdbook_bin",
+    "//:node_modules/esbuild",
+    "@rules_nodejs//nodejs:current_node_runtime",
+]
+
+_DOCS_TOOL_ENV = {
+    "SPACE_DOCS_ESBUILD_RLOCS": "$(rlocationpaths //:node_modules/esbuild)",
+    "SPACE_DOCS_MDBOOK_RLOC": "$(rlocationpath //bazel:mdbook_bin)",
+    "SPACE_DOCS_NODE_RUNTIME_RLOCS": "$(rlocationpaths @rules_nodejs//nodejs:current_node_runtime)",
+}
+
 def docs_mermaid_bundle(name, srcs, visibility = None):
     """Bundles the offline Mermaid diagram runtime using the hermetic docs runner."""
     outs = [
@@ -12,7 +24,7 @@ def docs_mermaid_bundle(name, srcs, visibility = None):
     ]
     run_binary(
         name = name,
-        srcs = srcs,
+        srcs = list(srcs),
         outs = outs,
         args = [
             "--mode",
@@ -25,9 +37,11 @@ def docs_mermaid_bundle(name, srcs, visibility = None):
             "$(execpath diagram/metafile.json)",
             "--repo-inputs",
         ] + ["$(execpaths %s)" % s for s in srcs],
+        env = _DOCS_TOOL_ENV,
         mnemonic = "DocsMermaidBundle",
         progress_message = "Bundling offline Mermaid diagram runtime %{label}",
         tool = "//bazel:docs_runner",
+        tools = _DOCS_TOOLS,
         visibility = visibility,
     )
 
@@ -46,9 +60,11 @@ def docs_guide(name, out, mermaid_bundle, repo_inputs, visibility = None):
             "$(execpaths %s)" % mermaid_bundle,
             "--repo-inputs",
         ] + ["$(execpaths %s)" % r for r in repo_inputs],
+        env = _DOCS_TOOL_ENV,
         mnemonic = "DocsGuideBuild",
         progress_message = "Building SPACE Guide %{label}",
         tool = "//bazel:docs_runner",
+        tools = _DOCS_TOOLS,
         visibility = visibility,
     )
 
@@ -67,9 +83,11 @@ def docs_api_reference(name, out, openapi_spec, repo_inputs, visibility = None):
             "$(execpath %s)" % openapi_spec,
             "--repo-inputs",
         ] + ["$(execpaths %s)" % r for r in repo_inputs],
+        env = _DOCS_TOOL_ENV,
         mnemonic = "DocsApiReferenceBuild",
         progress_message = "Building SPACE API Reference %{label}",
         tool = "//bazel:docs_runner",
+        tools = _DOCS_TOOLS,
         visibility = visibility,
     )
 
@@ -98,6 +116,8 @@ def docs_site(name, out, guide, api_reference, repo_inputs, visibility = None):
 
 def docs_guide_test(name, guide, mermaid_bundle, repo_inputs, **kwargs):
     """Runs docs/book/test.py against the built SPACE Guide via @rules_shell//shell/runfiles."""
+    env = dict(_DOCS_TOOL_ENV)
+    env.update(kwargs.pop("env", None) or {})
     sh_test(
         name = name,
         srcs = ["//bazel:docs_guide_test.sh"],
@@ -114,7 +134,8 @@ def docs_guide_test(name, guide, mermaid_bundle, repo_inputs, **kwargs):
             "//bazel:docs_runner",
             guide,
             mermaid_bundle,
-        ] + list(repo_inputs),
+        ] + list(repo_inputs) + _DOCS_TOOLS,
+        env = env,
         deps = ["@rules_shell//shell/runfiles"],
         **kwargs
     )

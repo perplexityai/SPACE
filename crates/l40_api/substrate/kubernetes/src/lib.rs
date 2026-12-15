@@ -65,6 +65,7 @@ mod unscheduled_pods;
 
 use budgets::SubstrateBudgets;
 pub use pod_reflector::ReflectorReady;
+pub use pplx_space_sandbox_pod::SandboxGpuPodSpec;
 use sandbox_pod_view::NodeNetworkSlots;
 #[cfg(any(test, feature = "test-support"))]
 use sandbox_pod_view::SandboxPodIndexes;
@@ -212,10 +213,8 @@ const SELECTED_ROUTE_RESOLUTION_TIMED_OUT: &str =
 /// Bounded timeout for the single direct kube-apiserver `GET /pods/{name}` that
 /// runs as the correctness fallback once the reflector wait has used the full
 /// blocking-delete budget without confirming deletion (reflector lag / watch
-/// failure). One GET at the deadline, never a poll loop. The whole operation
-/// can therefore run up to this long past `k8s_blocking_delete_timeout`; that
-/// timeout is a soft outcome (a timeout after an accepted delete still
-/// finalizes the suspend), so the bounded overrun is acceptable.
+/// failure). Each observation window can overrun its deadline by one GET.
+/// Suspend requires confirmed absence even after its extra teardown window.
 const K8S_BLOCKING_DELETE_FALLBACK_GET_TIMEOUT: Duration = Duration::from_secs(2);
 /// Wall-clock budget for `read_sandbox_pod` to wait on a reflector event for
 /// the target pod before falling through to a direct `GET /pods/{name}`.

@@ -64,6 +64,7 @@ fn armed_clone_with_image(
 async fn cloning_preserves_guest_contract_and_requires_current_checkpoint() {
     use crate::node_manager_transport::fake::FakeNodeManager;
     use crate::template_resolver::fake::FakeTemplateResolver;
+    use pplx_space_host_layout::identities::users;
     use pplx_space_node_mgr_client::proto::{
         CaptureVmStateRequest, CaptureVmStateResponse, CloneCapabilitiesRequest,
         CloneCapabilitiesResponse, CloneSandboxRequest, CloneSandboxResponse,
@@ -103,6 +104,8 @@ async fn cloning_preserves_guest_contract_and_requires_current_checkpoint() {
         {
             let db = service.db.lock().unwrap();
             assert!(crate::db::complete_pool_clone(&db, &donor, episode).unwrap());
+            crate::db::update_user(&db, &donor, &TEMPLATE_MANAGER_SANDBOX_OWNER).unwrap();
+            crate::db::set_pool_template(&db, &donor, Some("seed")).unwrap();
             if bound {
                 crate::db::upsert_sandbox_execution_metadata(
                     &db,
@@ -148,6 +151,9 @@ async fn cloning_preserves_guest_contract_and_requires_current_checkpoint() {
             definition: Some((&definition).into()),
             execution: Some((&definition.execution_requirements().unwrap()).into()),
         };
+        let seal = Arc::clone(&service.activation_seal);
+        let db = service.db.clone();
+        let during_copy = Arc::clone(&seal);
         let node = FakeNodeManager::default()
             .unary(
                 "ResolveExecutionEnvironment",
@@ -160,22 +166,60 @@ async fn cloning_preserves_guest_contract_and_requires_current_checkpoint() {
                 if capture_fails {
                     Err(Status::unavailable("capture failed"))
                 } else {
+                    if !bound {
+                        // A seal during capture must not strand an admitted clone.
+                        seal.seal(&db, 8).unwrap();
+                    }
                     Ok(CaptureVmStateResponse {})
                 }
             })
-            .unary("CloneSandboxIntoPreparedRoot", |_: CloneSandboxRequest| {
-                Ok(CloneSandboxResponse {})
-            })
+            .unary(
+                "CloneSandboxIntoPreparedRoot",
+                move |request: CloneSandboxRequest| {
+                    assert_eq!(
+                        during_copy.status().producers_in_flight,
+                        [request.new_sandbox_id]
+                    );
+                    Ok(CloneSandboxResponse {})
+                },
+            )
             .serve();
         service.node_manager = node.connector();
-        let result = service
-            .clone_from_donor(internal_request(CloneFromDonorRequest {
+        let clone = || {
+            let mut request = Request::new(CloneFromDonorRequest {
                 donor_sandbox_id: donor.clone(),
                 template: "seed".into(),
-                owner: "deploy@local".into(),
+                owner: TEMPLATE_MANAGER_SANDBOX_OWNER.to_string(),
                 pool_template: Some("seed".into()),
-            }))
-            .await;
+            });
+            request.extensions_mut().insert(PeerIdentity::new(
+                users::SPACE_TMPLMGR.uid,
+                users::SPACE_TMPLMGR.primary_group.gid,
+                None,
+            ));
+            service.clone_from_donor(request)
+        };
+        if bound && !refused && !capture_fails {
+            service.activation_seal.seal(&service.db, 7).unwrap();
+            let error = clone().await.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+            assert!(
+                error
+                    .message()
+                    .starts_with(crate::activation_seal::ACTIVATIONS_SEALED_MARKER)
+            );
+            assert!(!cache.path().join(&donor).join("snapshot").exists());
+            assert!(!node.calls().iter().any(|method| method == "CaptureVmState"));
+            assert_eq!(
+                crate::db::list_sandboxes(&service.db.lock().unwrap())
+                    .unwrap()
+                    .len(),
+                1
+            );
+            service.activation_seal.unseal(&service.db, 7).unwrap();
+        }
+        let result = clone().await;
+        service.activation_seal.assert_quiesced();
         if capture_fails || refused {
             let error = result.unwrap_err();
             assert_eq!(

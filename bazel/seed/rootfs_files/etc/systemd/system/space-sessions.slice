@@ -1,0 +1,8 @@
+[Unit]
+Description=SPACE sandbox sessions (SSH, template start command)
+DefaultDependencies=no
+Before=slices.target shutdown.target
+Conflicts=shutdown.target
+
+[Slice]
+TasksMax=80%

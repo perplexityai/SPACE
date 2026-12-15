@@ -55,6 +55,18 @@
 #   SPACE_SEED_GUEST_BIN_DIR    directory with prebuilt spaced + spaced-svc; skips
 #                               the rust build image entirely (e.g. a native
 #                               target/release after `cargo build --bin spaced --bin spaced-svc`)
+#   SPACE_KIND_PREBUILT_SEED_ROOTFS
+#                               path to a hermetic Bazel-built seed rootfs.ext4
+#                               (//bazel/seed:rootfs). Skips the Docker seed builder
+#                               and live apt-get; injects only the per-run sandbox
+#                               SSH public key via debugfs and authors metadata/manifest.
+#   SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256
+#                               optional expected hex SHA-256 digest of
+#                               SPACE_KIND_PREBUILT_SEED_ROOTFS; verified before
+#                               injecting the SSH key or publishing.
+#   SPACE_KIND_PREBUILT_SEED_DEBUGFS / SPACE_KIND_PREBUILT_SEED_E2FSCK
+#                               optional paths to hermetic debugfs/e2fsck binaries
+#                               (defaults to PATH lookup).
 #   SPACE_SEED_REBUILD=1        force a rebuild even if inputs are unchanged
 set -euo pipefail
 
@@ -102,7 +114,9 @@ if [[ "${1:-}" == "--read-lock" ]]; then
   exec "$@"
 fi
 
-command -v docker >/dev/null 2>&1 || die "docker not on PATH"
+if [[ -z "${SPACE_KIND_PREBUILT_SEED_ROOTFS:-}" ]]; then
+  command -v docker >/dev/null 2>&1 || die "docker not on PATH"
+fi
 command -v python3 >/dev/null 2>&1 || die "python3 not on PATH (needed to author manifest.json)"
 
 # shellcheck source=../lib/build-cache.sh
@@ -221,10 +235,16 @@ ensure_ssh_keypair() {
     install -d -m 0755 "$SSH_DIR"
     ssh-keygen -q -t ed25519 -N '' -C 'space-sandbox-local' -f "$SSH_DIR/sandbox_ed25519"
   fi
+  [[ -r "$SSH_DIR/sandbox_ed25519.pub" && -s "$SSH_DIR/sandbox_ed25519.pub" ]] \
+    || die "sandbox SSH public key is missing, unreadable, or empty: $SSH_DIR/sandbox_ed25519.pub"
 }
 
 if (( builder_only )); then
   ensure_ssh_keypair
+  if [[ -n "${SPACE_KIND_PREBUILT_SEED_ROOTFS:-}" ]]; then
+    log "SPACE_KIND_PREBUILT_SEED_ROOTFS set; skipping Docker seed builder warmup"
+    exit 0
+  fi
   prepare_builder
   exit 0
 fi
@@ -248,6 +268,149 @@ SEED_KERNEL_DIGEST="sha256:$SEED_KERNEL_SHA256"
 
 ensure_ssh_keypair
 
+# ── Fast hermetic path: Bazel-built seed rootfs (no Docker, no live apt-get) ─
+if [[ -n "${SPACE_KIND_PREBUILT_SEED_ROOTFS:-}" ]]; then
+  PREBUILT_ROOTFS="$SPACE_KIND_PREBUILT_SEED_ROOTFS"
+  [[ -f "$PREBUILT_ROOTFS" ]] || die "SPACE_KIND_PREBUILT_SEED_ROOTFS not found: $PREBUILT_ROOTFS"
+
+  DEBUGFS_BIN="${SPACE_KIND_PREBUILT_SEED_DEBUGFS:-$(command -v debugfs || true)}"
+  E2FSCK_BIN="${SPACE_KIND_PREBUILT_SEED_E2FSCK:-$(command -v e2fsck || true)}"
+  [[ -n "$DEBUGFS_BIN" && -x "$DEBUGFS_BIN" ]] \
+    || die "debugfs is required for SPACE_KIND_PREBUILT_SEED_ROOTFS (set SPACE_KIND_PREBUILT_SEED_DEBUGFS or install e2fsprogs)"
+  [[ -n "$E2FSCK_BIN" && -x "$E2FSCK_BIN" ]] \
+    || die "e2fsck is required for SPACE_KIND_PREBUILT_SEED_ROOTFS (set SPACE_KIND_PREBUILT_SEED_E2FSCK or install e2fsprogs)"
+
+  [[ -r "$SSH_DIR/sandbox_ed25519.pub" && -s "$SSH_DIR/sandbox_ed25519.pub" ]] \
+    || die "sandbox SSH public key is missing, unreadable, or empty: $SSH_DIR/sandbox_ed25519.pub"
+  expected_pubkey="$(<"$SSH_DIR/sandbox_ed25519.pub")"
+  [[ -n "${expected_pubkey//[[:space:]]/}" ]] \
+    || die "sandbox SSH public key is blank: $SSH_DIR/sandbox_ed25519.pub"
+
+  prebuilt_sha="$(sha256sum "$PREBUILT_ROOTFS" | awk '{print $1}')"
+  if [[ -n "${SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256:-}" ]]; then
+    expected_sha="${SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256,,}"
+    [[ "${prebuilt_sha,,}" == "$expected_sha" ]] \
+      || die "SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256 mismatch for $PREBUILT_ROOTFS: got $prebuilt_sha, want $SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256"
+  fi
+
+  inputs_hash=$( (
+    printf '%s\n' "$prebuilt_sha"
+    cat "$SSH_DIR/sandbox_ed25519.pub" "$REPO_ROOT/Cargo.toml"
+    echo "$SEED_RUNTIME_VERSION $SEED_STATE_FORMAT_VERSION $SEED_KERNEL_VERSION $SEED_KERNEL_DIGEST"
+  ) | sha256sum | awk '{print $1}')
+  stamp="$OUT_DIR/.inputs-sha256"
+  if [[ "${SPACE_SEED_REBUILD:-0}" != "1" \
+        && -f "$OUT_DIR/rootfs.ext4" && -f "$OUT_DIR/metadata.json" && -f "$OUT_DIR/manifest.json" \
+        && -f "$stamp" && "$(cat "$stamp")" == "$inputs_hash" ]]; then
+    log "seed artifacts up to date in $OUT_DIR (prebuilt rootfs inputs unchanged); skipping"
+    exit 0
+  fi
+
+  log "using prebuilt hermetic seed rootfs: $PREBUILT_ROOTFS"
+  rm -f "$stamp" "$OUT_DIR/rootfs.ext4" "$OUT_DIR/metadata.json" "$OUT_DIR/manifest.json"
+  tmp_rootfs="$(mktemp "$OUT_DIR/.rootfs.ext4.XXXXXX")"
+  tmp_cmds="$(mktemp "$OUT_DIR/.debugfs.XXXXXX")"
+  trap 'rm -f "$tmp_rootfs" "$tmp_cmds"' EXIT
+  cp "$PREBUILT_ROOTFS" "$tmp_rootfs"
+  chmod 0644 "$tmp_rootfs"
+
+  if [[ -n "${SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256:-}" ]]; then
+    copied_sha="$(sha256sum "$tmp_rootfs" | awk '{print $1}')"
+    [[ "${copied_sha,,}" == "${SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256,,}" ]] \
+      || die "SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256 mismatch after copy to $tmp_rootfs: got $copied_sha, want $SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256"
+  fi
+
+  cat > "$tmp_cmds" <<EOF
+rm /home/user/.ssh/authorized_keys
+write "$SSH_DIR/sandbox_ed25519.pub" /home/user/.ssh/authorized_keys
+sif /home/user/.ssh/authorized_keys uid 2000
+sif /home/user/.ssh/authorized_keys gid 2000
+sif /home/user/.ssh/authorized_keys mode 0100600
+rm /root/.ssh/authorized_keys
+write "$SSH_DIR/sandbox_ed25519.pub" /root/.ssh/authorized_keys
+sif /root/.ssh/authorized_keys uid 0
+sif /root/.ssh/authorized_keys gid 0
+sif /root/.ssh/authorized_keys mode 0100600
+EOF
+  "$DEBUGFS_BIN" -w -f "$tmp_cmds" "$tmp_rootfs" >/dev/null
+  for auth_path in /root/.ssh/authorized_keys /home/user/.ssh/authorized_keys; do
+    injected_pubkey="$("$DEBUGFS_BIN" -R "cat $auth_path" "$tmp_rootfs" 2>/dev/null)" \
+      || die "failed to read back $auth_path from $tmp_rootfs via debugfs"
+    [[ "$injected_pubkey" == "$expected_pubkey" ]] \
+      || die "SSH public key verification failed for $auth_path in $tmp_rootfs"
+  done
+  "$E2FSCK_BIN" -fn "$tmp_rootfs" >/dev/null
+  mv -f "$tmp_rootfs" "$OUT_DIR/rootfs.ext4"
+  rm -f "$tmp_cmds"
+  trap - EXIT
+
+  python3 - "$REPO_ROOT/Cargo.toml" "$OUT_DIR/metadata.json" "$(uname -m)" \
+    "$SEED_RUNTIME_VERSION" "$SEED_STATE_FORMAT_VERSION" \
+    "$SEED_KERNEL_VERSION" "$SEED_KERNEL_DIGEST" <<'PY'
+import datetime, json, re, sys
+
+cargo_toml, out_path, arch, runtime_ver, state_fmt_ver, kernel_ver, kernel_digest = sys.argv[1:8]
+text = open(cargo_toml, encoding="utf-8").read()
+in_pkg = False
+spaced_version = None
+for line in text.splitlines():
+    s = line.strip()
+    if s == "[workspace.package]":
+        in_pkg = True
+        continue
+    if s.startswith("["):
+        in_pkg = False
+        continue
+    if in_pkg:
+        m = re.match(r'^version\s*=\s*"([^"]+)"', s)
+        if m:
+            spaced_version = m.group(1)
+            break
+if not spaced_version:
+    sys.exit("ERROR: could not determine workspace version from Cargo.toml")
+
+core = spaced_version.split("+", 1)[0].split("-", 1)[0]
+major, minor, patch = core.split(".")
+if major == "0":
+    compat = f"0.0.{patch}" if minor == "0" else f"0.{minor}"
+else:
+    compat = major
+
+metadata = {
+    "schema_version": 2,
+    "execution": {
+        "runtime": {"kind": "firecracker", "version": runtime_ver},
+        "guest": {"os": "linux", "architecture": arch},
+        "state_format": {"format": "firecracker-snapshot", "version": state_fmt_ver},
+        "components": [
+            {
+                "kind": "kernel",
+                "role": "boot",
+                "version": kernel_ver,
+                "digest": kernel_digest,
+                "format": "vmlinux",
+            }
+        ],
+    },
+    "id": "seed",
+    "name": "seed",
+    "description": "Minimal bootable Ubuntu with SSH and networking",
+    "base": "",
+    "built_at": datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds"),
+    "base_image": "bazel://bazel/seed:rootfs",
+    "arch": arch,
+    "spaced_version": spaced_version,
+    "spaced_compatibility_family": compat,
+    "recipe": "",
+    "steps_count": 0,
+    "vcpu": 0,
+    "memory_mib": 0,
+}
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(metadata, f, indent=2)
+    f.write("\n")
+PY
+else
 # ── Guest binaries (from the worker Rust build image, or a local dir) ────────
 if [[ -n "${SPACE_SEED_GUEST_BIN_DIR:-}" ]]; then
   GUEST_BIN_DIR="$SPACE_SEED_GUEST_BIN_DIR"
@@ -313,6 +476,7 @@ docker run --rm --privileged \
 
 [[ -f "$OUT_DIR/rootfs.ext4" && -f "$OUT_DIR/metadata.json" ]] \
   || die "seed builder did not produce rootfs.ext4 + metadata.json in $OUT_DIR"
+fi
 
 # ── Author manifest.json (the builder-side artifact table of contents) ───────
 # Mirrors what the production build-manager publishes next to its S3 artifacts:

@@ -1771,9 +1771,11 @@ func TestConcurrentKillAndDeleteWaitForOneDurableTeardown(t *testing.T) {
 }
 
 func TestFirecrackerExitDeleteFailsClosedWithoutDurablePublication(t *testing.T) {
+	previous := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	scenario := newTeardownScenario(t, func(scenario *teardownScenario) {
+		scenario.task.podCgroup = &joinedPodCgroup{previousCgroupDir: previous}
 		scenario.task.pid = 999_999_999
 		scenario.client.teardownResults = []teardownSuspendResult{
 			{outcome: pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_PENDING},
@@ -1795,6 +1797,9 @@ func TestFirecrackerExitDeleteFailsClosedWithoutDurablePublication(t *testing.T)
 	}
 	if scenario.service.tasks["task"] != scenario.task || scenario.task.sandboxDetached {
 		t.Fatal("Delete released the task without durable publication")
+	}
+	if _, err := os.Stat(previous + "/cgroup.procs"); !os.IsNotExist(err) {
+		t.Fatalf("shim must stay in the pod cgroup until release: %v", err)
 	}
 	if len(scenario.client.teardownRequests) != 1 || scenario.client.calls != 0 || scenario.client.stopCalls != 0 || scenario.client.deleteCalls != 0 {
 		t.Fatalf("teardown calls = prepare:%d state:%d stop:%d delete:%d", len(scenario.client.teardownRequests), scenario.client.calls, scenario.client.stopCalls, scenario.client.deleteCalls)
@@ -2225,6 +2230,8 @@ func TestKillAndDeleteReleaseRetiredExecution(t *testing.T) {
 				scenario := newTeardownScenario(t, func(scenario *teardownScenario) {
 					scenario.client.teardownResults = []teardownSuspendResult{{outcome: outcome}}
 				})
+				previous := t.TempDir()
+				scenario.task.podCgroup = &joinedPodCgroup{previousCgroupDir: previous}
 				var err error
 				if operation == "kill" {
 					_, err = scenario.service.Kill(context.Background(), &taskAPI.KillRequest{ID: "task"})
@@ -2239,6 +2246,9 @@ func TestKillAndDeleteReleaseRetiredExecution(t *testing.T) {
 				}
 				if err != nil {
 					t.Fatalf("%s() error = %v", operation, err)
+				}
+				if pid, err := os.ReadFile(previous + "/cgroup.procs"); err != nil || string(pid) != fmt.Sprint(os.Getpid()) {
+					t.Fatalf("shim didn't leave the retired pod cgroup: pid=%q err=%v", pid, err)
 				}
 				assertTeardownRequests(t, scenario.client.teardownRequests, "sbx", 2)
 				if scenario.client.stopCalls != 0 || scenario.client.deleteCalls != 0 {
@@ -3370,6 +3380,13 @@ type activationClient struct {
 	answer func() error
 }
 
+func (f activationClient) Create(_ context.Context, request *pb.CreateRequest, _ ...grpc.CallOption) (*pb.CreateResponse, error) {
+	if err := f.answer(); err != nil {
+		return nil, err
+	}
+	return &pb.CreateResponse{SandboxId: request.GetSandboxId()}, nil
+}
+
 func (f activationClient) Start(context.Context, *pb.StartRequest, ...grpc.CallOption) (*pb.StartResponse, error) {
 	if err := f.answer(); err != nil {
 		return nil, err
@@ -3384,13 +3401,14 @@ func (f activationClient) Wake(context.Context, *pb.WakeRequest, ...grpc.CallOpt
 	return &pb.WakeResponse{}, nil
 }
 
-// A Start or a Wake refused because sandbox-manager can't read its
+// A cold Create, Start or Wake refused because sandbox-manager can't read its
 // activation seal is made again with the same request, backing off, until
 // the seal reads; after 30 s, or at the caller's deadline if that comes
 // first, the refusal is answered. Any other refusal, a sealed node's or
 // another Unavailable, is answered after the first call.
 func TestCallPastUnreadableSeal(t *testing.T) {
 	unreadable := status.Error(codes.Unavailable, "activation seal unreadable; retrying; refusing the cold activation of sandbox sandbox")
+	sealed := status.Error(codes.FailedPrecondition, "node activations are sealed (generation 3); refusing the cold activation of sandbox sandbox")
 	for _, tc := range []struct {
 		name     string
 		deadline time.Duration
@@ -3407,14 +3425,18 @@ func TestCallPastUnreadableSeal(t *testing.T) {
 		}, codes.OK, 4, 700 * time.Millisecond},
 		{"unreadable throughout", 0, func(int) error { return unreadable }, codes.Unavailable, 19, activationSealUnreadableWait},
 		{"unreadable past the caller's deadline", 5 * time.Second, func(int) error { return unreadable }, codes.Unavailable, 6, 5 * time.Second},
-		{"sealed", 0, func(int) error {
-			return status.Error(codes.FailedPrecondition, "node activations are sealed (generation 3); refusing the cold activation of sandbox sandbox")
-		}, codes.FailedPrecondition, 1, 0},
+		{"sealed", 0, func(int) error { return sealed }, codes.FailedPrecondition, 1, 0},
+		{"unreadable then sealed", 0, func(call int) error {
+			if call == 1 {
+				return unreadable
+			}
+			return sealed
+		}, codes.FailedPrecondition, 2, 100 * time.Millisecond},
 		{"another unavailable", 0, func(int) error {
 			return status.Error(codes.Unavailable, "sandbox sandbox activation admission is busy; retry")
 		}, codes.Unavailable, 1, 0},
 	} {
-		for _, rpc := range []string{"Start", "Wake"} {
+		for _, rpc := range []string{"Create", "Start", "Wake"} {
 			t.Run(rpc+"/"+tc.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					ctx := context.Background()
@@ -3431,6 +3453,13 @@ func TestCallPastUnreadableSeal(t *testing.T) {
 					began := time.Now()
 					var err error
 					switch rpc {
+					case "Create":
+						request := &pb.CreateRequest{SandboxId: ptr("sandbox"), Template: "seed"}
+						var response *pb.CreateResponse
+						response, err = (&ociSpec{}).createSandbox(ctx, client, request)
+						if err == nil && response.GetSandboxId() != "sandbox" {
+							t.Fatal("lost created sandbox")
+						}
 					case "Start":
 						request := &pb.StartRequest{SandboxId: "sandbox"}
 						var response *pb.StartResponse

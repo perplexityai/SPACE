@@ -14,11 +14,12 @@
 //! columns of `snapshots` the order fragments and their callers' conditions
 //! read, under the same names.
 //!
-//! The fragments reserve the aliases `capture_backups`, `capture_order`,
-//! `capture_execution`, `f`, `b`, `rank_later`, `rank_before`, `rank_prior`,
-//! `rank_ready`, `rank_ssl`, `dom_before`, `me`, `dom`, `newer`, `era`,
+//! The fragments reserve the aliases `capture_backups`, `capture_generations`,
+//! `capture_order`, `capture_execution`, `f`, `b`, `rank_later`, `rank_before`,
+//! `rank_prior`, `rank_ready`, `rank_ssl`, `dom_before`, `me`, `dom`, `newer`, `era`,
 //! `unordered`, `pinnable_later`, `pinnable_ssl`, `post_claim`, `pin_exec`,
-//! `tie`, `tie_ssl`, `pre_placement` and `pre_placement_ssl`. A caller's
+//! `tie`, `tie_ssl`, `pre_placement`, `pre_placement_ssl`, `registered`,
+//! `evidence`, `attempt` and `ranked`. A caller's
 //! sandbox and snapshot aliases must be other names, or the fragment's own
 //! alias shadows them.
 
@@ -101,7 +102,7 @@ pub(crate) fn unordered_capture_order() -> String {
 ///   `retry_artifact_generation`: `artifact_generation` among the backups
 ///   registered before the restore claim.
 ///
-/// Both CTEs are `MATERIALIZED`, so each row's values are computed once per
+/// The CTEs are `MATERIALIZED`, so each row's values are computed once per
 /// evaluation of the enclosing sublink, however many comparisons read them.
 pub(crate) fn with_capture_order(sandbox_alias: &str, ranks: Ranks) -> String {
     with_capture_order_where(sandbox_alias, ranks, None)
@@ -116,44 +117,23 @@ pub(crate) fn with_pre_claim_capture_order(sandbox_alias: &str) -> String {
     with_capture_order_where(sandbox_alias, Ranks::Plain, Some(&before_claim))
 }
 
-fn with_capture_order_where(
-    sandbox_alias: &str,
-    ranks: Ranks,
-    snapshot_filter: Option<&str>,
-) -> String {
-    let rank = rank_expression("TRUE", "b.artifact_generation", "TRUE", "TRUE", "TRUE");
+// Both orderings evaluate these columns over the same capture_artifact
+// window before filtering candidates or comparing generations.
+fn capture_backups(sandbox_alias: &str, ranks: Ranks, snapshot_filter: Option<&str>) -> String {
     let extra_where = snapshot_filter
         .map(|filter| format!("\n                    AND {filter}"))
         .unwrap_or_default();
-    let (retry_generation, retry_rank) = match ranks {
-        Ranks::Plain => (String::new(), String::new()),
+    let retry_generation = match ranks {
+        Ranks::Plain => String::new(),
         Ranks::WithRetry => {
-            let window = restore_retry_source_capture_window_on_cte(sandbox_alias, "rank_later");
             let claimed = registered_before_restore_claim(sandbox_alias, "f");
-            let before_claimed = registered_before_restore_claim(sandbox_alias, "rank_before");
-            let prior_claimed = registered_before_restore_claim(sandbox_alias, "rank_prior");
-            let ready_window =
-                restore_retry_source_capture_window_on_cte(sandbox_alias, "rank_ready");
-            (
-                format!(
-                    ",\n                        CASE WHEN f.local_artifact_id IS NOT NULL\n                             THEN MIN(f.generation) FILTER (WHERE {claimed}) OVER capture_artifact\n                        END AS retry_artifact_generation"
-                ),
-                format!(
-                    ",\n                        {} AS retry_rank",
-                    rank_expression(
-                        &window,
-                        "b.retry_artifact_generation",
-                        &before_claimed,
-                        &prior_claimed,
-                        &ready_window,
-                    )
-                ),
+            format!(
+                ",\n                        CASE WHEN f.local_artifact_id IS NOT NULL\n                             THEN MIN(f.generation) FILTER (WHERE {claimed}) OVER capture_artifact\n                        END AS retry_artifact_generation"
             )
         }
     };
     format!(
-        "WITH capture_backups AS MATERIALIZED (
-                 SELECT f.id, f.state, f.generation, f.artifact_origin,
+        "SELECT f.id, f.state, f.generation, f.artifact_origin,
                         f.local_artifact_id, f.artifact_kind, f.timestamp,
                         CASE WHEN f.local_artifact_id IS NULL THEN f.timestamp
                              ELSE MIN(f.timestamp) OVER capture_artifact
@@ -167,8 +147,37 @@ fn with_capture_order_where(
                             AND capture_execution.generation = f.generation) AS execution_created_at
                    FROM snapshots f
                   WHERE f.sandbox_id = {sandbox_alias}.id
-                    AND f.type = 'full'{extra_where}
+                    AND f.type = 'full'{extra_where}"
+    )
+}
+
+fn with_capture_order_where(
+    sandbox_alias: &str,
+    ranks: Ranks,
+    snapshot_filter: Option<&str>,
+) -> String {
+    let backups = capture_backups(sandbox_alias, ranks, snapshot_filter);
+    let rank = rank_expression("TRUE", "b.artifact_generation", "TRUE", "TRUE", "TRUE");
+    let retry_rank = match ranks {
+        Ranks::Plain => String::new(),
+        Ranks::WithRetry => {
+            let rank = rank_expression(
+                &restore_retry_source_capture_window_on_cte(sandbox_alias, "rank_later"),
+                "b.retry_artifact_generation",
+                &registered_before_restore_claim(sandbox_alias, "rank_before"),
+                &registered_before_restore_claim(sandbox_alias, "rank_prior"),
+                &restore_retry_source_capture_window_on_cte(sandbox_alias, "rank_ready"),
+            );
+            format!(",\n                        {rank} AS retry_rank")
+        }
+    };
+    format!(
+        "WITH capture_backups AS MATERIALIZED (
+                 {backups}
                  WINDOW capture_artifact AS (PARTITION BY f.local_artifact_id, f.artifact_kind)
+             ),
+             capture_generations AS MATERIALIZED (
+                 SELECT * FROM capture_backups WHERE generation IS NOT NULL
              ),
              capture_order AS MATERIALIZED (
                  SELECT b.*,
@@ -194,7 +203,7 @@ fn later_execution_follows_in_backups(
               ELSE {later_alias}.registered_at > {row_alias}.registered_at
                    AND NOT EXISTS (
                        SELECT 1
-                         FROM capture_backups {before_alias}
+                         FROM capture_generations {before_alias}
                         WHERE {before_alias}.generation >= {later_alias}.generation
                           AND {before_condition}
                           AND {before_alias}.registered_at <= {row_alias}.registered_at
@@ -208,6 +217,11 @@ fn later_execution_follows_in_backups(
 /// holds, inheriting the generation in the column `artifact_generation`,
 /// and letting only `before_condition` / `prior_condition` / `ready_condition`
 /// rows participate. [`capture_rank`] states the rule.
+///
+/// `rank_later` and `rank_prior` read `capture_generations`, the
+/// `capture_backups` rows with a generation, which are the only rows their
+/// generation comparisons can match: a row without a generation is not
+/// compared with every row of a long history that records few or none.
 fn rank_expression(
     later_condition: &str,
     artifact_generation: &str,
@@ -221,13 +235,13 @@ fn rank_expression(
     format!(
         "COALESCE(b.generation, {artifact_generation}, CASE WHEN EXISTS (
                      SELECT 1
-                       FROM capture_backups rank_later
+                       FROM capture_generations rank_later
                       WHERE rank_later.generation IS NOT NULL
                         AND {later_condition}
                         AND {follows}
                         AND (NOT EXISTS (
                                  SELECT 1
-                                   FROM capture_backups rank_prior
+                                   FROM capture_generations rank_prior
                                   WHERE rank_prior.generation < rank_later.generation
                                     AND {prior_condition}
                              )
@@ -249,17 +263,21 @@ fn rank_expression(
     )
 }
 
-/// An `EXISTS` over `capture_order`: some row `dom` for which `condition`
-/// holds records a higher generation than `rank`. Never TRUE for a NULL rank.
+/// Some `capture_order` row `dom` for which `condition` holds records a higher
+/// generation than `rank`. Never TRUE for a NULL rank, and never NULL.
+///
+/// Stated as a comparison with the highest such generation rather than an
+/// `EXISTS`: with an uncorrelated `condition` the `MAX` is computed once per
+/// evaluation of `capture_order`, where an `EXISTS` probed `capture_order` again for every row
+/// [`newest`] tests, which made a long history quadratic.
 pub(crate) fn outranked(rank: &str, condition: &str) -> String {
     format!(
-        "EXISTS (
-             SELECT 1
+        "COALESCE({rank} < (
+             SELECT MAX(dom.generation)
                FROM capture_order dom
               WHERE dom.generation IS NOT NULL
-                AND dom.generation > {rank}
                 AND {condition}
-         )"
+         ), FALSE)"
     )
 }
 
@@ -360,6 +378,127 @@ pub fn no_newer_full_capture(sandbox_alias: &str, snapshot_alias: &str) -> Strin
 pub fn no_newer_suspend_capture(sandbox_alias: &str, snapshot_alias: &str) -> String {
     let newest = newest("me", &suspend_captures());
     for_snapshot(sandbox_alias, Ranks::Plain, snapshot_alias, &newest)
+}
+
+/// All full backups for one suspend restore. `outranked` and `newest_suspend`
+/// let the selector apply [`full_snapshot_outranked_by_generation`] and
+/// [`no_newer_suspend_capture`] without rebuilding the order per candidate.
+pub fn suspend_restore_history(sandbox_alias: &str) -> String {
+    restore_history(sandbox_alias, Ranks::Plain)
+}
+
+/// [`suspend_restore_history`] ranked and compared in the retry window.
+/// Here `newest_suspend` applies [`crate::restore_retry_source_capture_is_current`].
+/// Keep the unrestricted `full_rank` for unfinished uploads.
+pub fn retry_restore_history(sandbox_alias: &str) -> String {
+    restore_history(sandbox_alias, Ranks::WithRetry)
+}
+
+// The selector ranks every backup. Filtering capture_generations helps an
+// all-NULL history, but in a mixed one each missing generation can still
+// rescan the recorded half. Share the registration and inheritance rules
+// with the other predicates, then infer ranks across the whole set.
+//
+// Reduce capture_rank's "some later execution" to one strict time bound:
+// for generation g without an execution, the first registration at g or
+// higher must follow the row. The descending frame includes all peers at g,
+// including the witness itself. With an execution, only its start matters.
+// The latest of these bounds across eligible witnesses suffices for every row.
+fn restore_capture_order(sandbox_alias: &str, ranks: Ranks) -> String {
+    let backups = capture_backups(sandbox_alias, ranks, None);
+    let suspend = ArtifactOrigin::Suspend.as_str();
+    // Prior generations count even outside the placement window, but a
+    // retry's later capture and its ready witness must both be in it.
+    let (retry_window, retry_bounds, retry_rank) = match ranks {
+        Ranks::Plain => (String::new(), String::new(), ""),
+        Ranks::WithRetry => {
+            let window = restore_retry_source_capture_window_on_cte(sandbox_alias, "registered");
+            let claimed = registered_before_restore_claim(sandbox_alias, "b");
+            // in_retry_window implies the pre-claim filter, so each non-NULL
+            // witness generation contributes to retry_first_generation. It
+            // equals that minimum exactly when no pre-claim generation is lower.
+            (
+                format!(", {window} AS in_retry_window"),
+                format!(
+                    ", MIN(generation) FILTER (WHERE {claimed}) OVER () AS retry_first_generation,
+                       MIN(registered_at) FILTER (WHERE {claimed}) OVER generations AS retry_first_seen,
+                       BOOL_OR(ready_suspend AND in_retry_window) OVER artifact AS retry_ready"
+                ),
+                ", COALESCE(generation, retry_artifact_generation, CASE WHEN
+                       MAX(COALESCE(execution_created_at, retry_first_seen)) FILTER (
+                           WHERE generation IS NOT NULL AND in_retry_window
+                             AND (generation = retry_first_generation OR retry_ready)
+                       ) OVER () > registered_at THEN 0 END) AS retry_rank",
+            )
+        }
+    };
+    // Materialize the retry window and live-location probe once. Keep rows
+    // without an artifact id in singleton partitions: only their own ready
+    // backup can witness them. Only mixed histories need to probe locations,
+    // and only on artifacts that can supply a generation. Qualify witnesses
+    // first, then compare their bound with each capture's registration.
+    format!(
+        "WITH capture_backups AS MATERIALIZED (
+             SELECT registered.*,
+                    BOOL_OR(generation IS NULL) OVER ()
+                    AND COALESCE(generation, artifact_generation) IS NOT NULL
+                    AND state = 'ready' AND COALESCE(artifact_origin, '{suspend}') = '{suspend}'
+                    AND EXISTS (SELECT 1 FROM snapshot_storage_locations rank_ssl
+                                 WHERE rank_ssl.snapshot_id = registered.id
+                                   AND rank_ssl.orphaned_at IS NULL) AS ready_suspend{retry_window}
+               FROM ({backups}
+                 WINDOW capture_artifact AS (PARTITION BY f.local_artifact_id, f.artifact_kind)
+               ) registered
+         ), evidence AS (
+             SELECT b.*,
+                    MIN(generation) OVER () AS first_generation,
+                    MIN(registered_at) OVER generations AS first_seen,
+                    BOOL_OR(ready_suspend) OVER artifact AS artifact_ready{retry_bounds}
+               FROM capture_backups b
+             WINDOW generations AS (ORDER BY generation DESC NULLS LAST RANGE UNBOUNDED PRECEDING),
+                    artifact AS (PARTITION BY local_artifact_id, artifact_kind,
+                                              CASE WHEN local_artifact_id IS NULL THEN id END)
+         ), capture_order AS (
+             SELECT evidence.*,
+                    COALESCE(generation, artifact_generation, CASE WHEN
+                        MAX(COALESCE(execution_created_at, first_seen)) FILTER (
+                            WHERE generation IS NOT NULL
+                              AND (generation = first_generation OR artifact_ready)
+                        ) OVER () > registered_at THEN 0 END) AS rank{retry_rank}
+               FROM evidence
+         )"
+    )
+}
+
+fn restore_history(sandbox_alias: &str, ranks: Ranks) -> String {
+    let order = restore_capture_order(sandbox_alias, ranks);
+    let (rank, window) = match ranks {
+        Ranks::Plain => ("rank", "TRUE"),
+        Ranks::WithRetry => ("retry_rank", "me.in_retry_window"),
+    };
+    // The two comparisons in `newest`, in order: only an actual generation
+    // can outrank a non-NULL rank, then only an un-outranked suspend can
+    // supersede by registration. A failed retry of the same artifact cannot
+    // register strictly later: all its attempts share registered_at.
+    let suspend = newer_suspend_capture();
+    format!(
+        "{order},
+         ranked AS (
+             SELECT me.id, me.state, me.timestamp, me.generation, me.registered_at,
+                    me.local_artifact_id, me.artifact_kind, me.artifact_origin,
+                    me.rank AS full_rank, me.{rank} AS rank, {window} AS in_window,
+                    (MAX(me.generation) FILTER (WHERE {window}) OVER () > me.{rank}) IS TRUE AS outranked
+               FROM capture_order me
+         )
+         SELECT newer.*,
+                BOOL_OR(in_window AND generation IS NOT NULL) OVER ()
+                    AND BOOL_OR(in_window AND rank IS NULL AND {suspend}) OVER () AS unordered,
+                in_window AND NOT outranked AND {suspend}
+                    AND registered_at = MAX(registered_at) FILTER (
+                        WHERE in_window AND NOT outranked AND {suspend}
+                    ) OVER () AS newest_suspend
+           FROM ranked newer"
+    )
 }
 
 /// Returns a timestamp SQL expression: when the capture of the snapshot
@@ -604,6 +743,24 @@ pub(crate) fn not_failed_retry_of(snapshot: &str) -> String {
              AND COALESCE(newer.artifact_origin, '{suspend}') =\n\
                  COALESCE({snapshot}.artifact_origin, '{suspend}')\n\
          )"
+    )
+}
+
+/// Whether a fresh restore claim must wait for the database clock. Pass
+/// the sampled claim time, not a volatile expression. A retry of the pin,
+/// even a failed one, must precede the cutoff by its own timestamp, not
+/// the artifact's first registration. Without a pin every full attempt counts.
+pub fn fresh_restore_claim_blocked_by_clock(sandbox: &str, cutoff: &str) -> String {
+    let pinned = snapshot_is_current_local_artifact(sandbox, "attempt");
+    format!(
+        "(COALESCE({sandbox}.placement_changed_at >= {cutoff}, FALSE)
+          OR EXISTS (
+              SELECT 1 FROM snapshots attempt
+               WHERE attempt.sandbox_id = {sandbox}.id
+                 AND attempt.type = 'full'
+                 AND attempt.timestamp >= {cutoff}
+                 AND ({sandbox}.current_local_artifact_id IS NULL OR {pinned})
+          ))"
     )
 }
 

@@ -607,15 +607,27 @@ impl SandboxManagerService {
     /// Refuse a suspended eviction of `sandbox_id` while its snapshot
     /// directory holds a user snapshot no local artifact records (see
     /// [`unrecorded_snapshots`]). The caller holds the artifact lock.
-    ///
-    /// The listing runs inline, as the claim's SQLite write after it does, so
-    /// the claim stays in the same poll. Its size isn't fixed: retention aims
+    fn refuse_unrecorded_snapshots(&self, sandbox_id: &str) -> Result<(), Status> {
+        let unrecorded = self.unrecorded_snapshot_names(sandbox_id)?;
+        if unrecorded.is_empty() {
+            Ok(())
+        } else {
+            Err(unrecorded_snapshot_status(sandbox_id, &unrecorded))
+        }
+    }
+
+    /// User snapshots missing from the registry, read under the artifact lock.
+    /// Eviction lists inline so the claim's SQLite write stays in the
+    /// same poll. The listing's size isn't fixed: retention aims
     /// to keep 22 scheduled captures (the `KEEP_*` counts in
     /// `snapshot_scheduler/retention.rs`) and may keep more, and manual
     /// snapshots have no count of their own. The named-row read it starts
     /// with refuses a sandbox past 4096 rows (`MAX_ITEMS`) or 16 MiB of row
     /// data (`MAX_RAW_BYTES`) as `Unavailable`.
-    fn refuse_unrecorded_snapshots(&self, sandbox_id: &str) -> Result<(), Status> {
+    pub(super) fn unrecorded_snapshot_names(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<Vec<String>, Status> {
         let recorded: std::collections::HashSet<String> = {
             let db = self.db_conn()?;
             crate::db::read::sandbox_view(&db, sandbox_id)
@@ -631,17 +643,12 @@ impl SandboxManagerService {
                 .collect()
         };
         let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
-        let unrecorded = unrecorded_snapshots(&snapshots_dir, &recorded).map_err(|error| {
+        unrecorded_snapshots(&snapshots_dir, &recorded).map_err(|error| {
             Status::unavailable(format!(
                 "couldn't list {}: {error}",
                 snapshots_dir.display()
             ))
-        })?;
-        if unrecorded.is_empty() {
-            Ok(())
-        } else {
-            Err(unrecorded_snapshot_status(sandbox_id, &unrecorded))
-        }
+        })
     }
 
     async fn evict_local_sandbox_owned(

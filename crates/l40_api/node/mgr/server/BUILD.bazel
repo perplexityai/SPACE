@@ -272,6 +272,7 @@ space_rust_test(
         "src/disk_admission.rs",
         "src/disk_admission/cache_handle.rs",
         "src/disk_admission/metrics.rs",
+        "src/disk_admission/tests.rs",
         "src/disk_io_reservation.rs",
         "src/disk_io_reservation/tests.rs",
         "src/encrypted_volume.rs",

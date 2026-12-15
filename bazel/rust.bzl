@@ -50,67 +50,34 @@ def _is_production_rust_file(file):
         return False
     return True
 
-def _shell_quote(value):
-    return "'" + value.replace("'", "'\"'\"'") + "'"
+def _rlocationpath(ctx, file):
+    if file.short_path.startswith("../"):
+        return file.short_path[3:]
+    return "{}/{}".format(ctx.workspace_name, file.short_path)
 
 def _rust_error_policy_test_impl(ctx):
     prod_srcs = [f for f in ctx.files.srcs if _is_production_rust_file(f)]
     lib_srcs = [f for f in prod_srcs if _starts_with_any(f.short_path, _LIBRARY_ROOTS)]
 
-    script = ctx.actions.declare_file(ctx.label.name + ".sh")
-    if not prod_srcs:
-        ctx.actions.write(
-            output = script,
-            content = "#!/usr/bin/env bash\nexit 0\n",
-            is_executable = True,
-        )
-        return [DefaultInfo(executable = script)]
-
-    lib_args = " ".join([_shell_quote(f.short_path) for f in lib_srcs])
-    all_args = " ".join([_shell_quote(f.short_path) for f in prod_srcs])
-
-    lines = [
-        "#!/usr/bin/env bash",
-        "set -euo pipefail",
-        "status=0",
-    ]
-    if lib_srcs:
-        lines.extend([
-            "lib_files=(" + lib_args + ")",
-            'matches="$(grep -nE \'anyhow::|use[[:space:]]+anyhow\' -- "${lib_files[@]}" || true)"',
-            'if [ -n "${matches}" ]; then',
-            "    echo 'Error: production library code must return typed errors, not anyhow' >&2",
-            '    echo "${matches}" >&2',
-            "    status=1",
-            "fi",
-        ])
-    lines.extend([
-        "all_files=(" + all_args + ")",
-        'matches="$(grep -nE \'impl[[:space:]]+(std::error::Error|Error)[[:space:]]+for[[:space:]]\' -- "${all_files[@]}" || true)"',
-        'if [ -n "${matches}" ]; then',
-        "    echo 'Error: derive thiserror::Error instead of implementing std::error::Error manually' >&2",
-        '    echo "${matches}" >&2',
-        "    status=1",
-        "fi",
-        'derive_without_debug="$(grep -nE \'#\\[derive\\([^]]*(thiserror::Error|Error)\' -- "${all_files[@]}" | grep -v \'Debug\' || true)"',
-        'if [ -n "${derive_without_debug}" ]; then',
-        "    echo 'Error: every thiserror-derived error must also derive Debug' >&2",
-        '    echo "${derive_without_debug}" >&2',
-        "    status=1",
-        "fi",
-        'exit "${status}"',
-    ])
-
-    ctx.actions.write(
-        output = script,
-        content = "\n".join(lines) + "\n",
+    runner = ctx.executable._runner
+    exe = ctx.actions.declare_file(ctx.label.name)
+    ctx.actions.symlink(
+        output = exe,
+        target_file = runner,
         is_executable = True,
     )
+
+    runfiles = ctx.runfiles(files = prod_srcs)
+    runfiles = runfiles.merge(ctx.attr._runner[DefaultInfo].default_runfiles)
     return [
         DefaultInfo(
-            executable = script,
-            runfiles = ctx.runfiles(files = prod_srcs),
+            executable = exe,
+            runfiles = runfiles,
         ),
+        testing.TestEnvironment({
+            "RUST_ERROR_POLICY_ALL_SRCS": "\n".join([_rlocationpath(ctx, f) for f in prod_srcs]),
+            "RUST_ERROR_POLICY_LIB_SRCS": "\n".join([_rlocationpath(ctx, f) for f in lib_srcs]),
+        }),
     ]
 
 rust_error_policy_test = rule(
@@ -120,6 +87,11 @@ rust_error_policy_test = rule(
         "srcs": attr.label_list(
             allow_files = [".rs"],
             doc = "Rust source files checked against SPACE's error policy.",
+        ),
+        "_runner": attr.label(
+            default = Label("//bazel:rust_error_policy_test_runner"),
+            executable = True,
+            cfg = "target",
         ),
     },
 )
@@ -557,6 +529,9 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
     if needs_redis:
         services.append("//bazel/itest:redis")
         itest_env["SPACE_ITEST_REDIS_LABEL"] = "//bazel/itest:redis"
+    if "service-redis-cluster" in tags:
+        services.append("//bazel/itest:redis_cluster")
+        itest_env["SPACE_ITEST_REDIS_CLUSTER_LABEL"] = "//bazel/itest:redis_cluster"
 
     user_args = list(kwargs.get("args") or [])
     user_data = kwargs.get("data")
@@ -671,7 +646,8 @@ def space_rust_test(name, **kwargs):
     Args:
       name: Name of the test target.
       **kwargs: Additional attributes forwarded to `rust_test` and, for
-        `service-postgres` / `service-redis` / `private-cgroup-ns` targets,
+        `service-postgres` / `service-redis` / `service-redis-cluster` /
+        `private-cgroup-ns` targets,
         their outer wrapper test.
     """
     _register_crate_sources()
@@ -679,9 +655,10 @@ def space_rust_test(name, **kwargs):
     tags = list(kwargs.get("tags") or [])
     needs_pg = "service-postgres" in tags
     needs_redis = "service-redis" in tags
+    needs_redis_cluster = "service-redis-cluster" in tags
     is_priv_rbe = "privileged-rbe" in tags
     is_priv_btrfs = "privileged-btrfs" in tags
-    if needs_pg or needs_redis:
+    if needs_pg or needs_redis or needs_redis_cluster:
         _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs)
         return
     if is_priv_rbe and "private-cgroup-ns" in tags:

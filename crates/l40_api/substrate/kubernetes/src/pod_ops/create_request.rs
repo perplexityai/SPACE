@@ -401,6 +401,7 @@ impl KubernetesSubstrate {
             disk_mib: sandbox_disk_mib_option(sandbox),
             disk_io_limits,
             volume_encryption: sandbox.volume_encryption,
+            gpu: None,
         };
         let common = SandboxPodCommon {
             pod_name: &execution.pod_name,

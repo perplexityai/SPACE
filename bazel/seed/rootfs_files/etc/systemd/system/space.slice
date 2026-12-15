@@ -1,0 +1,11 @@
+[Unit]
+Description=SPACE sandbox user work (API workloads, SSH sessions, template start command)
+DefaultDependencies=no
+Before=slices.target shutdown.target
+Conflicts=shutdown.target
+
+[Slice]
+CPUWeight=1
+IOWeight=1
+MemoryMax=90%
+TasksMax=90%

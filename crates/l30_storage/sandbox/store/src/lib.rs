@@ -232,9 +232,7 @@ use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_portability::{
-    artifact_has_durable_copy, capture_rank, capture_registered_at, latest_full_snapshot_ready,
-    restore_retry_source_snapshot_exists, sandbox_attached_anywhere, sandbox_attached_to_node,
-    snapshot_durable_for_source_release,
+    artifact_has_durable_copy, sandbox_attached_anywhere, sandbox_attached_to_node,
 };
 use pplx_space_sql_locator::sql;
 use serde::{Deserialize, Serialize};
@@ -686,76 +684,15 @@ pub async fn any_undescribed_artifact_owner(
     Ok(holding.map(SandboxId::from_uuid))
 }
 
-/// Whether `sandbox_id` is durably restorable from a ready snapshot the
-/// restore would select. A `restoring` row needs a source in its retry window
-/// ([`restore_retry_source_snapshot_exists`]). Any other row must pass both
-/// the marker-aware test the node-drain source release uses
-/// ([`snapshot_durable_for_source_release`]) and the newest-snapshot test
-/// ([`latest_full_snapshot_ready`]): a sandbox marked to a local artifact
-/// needs that artifact's ready backup with no newer full suspend upload in
-/// flight, an evacuation-marked one a ready newest
-/// full snapshot, and any other unmarked one a ready full snapshot fresher
-/// than its last placement change with no newer full row in any state. That
-/// last rule is stricter than the user restore selector, which would still
-/// pick the fresh ready snapshot under a newer failed row; erring that way
-/// only holds a release. An older ready snapshot the restore wouldn't select
-/// doesn't count. `false` for a missing sandbox.
+/// Whether the applicable suspend restore paths agree on one durable
+/// capture at usable locations. For a former host, evaluate a full pin on
+/// a started or paused row as if suspended. An in-flight newer suspend
+/// can still need the local copy. This is a point read, not a retention fence.
 pub async fn durably_restorable(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<bool, SandboxStoreError> {
-    /// Built once: every input is a literal or a bind placeholder.
-    static DURABLY_RESTORABLE: LazyLock<String> = LazyLock::new(|| {
-        let durable = snapshot_durable_for_source_release("s");
-        let newest_ready = latest_full_snapshot_ready("s");
-        let retry_source = restore_retry_source_snapshot_exists("s");
-        let (pinned_rank, inflight_rank) = (capture_rank("pinned"), capture_rank("inflight"));
-        let (pinned_reg, inflight_reg) = (
-            capture_registered_at("pinned"),
-            capture_registered_at("inflight"),
-        );
-        let newer_inflight = format!(
-            "s.current_local_artifact_id IS NOT NULL AND EXISTS (\
-            SELECT 1 FROM snapshots inflight \
-            CROSS JOIN LATERAL (SELECT {inflight_rank} AS r, {inflight_reg} AS reg) ir \
-            WHERE inflight.sandbox_id = s.id \
-              AND inflight.type = 'full' \
-              AND inflight.state = 'creating' \
-              AND COALESCE(inflight.artifact_origin, 'suspend') = 'suspend' \
-              AND inflight.local_artifact_id IS DISTINCT FROM s.current_local_artifact_id \
-              AND NOT EXISTS (\
-                  SELECT 1 FROM snapshots pinned \
-                  JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = pinned.id \
-                  CROSS JOIN LATERAL (SELECT {pinned_rank} AS r) pr \
-                  WHERE pinned.sandbox_id = s.id \
-                    AND ssl.orphaned_at IS NULL \
-                    AND pinned.local_artifact_id = s.current_local_artifact_id \
-                    AND pinned.artifact_kind = s.current_local_artifact_kind \
-                    AND pinned.type = 'full' \
-                    AND pinned.state = 'ready' \
-                    AND ((pr.r IS NOT NULL AND ir.r IS NOT NULL AND pr.r > ir.r) \
-                         OR ((pr.r IS NULL OR ir.r IS NULL OR pr.r = ir.r) AND {pinned_reg} > ir.reg))))"
-        );
-        sql!(
-            format!(
-                "SELECT COALESCE((
-                     SELECT CASE
-                                WHEN s.lifecycle = 'restoring' THEN {retry_source}
-                                ELSE ({durable}) AND ({newest_ready}) AND NOT ({newer_inflight})
-                            END
-                       FROM sandboxes s
-                      WHERE s.id = $1
-                 ), FALSE)"
-            )
-            .as_str()
-        )
-    });
-    Ok(
-        sqlx::query_scalar(sqlx::AssertSqlSafe(DURABLY_RESTORABLE.as_str()))
-            .bind(sandbox_id)
-            .fetch_one(executor.into_sqlx())
-            .await?,
-    )
+    Ok(restore_source::durable_restore_source(executor, sandbox_id).await?)
 }
 
 /// A three-state patch for one column.
@@ -883,13 +820,17 @@ pub struct SandboxActivationObservation {
     /// The sandbox's stored lifecycle policy, read with the lifecycle.
     #[sqlx(json)]
     pub auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy,
+    /// The sandbox's active Kubernetes execution carries an activation
+    /// attempt whose lease has not expired by the database clock.
+    pub activation_attempt_active: bool,
 }
 
 /// Observe the org's sandbox's lifecycle, policy and pending activation, the
-/// sandbox also named by its operation `target_id`. One statement, so an
-/// activation that finishes meanwhile is seen with the lifecycle it left
-/// behind, never as an old lifecycle with no activation coming. `None` when
-/// the org has no such sandbox. Observation only: it never claims the work.
+/// sandbox also named by its operation `target_id`, and whether its active
+/// execution holds an activation attempt. One statement, so an activation
+/// that finishes meanwhile is seen with the lifecycle it left behind, never
+/// as an old lifecycle with no activation coming. `None` when the org has no
+/// such sandbox. Observation only: it never claims the work.
 pub async fn activation_observation(
     executor: impl Executor<'_>,
     org_id: OrgId,
@@ -907,7 +848,14 @@ pub async fn activation_observation(
                        AND target_id = $3
                        AND kind IN ('start_sandbox', 'resume_sandbox', 'restore_sandbox', 'wake_sandbox')
                        AND state IN ('queued', 'running')
-                ) AS activation_pending
+                ) AS activation_pending,
+                EXISTS (
+                    SELECT 1
+                      FROM sandbox_k8s_executions e
+                     WHERE e.sandbox_id = s.id
+                       AND e.active
+                       AND e.activation_attempt_expires_at > NOW()
+                ) AS activation_attempt_active
            FROM sandboxes s
           WHERE s.id = $1
             AND s.org_id = $2"

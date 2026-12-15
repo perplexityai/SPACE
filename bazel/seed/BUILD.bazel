@@ -1,0 +1,312 @@
+load("@bazel_lib//lib:expand_template.bzl", "expand_template")
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
+load("@rules_distroless//distroless:defs.bzl", "cacerts")
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_push")
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("@rules_python//python:defs.bzl", "py_binary")
+load("//bazel:oci.bzl", "space_oci_image_test")
+load("//bazel:pytest.bzl", "space_py_test")
+
+_LINUX_AMD64_ONLY = [
+    "@platforms//os:linux",
+    "@platforms//cpu:x86_64",
+]
+
+# Expose individual hermetic e2fsprogs binaries from upstream BCR
+# e2fsprogs@1.47.4.bcr.1 for both the seed rootfs builder action and Kind
+# runtime SSH key injection (build-seed.sh). The temporary local
+# bazel/patches/e2fsprogs-tools.patch (including e2fsprogs_tools_test) was
+# upstreamed into e2fsprogs@1.47.4.bcr.1 (bazelbuild/bazel-central-registry#12374),
+# and :verify_seed_rootfs_test exercises these binaries end-to-end on :rootfs.
+[
+    alias(
+        name = name,
+        actual = actual,
+        visibility = ["//visibility:public"],
+    )
+    for name, actual in [
+        ("debugfs", "//bazel/worker:debugfs"),
+        ("dumpe2fs", "//bazel/worker:dumpe2fs"),
+        ("e2fsck", "//bazel/worker:e2fsck"),
+        ("mke2fs", "//bazel/worker:mkfs.ext4"),
+        ("resize2fs", "//bazel/worker:resize2fs"),
+        ("tune2fs", "//bazel/worker:tune2fs"),
+    ]
+]
+
+cacerts(
+    name = "seed_cacerts",
+    package = "@seed_noble_apt//ca-certificates/amd64:data",
+)
+
+py_binary(
+    name = "extract_spaced_version_bin",
+    srcs = ["extract_spaced_version.py"],
+    main = "extract_spaced_version.py",
+)
+
+run_binary(
+    name = "spaced_version",
+    srcs = ["//:Cargo.toml"],
+    outs = ["spaced_version.txt"],
+    args = [
+        "--cargo-toml",
+        "$(execpath //:Cargo.toml)",
+        "--output",
+        "$(execpath spaced_version.txt)",
+    ],
+    tool = ":extract_spaced_version_bin",
+)
+
+filegroup(
+    name = "rootfs_files",
+    srcs = glob(["rootfs_files/**"]),
+)
+
+py_binary(
+    name = "build_seed_rootfs_bin",
+    srcs = ["build_seed_rootfs.py"],
+    data = [
+        ":debugfs",
+        ":dumpe2fs",
+        ":e2fsck",
+        ":mke2fs",
+        ":resize2fs",
+        ":tune2fs",
+    ],
+    main = "build_seed_rootfs.py",
+    deps = [
+        "//bazel/worker:usrmerge_lib",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# Stage 1a: Cached Ubuntu 24.04 base ext4 rootfs (apt packages + CA bundle +
+# static guest config). Has zero dependency on spaced/spaced-svc or Cargo.toml
+# so Rust edits reuse this cached base image without re-unpacking .debs.
+run_binary(
+    name = "base_rootfs",
+    srcs = [
+        "e2fsck.conf",
+        "mke2fs.conf",
+        ":rootfs_files",
+        ":seed_cacerts",
+        "@seed_noble_apt//:flat",
+    ],
+    outs = ["base_rootfs.ext4"],
+    args = [
+        "base",
+        "--apt-tar",
+        "$(execpath @seed_noble_apt//:flat)",
+        "--cacerts-tar",
+        "$(execpath :seed_cacerts)",
+        "--rootfs-files-dir",
+        "bazel/seed/rootfs_files",
+        "--mke2fs-config",
+        "$(execpath mke2fs.conf)",
+        "--e2fsck-config",
+        "$(execpath e2fsck.conf)",
+        "--e2fsprogs-bin",
+        "$(rlocationpath :mke2fs)",
+        "--e2fsprogs-bin",
+        "$(rlocationpath :debugfs)",
+        "--e2fsprogs-bin",
+        "$(rlocationpath :e2fsck)",
+        "--e2fsprogs-bin",
+        "$(rlocationpath :resize2fs)",
+        "--e2fsprogs-bin",
+        "$(rlocationpath :tune2fs)",
+        "--output",
+        "$(execpath base_rootfs.ext4)",
+    ],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tool = ":build_seed_rootfs_bin",
+    tools = [
+        ":debugfs",
+        ":e2fsck",
+        ":mke2fs",
+        ":resize2fs",
+        ":tune2fs",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Stage 1b: Fast hermetic overlay that copies :base_rootfs, expands it with
+# payload + runtime headroom, and injects spaced, spaced-svc, and version
+# metadata via debugfs -w + tune2fs -T + e2fsck -fn.
+run_binary(
+    name = "rootfs",
+    srcs = [
+        "e2fsck.conf",
+        ":base_rootfs",
+        ":spaced_version",
+        "//crates/l50_app/spaced/guest/cli:spaced",
+        "//crates/l50_app/spaced/guest/svc:spaced-svc",
+    ],
+    outs = ["rootfs.ext4"],
+    args = [
+        "overlay",
+        "--base-rootfs",
+        "$(execpath :base_rootfs)",
+        "--spaced-version-file",
+        "$(execpath :spaced_version)",
+        "--spaced",
+        "$(execpath //crates/l50_app/spaced/guest/cli:spaced)",
+        "--spaced-svc",
+        "$(execpath //crates/l50_app/spaced/guest/svc:spaced-svc)",
+        "--e2fsck-config",
+        "$(execpath e2fsck.conf)",
+        "--e2fsprogs-bin",
+        "$(rlocationpath :debugfs)",
+        "--e2fsprogs-bin",
+        "$(rlocationpath :dumpe2fs)",
+        "--e2fsprogs-bin",
+        "$(rlocationpath :e2fsck)",
+        "--e2fsprogs-bin",
+        "$(rlocationpath :resize2fs)",
+        "--e2fsprogs-bin",
+        "$(rlocationpath :tune2fs)",
+        "--output",
+        "$(execpath rootfs.ext4)",
+    ],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tool = ":build_seed_rootfs_bin",
+    tools = [
+        ":debugfs",
+        ":dumpe2fs",
+        ":e2fsck",
+        ":resize2fs",
+        ":tune2fs",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+py_binary(
+    name = "write_seed_manifest_bin",
+    srcs = ["write_seed_manifest.py"],
+    main = "write_seed_manifest.py",
+)
+
+run_binary(
+    name = "seed_manifest",
+    srcs = [":rootfs"],
+    outs = [
+        "rootfs.ext4.sha256",
+        "seed-manifest.json",
+    ],
+    args = [
+        "--rootfs",
+        "$(execpath :rootfs)",
+        "--arch",
+        "amd64",
+        "--sha256-out",
+        "$(execpath rootfs.ext4.sha256)",
+        "--manifest-out",
+        "$(execpath seed-manifest.json)",
+    ],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tool = ":write_seed_manifest_bin",
+    visibility = ["//visibility:public"],
+)
+
+pkg_tar(
+    name = "seed_rootfs_layer",
+    srcs = [":rootfs"],
+    extension = "tar.gz",
+    mode = "0644",
+    package_dir = "/",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    visibility = ["//visibility:public"],
+)
+
+pkg_tar(
+    name = "seed_manifest_layer",
+    srcs = [":seed_manifest"],
+    mode = "0644",
+    package_dir = "/",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    visibility = ["//visibility:public"],
+)
+
+expand_template(
+    name = "seed_rootfs_image_labels",
+    out = "seed_rootfs_image.labels",
+    stamp = -1,
+    stamp_substitutions = {
+        "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+    },
+    substitutions = {
+        "{STABLE_GIT_SHA}": "unknown",
+    },
+    template = [
+        "org.opencontainers.image.title=space-seed-rootfs",
+        "org.opencontainers.image.description=Immutable Firecracker seed ext4 rootfs artifact bundle.",
+        "org.opencontainers.image.revision={STABLE_GIT_SHA}",
+        "",
+    ],
+)
+
+oci_image(
+    name = "seed_rootfs_image",
+    architecture = "amd64",
+    labels = ":seed_rootfs_image_labels",
+    os = "linux",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":seed_rootfs_layer",
+        ":seed_manifest_layer",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+oci_push(
+    name = "seed_rootfs_image_push",
+    image = ":seed_rootfs_image",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    visibility = ["//visibility:public"],
+)
+
+space_py_test(
+    name = "build_seed_rootfs_test",
+    size = "small",
+    srcs = [
+        "build_seed_rootfs.py",
+        "build_seed_rootfs_test.py",
+        "extract_spaced_version.py",
+        "write_seed_manifest.py",
+    ],
+    data = [":rootfs_files"],
+    imports = ["."],
+    deps = [
+        "//bazel/worker:usrmerge_lib",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+space_oci_image_test(
+    name = "seed_rootfs_image_test",
+    configs = ["seed_rootfs_image_test.yaml"],
+    image = ":seed_rootfs_image",
+    platform = "linux/amd64",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+)
+
+space_py_test(
+    name = "verify_seed_rootfs_test",
+    size = "medium",
+    srcs = ["verify_seed_rootfs_test.py"],
+    data = [
+        "e2fsck.conf",
+        ":debugfs",
+        ":e2fsck",
+        ":rootfs",
+    ],
+    env = {
+        "DEBUGFS_BIN": "$(rlocationpath :debugfs)",
+        "E2FSCK_BIN": "$(rlocationpath :e2fsck)",
+        "E2FSCK_CONFIG_FILE": "$(rlocationpath e2fsck.conf)",
+        "SEED_ROOTFS": "$(rlocationpath :rootfs)",
+    },
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    deps = ["@rules_python//python/runfiles"],
+)

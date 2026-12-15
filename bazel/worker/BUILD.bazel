@@ -1,11 +1,9 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
-load("@rules_cc//cc:defs.bzl", "cc_import")
 load("@rules_distroless//distroless:defs.bzl", "cacerts")
-load("@rules_foreign_cc//foreign_cc:defs.bzl", "configure_make")
 load("@rules_oci//oci:defs.bzl", "oci_image")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "strip_prefix")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
-load("@rules_python//python:defs.bzl", "py_binary")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
 load("//bazel:pytest.bzl", "space_py_test")
 
 _LINUX_AMD64_ONLY = [
@@ -47,33 +45,52 @@ run_binary(
 # 2. e2fsprogs v1.47.4 (matches docker/Dockerfile.worker:24-39)
 # ---------------------------------------------------------------------------
 
-configure_make(
-    name = "e2fsprogs",
-    args = ["-j4"],
-    configure_options = [
-        "--disable-elf-shlibs",
-        "--disable-uuidd",
-        "--disable-fsck",
-        "--disable-e2initrd-helper",
-        "--disable-nls",
-    ],
-    lib_source = "@e2fsprogs_src//:all_srcs",
-    out_bin_dir = "sbin",
-    out_binaries = [
-        "dumpe2fs",
-        "e2fsck",
-        "resize2fs",
-        "tune2fs",
-    ],
-    target_compatible_with = _LINUX_AMD64_ONLY,
+alias(
+    name = "dumpe2fs",
+    actual = "@e2fsprogs//:dumpe2fs",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "e2fsck",
+    actual = "@e2fsprogs//:e2fsck",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "resize2fs",
+    actual = "@e2fsprogs//:resize2fs",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "tune2fs",
+    actual = "@e2fsprogs//:tune2fs",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "mkfs.ext4",
+    actual = "@e2fsprogs//:mkfs.ext4",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "debugfs",
+    actual = "@e2fsprogs//:debugfs",
+    visibility = ["//visibility:public"],
 )
 
 pkg_tar(
     name = "e2fsprogs_layer",
-    srcs = [":e2fsprogs"],
+    srcs = [
+        ":dumpe2fs",
+        ":e2fsck",
+        ":resize2fs",
+        ":tune2fs",
+    ],
     mode = "0755",
     package_dir = "/usr/local/sbin",
-    strip_prefix = "/bazel/worker/e2fsprogs/sbin",
     target_compatible_with = _LINUX_AMD64_ONLY,
     visibility = ["//visibility:public"],
 )
@@ -82,92 +99,23 @@ pkg_tar(
 # 3. util-linux (libblkid + libuuid) + btrfs-progs v7.3 (matches build-btrfs-progs.sh)
 # ---------------------------------------------------------------------------
 
-configure_make(
-    name = "util_linux_libs",
-    args = ["-j4"],
-    configure_options = [
-        "--disable-all-programs",
-        "--enable-libblkid",
-        "--enable-libuuid",
-        "--enable-static",
-        "--disable-shared",
-        "--without-python",
-        "--without-systemd",
-        "--without-udev",
-        "--without-ncurses",
-        "--without-ncursesw",
-        "--without-tinfo",
-        "--without-readline",
-        "--disable-nls",
-    ],
-    lib_source = "@util_linux_src//:all_srcs",
-    out_static_libs = [
-        "libblkid.a",
-        "libuuid.a",
-    ],
-    target_compatible_with = _LINUX_AMD64_ONLY,
+alias(
+    name = "btrfs",
+    actual = "@btrfs_progs_src//:btrfs",
+    visibility = ["//visibility:public"],
 )
 
-genrule(
-    name = "liblzo2_a",
-    srcs = ["@lzo"],
-    outs = ["liblzo2.a"],
-    cmd = "for f in $(execpaths @lzo); do case \"$$f\" in *.a) $(COREUTILS_BIN) cp \"$$f\" $@; exit 0;; esac; done; exit 1",
-    toolchains = ["@coreutils_toolchains//:resolved_toolchain"],
-)
-
-cc_import(
-    name = "lzo2_compat",
-    static_library = ":liblzo2_a",
-)
-
-filegroup(
-    name = "btrfs_pkgconfig",
-    srcs = [
-        "pkgconfig/libzstd.pc",
-        "pkgconfig/lzo2.pc",
-        "pkgconfig/zlib.pc",
-    ],
-)
-
-configure_make(
-    name = "btrfs_progs",
-    args = [
-        "-j4",
-        "EXTRA_CFLAGS=\"-I$EXT_BUILD_DEPS/util_linux_libs/include -I$EXT_BUILD_ROOT/external/lzo+/include -I$EXT_BUILD_ROOT/external/zlib+/zlib-1.4 -I$EXT_BUILD_ROOT/external/zstd+/lib\"",
-    ],
-    configure_in_place = True,
-    configure_options = [
-        "--disable-documentation",
-        "--disable-python",
-        "--disable-convert",
-        "--disable-libudev",
-        "--disable-backtrace",
-    ],
-    data = [":btrfs_pkgconfig"],
-    env = {
-        "PKG_CONFIG_PATH": "$$EXT_BUILD_ROOT/bazel/worker/pkgconfig:$$EXT_BUILD_DEPS/util_linux_libs/lib/pkgconfig",
-    },
-    lib_source = "@btrfs_progs_src//:all_srcs",
-    out_binaries = ["btrfs"],
-    postfix_script = "install -D -m 0755 btrfs $$INSTALLDIR/bin/btrfs",
-    target_compatible_with = _LINUX_AMD64_ONLY,
-    targets = ["btrfs"],
-    deps = [
-        ":lzo2_compat",
-        ":util_linux_libs",
-        "@lzo",
-        "@zlib",
-        "@zstd",
-    ],
+alias(
+    name = "mkfs.btrfs",
+    actual = "@btrfs_progs_src//:mkfs.btrfs",
+    visibility = ["//visibility:public"],
 )
 
 pkg_tar(
     name = "btrfs_progs_layer",
-    srcs = [":btrfs_progs"],
+    srcs = [":btrfs"],
     mode = "0755",
     package_dir = "/usr/local/sbin",
-    strip_prefix = "/bazel/worker/btrfs_progs/bin",
     target_compatible_with = _LINUX_AMD64_ONLY,
     visibility = ["//visibility:public"],
 )
@@ -206,10 +154,21 @@ pkg_tar(
 # 5. Complete worker runtime base image (matches Dockerfile.worker runtime-deps)
 # ---------------------------------------------------------------------------
 
+py_library(
+    name = "usrmerge_lib",
+    srcs = ["usrmerge_lib.py"],
+    imports = ["."],
+    visibility = [
+        "//bazel/seed:__pkg__",
+        "//bazel/worker:__pkg__",
+    ],
+)
+
 py_binary(
     name = "usrmerge_layer_bin",
     srcs = ["usrmerge_layer.py"],
     main = "usrmerge_layer.py",
+    deps = [":usrmerge_lib"],
 )
 
 run_binary(
@@ -262,4 +221,5 @@ space_py_test(
         "worker_layers_test.py",
     ],
     imports = ["."],
+    deps = [":usrmerge_lib"],
 )

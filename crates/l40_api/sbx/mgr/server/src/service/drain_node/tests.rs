@@ -13,20 +13,115 @@ use crate::proto::{
 };
 use crate::service::start_support::ActivationAdmissionKind;
 use crate::service::*;
+use pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse;
 use pplx_space_snapshot_model::ArtifactKind;
 
 mod retry_backoff;
+
+impl SandboxManagerService {
+    pub(in crate::service) async fn refuse_first_drain_suspend(&self, id: &str) -> Status {
+        self.begin_drain(1, EVACUATE).unwrap();
+        self.drain_suspend(1, id, SuspendFrom::StartedOrPaused)
+            .await
+            .unwrap_err()
+    }
+
+    pub(in crate::service) async fn run_retained_upload_pass(&self) {
+        let reads = self.read_plan_reads().unwrap();
+        let mut pass = plan(&reads.rows, &reads.inputs);
+        assert!(
+            matches!(
+                pass.actions.as_slice(),
+                [PlannedAction::CheckCapture { .. }]
+            ),
+            "{pass:?}"
+        );
+        self.start_actions(1, &mut pass);
+        self.drain_actions.wait_idle().await;
+    }
+
+    pub(in crate::service) fn assert_drain_would_suspend(&self) {
+        let reads = self.read_plan_reads().unwrap();
+        let pass = plan(&reads.rows, &reads.inputs);
+        assert!(
+            matches!(pass.actions.as_slice(), [PlannedAction::Suspend { .. }]),
+            "{pass:?}"
+        );
+        assert!(pass.evacuated.is_empty());
+    }
+
+    pub(in crate::service) async fn assert_exact_ready_pin_progresses(&self) {
+        self.begin_drain(2, EVACUATE).unwrap();
+        let reads = self.read_plan_reads().unwrap();
+        let pass = plan(&reads.rows, &reads.inputs);
+        let [check @ PlannedAction::CheckCapture { .. }] = pass.actions.as_slice() else {
+            panic!("expected only a readiness check, not another upload: {pass:?}");
+        };
+        self.run_drain_action(2, check.clone()).await.unwrap();
+        self.assert_drain_would_suspend();
+        self.cancel_drain(2).unwrap();
+    }
+
+    pub(in crate::service) async fn assert_drain_retains_capture(
+        &self,
+        id: &str,
+        artifact: pplx_space_snapshot_model::LocalArtifactId,
+        generation: u64,
+    ) {
+        self.begin_drain(generation, EVACUATE).unwrap();
+        for _ in 0..2 {
+            let reads = self.read_plan_reads().unwrap();
+            let pass = plan(&reads.rows, &reads.inputs);
+            assert_eq!(waits(&pass), expect(&[(id, "refused")]), "{pass:?}");
+            assert!(pass.evacuated.is_empty());
+            assert_eq!(
+                pass.actions.is_empty(),
+                reads.inputs.active_uploads.contains(&artifact.to_string())
+            );
+            for action in pass.actions {
+                assert_eq!(action.artifact(), Some(artifact.to_string().as_str()));
+                self.run_drain_action(generation, action).await.unwrap_err();
+            }
+            let queued = PlannedAction::Upload {
+                sandbox_id: id.to_owned(),
+                artifact_id: artifact.to_string(),
+                kind: ArtifactKind::Full,
+            };
+            assert_eq!(
+                self.run_drain_action(generation, queued)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::FailedPrecondition
+            );
+            // A suspend already queued before the publication must recheck too.
+            self.drain_suspend(generation, id, SuspendFrom::StartedOrPaused)
+                .await
+                .unwrap_err();
+            let row = self.lookup_sandbox(id).unwrap();
+            assert!(row.state.is_unowned(SandboxState::Paused));
+            assert_eq!(row.current_local_artifact_id, Some(artifact));
+        }
+        self.cancel_drain(generation).unwrap();
+        self.drain_suspend(generation, id, SuspendFrom::StartedOrPaused)
+            .await
+            .unwrap();
+    }
+}
 
 const FULL_ARTIFACT: &str = "01939e3e-9001-7000-8000-000000000001";
 const DISK_ARTIFACT: &str = "01939e3e-9002-7000-8000-000000000001";
 
 fn row(id: &str, lifecycle: impl Into<SandboxStatus>) -> DrainRow {
+    let lifecycle = lifecycle.into();
     DrainRow {
         sandbox_id: id.to_owned(),
-        lifecycle: lifecycle.into(),
+        lifecycle,
+        erase_safety: crate::db::sandbox_erase_safety(lifecycle, None, None),
         pool_member: false,
         pin: None,
         suspend_refusal: None,
+        capture_hold: None,
         snapshot_bytes: 0,
     }
 }
@@ -229,8 +324,8 @@ fn every_lifecycle_plans_as_the_drain_table_says() {
         assert_eq!(subject_actions, expect_actions, "{state}: actions");
 
         // A warm-pool member in this status waits for its eviction while it
-        // may still hold a VM, and a failed cleanup waits as a resident's
-        // does.
+        // may still hold a VM, except that a failed cleanup or unpublished
+        // suspend waits as a resident's does.
         let member = DrainRow {
             pool_member: true,
             ..row("subject", status)
@@ -248,6 +343,8 @@ fn every_lifecycle_plans_as_the_drain_table_says() {
             waits(&member_plan),
             if cleanup_failed {
                 expect(&[("subject", "settle:cleanup_failed")])
+            } else if status.is_unowned(S::Suspending) {
+                expect(&[("subject", "settle:suspending")])
             } else if holds_vm {
                 expect(&[("subject", "warm_pool_eviction")])
             } else {
@@ -2308,12 +2405,13 @@ async fn a_writer_holding_a_rows_artifact_lock_keeps_the_row_pending() {
 /// A row that changes between the drain's read and its artifact lock is
 /// demoted: read again under the lock, a suspended row that took a snapshot
 /// whose backup hasn't completed, and a failed row that gained an artifact
-/// without one, are pending, not finished. A row that didn't change stays
-/// finished.
+/// without one, are pending, not finished. So is a failed row whose only
+/// change is that it now needs its filesystem. An unchanged row stays finished.
 #[tokio::test]
 async fn a_row_changed_between_the_read_and_its_lock_is_demoted() {
     let conn = crate::db::test_conn();
     insert_finished_rows(&conn);
+    let retained = insert_in_status(&conn, SandboxState::Failed.into());
     let service = SandboxManagerService::for_test(conn);
     let read = |service: &SandboxManagerService| service.read_plan_reads().unwrap();
     let unchanged = read(&service);
@@ -2328,7 +2426,9 @@ async fn a_row_changed_between_the_read_and_its_lock_is_demoted() {
     let mut demoted = plan(&stale.rows, &stale.inputs);
     {
         let db = service.db.lock().unwrap();
-        // Each row takes a snapshot whose backup hasn't completed.
+        crate::db::test_fixtures::other_release::failed_after_suspend_publication_failure(
+            &db, &retained,
+        );
         let late = pplx_space_snapshot_model::LocalArtifactId::new().to_string();
         insert_named_artifact(&db, "sbx-a", &late, "late-a", "/tmp/a-late", false);
         insert_named_artifact(&db, "sbx-f", NAMED_ARTIFACT, "late", "/tmp/f", false);
@@ -2346,6 +2446,7 @@ async fn a_row_changed_between_the_read_and_its_lock_is_demoted() {
     assert_eq!(
         pending,
         [
+            (retained.as_str(), "recheck".to_owned(), why.to_owned()),
             ("sbx-a", "recheck".to_owned(), why.to_owned()),
             ("sbx-f", "recheck".to_owned(), why.to_owned()),
         ]
@@ -2431,6 +2532,117 @@ async fn a_local_only_named_snapshot_is_pending_until_it_is_durable() {
     assert!(finished(&report), "{report:?}");
 }
 
+/// The row accounts for the cache directory, not a snapshot written before
+/// its publication failed. A durable pin doesn't cover that snapshot either.
+#[rstest::rstest]
+#[case::unregistered(SandboxState::Suspended, false)]
+#[case::unreadable(SandboxState::Suspended, true)]
+#[case::running(SandboxState::Started, false)]
+#[tokio::test]
+async fn a_tracked_cache_must_account_for_its_snapshots(
+    #[case] state: SandboxState,
+    #[case] unreadable: bool,
+) {
+    use crate::proto::DrainPendingReason;
+    use pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse as Page;
+    use pplx_space_rpc_contracts::drain_node_signals::*;
+
+    let conn = crate::db::test_conn();
+    let id = pplx_space_sandbox_model::SandboxId::new().to_string();
+    if state == SandboxState::Started {
+        insert_encrypted_sandbox(&conn, &id, state);
+    } else {
+        insert_suspended_row(&conn, &id, FULL_ARTIFACT, true);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let inventory = orphan_inventory(Page {
+        orphaned_cache_dirs: vec![format!("/cache/{id}")],
+        complete: true,
+        orphan_inventory_coverage: Some(valid_orphan_coverage()),
+        ..Page::default()
+    });
+    let mut options = SandboxManagerServiceOptions::for_test_in(dir.path());
+    options.node_manager = inventory.connector();
+    let service = SandboxManagerService::new_with_options(conn, options);
+    let snapshots = service.cache_root().join(&id).join("snapshots");
+    let name = "f-manual-20260101T000000Z";
+    let snapshot = snapshots.join(name);
+    if unreadable {
+        std::fs::create_dir_all(snapshots.parent().unwrap()).unwrap();
+        std::fs::write(&snapshots, b"not a directory").unwrap();
+    } else {
+        std::fs::create_dir_all(&snapshot).unwrap();
+        for file in ["memory", "vmstate"] {
+            std::fs::write(snapshot.join(file), b"state").unwrap();
+        }
+    }
+
+    let preview = service
+        .preview_drain_node_with_work(
+            full_preview_request(),
+            std::future::ready(work_of(&service)),
+            std::future::ready(Ok(None)),
+        )
+        .await;
+    if state == SandboxState::Started {
+        // Full evidence sees the exception before the suspend. Neither the
+        // cheap preview nor the live pass inventories this moving row yet.
+        let full = preview.unwrap().into_inner().report.unwrap();
+        assert!(
+            full.pending.iter().any(|entry| {
+                entry.sandbox_id == id && entry.reason_code() == DrainPendingReason::RecheckRequired
+            }),
+            "{full:?}"
+        );
+        let live = preview_then_drain(&service, DrainScans::default()).await;
+        assert_eq!(kinds(&live.pending), [kind(&id, WireWait::Moving, true)]);
+        assert_eq!(live.pending[0].reason_code(), DrainPendingReason::DrainWork);
+        return;
+    }
+    let drain = |generation| service.drain_node(drain_request(generation, EVACUATE));
+    let report = drained(drain(7).await.unwrap(), 7);
+    assert_eq!(
+        kinds(&report.pending),
+        [kind(&id, WireWait::External, false)],
+        "{report:?}; {preview:?}"
+    );
+    assert_eq!(
+        report.pending[0].reason_code(),
+        DrainPendingReason::RecheckRequired
+    );
+    assert!(report.evacuated.is_empty() && report.blocked.is_empty());
+    if unreadable {
+        let error = preview.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            error
+                .metadata()
+                .get(PREVIEW_EVIDENCE_ERROR_METADATA)
+                .unwrap(),
+            PREVIEW_NODE_READ_FAILED
+        );
+    } else {
+        let preview = preview.unwrap().into_inner();
+        assert!(preview.full_evidence.unwrap().findings.is_empty());
+        assert_eq!(preview.report.unwrap(), report);
+        // Adoption by name needs an unsealed node for a row without a VM.
+        service.cancel_drain(7).unwrap();
+        insert_named_artifact(
+            &service.db.lock().unwrap(),
+            &id,
+            NAMED_ARTIFACT,
+            name,
+            snapshot.to_str().unwrap(),
+            true,
+        );
+        let confirmed = drained(drain(8).await.unwrap(), 8);
+        assert!(
+            finished(&confirmed) && confirmed.evacuated.len() == 1,
+            "{confirmed:?}"
+        );
+    }
+}
+
 /// Failures are kept under the generation they happened in: a later drain
 /// starts from none, and a failure of an action an earlier generation started
 /// isn't kept for the new one.
@@ -2478,8 +2690,15 @@ fn service_with_node_manager(
     )
 }
 
+pub(super) fn complete_inventory_page() -> ListOrphanCandidatesResponse {
+    ListOrphanCandidatesResponse {
+        complete: true,
+        ..Default::default()
+    }
+}
+
 fn orphan_inventory(
-    page: pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse,
+    page: ListOrphanCandidatesResponse,
 ) -> crate::node_manager_transport::fake::ServedNodeManager {
     crate::node_manager_transport::fake::FakeNodeManager::default()
         .unary(
@@ -2534,37 +2753,72 @@ fn cancelled(response: Response<DrainNodeResponse>) -> u64 {
     response.generation
 }
 
-/// The whole call, through node-manager's inventory: a node with nothing on
-/// it is sealed and finished; a run directory no row accounts for, or a failed
-/// scan of run directories, blocks it; a cancel unseals it.
+/// The whole call, through node-manager's inventory: an earlier warning can
+/// explain an incomplete last page, but neither a required scanner failure
+/// nor a late finding can be lost. A cancel unseals the node.
 #[tokio::test]
 async fn drain_node_seals_reads_the_inventory_and_reports() {
-    let clean = orphan_inventory(Default::default());
-    let service = service_with_node_manager(crate::db::test_conn(), &clean);
-    let report = drained(
-        service
-            .drain_node(drain_request(7, EVACUATE))
-            .await
-            .unwrap(),
-        7,
-    );
-    assert!(finished(&report), "{report:?}");
-    assert!(
-        clean
-            .calls()
-            .iter()
-            .any(|call| call.ends_with("ListOrphanCandidates")),
-        "{:?}",
-        clean.calls()
-    );
+    use pplx_space_node_mgr_client::proto::{
+        ListOrphanCandidatesRequest as Q, ListOrphanCandidatesResponse as P,
+    };
+    for (warning, last, blocker) in [
+        ("GatewayRunDirs: denied", P::default(), None),
+        (
+            "CacheDirs: denied",
+            P::default(),
+            Some("orphan inventory scan failed: CacheDirs: denied"),
+        ),
+        (
+            "GatewayRunDirs: denied",
+            P {
+                orphaned_processes: vec!["42:unknown".into()],
+                ..P::default()
+            },
+            Some("untracked runtime process 42:unknown"),
+        ),
+    ] {
+        let inventory = crate::node_manager_transport::fake::FakeNodeManager::default()
+            .unary("ListOrphanCandidates", move |q: Q| {
+                Ok(match q.page_token.as_str() {
+                    "" => P {
+                        warnings: vec![warning.into()],
+                        next_page_token: "middle".into(),
+                        ..P::default()
+                    },
+                    "middle" => P {
+                        next_page_token: "last".into(),
+                        ..P::default()
+                    },
+                    "last" => last.clone(),
+                    token => panic!("unexpected token {token}"),
+                })
+            })
+            .serve();
+        let service = service_with_node_manager(crate::db::test_conn(), &inventory);
+        let report = drained(
+            service
+                .drain_node(drain_request(7, EVACUATE))
+                .await
+                .unwrap(),
+            7,
+        );
+        assert_eq!(inventory.calls().len(), 3, "{warning}");
+        assert_eq!(finished(&report), blocker.is_none(), "{report:?}");
+        assert_eq!(
+            report
+                .blocked
+                .iter()
+                .map(|b| b.reason.as_str())
+                .collect::<Vec<_>>(),
+            blocker.as_slice()
+        );
+    }
 
-    let leftovers = orphan_inventory(
-        pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse {
-            orphaned_run_dirs: vec!["/run/sandboxes/sbx-gone".into()],
-            warnings: vec!["RunDirs: permission denied".into()],
-            ..Default::default()
-        },
-    );
+    let leftovers = orphan_inventory(P {
+        orphaned_run_dirs: vec!["/run/sandboxes/sbx-gone".into()],
+        warnings: vec!["RunDirs: permission denied".into()],
+        ..Default::default()
+    });
     let service = service_with_node_manager(crate::db::test_conn(), &leftovers);
     let report = drained(
         service
@@ -2639,7 +2893,7 @@ async fn an_inventory_that_never_answers_blocks_within_the_deadline() {
 /// drain the node; node-ctl, which may read sandbox state, may not.
 #[tokio::test]
 async fn only_root_and_node_api_drain_the_node() {
-    let clean = orphan_inventory(Default::default());
+    let clean = orphan_inventory(complete_inventory_page());
     let service = service_with_node_manager(crate::db::test_conn(), &clean);
     let request = DrainNodeRequest {
         generation: 7,
@@ -2678,7 +2932,7 @@ async fn only_root_and_node_api_drain_the_node() {
 /// that drain's evacuating: no drain takes over another's.
 #[tokio::test]
 async fn a_drain_call_under_another_generation_is_refused() {
-    let clean = orphan_inventory(Default::default());
+    let clean = orphan_inventory(complete_inventory_page());
     let service = service_with_node_manager(crate::db::test_conn(), &clean);
     drained(
         service
@@ -2724,7 +2978,7 @@ fn gated_inventory() -> (
                 asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 async move {
                     release.acquire().await.unwrap().forget();
-                    Ok(pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse::default())
+                    Ok(complete_inventory_page())
                 }
             }
         })
@@ -3014,7 +3268,7 @@ fn an_upload_failure_is_the_reason_only_of_its_own_artifacts_wait() {
 /// node-manager anything, and so is one under generation zero.
 #[tokio::test]
 async fn a_drain_call_needs_an_op_and_a_generation() {
-    let clean = orphan_inventory(Default::default());
+    let clean = orphan_inventory(complete_inventory_page());
     let service = service_with_node_manager(crate::db::test_conn(), &clean);
     let no_op = crate::service::activation_support::internal_request(DrainNodeRequest {
         generation: 7,
@@ -3097,7 +3351,7 @@ async fn a_hold_keeps_a_running_sandbox_running_while_a_paused_one_is_suspended(
         SandboxStatus::from(SandboxState::Started)
     );
 
-    let node_manager = orphan_inventory(Default::default());
+    let node_manager = orphan_inventory(complete_inventory_page());
     let conn = crate::db::test_conn();
     let started = started_sandbox(&conn);
     let service = service_with_node_manager(conn, &node_manager);
@@ -3132,7 +3386,7 @@ async fn an_evacuating_call_suspends_running_sandboxes_in_that_call() {
     );
     release_held_suspend(&service, 7, wake).await;
 
-    let node_manager = orphan_inventory(Default::default());
+    let node_manager = orphan_inventory(complete_inventory_page());
     let conn = crate::db::test_conn();
     let started = started_sandbox(&conn);
     let service = service_with_node_manager(conn, &node_manager);
@@ -3278,7 +3532,7 @@ async fn a_cancel_ends_the_evacuating_and_a_later_generation_holds() {
 async fn a_cancel_unseals_and_answers_at_once() {
     let conn = crate::db::test_conn();
     let id = started_sandbox(&conn);
-    let node_manager = orphan_inventory(Default::default());
+    let node_manager = orphan_inventory(complete_inventory_page());
     let service = service_with_node_manager(conn, &node_manager);
     service.begin_drain(7, EVACUATE).unwrap();
     let cancelled = cancelled(service.drain_node(cancel_request(7)).await.unwrap());
@@ -3651,35 +3905,59 @@ async fn an_unpinned_suspended_sandbox_keeps_the_drain_from_done() {
     service.drain_actions.wait_idle().await;
 }
 
-/// An inventory busy with another caller is asked again within the
-/// deadline: the call that met it still finishes.
-#[tokio::test]
-async fn a_busy_inventory_is_asked_again() {
-    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let busy_once = crate::node_manager_transport::fake::FakeNodeManager::default()
-        .unary("ListOrphanCandidates", {
-            let asked = std::sync::Arc::clone(&asked);
-            move |_: pplx_space_node_mgr_client::proto::ListOrphanCandidatesRequest| {
-                if asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                    Err(tonic::Status::resource_exhausted(
-                        "orphan inventory is busy; retry",
-                    ))
-                } else {
-                    Ok(pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse::default())
+/// A refusal before cursor access can be retried with the same token.
+/// Otherwise even an available next reply must not be used.
+#[tokio::test(start_paused = true)]
+async fn live_inventory_retries_only_pre_cursor_refusals() {
+    use pplx_space_node_mgr_client::proto::{
+        ListOrphanCandidatesRequest as Q, ListOrphanCandidatesResponse as P,
+        NODE_DIAGNOSTIC_CAPACITY_REFUSAL as CAPACITY, ORPHAN_INVENTORY_BUSY_REFUSAL as BUSY,
+    };
+    for (start, continuation, retry) in [
+        (BUSY, Status::resource_exhausted(CAPACITY), true),
+        (CAPACITY, Status::resource_exhausted(BUSY), true),
+        (
+            BUSY,
+            Status::resource_exhausted(format!("{BUSY} later")),
+            false,
+        ),
+        (BUSY, Status::aborted("cursor expired"), false),
+    ] {
+        let tokens = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inventory = crate::node_manager_transport::fake::FakeNodeManager::default()
+            .unary("ListOrphanCandidates", {
+                let tokens = std::sync::Arc::clone(&tokens);
+                move |q: Q| {
+                    let mut tokens = tokens.lock().unwrap();
+                    tokens.push(q.page_token);
+                    match tokens.len() {
+                        1 => Err(Status::resource_exhausted(start)),
+                        2 => Ok(P {
+                            next_page_token: "next".into(),
+                            ..P::default()
+                        }),
+                        3 => Err(continuation.clone()),
+                        _ => Ok(complete_inventory_page()),
+                    }
                 }
-            }
-        })
-        .serve();
-    let service = service_with_node_manager(crate::db::test_conn(), &busy_once);
-    let report = drained(
-        service
-            .drain_node(drain_request(7, EVACUATE))
-            .await
-            .unwrap(),
-        7,
-    );
-    assert!(finished(&report), "{report:?}");
-    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+            })
+            .serve();
+        let service = service_with_node_manager(crate::db::test_conn(), &inventory);
+        let report = drained(
+            service
+                .drain_node(drain_request(7, EVACUATE))
+                .await
+                .unwrap(),
+            7,
+        );
+        assert_eq!(finished(&report), retry, "{report:?}");
+        let expected: &[&str] = if retry {
+            &["", "", "next", "next"]
+        } else {
+            &["", "", "next"]
+        };
+        assert_eq!(*tokens.lock().unwrap(), expected);
+    }
 }
 
 /// The window is the positive number its variable sets, at most the
@@ -4130,7 +4408,7 @@ fn previewed(response: Response<PreviewDrainNodeResponse>) -> DrainReport {
 /// preview the node; node-ctl may not.
 #[tokio::test]
 async fn only_root_and_node_api_preview_the_node() {
-    let inventory = orphan_inventory(Default::default());
+    let inventory = orphan_inventory(complete_inventory_page());
     let service = service_with_node_manager(crate::db::test_conn(), &inventory);
     let refused = service
         .preview_drain_node(crate::service::tests::service_tests::node_ctl_request(
@@ -4169,7 +4447,7 @@ async fn a_preview_refuses_while_the_seal_is_unreadable() {
     let conn = crate::db::test_conn();
     conn.execute_batch("ALTER TABLE activation_seal RENAME TO activation_seal_hidden")
         .unwrap();
-    let inventory = orphan_inventory(Default::default());
+    let inventory = orphan_inventory(complete_inventory_page());
     let service = service_with_node_manager(conn, &inventory);
     let refused = service
         .preview_drain_node(preview_request())
@@ -4205,7 +4483,7 @@ async fn a_preview_refuses_while_the_seal_is_unreadable() {
 async fn a_preview_on_a_sealed_node_is_refused() {
     let conn = crate::db::test_conn();
     let id = started_sandbox(&conn);
-    let inventory = orphan_inventory(Default::default());
+    let inventory = orphan_inventory(complete_inventory_page());
     let service = service_with_node_manager(conn, &inventory);
     service.begin_drain(7, HOLD).unwrap();
     let before = row_witness(&service, &id);
@@ -4280,7 +4558,7 @@ async fn a_preview_on_a_sealed_node_is_refused() {
 /// runs.
 #[tokio::test]
 async fn a_preview_while_another_is_in_progress_is_aborted() {
-    let inventory = orphan_inventory(Default::default());
+    let inventory = orphan_inventory(complete_inventory_page());
     let service = service_with_node_manager(crate::db::test_conn(), &inventory);
     let held = service
         .drain_actions
@@ -4400,7 +4678,7 @@ fn row_witness(
 async fn a_preview_seals_nothing_starts_nothing_and_writes_nothing() {
     let conn = crate::db::test_conn();
     let id = started_sandbox(&conn);
-    let inventory = orphan_inventory(Default::default());
+    let inventory = orphan_inventory(complete_inventory_page());
     let service = service_with_node_manager(conn, &inventory);
     let before = row_witness(&service, &id);
     // Through the call, the host's cache disk decides whether the suspend
@@ -4442,7 +4720,7 @@ async fn a_preview_opens_no_orphan_inventory_scan() {
     let inventory = orphan_inventory(
         pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse {
             orphaned_cache_dirs: vec!["/space/cache/sandboxes/sbx-orphan".into()],
-            ..Default::default()
+            ..complete_inventory_page()
         },
     );
     let service = service_with_node_manager(crate::db::test_conn(), &inventory);
@@ -4655,11 +4933,12 @@ fn delete_sandbox(conn: &crate::db::Connection, sandbox_id: &str) {
 /// sandbox, kind and `running`.
 type Item = (Option<String>, Option<String>, Option<(WireWait, bool)>);
 
-fn items(blocked: &[DrainBlocked], pending: &[DrainPending]) -> Vec<Item> {
-    let mut items: Vec<_> = blocked
+fn items(report: &DrainReport) -> Vec<Item> {
+    let mut items: Vec<_> = report
+        .blocked
         .iter()
         .map(|entry| (None, Some(entry.reason.clone()), None))
-        .chain(pending.iter().map(|entry| {
+        .chain(report.pending.iter().map(|entry| {
             (
                 Some(entry.sandbox_id.clone()),
                 None,
@@ -4671,11 +4950,9 @@ fn items(blocked: &[DrainBlocked], pending: &[DrainPending]) -> Vec<Item> {
     items
 }
 
-/// Preview `service`, then drain it under 7, evacuating, over the same rows
-/// and scans, ending that drain before any work it
-/// started runs; answer the preview's items once they are the drain call's,
-/// sorted. The pending entries' reasons and stamps must match too.
-async fn preview_then_drain(service: &SandboxManagerService, scans: DrainScans) -> Vec<Item> {
+/// Compare a cheap preview to a live pass over the same rows and scans,
+/// cancelling before the work it started runs. Return the live report.
+async fn preview_then_drain(service: &SandboxManagerService, scans: DrainScans) -> DrainReport {
     let preview = service
         .finish_preview(scans.clone(), work_of(service))
         .unwrap();
@@ -4698,9 +4975,8 @@ async fn preview_then_drain(service: &SandboxManagerService, scans: DrainScans) 
         by_sandbox(&drain.pending),
         "a preview reports what the drain call does"
     );
-    let preview = items(&preview.blocked, &preview.pending);
-    assert_eq!(preview, items(&drain.blocked, &drain.pending));
-    preview
+    assert_eq!(items(&preview), items(&drain));
+    drain
 }
 
 /// Every status a row can be in, a row and a warm-pool member each, and
@@ -4743,6 +5019,17 @@ async fn a_preview_reports_every_arm_as_a_drain_call_does() {
             expected.push(pending(&member, WireWait::External, running));
         }
     }
+    // Unlike an ordinary failed row, this one retains the only filesystem
+    // after a failed suspend, even with no VM or artifact left to upload.
+    let retained_ids = [None, Some("seed")].map(|pool| {
+        let retained = insert_in_status(&conn, S::Failed.into());
+        crate::db::set_pool_template(&conn, &retained, pool).unwrap();
+        crate::db::test_fixtures::other_release::failed_after_suspend_publication_failure(
+            &conn, &retained,
+        );
+        expected.push(pending(&retained, WireWait::External, false));
+        retained
+    });
     let encrypted = pplx_space_sandbox_model::SandboxId::new().to_string();
     insert_encrypted_sandbox(&conn, &encrypted, S::Stopped);
     expected.push(pending(&encrypted, WireWait::External, false));
@@ -4761,7 +5048,15 @@ async fn a_preview_reports_every_arm_as_a_drain_call_does() {
     };
     expected.sort();
     let service = SandboxManagerService::for_test(conn);
-    assert_eq!(preview_then_drain(&service, scans).await, expected);
+    let report = preview_then_drain(&service, scans).await;
+    assert_eq!(items(&report), expected);
+    for id in retained_ids {
+        let entry = report.pending.iter().find(|p| p.sandbox_id == id).unwrap();
+        assert_eq!(
+            entry.reason_code(),
+            crate::proto::DrainPendingReason::LifecycleSettling
+        );
+    }
 
     // A node whose snapshots need file-backed memory refuses every suspend.
     let conn = crate::db::test_conn();
@@ -4774,13 +5069,11 @@ async fn a_preview_reports_every_arm_as_a_drain_call_does() {
             ..Default::default()
         },
     );
+    let report = preview_then_drain(&service, DrainScans::default()).await;
     assert_eq!(
-        preview_then_drain(&service, DrainScans::default()).await,
+        items(&report),
         [pending(&refused, WireWait::External, true)]
     );
-    let report = service
-        .finish_preview(DrainScans::default(), work_of(&service))
-        .unwrap();
     assert!(
         report.pending[0].reason.ends_with(
             "can't be made durable: snapshot restore requires file-backed memory; set \
@@ -5094,37 +5387,12 @@ async fn full_preview_walks_pages_suppresses_owned_dirs_and_changes_nothing() {
 }
 
 #[tokio::test]
-async fn full_preview_requires_a_complete_warning_free_terminal_page() {
-    use pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse as P;
-    let mut cases = vec![
-        (P::default(), Some(tonic::Code::Unavailable)),
-        (
-            P {
-                complete: true,
-                orphan_inventory_coverage: Some(valid_orphan_coverage()),
-                warnings: vec!["Nft: unreadable".into()],
-                ..P::default()
-            },
-            Some(tonic::Code::Unavailable),
-        ),
-        (
-            P {
-                complete: true,
-                orphan_inventory_coverage: Some(valid_orphan_coverage()),
-                next_page_token: "unexpected".into(),
-                ..P::default()
-            },
-            Some(tonic::Code::DataLoss),
-        ),
-        (
-            P {
-                complete: true,
-                orphan_inventory_coverage: Some(valid_orphan_coverage()),
-                ..P::default()
-            },
-            None,
-        ),
-    ];
+async fn live_drain_and_full_preview_validate_orphan_inventory_pages() {
+    use pplx_space_node_mgr_client::proto::{
+        DIAGNOSTIC_ORPHAN_START, ListOrphanCandidatesResponse as P,
+    };
+    use tonic::Code::{DataLoss, Unavailable};
+
     // Old node-manager/decoding forwarders strip the additive coverage field.
     use prost::Message;
     #[derive(Clone, PartialEq, Message)]
@@ -5141,11 +5409,43 @@ async fn full_preview_requires_a_complete_warning_free_terminal_page() {
         .unwrap()
         .encode_to_vec();
     let stripped = P::decode(stripped.as_slice()).unwrap();
-    // The relay keeps `complete` and drops only the coverage, so the case
-    // below is refused for the missing coverage, not as an incomplete page.
+    // A live drain still accepts this page; a full preview needs the coverage.
     assert!(stripped.complete);
     assert_eq!(stripped.orphan_inventory_coverage, None);
-    cases.push((stripped, Some(tonic::Code::Unavailable)));
+
+    let warned = |page: P| P {
+        warnings: vec!["Nft: unreadable".into()],
+        ..page
+    };
+    let continuation = |token: &str| P {
+        next_page_token: token.into(),
+        ..P::default()
+    };
+    let premature_complete = P {
+        complete: true,
+        ..continuation("next")
+    };
+    let premature_coverage = P {
+        orphan_inventory_coverage: Some(valid_orphan_coverage()),
+        ..continuation("next")
+    };
+    // Page served on every call, live drain finished, preview error, calls per walk.
+    let mut cases = vec![
+        (P::default(), false, Some(Unavailable), 1),
+        (stripped, true, Some(Unavailable), 1),
+        (warned(P::default()), true, Some(Unavailable), 1),
+        (current.clone(), true, None, 1),
+        (warned(current), false, Some(Unavailable), 1),
+        (premature_complete, false, Some(DataLoss), 1),
+        (premature_coverage, false, Some(DataLoss), 1),
+        (
+            continuation(DIAGNOSTIC_ORPHAN_START),
+            false,
+            Some(DataLoss),
+            1,
+        ),
+        (continuation("repeated"), false, Some(DataLoss), 2),
+    ];
     for (gateway, chain) in [(0, 1), (1, 0), (99, 1), (1, 99)] {
         cases.push((
             P {
@@ -5158,19 +5458,13 @@ async fn full_preview_requires_a_complete_warning_free_terminal_page() {
                 ),
                 ..Default::default()
             },
-            Some(tonic::Code::Unavailable),
+            true,
+            Some(Unavailable),
+            1,
         ));
     }
-    cases.push((
-        P {
-            next_page_token: "later".into(),
-            orphan_inventory_coverage: Some(valid_orphan_coverage()),
-            ..Default::default()
-        },
-        Some(tonic::Code::DataLoss),
-    ));
-    for (page, expected) in cases {
-        let inventory = orphan_inventory(page);
+    for (page, live_finished, expected, calls) in cases {
+        let inventory = orphan_inventory(page.clone());
         let service = service_with_node_manager(crate::db::test_conn(), &inventory);
         let answer = service
             .preview_drain_node_with_work(
@@ -5182,7 +5476,7 @@ async fn full_preview_requires_a_complete_warning_free_terminal_page() {
         match expected {
             Some(code) => {
                 let error = answer.unwrap_err();
-                assert_eq!(error.code(), code);
+                assert_eq!(error.code(), code, "{page:?}");
                 assert_eq!(error.metadata().get(pplx_space_rpc_contracts::drain_node_signals::PREVIEW_EVIDENCE_ERROR_METADATA).unwrap(), "orphan_inventory_incomplete");
             }
             None => assert_eq!(
@@ -5196,6 +5490,16 @@ async fn full_preview_requires_a_complete_warning_free_terminal_page() {
                 }
             ),
         }
+        assert_eq!(inventory.calls().len(), calls, "{page:?}");
+        let report = drained(
+            service
+                .drain_node(drain_request(7, EVACUATE))
+                .await
+                .unwrap(),
+            7,
+        );
+        assert_eq!(finished(&report), live_finished, "{page:?}: {report:?}");
+        assert_eq!(inventory.calls().len(), calls * 2, "{page:?}");
     }
 }
 
@@ -5761,7 +6065,7 @@ async fn a_stalled_drain_confirm_answers_by_its_deadline_and_starts_nothing() {
         }
     }
     CALL_THREAD.set(std::thread::current().id()).unwrap();
-    let node_manager = orphan_inventory(Default::default());
+    let node_manager = orphan_inventory(complete_inventory_page());
     let mut conn = crate::db::test_conn();
     // A failed row, finished, and a suspended one whose pinned snapshot has
     // no durable copy, which the drain uploads.

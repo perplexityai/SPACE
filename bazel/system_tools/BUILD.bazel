@@ -8,7 +8,11 @@ load(
 )
 
 exports_files(
-    ["system_tools.sh"],
+    [
+        "rel_wrapper.sh.tpl",
+        "rustc_wrapper.sh.tpl",
+        "system_tools.sh",
+    ],
     visibility = ["//visibility:public"],
 )
 

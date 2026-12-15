@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, metadata::MetadataValue};
 use tracing::info;
 
+use crate::SUPPORTED_CAPABILITIES;
 use crate::debug::GatewayDebugState;
 use crate::ingress::{
     ServicePortIngressState, ServicePortIngressStream, open_service_port_ingress,
@@ -33,7 +34,7 @@ use crate::route_verification::{RouteVerificationUpdateError, verification_key_f
 use crate::state::{GatewayNetworkState, InterceptionReadiness, NetworkStateReason, PolicyLoader};
 use crate::stats::ProxyStats;
 use pplx_space_net_common::proto::TlsInterception as ProtoTlsInterception;
-use pplx_space_net_gateway_client::IDENTITY_PROFILE_VERSION;
+use pplx_space_net_gateway_client::{EGRESS_FORWARD_RULES_CAPABILITY, IDENTITY_PROFILE_VERSION};
 
 const SPACE_SBXMGR_ACCOUNT: &str = user_names::SPACE_SBXMGR;
 const ALLOW_NET_OBSERVER: &[UdsPeerPrincipal] = &[
@@ -209,6 +210,8 @@ impl NetGatewayControl for NetGatewayControlService {
             tls_interception_mode: tls_interception_mode as i32,
             interception_readiness: proto_interception_readiness(snapshot.interception_readiness)
                 as i32,
+            supports_egress_forward_rules: SUPPORTED_CAPABILITIES
+                .contains(&EGRESS_FORWARD_RULES_CAPABILITY),
         }))
     }
 

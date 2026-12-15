@@ -5005,7 +5005,12 @@ async fn a_stage_admitted_before_the_seal_keeps_the_drain_pending_until_it_retur
         .unary(
             "ListOrphanCandidates",
             |_: pplx_space_node_mgr_client::proto::ListOrphanCandidatesRequest| {
-                Ok(pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse::default())
+                Ok(
+                    pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse {
+                        complete: true,
+                        ..Default::default()
+                    },
+                )
             },
         )
         .serve();
