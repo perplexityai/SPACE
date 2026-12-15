@@ -997,31 +997,6 @@ pub(super) fn optional_trimmed(value: Option<&str>) -> Option<String> {
     })
 }
 
-pub(super) fn dedupe_required_strings(
-    values: Vec<String>,
-    field: &str,
-) -> Result<Vec<String>, Status> {
-    let mut out: Vec<String> = Vec::with_capacity(values.len());
-    for value in values {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            return Err(Status::invalid_argument(format!(
-                "{field} entries must not be empty"
-            )));
-        }
-        let owned = trimmed.to_string();
-        if !out.contains(&owned) {
-            out.push(owned);
-        }
-    }
-    if out.is_empty() {
-        return Err(Status::invalid_argument(format!(
-            "at least one {field} is required"
-        )));
-    }
-    Ok(out)
-}
-
 pub(super) fn dedupe_nonempty_strings(
     values: Vec<String>,
     field: &str,
@@ -1337,6 +1312,42 @@ pub(super) async fn ensure_template_release_tag(
         created_at: row.created_at,
     })
     .map_err(|err| crate::template_publication::storage_status("insert tag", &err))
+}
+
+pub(super) async fn ensure_template_release_immutable_tag(
+    tx: &mut Tx<'_>,
+    release: &TemplateReleaseRow,
+    tag: &str,
+) -> Result<TemplateReleaseTagRow, Status> {
+    let bare_hash = release
+        .hash
+        .strip_prefix("sha256:")
+        .unwrap_or(&release.hash);
+    match pplx_space_template_store::release_tags::insert_or_confirm_same_digest(
+        &mut *tx,
+        release.id,
+        &release.template_name,
+        tag,
+        &release.hash,
+        bare_hash,
+    )
+    .await
+    .map_err(|err| crate::template_publication::storage_status("insert immutable tag", &err))?
+    {
+        pplx_space_template_store::release_tags::ImmutableTagOutcome::Bound(row) => {
+            Ok(TemplateReleaseTagRow {
+                id: row.id,
+                tag: row.tag,
+                created_at: row.created_at,
+            })
+        }
+        pplx_space_template_store::release_tags::ImmutableTagOutcome::Conflict {
+            existing_hash,
+        } => Err(Status::already_exists(format!(
+            "template '{}' tag '{}' already points to '{}' (requested '{}')",
+            release.template_name, tag, existing_hash, release.hash
+        ))),
+    }
 }
 
 pub(super) async fn ensure_template_release_storage_location(

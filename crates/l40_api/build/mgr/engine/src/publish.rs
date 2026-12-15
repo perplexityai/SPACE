@@ -700,6 +700,7 @@ fn release_registration_request(
     execution: Option<pplx_space_execution_common::proto::ExecutionMetadata>,
 ) -> RegisterTemplateReleaseRequest {
     RegisterTemplateReleaseRequest {
+        immutable_tags: Vec::new(),
         system_publication_grant_id: publication.system_grant().map(|grant| grant.to_string()),
         tenant_publication_grant_id: publication.tenant_grant().map(|grant| grant.to_string()),
         template_name: template.as_str().to_string(),

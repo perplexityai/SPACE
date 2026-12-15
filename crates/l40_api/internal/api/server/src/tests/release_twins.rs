@@ -68,6 +68,7 @@ async fn register_hash(
 ) -> Result<RegisterTemplateReleaseResponse, Status> {
     Ok(service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            immutable_tags: Vec::new(),
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: TEMPLATE.into(),
@@ -734,6 +735,7 @@ async fn a_fill_that_collides_with_a_twin_attaches_to_the_twin() -> TestResult {
 
     let attached = service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            immutable_tags: Vec::new(),
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: TEMPLATE.into(),
@@ -869,6 +871,7 @@ async fn tags_and_unbound_registrations_stay_on_the_original() -> TestResult {
         .ok_or("the original kept a storage location")?;
     let unbound = service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            immutable_tags: Vec::new(),
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: TEMPLATE.into(),
@@ -1487,6 +1490,7 @@ async fn a_twin_registration_never_moves_a_tag_off_another_hash() -> TestResult 
     let newer_hash = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let newer = service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            immutable_tags: Vec::new(),
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: TEMPLATE.into(),
@@ -1877,6 +1881,7 @@ async fn a_twin_takes_its_original_s_owner() -> TestResult {
     register_template(service, &name).await?;
     let request =
         |org_id: Option<Uuid>, execution: &ExecutionMetadata| RegisterTemplateReleaseRequest {
+            immutable_tags: Vec::new(),
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: name.clone(),

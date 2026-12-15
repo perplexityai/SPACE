@@ -455,6 +455,13 @@ message RegisterTemplateReleaseRequest {
   optional string system_publication_grant_id = 9;
   // Tenant counterpart of `system_publication_grant_id`, for `org_id`.
   optional string tenant_publication_grant_id = 10;
+  // Conditional tags that must not overwrite an existing binding to a
+  // different digest. Each tag is inserted if absent, confirmed idempotently
+  // when already bound to this release's digest (under either spelling), or
+  // rejected with ALREADY_EXISTS (aborting the entire registration
+  // transaction) when bound to another digest. Cannot include `latest` or
+  // overlap with `tags`.
+  repeated string immutable_tags = 11;
 }
 
 message RegisterTemplateReleaseResponse {

@@ -164,7 +164,23 @@ impl ClusterApiService {
         let template_name = template_publication::parse_template_name(&request.template_name)?;
         let runtime = validated_template_runtime(&request.runtime)?;
         let hash = validated_release_hash(&request.hash)?;
-        let tags = dedupe_required_strings(request.tags, "tag")?;
+        let tags = dedupe_nonempty_strings(request.tags, "tag")?;
+        let immutable_tags = dedupe_nonempty_strings(request.immutable_tags, "immutable_tag")?;
+        if tags.is_empty() && immutable_tags.is_empty() {
+            return Err(Status::invalid_argument("at least one tag is required"));
+        }
+        for tag in &immutable_tags {
+            if tag == "latest" {
+                return Err(Status::invalid_argument(
+                    "immutable_tags cannot include mutable tag 'latest'",
+                ));
+            }
+            if tags.contains(tag) {
+                return Err(Status::invalid_argument(format!(
+                    "tag '{tag}' cannot appear in both tags and immutable_tags"
+                )));
+            }
+        }
         let storage_locations = validated_storage_connection_strings(
             request.storage_connection_strings,
             &self.trusted_template_storage,
@@ -242,15 +258,22 @@ impl ClusterApiService {
         )
         .await?;
 
-        let mut tag_rows = Vec::with_capacity(tags.len());
-        if !tags.is_empty() {
+        let mut tag_rows = Vec::with_capacity(tags.len() + immutable_tags.len());
+        if !tags.is_empty() || !immutable_tags.is_empty() {
             let tagged = tag_release(&mut tx, &release).await?;
             if tagged.id == release.id {
+                for tag in &immutable_tags {
+                    tag_rows
+                        .push(ensure_template_release_immutable_tag(&mut tx, &tagged, tag).await?);
+                }
                 for tag in &tags {
                     tag_rows.push(ensure_template_release_tag(&mut tx, &tagged, tag).await?);
                 }
             } else {
-                tag_rows = twin_tags(&mut tx, &tagged, &tags).await?;
+                let mut all_tags = Vec::with_capacity(tags.len() + immutable_tags.len());
+                all_tags.extend(immutable_tags.iter().cloned());
+                all_tags.extend(tags.iter().cloned());
+                tag_rows = twin_tags(&mut tx, &tagged, &all_tags).await?;
             }
         }
 

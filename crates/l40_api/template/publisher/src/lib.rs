@@ -570,17 +570,11 @@ async fn publish_pin(
     let copied = ensure_artifacts(store, credentials, destination, source, pin).await?;
     let execution = verify_manifest(store, credentials, destination, pin).await?;
 
-    // Re-checked immediately before writing the tags, then verified immediately
-    // after registration for every explicit tag. Copying an artifact set can
-    // take minutes, and `RegisterTemplateRelease` tag writes are currently
-    // last-writer-wins on the server, so a concurrent publisher writing a target
-    // tag during the copy would otherwise be overwritten by the pin.
-    //
-    // Pre-checking narrows the write window to one RPC round-trip, and
-    // post-registration read-back fails closed with `TagConflict` if another
-    // writer overwrote an explicit tag after our write. Eliminating the 1-RTT
-    // window altogether requires a server-side tag-if-absent / CAS mode on
-    // `RegisterTemplateRelease`.
+    // Re-checked immediately before writing the tags. Copying an artifact set
+    // can take minutes, so re-checking skips already-published tags and fails
+    // fast before registration; explicit tags are also sent via
+    // `RegisterTemplateReleaseRequest.immutable_tags` so the server enforces
+    // non-overwrite atomically inside the registration transaction.
     let missing = missing_target_tags(cluster_api, pin, target_tags).await?;
     if missing.is_empty() {
         info!(
@@ -591,7 +585,6 @@ async fn publish_pin(
         return Ok(PinOutcome::AlreadyPublished);
     }
     register(cluster_api, destination, pin, execution, &missing).await?;
-    verify_registered_tags(cluster_api, pin, &missing).await?;
 
     Ok(if copied {
         PinOutcome::CopiedAndRegistered
@@ -634,58 +627,6 @@ fn should_register_tag(
         "target tag already resolves; skipping tag"
     );
     Ok(false)
-}
-
-/// Verifies a post-registration lookup for an explicit tag.
-///
-/// Mutable `latest` is exempt; every explicit tag must resolve to
-/// `pin.content_hash` or fail closed with [`RunTemplatePublishError::TagConflict`].
-fn verify_explicit_tag_resolution(
-    pin: &TemplatePin,
-    tag: &TemplateTag,
-    resolved: Option<&str>,
-) -> Result<(), RunTemplatePublishError> {
-    if tag.as_str() == DEFAULT_TEMPLATE_TAG {
-        return Ok(());
-    }
-    match resolved {
-        Some(resolved)
-            if resolved
-                .parse::<ContentHash>()
-                .is_ok_and(|hash| hash == pin.content_hash) =>
-        {
-            Ok(())
-        }
-        Some(resolved) => Err(RunTemplatePublishError::TagConflict {
-            template: pin.template.clone(),
-            tag: tag.clone(),
-            resolved: resolved.to_string(),
-            pinned: pin.content_hash,
-        }),
-        None => Err(RunTemplatePublishError::TagConflict {
-            template: pin.template.clone(),
-            tag: tag.clone(),
-            resolved: "<missing>".to_string(),
-            pinned: pin.content_hash,
-        }),
-    }
-}
-
-/// Confirms every explicit tag written by `register` resolves to
-/// `pin.content_hash`, failing closed if a concurrent writer won the race.
-async fn verify_registered_tags(
-    cluster_api: &mut AuthenticatedClusterApiClient,
-    pin: &TemplatePin,
-    registered_tags: &[TemplateTag],
-) -> Result<(), RunTemplatePublishError> {
-    for tag in registered_tags {
-        if tag.as_str() == DEFAULT_TEMPLATE_TAG {
-            continue;
-        }
-        let resolved = resolved_tag_hash(cluster_api, &pin.template, tag).await?;
-        verify_explicit_tag_resolution(pin, tag, resolved.as_deref())?;
-    }
-    Ok(())
 }
 
 /// Returns the subset of `target_tags` that do not currently resolve for `pin`.
@@ -970,13 +911,21 @@ fn manifest_verdict(manifest: &TemplateManifest, pin: &TemplatePin) -> ManifestV
     }
 }
 
-fn release_tags(pin: &TemplatePin, target_tags: &[TemplateTag]) -> Vec<String> {
-    let mut tags = Vec::with_capacity(target_tags.len() + 1);
-    tags.push(pin.content_hash.to_string());
+fn split_release_tags(
+    pin: &TemplatePin,
+    target_tags: &[TemplateTag],
+) -> (Vec<String>, Vec<String>) {
+    let mut mutable_tags = Vec::with_capacity(2);
+    mutable_tags.push(pin.content_hash.to_string());
+    let mut immutable_tags = Vec::with_capacity(target_tags.len());
     for tag in target_tags {
-        tags.push(tag.as_str().to_string());
+        if tag.as_str() == DEFAULT_TEMPLATE_TAG {
+            mutable_tags.push(tag.as_str().to_string());
+        } else {
+            immutable_tags.push(tag.as_str().to_string());
+        }
     }
-    tags
+    (mutable_tags, immutable_tags)
 }
 
 async fn register(
@@ -1007,25 +956,29 @@ async fn register(
     }
 
     let storage_uri = destination.storage_uri(pin);
-    let tags = release_tags(pin, target_tags);
+    let (tags, immutable_tags) = split_release_tags(pin, target_tags);
     info!(
         template = pin.template.as_str(),
         content_hash = %pin.content_hash,
         storage_uri,
         ?tags,
+        ?immutable_tags,
         "registering release"
     );
-    cluster_api
+    let response = cluster_api
         .register_template_release(RegisterTemplateReleaseRequest {
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: pin.template.as_str().to_string(),
             runtime: RUNTIME_FIRECRACKER_ALIAS.to_string(),
             hash: pin.content_hash.to_string(),
-            // Its own digest alongside the requested tags, matching what the
-            // builder attaches, so the release is addressable by hash without
-            // relying on a mutable tag.
+            // Its own digest alongside mutable `latest` (when enabled),
+            // matching what the builder attaches, so the release is addressable
+            // by hash without relying on a mutable tag.
             tags,
+            // Explicit `--tag` values are registered conditionally so the
+            // server aborts the transaction on a conflicting existing digest.
+            immutable_tags: immutable_tags.clone(),
             storage_connection_strings: vec![storage_uri],
             org_id: None,
             // Carried so a bootstrapped release is indistinguishable from a
@@ -1034,11 +987,24 @@ async fn register(
             execution,
         })
         .await
-        .map(|_| ())
         .map_err(|source| RunTemplatePublishError::RegisterTemplateRelease {
             template: pin.template.clone(),
             source,
-        })
+        })?
+        .into_inner();
+
+    // Fail closed if an older server ignored unknown proto field `immutable_tags`.
+    for expected in &immutable_tags {
+        if !response.tags.iter().any(|t| t.tag == *expected) {
+            return Err(RunTemplatePublishError::RegisterTemplateRelease {
+                template: pin.template.clone(),
+                source: tonic::Status::unimplemented(format!(
+                    "server did not register immutable tag '{expected}'; upgrade cluster-api"
+                )),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1104,13 +1070,16 @@ mod tag_tests {
         let seed = pin("seed", "ab");
         let app = pin("app-prod", "cd");
 
-        // Default mode attaches `latest` + release_tags prepends content_hash.
+        // Default mode attaches `latest` + split_release_tags prepends content_hash.
         let default_cfg = base_config(vec![seed.clone()]);
         let default_tags = default_cfg.resolved_tags_by_pin().expect("default");
         assert_eq!(default_tags, vec![vec![TemplateTag::latest()]]);
         assert_eq!(
-            release_tags(&seed, &default_tags[0]),
-            vec![seed.content_hash.to_string(), "latest".to_string()],
+            split_release_tags(&seed, &default_tags[0]),
+            (
+                vec![seed.content_hash.to_string(), "latest".to_string()],
+                Vec::new(),
+            ),
         );
 
         // --no-latest with scoped tags covers each pin and deduplicates.
@@ -1177,7 +1146,7 @@ mod tag_tests {
     }
 
     #[test]
-    fn tag_conflict_and_post_register_verification() {
+    fn tag_conflict_and_split_release_tags() {
         let seed = pin("seed", "ab");
         let same = seed.content_hash.to_string();
         let other = format!("sha256:{}", "cd".repeat(32));
@@ -1194,16 +1163,12 @@ mod tag_tests {
             Err(RunTemplatePublishError::TagConflict { .. })
         ));
 
-        verify_explicit_tag_resolution(&seed, &tag, Some(&same)).expect("matching hash passes");
-        verify_explicit_tag_resolution(&seed, &TemplateTag::latest(), Some(&other))
-            .expect("latest exempt");
-        assert!(matches!(
-            verify_explicit_tag_resolution(&seed, &tag, Some(&other)),
-            Err(RunTemplatePublishError::TagConflict { .. })
-        ));
-        assert!(matches!(
-            verify_explicit_tag_resolution(&seed, &tag, None),
-            Err(RunTemplatePublishError::TagConflict { .. })
-        ));
+        let (mutable, immutable) = split_release_tags(&seed, &[TemplateTag::latest(), tag.clone()]);
+        assert_eq!(mutable, vec![same.clone(), "latest".to_string()]);
+        assert_eq!(immutable, vec!["release-1".to_string()]);
+
+        let (mutable_no_latest, immutable_no_latest) = split_release_tags(&seed, &[tag]);
+        assert_eq!(mutable_no_latest, vec![same]);
+        assert_eq!(immutable_no_latest, vec!["release-1".to_string()]);
     }
 }
