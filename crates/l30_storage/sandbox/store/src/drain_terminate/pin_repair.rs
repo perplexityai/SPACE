@@ -19,12 +19,12 @@
 //! 3. releases only the rows those facts prove ([`decide`]): the row is
 //!    still `suspended`, names the node and no other node, no restore or
 //!    activation of it is in flight, and the wake's real selection
-//!    ([`crate::restore_source::suspend_restore_candidate`]) loads one
+//!    ([`crate::restore_source::restore_selection_join`]) loads one
 //!    capture whichever way it asks: the placement-fresh selection on the
 //!    row as it is and as the release leaves it (no placement clock), and
 //!    the restore-retry selection as a user wake's claim leaves it. All
-//!    three pick the same full capture, none tied with another at its
-//!    timestamp, at a location that parses as a storage URI; for a row the
+//!    three pick the same full capture at a usable storage URI, with no
+//!    unresolved tie, newer upload or legacy-reader disagreement. For a row the
 //!    node listed evacuated, that capture is the one it listed. So the
 //!    release never rewinds the capture a wake selects (but see below for
 //!    the node's own copy);
@@ -89,12 +89,13 @@ use std::sync::LazyLock;
 use pplx_space_accounts::NodeId;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_portability::fresh_restore_claim_blocked_by_clock;
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
-use super::evacuation_verdict::{WakePick, pick, selection};
+use super::evacuation_verdict::{WakePick, pick};
 use super::{activation_in_flight, restore_in_flight};
-use crate::restore_source::SuspendRestoreSnapshot;
+use crate::restore_source::{SuspendRestoreSnapshot, restore_selection_join};
 
 /// The most rows one batch locks and proves: a batch is one short
 /// transaction, which holds the node's row lock and every row lock it takes
@@ -225,6 +226,10 @@ pub(super) struct RepairFacts {
     pub(super) restore_in_flight: bool,
     /// An active execution whose activation attempt hasn't expired.
     pub(super) activation_in_flight: bool,
+    pub(super) claim_clock_blocked: bool,
+    pub(super) unordered: bool,
+    pub(super) newer_upload: bool,
+    pub(super) legacy_disagrees: bool,
     /// The placement-fresh selection on the row as it is.
     pub(super) fresh: Option<WakePick>,
     /// The restore-retry selection on the row as a user wake's claim leaves
@@ -271,6 +276,15 @@ pub(super) fn decide(node_id: NodeId, facts: &RepairFacts, listed: Option<Uuid>)
     }
     if facts.activation_in_flight {
         return Hold("an activation of it is in flight".to_owned());
+    }
+    if facts.claim_clock_blocked {
+        return Hold("a fresh restore claim must wait for the database clock".to_owned());
+    }
+    if facts.unordered {
+        return Hold("a wake refuses unordered captures".to_owned());
+    }
+    if facts.newer_upload {
+        return Hold("a newer suspend upload may still need this node".to_owned());
     }
     let picks = [
         ("placement-fresh", &facts.fresh),
@@ -324,6 +338,9 @@ pub(super) fn decide(node_id: NodeId, facts: &RepairFacts, listed: Option<Uuid>)
             ));
         }
     }
+    if facts.legacy_disagrees {
+        return Hold("the legacy restore reader does not agree on the source".to_owned());
+    }
     Release
 }
 
@@ -335,6 +352,10 @@ struct FactsRow {
     target_node_id: Option<NodeId>,
     restore_in_flight: bool,
     activation_in_flight: bool,
+    claim_clock_blocked: bool,
+    unordered: bool,
+    newer_upload: bool,
+    legacy_disagrees: bool,
     fresh_artifact_id: Option<Uuid>,
     fresh_artifact_kind: Option<String>,
     fresh_uri: Option<String>,
@@ -359,6 +380,10 @@ impl FactsRow {
                 target_node_id: self.target_node_id,
                 restore_in_flight: self.restore_in_flight,
                 activation_in_flight: self.activation_in_flight,
+                claim_clock_blocked: self.claim_clock_blocked,
+                unordered: self.unordered,
+                newer_upload: self.newer_upload,
+                legacy_disagrees: self.legacy_disagrees,
                 fresh: pick(
                     self.fresh_artifact_id,
                     self.fresh_artifact_kind,
@@ -393,17 +418,24 @@ pub(super) const LOCK: &str =
 pub(super) static FACTS: LazyLock<String> = LazyLock::new(|| {
     let restore = restore_in_flight("$2");
     let activation = activation_in_flight();
-    let fresh = selection("fresh", "s", SuspendRestoreSnapshot::PlacementFresh);
-    let retry = selection(
+    let fresh = restore_selection_join("fresh", "s", SuspendRestoreSnapshot::PlacementFresh);
+    let retry = restore_selection_join(
         "retry",
         "claimed",
         SuspendRestoreSnapshot::RestoreRetrySource,
     );
-    let after = selection("after", "released", SuspendRestoreSnapshot::PlacementFresh);
+    let after = restore_selection_join("after", "released", SuspendRestoreSnapshot::PlacementFresh);
+    // Release clears placement but keeps the pin. Admission before release
+    // therefore also covers the same clock with the placement bound removed.
+    let blocked = fresh_restore_claim_blocked_by_clock("claimed", "claimed.lifecycle_changed_at");
     sql!(format!(
         "SELECT s.id, s.lifecycle, s.active_node_id, s.target_node_id,
                 {restore} AS restore_in_flight,
                 {activation} AS activation_in_flight,
+                {blocked} AS claim_clock_blocked,
+                COALESCE(fresh.unordered OR retry.unordered OR after.unordered, FALSE) AS unordered,
+                fresh.newer_upload OR retry.newer_upload OR after.newer_upload AS newer_upload,
+                fresh.legacy_disagrees OR retry.legacy_disagrees OR after.legacy_disagrees AS legacy_disagrees,
                 fresh.local_artifact_id AS fresh_artifact_id,
                 fresh.artifact_kind AS fresh_artifact_kind,
                 fresh.uri AS fresh_uri,
@@ -587,5 +619,7 @@ where
     Ok(PinRepairBatch { released, held })
 }
 
+#[cfg(test)]
+mod plan_tests;
 #[cfg(test)]
 mod tests;

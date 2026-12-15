@@ -219,6 +219,7 @@ space_rust_test(
         "src/drain_terminate/evacuation_verdict.rs",
         "src/drain_terminate/evacuation_verdict/tests.rs",
         "src/drain_terminate/pin_repair.rs",
+        "src/drain_terminate/pin_repair/plan_tests.rs",
         "src/drain_terminate/pin_repair/tests.rs",
         "src/drain_terminate/tests.rs",
         "src/ecw_credential_epochs.rs",
