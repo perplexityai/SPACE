@@ -194,11 +194,11 @@ async fn drain_gate_expiry_uses_observed_disabled_twin_under_virtual_time() {
     let disabled_twin: WarmPoolConfigResponse =
         serde_json::from_value(manual_pool(P_TWIN, R_TWIN, H_CODE, false, (0, 0, 0))).unwrap();
     let pools = vec![drained_src.clone(), disabled_twin.clone()];
-    let releases: Vec<WireTemplateRelease> = serde_json::from_value(json!([
+    let rel_json = json!([
         release_json(R_SRC, H_CODE, &["latest"]),
-        release_json(R_TWIN, H_CODE, &[]),
-    ]))
-    .unwrap();
+        release_json(R_TWIN, H_CODE, &[])
+    ]);
+    let releases: Vec<WireTemplateRelease> = serde_json::from_value(rel_json).unwrap();
     let origins = [
         (uuid(P_SRC), PoolOrigin::PreUpgradeSource),
         (uuid(P_TWIN), PoolOrigin::TargetTwin),
@@ -209,10 +209,11 @@ async fn drain_gate_expiry_uses_observed_disabled_twin_under_virtual_time() {
         uuid(P_TWIN),
         vec![(Some(uuid(R_TWIN)), pool_shape_key(&disabled_twin))],
     )]);
-    let state = UpgradeState::new(&ClusterIdentity {
+    let cid = ClusterIdentity {
         id: uuid(CLUSTER_ID),
         name: "prod-1".into(),
-    });
+    };
+    let state = UpgradeState::new(&cid);
     let gate = DrainGateSpec::new(
         (&pools, &releases, &origins),
         &state,
@@ -239,22 +240,32 @@ async fn drain_gate_expiry_uses_observed_disabled_twin_under_virtual_time() {
     )
     .await
     .unwrap_err();
+    assert!(start.elapsed() >= Duration::from_millis(50) && observations >= 1);
+    let CliError::Upgrade { output, summary } = err else {
+        panic!("unexpected error: {err:?}");
+    };
     assert!(
-        start.elapsed() >= Duration::from_millis(50),
-        "drain loop must wait the full 50 ms budget"
+        summary.contains("warm-pool drain gate did not converge"),
+        "{summary}"
     );
-    assert!(
-        observations >= 1,
-        "drain loop must observe the disabled twin before expiry"
-    );
-    match err {
-        CliError::Upgrade { output, summary } => {
-            assert!(
-                summary.contains("warm-pool drain gate did not converge"),
-                "{summary}"
-            );
-            assert!(output.contains("lost readiness"), "{output}");
-        }
-        other => panic!("unexpected error: {other:?}"),
-    }
+    assert!(output.contains("lost readiness"), "{output}");
+
+    // A first drain-list fetch that times out must clear the planning slot count (`Some(0)`).
+    let dl2 = UpgradeDeadline::new(Duration::from_millis(50)).unwrap();
+    let terr = wait_for_drain_gate_with(
+        &mut report,
+        &gate,
+        Duration::from_millis(20),
+        dl2,
+        true,
+        std::future::pending::<Result<Vec<WarmPoolConfigResponse>, CliError>>,
+    )
+    .await
+    .unwrap_err();
+    let CliError::Upgrade { output, summary } = terr else {
+        panic!("unexpected error: {terr:?}");
+    };
+    assert!(summary.contains("timed out"), "{summary}");
+    let body: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert!(body.get("open_retired_slots").is_none(), "{output}");
 }

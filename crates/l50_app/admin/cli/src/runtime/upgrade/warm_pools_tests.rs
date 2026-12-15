@@ -323,8 +323,38 @@ impl TestCtx {
     }
 
     fn read_state(&self) -> Value {
-        let raw = std::fs::read_to_string(&self.state_path).expect("state file");
-        serde_json::from_str(&raw).expect("state json")
+        serde_json::from_str(&std::fs::read_to_string(&self.state_path).expect("state file"))
+            .expect("state json")
+    }
+
+    fn saved0(&self) -> Value {
+        self.read_state()["saved_warm_pools"][0].clone()
+    }
+
+    fn spawn(&self, cmd: &str) -> tokio::task::JoinHandle<Result<String, CliError>> {
+        let client = AdminClient::new(&self.base_url, "test-token").unwrap();
+        let (path, full) = (self.state_path.clone(), format!("{cmd} --to {E1}"));
+        tokio::spawn(async move {
+            client
+                .runtime_command(upgrade_cmd_with_state(&full, Some(&path)))
+                .await
+        })
+    }
+}
+
+#[cfg(unix)]
+async fn wait_entered(
+    entered: &Notify,
+    task: &mut tokio::task::JoinHandle<Result<String, CliError>>,
+) {
+    tokio::select! {
+        () = entered.notified() => {}
+        done = &mut *task => panic!("retire exited before reaching handler: {done:?}"),
+        () = tokio::time::sleep(Duration::from_secs(5)) => {
+            task.abort();
+            let _ = task.await;
+            panic!("timed out waiting for retire handler");
+        }
     }
 }
 
@@ -335,30 +365,22 @@ async fn run_holding_state_lock(
     entered: &Arc<Notify>,
     release: &Arc<Notify>,
 ) -> Value {
-    let client = AdminClient::new(&ctx.base_url, "test-token").unwrap();
-    let path = ctx.state_path.clone();
-    let full = format!("{cmd} --json --to {E1}");
-    let mut task = tokio::spawn(async move {
-        let parsed = upgrade_cmd_with_state(&full, Some(&path));
-        client.runtime_command(parsed).await
-    });
-    tokio::select! {
-        () = entered.notified() => {}
-        done = &mut task => panic!("retire command exited before reaching retire handler: {done:?}"),
-        () = tokio::time::sleep(Duration::from_secs(5)) => {
-            task.abort();
-            panic!("timed out waiting for retire handler to enter");
-        }
-    }
-    let store = ctx.store();
-    let busy = store.lock_for_capture();
-    assert!(
-        busy.is_err(),
-        "expected state file lock to be held across retire write"
-    );
+    let mut task = ctx.spawn(&format!("{cmd} --json"));
+    wait_entered(entered, &mut task).await;
+    assert!(ctx.store().lock_for_capture().is_err());
     release.notify_one();
-    let out = task.await.unwrap().expect("retire succeeded");
-    serde_json::from_str(&out).expect("json")
+    serde_json::from_str(&task.await.unwrap().expect("retire succeeded")).expect("json")
+}
+
+#[cfg(unix)]
+async fn put_for(mock: &SharedMock, rel: &str) -> Value {
+    mock.lock()
+        .await
+        .put_pools
+        .iter()
+        .find(|p| p["template_release_id"] == rel)
+        .cloned()
+        .unwrap()
 }
 
 #[cfg(unix)]
@@ -525,45 +547,65 @@ async fn retire_warm_pools_http_lifecycle_and_safety_gates() {
 async fn failed_retire_resize_guards_snapshot_restores_live_sizing() {
     let (mock, _dir, ctx, _server) = spawn_seeded_mock().await;
 
-    // Definitive 405 refusal clears pending_retirement.
+    // Definitive 405 and 404 refusals fail closed and clear pending_retirement (never mark retired).
     mock.lock().await.retire_status = Some(StatusCode::METHOD_NOT_ALLOWED);
-    assert!(matches!(
-        ctx.err("retire-warm-pools").await,
-        CliError::Unsupported(_)
-    ));
+    let e405 = ctx.err("retire-warm-pools").await;
+    assert!(matches!(e405, CliError::Unsupported(_)));
+    assert!(ctx.read_state().get("saved_warm_pools").is_none());
+    mock.lock().await.retire_status = Some(StatusCode::NOT_FOUND);
+    let e404 = ctx.err("retire-warm-pools").await;
+    assert!(matches!(e404, CliError::Api { status: 404, .. }));
     assert!(ctx.read_state().get("saved_warm_pools").is_none());
 
-    // Ambiguous failure leaves a pending entry at pre-resize sizing (4 slots); a mixed-replica
-    // HTTP 405 retry must preserve that pre-existing pending row, and an enabled resize (4 -> 7)
-    // followed by `guards snapshot` + `guards restore-pools` must restore 7 slots.
+    // Ambiguous failure leaves a pending entry at pre-resize sizing (4 slots); resizing (4 -> 7)
+    // before a refused HTTP 405 retry must restore that earlier 4-slot pending record, and a
+    // subsequent `guards snapshot` + `guards restore-pools` must restore 7 slots.
     mock.lock().await.retire_status = Some(StatusCode::INTERNAL_SERVER_ERROR);
     let _ = ctx.err("retire-warm-pools").await;
-    mock.lock().await.retire_status = Some(StatusCode::METHOD_NOT_ALLOWED);
-    assert!(matches!(
-        ctx.err("retire-warm-pools").await,
-        CliError::Unsupported(_)
-    ));
-    let pending = &ctx.read_state()["saved_warm_pools"][0];
-    assert_eq!(pending["target_ready_slots"], 4);
-    assert_eq!(pending["pending_retirement"], true);
-
     mock.lock().await.pools[0] = manual_pool(P_SRC, R_SRC, H_CODE, true, (7, 0, 7));
+    mock.lock().await.retire_status = Some(StatusCode::METHOD_NOT_ALLOWED);
+    let e405_2 = ctx.err("retire-warm-pools").await;
+    assert!(matches!(e405_2, CliError::Unsupported(_)));
+    let pending = ctx.saved0();
+    assert!(pending["target_ready_slots"] == 4 && pending["pending_retirement"] == true);
+
     ctx.guards("snapshot").await;
-    let snapped = &ctx.read_state()["saved_warm_pools"][0];
-    assert_eq!(snapped["enabled"], true);
-    assert_eq!(snapped["target_ready_slots"], 7);
-    assert!(snapped.get("retired").is_none());
-    assert!(snapped.get("pending_retirement").is_none());
+    let snapped = ctx.saved0();
+    assert!(snapped["enabled"] == true && snapped["target_ready_slots"] == 7);
+    assert!(snapped.get("retired").is_none() && snapped.get("pending_retirement").is_none());
     assert_eq!(snapped["replacement_twin_pool_id"], P_TWIN);
 
     ctx.guards("restore-pools").await;
-    let restored = mock.lock().await.put_pools.clone();
-    let src_put = restored
-        .iter()
-        .find(|p| p["template_release_id"] == R_SRC)
-        .unwrap();
-    assert_eq!(src_put["enabled"], true);
-    assert_eq!(src_put["target_ready_slots"], 7);
+    let src_put = put_for(&mock, R_SRC).await;
+    assert!(src_put["enabled"] == true && src_put["target_ready_slots"] == 7);
+
+    // Definitive 409 refusal for a post-snapshot pool removes the journal row written by this run
+    // so a later resize (4 -> 7) is preserved by `guards restore-pools` without a fresh snapshot.
+    ctx.guards("snapshot").await;
+    let prev_pools = {
+        let mut g = mock.lock().await;
+        let prev = g.pools.clone();
+        let mut extra = manual_pool(P_CUR, R_SRC, H_CODE, true, (4, 0, 4));
+        extra["memory_mib"] = json!(4096);
+        let mut extra_twin = manual_pool(P_POST, R_TWIN, H_CODE, true, (4, 0, 4));
+        extra_twin["memory_mib"] = json!(4096);
+        g.pools = vec![extra, extra_twin];
+        g.retire_status = Some(StatusCode::CONFLICT);
+        prev
+    };
+    let e409 = ctx.err("retire-warm-pools").await;
+    assert!(matches!(e409, CliError::Api { status: 409, .. }));
+    let saved = ctx.read_state()["saved_warm_pools"].clone();
+    assert!(saved.as_array().unwrap().iter().all(|r| r["id"] != P_CUR));
+    {
+        let mut g = mock.lock().await;
+        g.pools[0]["target_ready_slots"] = json!(7);
+        g.put_pools.clear();
+    }
+    ctx.guards("restore-pools").await;
+    let puts = mock.lock().await.put_pools.clone();
+    assert!(puts.iter().all(|p| p["memory_mib"] != 4096));
+    mock.lock().await.pools = prev_pools;
 
     // Manual disabled PUT with nonzero target (7 slots) after an ambiguous failure is also not
     // proof of `:retire` (which zeros target), even if retirement is retried before snapshot + restore.
@@ -574,26 +616,14 @@ async fn failed_retire_resize_guards_snapshot_restores_live_sizing() {
     mock2.lock().await.population["environments"][0]["template_releases_in_use"] = json!(0);
     mock2.lock().await.retire_status = None;
     let _ = ctx2.json("retire-warm-pools --skip-drain-gate").await;
-    let snap2 = upgrade_cmd_with_state("guards snapshot", Some(&ctx2.state_path));
-    ctx2.client.runtime_command(snap2).await.unwrap();
-    let snapped2 = &ctx2.read_state()["saved_warm_pools"][0];
-    assert_eq!(snapped2["enabled"], false);
-    assert_eq!(snapped2["target_ready_slots"], 7);
-    assert!(snapped2.get("retired").is_none());
-    assert!(snapped2.get("pending_retirement").is_none());
-    assert_eq!(snapped2["replacement_twin_pool_id"], P_TWIN);
-    let restore2 = upgrade_cmd_with_state("guards restore-pools", Some(&ctx2.state_path));
-    ctx2.client.runtime_command(restore2).await.unwrap();
-    let src_put2 = mock2
-        .lock()
-        .await
-        .put_pools
-        .iter()
-        .find(|p| p["template_release_id"] == R_SRC)
-        .cloned()
-        .unwrap();
-    assert_eq!(src_put2["enabled"], false);
-    assert_eq!(src_put2["target_ready_slots"], 7);
+    ctx2.guards("snapshot").await;
+    let s2 = ctx2.saved0();
+    assert!(s2["enabled"] == false && s2["target_ready_slots"] == 7);
+    assert!(s2.get("retired").is_none() && s2.get("pending_retirement").is_none());
+    assert_eq!(s2["replacement_twin_pool_id"], P_TWIN);
+    ctx2.guards("restore-pools").await;
+    let p2 = put_for(&mock2, R_SRC).await;
+    assert!(p2["enabled"] == false && p2["target_ready_slots"] == 7);
 
     // Disabled guard snapshot + later enable + committed `:retire` with lost response + disabled
     // twin on retry must still reconcile `retired = true` and fail the drain gate on the twin.
@@ -617,6 +647,20 @@ async fn failed_retire_resize_guards_snapshot_restores_live_sizing() {
         g.population["environments"][0]["template_releases_in_use"] = json!(0);
         g.pools[1] = manual_pool(P_TWIN, R_TWIN, H_CODE, false, (0, 0, 0));
     }
+    // Unadopted `retirement_attempted` row (disabled with nonzero target) still checks its twin.
+    mock3.lock().await.pools[0]["target_ready_slots"] = json!(4);
+    let (_, out3_unadopted) = ctx3
+        .upgrade_err(
+            "retire-warm-pools --poll-interval 0.02s --timeout 0.2s",
+            "warm-pool drain gate",
+        )
+        .await;
+    assert!(
+        out3_unadopted.contains("lost readiness"),
+        "{out3_unadopted}"
+    );
+    assert!(ctx3.saved0().get("retired").is_none());
+    mock3.lock().await.pools[0]["target_ready_slots"] = json!(0);
     let (_, out3) = ctx3
         .upgrade_err(
             "retire-warm-pools --poll-interval 0.02s --timeout 0.5s",
@@ -624,22 +668,12 @@ async fn failed_retire_resize_guards_snapshot_restores_live_sizing() {
         )
         .await;
     assert!(out3.contains("lost readiness"), "{out3}");
-    assert_eq!(ctx3.read_state()["saved_warm_pools"][0]["retired"], true);
-    let restore3 = upgrade_cmd_with_state("guards restore-pools", Some(&ctx3.state_path));
-    ctx3.client.runtime_command(restore3).await.unwrap();
-    let restored3 = &ctx3.read_state()["saved_warm_pools"][0];
+    assert_eq!(ctx3.saved0()["retired"], true);
+    ctx3.guards("restore-pools").await;
+    let restored3 = ctx3.saved0();
     assert_eq!(restored3["enabled"], false);
-    assert!(restored3.get("retired").is_none());
-    assert!(restored3.get("pending_retirement").is_none());
-    let src_put3 = mock3
-        .lock()
-        .await
-        .put_pools
-        .iter()
-        .find(|p| p["template_release_id"] == R_SRC)
-        .cloned()
-        .unwrap();
-    assert_eq!(src_put3["enabled"], false);
+    assert!(restored3.get("retired").is_none() && restored3.get("pending_retirement").is_none());
+    assert_eq!(put_for(&mock3, R_SRC).await["enabled"], false);
     {
         let mut g = mock3.lock().await;
         g.population["environments"][0]["template_releases_in_use"] = json!(1);
@@ -660,18 +694,12 @@ async fn failed_retire_resize_guards_snapshot_restores_live_sizing() {
         .unwrap();
     mock.lock().await.retire_status = None;
     let skipped = ctx.json("retire-warm-pools --skip-drain-gate").await;
-    assert!(skipped.get("open_retired_slots").is_none());
-    assert_eq!(skipped["drain_verified"], false);
+    assert!(skipped.get("open_retired_slots").is_none() && skipped["drain_verified"] == false);
     assert_eq!(skipped["preserved_twin_pool_ids"], json!([P_TWIN]));
-    assert_eq!(ctx.read_state()["saved_warm_pools"][0]["retired"], true);
+    assert_eq!(ctx.saved0()["retired"], true);
     assert!(ctx.read_state().get("created_warm_pool_ids").is_none());
-    let restore_after = upgrade_cmd_with_state("guards restore-pools", Some(&ctx.state_path));
-    ctx.client.runtime_command(restore_after).await.unwrap();
-    assert!(
-        ctx.read_state()["saved_warm_pools"][0]
-            .get("retired")
-            .is_none()
-    );
+    ctx.guards("restore-pools").await;
+    assert!(ctx.saved0().get("retired").is_none());
     mock.lock().await.pools[0] = manual_pool(P_SRC, R_SRC, H_CODE, true, (7, 0, 7));
     let replanned = ctx.json("retire-warm-pools --dry-run").await;
     assert_eq!(replanned["retired_pool_ids"], json!([P_SRC]));
@@ -688,46 +716,31 @@ async fn retire_warm_pools_accepts_post_snapshot_disk_override_and_preserves_rol
     {
         let mut g = mock.lock().await;
         g.pools.truncate(2);
-        g.pools[0]["disk_mib"] = json!(20480);
-        g.pools[1]["disk_mib"] = json!(20480);
+        (g.pools[0]["disk_mib"], g.pools[1]["disk_mib"]) = (json!(20480), json!(20480));
         let live = g.pools.clone();
-        let mut drained = g.pools[0].clone();
-        drained["enabled"] = json!(false);
-        drained["target_ready_slots"] = json!(0);
-        drained["ready_slots"] = json!(0);
+        let mut drained = manual_pool(P_SRC, R_SRC, H_CODE, false, (0, 0, 0));
+        drained["disk_mib"] = json!(20480);
         let final_poll = vec![drained, g.pools[1].clone()];
         g.pool_polls = vec![live.clone(), live, final_poll.clone(), final_poll];
     }
     let first = ctx.json("retire-warm-pools --poll-interval 0.02s").await;
-    assert_eq!(first["completed"], true);
-    assert_eq!(first["drain_verified"], true);
-    let saved = &ctx.read_state()["saved_warm_pools"][0];
-    assert_eq!(saved["disk_mib"], 10240);
-    assert_eq!(saved["retired_shape"]["disk_mib"], 20480);
+    assert!(first["completed"] == true && first["drain_verified"] == true);
+    let saved = ctx.saved0();
+    assert!(saved["disk_mib"] == 10240 && saved["retired_shape"]["disk_mib"] == 20480);
 
     // Retry after retirement also checks the persisted 20 GiB retirement shape.
     {
         let mut g = mock.lock().await;
         g.population["environments"][0]["template_releases_in_use"] = json!(0);
-        g.pools[0]["enabled"] = json!(false);
-        g.pools[0]["target_ready_slots"] = json!(0);
-        g.pools[0]["ready_slots"] = json!(0);
+        g.pools[0] = manual_pool(P_SRC, R_SRC, H_CODE, false, (0, 0, 0));
+        g.pools[0]["disk_mib"] = json!(20480);
     }
     let retry = ctx.json("retire-warm-pools --poll-interval 0.02s").await;
-    assert_eq!(retry["completed"], true);
-    assert_eq!(retry["drain_verified"], true);
+    assert!(retry["completed"] == true && retry["drain_verified"] == true);
 
     // Rollback still restores the original 10 GiB guard snapshot.
     ctx.guards("restore-pools").await;
-    let src_put = mock
-        .lock()
-        .await
-        .put_pools
-        .iter()
-        .find(|p| p["template_release_id"] == R_SRC)
-        .cloned()
-        .unwrap();
-    assert_eq!(src_put["disk_mib"], 10240);
+    assert_eq!(put_for(&mock, R_SRC).await["disk_mib"], 10240);
 }
 
 #[cfg(unix)]
@@ -746,11 +759,7 @@ async fn retire_warm_pools_journals_per_pool_guards_plain_snapshot_and_rechecks_
     }
     let noop = ctx.json("retire-warm-pools --skip-drain-gate").await;
     assert_eq!(noop["completed"], true);
-    assert!(
-        ctx.read_state()["saved_warm_pools"][0]
-            .get("retired")
-            .is_none()
-    );
+    assert!(ctx.saved0().get("retired").is_none());
     {
         let mut g = mock.lock().await;
         g.pools[0] = manual_pool(P_SRC, R_SRC, H_CODE, true, (4, 0, 4));
@@ -801,25 +810,8 @@ async fn retire_warm_pools_journals_per_pool_guards_plain_snapshot_and_rechecks_
         ];
         g.retire_pause = Some((Arc::clone(&entered), Arc::clone(&release)));
     }
-    let base_url = ctx2.base_url.clone();
-    let state_path = ctx2.state_path.clone();
-    let mut task = tokio::spawn(async move {
-        let client = AdminClient::new(&base_url, "test-token").unwrap();
-        let cmd = upgrade_cmd_with_state(
-            &format!("retire-warm-pools --to {E1} --skip-drain-gate"),
-            Some(&state_path),
-        );
-        client.runtime_command(cmd).await
-    });
-    tokio::select! {
-        () = entered.notified() => {}
-        done = &mut task => panic!("retire exited before reaching handler: {done:?}"),
-        () = tokio::time::sleep(Duration::from_secs(5)) => {
-            task.abort();
-            let _ = task.await;
-            panic!("timed out waiting for retire handler");
-        }
-    }
+    let mut task = ctx2.spawn("retire-warm-pools --skip-drain-gate");
+    wait_entered(&entered, &mut task).await;
     let backup = dir2.path().with_extension("bak");
     std::fs::rename(dir2.path(), &backup).unwrap();
     std::fs::File::create(dir2.path()).unwrap();
@@ -831,17 +823,10 @@ async fn retire_warm_pools_journals_per_pool_guards_plain_snapshot_and_rechecks_
         matches!(res, Err(CliError::Upgrade { ref summary, .. }) if summary.contains("failed to persist confirmation")),
         "{res:?}"
     );
-    let saved_ids: Vec<String> = ctx2.read_state()["saved_warm_pools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row["id"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(saved_ids, vec![P_SRC.to_string()]);
-    assert_eq!(
-        ctx2.read_state()["saved_warm_pools"][0]["pending_retirement"],
-        true
-    );
+    let saved = ctx2.read_state()["saved_warm_pools"].clone();
+    assert_eq!(saved.as_array().unwrap().len(), 1);
+    assert_eq!(saved[0]["id"], P_SRC);
+    assert_eq!(saved[0]["pending_retirement"], true);
 
     // 4. Interrupted twinless retirement on an existing guards snapshot row sets
     //    retirement_attempted while preserving snapshot sizing, so retry reconciles it as retired.
@@ -853,10 +838,7 @@ async fn retire_warm_pools_journals_per_pool_guards_plain_snapshot_and_rechecks_
         g.retire_status = Some(StatusCode::INTERNAL_SERVER_ERROR);
     }
     let _ = ctx3.err("retire-warm-pools --allow-twinless-disable").await;
-    assert_eq!(
-        ctx3.read_state()["saved_warm_pools"][0]["retirement_attempted"],
-        true
-    );
+    assert_eq!(ctx3.saved0()["retirement_attempted"], true);
     {
         let mut g = mock3.lock().await;
         g.retire_status = None;
@@ -873,7 +855,7 @@ async fn retire_warm_pools_journals_per_pool_guards_plain_snapshot_and_rechecks_
     let _ = ctx3
         .json("retire-warm-pools --allow-twinless-disable --skip-drain-gate")
         .await;
-    let reconciled = &ctx3.read_state()["saved_warm_pools"][0];
+    let reconciled = ctx3.saved0();
     assert_eq!(reconciled["retired"], true);
     assert_eq!(reconciled["target_ready_slots"], 4);
     assert!(reconciled.get("retirement_attempted").is_none());

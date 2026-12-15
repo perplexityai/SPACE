@@ -613,14 +613,7 @@ impl AdminClient {
                 .saved_warm_pools
                 .iter()
                 .find(|s| s.id == row.id)
-                .map(|s| {
-                    (
-                        s.pending_retirement,
-                        s.retirement_attempted,
-                        s.replacement_twin_pool_id,
-                        s.retired_shape.clone(),
-                    )
-                });
+                .cloned();
             let saved = to_saved_config(row, *twin_id)?;
             let srcs = source_environments.clone();
             if let Err(err) = store.update_for_target(args.to, lock.as_ref(), |st| {
@@ -656,9 +649,9 @@ impl AdminClient {
                 self.post_retire_warm_pool(row.id, dl).await
             };
             if let Err(err) = step.await {
-                let cleanup_err = if !post_attempted || matches!(err, CliError::Unsupported(_)) {
+                let cleanup_err = if !post_attempted || is_definitive_pre_retire_refusal(&err) {
                     store
-                        .update_for_target(args.to, lock.as_ref(), |st| match prior {
+                        .update_for_target(args.to, lock.as_ref(), |st| match &prior {
                             None => {
                                 let before = st.saved_warm_pools.len();
                                 st.saved_warm_pools.retain(|s| {
@@ -666,21 +659,19 @@ impl AdminClient {
                                 });
                                 st.saved_warm_pools.len() != before
                             }
-                            Some((false, prev_attempted, prev_twin, prev_shape)) => {
+                            Some(prev) => {
                                 if let Some(s) = st
                                     .saved_warm_pools
                                     .iter_mut()
                                     .find(|s| s.id == row.id && !s.retired)
                                 {
-                                    s.retirement_attempted = prev_attempted;
-                                    s.replacement_twin_pool_id = prev_twin;
-                                    s.retired_shape = prev_shape;
-                                    true
+                                    let changed = *s != *prev;
+                                    *s = prev.clone();
+                                    changed
                                 } else {
                                     false
                                 }
                             }
-                            Some((true, _, _, _)) => false,
                         })
                         .err()
                 } else {
@@ -750,7 +741,7 @@ impl AdminClient {
             for saved in state
                 .saved_warm_pools
                 .iter()
-                .filter(|s| s.retired || s.pending_retirement)
+                .filter(|s| s.retired || s.pending_retirement || s.retirement_attempted)
             {
                 if let Some(tid) = saved.replacement_twin_pool_id {
                     extend_unique(
@@ -863,13 +854,28 @@ impl AdminClient {
             .http
             .post(warm_pool_retire_url(&self.base_url, pool_id));
         match self.send_write_until(req, None, WARM_POOL_CHECK, dl).await {
-            Ok(_) | Err(CliError::Api { status: 404, .. }) => Ok(()),
+            Ok(_) => Ok(()),
             Err(CliError::Api { status: 405, .. }) => Err(CliError::Unsupported(format!(
                 "POST {ADMIN_API_PREFIX}/warm-pools/{pool_id}:retire returned HTTP 405; upgrade space-api to a release supporting non-cascading warm-pool retirement before retiring source pools"
             ))),
             Err(other) => Err(other),
         }
     }
+}
+
+/// HTTP statuses where `POST /warm-pools/{id}:retire` definitively refused the
+/// request before mutating the pool, so any rollback journal entry written by
+/// the current run can be undone. Ambiguous outcomes (timeouts, dropped
+/// responses, `408`, `429`, `5xx`) return `false` so the entry is preserved.
+fn is_definitive_pre_retire_refusal(err: &CliError) -> bool {
+    matches!(
+        err,
+        CliError::Unsupported(_)
+            | CliError::Api {
+                status: 400 | 401 | 403 | 404 | 405 | 409 | 412 | 422,
+                ..
+            }
+    )
 }
 
 fn render_retire_report(report: &RetireWarmPoolsReport) -> String {

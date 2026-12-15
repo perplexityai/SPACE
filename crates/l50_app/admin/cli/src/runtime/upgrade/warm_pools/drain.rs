@@ -172,6 +172,7 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<Vec<WarmPoolConfigResponse>, CliError>>,
 {
+    report.open_retired_slots = None;
     let mut last_issues: Vec<String> = Vec::new();
     loop {
         let refreshed = match tokio::time::timeout_at(dl.at, fetch()).await {
