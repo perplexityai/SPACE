@@ -6,8 +6,11 @@
 //! the sandbox row's key-share lock, and the supersession decision
 //! (`pplx_space_sandbox_portability::execution_supersession`).
 
+use pplx_space_accounts::NodeId;
+use pplx_space_k8s_ids::PodUid;
 use pplx_space_postgres_pool::{DbError, Executor};
-use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId};
+use pplx_space_sandbox_model::{ExecutionGeneration, SandboxActivationAttemptId, SandboxId};
+use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_sql_locator::sql;
 
 /// One execution row as [`share_lock_from_generation`] reads it, decoded by
@@ -47,6 +50,50 @@ where
     .bind(sandbox_id)
     .bind(generation.get())
     .fetch_all(tx.into_sqlx())
+    .await?)
+}
+
+/// A strict, monotone subset of first-registration refusals. Never infer
+/// disposal from a successor: a claim can be abandoned. Inactive executions never
+/// reopen: claims mint above *all* history, retained until sandbox deletion.
+/// The route, not the temporary lease for a later operation, names the VM.
+///
+/// Call in the transaction holding the sandbox FOR UPDATE, in a separate
+/// statement after taking that lock: an in-flight snapshot insert holds a
+/// conflicting FK key-share lock. See every registration, not just READY.
+pub async fn can_discard_capture<C>(
+    tx: &mut C,
+    sandbox: SandboxId,
+    generation: ExecutionGeneration,
+    node: NodeId,
+    pod: &PodUid,
+    route: SandboxActivationAttemptId,
+    artifact: LocalArtifactId,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT EXISTS (
+            SELECT 1 FROM sandbox_k8s_executions e
+            JOIN node_k8s n ON n.k8s_node_name = e.k8s_node_name
+            JOIN sandboxes s ON s.id = e.sandbox_id
+            WHERE e.sandbox_id = $1 AND e.generation = $2 AND NOT e.active AND e.state = 'replaced'
+              AND n.node_id = $3 AND e.pod_uid = $4 AND e.route_activation_id = $5
+              AND s.lifecycle NOT IN ('deleted', 'deleting')
+              AND NOT EXISTS (SELECT 1 FROM kubernetes_pool_slots WHERE reserved_sandbox_id = $1)
+              AND s.current_local_artifact_id IS DISTINCT FROM $6
+              AND NOT EXISTS (SELECT 1 FROM snapshots
+                               WHERE sandbox_id = $1 AND local_artifact_id = $6)
+        )"
+    ))
+    .bind(sandbox)
+    .bind(generation.get())
+    .bind(node)
+    .bind(pod.as_str())
+    .bind(route)
+    .bind(artifact.as_uuid())
+    .fetch_one(tx.into_sqlx())
     .await?)
 }
 

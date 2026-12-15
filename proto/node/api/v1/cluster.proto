@@ -1510,10 +1510,22 @@ message GetExecutionCurrencyRequest {
   string sandbox_id = 1;
   // Positive.
   int64 execution_generation = 2;
+  // Optional, for the execution's own worker. Currency alone never
+  // authorizes releasing a capture.
+  RetiredCapture capture = 3;
+}
+
+message RetiredCapture {
+  string node_id = 1;
+  string pod_uid = 2;
+  string route_activation_id = 3;
+  string local_artifact_id = 4;
 }
 
 message GetExecutionCurrencyResponse {
   ExecutionCurrency currency = 1;
+  // Only for the requested capture. Absent on older servers; retain it.
+  bool discard_unregistered_capture = 2;
 }
 
 message GetSuspendSnapshotLocationRequest {

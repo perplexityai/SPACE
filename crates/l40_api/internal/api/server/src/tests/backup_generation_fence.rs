@@ -53,7 +53,7 @@ async fn begin_teardown_backup(
 }
 
 /// [`begin_teardown_backup`] of the given local artifact.
-async fn begin_teardown_backup_of(
+pub(super) async fn begin_teardown_backup_of(
     service: &ClusterApiService,
     node_ip: std::net::IpAddr,
     sandbox_id: SandboxId,
