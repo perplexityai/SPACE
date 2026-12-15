@@ -111,7 +111,6 @@ smoke_tmp="$(mktemp -d "${TEST_TMPDIR:-/tmp}/space-smoke-XXXXXX")"
 trap 'rm -rf "${smoke_tmp}"' EXIT
 export SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE="${smoke_tmp}/space-smoke-admin-token"
 export SPACE_SMOKE_KIND_COLD_RECEIPTS="${smoke_tmp}/space-smoke-cold-receipts"
-export SPACE_SMOKE_TIERS="${SPACE_SMOKE_TIERS:-routine}"
 # The rules_systemtest Kind fixture just ran up.sh (including full mode and
 # 68-container image-provenance verification) on this fresh cluster; skip
 # repeating bootstrap_kind_stack inside space_smoke's suite startup.

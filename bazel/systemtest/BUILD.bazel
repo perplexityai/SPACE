@@ -223,6 +223,7 @@ _KIND_KUBERNETES_SMOKE_BASE_ENV = {
     "SPACE_KIND_TELEMETRY_MODE": "otel",
     "SPACE_M1_GENERATOR_MIRROR": "ghcr.io/perplexityai/space-ci-mirror",
     "SPACE_SMOKE_BROWSER_SCENARIOS": "withhold",
+    "SPACE_SMOKE_TIERS": "routine",
 }
 
 _KIND_KUBERNETES_SMOKE_ENV_INHERIT = [
@@ -244,6 +245,10 @@ _KIND_SMOKE_SHARD_COUNT = 14
         env = with_kind_rust_build_env(dict(
             _KIND_KUBERNETES_SMOKE_BASE_ENV,
             SMOKE_SHARD = "{}/{}".format(shard, _KIND_SMOKE_SHARD_COUNT),
+            # Same tiers as Main CI (`smoke_tiers: routine,main` in main-ci.yml),
+            # which this matrix shadows on the same events. Set here rather than
+            # with `--test_env` so the label selects the same scenarios everywhere.
+            SPACE_SMOKE_TIERS = "routine,main",
         )),
         env_inherit = _KIND_KUBERNETES_SMOKE_ENV_INHERIT,
         fixtures = [":kind_kubernetes_cluster"],

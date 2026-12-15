@@ -232,7 +232,6 @@ jobs:
             bazel test \
               --config=kind-test-hooks \
               --remote_download_outputs=toplevel \
-              --test_env=SPACE_SMOKE_TIERS=routine,main \
               --test_timeout=60,300,900,7200 \
               --test_output=streamed \
               --profile="bazel-profiles/kind-smoke-shard-${{ matrix.shard }}.profile.gz" \
