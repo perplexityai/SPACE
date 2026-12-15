@@ -2635,6 +2635,65 @@ async fn template_desired_state_omits_pool_policy() -> TestResult {
     Ok(())
 }
 
+async fn reserve_test_pool_slot(
+    fixture: &ClusterFixture,
+    pool_reserved_sandbox_id: SandboxId,
+) -> TestResult {
+    let template_name = format!("pool-tmpl-{}", Uuid::now_v7());
+    seed_template(
+        &fixture.db.pool,
+        &template_name,
+        None,
+        pplx_space_template_model::TemplateVisibility::Generic,
+        pplx_space_template_model::TemplateDesiredState::Present,
+    )
+    .await?;
+    let content_hash = format!("sha256:{}", "f".repeat(64));
+    let template_release_id = seed_release(&fixture.db.pool, &template_name, &content_hash).await?;
+    let pool_config_id = pplx_space_cluster_pool::WarmPoolStore::upsert_manual_config(
+        &mut *fixture.db.pool.acquire().await?,
+        template_release_id,
+        &pplx_space_cluster_pool::ManualPoolConfigSpec {
+            vcpu: 1,
+            memory_mib: 512,
+            disk_mib: None,
+            reset_disk_to_template_default: false,
+            target_ready_slots: 1,
+            refill_per_tick: 1,
+            max_warming_slots: 1,
+            namespace: "sandboxes",
+            enabled: true,
+            encryptable: false,
+        },
+    )
+    .await?;
+    let warm_pool = pplx_space_cluster_pool::WarmPoolStore::new(Db::from(fixture.db.pool.clone()));
+    let pod_name = format!("pool-pod-{pool_reserved_sandbox_id}");
+    let slot = warm_pool
+        .insert_warming_slot(pplx_space_cluster_pool::NewPoolSlot {
+            config_id: pool_config_id,
+            template_release_id,
+            reserved_sandbox_id: pool_reserved_sandbox_id,
+            template_name: &pplx_space_template_model::TemplateName::parse(&template_name)?,
+            content_hash: content_hash.parse()?,
+            vcpu: pplx_space_execution_spec::VcpuCount::try_from_u32(1)?,
+            memory: pplx_space_byte_size::MemorySize::mib(512)?,
+            pod_name: &pod_name,
+            pod_namespace: "sandboxes",
+        })
+        .await?;
+    warm_pool
+        .mark_slot_ready(slot.id, "pool-pod-uid", "10.0.0.9", "pool-node")
+        .await?;
+    pplx_space_cluster_pool::WarmPoolStore::disable_config(
+        &mut *fixture.db.pool.acquire().await?,
+        pool_config_id,
+    )
+    .await?
+    .ok_or("the pool config row is missing")?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -> TestResult {
     use std::net::{Ipv4Addr, SocketAddr};
@@ -2690,58 +2749,7 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
 
     // An unclaimed warm-pool slot reserves its sandbox id before any
     // sandboxes row exists; it must never be reported deleted.
-    let template_name = format!("pool-tmpl-{}", Uuid::now_v7());
-    seed_template(
-        &fixture.db.pool,
-        &template_name,
-        None,
-        pplx_space_template_model::TemplateVisibility::Generic,
-        pplx_space_template_model::TemplateDesiredState::Present,
-    )
-    .await?;
-    let content_hash = format!("sha256:{}", "f".repeat(64));
-    let template_release_id = seed_release(&fixture.db.pool, &template_name, &content_hash).await?;
-    let pool_config_id = pplx_space_cluster_pool::WarmPoolStore::upsert_manual_config(
-        &mut *fixture.db.pool.acquire().await?,
-        template_release_id,
-        &pplx_space_cluster_pool::ManualPoolConfigSpec {
-            vcpu: 1,
-            memory_mib: 512,
-            disk_mib: None,
-            reset_disk_to_template_default: false,
-            target_ready_slots: 1,
-            refill_per_tick: 1,
-            max_warming_slots: 1,
-            namespace: "sandboxes",
-            enabled: true,
-            encryptable: false,
-        },
-    )
-    .await?;
-    let warm_pool = pplx_space_cluster_pool::WarmPoolStore::new(Db::from(fixture.db.pool.clone()));
-    let pod_name = format!("pool-pod-{pool_reserved_sandbox_id}");
-    let slot = warm_pool
-        .insert_warming_slot(pplx_space_cluster_pool::NewPoolSlot {
-            config_id: pool_config_id,
-            template_release_id,
-            reserved_sandbox_id: pool_reserved_sandbox_id,
-            template_name: &pplx_space_template_model::TemplateName::parse(&template_name)?,
-            content_hash: content_hash.parse()?,
-            vcpu: pplx_space_execution_spec::VcpuCount::try_from_u32(1)?,
-            memory: pplx_space_byte_size::MemorySize::mib(512)?,
-            pod_name: &pod_name,
-            pod_namespace: "sandboxes",
-        })
-        .await?;
-    warm_pool
-        .mark_slot_ready(slot.id, "pool-pod-uid", "10.0.0.9", "pool-node")
-        .await?;
-    pplx_space_cluster_pool::WarmPoolStore::disable_config(
-        &mut *fixture.db.pool.acquire().await?,
-        pool_config_id,
-    )
-    .await?
-    .ok_or("the pool config row is missing")?;
+    reserve_test_pool_slot(&fixture, pool_reserved_sandbox_id).await?;
 
     // Suspended after it started on `node_id`, which stays its target.
     let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;

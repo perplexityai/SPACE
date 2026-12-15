@@ -192,6 +192,10 @@ service ClusterApi {
   // registered node, including a former host after relocation, ask whether
   // an identity it already holds is backed up; the reply is only `ready`.
   rpc GetArtifactBackupLocation(GetArtifactBackupLocationRequest) returns (GetArtifactBackupLocationResponse);
+  // Only for the authenticated worker. Never a deletion receipt.
+  rpc AuthorizeLocalCopyCleanup(AuthorizeLocalCopyCleanupRequest) returns (AuthorizeLocalCopyCleanupResponse);
+  // Positive exact placement, not a lease. Older peers cannot confirm it.
+  rpc CheckExecutionAdmission(CheckExecutionAdmissionRequest) returns (CheckExecutionAdmissionResponse);
 
   // Return a read-only, generation-fenced plan for automatic recovery of the
   // caller's currently assigned quarantine episode. The plan identity is the
@@ -1404,6 +1408,41 @@ message TouchArtifactBackupRequest {
 }
 
 message TouchArtifactBackupResponse {}
+
+message AuthorizeLocalCopyCleanupRequest {
+  string sandbox_id = 1;
+  string node_id = 2;
+  int64 execution_generation = 3;
+  string pod_uid = 4;
+  string route_activation_id = 5;
+  // Both captures require the original pod UID and a sealed worker. The
+  // unpublished download has only its route and transfer scope, not a VM.
+  oneof copy {
+    string suspended_artifact_id = 6;
+    string refused_artifact_id = 7;
+    string transfer_scope_id = 8;
+  }
+  uint64 drain_generation = 9;
+}
+
+message AuthorizeLocalCopyCleanupResponse {
+  // Only true authorizes this request's exact copy. Not a deletion receipt.
+  bool authorized = 1;
+  string refusal = 2;
+}
+
+message CheckExecutionAdmissionRequest {
+  string sandbox_id = 1;
+  string node_id = 2;
+  int64 execution_generation = 3;
+  string pod_uid = 4;
+  string route_activation_id = 5;
+  optional string operation_activation_attempt_id = 6;
+}
+
+message CheckExecutionAdmissionResponse {
+  bool current = 1;
+}
 
 message GetArtifactBackupLocationRequest {
   // Select a ready remote copy only for this exact immutable local artifact.

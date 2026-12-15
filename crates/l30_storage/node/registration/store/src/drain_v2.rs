@@ -559,6 +559,35 @@ pub async fn evacuated_still_suspended(
     .await?)
 }
 
+/// Begin a worker handoff only for the exact accepted, evacuating drain.
+/// A cancellation cannot commit between this check and the proof. Lock
+/// the worker before the sandbox; READ COMMITTED lets the subsequent
+/// artifact query see registrations that held the sandbox key-share lock.
+pub async fn begin_copy_cleanup(
+    db: &pplx_space_postgres_pool::Db,
+    node_id: NodeId,
+    generation: i64,
+) -> Result<Option<pplx_space_postgres_pool::Tx<'static>>, DbError> {
+    let mut tx = db.begin().await?;
+    sqlx::query(sql!("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+        .execute((&mut tx).into_sqlx())
+        .await?;
+    let eligible = sqlx::query_scalar::<_, i32>(sql!(
+        "SELECT 1 FROM nodes n JOIN node_k8s k ON k.node_id = n.id
+          WHERE n.id = $1 AND n.managed_by = $2 AND n.role = 'worker'
+            AND n.drain_engine = 'v2' AND n.drain_phase IN ('draining','drained','terminating')
+            AND (n.drain_status->>'generation')::bigint = $3
+            AND (n.drain_status->>'deadline_at')::bigint <= EXTRACT(EPOCH FROM NOW())
+          FOR SHARE OF n, k"
+    ))
+    .bind(node_id)
+    .bind(SubstrateKind::Kubernetes)
+    .bind(generation)
+    .fetch_optional((&mut tx).into_sqlx())
+    .await?;
+    Ok(eligible.map(|_| tx))
+}
+
 /// The locked node's v2 state, as the terminate transaction and the
 /// delete read it under the row lock.
 #[derive(sqlx::FromRow)]

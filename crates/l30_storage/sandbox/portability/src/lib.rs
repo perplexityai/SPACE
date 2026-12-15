@@ -1,6 +1,7 @@
 //! Shared SQL fragments for the sandbox "is this snapshot portable?" decision,
 //! plus [`execution_supersession`], the Rust predicate `BeginArtifactBackup`'s
-//! generation fence and the orphaned-restore-pod GC both decide with.
+//! generation fence and the orphaned-restore-pod GC both decide with. Its
+//! permanent refusal subset also bounds retired capture disposal.
 //!
 //! A SPACE sandbox with `current_local_artifact_id` is **portable** when a
 //! `state='ready'` full backup for that exact artifact has been registered in

@@ -1,5 +1,4 @@
-//! The operator's way out of a refused restore: list the captures a sandbox
-//! could restore from, and pin one.
+//! Pinning a recovery source, by operator choice or exact worker handoff.
 //!
 //! An unpinned sandbox whose history is unordered
 //! ([`pplx_space_sandbox_portability::restore_order_unordered`]) refuses to
@@ -13,11 +12,11 @@ use std::sync::LazyLock;
 use pplx_space_accounts::NodeId;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{Db, DbError, Executor};
-use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_model::{ExecutionGeneration, SandboxActivationAttemptId, SandboxId};
 use pplx_space_sandbox_portability::{
     capture_registered_at, pinnable_pre_claim_suspend_capture, pinnable_suspend_capture,
     pre_claim_restore_order_unordered, restore_order_unordered, restore_pin_predates_claim,
-    restoring_row_accepts_operator_pin,
+    restoring_row_accepts_operator_pin, suspend_snapshot_is_current_capture,
 };
 use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_sql_locator::sql;
@@ -322,6 +321,113 @@ pub async fn pin_restore_source(
         .await?;
     tx.commit().await?;
     Ok(result.rows_affected() == 1)
+}
+
+/// The authenticated worker still holds this committed local suspend. An
+/// upload by itself cannot attest that: it may outlive a rollback or its row.
+pub struct SuspendedCopy {
+    pub sandbox: SandboxId,
+    pub node: NodeId,
+    pub generation: ExecutionGeneration,
+    pub pod: pplx_space_k8s_ids::PodUid,
+    pub route: SandboxActivationAttemptId,
+    pub artifact: LocalArtifactId,
+}
+
+/// Commit the existing retention-protected full restore marker before the
+/// worker can give up this copy. A lagging running projection must retire
+/// that same execution in this transaction: an old pod could otherwise
+/// start again on an empty worker. As in [`pin_restore_source`], lock
+/// before taking the proof's statement snapshot: registrations take key
+/// share, and retention rechecks the restore source under the same row lock.
+/// A lost reply re-proves the same pin; never replace a different one.
+/// Caller holds the draining node in a READ COMMITTED transaction and
+/// commits only an affirmative decision.
+pub async fn authorize_suspend_disposal(
+    tx: &mut pplx_space_postgres_pool::Tx<'_>,
+    copy: SuspendedCopy,
+) -> Result<bool, DbError> {
+    if !crate::row_locks::lock_exists(tx, copy.sandbox).await? {
+        return Ok(false);
+    }
+    static PIN_COPY: LazyLock<String> = LazyLock::new(|| {
+        let pinnable = pinnable_suspend_capture("s", "sn");
+        // A lagging running projection must pass the normal active-execution
+        // capture fence, including the lifecycle clock and tie check.
+        let current = suspend_snapshot_is_current_capture("s", "sn");
+        sql!(format!(
+            "UPDATE sandboxes s
+                SET current_local_artifact_id = $2,
+                    current_local_artifact_kind = 'full',
+                    current_local_artifact_origin = 'suspend'
+              WHERE s.id = $1
+                AND (s.active_node_id IS NULL OR s.active_node_id = $3)
+                AND (s.target_node_id IS NULL OR s.target_node_id = $3)
+                AND (s.restore_lease_expires_at IS NULL OR s.restore_lease_expires_at <= NOW())
+                AND NOT EXISTS (SELECT FROM kubernetes_pool_slots WHERE reserved_sandbox_id = s.id)
+                AND ((s.current_local_artifact_id IS NULL AND s.current_local_artifact_kind IS NULL
+                          AND s.current_local_artifact_origin IS NULL)
+                     OR (s.current_local_artifact_id = $2 AND s.current_local_artifact_kind = 'full'
+                          AND s.current_local_artifact_origin = 'suspend'))
+                AND EXISTS (
+                    SELECT FROM sandbox_k8s_executions e
+                    JOIN node_k8s n ON n.k8s_node_name = e.k8s_node_name
+                     WHERE e.sandbox_id = s.id AND e.generation = $4 AND n.node_id = $3
+                       AND ((s.lifecycle = 'suspended' AND NOT e.active
+                             AND e.state = 'suspended' AND e.pod_ip IS NULL)
+                            OR (s.lifecycle IN ('started', 'paused') AND e.active
+                                AND e.state = 'running' AND s.active_node_id = $3 AND s.target_node_id = $3))
+                       AND e.pod_uid = $5 AND e.route_activation_id = $6
+                       AND e.activation_attempt_id IS NULL
+                     FOR SHARE OF e, n)
+                AND NOT EXISTS (SELECT FROM sandbox_k8s_executions other
+                                 WHERE other.sandbox_id = s.id AND other.generation <> $4
+                                   AND (other.active OR other.generation > $4))
+                AND EXISTS (
+                    SELECT FROM snapshots sn
+                     WHERE sn.local_artifact_id = $2 AND sn.source_node_id = $3
+                       AND sn.generation = $4 AND sn.size_bytes > 0 AND {pinnable}
+                       AND (s.lifecycle = 'suspended' OR {current}))
+              RETURNING s.lifecycle = 'suspended'"
+        ))
+    });
+    let suspended = sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(PIN_COPY.as_str()))
+        .bind(copy.sandbox)
+        .bind(copy.artifact.as_uuid())
+        .bind(copy.node)
+        .bind(copy.generation.get())
+        .bind(copy.pod.as_str())
+        .bind(copy.route)
+        .fetch_optional((&mut *tx).into_sqlx())
+        .await?;
+    match suspended {
+        None => return Ok(false),
+        Some(true) => {}
+        Some(false) => {
+            use crate::ingest::{
+                PublishedExecutionIdentity, SuspendedCaptureFinalizationCandidate,
+                finalize_suspended_with_captures,
+            };
+            let candidate = SuspendedCaptureFinalizationCandidate {
+                sandbox_id: copy.sandbox,
+                clear_marker: false,
+                published_artifact: None,
+                published_execution_identity: Some(PublishedExecutionIdentity {
+                    generation: copy.generation,
+                    pod_uid: copy.pod,
+                    pod_uid_was_missing: false,
+                }),
+                captured_artifact: Some(copy.artifact),
+            };
+            if finalize_suspended_with_captures(tx, &[candidate])
+                .await?
+                .is_empty()
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

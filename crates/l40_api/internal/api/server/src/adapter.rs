@@ -1614,6 +1614,154 @@ impl ClusterApi for ClusterApiService {
         ClusterApiService::get_artifact_backup_location(self, request).await
     }
 
+    async fn authorize_local_copy_cleanup(
+        &self,
+        request: Request<proto::AuthorizeLocalCopyCleanupRequest>,
+    ) -> Result<Response<proto::AuthorizeLocalCopyCleanupResponse>, Status> {
+        use pplx_space_sandbox_store::{k8s_executions, restore_pin, row_locks};
+        use proto::authorize_local_copy_cleanup_request::Copy;
+        let req = request.get_ref();
+        let node = self
+            .authenticated_origin_node_id(&request, &req.node_id, Some(SpaceNodeRole::Worker))
+            .await?
+            .id;
+        let sandbox = req
+            .sandbox_id
+            .parse()
+            .map_err(|_| Status::invalid_argument("invalid sandbox_id"))?;
+        let generation = ExecutionGeneration::new(req.execution_generation)
+            .map_err(|_| Status::invalid_argument("invalid execution_generation"))?;
+        let route = req
+            .route_activation_id
+            .parse()
+            .map_err(|_| Status::invalid_argument("invalid route_activation_id"))?;
+        let pod = || {
+            pplx_space_k8s_ids::PodUid::parse(&req.pod_uid)
+                .map_err(|_| Status::invalid_argument("invalid pod_uid"))
+        };
+        let artifact = |id: &str| {
+            id.parse()
+                .map_err(|_| Status::invalid_argument("invalid local_artifact_id"))
+        };
+        let failure = |e| Status::internal(format!("verify local copy: {e}"));
+        let seal = i64::try_from(req.drain_generation)
+            .ok()
+            .filter(|g| *g > 0)
+            .ok_or_else(|| Status::invalid_argument("invalid drain_generation"))?;
+        let Some(mut tx) =
+            pplx_space_node_registration_store::drain_v2::begin_copy_cleanup(&self.db, node, seal)
+                .await
+                .map_err(failure)?
+        else {
+            return Ok(Response::new(proto::AuthorizeLocalCopyCleanupResponse {
+                authorized: false,
+                refusal: "worker is not evacuating this drain".to_owned(),
+            }));
+        };
+        let (authorized, refusal) = match req.copy.as_ref() {
+            Some(Copy::SuspendedArtifactId(id)) => {
+                let copy = restore_pin::SuspendedCopy {
+                    node,
+                    sandbox,
+                    generation,
+                    pod: pod()?,
+                    route,
+                    artifact: artifact(id)?,
+                };
+                (
+                    restore_pin::authorize_suspend_disposal(&mut tx, copy)
+                        .await
+                        .map_err(failure)?,
+                    "exact suspend source not pinnable",
+                )
+            }
+            Some(Copy::RefusedArtifactId(id)) => {
+                let retired = row_locks::lock_exists(&mut tx, sandbox)
+                    .await
+                    .map_err(failure)?
+                    && k8s_executions::backup_generation_fence::can_discard_capture(
+                        &mut tx,
+                        sandbox,
+                        generation,
+                        node,
+                        &pod()?,
+                        route,
+                        artifact(id)?,
+                    )
+                    .await
+                    .map_err(failure)?;
+                (
+                    retired,
+                    "no exact replaced execution with an unregistered capture",
+                )
+            }
+            Some(Copy::TransferScopeId(scope)) if req.pod_uid.is_empty() => {
+                scope
+                    .parse::<pplx_space_snapshot_model::TransferScopeId>()
+                    .map_err(|_| Status::invalid_argument("invalid transfer scope"))?;
+                (
+                    k8s_executions::download_route_retired(
+                        &mut tx, sandbox, generation, node, route,
+                    )
+                    .await
+                    .map_err(failure)?,
+                    "download route not retired on this worker",
+                )
+            }
+            _ => {
+                return Err(Status::invalid_argument(
+                    "missing or contradictory copy identity",
+                ));
+            }
+        };
+        if authorized {
+            tx.commit().await.map_err(failure)?;
+        }
+        Ok(Response::new(proto::AuthorizeLocalCopyCleanupResponse {
+            authorized,
+            refusal: if authorized {
+                String::new()
+            } else {
+                refusal.to_owned()
+            },
+        }))
+    }
+
+    async fn check_execution_admission(
+        &self,
+        request: Request<proto::CheckExecutionAdmissionRequest>,
+    ) -> Result<Response<proto::CheckExecutionAdmissionResponse>, Status> {
+        let req = request.get_ref();
+        let node = self
+            .authenticated_origin_node_id(&request, &req.node_id, Some(SpaceNodeRole::Worker))
+            .await?
+            .id;
+        let current = pplx_space_sandbox_store::k8s_executions::admits_route(
+            &self.db,
+            req.sandbox_id
+                .parse()
+                .map_err(|_| Status::invalid_argument("invalid sandbox_id"))?,
+            ExecutionGeneration::new(req.execution_generation)
+                .map_err(|_| Status::invalid_argument("invalid execution_generation"))?,
+            node,
+            &pplx_space_k8s_ids::PodUid::parse(&req.pod_uid)
+                .map_err(|_| Status::invalid_argument("invalid pod_uid"))?,
+            req.route_activation_id
+                .parse()
+                .map_err(|_| Status::invalid_argument("invalid route_activation_id"))?,
+            req.operation_activation_attempt_id
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| Status::invalid_argument("invalid operation_activation_attempt_id"))?,
+        )
+        .await
+        .map_err(|e| Status::internal(format!("check execution placement: {e}")))?;
+        Ok(Response::new(proto::CheckExecutionAdmissionResponse {
+            current,
+        }))
+    }
+
     async fn get_quarantine_recovery_plan(
         &self,
         request: Request<GetQuarantineRecoveryPlanRequest>,

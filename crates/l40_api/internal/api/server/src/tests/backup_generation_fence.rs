@@ -2,6 +2,7 @@
 //! runtime the control plane has retired must not register a snapshot.
 
 use super::*;
+use proto::authorize_local_copy_cleanup_request::Copy as LocalCopy;
 
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_node_api_client::cluster::backup_execution_superseded_generation;
@@ -11,6 +12,383 @@ use pplx_space_sandbox_model::{
 };
 use pplx_space_sandbox_store::k8s_executions::{activation_fence, claim, materialize, retire};
 use pplx_space_sandbox_store::{ingest, pod_tracking, quarantine, restore_lease, row_locks, wake};
+
+async fn run_routed_execution(
+    pool: &sqlx::PgPool,
+    id: SandboxId,
+    home: NodeId,
+    capture: LocalArtifactId,
+) -> TestResult<proto::AuthorizeLocalCopyCleanupRequest> {
+    let route = SandboxActivationAttemptId::from_uuid(Uuid::now_v7());
+    claim_execution(pool, id, 1).await?;
+    activation_fence::claim_attempt_initializing_route(
+        &mut *pool.acquire().await?,
+        id,
+        1,
+        route,
+        "started",
+        300,
+    )
+    .await?
+    .ok_or("no route")?;
+    let pod = pod_uid(id, 1);
+    assert!(materialize::record_pod_metadata(pool, id, 1, Some(&pod), Some("10.80.0.40")).await?);
+    assert!(materialize::record_node_name(pool, id, &home.to_string()).await?);
+    assert_eq!(
+        activation_fence::complete_attempt(pool, id, 1, route).await?,
+        1
+    );
+    use pplx_space_node_registration_store::{drain_v2, drain_write};
+    let mut tx = pool.begin().await?;
+    assert!(
+        drain_write::update_drain_columns(
+            &mut *tx,
+            home,
+            drain_write::DrainColumnsUpdate {
+                phase: Some("draining"),
+                set_started_at: true,
+                clear_started_at: false,
+                terminate_decrement_capacity: None,
+                drain_mode: Some(pplx_space_node_model::NodeDrainMode::Gentle),
+            }
+        )
+        .await?
+    );
+    drain_v2::start_v2_drain(&mut *tx, home, 0).await?;
+    let drain_generation = drain_v2::drain_v2_columns(&mut *tx, home)
+        .await?
+        .and_then(|n| n.status)
+        .ok_or("missing drain")?
+        .generation;
+    tx.commit().await?;
+    Ok(proto::AuthorizeLocalCopyCleanupRequest {
+        drain_generation,
+        sandbox_id: id.to_string(),
+        node_id: home.to_string(),
+        execution_generation: 1,
+        pod_uid: pod,
+        route_activation_id: route.to_string(),
+        copy: Some(LocalCopy::SuspendedArtifactId(capture.to_string())),
+    })
+}
+
+fn admission(
+    copy: &proto::AuthorizeLocalCopyCleanupRequest,
+) -> proto::CheckExecutionAdmissionRequest {
+    proto::CheckExecutionAdmissionRequest {
+        sandbox_id: copy.sandbox_id.clone(),
+        node_id: copy.node_id.clone(),
+        execution_generation: copy.execution_generation,
+        pod_uid: copy.pod_uid.clone(),
+        route_activation_id: copy.route_activation_id.clone(),
+        operation_activation_attempt_id: None,
+    }
+}
+
+#[tokio::test]
+async fn only_the_exact_retired_route_releases_its_unregistered_capture_or_download() -> TestResult
+{
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let pool = &fixture.db.pool;
+    let service = &fixture.service;
+    let (id, ip, other, _) = seed_sandbox_on_source_of_two_nodes(pool).await?;
+    let home = node_at(pool, ip).await?;
+    let refused = LocalArtifactId::new();
+    let mut copy = run_routed_execution(pool, id, home, refused).await?;
+    copy.copy = Some(LocalCopy::RefusedArtifactId(refused.to_string()));
+    let ask = |req| service.authorize_local_copy_cleanup(request_from_node(req, ip));
+    let admit = |req| service.check_execution_admission(request_from_node(req, ip));
+    let download = proto::AuthorizeLocalCopyCleanupRequest {
+        pod_uid: String::new(),
+        copy: Some(LocalCopy::TransferScopeId(
+            pplx_space_snapshot_model::TransferScopeId::new().to_string(),
+        )),
+        ..copy.clone()
+    };
+    assert!(admit(admission(&copy)).await?.into_inner().current);
+    let mut conflicting = admission(&copy);
+    conflicting.operation_activation_attempt_id =
+        Some(SandboxActivationAttemptId::new().to_string());
+    assert!(!admit(conflicting).await?.into_inner().current);
+    let pod = PodUid::parse(&copy.pod_uid)?;
+    let lookup = |uid| {
+        pplx_space_sandbox_store::k8s_executions::retired_copy_pod(
+            pool,
+            id,
+            ExecutionGeneration::new(1).unwrap(),
+            home,
+            uid,
+            copy.route_activation_id.parse().unwrap(),
+            "space",
+        )
+    };
+    assert_eq!(lookup(&pod).await?, None);
+    assert!(!ask(copy.clone()).await?.into_inner().authorized);
+    assert!(!ask(download.clone()).await?.into_inner().authorized);
+    let mut mismatches = [copy.clone(), copy.clone(), copy.clone()];
+    mismatches[0].pod_uid = "different".into();
+    mismatches[1].route_activation_id = SandboxActivationAttemptId::new().to_string();
+    mismatches[2].execution_generation += 1;
+    for wrong in &mismatches {
+        assert!(!admit(admission(wrong)).await?.into_inner().current);
+    }
+    let registered = LocalArtifactId::new();
+    begin_teardown_backup_of(service, ip, id, registered, SnapshotId::new(), 1).await?;
+    let attempt = SandboxActivationAttemptId::new();
+    let mut tx = pool.begin().await?;
+    assert!(row_locks::lock_exists(&mut *tx, id).await?);
+    activation_fence::lock_attempt_owner(&mut *tx, id, 1)
+        .await?
+        .ok_or("missing owner")?;
+    activation_fence::claim_attempt_with_published_route(&mut *tx, id, 1, attempt, "started", 300)
+        .await?
+        .ok_or("missing attempt")?;
+    assert!(pplx_space_sandbox_store::k8s_executions::quarantine_rollback::retire_rolled_back_execution(
+        &mut *tx, id, 1, "replaced", attempt
+    ).await?);
+    assert!(
+        quarantine::converge_activation_rollback(
+            &mut *tx,
+            home,
+            id,
+            SandboxTransitionTargetState::Created,
+            false
+        )
+        .await?
+    );
+    tx.commit().await?;
+    assert!(!admit(admission(&copy)).await?.into_inner().current);
+    assert!(lookup(&pod).await?.is_some());
+    assert!(lookup(&PodUid::parse("other")?).await?.is_none());
+    // A Created copy with no capture doesn't acquire a disposal right
+    // from the replaced execution, or even from a missing sandbox.
+    let mut unbacked = copy.clone();
+    unbacked.copy = None;
+    assert_eq!(
+        ask(unbacked.clone()).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    unbacked.sandbox_id = SandboxId::new().to_string();
+    assert!(!admit(admission(&unbacked)).await?.into_inner().current);
+    assert_eq!(
+        ask(unbacked).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    assert!(ask(copy.clone()).await?.into_inner().authorized);
+    let mut stale = copy.clone();
+    stale.drain_generation += 1;
+    assert!(!ask(stale).await?.into_inner().authorized);
+    let error = begin_teardown_backup_of(service, ip, id, refused, SnapshotId::new(), 1)
+        .await
+        .expect_err("the first-registration fence must refuse the capture");
+    assert_superseded_refusal(&error, 1);
+    for wrong in mismatches {
+        let held = ask(wrong).await?.into_inner();
+        assert!(!held.authorized && !held.refusal.is_empty());
+    }
+    assert!(ask(download.clone()).await?.into_inner().authorized);
+    let wrong = proto::AuthorizeLocalCopyCleanupRequest {
+        route_activation_id: attempt.to_string(),
+        ..download
+    };
+    assert!(!ask(wrong).await?.into_inner().authorized);
+    service
+        .authorize_local_copy_cleanup(request_from_node(copy.clone(), other))
+        .await
+        .expect_err("wrong worker");
+    let mut backed = copy.clone();
+    backed.copy = Some(LocalCopy::RefusedArtifactId(registered.to_string()));
+    assert!(!ask(backed).await?.into_inner().authorized);
+    claim_execution(pool, id, 2).await?;
+    assert!(!ask(copy).await?.into_inner().authorized);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pool_reservation_keeps_the_lagging_projection_and_its_copy() -> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let pool = &fixture.db.pool;
+    let service = &fixture.service;
+    let (id, ip, _, _) = seed_sandbox_on_source_of_two_nodes(pool).await?;
+    let home = node_at(pool, ip).await?;
+    let capture = LocalArtifactId::new();
+    let request = run_routed_execution(pool, id, home, capture).await?;
+    let attempt = SnapshotId::new();
+    begin_teardown_backup_of(service, ip, id, capture, attempt, 1).await?;
+    finalize_artifact_backup_reporting_suspend(service, ip, attempt, true).await?;
+    reserve_test_pool_slot(&fixture, id).await?;
+    assert!(
+        !service
+            .authorize_local_copy_cleanup(request_from_node(request, ip))
+            .await?
+            .into_inner()
+            .authorized
+    );
+    assert!(newest_execution(pool, id).await?.active);
+    assert_eq!(sandbox_row(pool, id).await?.active_node_id, Some(home));
+    Ok(())
+}
+
+#[tokio::test]
+async fn suspend_disposal_revokes_the_lagging_started_execution_before_reply() -> TestResult {
+    use pplx_space_sandbox_store::restore_pin::restore_pin_state;
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let pool = &fixture.db.pool;
+    let service = &fixture.service;
+    let (id, ip, _, _) = seed_sandbox_on_source_of_two_nodes(pool).await?;
+    let home = node_at(pool, ip).await?;
+    let capture = LocalArtifactId::new();
+    let request = run_routed_execution(pool, id, home, capture).await?;
+    let attempt = SnapshotId::new();
+    begin_teardown_backup_of(service, ip, id, capture, attempt, 1).await?;
+    // The transfer beats local completion. Only the worker, after it has
+    // committed MarkSuspended, can attest the handoff.
+    finalize_artifact_backup_reporting_suspend(service, ip, attempt, true).await?;
+    assert_eq!(
+        restore_pin_state(pool, id).await?.unwrap().pinned_artifact,
+        None
+    );
+    assert!(
+        service
+            .authorize_local_copy_cleanup(request_from_node(request.clone(), ip))
+            .await?
+            .into_inner()
+            .authorized
+    );
+    let row = sandbox_row(pool, id).await?;
+    assert_eq!(row.lifecycle, "suspended");
+    assert_eq!(row.active_node_id, None);
+    assert!(!newest_execution(pool, id).await?.active);
+    assert!(
+        !service
+            .check_execution_admission(request_from_node(admission(&request), ip))
+            .await?
+            .into_inner()
+            .current
+    );
+    assert!(
+        service
+            .authorize_local_copy_cleanup(request_from_node(request, ip))
+            .await?
+            .into_inner()
+            .authorized
+    );
+    assert_eq!(
+        restore_pin_state(pool, id).await?.unwrap().pinned_artifact,
+        Some(capture)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn staged_suspend_after_retirement_needs_the_workers_exact_handoff() -> TestResult {
+    use pplx_space_sandbox_store::restore_pin::restore_pin_state;
+    use pplx_space_sandbox_store::restore_source::{
+        RestoreSourceMode, RestoreSourcePlacement, RestoreSourceSelection, select_restore_source,
+    };
+    use pplx_space_sbx_mgr_client::proto::{ArtifactKind, ArtifactOrigin};
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let pool = &fixture.db.pool;
+    let service = &fixture.service;
+    let (id, ip, other, _) = seed_sandbox_on_source_of_two_nodes(pool).await?;
+    let home = node_at(pool, ip).await?;
+    let capture = LocalArtifactId::new();
+    let request = run_routed_execution(pool, id, home, capture).await?;
+    let old = SnapshotId::new();
+    let legacy = LocalArtifactId::new();
+    begin_artifact_backup_from_node(
+        service,
+        ip,
+        id,
+        legacy,
+        old,
+        ArtifactKind::Full,
+        ArtifactOrigin::Suspend,
+    )
+    .await?;
+    finalize_artifact_backup_from_node(service, ip, old).await?;
+    let execution = newest_execution(pool, id).await?;
+    assert_eq!(
+        (execution.active, execution.state.as_str()),
+        (false, "suspended")
+    );
+
+    let attempt = SnapshotId::new();
+    begin_teardown_backup_of(service, ip, id, capture, attempt, 1).await?;
+    let ask = |req| service.authorize_local_copy_cleanup(request_from_node(req, ip));
+    assert!(!ask(request.clone()).await?.into_inner().authorized);
+    let mut no_capture = request.clone();
+    no_capture.copy = None;
+    assert_eq!(
+        ask(no_capture).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    finalize_artifact_backup_from_node(service, ip, attempt).await?;
+    finalize_artifact_backup_from_node(service, ip, attempt).await?;
+    let select = || {
+        select_restore_source(
+            pool,
+            id,
+            RestoreSourceMode::NodeLookup,
+            RestoreSourcePlacement::Any,
+        )
+    };
+    assert_eq!(select().await?, RestoreSourceSelection::Unordered);
+    assert_eq!(
+        service
+            .authorize_local_copy_cleanup(request_from_node(request.clone(), other))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    for wrong in [
+        proto::AuthorizeLocalCopyCleanupRequest {
+            copy: Some(LocalCopy::SuspendedArtifactId(legacy.to_string())),
+            ..request.clone()
+        },
+        proto::AuthorizeLocalCopyCleanupRequest {
+            execution_generation: 2,
+            ..request.clone()
+        },
+        proto::AuthorizeLocalCopyCleanupRequest {
+            pod_uid: "different".into(),
+            ..request.clone()
+        },
+        proto::AuthorizeLocalCopyCleanupRequest {
+            route_activation_id: Uuid::now_v7().to_string(),
+            ..request.clone()
+        },
+    ] {
+        assert!(!ask(wrong).await?.into_inner().authorized);
+    }
+    assert_eq!(
+        restore_pin_state(pool, id).await?.unwrap().pinned_artifact,
+        None
+    );
+    // Lose the reply after commit. Neither replay nor the handoff changes placement.
+    for _ in 0..2 {
+        assert!(ask(request.clone()).await?.into_inner().authorized);
+        let row = sandbox_row(pool, id).await?;
+        assert_eq!((row.active_node_id, row.target_node_id), (None, Some(home)));
+        assert_eq!(row.lifecycle, "suspended");
+        assert!(
+            matches!(select().await?, RestoreSourceSelection::Selected(source) if source.snapshot_id == attempt)
+        );
+    }
+    assert_eq!(stored_snapshot(pool, old).await?.generation(), None);
+    claim_execution(pool, id, 2).await?;
+    assert!(!ask(request).await?.into_inner().authorized);
+    Ok(())
+}
 
 fn teardown_backup_request(
     sandbox_id: SandboxId,

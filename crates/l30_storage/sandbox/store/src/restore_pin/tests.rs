@@ -109,6 +109,94 @@ impl<'a> H<'a> {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn suspend_disposal_preserves_unmapped_moved_stale_or_differently_pinned_copies() -> TestResult
+{
+    use pplx_space_postgres_pool::Executor as _;
+    use pplx_space_sandbox_model::{ExecutionGeneration, SandboxActivationAttemptId};
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let h = H::new(&db.pool);
+    let node = h
+        .node(("worker", "ready", SubstrateKind::Kubernetes, Some("home")))
+        .await?;
+    let other = h
+        .node((
+            "worker",
+            "ready",
+            SubstrateKind::Kubernetes,
+            Some("elsewhere"),
+        ))
+        .await?;
+    let sandbox = h.sb("started").await?;
+    h.place(sandbox, Some(node), Some(node)).await?;
+    h.k8s(sandbox, Some("home"), "running", true).await?;
+    let route = SandboxActivationAttemptId::new();
+    let artifact = LocalArtifactId::new();
+    h.rd(sandbox, artifact.as_uuid(), Some(1), 0).await?;
+    sqlx::query(sql!("UPDATE sandbox_k8s_executions SET pod_uid='original', route_activation_id=$2 WHERE sandbox_id=$1"))
+        .bind(sandbox).bind(route).execute(h.0).await?;
+    sqlx::query(sql!(
+        "UPDATE snapshots SET source_node_id=$2, size_bytes=4096 WHERE sandbox_id=$1"
+    ))
+    .bind(sandbox)
+    .bind(node)
+    .execute(h.0)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle_changed_at=now()-interval '1 minute' WHERE id=$1"
+    ))
+    .bind(sandbox)
+    .execute(h.0)
+    .await?;
+    let copy = || super::SuspendedCopy {
+        node,
+        sandbox,
+        route,
+        artifact,
+        pod: "original".parse().unwrap(),
+        generation: ExecutionGeneration::new(1).unwrap(),
+    };
+    // Roll each fault back so every refusal has the same positive control.
+    for change in [
+        Some(sql!(
+            "UPDATE sandbox_k8s_executions SET k8s_node_name=NULL WHERE sandbox_id=$1"
+        )),
+        Some(sql!(
+            "UPDATE sandbox_k8s_executions SET k8s_node_name='elsewhere' WHERE sandbox_id=$1"
+        )),
+        Some(sql!(
+            "UPDATE sandbox_k8s_executions SET pod_uid='replacement' WHERE sandbox_id=$1"
+        )),
+        Some(sql!(
+            "UPDATE sandboxes SET current_local_artifact_id=space_uuid_v7(), current_local_artifact_kind='full', current_local_artifact_origin='suspend' WHERE id=$1"
+        )),
+        Some(sql!(
+            "UPDATE sandboxes SET lifecycle_changed_at=(SELECT timestamp FROM snapshots WHERE sandbox_id=$1) + interval '1 microsecond' WHERE id=$1"
+        )),
+        None,
+    ] {
+        let mut tx = h.1.begin().await?;
+        let eligible = change.is_none();
+        if let Some(sql) = change {
+            sqlx::query(sql)
+                .bind(sandbox)
+                .execute((&mut tx).into_sqlx())
+                .await?;
+        }
+        assert_eq!(
+            super::authorize_suspend_disposal(&mut tx, copy()).await?,
+            eligible
+        );
+        tx.rollback().await?;
+    }
+    h.place(sandbox, Some(other), Some(other)).await?;
+    let mut tx = h.1.begin().await?;
+    assert!(!super::authorize_suspend_disposal(&mut tx, copy()).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn pinnable_captures_and_guarded_pin_cover_unordered_outranked_and_restoring() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());

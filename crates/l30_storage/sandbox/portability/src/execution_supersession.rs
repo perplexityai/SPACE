@@ -16,6 +16,12 @@
 //! the predicate hold in more cases, deploy internal-api first: until then
 //! the GC would reap pods whose capture the older fence still admits. When it
 //! makes it hold in fewer, deploy the cluster controller first.
+//!
+//! The internal API's `can_discard_capture` also relies on the equal-generation
+//! arm: only an inactive, replaced execution is permanently refused. A newer
+//! claim alone can lapse. Before expanding disposal, every deployed and
+//! rollback registration writer must refuse that subset. Before narrowing
+//! refusal, stop granting and settle affected reclamations first.
 
 /// One `sandbox_k8s_executions` row as [`execution_generation_superseded`]
 /// reads it, selected as `generation, active, state = 'replaced',

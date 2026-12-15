@@ -120,6 +120,98 @@ pub async fn generation_active_on_nodes(
     .await?)
 }
 
+/// Only the scheduled worker can admit the route. Unassigned placement,
+/// withdrawn rows and a different pod with the same name all fail closed.
+pub async fn admits_route(
+    executor: impl Executor<'_>,
+    sandbox: SandboxId,
+    generation: ExecutionGeneration,
+    node: NodeId,
+    pod: &PodUid,
+    route: SandboxActivationAttemptId,
+    operation: Option<SandboxActivationAttemptId>,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT EXISTS (
+           SELECT FROM sandbox_k8s_executions e
+           JOIN node_k8s n ON n.k8s_node_name = e.k8s_node_name
+           JOIN sandboxes s ON s.id = e.sandbox_id
+          WHERE e.sandbox_id = $1 AND e.generation = $2 AND n.node_id = $3
+            AND e.pod_uid = $4 AND e.route_activation_id = $5
+            AND e.active AND e.terminated_at IS NULL
+            AND e.state IN ('creating', 'created', 'running', 'recovering')
+            AND ($7::uuid IS NULL OR e.activation_attempt_id = $7)
+            AND s.managed_by = $6 AND s.lifecycle NOT IN ('deleted', 'deleting', 'quarantined')
+        )"
+    ))
+    .bind(sandbox)
+    .bind(generation.get())
+    .bind(node)
+    .bind(pod.as_str())
+    .bind(route)
+    .bind(SubstrateKind::Kubernetes)
+    .bind(operation)
+    .fetch_one(executor.into_sqlx())
+    .await?)
+}
+
+/// Name resolution for an accepted disposal, not a scan of inactive pods.
+/// A new pod under a reused name cannot satisfy the DELETE precondition.
+pub async fn retired_copy_pod(
+    executor: impl Executor<'_>,
+    sandbox: SandboxId,
+    generation: ExecutionGeneration,
+    node: NodeId,
+    pod: &PodUid,
+    route: SandboxActivationAttemptId,
+    namespace: &str,
+) -> Result<Option<String>, DbError> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT e.pod_name FROM sandbox_k8s_executions e
+           JOIN node_k8s n ON n.k8s_node_name = e.k8s_node_name
+          WHERE e.sandbox_id = $1 AND e.generation = $2 AND n.node_id = $3
+            AND e.pod_uid = $4 AND e.route_activation_id = $5 AND e.pod_namespace = $6
+            AND NOT e.active AND e.state IN ('replaced', 'suspended')
+            AND NOT EXISTS (SELECT FROM sandbox_k8s_executions live
+                             WHERE live.sandbox_id = e.sandbox_id AND live.active
+                               AND live.pod_uid = e.pod_uid)"
+    ))
+    .bind(sandbox)
+    .bind(generation.get())
+    .bind(node)
+    .bind(pod.as_str())
+    .bind(route)
+    .bind(namespace)
+    .fetch_optional(executor.into_sqlx())
+    .await?)
+}
+
+/// The worker checks the exact local scope and its unpublished contents.
+/// The cluster knows the route, not the scope or its remote object's lifetime.
+pub async fn download_route_retired(
+    executor: impl Executor<'_>,
+    sandbox: SandboxId,
+    generation: ExecutionGeneration,
+    node: NodeId,
+    route: SandboxActivationAttemptId,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT EXISTS (
+           SELECT FROM sandbox_k8s_executions e
+           JOIN node_k8s n ON n.k8s_node_name = e.k8s_node_name
+          WHERE e.sandbox_id = $1 AND e.generation = $2 AND n.node_id = $3
+            AND e.route_activation_id = $4 AND NOT e.active
+            AND e.state IN ('forgotten', 'replaced', 'suspended', 'stopped')
+        )"
+    ))
+    .bind(sandbox)
+    .bind(generation.get())
+    .bind(node)
+    .bind(route)
+    .fetch_one(executor.into_sqlx())
+    .await?)
+}
+
 /// Milliseconds left, by the database clock and never negative, until the
 /// newest active execution at or past `generation` is `lease_ttl_secs` past
 /// its last update. `None` when there is no such execution.
