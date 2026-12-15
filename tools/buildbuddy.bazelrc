@@ -1,7 +1,11 @@
 # Shared BuildBuddy service; credentials supplied by the CI wrapper.
+# Disable local action disk cache explicitly since RBE and BuildBuddy remote
+# cache already handle action caching; keeping local disk free preserves
+# headroom for Bazel's repository and workspace caches on snapshot runners.
 build:bb-workflow --build_metadata=ROLE=CI
 build:bb-workflow --build_metadata=VISIBILITY=PUBLIC
 build:bb-workflow --config=rbe
+build:bb-workflow --disk_cache=
 
 # Isolate non-default-branch BuildBuddy Workflows runs (pull requests including
 # fork PRs, merge-queue branches, and manual dispatches) into a separate remote
