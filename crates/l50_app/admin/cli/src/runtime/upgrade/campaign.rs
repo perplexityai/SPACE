@@ -172,9 +172,7 @@ impl AdminClient {
             }
             if ph.is_finished() || !in_scope {
                 if in_scope && ph.is_finished() && c_to == to {
-                    terminal_by_source
-                        .entry(from)
-                        .or_insert_with(|| camp.clone());
+                    terminal_by_source.insert(from, camp.clone());
                 }
                 continue;
             }

@@ -755,7 +755,11 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     let att_a = vec![vec![c1_can.clone()], vec![c2_done.clone(), c1_can.clone()]];
     let p_a = (att_a, vec![vec![a_done.clone()]; 2], no_base_msg);
     let att_b = vec![vec![c2_ab.clone(), c1_can.clone()]; 2];
-    let p_b = (att_b, vec![vec![c2_ab]; 2], "refusing to start successor");
+    let p_b = (
+        att_b,
+        vec![vec![c1_done.clone(), c2_ab]; 2],
+        "refusing to start successor",
+    );
     let f_cmd = format!("campaign --from {E0} --json");
     for (att_polls, list_polls, exp_err) in [p_a, p_b] {
         ctx.reset().await.unwrap();
@@ -780,9 +784,11 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
         assert!(state.lock().unwrap().started_bodies.is_empty() && pv(&nb)["completed"] == false);
         assert!(ctx.read_state()["campaign_ids"].is_null());
     }
-    ctx.edit(|g| g.campaign_list_polls = vec![vec![c2_done]; 2]);
+    let c1_ab = tmpl_camp(CAMP_1, (E0, E1), "aborted", 1, (0, 0, 0, 0));
+    ctx.edit(|g| g.campaign_list_polls = vec![vec![c1_ab, c2_done]; 2]);
     let no_base_rec = ctx.json(&format!("campaign --from {E0}")).await;
-    assert!(no_base_rec["completed"] == true && state.lock().unwrap().started_bodies.is_empty());
+    assert!(no_base_rec["completed"] == true && no_base_rec["campaign_ids"] == json!([CAMP_2]));
+    assert!(state.lock().unwrap().started_bodies.is_empty());
     let e2_can = tmpl_camp(CAMP_1, (E2, E1), "canary", 0, (1, 0, 1, 0));
     let e2_done = tmpl_camp(CAMP_1, (E2, E1), "completed", 1, (0, 0, 1, 0));
     let e2_pair = vec![e2_can.clone(), e2_done];
