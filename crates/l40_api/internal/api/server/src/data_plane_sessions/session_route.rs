@@ -212,6 +212,9 @@ pub(crate) async fn resolve_session_route(
                         error, sandbox_id, lifecycle,
                     ));
                 }
+                // The owner may re-drive the restore, as the route always let
+                // it; its refusal stays retryable.
+                RouteWait::Stalled(_, RouteStall::UnownedRestore) if activation.is_some() => {}
                 RouteWait::Stalled(lifecycle, stall) => {
                     tracing::info!(
                         %sandbox_id,
@@ -294,6 +297,12 @@ pub(super) enum RouteStall {
     /// [`ROUTE_STALL_AFTER`] with nothing holding its restore lease or an
     /// activation attempt, and no activation is queued or running for it.
     Lifecycle,
+    /// It is restoring from a usable source and has stalled as
+    /// [`Self::Lifecycle`], but its policy wakes it on access, so an
+    /// activation owner may re-drive the restore. The route hands it to the
+    /// owner when there is one, and answers it as stalled only when there is
+    /// none.
+    UnownedRestore,
 }
 
 impl RouteStall {
@@ -301,6 +310,7 @@ impl RouteStall {
         match self {
             Self::Unrestorable => "unrestorable",
             Self::Lifecycle => "lifecycle_stalled",
+            Self::UnownedRestore => "restore_unowned",
         }
     }
 
@@ -308,6 +318,9 @@ impl RouteStall {
         match self {
             Self::Unrestorable => "no restore source can restore it",
             Self::Lifecycle => "nothing is bringing it up",
+            Self::UnownedRestore => {
+                "its restore has no owner and no activation owner can re-drive it"
+            }
         }
     }
 }
@@ -373,7 +386,16 @@ pub(super) async fn route_wait(db: &Db, org_id: OrgId, sandbox_id: SandboxId) ->
         return RouteWait::Stalled(lifecycle, RouteStall::Unrestorable);
     }
     if lifecycle_stalled(&observed) {
-        return RouteWait::Stalled(lifecycle, RouteStall::Lifecycle);
+        // The activation owner re-drives a restore nobody owns through the
+        // access path, which the sandbox's policy must allow.
+        let stall = if lifecycle == SandboxLifecycle::Restoring
+            && observed.auto_lifecycle.wake_on_access()
+        {
+            RouteStall::UnownedRestore
+        } else {
+            RouteStall::Lifecycle
+        };
+        return RouteWait::Stalled(lifecycle, stall);
     }
     RouteWait::Coming
 }

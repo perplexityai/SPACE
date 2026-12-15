@@ -517,14 +517,18 @@ enum StuckRestore {
     /// It has an execution to restore and its restore holds the lease,
     /// however long ago the lifecycle and placement moved.
     LiveLeaseSettled,
+    /// As [`Self::LeaseLapsedAndSettled`], but its policy wakes it on
+    /// access, so the activation owner may re-drive the restore.
+    LeaseLapsedAndSettledWakesOnAccess,
 }
 
 impl StuckRestore {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Fresh,
         Self::NoSourceUnderLiveLease,
         Self::LeaseLapsedAndSettled,
         Self::LiveLeaseSettled,
+        Self::LeaseLapsedAndSettledWakesOnAccess,
     ];
 
     fn expected(self) -> RouteWait {
@@ -536,7 +540,19 @@ impl StuckRestore {
             Self::LeaseLapsedAndSettled => {
                 RouteWait::Stalled(SandboxLifecycle::Restoring, RouteStall::Lifecycle)
             }
+            Self::LeaseLapsedAndSettledWakesOnAccess => {
+                RouteWait::Stalled(SandboxLifecycle::Restoring, RouteStall::UnownedRestore)
+            }
         }
+    }
+
+    /// The full resolver hands the restore to the activation owner, and its
+    /// refusal stays a retryable restoring one.
+    fn waits_on_owner(self) -> bool {
+        matches!(
+            self,
+            Self::Fresh | Self::LiveLeaseSettled | Self::LeaseLapsedAndSettledWakesOnAccess
+        )
     }
 
     /// Rest a new sandbox on `node_id` as `restoring` with no node, in this
@@ -551,8 +567,21 @@ impl StuckRestore {
         let sandbox_id = SandboxId::new();
         crate::tests::insert_data_plane_active_sandbox(pool, sandbox_id, node_id).await?;
         crate::tests::insert_data_plane_session(pool, session_id, sandbox_id).await?;
-        if matches!(self, Self::LeaseLapsedAndSettled | Self::LiveLeaseSettled) {
+        if matches!(
+            self,
+            Self::LeaseLapsedAndSettled
+                | Self::LiveLeaseSettled
+                | Self::LeaseLapsedAndSettledWakesOnAccess
+        ) {
             crate::tests::insert_active_execution(pool, sandbox_id, "10.80.0.49", 1).await?;
+        }
+        if matches!(self, Self::LeaseLapsedAndSettledWakesOnAccess) {
+            let mut policy = pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled();
+            policy.wake.on = vec![pplx_space_auto_lifecycle::AutoLifecycleWakeSource::Access];
+            sandbox_store::set_auto_lifecycle_policy(pool, sandbox_id, &policy)
+                .await?
+                .then_some(())
+                .ok_or("the sandbox takes its policy")?;
         }
         rest_sandbox(pool, sandbox_id, SandboxLifecycle::Restoring, None).await?;
         let ten_minutes = Duration::from_secs(600);
@@ -561,7 +590,7 @@ impl StuckRestore {
             Self::NoSourceUnderLiveLease => {
                 aged::placement_changed_ago(pool, sandbox_id, Duration::from_secs(3600)).await?;
             }
-            Self::LeaseLapsedAndSettled => {
+            Self::LeaseLapsedAndSettled | Self::LeaseLapsedAndSettledWakesOnAccess => {
                 aged::settled_with_lease_lapsed_an_hour_ago(pool, sandbox_id, ten_minutes).await?;
             }
             Self::LiveLeaseSettled => {
@@ -614,32 +643,30 @@ async fn a_restoring_route_stops_waiting_once_nothing_will_restore_it()
         .await
         .expect_err("a restoring sandbox must not be routed to");
         let prepared = owner.0.load(std::sync::atomic::Ordering::SeqCst);
-        match case.expected() {
-            RouteWait::Coming => {
-                assert_eq!(error.code(), Code::Unavailable, "{case:?}: {error:?}");
-                assert_eq!(
-                    pplx_space_sandbox_grpc::session_route_not_ready(&error),
-                    pplx_space_sandbox_grpc::SessionRouteNotReady {
-                        sandbox_id: Some(sandbox_id),
-                        reason: Some(
-                            pplx_space_sandbox_grpc::SessionRouteNotReadyReason::Restoring
-                        ),
-                    },
-                    "{case:?}: the refusal says why it is not ready"
-                );
-                assert_eq!(prepared, 1, "{case:?}: a live restore is waited on");
-            }
-            RouteWait::Stalled(..) | RouteWait::AtRest(_) => {
-                assert_eq!(
-                    pplx_space_sandbox_grpc::session_route_at_rest(&error),
-                    Some(pplx_space_sandbox_grpc::SessionRouteAtRest {
-                        sandbox_id: Some(sandbox_id),
-                        state: Some(SandboxLifecycle::Restoring),
-                    }),
-                    "{case:?}: {error:?}"
-                );
-                assert_eq!(prepared, 0, "{case:?}: a stalled restore is not waited on");
-            }
+        if case.waits_on_owner() {
+            assert_eq!(error.code(), Code::Unavailable, "{case:?}: {error:?}");
+            assert_eq!(
+                pplx_space_sandbox_grpc::session_route_not_ready(&error),
+                pplx_space_sandbox_grpc::SessionRouteNotReady {
+                    sandbox_id: Some(sandbox_id),
+                    reason: Some(pplx_space_sandbox_grpc::SessionRouteNotReadyReason::Restoring),
+                },
+                "{case:?}: the refusal says why it is not ready"
+            );
+            assert_eq!(
+                prepared, 1,
+                "{case:?}: a restore that may still finish is waited on"
+            );
+        } else {
+            assert_eq!(
+                pplx_space_sandbox_grpc::session_route_at_rest(&error),
+                Some(pplx_space_sandbox_grpc::SessionRouteAtRest {
+                    sandbox_id: Some(sandbox_id),
+                    state: Some(SandboxLifecycle::Restoring),
+                }),
+                "{case:?}: {error:?}"
+            );
+            assert_eq!(prepared, 0, "{case:?}: a stalled restore is not waited on");
         }
     }
     Ok(())
