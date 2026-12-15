@@ -56,8 +56,6 @@ fn received_download_rejects_unrecognized_files_before_removal() {
     );
     assert_eq!(fs::read(disk.join("rootfs.ext4")).unwrap(), b"received");
     fs::remove_file(disk.join("extra")).unwrap();
-    remove_download_instance(&pinned).unwrap();
-    assert!(!disk.exists());
 
     // Receive can stop with a read-only landing, before it clears the flag
     // and renames the subvolume to instance. Reopen as a retrying caller.
@@ -65,7 +63,10 @@ fn received_download_rejects_unrecognized_files_before_removal() {
     artifact_fs::btrfs::create(&pinned, "instance.ro".as_ref()).unwrap();
     fs::write(landing.join("rootfs.ext4"), b"received").unwrap();
     fs::write(landing.join("extra"), b"unknown").unwrap();
-    remove_download_instance(&pinned).unwrap_err();
+    let refusal = remove_download_instance(&pinned).unwrap_err();
+    assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(refusal.message(), "unexpected restore instance contents");
+    assert_eq!(fs::read(disk.join("rootfs.ext4")).unwrap(), b"received");
     assert_eq!(fs::read(landing.join("extra")).unwrap(), b"unknown");
     fs::remove_file(landing.join("extra")).unwrap();
     if on_btrfs(root.path()) {
@@ -75,6 +76,7 @@ fn received_download_rejects_unrecognized_files_before_removal() {
     for _ in 0..2 {
         let pinned = download_root(root.path(), witness).unwrap().unwrap();
         remove_download_instance(&pinned).unwrap();
+        assert!(!disk.exists());
         assert!(!landing.exists());
     }
 }

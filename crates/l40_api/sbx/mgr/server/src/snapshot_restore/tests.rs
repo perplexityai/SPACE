@@ -323,6 +323,51 @@ fn write_test_published_metadata(
 }
 
 #[test]
+fn ranged_pull_scratch_requires_an_attributed_restore_destination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let id = SandboxId::new();
+    let scope = pplx_space_snapshot_model::TransferScopeId::new();
+    let root =
+        paths::sandbox_restore_staging_dir_in(tmp.path(), &id.to_string(), &scope.to_string());
+    let snapshot = root.join("snapshot");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    let source: ExactStorageUri = "s3://snapshots/unavailable?region=us-east-1"
+        .parse()
+        .unwrap();
+    let inventory = || download_files(&root, id, scope, &source);
+    // The ranged writer targets volume-manager's partial, not the final file.
+    let scratch = snapshot.join("memory.partial.dl-1-123456789-7.tmp");
+    std::fs::write(&scratch, b"interrupted").unwrap();
+    inventory().unwrap_err();
+    write_test_published_metadata(&root, id, id, source.as_wire());
+    let nanos = jiff::Timestamp::MIN.as_nanosecond();
+    let other = snapshot.join(format!(
+        "vmstate.partial.dl-{}-{nanos}-{}.tmp",
+        std::process::id(),
+        u64::MAX,
+    ));
+    std::fs::write(&other, b"partial").unwrap();
+    for name in [
+        "other.partial.dl-1-2-3.tmp",
+        "memory.dl-1-2-3.tmp",
+        "memory.partial.dl-0-2-3.tmp",
+        "memory.partial.dl-1-2-3-4.tmp",
+        "memory.partial.dl-4294967296-2-3.tmp",
+        "memory.partial.dl-1-+2-3.tmp",
+        "memory.partial.dl-1-02-3.tmp",
+        "memory.partial.dl-1-9999999999999999999999-3.tmp",
+        "memory.partial.dl-1-2-18446744073709551616.tmp",
+    ] {
+        let unknown = snapshot.join(name);
+        std::fs::write(&unknown, b"hold").unwrap();
+        inventory().expect_err(name);
+        std::fs::remove_file(unknown).unwrap();
+    }
+    remove_download_files(&root, scope, inventory().unwrap()).unwrap();
+    assert!(!root.exists());
+}
+
+#[test]
 fn published_restore_is_recoverable_after_state_commit_gap() {
     let tmp = tempfile::tempdir().unwrap();
     let sandbox_id = SandboxId::new();
@@ -398,6 +443,11 @@ fn published_restore_is_recoverable_after_state_commit_gap() {
     assert!(!marker.exists());
     assert!(!moved.join(&witness).exists());
     std::fs::remove_dir(&staged.sandbox_dir).unwrap();
+    assert!(matches!(
+        publish_remote_restore_metadata_to(&mut staged, sandbox_id, canonical_dir.clone()),
+        Err(RestoreError::RenamePath { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound
+    ));
     std::fs::rename(moved, &staged.sandbox_dir).unwrap();
     std::fs::File::create_new(&marker).unwrap();
     publish_remote_restore_metadata_to(&mut staged, sandbox_id, canonical_dir.clone()).unwrap();

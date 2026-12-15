@@ -1829,12 +1829,15 @@ fn move_download_root(
     };
     let witness = download_witness(scope);
     let failed = |error| RestoreError::Other(format!("retire restore download witness: {error}"));
-    let root = fs::open(
+    let root = match fs::open(
         &stage.sandbox_dir,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
-    )
-    .map_err(failed)?;
+    ) {
+        Ok(root) => root,
+        Err(rustix::io::Errno::NOENT) => return move_root(),
+        Err(error) => return Err(failed(error)),
+    };
     match fs::statat(&root, witness.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
         Err(rustix::io::Errno::NOENT) => return move_root(),
         Err(error) => return Err(failed(error)),
@@ -1884,6 +1887,22 @@ fn pull_scratch_destination(name: &str) -> Option<&str> {
         .and_then(|s| s.rsplit_once('.'))
     {
         return v7(id).then_some(file);
+    }
+    // Ranged downloads append a writer ID to the pull's .partial path.
+    // Split from both ends for signed nanoseconds and round-trip the
+    // numbers to reject spellings the writer never emits.
+    if let Some((file, attempt)) = name
+        .strip_suffix(".tmp")
+        .and_then(|s| s.rsplit_once(".partial.dl-"))
+    {
+        let (pid, rest) = attempt.split_once('-')?;
+        let (nanos, sequence) = rest.rsplit_once('-')?;
+        let pid = pid.parse::<std::num::NonZeroU32>().ok()?;
+        let nanos = nanos.parse::<i128>().ok()?;
+        let sequence = sequence.parse::<u64>().ok()?;
+        let range = jiff::Timestamp::MIN.as_nanosecond()..=jiff::Timestamp::MAX.as_nanosecond();
+        return (range.contains(&nanos) && attempt == format!("{pid}-{nanos}-{sequence}"))
+            .then_some(file);
     }
     name.strip_suffix(".partial")
         .or_else(|| name.strip_suffix(".partial.plaintext.tmp"))
