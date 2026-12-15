@@ -19,9 +19,9 @@ use crate::snapshot_upload::SnapshotUploadJobs;
 use crate::snapshot_upload_jobs::{self, RegistrationProbe};
 
 impl SandboxManagerService {
-    /// Caller owns the wake and artifact locks. Only Current falls back to
-    /// ordinary retained-capture resolution. Bound the entire check, including
-    /// connection and cancellation. No host work starts until the commit.
+    /// Caller owns the wake and artifact locks. A missing disposal proof
+    /// must not preempt exact READY recovery or an ordinary fenced retry.
+    /// Once cleanup takes ownership, errors hold rather than start a retry.
     pub(super) async fn reclaim_retired_capture(
         &self,
         seal: u64,
@@ -42,26 +42,19 @@ impl SandboxManagerService {
         row: &db::SandboxRow,
         pin: LocalArtifactId,
     ) -> Result<bool, Status> {
-        let route = row
-            .space_api_route_identity
-            .clone()
-            .try_into_complete()
-            .map_err(|e| Status::failed_precondition(format!("incomplete retired route: {e}")))?;
+        let Ok(route) = row.space_api_route_identity.clone().try_into_complete() else {
+            return Ok(false);
+        };
         let generation = route.execution_generation();
-        let Some(pod) = route.pod_uid() else {
-            return Err(Status::failed_precondition("missing retired pod identity"));
+        let (Some(pod), Some(node_execution)) = (route.pod_uid(), row.node_execution_id) else {
+            return Ok(false);
         };
         if self.node_local_capture_generation(row) != Some(generation)
             || self.local_node_id != Some(route.current_node_id())
             || route.sandbox_id().to_string() != row.id
         {
-            return Err(Status::failed_precondition(
-                "retired runtime identity mismatch",
-            ));
+            return Ok(false);
         }
-        let mut api = pplx_space_node_api_client::cluster::connect_from_env()
-            .await
-            .map_err(|e| Status::unavailable(format!("check retired capture: {e}")))?;
         let request = |id: LocalArtifactId| GetExecutionCurrencyRequest {
             sandbox_id: row.id.clone(),
             execution_generation: generation.get(),
@@ -72,14 +65,22 @@ impl SandboxManagerService {
                 local_artifact_id: id.to_string(),
             }),
         };
-        let reply = api.get_execution_currency(request(pin)).await?.into_inner();
-        if reply.currency() == ExecutionCurrency::Current {
+        // Bound the optional reader separately: the outer timeout also
+        // covers cancellation, where falling through would race the producer.
+        let read = async {
+            let mut api = pplx_space_node_api_client::cluster::connect_from_env()
+                .await
+                .map_err(|e| Status::unavailable(format!("check retired capture: {e}")))?;
+            let reply = api.get_execution_currency(request(pin)).await?.into_inner();
+            Ok::<_, Status>((api, reply))
+        };
+        let Ok(Ok((mut api, reply))) = tokio::time::timeout(Duration::from_secs(5), read).await
+        else {
+            tracing::debug!(sandbox_id = %row.id, "retirement proof unavailable; checking retained capture");
             return Ok(false);
-        }
+        };
         if reply.currency() != ExecutionCurrency::Retired || !reply.discard_unregistered_capture {
-            return Err(Status::failed_precondition(
-                "no permanent retirement and non-registration proof for this capture",
-            ));
+            return Ok(false);
         }
         let CleanupLockTryResult::Acquired(_fence) = self.try_cleanup_fence(&row.id) else {
             return Err(Status::aborted("retired runtime cleanup is busy"));
@@ -88,9 +89,6 @@ impl SandboxManagerService {
             .auto_lifecycle
             .try_staging_guard(&row.id)
             .ok_or_else(|| Status::aborted("restore staging still owns the runtime"))?;
-        let node_execution = row
-            .node_execution_id
-            .ok_or_else(|| Status::failed_precondition("missing node execution identity"))?;
         let receiver = pplx_space_node_mgr_client::execution_fence::inspect_execution(
             &mut self.node_manager.lazy(),
             route.sandbox_id(),

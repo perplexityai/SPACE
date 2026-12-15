@@ -2,7 +2,7 @@ use super::*;
 use pplx_space_sbx_mgr_client::proto::SuspendSnapshotFormat;
 
 use pplx_space_node_api_client::proto::{
-    GetArtifactBackupLocationRequest, GetArtifactBackupLocationResponse,
+    ExecutionCurrency, GetArtifactBackupLocationRequest, GetArtifactBackupLocationResponse,
 };
 
 #[derive(Clone)]
@@ -411,6 +411,7 @@ const TOUCH_RELEASED_SANDBOX: uuid::Uuid =
 /// destination is now unavailable and only readiness can confirm the copy.
 #[derive(Default)]
 struct LostReady {
+    currency: Option<ExecutionCurrency>,
     admitted: std::sync::OnceLock<pplx_space_node_api_client::proto::BeginArtifactBackupRequest>,
     committed: std::sync::atomic::AtomicBool,
     probes: std::sync::atomic::AtomicUsize,
@@ -715,8 +716,12 @@ where
                     answer(request, move |request: api::GetExecutionCurrencyRequest| {
                         assert_eq!(request.execution_generation, GENERATION);
                         assert_eq!(request.capture.unwrap().pod_uid, "pod-a");
+                        let currency = match &plane.lost_ready {
+                            Some(lost) => lost.currency.ok_or_else(|| Status::unavailable("reader unavailable"))?,
+                            None => ExecutionCurrency::Retired,
+                        };
                         Ok(api::GetExecutionCurrencyResponse {
-                            currency: api::ExecutionCurrency::Retired.into(),
+                            currency: currency.into(),
                             discard_unregistered_capture: plane.discard_unregistered_capture,
                         })
                     }).await
@@ -1537,7 +1542,7 @@ async fn registered_attempt_without_transfers_can_retry_after_a_lapsed_refusal(
     with_cluster_api(plane, async || {
         let scratch = tempfile::tempdir().unwrap();
         let volume = FakeVolumeManager::serve(Transfers::Refused);
-        let (service, node, sandbox) =
+        let (mut service, node, sandbox) =
             due_capture_service(scratch.path(), &volume, SandboxState::Paused);
         let id = sandbox.to_string();
         service.refuse_first_drain_suspend(&id).await;
@@ -1555,6 +1560,9 @@ async fn registered_attempt_without_transfers_can_retry_after_a_lapsed_refusal(
             crate::capture_record::superseded_generation(&dir, pin).unwrap(),
             Some(generation)
         );
+        // Inactive does not imply replaced. Once a newer claim lapses,
+        // ordinary registration can admit these same bytes again.
+        service.drain_reclaim_retired_executions = true;
         service.run_retained_upload_pass().await;
         let second = uploads(&service, &id)
             .into_iter()
@@ -1646,8 +1654,15 @@ async fn registered_attempt_without_transfers_can_retry_after_a_lapsed_refusal(
     .await;
 }
 
+#[rstest::rstest]
+#[case::registered(Some(ExecutionCurrency::Retired))]
+#[case::current(Some(ExecutionCurrency::Current))]
+#[case::unknown(Some(ExecutionCurrency::Unspecified))]
+#[case::unavailable(None)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn superseded_capture_recovers_a_lost_ready_reply_without_a_destination() {
+async fn superseded_capture_recovers_a_lost_ready_reply_without_a_destination(
+    #[case] currency: Option<ExecutionCurrency>,
+) {
     use super::retired_teardown_tests::{
         begun_attempts, drain, finalized_backups, with_cluster_api,
     };
@@ -1655,13 +1670,16 @@ async fn superseded_capture_recovers_a_lost_ready_reply_without_a_destination() 
     use pplx_space_node_api_client::proto::SuspendSnapshotTerminalState;
     let plane = BackupControlPlane {
         capture_fault: Some((CaptureFault::Lapsed, Arc::default())),
-        lost_ready: Some(Arc::default()),
+        lost_ready: Some(Arc::new(LostReady {
+            currency,
+            ..Default::default()
+        })),
         ..Default::default()
     };
     with_cluster_api(plane, async || {
         let scratch = tempfile::tempdir().unwrap();
         let volume = FakeVolumeManager::serve(Transfers::Completed);
-        let (service, _node, sandbox) =
+        let (mut service, _node, sandbox) =
             due_capture_service(scratch.path(), &volume, SandboxState::Paused);
         let id = sandbox.to_string();
         service.refuse_first_drain_suspend(&id).await;
@@ -1689,6 +1707,7 @@ async fn superseded_capture_recovers_a_lost_ready_reply_without_a_destination() 
         let attempts = begun_attempts();
         let pushes = volume.accepted_pushes();
         assert!(pushes > 0);
+        service.drain_reclaim_retired_executions = true;
         let held = || {
             assert_eq!(
                 service.automatic_suspend_hold(&row).unwrap(),
@@ -1696,11 +1715,28 @@ async fn superseded_capture_recovers_a_lost_ready_reply_without_a_destination() 
             )
         };
         held();
-        // Unreadable, then another artifact's READY: neither is proof.
+        // Missing worker identity and incomplete routes must still reach the
+        // readiness probe. Unreadable, then another artifact's READY: neither
+        // is proof. Only the third pass can confirm this pin.
+        let mut unidentified = service.clone();
+        unidentified.local_node_id = None;
+        unidentified.run_retained_upload_pass().await;
+        held();
+        let set_route = |route| {
+            crate::db::update_space_api_route_identity(
+                &service.db.lock().unwrap(),
+                sandbox,
+                route,
+                crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+            )
+            .unwrap();
+        };
+        let mut incomplete = row.space_api_route_identity.clone();
+        incomplete.route_generation = None;
+        set_route(&incomplete);
         service.run_retained_upload_pass().await;
         held();
-        service.run_retained_upload_pass().await;
-        held();
+        set_route(&row.space_api_route_identity);
         service.run_retained_upload_pass().await;
         service.assert_drain_would_suspend();
         assert_eq!(begun_attempts(), attempts);

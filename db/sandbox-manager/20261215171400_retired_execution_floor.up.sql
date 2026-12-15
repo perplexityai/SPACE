@@ -43,12 +43,16 @@ END;
 
 -- Create, start and restore all arm an episode in the transaction authorizing
 -- allocation, including first requests and retries after local row removal.
+-- Quarantine adoption instead requests cleanup with the recovery generation.
+-- Neither missing nor contradictory evidence establishes a successor.
 -- space-allow-rollback-unsafe: block_retired_activation: schema: old activation writers also arm before allocation; refuse unknown or retired generations only on reclaimed IDs
 CREATE TRIGGER block_retired_activation BEFORE INSERT ON sandbox_cleanup_episodes
 WHEN EXISTS (
     SELECT 1 FROM sandbox_execution_delete_receipts
      WHERE sandbox_id = NEW.sandbox_id AND retired_through IS NOT NULL
-       AND (NEW.execution_generation IS NULL OR NEW.execution_generation <= retired_through)
+       AND (typeof(COALESCE(NEW.execution_generation, NEW.recovery_execution_generation)) <> 'integer'
+            OR COALESCE(NEW.execution_generation, NEW.recovery_execution_generation) <= retired_through
+            OR NEW.execution_generation <> NEW.recovery_execution_generation)
 )
 BEGIN
     SELECT RAISE(ABORT, 'execution retired on this node');

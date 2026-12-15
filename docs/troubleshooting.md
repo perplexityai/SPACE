@@ -476,9 +476,10 @@ to holding a refused capture. It also turns on paused capture retention.
 Only a sealed v2 drain can initiate it. The control plane must still have
 the sandbox and the exact inactive, replaced execution for this worker,
 pod UID and published route activation. A subsequent operation can have
-a different attempt ID. New claims allocate above all historical generations;
-an abandoned successor cannot reopen a replaced execution. A higher
-generation, missing sandbox, or registration failure alone proves nothing.
+a different attempt ID. New claims allocate above the retained maximum;
+an abandoned successor cannot reopen a replaced execution. A pruned row,
+a higher generation, a missing sandbox or a registration failure alone
+cannot authorize disposal.
 
 The worker checks the node execution and the paused plaintext VM's sole
 full suspend pin under its local locks. It needs the original uploader's
@@ -499,12 +500,18 @@ retains the migrated worker database. Do not enable with writers that can
 skip those checks or register an obsolete capture unfenced. Verify the
 ordinary paused capture retention prerequisites too.
 
-To roll back, disable new reclamation and undrain, verify unseal, then
-let admitted cleanup settle. The existing durable delete job survives a
-restart or image rollback. Keep the SQLite migration: it protects the
-claimed identity, then retains a per-sandbox activation floor even after
-the normal teardown reply expires. Older episode inserts without a
-generation or at or below the floor fail; a higher generation can run.
+Before disabling reclamation, explicitly enable `SPACE_DRAIN_RETAIN_PAUSED_CAPTURE`
+to keep retention on. Otherwise disabling reclamation also disables its
+implicit retention: first follow the [retention disable procedure](#a-v2-node-drain-that-waits)
+and resolve held pins. For either rollback, undrain, confirm cancellation
+and unseal, and let admitted work settle before changing images.
+
+The existing durable delete job survives a restart or image rollback.
+Keep the SQLite migration: it protects the claimed identity, then retains
+one permanent receipt per reclaimed sandbox per worker, with no garbage
+collection. The ordinary teardown reply expires but the activation floor
+does not. Activation or quarantine recovery without a generation or at or
+below the floor fails; a higher generation can proceed.
 Do not reset this database on a worker still reachable by old requests.
 Disabling does not restore discarded bytes or cancel a committed delete.
 
