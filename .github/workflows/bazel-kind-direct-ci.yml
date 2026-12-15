@@ -136,6 +136,11 @@ jobs:
           precreate_done="${PWD}/bazel-kind-diagnostics/precreate-cluster.done"
           rm -f "${precreate_done}" "${precreate_done}.tmp"
 
+          # Probe only (not for merge): sample host CPU/IO once a second.
+          mkdir -p bazel-kind-diagnostics/probe
+          nproc >bazel-kind-diagnostics/probe/nproc.txt
+          (set -m; nohup vmstat -t -w 1 >bazel-kind-diagnostics/probe/vmstat.log 2>&1 &)
+
           # Overlap Kind node image ensure + cluster creation and seed-builder
           # warmup with setup-buildbuddy and the single `bazel test` build phase.
           bash ci/scripts/background-step.sh start kind-precreate bash -c '
@@ -238,6 +243,10 @@ jobs:
             $k -n local-path-storage logs deploy/local-path-provisioner --timestamps >bazel-kind-diagnostics/probe/local-path-provisioner.log 2>&1 || true
             $k -n space logs job/space-db-migrate --all-containers --timestamps >bazel-kind-diagnostics/probe/db-migrate.log 2>&1 || true
             $k -n space logs statefulset/space-postgres --timestamps >bazel-kind-diagnostics/probe/postgres.log 2>&1 || true
+            for n in $(kind get nodes --name space-local 2>/dev/null); do
+              docker exec "$n" journalctl -u kubelet -u containerd -o short-iso-precise --no-pager 2>&1 | gzip >"bazel-kind-diagnostics/probe/journal-${n}.log.gz" || true
+            done
+            pkill vmstat || true
             timeout 10s tilt get uiresources --port 10350 -o json >bazel-kind-diagnostics/probe/uiresources.json 2>&1 || true
           fi
           if [[ "${{ job.status }}" == "failure" ]]; then
