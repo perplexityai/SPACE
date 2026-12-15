@@ -45,6 +45,7 @@ space_rust_test(
         "src/operator.rs",
         "src/read.rs",
         "src/tests.rs",
+        "src/tests/create.rs",
         "src/tests/operator.rs",
     ],
     aliases = {
