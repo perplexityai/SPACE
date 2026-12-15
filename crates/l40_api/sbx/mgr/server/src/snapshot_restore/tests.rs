@@ -323,6 +323,51 @@ fn write_test_published_metadata(
 }
 
 #[test]
+fn ranged_pull_scratch_requires_an_attributed_restore_destination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let id = SandboxId::new();
+    let scope = pplx_space_snapshot_model::TransferScopeId::new();
+    let root =
+        paths::sandbox_restore_staging_dir_in(tmp.path(), &id.to_string(), &scope.to_string());
+    let snapshot = root.join("snapshot");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    let source: ExactStorageUri = "s3://snapshots/unavailable?region=us-east-1"
+        .parse()
+        .unwrap();
+    let inventory = || download_files(&root, id, scope, &source);
+    // The ranged writer targets volume-manager's partial, not the final file.
+    let scratch = snapshot.join("memory.partial.dl-1-123456789-7.tmp");
+    std::fs::write(&scratch, b"interrupted").unwrap();
+    inventory().unwrap_err();
+    write_test_published_metadata(&root, id, id, source.as_wire());
+    let nanos = jiff::Timestamp::MIN.as_nanosecond();
+    let other = snapshot.join(format!(
+        "vmstate.partial.dl-{}-{nanos}-{}.tmp",
+        std::process::id(),
+        u64::MAX,
+    ));
+    std::fs::write(&other, b"partial").unwrap();
+    for name in [
+        "other.partial.dl-1-2-3.tmp",
+        "memory.dl-1-2-3.tmp",
+        "memory.partial.dl-0-2-3.tmp",
+        "memory.partial.dl-1-2-3-4.tmp",
+        "memory.partial.dl-4294967296-2-3.tmp",
+        "memory.partial.dl-1-+2-3.tmp",
+        "memory.partial.dl-1-02-3.tmp",
+        "memory.partial.dl-1-9999999999999999999999-3.tmp",
+        "memory.partial.dl-1-2-18446744073709551616.tmp",
+    ] {
+        let unknown = snapshot.join(name);
+        std::fs::write(&unknown, b"hold").unwrap();
+        inventory().expect_err(name);
+        std::fs::remove_file(unknown).unwrap();
+    }
+    remove_download_files(&root, scope, inventory().unwrap()).unwrap();
+    assert!(!root.exists());
+}
+
+#[test]
 fn published_restore_is_recoverable_after_state_commit_gap() {
     let tmp = tempfile::tempdir().unwrap();
     let sandbox_id = SandboxId::new();
@@ -372,7 +417,41 @@ fn published_restore_is_recoverable_after_state_commit_gap() {
     };
     let canonical_dir = tmp.path().join(&sandbox_id_string);
 
+    let witness = download_witness(staged.transfer_scope_id.unwrap());
+    let marker = staged.sandbox_dir.join(&witness);
+    // A failed rename leaves staging in place. Only an existing witness
+    // survives the failure; an unmarked retry must never gain one.
+    for marked in [false, true] {
+        if marked {
+            std::fs::File::create_new(&marker).unwrap();
+        }
+        let missing = tmp.path().join("absent/canonical");
+        assert!(matches!(
+            publish_remote_restore_metadata_to(&mut staged, sandbox_id, missing),
+            Err(RestoreError::RenamePath { .. })
+        ));
+        assert_eq!(marker.exists(), marked);
+    }
+    let moved = tmp.path().join("moved");
+    move_download_root(&staged, || {
+        assert!(!marker.exists());
+        std::fs::rename(&staged.sandbox_dir, &moved).unwrap();
+        std::fs::create_dir(&staged.sandbox_dir).unwrap();
+        Err(RestoreError::Other("lost staging identity".into()))
+    })
+    .unwrap_err();
+    assert!(!marker.exists());
+    assert!(!moved.join(&witness).exists());
+    std::fs::remove_dir(&staged.sandbox_dir).unwrap();
+    assert!(matches!(
+        publish_remote_restore_metadata_to(&mut staged, sandbox_id, canonical_dir.clone()),
+        Err(RestoreError::RenamePath { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound
+    ));
+    std::fs::rename(moved, &staged.sandbox_dir).unwrap();
+    std::fs::File::create_new(&marker).unwrap();
     publish_remote_restore_metadata_to(&mut staged, sandbox_id, canonical_dir.clone()).unwrap();
+    assert!(!canonical_dir.join(witness).exists());
     let wrong_storage_uri = build_storage_uri_for_tests(
         &sandbox_id_string,
         "019253ab-cdef-7000-8123-000000000002",
@@ -540,8 +619,11 @@ fn canonical_restore_exchange_publishes_replacement_and_scopes_the_old_root() {
     )
     .unwrap();
 
+    let witness = download_witness(transfer_scope_id);
+    std::fs::File::create_new(staging_dir.join(&witness)).unwrap();
     exchange_remote_restore_metadata_to(&mut staged, sandbox_id, canonical_dir.clone()).unwrap();
-
+    assert!(!canonical_dir.join(&witness).exists());
+    assert!(!staging_dir.join(&witness).exists());
     assert_eq!(staged.sandbox_dir, canonical_dir);
     assert!(staged.sandbox_dir.join("replacement").is_file());
     assert!(!staged.sandbox_dir.join("remnant").exists());
@@ -622,12 +704,27 @@ fn same_source_exchange_receipt_recovers_cleanup_after_commit_gap() {
     std::fs::write(staging_dir.join("instance/rootfs.ext4"), b"rootfs").unwrap();
 
     write_test_published_metadata(&canonical_dir, sandbox_id, sandbox_id, &storage_uri);
-    std::fs::write(canonical_dir.join("partial"), b"old incomplete root").unwrap();
+    std::fs::write(
+        canonical_dir.join("snapshot/memory.partial"),
+        b"old incomplete root",
+    )
+    .unwrap();
 
     let transfer_scope_id = pplx_space_snapshot_model::TransferScopeId::new();
     let execution_generation = pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap();
     let activation_attempt_id = pplx_space_sandbox_model::SandboxActivationAttemptId::new();
     let parsed_storage_uri = storage_uri.parse().unwrap();
+    // A pre-witness, inputs-only pull is attributable by its verified
+    // metadata. The same proof cannot make a writable instance disposable.
+    download_files(
+        &canonical_dir,
+        sandbox_id,
+        transfer_scope_id,
+        &parsed_storage_uri,
+    )
+    .unwrap();
+    std::fs::create_dir(canonical_dir.join("instance")).unwrap();
+    std::fs::write(canonical_dir.join("instance/rootfs.ext4"), b"prior writes").unwrap();
     let mut staged = RestoreMetadataStaged {
         sandbox_dir: staging_dir.clone(),
         snapshot_dir: staging_dir.join("snapshot"),
@@ -652,6 +749,18 @@ fn same_source_exchange_receipt_recovers_cleanup_after_commit_gap() {
     .unwrap();
     exchange_remote_restore_metadata_to(&mut staged, sandbox_id, canonical_dir.clone()).unwrap();
 
+    create_download_root(&staging_dir, transfer_scope_id, nix::unistd::getegid()).unwrap();
+    download_files(
+        &staging_dir,
+        sandbox_id,
+        transfer_scope_id,
+        &parsed_storage_uri,
+    )
+    .unwrap_err();
+    assert_eq!(
+        std::fs::read(staging_dir.join("instance/rootfs.ext4")).unwrap(),
+        b"prior writes"
+    );
     recover_published_remote_restore_at(&canonical_dir, sandbox_id, &parsed_storage_uri, None)
         .unwrap()
         .expect("the complete replacement must be recoverable after restart");
@@ -991,45 +1100,51 @@ fn completed_temp_adoption_moves_verified_replica_provenance() {
 #[tokio::test]
 async fn admission_rejection_preserves_completed_restore_work_for_retry() {
     let tmp = tempfile::tempdir().unwrap();
-    let sandbox_dir = tmp.path().join("sbx");
+    let id = SandboxId::new();
+    let scope = pplx_space_snapshot_model::TransferScopeId::new();
+    let sandbox_dir =
+        paths::sandbox_restore_staging_dir_in(tmp.path(), &id.to_string(), &scope.to_string());
     let snapshot_dir = sandbox_dir.join("snapshot");
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     let local_path = snapshot_dir.join("memory");
-    std::fs::write(&local_path, b"downloaded").unwrap();
-    std::fs::write(
-        verified_replica_provenance_path(&local_path),
-        b"verified-replica",
-    )
-    .unwrap();
     let storage_uri = build_storage_uri_for_tests(
-        "019e31d9-79a6-7132-b90f-007f1c62ddea",
+        &id.to_string(),
         "019253ab-cdef-7000-8123-000000000001",
         "test-bucket",
         "us-east-1",
         "",
     );
+    let mut meta = meta_with_diff_format(Some(
+        crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1,
+    ));
+    meta.sandbox_id = id.to_string();
+    let config = SnapshotUploadConfig::from_uri(&storage_uri).unwrap();
+    let metadata = snapshot_dir.join("snapshot.json");
+    std::fs::write(&metadata, serde_json::to_vec(&meta).unwrap()).unwrap();
+    write_test_replica_provenance(&metadata, id, &config, SnapshotArtifact::Metadata);
+    for (artifact, name) in btrfs_restore_artifacts(ArtifactKind::Full) {
+        let path = snapshot_dir.join(name);
+        std::fs::write(&path, b"downloaded").unwrap();
+        write_test_replica_provenance(&path, id, &config, artifact);
+    }
+    let source = storage_uri.parse().unwrap();
     let stage = RestoreMetadataStaged {
         sandbox_dir: sandbox_dir.clone(),
         snapshot_dir,
         instance_dir: sandbox_dir.join("instance"),
-        config: SnapshotUploadConfig::from_uri(&storage_uri).unwrap(),
+        config,
         storage_uri,
-        meta: meta_with_diff_format(None),
-        codec: RestoreCodec::Full,
-        transfer_scope_id: None,
-        credential_subject_id: "019e31d9-79a6-7132-b90f-007f1c62ddea".to_string(),
-        filesystem_scope_id: None,
+        meta,
+        codec: RestoreCodec::BtrfsSendV1,
+        transfer_scope_id: Some(scope),
+        credential_subject_id: id.to_string(),
+        filesystem_scope_id: Some(scope),
     };
     let error = RestoreError::AdmissionRejected(tonic::Status::resource_exhausted(
         "pull admission limit reached",
     ));
 
-    let target = pplx_space_node_mgr_client::execution_fence::InstanceTarget::Execution(
-        pplx_space_node_mgr_client::execution_fence::ExecutionFence::new(
-            pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
-            None,
-        ),
-    );
+    let target = pplx_space_node_mgr_client::execution_fence::InstanceTarget::RestoreScope(scope);
     handle_restore_stage_failure(
         &stage,
         target,
@@ -1049,14 +1164,58 @@ async fn admission_rejection_preserves_completed_restore_work_for_retry() {
     assert!(retry_path.exists());
     assert!(verified_replica_provenance_path(&retry_path).exists());
 
-    let adopted = adopt_completed_replacement_temp("sbx", &local_path, &s3_uri);
+    assert!(!metadata.exists());
+    assert!(!stage.instance_dir.exists());
+    let partial = PathBuf::from(format!("{}.partial", retry_path.display()));
+    std::fs::write(&partial, b"partial").unwrap();
+    let inventory = || download_files(&sandbox_dir, id, scope, &source);
+    let metadata_uri = restore_artifact_uri(&stage.config, SnapshotArtifact::Metadata.file_name());
+    let retry_meta =
+        PullReplacementGuard::for_existing(&metadata, &metadata_uri).download_path(&metadata);
+    let proof = verified_replica_provenance_path(&retry_meta);
+    let saved = std::fs::read(&proof).unwrap();
+    std::fs::remove_file(&proof).unwrap();
+    inventory().unwrap_err();
+    write_test_replica_provenance(
+        &retry_meta,
+        SandboxId::new(),
+        &stage.config,
+        SnapshotArtifact::Metadata,
+    );
+    inventory().unwrap_err();
+    write_test_replica_provenance(&retry_meta, id, &stage.config, SnapshotArtifact::VmState);
+    inventory().unwrap_err();
+    std::fs::write(&proof, saved).unwrap();
+    let mut wrong_owner = stage.meta.clone();
+    wrong_owner.sandbox_id = SandboxId::new().to_string();
+    std::fs::write(&retry_meta, serde_json::to_vec(&wrong_owner).unwrap()).unwrap();
+    inventory().unwrap_err();
+    std::fs::write(&retry_meta, serde_json::to_vec(&stage.meta).unwrap()).unwrap();
+    assert!(inventory().unwrap().contains(&partial));
+    let landing = sandbox_dir.join("instance.ro");
+    std::fs::create_dir(&landing).unwrap();
+    inventory().unwrap_err();
+    std::fs::remove_dir(landing).unwrap();
+
+    let adopted = adopt_completed_replacement_temp(&id.to_string(), &local_path, &s3_uri);
 
     assert!(adopted);
     assert_eq!(std::fs::read(&local_path).unwrap(), b"downloaded");
     assert_eq!(
-        std::fs::read(verified_replica_provenance_path(&local_path)).unwrap(),
-        b"verified-replica"
+        read_verified_replica_provenance(&local_path)
+            .unwrap()
+            .storage_uri
+            .as_wire(),
+        s3_uri
     );
+    preserve_completed_restore_artifacts(&stage);
+    // Re-discover from disk after each unlink, including the gap between
+    // the last metadata payload and the sidecar attesting to it.
+    while let Some(file) = inventory().unwrap().into_iter().next() {
+        std::fs::remove_file(file).unwrap();
+    }
+    remove_download_files(&sandbox_dir, scope, inventory().unwrap()).unwrap();
+    assert!(!sandbox_dir.exists());
 }
 
 #[test]

@@ -275,6 +275,12 @@ pub mod paths {
         cache_dir.join(format!(".{id}.restore-{transfer_scope_id}"))
     }
 
+    /// A fresh download directory carries this file only until publication.
+    /// Unlike its staging pathname, it stays with the directory on exchange.
+    pub fn restore_download_witness(scope: impl std::fmt::Display) -> String {
+        format!(".restore-download-{scope}")
+    }
+
     /// Returns the sandbox instance directory path.
     pub fn sandbox_instance_dir(sandbox_id: &str) -> String {
         let id = canonical_sandbox_id(sandbox_id);
