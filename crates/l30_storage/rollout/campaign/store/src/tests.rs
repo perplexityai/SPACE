@@ -8,7 +8,7 @@ use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use uuid::Uuid;
 
-use super::kinds::Parameters;
+use super::kinds::{Exclusivity, Parameters, Placement};
 use super::*;
 
 mod operator;
@@ -54,35 +54,87 @@ async fn database() -> TestResult<Option<(TestDb, Db)>> {
 
 #[test]
 fn kinds_check_refs_and_parameters() {
-    let nodes = CampaignKind::Nodes;
-    assert_eq!(nodes.subject_kind(), SubjectKind::Node);
-    assert_eq!(nodes.check_ref("release-a"), Ok(()));
+    const OPAQUE: &str = "a source or target must be 1 to 1024 characters with no NUL";
+    const ENVIRONMENT: &str = "this kind's source and target are execution environment references";
+    const RUNNING: &str = "include_running applies only to sandboxes campaigns";
+    // Every kind's rules, each written out rather than derived, so a
+    // changed rule fails here: subject kind, placement, exclusivity,
+    // whether refs are opaque, and whether `include_running` is taken.
+    let table = [
+        (
+            CampaignKind::Templates,
+            SubjectKind::TemplateRelease,
+            Placement::Cluster,
+            Exclusivity::PerSource,
+            false,
+            false,
+        ),
+        (
+            CampaignKind::Sandboxes,
+            SubjectKind::Sandbox,
+            Placement::PublishingNode,
+            Exclusivity::PerSource,
+            false,
+            true,
+        ),
+        (
+            CampaignKind::SandboxMemoryDrops,
+            SubjectKind::Sandbox,
+            Placement::Cluster,
+            Exclusivity::PerSource,
+            false,
+            false,
+        ),
+        (
+            CampaignKind::SandboxForceRestarts,
+            SubjectKind::Sandbox,
+            Placement::PublishingNode,
+            Exclusivity::PerSource,
+            false,
+            false,
+        ),
+        (
+            CampaignKind::Nodes,
+            SubjectKind::Node,
+            Placement::SubjectNode,
+            Exclusivity::PerKind,
+            true,
+            false,
+        ),
+    ];
     assert_eq!(
-        nodes.check_ref(""),
-        Err("a source or target must be 1 to 1024 characters with no NUL")
+        table.map(|(kind, ..)| kind).as_slice(),
+        CampaignKind::ALL,
+        "the table covers every kind, in order"
     );
-    assert_eq!(
-        nodes.check_ref("nul\0"),
-        Err("a source or target must be 1 to 1024 characters with no NUL")
-    );
-    assert_eq!(
-        nodes.check_ref(&"x".repeat(1025)),
-        Err("a source or target must be 1 to 1024 characters with no NUL")
-    );
-    assert_eq!(
-        CampaignKind::Templates.check_ref("release-a"),
-        Err("this kind's source and target are execution environment references")
-    );
-    assert_eq!(CampaignKind::Templates.check_ref(&environment(0)), Ok(()));
-
     let running = Parameters {
         include_running: true,
     };
-    assert_eq!(CampaignKind::Sandboxes.check_parameters(&running), Ok(()));
-    assert_eq!(
-        nodes.check_parameters(&running),
-        Err("include_running applies only to sandboxes campaigns")
-    );
+    for (kind, subject, placement, exclusivity, opaque, takes_running) in table {
+        assert_eq!(kind.subject_kind(), subject, "{kind:?}");
+        assert_eq!(kind.placement(), placement, "{kind:?}");
+        assert_eq!(kind.exclusivity(), exclusivity, "{kind:?}");
+        assert_eq!(
+            kind.check_parameters(&Parameters::default()),
+            Ok(()),
+            "{kind:?}"
+        );
+        assert_eq!(
+            kind.check_parameters(&running),
+            if takes_running { Ok(()) } else { Err(RUNNING) },
+            "{kind:?}"
+        );
+        if opaque {
+            assert_eq!(kind.check_ref("release-a"), Ok(()), "{kind:?}");
+            assert_eq!(kind.check_ref(&"x".repeat(1024)), Ok(()), "{kind:?}");
+            for refused in ["", "nul\0", "x".repeat(1025).as_str()] {
+                assert_eq!(kind.check_ref(refused), Err(OPAQUE), "{kind:?} {refused:?}");
+            }
+        } else {
+            assert_eq!(kind.check_ref(&environment(0)), Ok(()), "{kind:?}");
+            assert_eq!(kind.check_ref("release-a"), Err(ENVIRONMENT), "{kind:?}");
+        }
+    }
 
     let mut wide_per_node = nodes_campaign();
     wide_per_node.max_in_flight_per_node = 11;
