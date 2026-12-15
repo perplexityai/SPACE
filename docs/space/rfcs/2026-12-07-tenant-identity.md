@@ -25,6 +25,10 @@ workload moves.
 5. **Delete, don't migrate:** `organizations` and `users` are dropped, with
    console and password login, the organization hierarchy, organization and
    user admin, `clusters.managing_org_id` and per-user scoping.
+6. **Old IDs stay as key scope only:** wrapped keys and encrypted artifacts
+   bind today's `org_id` bytes, and nothing can rewrap them (below). Rows that
+   carry that binding keep the value, frozen and read only to rebuild
+   associated data; no scoping, quota, limit or setting reads it.
 
 Proving a tenant claim, per-caller sub-limits inside a tenant, tenant
 offboarding and encrypting SPACE's own Postgres fields under the customer key
@@ -244,6 +248,16 @@ unbounded.
 
 ## Migration and rollout
 
+Phase 1 stores `x-tenant-id` as sent and checks nothing. It measures
+instead: on every request that also asserts a federated owner, the
+`space.api.tenant_owner_agreement` counter records whether the tenant equals
+the owner's `upstream_org_id` as a UUID (`match`, `mismatch`,
+`owner_not_uuid`, `tenant_only`, `owner_only`, `neither`), and a mismatch is
+logged with both values. `tenant_id` is fixed once set, so a wrong value
+written now cannot be repaired later; the counter finds it while nothing
+reads the column, and the tenant-against-organization gate below requires
+`mismatch` and `owner_not_uuid` at zero.
+
 Rows that predate the column (NULL) take the value the credential manager
 sends the broker today, `upstream_org_id` for federated organizations and
 `organizations.id` for local ones, so no intermediate key is reissued. Rows
@@ -262,11 +276,22 @@ envelopes seal (`organizations.id`, user UUID, purpose)
 federated organization `organizations.id` is not the tenant. The credential
 manager's `Decrypt` looks up the wrapping key by the original organization and
 checks the envelope against (organization, user, purpose), so a broker unwrap
-that succeeds proves nothing about stored credentials. Before `organizations`
-and `users` are dropped, existing material either keeps its legacy UUIDs on
-the key rows, used only to rebuild associated data, or is rewrapped under
-`tenant_id`, and the gate runs the real `Decrypt` path on every stored
-credential, not only the volume DEK unwrap.
+that succeeds proves nothing about stored credentials. Artifact
+encryption binds it too, in the wrap and in every chunk
+([`crypto.rs`](../../../crates/l40_api/volmgr/server/src/crypto.rs)), and the
+credential manager has no rewrap RPC. So existing material keeps its legacy
+UUIDs as frozen key scope, used only to rebuild associated data; rewrapping
+would mean re-encrypting every snapshot and template object. Before
+`organizations` and `users` are dropped:
+
+- The broker tenant each intermediate key was issued under is copied onto
+  its `org_master_keys` row, and new keys record it when issued, so the
+  broker name no longer needs `organizations.upstream_org_id`.
+- The `ON DELETE CASCADE` from `organizations` to `org_master_keys` is
+  removed. Deleting an organization row with it in place deletes the keys,
+  and with them every BYOK volume, template and snapshot.
+- The gate runs the real `Decrypt` path on every stored credential, not only
+  the volume DEK unwrap.
 
 | Phase | Ships | Gate |
 | --- | --- | --- |
@@ -307,8 +332,6 @@ until everything it depends on has moved.
 - Do Computer users with no organization stay Unset, or get a
   per-user tenant (for example a v5 UUID over the user ID) so SPACE can count
   them apart?
-- Do existing wrapped keys keep their legacy organization and user UUIDs for
-  associated data, or are they rewrapped under `tenant_id` before the drop?
 - Does the trigger keep its one move off the nil UUID, or is `tenant_id`
   fixed at insert?
 - Are per-user isolation inside a tenant and the key as a tenant boundary
