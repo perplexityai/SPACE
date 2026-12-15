@@ -1287,11 +1287,12 @@ impl Drop for CancelGuard {
                     match lookup {
                         Ok(Ok(Some(plan))) => break plan,
                         l @ (Ok(Ok(None)) | Ok(Err(())) | Err(_)) => {
-                            let fb_dl = (tokio::time::Instant::now() + CANCEL_RETIRE_BUDGET).min(overall_dl);
                             if !matches!(l, Ok(Ok(None))) {
-                                let _ = tokio::time::timeout_at(fb_dl, store.disarm_created_pod_attempt(sandbox_id, generation, activation_attempt_id, fb_dl)).await;
+                                let disarm_dl = (tokio::time::Instant::now() + CANCEL_RETIRE_BUDGET).min(overall_dl);
+                                let _ = tokio::time::timeout_at(disarm_dl, store.disarm_created_pod_attempt(sandbox_id, generation, activation_attempt_id, disarm_dl)).await;
                             }
-                            match tokio::time::timeout_at(fb_dl, store.mark_failed_create_sandbox_deleting_for_cleanup(sandbox_id, generation, activation_attempt_id, restore_lease_token, fb_dl)).await {
+                            let mark_dl = (tokio::time::Instant::now() + CANCEL_RETIRE_BUDGET).min(overall_dl);
+                            match tokio::time::timeout_at(mark_dl, store.mark_failed_create_sandbox_deleting_for_cleanup(sandbox_id, generation, activation_attempt_id, restore_lease_token, mark_dl)).await {
                                 Ok(Ok(crate::store::CleanupDeletingMarkOutcome::MarkedDeleting)) => break (false, Some(overall_dl)),
                                 Ok(Ok(crate::store::CleanupDeletingMarkOutcome::AttemptNoLongerEligible | crate::store::CleanupDeletingMarkOutcome::SandboxMissing)) => return,
                                 Ok(Err(_)) | Err(_) => {
@@ -1344,22 +1345,26 @@ async fn release_claimed_execution(
     generation: i64,
     activation_attempt_id: SandboxActivationAttemptId,
 ) {
-    if let Err(error) = store
-        .forget_pod_tracking_if_generation_and_attempt(
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        store.forget_pod_tracking_if_generation_and_attempt(
             sandbox_id,
             generation,
             activation_attempt_id,
-            None,
-        )
-        .await
+            Some(Duration::from_secs(4)),
+        ),
+    )
+    .await
     {
-        tracing::warn!(
-            sandbox_id = %sandbox_id,
-            generation,
-            error = %error,
-            "failed to release the Kubernetes execution claimed by a create that ended before \
-             its pod; leaving it to sandbox cleanup"
-        );
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => tracing::warn!(
+            sandbox_id = %sandbox_id, generation, error = %error,
+            "failed to release unclaimed Kubernetes execution; leaving to reconciliation"
+        ),
+        Err(_) => tracing::warn!(
+            sandbox_id = %sandbox_id, generation,
+            "timed out releasing unclaimed Kubernetes execution; leaving to reconciliation"
+        ),
     }
 }
 

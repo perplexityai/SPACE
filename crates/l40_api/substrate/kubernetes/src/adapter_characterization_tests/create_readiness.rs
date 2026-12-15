@@ -897,9 +897,13 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
             .fetch_optional(&db.pool)
             .await?
             .flatten();
+            assert_eq!(
+                active, 1,
+                "unconfirmed 500 DELETE must retain active execution"
+            );
             assert!(
-                active == 0 || target.is_none() || lc == "deleting",
-                "cancel guard retry must retire, disarm, or mark deleting (active={active}, target={target:?}, lifecycle={lc})"
+                target.is_none() || lc == "deleting",
+                "retained execution must be disarmed or sandbox marked deleting (target={target:?}, lifecycle={lc})"
             );
             assert_eq!(substrate.cancel_tracker.current_count(), 1);
         }
