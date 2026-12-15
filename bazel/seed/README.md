@@ -18,8 +18,8 @@ Seed creation is split into a cacheable build-time stage and an unprivileged run
 
 Cluster-specific secrets and metadata are injected at runtime using `debugfs -w` (again without root or loop-mounts):
 
-- **Kind systemtests (`infra/space/kind/scripts/build-seed.sh`)**: When `SPACE_KIND_PREBUILT_SEED_ROOTFS` is set (wired automatically by `//bazel/systemtest/plugin`), copies the prebuilt `rootfs.ext4`, injects the per-run sandbox SSH public key into `/root/.ssh/authorized_keys` and `/home/user/.ssh/authorized_keys` via `debugfs -w`, verifies with `e2fsck -fn`, and writes `metadata.json` and `manifest.json`.
-- **Build Manager (`crates/l40_api/build/mgr/engine/scripts/build-seed.sh`)**: When `SPACE_SEED_PREBUILT_ROOTFS` and `SPACE_SEED_PREBUILT_ROOTFS_SHA256` are set, verifies the base image SHA-256, injects the cluster SSH public key, optional MITM root CA certificate (with OpenSSL hash symlinks in `/etc/ssl/certs`), and `/etc/space/build-git-sha` via `debugfs -w`, runs `e2fsck -fn`, and emits schema v2 `metadata.json`.
+- **Kind systemtests (`infra/space/kind/scripts/build-seed.sh`)**: When `SPACE_KIND_PREBUILT_SEED_ROOTFS` is set (wired automatically by `//bazel/systemtest/plugin`), copies the prebuilt `rootfs.ext4`, injects the per-devbox sandbox SSH public key (reused across builds sharing `HOME`, not rotated per run) into `/root/.ssh/authorized_keys` and `/home/user/.ssh/authorized_keys` via `debugfs -w`, verifies with `e2fsck -fn`, and writes `metadata.json` and `manifest.json`.
+- **Build Manager (`crates/l40_api/build/mgr/engine/scripts/build-seed.sh`)**: When `SPACE_SEED_PREBUILT_ROOTFS` and `SPACE_SEED_PREBUILT_ROOTFS_SHA256` are set, verifies the base image SHA-256, injects the cluster SSH public key, optional MITM root CA certificate (with OpenSSL hash symlinks in `/etc/ssl/certs`), and `/etc/space/build-git-sha` (injected only when at least one configured SHA source file is nonempty; otherwise omitted without failing the build) via `debugfs -w`, runs `e2fsck -fn`, and emits schema v2 `metadata.json`.
 
 ## How `apt.install` Is Hermetic
 
