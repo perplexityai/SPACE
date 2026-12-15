@@ -258,6 +258,20 @@ fn should_inject_mitm_ca_requires_explicit_opt_in() {
     );
 }
 
+#[test]
+fn read_mitm_ca_bundle_errors_when_bundle_is_missing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing_path = dir.path().join("missing-mitm-root-ca.pem");
+    let missing_str = missing_path.to_str().expect("utf8 path");
+
+    let err = read_mitm_ca_bundle(missing_str).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains(BUILDER_INJECT_MITM_CA_ENV) && msg.contains(missing_str),
+        "unexpected error: {msg}"
+    );
+}
+
 const TEST_CLEAN_CA_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIBSDCB+6ADAgECAhQBjNZwwTqsCmWOEnAemiil9nF7STAFBgMrZXAwGjEYMBYG

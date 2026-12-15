@@ -165,6 +165,7 @@ space_rust_test(
         "src/execution_binding.rs",
         "src/execution_binding/tests.rs",
         "src/guest_session.rs",
+        "src/guest_session/tests.rs",
         "src/lib.rs",
         "src/metrics.rs",
         "src/object_store.rs",

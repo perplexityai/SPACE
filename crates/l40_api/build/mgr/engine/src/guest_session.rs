@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use pplx_space_guest_process::{EnvMap, GuestUserName, ProcessCommand};
+use pplx_space_guest_process::{EnvMap, GuestUserName, ProcessCommand, ProcessId};
 use pplx_space_host_layout::paths::spaced_host_socket;
 use pplx_space_spaced_host_client::{
     SpacedHostClient, SpacedHostClientConfig, StartProcessOptions, proto,
@@ -20,6 +20,7 @@ pub(crate) const BUILDER_TRANSPORT_ENV: &str = "SPACE_BUILDER_TRANSPORT";
 
 const STDIN_CHUNK_SIZE: usize = 64 * 1024;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(90);
+const COPY_TIMEOUT: Duration = Duration::from_secs(600);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
 const CLEANUP_CLOSE_STDIN_TIMEOUT: Duration = Duration::from_secs(2);
 const CLEANUP_KILL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -184,20 +185,27 @@ impl SpacedSession {
         input: &[u8],
         limit: usize,
     ) -> Result<Vec<u8>, SshError> {
-        let client = self.connect().await?;
         let process_command =
             ProcessCommand::new(vec!["/bin/sh".into(), "-c".into(), command.to_string()])
                 .map_err(|error| SshError::SpacedRpc(format!("invalid guest command: {error}")))?;
         let guest_user = GuestUserName::parse("root")
             .map_err(|error| SshError::SpacedRpc(format!("invalid guest user 'root': {error}")))?;
 
+        let assigned_process_id = ProcessId::new();
+        let mut cleanup_process_id = assigned_process_id.as_str().to_string();
         let mut options = StartProcessOptions::new(process_command);
+        options.process_id = Some(assigned_process_id);
         options.user = Some(guest_user);
         options.stdin = !input.is_empty();
         options.timeout = Some(EXCHANGE_TIMEOUT);
 
-        let mut started_process_id: Option<String> = None;
+        let deadline = tokio::time::Instant::now() + EXCHANGE_TIMEOUT;
+        let mut connected_client: Option<&SpacedHostClient> = None;
+        let mut start_attempted = false;
         let operation = async {
+            let client = self.connect().await?;
+            connected_client = Some(client);
+            start_attempted = true;
             let mut stream = client
                 .start_process_stream_with_options(options)
                 .await
@@ -211,8 +219,12 @@ impl SpacedSession {
                 .ok_or_else(|| {
                     SshError::SpacedRpc("guest process stream ended before process start".into())
                 })?;
-            let process_id = first.process_id;
-            started_process_id = Some(process_id.clone());
+            let process_id = if first.process_id.is_empty() {
+                cleanup_process_id.clone()
+            } else {
+                cleanup_process_id = first.process_id.clone();
+                first.process_id
+            };
             if let Some(result) = handle_exchange_event(first.event, &mut stdout_bytes, limit)? {
                 return result.map(|()| stdout_bytes);
             }
@@ -268,20 +280,17 @@ impl SpacedSession {
             result
         };
 
-        let result = match tokio::time::timeout(EXCHANGE_TIMEOUT, operation).await {
-            Ok(res) => res,
-            Err(_) => Err(SshError::BoundedOperation),
-        };
+        let result = run_with_deadline(deadline, operation, || SshError::BoundedOperation).await;
         if result.is_err()
-            && let Some(process_id) = started_process_id.as_deref()
+            && start_attempted
+            && let Some(client) = connected_client
         {
-            cleanup_guest_process(client, process_id).await;
+            cleanup_guest_process(client, &cleanup_process_id).await;
         }
         result
     }
 
     pub(crate) async fn copy(&self, source: &str, dest: &str, user: &str) -> Result<(), SshError> {
-        let client = self.connect().await?;
         let unpack = copy_unpack_command(dest);
         let process_command = ProcessCommand::new(vec!["/bin/sh".into(), "-c".into(), unpack])
             .map_err(|error| {
@@ -291,27 +300,42 @@ impl SpacedSession {
             SshError::SpacedRpc(format!("invalid guest user '{user}': {error}"))
         })?;
 
+        let assigned_process_id = ProcessId::new();
+        let mut cleanup_process_id = assigned_process_id.as_str().to_string();
         let mut options = StartProcessOptions::new(process_command);
+        options.process_id = Some(assigned_process_id);
         options.user = Some(guest_user);
         options.stdin = true;
+        options.timeout = Some(COPY_TIMEOUT);
 
-        let mut stream = client
-            .start_process_stream_with_options(options)
-            .await
-            .map_err(|status| {
-                SshError::SpacedRpc(format!("copy process start failed: {status}"))
-            })?;
+        let deadline = tokio::time::Instant::now() + COPY_TIMEOUT;
+        let mut connected_client: Option<&SpacedHostClient> = None;
+        let mut start_attempted = false;
+        let operation = async {
+            let client = self.connect().await?;
+            connected_client = Some(client);
+            start_attempted = true;
+            let mut stream = client
+                .start_process_stream_with_options(options)
+                .await
+                .map_err(|status| {
+                    SshError::SpacedRpc(format!("copy process start failed: {status}"))
+                })?;
 
-        let first = stream
-            .message()
-            .await
-            .map_err(|status| SshError::SpacedRpc(format!("copy stream failed: {status}")))?
-            .ok_or_else(|| {
-                SshError::SpacedRpc("copy process stream ended before process start".into())
-            })?;
-        let process_id = first.process_id;
+            let first = stream
+                .message()
+                .await
+                .map_err(|status| SshError::SpacedRpc(format!("copy stream failed: {status}")))?
+                .ok_or_else(|| {
+                    SshError::SpacedRpc("copy process stream ended before process start".into())
+                })?;
+            let process_id = if first.process_id.is_empty() {
+                cleanup_process_id.clone()
+            } else {
+                cleanup_process_id = first.process_id.clone();
+                first.process_id
+            };
 
-        let result = async {
             if let Some(proto::process_event::Event::Exit(exit)) = first.event {
                 return interpret_process_exit(exit);
             }
@@ -401,11 +425,15 @@ impl SpacedSession {
                 };
             }
             transfer_result
-        }
-        .await;
+        };
 
-        if result.is_err() {
-            cleanup_guest_process(client, &process_id).await;
+        let result =
+            run_with_deadline(deadline, operation, || SshError::SpacedCommandTimedOut).await;
+        if result.is_err()
+            && start_attempted
+            && let Some(client) = connected_client
+        {
+            cleanup_guest_process(client, &cleanup_process_id).await;
         }
         result
     }
@@ -687,165 +715,20 @@ impl Write for ChannelChunkWriter {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn drive_stdin_and_receive_accepts_close_stdin_not_found_when_guest_exits_zero() {
-        let send = async {
-            Ok(StdinSendOutcome::CloseStdinNotFound(
-                tonic::Status::not_found("process already exited"),
-            ))
-        };
-        let receive = async {
-            tokio::task::yield_now().await;
-            Ok::<_, SshError>(b"ok".to_vec())
-        };
-
-        let (result, send_failed) = drive_stdin_and_receive(
-            send,
-            receive,
-            Duration::from_millis(200),
-            Duration::from_millis(200),
-        )
-        .await;
-        assert!(!send_failed);
-        assert_eq!(result.expect("exit 0 after CloseStdin NotFound"), b"ok");
-    }
-
-    #[tokio::test]
-    async fn drive_stdin_and_receive_rejects_close_stdin_not_found_when_guest_exits_nonzero() {
-        let send = async {
-            Ok(StdinSendOutcome::CloseStdinNotFound(
-                tonic::Status::not_found("process already exited"),
-            ))
-        };
-        let receive = async {
-            tokio::task::yield_now().await;
-            Err::<(), _>(SshError::SpacedCommandExit { exit_code: 2 })
-        };
-
-        let (result, send_failed) = drive_stdin_and_receive(
-            send,
-            receive,
-            Duration::from_millis(200),
-            Duration::from_millis(200),
-        )
-        .await;
-        assert!(!send_failed);
-        assert!(matches!(
-            result,
-            Err(SshError::SpacedCommandExit { exit_code: 2 })
-        ));
-    }
-
-    #[tokio::test]
-    async fn drive_stdin_and_receive_rejects_close_stdin_not_found_when_exit_times_out() {
-        let send = async {
-            Ok(StdinSendOutcome::CloseStdinNotFound(
-                tonic::Status::not_found("process already exited"),
-            ))
-        };
-        let receive = std::future::pending::<Result<(), SshError>>();
-
-        let (result, send_failed) = drive_stdin_and_receive(
-            send,
-            receive,
-            Duration::from_millis(20),
-            Duration::from_millis(200),
-        )
-        .await;
-        assert!(!send_failed);
-        let err = result.unwrap_err();
-        assert!(
-            err.to_string().contains("timed out"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn drive_stdin_and_receive_keeps_chunk_send_failure_fatal() {
-        let send = async { Err(SshError::SpacedRpc("copy send_input failed: broken".into())) };
-        let receive = std::future::pending::<Result<(), SshError>>();
-
-        let (result, send_failed) = drive_stdin_and_receive(
-            send,
-            receive,
-            Duration::from_millis(200),
-            Duration::from_millis(200),
-        )
-        .await;
-        assert!(send_failed);
-        let err = result.unwrap_err();
-        assert!(
-            err.to_string().contains("copy send_input failed"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn drive_stdin_and_receive_propagates_send_error_when_guest_exits_zero_early() {
-        let send = async {
-            tokio::task::yield_now().await;
-            Err(SshError::SpacedRpc("send_input failed: broken pipe".into()))
-        };
-        let receive = async { Ok::<_, SshError>(b"done".to_vec()) };
-
-        let (result, send_failed) = drive_stdin_and_receive(
-            send,
-            receive,
-            Duration::from_millis(200),
-            Duration::from_millis(200),
-        )
-        .await;
-        assert!(send_failed);
-        let err = result.unwrap_err();
-        assert!(
-            err.to_string().contains("send_input failed"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn drive_stdin_and_receive_accepts_early_zero_exit_when_pending_close_stdin_returns_not_found()
-     {
-        let send = async {
-            tokio::task::yield_now().await;
-            Ok(StdinSendOutcome::CloseStdinNotFound(
-                tonic::Status::not_found("process already exited"),
-            ))
-        };
-        let receive = async { Ok::<_, SshError>(()) };
-
-        let (result, send_failed) = drive_stdin_and_receive(
-            send,
-            receive,
-            Duration::from_millis(200),
-            Duration::from_millis(200),
-        )
-        .await;
-        assert!(!send_failed);
-        result.expect("pending close_stdin NotFound after exit 0 should succeed");
-    }
-
-    #[tokio::test]
-    async fn drive_stdin_and_receive_fails_when_send_stalls_after_zero_exit() {
-        let send = std::future::pending::<Result<StdinSendOutcome, SshError>>();
-        let receive = async { Ok::<_, SshError>(()) };
-
-        let (result, send_failed) = drive_stdin_and_receive(
-            send,
-            receive,
-            Duration::from_millis(200),
-            Duration::from_millis(20),
-        )
-        .await;
-        assert!(send_failed);
-        let err = result.unwrap_err();
-        assert!(
-            err.to_string().contains("did not finish"),
-            "unexpected error: {err}"
-        );
+async fn run_with_deadline<T, F, E>(
+    deadline: tokio::time::Instant,
+    operation: F,
+    on_timeout: E,
+) -> Result<T, SshError>
+where
+    F: std::future::Future<Output = Result<T, SshError>>,
+    E: FnOnce() -> SshError,
+{
+    match tokio::time::timeout_at(deadline, operation).await {
+        Ok(result) => result,
+        Err(_) => Err(on_timeout()),
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -2846,6 +2846,21 @@ fn split_pem_certificates(pem: &str) -> Result<Vec<String>, BuildError> {
     Ok(certs)
 }
 
+fn read_mitm_ca_bundle(mount_path: &str) -> Result<String, BuildError> {
+    match fs::read_to_string(mount_path) {
+        Ok(contents) => Ok(contents),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(BuildError::message(format!(
+                "{BUILDER_INJECT_MITM_CA_ENV}=1 requires MITM root CA bundle at '{mount_path}', but the file does not exist"
+            )))
+        }
+        Err(source) => Err(BuildError::Io {
+            operation: "read MITM root CA bundle",
+            source,
+        }),
+    }
+}
+
 async fn configure_guest_mitm_ca(session: &GuestSession) -> Result<(), BuildError> {
     if !should_inject_mitm_ca_with(|name| std::env::var(name).ok())? {
         return Ok(());
@@ -2857,16 +2872,7 @@ async fn configure_guest_mitm_ca(session: &GuestSession) -> Result<(), BuildErro
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_MITM_ROOT_CA_MOUNT.to_string());
 
-    let pem = match fs::read_to_string(&mount_path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(source) => {
-            return Err(BuildError::Io {
-                operation: "read MITM root CA bundle",
-                source,
-            });
-        }
-    };
+    let pem = read_mitm_ca_bundle(&mount_path)?;
 
     let certs = split_pem_certificates(&pem)?;
     session
