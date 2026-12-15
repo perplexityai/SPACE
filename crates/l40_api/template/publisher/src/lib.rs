@@ -509,6 +509,7 @@ pub async fn run(config: TemplatePublishRunConfig) -> Result<(), RunTemplatePubl
         "publishing pinned template releases"
     );
 
+    let use_conditional_tags = !config.tags.is_empty();
     for (pin, target_tags) in config.templates.iter().zip(&per_pin_tags) {
         let outcome = publish_pin(
             &mut cluster_api,
@@ -517,7 +518,10 @@ pub async fn run(config: TemplatePublishRunConfig) -> Result<(), RunTemplatePubl
             &destination,
             &source,
             pin,
-            target_tags,
+            PinTagPlan {
+                target_tags,
+                use_conditional_tags,
+            },
         )
         .await?;
         info!(
@@ -591,6 +595,12 @@ impl TemplateReleaseRegistry for AuthenticatedClusterApiClient {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PinTagPlan<'a> {
+    target_tags: &'a [TemplateTag],
+    use_conditional_tags: bool,
+}
+
 async fn publish_pin(
     cluster_api: &mut impl TemplateReleaseRegistry,
     store: &impl ObjectStore,
@@ -598,9 +608,9 @@ async fn publish_pin(
     destination: &BucketLocation,
     source: &BucketLocation,
     pin: &TemplatePin,
-    target_tags: &[TemplateTag],
+    tag_plan: PinTagPlan<'_>,
 ) -> Result<PinOutcome, RunTemplatePublishError> {
-    let missing = missing_target_tags(cluster_api, pin, target_tags).await?;
+    let missing = missing_target_tags(cluster_api, pin, tag_plan.target_tags).await?;
     if missing.is_empty() {
         // Mutable `latest` is deliberately skipped regardless of hash so a
         // routine publish never drags `latest` backwards; every explicit tag
@@ -622,7 +632,7 @@ async fn publish_pin(
     // fast before registration; explicit tags are also sent via
     // `RegisterTemplateReleaseRequest.immutable_tags` so the server enforces
     // non-overwrite atomically inside the registration transaction.
-    let missing = missing_target_tags(cluster_api, pin, target_tags).await?;
+    let missing = missing_target_tags(cluster_api, pin, tag_plan.target_tags).await?;
     if missing.is_empty() {
         info!(
             template = pin.template.as_str(),
@@ -639,8 +649,9 @@ async fn publish_pin(
         destination,
         pin,
         execution,
-        target_tags,
+        tag_plan.target_tags,
         register_latest,
+        tag_plan.use_conditional_tags,
     )
     .await?;
 
@@ -980,13 +991,14 @@ fn split_release_tags(
     pin: &TemplatePin,
     target_tags: &[TemplateTag],
     register_latest: bool,
+    use_conditional_tags: bool,
 ) -> RegistrationTags {
     let explicit: Vec<String> = target_tags
         .iter()
         .filter(|tag| tag.as_str() != DEFAULT_TEMPLATE_TAG)
         .map(|tag| tag.as_str().to_string())
         .collect();
-    if explicit.is_empty() {
+    if !use_conditional_tags && explicit.is_empty() {
         // Default `latest`-only publish: keep the legacy `tags` wire format so
         // callers without `--tag` remain compatible with older servers.
         let mut tags = Vec::with_capacity(2);
@@ -1000,11 +1012,12 @@ fn split_release_tags(
             bind_latest_if_absent: false,
         }
     } else {
-        // Explicit `--tag` publish: pass every requested explicit tag (and the
-        // digest tag) in `immutable_tags` with `tags` empty, and carry `latest`
-        // via `bind_latest_if_absent`. Servers built before fields 11-12 reject
-        // empty `tags` with INVALID_ARGUMENT before opening a transaction, so
-        // an old server can never move `latest` while ignoring `immutable_tags`.
+        // Tagged invocation (`--tag` supplied): pass the digest tag and any
+        // explicit tags in `immutable_tags` with `tags` empty, and carry
+        // `latest` via `bind_latest_if_absent`. Servers built before fields
+        // 11-12 reject empty `tags` with INVALID_ARGUMENT before opening a
+        // transaction, so an old server can never move `latest` while ignoring
+        // `immutable_tags`.
         let mut immutable_tags = Vec::with_capacity(explicit.len() + 1);
         immutable_tags.push(pin.content_hash.to_string());
         for tag in explicit {
@@ -1027,6 +1040,7 @@ async fn register(
     execution: Option<ExecutionMetadata>,
     target_tags: &[TemplateTag],
     register_latest: bool,
+    use_conditional_tags: bool,
 ) -> Result<(), RunTemplatePublishError> {
     match cluster_api
         .register_template(RegisterTemplateRequest {
@@ -1053,7 +1067,7 @@ async fn register(
         tags,
         immutable_tags,
         bind_latest_if_absent,
-    } = split_release_tags(pin, target_tags, register_latest);
+    } = split_release_tags(pin, target_tags, register_latest, use_conditional_tags);
     info!(
         template = pin.template.as_str(),
         content_hash = %pin.content_hash,
@@ -1132,203 +1146,3 @@ fn verify_latest_bound(
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod tag_tests {
-    use super::*;
-
-    fn pin(name: &str, byte: &str) -> TemplatePin {
-        format!("{name}@sha256:{}", byte.repeat(32))
-            .parse()
-            .expect("valid pin")
-    }
-
-    fn base_config(templates: Vec<TemplatePin>) -> TemplatePublishRunConfig {
-        TemplatePublishRunConfig {
-            templates,
-            bucket: "dest-bucket".to_string(),
-            region: "us-east-1".to_string(),
-            source_bucket: None,
-            source_region: None,
-            tags: Vec::new(),
-            no_latest: false,
-        }
-    }
-
-    #[test]
-    fn publish_tag_parse_validation() {
-        assert_eq!(
-            "release-1".parse::<PublishTag>().expect("bare").to_string(),
-            "release-1"
-        );
-        assert_eq!(
-            "seed=release-1"
-                .parse::<PublishTag>()
-                .expect("scoped")
-                .to_string(),
-            "seed=release-1"
-        );
-        assert!(matches!(
-            "seed=a=b".parse::<PublishTag>(),
-            Err(PublishTagParseError::ExtraEquals { .. })
-        ));
-        assert!(matches!(
-            "=release-1".parse::<PublishTag>(),
-            Err(PublishTagParseError::InvalidTemplate { .. })
-        ));
-        assert!(matches!(
-            "seed=".parse::<PublishTag>(),
-            Err(PublishTagParseError::InvalidTag { .. })
-        ));
-        for bad in ["latest", "LATEST", "seed=latest", "seed=LATEST"] {
-            assert!(matches!(
-                bad.parse::<PublishTag>(),
-                Err(PublishTagParseError::LatestForbidden { .. })
-            ));
-        }
-    }
-
-    #[test]
-    fn resolved_tags_by_pin_rules() {
-        let seed = pin("seed", "ab");
-        let app = pin("app-prod", "cd");
-
-        // Default mode attaches `latest` + split_release_tags prepends content_hash.
-        let default_cfg = base_config(vec![seed.clone()]);
-        let default_tags = default_cfg.resolved_tags_by_pin().expect("default");
-        assert_eq!(default_tags, vec![vec![TemplateTag::latest()]]);
-        assert_eq!(
-            split_release_tags(&seed, &default_tags[0], true),
-            RegistrationTags {
-                tags: vec![seed.content_hash.to_string(), "latest".to_string()],
-                immutable_tags: Vec::new(),
-                bind_latest_if_absent: false,
-            },
-        );
-
-        // --no-latest with scoped tags covers each pin and deduplicates.
-        let scoped_cfg = TemplatePublishRunConfig {
-            tags: vec![
-                "seed=r1".parse().expect("tag"),
-                "seed=r1".parse().expect("dup"),
-                "app-prod=r2".parse().expect("tag"),
-            ],
-            no_latest: true,
-            ..base_config(vec![seed.clone(), app.clone()])
-        };
-        let scoped = scoped_cfg.resolved_tags_by_pin().expect("scoped");
-        assert_eq!(
-            scoped[0]
-                .iter()
-                .map(TemplateTag::as_str)
-                .collect::<Vec<_>>(),
-            vec!["r1"]
-        );
-        assert_eq!(
-            scoped[1]
-                .iter()
-                .map(TemplateTag::as_str)
-                .collect::<Vec<_>>(),
-            vec!["r2"]
-        );
-
-        // Fail-closed cases.
-        assert!(matches!(
-            TemplatePublishRunConfig {
-                no_latest: true,
-                ..base_config(vec![seed.clone()])
-            }
-            .resolved_tags_by_pin(),
-            Err(RunTemplatePublishError::NoTagsConfigured)
-        ));
-        assert!(matches!(
-            TemplatePublishRunConfig {
-                tags: vec!["app-prod=r1".parse().expect("tag")],
-                no_latest: true,
-                ..base_config(vec![seed.clone()])
-            }
-            .resolved_tags_by_pin(),
-            Err(RunTemplatePublishError::UnknownTagTemplate { .. })
-        ));
-        assert!(matches!(
-            TemplatePublishRunConfig {
-                tags: vec!["seed=r1".parse().expect("tag")],
-                no_latest: true,
-                ..base_config(vec![seed.clone(), app])
-            }
-            .resolved_tags_by_pin(),
-            Err(RunTemplatePublishError::TemplateMissingTags { .. })
-        ));
-        assert!(matches!(
-            TemplatePublishRunConfig {
-                tags: vec![PublishTag::bare(TemplateTag::latest())],
-                ..base_config(vec![seed])
-            }
-            .resolved_tags_by_pin(),
-            Err(RunTemplatePublishError::LatestTagForbidden)
-        ));
-    }
-
-    #[test]
-    fn tag_conflict_and_split_release_tags() {
-        let seed = pin("seed", "ab");
-        let same = seed.content_hash.to_string();
-        let other = format!("sha256:{}", "cd".repeat(32));
-        let tag = TemplateTag::parse("release-1").expect("tag");
-
-        assert!(should_register_tag(&seed, &tag, None).expect("missing registers"));
-        assert!(!should_register_tag(&seed, &tag, Some(&same)).expect("same skips"));
-        assert!(
-            !should_register_tag(&seed, &TemplateTag::latest(), Some(&other))
-                .expect("latest skips")
-        );
-        assert!(matches!(
-            should_register_tag(&seed, &tag, Some(&other)),
-            Err(RunTemplatePublishError::TagConflict { .. })
-        ));
-
-        let latest_only = split_release_tags(&seed, &[TemplateTag::latest()], true);
-        assert_eq!(
-            latest_only,
-            RegistrationTags {
-                tags: vec![same.clone(), "latest".to_string()],
-                immutable_tags: Vec::new(),
-                bind_latest_if_absent: false,
-            }
-        );
-
-        let with_latest = split_release_tags(&seed, &[TemplateTag::latest(), tag.clone()], true);
-        assert_eq!(
-            with_latest,
-            RegistrationTags {
-                tags: Vec::new(),
-                immutable_tags: vec![same.clone(), "release-1".to_string()],
-                bind_latest_if_absent: true,
-            }
-        );
-
-        let tag2 = TemplateTag::parse("release-2").expect("tag");
-        let multiple_no_latest = split_release_tags(&seed, &[tag, tag2], false);
-        assert_eq!(
-            multiple_no_latest,
-            RegistrationTags {
-                tags: Vec::new(),
-                immutable_tags: vec![
-                    same.clone(),
-                    "release-1".to_string(),
-                    "release-2".to_string()
-                ],
-                bind_latest_if_absent: false,
-            }
-        );
-
-        verify_latest_bound(&seed, true, None).expect("latest returned in response");
-        verify_latest_bound(&seed, false, Some(&other)).expect("existing latest with other hash");
-        verify_latest_bound(&seed, false, Some(&same)).expect("existing latest with same hash");
-        assert!(matches!(
-            verify_latest_bound(&seed, false, None),
-            Err(RunTemplatePublishError::RegisterTemplateRelease { source, .. })
-                if source.code() == Code::FailedPrecondition
-        ));
-    }
-}

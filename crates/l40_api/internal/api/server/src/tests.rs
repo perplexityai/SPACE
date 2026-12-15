@@ -1675,6 +1675,26 @@ async fn register_template_release_immutable_tags_reject_conflicting_digest_atom
     assert!(mixed.tags.iter().any(|t| t.tag == "m1"));
     assert!(mixed.tags.iter().any(|t| t.tag == "r3"));
 
+    // Invalid ordinary tag in `immutable_tags` is rejected with INVALID_ARGUMENT.
+    let invalid_tag_err = fixture
+        .service
+        .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            system_publication_grant_id: None,
+            tenant_publication_grant_id: None,
+            template_name: "seed".into(),
+            runtime: "fc".into(),
+            hash: digest_b.into(),
+            tags: vec![],
+            immutable_tags: vec!["bad/tag".into()],
+            bind_latest_if_absent: false,
+            storage_connection_strings: vec![],
+            org_id: None,
+            execution: None,
+        }))
+        .await
+        .expect_err("invalid immutable_tag must fail with INVALID_ARGUMENT");
+    assert_eq!(invalid_tag_err.code(), tonic::Code::InvalidArgument);
+
     // Conflicting digest targeting `r1` + `latest` fails with ALREADY_EXISTS and
     // rolls back the entire transaction so `latest` still points to digest_a.
     let err = fixture
