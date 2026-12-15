@@ -529,3 +529,103 @@ async fn keep_suspended_restore_lease_keeps_a_seal_only_while_suspended() -> Tes
     assert_eq!(lease().await?, (true, true, false));
     Ok(())
 }
+
+/// The rollout campaign tables' down refuses while a campaign is unfinished
+/// or an item holds a live lease, leaving both tables and the history row in
+/// place, drops them once only finished history with lapsed leases remains,
+/// and the up applies again after.
+#[tokio::test]
+async fn rollout_campaigns_down_refuses_unfinished_work() -> TestResult {
+    const VERSION: i64 = 20261215075533;
+    // A refused undo keeps the migrator's advisory lock on its session, so
+    // one connection keeps the later undo and run on that session.
+    let Some(fixture) = try_raw_pg_test_db_with_max_connections(1).await? else {
+        return Ok(());
+    };
+    let migrator = Migrator::with_migrations(
+        POSTGRES_MIGRATOR
+            .iter()
+            .filter(|migration| migration.version <= VERSION)
+            .cloned()
+            .collect(),
+    );
+    let previous = migrator
+        .iter()
+        .map(|migration| migration.version)
+        .filter(|version| *version < VERSION)
+        .max()
+        .expect("a migration precedes rollout_campaigns");
+    let schema = async || {
+        sqlx::query_as::<_, (bool, bool, bool)>(sql!(
+            "SELECT to_regclass('rollout_campaigns') IS NOT NULL,
+                    to_regclass('rollout_campaign_items') IS NOT NULL,
+                    EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = $1)"
+        ))
+        .bind(VERSION)
+        .fetch_one(&fixture.pool)
+        .await
+    };
+    let assert_refused = async |message: &str| -> TestResult {
+        let refusal = migrator
+            .undo(&fixture.pool, previous)
+            .await
+            .expect_err("the down must refuse");
+        assert!(
+            matches!(
+                &refusal,
+                MigrateError::ExecuteMigration(_, version) if *version == VERSION
+            ),
+            "unexpected error: {refusal:?}"
+        );
+        assert!(
+            refusal.to_string().contains(message),
+            "unexpected error: {refusal}"
+        );
+        assert_eq!(schema().await?, (true, true, true));
+        Ok(())
+    };
+    let execute = async |statement: &'static str| {
+        sqlx::query(statement)
+            .execute(&fixture.pool)
+            .await
+            .map(drop)
+    };
+
+    migrator.run(&fixture.pool).await?;
+    execute(sql!(
+        "INSERT INTO rollout_campaigns (
+             id, kind, phase, from_ref, to_ref, max_in_flight_per_node,
+             max_in_flight_per_cluster, failure_budget, reason)
+         VALUES ('00000000-0000-0000-0000-0000000000c1', 'nodes', 'rolling',
+                 'release-a', 'release-b', 1, 1, 1, 'test')"
+    ))
+    .await?;
+    execute(sql!(
+        "INSERT INTO rollout_campaign_items (
+             campaign_id, subject_kind, subject_id, phase, attempts,
+             lease_token, lease_expires_at)
+         VALUES ('00000000-0000-0000-0000-0000000000c1', 'node',
+                 '00000000-0000-0000-0000-0000000000d1', 'in_flight', 1,
+                 '00000000-0000-0000-0000-0000000000e1', now() + interval '1 hour')"
+    ))
+    .await?;
+    assert_refused("a rollout campaign is unfinished").await?;
+
+    // Aborted, the campaign is history, but its item's lease is still live.
+    execute(sql!(
+        "UPDATE rollout_campaigns SET phase = 'aborted', finished_at = now()"
+    ))
+    .await?;
+    assert_refused("holds an unexpired lease").await?;
+
+    // Once the lease lapses, nothing is left to protect.
+    execute(sql!(
+        "UPDATE rollout_campaign_items SET lease_expires_at = now() - interval '1 second'"
+    ))
+    .await?;
+    migrator.undo(&fixture.pool, previous).await?;
+    assert_eq!(schema().await?, (false, false, false));
+    migrator.run(&fixture.pool).await?;
+    assert_eq!(schema().await?, (true, true, true));
+    Ok(())
+}

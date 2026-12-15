@@ -8576,6 +8576,22 @@ dependencies = [
 [[package]]
 name = "pplx-space-rollout-campaign-store"
 version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-execution-spec",
+ "pplx-space-postgres-pool",
+ "pplx-space-rollout-queue",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "pplx-space-rollout-queue"
