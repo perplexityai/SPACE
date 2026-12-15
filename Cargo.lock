@@ -7937,6 +7937,7 @@ dependencies = [
  "pplx-space-template-runtime",
  "pplx-space-test-env",
  "pplx-space-transparent-proxy-socket",
+ "pplx-space-volume-model",
  "prost",
  "rustix",
  "semver",

@@ -28,6 +28,7 @@ pub mod selection;
 pub use pplx_space_fs_verity as verity;
 
 pub mod snapshot_files;
+pub mod volume_disk;
 
 pub mod proto {
     tonic::include_proto!("space.node.runtime.v1");
