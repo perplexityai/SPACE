@@ -721,7 +721,11 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
     };
     let post_gets = Arc::new(AtomicUsize::new(0));
     let (c_post, _) = scripted_kube_client({
-        let p = rep_post.clone();
+        let p = if order == ReplacementOrder::RecoveringCachedTerminal {
+            reflector_post.clone()
+        } else {
+            rep_post.clone()
+        };
         let gets = Arc::clone(&post_gets);
         move |req| {
             if req.method == "GET" {
