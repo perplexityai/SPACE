@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rep: [1, 2, 3]
+        rep: [1]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,53 +38,38 @@ jobs:
       - uses: ./.github/actions/setup-buildbuddy
         with:
           repo-cache: "false"
-      - name: Time bazel-diff full generation
+      - name: Break down cold bazel mod graph
         shell: bash
         run: |
-          set -euo pipefail
-          BD="$(bash .github/actions/bazel-diff-gate/install-bazel-diff.sh)"
-          SEED=.github/actions/bazel-diff-gate/seed-filepaths.txt
-          SHIM="${RUNNER_TEMP}/shim"; mkdir -p "${SHIM}"
-          REAL="$(command -v bazel)"
-          LOG="${RUNNER_TEMP}/shim.log"
-          cat > "${SHIM}/bazel" <<EOF
-          #!/usr/bin/env bash
-          s=\$(date +%s.%N)
-          "${REAL}" "\$@"
-          rc=\$?
-          e=\$(date +%s.%N)
-          printf '%s\t%.1f\trc=%s\t%s\n' "\${PROBE_ARM:-?}" "\$(echo "\$e - \$s" | bc)" "\$rc" "\$(echo "\$*" | cut -c1-300)" >> "${LOG}"
-          exit \$rc
-          EOF
-          chmod +x "${SHIM}/bazel"
-          export PATH="${SHIM}:${PATH}"
-          cat ~/.bazelrc || true
-          run_arm() {
-            export PROBE_ARM="$1"
-            local s e
-            s=$(date +%s.%N)
-            "${BD}" generate-hashes --workspacePath "${GITHUB_WORKSPACE}" --partialGraph -s "${SEED}" "${RUNNER_TEMP}/out_$1.json" > "${RUNNER_TEMP}/bd_$1.log" 2>&1 || { tail -40 "${RUNNER_TEMP}/bd_$1.log"; exit 1; }
-            e=$(date +%s.%N)
-            printf 'PROBE_TOTAL\t%s\t%.1f\n' "$1" "$(echo "$e - $s" | bc)"
-          }
-          sizes() {
-            echo "PROBE_SIZES $1"
-            OB="$(bazel info output_base 2>/dev/null)"
-            echo "output_base=${OB}"
-            du -sm "${OB}" "${OB}/external" ~/.cache/bazel ~/.cache/bazel/_bazel_runner/cache ~/.cache/bazel/_bazel_runner/install "${RUNNER_TEMP}/bazel-bcr-cache" 2>/dev/null || true
-            du -sm "${OB}"/external/* 2>/dev/null | sort -rn | head -25 || true
-          }
-          run_arm cold
-          sizes cold
-          bazel shutdown
-          run_arm warmdisk
+          set -uo pipefail
+          s=$(date +%s.%N)
+          bazel mod graph --output=json --curses=no --show_progress_rate_limit=0.2 --profile="${RUNNER_TEMP}/modgraph.profile.gz" > "${RUNNER_TEMP}/graph.json" 2> "${RUNNER_TEMP}/graph.err"
+          echo "PROBE_RC $?"
+          e=$(date +%s.%N)
+          printf 'PROBE_MODGRAPH\t%.1f\n' "$(echo "$e - $s" | bc)"
+          echo PROBE_FETCHED
+          grep -oE 'Fetching (repository|module extension) [^;]*' "${RUNNER_TEMP}/graph.err" | sort | uniq -c | sort -rn | head -150
+          echo PROBE_URLS
+          grep -oE 'https?://[^ ;]+' "${RUNNER_TEMP}/graph.err" | sort -u | head -150
+          echo PROBE_ERRTAIL
+          grep -E 'ERROR|WARNING' "${RUNNER_TEMP}/graph.err" | cut -c1-300 | head -30
+          echo PROBE_DU
+          du -m --max-depth=5 ~/.cache/bazel 2>/dev/null | sort -rn | head -40
           OB="$(bazel info output_base 2>/dev/null)"
-          bazel shutdown
-          chmod -R u+w "${OB}" 2>/dev/null || true
-          rm -rf "${OB}"
-          run_arm downloads_only
-          sizes downloads_only
-          echo PROBE_SHIMLOG
-          cat "${LOG}"
-          cmp "${RUNNER_TEMP}/out_cold.json" "${RUNNER_TEMP}/out_warmdisk.json" && echo "PROBE_SAME cold==warmdisk"
-          cmp "${RUNNER_TEMP}/out_cold.json" "${RUNNER_TEMP}/out_downloads_only.json" && echo "PROBE_SAME cold==downloads_only"
+          du -sm "${OB}" "${RUNNER_TEMP}/bazel-bcr-cache" 2>/dev/null
+          echo PROBE_BIGFILES
+          find ~/.cache/bazel -type f -size +20M -printf '%s\t%p\n' 2>/dev/null | sort -rn | head -40
+          echo PROBE_PROFILE
+          python3 - "${RUNNER_TEMP}/modgraph.profile.gz" <<'PY'
+          import gzip, json, sys, collections
+          try:
+              d = json.load(gzip.open(sys.argv[1]))
+          except Exception as exc:
+              print("no profile", exc); sys.exit(0)
+          ev = [e for e in d.get("traceEvents", []) if e.get("ph") == "X"]
+          agg = collections.Counter()
+          for e in ev:
+              agg[(e.get("cat"), e.get("name", "")[:110])] += e.get("dur", 0)
+          for (cat, name), dur in agg.most_common(60):
+              print("%8.1fs  %-28s %s" % (dur / 1e6, cat, name))
+          PY
