@@ -1,19 +1,14 @@
+use std::time::Duration;
+
+use pplx_space_rate_limit::{Quota, Taken, TokenBucket};
 use pplx_space_redis_limiter::token_bucket::{ConsumeOutcome, RedisTokenBucket};
 
-use crate::{AdmissionStoreError, TokenOutcome};
-
-/// The Redis key of the request-rate bucket for `limit` within `scope`,
-/// such as `space:rate_limit:cluster:POST /v1/sandboxes`. Every replica that
-/// names the same scope and limit shares the bucket; the `rate_limit`
-/// segment keeps them apart from the activation bucket, so the two never
-/// charge each other.
-pub fn request_rate_key(scope: &str, limit: &str) -> String {
-    format!("space:rate_limit:{scope}:{limit}")
-}
+use crate::AdmissionStoreError;
 
 /// Request-rate token buckets, shared by every replica of a service that
 /// points at the same Redis. Unlike [`crate::ActivationBucket`] a bucket is
-/// charged once per request, whatever the request turns out to do.
+/// charged once per request, whatever the request turns out to do. The keys
+/// are the caller's.
 #[derive(Clone)]
 pub struct RequestRateBucket {
     bucket: RedisTokenBucket,
@@ -38,38 +33,67 @@ impl RequestRateBucket {
     }
 
     /// The same bucket with each take bounded by `timeout`.
-    pub fn with_timeout(self, timeout: std::time::Duration) -> Self {
+    pub fn with_timeout(self, timeout: Duration) -> Self {
         Self {
             bucket: self.bucket.with_timeout(timeout),
         }
     }
+}
 
-    /// Atomically refill the bucket at `key` at `refill_rps` up to `burst`,
-    /// then take one token if it holds one. `refill_rps` and `burst` must be
-    /// positive.
-    pub async fn take(
-        &self,
-        key: &str,
-        refill_rps: f64,
-        burst: f64,
-    ) -> Result<TokenOutcome, AdmissionStoreError> {
+impl TokenBucket for RequestRateBucket {
+    type Error = AdmissionStoreError;
+
+    async fn take(&self, key: &str, quota: Quota, cost: f64) -> Result<Taken, AdmissionStoreError> {
+        // Checked before Redis: the script divides by `rate` after it writes.
+        if !(quota.rate.is_finite() && quota.rate > 0.0) {
+            return Err(invalid("rate must be positive and finite"));
+        }
+        if !(quota.burst.is_finite() && quota.burst > 0.0) {
+            return Err(invalid("burst must be positive and finite"));
+        }
+        if !(cost.is_finite() && cost >= 0.0) {
+            return Err(invalid("cost must be non-negative and finite"));
+        }
+        // The balance never exceeds `burst`, so no wait would admit this.
+        if cost > quota.burst {
+            return Ok(Taken::Refused {
+                wait: Duration::MAX,
+            });
+        }
         let outcome = self
             .bucket
-            .consume(key, refill_rps, burst, 1.0)
+            .consume(&redis_key(key), quota.rate, quota.burst, cost)
             .await
             .map_err(AdmissionStoreError::from_inner)?;
         Ok(match outcome {
-            ConsumeOutcome::Admitted { remaining } => TokenOutcome::Admitted { remaining },
-            ConsumeOutcome::RateLimited { remaining } => TokenOutcome::RateLimited { remaining },
+            ConsumeOutcome::Admitted { .. } => Taken::Admitted,
+            ConsumeOutcome::RateLimited { remaining } => Taken::Refused {
+                wait: Duration::try_from_secs_f64(((cost - remaining) / quota.rate).max(0.0))
+                    .unwrap_or(Duration::MAX),
+            },
         })
     }
-
-    /// Delete the bucket at `key` so a test starts from a full one.
-    #[cfg(feature = "test-support")]
-    pub async fn clear(&self, key: &str) -> Result<(), AdmissionStoreError> {
-        self.bucket
-            .clear(key)
-            .await
-            .map_err(AdmissionStoreError::from_inner)
-    }
 }
+
+fn invalid(reason: &'static str) -> AdmissionStoreError {
+    AdmissionStoreError(crate::error::Inner::InvalidTake(reason))
+}
+
+/// Redis Cluster hashes only a key's first `{...}`, so braces in a key, such
+/// as a route template's, are percent-encoded to keep keys from all landing
+/// on one slot. `%` is encoded too, so distinct keys stay distinct.
+pub(crate) fn redis_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for c in key.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '{' => out.push_str("%7B"),
+            '}' => out.push_str("%7D"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

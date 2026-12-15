@@ -1997,7 +1997,7 @@ async fn native_route_resolution_error_response_shape_is_stable() {
             false,
         ),
         (
-            RouteResolutionError::SessionNotReady,
+            RouteResolutionError::SessionNotReady(Default::default()),
             StatusCode::SERVICE_UNAVAILABLE,
             "not_ready",
             "session route is not ready",

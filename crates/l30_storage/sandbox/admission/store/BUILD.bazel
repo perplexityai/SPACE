@@ -16,6 +16,7 @@ space_rust_library(
         "src/request_rate.rs",
     ],
     aliases = {
+        "//crates/l10_foundation/rate/limit:lib": "pplx_space_rate_limit",
         "//crates/l10_foundation/redis/limiter:lib": "pplx_space_redis_limiter",
         "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
         "//crates/l20_domain/sandbox/admission/model:lib": "pplx_space_sandbox_admission_model",
@@ -31,6 +32,7 @@ space_rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/rate/limit:lib",
         "//crates/l10_foundation/redis/limiter:lib",
         "//crates/l20_domain/accounts:lib",
         "//crates/l20_domain/sandbox/admission/model:lib",
@@ -54,8 +56,10 @@ space_rust_test(
         "src/live_pending.rs",
         "src/live_pending/tests.rs",
         "src/request_rate.rs",
+        "src/request_rate/tests.rs",
     ],
     aliases = {
+        "//crates/l10_foundation/rate/limit:lib": "pplx_space_rate_limit",
         "//crates/l10_foundation/redis/limiter:lib": "pplx_space_redis_limiter",
         "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
         "//crates/l20_domain/sandbox/admission/model:lib": "pplx_space_sandbox_admission_model",
@@ -77,6 +81,7 @@ space_rust_test(
     ],
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/rate/limit:lib",
         "//crates/l10_foundation/redis/limiter:lib",
         "//crates/l20_domain/accounts:lib",
         "//crates/l20_domain/sandbox/admission/model:lib",

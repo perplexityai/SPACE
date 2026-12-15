@@ -905,7 +905,12 @@ local_resource(
 # registration), template-manager resolves releases, and the seed publish
 # registers the seed release against it. It does not wait for the console
 # login: nothing it runs, and none of its callers (the seed publish Job
-# presents a projected ServiceAccount token), signs in as root@local.
+# presents a projected ServiceAccount token), signs in as root@local. Nor does
+# it wait for space-api: it reads no state the API writes (the API's database
+# pools are lazy and it writes nothing at startup); it needs the migrated
+# schema and the roles the space-db-migrate Job converges, the internal RPC
+# TLS Secrets, and the infra node label. Waiting for space-api's readiness
+# serialized one more pod start ahead of the seed publish on every bring-up.
 deploy_yaml(helm(
     "infra/space/kind/charts/space-internal-api-local",
     name = "space",
@@ -915,7 +920,7 @@ deploy_yaml(helm(
 k8s_resource(
     "space-internal-api",
     labels = ["control-plane"],
-    resource_deps = ["space-api", "label-kind-infra"],
+    resource_deps = ["space-db-migrate", "label-kind-infra", "internal-rpc-tls"],
 )
 
 # Control-plane credential-manager authority: owns the credential tables and

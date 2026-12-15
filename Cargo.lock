@@ -8524,6 +8524,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-rate-limit"
+version = "0.8.2"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "pplx-space-reconcile-metrics"
 version = "0.8.2"
 dependencies = [
@@ -8780,6 +8787,7 @@ dependencies = [
  "futures-util",
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
+ "pplx-space-rate-limit",
  "pplx-space-redis-limiter",
  "pplx-space-sandbox-admission-model",
  "pplx-space-sandbox-model",

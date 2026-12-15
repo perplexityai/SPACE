@@ -4,7 +4,9 @@
 //! The API opens the same data-plane events stream a client would, with the
 //! session token it just minted, and relays the bytes unchanged. Any failure to
 //! open it degrades to the ordinary JSON handle: the client then attaches
-//! itself, exactly as in the two-request flow.
+//! itself, exactly as in the two-request flow. A command whose route is not
+//! ready within a moment, as on a sandbox being woken, is one: its handle
+//! comes back at once instead of after a wait the client's attach repeats.
 
 use std::time::Duration;
 
@@ -35,6 +37,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 // The data plane answers once the process has started. Past this, the client
 // is better served by the handle and its own attach than by a stalled request.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+const PREFER: header::HeaderName = header::HeaderName::from_static("prefer");
+/// How long the data plane may wait for the command's route before
+/// answering that it is not ready, asked for with `Prefer: wait` (RFC 7240).
+/// A sandbox with a route resolves well inside it. One without, being woken,
+/// placed or restored, or stuck, is better served by the handle now and the
+/// client's own attach, which waits for the route and says why it is not
+/// ready, than by this request waiting first: the two waits would add up.
+const ROUTE_WAIT_SECS: u64 = 2;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{DATA_PLANE_INTERNAL_URL_ENV} must be an http:// origin without path or query, got {0:?}")]
@@ -124,6 +134,7 @@ impl CommandStreamProxy {
         ))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::ACCEPT, "text/event-stream")
+        .header(PREFER, format!("wait={ROUTE_WAIT_SECS}"))
         .body(Empty::new())?;
         let upstream = tokio::time::timeout(OPEN_TIMEOUT, self.client.request(request))
             .await
