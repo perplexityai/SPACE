@@ -50,7 +50,9 @@ jobs:
 
       - uses: ./.github/actions/setup-buildbuddy
         with:
-          repo-cache: "false"
+          repo-cache: "true"
+          save-repo-cache: "true"
+          repo-cache-prefix: "bazel-repo-contents-kind-v1"
 
       - name: Warm BuildBuddy cache for Kind smoke targets
         shell: bash
@@ -106,7 +108,6 @@ jobs:
       - &kind-checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - &kind-login-ghcr
@@ -203,7 +204,8 @@ jobs:
       - &kind-setup-buildbuddy
         uses: ./.github/actions/setup-buildbuddy
         with:
-          repo-cache: "false"
+          repo-cache: "true"
+          repo-cache-prefix: "bazel-repo-contents-kind-v1"
 
       - name: Run Bazel-native Kind smoke shard (${{ format('{0}/14', matrix.shard) }})
         env:
