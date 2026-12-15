@@ -204,6 +204,7 @@ impl UpgradeState {
             || !self.fenced_pool_shapes.is_empty()
             || !self.created_warm_pool_ids.is_empty()
             || !self.rollback_inferred_pool_ids.is_empty()
+            || !self.rollback_conflicted_pool_ids.is_empty()
     }
 
     pub(in crate::runtime::upgrade) fn collect_state_warnings(&self, warnings: &mut Vec<String>) {
@@ -225,7 +226,9 @@ impl UpgradeState {
             lines.push(format!("Campaigns recorded: {}", self.campaign_ids.len()));
         }
         let saved_pools = self.saved_warm_pools.len() + self.saved_autoscaler_warm_pools.len();
-        let cand_pools = self.created_warm_pool_ids.len() + self.rollback_inferred_pool_ids.len();
+        let cand_pools = self.created_warm_pool_ids.len()
+            + self.rollback_inferred_pool_ids.len()
+            + self.rollback_conflicted_pool_ids.len();
         if saved_pools > 0 || cand_pools > 0 || !self.fenced_pool_shapes.is_empty() {
             lines.push(format!(
                 "Warm pools: {saved_pools} saved baseline, {cand_pools} candidate, {} fenced shape(s)",
@@ -272,6 +275,7 @@ impl UpgradeState {
         self.created_warm_pool_ids
             .iter()
             .chain(&self.rollback_inferred_pool_ids)
+            .chain(&self.rollback_conflicted_pool_ids)
             .copied()
             .collect()
     }
@@ -499,7 +503,7 @@ pub(in crate::runtime::upgrade) struct WireCampaign {
     pub(super) created_at: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct CampaignRollbackEntry {
     #[serde(flatten)]
     pub(super) campaign: WireCampaign,
@@ -508,7 +512,7 @@ pub(super) struct CampaignRollbackEntry {
     pub(super) draining_items: Option<u64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct PolicyStepReport {
     pub(super) kind: &'static str,
     pub(super) environment_ref: EnvironmentReference,
@@ -517,7 +521,7 @@ pub(super) struct PolicyStepReport {
     pub(super) resulting_generation: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct PolicyRollbackReport {
     pub(super) baseline_generation: u64,
     pub(super) initial_live_generation: u64,
@@ -536,7 +540,7 @@ pub(super) struct TagRollbackEntry {
     pub(super) outcome: RollbackOutcome,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct DisabledWarmPoolEntry {
     pub(super) id: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -544,7 +548,7 @@ pub(super) struct DisabledWarmPoolEntry {
     pub(super) outcome: RollbackOutcome,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct WarmPoolRollbackEntry {
     #[serde(flatten)]
     pub(super) saved: SavedWarmPoolConfig,
@@ -555,7 +559,7 @@ pub(super) struct WarmPoolRollbackEntry {
     pub(super) upsert: Option<Value>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct WarmPoolPolicyRollbackEntry {
     #[serde(flatten)]
     pub(super) saved: SavedWarmPoolPolicy,
@@ -566,7 +570,7 @@ pub(super) struct WarmPoolPolicyRollbackEntry {
     pub(super) defer_until_fenced: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct RollbackReport {
     pub(super) dry_run: bool,
     pub(super) complete: bool,
