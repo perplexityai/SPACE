@@ -723,5 +723,32 @@ async fn evacuate_multiwave_barriers_recheck_and_post_wave_policy() {
                 "init={init_gen} recheck={recheck_gen} lag_rep={lag_rep}"
             );
         }
+
+        // Explicit `--engine v2` rejects an already-drained v1 worker in dry-run and live runs.
+        {
+            let mut g = mock.lock().await;
+            (g.set_a_applied_gen_on_nodes_call, g.nodes[0].applied_generation, g.nodes[0].drain_phase, g.nodes[0].drain_engine, g.nodes[0].cordoned) =
+                (None, 6, Some("drained"), None, Some(true));
+        }
+        let (eng_term, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --engine v2 --environment {E0} --dry-run --json")).await;
+        assert_eq!(eng_term["nodes"][0]["outcome"], "ineligible", "eng_term={eng_term}");
+
+        // Wave barrier stops before wave 2 when wave 1's repaired cordon stays unobserved (`cordoned=false`).
+        {
+            let mut g = mock.lock().await;
+            (g.lag_cordon_reflector, g.nodes_calls) = (true, 0);
+            (g.nodes[0].drain_phase, g.nodes[0].drain_engine, g.nodes[0].cordoned) = (Some("drained"), Some("v2"), Some(false));
+            (g.nodes[1].drain_phase, g.nodes[1].drain_engine, g.nodes[1].cordoned) = (None, None, Some(false));
+            g.drain_calls.clear();
+            g.cordon_calls.clear();
+        }
+        let (barrier_rep, _) = run_gate_raw(&c, &format!("evacuate --node {WORKER_A} --node {WORKER_D} --max-parallel 1 --environment {E0} --json")).await;
+        assert!(
+            barrier_rep["waves"] == 1
+                && barrier_rep["evacuated"] == false
+                && mock.lock().await.drain_calls.is_empty()
+                && barrier_rep["nodes"][0]["outcome"] == "failed",
+            "barrier_rep={barrier_rep}"
+        );
     }).await;
 }

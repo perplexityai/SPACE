@@ -211,39 +211,38 @@ impl DrainExpectation {
                     .to_string(),
             ));
         }
-        if phase == NodeDrainPhase::Draining {
-            let actual_engine = require_active_engine(
-                resp.drain_engine.as_deref(),
-                resp.drain_phase.as_deref(),
-                resp.drain_mode.map(|m| m.as_str()),
-                "`:cordon`",
-            )
-            .map_err(|msg| (Some(phase.as_str().to_string()), msg))?;
-            if let Some(expected) = self.engine
-                && actual_engine != expected
-            {
-                return Err((
-                    Some(phase.as_str().to_string()),
-                    format!(
-                        "`:cordon` returned drain engine `{}` instead of `{}` (concurrent drain replaced it)",
-                        drain_engine_label(Some(actual_engine)),
-                        drain_engine_label(Some(expected)),
-                    ),
-                ));
-            }
-            if actual_engine == NodeDrainEngine::V1
-                && let Some(required_mode) = self.required_v1_mode
-                && resp.drain_mode != Some(required_mode)
-            {
-                return Err((
-                    Some(phase.as_str().to_string()),
-                    format!(
-                        "`:cordon` returned v1 drain mode {:?} instead of `{}` (concurrent gentle drain replaced forced drain)",
-                        resp.drain_mode.map(|m| m.as_str()),
-                        required_mode.as_str(),
-                    ),
-                ));
-            }
+        let actual_engine = require_active_engine(
+            resp.drain_engine.as_deref(),
+            resp.drain_phase.as_deref(),
+            resp.drain_mode.map(|m| m.as_str()),
+            "`:cordon`",
+        )
+        .map_err(|msg| (Some(phase.as_str().to_string()), msg))?;
+        if let Some(expected) = self.engine
+            && actual_engine != expected
+        {
+            return Err((
+                Some(phase.as_str().to_string()),
+                format!(
+                    "`:cordon` returned drain engine `{}` instead of `{}` (concurrent drain replaced it)",
+                    drain_engine_label(Some(actual_engine)),
+                    drain_engine_label(Some(expected)),
+                ),
+            ));
+        }
+        if phase == NodeDrainPhase::Draining
+            && actual_engine == NodeDrainEngine::V1
+            && let Some(required_mode) = self.required_v1_mode
+            && resp.drain_mode != Some(required_mode)
+        {
+            return Err((
+                Some(phase.as_str().to_string()),
+                format!(
+                    "`:cordon` returned v1 drain mode {:?} instead of `{}` (concurrent gentle drain replaced forced drain)",
+                    resp.drain_mode.map(|m| m.as_str()),
+                    required_mode.as_str(),
+                ),
+            ));
         }
         Ok(())
     }
@@ -361,6 +360,18 @@ fn complete_or_repair_cordon(
     no_replace_after_terminate: bool,
     outcome: EvacuateNodeOutcome,
 ) -> PlannedDrainStep {
+    if let Some(requested) = forced_engine
+        && let Some(actual) = entry_drain_engine(entry)
+        && actual != requested
+    {
+        return PlannedDrainStep::Ineligible {
+            detail: format!(
+                "existing drain uses engine `{}`, conflicting with `--engine {}`",
+                drain_engine_label(Some(actual)),
+                drain_engine_label(Some(requested)),
+            ),
+        };
+    }
     if no_replace_after_terminate && !entry.terminate_decrement_capacity {
         return PlannedDrainStep::Ineligible {
             detail: "existing drain has `replace_after_terminate=true`, conflicting with `--no-replace-after-terminate` (`undrain-node` to restart with replacement disabled)".to_string(),

@@ -167,6 +167,13 @@ impl EvacuateNodeReport {
 }
 
 #[derive(Clone, Copy)]
+struct NodeTimingsSample<'a> {
+    snapshot: &'a NodeInventorySnapshot,
+    response_now: jiff::Timestamp,
+    timings_instant: tokio::time::Instant,
+}
+
+#[derive(Clone, Copy)]
 struct EvacuateContainmentSpec<'a> {
     environments: &'a [EnvironmentReference],
     target: Option<EnvironmentReference>,
@@ -496,6 +503,7 @@ impl AdminClient {
                     .await?;
                     let mut ctx =
                         ReconcileCtx::simple(wait_expectation, true, &mut repaired_cordons);
+                    ctx.allow_unconfirmed_repair_lag = true;
                     ctx.containment = Some((containment, &mut policy, &mut warnings));
                     ctx.require_cordon_for_draining_prefix = prior_wave_report_count;
                     let (_, repaired_any) = self
@@ -506,8 +514,9 @@ impl AdminClient {
                             .fetch_upgrade_node_timings()
                             .await
                             .map_err(|e| format!("post-repair node refresh failed ({e})"))?;
-                        let vctx =
+                        let mut vctx =
                             ReconcileCtx::simple(wait_expectation, false, &mut repaired_cordons);
+                        vctx.allow_unconfirmed_repair_lag = true;
                         self.reconcile_reports_with_snapshot(&mut node_reports, &verify_snap, vctx)
                             .await;
                         self.refresh_live_containment_policy(
@@ -534,9 +543,11 @@ impl AdminClient {
                     self.verify_lagging_selection_unchanged(
                         containment,
                         &policy,
-                        &snap,
-                        resp_now,
-                        snap_inst,
+                        NodeTimingsSample {
+                            snapshot: &snap,
+                            response_now: resp_now,
+                            timings_instant: snap_inst,
+                        },
                         &node_reports,
                         "post-scan",
                     )
@@ -902,14 +913,11 @@ impl AdminClient {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn verify_lagging_selection_unchanged(
         &self,
         spec: EvacuateContainmentSpec<'_>,
         policy: &UpgradePolicy,
-        node_snapshot: &NodeInventorySnapshot,
-        response_now: jiff::Timestamp,
-        timings_instant: tokio::time::Instant,
+        timings: NodeTimingsSample<'_>,
         dispatched: &[EvacuateNodeReport],
         phase: &'static str,
     ) -> Result<(), String> {
@@ -920,7 +928,7 @@ impl AdminClient {
             .fetch_upgrade_node_pages()
             .await
             .map_err(|e| format!("{phase} lagging-node recheck failed ({e})"))?;
-        let eval_now = advance_eval_now(response_now, timings_instant.elapsed());
+        let eval_now = advance_eval_now(timings.response_now, timings.timings_instant.elapsed());
         let block_nodes = evaluate_block_nodes(
             spec.environments,
             &[],
@@ -928,7 +936,7 @@ impl AdminClient {
             false,
             policy,
             &node_pages,
-            node_snapshot,
+            timings.snapshot,
             eval_now,
         );
         let mut scan_failures = Vec::new();
@@ -976,9 +984,11 @@ impl AdminClient {
         self.verify_lagging_selection_unchanged(
             spec,
             policy,
-            node_snapshot,
-            response_now,
-            timings_instant,
+            NodeTimingsSample {
+                snapshot: node_snapshot,
+                response_now,
+                timings_instant,
+            },
             dispatched,
             "pre-wave",
         )

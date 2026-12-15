@@ -10,7 +10,7 @@ use super::{
     entry_drain_engine, parse_post_action_phase, poll_until_deadline,
 };
 
-const MAX_UNCONFIRMED_REPAIR_POLLS: u8 = 2;
+const MAX_UNCONFIRMED_REPAIR_POLLS: u8 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DrainIdentity {
@@ -95,6 +95,7 @@ pub(super) struct WaveWaitCtx<'a> {
 pub(super) struct ReconcileCtx<'a> {
     pub(super) expectation: DrainExpectation,
     pub(super) allow_cordon_repair: bool,
+    pub(super) allow_unconfirmed_repair_lag: bool,
     pub(super) containment: Option<(
         EvacuateContainmentSpec<'a>,
         &'a mut UpgradePolicy,
@@ -115,6 +116,7 @@ impl<'a> ReconcileCtx<'a> {
         Self {
             expectation,
             allow_cordon_repair,
+            allow_unconfirmed_repair_lag: false,
             containment: None,
             repaired_cordons,
             poll_deadline: None,
@@ -203,6 +205,7 @@ impl AdminClient {
                     ReconcileCtx {
                         expectation: ctx.expectation,
                         allow_cordon_repair: true,
+                        allow_unconfirmed_repair_lag: true,
                         containment: Some((ctx.containment, ctx.policy, ctx.warnings)),
                         repaired_cordons: ctx.repaired_cordons,
                         poll_deadline: Some(deadline),
@@ -237,6 +240,7 @@ impl AdminClient {
                         ReconcileCtx {
                             expectation: ctx.expectation,
                             allow_cordon_repair: false,
+                            allow_unconfirmed_repair_lag: true,
                             containment: None,
                             repaired_cordons: ctx.repaired_cordons,
                             poll_deadline: Some(deadline),
@@ -301,6 +305,17 @@ impl AdminClient {
                 .and_then(|p| p.parse::<NodeDrainPhase>().ok())
             {
                 Some(phase @ (NodeDrainPhase::Drained | NodeDrainPhase::Terminating)) => {
+                    if let Some(expected) = ctx.expectation.engine
+                        && entry_drain_engine(entry) != Some(expected)
+                    {
+                        node.outcome = EvacuateNodeOutcome::Failed;
+                        node.detail = Some(format!(
+                            "drain engine `{}` does not match expected `{}`",
+                            super::plan::drain_engine_label(entry_drain_engine(entry)),
+                            super::plan::drain_engine_label(Some(expected)),
+                        ));
+                        continue;
+                    }
                     if ctx.expectation.no_replace_after_terminate
                         && !entry.terminate_decrement_capacity
                     {
@@ -311,12 +326,13 @@ impl AdminClient {
                         );
                         continue;
                     }
-                    let cordon_confirmed = if entry.cordoned == Some(true) {
+                    let observed_cordoned = entry.cordoned == Some(true);
+                    let valid_lag = if observed_cordoned {
                         // Retire repair marker once inventory confirms the cordon so a later
                         // observed uncordon isn't masked by stale repair evidence.
                         ctx.repaired_cordons.remove(&node.node_id);
-                        true
-                    } else {
+                        false
+                    } else if ctx.allow_unconfirmed_repair_lag {
                         let entry_engine = entry_drain_engine(entry);
                         let entry_identity = DrainIdentity::from_entry(entry);
                         let mut valid_lag = false;
@@ -340,9 +356,20 @@ impl AdminClient {
                             ctx.repaired_cordons.remove(&node.node_id);
                         }
                         valid_lag
+                    } else {
+                        ctx.repaired_cordons.remove(&node.node_id);
+                        false
                     };
-                    if cordon_confirmed {
+                    if observed_cordoned {
                         if !was_settled {
+                            node.outcome = EvacuateNodeOutcome::Drained;
+                        }
+                    } else if valid_lag {
+                        // In `--wait-timeout` mode, keep polling until inventory actually
+                        // observes `cordoned == Some(true)` instead of advancing unconfirmed.
+                        if ctx.poll_deadline.is_some() {
+                            any_still_draining = true;
+                        } else if !was_settled {
                             node.outcome = EvacuateNodeOutcome::Drained;
                         }
                     } else if !ctx.allow_cordon_repair {
