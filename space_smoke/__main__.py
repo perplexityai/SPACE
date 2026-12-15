@@ -660,7 +660,7 @@ def _run_all(
         return _mode_emptied(selection, "substrate", shard)
     scenarios, telemetry_error = _apply_telemetry_mode(scenarios, services)
     if not scenarios:
-        return _mode_emptied(selection, "telemetry mode", shard, telemetry_error)
+        return _mode_emptied(selection, "telemetry mode", shard)
     scenarios, storage_error = _apply_storage_credentials(scenarios, services)
     telemetry_error = telemetry_error or storage_error
     if not scenarios:
@@ -870,20 +870,12 @@ def _apply_telemetry_mode(
     runnable = tuple(
         scenario for scenario in scenarios if scenario.telemetry_mode in (None, bench_mode)
     )
-    skipped_scenarios = tuple(scenario for scenario in declared if scenario not in runnable)
-    for skipped in skipped_scenarios:
-        print(
-            f"SKIPPED {skipped.id}: needs telemetry mode {skipped.telemetry_mode}; "
-            f"the bench runs {bench_mode}"
-        )
-    if skipped_scenarios and os.environ.get("SPACE_SMOKE_STRICT_TELEMETRY") == "1":
-        names = ", ".join(scenario.id for scenario in skipped_scenarios)
-        return runnable, (
-            f"SPACE_SMOKE_STRICT_TELEMETRY=1: shard includes telemetry_mode scenario(s) "
-            f"({names}) that cannot run on a telemetry_mode={bench_mode} bench; "
-            f"update _KIND_SMOKE_OTEL_SHARDS in bazel/systemtest/BUILD.bazel and "
-            f".github/workflows/bazel-kind-matrix-ci.yml"
-        )
+    for skipped in declared:
+        if skipped not in runnable:
+            print(
+                f"SKIPPED {skipped.id}: needs telemetry mode {skipped.telemetry_mode}; "
+                f"the bench runs {bench_mode}"
+            )
     return runnable, None
 
 

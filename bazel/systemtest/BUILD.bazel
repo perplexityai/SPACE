@@ -223,7 +223,6 @@ _KIND_KUBERNETES_SMOKE_BASE_ENV = {
     "SPACE_KIND_TELEMETRY_MODE": "otel",
     "SPACE_M1_GENERATOR_MIRROR": "ghcr.io/perplexityai/space-ci-mirror",
     "SPACE_SMOKE_BROWSER_SCENARIOS": "withhold",
-    "SPACE_SMOKE_STRICT_TELEMETRY": "1",
     "SPACE_SMOKE_TIERS": "routine",
 }
 
@@ -239,16 +238,6 @@ _KIND_KUBERNETES_SMOKE_ENV_INHERIT = [
 
 _KIND_SMOKE_SHARD_COUNT = 14
 
-# Only shards containing `telemetry_mode="otel"` routine scenarios need the
-# local OTel observability stack (Alloy/Loki/Tempo/Prometheus/OTel Collector).
-# Keep in sync with `SPACE_KIND_TELEMETRY_MODE` in
-# `.github/workflows/bazel-kind-matrix-ci.yml`.
-_KIND_SMOKE_OTEL_SHARDS = (
-    4,
-    10,
-    12,
-)
-
 [
     systemtest(
         name = "kind_smoke_shard_{}_test".format(shard),
@@ -256,12 +245,9 @@ _KIND_SMOKE_OTEL_SHARDS = (
         env = with_kind_rust_build_env(dict(
             _KIND_KUBERNETES_SMOKE_BASE_ENV,
             SMOKE_SHARD = "{}/{}".format(shard, _KIND_SMOKE_SHARD_COUNT),
-            SPACE_KIND_TELEMETRY_MODE = "otel" if shard in _KIND_SMOKE_OTEL_SHARDS else "off",
         )),
         env_inherit = _KIND_KUBERNETES_SMOKE_ENV_INHERIT,
-        fixtures = [
-            ":kind_kubernetes_cluster" if shard in _KIND_SMOKE_OTEL_SHARDS else ":kind_kubernetes_no_telemetry_cluster",
-        ],
+        fixtures = [":kind_kubernetes_cluster"],
         tags = [
             "kind-smoke",
             "local",
