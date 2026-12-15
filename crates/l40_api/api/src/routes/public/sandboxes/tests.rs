@@ -2314,9 +2314,14 @@ mod admission_pool_claim {
     #[tokio::test(flavor = "current_thread")]
     async fn disabled_admission_takes_a_fresh_id_and_leaves_the_pool_alone() -> TestDbResult<()> {
         let fixture = AdmissionPoolFixture::new(1).await?;
+        let controller = fixture.controller();
         let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
         let response = fixture
-            .create(None, "admission-disabled", fixture.request())
+            .create_with(
+                native_create_pool_claims_for_env(None, &controller, || None),
+                "admission-disabled",
+                fixture.request(),
+            )
             .await
             .expect("create is recorded");
         let counters = capture.finish();
@@ -2343,7 +2348,11 @@ mod admission_pool_claim {
         let controller = fixture.controller();
         let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
         let response = fixture
-            .create(Some(&controller), "admission-hit", fixture.request())
+            .create_with(
+                native_create_pool_claims_for_env(Some("true"), &controller, || None),
+                "admission-hit",
+                fixture.request(),
+            )
             .await
             .expect("create is recorded");
         let counters = capture.finish();

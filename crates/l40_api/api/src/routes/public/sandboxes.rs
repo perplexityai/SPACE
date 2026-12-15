@@ -108,10 +108,11 @@ pub async fn create_sandbox(
         context.egress_profiles = Some(selected);
         context
     });
-    let pool_claims = native_create_pool_claim_enabled().then(|| NativeCreatePoolClaims {
-        controller: &state.sandbox_controller,
-        inline: inline_create::InlineCreate::from_env(&state),
-    });
+    let pool_claims = native_create_pool_claims_for_env(
+        std::env::var(NATIVE_CREATE_POOL_CLAIM_ENV).ok().as_deref(),
+        &state.sandbox_controller,
+        || inline_create::InlineCreate::from_env(&state),
+    );
     let response = create_native_sandbox_operation(
         &state.pool,
         org.id,
@@ -134,12 +135,17 @@ pub async fn create_sandbox(
     ))
 }
 
-/// Whether native creates claim a warm-pool slot at admission, controlled by
-/// `SPACE_NATIVE_CREATE_POOL_CLAIM_ENABLED` (off by default).
-fn native_create_pool_claim_enabled() -> bool {
-    native_create_pool_claim_enabled_from_env(
-        std::env::var(NATIVE_CREATE_POOL_CLAIM_ENV).ok().as_deref(),
-    )
+/// Build admission-time warm-pool claim wiring when
+/// `SPACE_NATIVE_CREATE_POOL_CLAIM_ENABLED` is truthy (off by default).
+fn native_create_pool_claims_for_env<'a>(
+    value: Option<&str>,
+    controller: &'a SandboxController,
+    inline: impl FnOnce() -> Option<inline_create::InlineCreate>,
+) -> Option<NativeCreatePoolClaims<'a>> {
+    native_create_pool_claim_enabled_from_env(value).then(|| NativeCreatePoolClaims {
+        controller,
+        inline: inline(),
+    })
 }
 
 fn native_create_pool_claim_enabled_from_env(value: Option<&str>) -> bool {
