@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 
 import build_seed_rootfs
+import extract_spaced_version
 import write_seed_manifest
 
 
@@ -42,6 +43,15 @@ version = "0.8.2"
         self.assertEqual(build_seed_rootfs.spaced_compatibility_family(version), "0.8")
         self.assertEqual(build_seed_rootfs.spaced_compatibility_family("0.0.7"), "0.0.7")
         self.assertEqual(build_seed_rootfs.spaced_compatibility_family("1.4.2-rc.1"), "1")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cargo_path = tmp_path / "Cargo.toml"
+            version_out = tmp_path / "spaced_version.txt"
+            cargo_path.write_text(cargo_toml, encoding="utf-8")
+            extracted = extract_spaced_version.extract_version_file(cargo_path, version_out)
+            self.assertEqual(extracted, "0.8.2")
+            self.assertEqual(version_out.read_text(encoding="utf-8"), "0.8.2\n")
 
     def test_extract_overlay_and_debugfs_fixups(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -178,6 +188,7 @@ version = "0.8.2"
         self.assertEqual(default_env["E2FSPROGS_FAKE_TIME"], build_seed_rootfs._FIXED_EXT4_TIME)
         self.assertEqual(default_env["SOURCE_DATE_EPOCH"], str(build_seed_rootfs._FIXED_EXT4_TIME))
         self.assertEqual(default_env["TZ"], "UTC")
+        self.assertEqual(default_env["LC_ALL"], "C")
         self.assertNotIn("MKE2FS_CONFIG", default_env)
         self.assertNotIn("E2FSCK_CONFIG", default_env)
 
@@ -189,6 +200,7 @@ version = "0.8.2"
         self.assertEqual(env["E2FSPROGS_FAKE_TIME"], build_seed_rootfs._FIXED_EXT4_TIME)
         self.assertEqual(env["SOURCE_DATE_EPOCH"], str(build_seed_rootfs._FIXED_EXT4_TIME))
         self.assertEqual(env["TZ"], "UTC")
+        self.assertEqual(env["LC_ALL"], "C")
         self.assertEqual(env["MKE2FS_CONFIG"], "/tmp/mke2fs.conf")
         self.assertEqual(env["E2FSCK_CONFIG"], "/tmp/e2fsck.conf")
         self.assertEqual(build_seed_rootfs._FIXED_EXT4_LAST_CHECK, "20231114221320")
@@ -263,6 +275,23 @@ version = "0.8.2"
                     "rootfs_sha256": expected_sha,
                 },
             )
+
+    def test_find_e2fsprogs_bins_direct_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            names = ("mkfs.ext4", "debugfs", "e2fsck", "resize2fs", "dumpe2fs", "tune2fs")
+            paths = []
+            for name in names:
+                p = tmp_path / name
+                p.write_bytes(b"")
+                paths.append(str(p))
+
+            found = build_seed_rootfs._find_e2fsprogs_bins(paths)
+            self.assertEqual(
+                set(found.keys()),
+                {"mke2fs", "debugfs", "e2fsck", "resize2fs", "dumpe2fs", "tune2fs"},
+            )
+            self.assertEqual(found["mke2fs"], tmp_path / "mkfs.ext4")
 
 
 if __name__ == "__main__":

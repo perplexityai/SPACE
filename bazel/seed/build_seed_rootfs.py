@@ -24,6 +24,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    from python.runfiles import Runfiles
+except ImportError:  # pragma: no cover - allows standalone invocation outside Bazel
+    Runfiles = None
+
 _USRMERGE_PREFIXES = ("bin", "sbin", "lib", "lib64")
 
 _PRUNED_PREFIXES = (
@@ -1082,10 +1087,32 @@ def _run(cmd: list[str], *, env: dict[str, str]) -> subprocess.CompletedProcess[
     return subprocess.run(cmd, env=env, check=True, text=True, capture_output=True)
 
 
+def _resolve_runfile(raw_path: str) -> Path:
+    """Resolve a direct filesystem path or Bazel rlocationpath."""
+    direct = Path(raw_path)
+    if direct.exists():
+        return direct
+    if Runfiles is None:
+        raise FileNotFoundError(
+            f"path '{raw_path}' does not exist and Bazel runfiles library is unavailable"
+        )
+    runfiles = Runfiles.Create()
+    if runfiles is None:
+        raise FileNotFoundError(
+            f"failed to initialize Bazel runfiles while resolving '{raw_path}'"
+        )
+    resolved = runfiles.Rlocation(raw_path)
+    if resolved:
+        candidate = Path(resolved)
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(f"failed to resolve Bazel runfile '{raw_path}'")
+
+
 def _find_e2fsprogs_bins(e2fsprogs_bins: list[str]) -> dict[str, Path]:
     found: dict[str, Path] = {}
     for p_str in e2fsprogs_bins:
-        p = Path(p_str)
+        p = _resolve_runfile(p_str)
         name = "mke2fs" if p.name == "mkfs.ext4" else p.name
         if name in ("mke2fs", "debugfs", "e2fsck", "resize2fs", "dumpe2fs", "tune2fs"):
             found[name] = p
@@ -1106,6 +1133,7 @@ def mke2fs_env(
     env["E2FSPROGS_FAKE_TIME"] = _FIXED_EXT4_TIME
     env["SOURCE_DATE_EPOCH"] = str(_FIXED_EXT4_TIME)
     env["TZ"] = "UTC"
+    env["LC_ALL"] = "C"
     if mke2fs_config is not None:
         env["MKE2FS_CONFIG"] = str(mke2fs_config)
     if e2fsck_config is not None:
@@ -1140,16 +1168,24 @@ def build_ext4_image(
     *,
     apt_tar: Path,
     cacerts_tar: Path,
-    cargo_toml: Path,
     spaced_bin: Path,
     spaced_svc_bin: Path,
     e2fsprogs_bins: dict[str, Path],
     output_path: Path,
+    spaced_version_file: Path | None = None,
+    cargo_toml: Path | None = None,
     mke2fs_config: Path | None = None,
     e2fsck_config: Path | None = None,
 ) -> None:
     """Assemble staging tree and pack a verified, shrunk ext4 rootfs image."""
-    spaced_version = parse_workspace_version(cargo_toml.read_text(encoding="utf-8"))
+    if spaced_version_file is not None:
+        spaced_version = spaced_version_file.read_text(encoding="utf-8").strip()
+        if not spaced_version:
+            raise ValueError(f"Empty spaced version file: {spaced_version_file}")
+    elif cargo_toml is not None:
+        spaced_version = parse_workspace_version(cargo_toml.read_text(encoding="utf-8"))
+    else:
+        raise ValueError("Either spaced_version_file or cargo_toml must be provided")
     spaced_compat = spaced_compatibility_family(spaced_version)
 
     env = mke2fs_env(mke2fs_config=mke2fs_config, e2fsck_config=e2fsck_config)
@@ -1231,7 +1267,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apt-tar", required=True, type=Path)
     parser.add_argument("--cacerts-tar", required=True, type=Path)
-    parser.add_argument("--cargo-toml", required=True, type=Path)
+    version_group = parser.add_mutually_exclusive_group(required=True)
+    version_group.add_argument("--spaced-version-file", type=Path, default=None)
+    version_group.add_argument("--cargo-toml", type=Path, default=None)
     parser.add_argument("--spaced", required=True, type=Path)
     parser.add_argument("--spaced-svc", required=True, type=Path)
     parser.add_argument("--mke2fs-config", type=Path, default=None)
@@ -1244,6 +1282,7 @@ def main() -> None:
     build_ext4_image(
         apt_tar=args.apt_tar,
         cacerts_tar=args.cacerts_tar,
+        spaced_version_file=args.spaced_version_file,
         cargo_toml=args.cargo_toml,
         spaced_bin=args.spaced,
         spaced_svc_bin=args.spaced_svc,

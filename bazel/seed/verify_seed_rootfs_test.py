@@ -8,14 +8,50 @@ units, guest binaries, CA bundle, and /dev/vsock.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import re
 import subprocess
 import unittest
+
+try:
+    from python.runfiles import Runfiles
+except ImportError:  # pragma: no cover - allows standalone invocation outside Bazel
+    Runfiles = None
+
+
+def _resolve_runfile(raw_path: str) -> str:
+    """Resolve a direct filesystem path or Bazel rlocationpath."""
+    direct = Path(raw_path)
+    if direct.exists():
+        return str(direct)
+    if Runfiles is None:
+        raise FileNotFoundError(
+            f"path '{raw_path}' does not exist and Bazel runfiles library is unavailable"
+        )
+    runfiles = Runfiles.Create()
+    if runfiles is None:
+        raise FileNotFoundError(
+            f"failed to initialize Bazel runfiles while resolving '{raw_path}'"
+        )
+    resolved = runfiles.Rlocation(raw_path)
+    if resolved and Path(resolved).exists():
+        return resolved
+    raise FileNotFoundError(f"failed to resolve Bazel runfile '{raw_path}'")
+
+
+def _tool_env(e2fsck_config: str | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    env["TZ"] = "UTC"
+    env["LC_ALL"] = "C"
+    if e2fsck_config is not None:
+        env["E2FSCK_CONFIG"] = e2fsck_config
+    return env
 
 
 def _stat_inode(debugfs_bin: str, rootfs: str, path: str) -> dict[str, str]:
     proc = subprocess.run(
         [debugfs_bin, "-R", f"stat {path}", rootfs],
+        env=_tool_env(),
         check=True,
         text=True,
         capture_output=True,
@@ -51,13 +87,16 @@ class VerifySeedRootfsTest(unittest.TestCase):
                 "requires Bazel-built seed rootfs "
                 "(run via bazel test //bazel/seed:verify_seed_rootfs_test)"
             )
-        self.rootfs = os.environ["SEED_ROOTFS"]
-        self.debugfs = os.environ["DEBUGFS_BIN"]
-        self.e2fsck = os.environ["E2FSCK_BIN"]
+        self.rootfs = _resolve_runfile(os.environ["SEED_ROOTFS"])
+        self.debugfs = _resolve_runfile(os.environ["DEBUGFS_BIN"])
+        self.e2fsck = _resolve_runfile(os.environ["E2FSCK_BIN"])
+        e2fsck_config_raw = os.environ.get("E2FSCK_CONFIG_FILE")
+        self.e2fsck_config = _resolve_runfile(e2fsck_config_raw) if e2fsck_config_raw else None
 
     def test_e2fsck_clean(self) -> None:
         proc = subprocess.run(
             [self.e2fsck, "-fn", self.rootfs],
+            env=_tool_env(self.e2fsck_config),
             text=True,
             capture_output=True,
         )

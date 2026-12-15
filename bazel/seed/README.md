@@ -8,7 +8,7 @@ Seed creation is split into a cacheable build-time stage and an unprivileged run
 
 ### Stage 1: Build Time (Hermetic, Secret-Free)
 
-`bazel build //bazel/seed:rootfs` produces `bazel-bin/bazel/seed/rootfs.ext4` (the target outputs only the ext4 image, not a digest file; compute its SHA-256 separately with `sha256sum bazel-bin/bazel/seed/rootfs.ext4`, as `//docker:kind_service_images_manifest` in `docker/BUILD.bazel` does):
+`bazel build //bazel/seed:rootfs` produces `bazel-bin/bazel/seed/rootfs.ext4` (build `//bazel/seed:seed_manifest` to produce the matching `rootfs.ext4.sha256` digest file and `seed-manifest.json`):
 
 1. Extracts `@seed_noble_apt//:flat` (Ubuntu 24.04 `noble` packages from `rules_distroless`) with `usrmerge` normalization (`/bin`, `/sbin`, `/lib`, `/lib64` normalized under `/usr/*`).
 2. Installs the Bazel-built guest binaries (`//crates/l50_app/spaced/guest/cli:spaced` and `//crates/l50_app/spaced/guest/svc:spaced-svc`), CA certificate bundle (`:seed_cacerts`), and synthesized Debian `postinst` / SPACE systemd configuration (`/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/gshadow`, PAM, OpenSSH, `space.target`, `spaced.service`, `ssh.socket`).
@@ -26,7 +26,7 @@ Cluster-specific secrets and metadata are injected at runtime using `debugfs -w`
 For deployments that eliminate Stage 2 `debugfs` mutation altogether, `//bazel/seed` packages the secret-free ext4 rootfs into a standalone, base-less (`FROM scratch`) OCI artifact bundle without touching the legacy `build-seed.sh`, Docker, or Makefile pipelines:
 
 - `bazel build //bazel/seed:rootfs` builds the reproducible ext4 image (`bazel-bin/bazel/seed/rootfs.ext4`).
-- `bazel build //bazel/seed:seed_rootfs_image` packages `/rootfs.ext4`, `/rootfs.ext4.sha256`, and a deterministic, timestamp-free `/seed-manifest.json` (`{"schema_version": 1, "immutable": true, "arch": "amd64", "rootfs_file": "rootfs.ext4", "rootfs_sha256": "<64-char hex>"}`) into a base-less `oci_image` (`:seed_rootfs_tar` -> `:seed_rootfs_image`).
+- `bazel build //bazel/seed:seed_rootfs_image` packages `/rootfs.ext4` (gzip-compressed in `:seed_rootfs_layer`), `/rootfs.ext4.sha256`, and a deterministic, timestamp-free `/seed-manifest.json` (`{"schema_version": 1, "immutable": true, "arch": "amd64", "rootfs_file": "rootfs.ext4", "rootfs_sha256": "<64-char hex>"}`, uncompressed in `:seed_manifest_layer`) into a base-less `oci_image` (`:seed_rootfs_layer` + `:seed_manifest_layer` -> `:seed_rootfs_image`).
 - `bazel test //bazel/seed:seed_rootfs_image_test` verifies the OCI image layout, labels, permissions, checksum format, and manifest schema hermetically without Docker (also wired into `//bazel:main_ci_artifact_tests`).
 - `bazel run //bazel/seed:seed_rootfs_image_push -- --repository <registry>/<repo> --tag <tag>` pushes the OCI artifact directly to a container registry via `rules_oci`.
 
@@ -59,7 +59,7 @@ Building byte-identical ext4 images across hosts and RBE workers required enforc
 - **Checked-in `e2fsprogs` config files**: `bazel/seed/mke2fs.conf` and `bazel/seed/e2fsck.conf` are passed explicitly via `MKE2FS_CONFIG` and `E2FSCK_CONFIG` so host `/etc/mke2fs.conf` or `/etc/e2fsck.conf` defaults never leak into filesystem feature flags or check behavior.
 - **Fixed UTC timestamps and superblock seeds**:
   - `mke2fs` receives fixed `-U` (UUID) and `-E hash_seed=...` values.
-  - All `e2fsprogs` invocations run with `E2FSPROGS_FAKE_TIME=1700000000`, `SOURCE_DATE_EPOCH=1700000000`, and `TZ=UTC`.
+  - All `e2fsprogs` invocations run with `E2FSPROGS_FAKE_TIME=1700000000`, `SOURCE_DATE_EPOCH=1700000000`, `TZ=UTC`, and `LC_ALL=C`.
   - After read-only `e2fsck -fn`, `tune2fs -T <YYYYMMDDHHMMSS>` sets `s_lastcheck` to the same fixed UTC timestamp rather than `now`, preventing wall-clock and host-timezone drift before `resize2fs`.
 - **`libss` / `debugfs` quoting rules**: `debugfs` parses commands with `libss`, where backslashes inside double quotes are treated literally and only `""` escapes a double quote. Command arguments in `debugfs` scripts must follow `libss` quoting rather than POSIX shell escaping.
 
