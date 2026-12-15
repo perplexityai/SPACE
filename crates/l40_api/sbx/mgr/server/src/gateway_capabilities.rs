@@ -74,6 +74,10 @@ const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) static INSTALLED_GATEWAY: LazyLock<GatewayCapabilityCache> =
     LazyLock::new(GatewayCapabilityCache::default);
 
+pub(crate) fn gateway_program() -> &'static Path {
+    Path::new(pplx_space_host_layout::paths::NET_GATEWAY_SVC_BIN)
+}
+
 /// The installed binary as of a check: a change means a new build to probe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BinaryIdentity {
@@ -82,9 +86,9 @@ struct BinaryIdentity {
     modified: Option<SystemTime>,
 }
 
-fn binary_identity(program: &Path) -> Option<BinaryIdentity> {
-    let path = std::fs::canonicalize(program).ok()?;
-    let metadata = std::fs::metadata(&path).ok()?;
+async fn binary_identity(program: &Path) -> Option<BinaryIdentity> {
+    let path = tokio::fs::canonicalize(program).await.ok()?;
+    let metadata = tokio::fs::metadata(&path).await.ok()?;
     Some(BinaryIdentity {
         len: metadata.len(),
         modified: metadata.modified().ok(),
@@ -117,19 +121,33 @@ struct Probed {
 }
 
 impl CacheState {
-    fn supports(&self) -> bool {
-        self.last
-            .as_ref()
-            .and_then(|probed| probed.supports)
-            .unwrap_or(false)
+    fn supports(&self, installed: &BinaryIdentity) -> bool {
+        self.last.as_ref().is_some_and(|probed| {
+            probed.identity.as_ref() == Some(installed) && probed.supports == Some(true)
+        })
     }
 }
 
 impl GatewayCapabilityCache {
-    /// Whether the installed binary, as of the last refresh, enforces egress
-    /// forward rules. False before the first refresh.
-    pub(crate) fn installed_supports_forward_rules(&self) -> bool {
-        self.state.lock().is_ok_and(|state| state.supports())
+    /// A cached positive answer can outlive a rollback until the next probe.
+    /// Check the binary a stopped gateway would actually launch.
+    pub(crate) async fn installed_supports_forward_rules(&self, program: &Path) -> bool {
+        let Some(installed) = binary_identity(program).await else {
+            return false;
+        };
+        self.state
+            .lock()
+            .is_ok_and(|state| state.supports(&installed))
+    }
+
+    /// Cheap prefilter only. The replacement claim checks the identity again.
+    pub(crate) fn last_probe_supports_forward_rules(&self) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state
+                .last
+                .as_ref()
+                .is_some_and(|probed| probed.supports == Some(true))
+        })
     }
 
     /// Claim the one replacement `sandbox_id`'s gateway gets for the binary
@@ -137,14 +155,10 @@ impl GatewayCapabilityCache {
     /// unless the last refresh probed that same binary and it enforces egress
     /// forward rules, or if the sandbox already had its replacement: replacing
     /// again would launch the same binary.
-    pub(crate) fn claim_replacement(&self, program: &Path, sandbox_id: &str) -> Option<u64> {
-        let installed = binary_identity(program);
+    pub(crate) async fn claim_replacement(&self, program: &Path, sandbox_id: &str) -> Option<u64> {
+        let installed = binary_identity(program).await?;
         let mut state = self.state.lock().ok()?;
-        let probed_installed = state
-            .last
-            .as_ref()
-            .is_some_and(|probed| probed.identity == installed);
-        if !probed_installed || !state.supports() {
+        if !state.supports(&installed) {
             return None;
         }
         let generation = state.generation;
@@ -174,7 +188,7 @@ impl GatewayCapabilityCache {
         F: FnOnce(PathBuf) -> Fut,
         Fut: Future<Output = Option<BTreeSet<String>>>,
     {
-        let identity = binary_identity(program);
+        let identity = binary_identity(program).await;
         let mut retry = false;
         if let Ok(state) = self.state.lock()
             && let Some(probed) = state.last.as_ref()
@@ -199,7 +213,7 @@ impl GatewayCapabilityCache {
             None => no_answer("the binary is missing"),
             Some(found) => {
                 let answer = probe(found.path.clone()).await;
-                if binary_identity(program) != identity {
+                if binary_identity(program).await != identity {
                     no_answer("the binary changed during the probe")
                 } else if let Some(capabilities) = answer {
                     let supports = capabilities
@@ -263,7 +277,7 @@ pub(crate) async fn run_advertiser(
     reporter: tonic_health::server::HealthReporter,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
-    let program = Path::new(pplx_space_host_layout::paths::NET_GATEWAY_SVC_BIN);
+    let program = gateway_program();
     loop {
         advertise(
             &INSTALLED_GATEWAY,
@@ -308,7 +322,7 @@ where
     F: Future<Output = Result<u32, String>> + Send + 'static,
     S: FnOnce(Replacement) -> Option<tokio::task::JoinHandle<Option<u32>>>,
 {
-    let Some(generation) = cache.claim_replacement(program, sandbox_id) else {
+    let Some(generation) = cache.claim_replacement(program, sandbox_id).await else {
         tracing::info!(
             sandbox_id,
             "net-gateway was already replaced for this installed binary; not replacing it again"

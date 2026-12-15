@@ -116,7 +116,7 @@ async fn cache_probes_once_per_binary_identity() {
             .await
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(cache.installed_supports_forward_rules());
+    assert!(cache.installed_supports_forward_rules(&program).await);
 
     std::fs::write(&program, "build two, longer").unwrap();
     assert!(
@@ -125,7 +125,7 @@ async fn cache_probes_once_per_binary_identity() {
             .await
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert!(!cache.installed_supports_forward_rules());
+    assert!(!cache.installed_supports_forward_rules(&program).await);
 }
 
 #[tokio::test]
@@ -148,7 +148,7 @@ async fn a_failed_probe_is_retried_and_an_answer_is_kept() {
 
     std::fs::write(&program, "build").unwrap();
     assert!(!cache.refresh(&program, counting_probe(&calls, None)).await);
-    assert!(!cache.installed_supports_forward_rules());
+    assert!(!cache.installed_supports_forward_rules(&program).await);
     assert!(
         cache
             .refresh(&program, counting_probe(&calls, supported.clone()))
@@ -424,17 +424,25 @@ async fn a_sandbox_is_replaced_at_most_once_per_installed_binary() {
 
     let first = cache
         .claim_replacement(&program, "sandbox-a")
+        .await
         .expect("first claim");
     assert!(
-        cache.claim_replacement(&program, "sandbox-a").is_none(),
+        cache
+            .claim_replacement(&program, "sandbox-a")
+            .await
+            .is_none(),
         "second claim, same binary"
     );
     let other = cache
         .claim_replacement(&program, "sandbox-b")
+        .await
         .expect("another sandbox");
     cache.release_replacement("sandbox-b", other);
     assert!(
-        cache.claim_replacement(&program, "sandbox-b").is_some(),
+        cache
+            .claim_replacement(&program, "sandbox-b")
+            .await
+            .is_some(),
         "released after a failure"
     );
 
@@ -442,13 +450,19 @@ async fn a_sandbox_is_replaced_at_most_once_per_installed_binary() {
     std::fs::write(&program, "#!/bin/sh\nexit 0\n# rebuilt\n").expect("rewrite");
     assert!(cache.refresh(&program, supported).await);
     assert!(
-        cache.claim_replacement(&program, "sandbox-a").is_some(),
+        cache
+            .claim_replacement(&program, "sandbox-a")
+            .await
+            .is_some(),
         "claim after a new build"
     );
     // A late failure of the first replacement cannot free the newer claim.
     cache.release_replacement("sandbox-a", first);
     assert!(
-        cache.claim_replacement(&program, "sandbox-a").is_none(),
+        cache
+            .claim_replacement(&program, "sandbox-a")
+            .await
+            .is_none(),
         "the newer claim still holds"
     );
 }
@@ -459,7 +473,10 @@ async fn only_a_binary_that_answered_yes_can_be_claimed() {
     let program = script(&dir, "exit 0");
     let cache = GatewayCapabilityCache::default();
     assert!(
-        cache.claim_replacement(&program, "sandbox-a").is_none(),
+        cache
+            .claim_replacement(&program, "sandbox-a")
+            .await
+            .is_none(),
         "before any probe"
     );
     assert!(
@@ -468,7 +485,10 @@ async fn only_a_binary_that_answered_yes_can_be_claimed() {
             .await
     );
     assert!(
-        cache.claim_replacement(&program, "sandbox-a").is_none(),
+        cache
+            .claim_replacement(&program, "sandbox-a")
+            .await
+            .is_none(),
         "a binary without the capability"
     );
     std::fs::write(&program, "#!/bin/sh\nexit 0\n# rebuilt\n").expect("rewrite");
@@ -479,7 +499,12 @@ async fn only_a_binary_that_answered_yes_can_be_claimed() {
             })
             .await
     );
-    assert!(cache.claim_replacement(&program, "sandbox-a").is_some());
+    assert!(
+        cache
+            .claim_replacement(&program, "sandbox-a")
+            .await
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -500,20 +525,20 @@ async fn a_cancelled_caller_leaves_the_replacement_to_finish_and_record_it() {
         );
         let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel::<Result<u32, String>>();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let caller = tokio::spawn(replace_once(
             cache,
             program,
             "sandbox-a",
             async move {
+                started_tx.send(()).unwrap();
                 let outcome = outcome_rx.await.expect("outcome");
                 let _ = done_tx.send(());
                 outcome
             },
             |work| Some(tokio::spawn(work)),
         ));
-        for _ in 0..3 {
-            tokio::task::yield_now().await;
-        }
+        started_rx.await.expect("replacement started");
         caller.abort();
         assert!(caller.await.expect_err("aborted").is_cancelled());
 
@@ -522,7 +547,10 @@ async fn a_cancelled_caller_leaves_the_replacement_to_finish_and_record_it() {
             .expect("the replacement outlives its caller");
         done_rx.await.expect("the replacement finished");
         assert_eq!(
-            cache.claim_replacement(program, "sandbox-a").is_some(),
+            cache
+                .claim_replacement(program, "sandbox-a")
+                .await
+                .is_some(),
             claim_free_afterwards,
             "{outcome:?}"
         );
@@ -551,13 +579,16 @@ async fn a_replacement_the_drain_declines_gives_its_claim_back() {
     .await;
     assert_eq!(replaced, None);
     assert!(
-        cache.claim_replacement(&program, "sandbox-a").is_some(),
+        cache
+            .claim_replacement(&program, "sandbox-a")
+            .await
+            .is_some(),
         "a later check may still replace it"
     );
 }
 
 #[tokio::test]
-async fn a_rollback_after_the_probe_cannot_be_claimed() {
+async fn rollback_invalidates_admission_and_replacement_before_the_next_probe() {
     let dir = tempfile::tempdir().unwrap();
     let release_a = dir.path().join("release-a");
     let release_b = dir.path().join("release-b");
@@ -576,5 +607,11 @@ async fn a_rollback_after_the_probe_cannot_be_claimed() {
 
     // Rolled back to A before the next check: replacing would relaunch A.
     repoint(&program, &release_a);
-    assert!(cache.claim_replacement(&program, "sandbox-a").is_none());
+    assert!(!cache.installed_supports_forward_rules(&program).await);
+    assert!(
+        cache
+            .claim_replacement(&program, "sandbox-a")
+            .await
+            .is_none()
+    );
 }

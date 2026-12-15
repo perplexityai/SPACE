@@ -18,7 +18,6 @@
 //! installed binary, when a policy with forward rules needs a gateway that
 //! enforces them.
 
-use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -182,7 +181,9 @@ impl SandboxManagerService {
         if Self::sandbox_has_live_net_gateway(sandbox) {
             self.forward_rules_gate(sandbox, true).await == ForwardRulesGate::Unsupported
         } else {
-            !INSTALLED_GATEWAY.installed_supports_forward_rules()
+            !INSTALLED_GATEWAY
+                .installed_supports_forward_rules(crate::gateway_capabilities::gateway_program())
+                .await
         }
     }
 
@@ -201,7 +202,7 @@ impl SandboxManagerService {
         let gateway_pid = &gateway_pid;
         gate_forward_rules(
             has_rules,
-            || INSTALLED_GATEWAY.installed_supports_forward_rules(),
+            || INSTALLED_GATEWAY.last_probe_supports_forward_rules(),
             move || async move {
                 gateway_supports_forward_rules(id, gateway_pid.load(Ordering::Relaxed)).await
             },
@@ -213,7 +214,7 @@ impl SandboxManagerService {
                 // replacement instead of handing the sandbox over mid-cycle.
                 let replaced = replace_once(
                     &INSTALLED_GATEWAY,
-                    Path::new(pplx_space_host_layout::paths::NET_GATEWAY_SVC_BIN),
+                    crate::gateway_capabilities::gateway_program(),
                     id,
                     async move {
                         service

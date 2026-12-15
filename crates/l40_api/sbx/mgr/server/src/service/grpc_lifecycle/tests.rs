@@ -34,6 +34,26 @@ use pplx_space_snapshot_model::LocalArtifactId;
 use std::collections::BTreeMap;
 use tokio::sync::oneshot;
 
+#[tokio::test(start_paused = true)]
+async fn policy_check_reserves_refresh_time_after_waiting_for_the_wake_lock() {
+    use super::sandbox_network_policy::check_before_refresh;
+    use std::time::Duration;
+
+    let mut request = tonic::Request::new(());
+    request.set_timeout(Duration::from_secs(5));
+    let budget = pplx_space_common_grpc::GrpcRetryContext::none()
+        .with_grpc_timeout_metadata(request.metadata());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        check_before_refresh(&budget, std::future::pending()).await,
+        None
+    );
+    assert_eq!(
+        budget.remaining(),
+        Some(super::NETWORK_POLICY_SYNC_REFRESH_TIMEOUT)
+    );
+}
+
 // Regression: a forwarded node-api caller (peer principal `space-nodeapi`) must
 // not be able to set `authority=local`. `Local` pins a node-local, cluster-immune
 // policy, so before this gate any node-api-allowlisted ServiceAccount could pin an

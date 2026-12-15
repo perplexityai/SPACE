@@ -2,6 +2,24 @@
 //! RPCs.
 
 use super::*;
+use pplx_space_common_grpc::GrpcRetryContext;
+
+/// Reserve time for the synchronous refresh, including time already spent
+/// waiting for the wake lock and resolving the effective policy. Timing out
+/// the check leaves a drain-tracked replacement running for the next retry.
+pub(super) async fn check_before_refresh(
+    budget: &GrpcRetryContext,
+    check: impl Future<Output = bool>,
+) -> Option<bool> {
+    let Some(remaining) = budget.remaining() else {
+        return Some(check.await);
+    };
+    let available = remaining.checked_sub(NETWORK_POLICY_SYNC_REFRESH_TIMEOUT)?;
+    if available.is_zero() {
+        return None;
+    }
+    tokio::time::timeout(available, check).await.ok()
+}
 
 impl SandboxManagerService {
     pub(in crate::service) async fn get_network_policy(
@@ -40,6 +58,7 @@ impl SandboxManagerService {
         &self,
         request: Request<SetNetworkPolicyRequest>,
     ) -> Result<Response<SetNetworkPolicyResponse>, Status> {
+        let budget = GrpcRetryContext::none().with_grpc_timeout_metadata(request.metadata());
         let peer = self.authorize_peer(
             &request,
             "SetNetworkPolicy",
@@ -150,28 +169,20 @@ impl SandboxManagerService {
         // them. Otherwise it stays unapplied, the gateway keeps the policy it
         // had, and the reply says UNSUPPORTED.
         let refusal = self.forward_rules_refused(&sandbox, &effective_policy.policy);
-        // A synchronous caller's deadline must also cover the refresh it waits
-        // for. A gateway replacement that doesn't fit keeps running, and a
-        // retry finds it done.
-        let refusal_budget = (req.sync_to_gateway
-            && effective_policy.policy.has_egress_forward_rules())
-        .then(|| grpc_timeout_budget(&request))
-        .flatten()
-        .map(|budget| budget.saturating_sub(NETWORK_POLICY_SYNC_REFRESH_TIMEOUT));
-        let unsupported = match refusal_budget {
-            None => refusal.await,
-            Some(budget) => match tokio::time::timeout(budget, refusal).await {
-                Ok(refused) => refused,
-                Err(_) => {
+        let unsupported =
+            if req.sync_to_gateway && effective_policy.policy.has_egress_forward_rules() {
+                let Some(refused) = check_before_refresh(&budget, refusal).await else {
                     if outcome.queued_live_gateway {
                         self.enqueue_network_policy_reconcile(sandbox.id.clone());
                     }
                     return Err(Status::unavailable(
                         crate::gateway_capabilities::FORWARD_RULES_UPGRADE_PENDING,
                     ));
-                }
-            },
-        };
+                };
+                refused
+            } else {
+                refusal.await
+            };
         if !unsupported {
             match outcome.decision {
                 crate::db::NetworkPolicyOverrideUpdate::Apply => {
@@ -391,7 +402,9 @@ impl SandboxManagerService {
         // cannot enforce its forward rules. Without the capability on the
         // installed binary, no gateway on this node can be brought up to it.
         let unsupported = policy.has_egress_forward_rules()
-            && !crate::gateway_capabilities::INSTALLED_GATEWAY.installed_supports_forward_rules();
+            && !crate::gateway_capabilities::INSTALLED_GATEWAY
+                .installed_supports_forward_rules(crate::gateway_capabilities::gateway_program())
+                .await;
 
         Ok(Response::new(TemplateNetworkPolicyUpdatedResponse {
             matched_sandboxes: sandboxes.len() as u32,
