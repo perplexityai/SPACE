@@ -1870,6 +1870,72 @@ fn ecw_sandbox_service_transport_errors_are_sandbox_traffic() {
     assert!(!ecw_error_can_use_runtime_access_decision(&error));
 }
 
+/// A Native port session whose guest app is not listening counts as sandbox
+/// traffic, as ECW's does. An ingress open that failed on the platform side
+/// (the backend channel, or a node that does not support the RPC) keeps the
+/// node attribution. Every case answers the same retryable 502.
+#[tokio::test]
+async fn native_port_proxy_blames_the_sandbox_only_for_a_guest_refusal() {
+    let session_id = DataPlaneSessionId::new_for_kind(SessionKind::Port);
+    let mut attached = attached_session(session_id, 1);
+    attached.target_port = Some(8080);
+    let open_error = |reason, transport_status| {
+        crate::native::native_proxy_ingress_open_error(
+            &attached,
+            ServicePortIngressOpenError {
+                error: EcwProxyError::sandbox_service_unreachable(),
+                reason,
+                transport_status,
+            },
+        )
+    };
+    let cases = [
+        (
+            "guest refused the ingress open",
+            open_error(
+                ServicePortIngressOpenReason::GuestConnectionRefused,
+                Some(pplx_space_common_grpc::GuestServiceUnavailable.into_status()),
+            ),
+            true,
+        ),
+        (
+            "backend channel could not be acquired",
+            open_error(ServicePortIngressOpenReason::OpenError, None),
+            false,
+        ),
+        (
+            "node does not support the ingress RPC",
+            open_error(
+                ServicePortIngressOpenReason::Unsupported,
+                Some(tonic::Status::unimplemented("service port ingress")),
+            ),
+            false,
+        ),
+    ];
+
+    for (case, error, sandbox_traffic) in cases {
+        assert_eq!(
+            matches!(error, ProxyError::SandboxServiceUnreachable),
+            sandbox_traffic,
+            "{case}: {error:?}"
+        );
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{case}");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "error": {
+                    "code": "upstream_error",
+                    "message": "session service is not reachable",
+                    "retryable": true,
+                }
+            }),
+            "{case}"
+        );
+    }
+}
+
 #[test]
 fn ecw_sandbox_service_route_repair_cooldown_coalesces_and_expires() {
     let route_repairs = DashMap::new();

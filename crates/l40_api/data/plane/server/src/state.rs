@@ -1475,6 +1475,11 @@ pub(super) enum ProxyError {
     Unauthorized(&'static str),
     Route(RouteResolutionError),
     Upstream(&'static str),
+    /// The guest refused the connection to the service a port session
+    /// targets. ECW classifies the same failure as sandbox traffic: a guest
+    /// app not listening on the port, as right after a wake, is not a node
+    /// fault.
+    SandboxServiceUnreachable,
     Internal(&'static str),
 }
 
@@ -1485,6 +1490,7 @@ impl IntoResponse for ProxyError {
             Self::Route(RouteResolutionError::SessionNotReady)
                 | Self::Route(RouteResolutionError::ResolutionFailed)
                 | Self::Upstream(_)
+                | Self::SandboxServiceUnreachable
         );
         let (status, code, message, origin, kind) = match self {
             Self::BadRequest(message) => (
@@ -1554,6 +1560,13 @@ impl IntoResponse for ProxyError {
                 DataPlaneHttpErrorCode::UpstreamError,
                 message,
                 ResponseOrigin::Node,
+                ResponseKind::BackendTransport,
+            ),
+            Self::SandboxServiceUnreachable => (
+                StatusCode::BAD_GATEWAY,
+                DataPlaneHttpErrorCode::UpstreamError,
+                "session service is not reachable",
+                ResponseOrigin::SandboxTraffic,
                 ResponseKind::BackendTransport,
             ),
             Self::Internal(message) => (

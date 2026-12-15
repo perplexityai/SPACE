@@ -78,6 +78,45 @@ async fn db_contention_error_separates_a_lost_lock_race_from_a_real_failure()
     Ok(())
 }
 
+/// A statement timeout is a lost race only where the caller says the statement
+/// does nothing but wait for a lock: `db_lock_wait_error` answers it with the
+/// retryable contention 503, while `db_contention_error` keeps the 500.
+#[tokio::test(flavor = "current_thread")]
+async fn db_lock_wait_error_answers_a_statement_timeout_as_contention()
+-> pplx_space_test_env::TestResult {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let canceled = pplx_space_postgres_pool::DbError::from(
+        pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "57014").await,
+    );
+
+    let lock_wait = db_lock_wait_error("failed to lock something", &canceled);
+    assert!(lock_wait.is_lock_contention());
+    assert_eq!(lock_wait.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        lock_wait.retry_after_header(),
+        Some(crate::LOCK_CONTENTION_RETRY_AFTER)
+    );
+    assert!(!lock_wait.to_string().contains("57014"), "{lock_wait}");
+
+    let slow = db_contention_error("failed to read something", &canceled);
+    assert!(!slow.is_lock_contention());
+    assert_eq!(slow.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    // The rest of the classification is `db_contention_error`'s.
+    for (sqlstate, contention) in [("55P03", true), ("23505", false)] {
+        let error = db_lock_wait_error(
+            "failed to lock something",
+            &pplx_space_postgres_pool::DbError::from(
+                pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await,
+            ),
+        );
+        assert_eq!(error.is_lock_contention(), contention, "{sqlstate}");
+    }
+    Ok(())
+}
+
 /// The tag the surfaces branch on is set here, and only for contention.
 ///
 /// This is the producer half only — it asserts nothing about any surface. The
