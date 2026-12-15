@@ -315,9 +315,10 @@ mke2fs_bin="$(command -v mke2fs || command -v /usr/sbin/mke2fs || command -v /sb
 debugfs_bin="$(command -v debugfs || command -v /usr/sbin/debugfs || command -v /sbin/debugfs || true)"
 e2fsck_bin="$(command -v e2fsck || command -v /usr/sbin/e2fsck || command -v /sbin/e2fsck || true)"
 
-if [[ -n "$mke2fs_bin" && -n "$debugfs_bin" && -n "$e2fsck_bin" ]]; then
+if [[ -n "$mke2fs_bin" && -n "$debugfs_bin" && -n "$e2fsck_bin" ]] && command -v openssl >/dev/null 2>&1; then
   "$mke2fs_bin" -q -t ext4 -F "$prebuilt_rootfs"
-  printf '%s\n' '-----BEGIN CERTIFICATE-----' 'BASECERT' '-----END CERTIFICATE-----' >"${prebuilt_dir}/base-ca.crt"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=Test Base Root CA" \
+    -keyout "${prebuilt_dir}/base-ca.key" -out "${prebuilt_dir}/base-ca.crt" 2>/dev/null
   "$debugfs_bin" -w "$prebuilt_rootfs" >/dev/null <<EOF
 mkdir /etc
 mkdir /etc/ssl
@@ -329,19 +330,12 @@ EOF
 
   # Generate a 2-cert MITM CA bundle (active + next) to exercise split + rehash.
   mitm_ca_file="${prebuilt_dir}/root-ca.pem"
-  if command -v openssl >/dev/null 2>&1; then
-    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=Space Test Root A" \
-      -keyout "${prebuilt_dir}/ca-a.key" -out "${prebuilt_dir}/ca-a.crt" 2>/dev/null
-    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=Space Test Root B" \
-      -keyout "${prebuilt_dir}/ca-b.key" -out "${prebuilt_dir}/ca-b.crt" 2>/dev/null
-    cat "${prebuilt_dir}/ca-a.crt" "${prebuilt_dir}/ca-b.crt" >"$mitm_ca_file"
-    expected_ca_hash_a="$(openssl x509 -noout -subject_hash -in "${prebuilt_dir}/ca-a.crt")"
-  else
-    printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
-      '-----BEGIN CERTIFICATE-----' 'MITMCERTA' '-----END CERTIFICATE-----' \
-      '-----BEGIN CERTIFICATE-----' 'MITMCERTB' '-----END CERTIFICATE-----' >"$mitm_ca_file"
-    expected_ca_hash_a=""
-  fi
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=Space Test Root A" \
+    -keyout "${prebuilt_dir}/ca-a.key" -out "${prebuilt_dir}/ca-a.crt" 2>/dev/null
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=Space Test Root B" \
+    -keyout "${prebuilt_dir}/ca-b.key" -out "${prebuilt_dir}/ca-b.crt" 2>/dev/null
+  cat "${prebuilt_dir}/ca-a.crt" "${prebuilt_dir}/ca-b.crt" >"$mitm_ca_file"
+  expected_ca_hash_a="$(openssl x509 -noout -subject_hash -in "${prebuilt_dir}/ca-a.crt")"
 
   build_git_sha_file="${prebuilt_dir}/build-git-sha"
   printf 'deadbeef1234567890\n' >"$build_git_sha_file"
@@ -524,6 +518,118 @@ EOF
   }
   grep -F "\"digest\": \"${kernel_digest}\"" "${prebuilt_out}/metadata.json" >/dev/null || {
     echo "prebuilt: metadata.json missing kernel component digest" >&2
+    exit 1
+  }
+
+  # 5. Prebuilt image with a retired SPACE MITM root CA baked only into ca-certificates.crt fails closed.
+  retired_bundle_rootfs="${prebuilt_dir}/seed-retired-bundle.ext4"
+  truncate -s 4M "$retired_bundle_rootfs"
+  "$mke2fs_bin" -q -t ext4 -F "$retired_bundle_rootfs"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=SPACE MITM Root CA" \
+    -keyout "${prebuilt_dir}/retired-mitm.key" -out "${prebuilt_dir}/retired-mitm.crt" 2>/dev/null
+  cat "${prebuilt_dir}/base-ca.crt" "${prebuilt_dir}/retired-mitm.crt" >"${prebuilt_dir}/dirty-bundle.crt"
+  "$debugfs_bin" -w "$retired_bundle_rootfs" >/dev/null <<EOF
+mkdir /etc
+mkdir /etc/ssl
+mkdir /etc/ssl/certs
+write ${prebuilt_dir}/dirty-bundle.crt /etc/ssl/certs/ca-certificates.crt
+set_inode_field /etc/ssl/certs/ca-certificates.crt mode 0100644
+EOF
+  retired_bundle_sha256="$(sha256sum "$retired_bundle_rootfs" | awk '{print $1}')"
+  retired_bundle_err="${prebuilt_dir}/retired-bundle.stderr"
+  set +e
+  PATH="${no_ctr_bin}:${PATH}" \
+    SPACE_SEED_OUTPUT_DIR="${prebuilt_dir}/out-retired-bundle" \
+    SPACE_SEED_CACHE_DIR="${prebuilt_dir}/cache" \
+    SPACE_SEED_STAGE_ROOT="${prebuilt_dir}/stage" \
+    SPACE_SEED_PREBUILT_ROOTFS="$retired_bundle_rootfs" \
+    SPACE_SEED_PREBUILT_ROOTFS_SHA256="$retired_bundle_sha256" \
+    SPACE_SEED_MITM_ROOT_CA_MOUNT="${prebuilt_dir}/absent-root-ca.pem" \
+    SPACE_SEED_RUNTIME=firecracker \
+    SPACE_SEED_RUNTIME_VERSION=1.15.1 \
+    SPACE_SEED_STATE_FORMAT_VERSION=9.0.0 \
+    SPACE_SEED_SPACED_VERSION=0.4.2 \
+    SPACE_SEED_DEBUGFS="$debugfs_bin" \
+    SPACE_SEED_E2FSCK="$e2fsck_bin" \
+    bash "$script" --id prebuilt-retired-bundle --pubkey "$prebuilt_pubkey" \
+    >"${prebuilt_dir}/retired-bundle.stdout" 2>"$retired_bundle_err"
+  retired_bundle_rc=$?
+  set -e
+  [[ "$retired_bundle_rc" -ne 0 ]] || { echo "prebuilt: expected failure for retired SPACE MITM CA in ca-certificates.crt" >&2; exit 1; }
+  grep -F "prebuilt seeds must start from a clean trust baseline" "$retired_bundle_err" >/dev/null || {
+    echo "prebuilt: unexpected retired-bundle error" >&2
+    cat "$retired_bundle_err" >&2
+    exit 1
+  }
+
+  # 6. Prebuilt image with symlinked certificate directory fails closed.
+  symlink_certs_rootfs="${prebuilt_dir}/seed-symlink-certs.ext4"
+  truncate -s 4M "$symlink_certs_rootfs"
+  "$mke2fs_bin" -q -t ext4 -F "$symlink_certs_rootfs"
+  "$debugfs_bin" -w "$symlink_certs_rootfs" >/dev/null <<EOF
+mkdir /etc
+mkdir /etc/ssl
+mkdir /tmp
+mkdir /tmp/real-certs
+symlink /etc/ssl/certs /tmp/real-certs
+EOF
+  symlink_certs_sha256="$(sha256sum "$symlink_certs_rootfs" | awk '{print $1}')"
+  symlink_certs_err="${prebuilt_dir}/symlink-certs.stderr"
+  set +e
+  PATH="${no_ctr_bin}:${PATH}" \
+    SPACE_SEED_OUTPUT_DIR="${prebuilt_dir}/out-symlink-certs" \
+    SPACE_SEED_CACHE_DIR="${prebuilt_dir}/cache" \
+    SPACE_SEED_STAGE_ROOT="${prebuilt_dir}/stage" \
+    SPACE_SEED_PREBUILT_ROOTFS="$symlink_certs_rootfs" \
+    SPACE_SEED_PREBUILT_ROOTFS_SHA256="$symlink_certs_sha256" \
+    SPACE_SEED_MITM_ROOT_CA_MOUNT="${prebuilt_dir}/absent-root-ca.pem" \
+    SPACE_SEED_RUNTIME=firecracker \
+    SPACE_SEED_RUNTIME_VERSION=1.15.1 \
+    SPACE_SEED_STATE_FORMAT_VERSION=9.0.0 \
+    SPACE_SEED_SPACED_VERSION=0.4.2 \
+    SPACE_SEED_DEBUGFS="$debugfs_bin" \
+    SPACE_SEED_E2FSCK="$e2fsck_bin" \
+    bash "$script" --id prebuilt-symlink-certs --pubkey "$prebuilt_pubkey" \
+    >"${prebuilt_dir}/symlink-certs.stdout" 2>"$symlink_certs_err"
+  symlink_certs_rc=$?
+  set -e
+  [[ "$symlink_certs_rc" -ne 0 ]] || { echo "prebuilt: expected failure for symlinked /etc/ssl/certs" >&2; exit 1; }
+  grep -F "must be a directory, not a symlink or non-directory" "$symlink_certs_err" >/dev/null || {
+    echo "prebuilt: unexpected symlink-certs error" >&2
+    cat "$symlink_certs_err" >&2
+    exit 1
+  }
+
+  # 7. Malformed PEM block in mounted MITM CA fails closed before publishing output.
+  bad_pem_file="${prebuilt_dir}/bad-root-ca.pem"
+  printf '%s\n%s\n%s\n' '-----BEGIN CERTIFICATE-----' 'not-a-certificate' '-----END CERTIFICATE-----' >"$bad_pem_file"
+  bad_pem_err="${prebuilt_dir}/bad-pem.stderr"
+  set +e
+  PATH="${no_ctr_bin}:${PATH}" \
+    SPACE_SEED_OUTPUT_DIR="${prebuilt_dir}/out-bad-pem" \
+    SPACE_SEED_CACHE_DIR="${prebuilt_dir}/cache" \
+    SPACE_SEED_STAGE_ROOT="${prebuilt_dir}/stage" \
+    SPACE_SEED_PREBUILT_ROOTFS="$prebuilt_rootfs" \
+    SPACE_SEED_PREBUILT_ROOTFS_SHA256="$prebuilt_sha256" \
+    SPACE_SEED_MITM_ROOT_CA_MOUNT="$bad_pem_file" \
+    SPACE_SEED_RUNTIME=firecracker \
+    SPACE_SEED_RUNTIME_VERSION=1.15.1 \
+    SPACE_SEED_STATE_FORMAT_VERSION=9.0.0 \
+    SPACE_SEED_SPACED_VERSION=0.4.2 \
+    SPACE_SEED_DEBUGFS="$debugfs_bin" \
+    SPACE_SEED_E2FSCK="$e2fsck_bin" \
+    bash "$script" --id prebuilt-bad-pem --pubkey "$prebuilt_pubkey" \
+    >"${prebuilt_dir}/bad-pem.stdout" 2>"$bad_pem_err"
+  bad_pem_rc=$?
+  set -e
+  [[ "$bad_pem_rc" -ne 0 ]] || { echo "prebuilt: expected failure for malformed PEM certificate" >&2; exit 1; }
+  grep -F "invalid X.509 certificate" "$bad_pem_err" >/dev/null || {
+    echo "prebuilt: unexpected bad-pem error" >&2
+    cat "$bad_pem_err" >&2
+    exit 1
+  }
+  [[ ! -e "${prebuilt_dir}/out-bad-pem/rootfs.ext4" ]] || {
+    echo "prebuilt: malformed PEM must not leave rootfs.ext4 in output dir" >&2
     exit 1
   }
 fi

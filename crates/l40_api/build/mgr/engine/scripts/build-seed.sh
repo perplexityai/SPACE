@@ -334,9 +334,14 @@ debugfs_resolve_default_user_ids() {
 
 debugfs_assert_clean_mitm_ca_baseline() {
   local img="$1"
-  local dir listing
+  local dir stat_out listing bundle_stat baseline_bundle bundle_subjects
   for dir in /usr/local/share/ca-certificates /etc/ssl/certs; do
-    if debugfs_path_exists "$img" "$dir"; then
+    stat_out="$("$DEBUGFS_BIN" -R "stat \"${dir}\"" "$img" 2>&1 || true)"
+    if [[ "$stat_out" == *"Inode:"* ]]; then
+      if [[ "$stat_out" != *"Type: directory"* ]]; then
+        echo "ERROR: prebuilt seed rootfs ${dir} must be a directory, not a symlink or non-directory" >&2
+        exit 1
+      fi
       listing="$("$DEBUGFS_BIN" -R "ls -p \"${dir}\"" "$img" 2>/dev/null || true)"
       if printf '%s\n' "$listing" | grep -E '/space-mitm-root-[0-9]+\.(crt|pem)/' >/dev/null; then
         echo "ERROR: prebuilt seed rootfs already contains SPACE MITM root CA files in ${dir}; prebuilt seeds must start from a clean trust baseline" >&2
@@ -344,6 +349,30 @@ debugfs_assert_clean_mitm_ca_baseline() {
       fi
     fi
   done
+
+  bundle_stat="$("$DEBUGFS_BIN" -R "stat /etc/ssl/certs/ca-certificates.crt" "$img" 2>&1 || true)"
+  if [[ "$bundle_stat" == *"Inode:"* ]]; then
+    if [[ "$bundle_stat" != *"Type: regular"* ]]; then
+      echo "ERROR: prebuilt seed rootfs /etc/ssl/certs/ca-certificates.crt must be a regular file, not a symlink or non-regular file" >&2
+      exit 1
+    fi
+    baseline_bundle="${BUNDLE_DIR}/baseline-ca-certificates.crt"
+    "$DEBUGFS_BIN" -R "cat /etc/ssl/certs/ca-certificates.crt" "$img" >"$baseline_bundle" 2>/dev/null
+    if [[ -s "$baseline_bundle" ]]; then
+      command -v openssl >/dev/null 2>&1 || {
+        echo "ERROR: openssl not found on PATH (required to inspect prebuilt seed trust baseline)" >&2
+        exit 1
+      }
+      if ! bundle_subjects="$(openssl crl2pkcs7 -nocrl -certfile "$baseline_bundle" 2>/dev/null | openssl pkcs7 -print_certs -noout 2>/dev/null)"; then
+        echo "ERROR: prebuilt seed rootfs /etc/ssl/certs/ca-certificates.crt contains invalid X.509 certificate data" >&2
+        exit 1
+      fi
+      if printf '%s\n' "$bundle_subjects" | grep -iE '(space[[:space:]_-]*mitm|mitm[[:space:]_-]*space)' >/dev/null; then
+        echo "ERROR: prebuilt seed rootfs /etc/ssl/certs/ca-certificates.crt already contains a SPACE MITM root CA; prebuilt seeds must start from a clean trust baseline" >&2
+        exit 1
+      fi
+    fi
+  fi
 }
 
 PREBUILT_ROOTFS="${SPACE_SEED_PREBUILT_ROOTFS:-}"
@@ -422,6 +451,10 @@ if [[ -n "$PREBUILT_ROOTFS" ]]; then
 
   if [[ -f "$MITM_ROOT_CA_MOUNT" ]]; then
     echo "Injecting SPACE MITM root CA: ${MITM_ROOT_CA_MOUNT}"
+    command -v openssl >/dev/null 2>&1 || {
+      echo "ERROR: openssl not found on PATH (required to validate and hash SPACE MITM root CA certificates)" >&2
+      exit 1
+    }
     MITM_CA_DIR="${BUNDLE_DIR}/mitm-ca"
     mkdir -p "$MITM_CA_DIR"
     CERT_COUNT="$(awk -v out_dir="$MITM_CA_DIR" '
@@ -454,6 +487,21 @@ if [[ -n "$PREBUILT_ROOTFS" ]]; then
       exit 1
     fi
 
+    declare -a MITM_CERT_PATHS=()
+    declare -a MITM_CERT_HASHES=()
+    for cert_path in "${MITM_CA_DIR}"/space-mitm-root-*.crt; do
+      cert_hash="$(openssl x509 -noout -subject_hash -in "$cert_path" 2>/dev/null)" || {
+        echo "ERROR: invalid X.509 certificate in ${MITM_ROOT_CA_MOUNT} (${cert_path##*/})" >&2
+        exit 1
+      }
+      if [[ -z "$cert_hash" ]]; then
+        echo "ERROR: failed to compute subject hash for ${cert_path##*/}" >&2
+        exit 1
+      fi
+      MITM_CERT_PATHS+=("$cert_path")
+      MITM_CERT_HASHES+=("$cert_hash")
+    done
+
     debugfs_ensure_dir "$WORK_ROOTFS" /usr 0040755
     debugfs_ensure_dir "$WORK_ROOTFS" /usr/local 0040755
     debugfs_ensure_dir "$WORK_ROOTFS" /usr/local/share 0040755
@@ -472,12 +520,9 @@ if [[ -n "$PREBUILT_ROOTFS" ]]; then
       printf '\n' >>"$CA_BUNDLE"
     fi
 
-    HAS_OPENSSL=false
-    if command -v openssl >/dev/null 2>&1; then
-      HAS_OPENSSL=true
-    fi
-
-    for cert_path in "${MITM_CA_DIR}"/space-mitm-root-*.crt; do
+    for i in "${!MITM_CERT_PATHS[@]}"; do
+      cert_path="${MITM_CERT_PATHS[$i]}"
+      cert_hash="${MITM_CERT_HASHES[$i]}"
       cert_name="$(basename "$cert_path")"
       pem_name="${cert_name%.crt}.pem"
       debugfs_write_file "$WORK_ROOTFS" "$cert_path" "/usr/local/share/ca-certificates/${cert_name}" 0100644
@@ -485,16 +530,11 @@ if [[ -n "$PREBUILT_ROOTFS" ]]; then
       cat "$cert_path" >>"$CA_BUNDLE"
       printf '\n' >>"$CA_BUNDLE"
 
-      if [[ "$HAS_OPENSSL" == true ]]; then
-        cert_hash="$(openssl x509 -noout -subject_hash -in "$cert_path" 2>/dev/null || true)"
-        if [[ -n "$cert_hash" ]]; then
-          slot=0
-          while debugfs_path_exists "$WORK_ROOTFS" "/etc/ssl/certs/${cert_hash}.${slot}"; do
-            slot=$((slot + 1))
-          done
-          debugfs_create_symlink "$WORK_ROOTFS" "/etc/ssl/certs/${cert_hash}.${slot}" "$pem_name"
-        fi
-      fi
+      slot=0
+      while debugfs_path_exists "$WORK_ROOTFS" "/etc/ssl/certs/${cert_hash}.${slot}"; do
+        slot=$((slot + 1))
+      done
+      debugfs_create_symlink "$WORK_ROOTFS" "/etc/ssl/certs/${cert_hash}.${slot}" "$pem_name"
     done
 
     debugfs_write_file "$WORK_ROOTFS" "$CA_BUNDLE" /etc/ssl/certs/ca-certificates.crt 0100644
