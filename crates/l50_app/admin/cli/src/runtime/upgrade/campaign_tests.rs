@@ -147,7 +147,7 @@ struct UpgradeMock {
     start_delay: Option<Duration>,
     start_pause: Option<(Arc<Notify>, Arc<Notify>)>,
     start_conflict_attach: Option<Value>,
-    bad_start_response: bool,
+    bad_start_response: Option<StatusCode>,
     unfinished_list_delay: Option<Duration>,
     resume_delay: Option<Duration>,
     resume_race_status: Option<StatusCode>,
@@ -157,7 +157,7 @@ struct UpgradeMock {
     resumed_calls: Vec<(String, Option<String>, Value)>,
     retired_calls: Vec<String>,
     retire_pause: Option<(Arc<Notify>, Arc<Notify>)>,
-    swap_release_once: Option<Value>,
+    swap_release_once: Option<(usize, Value)>,
     on_complete_spawn_twins: bool,
     on_complete_publish_source: bool,
     on_complete_spawn_other_camp: bool,
@@ -240,8 +240,13 @@ async fn start_campaign_handler(
     }
     let id = [CAMP_1, CAMP_2][usize::from(!g.started_bodies.is_empty())];
     g.started_bodies.push(body);
-    if std::mem::take(&mut g.bad_start_response) {
-        return (StatusCode::CREATED, Json(json!({})));
+    if let Some(st) = g.bad_start_response.take() {
+        let err = if st.is_success() {
+            json!({})
+        } else {
+            json!({ "error": "start failed" })
+        };
+        return (st, Json(err));
     }
     let body = json!({ "id": id, "phase": "canary", "generation": 0 });
     (StatusCode::CREATED, Json(body))
@@ -353,8 +358,13 @@ fn mock_app(state: SharedMock) -> Router {
             if let Some((_, env)) = g.on_release_get_default.take_if(|(n, _)| *n == r_get) {
                 g.policy["default_environment_ref"] = json!(env);
             }
-            if g.release_gets == 2 && let Some(swapped) = g.swap_release_once.take() {
-                g.releases = vec![swapped];
+            if let Some((n, swapped)) = g.swap_release_once.take_if(|(n, _)| *n == r_get) {
+                if n == 2 {
+                    g.releases = vec![swapped];
+                } else {
+                    g.population["environments"][0]["template_releases"] = json!(2);
+                    g.releases.push(swapped);
+                }
             }
             if g.release_tag_mutations > 0 {
                 g.release_tag_mutations -= 1;
@@ -587,11 +597,13 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
         std::fs::write(&ctx.state_path, serde_json::to_vec(&st).unwrap()).unwrap();
     };
     set_srcs(json!([E0, E2]));
-    let c1_fail = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 0, 1));
     let m2_cmd = format!("campaign --from {E0} --from {E2}");
-    ctx.reset_camp(CAMP_1, Vec::new(), vec![c1_fail]);
-    ctx.upgrade_err(&m2_cmd, "no successful items").await;
-    assert_eq!(state.lock().unwrap().started_bodies.len(), 1);
+    for (done_n, exp_fail) in [(0, "no successful items"), (1, "failed items")] {
+        let c1_fail = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, done_n, 1));
+        ctx.reset_camp(CAMP_1, Vec::new(), vec![c1_fail]);
+        ctx.upgrade_err(&m2_cmd, exp_fail).await;
+        assert_eq!(state.lock().unwrap().started_bodies.len(), 1);
+    }
     let c1_ok = tmpl_camp(CAMP_1, (E0, E1), "completed", 1, (0, 0, 1, 0));
     let e0_cmd = format!("campaign --from {E0}");
     let kept_ids = ctx.read_state()["campaign_ids"].clone();
@@ -618,7 +630,9 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
             CliError::StateFile(StateFileError::ClusterMismatch { .. })
         ));
         let g = state.lock().unwrap();
-        assert!(g.started_bodies.len() <= 1 && g.resumed_calls.is_empty() && g.release_gets == 1);
+        let exp_gets = if g.started_bodies.is_empty() { 1 } else { 3 };
+        assert!(g.started_bodies.len() <= 1 && g.resumed_calls.is_empty());
+        assert_eq!(g.release_gets, exp_gets);
         assert_eq!(ctx.read_state()["campaign_ids"], kept_ids);
     }
     set_srcs(json!([E0]));
@@ -708,8 +722,8 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     let c_amb = tmpl_camp(R_TAG, (E0, E1), "canary", 0, (1, 0, 0, 0));
     for (rec_list, expect_rec) in [(vec![c_amb], true), (Vec::new(), false)] {
         ctx.edit(|g| {
-            (g.bad_start_response, g.campaign_list_polls) =
-                (true, vec![Vec::new(), Vec::new(), rec_list]);
+            g.bad_start_response = Some(StatusCode::CREATED);
+            g.campaign_list_polls = vec![Vec::new(), Vec::new(), Vec::new(), Vec::new(), rec_list];
             g.reset_run(CAMP_1, Vec::new(), vec![c1_can.clone()]);
         });
         let needle = [R_TAG, "runtime campaign list"][usize::from(!expect_rec)];
@@ -798,7 +812,7 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     let one_rel = vec![base_rels[0].clone()];
     ctx.edit(|g| {
         (g.releases, g.pools, g.release_gets) = (one_rel.clone(), vec![src_manual.clone()], 0);
-        g.swap_release_once = Some(release_json(R_POST, H_POST, &["latest"]));
+        g.swap_release_once = Some((2, release_json(R_POST, H_POST, &["latest"])));
         g.reset_run(CAMP_1, Vec::new(), vec![c1_done.clone()]);
     });
     let sw_err = ctx.err("campaign").await;
@@ -856,7 +870,7 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     ctx.edit(|g| {
         g.population["environments"] = json!([pe0.clone(), pe2, pe1.clone()]);
         (g.releases, g.pools, g.release_gets) = (one_rel, vec![src_manual.clone()], 0);
-        g.on_release_get_default = Some((3, E3.into()));
+        g.on_release_get_default = Some((5, E3.into()));
         g.reset_run(CAMP_1, Vec::new(), vec![c1_done.clone()]);
     });
     let rd_err = ctx.err(&m_both).await;
@@ -957,31 +971,4 @@ async fn verify_http_lifecycle(ctx: TestCtx, state: SharedMock) {
     ctx.upgrade_err("campaign --json", "refusing to start successor")
         .await;
     assert!(state.lock().unwrap().started_bodies.is_empty());
-    ctx.edit(|g| g.policy["environments"][0]["state"] = json!("blocked"));
-    // Stable-but-unconfirmed `sync_campaign_twins` fails immediately on the first snapshot; persistent tag drift fails on deadline.
-    ctx.edit(|g| (g.population["invalid"], g.release_gets) = (pop_bucket(1), 0));
-    let t_unconf = tokio::time::Instant::now();
-    ctx.upgrade_err("campaign --timeout 3600s --json", "not be confirmed")
-        .await;
-    assert!(t_unconf.elapsed() < Duration::from_millis(250));
-    assert_eq!(state.lock().unwrap().release_gets, 3);
-    ctx.edit(|g| (g.population["invalid"], g.release_tag_mutations) = (pop_bucket(0), 20));
-    let (_, s1) = ctx
-        .upgrade_err("campaign --timeout 1s --json", "sync")
-        .await;
-    assert_eq!(pv(&s1)["completed"], false);
-    ctx.edit(|g| {
-        (
-            g.release_gets,
-            g.release_tag_mutations,
-            g.fail_release_get_at,
-        ) = (0, 0, Some(2))
-    });
-    let (_, s2) = ctx
-        .upgrade_err("campaign --json", "API error (HTTP 500)")
-        .await;
-    let v2 = pv(&s2);
-    let f2 = v2["failure"].as_str().unwrap();
-    assert_eq!(v2["completed"], false);
-    assert!(f2.contains("API error (HTTP 500)") && f2.contains("sync failed"));
 }

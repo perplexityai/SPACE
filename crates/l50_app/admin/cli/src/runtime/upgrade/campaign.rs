@@ -8,8 +8,12 @@ use pplx_space_execution_spec::EnvironmentReference;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+pub(super) use self::plan::terminal_successor_block;
 use self::{
-    plan::{scan_campaigns_for_target, validate_adopted_campaigns},
+    plan::{
+        attached_preview_refusal, paused_reason, scan_campaigns_for_target, stored_limits_reason,
+        validate_adopted_campaigns,
+    },
     report::{
         CampaignRunReport, CampaignSummaryEntry, WireCampaign, WireCampaignPage,
         collect_campaign_warnings, held_reason, passed_canary_gate, past_canary_reason,
@@ -35,7 +39,7 @@ use crate::{
         with_query,
     },
 };
-mod plan;
+pub(super) mod plan;
 pub(super) mod report;
 const STALE_BASE: &str = ": saved rollback baseline no longer matches current release inventory";
 const MIN_ZERO_SCAN_WINDOW: Duration = Duration::from_secs(30);
@@ -43,22 +47,6 @@ fn campaign_inventory_sig(cs: &[WireCampaign]) -> Vec<(Uuid, CampaignPhase, u64,
     cs.iter()
         .map(|c| (c.id, c.phase, c.generation, c.items))
         .collect()
-}
-pub(super) fn terminal_successor_block(
-    src: EnvironmentReference,
-    to: EnvironmentReference,
-    prior: &WireCampaign,
-    pause_at_canary: bool,
-) -> Option<String> {
-    let c = prior.items;
-    let clean = prior.phase == CampaignPhase::Completed && c.failed == 0 && c.skipped == 0;
-    if !clean {
-        return Some(format!(
-            "refusing to start successor template campaign for source {src}: prior campaign {} targeting {to} finished with phase={}, done={}, failed={}/{}, skipped={}; inspect with `runtime campaign show {}` and use `runtime campaign start` to authorize a new attempt",
-            prior.id, prior.phase, c.done, c.failed, prior.failure_budget, c.skipped, prior.id
-        ));
-    }
-    (pause_at_canary && passed_canary_gate(prior)).then(|| past_canary_reason(prior))
 }
 impl AdminClient {
     /// Drive template twin campaigns from `canary` through `rolling` to `completed`.
@@ -135,7 +123,7 @@ impl AdminClient {
             let confirm = self.confirm_same_cluster(&cluster, store.path());
             dl.run("confirming cluster identity", confirm).await?;
         }
-        let adopted_srcs = validate_adopted_campaigns(
+        let (adopted_srcs, adopted_camps) = validate_adopted_campaigns(
             &adopt_ids,
             &args.from,
             &camps_after,
@@ -193,33 +181,33 @@ impl AdminClient {
                 }
             }
         }
+        let concurrent = camps_before.iter().any(|c| !c.phase.is_finished())
+            || camps_after.iter().any(|c| !c.phase.is_finished())
+            || campaign_inventory_sig(&camps_before) != campaign_inventory_sig(&camps_after);
+        if !sources.is_empty() && can_capture && !prior_target_work && concurrent {
+            return Err(CliError::Argument(format!(
+                "unrelated template campaign activity overlapped pre-campaign baseline capture for {to}; wait for unfinished campaigns to settle or abort them, then re-run"
+            )));
+        }
         if !args.dry_run && (!sources.is_empty() || !adopt_ids.is_empty()) {
             let confirm = self.confirm_same_cluster(&cluster, store.path());
             dl.run("confirming cluster identity", confirm).await?;
-            let concurrent = camps_before.iter().any(|c| !c.phase.is_finished())
-                || camps_after.iter().any(|c| !c.phase.is_finished())
-                || campaign_inventory_sig(&camps_before) != campaign_inventory_sig(&camps_after);
             let baseline = if !sources.is_empty() && can_capture && !prior_target_work {
-                if concurrent {
-                    return Err(CliError::Argument(format!(
-                        "unrelated template campaign activity overlapped pre-campaign baseline capture for {to}; wait for unfinished campaigns to settle or abort them, then re-run"
-                    )));
-                } else if !pop_stable {
+                if !pop_stable {
                     return Err(CliError::Argument(
                         "release inventory changed while capturing pre-campaign baseline; re-run once cluster state stabilizes".into(),
                     ));
-                } else {
-                    let mut all_srcs = saved_srcs.clone();
-                    extend_unique(&mut all_srcs, sources.iter().copied());
-                    Some(collect_baseline(
-                        &population,
-                        to,
-                        &all_srcs,
-                        &pre_releases,
-                        &pre_pools,
-                        pop_stable,
-                    ))
                 }
+                let mut all_srcs = saved_srcs.clone();
+                extend_unique(&mut all_srcs, sources.iter().copied());
+                Some(collect_baseline(
+                    &population,
+                    to,
+                    &all_srcs,
+                    &pre_releases,
+                    &pre_pools,
+                    pop_stable,
+                ))
             } else {
                 None
             };
@@ -242,13 +230,23 @@ impl AdminClient {
         let mut campaign_ids: Vec<Uuid> = adopt_ids;
         let mut started_or_attached = false;
         let (mut entries, mut paused_at_canary, mut ambiguous_source) = (Vec::new(), false, None);
-        let (mut failure, mut fatal_err) = (None, None);
-        let (mut ran_any_source, mut blocked_starts) = (false, Vec::new());
+        let (mut failure, mut fatal_err, mut blocked_starts) = (None, None, Vec::new());
         let fmt_block = |src: EnvironmentReference, why: &str| {
             let s = if why.starts_with(':') { "" } else { " " };
             format!("refusing to start new template campaign for source {src}{s}{why}")
         };
-        for &src in &sources {
+        let preview_knobs = (args.pause_at_canary, args.wave_size, args.failure_budget);
+        let iter_sources = if recovery_only {
+            entries.extend(
+                adopted_camps
+                    .into_iter()
+                    .map(|c| CampaignSummaryEntry::observed(true, c)),
+            );
+            &[][..]
+        } else {
+            &sources[..]
+        };
+        for &src in iter_sources {
             let initial_obs = attached_by_source.get(&src).cloned();
             if args.dry_run {
                 match initial_obs {
@@ -261,9 +259,7 @@ impl AdminClient {
                             continue;
                         }
                         extend_unique(&mut campaign_ids, [campaign.id]);
-                        let past_can = args.pause_at_canary && passed_canary_gate(&campaign);
-                        let reason = held_reason(&campaign)
-                            .or_else(|| past_can.then(|| past_canary_reason(&campaign)));
+                        let reason = attached_preview_refusal(&campaign, preview_knobs);
                         entries.push(CampaignSummaryEntry::observed(true, campaign));
                         if let Some(reason) = reason {
                             failure = Some(reason);
@@ -273,11 +269,8 @@ impl AdminClient {
                     None => match terminal_by_source.get(&src) {
                         Some(prior) => {
                             extend_unique(&mut campaign_ids, [prior.id]);
-                            let reason = (!recovery_only)
-                                .then(|| {
-                                    terminal_successor_block(src, to, prior, args.pause_at_canary)
-                                })
-                                .flatten();
+                            let reason =
+                                terminal_successor_block(src, to, prior, args.pause_at_canary);
                             entries.push(CampaignSummaryEntry::observed(true, prior.clone()));
                             if let Some(reason) = reason {
                                 failure = Some(reason);
@@ -305,23 +298,17 @@ impl AdminClient {
             let fresh_start = initial_obs.is_none();
             if let (true, Some(prior)) = (fresh_start, terminal_by_source.get(&src)) {
                 extend_unique(&mut campaign_ids, [prior.id]);
-                if !recovery_only
-                    && let Some(r) = terminal_successor_block(src, to, prior, args.pause_at_canary)
-                {
+                if let Some(r) = terminal_successor_block(src, to, prior, args.pause_at_canary) {
                     blocked_starts.push(r);
                 }
                 entries.push(CampaignSummaryEntry::observed(true, prior.clone()));
-                continue;
-            }
-            if recovery_only {
                 continue;
             }
             if let (true, Some(why)) = (fresh_start, &fresh_start_block) {
                 blocked_starts.push(fmt_block(src, why));
                 continue;
             }
-            let rc = std::mem::replace(&mut ran_any_source, true);
-            let step = (src, &sources[..], initial_obs, rc);
+            let step = (src, &sources[..], initial_obs);
             match self
                 .drive_source_campaign(step, &args, (&cluster, &store), lock.as_ref(), dl)
                 .await
@@ -369,7 +356,15 @@ impl AdminClient {
                     if fresh_start
                         && id.is_none()
                         && sent
-                        && matches!(&err, CliError::Transport(_) | CliError::Decode(_))
+                        && matches!(
+                            &err,
+                            CliError::Transport(_)
+                                | CliError::Decode(_)
+                                | CliError::Api {
+                                    status: 500..=599,
+                                    ..
+                                }
+                        )
                     {
                         ambiguous_source = Some(src);
                     }
@@ -501,11 +496,10 @@ impl AdminClient {
     }
     async fn drive_source_campaign(
         &self,
-        (src, sources, initial_obs, recheck): (
+        (src, sources, initial_obs): (
             EnvironmentReference,
             &[EnvironmentReference],
             Option<WireCampaign>,
-            bool,
         ),
         args: &RuntimeUpgradeCampaignArgs,
         tgt: (&ClusterIdentity, &UpgradeStateStore),
@@ -539,7 +533,7 @@ impl AdminClient {
             }
             None => {
                 let (id, obs) = self
-                    .start_campaign_step((src, sources, recheck), args, tgt, lock, dl)
+                    .start_campaign_step((src, sources), args, tgt, lock, dl)
                     .await?;
                 (id, obs.is_some(), obs)
             }
@@ -578,7 +572,7 @@ impl AdminClient {
     }
     async fn start_campaign_step(
         &self,
-        (from, sources, recheck): (EnvironmentReference, &[EnvironmentReference], bool),
+        (from, sources): (EnvironmentReference, &[EnvironmentReference]),
         args: &RuntimeUpgradeCampaignArgs,
         tgt: (&ClusterIdentity, &UpgradeStateStore),
         lock: Option<&StateFileLock>,
@@ -613,24 +607,6 @@ impl AdminClient {
             let w = "source was not part of the saved rollback baseline";
             return Err(PollStop::RefusedStart(format!("{pfx}: {w}")));
         }
-        if recheck
-            && let Err(e) = self
-                .sync_campaign_twins(tgt, lock, (args.to, false), dl)
-                .await
-        {
-            return Err(match e {
-                CliError::Argument(m) if m.contains("not be confirmed") => {
-                    PollStop::RefusedStart(format!("{pfx}{STALE_BASE}"))
-                }
-                CliError::Argument(m) if m.contains("concurrent template campaign") => {
-                    PollStop::RefusedStart(format!("{pfx}: {m}"))
-                }
-                other => pre_err(other),
-            });
-        }
-        self.confirm_target_default(args.to, dl)
-            .await
-            .map_err(pre_err)?;
         let live = dl
             .run(
                 "checking source campaign history",
@@ -646,6 +622,23 @@ impl AdminClient {
         if let Some(prior) = live_term.remove(&from) {
             return Err(PollStop::SettledBeforeStart(Box::new(prior)));
         }
+        if let Err(e) = self
+            .sync_campaign_twins(tgt, lock, (args.to, false), dl)
+            .await
+        {
+            return Err(match e {
+                CliError::Argument(m) if m.contains("not be confirmed") => {
+                    PollStop::RefusedStart(format!("{pfx}{STALE_BASE}"))
+                }
+                CliError::Argument(m) if m.contains("concurrent template campaign") => {
+                    PollStop::RefusedStart(format!("{pfx}: {m}"))
+                }
+                other => pre_err(other),
+            });
+        }
+        self.confirm_target_default(args.to, dl)
+            .await
+            .map_err(pre_err)?;
         let body = StartBody {
             kind: RuntimeCampaignKindArg::Templates.as_str(),
             from_environment_ref: from.to_string(),
@@ -740,10 +733,15 @@ impl AdminClient {
                 return Err(PollStop::failed(attached, camp, msg));
             }
             match camp.phase {
-                CampaignPhase::Completed if camp.items.done == 0 && camp.items.failed > 0 => {
+                CampaignPhase::Completed if camp.items.failed > 0 => {
                     let c = camp.items;
+                    let detail = if c.done == 0 {
+                        "no successful items"
+                    } else {
+                        "failed items"
+                    };
                     let msg = format!(
-                        "campaign {id} completed with no successful items (done={}, failed={}, skipped={}); inspect cluster-controller logs before retrying",
+                        "campaign {id} completed with {detail} (done={}, failed={}, skipped={}); inspect cluster-controller logs before retrying",
                         c.done, c.failed, c.skipped
                     );
                     return Err(PollStop::failed(attached, camp, msg));
@@ -758,11 +756,7 @@ impl AdminClient {
                     return Err(PollStop::failed(attached, camp, msg));
                 }
                 CampaignPhase::Paused => {
-                    let (c, fb, g) = (camp.items, camp.failure_budget, camp.generation);
-                    let msg = format!(
-                        "campaign {id} stopped in phase=paused at generation {g} (failed={}/{fb}, pending={}, in_flight={}, done={}, skipped={}); inspect cluster-controller logs before resuming with `space-admin-cli runtime campaign resume {id} --reason TEXT --if-generation {g}`",
-                        c.failed, c.pending, c.in_flight, c.done, c.skipped
-                    );
+                    let msg = paused_reason(&camp);
                     return Err(PollStop::failed(attached, camp, msg));
                 }
                 CampaignPhase::Canary | CampaignPhase::Rolling => {
@@ -794,13 +788,8 @@ impl AdminClient {
                             && (camp.max_in_flight_per_cluster > args.wave_size
                                 || camp.failure_budget > args.failure_budget)
                         {
-                            let msg = format!(
-                                "refusing to resume attached canary campaign {id}: stored limits (wave_size={}, failure_budget={}) exceed requested flags (--wave-size {}, --failure-budget {})",
-                                camp.max_in_flight_per_cluster,
-                                camp.failure_budget,
-                                args.wave_size,
-                                args.failure_budget
-                            );
+                            let msg =
+                                stored_limits_reason(&camp, args.wave_size, args.failure_budget);
                             return Err(PollStop::failed(attached, camp, msg));
                         }
                         let reason =
