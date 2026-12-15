@@ -1,11 +1,11 @@
 # Tenant identity: design
 
-**Status: draft.** The high- and low-level design for the
+**Status: draft.** The design for the
 [tenant identity RFC](../rfcs/2026-12-07-tenant-identity.md). The RFC fixes the
-end state. This document says how SPACE gets there, change by change, and how
-the organization model is removed.
+end state. This document says how SPACE gets there, phase by phase, and how
+each workload that keys on the organization today moves to the tenant.
 
-## High-level design
+## Overview
 
 ### Phase 1 and the end state
 
@@ -79,173 +79,151 @@ flowchart LR
 The BYOK key tables move last, after a dry-run unwrap of every data key through
 `tenant_id` comes back clean.
 
-## Low-level design
+Phase 1 is [#3028](https://github.com/perplexityai/SPACE/pull/3028) (the column
+and its update trigger) and [#3189](https://github.com/perplexityai/SPACE/pull/3189)
+(ingress and writers). Beyond tagging, it folds a non-nil tenant into the
+create idempotency fingerprint and writes the native-create payload tenant
+only behind `SPACE_NATIVE_CREATE_TENANT_ID_ENABLED`, which is turned on once
+every executor reads the field.
 
-### Phase 1: sandboxes
+## How each workload is covered
 
-A migration PR, then a code PR.
+Each workload below says what it keys on today, what it keys on in the end
+state, which phase moves it and what stays the caller's job. Until its phase
+lands, a workload keeps keying on the API key's organization, so a caller
+keeps sending the federated headers until every workload it depends on has
+moved.
 
-Migration:
+### Billing and usage
 
-- `ALTER TABLE sandboxes ADD COLUMN tenant_id uuid`. Nullable, no default:
-  catalog only, no rewrite.
-- No insert trigger and no comparison with `org_id`. Writers that do not set
-  the column (binaries older than the code PR, `scripts/bootstrap-templates.sh`)
-  leave it NULL, so rollback needs nothing.
-- A `BEFORE UPDATE OF tenant_id` trigger refuses any change to a non-NULL
-  value, except from the nil tenant to another value. NULL to a value stays
-  allowed for phase 3.
-- No index yet. Nothing reads the column until phase 3.
-- The column comment says it is not read yet.
+- **Today.** SPACE meters nothing and exports no usage. Callers bill on their
+  own IDs: Computer on the Perplexity organization, API platform on
+  `api_org_id`, a random UUID used as the Metronome alias.
+- **End state.** Usage SPACE reports (sandbox lifetimes, sizes, operations)
+  carries `tenant_id`. The caller maps the tenant to its billing account.
+  SPACE stores no billing accounts.
+- **How it moves.** Nothing changes in SPACE until a usage feed exists. Phase 1
+  already gives every new sandbox its tenant, so a feed built later can group
+  by `sandboxes.tenant_id` with no further migration.
+- **Caller's job.** Send the same tenant ID it bills on, and one ID per
+  customer across callers.
 
-The down migration drops the trigger, its function and the column.
+### Request-rate limits
 
-Code:
+- **Today.** One cluster-wide bucket per endpoint; nothing per customer.
+  SPACE#2987, which proposed checking before authentication, is closed.
+- **End state.** A per-tenant bucket keyed by `x-tenant-id`, with limits from
+  `tenant_settings` and a default for tenants with no row. The nil tenant gets
+  its own limit, so untagged traffic cannot starve tagged tenants.
+- **How it moves.** The limiter runs after key authentication, where the
+  tenant is already in the request extensions from phase 1. It needs no
+  table and no column, so it can ship any time after phase 1; its limits move
+  to `tenant_settings` once phase 2 creates it.
+- **Caller's job.** Per-end-user rate limits inside a tenant.
 
-- An ingress step in `crates/l40_api/api/src/middleware/auth.rs`, after key
-  authentication in `require_native_auth` and `require_e2b_api_key`, reads
-  `x-tenant-id`, parses it as a hyphenated UUID and inserts the tenant into
-  the request extensions and the request span. A missing header gives the nil
-  tenant and increments a counter; a value that is not a UUID, or a repeated
-  header, is a 400. Any authenticated key may send it.
-- Console sessions and admin create-on-behalf get the nil tenant.
-- `SandboxCreate` gains `tenant_id`, bound by `insert_unplaced_at` and
-  `insert_pooled`. Cold creates and warm-pool adoptions write the request's
-  tenant. Forks and restores copy the parent row's `tenant_id`, or nil for a
-  parent that predates the column; a request tenant that differs from the
-  parent's is counted.
-- Native creates are queued, and `CreateSandboxOperationPayload` refuses
-  unknown fields, so the payload's `tenant_id` is written only when
-  `SPACE_NATIVE_CREATE_TENANT_ID_ENABLED` is on. The flag is turned on after
-  every executor reads the field. Until then native rows get nil, and the
-  counter records the header as dropped rather than received.
-- Idempotency records are keyed by organization, so a create's request
-  fingerprint folds in a non-nil tenant. Reusing one idempotency key for two
-  tenants is a 409, not a replay of the other tenant's operation. Requests
-  without a tenant keep their existing fingerprints.
-- The federated headers and their resolution are unchanged.
-- The request-rate limiter from SPACE#2987 can add a per-tenant bucket keyed
-  by the header later. That needs no table.
+### Sandbox quotas
 
-### Phase 2: other tables
+- **Today.** `SANDBOXES_HELD` in `public_operations::quota` counts live
+  sandboxes and in-flight creates per `org_id`, plus a per-user share filtered
+  on `user_id`. Per-organization overrides come from `native_sandbox_limits`,
+  a config map keyed by organization ID.
+- **End state.** The same count keyed by `sandboxes.tenant_id` and
+  `public_operations.tenant_id`, with limits from `tenant_settings`. The
+  per-user share is gone.
+- **How it moves.**
+  - Phase 2 adds `tenant_id` to `public_operations`, and the overrides are
+    copied into `tenant_settings` keyed by each organization's tenant value.
+  - Phase 3 settles NULL and nil rows, adds an index on live rows by
+    `tenant_id` (`CONCURRENTLY`), and switches the count and the advisory
+    lock key to the tenant.
+  - Until phase 3, quotas stay per organization. A caller that stops sending
+    the federated headers early puts all its tenants on one quota.
+- **Caller's job.** Per-user caps inside a tenant.
 
-Same shape as phase 1 for `templates` and `node_groups`, then the child and
-request tables. Writers bind `tenant_id` themselves; there are no insert
-triggers.
+### Organization-scoped templates
 
-| Table | Writers take `tenant_id` from |
-| --- | --- |
-| `snapshots` | `sandboxes` by `sandbox_id` |
-| `sandbox_archives` | `sandboxes` by `sandbox_id` |
-| `template_releases` | `templates` by `(template_name, org_id)` |
-| snapshot and release storage locations | their snapshot or release |
-| `public_operations`, `public_idempotency_records`, `data_plane_sessions` | the request's tenant (no single parent row) |
+- **Today.** `templates.visibility` is `generic` or `org_specific`, and an
+  org-specific template carries `org_id` (`org_specific_requires_owner`).
+  Template builds are authorized per organization through
+  `template_tenant_publication_grants` and `template_build_base_grants`, and
+  admins set visibility per organization.
+- **End state.** `org_specific` becomes tenant-specific: the template carries
+  `tenant_id`, and only that tenant's requests see or launch it. Generic
+  templates keep `tenant_id` NULL, enforced by
+  `CHECK ((visibility = 'generic') = (tenant_id IS NULL))`. Releases inherit
+  the template's tenant. The publication and build grants are keyed by
+  `tenant_id`.
+- **How it moves.**
+  - Phase 2 adds `tenant_id` to `templates`, `template_releases` and the two
+    grant tables. A template build writes the request's tenant. A release
+    copies its template's.
+  - Phase 3 backfills existing org-specific templates from their
+    organization's tenant value, switches visibility and launch checks to
+    `tenant_id`, and moves the admin visibility route to take a tenant UUID.
+  - Until phase 3, a private template is visible to every tenant served by
+    the same key's organization.
+- **Caller's job.** Sharing a template between its own tenants. Whether SPACE
+  keeps cross-tenant publication is an open question in the RFC.
 
-`api_keys` gets no `tenant_id`: one key serves every tenant its caller
-serves.
+### Organization-scoped node groups
 
-`tenant_settings` is created here: `tenant_id uuid PRIMARY KEY`,
-`byok_enabled`, `snapshot_base_object_storage_uri` and the custom quota
-limits, all defaulting to today's defaults. It is filled from `organizations`
-for the organizations that change a default, and read from phase 3.
-`snapshots` and `sandbox_archives` gain the storage URI they were written
-under, so moving the setting does not break older material.
+- **Today.** A `node_groups` row with `org_id` NULL is shared; one with
+  `org_id` set is dedicated to that organization. A dedicated group's
+  `template_policy` is `default` or `restricted`
+  (`node_groups_restricted_requires_org`), and placement resolves a sandbox's
+  group from its organization (`node_group_placement`).
+- **End state.** `node_groups.tenant_id` replaces `org_id` with the same
+  rules: NULL is shared, set is dedicated, and `restricted` still requires a
+  tenant. Placement matches the group's `tenant_id` against the sandbox's.
+- **How it moves.**
+  - Phase 2 adds the column, with
+    `CHECK ((org_id IS NULL) = (tenant_id IS NULL))` while both exist, and
+    fills it from each dedicated group's organization.
+  - Phase 3 switches placement and the admin node group routes to
+    `tenant_id`. Placement already reads the sandbox row, which carries
+    `tenant_id` from phase 1.
+- **Caller's job.** Under full trust any key that names a tenant gets its
+  dedicated capacity. Deciding which requests may name a tenant with
+  dedicated capacity is the caller's job.
 
-`clusters.managing_org_id` is not a tenant and is left out until someone
-decides what it becomes.
+### BYOK and credential encryption
 
-### Phase 3: switch
+- **Today.**
+  - `organizations.byok_enabled` turns it on at create time.
+  - The key tables (`org_master_keys`, `org_branching_keys`,
+    `sandbox_volume_encryption`, `credential_references`,
+    `org_storage_vend_identities`) are keyed by `org_id`.
+  - The broker name is `COALESCE(upstream_org_id, organizations.id)`, sent
+    with a per-user sealed grant stored per sandbox. Org-scoped operations
+    borrow a sibling sandbox's grant.
+  - Wrapped volume DEKs bind (`organizations.id`, sandbox ID) in their
+    associated data, and `Encrypt` envelopes bind (`organizations.id`, user
+    UUID, purpose).
+- **End state.** `tenant_settings.byok_enabled` turns it on. The key tables
+  are keyed by `tenant_id`. The broker name is `tenant_id`, and SPACE
+  authenticates to the broker by workload identity plus tenant, with no
+  grant.
+- **How it moves.**
+  - Phase 2 copies `byok_enabled` into `tenant_settings` and adds
+    `tenant_id` to the key tables, filled with the value the broker already
+    receives, so no intermediate key is reissued.
+  - Phase 3 has a dry-run tool unwrap every existing DEK and envelope through
+    `tenant_id`; a clean run gates switching the credential manager. The
+    grant store drops its owner joins and borrows by `tenant_id`, which needs
+    nothing from the broker.
+  - Before phase 4 drops `organizations` and `users`, existing material either
+    keeps its legacy organization and user UUIDs on the key rows, used only to
+    rebuild associated data, or is rewrapped under `tenant_id`.
+  - The grant headers go once the broker accepts workload identity. That is a
+    broker-side change.
+  - Composite foreign keys such as `(master_key_id, org_id)` are replaced with
+    `(…, tenant_id)` keys before the old ones are dropped. Key rows are never
+    deleted by cascade.
+- **Caller's job.** Send, for a BYOK tenant, exactly the UUID the broker knows
+  it by. A different value is a different tenant whose data the first
+  tenant's keys cannot read.
 
-1. Count NULL and nil-tenant rows in every table with `tenant_id`. Rows created
-   before phase 1, or by callers that did not yet send the header, are the
-   tail: mostly suspended sandboxes with no delete stage, their snapshots and
-   archives, and long-lived templates.
-2. Settle the tail once, with the numbers in hand: either a single `UPDATE`
-   with `COALESCE(upstream_org_id, id::text)::uuid` from the row's
-   organization, or retire the rows. The update trigger allows NULL or nil to a
-   value. First confirm every `upstream_org_id` parses as a UUID.
-3. Make the column required where the table needs it: add
-   `CHECK (tenant_id IS NOT NULL) NOT VALID`, `VALIDATE` it in a later
-   migration, then `SET NOT NULL`, which uses the validated check and does not
-   scan. Generic templates and shared node groups keep NULL, so those tables
-   get `CHECK ((org_id IS NULL) = (tenant_id IS NULL))` instead.
-4. Add the indexes readers need, `CONCURRENTLY`, one per migration.
-5. Code: scoping, quotas, limits and the credential manager read `tenant_id`.
-   Writers bind the tenant from the request or the parent row. Before the
-   credential manager switches, a dry-run tool unwraps every existing data key
-   through `tenant_id`; a clean run gates the switch.
-   - The idempotency unique key becomes `(tenant_id, api_product, method,
-     path_template, idempotency_key)`.
-   - The federated grant store drops its `users` and `organizations` joins:
-     the owner match goes under full trust, and the sibling borrow selects by
-     `sandboxes.tenant_id`.
-   - Queued operations store the API key ID in place of `actor_user_id`. The
-     create and fork executors build an actor of tenant plus key from the
-     operation row instead of loading a `User`, and the controllers that take
-     `&User` take that actor.
-   - Settings reads (`byok_enabled`, the snapshot base URI, limit overrides)
-     move to `tenant_settings`.
-   - Responses drop owner email, upstream IDs and actor email, with notice to
-     callers.
-6. The key broker accepts workload identity plus tenant in place of the
-   per-user service grant. Until it does, the federated user and grant
-   headers stay.
-
-### Phase 4: dropping the organization model
-
-Each table goes through the same four steps as the Dec 2 drops
-(`20261202171000` through `20261202171008`):
-
-1. **Stop using it.** A code change removes every read and write. Ship it.
-2. **Wait for the rollback floor.** No deployed binary, and no rollback target,
-   may still use the table.
-3. **Drop the foreign keys in one migration.** `lock_timeout = '200ms'` and
-   `statement_timeout = '5s'`. Take the referenced table first with
-   `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE`, then the referencing tables with
-   `NOWAIT`, so the migration never waits while holding the referenced table and
-   cannot deadlock. A timeout or a `NOWAIT` refusal raises 55P03, which the
-   migrator retries. Each drop carries `-- squawk-ignore ban-drop-constraint`.
-   The down migration re-adds the keys with `SHARE ROW EXCLUSIVE` in the same
-   order.
-4. **Drop the table in its own migration,** as a single `DROP TABLE` statement
-   with `-- squawk-ignore ban-drop-table, require-lock-timeout,
-   require-statement-timeout`. The down migration re-creates it empty, with the
-   baseline columns, constraints, indexes and grants. For a credential table it
-   also revokes `space_user` and `space_ro`, as `20261202171005` does.
-
-Order, from least to most coupled:
-
-1. `org_id` foreign keys and columns on tables whose readers moved in phase 3.
-   These foreign keys point at `organizations`:
-
-   | Table | On delete |
-   | --- | --- |
-   | `sandboxes`, `templates`, `node_groups`, `users` | no action |
-   | `sandbox_archives`, `clusters` (`managing_org_id`) | restrict |
-   | `api_keys`, `public_operations`, `public_idempotency_records`, `credential_references`, `data_plane_org_revocation_epochs`, `org_master_keys`, `org_storage_vend_identities`, `template_tenant_publication_grants`, `template_build_base_grants` | cascade |
-
-2. `sessions`, then `users`. The `*_user_id` foreign keys point at `users`:
-   `sandboxes`, `sandbox_archives` (restrict), `api_keys.created_by`,
-   `public_operations`, `data_plane_sessions`, `templates.delete_requested_by`,
-   and the admin tables `firewall_rules`, `runtime_upgrade_campaigns` and
-   `runtime_environment_policy` / `runtime_environment_states`. The admin
-   tables record console operators, not tenants; with console login gone they
-   record the admin API key, which must ship before `users` can go. API key
-   authentication stops joining `organizations` and choosing an actor user,
-   and console login, the organization and user admin routes and the
-   `organization_exists` guards on admin routes are deleted in the same step.
-3. `sandbox_federated_service_grants` and the federated owner code. The
-   credential manager uses these grants to reach the key broker today, so they
-   go only after it authenticates by workload identity.
-4. The BYOK key tables, `org_master_keys`, `org_branching_keys`,
-   `sandbox_volume_encryption`, `credential_references` and
-   `org_storage_vend_identities`, re-keyed on `tenant_id`. Their foreign keys
-   are composite, for example `(master_key_id, org_id)` into `org_master_keys`,
-   so each one is replaced with a `(…, tenant_id)` key before the old one is
-   dropped. Keys are never deleted by cascade.
-5. `organizations` last, once nothing references it.
-
-### Risks
+## Risks
 
 - **A tail that never ages out.** Phase 3 settles it explicitly; nothing
   depends on it shrinking by itself.
