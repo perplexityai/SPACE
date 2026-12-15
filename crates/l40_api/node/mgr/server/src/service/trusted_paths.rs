@@ -176,6 +176,15 @@ pub(crate) fn open_regular_file(directory: &File, name: &std::ffi::OsStr) -> Res
     open_regular_file_with_flags(directory, name, OFlag::O_RDONLY)
 }
 
+/// A new, empty regular file. Fails if anything already has the name.
+pub(super) fn create_empty_file(directory: &File, name: &std::ffi::OsStr) -> Result<File, Status> {
+    open_regular_file_with_flags(
+        directory,
+        name,
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
+    )
+}
+
 pub(super) fn open_bind_target(directory: &File, name: &std::ffi::OsStr) -> Result<File, Status> {
     // Do not truncate on retries. Validate the opened inode before mounting;
     // pathname checks followed by File::create can follow a replacement link.

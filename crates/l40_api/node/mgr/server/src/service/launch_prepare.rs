@@ -575,6 +575,16 @@ impl NodeManagerService {
             .map_err(|e| Status::internal(format!("cannot copy config into jail: {e}")))?;
         }
 
+        if !standalone {
+            let root = PathBuf::from(&jail_root);
+            let restore = req.snapshot_restore;
+            spawn_lifecycle_blocking(&_lifecycle_permit, move || {
+                super::empty_disk_slots::stage(&root, restore)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("stage empty disks task failed: {e}")))??;
+        }
+
         if standalone {
             let root = PathBuf::from(&jail_root);
             spawn_lifecycle_blocking(&_lifecycle_permit, move || {

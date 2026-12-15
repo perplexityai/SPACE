@@ -1060,6 +1060,8 @@ impl SandboxManagerService {
                     huge_pages: self.config.hugepages,
                     console: false,
                     builder,
+                    // Cloud Hypervisor boots no empty slots.
+                    empty_disk_slots: Default::default(),
                 },
             )
             .map_err(|e| activation_cleanup.failure(Status::failed_precondition(e.to_string())))?

@@ -1,6 +1,7 @@
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
+use pplx_space_node_runtime_core::boot::EmptyDiskSlots;
 use serde::Deserialize;
 
 const CONFIG_PATH: &str = "/space/etc/sandbox.toml";
@@ -25,6 +26,12 @@ pub struct SandboxConfig {
     /// At most [`MAX_BALLOON_HINT_TIMEOUT_MS`]. Default: unset, which makes
     /// no balloon calls at suspend.
     pub balloon_hint_timeout_ms: Option<NonZeroU32>,
+    /// Empty placeholder drives a Firecracker sandbox cold-boots with after
+    /// its root disk, so a volume can back one later without a restart. At
+    /// most [`EmptyDiskSlots::MAX`]. Restores keep the drives their snapshot
+    /// recorded. Default: 0, which boots the root disk alone.
+    #[serde(default)]
+    pub empty_disk_slots: EmptyDiskSlots,
 }
 
 /// Upper bound on `balloon_hint_timeout_ms`: a suspend holds the sandbox's

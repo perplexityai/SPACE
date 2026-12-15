@@ -547,6 +547,23 @@ free-page hinting then runs one hinting pass bounded by this time; timeouts and
 errors are logged and the snapshot proceeds. Unset, suspend makes no balloon
 calls.
 
+### Empty disk slots
+
+`empty_disk_slots` (0 to 8, default 0) in the node's `/space/etc/sandbox.toml`
+gives each Firecracker sandbox that cold-boots on the node that many empty
+drives after its root disk, so a volume can back one later without a restart.
+The root disk stays first (`/dev/vda`), and slot N is drive `slot_N`, backed by
+a new empty file `slot_N.img` in the sandbox's jail; the guest mounts none of
+them. 0 renders the same VM configuration as before the setting existed. Cloud
+Hypervisor sandboxes boot without slots.
+
+Like the balloon device, slots come from the cold boot: a sandbox restored from
+a snapshot, including a template's base snapshot or a pool donor, keeps the
+drives that snapshot captured. Every Firecracker restore stages all eight slot
+files, so a snapshot restores whatever the restoring node's setting is. A node
+without slot support cannot restore a snapshot taken with slots, so give every
+node that support before raising the setting on any of them.
+
 
 ## Object storage and snapshots
 

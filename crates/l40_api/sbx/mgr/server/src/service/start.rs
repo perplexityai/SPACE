@@ -2596,6 +2596,7 @@ impl SandboxManagerService {
             .map_err(|error| {
                 activation_cleanup.failure(Status::failed_precondition(error.to_string()))
             })?,
+            empty_disk_slots: self.config.empty_disk_slots,
         };
         let vm_config = pplx_space_node_runtime_core::boot::configuration(
             prepare_source.execution.runtime().kind,
