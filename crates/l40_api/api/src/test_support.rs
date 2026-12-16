@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    reason = "shared test-support helpers mirrored from pplx-space-control-plane; not every helper is used by pplx-space-api's own unit tests"
+)]
 
 use sqlx::PgPool;
 
