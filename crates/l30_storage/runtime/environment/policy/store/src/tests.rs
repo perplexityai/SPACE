@@ -877,6 +877,7 @@ async fn a_malformed_flag_fails_the_read_instead_of_reading_as_off() -> TestResu
         r#"{"upgrade_on_restore_enabled": "true"}"#,
         r#"{"upgrade_on_restore_enabled": 1}"#,
         r#"{"upgrade_on_restore_enabled": null}"#,
+        r#"{"upgrade_on_restore_enabled": {"enabled": true}}"#,
     ] {
         store_raw_config(p, malformed).await?;
         assert!(
@@ -925,6 +926,154 @@ async fn concurrent_unconditional_sets_serialize() -> TestResult {
         record.last_change.map(|c| c.reason).as_deref(),
         Some("disable")
     );
+    Ok(())
+}
+
+/// A newer binary's typed reader: this binary's key plus one it doesn't know
+/// yet, with a nested shape.
+#[derive(Debug, Default, PartialEq, serde::Deserialize)]
+struct NewerConfig {
+    #[serde(default)]
+    upgrade_on_restore_enabled: Option<bool>,
+    #[serde(default)]
+    future_setting: Option<FutureSetting>,
+}
+
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct FutureSetting {
+    limit: u32,
+    nested: serde_json::Value,
+}
+
+async fn read_as_newer(p: &PgPool) -> TestResult<NewerConfig> {
+    Ok(serde_json::from_value(raw_config(p).await?)?)
+}
+
+/// A newer binary's narrow write of its own key, as this binary writes its
+/// key: one `jsonb_set` and a generation bump under the row lock.
+async fn newer_writer_sets_future_setting(p: &PgPool, value: &str) -> TestResult<u64> {
+    let mut tx = p.begin().await?;
+    lock_generation(&mut *tx).await?;
+    let generation = sqlx::query_scalar::<_, i64>(sql!(
+        "UPDATE runtime_environment_policy
+         SET config = jsonb_set(config, '{future_setting}', $1::jsonb),
+             generation = generation + 1,
+             reason = 'newer writer'
+         WHERE singleton
+         RETURNING generation"
+    ))
+    .bind(value)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(u64::try_from(generation)?)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn binaries_of_both_versions_share_the_config_through_a_rollout() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    // The object as the migration leaves it reads as every default, for both.
+    assert_eq!(raw_config(p).await?, serde_json::json!({}));
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
+    assert_eq!(read_as_newer(p).await?, NewerConfig::default());
+
+    // A newer binary writes a key this one doesn't know, nested.
+    let future = r#"{"limit": 3, "nested": {"deeper": [1, {"k": "v"}]}}"#;
+    assert_eq!(newer_writer_sets_future_setting(p, future).await?, 1);
+    assert_eq!(
+        get_config(p).await?,
+        ClusterRuntimeEnvironmentConfig::default()
+    );
+
+    // This binary enables and disables its flag. The newer reader sees each
+    // change and its own key unchanged.
+    assert_eq!(
+        set_upgrade_on_restore_committed(p, true, Some(1), "enable").await?,
+        2
+    );
+    let newer = read_as_newer(p).await?;
+    assert_eq!(newer.upgrade_on_restore_enabled, Some(true));
+    let expected_future = FutureSetting {
+        limit: 3,
+        nested: serde_json::json!({"deeper": [1, {"k": "v"}]}),
+    };
+    assert_eq!(newer.future_setting.as_ref(), Some(&expected_future));
+    assert_eq!(
+        set_upgrade_on_restore_committed(p, false, Some(2), "disable").await?,
+        3
+    );
+    assert_eq!(
+        read_as_newer(p).await?.upgrade_on_restore_enabled,
+        Some(false)
+    );
+    // The newer key's stored value is the one written, not a reserialization.
+    assert_eq!(
+        raw_config(p).await?["future_setting"],
+        serde_json::from_str::<serde_json::Value>(future)?
+    );
+    set_upgrade_on_restore_committed(p, true, Some(3), "enable again").await?;
+
+    // The newer binary rewrites its key and leaves this binary's flag alone.
+    assert_eq!(
+        newer_writer_sets_future_setting(p, r#"{"limit": 4, "nested": null}"#).await?,
+        5
+    );
+    assert!(get_upgrade_on_restore_enabled(p).await?);
+    assert_eq!(
+        raw_config(p).await?,
+        serde_json::json!({
+            "future_setting": {"limit": 4, "nested": null},
+            "upgrade_on_restore_enabled": true,
+        })
+    );
+
+    // A write decided before the newer binary's write is refused.
+    assert!(matches!(
+        set_upgrade_on_restore_committed(p, false, Some(4), "stale").await,
+        Err(SetUpgradeOnRestoreError::StaleGeneration {
+            expected: 4,
+            current: 5
+        })
+    ));
+    assert!(get_upgrade_on_restore_enabled(p).await?);
+
+    // A wrong type never enables, for either reader, even beside newer keys.
+    for malformed in [r#""true""#, "null", "1", r#"{"enabled": true}"#] {
+        sqlx::query(sql!(
+            "UPDATE runtime_environment_policy
+             SET config = jsonb_set(config, '{upgrade_on_restore_enabled}', $1::jsonb)
+             WHERE singleton"
+        ))
+        .bind(malformed)
+        .execute(p)
+        .await?;
+        assert!(
+            matches!(
+                get_upgrade_on_restore_enabled(p).await,
+                Err(GetRuntimeEnvironmentConfigError::InvalidConfig(_))
+            ),
+            "{malformed} must fail the read"
+        );
+        assert_ne!(
+            read_as_newer(p)
+                .await
+                .ok()
+                .and_then(|c| c.upgrade_on_restore_enabled),
+            Some(true),
+            "{malformed} must not enable for the newer reader"
+        );
+    }
+
+    // Rolling the schema back drops the column: the flag reads off again.
+    sqlx::query(sql!(
+        "ALTER TABLE runtime_environment_policy DROP COLUMN config"
+    ))
+    .execute(p)
+    .await?;
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
     Ok(())
 }
 
