@@ -102,9 +102,11 @@ pub fn stored_report(
     recording: &Recording,
     evacuated_grew_at: i64,
     evacuate_asked_at: Option<i64>,
+    terminate_attempt: Option<i64>,
 ) -> StoredV2Report {
     StoredV2Report {
         reported_at: recording.now,
+        terminate_attempt,
         evacuated_grew_at,
         evacuate_asked_at,
         evacuated: report
@@ -469,7 +471,7 @@ struct Stored {
 /// recorded and the sandboxes it lists running, and what its gauges read.
 /// The draining and the terminating tick store a report the same way, so
 /// the same report reads the same. `Ok(None)` when the row no longer
-/// carries the generation; `Err` with the status when storing failed.
+/// carries the generation or attempt; `Err` with the status when storing failed.
 async fn store<S: DrainV2Sink>(
     sink: &S,
     node: &V2Node,
@@ -479,7 +481,13 @@ async fn store<S: DrainV2Sink>(
 ) -> Result<Option<Stored>, String> {
     let recording = record_evacuations(sink, node, report).await;
     let grew_at = evacuated_grew_at(node, report);
-    let stored = stored_report(report, &recording, grew_at, evacuate_asked_at(node));
+    let stored = stored_report(
+        report,
+        &recording,
+        grew_at,
+        evacuate_asked_at(node),
+        node.terminate_attempt,
+    );
     let stall = stalled(
         stored.finished(),
         node.evacuate,

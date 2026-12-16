@@ -274,11 +274,11 @@ impl DrainV2Sink for FakeSink {
 
     async fn return_drained(
         &self,
-        node_id: NodeId,
+        node: &V2Node,
         generation: u64,
         refused: &str,
     ) -> Result<bool, String> {
-        self.log(format!("return {node_id} {generation} {refused}"));
+        self.log(format!("return {} {generation} {refused}", node.id));
         self.return_drained.clone().unwrap_or(Ok(true))
     }
 
@@ -539,6 +539,8 @@ fn node(phase: Option<&str>, generation: Option<u64>) -> V2Node {
         k8s_node_uid: Some("uid".to_owned()),
         instance_id: Some(INSTANCE.to_owned()),
         heartbeat_fresh: true,
+        terminate_requested_at: (phase == Some("terminating")).then_some(DB_NOW),
+        terminate_attempt: (phase == Some("terminating")).then_some(1),
         fence: None,
         dispatched_at: None,
         terminated_observed_at: None,
@@ -2160,6 +2162,7 @@ fn the_stored_report_names_the_evacuations_not_yet_recorded() {
         },
         1_000,
         Some(990),
+        None,
     );
     assert_eq!(
         serde_json::to_value(&stored).unwrap(),

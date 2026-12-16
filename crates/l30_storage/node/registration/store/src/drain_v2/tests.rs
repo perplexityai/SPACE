@@ -118,7 +118,7 @@ async fn a_start_records_its_generation_and_deadline() -> TestDbResult<()> {
 
 /// `drain_status` carries exactly the frozen keys, and reads back the
 /// same: the scalars, the two id lists, the fence, its two stamps, the
-/// instance the terminated stamp is about, and the report's seven keys.
+/// instance the terminated stamp is about, and the report.
 #[test]
 fn the_stored_status_carries_the_frozen_keys() {
     let status = StoredV2Status {
@@ -126,12 +126,15 @@ fn the_stored_status_carries_the_frozen_keys() {
         deadline_at: 100,
         observed_running: vec!["a".to_owned()],
         evacuated_total: vec!["a".to_owned(), "b".to_owned()],
+        terminate_requested_at: Some(125),
+        terminate_attempt: Some(2),
         terminate_instance: Some("i-0123456789abcdef0".to_owned()),
         dispatched_at: Some(200),
         terminated_observed_at: Some(300),
         terminated_observed_instance: Some("i-0123456789abcdef0".to_owned()),
         report: Some(StoredV2Report {
             reported_at: 150,
+            terminate_attempt: Some(2),
             evacuated_grew_at: 140,
             evacuate_asked_at: Some(130),
             evacuated: vec![StoredV2Evacuated {
@@ -177,7 +180,9 @@ fn the_stored_status_carries_the_frozen_keys() {
             "generation",
             "observed_running",
             "report",
+            "terminate_attempt",
             "terminate_instance",
+            "terminate_requested_at",
             "terminated_observed_at",
             "terminated_observed_instance",
         ]
@@ -191,6 +196,7 @@ fn the_stored_status_carries_the_frozen_keys() {
             "evacuated_grew_at",
             "pending",
             "reported_at",
+            "terminate_attempt",
             "unrecorded",
         ]
     );
@@ -827,11 +833,62 @@ async fn the_phase_moves_check_the_stored_state() -> TestDbResult<()> {
     );
     assert!(advance_v2_drained(pool, node_id, generation).await?);
     assert!(
-        !return_v2_drained(pool, node_id, generation, "refused").await?,
+        !return_v2_drained(pool, node_id, generation, None, "refused").await?,
         "not terminating"
     );
-    set(pool, node_id, Some("terminating"), serde_json::json!({})).await?;
-    assert!(return_v2_drained(pool, node_id, generation, "terminate refused: x").await?);
+    // The admin write stamps the attempt, not the original drain or a
+    // report. A previous controller may have refused without clearing it.
+    set(
+        pool,
+        node_id,
+        Some("drained"),
+        serde_json::json!({"deadline_at": 1, "terminate_requested_at": 1}),
+    )
+    .await?;
+    let update = crate::drain_write::DrainColumnsUpdate {
+        phase: Some("terminating"),
+        set_started_at: false,
+        clear_started_at: false,
+        terminate_decrement_capacity: None,
+        drain_mode: None,
+    };
+    assert!(crate::drain_write::update_drain_columns(pool, node_id, update).await?);
+    let accepted = status_of(pool, node_id).await?;
+    let requested = accepted.terminate_requested_at.expect("accepted");
+    assert!(requested > 1);
+    let mut pending = report_pending(&["a"]);
+    pending.reported_at = requested;
+    pending.terminate_attempt = accepted.terminate_attempt;
+    assert!(record_v2_report(pool, node_id, generation, &pending, &[], &[]).await?);
+    let listed = list_v2_node_rows(pool)
+        .await?
+        .into_iter()
+        .find(|row| row.id == node_id)
+        .expect("listed");
+    assert_eq!(listed.terminate_requested_at, Some(requested));
+    assert_eq!(listed.terminate_attempt, Some(1));
+    assert_eq!(listed.report().as_ref(), Some(&pending));
+    assert!(requested <= listed.db_now);
+    let attempt = accepted.terminate_attempt;
+    assert!(return_v2_drained(pool, node_id, generation, attempt, "refused").await?);
+    assert_eq!(status_of(pool, node_id).await?.terminate_requested_at, None);
+    // The retry keeps the report for display, not as its own first check.
+    assert!(crate::drain_write::update_drain_columns(pool, node_id, update).await?);
+    let retry = status_of(pool, node_id).await?;
+    assert_eq!(retry.terminate_attempt, Some(2));
+    assert_eq!(retry.report.as_ref(), Some(&pending));
+    let mut current = report_pending(&[]);
+    current.terminate_attempt = retry.terminate_attempt;
+    current.reported_at = retry.terminate_requested_at.expect("retry");
+    assert!(record_v2_report(pool, node_id, generation, &current, &[], &[]).await?);
+    assert!(!record_v2_report(pool, node_id, generation, &pending, &[], &[]).await?);
+    assert!(!return_v2_drained(pool, node_id, generation, attempt, "late").await?);
+    let saved = status_of(pool, node_id).await?;
+    assert_eq!(saved.report, Some(current));
+    assert_eq!(saved.terminate_requested_at, retry.terminate_requested_at);
+    assert_eq!(saved.terminate_attempt, retry.terminate_attempt);
+    let attempt = retry.terminate_attempt;
+    assert!(return_v2_drained(pool, node_id, generation, attempt, "terminate refused: x").await?);
     let (phase, error): (Option<String>, Option<String>) = sqlx::query_as(sql!(
         "SELECT drain_phase, drain_last_error FROM nodes WHERE id = $1"
     ))
@@ -848,7 +905,7 @@ async fn the_phase_moves_check_the_stored_state() -> TestDbResult<()> {
     )
     .await?;
     assert!(
-        !return_v2_drained(pool, node_id, generation, "refused").await?,
+        !return_v2_drained(pool, node_id, generation, attempt, "refused").await?,
         "fenced"
     );
     set(pool, node_id, None, serde_json::json!({})).await?;
