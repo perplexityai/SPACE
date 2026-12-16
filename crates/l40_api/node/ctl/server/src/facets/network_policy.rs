@@ -136,8 +136,11 @@ pub(super) async fn refresh_network_policy(
                 .map_err(|error| format!("cluster network policy refresh failed: {error}"))?
                 .into_inner();
             let client = &mut client;
-            let added =
-                add_inherited_templates(&mut response, &mut asked, |templates| async move {
+            let added = add_inherited_templates(
+                &mut response,
+                &mut asked,
+                &mut element_errors,
+                |templates| async move {
                     let request = GetNodeNetworkPolicyStateRequest {
                         node_id: node_id.to_owned(),
                         templates,
@@ -150,13 +153,15 @@ pub(super) async fn refresh_network_policy(
                         .map_err(|error| format!("cluster network policy refresh failed: {error}"))?
                         .into_inner()
                         .templates)
-                })
-                .await?;
+                },
+            )
+            .await;
             stats.templates_seen = stats.templates_seen.saturating_add(added);
             apply_network_policy_state(
                 response,
                 &mut stats,
                 node_id,
+                &mut LocalManagers,
                 &mut readers,
                 &mut seen,
                 &mut element_errors,
@@ -177,6 +182,61 @@ pub(super) async fn refresh_network_policy(
         stats,
         element_errors,
     })
+}
+
+/// The calls a pass makes to this node's Managers, so tests can stand in
+/// for them.
+pub(super) trait PolicyManagers {
+    async fn apply_template(
+        &mut self,
+        template: &str,
+        policy: ProtoNetworkPolicyV1,
+        generation: u64,
+    ) -> Result<NetworkPolicyApplyDecision, String>;
+
+    async fn local_sandbox_policies(
+        &mut self,
+        sandboxes: &[SandboxNetworkPolicyState],
+    ) -> Result<LocalSandboxNetworkPolicies, String>;
+
+    async fn apply_sandbox(
+        &mut self,
+        sandbox_id: &str,
+        policy: Option<ProtoNetworkPolicyV1>,
+        inherit_template: bool,
+        generation: u64,
+    ) -> Result<NetworkPolicyApplyDecision, String>;
+}
+
+/// This node's Template Manager and Sandbox Manager, over their sockets.
+pub(super) struct LocalManagers;
+
+impl PolicyManagers for LocalManagers {
+    async fn apply_template(
+        &mut self,
+        template: &str,
+        policy: ProtoNetworkPolicyV1,
+        generation: u64,
+    ) -> Result<NetworkPolicyApplyDecision, String> {
+        apply_template_policy(template, policy, generation, false).await
+    }
+
+    async fn local_sandbox_policies(
+        &mut self,
+        sandboxes: &[SandboxNetworkPolicyState],
+    ) -> Result<LocalSandboxNetworkPolicies, String> {
+        fetch_local_sandbox_network_policies(sandboxes).await
+    }
+
+    async fn apply_sandbox(
+        &mut self,
+        sandbox_id: &str,
+        policy: Option<ProtoNetworkPolicyV1>,
+        inherit_template: bool,
+        generation: u64,
+    ) -> Result<NetworkPolicyApplyDecision, String> {
+        apply_sandbox_policy(sandbox_id, policy, inherit_template, generation, false).await
+    }
 }
 
 /// A Manager node-controller hands network policies to.
@@ -383,14 +443,16 @@ fn finish_forward_rules_pass(seen: Option<&BTreeSet<String>>) {
 
 /// Add to `response` the templates its inheriting sandboxes take their
 /// policy from that this pass hasn't asked for (`asked`), by `fetch`, and
-/// return how many it added. An inheriting sandbox takes whatever default
+/// return how many it added. A failed fetch is an item error for each
+/// template it asked for. An inheriting sandbox takes whatever default
 /// the node has, so its template is applied, or held, before it in the same
 /// pass, even in a sandbox-only pass that runs before its template's.
 pub(super) async fn add_inherited_templates<F, Fut>(
     response: &mut GetNodeNetworkPolicyStateResponse,
     asked: &mut BTreeSet<String>,
+    element_errors: &mut BTreeMap<String, String>,
     fetch: F,
-) -> Result<u64, String>
+) -> u64
 where
     F: FnOnce(Vec<String>) -> Fut,
     Fut: Future<
@@ -402,21 +464,30 @@ where
         .iter()
         .filter(|sandbox| sandbox.source == NetworkPolicySource::Template as i32)
         .map(|sandbox| sandbox.template.clone())
-        .filter(|template| asked.insert(template.clone()))
+        .filter(|template| !template.is_empty() && asked.insert(template.clone()))
         .collect();
     if unasked.is_empty() {
-        return Ok(0);
+        return 0;
     }
-    let templates = fetch(unasked).await?;
+    let templates = match fetch(unasked.clone()).await {
+        Ok(templates) => templates,
+        Err(error) => {
+            for template in unasked {
+                record_element_error(element_errors, &format!("template:{template}"), &error);
+            }
+            return 0;
+        }
+    };
     let added = templates.len() as u64;
     response.templates.extend(templates);
-    Ok(added)
+    added
 }
 
 pub(super) async fn apply_network_policy_state<P, Fut>(
     response: GetNodeNetworkPolicyStateResponse,
     stats: &mut ReconcileStats,
     node_id: &str,
+    managers: &mut impl PolicyManagers,
     readers: &mut ForwardRuleReaders<P>,
     seen: &mut BTreeSet<String>,
     element_errors: &mut BTreeMap<String, String>,
@@ -444,27 +515,33 @@ where
             record_element_error(element_errors, &item, reason);
             continue;
         }
-        match apply_template_policy(&template.template, policy, template.generation, false).await {
+        match managers
+            .apply_template(&template.template, policy, template.generation)
+            .await
+        {
             Ok(decision) => {
                 let unsupported = decision == NetworkPolicyApplyDecision::Unsupported;
                 let reason = "template-manager answered unsupported";
                 note_forward_rules(&item, unsupported, node_id, template.generation, reason);
-                if unsupported {
-                    record_element_error(element_errors, &item, reason);
+                if let Some(error) = template_decision_error(decision) {
+                    record_element_error(element_errors, &item, error);
                 }
                 if apply_decision_counts_as_applied(decision) {
                     stats.templates_applied = stats.templates_applied.saturating_add(1);
                 }
             }
-            Err(error) => record_element_error(
-                element_errors,
-                &item,
-                &format!("failed to apply template network policy: {error}"),
-            ),
+            Err(error) => {
+                note_forward_rules(&item, false, node_id, template.generation, "");
+                record_element_error(
+                    element_errors,
+                    &item,
+                    &format!("failed to apply template network policy: {error}"),
+                );
+            }
         }
     }
     let sandboxes = response.sandboxes;
-    let local_sandbox_policies = fetch_local_sandbox_network_policies(&sandboxes).await?;
+    let local_sandbox_policies = managers.local_sandbox_policies(&sandboxes).await?;
     for sandbox in sandboxes {
         let sandbox_id =
             parse_sandbox_id(&sandbox.sandbox_id).map_err(|error| error.to_string())?;
@@ -485,10 +562,12 @@ where
             sandbox.policy
         };
         // Every pass applies or holds an inheriting sandbox's template before
-        // the sandbox (`add_inherited_templates`), so the template's item
-        // error, if any, is this pass's answer.
+        // the sandbox (`add_inherited_templates`), so its default applied
+        // only if this pass saw it without an item error.
         let template_item = format!("template:{}", sandbox.template);
-        let template_failed = inherit_template && element_errors.contains_key(&template_item);
+        let template_failed = inherit_template
+            && !sandbox.template.is_empty()
+            && (!seen.contains(&template_item) || element_errors.contains_key(&template_item));
         let template_held = template_failed && forward_rules_held(&template_item);
         match sandbox_hold(policy.as_ref(), template_failed, template_held, readers).await {
             Some(SandboxWait::Held(reason)) => {
@@ -507,14 +586,14 @@ where
             }
             None => {}
         }
-        match apply_sandbox_policy(
-            &sandbox.sandbox_id,
-            policy,
-            inherit_template,
-            sandbox.generation,
-            false,
-        )
-        .await
+        match managers
+            .apply_sandbox(
+                &sandbox.sandbox_id,
+                policy,
+                inherit_template,
+                sandbox.generation,
+            )
+            .await
         {
             Ok(decision) => {
                 let unsupported = decision == NetworkPolicyApplyDecision::Unsupported;
@@ -659,6 +738,24 @@ pub(super) fn sandbox_policy_needs_apply(
 
 pub(super) fn apply_decision_from_proto(value: i32) -> NetworkPolicyApplyDecision {
     NetworkPolicyApplyDecision::try_from(value).unwrap_or(NetworkPolicyApplyDecision::Unspecified)
+}
+
+/// Why Template Manager's answer leaves a template's default unapplied, if
+/// it does. A skip keeps a default at least as new, or one a local operator
+/// owns.
+fn template_decision_error(decision: NetworkPolicyApplyDecision) -> Option<&'static str> {
+    match decision {
+        NetworkPolicyApplyDecision::Apply
+        | NetworkPolicyApplyDecision::Repair
+        | NetworkPolicyApplyDecision::Skip => None,
+        NetworkPolicyApplyDecision::Conflict => {
+            Some("template-manager holds a different policy at this generation")
+        }
+        NetworkPolicyApplyDecision::Unsupported => Some("template-manager answered unsupported"),
+        NetworkPolicyApplyDecision::Unspecified => {
+            Some("template-manager answered without an apply decision")
+        }
+    }
 }
 
 pub(super) fn apply_decision_counts_as_applied(decision: NetworkPolicyApplyDecision) -> bool {
