@@ -706,14 +706,21 @@ impl SandboxManagerService {
         self.confirm_finished_rows(&mut plan, &rows, &inputs).await;
         if sealed {
             // A failure counts while the drain still works on its sandbox,
-            // starting it or waiting for it; one that succeeded, or moved
-            // on, is forgotten.
+            // starting it or waiting for it. Keep a declined handoff while
+            // reporting that exact capture evacuated, or confirmation would
+            // restart disposal and turn the finished report back to pending.
             let working = plan
                 .actions
                 .iter()
                 .map(|action| action.target().0.to_owned())
                 .chain(inputs.running.keys().cloned())
                 .chain(plan.pending.iter().map(|wait| wait.sandbox_id.clone()))
+                .chain(
+                    plan.evacuated
+                        .iter()
+                        .filter(|(id, _, artifact)| inputs.disposal_declined(id, artifact))
+                        .map(|(id, _, _)| id.clone()),
+                )
                 .collect();
             self.drain_actions.keep_failures_of(&working);
             self.start_actions(generation, &mut plan);

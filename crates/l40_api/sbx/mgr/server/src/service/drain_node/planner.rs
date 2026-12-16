@@ -453,6 +453,12 @@ impl Default for PlanInputs {
 }
 
 impl PlanInputs {
+    pub(super) fn disposal_declined(&self, id: &str, artifact: &str) -> bool {
+        self.failures
+            .get(&(id.to_owned(), DrainAction::Dispose))
+            .is_some_and(|last| last.artifact.as_deref() == Some(artifact))
+    }
+
     /// Why `sandbox_id`'s `action` last failed under this generation, as a
     /// pending row's reason. An upload's failure is its artifact's alone: it
     /// is reported for an upload of `artifact`, the artifact the wait is
@@ -1318,11 +1324,7 @@ pub(super) fn plan_with_findings(
         if let Step::Evacuated(artifact) = &stage.step {
             // A superseded durable capture can still be evacuated. This
             // neither authorizes deletion nor certifies an empty worker.
-            let declined = stage.running.is_none()
-                && inputs
-                    .failures
-                    .get(&(id.clone(), DrainAction::Dispose))
-                    .is_some_and(|last| last.artifact.as_ref() == Some(artifact));
+            let declined = stage.running.is_none() && inputs.disposal_declined(id, artifact);
             if !inputs.dispose_suspended || declined {
                 plan.evacuated
                     .push((id.clone(), ArtifactKind::Full, artifact.clone()));

@@ -2777,7 +2777,8 @@ async fn a_suspended_sandbox_is_reported_from_its_row_across_a_restart() {
     );
     drop(service);
 
-    let restarted = SandboxManagerService::for_test(crate::db::Connection::open_at(&path).unwrap());
+    let mut restarted =
+        SandboxManagerService::for_test(crate::db::Connection::open_at(&path).unwrap());
     let first = restarted.activation_seal.status();
     assert_eq!(
         first.sealed_generation,
@@ -2788,6 +2789,21 @@ async fn a_suspended_sandbox_is_reported_from_its_row_across_a_restart() {
         .finish_drain(7, &first, DrainScans::default(), work_of(&restarted))
         .await;
     assert_eq!(report.evacuated, expected);
+
+    // This durable row has no disposal provenance. Once declined, both
+    // the ordinary evacuation and its subsequent confirmation must agree.
+    restarted.drain_retain_paused_capture = true;
+    restarted.begin_drain(7, true).unwrap();
+    restarted.drain_actions.set_cleanup_generation(Some(7));
+    let pass = || restarted.finish_drain(7, &first, DrainScans::default(), work_of(&restarted));
+    assert!(!finished(&pass().await));
+    restarted.drain_actions.wait_idle().await;
+    for _ in 0..2 {
+        let report = pass().await;
+        assert_eq!(report.evacuated, expected, "{report:?}");
+        assert!(finished(&report));
+        assert!(!crate::db::read::sealed_store_empty(&restarted.db_conn().unwrap(), 7).unwrap());
+    }
 }
 
 /// A stopped sandbox is one pending entry, `EXTERNAL` and not running, with
