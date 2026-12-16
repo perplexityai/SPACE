@@ -559,28 +559,32 @@ impl NetworkPolicyReconcileQueue {
         self.emit_metrics();
     }
 
+    /// Coalesced requests share one attempt, which links to the latest,
+    /// except that an unsampled request's context never replaces a sampled
+    /// one, as a node reconcile ref's does not.
+    fn remember_origin(state: &mut NetworkPolicyReconcileQueueState, sandbox_id: &str) {
+        let Some(origin) = pplx_space_observability::trace_propagation::current_traceparent()
+        else {
+            return;
+        };
+        let kept = match state.origins.get(sandbox_id) {
+            Some(saved) => {
+                pplx_space_observability::sampled_origins_first([origin.as_str(), saved.as_str()])
+                    .first()
+                    .map(|kept| (*kept).to_owned())
+            }
+            None => Some(origin),
+        };
+        if let Some(kept) = kept {
+            state.origins.insert(sandbox_id.to_owned(), kept);
+        }
+    }
+
     pub(crate) fn enqueue(&self, sandbox_id: impl Into<String>) -> bool {
         let sandbox_id = sandbox_id.into();
-        // Coalesced requests share one attempt, which links to the latest,
-        // except that an unsampled request's context never replaces a sampled
-        // one, as a node reconcile ref's does not.
-        let origin = pplx_space_observability::trace_propagation::current_traceparent();
         let inserted = {
             let mut state = self.state();
-            if let Some(origin) = origin {
-                let kept = match state.origins.get(&sandbox_id) {
-                    Some(saved) => pplx_space_observability::sampled_origins_first([
-                        origin.as_str(),
-                        saved.as_str(),
-                    ])
-                    .first()
-                    .map(|kept| (*kept).to_owned()),
-                    None => Some(origin),
-                };
-                if let Some(kept) = kept {
-                    state.origins.insert(sandbox_id.clone(), kept);
-                }
-            }
+            Self::remember_origin(&mut state, &sandbox_id);
             state.retry_after.remove(&sandbox_id);
             state.attempts.remove(&sandbox_id);
             state.dead.remove(&sandbox_id);
@@ -593,6 +597,32 @@ impl NetworkPolicyReconcileQueue {
         };
         self.emit_metrics();
         self.notify.notify_one();
+        inserted
+    }
+
+    /// Queue `sandbox_id` for a request that says nothing new about its
+    /// desired policy, such as a gateway pull before the gateway confirms.
+    /// Unlike [`Self::enqueue`], it keeps the retry count, and it leaves a
+    /// sandbox that is already queued, waiting for a retry or dead-lettered
+    /// as it is, so a gateway that keeps failing to install doesn't reset the
+    /// backoff every time it pulls.
+    pub(crate) fn enqueue_keeping_backoff(&self, sandbox_id: impl Into<String>) -> bool {
+        let sandbox_id = sandbox_id.into();
+        let inserted = {
+            let mut state = self.state();
+            Self::remember_origin(&mut state, &sandbox_id);
+            let waiting = state.pending.contains(&sandbox_id)
+                || state.retry_after.contains_key(&sandbox_id)
+                || state.dead.contains(&sandbox_id);
+            if !waiting {
+                state.pending.push_back(sandbox_id);
+            }
+            !waiting
+        };
+        if inserted {
+            self.emit_metrics();
+            self.notify.notify_one();
+        }
         inserted
     }
 

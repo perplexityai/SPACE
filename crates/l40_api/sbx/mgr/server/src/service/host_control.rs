@@ -320,7 +320,8 @@ impl HostControl for SandboxManagerService {
             && resolved.sandbox.applied_network_policy_source
                 == Self::network_policy_applied_source(resolved.effective_policy.inherited);
         if !applied {
-            self.enqueue_network_policy_reconcile(resolved.sandbox.id.clone());
+            self.network_policy_reconcile_queue
+                .enqueue_keeping_backoff(resolved.sandbox.id.clone());
         }
         Ok(Response::new(resolved.into_response()))
     }

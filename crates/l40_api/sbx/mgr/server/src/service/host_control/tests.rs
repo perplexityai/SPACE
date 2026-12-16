@@ -706,6 +706,32 @@ async fn a_pull_queues_a_confirmation_instead_of_recording_one() {
     .await;
 }
 
+/// A pull while the gateway's confirmation waits to retry leaves that retry
+/// and its backoff alone.
+#[tokio::test]
+async fn a_pull_leaves_a_waiting_confirmation_retry_alone() {
+    with_agent(
+        Ok(resolved_network()),
+        false,
+        async |service, sandbox_id, _, _agent, mut client, _gateway| {
+            install_policy(&service, sandbox_id, &NetworkPolicyV1::allow_all());
+            let queue = service.network_policy_reconcile_queue.clone();
+            queue.drain_pending();
+            queue.enqueue(sandbox_id.to_string());
+            let attempt = queue.take_pending(&Default::default(), 1).pop().unwrap();
+            queue.finish_attempt(
+                attempt,
+                Some("the gateway didn't install it"),
+                std::time::Duration::from_secs(5),
+            );
+
+            client.get_network_policy(policy_request()).await.unwrap();
+            assert!(queue.drain_pending().is_empty());
+        },
+    )
+    .await;
+}
+
 /// The queued confirmation takes no state-writer lease, so a pull that can't
 /// get one, while draining or at writer capacity, still queues it.
 #[tokio::test]
