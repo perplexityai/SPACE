@@ -63,7 +63,7 @@ export const V2_END_HOLD =
 
 // One confirmation can authorize termination on a later tick.
 export const V2_TERMINATE_ENDS =
-  'The node moves to terminating. While cleanup settles, the controller may check again for 60 seconds from acceptance. A later clean check can lead to termination without another confirmation. Refusal or expiry returns the node to drained. A sandbox or execution that still references the node can keep it terminating ("terminate held" in Last error). The node can still be undrained until the instance is fenced.';
+  'The node moves to terminating. The cluster controller then asks the node once more, and terminates it only if nothing is pending or blocked. While cleanup settles, the controller may check again for 60 seconds from acceptance. A later clean check can lead to termination without another confirmation. Refusal or expiry returns the node to drained and the node page says why. A sandbox or execution that still names the node doesn\'t keep it from terminating: once the instance is terminated, its suspended sandboxes\' execution records on the node are retired. The node can still be undrained until the instance is fenced.';
 
 // What happens to a drained v2 node: the drained-node terminator skips v2
 // drains, so only Terminate ends one.

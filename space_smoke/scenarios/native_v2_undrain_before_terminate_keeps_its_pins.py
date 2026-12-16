@@ -8,17 +8,12 @@ FILL_MIB = 64
 # `native.v2_undrain_unseals_the_worker` undrains while its drain holds the
 # resident running. Here the drain, due now, reaches `drained` first. Its
 # resident was suspended on the worker before the drain started, so its row
-# still names the worker: a pin the drain finds already there, which only
-# `:terminate` releases (`native.v2_drain_terminates_its_worker`). A drain
+# still names the worker: a pin the drain finds already there, which
+# `:terminate` keeps too (`native.v2_drain_terminates_its_worker`). A drain
 # alone writes no sandbox row and retires no execution; the same guarantee
-# on Postgres, with a repair batch refused for a node listed `draining` or
-# `drained`, is a store test
-# (`an_undrain_before_terminate_leaves_every_pin_as_it_was`), and the check
-# under the node's lock of a batch listed `terminating` that finds the row
-# `draining` or `drained` is the "listed terminating, row draining" and
-# "listed terminating, row drained" cases of
-# `a_repair_batch_releases_only_under_the_listed_unfenced_clean_drain`, both
-# in `node_drain/store/v2_sink/tests.rs`. This is a drained node's undrain on
+# on Postgres is a store test
+# (`an_undrain_before_terminate_leaves_every_pin_as_it_was`, in
+# `node_drain/store/v2_sink/tests.rs`). This is a drained node's undrain on
 # real workers, with no `:terminate`. The wake may land on either worker,
 # the undrained one included, where sandbox-manager restores from the
 # suspend files still in its cache when they are there: where it lands, and

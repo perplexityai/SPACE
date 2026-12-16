@@ -1013,8 +1013,8 @@ async fn the_held_reason_is_written_only_when_it_changes() -> TestDbResult<()> {
 }
 
 /// Under the node's lock, the read says which report the row holds (its
-/// `reported_at`) and whether it is finished, which the pin repair and the
-/// fence bind to the tick's fresh report.
+/// `reported_at`) and whether it is finished, which the fence binds to the
+/// tick's fresh report.
 #[tokio::test(flavor = "current_thread")]
 async fn the_locked_read_names_the_stored_report() -> TestDbResult<()> {
     let db = pg_test_db().await?;

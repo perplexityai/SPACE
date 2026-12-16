@@ -513,7 +513,7 @@ export function holdNotice(node: Pick<AdminNodeResponse, 'drain_engine'>): strin
 // node to `drained`.
 export const TERMINATE_REFUSED_PREFIX = 'terminate refused:';
 
-// A cleanup recheck or a reference hold keeps the node terminating.
+// A cleanup recheck or another DrainNode call in progress keeps the node terminating.
 // Show the refusal only after it returns to drained, without parsing the reason.
 export function controllerTerminateRefusal(
   node: Pick<AdminNodeResponse, 'drain_engine' | 'drain_phase' | 'drain_last_error'>,

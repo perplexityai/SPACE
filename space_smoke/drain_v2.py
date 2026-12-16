@@ -12,10 +12,11 @@ wake policy, wherever the scheduler places it. The controller writes no
 sandbox row while it drains. The node's report is rebuilt from its
 sandboxes each call, and the drain is finished exactly when it lists
 nothing pending and nothing blocked; once `drained`, the controller stops
-calling the node and adds every row still naming it that the terminate
-would release (suspended, durable, no restore or activation in flight) to
-`evacuated_total`, which keeps every sandbox it recorded as evacuated. The
-terminate transaction releases the suspended ones.
+calling the node and adds every row still naming it that a wake would
+restore elsewhere (suspended, durable, no restore or activation in flight)
+to `evacuated_total`, which keeps every sandbox it recorded as evacuated.
+The terminate writes no sandbox row: rows still naming the node don't hold
+its fence.
 
 A v2 drain never moves a stopped sandbox, and never terminates a node that
 holds one. `:drain` refuses to start one on a node whose preview lists a
@@ -60,7 +61,9 @@ terminate it. The fake only marks it, `shutting-down` for the delay a run
 sets (`fake_ec2_delay`) and `terminated` after; once the controller records
 the dispatch, the harness plays the cloud's part, stopping the worker's
 container and deleting its Node. Once EC2 says the instance is terminated
-and the Node is gone, the drain deletes the node's row, with no tombstone.
+and the Node is gone, the drain deletes the node's row, with no tombstone,
+or, while a row or execution still names the node, lets it go, retiring
+the active executions of its suspended rows on its name.
 The worker comes back under the same name with a new providerID, a
 same-name replacement, started from the stopped container with an empty
 sandbox-manager database, as a new machine starts; that start is armed
@@ -1679,38 +1682,52 @@ class DrainV2Assertions:
         )
         return row
 
-    def expect_released(self, sandbox_id: str) -> SandboxRowState:
-        """`:terminate`'s pin repair released the sandbox's pin: its row is
-        `suspended` and
-        `unplaced` and names no node, neither active nor target, and its
-        newest ready full snapshot is stored. A target on any node fails: a
-        suspend leaves the row's target on its worker, and only a release
-        clears it. The row is read whole (the row-state projection carries
-        both node columns, a NULL as None), and a read that doesn't return
-        exactly this sandbox's row fails. Reads only the control plane, so it
-        holds with the node gone, and after an undrain; the row."""
+    def expect_pinned_after_let_go(
+        self, sandbox: CommandSandbox, before: tuple[SandboxRowState, list[ExecutionRow]]
+    ) -> SandboxRowState:
+        """The terminate wrote nothing of the sandbox's row, and the let-go of
+        its node retired its active executions: the row is still `suspended`
+        with the lifecycle, placement and both node columns it had in `before`
+        ([`pins`]), naming the drained node, and its execution rows are the
+        same generations and pods, none active, each one active in `before`
+        now `forgotten` and every other one as it was. A `before` with no
+        execution row fails before anything is read; on a substrate whose
+        suspend leaves no active execution, nothing is retired and every row
+        must be as it was. Reads only the control plane, so it holds with the
+        node gone."""
 
-        bare = self.bare_id(sandbox_id)
-        rows = self._control.sandbox_row_states([bare])
-        row = rows[0] if len(rows) == 1 and rows[0].sandbox_id == bare else None
-        snapshots = self.ready_snapshots(sandbox_id)
-        newest = snapshots[-1] if snapshots else None
-        durable = newest is not None and newest.storage_location_count > 0
+        row_before, executions_before = before
         self._fixture.verify(
-            row is not None
+            bool(executions_before),
+            "the suspended sandbox had no execution row before the drain: an empty list "
+            "compares equal to an empty list and shows nothing",
+            before=row_before.__dict__,
+        )
+        row, executions = self.pins(sandbox)
+
+        def placement(each: SandboxRowState) -> tuple[str, str, str | None, str | None]:
+            return each.lifecycle, each.placement, each.active_node_id, each.target_node_id
+
+        expected = [
+            ExecutionRow(generation=each.generation, state="forgotten", active=False, pod_name=each.pod_name)
+            if each.active
+            else each
+            for each in executions_before
+        ]
+        self._fixture.verify(
+            placement(row) == placement(row_before)
             and row.lifecycle == "suspended"
-            and row.placement == "unplaced"
-            and row.active_node_id is None
-            and row.target_node_id is None
-            and durable,
-            "a sandbox the drain should have released is not suspended and unplaced, naming no "
-            "node active or target, with a stored full snapshot",
-            sandbox_id=bare,
-            rows=[each.__dict__ for each in rows],
-            newest_snapshot=None if newest is None else asdict(newest),
+            and self.node_id.lower()
+            in {(node or "").lower() for node in (row.active_node_id, row.target_node_id)}
+            and executions == expected,
+            "after the let-go a suspended sandbox's pin moved, or its executions on the "
+            "terminated node were not retired as forgotten",
+            before=row_before.__dict__,
+            now=row.__dict__,
+            executions_before=[asdict(each) for each in executions_before],
+            executions_now=[asdict(each) for each in executions],
             drained_node_id=self.node_id,
         )
-        assert row is not None
         return row
 
     def expect_back_at_home(self, sandbox_id: str, lifecycle: str, *, timeout: float = WAKE_SECONDS) -> None:
@@ -3725,19 +3742,6 @@ class DrainV2Assertions:
         )
         return not exists
 
-    def expect_node_gone(self) -> None:
-        """The drained worker's node row and its Kubernetes Node are both gone."""
-
-        row = self._control.node_row_exists(self.node_id)
-        uid = self._control.kube_node_uid(self.node_name)
-        self._fixture.record("node_gone", {"node_row": row, "kube_node_uid": uid})
-        self._fixture.verify(
-            not row and uid is None,
-            "the terminated worker's node row or Kubernetes Node is still there",
-            node_row=row,
-            kube_node_uid=uid,
-        )
-
     def expect_node_row_deleted_without_tombstone(self, *, timeout: float) -> None:
         """Wait until the node's row is gone, deleted by whoever owns it
         then, and verify nothing tombstoned it."""
@@ -3835,6 +3839,76 @@ class DrainV2Assertions:
             "after_terminate",
             {"node_row_deleted_without_tombstone": True, "replacement_instance": replacement},
         )
+
+    def terminate_letting_go(
+        self,
+        holder: str,
+        *,
+        timeout: float = 600,
+        after_dispatch: Callable[[], None] | None = None,
+        after_let_go: Callable[[], None] | None = None,
+    ) -> str:
+        """[`terminate`] of a worker a sandbox row still names: once EC2 says
+        the instance is terminated and a GET finds the Node gone, the drain
+        lets the node go instead of deleting its row. Its phase and v2 columns
+        are cleared, the row is kept without a tombstone, and
+        `drain_last_error` holds the trace naming the fenced instance and
+        `holder`. The worker comes back as a same-name replacement, unsealed.
+
+        `after_dispatch` runs as in [`terminate`]. `after_let_go` runs once
+        the node is let go, while the worker is still stopped with its Node
+        deleted, before it comes back; should it raise, cleanup starts the
+        worker. The trace.
+
+        Runs inside `v2_controller` after `give_fake_instance`.
+        """
+
+        node_id, fenced = self.node_id, self._instance
+        bare = self.bare_id(holder).lower()
+        prefix = f"v2 drain let go after terminating {fenced}: "
+        started = time.monotonic()
+        labels, provider_id, replacement = self._terminate_and_dispatch()
+        steps = {"dispatched": round(time.monotonic() - started, 1)}
+        try:
+            if after_dispatch is not None:
+                after_dispatch()
+        finally:
+            restart = self._stop_then_arm_replacement(labels, provider_id)
+        steps["worker_stopped"] = round(time.monotonic() - started, 1)
+        deadline = time.monotonic() + timeout
+        while True:
+            columns = self._control.drain_v2_status(node_id)
+            trace = self.last_error() or ""
+            if columns is not None and columns.engine is None and trace.startswith(prefix):
+                break
+            self._fixture.verify(
+                time.monotonic() < deadline,
+                "the drain never let the terminated node go",
+                drain_status=drain_status_evidence(columns),
+                last_error=trace,
+            )
+            self._fixture.wait(3)
+        steps["let_go"] = round(time.monotonic() - started, 1)
+        self._fixture.verify(
+            bare in trace.lower()
+            and self.drain_phase() is None
+            and self._control.node_row_exists(node_id)
+            and not self._control.node_tombstoned(node_id)
+            and self._control.kube_node_uid(self.node_name) is None,
+            "the let-go did not name the holder, or left a phase, no row, a tombstone or the Node",
+            last_error=trace,
+            holder=bare,
+        )
+        if after_let_go is not None:
+            after_let_go()
+            steps["after_let_go"] = round(time.monotonic() - started, 1)
+        self._fixture.record("terminate_seconds", steps)
+        self._come_back(restart, replacement, timeout=timeout)
+        self._fixture.record(
+            "after_terminate",
+            {"let_go": trace, "replacement_instance": replacement},
+        )
+        return trace
 
     def terminate_replaced_while_shutting_down(self, *, timeout: float = 600) -> None:
         """`:terminate`, holding the fenced instance `shutting-down` (run

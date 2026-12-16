@@ -1,24 +1,23 @@
 //! What a v2 drain's terminate reads and writes of the sandbox rows
 //! and executions that still name its node.
 //!
-//! A node is terminated, and its row deleted, only once nothing names it
-//! ([`node_references`],
+//! A v2 drain fences a node for termination on its fresh, finished report
+//! alone: rows and executions that still name it don't hold the fence. Its
+//! row is deleted only once nothing names it ([`node_references`],
 //! [`node_unreferenced`](pplx_space_sandbox_residency::node_unreferenced)): no
 //! non-terminal row's `active_node_id` or `target_node_id`, and no active
 //! execution on its Kubernetes name. A refused check names what holds the
-//! node.
+//! node, and the drain lets the node go instead, retiring the executions of
+//! its `suspended` rows
+//! ([`retire_terminated_node_executions`]): the machine is gone.
 //!
-//! Before that check, once `:terminate` moved the node to `terminating`,
-//! while it is still unfenced and its fresh report is clean, the drain's pin
-//! repair ([`pin_repair`]) releases the `suspended` rows that still name the
-//! sealed node once a user wake would
-//! restore each of them elsewhere, from the catalog, exactly as it would on
-//! the node, and retires their executions on it: the only sandbox-row writes
-//! a v2 drain's controller makes. Rows suspended before the drain, which the
-//! node never evacuates, are among them. A released suspended row keeps its
-//! lifecycle, is placed nowhere, and its next wake restores it on any node.
-//! A v2 drain never moves a stopped sandbox: nothing here writes a stopped
-//! row, and one that still names the node holds it.
+//! The pin repair ([`pin_repair`]) releases the `suspended` rows that still
+//! name a sealed node once a user wake would restore each of them
+//! elsewhere, from the catalog, exactly as it would on the node, and retires
+//! their executions on it. The drain's terminate doesn't run it; the
+//! readiness check's preview reads its proof. A released suspended row keeps
+//! its lifecycle, is placed nowhere, and its next wake restores it on any
+//! node.
 //!
 //! While the node drains, and on the terminating tick's fresh answer the
 //! fence follows, [`evacuation_verdict`] answers whether each sandbox the
@@ -148,7 +147,60 @@ pub async fn node_references(
     Ok(references)
 }
 
-/// Evidence for one sandbox in the terminate fence's union of references.
+/// Retire the active executions of `suspended` sandboxes on the Kubernetes
+/// name of `node_id`, a fenced v2 node whose drain lets it go once its
+/// machine is terminated, as `forgotten`, the pod-tracking write-off state,
+/// without checking that each pod is gone: the machine's termination took
+/// them. It takes every such execution, not only those of rows whose
+/// capture the pin repair would prove. Left active, one in a fresh-ownership
+/// state can keep a wake's restore claim refused for the restore ownership
+/// window, and stays active for good while the suspended-execution reaper is
+/// off. The
+/// caller holds the node's row lock, so the name can't move under it. Writes
+/// no `sandboxes` row: each sandbox keeps its lifecycle and pins.
+///
+/// An execution of a sandbox in any other lifecycle is left as it is, as is
+/// one on another name. Its pod is gone with the machine, and the path that
+/// owns that lifecycle handles it as on any other lost node: the orphaned
+/// sandbox reconciler resolves a live-pod lifecycle by its missing pod, and a
+/// stop's execution stays active by design until a start or delete retires
+/// it. Retiring one of those would move a live-pod row from the reconciler's
+/// missing-pod path onto its forgotten-execution path, which has no lost
+/// outcome. Returns how many it retired.
+pub async fn retire_terminated_node_executions(
+    executor: impl Executor<'_>,
+    node_id: NodeId,
+) -> Result<u64, DbError> {
+    Ok(sqlx::query(RETIRE_TERMINATED_NODE_EXECUTIONS)
+        .bind(node_id)
+        .execute(executor.into_sqlx())
+        .await?
+        .rows_affected())
+}
+
+/// `$1` = node id. The same write-off as the pin repair's
+/// ([`pin_repair`]), for every active execution on the node's name whose
+/// sandbox is `suspended`: `idx_k8s_executions_node_active_sandbox` reads
+/// the name's active executions as one range, and each one's sandbox by its
+/// primary key.
+const RETIRE_TERMINATED_NODE_EXECUTIONS: &str = sql!(
+    "UPDATE sandbox_k8s_executions
+            SET active = FALSE,
+                state = 'forgotten',
+                pod_ip = NULL,
+                terminated_at = COALESCE(terminated_at, NOW()),
+                updated_at = NOW()
+          WHERE active
+            AND k8s_node_name = (SELECT k8s_node_name FROM node_k8s WHERE node_id = $1)
+            AND EXISTS (
+                SELECT 1 FROM sandboxes s
+                 WHERE s.id = sandbox_k8s_executions.sandbox_id
+                   AND s.lifecycle = 'suspended'
+            )"
+);
+
+/// Evidence for one sandbox in the union of references that keep a v2
+/// node's row from deletion.
 /// Execution-only holders survive even when there is no sandbox row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewNodeReference {
@@ -219,8 +271,8 @@ struct PreviewRow {
 /// recorded Kubernetes name, read in the same short read-only snapshot as
 /// this evidence and its pool/evacuation reads. A name mismatch is not
 /// resolved here; `None` matches no named executions. This evidence is
-/// advisory: the repair proves each row again under its lock, and
-/// termination must still run its mutating fence.
+/// advisory: the drain doesn't act on it, and termination runs its own
+/// fence on the node's fresh report.
 pub async fn preview_node_references<C>(
     tx: &mut C,
     node_id: NodeId,

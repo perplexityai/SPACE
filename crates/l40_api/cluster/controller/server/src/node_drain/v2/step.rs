@@ -9,7 +9,6 @@ use pplx_space_sbx_mgr_client::proto::{
     DrainPendingReason, DrainReport, DrainWait, drain_node_response,
 };
 
-use super::repair::{PinRepairs, Repaired, repair_pins, repair_progress};
 use super::*;
 
 /// How many of a refused terminate's reasons its `drain_last_error` names.
@@ -331,8 +330,6 @@ pub(super) async fn step<S: DrainV2Sink, A: V2InstanceAuthority>(
         config,
         backoff,
         warn_pacer,
-        repairs,
-        shutdown,
         ..
     } = state;
     let Some(generation) = node.generation else {
@@ -364,9 +361,7 @@ pub(super) async fn step<S: DrainV2Sink, A: V2InstanceAuthority>(
         None => cancel(sink, node, generation).await,
         Some("draining") => drain(sink, node, generation, config).await,
         Some("drained") => drained(sink, node, warn_pacer).await,
-        Some("terminating") => {
-            terminate(sink, authority, node, generation, config, repairs, shutdown).await
-        }
+        Some("terminating") => terminate(sink, authority, node, generation, config).await,
         Some(other) => {
             if warn_pacer.due(node.id, "unknown_phase") {
                 tracing::warn!(node_id = %node.id, phase = other, "node_drain v2: unknown phase");
@@ -569,12 +564,8 @@ async fn converge_cordon<S: DrainV2Sink>(
 
 /// Ask the node, record what it reports, and advance a node that has
 /// finished. The status is the stall, else a cordon that failed, else none.
-/// A drain alone releases no pin: it writes no sandbox row and retires no
-/// execution, so on a node `:terminate` has not run on an undrain leaves every
-/// row as the drain found it; the pin repair waits for `:terminate`
-/// ([`repair_then_fence`]). A `:terminate` refused after a repair batch
-/// committed returns the node to `drained` with that batch's rows still
-/// released and their executions retired, and nothing rolls them back.
+/// A drain writes no sandbox row and retires no execution, so an undrain
+/// leaves every row as the drain found it.
 /// A call refused because another is in progress on the node (`Aborted`)
 /// stores nothing and keeps the status, unless the cordon failed this tick,
 /// which the status then says. With no report there is no stall to rank
@@ -691,7 +682,9 @@ fn settling(report: &DrainReport) -> bool {
 
 /// A terminating node's fresh check: the report must list nothing
 /// pending or blocked, and every evacuation it lists must be recorded
-/// ([`StoredV2Report::finished`]), before the loop fences. A Node under the
+/// ([`StoredV2Report::finished`]), before the loop fences. That report, bound
+/// to the machine it came from, is the whole check: rows that still name
+/// the node don't hold the fence. A Node under the
 /// name with another UID (without a call), a failed call, a report that
 /// isn't finished (apart from the bounded recheck of [`settling`] rows),
 /// or a node the terminate transaction finds recording no
@@ -713,8 +706,6 @@ async fn terminate<S: DrainV2Sink, A: V2InstanceAuthority>(
     node: &V2Node,
     generation: u64,
     config: &V2LoopConfig,
-    repairs: &PinRepairs,
-    shutdown: &CancellationToken,
 ) -> NodeOutcome {
     if !authority.terminates() {
         return NodeOutcome::says(super::cleanup::NOT_AWS_TERMINATOR);
@@ -748,8 +739,14 @@ async fn terminate<S: DrainV2Sink, A: V2InstanceAuthority>(
                     Err(error) => return NodeOutcome::says(error),
                 };
                 let refused = if stored.report.finished() {
-                    return repair_then_fence(sink, node, generation, &stored, repairs, shutdown)
-                        .await;
+                    return fence(
+                        sink,
+                        node,
+                        generation,
+                        stored.report.reported_at,
+                        stored.gauges,
+                    )
+                    .await;
                 } else if !report.pending.is_empty() || !report.blocked.is_empty() {
                     let detail = format!(
                         "the node reports {} pending, {} blocked: {}",
@@ -807,44 +804,6 @@ async fn terminate<S: DrainV2Sink, A: V2InstanceAuthority>(
         },
     };
     return_drained(sink, node, generation, &refused).await
-}
-
-/// A terminating node whose fresh report is clean: its pin repair pass
-/// first ([`repair_pins`]), then, once the pass reached the last row, the
-/// fence, bound to the same report. A pass that pauses keeps the node
-/// `terminating`, its status a progress line, and the next tick resumes it
-/// on its own fresh, clean report; one that fails says so, and the next
-/// tick retries. Nothing is repaired once the node is fenced: the batch and
-/// the fence each re-check, under the node's lock, that it isn't.
-async fn repair_then_fence<S: DrainV2Sink>(
-    sink: &S,
-    node: &V2Node,
-    generation: u64,
-    stored: &Stored,
-    repairs: &PinRepairs,
-    shutdown: &CancellationToken,
-) -> NodeOutcome {
-    match repair_pins(sink, node, generation, &stored.report, repairs, shutdown).await {
-        Repaired::Done(held) => {
-            fence(
-                sink,
-                node,
-                generation,
-                stored.report.reported_at,
-                &held,
-                stored.gauges,
-            )
-            .await
-        }
-        Repaired::Paused { contended } => {
-            NodeOutcome::says(repair_progress(contended)).with_gauges(stored.gauges)
-        }
-        Repaired::Moved => NodeOutcome::kept(),
-        Repaired::Failed(error) => NodeOutcome::says(format!(
-            "pin repair before the fence failed: {error}; the next tick retries"
-        ))
-        .with_gauges(stored.gauges),
-    }
 }
 
 /// The status of a terminating node whose fresh check found another

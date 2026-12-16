@@ -822,7 +822,7 @@ fn page_references(
 
 /// The store returns fence holders and the facts needed to explain them.
 /// In particular, a release can only clear the exact placement and source
-/// execution that the drain's pin repair would release, by its own proof.
+/// execution that the pin repair's proof would release.
 pub(super) struct Reference {
     pub lifecycle: Option<StoredSandboxLifecycle>,
     pub active_node_id: Option<NodeId>,

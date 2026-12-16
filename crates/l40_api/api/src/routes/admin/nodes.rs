@@ -2125,9 +2125,8 @@ async fn apply_drain_action(
     }
     // A v2 node's `:terminate` is refused only on its phase: the cluster
     // controller's terminating tick makes the fresh `DrainNode` call, fences
-    // only on an empty report and with nothing naming the node, and returns
-    // the node to `drained` with why otherwise. v1's occupancy count doesn't
-    // gate it.
+    // on the node's fresh, finished report alone, and returns the node to
+    // `drained` with why otherwise. v1's occupancy count doesn't gate it.
     // Guard the destructive transition into `terminating`, on both halves of
     // occupancy. The check happens under the same `FOR UPDATE` lock as the phase
     // write, so it and the write agree on one snapshot.

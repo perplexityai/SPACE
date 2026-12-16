@@ -72,9 +72,6 @@ impl DispatchBackoff {
 pub enum Fence {
     /// The fence is written: the instance to terminate.
     Fenced(String),
-    /// Rows or executions still name the node; the blockers are in
-    /// `drain_last_error`.
-    Held(String),
     /// The node records no instance to terminate.
     NoInstance,
     /// The row is no longer the generation's unfenced `terminating` v2
@@ -120,9 +117,8 @@ impl V2Node {
 
 /// Run the terminate transaction of an unfenced `terminating` node whose
 /// fresh check found its report finished, which publishes `gauges`, that
-/// report's. The transaction writes the node's status with its outcome,
-/// the fence or what holds it; a node that records no instance to
-/// terminate returns to `drained`. A fence, a held fence, a return that
+/// report's. The transaction writes the fence; a node that records no
+/// instance to terminate returns to `drained`. A fence, a return that
 /// happened or whose write failed, and a transaction that failed publish
 /// the gauges; a row that moved on since the listing, and a return its
 /// guard refused, acted on nothing and change no gauge.
@@ -131,10 +127,9 @@ pub(super) async fn fence<S: DrainV2Sink>(
     node: &V2Node,
     generation: u64,
     reported_at: i64,
-    held: &[(SandboxId, String)],
     gauges: Gauges,
 ) -> NodeOutcome {
-    match sink.fence(node, generation, reported_at, held).await {
+    match sink.fence(node, generation, reported_at).await {
         Ok(Fence::Fenced(instance_id)) => {
             tracing::info!(
                 node_id = %node.id,
@@ -143,7 +138,6 @@ pub(super) async fn fence<S: DrainV2Sink>(
             );
             NodeOutcome::moved(NodeStep::Fenced).with_gauges(gauges)
         }
-        Ok(Fence::Held(_)) => NodeOutcome::kept().with_gauges(gauges),
         Ok(Fence::Moved) => NodeOutcome::kept(),
         Ok(Fence::NoInstance) => after_return(
             return_drained(sink, node, generation, NO_INSTANCE_TO_TERMINATE).await,

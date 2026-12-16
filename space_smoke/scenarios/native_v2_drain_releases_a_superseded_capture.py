@@ -14,8 +14,8 @@ FILL_MIB = 64
 # there to a full capture Y, while the first worker still holds its copy of
 # X. A v2 drain of the first worker lists X evacuated; the
 # controller records it although a wake loads Y, so the drain reaches
-# `drained` and `:terminate` deletes the node's row as
-# `native.v2_drain_terminates_its_worker` does. Nothing writes the sandbox's
+# `drained` and, with nothing naming the node, `:terminate` deletes the
+# node's row. Nothing writes the sandbox's
 # row, which keeps naming the other worker. A wake then restores Y: its
 # memory is Y's random tmpfs content, which only a restore of Y brings back.
 # If the first worker no longer lists the sandbox by the time the drain
