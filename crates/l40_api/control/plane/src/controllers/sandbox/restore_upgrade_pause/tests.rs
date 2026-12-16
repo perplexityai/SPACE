@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use futures_util::future::join_all;
 use tokio::sync::Mutex;
@@ -10,9 +10,11 @@ use super::*;
 /// read-decide-write at a time, each write bumping the generation.
 struct FakeSwitch {
     policy: Mutex<FakePolicy>,
+    /// How many of the next calls fail before reading the switch.
+    failing_reads: AtomicU32,
     /// How many of the next pause writes fail.
-    failing_writes: Cell<u32>,
-    reads: Cell<u32>,
+    failing_writes: AtomicU32,
+    reads: AtomicU32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -41,8 +43,9 @@ impl FakeSwitch {
                 enabled: true,
                 ..FakePolicy::default()
             }),
-            failing_writes: Cell::new(0),
-            reads: Cell::new(0),
+            failing_reads: AtomicU32::new(0),
+            failing_writes: AtomicU32::new(0),
+            reads: AtomicU32::new(0),
         }
     }
 
@@ -66,10 +69,13 @@ impl UpgradeSwitch for FakeSwitch {
 
     async fn disable_if<F>(&self, decide: F) -> Result<SwitchWrite, WriteFailed>
     where
-        F: FnOnce(UpgradeSwitchState) -> Option<PolicyChange>,
+        F: FnOnce(UpgradeSwitchState) -> Option<PolicyChange> + Send,
     {
+        if take_one(&self.failing_reads) {
+            return Err(WriteFailed);
+        }
         let mut policy = self.policy.lock().await;
-        self.reads.set(self.reads.get() + 1);
+        self.reads.fetch_add(1, Ordering::Relaxed);
         // Hold the lock across a yield, so concurrent reports interleave
         // where a real row lock would make them wait.
         tokio::task::yield_now().await;
@@ -80,8 +86,7 @@ impl UpgradeSwitch for FakeSwitch {
         let Some(change) = decide(state) else {
             return Ok(SwitchWrite::Unchanged(state));
         };
-        if let Some(left) = self.failing_writes.get().checked_sub(1) {
-            self.failing_writes.set(left);
+        if take_one(&self.failing_writes) {
             return Err(WriteFailed);
         }
         policy.enabled = false;
@@ -94,6 +99,15 @@ impl UpgradeSwitch for FakeSwitch {
             generation: policy.generation,
         })
     }
+}
+
+/// Count one failure off `budget`, if any are left.
+fn take_one(budget: &AtomicU32) -> bool {
+    budget
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            left.checked_sub(1)
+        })
+        .is_ok()
 }
 
 const RETRY: PauseRetry = PauseRetry {
@@ -129,56 +143,42 @@ async fn alert_for<S: UpgradeSwitch>(switch: &S, failure: RestoreFailure<'_>) ->
 
 #[test]
 fn alert_outcomes_have_their_level_and_admin_cli_guidance() {
-    assert_eq!(
-        STATUS_COMMAND,
-        "space-admin-cli runtime restore-upgrade status"
-    );
-    assert_eq!(
-        ENABLE_COMMAND,
-        "space-admin-cli runtime restore-upgrade enable --reason <why> --if-generation <generation>"
-    );
-    assert_eq!(
-        PAUSE_COMMAND,
-        "space-admin-cli runtime restore-upgrade pause --reason <why> --if-generation <generation>"
-    );
-    for (outcome, name, level, command) in [
-        (AlertOutcome::Paused, "paused", Level::WARN, ENABLE_COMMAND),
+    for (outcome, name, level, guidance) in [
+        (
+            AlertOutcome::Paused,
+            "paused",
+            Level::WARN,
+            "Upgrade on restore is now off for this cluster. Ordinary restores are unaffected. \
+             Investigate the failure, then re-enable: \
+             `space-admin-cli runtime restore-upgrade status`, then \
+             `space-admin-cli runtime restore-upgrade enable --reason <why> --if-generation \
+             <generation>`.",
+        ),
         (
             AlertOutcome::AlreadyPaused,
             "already_paused",
             Level::WARN,
-            ENABLE_COMMAND,
+            "Upgrade on restore was already off for this cluster. Ordinary restores are \
+             unaffected. Investigate the failure before re-enabling: \
+             `space-admin-cli runtime restore-upgrade status`, then \
+             `space-admin-cli runtime restore-upgrade enable --reason <why> --if-generation \
+             <generation>`.",
         ),
         (
             AlertOutcome::DisableFailed,
             "disable_failed",
             Level::ERROR,
-            PAUSE_COMMAND,
+            "Upgrade on restore may still be on for this cluster, and the next upgrade failure \
+             tries again. Ordinary restores are unaffected. To stop upgrades now: \
+             `space-admin-cli runtime restore-upgrade status`, then \
+             `space-admin-cli runtime restore-upgrade pause --reason <why> --if-generation \
+             <generation>`.",
         ),
     ] {
         assert_eq!(outcome.as_str(), name);
         assert_eq!(outcome.level(), level, "{name}");
-        let guidance = outcome.guidance();
-        assert!(guidance.contains("Upgrade on restore"), "{guidance}");
-        assert!(
-            guidance.contains("Ordinary restores are unaffected."),
-            "{guidance}"
-        );
-        assert!(
-            guidance.contains(&format!("`{STATUS_COMMAND}`, then `{command}`.")),
-            "{guidance}"
-        );
+        assert_eq!(outcome.guidance(), guidance, "{name}");
     }
-}
-
-#[test]
-fn failure_reason_is_bounded() {
-    let detail = format!("bad\0byte {}", "x".repeat(FAILURE_REASON_MAX_CHARS * 2));
-
-    let bounded = bounded(&detail, FAILURE_REASON_MAX_CHARS);
-
-    assert_eq!(bounded.chars().count(), FAILURE_REASON_MAX_CHARS);
-    assert!(!bounded.contains('\0'));
 }
 
 #[tokio::test]
@@ -236,7 +236,7 @@ async fn ordinary_restore_failure_never_reads_the_switch() {
         "{result:?}"
     );
     assert_eq!(AutoDisableAlert::for_report(&failure, &result), None);
-    assert_eq!(switch.reads.get(), 0);
+    assert_eq!(switch.reads.load(Ordering::Relaxed), 0);
     let policy = switch.snapshot().await;
     assert!(policy.enabled);
     assert_eq!(policy.generation, 7);
@@ -344,7 +344,7 @@ async fn concurrent_failures_pause_exactly_once() {
 #[tokio::test]
 async fn failed_writes_are_retried_until_the_pause_lands() {
     let switch = FakeSwitch::enabled_at(7);
-    switch.failing_writes.set(2);
+    switch.failing_writes.store(2, Ordering::Relaxed);
 
     let outcome = report(&switch, upgrade_failure(SandboxId::new(), 7)).await;
 
@@ -352,7 +352,11 @@ async fn failed_writes_are_retried_until_the_pause_lands() {
         matches!(outcome, PauseOutcome::Paused { generation: 8, .. }),
         "{outcome:?}"
     );
-    assert_eq!(switch.reads.get(), 3, "each attempt rereads under the lock");
+    assert_eq!(
+        switch.reads.load(Ordering::Relaxed),
+        3,
+        "each attempt rereads under the lock"
+    );
     let policy = switch.snapshot().await;
     assert_eq!(
         (policy.pauses, policy.generation, policy.enabled),
@@ -363,7 +367,9 @@ async fn failed_writes_are_retried_until_the_pause_lands() {
 #[tokio::test]
 async fn exhausted_retries_are_returned_and_the_next_failure_pauses() {
     let switch = FakeSwitch::enabled_at(7);
-    switch.failing_writes.set(RETRY.attempts.get());
+    switch
+        .failing_writes
+        .store(RETRY.attempts.get(), Ordering::Relaxed);
 
     let failure = upgrade_failure(SandboxId::new(), 7);
 
@@ -379,7 +385,7 @@ async fn exhausted_retries_are_returned_and_the_next_failure_pauses() {
     assert_eq!(alert.generation, Some(7), "the last generation read");
     assert_eq!(alert.attempts, Some(RETRY.attempts.get()));
     assert_eq!(alert.error.as_deref(), Some("write failed"));
-    assert_eq!(switch.reads.get(), RETRY.attempts.get());
+    assert_eq!(switch.reads.load(Ordering::Relaxed), RETRY.attempts.get());
     let policy = switch.snapshot().await;
     assert!(policy.enabled, "upgrades stay as they were");
     assert_eq!((policy.pauses, policy.generation), (0, 7));
@@ -399,18 +405,24 @@ async fn exhausted_retries_are_returned_and_the_next_failure_pauses() {
 #[tokio::test]
 async fn a_single_attempt_isnt_retried() {
     let switch = FakeSwitch::enabled_at(7);
-    switch.failing_writes.set(1);
+    switch.failing_reads.store(1, Ordering::Relaxed);
     let once = PauseRetry {
         attempts: NonZeroU32::MIN,
         ..RETRY
     };
+    let failure = upgrade_failure(SandboxId::new(), 7);
 
-    let result =
-        pause_restore_upgrades_on_failure(&switch, &upgrade_failure(SandboxId::new(), 7), once)
-            .await;
+    let result = pause_restore_upgrades_on_failure(&switch, &failure, once).await;
 
+    let alert = AutoDisableAlert::for_report(&failure, &result).expect("an upgrade failure alerts");
     result.expect_err("every attempt fails");
-    assert_eq!(switch.reads.get(), 1);
+    assert_eq!(switch.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(alert.outcome, AlertOutcome::DisableFailed);
+    assert_eq!(
+        (alert.generation, alert.policy_changed_since_admission),
+        (None, None),
+        "no attempt read the switch"
+    );
 }
 
 #[test]
@@ -421,7 +433,7 @@ fn pause_reason_fits_the_schema_for_any_detail() {
     );
 
     for changed in [false, true] {
-        let reason = pause_reason(SandboxId::new(), 7, changed, &detail).expect("a valid reason");
+        let reason = pause_reason(SandboxId::new(), 7, changed, &detail);
 
         let reason = reason.as_str();
         assert_eq!(reason.chars().count(), PolicyChangeReason::MAX_CHARS);
@@ -429,4 +441,14 @@ fn pause_reason_fits_the_schema_for_any_detail() {
         assert!(reason.starts_with("restore upgrades paused: sandbox "));
         assert_eq!(reason.contains("the policy changed after that"), changed);
     }
+    let failure_reason = bounded(&detail, FAILURE_REASON_MAX_CHARS);
+    assert_eq!(failure_reason.chars().count(), FAILURE_REASON_MAX_CHARS);
+    assert!(!failure_reason.contains('\0'));
+}
+
+/// The report future can run in a spawned task or an axum handler.
+#[expect(dead_code, reason = "compile-time check only")]
+fn report_future_is_send(switch: &FakeSwitch, failure: &RestoreFailure<'_>) {
+    fn assert_send<T: Send>(_: T) {}
+    assert_send(pause_restore_upgrades_on_failure(switch, failure, RETRY));
 }

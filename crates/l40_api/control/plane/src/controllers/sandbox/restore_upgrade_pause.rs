@@ -13,7 +13,7 @@
 //! re-enable pauses again, and the operator re-enables again.
 //!
 //! The pause is best effort. Each report retries a failed write a bounded
-//! number of times; if every attempt fails, upgrades stay as they were,
+//! number of times; if every attempt fails, upgrades may still be on, so
 //! further upgrade restores can be admitted, and the next confirmed upgrade
 //! failure tries again. What happens to the failed sandbox doesn't depend on
 //! whether the pause landed.
@@ -32,21 +32,28 @@
 //! a second one after an operator re-enable included, carries a distinct
 //! value. For `disable_failed` it's the last generation an attempt read, and
 //! it and `policy_changed_since_admission` are empty when no attempt got as
-//! far as reading the switch.
+//! far as reading the switch. `policy_changed_since_admission` is always
+//! `true` for `already_paused`, since upgrades were on at admission and
+//! turning them off bumped the generation. `already_paused` can also be this
+//! report's own pause, when an attempt's write committed but reported an
+//! error and the retry found upgrades off.
+//!
+//! The event is emitted when the report finishes, so a caller that drops the
+//! future mid-report gets no event and may leave upgrades on. Callers drive
+//! it to completion, for example in a detached task; the future is `Send`
+//! for that.
 //!
 //! Nothing calls it yet. The store-backed [`UpgradeSwitch`] and the admission
 //! gate that records the generation a restore was admitted at land together
 //! with that wiring.
 
-use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroU32;
+use std::sync::Mutex;
 use std::time::Duration;
 
-use pplx_space_runtime_environment_policy_store::{
-    PolicyChange, PolicyChangeReason, PolicyChangeReasonError,
-};
+use pplx_space_runtime_environment_policy_store::{PolicyChange, PolicyChangeReason};
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
 
 /// The tracing target of the breaker's alert event.
@@ -111,16 +118,19 @@ pub(crate) enum SwitchWrite {
 
 /// The cluster's upgrade-on-restore permission, behind one atomic
 /// read-decide-write.
-pub(crate) trait UpgradeSwitch {
-    type Error: fmt::Display;
+pub(crate) trait UpgradeSwitch: Sync {
+    type Error: fmt::Display + Send;
 
     /// Lock the policy row, read the switch and pass it to `decide`. When
     /// `decide` returns a change, turn upgrades off with it before the lock is
     /// released; otherwise write nothing. An error means the write may not
     /// have committed: the next call reads the row again under the lock.
-    fn disable_if<F>(&self, decide: F) -> impl Future<Output = Result<SwitchWrite, Self::Error>>
+    fn disable_if<F>(
+        &self,
+        decide: F,
+    ) -> impl Future<Output = Result<SwitchWrite, Self::Error>> + Send
     where
-        F: FnOnce(UpgradeSwitchState) -> Option<PolicyChange>;
+        F: FnOnce(UpgradeSwitchState) -> Option<PolicyChange> + Send;
 }
 
 /// How often to try the pause write before giving up on this report.
@@ -149,11 +159,11 @@ pub(crate) enum PauseOutcome {
     AlreadyPaused { generation: u64 },
 }
 
-/// Upgrades are as they were before the report, possibly still on.
+/// No attempt confirmed the pause. Upgrades may still be on, or the last
+/// write may have committed without saying so; a status read shows which,
+/// and the next upgrade failure tries again either way.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PauseError<E> {
-    #[error("couldn't build the pause reason: {0}")]
-    Reason(#[from] PolicyChangeReasonError),
     /// `last_generation` is the generation the last attempt read, if any
     /// attempt got that far.
     #[error("couldn't pause restore upgrades after {attempts} attempts: {source}")]
@@ -167,7 +177,7 @@ pub(crate) enum PauseError<E> {
 /// Report a confirmed restore failure to the circuit breaker. Any upgrade
 /// failure turns upgrades off if they're on; an ordinary failure leaves the
 /// switch alone. A failed write is retried as `retry` says. When every attempt
-/// fails, the error is returned with upgrades as they were, and the next
+/// fails, the error is returned with upgrades possibly still on, and the next
 /// upgrade failure tries again. Every upgrade failure emits its
 /// [`AutoDisableAlert`], whatever the outcome.
 pub(crate) async fn pause_restore_upgrades_on_failure<S: UpgradeSwitch>(
@@ -193,25 +203,24 @@ async fn pause<S: UpgradeSwitch>(
     else {
         return Ok(PauseOutcome::NotAnUpgrade);
     };
-    let change = |policy_changed| -> Result<PolicyChange, PolicyChangeReasonError> {
-        Ok(PolicyChange {
-            actor: None,
-            reason: pause_reason(
-                failure.sandbox_id,
-                admitted_generation,
-                policy_changed,
-                failure.detail,
-            )?,
-        })
+    let change = |policy_changed| PolicyChange {
+        actor: None,
+        reason: pause_reason(
+            failure.sandbox_id,
+            admitted_generation,
+            policy_changed,
+            failure.detail,
+        ),
     };
-    let unchanged = change(false)?;
-    let changed = change(true)?;
-    let observed = Cell::new(None);
+    let unchanged = change(false);
+    let changed = change(true);
+    // The generation the last attempt read, if any got that far.
+    let observed = Mutex::new(None);
     let mut attempt = 1;
     let write = loop {
         let result = switch
             .disable_if(|state| {
-                observed.set(Some(state.generation));
+                *observed.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.generation);
                 state.enabled.then(|| {
                     if state.generation == admitted_generation {
                         unchanged.clone()
@@ -237,7 +246,7 @@ async fn pause<S: UpgradeSwitch>(
             Err(source) => {
                 return Err(PauseError::Switch {
                     attempts: retry.attempts,
-                    last_generation: observed.get(),
+                    last_generation: *observed.lock().unwrap_or_else(|e| e.into_inner()),
                     source,
                 });
             }
@@ -361,13 +370,6 @@ impl AutoDisableAlert {
                 None,
                 None,
             ),
-            Err(err @ PauseError::Reason(_)) => (
-                AlertOutcome::DisableFailed,
-                None,
-                None,
-                Some(0),
-                Some(err.to_string()),
-            ),
             Err(PauseError::Switch {
                 attempts,
                 last_generation,
@@ -452,7 +454,7 @@ fn pause_reason(
     admitted_generation: u64,
     policy_changed_since_admission: bool,
     detail: &str,
-) -> Result<PolicyChangeReason, PolicyChangeReasonError> {
+) -> PolicyChangeReason {
     let changed = if policy_changed_since_admission {
         " (the policy changed after that, possibly an operator re-enable; paused anyway \
          because the change can't be told apart)"
@@ -464,6 +466,7 @@ fn pause_reason(
          generation {admitted_generation}{changed}, failed: {detail}"
     );
     PolicyChangeReason::new(bounded(&reason, PolicyChangeReason::MAX_CHARS))
+        .expect("the reason is non-empty, NUL-free and bounded to MAX_CHARS")
 }
 
 #[cfg(test)]
