@@ -591,11 +591,14 @@ def _with_test_hooks_binary(name, kwargs):
         testonly = True,
         srcs = [plain],
     )
+
+    # The test compiles against the binary's runfiles path only. As a compile
+    # input, rules_rust would link the copy to where the plain binary is built.
     updated = dict(kwargs)
-    for attr in ("data", "compile_data"):
-        updated[attr] = [hooked if label == plain else label for label in kwargs.get(attr) or []]
+    updated["data"] = [hooked if label == plain else label for label in kwargs.get("data") or []]
+    updated["compile_data"] = [label for label in kwargs.get("compile_data") or [] if label != plain]
     updated["rustc_env"] = {
-        key: value.replace(plain + ")", hooked + ")")
+        key: value.replace("$(rootpath " + plain + ")", native.package_name() + "/" + binary)
         for key, value in (kwargs.get("rustc_env") or {}).items()
     }
     return updated
