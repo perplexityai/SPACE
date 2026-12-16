@@ -39,7 +39,15 @@ pub(super) struct PassRecord {
     pub(super) seen: BTreeSet<String>,
     /// The default each template took this pass.
     pub(super) template_defaults: BTreeMap<String, ProtoNetworkPolicyV1>,
+    /// Template Manager didn't answer within [`TEMPLATE_APPLY_TIMEOUT`], so
+    /// the rest of the pass doesn't wait on it again.
+    pub(super) template_manager_unanswered: bool,
 }
+
+/// How long Template Manager may take to store one template's default. The
+/// pass waits once: a Template Manager that accepts connections but doesn't
+/// answer must not keep the pass from sandboxes that don't depend on it.
+const TEMPLATE_APPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SandboxPolicyReconcileAction {
@@ -565,10 +573,23 @@ where
             record_element_error(element_errors, &item, reason);
             continue;
         }
-        match managers
-            .apply_template(&template.template, policy.clone(), template.generation)
+        let applied = if pass.template_manager_unanswered {
+            Err("template-manager didn't answer earlier in this pass".to_owned())
+        } else {
+            tokio::time::timeout(
+                TEMPLATE_APPLY_TIMEOUT,
+                managers.apply_template(&template.template, policy.clone(), template.generation),
+            )
             .await
-        {
+            .unwrap_or_else(|_| {
+                pass.template_manager_unanswered = true;
+                Err(format!(
+                    "template-manager didn't answer within {}s",
+                    TEMPLATE_APPLY_TIMEOUT.as_secs()
+                ))
+            })
+        };
+        match applied {
             Ok(decision) => {
                 let unsupported = decision == NetworkPolicyApplyDecision::Unsupported;
                 let reason = "template-manager answered unsupported";

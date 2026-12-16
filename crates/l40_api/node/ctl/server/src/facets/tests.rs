@@ -2048,6 +2048,8 @@ async fn a_pass_connects_to_a_manager_once() {
 #[derive(Default)]
 struct FakeManagers {
     templates: BTreeMap<String, Result<NetworkPolicyApplyDecision, String>>,
+    /// Templates Template Manager accepts but never answers.
+    unanswered_templates: BTreeSet<String>,
     /// Sandboxes whose local policy can't be read, and why.
     unreadable: BTreeMap<SandboxId, String>,
     sandbox_decision: Option<NetworkPolicyApplyDecision>,
@@ -2063,6 +2065,9 @@ impl network_policy::PolicyManagers for FakeManagers {
         _generation: u64,
     ) -> Result<NetworkPolicyApplyDecision, String> {
         self.applied_templates.push(template.to_owned());
+        if self.unanswered_templates.contains(template) {
+            std::future::pending::<()>().await;
+        }
         self.templates
             .get(template)
             .cloned()
@@ -2338,6 +2343,56 @@ async fn an_unreadable_sandbox_policy_does_not_hold_back_its_batch() {
     let item = format!("sandbox:{}", inheritor.sandbox_id);
     assert_eq!(element_errors.keys().collect::<Vec<_>>(), [&item]);
     assert!(element_errors[&item].contains("template policy wait timed out"));
+}
+
+/// A Template Manager that stops answering costs a pass one timeout: the
+/// template and its inheritors are item errors, later templates aren't sent,
+/// and an unrelated override still reaches Sandbox Manager.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_template_does_not_hold_back_unrelated_sandboxes() {
+    use network_policy::ForwardRuleReaders;
+    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
+    let template = |name: &str| TemplateNetworkPolicyState {
+        template: name.to_owned(),
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+    };
+    let sandbox = |source: NetworkPolicySource| SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: source as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: "stuck".to_owned(),
+    };
+    let inheritor = sandbox(NetworkPolicySource::Template);
+    let override_ = sandbox(NetworkPolicySource::Override);
+    let mut managers = FakeManagers::default();
+    managers.unanswered_templates.insert("stuck".to_owned());
+    let mut element_errors = BTreeMap::new();
+    let started = tokio::time::Instant::now();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: vec![template("stuck"), template("next")],
+            sandboxes: vec![inheritor.clone(), override_.clone()],
+        },
+        &mut ReconcileStats::default(),
+        "node-1",
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut network_policy::PassRecord::default(),
+        &mut element_errors,
+    )
+    .await
+    .expect("an unanswered template doesn't fail the pass");
+
+    assert_eq!(started.elapsed(), Duration::from_secs(5));
+    assert_eq!(managers.applied_templates, ["stuck"]);
+    assert_eq!(managers.applied_sandboxes, [(override_.sandbox_id, false)]);
+    let inheritor_item = format!("sandbox:{}", inheritor.sandbox_id);
+    assert_eq!(
+        element_errors.keys().collect::<Vec<_>>(),
+        [inheritor_item.as_str(), "template:next", "template:stuck"]
+    );
 }
 
 /// A template whose default fails to apply doesn't stop the pass: the next
