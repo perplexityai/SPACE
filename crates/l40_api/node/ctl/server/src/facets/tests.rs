@@ -1980,6 +1980,40 @@ fn held_forward_rule_items_report_once_and_clear() {
     );
 }
 
+/// A pass opens a Manager connection once and keeps it. A failed connect is
+/// kept too, so a Template Manager that is down costs a pass one connect
+/// budget rather than one per template, and the sandboxes after the
+/// templates still get their turn within the facet watchdog.
+#[tokio::test(start_paused = true)]
+async fn a_pass_connects_to_a_manager_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    let connects = AtomicUsize::new(0);
+    let unavailable = || async {
+        connects.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        Err::<usize, _>("connect template-manager: unavailable".to_owned())
+    };
+    let started = tokio::time::Instant::now();
+    let mut connection = network_policy::PassConnection::default();
+    for _ in 0..20 {
+        assert_eq!(
+            connection.get(unavailable()).await.copied(),
+            Err("connect template-manager: unavailable".to_owned())
+        );
+    }
+    assert_eq!(connects.load(Ordering::SeqCst), 1, "one connect a pass");
+    assert_eq!(started.elapsed(), Duration::from_secs(10));
+
+    let connects = AtomicUsize::new(0);
+    let opens = || async { Ok::<_, String>(connects.fetch_add(1, Ordering::SeqCst)) };
+    let mut connection = network_policy::PassConnection::default();
+    for _ in 0..3 {
+        assert_eq!(connection.get(opens()).await.copied(), Ok(0), "reused");
+    }
+    assert_eq!(connects.load(Ordering::SeqCst), 1);
+}
+
 /// Stands in for this node's Managers: answers each template from
 /// `templates` (`Apply` when absent) and each sandbox with `Apply`, records
 /// what reached them, and has no local sandbox policies, so every sandbox is

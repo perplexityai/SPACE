@@ -117,6 +117,7 @@ pub(super) async fn refresh_network_policy(
     let mut readers = ForwardRuleReaders::new(manager_accepts_forward_rules);
     let mut asked: BTreeSet<String> = templates.iter().cloned().collect();
     let mut element_errors = BTreeMap::new();
+    let mut managers = LocalManagers::default();
 
     let requests = network_policy_state_requests(
         node_id,
@@ -161,7 +162,7 @@ pub(super) async fn refresh_network_policy(
                 response,
                 &mut stats,
                 node_id,
-                &mut LocalManagers,
+                &mut managers,
                 &mut readers,
                 &mut seen,
                 &mut element_errors,
@@ -208,8 +209,40 @@ pub(super) trait PolicyManagers {
     ) -> Result<NetworkPolicyApplyDecision, String>;
 }
 
-/// This node's Template Manager and Sandbox Manager, over their sockets.
-pub(super) struct LocalManagers;
+/// A connection a pass opens on first use and keeps for the rest of it. A
+/// failed connect is kept too: a Manager that is down then costs the pass one
+/// connect budget instead of one per item, so the items after it still run
+/// within the facet watchdog.
+pub(super) struct PassConnection<C>(Option<Result<C, String>>);
+
+impl<C> Default for PassConnection<C> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<C> PassConnection<C> {
+    pub(super) async fn get(
+        &mut self,
+        connect: impl Future<Output = Result<C, String>>,
+    ) -> Result<&mut C, String> {
+        let connection = match self.0.take() {
+            Some(connection) => connection,
+            None => connect.await,
+        };
+        self.0
+            .insert(connection)
+            .as_mut()
+            .map_err(|error| error.clone())
+    }
+}
+
+/// This node's Template Manager and Sandbox Manager, over their sockets, for
+/// one pass.
+#[derive(Default)]
+pub(super) struct LocalManagers {
+    template_manager: PassConnection<pplx_space_template_mgr_client::TemplateManagerGrpcClient>,
+}
 
 impl PolicyManagers for LocalManagers {
     async fn apply_template(
@@ -218,7 +251,11 @@ impl PolicyManagers for LocalManagers {
         policy: ProtoNetworkPolicyV1,
         generation: u64,
     ) -> Result<NetworkPolicyApplyDecision, String> {
-        apply_template_policy(template, policy, generation, false).await
+        let client = self
+            .template_manager
+            .get(connect_template_manager())
+            .await?;
+        apply_template_policy(client, template, policy, generation).await
     }
 
     async fn local_sandbox_policies(
@@ -820,19 +857,22 @@ pub(super) fn resolve_network_policy_publish_scope(
     }
 }
 
-pub async fn apply_template_policy(
+async fn connect_template_manager()
+-> Result<pplx_space_template_mgr_client::TemplateManagerGrpcClient, String> {
+    pplx_space_template_mgr_client::connect()
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "cannot connect to template-manager");
+            format!("connect template-manager: {error}")
+        })
+}
+
+async fn apply_template_policy(
+    client: &mut pplx_space_template_mgr_client::TemplateManagerGrpcClient,
     template: &str,
     policy: ProtoNetworkPolicyV1,
     generation: u64,
-    sync_cluster: bool,
 ) -> Result<NetworkPolicyApplyDecision, String> {
-    let mut client = match pplx_space_template_mgr_client::connect().await {
-        Ok(client) => client,
-        Err(error) => {
-            tracing::warn!(template, %error, "cannot connect to template-manager");
-            return Err(format!("connect template-manager: {error}"));
-        }
-    };
     match client
         .update_template_settings(local_manager_request(
             UpdateTemplateSettingsRequest {
@@ -843,7 +883,7 @@ pub async fn apply_template_policy(
                 network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
                 auto_lifecycle_authority: PolicyAuthority::Cluster.as_proto_i32(),
             },
-            sync_cluster,
+            false,
         ))
         .await
     {
