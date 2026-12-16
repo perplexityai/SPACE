@@ -81,6 +81,7 @@ use tonic::{Response, Status};
 use tracing::Instrument;
 
 mod restore_staging;
+mod restore_upgrade_quarantine;
 
 use restore_staging::{prepare_suspend_restore_dir, stage_remote_suspend_restore_if_needed};
 
