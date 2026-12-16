@@ -1087,11 +1087,11 @@ impl K8sStore {
         let (live, uid) = (non_term && live_er, normalize_pod_uid(pod_uid));
         let l_ok = !live || l_match;
         let uid_ok = normalize_pod_uid(p.pod_uid.as_deref()).map_or(
-            p.pod_ip.is_none() && l_ok && (!live || p.updated_at == claim_ts),
+            p.pod_ip.is_none() && l_ok && p.updated_at == claim_ts,
             |u| !live && uid == Some(u),
         );
         Ok(uid_ok
-            .then(|| att.filter(|_| live))
+            .then(|| att.filter(|_| live || uid.is_none()))
             .ok_or(C::ExecutionChanged))
     }
 
@@ -1207,6 +1207,7 @@ impl K8sStore {
             }
         }
         if let GenerationCleanupGuard::Revoked(rev, tok) = cleanup_guard {
+            lower_rem_lt(&mut tx, dl).await?;
             let kl = ((sandbox_id, generation), Some(lifecycle.as_str()));
             match self
                 .check_rev_in(&mut tx, kl, (rev, (tok, activation_attempt_id)))

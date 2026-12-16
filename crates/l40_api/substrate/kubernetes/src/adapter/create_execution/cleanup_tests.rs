@@ -65,16 +65,13 @@ async fn drain_cancel(tt: &TaskTracker) {
         .unwrap();
 }
 async fn active_exec(s: &K8sSub, id: SandboxId) -> Option<Option<String>> {
-    s.store
-        .active_execution_status(id)
-        .await
-        .expect("exec")
-        .map(|e| e.pod_uid.map(|u| u.to_string()))
+    let e = s.store.active_execution_status(id).await.expect("exec");
+    e.map(|e| e.pod_uid.map(|u| u.to_string()))
 }
 async fn set_sbx_uuid(p: &PgPool, s: SandboxId, lease: bool, u: Uuid) -> sqlx::Result<()> {
     let q = if lease {
         sql!(
-            "UPDATE sandboxes SET restore_lease_token = $2, restore_lease_expires_at = NOW() + INTERVAL '60 seconds' WHERE id = $1"
+            "UPDATE sandboxes SET restore_lease_token = $2, restore_lease_expires_at = NOW() + INTERVAL '60 seconds', placement = 'unplaced', active_node_id = NULL WHERE id = $1"
         )
     } else {
         sql!("UPDATE sandboxes SET active_node_id = $2 WHERE id = $1")
