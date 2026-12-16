@@ -158,6 +158,10 @@ so, keeps Create disabled and sends no create. It creates nothing, so
 recorded and aborted before it reaches the API, so a console that submits
 without an owner shows up as a failed check, not as a sandbox.
 
+`node-drain-section` reads the summary, opens the drain history and checks
+the mode, start and last error with a synthetic active drain over the worker's
+read.
+
 Two `nodes` `flows` steps check v2 drain readiness without changing a node:
 `node-drain-preview` runs Check v2 drain readiness on the node page of the
 worker with the most sandboxes and checks the badge against the API's answer.
@@ -305,12 +309,20 @@ A step that answers the page itself notes `SYNTHETIC:` and what it answered.
 Two read-only `nodes` steps cover what holds a node. Both pick the worker
 the admin API's `GET /v1/nodes/{id}/holds` reports the most holds for, a node
 in a drain phase first. `node-holds-panel` checks that the node page's "What
-holds this node" panel lists every row of the holds answer the page received,
-in the five groups in order, each with a sentence and exactly the gates that
-count it, under the residency evidence the answer reports. It also checks that Upload local snapshots
+holds this node" panel groups the holds answer the page received in the five
+groups in order, under the residency evidence the answer reports. It checks
+that only Needs you starts open, expands each kind and compares its gate
+summary to the holds answer. It reads every page, checking each sandbox's
+link, reason and exact gates. It checks the sentence directly under Needs
+you and opens Why elsewhere, or checks for one notice under a v2 drain.
+Filtering by a public sandbox ID must open just its reason, with one match
+and a filtered count. Clearing restores the headings and mounted row count.
+The step then repeats the visit with a synthetic v2 node read and the real
+holds, checking for one notice and no row sentences in an opened reason.
+It also checks that Upload local snapshots
 sits beside the local-only rows exactly when the API accepts that action, under a v1 drain, and
 that a node no term counts reads "Nothing holds this node" in the panel and
-the Drain section. `node-history-filters` opens the collapsed History and
+the node summary. `node-history-filters` opens the collapsed History and
 checks the lifecycle filter and, on a draining node, "Failed during this
 drain" against the requests the page sends, and that after the Reload and the
 toggle the History shows the answer's sandboxes in its order, newest change

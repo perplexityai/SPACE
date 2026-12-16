@@ -382,10 +382,10 @@ test('loopbackAddresses keeps loopback and turns every other IPv4 address into o
 // The node page's and the nodes list's buttons as the console renders them:
 // an icon's label leads each icon button's accessible name.
 const NODE_PAGE_BUTTONS = [
-  { text: 'Cordon', name: 'Cordon' },
-  { text: 'Forced drain', name: 'Forced drain' },
   { text: 'Check v2 drain readiness', name: 'eye Check v2 drain readiness' },
   { text: 'Refresh', name: 'reload Refresh' },
+  { text: 'Cordon', name: 'Cordon' },
+  { text: 'Forced drain', name: 'Forced drain' },
 ];
 const NODES_LIST_BUTTONS = [
   { text: 'Check all listed workers', name: 'eye Check all listed workers' },
@@ -397,9 +397,9 @@ const NODES_LIST_BUTTONS = [
 ];
 
 test('clickTarget finds a button by its visible text when an icon label leads its name', () => {
-  assert.equal(clickTarget(NODE_PAGE_BUTTONS, 'Check v2 drain readiness'), 2);
-  assert.equal(clickTarget(NODE_PAGE_BUTTONS, '  Check  v2 drain readiness '), 2);
-  assert.equal(clickTarget(NODE_PAGE_BUTTONS, 'eye Check v2 drain readiness'), 2, 'the whole accessible name still works');
+  assert.equal(clickTarget(NODE_PAGE_BUTTONS, 'Check v2 drain readiness'), 0);
+  assert.equal(clickTarget(NODE_PAGE_BUTTONS, '  Check  v2 drain readiness '), 0);
+  assert.equal(clickTarget(NODE_PAGE_BUTTONS, 'eye Check v2 drain readiness'), 0, 'the whole accessible name still works');
   assert.equal(clickTarget(NODES_LIST_BUTTONS, 'Check all listed workers'), 0);
   assert.equal(clickTarget(NODES_LIST_BUTTONS, 'Check all'), null, 'a label never picks a longer button');
   assert.equal(clickTarget(NODE_PAGE_BUTTONS, 'Undrain'), null);

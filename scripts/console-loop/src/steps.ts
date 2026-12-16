@@ -1458,12 +1458,18 @@ step('nodes', ['nodes'], async (c) => {
 });
 
 // ------------------------------------------------------------- node drain
-// The node page's Drain section and the drain actions. The flows drain an
+// The node summary and drain actions. The flows drain an
 // empty Kind worker only (see `drainCandidate`), under the drain-keep override
 // the Kind terminator honours, and undrain it again; `npm run clean` does not
 // know about drains, so each flow undoes its own in `finally`.
 
-const drainCard = (page: Page) => page.locator('.ant-card', { has: page.locator('.ant-card-head-title', { hasText: /^Drain$/ }) });
+const drainCard = (page: Page) => page.locator('#drain');
+async function openAudit(page: Page) {
+  const audit = page.locator('#node-audit details');
+  if (!(await audit.evaluate((element) => element.hasAttribute('open')))) await audit.locator('summary').click();
+  return audit;
+}
+
 const typedModal = (page: Page) => page.locator('.ant-modal:visible', { has: page.getByLabel('Type the node name to confirm') });
 // A dialog is captured in the viewport once its opening animation ends: a
 // full-page capture can drop a dialog that is still animating.
@@ -1507,7 +1513,7 @@ async function expectRefusalToast(c: Ctx, title: string): Promise<void> {
   c.rec.check(toasts.some((t) => t.type === 'error' && t.text === title), `the refusal is announced: ${title}`);
 }
 
-// Waits until the Drain section shows `pattern`, as the page's own poll
+// Waits until the node summary shows `pattern`, as the page's own poll
 // brings it in.
 async function waitForSection(c: Ctx, pattern: RegExp, timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
@@ -1656,10 +1662,10 @@ step('node-drain-section', ['nodes'], async (c) => {
   const node = workers.sort((a, b) => (b.sandboxes_active ?? 0) - (a.sandboxes_active ?? 0))[0];
   await visit(c, `/dashboard/nodes/${node.id}`, 4000);
   const card = drainCard(c.page);
-  c.rec.check(await card.count() === 1, "the node page has a Drain section");
+  c.rec.check(await card.count() === 1 && await card.getAttribute('aria-label') === 'Node summary', 'the page labels the node summary');
   const t = (await card.innerText()).replace(/\s+/g, ' ');
-  for (const label of ['Phase', 'Mode', 'Started', 'Last error', 'Heartbeat', 'Kubernetes Node', 'Holding the node', 'History']) {
-    c.rec.check(t.includes(label), `the Drain section shows ${label}`);
+  for (const label of ['Phase', 'Heartbeat', 'Kubernetes Node', 'Holding the node']) {
+    c.rec.check(t.includes(label), `the node summary shows ${label}`);
   }
   c.rec.check(/\d+(s|m \d+s|h \d+m|d \d+h) ago|never/.test(t), 'the heartbeat age is shown');
   const drainModule = '../../../ui/src/lib/node-drain.ts';
@@ -1667,8 +1673,27 @@ step('node-drain-section', ['nodes'], async (c) => {
   const state: 'present' | 'absent' | 'unknown' | 'none' = kubeNodePresence(node);
   const presence = { present: 'present', absent: 'not found', unknown: 'not reported', none: '—' }[state];
   c.rec.check(new RegExp(`Kubernetes Node:?\\s*${presence}`).test(t), 'the Kubernetes Node presence matches the API');
-  c.rec.check(/admin audit log/.test(t), 'the history says where it comes from and what it leaves out');
-  c.rec.check(/updated \S+/.test(t), 'the section says when it was last read');
+  const audit = await openAudit(c.page);
+  c.rec.check(await audit.evaluate((element) => element.hasAttribute('open')) && /Drain history/.test(await audit.innerText()), 'the drain history opens');
+  c.rec.check(/admin audit log/.test(await audit.innerText()), 'the history says where it comes from and what it leaves out');
+  c.rec.check(/updated \S+/.test(await content(c.page).innerText()), 'the page says when it was last read');
+
+  // An idle node omits the empty fields. Exercise them with values instead
+  // of accepting a summary that never renders the mode, start or last error.
+  const unroute = await overlayNode(c, node.id, (n) => ({
+    ...n, drain_phase: 'draining', drain_mode: 'gentle', drain_engine: undefined,
+    drain_started_at: new Date(Date.now() - 60_000).toISOString(), drain_last_error: 'Synthetic drain error',
+  }));
+  try {
+    c.rec.note('SYNTHETIC: a gentle drain with a start time and last error in the node read');
+    await visit(c, `/dashboard/nodes/${node.id}`, 3000);
+    const active = (await card.innerText()).replace(/\s+/g, ' ');
+    c.rec.check(active.includes('Mode gentle'), 'the active drain shows its mode');
+    c.rec.check(/Started \d+.*ago/.test(active), 'the active drain shows its start');
+    c.rec.check(active.includes('Last error: Synthetic drain error'), 'the active drain shows its last error');
+  } finally {
+    await unroute();
+  }
 });
 
 // The holds read for every worker, the most held first: a node in a drain
@@ -1687,6 +1712,7 @@ async function workersByHolds(c: Ctx): Promise<{ node: AdminNode; holds: Holds }
 interface Holds {
   residency_evidence: string;
   total: number;
+  truncated: boolean;
   term_counts: { resident: number; drain_blocker: number; active_resident: number };
   holds: { sandbox_id: string; reason: string; counted_by: { terminate: boolean; drain: boolean; drain_with_termination_blocking_gate: boolean } }[];
 }
@@ -1735,7 +1761,7 @@ step('node-holds-panel', ['nodes'], async (c) => {
   const counted = holds.term_counts.resident + holds.term_counts.drain_blocker + holds.term_counts.active_resident > 0;
   const summary = (await drainCard(c.page).innerText()).replace(/\s+/g, ' ');
   if (!counted) {
-    c.rec.check(/Nothing holds this node/.test(panel) && /Nothing holds this node/.test(summary), 'a node no term counts reads "Nothing holds this node" in the panel and the Drain section');
+    c.rec.check(/Nothing holds this node/.test(panel) && /Nothing holds this node/.test(summary), 'a node no term counts reads "Nothing holds this node" in the panel and the node summary');
   }
   if (!holds.total) {
     c.rec.note('no worker is held: the groups are not exercised');
@@ -1744,20 +1770,96 @@ step('node-holds-panel', ['nodes'], async (c) => {
   const order = ['Needs you', 'Handled automatically', 'Waiting on users', 'Blocks terminate', 'Listed, not counted'];
   const shown = (await card.locator('[data-hold-group] h5').allInnerTexts()).map((t) => t.trim());
   c.rec.check(shown.length > 0 && shown.every((t, i) => order.indexOf(t) >= 0 && (i === 0 || order.indexOf(t) > order.indexOf(shown[i - 1]))), `the groups come in order (${shown.join(', ')})`);
-  const rows = card.locator('[data-hold-group] tbody tr.ant-table-row');
-  c.rec.check(await rows.count() === holds.holds.length, `every listed hold is a row (${await rows.count()} of ${holds.holds.length})`);
+  const v2 = node.drain_engine === 'v2';
+  const checkV2Notice = async () => {
+    const progressModule = '../../../ui/src/lib/drain-progress.ts';
+    const { V2_HOLD_SENTENCE } = await import(progressModule);
+    const notice = card.locator('[data-hold-why]');
+    c.rec.check(await notice.count() === 1 && await notice.innerText() === V2_HOLD_SENTENCE, 'one notice explains what the v2 drain waits on');
+  };
+  if (v2) await checkV2Notice();
+  const byLink = new Map(holds.holds.map((h) => [`/dashboard/sandboxes/sbx_${h.sandbox_id}`, h]));
+  // Read the link, explanation and gate from the same row before turning
+  // the page. A closed kind has no rows mounted.
+  const rows = [];
+  for (const kind of await card.locator('[data-hold-kind]').all()) {
+    const reason = await kind.getAttribute('data-hold-kind');
+    const open = await kind.evaluate((element) => element.hasAttribute('open'));
+    const urgent = await kind.evaluate((element) => element.closest('[data-hold-group]')?.getAttribute('data-hold-group') === 'needs_you');
+    c.rec.check(open === urgent, `${reason} starts ${urgent ? 'open' : 'closed'}`);
+    if (!open) await kind.locator(':scope > summary').click();
+    const table = kind.locator('.ant-table-wrapper');
+    await table.waitFor({ state: 'visible' });
+    const pager = tablePager(c.page, table);
+    const read = async () => {
+      const pageRows = table.locator('tbody tr.ant-table-row');
+      const toggles = pageRows.locator('details > summary');
+      c.rec.check(await toggles.count() === (urgent || v2 ? 0 : await pageRows.count()), `${reason} ${urgent || v2 ? 'requires no' : 'provides a'} Why disclosure per row`);
+      await pageRows.locator('details:not([open]) > summary').evaluateAll((items) => items.forEach((el) => (el as HTMLElement).click()));
+      c.rec.check(await pageRows.locator('[data-hold-why]:visible').count() === (v2 ? 0 : await pageRows.count()), `${reason} shows ${v2 ? 'no v1 advice' : 'each row’s explanation'}`);
+      return pageRows.evaluateAll((items) => items.map((row) => ({
+        href: row.querySelector('a')?.getAttribute('href'),
+        text: (row as HTMLElement).innerText.replace(/\s+/g, ' '),
+        why: row.querySelector<HTMLElement>('[data-hold-why]')?.innerText.trim() ?? '',
+        gates: row.querySelector<HTMLElement>('td:last-child')?.innerText.trim() ?? '',
+      })));
+    };
+    const result = await everyPage(read, pager.turn, holds.holds.length + 1);
+    c.rec.check(result.complete && !pager.stuck(), `read all ${result.pages} page(s) of ${reason}`);
+    const heading = kind.locator(':scope > summary');
+    const count = (await heading.locator('strong').innerText()).split('·').at(-1)?.trim();
+    // A reason may appear in more than one group. Use the API gates for
+    // just the sandboxes in this disclosure, not their rendered gate cells.
+    const labels = new Map<string, number>();
+    for (const row of result.rows) {
+      const hold = byLink.get(row.href ?? '');
+      if (hold?.reason !== reason) continue;
+      const label = holdGatesLabel(hold.counted_by);
+      labels.set(label, (labels.get(label) ?? 0) + 1);
+    }
+    const gates = Array.from(labels, ([label, n]) => labels.size === 1 ? label : `${n} ${label}`).join(' · ');
+    c.rec.check(
+      count === String(result.rows.length) && labels.size > 0 && await heading.getByText(`Counted by ${gates}`, { exact: true }).isVisible(),
+      `${reason} summarizes its rows and gates (${gates})`,
+    );
+    rows.push(...result.rows.map((row) => ({ ...row, reason, kindCount: result.rows.length })));
+    // Clearing the filter starts each table on page one, not its last
+    // (possibly short) page. Compare the mounted counts on the same page.
+    if (result.pages > 1) await table.locator('.ant-pagination-item-1').click();
+  }
+  c.rec.check(rows.length === holds.holds.length, `every listed hold is a row (${rows.length} of ${holds.holds.length})`);
   for (const hold of holds.holds) {
-    // The link carries the sandbox's public ID, which ends in the UUID's hex.
-    const row = rows.filter({ has: c.page.locator(`a[href*="${hold.sandbox_id.slice(-8).toLowerCase()}"]`) }).first();
-    const cells = (await row.innerText().catch(() => '')).replace(/\s+/g, ' ');
+    const row = rows.find((r) => r.href === `/dashboard/sandboxes/sbx_${hold.sandbox_id}`);
+    c.rec.check(row?.reason === hold.reason, `${hold.reason} links to its sandbox under the right kind`);
     const gates = holdGatesLabel(hold.counted_by);
-    c.rec.check(cells.length > 40 && cells.includes(gates), `${hold.reason} row reads as a sentence counted by ${gates}`);
-    const why = (await row.locator('td:nth-child(3)').innerText().catch(() => '')).trim();
-    c.rec.check(why.length > 0 && why.endsWith('.'), `${hold.reason} row's Why is a sentence (${why.slice(0, 60)})`);
-    const countedBy = (await row.locator('td').last().innerText().catch(() => '')).trim();
+    c.rec.check(!!row && row.text.length > 40 && row.text.includes(gates), `${hold.reason} row reads as a sentence counted by ${gates}`);
+    const why = row?.why ?? '';
+    if (v2) c.rec.check(why === '', `${hold.reason} does not repeat the v2 notice or give v1 advice`);
+    else c.rec.check(why.length > 0 && why.endsWith('.'), `${hold.reason} row's Why is a sentence (${why.slice(0, 60)})`);
+    const countedBy = row?.gates;
     c.rec.check(countedBy === gates, `${hold.reason} row's Counted by is exactly "${gates}" (${countedBy})`);
   }
-  if (counted) c.rec.check(/Holding the node .*what holds it/.test(summary), 'the Drain section summarizes the groups and links to the panel');
+  const target = holds.holds[0];
+  const filter = card.getByRole('textbox', { name: 'Filter holds by sandbox ID' });
+  const publicId = `sbx_${target.sandbox_id}`;
+  const kindCount = rows.find((row) => row.href === `/dashboard/sandboxes/${publicId}`)?.kindCount;
+  const match = card.locator('tr.ant-table-row');
+  const before = await match.count();
+  await filter.fill(publicId);
+  c.rec.check(
+    await match.count() === 1 && await match.locator('a').getAttribute('href') === `/dashboard/sandboxes/${publicId}`
+      && await match.evaluate((el) => el.closest('[data-hold-kind]')?.getAttribute('data-hold-kind')) === target.reason,
+    'the public sandbox ID finds just its row under its reason',
+  );
+  const openKind = card.locator('[data-hold-kind][open]');
+  const suffix = `· 1 of ${kindCount}${holds.truncated ? ' listed' : ''}`;
+  c.rec.check(await openKind.count() === 1 && (await openKind.locator('summary strong').innerText()).endsWith(suffix),
+    `only the matching reason is open and its heading ends in ${suffix}`);
+  await filter.clear();
+  const headings = await card.locator('[data-hold-kind] > summary strong').allInnerTexts();
+  c.rec.check(headings.length > 0 && headings.every((label) => !label.includes(' of ')) && await match.count() === before,
+    `clearing the filter restores the headings and all ${before} mounted rows`);
+  if (counted) c.rec.check(/Holding the node .*what holds it/.test(summary), 'the node summary counts the holds and links to the panel');
   const needsUpload = holds.holds.some((h) => h.reason === 'local_only_snapshot');
   const uploadOffered = await card.getByRole('button', { name: 'Upload local snapshots' }).count();
   // A v1 drain (no engine recorded) whose gate refuses wakes; never a v2
@@ -1767,10 +1869,22 @@ step('node-holds-panel', ['nodes'], async (c) => {
   const uploadOpen = !node.drain_engine && (node.drain_phase === 'drained' || node.drain_phase === 'terminating' || (node.drain_phase === 'draining' && node.drain_mode === 'forced'));
   c.rec.check(uploadOffered === Number(needsUpload && uploadOpen), `Upload local snapshots sits by the local-only rows exactly when the API accepts it (${uploadOffered})`);
   await card.screenshot({ path: `${c.rec.outDir}/${c.rec.stepName()}-panel.png` }).catch(() => {});
-  // The href, not a click: a held row need not have a sandbox the public API
-  // can read (a census-absent row has nothing behind it).
-  const href = await rows.first().locator('a[href^="/dashboard/sandboxes/sbx_"]').getAttribute('href');
-  c.rec.check(href !== null && holds.holds.some((h) => href.endsWith(h.sandbox_id)), "a held sandbox links to the sandbox's page");
+
+  // Drain flows undo their drains, so the selected worker is usually idle.
+  // Keep its actual holds and change only the node read.
+  const unroute = await overlayNode(c, node.id, (n) => ({ ...n, drain_phase: 'draining', drain_engine: 'v2', drain_mode: null }));
+  try {
+    c.rec.note('SYNTHETIC: a v2 drain in the node read with the same worker’s real holds');
+    await visit(c, `/dashboard/nodes/${node.id}`, 4000);
+    const kind = card.locator('[data-hold-kind]').first();
+    if (await kind.getAttribute('open') === null) await kind.locator(':scope > summary').click();
+    const mounted = kind.locator('tr.ant-table-row');
+    await mounted.first().waitFor({ state: 'visible' });
+    await checkV2Notice();
+    c.rec.check(await mounted.locator('[data-hold-why]').count() === 0, 'the open reason has no per-row explanation during a v2 drain');
+  } finally {
+    await unroute();
+  }
 });
 
 // The collapsed History lists every row naming the node, newest change
@@ -1860,14 +1974,15 @@ step('node-forced-drain-undrain', ['nodes', 'flows'], async (c) => {
     c.rec.check(answer?.status() === 200, `the forced drain is accepted (${answer?.status()})`);
     c.rec.check(JSON.stringify(answer?.request().postDataJSON()) === '{"mode":"forced"}', 'the request asks for mode forced');
     // An empty worker can pass through draining faster than the page's poll.
-    c.rec.check(await waitForSection(c, /Phase\s+(draining|drained)/, 15_000), 'the Drain section shows the drain (draining, or drained already)');
-    c.rec.check(/Mode forced/.test((await drainCard(c.page).innerText()).replace(/\s+/g, ' ')), 'the Drain section shows mode forced');
+    c.rec.check(await waitForSection(c, /Phase\s+(draining|drained)/, 15_000), 'the node summary shows the drain (draining, or drained already)');
+    c.rec.check(/Mode forced/.test((await drainCard(c.page).innerText()).replace(/\s+/g, ' ')), 'the node summary shows mode forced');
     c.rec.check(!/Engine/.test(await drainCard(c.page).innerText()) && !(await c.page.locator('#drain-progress').count()), 'a v1 forced drain shows no engine and no Drain progress panel');
     c.rec.check(kube.unschedulable(node.k8s_node_name!), 'the Kubernetes Node is cordoned');
     await shot(c, 'draining');
     c.rec.check(await waitForPhase(c, node.id, ['drained'], 120_000) === 'drained', 'the empty worker reaches drained');
     c.rec.check(await waitForSection(c, /Phase\s+drained/, 15_000), "the page's poll shows drained without a reload");
-    c.rec.check(/drain/.test(await drainCard(c.page).locator('.ant-table-tbody').innerText()), 'the history lists the drain');
+    const audit = await openAudit(c.page);
+    c.rec.check(/\bdrain\b/.test(await audit.locator('.ant-table-tbody').innerText()), 'the history lists the drain');
     await shot(c, 'drained');
     await content(c.page).getByRole('button', { name: 'Undrain' }).click();
     const confirm = c.page.locator('.ant-modal-confirm:visible');
@@ -1875,10 +1990,10 @@ step('node-forced-drain-undrain', ['nodes', 'flows'], async (c) => {
     const undrain = nextPost(c.page, (p) => p.endsWith(`/nodes/${node.id}:undrain`));
     await confirm.getByRole('button', { name: 'Undrain' }).click();
     c.rec.check((await undrain)?.status() === 200, 'the undrain is accepted');
-    c.rec.check(await waitForSection(c, /Phase\s+not draining/, 15_000), 'the Drain section shows not draining');
+    c.rec.check(await waitForSection(c, /Phase\s+not draining/, 15_000), 'the node summary shows not draining');
     c.rec.check(!kube.unschedulable(node.k8s_node_name!), 'the Kubernetes Node is schedulable again');
-    await waitForSection(c, /undrain/, 20_000);
-    c.rec.check(/undrain/.test(await drainCard(c.page).locator('.ant-table-tbody').innerText()), 'the history lists the undrain');
+    const undrainEntry = audit.locator('.ant-table-tbody').getByText('undrain', { exact: true }).first();
+    c.rec.check(await undrainEntry.waitFor({ timeout: 20_000 }).then(() => true, () => false), 'the history lists the undrain');
   });
 }, true);
 
@@ -1988,9 +2103,9 @@ step('node-gentle-drain-undrain', ['nodes', 'flows'], async (c) => {
     const answer = await sent;
     c.rec.check(answer?.status() === 200, `the gentle drain is accepted (${answer?.status()})`);
     c.rec.check(JSON.stringify(answer?.request().postDataJSON()) === '{"mode":"gentle"}', `the request asks for mode gentle and names no engine (${answer?.request().postData()})`);
-    c.rec.check(await waitForSection(c, /Phase\s+(draining|drained)/, 15_000), 'the Drain section shows the drain');
+    c.rec.check(await waitForSection(c, /Phase\s+(draining|drained)/, 15_000), 'the node summary shows the drain');
     const section = (await drainCard(c.page).innerText()).replace(/\s+/g, ' ');
-    c.rec.check(/Mode gentle/.test(section) && !/Engine/.test(section), 'the Drain section shows mode gentle and no engine');
+    c.rec.check(/Mode gentle/.test(section) && !/Engine/.test(section), 'the node summary shows mode gentle and no engine');
     c.rec.check(!(await c.page.locator('#drain-progress').count()), 'a v1 drain shows no Drain progress panel');
     c.rec.check(kube.unschedulable(node.k8s_node_name!), 'the Kubernetes Node is cordoned');
     await shot(c, 'draining');
@@ -2003,7 +2118,7 @@ step('node-gentle-drain-undrain', ['nodes', 'flows'], async (c) => {
     const undrain = nextPost(c.page, (p) => p.endsWith(`/nodes/${node.id}:undrain`));
     await undo.getByRole('button', { name: 'Undrain' }).click();
     c.rec.check((await undrain)?.status() === 200, 'the undrain is accepted');
-    c.rec.check(await waitForSection(c, /Phase\s+not draining/, 15_000), 'the Drain section shows not draining');
+    c.rec.check(await waitForSection(c, /Phase\s+not draining/, 15_000), 'the node summary shows not draining');
   });
 }, true);
 
@@ -2689,18 +2804,18 @@ async function expectToast(c: Ctx, pattern: RegExp, what: string): Promise<void>
 
 const refusalAlert = (page: Page, title: RegExp) => drainCard(page).locator('.ant-alert-error', { hasText: title });
 
-// Waits for a refusal alert in the Drain section and returns its reasons.
+// Waits for a refusal alert in the node summary and returns its reasons.
 async function refusalReasons(c: Ctx, title: RegExp): Promise<string[] | null> {
   const alert = refusalAlert(c.page, title);
   if (!(await alert.waitFor({ timeout: 15_000 }).then(() => true, () => false))) return null;
   return alert.locator('li').allInnerTexts();
 }
 
-// The page shows no crash: its title and Drain section render, and no page
+// The page shows no crash: its title and node summary render, and no page
 // error was thrown (the recorder counts those).
 async function rendersNode(c: Ctx, what: string): Promise<void> {
   const fine = await drainCard(c.page).isVisible().catch(() => false);
-  c.rec.check(fine, `${what}: the node page renders its Drain section`);
+  c.rec.check(fine, `${what}: the node summary renders`);
   c.rec.check(!/Application error|Something went wrong/i.test(await c.page.locator('body').innerText().catch(() => '')), `${what}: no error page`);
 }
 
@@ -2725,7 +2840,7 @@ step('node-v2-drain-now', V2_TAGS, async (c) => {
     const answer = await confirmTyped(c, dialog, 'v2 drain', node.id, 'drain', phrase);
     c.rec.check(answer?.status() === 200, `the v2 drain is accepted (${answer?.status()})`);
     c.rec.check(JSON.stringify(answer?.request().postDataJSON()) === '{"engine":"v2","hold_seconds":0,"require_undrained":true}', `the request asks for engine v2 with hold 0, start-only, and no mode (${answer?.request().postData()})`);
-    c.rec.check(await waitForSection(c, /Engine\s+v2/, 15_000), 'the Drain section shows engine v2');
+    c.rec.check(await waitForSection(c, /Engine\s+v2/, 15_000), 'the node summary shows engine v2');
     c.rec.check(await waitForPanel(c, /Drain progress/, 15_000), 'the Drain progress panel appears');
     // The API refuses Upload local snapshots under a v2 drain: the sealed node
     // itself uploads each local snapshot of a suspended resident that it has
@@ -2775,7 +2890,7 @@ step('node-v2-drain-now', V2_TAGS, async (c) => {
       await c.page.unroute(terminateUrl, guard);
     }
     c.rec.check(await waitForV2Gone(c, node.id, 120_000), 'the undrain\'s cancel finishes on the node');
-    c.rec.check(await waitForSection(c, /Phase\s+not draining/, 20_000), 'the Drain section shows not draining');
+    c.rec.check(await waitForSection(c, /Phase\s+not draining/, 20_000), 'the node summary shows not draining');
     c.rec.check(await progressCard(c.page).waitFor({ state: 'detached', timeout: 15_000 }).then(() => true, () => false), 'the Drain progress panel is gone once the cancel finished');
     await shot(c, '06-undrained');
   });
@@ -3007,7 +3122,7 @@ step('node-v2-hold-shorten-undrain', V2_TAGS, async (c) => {
       await confirm.getByRole('button', { name: 'Undrain' }).click();
       c.rec.check((await undrain)?.status() === 200, 'the undrain is accepted mid-drain');
       c.rec.check(await waitForPanel(c, /Undrained: cancelling the drain on the node/, 20_000), 'the panel says the cancel is in progress');
-      c.rec.check(await waitForSection(c, /Phase\s+not draining.*Engine\s+v2/s, 15_000), 'the Drain section shows no phase, under engine v2');
+      c.rec.check(await waitForSection(c, /Phase\s+not draining.*Engine\s+v2/s, 15_000), 'the node summary shows no phase, under engine v2');
       const offered = { drain: await exactButton(c.page, 'Drain').count(), forced: await exactButton(c.page, 'Forced drain').count(), v2: await exactButton(c.page, 'v2 drain').count() };
       // The API refuses every drain until the cancel finishes ("undrain still
       // finishing"), so the page offers none.
@@ -3111,7 +3226,7 @@ step('node-v2-states', V2_TAGS, async (c) => {
       if (name === '02-unreadable') c.rec.check(await progressCard(c.page).filter({ hasText: "can't be shown" }).count() === 1, `${name}: the page says the drain's progress can't be read`);
       if (name === '03-unknown-phase-engine') {
         const section = (await drainCard(c.page).innerText()).replace(/\s+/g, ' ');
-        c.rec.check(/Engine v3/.test(section) && !/Mode gentle/.test(section), `${name}: the Drain section names the engine rather than reading it as a v1 gentle drain (${section.slice(0, 120)})`);
+        c.rec.check(/Engine v3/.test(section) && !/Mode gentle/.test(section), `${name}: the node summary names the engine rather than reading it as a v1 gentle drain (${section.slice(0, 120)})`);
       }
       await progressCard(c.page).scrollIntoViewIfNeeded().catch(() => {});
       await panelShot(c, name);
@@ -3410,7 +3525,7 @@ step('node-drain-progress', V2_TAGS, async (c) => {
       c.rec.check(!!(await waitForNode(c, node.id, (n) => n.drain_phase === 'drained', 300_000)), 'the drain reaches drained');
       await waitForPanel(c, /Finished: everything on the node is durable elsewhere/, 20_000);
       const final = await panelMatchesAnswer(c, answers, residents, 'drained', drainFinished);
-      c.rec.check(await waitForSection(c, /Phase\s+drained/, 15_000), 'the Drain section shows drained');
+      c.rec.check(await waitForSection(c, /Phase\s+drained/, 15_000), 'the node summary shows drained');
       await progressCard(c.page).scrollIntoViewIfNeeded().catch(() => {});
       await panelShot(c, '11-drained');
       // A sandbox the drain released drops out of the node's report, and

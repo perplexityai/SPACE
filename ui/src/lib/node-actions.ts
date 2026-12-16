@@ -65,7 +65,7 @@ export const V2_END_HOLD =
 // once, and the cluster controller asks the node once more before it fences
 // the instance.
 export const V2_TERMINATE_ENDS =
-  'The node moves to terminating. The cluster controller then asks the node once more, and terminates it only if nothing is pending or blocked and no sandbox or execution still names it. A failed or non-empty check returns the node to drained, with why in Last error, and you can terminate again once it is resolved; a sandbox or execution that still names the node keeps it terminating ("terminate held: ..." in Last error) until it clears. Until the instance is fenced the node can still be undrained.';
+  'The node moves to terminating. The cluster controller then asks the node once more, and terminates it only if nothing is pending or blocked and no sandbox or execution still names it. A failed or non-empty check returns the node to drained and the node page says why. You can terminate again once it is resolved; a sandbox or execution that still names the node keeps it terminating ("terminate held: ..." in Last error) until it clears. Until the instance is fenced the node can still be undrained.';
 
 // What happens to a drained v2 node: the drained-node terminator skips v2
 // drains, so only Terminate ends one.
