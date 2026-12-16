@@ -1,9 +1,13 @@
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 
+use super::restore_staging::{LOCAL_INSTANCE_DIR, local_suspend_snapshot_materialized};
 use super::*;
 use crate::db::CleanupCompletion;
 use crate::service::recovery::tests::{insert_suspended_test_sandbox, recovery_test_service};
+use crate::service::recovery_cross_node::{
+    RestoreSourceSelection, SuspendRestoreDecision, decide_suspend_restore,
+};
 use crate::service::suspend_snapshot_publication::LOCAL_SNAPSHOT_DIR;
 use crate::state::SandboxStatus;
 use pplx_space_sandbox_model::ExecutionGeneration;
