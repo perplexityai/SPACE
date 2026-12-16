@@ -390,6 +390,10 @@ const NODE_PAGE_BUTTONS = [
 const NODES_LIST_BUTTONS = [
   { text: 'Check all listed workers', name: 'eye Check all listed workers' },
   { text: 'Refresh', name: 'reload Refresh' },
+  { text: 'Current nodes', name: 'Current nodes' },
+  { text: 'Not live', name: 'Not live' },
+  { text: 'Draining', name: 'Draining' },
+  { text: 'Cordoned', name: 'Cordoned' },
 ];
 
 test('clickTarget finds a button by its visible text when an icon label leads its name', () => {

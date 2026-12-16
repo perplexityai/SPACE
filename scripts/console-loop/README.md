@@ -173,9 +173,12 @@ or a need to recheck, the panel must show UNKNOWN and ask for a recheck
 without a failure box. For every other non-200 with a response body, the
 step checks the failure label. This display check does not change which
 responses the step accepts.
-`nodes-drain-preview-all` runs Check all listed workers and checks the badge
-for each worker across the node table, with at most four checks in flight. Both
-fail on any admin write the page sends while they run and check that each
+`nodes-drain-preview-all` checks that Show gone nodes starts unchecked and
+the readiness column is absent before a check. It applies the console's own
+list rule to the API inventory. For the workers that rule keeps, Check all
+listed workers must reach the expected count, preview no other workers and
+show the correct badge on every page, with at most four checks in flight.
+Both fail on any admin write the page sends while they run and check that each
 worker keeps its drain phase. They create nothing, so `--no-mutate` keeps
 them.
 

@@ -1662,7 +1662,11 @@ step('node-drain-section', ['nodes'], async (c) => {
     c.rec.check(t.includes(label), `the Drain section shows ${label}`);
   }
   c.rec.check(/\d+(s|m \d+s|h \d+m|d \d+h) ago|never/.test(t), 'the heartbeat age is shown');
-  c.rec.check(/present|not reported/.test(t), 'whether the Kubernetes Node is present is shown');
+  const drainModule = '../../../ui/src/lib/node-drain.ts';
+  const { kubeNodePresence } = await import(drainModule);
+  const state: 'present' | 'absent' | 'unknown' | 'none' = kubeNodePresence(node);
+  const presence = { present: 'present', absent: 'not found', unknown: 'not reported', none: '—' }[state];
+  c.rec.check(new RegExp(`Kubernetes Node:?\\s*${presence}`).test(t), 'the Kubernetes Node presence matches the API');
   c.rec.check(/admin audit log/.test(t), 'the history says where it comes from and what it leaves out');
   c.rec.check(/updated \S+/.test(t), 'the section says when it was last read');
 });
@@ -2203,14 +2207,26 @@ step('node-drain-preview', ['nodes', 'flows'], async (c) => {
 
 step('nodes-drain-preview-all', ['nodes', 'flows'], async (c) => {
   const nodes = await adminNodes(c);
+  // Compare the table and requests with the API inventory, not just the
+  // workers that happen to have a readiness cell on the first page.
+  const filterModule = '../../../ui/src/lib/node-filter.ts';
+  const drainModule = '../../../ui/src/lib/node-drain.ts';
+  const { listedNodes } = await import(filterModule);
+  const { liveness } = await import(drainModule);
+  const now = Date.now();
   const workers = nodes.filter((n) => n.role === 'worker');
+  const current: AdminNode[] = listedNodes(workers, { heartbeat: 'all', text: '' }, (n: AdminNode) => liveness(n, now)).listed;
+  c.rec.note(`the console's list rule hid ${workers.length - current.length} of ${workers.length} workers`);
   await visit(c, '/dashboard/nodes', 4000);
+  const readiness = c.page.getByRole('columnheader', { name: 'V2 drain readiness' });
+  c.rec.check(await readiness.count() === 0, 'readiness appears only after asking for a check');
+  c.rec.check(!(await content(c.page).getByRole('checkbox', { name: 'Show gone nodes Kubernetes Node not found', exact: true }).isChecked()), 'Show gone nodes starts unchecked');
   const button = content(c.page).getByRole('button', { name: 'Check all listed workers' });
   if (!(await button.count())) return c.rec.check(false, 'the nodes list offers Check all listed workers');
   const watch = watchAdminRequests(c.page);
   const answers = watchPreviewAnswers(c.page, await consolePreviewVerdict());
   await button.click();
-  const total = workers.length;
+  const total = current.length;
   const progress = content(c.page).locator('[data-testid="drain-preview-progress"]');
   const deadline = Date.now() + previewAllWaitMs(total);
   let shown = '';
@@ -2222,10 +2238,11 @@ step('nodes-drain-preview-all', ['nodes', 'flows'], async (c) => {
   c.rec.check(shown === `${total} of ${total} workers checked`, `progress reaches every listed worker (${shown})`);
   await settle(c.page, 800);
   const answered = await answers.stop();
-  const expected = new Map(workers.map((w) => [w.id, answered.get(w.id) ?? null] as const));
+  const expected = new Map(current.map((w) => [w.id, answered.get(w.id) ?? null] as const));
+  c.rec.check([...answered.keys()].every((id) => expected.has(id)), 'no unlisted worker was checked');
   // The table pages its rows, so every page is read: each worker's node,
   // from its readiness cell, and the cell's badge, or its text without one.
-  const table = content(c.page).locator('.ant-table-wrapper').filter({ has: c.page.getByRole('columnheader', { name: 'V2 drain readiness' }) });
+  const table = content(c.page).locator('.ant-table-wrapper').filter({ has: readiness });
   const pager = tablePager(c.page, table);
   const read = () => table.locator('[data-readiness-node]').evaluateAll((cells) => cells.map((cell) => ({
     nodeId: cell.getAttribute('data-readiness-node'),

@@ -1481,9 +1481,10 @@ impl KubernetesSubstrate {
         Some(names)
     }
 
-    /// Each cached Node's `spec.unschedulable`, keyed by Node name. `None`
-    /// until the Node reflector's first list completes, so a cold cache does
-    /// not read as every node schedulable.
+    /// Every cached Node with a name maps to its `spec.unschedulable`.
+    /// Admin node reads derive `k8s_node_present` from the map's keys.
+    /// `None` until the Node reflector's first list completes, so a cold
+    /// cache does not read as every node schedulable.
     pub fn node_cordon_states(&self) -> Option<std::collections::HashMap<String, bool>> {
         if !self.k8s.caches.nodes_ready() {
             return None;

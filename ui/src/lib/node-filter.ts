@@ -1,8 +1,8 @@
-import type { Liveness } from './node-drain';
+import { nodeGone, type Liveness } from './node-drain.ts';
 import type { AdminNodeResponse } from './types';
 
 // The nodes list's filters over the rows the page loaded. The role filter is
-// the API's: it decides which rows are loaded. The heartbeat and text filters
+// the API's: it decides which rows are loaded. The other filters
 // narrow those rows here. What they leave is the listed set: the table's rows
 // on all of its pages, the "N of M nodes" count, and the workers that "Check
 // all listed workers" previews.
@@ -12,6 +12,8 @@ export type HeartbeatFilter = 'all' | 'stale' | 'fresh';
 export interface NodeListFilters {
   heartbeat: HeartbeatFilter;
   text: string;
+  showGone?: boolean;
+  focus?: 'all' | 'draining' | 'cordoned';
 }
 
 export type TextFilterableNode = Pick<AdminNodeResponse, 'id' | 'name' | 'address'> & {
@@ -34,21 +36,45 @@ export function matchesNodeText(node: TextFilterableNode, text: string): boolean
   return [shownName(node), node.address, node.instance_id].some((field) => !!field && field.toLowerCase().includes(wanted));
 }
 
-// The loaded rows that pass both filters, in the order given. `livenessOf`
-// is the node's liveness as the list shows it, null for a role without a
-// heartbeat, which neither heartbeat choice lists. Stale is not live as the
-// Liveness column reads it: stale, unreachable or never reported.
-export function listedNodes<T extends TextFilterableNode>(
+type InventoryNode = TextFilterableNode & Pick<AdminNodeResponse,
+  'role' | 'k8s_node_name' | 'k8s_node_present' | 'cordoned' | 'drain_phase' | 'drain_engine'>;
+
+// The fleet counts describe the current nodes in the loaded role. Only
+// matching rows hidden by default count as hidden. A recorded drain can
+// still be waiting on sandboxes after Kubernetes loses the Node.
+export function listedNodes<T extends InventoryNode>(
   nodes: readonly T[],
   filters: NodeListFilters,
-  livenessOf: (node: T) => Liveness | null,
-): T[] {
-  return nodes.filter((node) => {
-    if (!matchesNodeText(node, filters.text)) return false;
-    if (filters.heartbeat === 'all') return true;
+  livenessOf: (node: T) => Liveness,
+) {
+  const gone = new Set<string>();
+  const fleet = { current: 0, notLive: 0, draining: 0, cordoned: 0 };
+  let hidden = 0;
+  const listed = nodes.filter((node) => {
     const live = livenessOf(node);
-    return live !== null && (live.state !== 'live') === (filters.heartbeat === 'stale');
+    const draining = !!node.drain_phase || !!node.drain_engine;
+    const isGone = nodeGone(node, live);
+    const hideByDefault = isGone && !draining;
+    const expectsHeartbeat = node.role !== 'cluster';
+    const notLive = live.state !== 'live';
+    if (isGone) gone.add(node.id);
+    if (!hideByDefault) {
+      fleet.current++;
+      if (expectsHeartbeat && notLive) fleet.notLive++;
+      if (draining) fleet.draining++;
+      if (node.cordoned) fleet.cordoned++;
+    }
+    if (filters.focus === 'draining' && !draining) return false;
+    if (filters.focus === 'cordoned' && !node.cordoned) return false;
+    if (filters.heartbeat !== 'all' && (!expectsHeartbeat || notLive !== (filters.heartbeat === 'stale'))) return false;
+    if (!matchesNodeText(node, filters.text)) return false;
+    if (hideByDefault && !filters.showGone) {
+      hidden++;
+      return false;
+    }
+    return true;
   });
+  return { listed, hidden, gone, fleet };
 }
 
 // The nodes "Check all listed workers" previews: every worker in the listed

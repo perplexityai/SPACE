@@ -217,7 +217,9 @@ test('drain elapsed time runs from drain_started_at', () => {
   assert.equal(drainElapsedMs({ drain_started_at: null }, NOW), null);
 });
 
-test('the Kubernetes Node is present only when the API reported its cordon state', () => {
+test('Kubernetes presence distinguishes a missing Node from an unknown cache and falls back to cordon on older APIs', () => {
+  assert.equal(kubeNodePresence({ k8s_node_name: 'kind-worker', k8s_node_present: true }), 'present');
+  assert.equal(kubeNodePresence({ k8s_node_name: 'kind-worker', k8s_node_present: false }), 'absent');
   assert.equal(kubeNodePresence({ k8s_node_name: 'kind-worker', cordoned: false }), 'present');
   assert.equal(kubeNodePresence({ k8s_node_name: 'kind-worker', cordoned: true }), 'present');
   assert.equal(kubeNodePresence({ k8s_node_name: 'kind-worker' }), 'unknown');
@@ -448,4 +450,3 @@ test('the gates column says which gate counts the row', () => {
   assert.equal(holdGatesLabel(counted(true, false, false)), 'terminate');
   assert.equal(holdGatesLabel(counted(false, false, false)), 'neither');
 });
-
