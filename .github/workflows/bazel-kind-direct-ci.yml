@@ -27,7 +27,19 @@ jobs:
     timeout-minutes: 15
     outputs:
       should_run: ${{ steps.gate.outputs.should_run }}
+      main_queue: ${{ steps.queue.outputs.main_queue }}
     steps:
+      # Workflow expressions compare strings without regard to case, so the
+      # exact base-branch match that decides who may write to the remote cache
+      # is made here, in the shell.
+      - id: queue
+        if: ${{ github.event_name == 'merge_group' }}
+        env:
+          BASE_REF: ${{ github.event.merge_group.base_ref }}
+        run: |
+          if [[ "$GITHUB_REPOSITORY" == perplexityai/SPACE && "$BASE_REF" == refs/heads/main ]]; then
+            echo "main_queue=true" >>"$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
@@ -56,10 +68,11 @@ jobs:
     # Main pushes and merge-queue runs for `main` write to the remote cache, so
     # the push run after a merge finds the result its queue run already
     # produced. A queue for any other base branch gets neither the `ci`
-    # environment nor the writer key, matching `tools/ci/bazel.sh`.
-    environment: ${{ github.repository == 'perplexityai/SPACE' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) && 'ci' || '' }}
+    # environment nor the writer key, matching `tools/ci/bazel.sh`; so does a
+    # queue run whose gate job did not report an exact `main` base. Only the
+    # `bazel test` step receives the key, so host setup never holds it.
+    environment: ${{ github.repository == 'perplexityai/SPACE' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && needs.diff-gate.outputs.main_queue == 'true')) && 'ci' || '' }}
     env:
-      BB_RW_KEY: ${{ github.repository == 'perplexityai/SPACE' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) && secrets.BB_RW_KEY || '' }}
       BAZEL_REMOTE_EXEC: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -160,6 +173,7 @@ jobs:
 
       - name: Run Bazel-native Kind Direct systemtest
         env:
+          BB_RW_KEY: ${{ github.repository == 'perplexityai/SPACE' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && needs.diff-gate.outputs.main_queue == 'true')) && secrets.BB_RW_KEY || '' }}
           SPACE_REPO_ROOT: ${{ github.workspace }}
           SPACE_KIND_SKIP_TEARDOWN: "1"
           SPACE_SMOKE_SHARD: "${{ matrix.shard }}/5"
