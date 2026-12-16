@@ -52,6 +52,7 @@ jobs:
             --build_tag_filters=-kind-direct,-kind-smoke,-kind-firewall-rules \
             --profile=bazel-profiles/test.profile.gz \
             --experimental_remote_download_regex='^bazel-out/[^/]+/bin/bazel/windows-guest-tests/.*\.exe$' \
+            --experimental_remote_download_regex='^bazel-out/[^/]+/bin/docs/site\.tar$' \
             --build_event_json_file=bazel-profiles/windows-bep.json \
             --test_output=errors //...
           mapfile -t WINDOWS_GUEST_TESTS < <(
@@ -84,6 +85,15 @@ jobs:
           name: windows-guest-tests-${{ github.run_id }}-${{ github.run_attempt }}
           path: windows-guest-tests/
           retention-days: 1
+      # The docs preview the legacy Documentation site job retains, as the tar
+      # //docs:site builds.
+      - name: Retain private preview assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: space-docs-bazel-${{ github.event.pull_request.head.sha || github.sha }}
+          path: bazel-bin/docs/site.tar
+          retention-days: 1
+          if-no-files-found: error
       - name: Upload Bazel profiles
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
