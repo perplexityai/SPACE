@@ -128,7 +128,6 @@ space_rust_test(
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l10_foundation/feature/flags",
     },
-    tags = ["external"],
     visibility = ["//visibility:public"],
     deps = [
         ":lib",
@@ -161,7 +160,6 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l10_foundation/feature/flags",
     },
-    tags = ["external"],
     visibility = ["//visibility:public"],
     deps = [
         ":lib",

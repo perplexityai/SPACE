@@ -86,6 +86,5 @@ space_rust_test(
     rustc_env = {
         "CARGO_BIN_EXE_space-credmgr-svc": "$(rootpath :space-credmgr-svc)",
     },
-    tags = ["external"],
     visibility = ["//visibility:public"],
 )

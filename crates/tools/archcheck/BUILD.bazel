@@ -152,7 +152,6 @@ space_rust_test(
         "CARGO_BIN_EXE_archcheck": "$(rootpath :archcheck)",
         "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
     },
-    tags = ["external"],
     visibility = ["//visibility:public"],
     deps = [
         ":lib",

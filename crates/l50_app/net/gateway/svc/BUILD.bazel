@@ -101,6 +101,5 @@ space_rust_test(
     rustc_env = {
         "CARGO_BIN_EXE_space-netgtw-svc": "$(rootpath :space-netgtw-svc)",
     },
-    tags = ["external"],
     visibility = ["//visibility:public"],
 )
