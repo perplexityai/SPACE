@@ -1621,6 +1621,19 @@ async fn one_token_limiter(
     )))
 }
 
+fn rate_limited_test_router(state: AppState) -> axum::Router {
+    let public = crate::routes::rate_limited(
+        &state,
+        crate::routes::public_api_router(state.clone()).nest(
+            crate::routes::E2B_API_PATH_ROOT,
+            crate::routes::e2b_path_router(state.clone()),
+        ),
+    );
+    crate::routes::service_router()
+        .merge(public)
+        .with_state(state)
+}
+
 /// An enforced, spent limit refuses its route before auth runs: the answer
 /// is the limit's 429, not auth's. Limits
 /// are configured by the span's `http.route`, so this also proves the
@@ -1647,7 +1660,7 @@ async fn an_enforced_spent_rate_limit_refuses_its_routes_before_auth() -> TestRe
     };
     let mut state = test_state().await;
     state.request_rate_limiter = limiter;
-    let app = crate::routes::shared_host_router(state);
+    let app = rate_limited_test_router(state);
     let sandbox_id = SandboxId::new();
     let caller = RATE_LIMIT_TEST_KEY;
 
@@ -1708,7 +1721,7 @@ async fn an_observed_spent_rate_limit_admits() -> TestResult {
     };
     let mut state = test_state().await;
     state.request_rate_limiter = limiter;
-    let app = crate::routes::shared_host_router(state);
+    let app = rate_limited_test_router(state);
     let sandbox_id = SandboxId::new();
 
     for _ in 0..3 {
