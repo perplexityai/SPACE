@@ -904,13 +904,14 @@ impl SandboxManagerService {
         });
         if let Err(e) = resumed {
             let reason = format!("resume failed: {e}");
-            let observation = observe_vm_state(
-                &sandbox_id_typed,
+            let (vm_state, probe_error) = observe_after_failed_resident_mutation(
+                sandbox_id_typed,
                 "resident resume response reconciliation",
+                e.code(),
                 &self.node_manager,
             )
             .await;
-            let reason = match observation.unobservable_reason() {
+            let reason = match probe_error {
                 Some(probe_error) => format!("{reason}; {probe_error}"),
                 None => reason,
             };
@@ -918,7 +919,7 @@ impl SandboxManagerService {
                 &self.db,
                 &sandbox.id,
                 Status::internal(reason),
-                observation.state(),
+                vm_state,
             )?;
         }
 
@@ -963,18 +964,18 @@ impl SandboxManagerService {
                 {
                     Ok(_) => (Some(VmState::Paused), status),
                     Err(pause_error) => {
-                        let observation = observe_vm_state(
-                            &sandbox_id_typed,
+                        let (vm_state, probe_error) = observe_after_failed_resident_mutation(
+                            sandbox_id_typed,
                             "resident resume guest setup rollback",
+                            pause_error.code(),
                             &self.node_manager,
                         )
                         .await;
-                        let probe_detail = observation
-                            .unobservable_reason()
+                        let probe_detail = probe_error
                             .map(|reason| format!("; {reason}"))
                             .unwrap_or_default();
                         (
-                            observation.state(),
+                            vm_state,
                             Status::internal(format!(
                                 "{}; rollback pause failed: {pause_error}{probe_detail}",
                                 status.message()
@@ -1355,6 +1356,45 @@ fn restore_resident_resume_prior_state(
     }
     mark_sandbox_dirty(db, sandbox_id);
     Ok(())
+}
+
+/// The runtime state a resident resume reports after a node mutation (the
+/// resume, or the rollback pause) failed with `mutation_code`, and the probe
+/// detail for its failure reason when no state was established.
+///
+/// The first read is the single read this path has always made, and any
+/// state it returns is used as before. Only when that read is unobservable
+/// does `observe_stable_resident_state` read again, so one transient probe
+/// failure beside a transient mutation failure is not a permanent quarantine.
+/// A `FailedPrecondition` mutation, such as an execution-fence refusal, keeps
+/// the single read: `GetVmState` checks only the sandbox ID, so an unfenced
+/// observation must not override the node's explicit refusal. Matching reads
+/// are not an execution fence either; a detached node mutation can still change
+/// the VM after them, as it could after the single read.
+async fn observe_after_failed_resident_mutation(
+    sandbox_id: SandboxId,
+    probe_context: &'static str,
+    mutation_code: tonic::Code,
+    node_manager: &crate::node_manager_transport::NodeManagerConnector,
+) -> (Option<VmState>, Option<String>) {
+    let first_error = match observe_vm_state(&sandbox_id, probe_context, node_manager).await {
+        crate::runtime_reconciliation::VmStateObservation::Observed(state) => {
+            return (Some(state), None);
+        }
+        crate::runtime_reconciliation::VmStateObservation::Unobservable(reason) => reason,
+    };
+    if mutation_code == tonic::Code::FailedPrecondition {
+        return (None, Some(first_error));
+    }
+    match crate::runtime_reconciliation::observe_stable_resident_state(
+        sandbox_id,
+        |id| async move { observe_vm_state(&id, probe_context, node_manager).await },
+    )
+    .await
+    {
+        Ok(state) => (Some(state), None),
+        Err(error) => (None, Some(format!("{first_error}; {error}"))),
+    }
 }
 
 pub(super) fn finish_resident_resume_after_guest_setup(
