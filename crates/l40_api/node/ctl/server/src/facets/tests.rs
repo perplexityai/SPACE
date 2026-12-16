@@ -2723,7 +2723,7 @@ async fn an_inheritor_whose_template_was_deferred_goes_in_the_first_batch() {
         .unwrap();
     }
     assert!(first.deferred_templates.contains(&"late".to_owned()));
-    assert!(first.deferred_inheritors.contains(&inheritor_id));
+    assert!(first.deferred_inheritors.contains_key(&inheritor_id));
 
     // Next pass: the inheritor is in the first batch, and its template is
     // sent first.
@@ -2855,34 +2855,35 @@ async fn slow_inheritance_checks_share_a_pass_budget() {
             .any(|(sandbox_id, _)| *sandbox_id == override_.sandbox_id)
     );
     let last = inheritors[19].sandbox_id.parse::<SandboxId>().unwrap();
-    assert!(pass.deferred_inheritors.contains(&last));
+    assert!(pass.deferred_inheritors.contains_key(&last));
     assert!(
         element_errors[&format!("sandbox:{}", inheritors[19].sandbox_id)].contains("20s budget")
     );
 }
 
-/// The cluster answers a batch in no particular order, so an inheritor the
-/// last pass deferred still goes before the batch's other inheritors. Slow
-/// refusals listed ahead of it can't use the budget first every pass.
+/// A deferred inheritor keeps the place it took when first deferred, so
+/// inheritors deferred after it, in any answer order, can't use the budget
+/// ahead of it in every later pass.
 #[tokio::test(start_paused = true)]
-async fn a_deferred_inheritor_goes_first_in_its_batch() {
+async fn a_deferred_inheritor_keeps_its_place_until_it_is_sent() {
     use network_policy::ForwardRuleReaders;
     use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
-    let inheritor = |template: &str| SandboxNetworkPolicyState {
+    let inheritor = |template: String| SandboxNetworkPolicyState {
         sandbox_id: SandboxId::new().to_string(),
         source: NetworkPolicySource::Template as i32,
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
-        template: template.to_owned(),
+        template,
     };
-    let names = ["slow-0", "slow-1", "slow-2", "slow-3", "healthy"];
-    let sandboxes = names.map(inheritor).to_vec();
-    let healthy = sandboxes[4].sandbox_id.clone();
+    let mut names = (0..8).map(|i| format!("slow-{i}")).collect::<Vec<_>>();
+    names.push("healthy".to_owned());
+    let sandboxes = names.iter().cloned().map(inheritor).collect::<Vec<_>>();
+    let healthy = sandboxes[8].sandbox_id.clone();
     let mut managers = FakeManagers {
         refusal_delay: Duration::from_secs(5),
         ..Default::default()
     };
-    for slow in &sandboxes[..4] {
+    for slow in &sandboxes[..8] {
         managers.sandbox_refusals.insert(
             slow.sandbox_id.clone(),
             pplx_space_sbx_mgr_client::template_policy_dependency_status(
@@ -2890,40 +2891,47 @@ async fn a_deferred_inheritor_goes_first_in_its_batch() {
             ),
         );
     }
-    let mut pass = network_policy::PassRecord {
-        deferred_inheritors: BTreeSet::from([healthy.parse::<SandboxId>().unwrap()]),
-        ..Default::default()
-    };
-    // The deferred inheritor comes back last in the batch.
-    network_policy::apply_network_policy_state(
-        GetNodeNetworkPolicyStateResponse {
-            templates: names
-                .iter()
-                .map(|name| TemplateNetworkPolicyState {
-                    template: (*name).to_owned(),
-                    policy: Some(ProtoNetworkPolicyV1::default()),
-                    generation: 2,
-                })
-                .collect(),
-            sandboxes,
-        },
-        &mut ReconcileStats::default(),
-        "node-1",
-        &mut managers,
-        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
-        &mut pass,
-        &mut BTreeMap::new(),
-    )
-    .await
-    .unwrap();
+    // Every pass gets the same answer, the healthy inheritor last. Four
+    // refusals use each pass's budget.
+    let mut pass = network_policy::PassRecord::default();
+    for _ in 0..3 {
+        let mut next = network_policy::PassRecord {
+            deferred_inheritors: pass.deferred_inheritors.clone(),
+            ..Default::default()
+        };
+        network_policy::apply_network_policy_state(
+            GetNodeNetworkPolicyStateResponse {
+                templates: names
+                    .iter()
+                    .map(|name| TemplateNetworkPolicyState {
+                        template: name.clone(),
+                        policy: Some(ProtoNetworkPolicyV1::default()),
+                        generation: 2,
+                    })
+                    .collect(),
+                sandboxes: sandboxes.clone(),
+            },
+            &mut ReconcileStats::default(),
+            "node-1",
+            &mut managers,
+            &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+            &mut next,
+            &mut BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        pass = next;
+    }
 
+    // Deferred in the first pass behind four refusals and again in the
+    // second behind the four deferred ahead of it, it goes first in the
+    // third.
     assert!(
         managers
             .applied_sandboxes
             .iter()
             .any(|(sandbox_id, _)| *sandbox_id == healthy)
     );
-    assert!(pass.deferred_inheritors.is_empty());
 }
 
 /// A template whose default fails to apply doesn't stop the pass: the next

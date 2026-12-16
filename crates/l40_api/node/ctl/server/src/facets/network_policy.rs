@@ -1,6 +1,7 @@
 //! The network-policy facet: inbound refresh and apply, and outbound publish.
 
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 #[derive(Debug, Default)]
@@ -53,9 +54,12 @@ pub(super) struct PassRecord {
     /// next pass sends them first in this order, and a template deferred
     /// again keeps its place, so every template in the backlog is reached.
     pub(super) deferred_templates: Vec<String>,
-    /// Inheriting sandboxes that waited because their template was deferred.
-    /// The next pass asks for them in its first batch.
-    pub(super) deferred_inheritors: BTreeSet<SandboxId>,
+    /// Inheriting sandboxes that waited because their template was deferred
+    /// or the pass's inheritance budget was spent, each with its place in the
+    /// backlog. The next pass asks for them in its first batch and sends them
+    /// oldest first, and one deferred again keeps its place, so every
+    /// inheritor in the backlog is reached.
+    pub(super) deferred_inheritors: BTreeMap<SandboxId, u64>,
     /// Templates whose default Sandbox Manager couldn't serve this pass. Their
     /// later inheritors aren't sent again, so one slow Template Manager fetch
     /// costs the pass once per template, not once per inheritor.
@@ -66,6 +70,13 @@ pub(super) struct PassRecord {
 }
 
 impl PassRecord {
+    /// Defer `sandbox_id` to the next pass at `place`, the place it held when
+    /// this pass took it up, or at the back of the backlog.
+    fn defer_inheritor(&mut self, sandbox_id: SandboxId, place: Option<u64>) {
+        let place = place.unwrap_or_else(|| NEXT_DEFERRAL.fetch_add(1, Ordering::Relaxed));
+        self.deferred_inheritors.insert(sandbox_id, place);
+    }
+
     fn touch(&self) {
         if let Some(progress) = &self.progress {
             progress.touch();
@@ -102,7 +113,9 @@ const INHERITANCE_PASS_BUDGET: Duration = Duration::from_secs(20);
 /// [`PassRecord::deferred_templates`] from the last pass that finished.
 static DEFERRED_TEMPLATES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// [`PassRecord::deferred_inheritors`] from the last pass that finished.
-static DEFERRED_INHERITORS: Mutex<BTreeSet<SandboxId>> = Mutex::new(BTreeSet::new());
+static DEFERRED_INHERITORS: Mutex<BTreeMap<SandboxId, u64>> = Mutex::new(BTreeMap::new());
+/// The place the next newly deferred inheritor takes in the backlog.
+static NEXT_DEFERRAL: AtomicU64 = AtomicU64::new(0);
 
 /// Add `template` to the back of `deferred` unless it is already waiting.
 fn defer(deferred: &mut Vec<String>, template: &str) {
@@ -183,7 +196,8 @@ pub(super) fn network_policy_state_requests(
         .collect()
 }
 
-/// Put the inheriting sandboxes in `deferred_inheritors` first. In the
+/// Put the inheriting sandboxes in `deferred_inheritors` first, oldest
+/// first. In the
 /// request, the first batch then fetches their templates: a template only
 /// inheritors name comes with its inheritor's batch, and in a later batch it
 /// would wait behind the first batch's templates every pass. In a batch's
@@ -191,11 +205,14 @@ pub(super) fn network_policy_state_requests(
 /// before the inheritors that could use the pass's budget ahead of them.
 pub(super) fn deferred_inheritors_first<T>(
     items: &mut [T],
-    deferred_inheritors: &BTreeSet<SandboxId>,
+    deferred_inheritors: &BTreeMap<SandboxId, u64>,
     sandbox_id: impl Fn(&T) -> &str,
 ) {
     items.sort_by_key(|item| {
-        !parse_sandbox_id(sandbox_id(item)).is_ok_and(|id| deferred_inheritors.contains(&id))
+        parse_sandbox_id(sandbox_id(item))
+            .ok()
+            .and_then(|id| deferred_inheritors.get(&id).copied())
+            .unwrap_or(u64::MAX)
     });
 }
 
@@ -311,7 +328,7 @@ pub(super) async fn refresh_network_policy(
         // A complete full pass saw every item the node still has.
         pass.deferred_templates
             .retain(|template| pass.seen.contains(&format!("template:{template}")));
-        pass.deferred_inheritors.retain(|sandbox_id| {
+        pass.deferred_inheritors.retain(|sandbox_id, _| {
             pass.seen
                 .contains(&NetworkPolicyTarget::sandbox(*sandbox_id).as_element_string())
         });
@@ -794,7 +811,7 @@ where
             parse_sandbox_id(&sandbox.sandbox_id).map_err(|error| error.to_string())?;
         let item = NetworkPolicyTarget::sandbox(sandbox_id).as_element_string();
         pass.seen.insert(item.clone());
-        pass.deferred_inheritors.remove(&sandbox_id);
+        let deferred_place = pass.deferred_inheritors.remove(&sandbox_id);
         if let Some(error) = local_sandbox_policies.failed.get(&sandbox_id) {
             record_element_error(
                 element_errors,
@@ -837,7 +854,7 @@ where
             }
             Some(SandboxWait::TemplateFailed) => {
                 if pass.deferred_templates.contains(&sandbox.template) {
-                    pass.deferred_inheritors.insert(sandbox_id);
+                    pass.defer_inheritor(sandbox_id, deferred_place);
                 }
                 note_forward_rules(&item, false, node_id, sandbox.generation, "");
                 record_element_error(
@@ -860,7 +877,7 @@ where
         }
         // A deferred inheritor goes in the next pass's first batch.
         if inherit_template && pass.inheritance_spent >= INHERITANCE_PASS_BUDGET {
-            pass.deferred_inheritors.insert(sandbox_id);
+            pass.defer_inheritor(sandbox_id, deferred_place);
             note_forward_rules(&item, false, node_id, sandbox.generation, "");
             record_element_error(element_errors, &item, &inheritance_budget_spent());
             continue;
