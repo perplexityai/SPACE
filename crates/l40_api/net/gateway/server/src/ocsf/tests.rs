@@ -4,8 +4,8 @@ use pplx_space_net_common::DenyReason;
 use pplx_space_observability::test_capture::{CapturedEvent, CapturedEventsLayer, field_value};
 use tracing_subscriber::layer::SubscriberExt as _;
 
-use super::{Decision, Disposition, TARGET};
-use crate::egress::{EgressProtocol, TcpAdmissionDenial};
+use super::{Decision, TARGET, guardrail_rule};
+use crate::egress::EgressProtocol;
 
 const SANDBOX: &str = "sbx-test";
 
@@ -30,13 +30,16 @@ fn capture(emit: impl FnOnce()) -> Vec<CapturedEvent> {
 #[test]
 fn guardrail_denial_names_the_guardrail_as_the_firewall_rule() {
     let events = capture(|| {
-        Decision::tcp_admission_denied(
+        let reason = DenyReason::PlatformGuardrail {
+            guardrail_id: "imds",
+        };
+        Decision::blocked(
             SANDBOX,
+            EgressProtocol::Tcp,
             Some(guest()),
             destination(),
-            TcpAdmissionDenial::DnsAttribution(DenyReason::PlatformGuardrail {
-                guardrail_id: "imds",
-            }),
+            reason.label(),
+            guardrail_rule(reason),
         )
         .record();
     });
@@ -52,6 +55,8 @@ fn guardrail_denial_names_the_guardrail_as_the_firewall_rule() {
         ("action_id", "2"),
         ("disposition_id", "2"),
         ("status_id", "2"),
+        ("action", "Denied"),
+        ("disposition", "Blocked"),
         ("status_detail", "platform_guardrail"),
         ("firewall_rule.name", "imds"),
         ("src_endpoint.ip", "10.0.0.2"),
@@ -68,12 +73,13 @@ fn guardrail_denial_names_the_guardrail_as_the_firewall_rule() {
 #[test]
 fn tenant_denials_and_admitted_flows_carry_no_rule() {
     let events = capture(|| {
-        Decision::denied(
+        Decision::blocked(
             SANDBOX,
             EgressProtocol::Udp,
             Some(guest()),
             destination(),
-            DenyReason::Rule,
+            DenyReason::Rule.label(),
+            guardrail_rule(DenyReason::Rule),
         )
         .record();
         Decision::allowed(
@@ -120,12 +126,4 @@ fn records_are_off_without_the_switch() {
         .emit();
     });
     assert!(events.is_empty(), "{events:?}");
-}
-
-#[test]
-fn disposition_ids_follow_the_ocsf_enums() {
-    assert_eq!(Disposition::Allowed.type_uid(), 400_101);
-    assert_eq!(Disposition::Blocked.type_uid(), 400_105);
-    assert_eq!(Disposition::Blocked.action(), "Denied");
-    assert_eq!(Disposition::Blocked.disposition(), "Blocked");
 }

@@ -686,12 +686,13 @@ impl UdpProxy {
                 "denied UDP egress"
             );
             if let EgressDecision::Deny { reason } = decision {
-                crate::ocsf::Decision::denied(
+                crate::ocsf::Decision::blocked(
                     self.sandbox_id,
                     EgressProtocol::Udp,
                     Some(flow.guest_src),
                     flow.orig_dst,
-                    reason,
+                    reason.label(),
+                    crate::ocsf::guardrail_rule(reason),
                 )
                 .emit();
             }
