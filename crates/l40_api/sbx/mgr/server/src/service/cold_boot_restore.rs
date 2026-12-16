@@ -605,6 +605,10 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
         }
     }
 
+    // Replay-safe rollback: restore `instance/`, `metadata.json`, and SQLite
+    // BEFORE removing `armed_path`, `meta_path`, or `snap_path`. If any step
+    // fails or the process stops mid-rollback, all rollback inputs remain on
+    // disk so a retry can replay every step cleanly.
     if snap_path.exists() {
         let mut node_client = connect_node(&service.node_manager)
             .await
@@ -617,17 +621,6 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
                     .map(Into::into),
             })
             .await?;
-        match node_client
-            .delete_btrfs_snapshot(DeleteBtrfsSnapshotRequest {
-                sandbox_id: sandbox_id.to_string(),
-                snapshot_name: PRESERVED_SNAPSHOT_NAME.to_string(),
-            })
-            .await
-        {
-            Ok(_) => {}
-            Err(status) if status.code() == tonic::Code::NotFound => {}
-            Err(status) => return Err(status),
-        }
     } else if armed.as_ref().and_then(|record| record.instance_existed) == Some(false) {
         let sandbox_dir = cache_root.join(sandbox_id);
         let live_instance_dir = sandbox_dir.join("instance");
@@ -659,25 +652,21 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
 
     let live_metadata_path = cache_root.join(sandbox_id).join("metadata.json");
     match armed.as_ref().and_then(|record| record.metadata_existed) {
-        Some(false) => {
-            match std::fs::remove_file(&live_metadata_path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(Status::internal(format!(
-                        "remove partial cold-boot metadata.json: {error}"
-                    )));
-                }
+        Some(false) => match std::fs::remove_file(&live_metadata_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Status::internal(format!(
+                    "remove partial cold-boot metadata.json: {error}"
+                )));
             }
-            remove_sidecar_file(sandbox_id, &meta_path);
-        }
+        },
         Some(true) => {
             let bytes = std::fs::read(&meta_path).map_err(|error| {
                 Status::internal(format!("read preserved metadata.json: {error}"))
             })?;
             write_metadata_file_atomic(&live_metadata_path, &bytes)
                 .map_err(|error| Status::internal(format!("restore metadata.json: {error}")))?;
-            remove_sidecar_file(sandbox_id, &meta_path);
         }
         None if meta_path.exists() => {
             let bytes = std::fs::read(&meta_path).map_err(|error| {
@@ -685,25 +674,33 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
             })?;
             write_metadata_file_atomic(&live_metadata_path, &bytes)
                 .map_err(|error| Status::internal(format!("restore metadata.json: {error}")))?;
-            remove_sidecar_file(sandbox_id, &meta_path);
         }
         None => {}
     }
 
-    let db = service.db_conn()?;
-    match armed.and_then(|record| record.previous_execution) {
-        Some(execution) => {
-            crate::db::upsert_sandbox_execution_metadata(&db, sandbox_id, &execution).map_err(
-                |error| Status::internal(format!("restore prior execution metadata: {error}")),
-            )?;
-        }
-        None => {
-            crate::db::clear_sandbox_execution_metadata(&db, sandbox_id).map_err(|error| {
-                Status::internal(format!("clear aborted execution metadata: {error}"))
-            })?;
+    {
+        let db = service.db_conn()?;
+        match armed.and_then(|record| record.previous_execution) {
+            Some(execution) => {
+                crate::db::upsert_sandbox_execution_metadata(&db, sandbox_id, &execution).map_err(
+                    |error| Status::internal(format!("restore prior execution metadata: {error}")),
+                )?;
+            }
+            None => {
+                crate::db::clear_sandbox_execution_metadata(&db, sandbox_id).map_err(|error| {
+                    Status::internal(format!("clear aborted execution metadata: {error}"))
+                })?;
+            }
         }
     }
+
+    // All restored state is now durable: disarm first so a crash during sidecar
+    // cleanup cannot trigger a redundant rollback, then reclaim backup inputs.
     remove_sidecar_file(sandbox_id, &armed_path);
+    remove_sidecar_file(sandbox_id, &meta_path);
+    if snap_path.exists() {
+        discard_preserved_cold_boot_locked(cache_root, &service.node_manager, sandbox_id).await;
+    }
 
     Ok(ColdBootRollbackOutcome::Settled)
 }

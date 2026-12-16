@@ -74,6 +74,7 @@ def environment_restore_pair(test: smoke.KindEcw) -> None:
             cand_restored = candidate.connect(timeout=300)
             local_landed = placement.current_placement(cand_restored)
             if local_landed.node_name != local_source.node_name and attempt == 0:
+                cand_restored.delete()
                 continue
             placement.expect_cold_restore_source(source=local_source, landed=local_landed, remote=False)
             original = candidate

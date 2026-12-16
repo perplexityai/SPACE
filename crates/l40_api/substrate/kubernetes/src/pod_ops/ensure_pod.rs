@@ -2413,16 +2413,17 @@ impl KubernetesSubstrate {
                     }
                     Ok(None) => {
                         // Only a fresh claim this call minted (`claim.created`)
-                        // with an explicit rejection proves no pod of this
-                        // create can land. A reused claim may still have an
-                        // earlier in-flight POST for the same pod name, so keep
+                        // whose abandonment actually retired the claim (`Ok(true)`)
+                        // proves no pod of this create can land. A reused claim
+                        // or a lost lease (`Ok(false)` / `Err`) keeps
                         // `UpgradePod::MayRun` until absence is established.
-                        if claim.created {
-                            witness.state = UpgradePod::Absent;
-                            let _ = self
+                        if claim.created
+                            && self
                                 .store
                                 .abandon_created_unmaterialized_create_claim(sandbox.id, &claim)
-                                .await?;
+                                .await?
+                        {
+                            witness.state = UpgradePod::Absent;
                         }
                         return Err(SubstrateError::Failed {
                             message: create_error,

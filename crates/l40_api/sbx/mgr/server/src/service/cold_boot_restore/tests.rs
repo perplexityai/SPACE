@@ -1219,6 +1219,87 @@ async fn discard_retains_marker_on_snapshot_delete_or_proof_failure_and_stop_rec
         "armed marker must be removed once preserved snapshot is gone"
     );
 
+    // 4) Replay-safe rollback: if SQLite repair fails AFTER metadata.json is
+    //    restored, preserved metadata.json and the armed marker both remain on
+    //    disk so a retry can replay rollback to completion without stranding.
+    let replay_id = SandboxId::new();
+    let replay_artifact = LocalArtifactId::new();
+    let db = service.db_conn().unwrap();
+    insert_suspended_test_sandbox(&db, replay_id, Some(&e1_exec));
+    // Install a temporary SQLite trigger that rejects the first execution_metadata
+    // clear so rollback fails right after restoring metadata.json.
+    db.execute_batch(
+        "CREATE TEMP TRIGGER fail_meta_clear BEFORE UPDATE OF execution_metadata_json ON sandboxes \
+         BEGIN SELECT RAISE(ABORT, 'injected sqlite repair failure'); END;",
+    )
+    .unwrap();
+    drop(db);
+    service
+        .local_artifacts
+        .adopt_suspended(&replay_id.to_string(), replay_artifact, "/tmp/snapshot")
+        .unwrap();
+    let replay_dir = cache.join(replay_id.to_string());
+    std::fs::create_dir_all(&replay_dir).unwrap();
+    std::fs::write(replay_dir.join("metadata.json"), br#"{"e1":true}"#).unwrap();
+    let replay_meta_backup = preserved_metadata_path(&cache, &replay_id.to_string());
+    std::fs::write(&replay_meta_backup, br#"{"e0":true}"#).unwrap();
+    let replay_armed_path = preserved_armed_path(&cache, &replay_id.to_string());
+    let replay_armed = ArmedColdBootRollback {
+        attempt_id: Some(Uuid::now_v7()),
+        execution_generation: None,
+        target_environment: Some(e1_env),
+        checkpoint_local_artifact_id: Some(replay_artifact),
+        checkpoint_storage_uri: None,
+        snapshot_dir_identity: None,
+        snapshot_vmstate_sha256: None,
+        metadata_existed: Some(true),
+        instance_existed: Some(false),
+        committed: false,
+        previous_execution: None,
+    };
+    std::fs::write(
+        &replay_armed_path,
+        serde_json::to_vec(&replay_armed).unwrap(),
+    )
+    .unwrap();
+
+    let replay_row = service.lookup_sandbox(&replay_id.to_string()).unwrap();
+    let err = rollback_interrupted_cold_boot_restore(&service, &replay_row, None)
+        .await
+        .expect_err("injected SQLite failure must fail rollback");
+    assert_eq!(err.code(), tonic::Code::Internal);
+    assert!(
+        replay_meta_backup.exists(),
+        "preserved metadata.json must stay on disk until SQLite repair succeeds"
+    );
+    assert!(
+        replay_armed_path.exists(),
+        "armed marker must stay on disk until SQLite repair succeeds"
+    );
+
+    // Clear the injected failure and replay rollback: must succeed cleanly.
+    service
+        .db_conn()
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_meta_clear;")
+        .unwrap();
+    rollback_interrupted_cold_boot_restore(&service, &replay_row, None)
+        .await
+        .expect("replayed rollback must succeed after transient SQLite failure");
+    assert_eq!(
+        std::fs::read(replay_dir.join("metadata.json")).unwrap(),
+        br#"{"e0":true}"#
+    );
+    assert_eq!(
+        service
+            .lookup_sandbox(&replay_id.to_string())
+            .unwrap()
+            .execution_metadata,
+        None
+    );
+    assert!(!replay_meta_backup.exists());
+    assert!(!replay_armed_path.exists());
+
     service.shutdown_token.cancel();
     service.task_tracker.close();
     service.task_tracker.wait().await;
