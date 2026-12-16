@@ -2,8 +2,10 @@
 //! cluster's permission for a suspended sandbox to restore onto a newer
 //! runtime environment.
 //!
-//! The flag is one column on the policy row, written through
-//! [`policy_store::set_upgrade_on_restore_enabled`], so a write bumps the
+//! The flag is the `upgrade_on_restore_enabled` key of the policy row's
+//! typed `config`, read with [`policy_store::get_upgrade_on_restore_enabled`]
+//! and written with [`policy_store::set_upgrade_on_restore_enabled`], which
+//! sets only that key. A write bumps the
 //! policy generation like every other policy write. Nothing on the restore
 //! path reads the flag yet: enabling it changes no restore until that reader
 //! lands.
@@ -27,7 +29,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use pplx_space_runtime_environment_policy_store::{
-    self as policy_store, PolicyChange, SetUpgradeOnRestoreError,
+    self as policy_store, GetRuntimeEnvironmentConfigError, PolicyChange, SetUpgradeOnRestoreError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -120,7 +122,7 @@ pub(in crate::routes::admin) async fn get_restore_upgrade(
     };
     let enabled = match policy_store::get_upgrade_on_restore_enabled(&mut tx).await {
         Ok(enabled) => enabled,
-        Err(error) => return policy_read_error(error),
+        Err(error) => return config_read_error(error),
     };
     drop(tx);
     Json(RestoreUpgradeStatusResponse {
@@ -133,6 +135,23 @@ pub(in crate::routes::admin) async fn get_restore_upgrade(
             .map(RecordedChangeResponse::from),
     })
     .into_response()
+}
+
+/// The response for a config read that failed. A stored value of the wrong
+/// type needs a cluster administrator, like an unreadable policy value.
+fn config_read_error(error: GetRuntimeEnvironmentConfigError) -> Response {
+    match error {
+        GetRuntimeEnvironmentConfigError::Database(err) => read_db_error(err),
+        error @ (GetRuntimeEnvironmentConfigError::PolicyRowMissing
+        | GetRuntimeEnvironmentConfigError::InvalidConfig(_)) => {
+            tracing::error!(%error, "read runtime environment config");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("runtime environment policy can't be read: {error}"),
+            )
+            .into_response()
+        }
+    }
 }
 
 /// What a write's audit log entry needs besides its outcome.

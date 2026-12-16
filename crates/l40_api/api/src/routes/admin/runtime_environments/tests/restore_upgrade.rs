@@ -152,15 +152,15 @@ async fn invalid_requests_are_refused_and_change_nothing() -> TestResult {
     Ok(())
 }
 
-/// Before the column's migration (or after its rollback) the flag reads as
+/// Before the config column's migration (or after its rollback) the flag reads as
 /// paused and a write answers 503 without bumping the generation.
 #[tokio::test(flavor = "current_thread")]
-async fn without_the_column_status_reads_paused_and_writes_are_unavailable() -> TestResult {
+async fn without_the_config_column_status_reads_paused_and_writes_are_unavailable() -> TestResult {
     let Some(h) = harness().await? else {
         return Ok(());
     };
     sqlx::query(sql!(
-        "ALTER TABLE runtime_environment_policy DROP COLUMN upgrade_on_restore_enabled"
+        "ALTER TABLE runtime_environment_policy DROP COLUMN config"
     ))
     .execute(&h.db.pool)
     .await?;
@@ -210,5 +210,33 @@ async fn a_write_whose_audit_event_fails_rolls_back() -> TestResult {
     assert!(!enabled_in_store(pool).await?);
     // The middleware records the failure instead.
     assert_eq!(audited(pool).await?, [(500, 1)]);
+    Ok(())
+}
+
+/// A stored flag of the wrong type fails the read instead of reading as
+/// paused, and a pause replaces it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_flag_of_the_wrong_type_fails_the_read_and_a_pause_repairs_it() -> TestResult {
+    let Some(h) = harness().await? else {
+        return Ok(());
+    };
+    sqlx::query(sql!(
+        "UPDATE runtime_environment_policy
+            SET config = '{\"upgrade_on_restore_enabled\": \"yes\"}'::jsonb
+          WHERE singleton"
+    ))
+    .execute(&h.db.pool)
+    .await?;
+
+    let (status, body) = h.get(PATH).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_error_contains(&body, "config is invalid");
+
+    let (status, body) = h.put(PATH, pause("repair")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = h.get(PATH).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "paused");
+    assert_eq!(body["generation"], 1);
     Ok(())
 }
