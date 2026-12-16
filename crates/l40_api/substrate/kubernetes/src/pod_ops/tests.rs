@@ -2258,4 +2258,17 @@ fn cold_boot_restore_stale_reason_preserves_running_ordinary_and_replaces_termin
             "expected stale for phase={phase} cp={cp:?}"
         );
     }
+
+    // Cold-boot pods run node Start on create even if the restore pair is later
+    // disabled, whereas ordinary suspend pods do not trigger node_work_may_run.
+    assert!(ensure_pod::pod_runs_node_work_on_create(&make_pod(
+        "Pending",
+        cold_cp,
+        Some(&target_a_str)
+    )));
+    assert!(!ensure_pod::pod_runs_node_work_on_create(&make_pod(
+        "Pending",
+        Some("suspend"),
+        None
+    )));
 }

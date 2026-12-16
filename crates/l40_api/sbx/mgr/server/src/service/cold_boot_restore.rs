@@ -84,6 +84,13 @@ struct ArmedColdBootRollback {
     checkpoint_storage_uri: Option<String>,
     #[serde(default)]
     snapshot_dir_identity: Option<SnapshotDirIdentity>,
+    /// Durable proof that this cold-boot attempt reached a committed state
+    /// (`Started` or `Paused`). Once set, rollback never undoes disk state, and
+    /// startup/periodic settlement can finish retiring the backup even if
+    /// runtime-exit cleanup transitions the row to `Stopped` after a transient
+    /// fence-busy or rename failure.
+    #[serde(default)]
+    committed: bool,
     previous_execution: Option<ExecutionMetadata>,
 }
 
@@ -367,6 +374,7 @@ pub(super) async fn preserve_before_cold_boot(
         checkpoint_local_artifact_id: effective_artifact_id,
         checkpoint_storage_uri: effective_storage_uri.map(str::to_string),
         snapshot_dir_identity,
+        committed: false,
         previous_execution: sandbox.execution_metadata.clone(),
     };
     let armed_bytes = serde_json::to_vec(&armed)
@@ -411,6 +419,9 @@ fn classify_cold_boot_rollback(
     let Some(record) = armed else {
         return ColdBootRollbackDecision::DiscardStale;
     };
+    if record.committed {
+        return ColdBootRollbackDecision::DiscardStale;
+    }
     if let Some(armed_local_id) = record.checkpoint_local_artifact_id {
         return match current_local_artifact_id {
             Some(current_id) if current_id == armed_local_id => ColdBootRollbackDecision::Rollback,
@@ -544,6 +555,33 @@ pub(super) fn is_committed_cold_boot_state(state: crate::state::SandboxStatus) -
     state.is_unowned(SandboxState::Started) || state.is_unowned(SandboxState::Paused)
 }
 
+pub(super) fn is_settleable_cold_boot_state(state: crate::state::SandboxStatus) -> bool {
+    is_committed_cold_boot_state(state) || state.is_unowned(SandboxState::Stopped)
+}
+
+fn mark_cold_boot_committed_locked(
+    cache_root: &Path,
+    sandbox_id: &str,
+    record: &mut ArmedColdBootRollback,
+) {
+    if record.committed {
+        return;
+    }
+    record.committed = true;
+    if let Ok(bytes) = serde_json::to_vec(record)
+        && let Err(error) = crate::snapshot_scheduler::write_file_atomic(
+            preserved_armed_path(cache_root, sandbox_id),
+            &bytes,
+        )
+    {
+        tracing::warn!(
+            sandbox_id,
+            %error,
+            "failed to persist committed flag on armed cold-boot marker"
+        );
+    }
+}
+
 pub(super) fn has_armed_cold_boot_backup(cache_root: &Path, sandbox_id: &str) -> bool {
     match std::fs::symlink_metadata(preserved_armed_path(cache_root, sandbox_id)) {
         Ok(_) => true,
@@ -647,14 +685,28 @@ pub(super) async fn discard_preserved_cold_boot(
     expected_attempt_id: Uuid,
     retire_snapshot_dir: bool,
 ) {
+    let cache_root = service.cache_root();
+    let armed_path = preserved_armed_path(cache_root, sandbox_id);
+    // Persist durable commit proof before trying the cleanup fence so even if
+    // the fence is busy or snapshot retirement fails and runtime-exit cleanup
+    // later transitions the row to Stopped, settlement still has proof that
+    // this attempt committed Started/Paused.
+    {
+        let lock = cold_boot_backup_lock(sandbox_id);
+        let _backup_guard = lock.lock().await;
+        if let Ok(bytes) = std::fs::read(&armed_path)
+            && let Ok(mut record) = serde_json::from_slice::<ArmedColdBootRollback>(&bytes)
+            && record.attempt_id == Some(expected_attempt_id)
+        {
+            mark_cold_boot_committed_locked(cache_root, sandbox_id, &mut record);
+        }
+    }
     let CleanupLockTryResult::Acquired(_cleanup_fence) = service.try_cleanup_fence(sandbox_id)
     else {
         return;
     };
     let lock = cold_boot_backup_lock(sandbox_id);
     let _backup_guard = lock.lock().await;
-    let cache_root = service.cache_root();
-    let armed_path = preserved_armed_path(cache_root, sandbox_id);
     let Ok(bytes) = std::fs::read(&armed_path) else {
         return;
     };
@@ -766,6 +818,30 @@ pub(super) async fn settle_committed_cold_boot_on_startup(
     ) {
         return;
     }
+    // If the live row is already committed (Started/Paused) and matches the
+    // armed record, persist durable commit proof even if the cleanup fence is
+    // currently busy so a subsequent runtime-exit MarkStopped cannot strand the
+    // backup.
+    {
+        let lock = cold_boot_backup_lock(sandbox_id);
+        let _backup_guard = lock.lock().await;
+        if let Ok(live_row) = service.lookup_sandbox(sandbox_id)
+            && is_committed_cold_boot_state(live_row.state)
+            && let Some(live_gen) = live_row.space_api_route_identity.execution_generation
+            && let Ok(bytes) = std::fs::read(&armed_path)
+            && let Ok(mut record) = serde_json::from_slice::<ArmedColdBootRollback>(&bytes)
+            && record.execution_generation == Some(live_gen)
+            && record.target_environment.is_none_or(|armed_target| {
+                live_row
+                    .execution_metadata
+                    .as_ref()
+                    .and_then(pplx_space_execution_spec::ExecutionMetadata::environment)
+                    == Some(armed_target)
+            })
+        {
+            mark_cold_boot_committed_locked(cache_root, sandbox_id, &mut record);
+        }
+    }
     let CleanupLockTryResult::Acquired(_cleanup_fence) = service.try_cleanup_fence(sandbox_id)
     else {
         return;
@@ -782,15 +858,18 @@ pub(super) async fn settle_committed_cold_boot_on_startup(
         .execution_metadata
         .as_ref()
         .and_then(pplx_space_execution_spec::ExecutionMetadata::environment);
-    if !is_committed_cold_boot_state(live_row.state) {
-        return;
-    }
     let Ok(bytes) = std::fs::read(&armed_path) else {
         return;
     };
-    let Ok(record) = serde_json::from_slice::<ArmedColdBootRollback>(&bytes) else {
+    let Ok(mut record) = serde_json::from_slice::<ArmedColdBootRollback>(&bytes) else {
         return;
     };
+    let row_proves_commit = is_committed_cold_boot_state(live_row.state);
+    let stopped_with_commit_proof =
+        live_row.state.is_unowned(SandboxState::Stopped) && record.committed;
+    if !row_proves_commit && !stopped_with_commit_proof {
+        return;
+    }
     if record.execution_generation != Some(live_gen) {
         return;
     }
@@ -798,6 +877,9 @@ pub(super) async fn settle_committed_cold_boot_on_startup(
         && live_env != Some(armed_target)
     {
         return;
+    }
+    if row_proves_commit {
+        mark_cold_boot_committed_locked(cache_root, sandbox_id, &mut record);
     }
     if live_row.pool_template.is_none()
         && !retire_cold_boot_snapshot_dir_locked(

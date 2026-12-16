@@ -213,8 +213,16 @@ fn materialization_ownership_lost(
     Ok(())
 }
 
-/// What a materialization knows of a pod carrying its runtime upgrade, for
-/// the error [`KubernetesSubstrate::ensure_pod_exists`] reports.
+pub(super) fn pod_runs_node_work_on_create(pod: &SandboxPodView) -> bool {
+    pod.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId)
+        || pod.annotation(SandboxPodKey::Checkpoint)
+            == Some(pplx_space_sandbox_pod::SUSPEND_COLD_BOOT_CHECKPOINT)
+}
+
+/// What a materialization knows of a pod carrying a runtime upgrade or
+/// cold-boot restore (whose shim runs node work on create without waiting for
+/// Wake), for both the success and error outcomes of
+/// [`KubernetesSubstrate::ensure_pod_exists`].
 struct UpgradePodWitness {
     state: UpgradePod,
     /// The pod name of an execution claim this call minted, while it hasn't
@@ -733,6 +741,7 @@ impl KubernetesSubstrate {
         suspend_restore_storage_uri: Option<&str>,
         ownership: PodMaterializationOwnership,
     ) -> Result<(), MaterializeError> {
+        let node_work_may_run = ownership.node_work_may_run.clone();
         let mut witness = UpgradePodWitness {
             state: UpgradePod::MayRun,
             unsent_fresh_pod: None,
@@ -748,22 +757,33 @@ impl KubernetesSubstrate {
             )
             .await;
         let Err(error) = materialized else {
+            if witness.state == UpgradePod::MayRun
+                && let Some(flag) = node_work_may_run.as_ref()
+            {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
             return Ok(());
         };
         let mut upgrade_pod = witness.state;
         // A fresh claim this call never sent a create for has no pod of its
         // own: the read finds whether an earlier attempt's pod carrying an
-        // upgrade is at the name. A failed read proves nothing.
+        // upgrade or cold-boot restore is at the name. A failed read proves
+        // nothing.
         if upgrade_pod == UpgradePod::MayRun
             && let Some(pod_name) = witness.unsent_fresh_pod.as_deref()
         {
             match fetch_sandbox_pod_uncached(&self.k8s, pod_name).await {
                 Ok(None) => upgrade_pod = UpgradePod::Absent,
-                Ok(Some(pod)) if !pod.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId) => {
+                Ok(Some(pod)) if !pod_runs_node_work_on_create(&pod) => {
                     upgrade_pod = UpgradePod::Absent;
                 }
                 Ok(Some(_)) | Err(_) => {}
             }
+        }
+        if upgrade_pod == UpgradePod::MayRun
+            && let Some(flag) = node_work_may_run.as_ref()
+        {
+            flag.store(true, std::sync::atomic::Ordering::Release);
         }
         Err(MaterializeError { error, upgrade_pod })
     }
@@ -836,6 +856,7 @@ impl KubernetesSubstrate {
             cold_boot_target_environment,
             runtime_upgrade_kept,
             pod_materialization_entered: _,
+            node_work_may_run: _,
         } = ownership;
         // Until the execution claim below is taken, this materialization has
         // neither sent a create nor read a pod at a claim's name, so an error
@@ -987,7 +1008,7 @@ impl KubernetesSubstrate {
         // that it may run unless a step below proves otherwise. A claim this
         // call minted can be cleared by a read of its name, until this call
         // sends a create or replaces a pod there.
-        if runtime_upgrade.is_some() {
+        if runtime_upgrade.is_some() || cold_boot_target_environment.is_some() {
             witness.state = UpgradePod::MayRun;
             if claim.created && !runtime_upgrade_kept {
                 witness.unsent_fresh_pod = Some(claim.row.pod_name.clone());
@@ -1228,6 +1249,9 @@ impl KubernetesSubstrate {
                 let r = fetch_sandbox_pod_uncached(&self.k8s, &pod_name).await;
                 existing_pod = r.map_err(|e| kube_error_for_substrate("verify restore pod", e))?;
                 if let Some(existing) = existing_pod.as_ref().filter(|p| um_plain(p) && ok_upg(p)) {
+                    if pod_runs_node_work_on_create(existing) {
+                        witness.state = UpgradePod::MayRun;
+                    }
                     self.hydrate_execution_pod(
                         sandbox.id,
                         &claim,
@@ -1254,7 +1278,7 @@ impl KubernetesSubstrate {
                             })
                     });
                 if let Some(live) = live {
-                    if live.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId) {
+                    if pod_runs_node_work_on_create(&live) {
                         witness.state = UpgradePod::MayRun;
                     }
                     self.hydrate_execution_pod(
@@ -1307,7 +1331,7 @@ impl KubernetesSubstrate {
                 if outcome == Some(SchedulingOutcome::Unschedulable) && !runtime_upgrade_kept {
                     if existing_pod
                         .as_deref()
-                        .is_some_and(|p| p.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId))
+                        .is_some_and(pod_runs_node_work_on_create)
                     {
                         witness.state = UpgradePod::MayRun;
                     }
@@ -1359,9 +1383,7 @@ impl KubernetesSubstrate {
                     match redriven {
                         RedriveOutcome::Redriven(cross_node_pod) => {
                             keep_live(live);
-                            if cross_node_pod
-                                .has_annotation(SandboxPodKey::RuntimeUpgradeOperationId)
-                            {
+                            if pod_runs_node_work_on_create(&cross_node_pod) {
                                 witness.state = UpgradePod::MayRun;
                             }
                             let g = claim.row.generation;
@@ -1414,7 +1436,7 @@ impl KubernetesSubstrate {
                         // live pod emits for it.
                         RedriveOutcome::PodRetained { pod, .. } => {
                             keep_live(live);
-                            if pod.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId) {
+                            if pod_runs_node_work_on_create(&pod) {
                                 witness.state = UpgradePod::MayRun;
                             }
                             let g = claim.row.generation;
@@ -1621,7 +1643,7 @@ impl KubernetesSubstrate {
             };
             let mut rev_f = None;
             let replacement_reason = if let Some(existing) = existing.as_ref() {
-                if existing.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId) {
+                if pod_runs_node_work_on_create(existing) {
                     witness.state = UpgradePod::MayRun;
                 }
                 if let Some(reason) = self
@@ -1790,7 +1812,7 @@ impl KubernetesSubstrate {
             };
             if let Some(existing) = existing {
                 mark_pod_materialization();
-                if existing.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId) {
+                if pod_runs_node_work_on_create(&existing) {
                     witness.state = UpgradePod::MayRun;
                 }
                 if let Some(reason) = self
@@ -2266,8 +2288,7 @@ impl KubernetesSubstrate {
                 // place may carry an upgrade, including another operation kept
                 // on a restoring sandbox. Decided before the cleanup, which
                 // can fail with that pod still there.
-                witness.state = if existing.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId)
-                {
+                witness.state = if pod_runs_node_work_on_create(&existing) {
                     UpgradePod::MayRun
                 } else {
                     UpgradePod::Absent
@@ -2313,7 +2334,7 @@ impl KubernetesSubstrate {
                 let create_error = format!("failed to create sandbox pod: {err}");
                 match fetch_sandbox_pod_uncached(&self.k8s, &claim.row.pod_name).await {
                     Ok(Some(existing)) => {
-                        if existing.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId) {
+                        if pod_runs_node_work_on_create(&existing) {
                             witness.state = UpgradePod::MayRun;
                         }
                         // This create's outcome is unknown: it may still
@@ -2483,7 +2504,7 @@ impl KubernetesSubstrate {
                 // would interrupt that and lose the execution a retry
                 // replays. Keep both; a retry hydrates the pod's metadata and
                 // reads the outcome.
-                if !created || runtime_upgrade.is_some() {
+                if !created || runtime_upgrade.is_some() || cold_boot_target_environment.is_some() {
                     return Err(SubstrateError::restore_in_flight(format!(
                         "{error}; existing Kubernetes pod {} may still be live because its \
                          materialization metadata was not persisted",

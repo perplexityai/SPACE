@@ -866,6 +866,14 @@ impl SandboxManagerService {
                     cgroup_memory_mib,
                 )
             };
+        let cpu_budget = if is_cold_boot_restore && cpu_budget.is_none() {
+            Some(
+                pplx_space_execution_spec::VcpuCount::try_from_u32(2)
+                    .map_err(|error| Status::internal(error.to_string()))?,
+            )
+        } else {
+            cpu_budget
+        };
         let metadata_json = activation_metadata_json(sandbox, cpu_budget, effective_guest_memory)?;
         sandbox
             .state

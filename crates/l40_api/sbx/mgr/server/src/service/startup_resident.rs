@@ -84,7 +84,7 @@ impl SandboxManagerService {
             if shutdown.is_cancelled() {
                 return;
             }
-            if super::cold_boot_restore::is_committed_cold_boot_state(row.state) {
+            if super::cold_boot_restore::is_settleable_cold_boot_state(row.state) {
                 super::cold_boot_restore::settle_committed_cold_boot_on_startup(self, &row.id)
                     .await;
             }

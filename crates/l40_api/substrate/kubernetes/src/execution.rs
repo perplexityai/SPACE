@@ -2262,7 +2262,7 @@ impl KubernetesSubstrate {
         // `SubstrateError`. Node work may run once a Wake is dispatched, and
         // also once a pod carrying the runtime upgrade may exist, since its
         // shim runs the upgrade with no Wake at all.
-        let node_work_may_run = AtomicBool::new(false);
+        let node_work_may_run = Arc::new(AtomicBool::new(false));
         // Set when the only Wake sent was refused before the node staged
         // anything and no earlier node work (such as a runtime-upgrade pod)
         // may be running.
@@ -2447,7 +2447,8 @@ impl KubernetesSubstrate {
                     .upgrading_runtime(runtime_upgrade.clone())
                     .with_cold_boot_target_environment(cold_boot_target_environment)
                     .keeping_runtime_upgrade(runtime_upgrade_kept)
-                    .with_pod_materialization_entered(Arc::clone(&pod_materialization_entered)),
+                    .with_pod_materialization_entered(Arc::clone(&pod_materialization_entered))
+                    .with_node_work_may_run(Arc::clone(&node_work_may_run)),
                 ),
             )
             .await
@@ -2487,27 +2488,16 @@ impl KubernetesSubstrate {
                     (requested_attempt_id, Some(owner_attempt_id))
                 }
                 Err(MaterializeError { error, upgrade_pod }) => {
-                    // A pod carrying the upgrade or cold-boot restore may have
-                    // been created, or kept, before the materialization failed:
-                    // its shim runs the upgrade or cold-boot `Start` without
+                    // A pod carrying a runtime upgrade or cold-boot restore may
+                    // have been created, retained, or adopted before the
+                    // materialization failed: its shim runs node work without
                     // waiting for Wake, so this isn't a clean failure.
-                    if upgrade_pod == UpgradePod::MayRun
-                        || (cold_boot_target_environment.is_some()
-                            && pod_materialization_entered.load(Ordering::Acquire))
-                    {
+                    if upgrade_pod == UpgradePod::MayRun {
                         node_work_may_run.store(true, Ordering::Release);
                     }
                     return Err(error);
                 }
             };
-            // A cold-boot restore pod's shim runs `Start` on pod creation
-            // without waiting for Wake. Once materialization has produced or
-            // joined a pod for a cold-boot target, preserve lease and row
-            // ownership on any subsequent failure so a second restore cannot
-            // race an in-flight cold-boot `Start`.
-            if cold_boot_target_environment.is_some() {
-                node_work_may_run.store(true, Ordering::Release);
-            }
             // A `restoring` sandbox's pod carrying an upgrade this restore
             // doesn't render is kept (`runtime_upgrade_stale_reason`), since
             // that upgrade may have retired the checkpoint the restore read.

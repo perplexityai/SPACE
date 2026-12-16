@@ -421,6 +421,10 @@ pub(super) struct PodMaterializationOwnership {
     /// Marked once `ensure_pod_exists` observes an existing active claim or
     /// pod, reaches pod `POST`, or completes pod materialization.
     pod_materialization_entered: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Marked when `ensure_pod_exists` creates, retains, or adopts a pod whose
+    /// shim runs node work on create without waiting for Wake (runtime upgrade
+    /// or cold-boot restore), on both success and failure paths.
+    node_work_may_run: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl PodMaterializationOwnership {
@@ -439,6 +443,7 @@ impl PodMaterializationOwnership {
             cold_boot_target_environment: None,
             runtime_upgrade_kept: false,
             pod_materialization_entered: None,
+            node_work_may_run: None,
         }
     }
 
@@ -487,6 +492,16 @@ impl PodMaterializationOwnership {
         entered: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         self.pod_materialization_entered = Some(entered);
+        self
+    }
+
+    /// Record when materialization creates, retains, or adopts a pod whose shim
+    /// runs node work on create (runtime upgrade or cold-boot restore).
+    pub(super) fn with_node_work_may_run(
+        mut self,
+        flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.node_work_may_run = Some(flag);
         self
     }
 }

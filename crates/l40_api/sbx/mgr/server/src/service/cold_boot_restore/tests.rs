@@ -100,6 +100,7 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         checkpoint_local_artifact_id: Some(first),
         checkpoint_storage_uri: Some("s3://bucket/snap-1".to_string()),
         snapshot_dir_identity: None,
+        committed: false,
         previous_execution: None,
     };
     assert_eq!(
@@ -136,6 +137,7 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         checkpoint_local_artifact_id: None,
         checkpoint_storage_uri: Some("s3://bucket/snap-1".to_string()),
         snapshot_dir_identity: None,
+        committed: false,
         previous_execution: None,
     };
     assert_eq!(
@@ -207,6 +209,7 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         checkpoint_local_artifact_id: None,
         checkpoint_storage_uri: None,
         snapshot_dir_identity: None,
+        committed: false,
         previous_execution: None,
     };
     assert_eq!(
@@ -511,6 +514,7 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
         checkpoint_local_artifact_id: Some(artifact_id),
         checkpoint_storage_uri: None,
         snapshot_dir_identity: None,
+        committed: false,
         previous_execution: None,
     };
     std::fs::write(
@@ -560,6 +564,7 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
         checkpoint_local_artifact_id: None,
         checkpoint_storage_uri: Some("s3://bucket/snap-uri".to_string()),
         snapshot_dir_identity: None,
+        committed: false,
         previous_execution: None,
     };
     std::fs::write(
@@ -856,6 +861,7 @@ async fn reattach_cleanup_only_discards_matching_committed_generation_and_preser
             checkpoint_local_artifact_id: Some(LocalArtifactId::new()),
             checkpoint_storage_uri: None,
             snapshot_dir_identity: None,
+            committed: false,
             previous_execution: None,
         };
         std::fs::write(
@@ -908,6 +914,11 @@ async fn reattach_cleanup_only_discards_matching_committed_generation_and_preser
     settle_committed_cold_boot_on_startup(&service, &id.to_string()).await;
     assert!(preserved_armed_path(&cache, &id.to_string()).exists());
 
+    // Retry after snapshot/ was already retired: the directory is absent.
+    write_armed(Some(gen1), Some(target_env));
+    settle_committed_cold_boot_on_startup(&service, &id.to_string()).await;
+    assert!(!preserved_armed_path(&cache, &id.to_string()).exists());
+
     write_armed(Some(gen1), Some(target_env));
     // 5) When the cleanup fence is held (concurrent suspend publication), both
     //    reattach and startup/periodic settlement defer and keep armed evidence
@@ -956,7 +967,42 @@ async fn reattach_cleanup_only_discards_matching_committed_generation_and_preser
         "committed Paused row must clear its armed cold-boot marker"
     );
 
-    // 7) probe_snapshot_dir_identity distinguishes NotFound from I/O errors
+    // 7) If startup/periodic settlement deferred on a busy cleanup fence while
+    //    Started/Paused and runtime-exit cleanup later commits Stopped, durable
+    //    commit proof lets a later Stopped pass settle the backup — while an
+    //    arbitrary Stopped row without commit proof is never touched.
+    write_armed(Some(gen1), Some(target_env));
+    {
+        let super::super::cleanup_support::CleanupLockTryResult::Acquired(_fence) =
+            service.try_cleanup_fence(&id.to_string())
+        else {
+            panic!("expected cleanup fence to be available");
+        };
+        settle_committed_cold_boot_on_startup(&service, &id.to_string()).await;
+        assert!(preserved_armed_path(&cache, &id.to_string()).exists());
+    }
+    {
+        let db = service.db.lock().unwrap();
+        db.execute(
+            "UPDATE sandboxes SET state = 'stopped' WHERE id = ?1",
+            [id.to_string()],
+        )
+        .unwrap();
+    }
+    settle_committed_cold_boot_on_startup(&service, &id.to_string()).await;
+    assert!(
+        !preserved_armed_path(&cache, &id.to_string()).exists(),
+        "Stopped row with durable commit proof must settle after earlier busy fence"
+    );
+    // An arbitrary Stopped row without commit proof must NOT be settled.
+    write_armed(Some(gen1), Some(target_env));
+    settle_committed_cold_boot_on_startup(&service, &id.to_string()).await;
+    assert!(
+        preserved_armed_path(&cache, &id.to_string()).exists(),
+        "Stopped row without durable commit proof must not be treated as committed"
+    );
+
+    // 8) probe_snapshot_dir_identity distinguishes NotFound from I/O errors
     //    (e.g. ENOTDIR when a parent path component is a regular file).
     let file_parent = dir.path().join("not-a-dir");
     std::fs::write(&file_parent, b"x").unwrap();
