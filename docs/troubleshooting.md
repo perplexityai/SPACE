@@ -465,7 +465,7 @@ SELECT (SELECT count(*) FROM let_go) AS let_go,
 COMMIT;
 ```
 
-`let_go` 1 let the node go, and `retired` counts the executions it retired. `let_go` 0 (and `retired` 0) means the row no longer matches what you verified, or its heartbeat is fresh again: read it again, verify it again in AWS, and only then retry with the new values. A `lock timeout` error changed nothing: `ROLLBACK` and run it again. Run the whole block in one `psql` session with `-v ON_ERROR_STOP=1`, or an equivalent that sends it as one transaction and stops on the first error: `SET LOCAL` has no effect outside that transaction, so a client that sends each statement on its own loses the lock timeout.
+`let_go` 1 let the node go, and `retired` counts the executions it retired. `let_go` 0 (and `retired` 0) means the row no longer matches what you verified, or its heartbeat is fresh again: read it again, verify it again in AWS, and only then retry with the new values. A `lock timeout` error changed nothing: run it again, after `ROLLBACK` in an interactive session (with `-f` and `ON_ERROR_STOP` the session ends and rolls it back). Run the whole block in one `psql` session with `-v ON_ERROR_STOP=1`, or an equivalent that keeps one transaction and stops at the first error: `SET LOCAL` lasts only for its transaction, so statements outside it (another session, a failed `BEGIN`) lack the lock timeout.
 
 **Monitors before turning drain v2 on.** Alert on `node_drain.v2.orphaned_seal_refusals` (any orphaned seal), and on `node_drain.v2.unanswered` reading 1 for a node for more than 15 minutes (a drain or cancel the node doesn't answer).
 
