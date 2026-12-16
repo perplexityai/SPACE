@@ -819,10 +819,13 @@ async fn unpinned_probe_rejects_conflicting_worker_pod_uid_and_allows_omitted_ui
     Ok(())
 }
 
-/// Wake probes populated `pod_ip` (times out when unreachable, retries node-reported IP).
+#[rstest::rstest]
+#[case::running(false)]
+#[case::recovering(true)]
 #[tokio::test(flavor = "current_thread")]
-async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable()
--> Result<(), BoxError> {
+async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable(
+    #[case] recovering: bool,
+) -> Result<(), BoxError> {
     if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
         return Ok(());
     }
@@ -830,6 +833,11 @@ async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable()
     let sbx = SandboxId::new();
     let (pod_name, uid, ip_s) = ("space-sbx-wake-pop-g1", "wake-pop-uid", "127.0.0.1");
     seed_exec(&db.pool, sbx, "started", pod_name, uid, Some(ip_s)).await?;
+    if recovering {
+        let q =
+            sql!("UPDATE sandbox_k8s_executions SET state = 'recovering' WHERE sandbox_id = $1");
+        sqlx::query(q).bind(sbx).execute(&db.pool).await?;
+    }
     let pod = sandbox_pod(pod_name, uid, sbx, 1, "Running", Some(ip_s));
     let client = static_pod_client(pod.clone());
     let (mut sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
@@ -847,14 +855,11 @@ async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable()
     sub.pod_sandbox_rejections
         .observe(&seal_event, jiff::Timestamp::now(), Instant::now());
     let ecw = SandboxApiMetricIdentity::ecw("resume");
+    let dl = Instant::now() + Duration::from_millis(200);
     let err = sub
-        .ensure_active_execution_pod_proxy_reachable(
-            ecw,
-            sbx,
-            Instant::now() + Duration::from_millis(200),
-        )
+        .ensure_active_execution_pod_proxy_reachable(ecw, sbx, dl)
         .await
-        .expect_err("wake must fail when populated pod_ip is unreachable");
+        .unwrap_err();
     assert_proxy_unreachable(&err);
     // Cache miss -> pod enters reflector without status.podIP on first failed probe -> retry succeeds.
     let (w2, tx2) = (Arc::clone(&writer), tx.clone());
@@ -870,12 +875,9 @@ async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable()
     )
     .await?;
     sub.k8s.sandbox_proxy_port = worker.port;
-    sub.ensure_active_execution_pod_proxy_reachable(
-        ecw,
-        sbx,
-        Instant::now() + Duration::from_secs(2),
-    )
-    .await?;
+    let dl2 = Instant::now() + Duration::from_secs(2);
+    sub.ensure_active_execution_pod_proxy_reachable(ecw, sbx, dl2)
+        .await?;
     assert!(probes.load(Ordering::SeqCst) >= 2);
     Ok(())
 }
