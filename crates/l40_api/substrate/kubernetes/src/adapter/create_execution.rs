@@ -225,6 +225,7 @@ impl KubernetesSubstrate {
             self.task_tracker.clone(),
         );
         cancel_guard.set_restore_lease_token(request.restore_lease_token);
+        cancel_guard.set_shutdown(self.shutdown_token.clone());
         // The execution and its activation attempt are claimed from here on.
         // Until the pod create is sent the guard releases that claim alone. The
         // caller deletes its fresh sandbox row on any error, which drops the
@@ -752,10 +753,7 @@ impl KubernetesSubstrate {
                         .check_created_pod_cleanup_ownership(
                             (sandbox_uuid, g, activation_attempt_id),
                             (uid, execution.updated_at),
-                            (
-                                pre_check_lock_timeout,
-                                self.budgets.failed_create_cleanup + pre_check_budget,
-                            ),
+                            (pre_check_lock_timeout, pre_check_budget),
                         )
                         .await
                     {

@@ -1180,28 +1180,36 @@ impl K8sStore {
         }
     }
 
-    pub(crate) async fn retry_mark_failed_create_deleting(
+    pub(crate) async fn retry_revoke_failed_create_until_shutdown(
         &self,
         k: (SandboxId, i64, SandboxActivationAttemptId),
         tok: Option<uuid::Uuid>,
-        ts: time::OffsetDateTime,
-        dl: tokio::time::Instant,
+        w: (Option<&str>, time::OffsetDateTime),
+        shutdown: &tokio_util::sync::CancellationToken,
     ) {
-        let mut bo = Duration::from_millis(250);
-        while let Some(rem) = dl.checked_duration_since(tokio::time::Instant::now()) {
-            let s = (tokio::time::Instant::now() + Duration::from_secs(2)).min(dl);
-            let f = self.mark_failed_create_sandbox_deleting_for_cleanup(
-                k.0,
-                k.1,
-                k.2,
-                tok,
-                (None, ts),
-                s,
-            );
-            if matches!(tokio::time::timeout_at(s, f).await, Ok(Ok(_))) || rem.is_zero() {
+        let mut bo = Duration::from_millis(100);
+        let mut marked = false;
+        while !shutdown.is_cancelled() {
+            let s = tokio::time::Instant::now() + Duration::from_millis(350);
+            let df = self.disarm_created_pod_attempt(k.0, k.1, k.2, w, s);
+            if matches!(tokio::time::timeout_at(s, df).await, Ok(Ok(_))) {
                 return;
             }
-            tokio::time::sleep(bo.min(rem)).await;
+            if !marked {
+                let ms = tokio::time::Instant::now() + Duration::from_millis(350);
+                let mf =
+                    self.mark_failed_create_sandbox_deleting_for_cleanup(k.0, k.1, k.2, tok, w, ms);
+                match tokio::time::timeout_at(ms, mf).await {
+                    Ok(Ok(CleanupDeletingMarkOutcome::MarkedDeleting)) if w.0.is_none() => return,
+                    Ok(Ok(CleanupDeletingMarkOutcome::MarkedDeleting)) => marked = true,
+                    Ok(Ok(_)) => return,
+                    _ => {}
+                }
+            }
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(bo) => {}
+            }
             bo = (bo * 2).min(Duration::from_secs(1));
         }
     }
