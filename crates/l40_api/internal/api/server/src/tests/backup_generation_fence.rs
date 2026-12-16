@@ -92,7 +92,7 @@ async fn legacy_wake_admits_only_the_live_adoption_before_acknowledgement() -> T
         return Ok(());
     };
     let pool = &fixture.db.pool;
-    let (id, ip, _, _) = seed_sandbox_on_source_of_two_nodes(pool).await?;
+    let (id, ip, other_ip, other_node) = seed_sandbox_on_source_of_two_nodes(pool).await?;
     let home = node_at(pool, ip).await?;
     let pod = pod_uid(id, 1);
     claim_execution(pool, id, 1).await?;
@@ -150,6 +150,21 @@ async fn legacy_wake_admits_only_the_live_adoption_before_acknowledgement() -> T
         }
         assert_eq!(admit(request.clone()).await?.into_inner().current, ttl > 0);
         if ttl > 0 {
+            fixture
+                .service
+                .check_execution_admission(request_from_node(request.clone(), other_ip))
+                .await
+                .expect_err("a caller cannot borrow the resident's worker identity");
+            let mut foreign = request.clone();
+            foreign.node_id = other_node.to_string();
+            assert!(
+                !fixture
+                    .service
+                    .check_execution_admission(request_from_node(foreign, other_ip))
+                    .await?
+                    .into_inner()
+                    .current
+            );
             // Only the acknowledgement publishes the route. A successful
             // admission has not spent the null-route CAS.
             assert_eq!(
@@ -337,8 +352,8 @@ async fn only_the_exact_retired_route_releases_its_unregistered_capture_or_downl
     assert!(!admit(admission(&copy)).await?.into_inner().current);
     assert!(lookup(&pod).await?.is_some());
     assert!(lookup(&PodUid::parse("other")?).await?.is_none());
-    // A Created copy with no capture doesn't acquire a disposal right
-    // from the replaced execution, or even from a missing sandbox.
+    // Neither replacement nor an absent parent authorizes a request
+    // without the explicit copy kind and its corresponding proof.
     let mut unbacked = copy.clone();
     unbacked.copy = None;
     assert_eq!(
