@@ -1289,7 +1289,7 @@ impl Drop for CancelGuard {
                         l @ (Ok(Ok(None)) | Ok(Err(())) | Err(_)) => {
                             if !matches!(l, Ok(Ok(None))) {
                                 let disarm_dl = (tokio::time::Instant::now() + CANCEL_RETIRE_BUDGET).min(overall_dl);
-                                let _ = tokio::time::timeout_at(disarm_dl, store.disarm_created_pod_attempt(sandbox_id, generation, activation_attempt_id, Some(pod_uid.as_str()), disarm_dl)).await;
+                                let _ = tokio::time::timeout_at(disarm_dl, store.disarm_created_pod_attempt(sandbox_id, generation, activation_attempt_id, (Some(pod_uid.as_str()), claim_updated_at), disarm_dl)).await;
                             }
                             let mark_dl = (tokio::time::Instant::now() + CANCEL_RETIRE_BUDGET).min(overall_dl);
                             match tokio::time::timeout_at(mark_dl, store.mark_failed_create_sandbox_deleting_for_cleanup(sandbox_id, generation, activation_attempt_id, restore_lease_token, mark_dl)).await {
