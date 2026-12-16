@@ -249,6 +249,25 @@ spec:
             - name: SPACE_REDIS_URL
               value: {{ .Values.redis.url | quote }}
             {{- end }}
+            # Request-rate limits; see `requestRateLimits` in values.yaml.
+            - name: SPACE_API_RATE_LIMIT_MODE
+              value: {{ .Values.requestRateLimits.mode | quote }}
+            {{- if .Values.requestRateLimits.valkeyUrl }}
+            - name: SPACE_SHARED_VALKEY_URL
+              value: {{ .Values.requestRateLimits.valkeyUrl | quote }}
+            {{- end }}
+            - name: SPACE_API_REQUEST_RATE_LIMITS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.requestRateLimits.configMap }}
+                  key: limits.json
+                  optional: true
+            # The admin API's rate-limit editor writes that ConfigMap and
+            # rotates the public surface's Deployment (pplx-space-request-rate-limits-configmap).
+            - name: SPACE_API_RATE_LIMITS_CONFIGMAP
+              value: {{ .Values.requestRateLimits.configMap | quote }}
+            - name: SPACE_API_RATE_LIMITS_DEPLOYMENTS
+              value: space-api
             {{- if .Values.eppo.secretName }}
             - name: EPPO_SDK_KEY
               valueFrom:

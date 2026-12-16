@@ -49,6 +49,8 @@ pub struct AppState {
     /// Cluster-wide request-rate limits, checked by middleware in front of
     /// every public route before auth. See [`rate_limit`].
     pub request_rate_limiter: rate_limit::ApiRateLimiter,
+    /// Where the admin API edits the request-rate limits, if anywhere.
+    pub rate_limit_settings: admin::RateLimitSettings,
     /// Per-org and per-user live-sandbox limits for native creates. See
     /// [`crate::native_sandbox_limits`].
     pub native_sandbox_limits: crate::native_sandbox_limits::NativeSandboxLimits,
@@ -377,6 +379,9 @@ impl AppState {
                     .map_err(|error| AppStateError::RequestRateLimit(error.to_string()))?,
             )
             .map_err(AppStateError::RequestRateLimit)?,
+            rate_limit_settings: admin::RateLimitSettings::from_env()
+                .await
+                .map_err(AppStateError::RequestRateLimit)?,
             native_sandbox_limits,
             readiness,
             drain_signal,

@@ -38,6 +38,7 @@ space_ts_library(
         "//ui/src/app/dashboard/operations",
         "//ui/src/app/dashboard/orgs",
         "//ui/src/app/dashboard/orgs/[id]",
+        "//ui/src/app/dashboard/rate-limits",
         "//ui/src/app/dashboard/sandboxes",
         "//ui/src/app/dashboard/sandboxes/[id]",
         "//ui/src/app/dashboard/templates",

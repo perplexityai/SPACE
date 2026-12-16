@@ -183,16 +183,22 @@ pub(super) fn request_route(
 }
 
 /// A refusal in the error shape of the API the path belongs to: native under
-/// `/v1` and `/api/v1`, ECW everywhere else. A native refusal never reaches
-/// the native routes' request-id layer, so it is given its id here, as that
-/// layer would.
+/// `/v1` and `/api/v1`, ECW everywhere else, including ECW's template file
+/// upload callback, whose path also starts `v1` once its `/e2b/api` mount is
+/// stripped. A native refusal never reaches the native routes' request-id
+/// layer, so it is given its id here, as that layer would.
 fn refused_response(headers: &HeaderMap, raw_path: &str, retry_after: Duration) -> Response {
     let segments = raw_path
         .trim_matches('/')
         .split('/')
         .filter(|segment| !segment.is_empty())
         .collect::<Vec<_>>();
-    if normalized_route_segments(&segments).first() == Some(&"v1") {
+    let native = match normalized_route_segments(&segments) {
+        ["v1", "internal", "e2b-files", ..] => false,
+        ["v1", ..] => true,
+        _ => false,
+    };
+    if native {
         respond_with_public_request_id(headers, || {
             PublicApiError::rate_limited(SERVER_RATE_LIMIT_MESSAGE)
                 .with_retry_after(retry_after)

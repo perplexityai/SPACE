@@ -47,6 +47,8 @@ mod node_maintenance;
 mod node_store;
 pub mod nodes;
 mod operations;
+mod rate_limits;
+pub use rate_limits::RateLimitSettings;
 mod runtime_environment_store;
 mod runtime_environments;
 mod runtime_upgrade_campaigns;
@@ -169,6 +171,10 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
             get(operations::get_admin_operation),
         )
         .route("/audit-events", get(audit::list_audit_events))
+        .route(
+            "/rate-limits",
+            get(rate_limits::get_rate_limits).put(rate_limits::replace_rate_limits),
+        )
         .route("/firewall-rules", get(firewall_rules::get_adopted))
         .route(
             "/firewall-rules/revisions/{revision_id}",

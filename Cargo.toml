@@ -505,6 +505,7 @@ pplx-space-connection-admission = { path = "crates/l10_foundation/connection/adm
 pplx-space-common-grpc = { path = "crates/l10_foundation/common/grpc/transport" }
 pplx-space-span-hook = { path = "crates/l10_foundation/span/hook" }
 pplx-space-request-rate-limits = { path = "crates/l20_domain/request/rate/limits" }
+pplx-space-request-rate-limits-configmap = { path = "crates/l40_api/request/rate/limits/configmap" }
 pplx-space-request-spans = { path = "crates/l20_domain/request/spans" }
 pplx-space-grpc-lb = { path = "crates/l10_foundation/grpc/lb" }
 pplx-space-aes-gcm-stream = { path = "crates/l10_foundation/aes/gcm/stream" }
