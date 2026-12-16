@@ -3101,8 +3101,16 @@ type StartRequest struct {
 	// `RestoreArtifactAsNewContext.artifact_snapshot_id`, which the fork
 	// transport already checks against its URI locally.
 	ExpectedLocalArtifactId *string `protobuf:"bytes,20,opt,name=expected_local_artifact_id,json=expectedLocalArtifactId,proto3,oneof" json:"expected_local_artifact_id,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// Internal-only. Required with `checkpoint = "suspend-cold-boot"` and refused
+	// on any other checkpoint: the exact target execution environment reference
+	// (`sha256:...`) to cold-boot the suspended sandbox's disk under, without
+	// restoring VM memory or mutating the source checkpoint. The attempt it
+	// belongs to is `route_identity.activation_attempt_id`, which is required
+	// with it. A sandbox-manager that predates this field refuses the
+	// `suspend-cold-boot` checkpoint as unknown, so it never resumes memory.
+	ColdBootTargetEnvironment *string `protobuf:"bytes,21,opt,name=cold_boot_target_environment,json=coldBootTargetEnvironment,proto3,oneof" json:"cold_boot_target_environment,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
 }
 
 func (x *StartRequest) Reset() {
@@ -3243,6 +3251,13 @@ func (x *StartRequest) GetActivationAutoLifecycle() *AutoLifecyclePolicy {
 func (x *StartRequest) GetExpectedLocalArtifactId() string {
 	if x != nil && x.ExpectedLocalArtifactId != nil {
 		return *x.ExpectedLocalArtifactId
+	}
+	return ""
+}
+
+func (x *StartRequest) GetColdBootTargetEnvironment() string {
+	if x != nil && x.ColdBootTargetEnvironment != nil {
+		return *x.ColdBootTargetEnvironment
 	}
 	return ""
 }
@@ -13904,7 +13919,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"_namespaceB\v\n" +
 	"\t_log_pathB\x11\n" +
 	"\x0f_vsock_uds_pathB\x11\n" +
-	"\x0f_route_identity\"\xdc\t\n" +
+	"\x0f_route_identity\"\xc3\n" +
+	"\n" +
 	"\fStartRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x17\n" +
@@ -13928,7 +13944,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x1foperation_activation_attempt_id\x18\x12 \x01(\tH\tR\x1coperationActivationAttemptId\x88\x01\x01\x12n\n" +
 	"\x19activation_auto_lifecycle\x18\x13 \x01(\v2-.space.sandbox.manager.v1.AutoLifecyclePolicyH\n" +
 	"R\x17activationAutoLifecycle\x88\x01\x01\x12@\n" +
-	"\x1aexpected_local_artifact_id\x18\x14 \x01(\tH\vR\x17expectedLocalArtifactId\x88\x01\x01B\a\n" +
+	"\x1aexpected_local_artifact_id\x18\x14 \x01(\tH\vR\x17expectedLocalArtifactId\x88\x01\x01\x12D\n" +
+	"\x1ccold_boot_target_environment\x18\x15 \x01(\tH\fR\x19coldBootTargetEnvironment\x88\x01\x01B\a\n" +
 	"\x05_vcpuB\r\n" +
 	"\v_memory_mibB\r\n" +
 	"\v_checkpointB\r\n" +
@@ -13940,7 +13957,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x18_restore_artifact_as_newB\"\n" +
 	" _operation_activation_attempt_idB\x1c\n" +
 	"\x1a_activation_auto_lifecycleB\x1d\n" +
-	"\x1b_expected_local_artifact_id\"\xcb\x02\n" +
+	"\x1b_expected_local_artifact_idB\x1f\n" +
+	"\x1d_cold_boot_target_environment\"\xcb\x02\n" +
 	"\rStartResponse\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x10\n" +

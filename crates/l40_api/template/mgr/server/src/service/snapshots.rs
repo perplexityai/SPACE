@@ -33,6 +33,7 @@ fn base_snapshot_start_request(
         operation_activation_attempt_id: None,
         restore_artifact_as_new: None,
         expected_local_artifact_id: None,
+        cold_boot_target_environment: None,
         sandbox_id,
         vcpu: Some(vcpu),
         memory_mib: Some(memory_mib),

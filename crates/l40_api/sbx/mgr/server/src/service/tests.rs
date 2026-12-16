@@ -10121,6 +10121,7 @@ pub(crate) mod service_tests {
             route_identity,
             restore_artifact_as_new: None,
             expected_local_artifact_id: None,
+            cold_boot_target_environment: None,
         }
     }
 
@@ -23338,6 +23339,7 @@ pub(crate) mod service_tests {
             operation_activation_attempt_id: None,
             restore_artifact_as_new: None,
             expected_local_artifact_id: None,
+            cold_boot_target_environment: None,
             sandbox_id: "sbx".to_string(),
             vcpu: None,
             memory_mib: None,

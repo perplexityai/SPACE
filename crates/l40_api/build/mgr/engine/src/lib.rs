@@ -569,6 +569,7 @@ fn build_vm_start_request(sandbox_id: String, vcpu: u32, memory_mib: u32) -> Sta
         operation_activation_attempt_id: None,
         restore_artifact_as_new: None,
         expected_local_artifact_id: None,
+        cold_boot_target_environment: None,
         sandbox_id,
         vcpu: Some(vcpu),
         memory_mib: Some(memory_mib),
