@@ -488,13 +488,8 @@ impl KubernetesSubstrate {
                     .candidate
                     .is_some_and(|(_, s)| s == PodIpSource::Published)
             {
+                state.candidate = None;
                 state.deferred_metadata = None;
-                if !(state.recorded_wake_ip
-                    && target.pod_uid.is_some()
-                    && pod.uid() == target.pod_uid)
-                {
-                    state.candidate = None;
-                }
             }
             return Ok(state.clear_pending_reconfirm());
         };
@@ -696,7 +691,6 @@ impl KubernetesSubstrate {
                     .is_none_or(|(_, lrv)| lrv.zip(pod_rv(&pod)).is_some_and(|(l, c)| c >= l));
                 if self.pod_reflector_watch_healthy()
                     && fresh
-                    && !state.recorded_wake_ip
                     && target.pod_uid.is_some()
                     && let Some(msg) = unbound_unschedulable_message(&pod)
                 {
@@ -796,6 +790,22 @@ impl KubernetesSubstrate {
         state: &'a mut PostIpProxyState,
     ) -> BoxedReadinessFuture<'a, ()> {
         Box::pin(async move {
+            if state.recorded_wake_ip {
+                // Populated-IP wake stays read-only before activation reconciliation:
+                // verify the recorded owner still holds the probed IP without deleting pods
+                // or publishing live-pod metadata.
+                let expected_ip = state.candidate.map(|(ip, _)| ip.to_string());
+                match timeout_at(deadline, self.store.active_execution_status(sandbox_id)).await {
+                    Ok(Ok(Some(row)))
+                        if super::confirm::is_live_execution_row(&row, target.generation)
+                            && super::confirm::target_uid_matches_row(&row, target)
+                            && row.pod_ip == expected_ip => {}
+                    Ok(Ok(_)) => state.mark_execution_retired(),
+                    Ok(Err(err)) if !is_transient_reresolve_error(&err) => return Err(err),
+                    Ok(Err(_)) | Err(_) => {}
+                }
+                return Ok(());
+            }
             let ctx = (sandbox_id, target, deadline, started_at);
             let Some((_, pre_term, _)) = self.eval_post_ip_reflector(ctx, state, None).await?
             else {

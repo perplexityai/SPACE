@@ -42,7 +42,7 @@ pub(crate) fn should_defer_pre_probe_metadata(
     target.pod_uid.is_none() || is_recovering
 }
 
-fn is_live_execution_row(row: &ActiveExecutionStatusRow, generation: i64) -> bool {
+pub(super) fn is_live_execution_row(row: &ActiveExecutionStatusRow, generation: i64) -> bool {
     use pplx_space_sandbox_model::SandboxLifecycle as L;
     row.generation == generation
         && !is_suspended_lifecycle(&row.lifecycle)
@@ -54,7 +54,10 @@ fn is_live_execution_row(row: &ActiveExecutionStatusRow, generation: i64) -> boo
         && row.state != ActiveExecutionState::RecoveryFailed
 }
 
-fn target_uid_matches_row(row: &ActiveExecutionStatusRow, target: &PodProxyWaitTarget<'_>) -> bool {
+pub(super) fn target_uid_matches_row(
+    row: &ActiveExecutionStatusRow,
+    target: &PodProxyWaitTarget<'_>,
+) -> bool {
     let Some(expected_uid) = target.pod_uid else {
         return true;
     };
@@ -82,9 +85,20 @@ impl KubernetesSubstrate {
                     .await
             }
             (PodIpSource::NodeReported, Some(pod_uid)) => {
-                self.store
+                let recorded = self
+                    .store
                     .record_confirmed_pod_ip(sandbox_id, target.generation, pod_uid, pod_ip)
-                    .await
+                    .await?;
+                if !recorded
+                    && let Ok(row) = self.store.active_execution_status(sandbox_id).await
+                    && !row.is_some_and(|r| {
+                        is_live_execution_row(&r, target.generation)
+                            && target_uid_matches_row(&r, target)
+                    })
+                {
+                    state.mark_execution_retired();
+                }
+                Ok(recorded)
             }
             (PodIpSource::NodeReported, None) => Ok(false),
         }
@@ -159,6 +173,9 @@ impl KubernetesSubstrate {
                     if !target_uid_matches_row(&cur, target)
                         || cur_uid != pod_uid
                         || cur.pod_ip.as_deref() != Some(ip_str.as_str())
+                        || self
+                            .store
+                            .is_revoked_pod(sandbox_id, target.generation, pod_uid)
                     {
                         state.clear_candidate();
                         return Ok(false);

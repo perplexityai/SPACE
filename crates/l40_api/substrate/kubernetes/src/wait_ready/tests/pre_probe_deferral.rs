@@ -134,7 +134,7 @@ async fn record_confirmed_published_rechecks_active_ownership(
                 2,
                 "space-sbx-confirm-own-g2",
                 "own-uid-2",
-                Some("10.0.10.6"),
+                Some("10.0.10.5"),
                 true,
             )
             .await?;
@@ -167,7 +167,8 @@ async fn record_confirmed_published_rechecks_active_ownership(
         }
     }
 
-    let target = wait_target(pod_name, Some(uid));
+    let target_uid = (!matches!(case, PublishedOwnershipCase::SuccessorGeneration)).then_some(uid);
+    let target = wait_target(pod_name, target_uid);
     let handoff = PreIpHandoff::default();
     let mut state = PostIpProxyState::new(&sub, &target, (ip, PodIpSource::Published), &handoff);
     let confirmed = sub
