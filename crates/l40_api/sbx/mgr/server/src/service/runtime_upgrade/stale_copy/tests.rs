@@ -1620,6 +1620,8 @@ async fn a_refused_attempts_retry_stays_refused_after_another_attempt_restages_t
 
         let mut attempt_b = staged_pod_upgrade(&f, &f.target_environment(), operation_id);
         attempt_b.attempt_id = Some(ATTEMPT_B.into());
+        let stage_from = attempt_b.stage_from.as_ref().unwrap();
+        let source = stage_from.suspend_restore_storage_uri.parse().unwrap();
         upgrade(&f.service, attempt_b)
             .await
             .expect_err("this harness has no object store to stage from");
@@ -1628,6 +1630,10 @@ async fn a_refused_attempts_retry_stays_refused_after_another_attempt_restages_t
             f.service.lookup_sandbox(&f.sandbox_id).is_err(),
             "the eviction deleted the sandbox's row"
         );
+        let scope = crate::db::restore_transfer_scope(&f.service.db.lock().unwrap(), &f.sandbox_id)
+            .unwrap()
+            .expect("attempt B left its transfer open");
+
         // A's delayed retry with `stage_from`, while the sandbox is absent,
         // gets its refusal back before anything is staged.
         let calls_before_staged_retry = f._node.calls().len();
@@ -1656,14 +1662,32 @@ async fn a_refused_attempts_retry_stays_refused_after_another_attempt_restages_t
             "nothing was staged for the retry"
         );
 
-        // The stage attempt B's retry completes: the sandbox is back,
-        // suspended on the decided checkpoint.
+        // Complete B's stage under the same scope it held before A's retry.
         {
             let conn = f.service.db.lock().unwrap();
-            crate::db::fixture::insert_test_sandbox(&conn, &f.sandbox_id, SandboxState::Suspended);
+            crate::service::recovery_cross_node::tests::insert_remote_restoring_row(
+                &conn,
+                &f.sandbox_id,
+                &crate::restore_operation::RemoteRestoreOperation::artifact_staging(source),
+            );
             crate::db::upsert_sandbox_execution_metadata(&conn, &f.sandbox_id, &f.source).unwrap();
+            crate::db::publish_suspended_checkpoint(
+                &conn,
+                &f.sandbox_id,
+                artifact(DECIDED),
+                &f.checkpoint().to_string_lossy(),
+                crate::db::CheckpointTransfer::StageOnly(&scope),
+            )
+            .unwrap();
+            assert!(
+                crate::db::restore_transfer_scope(&conn, &f.sandbox_id)
+                    .unwrap()
+                    .is_none()
+            );
         }
-        f.adopt_checkpoint_as(artifact(DECIDED));
+        let row = f.row();
+        assert_eq!(row.state, SandboxStatus::Unowned(SandboxState::Suspended));
+        assert_eq!(row.current_local_artifact_id, Some(artifact(DECIDED)));
         let calls_before_retry = f._node.calls().len();
 
         let retried = upgrade(&f.service, attempt_a()).await.unwrap_err();
