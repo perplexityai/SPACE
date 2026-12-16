@@ -51,8 +51,12 @@ pub(super) fn commit_in(
     let Some((instance, clone)) = launch_source::open_pair(sandbox, &name)? else {
         return Err(Status::not_found(format!("attempt disk {name} is absent")));
     };
-    let already_committed = match launch_source::state_of(&instance, &clone)? {
-        AttemptDiskState::Committed => true,
+    // The displaced copy is sealed through a descriptor that lineage already
+    // validated, never by reopening its name, which a peer could replace.
+    let (already_committed, displaced) = match launch_source::state_of(&instance, &clone)? {
+        // `clone` names the displaced copy, for instance after a crash
+        // between the exchange and the seal.
+        AttemptDiskState::Committed => (true, clone),
         AttemptDiskState::Pending => {
             if booted.is_none() || booted != file_identity(&clone, ROOTFS)? {
                 return Err(Status::failed_precondition(format!(
@@ -71,17 +75,13 @@ pub(super) fn commit_in(
             .map_err(|error| artifact_fs::error(std::io::Error::from(error)))?;
             sandbox.sync_all().map_err(artifact_fs::error)?;
             snapshots.sync_all().map_err(artifact_fs::error)?;
-            false
+            // The pre-exchange `instance/` is now the displaced copy.
+            (false, instance)
         }
         AttemptDiskState::Absent => {
             return Err(Status::internal(format!("attempt disk {name} misread")));
         }
     };
-    // Also finishes a commit interrupted between the exchange and this step.
-    // `clone` was opened before the exchange, so reopen the displaced copy.
-    let displaced = launch_source::open_pair(sandbox, &name)?
-        .map(|(_, displaced)| displaced)
-        .ok_or_else(|| Status::internal(format!("displaced disk {name} vanished")))?;
     artifact_fs::btrfs::set_readonly(&displaced, true).map_err(artifact_fs::error)?;
     Ok(already_committed)
 }
