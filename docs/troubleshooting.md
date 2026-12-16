@@ -467,6 +467,17 @@ COMMIT;
 
 `let_go` 1 let the node go, and `retired` counts the executions it retired. `let_go` 0 (and `retired` 0) means the row no longer matches what you verified, or its heartbeat is fresh again: read it again, verify it again in AWS, and only then retry with the new values. A `lock timeout` error changed nothing: run it again, after `ROLLBACK` in an interactive session (with `-f` and `ON_ERROR_STOP` the session ends and rolls it back). Run the whole block in one `psql` session with `-v ON_ERROR_STOP=1`, or an equivalent that keeps one transaction and stops at the first error: `SET LOCAL` lasts only for its transaction, so statements outside it (another session, a failed `BEGIN`) lack the lock timeout.
 
+**Pin captures after a v2 drain.** A `suspended` sandbox that its node captured during the drain can still have no pin. Its capture is uploaded, but its history is unordered, so after the node is gone its wake is refused as unordered. The one-time operator example `drain_pin_tool` in `pplx-space-sandbox-store` pins such rows to that capture. It is not part of any service. Run it once per drained node, under the deployment's change approval, in this order: the drain reaches `drained`, run a dry run, review the allowlist, pin, then `:terminate`. Export `DRAIN_PIN_DATABASE_URL` in the operator's shell; the tool never prints it. Its output files must not exist yet, must be outside any git checkout, and are created `0600`.
+
+```sh
+cargo run -q -p pplx-space-sandbox-store --example drain_pin_tool -- \
+  dry-run --node-id <node-id> --allowlist-out <dir>/allowlist.csv
+cargo run -q -p pplx-space-sandbox-store --example drain_pin_tool -- \
+  pin --apply --node-id <node-id> --allowlist <dir>/allowlist.csv --journal <dir>/journal.jsonl
+```
+
+The dry run is read-only. It prints one line per candidate: `eligible`, or `refused` with every reason, such as `newer_snapshot(...)` or `multiple_drain_captures`. Only eligible rows go into the allowlist, with their proof evidence. `pin` share-locks the node and the sandbox's executions, snapshots and storage locations, then proves each row again under those locks. It refuses a row if the proof fails or the evidence no longer matches the allowlist (`allowlist_evidence_changed`). It writes only through the store's guarded `restore_pin::pin_restore_source`, then checks that the restore selector picks the pinned capture. A refused row stays unpinned, and the journal records why. Investigate it; do not edit the row by hand. The run stops if the node is no longer drained as recorded, if a pin fails, or if a pin can't be verified.
+
 **Monitors before turning drain v2 on.** Alert on `node_drain.v2.orphaned_seal_refusals` (any orphaned seal), and on `node_drain.v2.unanswered` reading 1 for a node for more than 15 minutes (a drain or cancel the node doesn't answer).
 
 **Rolling back the node half.** Roll sandbox-manager back only with no v2 drain in flight. It is image-only once the release deployed everywhere before it already contains the activation seal. Otherwise, run the seal migration's down on every node first, so the older build doesn't meet a seal row it doesn't know.
