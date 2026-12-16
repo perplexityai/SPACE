@@ -56,6 +56,19 @@ impl WorkerFailure {
                 guest_path_not_found: false,
             };
         }
+        if is_older_guest_directory_not_empty(status) {
+            // The answer a current guest gives the same refusal, message
+            // included: the path's state refuses the call, which the caller
+            // fixes, so it is not a server fault to retry.
+            return Self {
+                status: StatusCode::PRECONDITION_FAILED,
+                message: status.message().to_owned(),
+                retry_after: None,
+                refused_before_start: false,
+                refused_for_successor: false,
+                guest_path_not_found: false,
+            };
+        }
         if pplx_space_common_grpc::is_client_transport_failure(status) {
             // The client's own connection to the runtime failed before the
             // runtime answered: the runtime could not be reached, which a
@@ -135,6 +148,21 @@ fn is_guest_storage_full(status: &tonic::Status) -> bool {
             .get(pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY)
             .and_then(|reason| reason.to_str().ok())
             == Some(pplx_space_guest_process::status::GUEST_STORAGE_FULL)
+}
+
+/// What a Linux guest whose errno mapping predates ENOTEMPTY sends, as
+/// `Internal`, when a directory that still has entries refuses the call (a
+/// rename onto it, or a non-recursive remove): Rust's rendering of the
+/// `io::Error` for errno 39, with nothing added. Current guests answer the
+/// same refusal as `FailedPrecondition`; guests that are not updated keep
+/// this exact text, so it is matched whole, and anything else stays a
+/// server error.
+const OLDER_GUEST_DIRECTORY_NOT_EMPTY: &str = "Directory not empty (os error 39)";
+
+/// Whether `status` is an older guest's [`OLDER_GUEST_DIRECTORY_NOT_EMPTY`]
+/// refusal.
+fn is_older_guest_directory_not_empty(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Internal && status.message() == OLDER_GUEST_DIRECTORY_NOT_EMPTY
 }
 
 fn http_status_for_grpc_code(code: tonic::Code) -> StatusCode {

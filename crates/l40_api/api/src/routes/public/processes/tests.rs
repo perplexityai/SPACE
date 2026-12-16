@@ -626,3 +626,40 @@ async fn a_sandbox_at_rest_answers_with_the_command_refusal_details() {
     let other = envelope(ControllerError::conflict("process is busy")).await;
     assert!(other.details.is_empty(), "{other:?}");
 }
+
+#[tokio::test]
+async fn a_sandbox_that_does_not_answer_in_time_is_unavailable_not_a_server_fault() {
+    use http_body_util::BodyExt;
+    use pplx_space_public_api::{PublicErrorCode, PublicErrorEnvelope};
+    use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
+
+    for status in [StatusCode::REQUEST_TIMEOUT, StatusCode::GATEWAY_TIMEOUT] {
+        let error = controller_error(ControllerError::new(
+            status,
+            "sandbox runtime operation timed out: spaced_list_processes",
+        ));
+        assert_eq!(
+            error.classification(),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                ResponseOrigin::Node,
+                ResponseKind::Timeout
+            ),
+            "{status}"
+        );
+        let response = error.into_response();
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{status}"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let envelope: PublicErrorEnvelope = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            envelope.code,
+            PublicErrorCode::ServiceUnavailable,
+            "{status}"
+        );
+        assert!(envelope.retryable, "{status}");
+    }
+}
