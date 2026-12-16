@@ -803,27 +803,27 @@ impl KubernetesSubstrate {
                             }
                         }
                         let fallback_deadline = tokio::time::Instant::now() + pre_check_budget;
-                        let confirmed = matches!(
-                            tokio::time::timeout_at(
+                        use crate::store::CleanupDeletingMarkOutcome as Dmo;
+                        let mark = tokio::time::timeout_at(
+                            fallback_deadline,
+                            self.store.mark_failed_create_sandbox_deleting_for_cleanup(
+                                sandbox_uuid,
+                                g,
+                                activation_attempt_id,
+                                request.restore_lease_token,
+                                (pod_uid.as_deref(), execution.updated_at),
                                 fallback_deadline,
-                                self.store.mark_failed_create_sandbox_deleting_for_cleanup(
-                                    sandbox_uuid,
-                                    g,
-                                    activation_attempt_id,
-                                    request.restore_lease_token,
-                                    (pod_uid.as_deref(), execution.updated_at),
-                                    fallback_deadline,
-                                ),
-                            )
-                            .await,
-                            Ok(Ok(crate::store::CleanupDeletingMarkOutcome::MarkedDeleting
-                                | crate::store::CleanupDeletingMarkOutcome::AttemptNoLongerEligible
-                                | crate::store::CleanupDeletingMarkOutcome::SandboxMissing))
-                        );
-                        if confirmed {
+                            ),
+                        )
+                        .await;
+                        if matches!(
+                            mark,
+                            Ok(Ok(Dmo::AttemptNoLongerEligible | Dmo::SandboxMissing))
+                        ) || (pod_uid.is_none() && matches!(mark, Ok(Ok(Dmo::MarkedDeleting))))
+                        {
                             return bail(cancel_guard, err);
                         }
-                        tracing::warn!(%sandbox_id, generation = g, "failed-create deleting fallback unconfirmed — handing off to cancel guard");
+                        tracing::warn!(%sandbox_id, generation = g, "failed-create deleting fallback handing off to cancel guard");
                         return Err(demote_unconfirmed_failed_create_error(err));
                     }
                 };

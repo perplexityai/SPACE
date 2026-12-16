@@ -1158,4 +1158,22 @@ impl K8sStore {
         tx.commit().await.db_context("commit")?;
         Ok(disarmed)
     }
+
+    pub(crate) async fn retry_disarm_created_pod_attempt(
+        &self,
+        key: (SandboxId, i64, SandboxActivationAttemptId),
+        w: (Option<&str>, time::OffsetDateTime),
+        dl: tokio::time::Instant,
+    ) {
+        let mut bo = Duration::from_millis(50);
+        while let Some(rem) = dl.checked_duration_since(tokio::time::Instant::now()) {
+            let step = (tokio::time::Instant::now() + Duration::from_millis(350)).min(dl);
+            let fut = self.disarm_created_pod_attempt(key.0, key.1, key.2, w, step);
+            if matches!(tokio::time::timeout_at(step, fut).await, Ok(Ok(_))) || rem.is_zero() {
+                return;
+            }
+            tokio::time::sleep(bo.min(rem)).await;
+            bo = (bo * 2).min(Duration::from_millis(500));
+        }
+    }
 }

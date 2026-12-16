@@ -1323,11 +1323,11 @@ impl Drop for CancelGuard {
                     },
                 };
                 if should_retire && delete_confirmed {
-                    match tokio::time::timeout(CANCEL_RETIRE_BUDGET, store.forget_created_pod_tracking(sandbox_id, generation, activation_attempt_id, &pod_uid, claim_updated_at, Some(Duration::from_millis(1500)))).await {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(err)) => tracing::error!(%sandbox_id, %pod_name, generation, %err, "cancel cleanup: retire failed"),
-                        Err(_) => tracing::warn!(%sandbox_id, %pod_name, generation, "cancel cleanup: retire timed out"),
+                    if let Ok(Err(err)) = tokio::time::timeout(CANCEL_RETIRE_BUDGET, store.forget_created_pod_tracking(sandbox_id, generation, activation_attempt_id, &pod_uid, claim_updated_at, Some(Duration::from_millis(1500)))).await {
+                        tracing::error!(%sandbox_id, %pod_name, generation, %err, "cancel cleanup: retire failed");
                     }
+                } else if !delete_confirmed && !should_retire {
+                    store.retry_disarm_created_pod_attempt((sandbox_id, generation, activation_attempt_id), (Some(pod_uid.as_str()), claim_updated_at), overall_dl).await;
                 }
             }
             .instrument(cleanup_span),
