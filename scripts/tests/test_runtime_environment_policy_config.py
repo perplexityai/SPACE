@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The runtime_environment_policy config column, its object CHECK, and its guarded rollback.
+"""The runtime_environment_policy config column and its guarded rollback.
 
 Each test migrates a fresh database up to just before this migration, gives the
 seeded policy row a default environment, then applies the migration.
@@ -23,7 +23,6 @@ UP = MIGRATIONS_DIR / f"{VERSION}_runtime_environment_policy_config.up.sql"
 DOWN = UP.with_name(UP.name.replace(".up.", ".down."))
 ENV = "sha256:" + "a" * 64
 SEED_USER = uuid.UUID(int=0x10)
-CHECK = "runtime_environment_policy_config_is_object"
 REFUSAL = "runtime_environment_policy config holds a non-default setting"
 
 
@@ -109,10 +108,7 @@ class RuntimeEnvironmentPolicyConfigTest(unittest.TestCase):
         rows, constraints, triggers, columns = self.shape()
         before_rows, before_constraints, before_triggers, before_columns = self.before
         self.assertEqual(rows, before_rows)
-        self.assertEqual(without(constraints, CHECK), before_constraints)
-        self.assertEqual(
-            constraints[CHECK], "CHECK ((jsonb_typeof(config) = 'object'::text))"
-        )
+        self.assertEqual(constraints, before_constraints)
         self.assertEqual(triggers, before_triggers)
         self.assertEqual(without(columns, "config"), before_columns)
 
@@ -125,22 +121,26 @@ class RuntimeEnvironmentPolicyConfigTest(unittest.TestCase):
         )
         self.assertEqual(self.config(), [({},)])
 
-    def test_config_must_be_a_non_null_object(self) -> None:
+    def test_config_is_not_null_and_stores_any_json_value(self) -> None:
         with self.assertRaises(errors.NotNullViolation) as caught:
             self.conn.execute("UPDATE runtime_environment_policy SET config = NULL")
         self.assertEqual(caught.exception.diag.column_name, "config")
+        self.assertEqual(self.config(), [({},)])
 
-        for value in ([], [{"upgrade_on_restore_enabled": True}], 1, "on", True, None):
+        # The column has no CHECK: code that reads config rejects a value that isn't an
+        # object, so SQL stores any JSON value, including keys no binary knows yet.
+        for value in (
+            {"upgrade_on_restore_enabled": True, "future_setting": {"n": 1}},
+            [],
+            [{"upgrade_on_restore_enabled": True}],
+            1,
+            "on",
+            True,
+            None,
+        ):
             with self.subTest(value=value):
-                with self.assertRaises(errors.CheckViolation) as caught:
-                    self.set_config(value)
-                self.assertEqual(caught.exception.diag.constraint_name, CHECK)
-                self.assertEqual(self.config(), [({},)])
-
-        # Any object is accepted, including keys no binary knows yet.
-        value = {"upgrade_on_restore_enabled": True, "future_setting": {"n": 1}}
-        self.set_config(value)
-        self.assertEqual(self.config(), [(value,)])
+                self.set_config(value)
+                self.assertEqual(self.config(), [(value,)])
 
     def test_rollback_refuses_non_default_settings_and_restores_the_previous_shape(
         self,
@@ -149,6 +149,13 @@ class RuntimeEnvironmentPolicyConfigTest(unittest.TestCase):
             {"upgrade_on_restore_enabled": True},
             {"upgrade_on_restore_enabled": False, "future_setting": 1},
             {"future_setting": False},
+            # Values that aren't objects, which SQL stores but no binary writes.
+            [],
+            [False],
+            None,
+            "off",
+            0,
+            True,
         ):
             with self.subTest(value=value):
                 self.set_config(value)
