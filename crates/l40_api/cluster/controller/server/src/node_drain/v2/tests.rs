@@ -1078,10 +1078,10 @@ async fn a_cordon_uid_mismatch_skips_the_drain_call() {
     );
 }
 
-/// A terminating node makes one fresh `DrainNode` call, records its report
+/// A terminating node makes a fresh `DrainNode` call, records its report
 /// as a draining node's, and fences only on a report with nothing pending
-/// or blocked whose every evacuation is recorded. Even with rechecks on,
-/// a blocker or failed call returns the node to `drained` with why. Another
+/// or blocked whose every evacuation is recorded. A blocker or failed
+/// call returns the node to `drained` with why. Another
 /// call in progress, a held fence, or a moved row fences nothing and stays.
 #[tokio::test]
 async fn a_terminating_node_fences_only_on_a_fresh_empty_report() {
@@ -1205,7 +1205,7 @@ async fn a_terminating_node_fences_only_on_a_fresh_empty_report() {
             ..FakeSink::default()
         };
         let authority = FakeAuthority::ok();
-        let report = tick(&sink, &authority, &cleanup_rechecks()).await;
+        let report = run_tick(&sink, &authority).await;
         assert_eq!(report.fenced == [terminating.id], fences, "{case}");
         assert_eq!(
             report.returned == [terminating.id],
@@ -1272,12 +1272,6 @@ fn cleanup_report() -> DrainReport {
     }
 }
 
-fn cleanup_rechecks() -> V2LoopState {
-    let mut env = pplx_space_test_env::TestEnv::default();
-    env.set("SPACE_DRAIN_V2_TERMINATE_RECHECK_ENABLED", "true");
-    V2LoopState::new(V2LoopConfig::from_environment(&env))
-}
-
 fn terminating_during_cleanup() -> FakeSink {
     let mut target = node(Some("terminating"), Some(5));
     target.deadline_at = Some(DB_NOW - 3600);
@@ -1293,7 +1287,7 @@ async fn terminate_rechecks_cleanup_before_the_independent_fence() {
     let mut sink = terminating_during_cleanup();
     let id = sink.nodes[0].id;
     let authority = FakeAuthority::ok();
-    let state = cleanup_rechecks();
+    let state = V2LoopState::default();
     let first = tick(&sink, &authority, &state).await;
     assert!(
         first.returned.is_empty(),
@@ -1336,16 +1330,21 @@ async fn a_same_second_retry_gets_its_first_check_after_restart() {
         let mut sink = terminating_during_cleanup();
         let id = sink.nodes[0].id;
         let authority = FakeAuthority::ok();
-        // Rechecks off: refuse, leaving an old peer's unnumbered report
-        // or the previous attempt's numbered one.
+        // The previous request either lacks a number or gets a pending
+        // report from an older worker that omitted the reason code.
         sink.nodes[0].terminate_attempt = previous;
+        if previous.is_some() {
+            let mut report = cleanup_report();
+            report.pending[1] = pending("changed", DrainWait::External);
+            sink.responses.insert((id, false), Ok(answer(5, report)));
+        }
         assert_eq!(run_tick(&sink, &authority).await.returned, [id]);
         assert_eq!(sink.stored().reported_at, DB_NOW);
         sink.nodes[0].report = Some(sink.stored());
         sink.nodes[0].terminate_attempt = Some(2);
         sink.nodes[0].db_now += 65;
         sink.responses.insert((id, false), Ok(response(5, &[])));
-        let result = tick(&sink, &authority, &cleanup_rechecks()).await;
+        let result = run_tick(&sink, &authority).await;
         assert_eq!(sink.requests().len(), 2, "lost retry: {:?}", sink.calls());
         assert_eq!(result.fenced, [id]);
         assert!(authority.terminated().is_empty());
@@ -1357,7 +1356,7 @@ async fn an_old_api_can_preserve_an_expired_cleanup_wait_after_a_failed_call() {
     let mut sink = terminating_during_cleanup();
     let id = sink.nodes[0].id;
     let authority = FakeAuthority::ok();
-    let first = tick(&sink, &authority, &cleanup_rechecks()).await;
+    let first = run_tick(&sink, &authority).await;
     assert!(first.returned.is_empty());
     assert_eq!(sink.stored().terminate_attempt, Some(1));
     sink.nodes[0].report = Some(sink.stored());
@@ -1373,7 +1372,7 @@ async fn an_old_api_can_preserve_an_expired_cleanup_wait_after_a_failed_call() {
     // drain_status. The next listing still has attempt 1 and its clock.
     sink.nodes[0].db_now += 65;
     sink.responses.insert((id, false), Ok(response(5, &[])));
-    let inherited = tick(&sink, &authority, &cleanup_rechecks()).await;
+    let inherited = run_tick(&sink, &authority).await;
     assert_eq!(inherited.returned, [id]);
     assert!(sink.calls().iter().any(|call| call.starts_with(&format!(
         "return {id} 5 terminate refused: recheck window expired"
@@ -1385,7 +1384,7 @@ async fn an_old_api_can_preserve_an_expired_cleanup_wait_after_a_failed_call() {
     // Retrying through an upgraded API starts a distinct attempt.
     sink.nodes[0].terminate_attempt = Some(2);
     sink.nodes[0].terminate_requested_at = Some(sink.nodes[0].db_now);
-    let retry = tick(&sink, &authority, &cleanup_rechecks()).await;
+    let retry = run_tick(&sink, &authority).await;
     assert_eq!(sink.requests().len(), 3);
     assert_eq!(retry.fenced, [id]);
     assert!(authority.terminated().is_empty());
@@ -1396,12 +1395,12 @@ async fn cleanup_pending_in_the_acceptance_second_still_expires() {
     let mut sink = terminating_during_cleanup();
     let id = sink.nodes[0].id;
     let authority = FakeAuthority::ok();
-    let first = tick(&sink, &authority, &cleanup_rechecks()).await;
+    let first = run_tick(&sink, &authority).await;
     assert!(first.returned.is_empty());
     sink.nodes[0].report = Some(sink.stored());
     sink.nodes[0].db_now += 65;
     sink.responses.insert((id, false), Ok(response(5, &[])));
-    let result = tick(&sink, &authority, &cleanup_rechecks()).await;
+    let result = run_tick(&sink, &authority).await;
     assert_eq!(result.returned, [id]);
     assert_eq!(sink.requests().len(), 1, "no late recheck");
     assert!(authority.terminated().is_empty());
@@ -1414,16 +1413,13 @@ async fn cleanup_wait_expires_from_acceptance_even_after_restart() {
     let authority = FakeAuthority::ok();
     for elapsed in [5, 59] {
         sink.nodes[0].db_now = DB_NOW + elapsed;
-        let result = tick(&sink, &authority, &cleanup_rechecks()).await;
+        let result = run_tick(&sink, &authority).await;
         assert!(result.returned.is_empty());
         sink.nodes[0].report = Some(sink.stored());
     }
     sink.nodes[0].db_now = DB_NOW + 60;
     sink.responses.insert((id, false), Ok(response(5, &[])));
-    assert_eq!(
-        tick(&sink, &authority, &cleanup_rechecks()).await.returned,
-        [id]
-    );
+    assert_eq!(run_tick(&sink, &authority).await.returned, [id]);
     assert_eq!(sink.requests().len(), 2, "no late recheck");
     assert!(sink.calls().iter().any(|call| call.starts_with(&format!(
         "return {id} 5 terminate refused: recheck window expired"
@@ -1446,14 +1442,13 @@ async fn cleanup_does_not_defer_other_refusals() {
     let mut unrecorded = cleanup_report();
     unrecorded.evacuated.push(evacuated("other"));
     let now = Some(DB_NOW);
-    for (case, state, stamp, report) in [
-        ("disabled", V2LoopState::default(), now, cleanup_report()),
-        ("legacy", cleanup_rechecks(), None, cleanup_report()),
-        ("unknown", cleanup_rechecks(), now, unknown),
-        ("failed", cleanup_rechecks(), now, failed),
-        ("running", cleanup_rechecks(), now, running),
-        ("blocked", cleanup_rechecks(), now, blocked_report),
-        ("unrecorded", cleanup_rechecks(), now, unrecorded),
+    for (case, stamp, report) in [
+        ("no timestamp", None, cleanup_report()),
+        ("unknown", now, unknown),
+        ("failed", now, failed),
+        ("running", now, running),
+        ("blocked", now, blocked_report),
+        ("unrecorded", now, unrecorded),
     ] {
         let mut sink = terminating_during_cleanup();
         let id = sink.nodes[0].id;
@@ -1461,11 +1456,7 @@ async fn cleanup_does_not_defer_other_refusals() {
         sink.records
             .insert("other".into(), EvacuationRecord::NotYet("unordered".into()));
         sink.responses.insert((id, false), Ok(answer(5, report)));
-        assert_eq!(
-            tick(&sink, &authority, &state).await.returned,
-            [id],
-            "{case}"
-        );
+        assert_eq!(run_tick(&sink, &authority).await.returned, [id], "{case}");
         assert!(sink.repaired.lock().unwrap().is_empty());
     }
     assert!(authority.terminated().is_empty());
@@ -1476,7 +1467,7 @@ async fn a_cleanup_recheck_cannot_outlive_the_terminating_drain() {
     let mut sink = terminating_during_cleanup();
     let id = sink.nodes[0].id;
     let authority = FakeAuthority::ok();
-    let state = cleanup_rechecks();
+    let state = V2LoopState::default();
     assert_eq!(
         tick(&sink, &authority, &state).await,
         V2TickReport::default()
@@ -1485,7 +1476,7 @@ async fn a_cleanup_recheck_cannot_outlive_the_terminating_drain() {
     state.shutdown.cancel();
     tick(&sink, &authority, &state).await;
     assert_eq!(sink.requests().len(), 1, "shutdown stops the recheck");
-    let state = cleanup_rechecks();
+    let state = V2LoopState::default();
     sink.nodes[0].phase = None;
     sink.responses.insert((id, true), Ok(cancelled(5)));
     assert_eq!(tick(&sink, &authority, &state).await.cancelled, [id]);
@@ -3010,7 +3001,6 @@ fn the_loop_config_reads_its_test_hooks() {
             stall_bound: Duration::from_secs(900),
             still_suspended_after: Duration::from_secs(900),
             terminate_bound: Duration::from_secs(900),
-            terminate_recheck: false,
             dispatch_backoff_base: Duration::from_secs(10),
         }
     );
@@ -3025,7 +3015,6 @@ fn the_loop_config_reads_its_test_hooks() {
             stall_bound: Duration::from_secs(30),
             still_suspended_after: Duration::from_secs(40),
             terminate_bound: Duration::from_secs(50),
-            terminate_recheck: false,
             dispatch_backoff_base: Duration::from_secs(2),
         }
     );

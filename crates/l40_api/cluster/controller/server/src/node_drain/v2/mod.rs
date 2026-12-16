@@ -161,9 +161,9 @@
 //!    `node_k8s.instance_id`, as the fence (`drain_status.terminate_instance`).
 //!    It releases nothing itself, and nothing is repaired once a node is
 //!    fenced: a node an older controller fenced already ran that
-//!    controller's own release. With `SPACE_DRAIN_V2_TERMINATE_RECHECK_ENABLED`,
-//!    a report waiting only on local settling or rechecks can keep the node
-//!    here for another fresh check during the first minute from `:terminate`.
+//!    controller's own release. A numbered request waiting only on local
+//!    cleanup that may settle gets fresh checks on normal ticks during
+//!    the first minute from acceptance, without another `:terminate`.
 //!    Otherwise a failed call (an unreadable seal among them) or an unfinished
 //!    report fences nothing: the node returns to `drained`, with why in
 //!    `drain_last_error`, and the operator retries. So does a node whose
@@ -272,8 +272,6 @@ pub struct V2LoopConfig {
     /// after Auto Scaling accepted its termination before the loop says so
     /// in `drain_last_error`.
     pub terminate_bound: Duration,
-    /// Allow another fresh check when only local cleanup may be settling.
-    pub terminate_recheck: bool,
     /// The first wait between a fenced node's EC2 checks, which doubles up
     /// to [`DISPATCH_BACKOFF_CAP`].
     pub dispatch_backoff_base: Duration,
@@ -296,14 +294,13 @@ impl Default for V2LoopConfig {
             stall_bound: Duration::from_secs(15 * 60),
             still_suspended_after: Duration::from_secs(15 * 60),
             terminate_bound: Duration::from_secs(15 * 60),
-            terminate_recheck: false,
             dispatch_backoff_base: Duration::from_secs(10),
         }
     }
 }
 
 impl V2LoopConfig {
-    /// The recheck switch and the bounds, each duration overridden by its
+    /// The bounds, each duration overridden by its
     /// test hook only in a `test-hooks` build. A dispatch base above
     /// [`DISPATCH_BACKOFF_CAP`] is the cap.
     pub fn from_environment(env: &dyn pplx_space_env_vars::Environment) -> Self {
@@ -317,10 +314,6 @@ impl V2LoopConfig {
             ),
             terminate_bound: env
                 .test_duration_secs(TERMINATE_BOUND_TEST_ENV, defaults.terminate_bound),
-            terminate_recheck: env.flag(
-                "SPACE_DRAIN_V2_TERMINATE_RECHECK_ENABLED",
-                defaults.terminate_recheck,
-            ),
             dispatch_backoff_base: env
                 .test_duration_secs(
                     DISPATCH_BACKOFF_BASE_TEST_ENV,

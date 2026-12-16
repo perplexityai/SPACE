@@ -723,9 +723,7 @@ async fn terminate<S: DrainV2Sink, A: V2InstanceAuthority>(
     // another attempt can share the acceptance second; the clock measures
     // the window, not which request made the call.
     let mut can_recheck = false;
-    if config.terminate_recheck
-        && let (Some(start), Some(attempt)) = (node.terminate_requested_at, node.terminate_attempt)
-    {
+    if let (Some(start), Some(attempt)) = (node.terminate_requested_at, node.terminate_attempt) {
         can_recheck = (0..TERMINATE_RECHECK_SECONDS).contains(&node.db_now.saturating_sub(start));
         if !can_recheck
             && let Some(last) = &node.report
