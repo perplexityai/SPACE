@@ -1326,7 +1326,7 @@ fn insert_runtime_environment_paths(paths: &mut Map<String, Value>) {
                     "409": { "description": "The write conflicted with a concurrent admin write; nothing changed, retry the request" },
                     "412": { "description": "If-Match named a generation other than the policy's current one; nothing changed" },
                     "428": { "description": "action=enable without If-Match; nothing changed" },
-                    "500": { "description": "The policy row is missing, or the write or its audit event failed; nothing changed, except when the commit itself failed, when the write may have landed: read the status again before retrying" },
+                    "500": { "description": "The policy row is missing, the stored config isn't an object (repair it by hand), or the write or its audit event failed; nothing changed, except when the commit itself failed, when the write may have landed: read the status again before retrying" },
                     "503": { "description": "The flag's schema migration hasn't been applied yet, or the write lost a lock race; nothing changed, retry the request" }
                 }
             }

@@ -240,3 +240,40 @@ async fn a_flag_of_the_wrong_type_fails_the_read_and_a_pause_repairs_it() -> Tes
     assert_eq!(body["generation"], 1);
     Ok(())
 }
+
+/// A stored config that isn't an object fails the read, and a write refuses
+/// it without writing: there's no key to set in it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_config_that_isnt_an_object_fails_the_read_and_refuses_writes() -> TestResult {
+    let Some(h) = harness().await? else {
+        return Ok(());
+    };
+    sqlx::query(sql!(
+        "UPDATE runtime_environment_policy SET config = '[]'::jsonb WHERE singleton"
+    ))
+    .execute(&h.db.pool)
+    .await?;
+
+    let (status, body) = h.get(PATH).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_error_contains(&body, "can't be read");
+
+    for (body, if_match) in [(pause("r"), None), (enable("r"), Some("0"))] {
+        let (status, response) = match if_match {
+            Some(if_match) => h.put_if_match(PATH, body, if_match).await,
+            None => h.put(PATH, body).await,
+        };
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
+        assert_error_contains(&response, "isn't an object");
+        assert_error_contains(&response, "repair it by hand");
+    }
+    assert_eq!(h.generation().await?, 0);
+    let stored: String = sqlx::query_scalar(sql!(
+        "SELECT config::text FROM runtime_environment_policy WHERE singleton"
+    ))
+    .fetch_one(&h.db.pool)
+    .await?;
+    assert_eq!(stored, "[]");
+    assert_eq!(audited(&h.db.pool).await?, [(500, 2)]);
+    Ok(())
+}

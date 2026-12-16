@@ -198,6 +198,14 @@ impl WriteAudit<'_> {
                 ),
             ),
             e @ E::SchemaNotMigrated => self.refuse(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+            // No key to set in it, and replacing it would drop what it holds.
+            e @ E::ConfigNotObject(_) => {
+                tracing::error!(error = %e, "set restore upgrade");
+                self.refuse(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("the stored policy config isn't an object ({e}); repair it by hand"),
+                )
+            }
             e @ (E::PolicyRowMissing | E::InvalidGeneration(_)) => {
                 tracing::error!(error = %e, "set restore upgrade");
                 self.refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
