@@ -98,15 +98,13 @@ pub fn substrate_with_inventory_caches_and_pool(
     nodes: Vec<Node>,
     pool: impl Into<Db>,
 ) -> KubernetesSubstrate {
-    let mut sub = seeded_substrate(
+    seeded_substrate(
         pool,
         inert_kubernetes_client(),
         DEFAULT_SANDBOX_PROXY_PORT,
         pods,
         nodes,
-    );
-    sub.budgets.bounded_failed_create_cleanup = true;
-    sub
+    )
 }
 
 pub fn node_with_network_slots(

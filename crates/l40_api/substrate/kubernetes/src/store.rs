@@ -1119,7 +1119,7 @@ impl K8sStore {
         let aexp = ae.and_then(|r| r.activation_attempt_expires_at);
         let cw = (cur, t.pod_ip.is_none(), t.updated_at, aexp);
         if tok_cleared || !Self::pod_witness_ok(cw, witness, own_att == Some(att.as_uuid())) {
-            let hit = witness.0.is_some_and(|w| cur == Some(w));
+            let hit = !tok_cleared && witness.0.is_none_or(|w| cur == Some(w));
             return Ok(if hit { rel_out } else { unm });
         }
         if let (None, Some(uid)) = (cur, witness.0) {
@@ -1133,57 +1133,35 @@ impl K8sStore {
         tx.commit().await.db_context("commit")?;
         Ok(if ok { Out::Disarmed } else { rel_out })
     }
-    pub(crate) async fn retry_disarm_created_pod_attempt(
-        &self,
-        k: CreateKey,
-        w: PodWitness<'_>,
-        dl: TInst,
-    ) -> bool {
-        let mut bo = Duration::from_millis(50);
-        while let Some(rem) = dl.checked_duration_since(TInst::now()) {
-            if self.try_revoke_once(k, w, dl).await {
-                return true;
-            }
-            if rem.is_zero() {
-                break;
-            }
-            sleep(bo.min(rem)).await;
-            bo = (bo * 2).min(Duration::from_millis(500));
-        }
-        false
-    }
     pub(crate) async fn fence_late_started(
         &self,
         k: CreateKey,
         u: Option<&str>,
         dl: TInst,
     ) -> Option<bool> {
+        use pplx_space_sandbox_store::create::fence_late_started_failed_create_for_cleanup as fc;
         let s = (TInst::now() + Duration::from_millis(350)).min(dl);
-        timeout_at(s, async {
+        let f = timeout_at(s, async {
             let mut tx = self.begin_bounded_tx(s).await?;
-            use pplx_space_sandbox_store::create::fence_late_started_failed_create_for_cleanup as fc;
             let ok = fc(&mut tx, (k.0, k.1, k.2), u, k.3).await.db_context("f")?;
             tx.commit().await.db_context("c")?;
             Ok::<_, SubstrateError>(ok)
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
+        });
+        f.await.ok().and_then(Result::ok)
     }
-    pub(crate) async fn try_revoke_once(
+    pub(crate) async fn revoke_once_state(
         &self,
         ck: CreateKey,
         w: PodWitness<'_>,
         dl: TInst,
-    ) -> bool {
+    ) -> Option<bool> {
         use DisarmCreatedPodAttemptOutcome as Out;
         let s = (TInst::now() + Duration::from_millis(350)).min(dl);
         match timeout_at(s, self.disarm_created_pod_attempt(ck, w, s)).await {
-            Ok(Ok(Out::Disarmed | Out::UnmatchedOrSuperseded)) => true,
-            Ok(Ok(Out::AlreadyReleasedSameExecution)) => {
-                self.fence_late_started(ck, w.0, dl).await.is_some()
-            }
-            _ => false,
+            Ok(Ok(Out::Disarmed)) => Some(true),
+            Ok(Ok(Out::UnmatchedOrSuperseded)) => Some(false),
+            Ok(Ok(Out::AlreadyReleasedSameExecution)) => self.fence_late_started(ck, w.0, dl).await,
+            _ => None,
         }
     }
     pub(crate) async fn retry_revoke_failed_create_until_shutdown(
@@ -1192,63 +1170,75 @@ impl K8sStore {
         w: PodWitness<'_>,
         sh: &CancelTok,
     ) {
-        let overall = TInst::now() + Duration::from_secs(if cfg!(test) { 5 } else { 300 });
+        let end = TInst::now() + Duration::from_secs(if cfg!(test) { 5 } else { 300 });
         let mut bo = Duration::from_millis(100);
-        while !sh.is_cancelled() && TInst::now() < overall {
-            let _p = tokio::select! {
-                () = sh.cancelled() => return,
-                () = sleep_until(overall) => return,
-                p = self.revoke_db_sem.acquire() => match p { Ok(p) => p, Err(_) => return },
+        while !sh.is_cancelled() && TInst::now() < end {
+            let Some(_p) = acq(&self.revoke_db_sem, sh, end).await else {
+                return;
             };
-            let done = self.try_revoke_once(ck, w, overall).await;
+            let done = self.revoke_once_state(ck, w, end).await.is_some();
             drop(_p);
-            if done || !wait_retry(sh, overall, &mut bo).await {
+            if done || !wait_retry(sh, end, &mut bo).await {
                 return;
             }
         }
     }
-    pub(crate) async fn retry_cancel_delete_and_disarm(
+    pub(crate) async fn retry_cancel_cleanup(
         &self,
         k8s: &crate::KubernetesState,
         pod: (&str, &PodUid, Duration),
-        args: (CreateKey, PodWitness<'_>),
-        (mut del_done, mut dis_done): (bool, bool),
+        (ck, cw): (CreateKey, PodWitness<'_>),
+        (mut can, mut del, ret): (bool, bool, bool),
         sh: &CancelTok,
     ) {
-        let end = TInst::now() + Duration::from_secs(if cfg!(test) { 1 } else { 300 });
-        let mut bo = Duration::from_millis(100);
-        while !sh.is_cancelled() && TInst::now() < end && !(del_done && dis_done) {
-            let s = (TInst::now() + pod.2).min(end);
-            let del_f = async {
-                if del_done {
-                    return true;
-                }
-                let Ok(_p) = self.cancel_delete_sem.acquire().await else {
-                    return false;
-                };
-                delete_pod_if_uid_confirmed(k8s, (pod.0, pod.1), s, false)
-                    .await
-                    .is_some()
+        let (ms, end) = (
+            Duration::from_millis,
+            TInst::now() + Duration::from_secs(if cfg!(test) { 2 } else { 300 }),
+        );
+        let (mut bo, lt) = (ms(100), Some(ms(1500)));
+        while !sh.is_cancelled() && TInst::now() < end {
+            let sem = if !can || del {
+                &self.revoke_db_sem
+            } else {
+                &self.cancel_delete_sem
             };
-            let dis_f = async {
-                if dis_done {
-                    return true;
-                }
-                let Ok(_p) = self.revoke_db_sem.acquire().await else {
-                    return false;
-                };
-                self.try_revoke_once(args.0, args.1, end).await
+            let Some(_p) = acq(sem, sh, end).await else {
+                return;
             };
-            tokio::select! {
-                () = sh.cancelled() => return,
-                () = sleep_until(end) => return,
-                (d, r) = async { tokio::join!(del_f, dis_f) } => (del_done, dis_done) = (d, r),
-            }
-            if (del_done && dis_done) || !wait_retry(sh, end, &mut bo).await {
+            let step = if !can {
+                match self.revoke_once_state(ck, cw, end).await {
+                    Some(true) => (can = true, true).1,
+                    Some(false) => {
+                        let r = self.execution_generation_retired(ck.0, ck.1, pod.0).await;
+                        if !r.unwrap_or(false) {
+                            return;
+                        }
+                        (can = true, true).1
+                    }
+                    None => false,
+                }
+            } else if !del {
+                let s = (TInst::now() + pod.2).min(end);
+                let f = delete_pod_if_uid_confirmed(k8s, (pod.0, pod.1), s, false);
+                (del = f.await.is_some(), del).1
+            } else {
+                let f = self.forget_created_pod_tracking(ck.0, ck.1, ck.2, pod.1, cw.1, lt);
+                if matches!(tokio::time::timeout(pod.2, f).await, Ok(Ok(_))) {
+                    return;
+                }
+                false
+            };
+            drop(_p);
+            if (can && del && !ret) || (!step && !wait_retry(sh, end, &mut bo).await) {
                 return;
             }
         }
     }
+}
+
+use tokio::sync::{Semaphore as Sem, SemaphorePermit as SemP};
+async fn acq<'a>(s: &'a Sem, sh: &CancelTok, end: TInst) -> Option<SemP<'a>> {
+    tokio::select! { () = sh.cancelled() => None, () = sleep_until(end) => None, p = s.acquire() => p.ok() }
 }
 
 async fn wait_retry(sh: &CancelTok, end: TInst, bo: &mut Duration) -> bool {

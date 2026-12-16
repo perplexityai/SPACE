@@ -224,7 +224,11 @@ impl KubernetesSubstrate {
             Arc::clone(&self.cancel_tracker),
             self.task_tracker.clone(),
         );
-        cancel_guard.set_cleanup_ctx(request.restore_lease_token, self.shutdown_token.clone());
+        cancel_guard.set_cleanup_ctx(
+            request.restore_lease_token,
+            self.shutdown_token.clone(),
+            self.budgets.bounded_failed_create_cleanup,
+        );
         // The execution and its activation attempt are claimed from here on.
         // Until the pod create is sent the guard releases that claim alone. The
         // caller deletes its fresh sandbox row on any error, which drops the
@@ -398,20 +402,27 @@ impl KubernetesSubstrate {
                 let pcb = self.budgets.post_cleanup_store_write;
                 let (g, tok) = (execution.generation, request.restore_lease_token);
                 let lt = bounded_store_lock_timeout(pcb);
-                let defuse = if crate::create_rejected_by_api_server(&err) {
-                    cancel_guard.clear_pod_create_in_flight();
+                let bnd = self.budgets.bounded_failed_create_cleanup;
+                let defuse = if !bnd || crate::create_rejected_by_api_server(&err) {
+                    if bnd {
+                        cancel_guard.clear_pod_create_in_flight();
+                    }
+                    let w = bnd.then_some((execution.updated_at, tok));
                     let ff = self.store.forget_pod_tracking_if_generation_and_attempt(
                         sandbox_uuid,
                         g,
                         activation_attempt_id,
-                        Some((execution.updated_at, tok)),
-                        lt,
+                        w,
+                        lt.filter(|_| bnd),
                     );
-                    matches!(timeout(pcb, ff).await, Ok(Ok(_)))
-                } else if self.budgets.bounded_failed_create_cleanup && lt.is_some() {
+                    !bnd || matches!(timeout(pcb, ff).await, Ok(Ok(_)))
+                } else if lt.is_some() {
                     let k = (sandbox_uuid, g, activation_attempt_id, tok);
                     let w = (None, exec_ts.0, exec_ts.1);
-                    self.store.try_revoke_once(k, w, TInst::now() + pcb).await
+                    self.store
+                        .revoke_once_state(k, w, TInst::now() + pcb)
+                        .await
+                        .is_some()
                 } else {
                     true
                 };
@@ -617,25 +628,19 @@ impl KubernetesSubstrate {
                 let pdl = t0 + self.budgets.preserve_decision;
                 let err_defers_cleanup =
                     is_nodemgr_unreachable(&err) || matches!(err, SubstrateError::Timeout { .. });
-                let (mut pod_authoritatively_missing, mut abs_done) = (false, !err_defers_cleanup);
-                let abs_check = || async {
-                    let f = self.read_sandbox_pod_uncached(&pod_name);
-                    matches!(tokio::time::timeout_at(pdl, f).await, Ok(Ok(None)))
-                };
+                let (mut miss, mut abs_done, mut af_on) = (false, !err_defers_cleanup, false);
+                let f = self.read_sandbox_pod_uncached(&pod_name);
+                let mut af = std::pin::pin!(tokio::time::timeout_at(pdl, f));
                 let preserved = if create_wait_should_preserve_node_work(&err) {
                     let half = t0 + self.budgets.preserve_decision / 2;
-                    let mut pf = std::pin::pin!(tokio::time::timeout_at(
-                        pdl,
-                        self.preservable_create_node(sandbox_uuid, &pod_name),
-                    ));
-                    let mut af = std::pin::pin!(async {
-                        tokio::time::sleep_until(half).await;
-                        abs_check().await
-                    });
+                    let mut slp = std::pin::pin!(tokio::time::sleep_until(half));
+                    let p = self.preservable_create_node(sandbox_uuid, &pod_name);
+                    let mut pf = std::pin::pin!(tokio::time::timeout_at(pdl, p));
                     loop {
                         tokio::select! {
                             r = &mut pf => break r.ok().flatten(),
-                            m = &mut af, if !abs_done => { pod_authoritatively_missing = m; abs_done = true; }
+                            () = &mut slp, if !abs_done && !af_on => af_on = true,
+                            r = &mut af, if !abs_done && af_on => { miss = matches!(r, Ok(Ok(None))); abs_done = true; }
                         }
                     }
                 } else {
@@ -661,10 +666,10 @@ impl KubernetesSubstrate {
                         command_ready: false,
                     });
                 }
-                if !abs_done && Instant::now() < pdl {
-                    pod_authoritatively_missing = abs_check().await;
+                if !abs_done && (af_on || Instant::now() < pdl) {
+                    miss = matches!(af.await, Ok(Ok(None)));
                 }
-                if pod_authoritatively_missing {
+                if miss {
                     cancel_guard.mark_cause(CancelCause::NodeMgrUnreachable);
                     return Err(err);
                 }
