@@ -28,6 +28,7 @@ impl tonic::server::UnaryService<GetExecutionCurrencyRequest> for CurrencyCluste
     fn call(&mut self, _: tonic::Request<GetExecutionCurrencyRequest>) -> Self::Future {
         std::future::ready(Ok(tonic::Response::new(GetExecutionCurrencyResponse {
             currency: self.currency.into(),
+            discard_unregistered_capture: false,
         })))
     }
 }

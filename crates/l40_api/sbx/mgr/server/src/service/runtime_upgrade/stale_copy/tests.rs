@@ -920,6 +920,7 @@ where
                         Ok(
                             pplx_space_node_api_client::proto::GetExecutionCurrencyResponse {
                                 currency: stub.currency.into(),
+                                discard_unregistered_capture: false,
                             },
                         )
                     },

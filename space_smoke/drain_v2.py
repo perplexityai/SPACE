@@ -1350,11 +1350,13 @@ class DrainV2Assertions:
     @contextmanager
     def paused_capture_retention(
         self,
+        *,
+        retire: bool = False,
     ) -> Generator[
         tuple[Callable[[str], AbstractContextManager[None]], Callable[[], AbstractContextManager[None]]],
         None, None,
     ]:
-        """One compensation owns the drain, synthetic successor and worker setting."""
+        """One compensation owns the drain, injected fault and worker setting."""
         node_id = self.node_id
         if self._cordon_release is None or not self._cordon_release.armed:
             raise RuntimeError("the capture drain requires the worker-cordon Lease")
@@ -1372,9 +1374,10 @@ class DrainV2Assertions:
                 cancel_pending = False
             self.expect_uncordoned_unsealed()
 
-        retention = self._control.paused_capture_retention(cancel_and_confirm)
+        retention = self._control.paused_capture_retention(cancel_and_confirm, retire=retire)
+        restoration = "restore reclamation" if retire else "remove its successor and restore retention"
         cleanup = self._scope.defer(
-            f"cancel the capture drain on {self.node_name}, remove its successor and restore workers",
+            f"cancel the capture drain on {self.node_name}, confirm unseal and {restoration}",
             retention.restore,
             critical=True,
             # Leave the usual cleanup allowance for the resident, fixture and Lease.
@@ -1411,6 +1414,27 @@ class DrainV2Assertions:
 
     def published_suspend(self, sandbox_id: str) -> PublishedSuspend:
         return self._control.published_suspend(self.node_name, self.bare_id(sandbox_id))
+
+    def expect_retired_runtime(self, sandbox_id: str, *, released: bool) -> None:
+        """The refused capture and its Firecracker microVM are both present, then both gone."""
+        bare = self.bare_id(sandbox_id)
+        end = time.monotonic() + 90
+        while True:
+            local = self.node_state(bare)
+            pid = self._control.firecracker_pid(self.node_name, bare)
+            cached = self._control.sandbox_cache_dir_present(self.node_name, bare)
+            entries = self._control.sandbox_canonical_snapshot_entries(self.node_name, bare)
+            if released:
+                if local is None and pid is None and not cached:
+                    break
+            elif local == "paused" and pid and "snapshot.json" in entries:
+                self._fixture.verify("capture.json" not in entries, "expected the legacy, unmarked capture")
+                break
+            self._fixture.verify(time.monotonic() < end, "retired execution did not converge",
+                                 local=local, pid=pid, cached=cached, entries=entries, report=self.report())
+            self._fixture.wait(2)
+        self._fixture.record(f"retired_runtime_released_{released}", {"pid": pid, "local": local, "cache": cached, "files": entries})
+        self._fixture.verify(not self._control.retired_capture_backups(bare), "retired capture registered")
 
     def pause_all(self, sandboxes: Iterable[DurableLifecycleSandbox]) -> None:
         """Pause each sandbox, a few at a time."""
@@ -3468,12 +3492,26 @@ class DrainV2Assertions:
         `lifecycle`; for a lifecycle without a VM, neither holds one."""
 
         bare = self.bare_id(sandbox_id)
-        states = {
-            node: self._control.node_sandbox_state(node, bare)
-            for node in (self.node_name, self.other_node_name)
-        }
-        holding = [state for state in states.values() if state in _VM_STATES]
         wanted = [lifecycle] if lifecycle in _VM_STATES else []
+        started = time.monotonic()
+        deadline = started + WAKE_SECONDS
+        paused_samples = 0
+        while True:
+            states = {
+                node: self._control.node_sandbox_state(node, bare)
+                for node in (self.node_name, self.other_node_name)
+            }
+            holding = [state for state in states.values() if state in _VM_STATES]
+            # State can still report a cached paused observation after wake.
+            # Never retry a missing or duplicate VM into a passing count.
+            if holding == ["paused"]:
+                paused_samples += 1
+            if lifecycle != "started" or holding != ["paused"] or time.monotonic() >= deadline:
+                break
+            self._fixture.wait(2)
+        self._fixture.record(
+            "single_vm_wait", {"paused_samples": paused_samples, "elapsed_seconds": time.monotonic() - started}
+        )
         self._fixture.verify(
             holding == wanted,
             "the sandbox does not hold exactly one VM in its lifecycle",

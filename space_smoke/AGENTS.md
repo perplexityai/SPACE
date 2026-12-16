@@ -60,6 +60,11 @@ fixtures) fall under the rule above and are not listed here.
 
 Postgres rows:
 
+- An isolated paused resident's first execution retired as replaced and
+  its sandbox returned to created, targeted at its original worker
+  (`paused_capture_retention`, through `PausedCaptureRetention.arm_refusal`).
+  Models activation rollback while the VM survived. No API leaves both
+  sides of that split intact. The scenario deletes its sandbox normally.
 - One inactive, materialized successor in `sandbox_k8s_executions` for a
   scenario-owned paused resident (`paused_capture_retention`, through
   `PausedCaptureRetention.arm_refusal`): no API

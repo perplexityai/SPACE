@@ -35,6 +35,7 @@ pub(crate) async fn execution_currency_on_cluster(
             .get_execution_currency(GetExecutionCurrencyRequest {
                 sandbox_id: sandbox_id.to_string(),
                 execution_generation: generation.get(),
+                capture: None,
             })
             .await
             .map(|reply| reply.into_inner().currency())

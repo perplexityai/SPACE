@@ -1,3 +1,4 @@
+mod retired_execution;
 mod state_writer_refusal;
 
 pub(crate) use super::test_fixtures::{
@@ -5881,11 +5882,23 @@ fn quarantine_recovery_stale_claim_cannot_mutate_replacement_episode() {
     );
 }
 
-#[test]
-fn quarantine_adoption_completes_with_the_authority_receipt_id() {
+#[rstest::rstest]
+#[case::retired(1)]
+#[case::successor(2)]
+fn quarantine_adoption_respects_the_floor_and_authority_receipt(#[case] generation: i64) {
     let conn = test_conn();
     let sandbox_id = SandboxId::new();
     let sandbox_id_string = sandbox_id.to_string();
+    // A previous generation was reclaimed here. Recovery of its successor
+    // arms a cleanup episode too, but with a recovery generation.
+    conn.execute(
+        "INSERT INTO sandbox_execution_delete_receipts
+            (sandbox_id, execution_generation, deleted_at, retired_through)
+         VALUES (?1, 1, 1, 1)",
+        [&sandbox_id_string],
+    )
+    .unwrap();
+    let generation = ExecutionGeneration::new(generation).unwrap();
     let runtime_label = SandboxRuntimeLabel::from_sandbox_id(sandbox_id);
     insert_test_sandbox(
         &conn,
@@ -5911,9 +5924,13 @@ fn quarantine_adoption_completes_with_the_authority_receipt_id() {
             SET current_local_artifact_id = ?1,
                 current_local_artifact_kind = 'full',
                 current_local_artifact_origin = 'suspend',
-                space_api_route_execution_generation = 7
+                space_api_route_execution_generation = ?3
           WHERE id = ?2",
-        params![local_artifact_id.to_string(), sandbox_id_string],
+        params![
+            local_artifact_id.to_string(),
+            sandbox_id_string,
+            generation.get()
+        ],
     )
     .unwrap();
     assert!(
@@ -5936,25 +5953,34 @@ fn quarantine_adoption_completes_with_the_authority_receipt_id() {
             .unwrap();
     let recovery_id = SandboxCleanupEpisodeId::new();
     let execution = ExecutionMetadata::initial_firecracker(Arch::Aarch64, vec![]);
-    assert_eq!(
-        adopt_quarantine_cleanup_episode(
-            &conn,
-            &claimed,
-            adoption_witness(&claimed),
-            ExecutionGeneration::new(7).unwrap(),
-            recovery_id,
-            &execution,
-            "/space/cache/sandboxes/test/snapshot",
-        )
-        .unwrap(),
-        QuarantineAdoptionOutcome::Adopted
+    let adoption = adopt_quarantine_cleanup_episode(
+        &conn,
+        &claimed,
+        adoption_witness(&claimed),
+        generation,
+        recovery_id,
+        &execution,
+        "/space/cache/sandboxes/test/snapshot",
     );
+    if generation.get() == 1 {
+        assert_eq!(
+            adoption.unwrap_err().to_string(),
+            "execution retired on this node"
+        );
+        assert!(
+            cleanup_episode(&conn, &sandbox_id_string)
+                .unwrap()
+                .is_none()
+        );
+        return;
+    }
+    assert_eq!(adoption.unwrap(), QuarantineAdoptionOutcome::Adopted);
     let episode = cleanup_episode(&conn, &sandbox_id_string).unwrap().unwrap();
     assert_eq!(
         episode.quarantine_recovery,
         Some(QuarantineRecoveryFence {
             local_artifact_id,
-            execution_generation: ExecutionGeneration::new(7).unwrap(),
+            execution_generation: generation,
         })
     );
     assert!(matches!(
@@ -6000,7 +6026,7 @@ fn quarantine_adoption_completes_with_the_authority_receipt_id() {
                     == Some(&PublishedQuarantineReasonCode::Known(
                         SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed
                     ))
-                && receipt.execution_generation() == ExecutionGeneration::new(7).unwrap()
+                && receipt.execution_generation() == generation
                 && receipt.activation_attempt_id().is_none()
     ));
     let rejected_artifact_id = LocalArtifactId::new();

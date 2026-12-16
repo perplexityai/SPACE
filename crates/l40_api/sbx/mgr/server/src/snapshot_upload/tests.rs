@@ -451,6 +451,25 @@ async fn volume_manager_reads_deferred_metadata_through_the_shared_cache_group()
     }
 }
 
+#[test]
+fn only_the_prepared_uploads_own_metadata_is_scratch() {
+    let artifact = DeferredArtifact::new();
+    let job = artifact
+        .prepare(Some(artifact.retained(1000, false)))
+        .unwrap();
+    let dir = job.metadata_staging_dir.as_ref().unwrap();
+    assert!(owns_staged_metadata(&job, dir).unwrap());
+    let other = artifact
+        .prepare(Some(artifact.retained(1000, false)))
+        .unwrap();
+    assert!(!owns_staged_metadata(&other, dir).unwrap());
+    std::fs::write(dir.join("memory"), b"not metadata").unwrap();
+    assert!(!owns_staged_metadata(&job, dir).unwrap());
+    std::fs::remove_file(dir.join("memory")).unwrap();
+    std::fs::write(dir.join(SNAPSHOT_METADATA_FILENAME), b"{}").unwrap();
+    assert!(!owns_staged_metadata(&job, dir).unwrap());
+}
+
 #[tokio::test]
 async fn deferred_metadata_persisted_inside_the_sandbox_directory_keeps_its_location() {
     let artifact = DeferredArtifact::new();

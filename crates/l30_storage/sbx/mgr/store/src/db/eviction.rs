@@ -6,6 +6,98 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
+/// Caller holds wake, publication, staging and cleanup ownership, has
+/// verified the node execution and cache contents, and has a permanent
+/// refusal for these exact bytes. No other artifact (even backed) or
+/// producer may share the local presence handed to DeleteRow.
+pub fn claim_retired_resident(
+    conn: &Connection,
+    observed: &SandboxRow,
+    capture: &LocalArtifactRow,
+    upload: Option<&jobs::Job>,
+) -> Result<Option<JobId>, cleanup_jobs::CleanupJobError> {
+    let id = &observed.id;
+    let Ok(route) = observed
+        .space_api_route_identity
+        .clone()
+        .try_into_complete()
+    else {
+        return Ok(None);
+    };
+    let (Some(node_execution), Some(pod)) = (observed.node_execution_id, route.pod_uid()) else {
+        return Ok(None);
+    };
+    let generation = route.execution_generation();
+    let pin = capture.local_artifact_id;
+    let tx = immediate_transaction(conn)?;
+    if route.sandbox_id().to_string() != *id
+        || observed.current_local_artifact_id != Some(pin)
+        || capture.sandbox_id != *id
+        || snapshot_upload_in_flight(&tx, id)?
+        || unretired_runtime_upgrade(&tx, id)?.is_some()
+        || cleanup_episode(&tx, id)?.is_some()
+        || restore_transfer_scope(&tx, id)?.is_some()
+        || auto_lifecycle_delete_receipts::pending_receipt_for_sandbox(&tx, route.sandbox_id())?
+            .is_some()
+        || latest_teardown_suspend_operation(&tx, id)?
+            .is_some_and(|op| op.execution_generation > generation)
+    {
+        return Ok(None);
+    }
+    let latest = read::local_artifact_upload(&tx, pin)?;
+    let identity = |job: &jobs::Job| (job.job_id, job.payload.clone(), job.status.clone());
+    if latest.as_ref().map(identity) != upload.map(identity) {
+        return Ok(None);
+    }
+    let changed = tx.execute(
+        "UPDATE sandboxes SET state = 'deleting', cleanup_state = 'required',
+                cleanup_completion = 'delete_row', cleanup_keep_filesystem = 0,
+                retiring_execution = ?3, state_changed_at = ?1, updated_at = ?1
+          WHERE id = ?2 AND unowned_state = 'paused' AND pool_template IS NULL
+            AND cleanup_completion IS NULL AND cleanup_keep_filesystem IS NULL
+            AND space_api_route_execution_generation = ?3
+            AND space_api_route_activation_attempt_id = ?4 AND space_api_route_pod_uid = ?5
+            AND space_api_route_node_id = ?6 AND space_api_route_generation = ?7
+            AND (last_observed_execution_generation IS NULL OR last_observed_execution_generation <= ?3)
+            AND node_execution_id = ?8 AND previous_node_execution_id IS NULL
+            AND updated_at = ?9 AND uuid8 = ?10 AND pid = ?11
+            AND current_local_artifact_id = ?12 AND current_local_artifact_kind = 'full'
+            AND current_local_artifact_origin = 'suspend' AND volume_encryption = 0
+            AND suspend_attempt_artifact_id IS NULL AND suspend_predecessor_artifact_id IS NULL
+            AND EXISTS (SELECT 1 FROM local_artifacts WHERE sandbox_id = ?2
+                        AND local_artifact_id = ?12 AND local_path = ?13 AND state = 'ready'
+                        AND artifact_kind = 'full' AND artifact_origin = 'suspend'
+                        AND backup_completed_at IS NULL)
+            AND NOT EXISTS (SELECT 1 FROM local_artifacts
+                             WHERE sandbox_id = ?2 AND local_artifact_id <> ?12)",
+        params![now()?, id, generation.get(), route.activation_attempt_id().to_string(),
+                pod.as_str(), route.current_node_id().to_string(), SqliteU64(route.route_generation().get()),
+                node_execution.to_string(), observed.updated_at, observed.uuid8.as_str(),
+                observed.pid, pin.to_string(), capture.local_path],
+    )?;
+    if changed != 1 {
+        return Ok(None);
+    }
+    teardown_jobs::fail_active(&tx, id, TeardownSuspendFailure::Deleting)?;
+    let job = cleanup_jobs::persist(
+        &tx,
+        cleanup_jobs::CleanupWork {
+            version: 1,
+            sandbox_id: route.sandbox_id(),
+            uuid8: observed.uuid8.clone(),
+            execution_generation: Some(generation),
+            cleanup_id: None,
+            completion: CleanupCompletion::DeleteRow,
+            keep_filesystem: false,
+            immediate_kill: true,
+            guest_flush: cleanup_jobs::GuestFlush::Forbidden,
+            published_artifact: None,
+        },
+    )?;
+    tx.commit()?;
+    Ok(Some(job))
+}
+
 /// Atomically claim a `suspended` sandbox for cold-sandbox eviction by
 /// flipping it to `deleting`. The CAS guards two invariants at once:
 ///

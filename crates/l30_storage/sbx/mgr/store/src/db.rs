@@ -684,7 +684,7 @@ fn write_execution_delete_receipt(
 ) -> Result<()> {
     let deleted_at = now_epoch_i64()?;
     conn.execute(
-        "DELETE FROM sandbox_execution_delete_receipts WHERE deleted_at < ?1",
+        "DELETE FROM sandbox_execution_delete_receipts WHERE deleted_at < ?1 AND retired_through IS NULL",
         params![deleted_at.saturating_sub(EXECUTION_DELETE_RECEIPT_RETENTION_SECS)],
     )?;
     conn.execute(

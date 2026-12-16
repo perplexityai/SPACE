@@ -1436,6 +1436,36 @@ pub(crate) fn cleanup_metadata_staging_dir(jobs: &SnapshotUploadJobs) {
     ));
 }
 
+/// Recognize only the separate remote document written by
+/// `prepare_suspend_snapshot`. The attempt name locates it, not proof of
+/// ownership: the uploader must name the path and match its entire contents.
+pub(crate) fn owns_staged_metadata(job: &SnapshotUploadJobs, dir: &Path) -> std::io::Result<bool> {
+    if job.deferred_metadata
+        || job.metadata_staging_dir.as_deref() != Some(dir)
+        || job.snapshot_id.parse::<uuid::Uuid>().is_err()
+        || dir.file_name()
+            != Some(std::ffi::OsStr::new(&format!(
+                ".artifact-metadata-{}",
+                job.snapshot_id
+            )))
+    {
+        return Ok(false);
+    }
+    let mut entries = dir.read_dir()?;
+    let Some(entry) = entries.next().transpose()? else {
+        return Ok(false);
+    };
+    if entries.next().is_some()
+        || entry.file_name() != SNAPSHOT_METADATA_FILENAME
+        || !entry.file_type()?.is_file()
+    {
+        return Ok(false);
+    }
+    let mut remote = job.meta.clone();
+    remote.rootfs_send_source_id = None;
+    Ok(std::fs::read(entry.path())? == serde_json::to_vec_pretty(&remote)?)
+}
+
 pub(crate) fn build_artifact_uri(key: &str, config: &SnapshotUploadConfig) -> String {
     let mut uri = format!("s3://{}/{}", config.bucket, key);
     uri.push_str(&format!("?region={}", config.region));

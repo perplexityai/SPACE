@@ -8,6 +8,8 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any, BinaryIO, Generic, Protocol, TypeVar
 
+from space_smoke.runtime import InvariantViolation
+
 
 @dataclass(frozen=True)
 class KindColdCreateConfig:
@@ -2344,6 +2346,14 @@ class NodeCliOutcome:
     stderr: str
 
 
+class AmbiguousFirecrackerProbe(RuntimeError):
+    """The probe established neither a unique VM nor confirmed absence."""
+
+
+class DuplicateFirecrackerPids(InvariantViolation):
+    """A successful probe found more than one VM for the same sandbox."""
+
+
 class DrainPreviewRefused(RuntimeError):
     """A drain preview the API answered with an error status: the status,
     and the body's `reason` (None when it has none)."""
@@ -2385,8 +2395,16 @@ class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
     drain env and the Kind worker's instance, stop and replacement."""
 
     def paused_capture_retention(
-        self, cancel_and_confirm: Callable[[], None]
+        self, cancel_and_confirm: Callable[[], None], *, retire: bool = False
     ) -> PausedCaptureRetention: ...
+
+    def firecracker_pid(self, node_name: str, sandbox_id: str) -> int | None: ...
+
+    def sandbox_cache_dir_present(self, node_name: str, sandbox_id: str) -> bool: ...
+
+    def sandbox_canonical_snapshot_entries(self, node_name: str, sandbox_id: str) -> tuple[str, ...]: ...
+
+    def retired_capture_backups(self, sandbox_id: str) -> list[str]: ...
 
     def published_suspend(self, node_name: str, sandbox_id: str) -> PublishedSuspend: ...
 

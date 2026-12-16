@@ -148,6 +148,7 @@
 
 mod actions;
 mod planner;
+mod retired;
 mod rpc;
 
 pub(super) use actions::{DrainActions, drain_node_window_from_env};

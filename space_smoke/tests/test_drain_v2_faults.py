@@ -21,8 +21,10 @@ from urllib.error import HTTPError
 
 from space_smoke import drain_v2
 from space_smoke.adapters import (
+    CAPTURE_RETENTION_KEY,
     NODE_TRAFFIC_NODE_API,
     NODE_TRAFFIC_OBJECT_STORE,
+    RECLAIM_RETIRED_KEY,
     KindConfig,
     KindHarness,
     _call_answer,
@@ -49,13 +51,16 @@ from space_smoke.drain_v2 import (
     validate_drain_v2_api_overrides,
     validate_drain_v2_overrides,
 )
+from space_smoke.firewall_rules_faults import FirewallRulesFaults
 from space_smoke.fixtures import CommandSandboxFixture
+from space_smoke.model import Verdict
 from space_smoke.runtime import (
     CommandResult,
     InconclusiveSmoke,
     InvariantViolation,
     ResourceScope,
     ScenarioContext,
+    execute_scenario,
 )
 from space_smoke.services import NATIVE_API_SURFACE, SmokeServices
 
@@ -714,6 +719,18 @@ class NoSecondExecution(unittest.TestCase):
         for pod_node in (None, NODE):
             self._drain(other_state=None, pod_node=pod_node).expect_no_second_execution(self.SANDBOX, watch_seconds=0)
 
+    def test_wake_waits_out_one_paused_observation_but_never_two_vms(self) -> None:
+        drain = self._drain(other_state=None, pod_node=None)
+        with mock.patch.object(drain._control, "node_sandbox_state", side_effect=["paused", None, "started", None]):
+            drain.expect_single_vm(self.SANDBOX, "started")
+        wait = drain._fixture.evidence["single_vm_wait"]
+        self.assertEqual(wait["paused_samples"], 1)
+        self.assertGreaterEqual(wait["elapsed_seconds"], 0)
+        with mock.patch.object(drain._control, "node_sandbox_state", side_effect=["paused", "started"]):
+            with self.assertRaises(InvariantViolation):
+                drain.expect_single_vm(self.SANDBOX, "started")
+        self.assertEqual(drain._fixture.evidence["single_vm_wait"]["paused_samples"], 0)
+
     def test_a_vm_or_a_pod_off_the_drained_worker_fails(self) -> None:
         for other_state, pod_node in (("started", None), (None, "space-local-worker2")):
             with self.subTest(other=other_state, pod=pod_node), self.assertRaises(InvariantViolation):
@@ -1038,18 +1055,50 @@ def _scoped(control: _MutatingControl) -> tuple[DrainV2Assertions, ResourceScope
 
 
 class Compensations(unittest.TestCase):
+    def test_firecracker_probe_distinguishes_duplicates_from_unavailable_evidence(self) -> None:
+        harness = _harness(_Executor())
+        faults = FirewallRulesFaults(mock.Mock(), mock.Mock(), harness, ResourceScope())
+        drain, _ = _assertions()
+        drain._control = harness
+        with mock.patch.object(harness, "_docker_exec") as probe, mock.patch.object(drain, "node_state", return_value="paused"):
+            probe.return_value = CommandResult(("pgrep",), 1, "", "")
+            self.assertIsNone(harness.firecracker_pid(NODE, NODE_ID))
+            probe.return_value = CommandResult(("pgrep",), 0, "123\n", "")
+            self.assertEqual(harness.firecracker_pid(NODE, NODE_ID), 123)
+            for status, output, verdict in (
+                (0, "123\n456\n", Verdict.FAIL),
+                (0, "123\ninvalid\n", Verdict.INFRA_ERROR),
+                (2, "123\n456\n", Verdict.INFRA_ERROR),
+            ):
+                with self.subTest(status=status, output=output):
+                    probe.return_value = CommandResult(("pgrep",), status, output, "")
+                    before = execute_scenario(title="before", body=lambda _: harness.firecracker_pid(NODE, NODE_ID))
+                    retired = execute_scenario(title="retired", body=lambda _: drain.expect_retired_runtime(NODE_ID, released=False))
+                    self.assertEqual(before.verdict, verdict)
+                    self.assertEqual(retired.verdict, verdict)
+                    with self.assertRaises(InconclusiveSmoke):
+                        faults._confirm_same_guests(NODE, {NODE_ID: 123})
+
     def test_capture_cleanup_waits_for_cancel_and_unseal_before_restoring_and_releasing(self) -> None:
+        self._check_capture_cleanup(retire=False)
+
+    def test_retirement_only_enables_reclamation_at_recovery_and_keeps_the_lease_until_unsealed(self) -> None:
+        self._check_capture_cleanup(retire=True)
+
+    def _check_capture_cleanup(self, *, retire: bool) -> None:
         harness = _harness(_Executor())
         drain, scope = _scoped(_MutatingControl())
         drain._control = harness
         events = []
-        flag = "false"
+        key = RECLAIM_RETIRED_KEY if retire else CAPTURE_RETENTION_KEY
+        flags = {} if retire else {key: "false"}
         pod = "smoke-inactive-" + "a" * 24
 
-        def set_flag(values, *_args, **_kwargs):
-            nonlocal flag
-            flag = next(iter(values.values()))
-            events.append(flag)
+        def set_flag(values, _service, name, *, on_dispatch, **_kwargs):
+            self.assertEqual(name, key)
+            on_dispatch()
+            flags[name] = next(iter(values.values()))
+            events.append(flags[name])
 
         def sql(statement, **_kwargs):
             self.assertIn(pod, statement)
@@ -1061,28 +1110,35 @@ class Compensations(unittest.TestCase):
             mock.patch.object(harness, "_assert_lease_owned"),
             mock.patch.object(harness, "_renew_lease"),
             mock.patch.object(harness, "_release_lease", side_effect=lambda _: events.append("release")),
-            mock.patch.object(harness, "_daemonset_env_literal", return_value=flag),
+            mock.patch.object(harness, "_daemonset_env_literal", side_effect=lambda _ds, _svc, name: flags.get(name)),
             mock.patch.object(harness, "_set_daemonset_env", side_effect=set_flag),
             mock.patch.object(harness, "sandbox_pool_nodes", return_value=[NODE]),
-            mock.patch.object(harness, "_node_service_env", side_effect=lambda *_: {"SPACE_DRAIN_RETAIN_PAUSED_CAPTURE": flag}),
+            mock.patch.object(harness, "_node_service_env", side_effect=lambda *_: flags),
+            mock.patch.object(harness, "_retire_paused_execution", side_effect=lambda _: events.append("retire")),
             mock.patch.object(harness, "_psql", side_effect=sql),
             mock.patch("space_smoke.adapters.secrets.token_hex", return_value="a" * 24),
             mock.patch.object(drain, "_start_drain"),
-            mock.patch.object(drain, "_undrain_if_draining", side_effect=[RuntimeError("lost cancel"), None]),
-            mock.patch.object(drain, "expect_uncordoned_unsealed", side_effect=[RuntimeError("still sealed"), None]),
+            mock.patch.object(drain, "_undrain_if_draining", side_effect=[None] * retire + [RuntimeError("lost cancel"), None]),
+            mock.patch.object(drain, "expect_uncordoned_unsealed", side_effect=[None] * retire + [RuntimeError("still sealed"), None]),
         ):
             drain._cordon_release = scope.defer("release", harness.acquire_worker_cordon_mutation())
             with self.assertRaisesRegex(RuntimeError, "lost cancel"):
-                with drain.paused_capture_retention() as (refuse, _recover), refuse(NODE_ID):
-                    pass
-            self.assertEqual(events, ["true", "INSERT"])
+                with drain.paused_capture_retention(retire=retire) as (refuse, recover):
+                    with refuse(NODE_ID):
+                        if retire:
+                            self.assertEqual(flags, {})
+                    if retire:
+                        with recover():
+                            self.assertEqual(flags, {RECLAIM_RETIRED_KEY: "true"})
+            pending = ["retire", "true"] if retire else ["true", "INSERT"]
+            self.assertEqual(events, pending)
             failures = scope.close()
             self.assertEqual([f.critical for f in failures], [True, True])
             self.assertIn("still sealed", failures[0].detail)
             self.assertIn("release withheld", failures[1].detail)
-            self.assertEqual(events, ["true", "INSERT"])
+            self.assertEqual(events, pending)
             self.assertEqual(scope.close(), ())
-            self.assertEqual(events, ["true", "INSERT", "DELETE", "false", "release"])
+            self.assertEqual(events, pending + ([None] if retire else ["DELETE", "false"]) + ["release"])
 
     def test_a_refused_terminate_arms_no_replacement_start(self) -> None:
         control = _MutatingControl(terminate_status=409)

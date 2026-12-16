@@ -260,9 +260,15 @@ service ClusterApi {
   // active execution, for a node about to start that execution's runtime
   // again: a kubelet retry of a pod whose first launch failed can arrive after
   // the control plane retired the execution, and its runtime must not run.
-  // The caller must be the registered node the execution's pod was placed
-  // on; for any other caller, and for an execution with no recorded node, the
-  // answer is `EXECUTION_CURRENCY_UNSPECIFIED`.
+  // Without capture, a caller other than the registered node the pod was
+  // placed on, or an execution with no recorded node, gets
+  // `EXECUTION_CURRENCY_UNSPECIFIED`.
+  //
+  // With capture, the server also authenticates the named worker and validates
+  // the capture fields; either check can fail the RPC. For a retired generation
+  // it checks the worker, pod and published route under the sandbox row lock.
+  // Only a permanently replaced execution with an unregistered, unlinked
+  // capture can qualify. Neither currency alone nor an error permits disposal.
   rpc GetExecutionCurrency(GetExecutionCurrencyRequest) returns (GetExecutionCurrencyResponse);
 
   // The calling worker's firewall assignment and pending verification round,
@@ -1529,10 +1535,23 @@ message GetExecutionCurrencyRequest {
   string sandbox_id = 1;
   // Positive.
   int64 execution_generation = 2;
+  // Optional, for the execution's own worker. Currency alone never
+  // authorizes releasing a capture.
+  RetiredCapture capture = 3;
+}
+
+message RetiredCapture {
+  string node_id = 1;
+  string pod_uid = 2;
+  // The published route activation, not a later operation's attempt.
+  string route_activation_id = 3;
+  string local_artifact_id = 4;
 }
 
 message GetExecutionCurrencyResponse {
   ExecutionCurrency currency = 1;
+  // Only for the requested capture. Absent on older servers; retain it.
+  bool discard_unregistered_capture = 2;
 }
 
 message GetSuspendSnapshotLocationRequest {
