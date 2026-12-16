@@ -1259,6 +1259,10 @@ async fn terminate_rechecks_cleanup_then_fences_on_the_clean_report() {
     let failed = tick(&sink, &authority, &state).await;
     assert!(failed.fenced.is_empty() && failed.returned.is_empty());
     assert_eq!(sink.requests().len(), 2);
+    assert!(
+        fence_called(&sink),
+        "the clean report inside the window must attempt the fence"
+    );
 
     // Past the recheck window, the same attempt whose last stored report is
     // clean makes a fresh call, and the fence follows on its clean report.
