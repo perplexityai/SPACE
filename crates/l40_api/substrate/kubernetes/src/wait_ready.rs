@@ -923,6 +923,7 @@ impl KubernetesSubstrate {
                         pod_ip,
                         observed_row_uid: cur_snap.0.clone(),
                         observed_row_updated_at: cur_snap.1,
+                        observed_row_recovering: cur_snap.is_recovering(),
                     }));
                 }
                 if assigned_pod_node_name(&pod).is_some() {
@@ -989,6 +990,7 @@ impl KubernetesSubstrate {
                                                 pod_ip,
                                                 observed_row_uid: cur_snap.0.clone(),
                                                 observed_row_updated_at: cur_snap.1,
+                                                observed_row_recovering: cur_snap.is_recovering(),
                                             }));
                                         }
                                         if assigned_pod_node_name(&pod).is_some() {

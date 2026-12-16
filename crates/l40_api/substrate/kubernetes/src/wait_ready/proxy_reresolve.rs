@@ -339,6 +339,7 @@ impl KubernetesSubstrate {
                         pod_ip: ip,
                         observed_row_uid: row.pod_uid.map(|u| u.to_string()),
                         observed_row_updated_at: row.updated_at,
+                        observed_row_recovering: row.state == ActiveExecutionState::Recovering,
                     });
                     Ok(state.clear_pending_reconfirm())
                 }
@@ -358,7 +359,12 @@ impl KubernetesSubstrate {
         let ip_changed = settled
             && pub_ip.is_some_and(|ip| state.candidate != Some((ip, PodIpSource::Published)));
         let mut unpersisted_updated_at = None;
-        if need_place || ip_changed {
+        if need_place
+            || ip_changed
+            || state
+                .candidate
+                .is_some_and(|(_, s)| s == PodIpSource::NodeReported)
+        {
             let mut place_fence = None;
             match timeout_at(deadline, self.store.active_execution_status(sandbox_id)).await {
                 Ok(Ok(Some(row)))
@@ -385,17 +391,20 @@ impl KubernetesSubstrate {
                             return Ok(true);
                         }
                         state.known_updated_at = Some(row.updated_at);
-                        if let Some(ip) = pub_ip {
+                        if settled && let Some(ip) = pub_ip {
                             state.candidate = Some((ip, PodIpSource::Published));
                             state.deferred_metadata = Some(super::DeferredPodMetadata {
                                 pod: std::sync::Arc::clone(pod),
                                 pod_ip: ip,
                                 observed_row_uid: row.pod_uid.map(|u| u.to_string()),
                                 observed_row_updated_at: row.updated_at,
+                                observed_row_recovering: row.state
+                                    == ActiveExecutionState::Recovering,
                             });
-                        } else if state
-                            .candidate
-                            .is_some_and(|(_, s)| s == PodIpSource::Published)
+                        } else if settled
+                            && state
+                                .candidate
+                                .is_some_and(|(_, s)| s == PodIpSource::Published)
                         {
                             state.candidate = None;
                             state.deferred_metadata = None;
@@ -589,6 +598,8 @@ impl KubernetesSubstrate {
                                 pod_ip: next.0,
                                 observed_row_uid: row.pod_uid.map(|u| u.to_string()),
                                 observed_row_updated_at: row.updated_at,
+                                observed_row_recovering: row.state
+                                    == ActiveExecutionState::Recovering,
                             });
                             return Ok(state.clear_pending_reconfirm());
                         }
@@ -908,10 +919,24 @@ impl KubernetesSubstrate {
                     }
                     match fb {
                         ReadinessFallback::Ip(resolved, rv) => {
-                            state.candidate = Some(resolved);
-                            state.deferred_metadata = deferred_metadata;
-                            state.live_published = (resolved.1 == PodIpSource::Published)
-                                .then_some((Some(resolved.0), rv));
+                            let unrecorded_rec = target.pod_uid.is_none()
+                                && deferred_metadata.as_ref().is_some_and(|d| {
+                                    d.observed_row_uid.is_none() && d.observed_row_recovering
+                                });
+                            let matches_staged = state.candidate == Some(resolved)
+                                && state.deferred_metadata.as_ref().is_some_and(|prev| {
+                                    prev.pod.uid()
+                                        == deferred_metadata.as_ref().and_then(|d| d.pod.uid())
+                                });
+                            if unrecorded_rec && !matches_staged {
+                                state.clear_candidate();
+                                state.live_published = None;
+                            } else {
+                                state.candidate = Some(resolved);
+                                state.deferred_metadata = deferred_metadata;
+                                state.live_published = (resolved.1 == PodIpSource::Published)
+                                    .then_some((Some(resolved.0), rv));
+                            }
                         }
                         ReadinessFallback::PendingAlive { .. }
                             if term_unconfirmed

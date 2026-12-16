@@ -890,9 +890,15 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     assert_eq!(row_uid_ip().await?, exp_row(new_uid, Some("10.0.8.8")));
     let (far, store) = (Instant::now() + Duration::from_secs(5), &sub.store);
     macro_rules! step_post {
-        () => {{
+        () => {
+            step_post!(None)
+        };
+        ($pre:expr) => {{
             sub.reresolve_post_ip_proxy_candidate(sbx, &target, far, Instant::now(), &mut post)
                 .await?;
+            if let Some(expected_pre) = $pre {
+                assert_eq!(row_uid_ip().await?, expected_pre);
+            }
             if let Some((cand_ip, cand_src)) = post.candidate {
                 assert!(
                     sub.record_confirmed(sbx, cand_ip, cand_src, &target, &mut post)
@@ -1035,7 +1041,7 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
         assert_eq!(step_post!(), (None, pend_gets, pre_row.clone()));
         assert_eq!(row_uid_ip().await?, pre_row);
         feed_pod(running_pod(u, ip_s, Some(rv)));
-        let s_u = step_post!();
+        let s_u = step_post!(Some(pre_row.clone()));
         assert_eq!(s_u, (pub_ip(ip_s), run_gets, exp_row(u, Some(ip_s))));
     }
     let cq = pplx_space_sql_locator::sql!(
