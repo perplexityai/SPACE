@@ -93,6 +93,7 @@ async fn control_rpcs_preserve_readiness_and_report_installed_tls_policy() {
                 .refresh_network_policy(root_request(RefreshNetworkPolicyRequest {
                     expected_policy_ref: policy_ref.to_string(),
                     reason: "start".to_owned(),
+                    unless_enforcing_egress_forward_rules: false,
                 }))
                 .await
                 .unwrap()
@@ -150,4 +151,62 @@ async fn control_rpcs_preserve_readiness_and_report_installed_tls_policy() {
             }
         }
     }
+}
+
+/// A close's refresh is ignored only by a gateway that enforces forward
+/// rules, which a later delivery serves instead. This build doesn't enforce
+/// them, so it still pulls, and its reply says it doesn't.
+#[tokio::test]
+async fn only_a_gateway_that_enforces_forward_rules_declines_a_close() {
+    use super::*;
+    use crate::state::PulledNetworkPolicy;
+    use pplx_space_net_common::{EffectiveNetworkPolicyRefScope, NetworkPolicyV1};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    assert!(declines_close(true, true));
+    assert!(!declines_close(true, false));
+    assert!(!declines_close(false, true));
+
+    let enforces = SUPPORTED_CAPABILITIES.contains(&EGRESS_FORWARD_RULES_CAPABILITY);
+    let policy_ref = EffectiveNetworkPolicyRef::local(
+        EffectiveNetworkPolicyRefScope::Sandbox,
+        "sandbox-1",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    )
+    .unwrap();
+    let pulls = Arc::new(AtomicUsize::new(0));
+    let loader: PolicyLoader = Arc::new({
+        let policy_ref = policy_ref.clone();
+        let pulls = pulls.clone();
+        move || {
+            pulls.fetch_add(1, Ordering::SeqCst);
+            let policy_ref = policy_ref.clone();
+            Box::pin(async move {
+                Ok(PulledNetworkPolicy {
+                    policy: NetworkPolicyV1::allow_all(),
+                    policy_ref,
+                    network_credentials: Default::default(),
+                })
+            })
+        }
+    });
+    let service = NetGatewayControlService::new(
+        Arc::default(),
+        GatewayNetworkState::pending_policy(),
+        loader,
+        GatewayDebugState::default(),
+        ServicePortIngressState::default(),
+        CancellationToken::new(),
+    );
+    let reply = service
+        .refresh_network_policy(root_request(RefreshNetworkPolicyRequest {
+            expected_policy_ref: policy_ref.to_string(),
+            reason: "reconcile".to_owned(),
+            unless_enforcing_egress_forward_rules: true,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pulls.load(Ordering::SeqCst), usize::from(!enforces));
+    assert_eq!(reply.supports_egress_forward_rules, enforces);
 }

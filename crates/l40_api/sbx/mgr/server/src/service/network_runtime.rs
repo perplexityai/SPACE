@@ -407,6 +407,7 @@ where
             .map(ToString::to_string)
             .unwrap_or_default(),
         reason: reason.to_string(),
+        unless_enforcing_egress_forward_rules: false,
     };
     emit_sandbox_event(
         sandbox_id,

@@ -667,6 +667,110 @@ async fn route_security_failure_does_not_prevent_policy_reconciliation() {
     );
 }
 
+/// Verification keys don't wait for the policy: a pass whose policy is
+/// retried, as when a gateway close couldn't be confirmed, still pushes them,
+/// and reports the policy's error.
+#[tokio::test]
+async fn a_policy_retry_does_not_hold_back_verification_keys() {
+    let operations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let route_operations = operations.clone();
+    let policy_operations = operations.clone();
+    let route_key_operations = operations.clone();
+
+    let error = reconcile_policy_and_route_security(
+        SandboxState::Started,
+        &SpaceApiRouteIdentity::default(),
+        async move {
+            route_operations
+                .lock()
+                .expect("operations mutex poisoned")
+                .push("route_identity");
+            Ok(NetGatewayRouteIdentityPushOutcome::Applied {
+                identity_profile_version: 1,
+            })
+        },
+        async move {
+            policy_operations
+                .lock()
+                .expect("operations mutex poisoned")
+                .push("policy");
+            Err(Status::unavailable("could not confirm the net-gateway closed").into())
+        },
+        move |identity_profile_version| async move {
+            assert_eq!(identity_profile_version, Some(1));
+            route_key_operations
+                .lock()
+                .expect("operations mutex poisoned")
+                .push("route_keys");
+            Ok(())
+        },
+    )
+    .await
+    .expect_err("the policy is retried");
+
+    match error {
+        NetworkPolicyReconcileError::Operation(status) => {
+            assert_eq!(status.code(), tonic::Code::Unavailable);
+        }
+        other => panic!("expected the policy's error, got {other}"),
+    }
+    assert_eq!(
+        *operations.lock().expect("operations mutex poisoned"),
+        ["route_identity", "policy", "route_keys"]
+    );
+}
+
+/// A key push that never answers can't hold an attempt open: a failed policy
+/// still returns its error, so the queue schedules the retry, and a stalled
+/// push on its own is retried as a route-security error.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_verification_key_push_does_not_hold_the_attempt() {
+    let applied = || async {
+        Ok(NetGatewayRouteIdentityPushOutcome::Applied {
+            identity_profile_version: 1,
+        })
+    };
+    let stalled = |_| std::future::pending::<Result<(), Status>>();
+    let bound = ROUTE_VERIFICATION_KEYS_PUSH_TIMEOUT + Duration::from_secs(1);
+
+    let error = tokio::time::timeout(
+        bound,
+        reconcile_policy_and_route_security(
+            SandboxState::Started,
+            &SpaceApiRouteIdentity::default(),
+            applied(),
+            async { Err(Status::unavailable("could not confirm the net-gateway closed").into()) },
+            stalled,
+        ),
+    )
+    .await
+    .expect("a stalled key push must not hold a failed policy attempt")
+    .expect_err("the policy is retried");
+    assert!(matches!(
+        error,
+        NetworkPolicyReconcileError::Operation(status) if status.code() == tonic::Code::Unavailable
+    ));
+
+    let error = tokio::time::timeout(
+        bound,
+        reconcile_policy_and_route_security(
+            SandboxState::Started,
+            &SpaceApiRouteIdentity::default(),
+            applied(),
+            async { Ok(ApplyDecisionKind::Apply) },
+            stalled,
+        ),
+    )
+    .await
+    .expect("a stalled key push must not hold an applied policy's attempt")
+    .expect_err("the key push is retried");
+    assert!(matches!(
+        error,
+        NetworkPolicyReconcileError::Operation(status)
+            if status.code() == tonic::Code::DeadlineExceeded
+    ));
+}
+
 #[tokio::test]
 async fn transient_route_identity_failure_keeps_reconciliation_pending() {
     let operations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1446,5 +1550,56 @@ async fn delete_admitted_during_auto_lifecycle_stop_keeps_its_row() {
             SandboxStatus::from(SandboxState::Deleting),
             Some(crate::db::CleanupCompletion::DeleteRow)
         )
+    );
+}
+
+/// A policy with forward rules is withheld from a gateway that can't take
+/// it, and the gateway is asked to drop the policy it holds: for good when
+/// it can't enforce them, and also while the check is unanswered, since the
+/// running gateway may have refused them while its replacement couldn't be
+/// checked or made. The close asks the gateway again before acting, so one
+/// that enforces them or doesn't answer is left alone. Only a confirmed
+/// Unsupported ends the pass; the rest is retried.
+#[tokio::test]
+async fn a_withheld_policy_asks_the_gateway_to_drop_what_it_holds() {
+    use super::super::grpc_net_gateway::GatewayClose;
+    use crate::gateway_capabilities::ForwardRulesGate;
+    let closes = std::sync::atomic::AtomicUsize::new(0);
+    let close = |answer| {
+        let closes = &closes;
+        move || {
+            closes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::future::ready(answer)
+        }
+    };
+    let retried = |result: Result<Option<ApplyDecisionKind>, NetworkPolicyReconcileError>| {
+        matches!(
+            result,
+            Err(NetworkPolicyReconcileError::Operation(status))
+                if status.code() == tonic::Code::Unavailable
+        )
+    };
+
+    assert!(matches!(
+        withhold_forward_rules(ForwardRulesGate::Deliver, close(GatewayClose::Closed)).await,
+        Ok(None)
+    ));
+    assert!(matches!(
+        withhold_forward_rules(ForwardRulesGate::Unsupported, close(GatewayClose::Closed)).await,
+        Ok(Some(ApplyDecisionKind::Unsupported))
+    ));
+    assert!(retried(
+        withhold_forward_rules(ForwardRulesGate::Unsupported, close(GatewayClose::Recheck)).await
+    ));
+    assert!(retried(
+        withhold_forward_rules(ForwardRulesGate::Unsupported, close(GatewayClose::Enforces)).await
+    ));
+    assert!(retried(
+        withhold_forward_rules(ForwardRulesGate::Unanswered, close(GatewayClose::Closed)).await
+    ));
+    assert_eq!(
+        closes.load(std::sync::atomic::Ordering::Relaxed),
+        4,
+        "every withheld policy asks for a close"
     );
 }
