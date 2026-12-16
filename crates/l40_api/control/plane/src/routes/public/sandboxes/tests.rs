@@ -426,7 +426,10 @@ fn native_create_defaults_to_suspending_after_six_hours_idle() {
         let request = with_native_create_defaults(request);
         let policy = request.auto_lifecycle.unwrap();
 
-        assert_eq!(policy.wake, Default::default());
+        assert!(
+            policy.wake_on_access(),
+            "the default idle suspend wakes on access"
+        );
         assert_eq!(
             policy.condition_sets,
             std::collections::BTreeMap::from([(
@@ -510,6 +513,8 @@ async fn native_create_idle_settings_validate_before_admission_with_typed_errors
             false,
         ),
         (Some("1.5s"), None, None, false),
+        (Some("4294967295s"), None, None, true),
+        (Some("4294967296s"), None, None, false),
         (Some("9223372036854775808s"), None, None, false),
     ] {
         let mut request = create_request_with_auto_lifecycle(policy);

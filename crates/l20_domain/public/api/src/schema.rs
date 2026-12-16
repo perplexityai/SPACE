@@ -62,26 +62,46 @@ fn incubating(mut schema: Schema) -> Schema {
     schema
 }
 
-pub(crate) fn optional_incubating_date_time(generator: &mut SchemaGenerator) -> Schema {
-    incubating(optional_date_time(generator))
-}
+/// The published idle timeout syntax: a subset of what the server accepts, so
+/// a client that validates against the schema never sends a value the server
+/// refuses. Seconds are whole, minutes take up to two decimals ending in 0 or
+/// 5, and hours and days up to two decimals; integer digits are capped per unit
+/// so every match fits the server's 4294967295-second bound. Widening this
+/// later is compatible; narrowing it is not.
+pub(crate) const IDLE_TIMEOUT_PATTERN: &str = "^(0*[1-9][0-9]{0,8}s|(0*[1-9][0-9]{0,6}(\\.[0-9][05]?)?|0+\\.([1-9][05]?|05))m|(0*[1-9][0-9]{0,5}(\\.[0-9]{1,2})?|0+\\.([1-9][0-9]?|0[1-9]))h|(0*[1-9][0-9]{0,3}(\\.[0-9]{1,2})?|0+\\.([1-9][0-9]?|0[1-9]))d)$";
+const IDLE_TIMEOUT_MAX_LENGTH: usize = 32;
+const IDLE_TIMEOUT_DESCRIPTION: &str = "Positive compact duration that resolves to whole seconds, such as 90s, 1.5m, 0.5h or 1d. Reported back in seconds.";
 
-pub(crate) fn optional_incubating_string(generator: &mut SchemaGenerator) -> Schema {
-    incubating(Option::<String>::json_schema(generator))
-}
-
-pub(crate) fn optional_incubating_idle_action(generator: &mut SchemaGenerator) -> Schema {
-    incubating(Option::<crate::SandboxIdleAction>::json_schema(generator))
-}
-
-pub(crate) fn optional_incubating_idle_action_input(generator: &mut SchemaGenerator) -> Schema {
+pub(crate) fn idle_timeout(generator: &mut SchemaGenerator) -> Schema {
     let _ = generator;
-    incubating(schemars::json_schema!({
+    schemars::json_schema!({
+        "type": "string",
+        "maxLength": IDLE_TIMEOUT_MAX_LENGTH,
+        "pattern": IDLE_TIMEOUT_PATTERN,
+        "examples": ["600s", "1.5m", "1h"],
+        "description": IDLE_TIMEOUT_DESCRIPTION
+    })
+}
+
+pub(crate) fn optional_idle_timeout(generator: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({
+        "anyOf": [idle_timeout(generator), { "type": "null" }]
+    })
+}
+
+pub(crate) fn optional_idle_action(generator: &mut SchemaGenerator) -> Schema {
+    Option::<crate::SandboxIdleAction>::json_schema(generator)
+}
+
+/// Input is closed: a server that cannot act on an idle action refuses it.
+pub(crate) fn optional_idle_action_input(generator: &mut SchemaGenerator) -> Schema {
+    let _ = generator;
+    schemars::json_schema!({
         "anyOf": [
             { "type": "string", "enum": crate::SandboxIdleAction::KNOWN_VALUES },
             { "type": "null" }
         ]
-    }))
+    })
 }
 
 // `anyOf` rather than a bare `$ref`: the status extension cannot sit beside a
@@ -211,8 +231,9 @@ pub(crate) fn optional_runtime_kind(generator: &mut SchemaGenerator) -> Schema {
 /// Publishing an open object instead keeps the field usable without promising a
 /// structure this crate cannot validate. RFC decision 7 also holds that the
 /// lifecycle rule engine - wake sources, condition sets, ordered stages - stays
-/// unpublished until it is replaced by a flat `idle_timeout`/`idle_action`
-/// shape, and freezing it here would make that replacement breaking.
+/// unpublished; the flat `idle_timeout`/`idle_action` fields cover the
+/// common case, and freezing the engine here would make later changes to it
+/// breaking.
 ///
 /// The server still validates both strictly, so a generated client cannot
 /// pre-validate these fields. That looseness is the point: it is the field's

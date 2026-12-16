@@ -63,6 +63,7 @@ EXPECTED_OPERATIONS = frozenset({
     ("POST", "/sandboxes/{sandbox_id}/processes/{process_id}:kill", "killProcess"),
     ("POST", "/sandboxes/{sandbox_id}/processes/{process_id}:signal", "signalProcess"),
     ("POST", "/sandboxes/{sandbox_id}:pause", "pauseSandbox"),
+    ("POST", "/sandboxes/{sandbox_id}:set_timeout", "setSandboxTimeout"),
     ("POST", "/sandboxes/{sandbox_id}:suspend", "suspendSandbox"),
     ("POST", "/sandboxes/{sandbox_id}:wake", "wakeSandbox"),
     ("GET", "/sessions/{session_id}/events", "streamSessionEvents"),
@@ -91,6 +92,11 @@ KNOWN_PUBLIC_ERROR_CODES = frozenset({
     "idempotency_conflict", "operation_failed", "service_unavailable", "internal",
 })
 MARKER = b"sdk-conformance"
+# Idle timeouts are sent in any whole-second unit and reported in seconds.
+CREATE_IDLE_TIMEOUT = "30m"
+CREATE_IDLE_TIMEOUT_REPORTED = "1800s"
+SET_IDLE_TIMEOUT = "1h"
+SET_IDLE_TIMEOUT_REPORTED = "3600s"
 
 
 def assert_known(field_name: str, value: object, known: Iterable[str]) -> None:
@@ -102,7 +108,7 @@ def assert_known(field_name: str, value: object, known: Iterable[str]) -> None:
 
 
 def check_operations(document: object) -> None:
-    """The served document declares exactly the 14 stable operations."""
+    """The served document declares exactly the 15 stable operations."""
 
     paths = document.get("paths") if isinstance(document, dict) else None
     if not isinstance(paths, dict):
@@ -217,7 +223,7 @@ class Generation:
             raise GeneratorUnavailable("the pinned OpenAPI Generator could not run")
         if self.returncode != 0:
             raise InvariantViolation(
-                "the pinned OpenAPI Generator did not produce a compilable SDK with the 14 "
+                "the pinned OpenAPI Generator did not produce a compilable SDK with the 15 "
                 "stable operations from the served document"
             )
 
@@ -480,7 +486,7 @@ class SessionRead:
 
 
 class SdkConformance:
-    """Drive all 14 stable operations through the generated SDK.
+    """Drive all 15 stable operations through the generated SDK.
 
     `run` leaves the sandbox it created deleted and verified absent;
     `cleanup` deletes it after a failure, and raises when it cannot.
@@ -572,6 +578,26 @@ class SdkConformance:
                 return
             time.sleep(1)
         raise TimeoutError(f"process {process_id} was not listed in {self.timeout:g}s")
+
+    def exercise_set_timeout(self) -> None:
+        assert self.sandbox_id is not None
+        response = self.api.set_sandbox_timeout(
+            self.key("set-timeout"),
+            self.sandbox_id,
+            self.sdk.SetSandboxTimeoutRequest(idle_timeout=SET_IDLE_TIMEOUT),
+            _request_timeout=self.request_timeout,
+        )
+        self.called.add("setSandboxTimeout")
+        sandbox = self.api.get_sandbox(self.sandbox_id, _request_timeout=self.request_timeout)
+        for source, reported in (
+            ("setSandboxTimeout", response.idle_timeout),
+            ("getSandbox", sandbox.idle_timeout),
+        ):
+            if reported != SET_IDLE_TIMEOUT_REPORTED:
+                raise InvariantViolation(
+                    f"{source} idle_timeout reported {reported!r}, "
+                    f"want {SET_IDLE_TIMEOUT_REPORTED!r}"
+                )
 
     def mutate_sandbox(self, operation_id: str, method: Callable[..., Any]) -> None:
         assert self.sandbox_id is not None
@@ -795,7 +821,9 @@ class SdkConformance:
         self.create_key = self.key("create")
         try:
             create = self.api.create_sandbox(
-                self.create_key, self.create_request(), _request_timeout=self.request_timeout
+                self.create_key,
+                self.create_request(idle_timeout=CREATE_IDLE_TIMEOUT),
+                _request_timeout=self.request_timeout,
             )
         except self.sdk.ApiException as error:
             status = getattr(error, "status", None) or 0
@@ -815,6 +843,12 @@ class SdkConformance:
         self.called.add("listSandboxes")
         if not any(candidate.id == sandbox.id for candidate in page.data):
             raise InvariantViolation(f"new sandbox {self.sandbox_id} was absent from listSandboxes")
+        if sandbox.idle_timeout != CREATE_IDLE_TIMEOUT_REPORTED:
+            raise InvariantViolation(
+                f"createSandbox idle_timeout reported {sandbox.idle_timeout!r}, "
+                f"want {CREATE_IDLE_TIMEOUT_REPORTED!r}"
+            )
+        self.exercise_set_timeout()
 
         if sandbox.state != "running":
             self.mutate_sandbox("wakeSandbox", self.api.wake_sandbox)
@@ -928,6 +962,45 @@ class SdkConformance:
             "invalid_request",
             retryable=False,
         )
+        unknown_sandbox = "sbx_00000000-0000-7000-8000-000000000000"
+        self.expect_error(
+            "idle timeout for an unknown sandbox",
+            lambda: self.api.set_sandbox_timeout(
+                self.key("set-timeout-unknown"),
+                unknown_sandbox,
+                self.sdk.SetSandboxTimeoutRequest(idle_timeout=SET_IDLE_TIMEOUT),
+                _request_timeout=self.request_timeout,
+            ),
+            404,
+            "not_found",
+            retryable=False,
+        )
+        self.expect_error(
+            "idle timeout for a malformed sandbox id",
+            lambda: self.api.set_sandbox_timeout(
+                self.key("set-timeout-malformed"),
+                "not-a-sandbox-id",
+                self.sdk.SetSandboxTimeoutRequest(idle_timeout=SET_IDLE_TIMEOUT),
+                _request_timeout=self.request_timeout,
+            ),
+            400,
+            "invalid_request",
+            retryable=False,
+        )
+        # The generated model enforces the documented pattern, so construct the
+        # body without validation to prove the server rejects it too.
+        self.expect_error(
+            "idle timeout the server cannot represent",
+            lambda: self.api.set_sandbox_timeout(
+                self.key("set-timeout-invalid"),
+                self.sandbox_id,
+                self.sdk.SetSandboxTimeoutRequest.model_construct(idle_timeout="1.234s"),
+                _request_timeout=self.request_timeout,
+            ),
+            400,
+            "invalid_request",
+            retryable=False,
+        )
         unauthenticated = self.sdk.DefaultApi(
             self.sdk.ApiClient(
                 self.sdk.Configuration(
@@ -1036,7 +1109,7 @@ def main() -> int:
     # directory and the sandbox are cleaned up when the wrapper is stopped.
     with _sigterm_raises():
         _run_alone(token, os.environ.get("SPACE_API_URL", "http://127.0.0.1:8080"))
-    print("Generated-SDK conformance passed for all 14 release operations")
+    print("Generated-SDK conformance passed for all 15 release operations")
     return 0
 
 

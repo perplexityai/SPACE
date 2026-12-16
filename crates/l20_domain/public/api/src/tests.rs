@@ -259,14 +259,12 @@ fn sandbox_idle_timeout_wire_parsing_matches_whole_second_stage_limits() {
         (serde_json::json!("0.5h"), Some(Some(1800))),
         (serde_json::json!("1d"), Some(Some(86400))),
         (serde_json::json!(" 600s "), Some(Some(600))),
-        (
-            serde_json::json!("9223372036854775807s"),
-            Some(Some(i64::MAX as u64)),
-        ),
-        (
-            serde_json::json!("153722867280912930m"),
-            Some(Some(9_223_372_036_854_775_800)),
-        ),
+        (serde_json::json!("30d"), Some(Some(2_592_000))),
+        (serde_json::json!("4294967295s"), Some(Some(u32::MAX))),
+        (serde_json::json!("71582788m"), Some(Some(4_294_967_280))),
+        (serde_json::json!("4294967296s"), None),
+        (serde_json::json!("71582789m"), None),
+        (serde_json::json!("9223372036854775807s"), None),
         (serde_json::json!("0s"), None),
         (serde_json::json!("0.0m"), None),
         (serde_json::json!("1.5s"), None),
@@ -800,19 +798,111 @@ fn set_timeout_uses_whole_second_duration_parsing_and_uint32_limit() {
         ("nope", None),
     ] {
         let request = serde_json::from_value::<SetSandboxTimeoutRequest>(
-            serde_json::json!({"timeout": timeout}),
+            serde_json::json!({"idle_timeout": timeout}),
         );
         assert_eq!(
-            request.ok().and_then(|request| request.timeout_secs().ok()),
+            request
+                .ok()
+                .and_then(|request| request.idle_timeout_secs().ok()),
             expected,
             "{timeout}"
         );
     }
+    let legacy =
+        serde_json::from_value::<SetSandboxTimeoutRequest>(serde_json::json!({"timeout": "1m"}))
+            .expect("the pre-rename field stays accepted for live callers");
+    assert_eq!(legacy.idle_timeout_secs().ok(), Some(60));
     for value in [
         serde_json::json!({}),
-        serde_json::json!({"timeout": null}),
-        serde_json::json!({"timeout": 60}),
+        serde_json::json!({"timeout": "1m", "idle_timeout": "1m"}),
+        serde_json::json!({"idle_timeout": null}),
+        serde_json::json!({"idle_timeout": 60}),
     ] {
         serde_json::from_value::<SetSandboxTimeoutRequest>(value).unwrap_err();
     }
+}
+
+/// The published idle timeout pattern must never accept a value the server
+/// refuses, and must accept the documented forms.
+#[cfg(feature = "schema")]
+#[test]
+fn idle_timeout_schema_pattern_is_a_subset_of_server_parsing() {
+    let pattern = regex::Regex::new(schema::IDLE_TIMEOUT_PATTERN).unwrap();
+    for value in [
+        "600s",
+        "90s",
+        "1.5m",
+        "0.05m",
+        "30m",
+        "0.5h",
+        "1.25h",
+        "24h",
+        "1d",
+        "0.01d",
+        "999999999s",
+    ] {
+        assert!(pattern.is_match(value), "{value}");
+    }
+    for value in [
+        "0s",
+        "0.0m",
+        "1.5s",
+        "1.01m",
+        "0.001h",
+        "1.s",
+        ".5h",
+        "500ms",
+        "",
+        "1000000000s",
+        "10000d",
+    ] {
+        assert!(!pattern.is_match(value), "{value}");
+    }
+    let integers = [
+        "0",
+        "00",
+        "1",
+        "01",
+        "7",
+        "59",
+        "999",
+        "9999",
+        "99999",
+        "999999",
+        "9999999",
+        "99999999",
+        "999999999",
+        "4294967295",
+        "4294967296",
+    ];
+    let mut fractions = vec![String::new()];
+    for digits in 1..=3u32 {
+        for value in 0..10u32.pow(digits) {
+            fractions.push(format!(".{value:0width$}", width = digits as usize));
+        }
+    }
+    let mut matched = 0;
+    for unit in ["s", "m", "h", "d"] {
+        for integer in integers {
+            for fraction in &fractions {
+                let value = format!("{integer}{fraction}{unit}");
+                if !pattern.is_match(&value) {
+                    continue;
+                }
+                matched += 1;
+                let create = serde_json::from_value::<CreateSandboxRequest>(
+                    serde_json::json!({ "template": "seed", "idle_timeout": value }),
+                );
+                assert!(create.is_ok(), "create refused schema-valid {value}");
+                let set = serde_json::from_value::<SetSandboxTimeoutRequest>(
+                    serde_json::json!({ "idle_timeout": value }),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("set_timeout refused schema-valid {value}: {error}")
+                });
+                set.idle_timeout_secs().unwrap();
+            }
+        }
+    }
+    assert!(matched > 1000, "{matched}");
 }

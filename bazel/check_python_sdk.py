@@ -26,6 +26,7 @@ RELEASE_OPERATIONS = {
     "list_processes",
     "list_sandboxes",
     "pause_sandbox",
+    "set_sandbox_timeout",
     "signal_process",
     "stream_session_events",
     "suspend_sandbox",

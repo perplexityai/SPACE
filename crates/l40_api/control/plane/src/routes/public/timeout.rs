@@ -37,7 +37,7 @@ pub(super) async fn set_timeout(
     let sandbox_id = super::sandboxes::parse_public_sandbox_id(sandbox_id)?;
     let key = crate::routes::mirror::idempotency_key(headers)?;
     let timeout_secs = request
-        .timeout_secs()
+        .idle_timeout_secs()
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
     let fingerprint = RequestFingerprint::parse(hex::encode(Sha256::digest(
         format!("{sandbox_id}:{timeout_secs}").as_bytes(),

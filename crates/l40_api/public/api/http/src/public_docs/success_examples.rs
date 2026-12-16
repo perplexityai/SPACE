@@ -5,7 +5,7 @@ use pplx_space_public_api::{
     OperationState, OperationTargetType, ProcessMutationResponse, ProcessSessionId, PublicCommand,
     PublicOperationRecord, PublicOperationResult, PublicPage, PublicProcess, PublicSandbox,
     PublicSandboxId, PublicSandboxOperationResult, SandboxLifecycleState, SandboxOperationResponse,
-    SandboxResources, SessionState, process_id_for_session,
+    SandboxResources, SessionState, SetSandboxTimeoutResponse, process_id_for_session,
     routes::{NATIVE_V1_OPERATIONS, STREAM_SESSION_EVENTS},
 };
 use serde_json::{Value, json};
@@ -123,6 +123,14 @@ pub(super) fn insert_success_examples(spec: &mut Value) {
         (
             "ProcessMutationResponse",
             json!(ProcessMutationResponse { ok: true }),
+        ),
+        (
+            "SetSandboxTimeoutResponse",
+            json!(SetSandboxTimeoutResponse {
+                sandbox_id,
+                idle_timeout: "3600s".to_owned(),
+                expires_at: Some(created_at + time::Duration::hours(1)),
+            }),
         ),
     ];
     for route in NATIVE_V1_OPERATIONS

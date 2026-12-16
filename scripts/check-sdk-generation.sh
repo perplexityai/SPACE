@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Generate a Python SDK from a stable OpenAPI document with the pinned OpenAPI
-# Generator and check it compiles with all 14 release operations.
+# Generator and check it compiles with all 15 release operations.
 #
 # Exits 1 when the generator rejects the document or the SDK fails the check,
 # and 69 when the generator could not run (no image, a Docker error, a
@@ -140,6 +140,7 @@ expected = {
     "list_processes",
     "list_sandboxes",
     "pause_sandbox",
+    "set_sandbox_timeout",
     "signal_process",
     "stream_session_events",
     "suspend_sandbox",
@@ -165,4 +166,4 @@ if [[ -n "${SPACE_GENERATED_SDK_DIR:-}" ]]; then
   cp -R "$work_dir/generated/." "$SPACE_GENERATED_SDK_DIR"
 fi
 
-echo "The stable OpenAPI document generated a compilable Python SDK with all 14 release operations"
+echo "The stable OpenAPI document generated a compilable Python SDK with all 15 release operations"

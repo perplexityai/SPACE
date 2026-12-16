@@ -698,12 +698,12 @@ fn prepare_native_create_request(
     // still hash the omitted policy as null.
     let fingerprint = request_fingerprint(&request)?;
     if let Some(timeout_secs) = idle_timeout_secs {
-        let auto_pause = request.idle_action != Some(SandboxIdleAction::Delete);
-        request.auto_lifecycle = Some(crate::e2b::access_idle_policy(
-            timeout_secs,
-            auto_pause,
-            auto_pause,
-        ));
+        let timeout_secs = u64::from(timeout_secs);
+        request.auto_lifecycle = Some(if request.idle_action == Some(SandboxIdleAction::Delete) {
+            crate::e2b::access_idle_policy(timeout_secs, false, false)
+        } else {
+            native_idle_policy(timeout_secs)
+        });
         request.idle_timeout = None;
         request.idle_action = None;
     }
@@ -711,10 +711,16 @@ fn prepare_native_create_request(
 }
 
 fn with_native_create_defaults(mut request: CreateSandboxRequest) -> CreateSandboxRequest {
-    request.auto_lifecycle.get_or_insert_with(|| {
-        crate::e2b::access_idle_policy(DEFAULT_NATIVE_IDLE_TIMEOUT_SECS, true, false)
-    });
     request
+        .auto_lifecycle
+        .get_or_insert_with(|| native_idle_policy(DEFAULT_NATIVE_IDLE_TIMEOUT_SECS));
+    request
+}
+
+/// A Native idle timeout suspends the sandbox and wakes it on access unless the
+/// request explicitly asks for idle delete.
+fn native_idle_policy(timeout_secs: u64) -> pplx_space_auto_lifecycle::AutoLifecyclePolicy {
+    crate::e2b::access_idle_policy(timeout_secs, true, true)
 }
 
 pub async fn list_sandboxes(

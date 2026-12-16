@@ -156,7 +156,7 @@ annotateBounds(spec, exact);
 // Navigation and samples are presentation-only. The downloadable OpenAPI
 // above remains the canonical exporter bytes, including its original tags.
 const groups = {
-  Sandboxes: ['listSandboxes', 'createSandbox', 'getSandbox', 'deleteSandbox', 'pauseSandbox', 'suspendSandbox', 'wakeSandbox'],
+  Sandboxes: ['listSandboxes', 'createSandbox', 'getSandbox', 'deleteSandbox', 'pauseSandbox', 'suspendSandbox', 'wakeSandbox', 'setSandboxTimeout'],
   'Commands and processes': ['createCommand', 'listProcesses', 'getProcess', 'killProcess', 'signalProcess'],
   'Operation polling': ['getOperation'],
   'Event streams': ['streamSessionEvents'],

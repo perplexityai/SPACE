@@ -19,6 +19,8 @@ export const modelGroups = [
       ['ConditionStatus', 'Condition status', 'The reported truth value of a sandbox condition.'],
       ['SandboxFailureCode', 'Sandbox failure code', 'A machine-readable classification of an observed sandbox failure.'],
       ['SandboxIdleAction', 'Idle action', 'What happens when a sandbox stays idle past its idle timeout; tolerate unknown future values.'],
+      ['SetSandboxTimeoutRequest', 'Idle timeout request', 'A new idle timeout for a sandbox. The idle action is kept and the idle clock restarts from now.'],
+      ['SetSandboxTimeoutResponse', 'Idle timeout result', 'The applied idle timeout and the estimated time the sandbox next takes its idle action.'],
     ],
   },
   {
