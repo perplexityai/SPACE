@@ -1,5 +1,18 @@
 """Load-time Starlark validation for SQLx migration catalogs under db/."""
 
+def _is_utc_timestamp(version):
+    """Whether `version` is a `YYYYMMDDHHMMSS` timestamp in the years 2000 to 2199."""
+    if len(version) != 14 or not version.isdigit():
+        return False
+    year, month, day = int(version[0:4]), int(version[4:6]), int(version[6:8])
+    hour, minute, second = int(version[8:10]), int(version[10:12]), int(version[12:14])
+    return (
+        2000 <= year and year <= 2199 and
+        1 <= month and month <= 12 and
+        1 <= day and day <= 31 and
+        hour <= 23 and minute <= 59 and second <= 59
+    )
+
 def assert_migration_filenames(files):
     """Fail at Bazel loading time if db/<store>/*.sql files violate naming or pairing rules.
 
@@ -7,6 +20,9 @@ def assert_migration_filenames(files):
     1. Every SQL file matches `<digits>_<description>.{up,down}.sql`.
     2. Every `.up.sql` has a matching `.down.sql` and vice versa.
     3. No two `.up.sql` migrations in the same catalog share a numeric version.
+    4. Every Postgres migration version is a UTC `YYYYMMDDHHMMSS` timestamp.
+       The catalog holds no sequential version any more, so this is the rule
+       `scripts/check-migration-versions.sh` applies to each newly added file.
 
     Args:
       files: List of repo-relative migration paths (e.g. `glob(["db/*/*.sql"])`).
@@ -37,6 +53,9 @@ def assert_migration_filenames(files):
         version_str, sep, desc = stem.partition("_")
         if not sep or not version_str or not version_str.isdigit() or not desc:
             fail("migration file must match <digits>_<description>.{up,down}.sql: " + path)
+
+        if catalog == "db/postgres" and not _is_utc_timestamp(version_str):
+            fail("Postgres migration version must be a UTC YYYYMMDDHHMMSS timestamp: " + path)
 
         if kind == "up":
             ups_by_catalog.setdefault(catalog, {})[stem] = path
