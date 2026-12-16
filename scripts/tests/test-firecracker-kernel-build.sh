@@ -194,8 +194,14 @@ for expected_arg in \
   }
 done
 
-if env ARCH=riscv64 PATH="${fake_bin}:${PATH}" "${kernel_dir}/build.sh" >/dev/null 2>&1; then
+: >"$docker_args"
+if env ARCH=riscv64 DOCKER_ARGS="$docker_args" OUTPUT_DIR="${tmp_dir}/output-bad-arch" \
+    PATH="${fake_bin}:${PATH}" "${kernel_dir}/build.sh" >/dev/null 2>&1; then
   echo "build.sh accepted an unsupported architecture" >&2
+  exit 1
+fi
+if [[ -s "$docker_args" ]]; then
+  echo "build.sh invoked docker for an unsupported architecture" >&2
   exit 1
 fi
 
