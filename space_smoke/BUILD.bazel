@@ -122,6 +122,7 @@ py_library(
         "scenarios/local_encrypted_disk_forks.py",
         "scenarios/local_encrypted_resuspend_preserves_cow.py",
         "scenarios/local_environment_placement_gate_on_places_bound_pods.py",
+        "scenarios/local_environment_restore_pair.py",
         "scenarios/local_firewall_rules_controller_and_wakeup_faults_are_safe.py",
         "scenarios/local_firewall_rules_node_manager_crashes_are_safe.py",
         "scenarios/local_firewall_rules_refused_install_stops_rollout.py",

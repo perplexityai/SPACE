@@ -78,6 +78,7 @@ class _Control:
         self.placement = _placement("worker-a", "1")
         self.fail_cordon = False
         self.portable_after_polls = 0
+        self.boot_type = "snapshot"
 
     def acquire_worker_cordon_mutation(self):
         self.calls.append("lease:acquire")
@@ -118,11 +119,12 @@ class _Control:
         return []
 
     def restore_activations(self, sandbox_id: str, *, node_names=None, since_time=None):
+        assert sandbox_id == self.placement.sandbox_id
         placement = self.placement
         provenance = "remote_only" if self.storage_uri else "fresh"
         return [
             RestoreActivation(
-                SANDBOX_ID, placement.node_name, "snapshot", provenance, bool(self.storage_uri),
+                SANDBOX_ID, placement.node_name, self.boot_type, provenance, bool(self.storage_uri),
                 placement.execution_generation,
             )
         ]
@@ -135,6 +137,33 @@ def _assertions(control: _Control):
 
 
 class CordonChoreography(unittest.TestCase):
+    def test_cold_restore_accepts_retained_disk_only_on_source(self) -> None:
+        class LocalControl(_Control):
+            def restore_activations(self, sandbox_id: str, *, node_names=None, since_time=None):
+                return [RestoreActivation(sandbox_id, "worker-a", "cold_boot_restore", "local_only", False, "2")]
+
+        _, assertions, _ = _assertions(LocalControl())
+        assertions.expect_cold_restore_source(
+            source=_placement("worker-a", "1"), landed=_placement("worker-a", "2"), remote=False,
+        )
+
+    def test_cold_restore_requires_actual_disk_provenance_for_the_landed_sandbox(self) -> None:
+        control = _Control()
+        fixture, assertions, _ = _assertions(control)
+        fixture.sandbox = SimpleNamespace(sandbox_id="other")
+        source = control.placement
+        with assertions.cordoned(source.node_name):
+            landed = control.placement
+            with self.assertRaises(InvariantViolation):
+                assertions.expect_cold_restore_source(source=source, landed=landed, remote=True)
+            control.boot_type = "cold_boot_restore"
+            assertions.expect_cold_restore_source(source=source, landed=landed, remote=True)
+            control.storage_uri = ""
+            with self.assertRaises(InvariantViolation):
+                assertions.expect_cold_restore_source(source=source, landed=landed, remote=True)
+        with self.assertRaises(InvariantViolation):
+            assertions.expect_cold_restore_source(source=source, landed=landed, remote=False)
+
     def test_compensation_is_armed_before_the_cordon_is_dispatched(self) -> None:
         control = _Control()
         control.fail_cordon = True

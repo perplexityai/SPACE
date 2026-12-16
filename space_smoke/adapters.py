@@ -154,6 +154,8 @@ from space_smoke.environment_placement_gate import (
     GATE_ENV as ENVIRONMENT_PLACEMENT_GATE_ENV,
     POLICY_CACHE_SETTLE_SECONDS,
     POLICY_PATH as RUNTIME_ENVIRONMENTS_POLICY_PATH,
+    RESTORE_PAIR_ENV,
+    RESTORE_PAIR_KEYS,
     RUNTIME_UPGRADE_AT_ACTIVATION_ENV,
     RUNTIME_UPGRADE_AT_ACTIVATION_KEY,
     activation_upgrade_left_behind,
@@ -632,9 +634,11 @@ def _recorded_environment_placement_gate(recorded: str) -> dict[str, str | None]
     except json.JSONDecodeError as error:
         raise SmokeConfigurationError("the recorded environment placement gate is not JSON") from error
     gate_keys = {f"{target}:{ENVIRONMENT_PLACEMENT_GATE_ENV}" for target in ("api", "admin-api", "controller")}
-    allowed = gate_keys | {RUNTIME_UPGRADE_AT_ACTIVATION_KEY}
+    allowed = gate_keys | {RUNTIME_UPGRADE_AT_ACTIVATION_KEY} | RESTORE_PAIR_KEYS
 
     def _entry_ok(key: str, value: object) -> bool:
+        if key in RESTORE_PAIR_KEYS:
+            return value is None
         if key == RUNTIME_UPGRADE_AT_ACTIVATION_KEY:
             return value is None or (isinstance(value, str) and not activation_upgrade_left_behind(value))
         return value is None or (isinstance(value, str) and value.strip().lower() == "off")
@@ -5067,7 +5071,7 @@ class KindHarness:
         return name
 
     def environment_placement_env(self, *, include_activation_upgrade: bool = False) -> dict[str, str | None]:
-        keys = (ENVIRONMENT_PLACEMENT_GATE_ENV,)
+        keys = (ENVIRONMENT_PLACEMENT_GATE_ENV, RESTORE_PAIR_ENV)
         api_name = self._public_api_deployment()
         deployments: dict[str, str | None] = {
             "api": api_name,
@@ -5078,12 +5082,11 @@ class KindHarness:
         for target, name in deployments.items():
             if name is None:
                 continue
-            for key, value in self._deployment_env_literals(name, keys).items():
+            read_keys = keys
+            if include_activation_upgrade and target in ("api", "controller"):
+                read_keys = (*keys, RUNTIME_UPGRADE_AT_ACTIVATION_ENV)
+            for key, value in self._deployment_env_literals(name, read_keys).items():
                 env[f"{target}:{key}"] = value
-        if include_activation_upgrade:
-            env[RUNTIME_UPGRADE_AT_ACTIVATION_KEY] = self._deployment_env_literals(
-                api_name, (RUNTIME_UPGRADE_AT_ACTIVATION_ENV,)
-            )[RUNTIME_UPGRADE_AT_ACTIVATION_ENV]
         return env
 
     def set_environment_placement_gate(
@@ -5094,6 +5097,10 @@ class KindHarness:
         record: Mapping[str, str | None] | None = None,
     ) -> None:
         for key, value in values.items():
+            if key in RESTORE_PAIR_KEYS:
+                if value is not None and not re.fullmatch(r"sha256:[0-9a-f]{64},sha256:[0-9a-f]{64}", value):
+                    raise ValueError("invalid runtime restore pair")
+                continue
             if key == RUNTIME_UPGRADE_AT_ACTIVATION_KEY:
                 if value is not None and not isinstance(value, str):
                     raise ValueError(f"refusing activation runtime-upgrade value {value!r}")
@@ -5143,7 +5150,7 @@ class KindHarness:
         }
         self._apply_renderer_env(
             values,
-            allowed=gate_keys | {RUNTIME_UPGRADE_AT_ACTIVATION_KEY},
+            allowed=gate_keys | {RUNTIME_UPGRADE_AT_ACTIVATION_KEY} | RESTORE_PAIR_KEYS,
             controller_first=not api_first,
             what="environment placement gate",
             ownership=ownership,

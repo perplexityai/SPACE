@@ -44,9 +44,12 @@ GATE_OFF = "off"
 RUNTIME_UPGRADE_AT_ACTIVATION_ENV = "SPACE_RUNTIME_UPGRADE_AT_ACTIVATION_ENABLED"
 RUNTIME_UPGRADE_AT_ACTIVATION_KEY = f"api:{RUNTIME_UPGRADE_AT_ACTIVATION_ENV}"
 RUNTIME_UPGRADE_AT_ACTIVATION_ON = "true"
+RESTORE_PAIR_ENV = "SPACE_RUNTIME_UPGRADE_RESTORE_PAIR"
+RESTORE_PAIR_KEYS = frozenset(f"{role}:{RESTORE_PAIR_ENV}" for role in ("api", "controller"))
 # The pod annotations the gate and activation-time runtime upgrade render
 # (`crates/l40_api/sandbox/pod/src/runtime_upgrade.rs`).
 CHECKPOINT_ANNOTATION = "space.pplx.net/checkpoint"
+COLD_RESTORE_TARGET = "space.pplx.net/restore-target-environment"
 RUNTIME_UPGRADE_CHECKPOINT = "runtime-upgrade"
 ENVIRONMENT_ANNOTATION = "space.pplx.net/environment"
 ENVIRONMENT_REQUIRED_ANNOTATION = "space.pplx.net/environment-required"
@@ -164,23 +167,35 @@ class EnvironmentPlacementGate:
         self._restore: Compensation | None = None
         self._release_lease: Compensation | None = None
 
-    def turn_on(self, *, runtime_upgrade_at_activation: bool = False) -> None:
+    def turn_on(
+        self, *, runtime_upgrade_at_activation: bool = False, restore_pair: tuple[str, str] | None = None
+    ) -> None:
         """Turn the gate `on` on every Deployment that reads it (and optionally `SPACE_RUNTIME_UPGRADE_AT_ACTIVATION_ENABLED=true` on the API); the restore is armed first."""
 
+        if runtime_upgrade_at_activation and restore_pair is not None:
+            raise ValueError("choose one runtime upgrade mode")
         if self._restore is not None:
             raise RuntimeError("the environment placement gate is already on")
         release = self._control.acquire_public_api_mutation(duration_seconds=LEASE_DURATION_SECONDS)
         self._release_lease = self._scope.defer(
             "release the public API mutation lease", release, critical=True
         )
-        env = self._control.environment_placement_env(
-            include_activation_upgrade=runtime_upgrade_at_activation
-        )
+        check_activation = runtime_upgrade_at_activation or restore_pair is not None
+        env = self._control.environment_placement_env(include_activation_upgrade=check_activation)
         self._fixture.record("environment_placement_env_before", dict(env))
         standing = {key: value for key, value in env.items() if key.endswith(f":{GATE_ENV}")}
         if not standing:
             raise SmokeConfigurationError("the bench runs no Deployment that reads the environment placement gate")
         left = {key: value for key, value in standing.items() if gate_left_behind(value)}
+        if restore_pair is not None:
+            if not RESTORE_PAIR_KEYS <= env.keys():
+                raise SmokeConfigurationError("restore pairing needs both API and controller")
+            for role in ("api", "controller"):
+                key = f"{role}:{RUNTIME_UPGRADE_AT_ACTIVATION_ENV}"
+                if key not in env or activation_upgrade_left_behind(env[key]):
+                    raise SmokeConfigurationError(f"restore pairing requires broad activation off on {role}")
+            standing.update({key: None for key in RESTORE_PAIR_KEYS})
+        left.update({key: env[key] for key in RESTORE_PAIR_KEYS if env.get(key) is not None})
         if runtime_upgrade_at_activation:
             activation_standing = env.get(RUNTIME_UPGRADE_AT_ACTIVATION_KEY)
             if activation_upgrade_left_behind(activation_standing):
@@ -191,7 +206,7 @@ class EnvironmentPlacementGate:
             raise SmokeConfigurationError(
                 f"{left} already sets the environment placement gate or activation runtime upgrade; "
                 f"no Kind chart sets them, so an earlier run left them behind; unset {GATE_ENV} / "
-                f"{RUNTIME_UPGRADE_AT_ACTIVATION_ENV} and rerun"
+                f"{RUNTIME_UPGRADE_AT_ACTIVATION_ENV} / {RESTORE_PAIR_ENV} and rerun"
             )
 
         def restore() -> None:
@@ -226,11 +241,18 @@ class EnvironmentPlacementGate:
             )
             for key in standing
         }
+        if restore_pair is not None:
+            desired.update({key: ",".join(restore_pair) for key in RESTORE_PAIR_KEYS})
         self._control.set_environment_placement_gate(desired, api_first=False, record=standing)
         self._control.wait_public_api_ready(timeout=ROLLOUT_TIMEOUT_SECONDS)
-        after = self._control.environment_placement_env(
-            include_activation_upgrade=runtime_upgrade_at_activation
-        )
+        after = self._control.environment_placement_env(include_activation_upgrade=check_activation)
+        if restore_pair is not None:
+            for role in ("api", "controller"):
+                key = f"{role}:{RUNTIME_UPGRADE_AT_ACTIVATION_ENV}"
+                self._fixture.verify(
+                    key in after and not activation_upgrade_left_behind(after[key]),
+                    f"broad activation must stay off on {role}",
+                )
         self._fixture.record("environment_placement_env_on", dict(after))
         self._fixture.verify(
             all(after.get(key) == expected for key, expected in desired.items()),
@@ -307,6 +329,28 @@ class EnvironmentPlacementGate:
         no default is set.
         """
 
+        return self._upgrade_default(source_ref, target_ref, "blocked")
+
+    def require_restore_pair_policy(self, source_ref: str, target_ref: str) -> None:
+        """Accept a fresh bench or an existing allowed pair with the source as default."""
+        policy = self._policy()
+        default = policy["default_environment_ref"]
+        entries = policy["environments"]
+        if default is None and not entries:
+            return
+        allowed = {
+            entry["environment_ref"] for entry in entries
+            if entry["state"] == "allowed" and not entry["memory_retired"]
+        }
+        if default != source_ref or not {source_ref, target_ref} <= allowed:
+            raise InconclusiveSmoke("restore pair requires a fresh policy or both environments allowed with E0 default")
+
+    def upgrade_default_and_deprecate_source(self, *, source_ref: str, target_ref: str) -> Compensation:
+        """Allow the source to keep executing while testing restore-only upgrades."""
+        self.require_restore_pair_policy(source_ref, target_ref)
+        return self._upgrade_default(source_ref, target_ref, "deprecated")
+
+    def _upgrade_default(self, source_ref: str, target_ref: str, state: str) -> Compensation:
         standing_policy = self._policy()
         standing_default = standing_policy.get("default_environment_ref")
         if standing_default is not None and str(standing_default) != source_ref:
@@ -333,14 +377,16 @@ class EnvironmentPlacementGate:
             critical=True,
         )
         self._control.record_activation_upgrade_policy_source(source_ref)
+        if state == "deprecated" and standing_default is None:
+            self._put_state(source_ref, state="allowed", reason="space_smoke: keep E0 executable at first default")
         self._put_default(
             target_ref,
             reason="space_smoke: move default to target environment for activation upgrade",
         )
         self._put_state(
             source_ref,
-            state="blocked",
-            reason="space_smoke: block source environment to trigger activation upgrade",
+            state=state,
+            reason=f"space_smoke: set source environment to {state} for activation upgrade",
         )
         time.sleep(POLICY_CACHE_SETTLE_SECONDS)
         return compensation
@@ -374,6 +420,17 @@ class EnvironmentPlacementGate:
             "the activation pod must carry the runtime-upgrade checkpoint and target the new default environment",
             expected_target=reference,
             runtime_upgrade_annotations=observed,
+        )
+
+    def expect_ordinary_restore(self, sandbox_id: str, reference: str) -> None:
+        """Require placement on the target without a separate upgrade operation."""
+        render = self.expect_pod_requires(sandbox_id, reference)
+        self._fixture.verify(
+            render.annotations.get(CHECKPOINT_ANNOTATION) == "suspend-cold-boot"
+            and render.annotations.get(COLD_RESTORE_TARGET) == reference
+            and not any(key.startswith("space.pplx.net/runtime-upgrade-") for key in render.annotations),
+            "expected cold restore on the requested target without runtime-upgrade annotations",
+            sandbox_id=sandbox_id,
         )
 
     def expect_pod_requires(self, sandbox_id: str, reference: str) -> SandboxPodRender:

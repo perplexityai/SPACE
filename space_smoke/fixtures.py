@@ -5913,6 +5913,50 @@ class CrossNodeRestoreAssertions:
         assert placement is not None
         return placement
 
+    def expect_cold_restore_source(
+        self, *, source: SandboxPodPlacement, landed: SandboxPodPlacement, remote: bool
+    ) -> None:
+        """Check disk provenance for an explicitly selected sandbox, not the fixture's seed.
+
+        The caller proves a cold boot with the guest boot ID and RAM marker.
+        A storage URI on the pod alone doesn't prove a download happened.
+        """
+        self._fixture.verify(
+            source.sandbox_id == landed.sandbox_id
+            and (source.node_name != landed.node_name) == remote
+            and source.execution_generation.isdigit()
+            and landed.execution_generation.isdigit()
+            and int(landed.execution_generation) > int(source.execution_generation),
+            "cold restore didn't land on the expected worker and a newer generation",
+        )
+        deadline = time.monotonic() + 60
+        while True:
+            events = [
+                event
+                for event in self._control.restore_activations(
+                    landed.sandbox_id, node_names=None, since_time=self._since_time
+                )
+                if event.execution_generation == landed.execution_generation
+                and event.sandbox_id == landed.sandbox_id
+            ]
+            if events or time.monotonic() >= deadline:
+                break
+            self._fixture.wait(2)
+        expected = REMOTE_RESTORE_PROVENANCE if remote else {"local_only"}
+        self._fixture.verify(
+            bool(events) and all(
+                event.boot_type == "cold_boot_restore"
+                and event.node_name == landed.node_name
+                and event.restore_provenance in expected
+                and event.restore_storage_uri_present == remote
+                for event in events
+            ),
+            "the restored disk didn't come from the requested source",
+            sandbox_id=landed.sandbox_id,
+            expected_remote=remote,
+            observed=[event.restore_provenance for event in events],
+        )
+
     def wait_until_restore_portable(self, *, timeout: float = 300) -> None:
         """Block until a user restore would select the durable remote snapshot.
 
