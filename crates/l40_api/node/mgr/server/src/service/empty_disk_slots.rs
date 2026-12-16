@@ -30,6 +30,10 @@ pub(super) fn requested(runtime: RuntimeKind, count: u32) -> Result<EmptyDiskSlo
 /// earlier slots' files behind; the next launch removes the whole jail before
 /// it stages again.
 pub(super) fn stage(jail_root: &Path, slots: EmptyDiskSlots) -> Result<(), Status> {
+    stage_with_size(jail_root, slots, EmptyDiskSlot::BYTES)
+}
+
+fn stage_with_size(jail_root: &Path, slots: EmptyDiskSlots, bytes: u64) -> Result<(), Status> {
     if slots.is_zero() {
         return Ok(());
     }
@@ -45,7 +49,7 @@ pub(super) fn stage(jail_root: &Path, slots: EmptyDiskSlots) -> Result<(), Statu
         };
         trusted_paths::create_empty_file(&jail, slot.file_name().as_ref())
             .map_err(|error| stage_error(error.code(), &error.message()))?
-            .set_len(EmptyDiskSlot::BYTES)
+            .set_len(bytes)
             .map_err(|error| stage_error(tonic::Code::Internal, &error))?;
     }
     Ok(())

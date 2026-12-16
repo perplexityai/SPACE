@@ -1110,3 +1110,32 @@ async fn wrong_launch_acknowledgement_refuses_and_stops_the_execution() {
         );
     }
 }
+
+#[tokio::test]
+async fn stage_empty_disk_slots_stages_only_nonzero_counts() {
+    let limiter = crate::lifecycle_limiter::LifecycleLimiter::from_env();
+    let permit = limiter
+        .acquire(crate::lifecycle_limiter::LifecycleMethod::LaunchSandbox)
+        .await
+        .unwrap();
+
+    let missing = tempfile::tempdir().unwrap().path().join("absent");
+    super::stage_empty_disk_slots(
+        &permit,
+        missing.to_str().unwrap(),
+        pplx_space_node_runtime_core::boot::EmptyDiskSlots::default(),
+    )
+    .await
+    .unwrap();
+
+    let jail = tempfile::tempdir().unwrap();
+    let slots = pplx_space_node_runtime_core::boot::EmptyDiskSlots::try_from(2u8).unwrap();
+    super::stage_empty_disk_slots(&permit, jail.path().to_str().unwrap(), slots)
+        .await
+        .unwrap();
+    for slot in slots.slots() {
+        assert!(jail.path().join(slot.file_name()).exists());
+    }
+    let staged_count = std::fs::read_dir(jail.path()).unwrap().count();
+    assert_eq!(staged_count, 2);
+}

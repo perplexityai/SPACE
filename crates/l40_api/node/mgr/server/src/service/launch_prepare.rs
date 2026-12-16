@@ -576,14 +576,7 @@ impl NodeManagerService {
             .map_err(|e| Status::internal(format!("cannot copy config into jail: {e}")))?;
         }
 
-        if !empty_disk_slots.is_zero() {
-            let root = PathBuf::from(&jail_root);
-            spawn_lifecycle_blocking(&_lifecycle_permit, move || {
-                super::empty_disk_slots::stage(&root, empty_disk_slots)
-            })
-            .await
-            .map_err(|e| Status::internal(format!("stage empty disks task failed: {e}")))??;
-        }
+        stage_empty_disk_slots(&_lifecycle_permit, &jail_root, empty_disk_slots).await?;
 
         if standalone {
             let root = PathBuf::from(&jail_root);
@@ -1318,6 +1311,22 @@ fn warn_legacy_execution(sandbox_id: &str) {
             "unbound historical execution uses legacy runtime source admission (warning sampled once per minute)"
         );
     }
+}
+
+async fn stage_empty_disk_slots(
+    permit: &crate::lifecycle_limiter::LifecyclePermit,
+    jail_root: &str,
+    empty_disk_slots: pplx_space_node_runtime_core::boot::EmptyDiskSlots,
+) -> Result<(), Status> {
+    if empty_disk_slots.is_zero() {
+        return Ok(());
+    }
+    let root = PathBuf::from(jail_root);
+    spawn_lifecycle_blocking(permit, move || {
+        super::empty_disk_slots::stage(&root, empty_disk_slots)
+    })
+    .await
+    .map_err(|e| Status::internal(format!("stage empty disks task failed: {e}")))?
 }
 
 #[cfg(test)]

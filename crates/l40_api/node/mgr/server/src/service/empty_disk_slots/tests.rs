@@ -139,3 +139,14 @@ fn staging_fails_when_the_jail_refuses_new_files() {
     );
     assert!(names(jail.path()).is_empty());
 }
+
+#[test]
+fn staging_reports_internal_error_when_slot_sizing_fails() {
+    let jail = tempfile::tempdir().unwrap();
+    let error = stage_with_size(jail.path(), slots(1), u64::MAX).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert!(
+        error.message().starts_with("stage empty disk slot_0:"),
+        "{error}"
+    );
+}
