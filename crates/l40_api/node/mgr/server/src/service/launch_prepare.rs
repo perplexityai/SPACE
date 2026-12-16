@@ -557,15 +557,12 @@ impl NodeManagerService {
         let instance_dir = format!("{CACHE_DIR}/{sandbox_id}/instance");
         let jail_dir = jail_root.clone();
         spawn_lifecycle_blocking(&_lifecycle_permit, move || {
-            let source = match (&rootfs_device, &launch_disk) {
-                (Some(device), _) => super::trusted_paths::open_rootfs_device(Path::new(device))?,
-                (None, Some(disk)) => super::launch_source::open_clone_rootfs(disk)?,
-                (None, None) => open_instance_rootfs(Path::new(&instance_dir))?,
+            let source = || match (&rootfs_device, &launch_disk) {
+                (Some(device), _) => super::trusted_paths::open_rootfs_device(Path::new(device)),
+                (None, Some(disk)) => super::launch_source::open_clone_rootfs(disk),
+                (None, None) => open_instance_rootfs(Path::new(&instance_dir)),
             };
-            let jail = super::trusted_paths::open_directory(Path::new(&jail_dir))?;
-            let target =
-                super::trusted_paths::open_bind_target(&jail, std::ffi::OsStr::new("rootfs.ext4"))?;
-            super::trusted_paths::bind_pinned_files(&source, &target)
+            super::launch_source::bind_rootfs(source, Path::new(&jail_dir))
         })
         .await
         .map_err(|e| Status::internal(format!("bind rootfs task failed: {e}")))??;

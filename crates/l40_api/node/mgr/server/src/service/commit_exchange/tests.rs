@@ -304,6 +304,65 @@ fn clones_that_cant_boot_safely_are_refused_and_leave_instance_alone() {
     fx.remove_subvolumes();
 }
 
+/// Descriptors this process holds on anything below `root` (the fixture
+/// itself keeps `root` open).
+fn open_under(root: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .filter(|target| target.starts_with(root) && target != root)
+        .collect()
+}
+
+fn mounted_at(path: &Path) -> bool {
+    let path = path.to_str().unwrap();
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .unwrap()
+        .lines()
+        .any(|line| line.split(' ').nth(4) == Some(path))
+}
+
+#[test]
+#[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
+fn a_refused_clone_leaves_the_jail_without_a_target_mount_or_descriptor() {
+    let Some(fx) = Fixture::new() else { return };
+    let jail = fx.root.join("jail");
+    std::fs::create_dir(&jail).unwrap();
+    let target = jail.join("rootfs.ext4");
+    let bind = || {
+        launch_source::bind_rootfs(
+            || launch_source::open_clone_rootfs_in(&fx.sandbox, &fx.disk),
+            &jail,
+        )
+    };
+
+    // Missing, then planted: refused before the jail is opened.
+    for (plant, refusal) in [
+        (false, tonic::Code::NotFound),
+        (true, tonic::Code::FailedPrecondition),
+    ] {
+        if plant {
+            btrfs::create(&fx.snapshots(), fx.disk.snapshot_name().as_ref()).unwrap();
+            std::fs::write(fx.clone_path().join(ROOTFS), b"planted").unwrap();
+        }
+        assert_eq!(code(bind()), refusal);
+        assert_eq!(std::fs::read_dir(&jail).unwrap().count(), 0);
+        assert!(!mounted_at(&target));
+        assert_eq!(open_under(&fx.root), Vec::<PathBuf>::new());
+    }
+    artifact_fs::remove_at(&fx.snapshots(), fx.disk.snapshot_name().as_ref()).unwrap();
+
+    // Control: a pending clone binds, and the same checks see it.
+    fx.make_clone(false);
+    bind().unwrap();
+    assert!(mounted_at(&target));
+    assert!(crate::service::cleanup_helpers::unmount_if_present(&target).unwrap());
+    assert!(!mounted_at(&target));
+    std::fs::remove_file(&target).unwrap();
+    assert_eq!(open_under(&fx.root), Vec::<PathBuf>::new());
+    fx.remove_subvolumes();
+}
+
 #[tokio::test]
 async fn a_commit_is_refused_as_busy_while_other_artifact_work_holds_the_sandbox() {
     let service = crate::service::tests::service_tests::service_for_unit_tests().await;

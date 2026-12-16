@@ -240,8 +240,24 @@ pub(super) fn launch_disk(
 /// so the file bound into the jail is the one validated here.
 pub(super) fn open_clone_rootfs(disk: &AttemptDisk) -> Result<File, Status> {
     let sandbox = trusted_paths::open_directory(disk.sandbox_dir().as_ref())?;
-    let clone = open_pending_clone(&sandbox, disk)?;
+    open_clone_rootfs_in(&sandbox, disk)
+}
+
+pub(super) fn open_clone_rootfs_in(sandbox: &File, disk: &AttemptDisk) -> Result<File, Status> {
+    let clone = open_pending_clone(sandbox, disk)?;
     trusted_paths::open_regular_file(&clone, ROOTFS.as_ref())
+}
+
+/// Launch's rootfs bind. The source opens before the jail is touched, so a
+/// refused source leaves no bind target, mount or open descriptor behind.
+pub(super) fn bind_rootfs(
+    source: impl FnOnce() -> Result<File, Status>,
+    jail_dir: &std::path::Path,
+) -> Result<(), Status> {
+    let source = source()?;
+    let jail = trusted_paths::open_directory(jail_dir)?;
+    let target = trusted_paths::open_bind_target(&jail, std::ffi::OsStr::new("rootfs.ext4"))?;
+    trusted_paths::bind_pinned_files(&source, &target)
 }
 
 /// Resolve and validate a request's launch source off the async runtime.
