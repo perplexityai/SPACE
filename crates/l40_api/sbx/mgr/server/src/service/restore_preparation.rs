@@ -341,17 +341,20 @@ fn hash_file_identity(hash: &mut Sha256, path: &Path) -> Option<()> {
 }
 
 impl SandboxManagerService {
-    /// Call under the artifact lock before reading a suspended checkpoint
-    /// on behalf of a local start, backup or drain publication.
-    pub(super) fn require_published_checkpoint(&self, id: &str) -> Result<(), Status> {
-        if db::read::sandbox_view(&*self.db_conn()?, id)
+    pub(super) fn checkpoint_replacement_pending(&self, id: &str) -> Result<bool, Status> {
+        Ok(db::read::sandbox_view(&*self.db_conn()?, id)
             .restore_scope()
             .scope()
             .map_err(|e| Status::internal(format!("read pending restore: {e}")))?
-            .is_some()
-        {
+            .is_some())
+    }
+
+    /// Call under the artifact lock before reading a suspended checkpoint
+    /// on behalf of a local start, backup or drain publication.
+    pub(super) fn require_published_checkpoint(&self, id: &str) -> Result<(), Status> {
+        if self.checkpoint_replacement_pending(id)? {
             return Err(Status::unavailable(
-                "checkpoint replacement is unfinished; retry remote restore",
+                "checkpoint replacement awaits publication or consumption; retry remote restore",
             ));
         }
         Ok(())

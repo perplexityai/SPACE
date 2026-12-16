@@ -1497,7 +1497,7 @@ impl SandboxManagerService {
                     &sandbox.id,
                     stage_remote_suspend_restore_if_needed(
                         &sandbox.id,
-                        self.cache_root(),
+                        self,
                         ctx.restore_placement,
                         ctx.suspend_restore_storage_uri.as_deref(),
                         &mut restored_snapshot,

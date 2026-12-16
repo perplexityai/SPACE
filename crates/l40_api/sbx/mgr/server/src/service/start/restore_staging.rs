@@ -7,7 +7,7 @@ use tonic::Status;
 
 use crate::service::SandboxManagerService;
 use crate::service::cleanup_support::read_node_execution_fence;
-use crate::service::create_support::RestoredSnapshotProvenance;
+use crate::service::create_support::{self, RestoredSnapshotProvenance};
 use crate::service::recovery_cross_node::{
     RestoreSourceSelection, SuspendRestoreDecision, SuspendRestorePlacement, decide_suspend_restore,
 };
@@ -243,7 +243,7 @@ pub(in crate::service) async fn finish_in_place_restore(
 
 pub(super) async fn stage_remote_suspend_restore_if_needed<F, Fut>(
     sandbox_id: &str,
-    cache_dir: &std::path::Path,
+    service: &SandboxManagerService,
     restore_placement: SuspendRestorePlacement,
     selected_uri: Option<&str>,
     restored_snapshot: &mut RestoredSnapshotProvenance,
@@ -255,8 +255,26 @@ where
             Output = Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError>,
         >,
 {
-    let local_snapshot_missing = !local_suspend_snapshot_materialized(cache_dir, sandbox_id);
-    if !local_snapshot_missing
+    let cache_dir = service.cache_root();
+    // Runtime files can finish before a failed receive. The scope rules out
+    // local use, but does not authorize overwriting a possibly live instance,
+    // even when the request already selected a remote URI.
+    let pending = matches!(
+        restore_placement,
+        SuspendRestorePlacement::SourceNode | SuspendRestorePlacement::Legacy
+    ) && service.checkpoint_replacement_pending(sandbox_id)?;
+    if pending
+        && ((service.sandbox_runtime_live)(sandbox_id)
+            || create_support::sandbox_rootfs_exists_in(cache_dir, sandbox_id)
+                .map_err(|e| Status::unavailable(format!("inspect suspended rootfs: {e}")))?)
+    {
+        return Err(Status::unavailable(
+            "checkpoint replacement pending; refusing to overwrite a potentially live instance",
+        ));
+    }
+    let local_snapshot_unusable =
+        pending || !local_suspend_snapshot_materialized(cache_dir, sandbox_id);
+    if !local_snapshot_unusable
         && let Some(staged_uri) = selected_uri.and_then(|selected_uri| {
             (restored_snapshot.storage_uri.as_deref() == Some(selected_uri)).then_some(selected_uri)
         })
@@ -272,7 +290,7 @@ where
     let remote_stage_reason = match decide_suspend_restore(
         restore_placement,
         selected_uri.is_some(),
-        local_snapshot_missing,
+        local_snapshot_unusable,
     ) {
         SuspendRestoreDecision::UseLocal => None,
         SuspendRestoreDecision::StageRemote(reason) => Some(reason),
@@ -305,20 +323,12 @@ where
                     "restore: staged suspend snapshot from S3"
                 );
             }
-            Err(RestoreError::SnapshotNotRegistered(_))
-                if remote_stage_reason == RestoreSourceSelection::RemoteLocalFilesMissing =>
-            {
+            Err(
+                RestoreError::SnapshotNotRegistered(_) | RestoreError::ClusterApiUnconfigured(_),
+            ) if remote_stage_reason == RestoreSourceSelection::RemoteLocalFilesMissing => {
                 return Err(Status::failed_precondition(format!(
-                    "sandbox {sandbox_id} is Suspended but local snapshot files are \
-                     missing and no S3 snapshot is registered to stage from"
-                )));
-            }
-            Err(RestoreError::ClusterApiUnconfigured(_))
-                if remote_stage_reason == RestoreSourceSelection::RemoteLocalFilesMissing =>
-            {
-                return Err(Status::failed_precondition(format!(
-                    "sandbox {sandbox_id} is Suspended but local snapshot files are \
-                     missing and no S3 snapshot is registered to stage from"
+                    "sandbox {sandbox_id} is Suspended but has no usable local snapshot \
+                     and no S3 snapshot is registered to stage from"
                 )));
             }
             Err(
