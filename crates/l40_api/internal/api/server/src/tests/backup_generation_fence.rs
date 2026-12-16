@@ -31,6 +31,7 @@ fn teardown_backup_request(
         execution_generation: Some(execution_generation),
         execution_generation_names_capture: true,
         fence_verdict_only: false,
+        empty_disk_slots: None,
     }
 }
 

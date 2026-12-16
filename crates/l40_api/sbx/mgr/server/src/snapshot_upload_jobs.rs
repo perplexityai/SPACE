@@ -1592,6 +1592,9 @@ fn begin_artifact_backup_request(
             .map(pplx_space_sandbox_model::ExecutionGeneration::get),
         execution_generation_names_capture: request.execution_generation_names_capture,
         fence_verdict_only: request.fence_verdict_only,
+        empty_disk_slots: Some(request.execution.empty_disk_slots())
+            .filter(|slots| !slots.is_zero())
+            .map(u32::from),
     }
 }
 
