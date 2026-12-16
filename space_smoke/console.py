@@ -90,7 +90,7 @@ OPERATIONS_PAGE_SIZE = 10
 # the notice that turns away a signed-in non-operator.
 UNRESOLVED_PAGE = re.compile(
     r"\b(?:Sandbox|Organization|User|Node) not found\b"
-    r"|Could not load the (?:sandbox|organization|user|node)\b"
+    r"|Could not load (?:the )?(?:sandbox|organization|user|node)\b"
     r"|This page could not be found"
     r"|This console is for cluster operators"
 )
@@ -835,7 +835,7 @@ class ConsoleAssertions:
         page = session.page
         if session.path != "/dashboard/sandboxes":
             session.open("/dashboard/sandboxes")
-        search = page.get_by_placeholder("ID, pod name or name")
+        search = page.get_by_placeholder(LIST_SEARCH_PLACEHOLDER)
         search.fill("")
         target = f"/dashboard/sandboxes/{public_id}"
         other = f"/dashboard/sandboxes/{other_public_id}"
@@ -886,7 +886,7 @@ class ConsoleAssertions:
                 failure_evidence=self._evidence(session),
             )
             session.open("/dashboard/sandboxes")
-            session.page.get_by_placeholder("ID, pod name or name").fill(missing)
+            session.page.get_by_placeholder(LIST_SEARCH_PLACEHOLDER).fill(missing)
             warned = self._visible(session.page.get_by_text(f"{missing}:", exact=False).first)
             rows = session.page.locator(".ant-table-tbody tr.ant-table-row").count()
             self._fixture.verify(
@@ -981,12 +981,16 @@ class ConsoleAssertions:
         return operations
 
     def recorded_operations(self, public_id: str, org_id: object) -> list[RecordedOperation]:
-        """Every operation the admin API records against the sandbox, as its page reads them.
+        """Every operation the admin API records against the sandbox, once each, as its page reads them.
 
-        By its `sbx_` ID and by its bare UUID, which a fork names its source by.
+        By its `sbx_` ID and by its bare UUID, which a fork names its source
+        by. The admin route matches a sandbox ID in either form against both
+        forms, so the two reads answer the same rows; a route that matches the
+        typed form alone answers each row to one read. The page merges the
+        reads by operation ID, and so does this.
         """
 
-        operations: list[RecordedOperation] = []
+        by_id: dict[str, RecordedOperation] = {}
         for target in (public_id, public_id.removeprefix("sbx_")):
             query = f"target_type=sandbox&target_id={target}&limit=50"
             if isinstance(org_id, str):
@@ -994,11 +998,10 @@ class ConsoleAssertions:
             recorded = self._api("GET", f"/admin/api/v1/operations?{query}")
             if not isinstance(recorded, list):
                 raise SmokeConfigurationError("the admin operations read answered no list")
-            operations.extend(
-                RecordedOperation(str(op["id"]), str(op["kind"]), str(op["state"]))
-                for op in recorded
-                if isinstance(op, dict)
-            )
+            for op in recorded:
+                if isinstance(op, dict):
+                    by_id.setdefault(str(op["id"]), RecordedOperation(str(op["id"]), str(op["kind"]), str(op["state"])))
+        operations = list(by_id.values())
         if len(operations) > OPERATIONS_PAGE_SIZE:
             raise SmokeConfigurationError(
                 f"the sandbox has {len(operations)} operations, more than the Operations card's first page shows"
@@ -1295,12 +1298,18 @@ class ConsoleAssertions:
         public_id, _ = self._linked(sandbox_id)
         detail = f"/dashboard/sandboxes/{public_id}"
         session.open("/dashboard/sandboxes")
-        session.page.get_by_placeholder("ID, pod name or name").fill(public_id)
+        session.page.get_by_placeholder(LIST_SEARCH_PLACEHOLDER).fill(public_id)
         link = session.page.locator(f'.ant-table-tbody a[href="{detail}"]').first
         self.follow(session, link, detail, shows=public_id, what="the list's sandbox link")
 
     def follow_organization_links(self, session: ConsoleSession, sandbox_id: str) -> None:
-        """The sandbox's organization link opens that organization, which links back."""
+        """The sandbox's organization link opens that organization, which links back.
+
+        The organization page lists its sandboxes in its Sandboxes tab, read
+        when the tab opens, newest first, fifty to a page. Only the first page
+        is read: the scenario's sandbox is on it as long as fewer than fifty
+        sandboxes of its organization were created after it.
+        """
 
         public_id, record = self._linked(sandbox_id)
         detail = f"/dashboard/sandboxes/{public_id}"
@@ -1310,7 +1319,8 @@ class ConsoleAssertions:
         self.expect_page_resolved(session, detail, shows=public_id, what="the sandbox's page")
         link = self._description(session, "Org").locator("a").first
         self.follow(session, link, org_page, shows=str(org["name"]), what="the sandbox's organization link")
-        back = session.page.locator(f'.space-panel a[href="{detail}"], .ant-card a[href="{detail}"]').first
+        session.page.get_by_role("tab", name="Sandboxes", exact=True).click()
+        back = session.page.locator(f'.ant-tabs-tabpane-active a[href="{detail}"]').first
         self.follow(session, back, detail, shows=public_id, what="the organization's sandbox link")
 
     def follow_owner_links(self, session: ConsoleSession, sandbox_id: str) -> None:
@@ -1333,7 +1343,14 @@ class ConsoleAssertions:
         self.follow(session, back, detail, shows=public_id, what="the owner's sandbox link")
 
     def follow_node_links(self, session: ConsoleSession, sandbox_id: str) -> None:
-        """The nodes list links to the sandbox's node, whose page links back to the sandbox."""
+        """The nodes list links to the sandbox's node, whose page links back to the sandbox.
+
+        The node page lists every sandbox that names the node in its Sandboxes
+        tab, newest lifecycle change first, a hundred to a page. Only the first
+        page is read: the scenario's sandbox is on it as long as fewer than a
+        hundred other sandboxes that name the node have a lifecycle change as
+        recent as its own.
+        """
 
         public_id, record = self._linked(sandbox_id)
         detail = f"/dashboard/sandboxes/{public_id}"
@@ -1345,7 +1362,8 @@ class ConsoleAssertions:
         session.open("/dashboard/nodes")
         link = session.page.locator(f'a[href="{node_page}"]').first
         self.follow(session, link, node_page, shows=node_name, what="the nodes list's link to the sandbox's node")
-        back = session.page.locator(f'.space-panel a[href="{detail}"], .ant-card a[href="{detail}"]').first
+        session.page.get_by_role("tab", name="Sandboxes", exact=True).click()
+        back = session.page.locator(f'#node-sandboxes a[href="{detail}"]').first
         self.follow(session, back, detail, shows=public_id, what="the node's sandbox link")
 
     def expect_template_listed(self, session: ConsoleSession, sandbox_id: str) -> None:
@@ -1395,6 +1413,12 @@ CONSOLE_MENU = (
     "Overview", "Sandboxes", "Nodes", "Templates & Pools",
     "Operations", "Audit Log", "Organizations", "Access & Security",
 )
+
+# The Sandboxes list's search box. The bench's API pages the list and
+# searches it, so the box offers a server search by name or ID prefix or by
+# the ID column's label; the list falls back to other placeholders only for
+# an API that does not page or does not search.
+LIST_SEARCH_PLACEHOLDER = "Search ID, prefix, or name"
 
 
 def _button(scope: Locator, label: str) -> Locator:
