@@ -359,6 +359,11 @@ impl NodeManagerService {
             ));
         }
         let standalone = runtime == pplx_space_execution_spec::RuntimeKind::CloudHypervisor;
+        if standalone && launch_disk.is_some() {
+            return Err(Status::failed_precondition(
+                "only Firecracker boots from an attempt disk",
+            ));
+        }
         if standalone && self.disk_io_ceiling.configured().is_some() {
             return Err(Status::failed_precondition(
                 "runtime does not support a live node disk-I/O ceiling",
@@ -448,6 +453,9 @@ impl NodeManagerService {
             })
             .await?;
         if let Some(pid) = existing_pid {
+            if let Some(disk) = launch_disk.clone() {
+                super::commit_exchange::require_resident_boots(disk).await?;
+            }
             self.adopt_validated_lease(sandbox_id, &lease)?;
             self.pool
                 .set_pid(sandbox_id, pid.get().get())

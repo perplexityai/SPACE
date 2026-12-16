@@ -186,7 +186,8 @@ fn require_plaintext_rootfs(clone: &File, name: &str) -> Result<(), Status> {
     Ok(())
 }
 
-/// The launch's attempt disk, refused alongside an encrypted rootfs device.
+/// The launch's attempt disk. It's a cold boot of a plaintext disk, so it's
+/// refused alongside an encrypted rootfs device or a memory restore.
 pub(super) fn launch_disk(
     req: &crate::proto::LaunchSandboxRequest,
 ) -> Result<Option<AttemptDisk>, Status> {
@@ -200,6 +201,11 @@ pub(super) fn launch_disk(
     {
         return Err(Status::failed_precondition(
             "an encrypted rootfs can't boot from an attempt disk",
+        ));
+    }
+    if req.snapshot_restore {
+        return Err(Status::failed_precondition(
+            "a memory restore can't boot from an attempt disk",
         ));
     }
     AttemptDisk::from_source(&req.sandbox_id, source).map(Some)

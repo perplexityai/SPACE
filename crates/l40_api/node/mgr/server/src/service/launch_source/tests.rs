@@ -53,6 +53,15 @@ fn an_attempt_disk_is_refused_beside_an_encrypted_rootfs_device() {
     };
     let error = launch_disk(&request).unwrap_err();
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    let memory_restore = crate::proto::LaunchSandboxRequest {
+        rootfs_block_device_path: None,
+        snapshot_restore: true,
+        ..request.clone()
+    };
+    assert_eq!(
+        launch_disk(&memory_restore).unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
     let ordinary = crate::proto::LaunchSandboxRequest {
         launch_disk_source: None,
         ..request

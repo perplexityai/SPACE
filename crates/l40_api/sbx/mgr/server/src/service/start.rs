@@ -2469,6 +2469,7 @@ impl SandboxManagerService {
                     execution_selection_mode: selection_mode as i32,
                     artifact_template: Some(sandbox.template.clone()),
                     content_hash: sandbox.template_hash.clone(),
+                    launch_disk_source: None,
                 })
                 .instrument(tracing::info_span!(
                     "sbxmgr.start.node.prepare_sandbox",
@@ -2728,6 +2729,7 @@ impl SandboxManagerService {
                 requested_execution: Some(resolved_execution),
                 execution_selection_mode: selection_mode as i32,
                 rootfs_block_device_path,
+                launch_disk_source: None,
             })
             .instrument(tracing::info_span!(
                 "sbxmgr.start.node.launch_firecracker",

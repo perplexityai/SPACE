@@ -86,6 +86,39 @@ pub(super) fn commit_in(
     Ok(already_committed)
 }
 
+/// A launch retry may adopt a resident VM only if it already runs on the
+/// requested attempt's disk, pending or committed.
+pub(super) async fn require_resident_boots(disk: AttemptDisk) -> Result<(), Status> {
+    tokio::task::spawn_blocking(move || {
+        let booted = jail_rootfs(&disk.sandbox_id().to_string())?;
+        resident_boots_from(&sandbox_dir(&disk)?, &disk, booted)
+    })
+    .await
+    .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
+}
+
+fn resident_boots_from(
+    sandbox: &File,
+    disk: &AttemptDisk,
+    booted: Option<FileIdentity>,
+) -> Result<(), Status> {
+    let name = disk.snapshot_name();
+    let expected = match launch_source::open_pair(sandbox, &name)? {
+        Some((instance, clone)) => match launch_source::state_of(&instance, &clone)? {
+            AttemptDiskState::Pending => file_identity(&clone, ROOTFS)?,
+            AttemptDiskState::Committed => file_identity(&instance, ROOTFS)?,
+            AttemptDiskState::Absent => None,
+        },
+        None => None,
+    };
+    if booted.is_none() || booted != expected {
+        return Err(Status::failed_precondition(format!(
+            "the resident VM doesn't boot from attempt disk {name}"
+        )));
+    }
+    Ok(())
+}
+
 /// Refuse to delete a snapshot whose rootfs the sandbox's VM is running on.
 /// btrfs deletes a subvolume even while a file in it is bind-mounted, which
 /// would orphan the running disk.

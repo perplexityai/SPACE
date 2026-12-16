@@ -133,6 +133,19 @@ fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanl
     );
     refuse_if_booted_from(booted, &fx.root.join("instance")).unwrap();
     refuse_if_booted_from(None, &fx.clone_path()).unwrap();
+    // A launch retry adopts the resident VM only when it runs on this clone.
+    resident_boots_from(&fx.sandbox, disk, booted).unwrap();
+    for wrong in [None, instance_rootfs] {
+        assert_eq!(
+            code(resident_boots_from(&fx.sandbox, disk, wrong)),
+            tonic::Code::FailedPrecondition
+        );
+    }
+    let other = AttemptDisk::parse(SANDBOX, "0193d1f4-6a2b-7c3d-8e4f-000000000002").unwrap();
+    assert_eq!(
+        code(resident_boots_from(&fx.sandbox, &other, booted)),
+        tonic::Code::FailedPrecondition
+    );
 
     // Writers opened before the commit: the jail bind, an fd and a loop device.
     let mut writer = std::fs::OpenOptions::new().write(true).open(&jail).unwrap();
@@ -188,6 +201,7 @@ fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanl
     // A retry, even from a node-mgr that lost track of the VM, confirms.
     assert!(commit_in(&fx.sandbox, disk, booted).unwrap());
     assert!(commit_in(&fx.sandbox, disk, None).unwrap());
+    resident_boots_from(&fx.sandbox, disk, booted).unwrap();
     // The displaced E0 isn't running, so sbx-mgr may delete it.
     refuse_if_booted_from(booted, &fx.clone_path()).unwrap();
 
@@ -285,4 +299,34 @@ fn clones_that_cant_boot_safely_are_refused_and_leave_instance_alone() {
     std::fs::write(fx.clone_path().join(ROOTFS), b"planted").unwrap();
     refused(&fx);
     fx.remove_subvolumes();
+}
+
+#[tokio::test]
+async fn a_commit_is_refused_as_busy_while_other_artifact_work_holds_the_sandbox() {
+    let service = crate::service::tests::service_tests::service_for_unit_tests().await;
+    let held = service.lock_sandbox_artifacts(SANDBOX).await.unwrap();
+    let mut request = Request::new(CommitAttemptDiskRequest {
+        sandbox_id: SANDBOX.into(),
+        attempt_id: ATTEMPT.into(),
+        execution_fence: None,
+    });
+    request
+        .extensions_mut()
+        .insert(pplx_space_uds_peer_auth::PeerIdentity::new(0, 0, None));
+    // A concurrent commit or snapshot deletion holds this same lock.
+    let error = service.commit_attempt_disk(request).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
+    assert!(
+        error.message().contains(
+            pplx_space_rpc_contracts::artifact_backup_signals::NODE_MANAGER_SANDBOX_BUSY_MARKER
+        ),
+        "{error}"
+    );
+    drop(held);
+    drop(
+        service
+            .pool
+            .try_claim_sandbox_mutation(SANDBOX)
+            .expect("a refused commit retained a sandbox claim"),
+    );
 }
