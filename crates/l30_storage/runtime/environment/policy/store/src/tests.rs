@@ -770,7 +770,7 @@ async fn a_concurrent_writer_at_the_same_generation_is_refused() -> TestResult {
     let second = tokio::spawn(async move {
         set_upgrade_on_restore_committed(&p2, false, Some(0), "disable").await
     });
-    wait_for_locked_query(p, "%SELECT generation%FOR UPDATE%", &second).await?;
+    wait_for_locked_query(p, "%SELECT p.generation%FOR UPDATE%", &second).await?;
     first.commit().await?;
     assert!(matches!(
         second.await?,
@@ -962,7 +962,7 @@ async fn concurrent_unconditional_sets_serialize() -> TestResult {
         tokio::spawn(
             async move { set_upgrade_on_restore_committed(&p2, false, None, "disable").await },
         );
-    wait_for_locked_query(p, "%SELECT generation%FOR UPDATE%", &second).await?;
+    wait_for_locked_query(p, "%SELECT p.generation%FOR UPDATE%", &second).await?;
     first.commit().await?;
     assert_eq!(second.await??, 2);
     assert!(!get_upgrade_on_restore_enabled(p).await?);
