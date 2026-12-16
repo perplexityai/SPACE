@@ -21,7 +21,7 @@ use pplx_space_sandbox_model::{
 };
 use tonic::Status;
 
-use crate::db::CleanupCompletion;
+use crate::db::{CleanupCompletion, CleanupEpisode, CleanupEpisodeRequestOutcome};
 use crate::node_state_sync::mark_sandbox_dirty;
 use crate::service::activation_support::ActivationFailureStage;
 
@@ -46,11 +46,11 @@ pub(super) enum RestoreUpgradeQuarantine {
     Superseded,
 }
 
-/// The cleanup reason an upgrading restore requests for `stage`.
+/// The cleanup reason an upgrading restore records for `stage`.
 ///
-/// It's the stage's own code when that code never recovers automatically.
-/// Otherwise it's `RestoreActivationInterrupted`, the code a restart records
-/// for an interrupted restore, which also requires an operator.
+/// It's the stage's own code when that code has no automatic recovery
+/// policy. Otherwise it's `RestoreActivationInterrupted`, which has none, so
+/// quarantine recovery never retries the upgrade.
 pub(super) fn restore_upgrade_failure_reason_code(
     stage: ActivationFailureStage,
 ) -> SandboxQuarantineReasonCode {
@@ -64,16 +64,20 @@ pub(super) fn restore_upgrade_failure_reason_code(
 
 /// Quarantine a failed upgrading restore and keep its suspend checkpoint.
 ///
-/// The caller has torn the new environment's runtime down and requested
-/// `cleanup_id` with [`restore_upgrade_failure_reason_code`], so the row is
-/// cleanup-owned with an episode that would complete to `suspended` and keep
-/// its filesystem. This replaces running that cleanup: the row moves to
+/// The caller has torn the new environment's runtime down. `cleanup_id` is
+/// the episode the activation armed, which completes to `suspended` and keeps
+/// its filesystem. Under one hold of the database lock, this requests that
+/// episode with [`restore_upgrade_failure_reason_code`] and quarantines the
+/// row in place of running its cleanup, so the cleanup executor never sees a
+/// requested episode it could compensate back to `suspended`. The caller
+/// mustn't request or schedule the episode's cleanup itself. The row moves to
 /// `quarantined` with operator attention as its next action, the episode is
 /// retired, and the row's local artifact stays registered. Nothing on disk is
 /// touched.
 ///
-/// Refuses an episode that wouldn't keep the filesystem, or one whose recorded
-/// reason recovers automatically, without changing any row.
+/// An episode another failure already requested is quarantined only when its
+/// recorded reason has no automatic recovery policy. That one, or an episode
+/// that wouldn't keep the filesystem, is refused without changing any row.
 pub(super) fn quarantine_failed_restore_upgrade(
     db: &crate::db::SharedConnection,
     sandbox_id: &str,
@@ -85,12 +89,7 @@ pub(super) fn quarantine_failed_restore_upgrade(
         let conn = db
             .lock()
             .map_err(|_| Status::internal("sandbox database mutex poisoned"))?;
-        let Some(episode) = crate::db::read::sandbox_view(&conn, sandbox_id)
-            .cleanup_episode()
-            .strict()
-            .map_err(|e| Status::internal(format!("read restore upgrade cleanup: {e}")))?
-            .filter(|episode| episode.id == cleanup_id)
-        else {
+        let Some(episode) = current_episode(&conn, sandbox_id, cleanup_id)? else {
             return Ok(RestoreUpgradeQuarantine::Superseded);
         };
         if episode.completion != CleanupCompletion::MarkSuspended || !episode.keep_filesystem {
@@ -100,21 +99,29 @@ pub(super) fn quarantine_failed_restore_upgrade(
                 episode.completion, episode.keep_filesystem,
             )));
         }
-        match episode.quarantine_reason_code {
-            Some(code) if code.automatic_recovery_policy().is_none() => {}
-            code => {
-                return Err(Status::failed_precondition(format!(
-                    "restore upgrade cleanup records {code:?}, \
-                     which doesn't hold the sandbox for an operator"
-                )));
-            }
+        if let Some(code) = episode.quarantine_reason_code
+            && code.automatic_recovery_policy().is_some()
+        {
+            return Err(Status::failed_precondition(format!(
+                "restore upgrade cleanup was already requested with {}, \
+                 which quarantine recovery retries automatically",
+                code.as_str(),
+            )));
         }
-        crate::db::quarantine_cleanup_episode_for_job(
+        let evidence = restore_upgrade_evidence(failure);
+        let requested = crate::db::request_cleanup_episode(
             &conn,
             sandbox_id,
             cleanup_id,
-            &restore_upgrade_evidence(failure),
-            job_id,
+            restore_upgrade_failure_reason_code(failure.stage),
+            &evidence,
+        )
+        .map_err(|e| Status::internal(format!("request restore upgrade cleanup: {e}")))?;
+        if requested == CleanupEpisodeRequestOutcome::Superseded {
+            return Ok(RestoreUpgradeQuarantine::Superseded);
+        }
+        crate::db::quarantine_cleanup_episode_for_job(
+            &conn, sandbox_id, cleanup_id, &evidence, job_id,
         )
         .map_err(|e| Status::internal(format!("quarantine failed restore upgrade: {e}")))?
     };
@@ -123,6 +130,18 @@ pub(super) fn quarantine_failed_restore_upgrade(
     }
     mark_sandbox_dirty(db, sandbox_id);
     Ok(RestoreUpgradeQuarantine::Quarantined)
+}
+
+fn current_episode(
+    conn: &crate::db::Connection,
+    sandbox_id: &str,
+    cleanup_id: SandboxCleanupEpisodeId,
+) -> Result<Option<CleanupEpisode>, Status> {
+    Ok(crate::db::read::sandbox_view(conn, sandbox_id)
+        .cleanup_episode()
+        .strict()
+        .map_err(|e| Status::internal(format!("read restore upgrade cleanup: {e}")))?
+        .filter(|episode| episode.id == cleanup_id))
 }
 
 fn restore_upgrade_evidence(failure: &RestoreUpgradeFailure<'_>) -> String {
