@@ -632,6 +632,100 @@ async fn with_completed_restore_scope<T>(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_restore_retries_only_the_proven_exchange_remnant() {
+    use crate::service::recovery_cross_node::{
+        CrossNodeRestoreRequest, CrossNodeRestoreStagingAdmission, CrossNodeRestoreTarget,
+        tests::write_received,
+    };
+    use pplx_space_node_mgr_client::{execution_fence::InstanceTarget, proto as node};
+    with_cluster_api(CurrencyClusterApi::bound(), async || {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut service, received, staged, request) =
+            received_suspend(dir.path(), Checkpoint::Current);
+        let id = &request.sandbox_id;
+        let sandbox = id.parse().unwrap();
+        let scope = received.scope.transfer_scope_id;
+        let root = service.cache_root().join(id);
+        let displaced = service.restore_staging_root(sandbox, scope);
+        service
+            .seal_preparation(&received, &root, None)
+            .await
+            .unwrap();
+        std::fs::remove_file(staged.snapshot_dir.join("rootfs.btrfs-send")).unwrap();
+        std::fs::create_dir_all(&displaced).unwrap();
+        let old = format!(
+            "s3://snapshots/suspend/{id}/{}?region=us-east-1",
+            pplx_space_snapshot_model::SnapshotId::new()
+        )
+        .parse()
+        .unwrap();
+        crate::snapshot_restore::write_canonical_restore_exchange_receipt(
+            &root,
+            sandbox,
+            scope,
+            received.claim.execution_generation(),
+            received.claim.activation_attempt_id(),
+            &old,
+            &received.source,
+        )
+        .unwrap();
+        let fail = std::sync::atomic::AtomicBool::new(true);
+        let node = crate::node_manager_transport::fake::FakeNodeManager::default()
+            .unary(
+                "BtrfsDeleteSandboxInstance",
+                move |req: node::BtrfsDeleteSandboxInstanceRequest| {
+                    assert_eq!(req.target, Some(InstanceTarget::RestoreScope(scope).into()));
+                    if fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        return Err(tonic::Status::unavailable("interrupted old-root removal"));
+                    }
+                    Ok(node::BtrfsDeleteSandboxInstanceResponse {})
+                },
+            )
+            .serve();
+        service.node_manager = node.connector();
+        let retry = || {
+            Box::pin(service.run_cross_node_restore(CrossNodeRestoreRequest {
+                preparation_claim: Some(received.claim.clone()),
+                sandbox_id: id,
+                storage_uri: Some(received.source.as_wire()),
+                execution_generation: received.scope.execution_generation,
+                activation_attempt_id: received.scope.activation_attempt_id,
+                first_materialization: None,
+                recovery: None,
+                restore_artifact_as_new: None,
+                target: CrossNodeRestoreTarget::SuspendedCheckpoint,
+                staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
+            }))
+        };
+        with_completed_restore_scope(&service, scope, async {
+            // Unknown contents do not authorize removal.
+            assert!(matches!(retry().await, Err(crate::snapshot_restore::RestoreError::AdmissionRejected(error)) if error.code() == tonic::Code::FailedPrecondition));
+            assert!(node.calls().is_empty());
+            assert!(displaced.exists());
+            write_received(&displaced, &old, &staged.meta);
+            assert!(matches!(retry().await, Err(crate::snapshot_restore::RestoreError::AdmissionRejected(error)) if error.code() == tonic::Code::Unavailable));
+            assert!(displaced.exists());
+            received
+                .check_owner(&service.db_conn().unwrap(), SandboxState::Restoring)
+                .unwrap();
+            let result = retry().await.unwrap().unwrap();
+            let handoff = result
+                .preparation
+                .expect("exchange must not bypass consumption");
+            assert!(!displaced.exists());
+            assert_eq!(node.calls(), ["BtrfsDeleteSandboxInstance"; 2]);
+            assert!(handoff.matches(&root));
+            assert_eq!(handoff.scope, received.scope);
+            let db = service.db_conn().unwrap();
+            handoff.consume(&db).unwrap();
+            assert_eq!(handoff.consume(&db).unwrap_err().code(), tonic::Code::Aborted);
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_restore_upgrade_stage_retires_the_scope_before_cold_boot() {
     with_cluster_api(CurrencyClusterApi::bound(), async || {
         let dir = tempfile::tempdir().unwrap();
@@ -687,11 +781,11 @@ async fn prepared_restore_upgrade_stage_retires_the_scope_before_cold_boot() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_restore_keeps_legacy_execution_on_the_ordinary_path() {
-    use crate::service::{recovery_cross_node, restore_preparation, start, tail_support};
+    use crate::service::{restore_preparation, start, tail_support};
     with_cluster_api(CurrencyClusterApi::bound(), async || {
         for shape in [Checkpoint::VersionOne, Checkpoint::WithoutArtifactId] {
             let dir = tempfile::tempdir().unwrap();
-            let (service, received, staged, _) = received_suspend(dir.path(), shape);
+            let (service, received, staged, request) = received_suspend(dir.path(), shape);
             let id = &staged.meta.sandbox_id;
             let claim = &received.claim;
             restore_preparation::require_current(id, claim)
@@ -713,12 +807,9 @@ async fn prepared_restore_keeps_legacy_execution_on_the_ordinary_path() {
                     .unwrap()
                     .is_none()
             );
-            recovery_cross_node::transition_restored_sandbox_to_suspended(
-                &service.db_conn().unwrap(),
-                id,
-                &staged.meta,
-            )
-            .unwrap();
+            // Recover the complete canonical root without a receipt or
+            // another pull. No transfer or node service is listening.
+            service.stage_missing_checkpoint(request).await.unwrap();
             let row = service.lookup_sandbox(id).unwrap();
             assert!(row.state.is_unowned(SandboxState::Suspended));
             assert_eq!(row.current_local_artifact_id, staged.meta.local_artifact_id);

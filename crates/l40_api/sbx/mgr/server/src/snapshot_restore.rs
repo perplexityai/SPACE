@@ -687,7 +687,7 @@ pub(crate) fn exchange_remote_restore_metadata(
 }
 
 pub(crate) fn write_canonical_restore_exchange_receipt(
-    stage: &RestoreMetadataStaged,
+    root: &Path,
     sandbox_id: SandboxId,
     transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
     execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
@@ -709,9 +709,7 @@ pub(crate) fn write_canonical_restore_exchange_receipt(
         ))
     })?;
     crate::snapshot_scheduler::write_file_atomic(
-        stage
-            .sandbox_dir
-            .join(CANONICAL_RESTORE_EXCHANGE_RECEIPT_FILENAME),
+        root.join(CANONICAL_RESTORE_EXCHANGE_RECEIPT_FILENAME),
         &bytes,
     )
     .map_err(|source| {
@@ -907,11 +905,11 @@ pub(crate) fn publish_staged_root(from: &Path, to: &Path) -> Result<(), RestoreE
 }
 
 pub(crate) async fn recover_published_remote_restore(
+    canonical_sandbox_dir: PathBuf,
     sandbox_id: SandboxId,
     expected_storage_uri: &ExactStorageUri,
     restore_as_new: Option<(SandboxId, ArtifactKind)>,
 ) -> Result<Option<PublishedRemoteRestore>, RestoreError> {
-    let canonical_sandbox_dir = PathBuf::from(paths::sandbox_cache_dir(&sandbox_id.to_string()));
     let expected_storage_uri = expected_storage_uri.clone();
     tokio::task::spawn_blocking(move || {
         recover_published_remote_restore_at(

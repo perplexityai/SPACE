@@ -33,7 +33,9 @@ pub(super) const RECEIPT: &str = ".prepared-restore-v1";
 /// Decide from the metadata the pull selected. Version one derives its
 /// execution from flat fields at launch; it has no explicit binding to seal.
 /// Once admitted, a failed verification is never an ordinary restore.
-fn reusable_checkpoint(meta: &SnapshotMeta) -> Result<Option<LocalArtifactId>, RestoreError> {
+pub(super) fn reusable_checkpoint(
+    meta: &SnapshotMeta,
+) -> Result<Option<LocalArtifactId>, RestoreError> {
     if meta.encrypted
         || meta.rootfs_diff_format.as_deref() != Some(ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1)
         || meta.version == 1
@@ -384,15 +386,16 @@ impl SandboxManagerService {
             return Ok(None);
         }
         let canonical = self.cache_root().join(&row.id);
-        let staged = remote_restore_metadata_staging_dir(&row.id, scope.transfer_scope_id);
+        let staged = self.restore_staging_root(id, scope.transfer_scope_id);
         let state = row.state.lifecycle();
         let claim = claim.clone();
         let source = source.clone();
-        let Some((prepared, root)) = self
+        let Some((prepared, root, exchanged)) = self
             .blocking_artifact_io(move |_| {
-                let root = match (canonical.try_exists(), staged.try_exists()) {
-                    (Ok(true), Ok(false)) => canonical,
-                    (Ok(false), Ok(true)) if state == SandboxState::Restoring => staged,
+                let (root, exchanged) = match (canonical.try_exists(), staged.try_exists()) {
+                    (Ok(true), Ok(false)) => (canonical, false),
+                    (Ok(false), Ok(true)) if state == SandboxState::Restoring => (staged, false),
+                    (Ok(true), Ok(true)) if state == SandboxState::Restoring => (canonical, true),
                     _ => return Ok(None),
                 };
                 if !root.join(RECEIPT).is_file() {
@@ -413,7 +416,9 @@ impl SandboxManagerService {
                     source,
                     artifact,
                 );
-                Ok(prepared.matches(&root).then_some((prepared, root)))
+                Ok(prepared
+                    .matches(&root)
+                    .then_some((prepared, root, exchanged)))
             })
             .await?
         else {
@@ -432,7 +437,37 @@ impl SandboxManagerService {
         if jobs.iter().any(|job| {
             job.status() != pplx_space_volmgr_client::proto::TransferJobStatus::Completed
         }) {
+            if exchanged {
+                return Err(Status::unavailable(
+                    "exchanged restore still has unsettled transfers",
+                ));
+            }
             return Ok(None);
+        }
+        if exchanged {
+            // A crash after exchange but before cleanup leaves the old root
+            // in the scope. Remove only that proven remnant, then repeat the
+            // normal fingerprint, liveness, binding and owner checks below.
+            let proof = prepared.clone();
+            let canonical = root.clone();
+            self.blocking_artifact_io(move |service| {
+                if !proof.matches(&canonical) {
+                    return Err(Status::aborted("exchanged restore changed while quiescing"));
+                }
+                service
+                    .verify_exchanged_restore_remnant(id, &proof.scope, &proof.source)
+                    .map_err(|e| Status::failed_precondition(e.to_string()))
+            })
+            .await?;
+            require_current(&row.id, &prepared.claim).await?;
+            prepared.check_owner(&*self.db_conn()?, state)?;
+            if (self.sandbox_runtime_live)(&row.id) {
+                return Err(Status::failed_precondition(
+                    "refusing to clean a live restore",
+                ));
+            }
+            self.cancel_restore_transfer_scope_and_remove_staging(&row.id, &prepared.scope)
+                .await?;
         }
         let recheck = prepared.clone();
         let path = root.clone();

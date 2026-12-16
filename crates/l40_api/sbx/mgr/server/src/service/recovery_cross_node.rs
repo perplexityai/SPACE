@@ -1336,13 +1336,49 @@ impl SandboxManagerService {
         Ok(Some(claimed_scope.transfer_scope_id))
     }
 
+    /// The exchange receipt identifies the displaced root, not just the
+    /// replacement. Never clean a second directory on presence alone.
+    pub(super) fn verify_exchanged_restore_remnant(
+        &self,
+        id: SandboxId,
+        scope: &crate::db::RestoreTransferScopeRow,
+        source: &ExactStorageUri,
+    ) -> Result<(), crate::snapshot_restore::RestoreError> {
+        use crate::snapshot_restore::{
+            RestoreError, canonical_restore_exchange_old_source_at,
+            reclaimable_published_remote_restore_source_at,
+        };
+        let (Some(generation), Some(attempt)) =
+            (scope.execution_generation, scope.activation_attempt_id)
+        else {
+            return Err(RestoreError::Other(
+                "missing exchanged restore owner".into(),
+            ));
+        };
+        let old = canonical_restore_exchange_old_source_at(
+            &self.cache_root().join(id.to_string()),
+            id,
+            scope.transfer_scope_id,
+            generation,
+            attempt,
+            source,
+        )?
+        .ok_or_else(|| {
+            RestoreError::Other(format!(
+                "canonical restore root for {id} has no durable exchange receipt; retry"
+            ))
+        })?;
+        let staged = self.restore_staging_root(id, scope.transfer_scope_id);
+        let actual = reclaimable_published_remote_restore_source_at(&staged, id)?;
+        ensure_staged_restore_source(&old, actual.as_ref())
+    }
+
     pub(super) async fn run_cross_node_restore(
         &self,
         request: CrossNodeRestoreRequest<'_>,
     ) -> Result<Option<CrossNodeRestoreProvenance>, crate::snapshot_restore::RestoreError> {
         use crate::snapshot_restore::{
-            RestoreError, canonical_restore_exchange_old_source_at,
-            exchange_remote_restore_metadata, publish_remote_restore_metadata,
+            RestoreError, exchange_remote_restore_metadata, publish_remote_restore_metadata,
             reclaimable_published_remote_restore_source,
             reclaimable_published_remote_restore_source_at, recover_published_remote_restore,
             restore_pull_metadata_from_uri_as_new, restore_pull_metadata_from_uri_as_new_in_place,
@@ -1547,6 +1583,7 @@ impl SandboxManagerService {
             && let Some(expected_restore_source) = expected_restore_source.as_ref()
         {
             let recovered = recover_published_remote_restore(
+                self.cache_root().join(&canonical_id),
                 sandbox_id,
                 expected_restore_source,
                 restore_artifact_as_new
@@ -1559,9 +1596,8 @@ impl SandboxManagerService {
             let recovered = match recovered {
                 Ok(Some(published))
                     if preparation_claim.is_some()
-                        && !published.meta.encrypted
-                        && published.meta.rootfs_diff_format.as_deref()
-                            == Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1) =>
+                        && super::restore_preparation::reusable_checkpoint(&published.meta)?
+                            .is_some() =>
                 {
                     Err(RestoreError::CanonicalRootConflict { sandbox_id })
                 }
@@ -1638,26 +1674,11 @@ impl SandboxManagerService {
                         execution_generation,
                         activation_attempt_id,
                     )?;
-                    let canonical_dir =
-                        pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
-                    let old_source = canonical_restore_exchange_old_source_at(
-                        std::path::Path::new(&canonical_dir),
+                    self.verify_exchanged_restore_remnant(
                         sandbox_id,
-                        scope.transfer_scope_id,
-                        execution_generation,
-                        activation_attempt_id,
+                        &scope,
                         expected_restore_source,
-                    )?
-                    .ok_or_else(|| {
-                        RestoreError::Other(format!(
-                            "canonical restore root for {canonical_id} has no durable exchange receipt; retry"
-                        ))
-                    })?;
-                    let scoped_source = reclaimable_published_remote_restore_source_at(
-                        std::path::Path::new(&scope.staging_dir),
-                        sandbox_id,
                     )?;
-                    ensure_staged_restore_source(&old_source, scoped_source.as_ref())?;
                     Some(scope)
                 } else {
                     None
@@ -2149,7 +2170,7 @@ impl SandboxManagerService {
             )? {
                 CanonicalRootReclaimDecision::Reclaim => {
                     write_canonical_restore_exchange_receipt(
-                        &staged,
+                        &staged.sandbox_dir,
                         sandbox_id,
                         transfer_scope_id,
                         execution_generation,
