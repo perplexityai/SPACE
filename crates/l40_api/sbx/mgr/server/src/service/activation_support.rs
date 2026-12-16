@@ -1981,7 +1981,10 @@ fn spawn_guarded_start_state_transition(
 pub(super) enum RestoreFinalizerCleanup {
     None,
     RemoveSnapshotDir(String),
-    DiscardColdBootBackup(uuid::Uuid),
+    DiscardColdBootBackup {
+        attempt_id: uuid::Uuid,
+        snapshot_dir: Option<String>,
+    },
 }
 
 pub(super) fn spawn_restore_state_transition(
@@ -2009,7 +2012,10 @@ pub(super) fn spawn_restore_state_transition(
         {
             Ok(()) => {
                 match post_commit_cleanup {
-                    RestoreFinalizerCleanup::DiscardColdBootBackup(attempt_id) => {
+                    RestoreFinalizerCleanup::DiscardColdBootBackup {
+                        attempt_id,
+                        snapshot_dir,
+                    } => {
                         super::cold_boot_restore::discard_preserved_cold_boot(
                             &cache_root,
                             &node_manager,
@@ -2017,6 +2023,13 @@ pub(super) fn spawn_restore_state_transition(
                             attempt_id,
                         )
                         .await;
+                        if let Some(snapshot_dir) = snapshot_dir {
+                            cleanup_restored_snapshot_dir_async(
+                                &sandbox_id,
+                                &snapshot_dir,
+                                &node_manager,
+                            );
+                        }
                     }
                     RestoreFinalizerCleanup::RemoveSnapshotDir(snapshot_dir) => {
                         cleanup_restored_snapshot_dir_async(&sandbox_id, &snapshot_dir, &node_manager);

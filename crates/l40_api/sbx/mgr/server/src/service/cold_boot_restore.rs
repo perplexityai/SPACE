@@ -46,6 +46,8 @@ struct ArmedColdBootRollback {
     attempt_id: Option<Uuid>,
     #[serde(default)]
     execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
+    #[serde(default)]
+    target_environment: Option<EnvironmentReference>,
     checkpoint_local_artifact_id: Option<LocalArtifactId>,
     #[serde(default)]
     checkpoint_storage_uri: Option<String>,
@@ -250,6 +252,7 @@ pub(super) async fn preserve_before_cold_boot(
     node_client: &mut NodeManagerGrpcClient,
     sandbox: &crate::db::SandboxRow,
     execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
+    target_environment: Option<EnvironmentReference>,
     checkpoint_storage_uri: Option<&str>,
 ) -> Result<Uuid, Status> {
     let effective_artifact_id = sandbox.current_local_artifact_id;
@@ -316,6 +319,7 @@ pub(super) async fn preserve_before_cold_boot(
     let armed = ArmedColdBootRollback {
         attempt_id: Some(attempt_id),
         execution_generation,
+        target_environment,
         checkpoint_local_artifact_id: effective_artifact_id,
         checkpoint_storage_uri: effective_storage_uri.map(str::to_string),
         previous_execution: sandbox.execution_metadata.clone(),
@@ -329,6 +333,16 @@ pub(super) async fn preserve_before_cold_boot(
     .map_err(|error| Status::internal(format!("preserve armed rollback sidecar: {error}")))?;
 
     Ok(attempt_id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RollbackStorageUri<'a> {
+    /// Verified storage URI after remote staging succeeded on this worker.
+    Staged(&'a str),
+    /// Unstaged request URI before remote staging completes; can authorize
+    /// rollback on an exact match, but never disarms a different checkpoint's
+    /// backup before the replacement checkpoint is staged.
+    UnstagedRequest(&'a str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,7 +361,7 @@ enum ColdBootRollbackDecision {
 fn classify_cold_boot_rollback(
     armed: Option<&ArmedColdBootRollback>,
     current_local_artifact_id: Option<LocalArtifactId>,
-    current_storage_uri: Option<&str>,
+    current_storage_uri: Option<RollbackStorageUri<'_>>,
 ) -> ColdBootRollbackDecision {
     let Some(record) = armed else {
         return ColdBootRollbackDecision::DiscardStale;
@@ -364,23 +378,26 @@ fn classify_cold_boot_rollback(
     let Some(armed_uri) = record.checkpoint_storage_uri.as_deref() else {
         return ColdBootRollbackDecision::DiscardStale;
     };
-    // URI-only armed record: an explicit different storage URI proves a
-    // different checkpoint, so stale leftovers can be discarded. A local pin
-    // alone does not prove a newer checkpoint (start.rs can adopt pre-existing
-    // local vmstate bytes under a fresh LocalArtifactId), so fail closed by
-    // keeping the backup armed whenever a local pin is present without a
-    // proven URI mismatch.
-    if let Some(uri) = current_storage_uri {
-        if uri != armed_uri {
-            return ColdBootRollbackDecision::DiscardStale;
+    // URI-only armed record: only a verified staged storage URI mismatch proves
+    // a replacement checkpoint is installed and allows discarding the backup.
+    // An unstaged request URI mismatch keeps the backup armed until staging
+    // completes; a local pin alone also fails closed as KeepArmed.
+    match current_storage_uri {
+        Some(RollbackStorageUri::Staged(uri)) if uri != armed_uri => {
+            ColdBootRollbackDecision::DiscardStale
         }
-        return if current_local_artifact_id.is_none() {
-            ColdBootRollbackDecision::Rollback
-        } else {
+        Some(RollbackStorageUri::UnstagedRequest(uri)) if uri != armed_uri => {
             ColdBootRollbackDecision::KeepArmed
-        };
+        }
+        Some(RollbackStorageUri::Staged(_) | RollbackStorageUri::UnstagedRequest(_)) => {
+            if current_local_artifact_id.is_none() {
+                ColdBootRollbackDecision::Rollback
+            } else {
+                ColdBootRollbackDecision::KeepArmed
+            }
+        }
+        None => ColdBootRollbackDecision::KeepArmed,
     }
-    ColdBootRollbackDecision::KeepArmed
 }
 
 /// Restore preserved local `instance/`, `metadata.json`, and SQLite execution
@@ -392,7 +409,7 @@ fn classify_cold_boot_rollback(
 pub(super) async fn rollback_interrupted_cold_boot_restore(
     service: &SandboxManagerService,
     sandbox: &crate::db::SandboxRow,
-    current_storage_uri: Option<&str>,
+    current_storage_uri: Option<RollbackStorageUri<'_>>,
 ) -> Result<ColdBootRollbackOutcome, Status> {
     let lock = cold_boot_backup_lock(&sandbox.id);
     let _backup_guard = lock.lock().await;
@@ -549,7 +566,80 @@ pub(super) async fn discard_committed_cold_boot_on_reattach(
     if record.execution_generation != Some(expected_gen) {
         return;
     }
+    if let Some(armed_target) = record.target_environment
+        && armed_target != expected_target_env
+    {
+        return;
+    }
     discard_preserved_cold_boot_locked(cache_root, &service.node_manager, sandbox_id).await;
+    if live_row.pool_template.is_none() {
+        let snapshot_dir = super::suspend_snapshot_publication::canonical_suspend_snapshot_dir(
+            &cache_root.join(sandbox_id),
+        );
+        super::spaced_bridge::cleanup_restored_snapshot_dir_async(
+            sandbox_id,
+            &snapshot_dir.to_string_lossy(),
+            &service.node_manager,
+        );
+    }
+}
+
+/// Settle a leftover armed cold-boot backup for a sandbox whose SQLite row
+/// already committed `Started` before an interruption (including when the VM
+/// runtime is no longer live on startup or periodic exit recovery).
+///
+/// Fenced under `cold_boot_backup_lock` by the live SQLite row's `Started`
+/// state, `execution_generation`, and target environment so it never rolls back
+/// committed disk state and never deletes a newer attempt's backup.
+pub(super) async fn settle_committed_cold_boot_on_startup(
+    service: &SandboxManagerService,
+    sandbox_id: &str,
+) {
+    let cache_root = service.cache_root();
+    let armed_path = preserved_armed_path(cache_root, sandbox_id);
+    if !armed_path.exists() {
+        return;
+    }
+    let lock = cold_boot_backup_lock(sandbox_id);
+    let _backup_guard = lock.lock().await;
+    let Ok(live_row) = service.lookup_sandbox(sandbox_id) else {
+        return;
+    };
+    let Some(live_gen) = live_row.space_api_route_identity.execution_generation else {
+        return;
+    };
+    let live_env = live_row
+        .execution_metadata
+        .as_ref()
+        .and_then(pplx_space_execution_spec::ExecutionMetadata::environment);
+    if !live_row.state.is_unowned(SandboxState::Started) {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(&armed_path) else {
+        return;
+    };
+    let Ok(record) = serde_json::from_slice::<ArmedColdBootRollback>(&bytes) else {
+        return;
+    };
+    if record.execution_generation != Some(live_gen) {
+        return;
+    }
+    if let Some(armed_target) = record.target_environment
+        && live_env != Some(armed_target)
+    {
+        return;
+    }
+    discard_preserved_cold_boot_locked(cache_root, &service.node_manager, sandbox_id).await;
+    if live_row.pool_template.is_none() {
+        let snapshot_dir = super::suspend_snapshot_publication::canonical_suspend_snapshot_dir(
+            &cache_root.join(sandbox_id),
+        );
+        super::spaced_bridge::cleanup_restored_snapshot_dir_async(
+            sandbox_id,
+            &snapshot_dir.to_string_lossy(),
+            &service.node_manager,
+        );
+    }
 }
 
 async fn discard_preserved_cold_boot_locked(

@@ -2670,8 +2670,11 @@ written their armed marker yet). Don't downgrade a worker while any
 present): an older worker image doesn't run the start-path rollback that
 restores preserved `instance/`, `metadata.json`, and SQLite execution metadata.
 Lease expiry alone doesn't clear an armed attempt; it clears only when the
-attempt reaches `Started` and discards its backup, or when the release that
-wrote the armed marker rolls it back on a subsequent restore. A leftover
+attempt reaches `Started` and discards its backup (including generation- and
+target-fenced startup or exit recovery if interrupted between committing
+`Started` and discarding the backup, which never rolls back committed disk), or
+when the release that wrote the armed marker rolls it back on a subsequent
+restore. A leftover
 `d-operation-cold-boot-restore` snapshot without `.cold-boot-restore-armed.json`
 doesn't block downgrade once the sandbox has reached `Started` and no
 `.cold-boot-restore-armed.json` remains; the next restore removes it

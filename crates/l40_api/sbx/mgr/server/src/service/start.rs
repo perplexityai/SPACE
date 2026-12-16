@@ -1700,7 +1700,12 @@ impl SandboxManagerService {
         let rollback_storage_uri = restored_snapshot
             .storage_uri
             .as_deref()
-            .or(ctx.suspend_restore_storage_uri.as_deref());
+            .map(super::cold_boot_restore::RollbackStorageUri::Staged)
+            .or_else(|| {
+                ctx.suspend_restore_storage_uri
+                    .as_deref()
+                    .map(super::cold_boot_restore::RollbackStorageUri::UnstagedRequest)
+            });
         let rollback_outcome = super::cold_boot_restore::rollback_interrupted_cold_boot_restore(
             self,
             &sandbox,
@@ -1762,7 +1767,12 @@ impl SandboxManagerService {
             let post_stage_uri = restored_snapshot
                 .storage_uri
                 .as_deref()
-                .or(ctx.suspend_restore_storage_uri.as_deref());
+                .map(super::cold_boot_restore::RollbackStorageUri::Staged)
+                .or_else(|| {
+                    ctx.suspend_restore_storage_uri
+                        .as_deref()
+                        .map(super::cold_boot_restore::RollbackStorageUri::UnstagedRequest)
+                });
             if super::cold_boot_restore::rollback_interrupted_cold_boot_restore(
                 self,
                 &sandbox,

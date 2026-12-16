@@ -400,6 +400,7 @@ struct Redrive409<'a, 'b> {
     pod_name: &'a str,
     caller_source_node: Option<&'a str>,
     runtime_upgrade: OptUpg<'a>,
+    cold_boot_target_environment: Option<pplx_space_execution_spec::EnvironmentReference>,
     may_abandon_claim: Option<&'b mut bool>,
 }
 
@@ -593,6 +594,7 @@ impl KubernetesSubstrate {
             pod_name,
             caller_source_node: src,
             runtime_upgrade: ug,
+            cold_boot_target_environment,
             may_abandon_claim: mut may_abandon,
         } = req;
         let id = arg.sandbox_id;
@@ -604,9 +606,17 @@ impl KubernetesSubstrate {
             }
         };
         let inf = SubstrateError::restore_in_flight;
-        let ug_ok = |p: &SandboxPodView| match ug {
-            Some(u) if exact_upgrade => p.carries_runtime_upgrade(u.operation_id),
-            _ => runtime_upgrade_stale_reason(p, ug, lc.as_str()).is_none(),
+        let ug_ok = |p: &SandboxPodView| {
+            let upgrade_ok = match ug {
+                Some(u) if exact_upgrade => p.carries_runtime_upgrade(u.operation_id),
+                _ => runtime_upgrade_stale_reason(p, ug, lc.as_str()).is_none(),
+            };
+            upgrade_ok
+                && super::ensure_pod::cold_boot_restore_stale_reason(
+                    p,
+                    cold_boot_target_environment,
+                )
+                .is_none()
         };
         let valid = |p: &SandboxPodView| {
             p.uid().is_some()
@@ -620,6 +630,7 @@ impl KubernetesSubstrate {
             .cloned()
         else {
             let carries_upgrade = ug.is_some()
+                || cold_boot_target_environment.is_some()
                 || now.as_deref().is_some_and(|p| {
                     !ug_ok(p) || p.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId)
                 });
@@ -812,6 +823,7 @@ impl KubernetesSubstrate {
                         pod_name: pod_name.as_str(),
                         caller_source_node,
                         runtime_upgrade,
+                        cold_boot_target_environment,
                         may_abandon_claim: None,
                     },
                     live,
@@ -952,6 +964,7 @@ impl KubernetesSubstrate {
                                             pod_name: pod_name.as_str(),
                                             caller_source_node,
                                             runtime_upgrade,
+                                            cold_boot_target_environment,
                                             may_abandon_claim: None,
                                         },
                                         now_live,
@@ -1205,6 +1218,7 @@ impl KubernetesSubstrate {
                                 pod_name: pod_name.as_str(),
                                 caller_source_node,
                                 runtime_upgrade,
+                                cold_boot_target_environment,
                                 may_abandon_claim: Some(&mut may_abandon_claim),
                             },
                             &claim.row,
@@ -1240,6 +1254,7 @@ impl KubernetesSubstrate {
                                         pod_name: pod_name.as_str(),
                                         caller_source_node,
                                         runtime_upgrade,
+                                        cold_boot_target_environment,
                                         may_abandon_claim: Some(&mut may_abandon_claim),
                                     },
                                     Some(pod),

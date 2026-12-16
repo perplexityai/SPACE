@@ -1050,6 +1050,7 @@ impl SandboxManagerService {
                 &mut node_client,
                 sandbox,
                 execution_generation.or(space_api_route_identity.execution_generation),
+                cold_boot_target_environment,
                 restored_snapshot.storage_uri.as_deref(),
             )
             .await
@@ -1721,15 +1722,17 @@ impl SandboxManagerService {
                     attempt_id,
                 )
                 .await;
-            } else if sandbox.pool_template.is_none() {
+            }
+            if sandbox.pool_template.is_none() {
                 cleanup_restored_snapshot_dir_async(id, &snapshot_dir, &self.node_manager);
             }
             activation_cleanup.complete_success();
         } else {
             let post_commit_cleanup = if let Some(attempt_id) = cold_boot_attempt_id {
-                super::activation_support::RestoreFinalizerCleanup::DiscardColdBootBackup(
+                super::activation_support::RestoreFinalizerCleanup::DiscardColdBootBackup {
                     attempt_id,
-                )
+                    snapshot_dir: sandbox.pool_template.is_none().then_some(snapshot_dir),
+                }
             } else if sandbox.pool_template.is_none() {
                 super::activation_support::RestoreFinalizerCleanup::RemoveSnapshotDir(snapshot_dir)
             } else {

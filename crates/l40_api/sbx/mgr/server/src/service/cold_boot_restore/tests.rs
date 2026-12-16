@@ -96,6 +96,7 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
     let armed = ArmedColdBootRollback {
         attempt_id: None,
         execution_generation: None,
+        target_environment: None,
         checkpoint_local_artifact_id: Some(first),
         checkpoint_storage_uri: Some("s3://bucket/snap-1".to_string()),
         previous_execution: None,
@@ -114,7 +115,11 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         ColdBootRollbackDecision::KeepArmed
     );
     assert_eq!(
-        classify_cold_boot_rollback(Some(&armed), None, Some("s3://bucket/snap-1")),
+        classify_cold_boot_rollback(
+            Some(&armed),
+            None,
+            Some(RollbackStorageUri::Staged("s3://bucket/snap-1"))
+        ),
         ColdBootRollbackDecision::KeepArmed
     );
     assert_eq!(
@@ -126,16 +131,43 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
     let remote = ArmedColdBootRollback {
         attempt_id: None,
         execution_generation: None,
+        target_environment: None,
         checkpoint_local_artifact_id: None,
         checkpoint_storage_uri: Some("s3://bucket/snap-1".to_string()),
         previous_execution: None,
     };
     assert_eq!(
-        classify_cold_boot_rollback(Some(&remote), None, Some("s3://bucket/snap-1")),
+        classify_cold_boot_rollback(
+            Some(&remote),
+            None,
+            Some(RollbackStorageUri::Staged("s3://bucket/snap-1"))
+        ),
         ColdBootRollbackDecision::Rollback
     );
     assert_eq!(
-        classify_cold_boot_rollback(Some(&remote), None, Some("s3://bucket/snap-2")),
+        classify_cold_boot_rollback(
+            Some(&remote),
+            None,
+            Some(RollbackStorageUri::UnstagedRequest("s3://bucket/snap-1"))
+        ),
+        ColdBootRollbackDecision::Rollback
+    );
+    // Unstaged request URI mismatch must keep backup A armed until B is verified/staged.
+    assert_eq!(
+        classify_cold_boot_rollback(
+            Some(&remote),
+            None,
+            Some(RollbackStorageUri::UnstagedRequest("s3://bucket/snap-2"))
+        ),
+        ColdBootRollbackDecision::KeepArmed
+    );
+    // Verified staged URI mismatch settles A's backup.
+    assert_eq!(
+        classify_cold_boot_rollback(
+            Some(&remote),
+            None,
+            Some(RollbackStorageUri::Staged("s3://bucket/snap-2"))
+        ),
         ColdBootRollbackDecision::DiscardStale
     );
     assert_eq!(
@@ -143,10 +175,14 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         ColdBootRollbackDecision::KeepArmed
     );
     // A local pin alone does not prove a newer checkpoint (adoption assigns a
-    // fresh ID to pre-existing vmstate): fail closed unless a URI mismatch
-    // proves a different checkpoint.
+    // fresh ID to pre-existing vmstate): fail closed unless a staged URI
+    // mismatch proves a different checkpoint.
     assert_eq!(
-        classify_cold_boot_rollback(Some(&remote), Some(first), Some("s3://bucket/snap-1")),
+        classify_cold_boot_rollback(
+            Some(&remote),
+            Some(first),
+            Some(RollbackStorageUri::Staged("s3://bucket/snap-1"))
+        ),
         ColdBootRollbackDecision::KeepArmed
     );
     assert_eq!(
@@ -154,13 +190,18 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         ColdBootRollbackDecision::KeepArmed
     );
     assert_eq!(
-        classify_cold_boot_rollback(Some(&remote), Some(first), Some("s3://bucket/snap-2")),
+        classify_cold_boot_rollback(
+            Some(&remote),
+            Some(first),
+            Some(RollbackStorageUri::Staged("s3://bucket/snap-2"))
+        ),
         ColdBootRollbackDecision::DiscardStale
     );
 
     let empty = ArmedColdBootRollback {
         attempt_id: None,
         execution_generation: None,
+        target_environment: None,
         checkpoint_local_artifact_id: None,
         checkpoint_storage_uri: None,
         previous_execution: None,
@@ -391,7 +432,7 @@ async fn preserve_publishes_armed_marker_only_after_snapshot_and_clears_stale_wi
         .unwrap();
     let row = service.lookup_sandbox(&id.to_string()).unwrap();
     let mut client = connect_node(&service.node_manager).await.unwrap();
-    let err = preserve_before_cold_boot(&service, &mut client, &row, None, None)
+    let err = preserve_before_cold_boot(&service, &mut client, &row, None, None, None)
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Internal);
@@ -403,7 +444,7 @@ async fn preserve_publishes_armed_marker_only_after_snapshot_and_clears_stale_wi
 
     // 2) When instance/ is absent, stale snapshot is STILL deleted before arming.
     std::fs::remove_dir_all(cache.join(id.to_string()).join("instance")).unwrap();
-    preserve_before_cold_boot(&service, &mut client, &row, None, None)
+    preserve_before_cold_boot(&service, &mut client, &row, None, None, None)
         .await
         .expect("preserve succeeds without instance/");
     assert_eq!(deletes.load(Ordering::SeqCst), 2);
@@ -421,7 +462,7 @@ async fn preserve_publishes_armed_marker_only_after_snapshot_and_clears_stale_wi
         )
         .serve();
     let mut fail_client = connect_node(&node_del_fail.connector()).await.unwrap();
-    let err = preserve_before_cold_boot(&service, &mut fail_client, &row, None, None)
+    let err = preserve_before_cold_boot(&service, &mut fail_client, &row, None, None, None)
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Internal);
@@ -433,7 +474,7 @@ async fn preserve_publishes_armed_marker_only_after_snapshot_and_clears_stale_wi
     // 4) Refuses to arm when neither local artifact ID nor storage URI is available.
     let mut unpinned_row = row.clone();
     unpinned_row.current_local_artifact_id = None;
-    let err = preserve_before_cold_boot(&service, &mut client, &unpinned_row, None, None)
+    let err = preserve_before_cold_boot(&service, &mut client, &unpinned_row, None, None, None)
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition);
@@ -463,6 +504,7 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
     let armed = ArmedColdBootRollback {
         attempt_id: None,
         execution_generation: None,
+        target_environment: None,
         checkpoint_local_artifact_id: Some(artifact_id),
         checkpoint_storage_uri: None,
         previous_execution: None,
@@ -510,6 +552,7 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
     let uri_armed = ArmedColdBootRollback {
         attempt_id: None,
         execution_generation: None,
+        target_environment: None,
         checkpoint_local_artifact_id: None,
         checkpoint_storage_uri: Some("s3://bucket/snap-uri".to_string()),
         previous_execution: None,
@@ -532,9 +575,13 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
 
     // With the matching pre-stage URI, rollback clears aborted execution and disarms.
     assert_eq!(
-        rollback_interrupted_cold_boot_restore(&service, &uri_row, Some("s3://bucket/snap-uri"))
-            .await
-            .expect("matching pre-stage URI rolls back"),
+        rollback_interrupted_cold_boot_restore(
+            &service,
+            &uri_row,
+            Some(RollbackStorageUri::UnstagedRequest("s3://bucket/snap-uri")),
+        )
+        .await
+        .expect("matching pre-stage URI rolls back"),
         ColdBootRollbackOutcome::Settled
     );
     assert_eq!(
@@ -681,10 +728,10 @@ async fn late_discard_does_not_delete_newer_attempts_backup() {
     let mut client = connect_node(&service.node_manager).await.unwrap();
 
     // Arm attempt 1, then a later attempt 2 overwrites the backup.
-    let attempt_1 = preserve_before_cold_boot(&service, &mut client, &row, None, None)
+    let attempt_1 = preserve_before_cold_boot(&service, &mut client, &row, None, None, None)
         .await
         .expect("arm attempt 1");
-    let attempt_2 = preserve_before_cold_boot(&service, &mut client, &row, None, None)
+    let attempt_2 = preserve_before_cold_boot(&service, &mut client, &row, None, None, None)
         .await
         .expect("arm attempt 2");
     assert_ne!(attempt_1, attempt_2);
@@ -737,10 +784,11 @@ async fn reattach_cleanup_only_discards_matching_committed_generation_and_preser
 
     let sandbox_dir = cache.join(id.to_string());
     std::fs::create_dir_all(&sandbox_dir).unwrap();
-    let write_armed = |gen_opt| {
+    let write_armed = |gen_opt, target_opt| {
         let armed = ArmedColdBootRollback {
             attempt_id: Some(Uuid::now_v7()),
             execution_generation: gen_opt,
+            target_environment: target_opt,
             checkpoint_local_artifact_id: Some(LocalArtifactId::new()),
             checkpoint_storage_uri: None,
             previous_execution: None,
@@ -761,7 +809,7 @@ async fn reattach_cleanup_only_discards_matching_committed_generation_and_preser
     );
 
     // 1) A newer attempt's backup (gen2) must not be deleted by a gen1 reattach.
-    write_armed(Some(gen2));
+    write_armed(Some(gen2), Some(target_env));
     discard_committed_cold_boot_on_reattach(&service, &id.to_string(), Some(gen1), target_env)
         .await;
     assert!(
@@ -770,13 +818,33 @@ async fn reattach_cleanup_only_discards_matching_committed_generation_and_preser
     );
 
     // 2) Unfenced reattach (None) must not delete any armed backup.
-    write_armed(Some(gen1));
+    write_armed(Some(gen1), Some(target_env));
     discard_committed_cold_boot_on_reattach(&service, &id.to_string(), None, target_env).await;
     assert!(preserved_armed_path(&cache, &id.to_string()).exists());
 
     // 3) Matching committed Started row (gen1) and armed sidecar (gen1) is discarded.
     discard_committed_cold_boot_on_reattach(&service, &id.to_string(), Some(gen1), target_env)
         .await;
+    assert!(!preserved_armed_path(&cache, &id.to_string()).exists());
+
+    // 4) Startup/exit recovery settles a committed Started row's matching backup
+    //    even with a dead runtime, while leaving mismatched generation or target alone.
+    let other_env = envs[0]
+        .definition()
+        .execution_requirements()
+        .unwrap()
+        .environment()
+        .unwrap();
+    write_armed(Some(gen2), Some(target_env));
+    settle_committed_cold_boot_on_startup(&service, &id.to_string()).await;
+    assert!(preserved_armed_path(&cache, &id.to_string()).exists());
+
+    write_armed(Some(gen1), Some(other_env));
+    settle_committed_cold_boot_on_startup(&service, &id.to_string()).await;
+    assert!(preserved_armed_path(&cache, &id.to_string()).exists());
+
+    write_armed(Some(gen1), Some(target_env));
+    settle_committed_cold_boot_on_startup(&service, &id.to_string()).await;
     assert!(!preserved_armed_path(&cache, &id.to_string()).exists());
 
     service.shutdown_token.cancel();

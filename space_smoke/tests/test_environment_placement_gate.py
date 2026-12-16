@@ -119,6 +119,10 @@ def _pod(annotations: Mapping[str, str]) -> SandboxPodRender:
 class EnvironmentPlacementGateTests(unittest.TestCase):
     def test_restore_pair_refuses_broad_activation_before_mutation(self) -> None:
         class Control(_Control):
+            def __init__(self) -> None:
+                super().__init__(None)
+                self.writes: list[tuple[object, ...]] = []
+
             def environment_placement_env(self, *, include_activation_upgrade: bool = False) -> dict[str, str | None]:
                 assert include_activation_upgrade
                 return {
@@ -128,9 +132,14 @@ class EnvironmentPlacementGateTests(unittest.TestCase):
                     f"controller:{RUNTIME_UPGRADE_AT_ACTIVATION_ENV}": "true",
                 }
 
-        gate = EnvironmentPlacementGate(_Fixture(), Control(None), ResourceScope())
+            def set_environment_placement_gate(self, *args: object, **kwargs: object) -> None:
+                self.writes.append((args, kwargs))
+
+        control = Control()
+        gate = EnvironmentPlacementGate(_Fixture(), control, ResourceScope())
         with self.assertRaisesRegex(SmokeConfigurationError, "broad activation off on controller"):
             gate.turn_on(restore_pair=(OTHER_REF, TARGET_REF))
+        self.assertEqual(control.writes, [])
 
     def test_ordinary_restore_rejects_upgrade_and_wrong_environment(self) -> None:
         annotations = {
