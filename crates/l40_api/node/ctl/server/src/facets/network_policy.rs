@@ -129,6 +129,26 @@ pub(super) fn network_policy_state_requests(
         .collect()
 }
 
+/// The templates a pass asks the internal API for with its first request.
+/// A full pass adds the deferred templates the node doesn't list, ones only
+/// inheriting sandboxes name: fetched with a later batch, they would wait
+/// behind the first batch's templates every pass. A triggered pass asks only
+/// for its own items.
+pub(super) fn templates_to_ask(
+    mut templates: Vec<String>,
+    deferred: &BTreeSet<String>,
+    full_pass: bool,
+) -> Vec<String> {
+    if full_pass {
+        for template in deferred {
+            if !templates.contains(template) {
+                templates.push(template.clone());
+            }
+        }
+    }
+    templates
+}
+
 pub(super) async fn refresh_network_policy(
     node_id: &str,
     node_role: Option<NodeRole>,
@@ -145,20 +165,24 @@ pub(super) async fn refresh_network_policy(
             return Err(error);
         }
     };
+    let deferred_templates = DEFERRED_TEMPLATES
+        .lock()
+        .map(|deferred| deferred.clone())
+        .unwrap_or_default();
+    let templates = templates_to_ask(templates, &deferred_templates, full_pass);
     let mut stats = ReconcileStats {
         templates_seen: templates.len() as u64,
         sandboxes_seen: sandbox_ids.len() as u64,
         ..ReconcileStats::default()
     };
-    let mut pass = PassRecord::default();
+    let mut pass = PassRecord {
+        deferred_templates,
+        ..PassRecord::default()
+    };
     if templates.is_empty() && sandbox_ids.is_empty() {
         finish_forward_rules_pass(full_pass.then_some(&pass.seen));
         return Ok(InboundFacetResult::from_stats(stats));
     }
-    pass.deferred_templates = DEFERRED_TEMPLATES
-        .lock()
-        .map(|deferred| deferred.clone())
-        .unwrap_or_default();
     let mut readers = ForwardRuleReaders::new(manager_accepts_forward_rules);
     let mut asked: BTreeSet<String> = templates.iter().cloned().collect();
     let mut element_errors = BTreeMap::new();
@@ -224,6 +248,11 @@ pub(super) async fn refresh_network_policy(
     // Published after a failed pass too, but only a complete full pass knows
     // which held items are gone.
     finish_forward_rules_pass((full_pass && passed.is_ok()).then_some(&pass.seen));
+    if full_pass && passed.is_ok() {
+        // A deferred template the internal API didn't return is gone.
+        pass.deferred_templates
+            .retain(|template| pass.seen.contains(&format!("template:{template}")));
+    }
     if let Ok(mut deferred) = DEFERRED_TEMPLATES.lock() {
         *deferred = pass.deferred_templates;
     }

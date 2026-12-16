@@ -2514,6 +2514,104 @@ async fn templates_the_budget_cut_off_go_first_next_pass() {
     assert!(second.template_defaults.contains_key("t-8"));
 }
 
+/// A template only an inheriting sandbox names is fetched with that
+/// sandbox's batch. When the budget runs out before it, the next full pass
+/// asks for it with the first request, so it goes ahead of the templates the
+/// node lists instead of waiting behind them every pass.
+#[tokio::test(start_paused = true)]
+async fn a_full_pass_asks_first_for_a_template_a_later_batch_deferred() {
+    use network_policy::{ForwardRuleReaders, add_inherited_templates};
+    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
+    let state = |name: &str| TemplateNetworkPolicyState {
+        template: name.to_owned(),
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+    };
+    let listed = (0..8).map(|i| format!("t-{i}")).collect::<Vec<_>>();
+    let inheritor = SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Template as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: "late".to_owned(),
+    };
+    let mut managers = FakeManagers {
+        template_delay: Duration::from_secs(4),
+        ..Default::default()
+    };
+    let mut readers = ForwardRuleReaders::new(|_| std::future::ready(true));
+
+    // First pass: the listed templates use the budget in the first batch, so
+    // the inheritor's template, fetched with the second batch, isn't sent.
+    let mut first = network_policy::PassRecord::default();
+    let mut asked: BTreeSet<String> = listed.iter().cloned().collect();
+    let batches = [
+        GetNodeNetworkPolicyStateResponse {
+            templates: listed.iter().map(|name| state(name)).collect(),
+            sandboxes: Vec::new(),
+        },
+        GetNodeNetworkPolicyStateResponse {
+            templates: Vec::new(),
+            sandboxes: vec![inheritor.clone()],
+        },
+    ];
+    for mut response in batches {
+        add_inherited_templates(&mut response, &mut asked, &mut BTreeMap::new(), |names| {
+            std::future::ready(Ok(names.iter().map(|name| state(name)).collect()))
+        })
+        .await;
+        network_policy::apply_network_policy_state(
+            response,
+            &mut ReconcileStats::default(),
+            "node-1",
+            &mut managers,
+            &mut readers,
+            &mut first,
+            &mut BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(first.deferred_templates.contains("late"));
+
+    // Next full pass: the first request asks for it, and it is sent first.
+    let requests = network_policy::network_policy_state_requests(
+        "node-1",
+        None,
+        network_policy::templates_to_ask(listed.clone(), &first.deferred_templates, true),
+        vec![inheritor.sandbox_id.clone()],
+        1,
+    );
+    assert!(requests[0].templates.contains(&"late".to_owned()));
+    let mut second = network_policy::PassRecord {
+        deferred_templates: first.deferred_templates.clone(),
+        ..Default::default()
+    };
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: requests[0]
+                .templates
+                .iter()
+                .map(|name| state(name))
+                .collect(),
+            sandboxes: Vec::new(),
+        },
+        &mut ReconcileStats::default(),
+        "node-1",
+        &mut managers,
+        &mut readers,
+        &mut second,
+        &mut BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+    assert!(second.template_defaults.contains_key("late"));
+    // A triggered pass asks only for what it was given.
+    assert!(
+        network_policy::templates_to_ask(Vec::new(), &first.deferred_templates, false).is_empty()
+    );
+}
+
 /// A template whose default fails to apply doesn't stop the pass: the next
 /// template is still sent, and only the failed one is an item error.
 #[tokio::test]
