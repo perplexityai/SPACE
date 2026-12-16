@@ -53,9 +53,11 @@ jobs:
         shard: [1, 2, 3, 4, 5]
     # Shadow lane: not a required check during migration while the Bazel-native
     # `rules_oci` + `rules_systemtest` Kind fixture proves parity with `kind-ci.yml`.
-    environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
+    # Main pushes and merge-queue runs write to the remote cache, so the push
+    # run after a merge finds the result its queue run already produced.
+    environment: ${{ github.repository == 'perplexityai/SPACE' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'merge_group') && 'ci' || '' }}
     env:
-      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
+      BB_RW_KEY: ${{ github.repository == 'perplexityai/SPACE' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'merge_group') && secrets.BB_RW_KEY || '' }}
       BAZEL_REMOTE_EXEC: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

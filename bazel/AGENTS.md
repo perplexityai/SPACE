@@ -106,7 +106,10 @@ and Bazel CI workflows in SPACE.
   `vars.BB_RO_KEY` (with `BB_READ_ONLY: "1"` on read-only lanes) so external
   contributors get remote cache hits. Bind `environment: ci` and
   `secrets.BB_RW_KEY` only on `push` to `refs/heads/main` in
-  `perplexityai/SPACE`.
+  `perplexityai/SPACE`, and on `merge_group` runs for `main` in a job whose
+  result the push run would otherwise repeat (today the Kind Direct lane).
+  [`tools/ci/bazel.sh`](../tools/ci/bazel.sh) uses the key only on those two
+  events; pull requests and dispatches never write.
 - **Buildifier**: Keep all `MODULE.bazel`, `BUILD.bazel`, and `.bzl` files
   clean under `buildifier -mode=check -lint=warn`.
 - **Gazelle**: Let Gazelle (`//bazel/gazelle:gazelle`, configured for Go,

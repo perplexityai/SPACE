@@ -44,8 +44,19 @@ case "$command" in
     # BB_RW_KEY secret and never upload local test results; BB_READ_ONLY=1 lets
     # them read RBE-cached build outputs via BB_RO_KEY without weakening the
     # main-branch writer-key requirement for the primary build job.
-    if [[ "${BB_READ_ONLY:-}" != "1" &&
-          "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main &&
+    #
+    # A merge-queue run builds and tests the exact commit `main` becomes when
+    # the entry merges, so a job that passes BB_RW_KEY there writes too, and
+    # the push run that follows finds its results instead of repeating them.
+    # The queue stays opt-in per job: without the key it reads, as before.
+    writer=
+    case "${GITHUB_EVENT_NAME:-}:${GITHUB_REF:-}" in
+      push:refs/heads/main) writer=1 ;;
+      merge_group:refs/heads/gh-readonly-queue/main/*)
+        [[ -z "${BB_RW_KEY:-}" ]] || writer=1
+        ;;
+    esac
+    if [[ -n "$writer" && "${BB_READ_ONLY:-}" != "1" &&
           "${GITHUB_REPOSITORY:-}" == perplexityai/SPACE &&
           "$(git -C "${GITHUB_WORKSPACE:?}" rev-parse HEAD)" == "${GITHUB_SHA:-}" ]]; then
       : "${BB_RW_KEY:?Main CI requires the BuildBuddy writer key BB_RW_KEY}"

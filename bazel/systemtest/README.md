@@ -424,8 +424,11 @@ Two independent shadow workflows run the Bazel Kind lanes on
   - **Fork-safe remote cache keys:** All PRs (including external forks) receive
     ungated read-only BuildBuddy cache access via `BB_RO_KEY: ${{
     vars.BB_RO_KEY }}`. Write access (`BB_RW_KEY: ${{ secrets.BB_RW_KEY }}`,
-    gated by `environment: ci`) is enabled strictly on `push` events to
-    `refs/heads/main` in `perplexityai/SPACE`.
+    gated by `environment: ci`) is enabled on `push` events to
+    `refs/heads/main` and on `merge_group` runs for `main` in
+    `perplexityai/SPACE`. A merge-queue run tests the commit `main` becomes
+    when the entry merges, so the push run that follows finds the queue's
+    result in the remote cache instead of repeating the shard.
 - **[`.github/workflows/bazel-kind-matrix-ci.yml`](../../.github/workflows/bazel-kind-matrix-ci.yml)
   (`Bazel Kind Matrix CI (shadow)`).** Uses read-only BuildBuddy access
   (`BB_RO_KEY`, `BB_READ_ONLY: "1"`) to pull cached RBE artifacts and runs:
