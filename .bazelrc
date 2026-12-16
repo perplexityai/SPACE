@@ -8,6 +8,13 @@ common --repo_env=BAZEL_DO_NOT_DETECT_SWIFT_TOOLCHAIN=1
 common --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1
 common --@protobuf//bazel/toolchains:prefer_prebuilt_protoc
 
+# Java runs one tool, the OpenAPI Generator behind //bazel:m1_python_sdk. Use
+# the JDK Bazel downloads so no action reads a JDK from the host or RBE image.
+common --java_language_version=21
+common --java_runtime_version=remotejdk_21
+common --tool_java_language_version=21
+common --tool_java_runtime_version=remotejdk_21
+
 # Avoid uploading/downloading large uncompressed Docker-save tarballs through remote CAS.
 build --modify_execution_info=^OCITarball$=+no-remote-cache
 

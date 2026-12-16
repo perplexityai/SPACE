@@ -42,6 +42,7 @@ bazel_dep(name = "redis", version = "7.2.4.bcr.2", dev_dependency = True)
 bazel_dep(name = "rules_distroless", version = "0.11.2", dev_dependency = True)
 bazel_dep(name = "rules_helm", version = "0.39.0", dev_dependency = True)
 bazel_dep(name = "rules_itest", version = "0.0.61", dev_dependency = True)
+bazel_dep(name = "rules_java", version = "9.3.0", dev_dependency = True)
 bazel_dep(name = "rules_nodejs", version = "6.7.7", dev_dependency = True)
 bazel_dep(name = "rules_oci", version = "2.3.5", dev_dependency = True)
 bazel_dep(name = "rules_pkg", version = "1.2.0", dev_dependency = True)
@@ -197,6 +198,17 @@ http_file(
     downloaded_file_path = "datadog-3.233.0.tgz",
     sha256 = "4a2d2fa9b1e5f40ca077b4ceef2dc704affccbd0c4dff28bb0e889b15da7c2a6",
     urls = ["https://github.com/DataDog/helm-charts/releases/download/datadog-3.233.0/datadog-3.233.0.tgz"],
+)
+
+# OpenAPI Generator v7.25.0, the release scripts/check-m1-sdk-generation.sh
+# takes as a container image. The digest matches Maven Central's published
+# SHA-1 for the same file (56a9bb79e3bb565f477eddca2c6daa288a9c6f35).
+http_file(
+    name = "openapi_generator_cli",
+    dev_dependency = True,
+    downloaded_file_path = "openapi-generator-cli-7.25.0.jar",
+    sha256 = "41ce4f6b07f196676439d710759fa1ced7a08066d06ff1bf314681470289efae",
+    urls = ["https://repo1.maven.org/maven2/org/openapitools/openapi-generator-cli/7.25.0/openapi-generator-cli-7.25.0.jar"],
 )
 
 bazel_lib_toolchains = use_extension("@bazel_lib//lib:extensions.bzl", "toolchains", dev_dependency = True)
