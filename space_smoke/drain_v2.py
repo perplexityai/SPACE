@@ -3947,12 +3947,13 @@ class DrainV2Assertions:
         timeout: float = 600,
         after_dispatch: Callable[[], None] | None = None,
         after_row_deleted: Callable[[], None] | None = None,
+        after_row_retained: Callable[[], None] | None = None,
     ) -> None:
         """`:terminate` reaches the worker's instance through the `aws`
         terminator and Kind's fake EC2. Once the controller records the
         dispatch, the harness plays the cloud's part, stopping the worker and
         deleting its Node; once EC2 says the instance is terminated and a GET
-        finds the Node gone, the drain deletes the row, with no tombstone.
+        finds the Node gone, the drain tries to delete the row, with no tombstone.
         The worker comes back as a same-name replacement, unsealed.
 
         `after_dispatch` runs once the dispatch is recorded, before the
@@ -3965,9 +3966,15 @@ class DrainV2Assertions:
         still stopped with its Node deleted, before it comes back; should it
         raise, cleanup starts the worker.
 
+        With a surviving reference use `after_row_retained` instead. Wait for
+        the drain to release the row before asking the sandbox to wake: the
+        terminating phase still blocks a Created target at dispatch.
+
         Runs inside `v2_controller` after `give_fake_instance`.
         """
 
+        if after_row_deleted is not None and after_row_retained is not None:
+            raise ValueError("choose one node-row outcome")
         started = time.monotonic()
         labels, provider_id, replacement = self._terminate_and_dispatch()
         steps = {"dispatched": round(time.monotonic() - started, 1)}
@@ -3977,6 +3984,26 @@ class DrainV2Assertions:
         finally:
             restart = self._stop_then_arm_replacement(labels, provider_id)
         steps["worker_stopped"] = round(time.monotonic() - started, 1)
+        if after_row_retained is not None:
+            deadline = time.monotonic() + timeout
+            while True:
+                columns = self._control.drain_v2_status(self.node_id)
+                if columns is not None and columns.engine is None and columns.status is None:
+                    break
+                self._fixture.verify(
+                    columns is not None and time.monotonic() < deadline,
+                    "the drain did not hand back the referenced node row",
+                    drain_status=drain_status_evidence(columns),
+                )
+                self._fixture.wait(3)
+            self.expect_still_let_go()
+            self._fixture.verify(self._control.kube_node_uid(self.node_name) is None, "old Node still present")
+            steps["row_retained"] = round(time.monotonic() - started, 1)
+            self._fixture.record("terminate_seconds", steps)
+            after_row_retained()
+            self._come_back(restart, replacement, timeout=timeout)
+            self._fixture.record("after_terminate", {"row_retained": True, "replacement_instance": replacement})
+            return
         self._expect_row_deleted_without_tombstone(timeout=timeout)
         steps["row_deleted"] = round(time.monotonic() - started, 1)
         if after_row_deleted is not None:

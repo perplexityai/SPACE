@@ -17,7 +17,7 @@ def v2_drain_hands_off_a_retired_suspend(test: smoke.CommandSandboxFixture) -> N
     """Drain a paused VM behind stale placement, remove its local copy and restore disk and memory elsewhere."""
     drain = test.drain_v2
     path = "/tmp/suspend-handoff"
-    with drain.v2_controller():
+    with drain.v2_controller(aws=True):
         drain.pin_to_resident_worker(away_from_fixture=True)
         drain.give_fake_instance()
         with drain.paused_capture_retention() as (_, evacuate):
@@ -45,10 +45,13 @@ def v2_drain_hands_off_a_retired_suspend(test: smoke.CommandSandboxFixture) -> N
                         drain.expect_retired_pod_gone(pod)
                     state = drain.node_state(subject)
                     test.verify(state is None, "drained worker retained the suspended copy", state=state)
-                with test.phase("restore the actual capture on the other worker"):
+                def recover() -> None:
                     drain.wake_elsewhere(resident)
                     drain.expect_file(resident, path)
                     drain.expect_memory(resident, digest)
                     drain.wake_elsewhere(active)
                     drain.expect_file(active, path)
                     drain.expect_memory(active, active_digest)
+
+                with test.phase("terminate the worker and restore both captures while it is gone"):
+                    drain.terminate(after_row_deleted=recover)

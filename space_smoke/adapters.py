@@ -10200,6 +10200,9 @@ print(removed)
 
     def _apply_drain_v2_env(self, values: Mapping[str, str | None]) -> None:
         self._set_controller_env(values, "a drain v2 controller deployment write")
+        running = self._running_controller_env_literals(tuple(values), value_from_refusal="; expected literals")
+        if not running or any(env != dict(values) for env in running):
+            raise RuntimeError("running controllers did not take the selected drain settings")
 
     # --- public API env for the drain -----------------------------------------
     #
