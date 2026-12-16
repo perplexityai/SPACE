@@ -28,6 +28,7 @@ resolve_runfile() {
 port=""
 initdb=""
 postgres=""
+cluster_name=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -43,6 +44,10 @@ while [[ $# -gt 0 ]]; do
       postgres="$2"
       shift 2
       ;;
+    --cluster-name)
+      cluster_name="$2"
+      shift 2
+      ;;
     *)
       echo "postgres_launcher.sh: unknown argument: $1" >&2
       exit 2
@@ -51,7 +56,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "${port}" || -z "${initdb}" || -z "${postgres}" ]]; then
-  echo "usage: postgres_launcher.sh --port PORT --initdb PATH --postgres PATH" >&2
+  echo "usage: postgres_launcher.sh --port PORT --initdb PATH --postgres PATH [--cluster-name NAME]" >&2
   exit 2
 fi
 
@@ -68,8 +73,6 @@ pg_runfiles_root="$(cd "$(dirname "${initdb_abs}")/.." && pwd)"
 
 # Use TCP-only (`-k ""`) because Bazel sandbox `$TEST_TMPDIR` paths exceed
 # Linux's 107-byte Unix-domain `sun_path` limit.
-# Keep GUC parity with `space_start_test_postgres` in `ci/scripts/lib/test-deps.sh`:
-# disabling JIT prevents LLVM compilation from saturating concurrent test runs.
 pg_args=(
   -h 127.0.0.1
   -p "${port}"
@@ -79,8 +82,12 @@ pg_args=(
   -c synchronous_commit=off
   -c full_page_writes=off
   -c max_connections=200
-  -c jit=off
 )
+# A caller that picked the port itself names the server, to tell it from
+# another already listening there.
+if [[ -n "${cluster_name}" ]]; then
+  pg_args+=(-c "cluster_name=${cluster_name}")
+fi
 
 # Stage a physical copy of only the filtered PostgreSQL runfiles tree (which
 # excludes `GLIBC_2.36` host-incompatible libs via `postgres.BUILD.bazel`) into

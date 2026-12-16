@@ -1,9 +1,14 @@
-//! Shared Postgres testcontainer fixture for migrator tests.
+//! Shared throwaway Postgres fixture for migrator tests.
 //!
 //! Starts a throwaway Postgres via Docker. When no container runtime is
 //! reachable it fails the test, or returns `Ok(None)` for the test to skip
 //! when the run opted out, by the same rule as the shared fixtures
 //! (`pplx_space_db_test_fixtures::report_unavailable_dependency`).
+//!
+//! Under Bazel the test target declares the Postgres launcher and binaries
+//! as runfiles and names them in [`POSTGRES_LAUNCHER_ENV`] and its two
+//! siblings. The fixture then starts a server of its own from those, with no
+//! container runtime and no image pull.
 //!
 //! [`bare_postgres_server`] instead returns the bare server nextest's
 //! `bare-postgres` setup script starts for the run, when it published one. A
@@ -14,8 +19,10 @@ use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::str::FromStr as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use pplx_space_sql_locator::sql;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection as _, PgConnection, PgPool};
 use testcontainers::{ContainerAsync, ImageExt, core::Mount, runners::AsyncRunner};
@@ -26,9 +33,20 @@ pub(crate) use pplx_space_test_env::TestResult;
 /// The bare server `ci/scripts/setup-nextest-postgres.sh --bare` starts for a
 /// nextest run: nothing applied, and no other suite's tests on it.
 const BARE_POSTGRES_ADMIN_URL_ENV: &str = "SPACE_TEST_BARE_POSTGRES_ADMIN_URL";
+/// `//bazel/itest:postgres_launcher` and the `initdb` and `postgres` binaries
+/// it runs, which `bazel/itest/service_test_wrapper.sh` resolves from the
+/// test's runfiles.
 const POSTGRES_LAUNCHER_ENV: &str = "SPACE_TEST_POSTGRES_LAUNCHER";
 const POSTGRES_INITDB_ENV: &str = "SPACE_TEST_POSTGRES_INITDB";
 const POSTGRES_BIN_ENV: &str = "SPACE_TEST_POSTGRES_BIN";
+
+/// How many times a fixture starts a local server before it fails. The port
+/// is chosen by binding and releasing one, so another process can take it
+/// before the server binds it.
+const LOCAL_POSTGRES_ATTEMPTS: u32 = 3;
+
+/// Numbers this process's local servers, for their `cluster_name`.
+static LOCAL_POSTGRES_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) struct PostgresFixture {
     pub(crate) pool: PgPool,
@@ -75,11 +93,14 @@ impl Drop for TimedContainer {
     }
 }
 
+/// What keeps a fixture's own server running, held only to drop.
 enum OwnedPostgres {
-    Container(TimedContainer),
+    Container { _container: TimedContainer },
     Process { _process: LocalPostgresProcess },
 }
 
+/// The launcher of a local server. Dropping it sends the launcher `SIGTERM`,
+/// which stops the server and removes its data directory, and waits for it.
 struct LocalPostgresProcess(Child);
 
 impl Drop for LocalPostgresProcess {
@@ -170,6 +191,7 @@ pub(crate) async fn bare_postgres_server() -> TestResult<Option<PostgresServer>>
     }))
 }
 
+/// A server of this test's own, started from the test's runfiles.
 async fn local_postgres_fixture(launcher: &str) -> TestResult<PostgresFixture> {
     let initdb = std::env::var(POSTGRES_INITDB_ENV).map_err(|err| {
         format!("{POSTGRES_INITDB_ENV} must be set with {POSTGRES_LAUNCHER_ENV}: {err}")
@@ -179,32 +201,72 @@ async fn local_postgres_fixture(launcher: &str) -> TestResult<PostgresFixture> {
     })?;
 
     let setup_started = Instant::now();
+    let mut attempt = 1_u32;
+    loop {
+        match start_local_postgres(launcher, &initdb, &postgres).await? {
+            Ok(fixture) => {
+                eprintln!(
+                    "pg_test_support: local postgres setup {:.2}s ({attempt} attempt{})",
+                    setup_started.elapsed().as_secs_f64(),
+                    if attempt == 1 { "" } else { "s" },
+                );
+                return Ok(fixture);
+            }
+            Err(reason) if attempt < LOCAL_POSTGRES_ATTEMPTS => {
+                eprintln!("pg_test_support: local postgres attempt {attempt} failed: {reason}");
+                attempt += 1;
+            }
+            Err(reason) => {
+                return Err(format!(
+                    "local postgres did not start in {LOCAL_POSTGRES_ATTEMPTS} attempts: {reason}"
+                )
+                .into());
+            }
+        }
+    }
+}
+
+/// One attempt at a local server. The inner error is one a new port can fix:
+/// the launcher exited before it accepted a connection, or the port answers
+/// for another server.
+async fn start_local_postgres(
+    launcher: &str,
+    initdb: &str,
+    postgres: &str,
+) -> TestResult<Result<PostgresFixture, String>> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     drop(listener);
+    // Names the server so that a connection proves it reached this one: a
+    // server already on the port would accept the connection while this
+    // launcher is still running `initdb`.
+    let cluster_name = format!(
+        "space-migrate-{}-{}",
+        std::process::id(),
+        LOCAL_POSTGRES_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    );
 
+    // The server's log goes to the test's stderr, as the shared servers' does.
     let child = Command::new(launcher)
         .args([
             "--port",
             &port.to_string(),
             "--initdb",
-            &initdb,
+            initdb,
             "--postgres",
-            &postgres,
+            postgres,
+            "--cluster-name",
+            &cluster_name,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .spawn()?;
     let mut process = LocalPostgresProcess(child);
 
     let server = format!("127.0.0.1:{port}");
     let url = format!("postgres://postgres@{server}/postgres?sslmode=disable");
-    let connect_started = Instant::now();
-    let deadline = connect_started + Duration::from_secs(30);
-    let mut pool_connects = 0_u32;
+    let deadline = Instant::now() + Duration::from_secs(30);
     let pool = loop {
-        pool_connects += 1;
         match PgPoolOptions::new()
             .max_connections(2)
             .acquire_timeout(Duration::from_secs(2))
@@ -214,10 +276,9 @@ async fn local_postgres_fixture(launcher: &str) -> TestResult<PostgresFixture> {
             Ok(pool) => break pool,
             Err(err) => {
                 if let Some(status) = process.0.try_wait()? {
-                    return Err(format!(
-                        "local postgres launcher exited early ({status}) before accepting connections: {err}"
-                    )
-                    .into());
+                    return Ok(Err(format!(
+                        "the launcher exited ({status}) before port {port} accepted a connection: {err}"
+                    )));
                 }
                 if Instant::now() >= deadline {
                     return Err(err.into());
@@ -226,18 +287,21 @@ async fn local_postgres_fixture(launcher: &str) -> TestResult<PostgresFixture> {
             }
         }
     };
-    eprintln!(
-        "pg_test_support: local postgres connect {:.2}s ({pool_connects} pool connect{}), setup {:.2}s",
-        connect_started.elapsed().as_secs_f64(),
-        if pool_connects == 1 { "" } else { "s" },
-        setup_started.elapsed().as_secs_f64(),
-    );
-    Ok(PostgresFixture {
+    let served: String = sqlx::query_scalar(sql!("SELECT current_setting('cluster_name')"))
+        .fetch_one(&pool)
+        .await?;
+    if served != cluster_name {
+        pool.close().await;
+        return Ok(Err(format!(
+            "port {port} answers for cluster {served:?}, not {cluster_name:?}"
+        )));
+    }
+    Ok(Ok(PostgresFixture {
         pool,
         server,
         database: "postgres".to_owned(),
         _owner: Some(Arc::new(OwnedPostgres::Process { _process: process })),
-    })
+    }))
 }
 
 pub(crate) async fn postgres_fixture() -> TestResult<Option<PostgresFixture>> {
@@ -282,15 +346,12 @@ pub(crate) async fn postgres_fixture() -> TestResult<Option<PostgresFixture>> {
             return Ok(None);
         }
     };
-    let container = Arc::new(OwnedPostgres::Container(TimedContainer(Some(container))));
+    let container = TimedContainer(Some(container));
     let container_elapsed = setup_started.elapsed();
     let port_started = Instant::now();
     let server = async {
-        let OwnedPostgres::Container(timed) = container.as_ref() else {
-            unreachable!("container was constructed above");
-        };
-        let host = timed.container().get_host().await?;
-        let port = timed.container().get_host_port_ipv4(5432).await?;
+        let host = container.container().get_host().await?;
+        let port = container.container().get_host_port_ipv4(5432).await?;
         TestResult::Ok(format!("{host}:{port}"))
     }
     .await;
@@ -339,6 +400,8 @@ pub(crate) async fn postgres_fixture() -> TestResult<Option<PostgresFixture>> {
         pool,
         server,
         database: "postgres".to_owned(),
-        _owner: Some(container),
+        _owner: Some(Arc::new(OwnedPostgres::Container {
+            _container: container,
+        })),
     }))
 }
