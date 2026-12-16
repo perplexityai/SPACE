@@ -60,6 +60,10 @@ fixtures) fall under the rule above and are not listed here.
 
 Postgres rows:
 
+- One inactive `forgotten` generation for a suspended sandbox, naming the
+  worker and route of its interrupted download (`abandoned_download`). The
+  public API cannot dispatch a restore without also retrying it.
+
 - One inactive, materialized successor in `sandbox_k8s_executions` for a
   scenario-owned paused resident (`paused_capture_retention`, through
   `PausedCaptureRetention.arm_refusal`): no API
@@ -94,11 +98,19 @@ Postgres rows:
 
 Node database files:
 
+- Only the completed pulls for the scenario's exact restore scope on its
+  leased worker (`abandoned_download`). No API can expire that history on
+  demand; never remove active jobs or change their status.
+
 - sandbox-manager's database files removed from a stopped worker as it starts
   again as a same-name replacement (`start_kind_worker`): a replacement
   machine starts with an empty disk.
 
 Kubernetes objects:
+
+- One replay of the scenario sandbox's pod with its suspend checkpoint on
+  the other worker, blocked at publication and stopped before another
+  launch (`abandoned_download`). The shim and both transfer owners run normally.
 
 - Node writes made with node-ctl's own token, and the admin Node writes that
   set them up and revert them (`patch_node_as`): the admission policy over

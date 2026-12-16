@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -2387,6 +2388,13 @@ class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
     def paused_capture_retention(
         self, cancel_and_confirm: Callable[[], None]
     ) -> PausedCaptureRetention: ...
+
+    def abandoned_download(
+        self, node_name: str, sandbox_id: str, suspend: Callable[[], SnapshotRecord],
+        isolate: Callable[[], None], *, retry_inputs: bool,
+    ) -> AbstractContextManager[tuple[dict[str, int], int]]: ...
+
+    def restore_download_sizes(self, node_name: str, sandbox_id: str) -> dict[str, int]: ...
 
     def published_suspend(self, node_name: str, sandbox_id: str) -> PublishedSuspend: ...
 

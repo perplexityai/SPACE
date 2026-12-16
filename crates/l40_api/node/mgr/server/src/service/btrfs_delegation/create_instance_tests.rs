@@ -37,6 +37,50 @@ fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
+#[test]
+fn received_download_rejects_unrecognized_files_before_removal() {
+    let root = tempfile::tempdir().unwrap();
+    let disk = root.path().join("instance");
+    fs::create_dir(&disk).unwrap();
+    for name in ["rootfs.ext4", "metadata.json", "manifest.json"] {
+        fs::write(disk.join(name), b"received").unwrap();
+    }
+    let witness = ".restore-download-test";
+    assert!(download_root(root.path(), witness).unwrap().is_none());
+    fs::write(root.path().join(witness), []).unwrap();
+    let pinned = download_root(root.path(), witness).unwrap().unwrap();
+    fs::write(disk.join("extra"), b"unknown").unwrap();
+    assert_eq!(
+        remove_download_instance(&pinned).unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(fs::read(disk.join("rootfs.ext4")).unwrap(), b"received");
+    fs::remove_file(disk.join("extra")).unwrap();
+
+    // Receive can stop with a read-only landing, before it clears the flag
+    // and renames the subvolume to instance. Reopen as a retrying caller.
+    let landing = root.path().join("instance.ro");
+    artifact_fs::btrfs::create(&pinned, "instance.ro".as_ref()).unwrap();
+    fs::write(landing.join("rootfs.ext4"), b"received").unwrap();
+    fs::write(landing.join("extra"), b"unknown").unwrap();
+    let refusal = remove_download_instance(&pinned).unwrap_err();
+    assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(refusal.message(), "unexpected restore instance contents");
+    assert_eq!(fs::read(disk.join("rootfs.ext4")).unwrap(), b"received");
+    assert_eq!(fs::read(landing.join("extra")).unwrap(), b"unknown");
+    fs::remove_file(landing.join("extra")).unwrap();
+    if on_btrfs(root.path()) {
+        artifact_fs::set_readonly(&landing, true).unwrap();
+    }
+    drop(pinned);
+    for _ in 0..2 {
+        let pinned = download_root(root.path(), witness).unwrap().unwrap();
+        remove_download_instance(&pinned).unwrap();
+        assert!(!disk.exists());
+        assert!(!landing.exists());
+    }
+}
+
 /// A restore that finds no `instance/` gets an empty one it can write its
 /// rootfs into: sandbox-manager's, mode 0755, and reported as a subvolume
 /// exactly when the cache filesystem is btrfs.

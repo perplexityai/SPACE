@@ -78,7 +78,8 @@ pub(crate) fn shared_cache_group() -> Gid {
 }
 
 /// Create directory `name` in `parent` for members of `group` to read
-/// through, whatever the umask and whether `parent` passes its group on.
+/// through, returning whether this call created it, whatever the umask
+/// and whether `parent` passes its group on.
 /// Production passes [`shared_cache_group`].
 ///
 /// `parent` must be the administrator-controlled cache directory: it is opened
@@ -88,7 +89,7 @@ pub(crate) fn prepare_readable_child(
     parent: &Path,
     name: &OsStr,
     group: Gid,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     let mut parts = Path::new(name).components();
     if !matches!(
         (parts.next(), parts.next()),
@@ -101,17 +102,19 @@ pub(crate) fn prepare_readable_child(
     }
     let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
     let parent = File::from(open(parent, flags, Mode::empty())?);
-    match mkdirat(&parent, name, Mode::from_bits_truncate(0o750)) {
-        Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+    let created = match mkdirat(&parent, name, Mode::from_bits_truncate(0o750)) {
+        Ok(()) => true,
+        Err(nix::errno::Errno::EEXIST) => false,
         Err(error) => return Err(error.into()),
-    }
+    };
     let directory = File::from(openat(
         &parent,
         name,
         flags | OFlag::O_NOFOLLOW,
         Mode::empty(),
     )?);
-    share_directory(&directory, group, 0o2050)
+    share_directory(&directory, group, 0o2050)?;
+    Ok(created)
 }
 
 fn share_directory(directory: &File, group: Gid, required_mode: u32) -> std::io::Result<()> {

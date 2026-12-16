@@ -181,6 +181,8 @@ from space_smoke.orphaned_restore_pod_gc import (
     GC_LOG_NEEDLE,
     PLANTED_ORPHAN_LABEL,
     build_planted_orphan,
+    new_plant_token,
+    planted_pod_name,
     validate_gc_keys,
     validate_gc_overrides,
 )
@@ -8734,6 +8736,221 @@ class KindHarness:
             namespace=KIND_SANDBOX_NAMESPACE,
         )
         _require_ok(result, "delete the pod-count quota")
+
+    def restore_download_sizes(self, node_name: str, sandbox_id: str) -> dict[str, int]:
+        """Staged restore inputs, including retry names, and any received instance."""
+        sandbox = _sql_uuid(sandbox_id)
+        script = f"""
+            set -eu
+            shopt -s nullglob
+            for dir in {SANDBOX_CACHE_ROOT}/.{sandbox}.restore-*; do
+                echo scope 1
+                for file in snapshot.json memory vmstate rootfs.btrfs-send; do
+                    for path in "$dir/snapshot/$file" "$dir/snapshot/.$file.restore-"*; do
+                        if test -f "$path"; then stat -c "$file %s" "$path"; fi
+                    done
+                done
+                if btrfs subvolume show "$dir/instance" >/dev/null 2>&1; then
+                    stat -c 'instance %s' "$dir/instance/rootfs.ext4"
+                fi
+            done
+        """
+        out = _require_ok(self._node_shell_exec(node_name, script), "inspect restore download")
+        return {key: int(size) for key, size in (line.split() for line in out.splitlines())}
+
+    @contextlib.contextmanager
+    def _refuse_restore_receive(self) -> Iterator[None]:
+        """Let volume-manager pull, but deny the allocation before btrfs receive."""
+        name = NODE_MANAGER_DAEMONSETS[0]
+        key = "SPACE_NODE_DISK_ADMISSION_MIN_AVAILABLE_BYTES"
+        release = self.acquire_node_manager_mutation()
+
+        def set_floor(value: str | None) -> None:
+            self._set_daemonset_env(
+                {name: value}, NODE_MANAGER, key, ownership=self._node_manager_lease_ownership,
+                what="restore receive admission",
+            )
+            for worker in self.sandbox_pool_nodes():
+                if self._node_service_env(worker, NODE_MANAGER, key).get(key) != value:
+                    raise RuntimeError(f"{worker} did not take the restore receive setting")
+
+        try:
+            standing = self._daemonset_env_literal(name, NODE_MANAGER, key)
+        except BaseException:
+            release()
+            raise
+        try:
+            set_floor(str(1 << 60))
+            yield
+        finally:
+            set_floor(standing)
+            release()
+
+    @contextlib.contextmanager
+    def abandoned_download(
+        self, node_name: str, sandbox_id: str, suspend: Callable[[], SnapshotRecord],
+        isolate: Callable[[], None], *, retry_inputs: bool,
+    ) -> Iterator[tuple[dict[str, int], int]]:
+        """Replay one pod through the shim, without a wake operation retrying it."""
+        self._require_isolated_kind("abandoned restore download")
+        ownership = self._cordon_lease_ownership
+        if ownership is None or node_name not in self.sandbox_pool_nodes():
+            raise SmokeConfigurationError("restore fault requires a leased sandbox worker")
+        node = validate_node_name(node_name)
+        sandbox = _sql_uuid(sandbox_id)
+        placement = self.sandbox_pod_placement(sandbox)
+        if placement is None or placement.node_name == node or self.node_sandbox_state(node, sandbox):
+            raise RuntimeError("expected a running source and an unused destination")
+        template = self.restore_pod_document(placement.pod_name)
+        if not template or template["metadata"]["uid"] != placement.pod_uid:
+            raise RuntimeError("source pod changed")
+        snapshot = suspend()
+        key = "SPACE_RESTORE_DOWNLOAD_CLEANUP_ENABLED"
+        daemonset = f"space-{NODE_SANDBOX_MANAGER}"
+        standing = self._daemonset_env_literal(daemonset, NODE_SANDBOX_MANAGER, key)
+
+        def apply(value: str | None) -> None:
+            self._set_daemonset_env(
+                {daemonset: value}, NODE_SANDBOX_MANAGER, key, ownership=ownership,
+                what="worker restore download cleanup",
+            )
+            for worker in self.sandbox_pool_nodes():
+                if self._node_service_env(worker, NODE_SANDBOX_MANAGER, key).get(key) != value:
+                    raise RuntimeError(f"{worker} did not take the restore cleanup setting")
+
+        generation = int(placement.execution_generation) + 1
+        token = new_plant_token()
+        pod = planted_pod_name(sandbox, generation, token)
+        route = _sql_uuid(self._psql("SELECT space_uuid_v7()", action="allocate route attempt").strip())
+        labels = template["metadata"]["labels"]
+        labels[PLANTED_ORPHAN_LABEL] = token
+        labels[EXECUTION_GENERATION_ANNOTATION] = str(generation)
+        annotations = template["metadata"]["annotations"]
+        annotations.update({
+            EXECUTION_GENERATION_ANNOTATION: str(generation),
+            "space.pplx.net/route-generation": str(generation),
+            "space.pplx.net/activation-attempt-id": route,
+            CHECKPOINT_ANNOTATION: "suspend",
+            RESTORE_STORAGE_URI_ANNOTATION: snapshot.storage_uri,
+        })
+        manifest = {
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": pod, "labels": labels, "annotations": annotations},
+            "spec": {**template["spec"], "nodeName": node, "restartPolicy": "Never"},
+        }
+        root = f"{SANDBOX_CACHE_ROOT}/{sandbox}"
+        with contextlib.ExitStack() as cleanup:
+            cleanup.callback(apply, standing)
+            apply("false" if retry_inputs else "true")
+            receive = cleanup.enter_context(contextlib.ExitStack())
+            if retry_inputs:
+                receive.enter_context(self._refuse_restore_receive())
+            # A directory we own wins the no-replace publication check. Only
+            # rmdir it after the pod is gone: an unexpected entry is a failure.
+            _require_ok(self._node_shell_exec(node, f"mkdir {root}"), "obstruct publication")
+            try:
+                _require_ok(
+                    self.kubectl("create", "-f", "-", input_text=json.dumps(manifest),
+                                 namespace=KIND_SANDBOX_NAMESPACE, timeout=30),
+                    "start the interrupted restore",
+                )
+                deadline = time.monotonic() + 120
+                while True:
+                    sizes = self.restore_download_sizes(node, sandbox)
+                    if {"memory", "vmstate", "rootfs.btrfs-send", "snapshot.json"} <= sizes.keys() and (
+                        retry_inputs or "instance" in sizes
+                    ):
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"restore did not stage the expected download: {sizes}")
+                    time.sleep(1)
+            finally:
+                _require_ok(
+                    self.kubectl("delete", "pods", "-l", f"{PLANTED_ORPHAN_LABEL}={token}",
+                                 "--wait=true", "--timeout=90s", namespace=KIND_SANDBOX_NAMESPACE, timeout=100),
+                    "stop only the restore replay",
+                )
+                _require_ok(self._node_shell_exec(node, f"rmdir {root}"), "release publication fault")
+            receive.close()
+            self._renew_lease(ownership, "expire completed download history")
+            # Read the scope from the shim's durable route claim, not the
+            # directory name. Model the terminal-job pruner's end state.
+            prune = """
+import json, os, pathlib, sqlite3, sys, uuid
+sandbox, generation, route, canonical, layout = sys.argv[1:]
+local = sqlite3.connect("file:/space/run/sandbox-manager/sbx-manager.db?mode=ro", uri=True)
+(scope, staging), = local.execute(
+    "SELECT transfer_scope_id, staging_dir FROM sandbox_restore_transfer_scopes "
+    "WHERE sandbox_id=? AND execution_generation=? AND activation_attempt_id=?",
+    (sandbox, generation, route),
+)
+jobs = sqlite3.connect("file:/space/run/volume-manager/volume-manager.db?mode=rw", uri=True)
+with jobs:
+    match_scope = "json_extract(payload, '$.transfer_scope_id') = ?"
+    removed = jobs.execute(
+        "DELETE FROM jobs WHERE kind='pull' AND status='completed' AND subject_id=? AND " + match_scope,
+        ("sandbox:" + sandbox, scope),
+    ).rowcount
+    if not removed or jobs.execute("SELECT 1 FROM jobs WHERE " + match_scope, (scope,)).fetchone():
+        raise RuntimeError("expected only completed pulls in the replay scope")
+if layout == "retry":
+    # Model the old admission-rejection writer on the stopped replay's
+    # actual verified pairs. Never remove a witness or an instance.
+    root = pathlib.Path(staging)
+    if root != pathlib.Path(canonical).with_name(f".{sandbox}.restore-{uuid.UUID(scope)}") or (
+        os.path.lexists(canonical) or root.is_symlink()
+        or {p.name for p in root.iterdir()} != {"snapshot", "snapshots"}
+    ):
+        raise RuntimeError("expected an unpublished input-only scope")
+    inputs = root / "snapshot"
+    names = ("snapshot.json", "memory", "vmstate", "rootfs.btrfs-send")
+    pairs = [(inputs / name, inputs / f".{name}.volmgr-replica.json") for name in names]
+    if inputs.is_symlink() or set(inputs.iterdir()) != {p for pair in pairs for p in pair}:
+        raise RuntimeError("expected only completed restore inputs and their proofs")
+    namespace = uuid.UUID("3b1f8e52-9d4a-4c6e-8f2b-5a7d90c41e83")
+    for data, proof in pairs:
+        if any(p.is_symlink() or not p.is_file() for p in (data, proof)):
+            raise RuntimeError("unexpected restore input")
+        suffix = uuid.uuid5(namespace, json.loads(proof.read_bytes())["s3_uri"])
+        retry = inputs / f".{data.name}.restore-{suffix}"
+        data.rename(retry)
+        proof.rename(inputs / f".{retry.name}.volmgr-replica.json")
+print(removed)
+"""
+            expired = _require_ok(
+                self._docker_exec(node, "python3", "-c", prune, sandbox, str(generation), route,
+                                  root, "retry" if retry_inputs else "received"),
+                "expire only the completed replay pulls",
+            )
+            isolate()
+            if retry_inputs:
+                apply("true")
+            # The operation attempt and the route incarnation are distinct.
+            # Only the shim's route is the worker's scope owner.
+            self._renew_lease(ownership, "register the forgotten restore")
+            identity = f"sandbox_id = '{sandbox}' AND pod_name = '{pod}' AND generation = {generation}"
+            cleanup.callback(
+                self._psql,
+                f"DELETE FROM sandbox_k8s_executions WHERE {identity} AND NOT active "
+                f"AND state = 'forgotten' AND route_activation_id = '{route}'",
+                action="remove the inactive restore replay",
+            )
+            result = self._psql(
+                f"""INSERT INTO sandbox_k8s_executions
+                    (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state,
+                     active, activation_attempt_id, route_activation_id, pod_materialized_at, terminated_at)
+                    SELECT id, {generation}, '{pod}', '{KIND_SANDBOX_NAMESPACE}', '{node}',
+                           'forgotten', false, space_uuid_v7(), '{route}', now(), now()
+                      FROM sandboxes WHERE id = '{sandbox}' AND lifecycle = 'suspended'
+                       AND active_node_id IS NULL AND NOT EXISTS (
+                           SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = '{sandbox}'
+                            AND (active OR generation >= {generation}))
+                    RETURNING pod_name""",
+                action="record a retired download on its own worker",
+            )
+            if pod not in result.splitlines():
+                raise RuntimeError("the sandbox advanced during the restore fault")
+            yield self.restore_download_sizes(node, sandbox), int(expired)
 
     def paused_capture_retention(
         self, cancel_and_confirm: Callable[[], None]

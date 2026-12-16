@@ -552,6 +552,7 @@ calls.
 
 | Variable | Default | Notes |
 | --- | --- | --- |
+| `SPACE_RESTORE_DOWNLOAD_CLEANUP_ENABLED` | `false` | Sandbox-manager may reclaim unpublished remote restore downloads after the cluster confirms retirement of the scope's execution on this worker. |
 | `SPACE_OBJECT_STORE_BUCKET`, `SPACE_OBJECT_STORE_REGION` | unset | Set together. |
 | `SPACE_OBJECT_STORE_ENDPOINT` | AWS | A custom endpoint also turns on path-style addressing. |
 | `SPACE_OBJECT_STORE_STATIC_ACCESS_KEY_ID`, `SPACE_OBJECT_STORE_STATIC_SECRET_ACCESS_KEY` | unset | Set both or neither. |
@@ -565,6 +566,44 @@ calls.
 | `SPACE_SNAPSHOT_BUCKET`, `SPACE_SNAPSHOT_REGION`, `SPACE_SNAPSHOT_ENDPOINT` | unset | Unset disables snapshot upload. Give the bucket an abort-incomplete-multipart lifecycle rule; uploads interrupted by process death otherwise keep their parts. |
 | `SPACE_SNAPSHOT_STREAM_BTRFS_SEND` | on | Sandbox-manager retains a read-only source for each btrfs-send suspend and lets volume-manager stream the upload from it instead of writing `rootfs.btrfs-send`; `false` writes the send file. Defers only while volume-manager streams uploads under its own identity. See [snapshot upload streaming](snapshot-upload-streaming.md). |
 | `SPACE_VOLUME_STREAM_PUSH_BUFFER_BUDGET_BYTES` | 1 GiB | Volume-manager streams eligible snapshot uploads with this shared part budget; `0` uploads through temporary files. Whole MiB, at least 64 MiB. See [snapshot upload streaming](snapshot-upload-streaming.md). |
+
+### Abandoned restore downloads
+
+`SPACE_RESTORE_DOWNLOAD_CLEANUP_ENABLED` adds eligible downloads to the
+periodic inventory sweep on every worker where it is enabled. No drain is
+required. Starting a single-node drain in the browser does not limit cleanup
+to that node.
+
+Upgrade node-manager first: it must check the contents of marked instances
+under its filesystem lock. Enable on sandbox-manager only where the cluster
+can confirm execution retirement and volume-manager supports scoped
+cancellation. The worker records the route attempt supplied by the shim, not the
+operation's activation attempt. It checks that exact local owner, excludes
+runtime and publication, joins transfers and removes the scoped btrfs instance
+before unlinking known inputs. Neither retained transfer history nor remote
+storage is required. A later restore downloads again and may report a missing
+source. This does not change snapshot retention or delete the central sandbox.
+
+With the switch on, sandbox-manager marks only newly created staging
+directories. It removes the marker before publishing or exchanging the root.
+An exchange can leave a prior runtime disk in staging. Enabling cleanup later
+does not mark an existing directory or authorize an unmarked `instance` or
+`instance.ro`, including downloads made by this version with the switch off.
+A crash between marker removal and the move can also leave a disk held.
+Unmarked input-only downloads need matching local replica provenance, including
+for metadata under a source-specific retry name. Unknown contents, missing
+attempt identity or unknown execution currency keep the download in place.
+The Restoring row and scope remain the retry record; no whole-sandbox cleanup
+is queued.
+
+Disabling the switch stops new marking and new download sweeps, not work
+already in flight, and does not erase existing markers. The shared instance
+deletion RPC still checks a marked scope's runtime and the contents of both
+receive targets, including on ordinary restore retries. Disable cleanup and
+let sweeps finish before downgrade. Older managers ignore the switch and
+marker: they retain their ordinary retry and instance deletion behavior, not
+the marked-scope checks. Do not rely on a marker across a downgrade. A later
+restore fetches any missing inputs again.
 
 ## Authentication, TLS and credentials
 

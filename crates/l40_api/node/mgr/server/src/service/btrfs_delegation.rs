@@ -1392,6 +1392,17 @@ impl NodeManagerService {
         let sandbox_root = self.instance_target_root(&sandbox_id, target).await?;
         self.off_runtime("delete instance artifacts", move || {
             let _ownership = (guard, claim, gate);
+            if let pplx_space_node_mgr_client::execution_fence::InstanceTarget::RestoreScope(
+                scope,
+            ) = target
+            {
+                let witness = pplx_space_host_layout::paths::restore_download_witness(scope);
+                if let Some(root) = download_root(&sandbox_root, &witness)? {
+                    super::execution_fence::require_stopped_instance(&sandbox_id)?;
+                    remove_download_instance(&root)?;
+                    return Ok(Response::new(BtrfsDeleteSandboxInstanceResponse {}));
+                }
+            }
             delete_sandbox_instance_artifacts(&sandbox_id, sandbox_root)
         })
         .await
@@ -1584,6 +1595,53 @@ mod create_instance_tests;
 
 #[path = "btrfs_delegation/staged_disk.rs"]
 mod staged_disk;
+
+fn download_root(root: &Path, witness: &str) -> Result<Option<std::fs::File>, Status> {
+    use pplx_space_sandbox_model::sandbox_storage::DiskFile;
+    let root = match trusted_paths::open_directory(root) {
+        Ok(root) => root,
+        Err(error) if error.code() == tonic::Code::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match artifact_fs::disk_file_at(&root, witness)? {
+        DiskFile::Absent => Ok(None),
+        DiskFile::Empty => Ok(Some(root)),
+        DiskFile::Present => Err(Status::failed_precondition(
+            "invalid restore download witness",
+        )),
+    }
+}
+
+// A received subvolume can be traverse-only for sandbox-manager. Inspect it
+// here, after joining any receive, without granting that caller more access.
+fn remove_download_instance(root: &std::fs::File) -> Result<(), Status> {
+    // Receive can stop after landing the subvolume but before renaming it.
+    // Check both names before removing either, under the same artifact gate.
+    let mut targets = Vec::new();
+    for name in ["instance", "instance.ro"] {
+        let instance = match artifact_fs::directory(root, name.as_ref()) {
+            Ok(instance) => instance,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(artifact_fs::error(error)),
+        };
+        for entry in artifact_fs::entries(&instance)? {
+            if !matches!(
+                entry.to_str(),
+                Some("rootfs.ext4" | "metadata.json" | "manifest.json")
+            ) {
+                return Err(Status::failed_precondition(
+                    "unexpected restore instance contents",
+                ));
+            }
+            trusted_paths::open_regular_file(&instance, &entry)?;
+        }
+        targets.push(name);
+    }
+    for name in targets {
+        artifact_fs::remove_at(root, name.as_ref())?;
+    }
+    Ok(())
+}
 
 fn delete_sandbox_instance_artifacts(
     sandbox_id: &str,

@@ -1586,6 +1586,48 @@ class DrainV2Assertions:
         self._fixture.record("restarted_sandbox_manager", pod)
         return pod
 
+    @contextmanager
+    def abandoned_download(self, resident: DurableLifecycleSandbox, *, retry_inputs: bool) -> Iterator[None]:
+        """Stop before receive or publication, then cut the worker off from storage."""
+        sandbox = self.bare_id(resident.sandbox_id)
+
+        def suspend() -> SnapshotRecord:
+            resident.suspend()
+            self.expect_suspended_unplaced(sandbox)
+            return self.expect_new_capture(sandbox)
+
+        def isolate() -> None:
+            self.block("object-store")
+
+        with self._control.abandoned_download(
+            self.node_name, sandbox, suspend, isolate, retry_inputs=retry_inputs,
+        ) as (sizes, expired):
+            self._fixture.record("download_layout", "unmarked retry inputs" if retry_inputs else "witnessed instance")
+            self._fixture.record("expired_download_jobs", expired)
+            self._fixture.record("restore_download_bytes", sizes)
+            self._fixture.verify(
+                sizes.get("memory", 0) >= 16 * 1024 * 1024 and sizes.get("vmstate", 0) > 0
+                and sizes.get("rootfs.btrfs-send", 0) > 0 and sizes.get("snapshot.json", 0) > 0
+                and ("instance" not in sizes if retry_inputs else sizes.get("instance", 0) > 0)
+                and self.node_state(sandbox) == "restoring",
+                "the fault did not retain the expected restore download",
+                sizes=sizes,
+            )
+            before = self.pins(resident)
+            self._fixture.verify(
+                before[0].lifecycle == "suspended" and before[0].active_node_id is None
+                and before[1][-1].state == "forgotten" and not any(e.active for e in before[1]),
+                "an execution still owns the download",
+            )
+            self._fixture.record("retired_download_generation", before[1][-1].generation)
+            yield
+            remaining = self._control.restore_download_sizes(self.node_name, sandbox)
+            self._fixture.record("remaining_download_bytes", remaining)
+            self._fixture.verify(
+                not remaining and self.node_state(sandbox) is None and self.pins(resident) == before,
+                "drain left restore bytes or a local row, or changed the suspended sandbox",
+            )
+
     # --- where the drain leaves each resident -----------------------------------
 
     def expect_all_evacuated(self, residents: Iterable[str], *, timeout: float = SETTLED_SECONDS) -> None:

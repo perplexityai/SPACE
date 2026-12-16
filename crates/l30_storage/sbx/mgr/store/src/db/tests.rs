@@ -6294,6 +6294,8 @@ fn retryable_restore_scope_handoff_rejects_a_after_b_and_admits_c() {
         .unwrap(),
         "B must be able to resume cleanup after a crash"
     );
+    let observed_b = get_sandbox(&conn, &sandbox_id_string).unwrap().unwrap();
+    assert!(sandboxes::owns_restore_download(&conn, &observed_b, &claimed_b).unwrap());
     assert!(
         claim_retryable_restore_transfer_scope_if_current_or_newer(
             &conn,
@@ -6305,6 +6307,7 @@ fn retryable_restore_scope_handoff_rejects_a_after_b_and_admits_c() {
         .unwrap(),
         "C must supersede B after B disappears"
     );
+    assert!(!retire_restore_download(&conn, &observed_b, &claimed_b).unwrap());
     assert_eq!(
         restore_transfer_scope(&conn, &sandbox_id_string)
             .unwrap()
