@@ -2,15 +2,18 @@
 //! two sandboxes. More suspend cycles on the same keys mustn't turn a
 //! projection into a scan of the history for every backup.
 
-use super::{NodeId, SandboxId, SnapshotId, lock_candidates, projection_query};
 use crate::quarantine_publication as publication;
+use crate::ready_suspend_projection::lock_candidates;
+use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::plan::{PLAN_CACHE_MODES, PlanNode, explain_prepared};
 use pplx_space_db_test_fixtures::{
     SEED_ORG_ID, SEED_USER_ID, insert_ready_worker_node, try_pg_test_db,
 };
 use pplx_space_sandbox_model::{
-    SandboxQuarantineRecoveryPolicy, SandboxQuarantineSource, SandboxTransitionReceiptKind,
+    SandboxId, SandboxQuarantineRecoveryPolicy, SandboxQuarantineSource,
+    SandboxTransitionReceiptKind,
 };
+use pplx_space_snapshot_model::SnapshotId;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -66,6 +69,20 @@ async fn seed_history(
     Ok((id, newest))
 }
 
+// Inspect the same connection the store just used. The result column
+// distinguishes the projection from the preliminary sandbox lock. A scalar
+// subquery rejects ambiguous matches instead of measuring an arbitrary one.
+async fn projection_sql(conn: &mut sqlx::PgConnection, column: &str) -> TestResult<String> {
+    let statement: Option<String> = sqlx::query_scalar(sql!(
+        "SELECT (SELECT statement FROM pg_prepared_statements
+                  WHERE NOT from_sql AND strpos(statement, $1) > 0)"
+    ))
+    .bind(column)
+    .fetch_one(conn)
+    .await?;
+    Ok(statement.ok_or_else(|| format!("no cached projection selecting {column}"))?)
+}
+
 async fn measure(pool: &PgPool, count: i32) -> TestResult<Vec<(PlanNode, PlanNode)>> {
     let node = NodeId::new();
     insert_ready_worker_node(pool, node).await?;
@@ -86,6 +103,7 @@ async fn measure(pool: &PgPool, count: i32) -> TestResult<Vec<(PlanNode, PlanNod
     let ready = lock_candidates(&mut *tx, snapshot).await?;
     assert_eq!(ready.len(), 1);
     assert_eq!(ready[0].sandbox_id, first);
+    let ready_query = projection_sql(&mut tx, "AS captured_artifact").await?;
     tx.rollback().await?;
     let mut tx = pool.begin().await?;
     let rows =
@@ -95,14 +113,13 @@ async fn measure(pool: &PgPool, count: i32) -> TestResult<Vec<(PlanNode, PlanNod
     for id in [first, second] {
         assert!(rows.iter().any(|row| row.0 == id));
     }
+    let publish_query = projection_sql(&mut tx, "AS published_artifact_id").await?;
     tx.rollback().await?;
 
-    let ready_sql = format!("PREPARE ready(uuid) AS {}", projection_query());
+    let ready_sql = format!("PREPARE ready(uuid) AS {ready_query}");
     let ready_args = format!("EXECUTE ready('{}')", snapshot.as_uuid());
-    let publish_sql = format!(
-        "PREPARE publish(uuid, jsonb, text, text, text, text) AS {}",
-        publication::suspended_projection_candidates_query()
-    );
+    let publish_sql =
+        format!("PREPARE publish(uuid, jsonb, text, text, text, text) AS {publish_query}");
     let publish_args = format!(
         "EXECUTE publish('{}', '{input}', '{}', '{}', '{}', '{}')",
         node.as_uuid(),
