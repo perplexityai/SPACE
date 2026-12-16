@@ -152,6 +152,11 @@ space_rust_test(
         "CARGO_BIN_EXE_archcheck": "$(rootpath :archcheck)",
         "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
     },
+    # Every case runs archcheck on a fixture workspace, and archcheck runs
+    # `cargo metadata` there: it needs cargo and rustc at absolute paths, which
+    # a test attribute cannot name. //bazel:repo_structure_test runs archcheck
+    # on this repository through a runner that resolves both.
+    tags = ["external"],
     visibility = ["//visibility:public"],
     deps = [
         ":lib",

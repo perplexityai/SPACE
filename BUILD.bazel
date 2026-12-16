@@ -381,6 +381,7 @@ filegroup(
     srcs = _WORKSPACE_CRATE_SOURCES,
     visibility = [
         "//bazel:__pkg__",
+        "//crates/l10_foundation/observability:__pkg__",
         "//scripts/tests:__pkg__",
     ],
 )

@@ -447,11 +447,17 @@ _TEST_TIMEOUTS = {
     ("crates/l40_api/spaced/guest/execution", "unit_test"): "moderate",
     ("crates/l40_api/substrate/kubernetes", "unit_test"): "moderate",
     ("crates/l40_api/template/mgr/server", "unit_test"): "moderate",
+    # Five process handoffs, each waiting on real instances of the service.
+    ("crates/l50_app/node/ctl/svc", "integration_handoff"): "moderate",
 }
 
-# Crates a library's documentation examples use beyond the library's own
-# dependencies (Cargo's dev-dependencies), keyed by package.
-_DOC_TEST_DEPS = {}
+# Files a Rust test reads at run time, keyed by (package, target). Kept here
+# rather than as `# keep` lines in the Gazelle-managed BUILD files.
+_TEST_DATA = {
+    # otlp_names_stay_unique_across_the_catalog reads every crate's metric
+    # names from the sources under crates/.
+    ("crates/l10_foundation/observability", "unit_test"): ["//:workspace_crate_sources"],
+}
 
 def _with_test_timeout(name, kwargs):
     if kwargs.get("timeout") or kwargs.get("size"):
@@ -460,17 +466,56 @@ def _with_test_timeout(name, kwargs):
     updated["timeout"] = _TEST_TIMEOUTS.get((native.package_name(), name), _DEFAULT_TEST_TIMEOUT)
     return updated
 
-def _space_rust_doc_test(lib_name):
-    """Runs the documentation examples of `lib_name`, as `cargo test --doc` does."""
+def _with_test_data(name, kwargs):
+    extra = _TEST_DATA.get((native.package_name(), name))
+    if not extra:
+        return kwargs
+    updated = dict(kwargs)
+    updated["data"] = list(kwargs.get("data") or []) + extra
+    return updated
+
+def _doc_test_deps(deps):
+    # A library and its `:lib_test_hooks` variant are one crate name; the
+    # library under test already brings the plain one.
+    if type(deps) != "list":
+        return deps
+    return [dep for dep in deps if not dep.endswith(":lib_test_hooks")]
+
+def _space_rust_doc_tests(unit_test_kwargs):
+    """Runs the package's documentation examples, as `cargo test --doc` does.
+
+    Declared with `unit_test`, which every library has and which follows it in
+    the BUILD file: its deps are the library's plus Cargo's dev-dependencies,
+    the crates a documentation example may use. rustdoc reads the sources
+    again, so it gets the features its library was compiled with.
+
+    Args:
+      unit_test_kwargs: The attributes of the package's `unit_test`.
+    """
+    lib = native.existing_rule("lib")
+    if not lib:
+        return
     _rust_doc_test(
-        name = "doc_test" if lib_name == "lib" else lib_name + "_doc_test",
+        name = "doc_test",
         timeout = _DEFAULT_TEST_TIMEOUT,
-        crate = ":" + lib_name,
-        deps = _DOC_TEST_DEPS.get(native.package_name(), []),
+        crate = ":lib",
+        crate_features = lib.get("crate_features"),
+        proc_macro_deps = unit_test_kwargs.get("proc_macro_deps"),
+        deps = _doc_test_deps(unit_test_kwargs.get("deps")),
     )
+    for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), "lib"), ()):
+        variant = _with_isolated_feature_variant(unit_test_kwargs, features, excluded_dep_prefixes)
+        _rust_doc_test(
+            name = "lib_" + suffix + "_doc_test",
+            timeout = _DEFAULT_TEST_TIMEOUT,
+            crate = ":lib_" + suffix,
+            crate_features = list(features),
+            proc_macro_deps = variant.get("proc_macro_deps"),
+            deps = _doc_test_deps(variant.get("deps")),
+        )
 
 def space_rust_library(name, **kwargs):
-    """Declares a Rust library target with workspace lint, doctest, isolated-feature, and Kind test-hook variants.
+    """Declares a Rust library target with workspace lint, isolated-feature, and Kind test-hook variants.
 
     Args:
       name: Name of the library target.
@@ -480,13 +525,11 @@ def space_rust_library(name, **kwargs):
     linted = _with_lint_config(kwargs)
     lib_kwargs = _without_test_support_feature(linted) if (name == "lib" and native.package_name() in _TEST_SUPPORT_STRIPPED_PACKAGES) else linted
     _space_rust_library(name = name, **_with_kind_test_hooks(name, lib_kwargs))
-    _space_rust_doc_test(name)
     for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), name), ()):
         _space_rust_library(
             name = name + "_" + suffix,
             **_with_isolated_feature_variant(linted, features, excluded_dep_prefixes)
         )
-        _space_rust_doc_test(name + "_" + suffix)
     if name == "lib" and native.package_name() in _TEST_HOOKS_LIBRARY_PACKAGES:
         test_hooks_kwargs = dict(_with_test_hooks_deps(linted, strict = True))
         tags = list(test_hooks_kwargs.get("tags") or [])
@@ -774,7 +817,9 @@ def space_rust_test(name, **kwargs):
         their outer wrapper test.
     """
     _register_crate_sources()
-    kwargs = _with_test_timeout(name, _with_test_hooks_deps(_with_lint_config(kwargs)))
+    if name == "unit_test":
+        _space_rust_doc_tests(kwargs)
+    kwargs = _with_test_timeout(name, _with_test_data(name, _with_test_hooks_deps(_with_lint_config(kwargs))))
     tags = list(kwargs.get("tags") or [])
     needs_pg = "service-postgres" in tags
     needs_redis = "service-redis" in tags
