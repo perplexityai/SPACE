@@ -431,6 +431,7 @@ impl KubernetesSubstrate {
                                 sandbox_uuid,
                                 execution.generation,
                                 activation_attempt_id,
+                                None,
                                 disarm_deadline,
                             ),
                         )
@@ -802,6 +803,7 @@ impl KubernetesSubstrate {
                                         sandbox_uuid,
                                         g,
                                         activation_attempt_id,
+                                        pod_uid.as_deref(),
                                         disarm_dl,
                                     ),
                                 )

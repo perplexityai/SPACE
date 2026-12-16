@@ -1079,6 +1079,7 @@ impl K8sStore {
         sandbox_id: SandboxId,
         generation: i64,
         att: SandboxActivationAttemptId,
+        expected_pod_uid: Option<&str>,
         deadline: tokio::time::Instant,
     ) -> Result<bool, SubstrateError> {
         let mut tx = self.pool.begin().await.db_context("begin")?;
@@ -1089,6 +1090,19 @@ impl K8sStore {
             .lower_local_lock_timeout(lock_timeout)
             .await
             .db_context("lock_timeout")?;
+        let Some(tracked) = self
+            .lock_tracked_pod_in(&mut tx, sandbox_id, generation)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if tracked
+            .pod_uid
+            .as_deref()
+            .is_some_and(|u| expected_pod_uid != Some(u))
+        {
+            return Ok(false);
+        }
         let disarmed =
             pplx_space_sandbox_store::k8s_executions::activation_fence::disarm_attempt_completion(
                 &mut tx, sandbox_id, generation, att,

@@ -1259,8 +1259,8 @@ impl Drop for CancelGuard {
                 let (Some(store), Some(claim_updated_at)) = (store, claim_updated_at) else { return };
                 const CANCEL_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
                 const CANCEL_LOOKUP_BUDGET: Duration = Duration::from_secs(5);
-                const CANCEL_LOOKUP_LOCK: Duration = Duration::from_millis(3_750);
-                const CANCEL_RETIRE_BUDGET: Duration = Duration::from_secs(2);
+                const CANCEL_LOOKUP_LOCK: Duration = Duration::from_millis(if cfg!(test) { 350 } else { 3_750 });
+                const CANCEL_RETIRE_BUDGET: Duration = Duration::from_millis(if cfg!(test) { 350 } else { 2_000 });
                 let overall_dl = tokio::time::Instant::now() + CANCEL_DELETE_TIMEOUT;
                 let Some(pod_uid) = pod_uid else {
                     tracing::warn!(%sandbox_id, %pod_name, "cancel cleanup: pod has no UID; fencing late receipts");
@@ -1289,7 +1289,7 @@ impl Drop for CancelGuard {
                         l @ (Ok(Ok(None)) | Ok(Err(())) | Err(_)) => {
                             if !matches!(l, Ok(Ok(None))) {
                                 let disarm_dl = (tokio::time::Instant::now() + CANCEL_RETIRE_BUDGET).min(overall_dl);
-                                let _ = tokio::time::timeout_at(disarm_dl, store.disarm_created_pod_attempt(sandbox_id, generation, activation_attempt_id, disarm_dl)).await;
+                                let _ = tokio::time::timeout_at(disarm_dl, store.disarm_created_pod_attempt(sandbox_id, generation, activation_attempt_id, Some(pod_uid.as_str()), disarm_dl)).await;
                             }
                             let mark_dl = (tokio::time::Instant::now() + CANCEL_RETIRE_BUDGET).min(overall_dl);
                             match tokio::time::timeout_at(mark_dl, store.mark_failed_create_sandbox_deleting_for_cleanup(sandbox_id, generation, activation_attempt_id, restore_lease_token, mark_dl)).await {
