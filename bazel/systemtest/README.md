@@ -218,10 +218,10 @@ What is not in the key: the runner image and the tools on it. Bump
 [`kind_host_salt.txt`](./kind_host_salt.txt) when they change in a way that
 matters.
 
-Who writes a result: only a job that holds the BuildBuddy writer key. Kind
-Direct does on pushes to `main` and on merge-queue runs for `main`, so the
-push that follows a merge reads what the queue run wrote. The Kind matrix and
-firewall shards are read-only by design, so their results are never uploaded.
+Who writes a result: only a job that holds the BuildBuddy writer key, which
+is bound to pushes to `main`. Kind Direct writes there; pull requests and
+merge-queue runs read what `main` wrote. The Kind matrix and firewall shards
+are read-only by design, so their results are never uploaded.
 
 What a hit costs: Bazel has to assemble the eight image tarballs locally
 before it can look the test up, because `OCITarball` is `no-remote-cache`.
@@ -440,11 +440,8 @@ Two independent shadow workflows run the Bazel Kind lanes on
   - **Fork-safe remote cache keys:** All PRs (including external forks) receive
     ungated read-only BuildBuddy cache access via `BB_RO_KEY: ${{
     vars.BB_RO_KEY }}`. Write access (`BB_RW_KEY: ${{ secrets.BB_RW_KEY }}`,
-    gated by `environment: ci`) is enabled on `push` events to
-    `refs/heads/main` and on `merge_group` runs for `main` in
-    `perplexityai/SPACE`. A merge-queue run tests the commit `main` becomes
-    when the entry merges, so the push run that follows finds the queue's
-    result in the remote cache instead of repeating the shard.
+    gated by `environment: ci`) is enabled strictly on `push` events to
+    `refs/heads/main` in `perplexityai/SPACE`.
 - **[`.github/workflows/bazel-kind-matrix-ci.yml`](../../.github/workflows/bazel-kind-matrix-ci.yml)
   (`Bazel Kind Matrix CI (shadow)`).** Uses read-only BuildBuddy access
   (`BB_RO_KEY`, `BB_READ_ONLY: "1"`) to pull cached RBE artifacts and runs:
