@@ -31,9 +31,11 @@ and reproducible:
    [`tools/buildbuddy.bazelrc`](../../tools/buildbuddy.bazelrc).
 2. **Local host Kind execution (`rules_systemtest`).** The Kind cluster itself
    requires host KVM (`/dev/kvm`), Docker, device-mapper targets, and elevated
-   `inotify`/`aio` sysctl limits, so the `systemtest` targets carry the `local`
-   and `no-remote-exec` tags and run with `--strategy=TestRunner=local` under
-   `--config=kind`. Bazel downloads the top-level OCI tarballs and binaries
+   `inotify`/`aio` sysctl limits, so the `systemtest` targets carry the
+   `no-remote-exec` and `no-sandbox` tags and run with
+   `--strategy=TestRunner=local` under `--config=kind`. They are not tagged
+   `local`, which would also forbid caching their results (see
+   [Result caching](#result-caching)). Bazel downloads the top-level OCI tarballs and binaries
    (`--remote_download_outputs=toplevel`), and the `rules_systemtest` fixture
    plugin loads them into the local Kind cluster without rebuilding inside
    Docker.
@@ -171,6 +173,57 @@ from runfiles and passes it to `infra/space/kind/scripts/install-shim.sh` as
 `SPACE_SHIM_BIN`, and the script installs that binary as it is. A local Tilt run
 without the plugin still builds the shim from `shim/` with the host Go
 toolchain.
+
+### Result caching
+
+A passing Kind test result can be reused. A run whose inputs match an earlier
+passing run reports `(cached) PASSED` and never brings a cluster up.
+
+What decides a hit:
+
+- Every declared input: the images, binaries and seed that Bazel builds,
+  `_KIND_HOST_DATA` above, and `//:bazel_ci_config`, because the workflows
+  prepare the host the tests run on.
+- The test's `env` and the values of its `env_inherit` variables, which
+  include `SPACE_SMOKE_SHARD` and `PATH`.
+- The commit. `--config=kind` is stamped: the image revision labels and
+  `/etc/space/build-git-sha` carry `STABLE_GIT_SHA`, and
+  [`image-provenance.py`](../../infra/space/kind/scripts/image-provenance.py)
+  rejects a prebuilt image whose label is not the checkout's commit. A result
+  is therefore reused only by another run of the same commit, such as a job
+  re-run. A different commit with an identical tree still misses.
+
+What must not vary between two builds of the same commit: anything that
+reaches the test. A stamped `py_binary` records the build time, so the two in
+the Kind inputs (`//space_smoke:space_smoke_bin`, `//docker:space_cluster_smoke`)
+set `stamp = 0`. Without that the test input changed on every invocation and
+no result could ever be reused.
+
+What is not in the key: the runner image and the tools on it. Bump
+[`kind_host_salt.txt`](./kind_host_salt.txt) when they change in a way that
+matters.
+
+Who writes a result: only a job that holds the BuildBuddy writer key. Kind
+Direct does on pushes to `main`. The Kind matrix and firewall shards are
+read-only by design, so their results are never uploaded.
+
+What a hit costs: Bazel has to assemble the eight image tarballs locally
+before it can look the test up, because `OCITarball` is `no-remote-cache`.
+Measured on one Kind Direct shard with a fresh Bazel server and output base,
+where only the test result was in a local cache and every build action came
+from BuildBuddy
+([first run](https://github.com/perplexityai/SPACE/actions/runs/49837846245),
+[second run](https://github.com/perplexityai/SPACE/actions/runs/49841552081)):
+
+| Build | Same commit | New commit, identical tree |
+| --- | --- | --- |
+| `--config=kind-direct`, stamped `py_binary` | test ran again, 252.6 s | not measured |
+| `--config=kind-direct`, `stamp = 0` | `(cached)`, 49.6 s | test ran again |
+| `--config=kind-direct --nostamp` | `(cached)`, 44.5 s and 38.2 s | `(cached)` |
+
+The uncached test took 248.7 s to 272.9 s in the same jobs. The `--nostamp`
+row needed the provenance check relaxed on a throwaway branch and is not what
+CI runs today.
 
 ### Image loading (`kind-load-image.py`)
 

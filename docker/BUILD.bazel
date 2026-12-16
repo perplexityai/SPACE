@@ -141,6 +141,10 @@ oci_py_binary(
     srcs = ["//scripts:space-cluster-smoke.py"],
     data = ["//scripts/tests:test-sandbox-egress-isolation.py"],
     main = "//scripts:space-cluster-smoke.py",
+    # A stamped py_binary records the build time, so the default would make
+    # the API image, and every Kind test that loads it, differ on every
+    # stamped invocation of the same commit.
+    stamp = 0,
     deps = [
         "//space_smoke",
         "@pip//boto3",
