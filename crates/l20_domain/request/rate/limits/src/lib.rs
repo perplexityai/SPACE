@@ -99,13 +99,17 @@ impl RequestRateLimits {
         })
     }
 
-    /// The bucket one request to `route` is charged to, `<prefix>:cluster:<route>`,
-    /// and its quota: one second of the route's limit, and at least one
-    /// token so a limit under 1 rps can ever admit.
+    /// The bucket one request to `route` is charged to,
+    /// `<prefix>:cluster:<rps>:<route>`, and its quota: one second of the
+    /// route's limit, and at least one token so a limit under 1 rps can ever
+    /// admit. The limit is part of the key so that while replicas that read
+    /// different limits serve together, as during the rollout after a save,
+    /// each limit has its own bucket: an old replica's requests can't refill
+    /// a tightened route's bucket at the old rate.
     pub fn bucket(&self, prefix: &str, route: &str) -> (String, Quota) {
         let rps = self.routes.get(route).copied().unwrap_or(self.default);
         (
-            format!("{prefix}:cluster:{route}"),
+            format!("{prefix}:cluster:{rps}:{route}"),
             Quota {
                 rate: rps,
                 burst: rps.max(1.0),
