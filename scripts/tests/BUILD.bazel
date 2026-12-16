@@ -878,6 +878,23 @@ space_py_test(
 )
 
 space_py_test(
+    name = "test_runtime_environment_policy_config_test",
+    timeout = "moderate",
+    srcs = ["test_runtime_environment_policy_config.py"],
+    data = ["//:db_inputs"],
+    tags = [
+        "external",
+        "local",
+        "no-remote",
+        "service-postgres",
+    ],
+    deps = [
+        ":firewall_rules_postgres",
+        "@pip//psycopg",
+    ],
+)
+
+space_py_test(
     name = "test_runtime_environment_states_memory_retired_test",
     timeout = "moderate",
     srcs = ["test_runtime_environment_states_memory_retired.py"],
