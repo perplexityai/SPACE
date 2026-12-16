@@ -674,11 +674,12 @@ impl WorkerApi for SimWorkerApiService {
         request: Request<AttachVolumeRequest>,
     ) -> Result<Response<AttachVolumeResponse>, Status> {
         let request = request.into_inner();
-        self.state
-            .volume_attaches
-            .lock()
-            .await
-            .apply(request.operation_id.clone(), request)
+        let mut journal = self.state.volume_attaches.lock().await;
+        if let Err(error) = request.validate() {
+            journal.calls += 1;
+            return Err(Status::invalid_argument(error.to_string()));
+        }
+        journal.apply(request.operation_id.clone(), request)
     }
 
     async fn detach_volume(

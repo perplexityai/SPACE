@@ -1,10 +1,11 @@
 //! Volume identifiers and the vocabulary every volume track shares.
 //!
-//! A volume is a block device a tenant creates and then mounts at a path in
-//! one running sandbox. The public API, the API-to-node call and the node's
-//! disk interface all name a volume by [`VolumeId`], the access it is mounted
-//! with by [`VolumeAccess`], and why an attach failed by
-//! [`VolumeFailureReason`]. Each wire format converts to and from these.
+//! A volume is a block device a tenant creates and then mounts (whole or by
+//! relative [`VolumeSubpath`]) at one or more paths in a running sandbox. The
+//! public API, the API-to-node call and the node's disk interface all name a
+//! volume by [`VolumeId`], the access it is mounted with by [`VolumeAccess`],
+//! and why an attach failed by [`VolumeFailureReason`]. Each wire format
+//! converts to and from these.
 //!
 //! # Examples
 //!
@@ -14,8 +15,12 @@
 //! assert_eq!(VolumeId::from_uuid(id.as_uuid()), id);
 //! assert_eq!(VolumeAccess::Write.as_str(), "write");
 //! assert_eq!(
-//!     "mount_failed".parse::<VolumeFailureReason>(),
-//!     Ok(VolumeFailureReason::MountFailed)
+//!     "path_not_empty".parse::<VolumeFailureReason>(),
+//!     Ok(VolumeFailureReason::PathNotEmpty)
+//! );
+//! assert_eq!(
+//!     "nested/dir".parse::<VolumeSubpath>().unwrap().as_str(),
+//!     "nested/dir"
 //! );
 //! ```
 
@@ -158,9 +163,90 @@ volume_vocabulary!(
     }
 );
 
+/// Error returned when a volume subpath is not a valid relative path without `..`.
+#[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
+pub enum VolumeSubpathParseError {
+    #[error("volume subpath must not be empty; omit subpath to mount the whole volume")]
+    Empty,
+    #[error("volume subpath must be relative, not absolute")]
+    Absolute,
+    #[error("volume subpath must not contain parent traversal ('..')")]
+    ParentTraversal,
+    #[error("volume subpath must not contain control characters")]
+    ControlChar,
+    #[error("volume subpath must name a subdirectory; omit subpath to mount the whole volume")]
+    CurrentDirOnly,
+}
+
+/// Relative path within a volume without `..`. Absent on the wire means the
+/// whole volume.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct VolumeSubpath(String);
+
+impl VolumeSubpath {
+    pub fn parse(value: &str) -> Result<Self, VolumeSubpathParseError> {
+        if value.is_empty() {
+            return Err(VolumeSubpathParseError::Empty);
+        }
+        if value.chars().any(char::is_control) {
+            return Err(VolumeSubpathParseError::ControlChar);
+        }
+        if value.starts_with('/') {
+            return Err(VolumeSubpathParseError::Absolute);
+        }
+        if value.split('/').any(|part| part == "..") {
+            return Err(VolumeSubpathParseError::ParentTraversal);
+        }
+        if !value.split('/').any(|part| !matches!(part, "" | ".")) {
+            return Err(VolumeSubpathParseError::CurrentDirOnly);
+        }
+        Ok(Self(value.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for VolumeSubpath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("VolumeSubpath").field(&self.0).finish()
+    }
+}
+
+impl fmt::Display for VolumeSubpath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for VolumeSubpath {
+    type Err = VolumeSubpathParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<String> for VolumeSubpath {
+    type Error = VolumeSubpathParseError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<VolumeSubpath> for String {
+    fn from(value: VolumeSubpath) -> Self {
+        value.0
+    }
+}
+
 volume_vocabulary!(
     /// Why attaching a volume to a sandbox failed. Stable strings: the failed
-    /// operation keeps its reason, and a volume left `failed_bound` mirrors it.
+    /// operation keeps its reason; a volume left `failed_bound` mirrors it.
     VolumeFailureReason, "volume failure reason", {
         /// The node could not connect the disk to the sandbox.
         DeviceAttachFailed => "device_attach_failed",
@@ -168,6 +254,9 @@ volume_vocabulary!(
         MountFailed => "mount_failed",
         /// Contact was lost and the outcome could not be confirmed.
         AttachOutcomeUnknown => "attach_outcome_unknown",
+        /// The target path inside the sandbox was non-empty before the device
+        /// was connected; the operation failed without changing the volume.
+        PathNotEmpty => "path_not_empty",
     }
 );
 

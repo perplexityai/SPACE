@@ -83,6 +83,7 @@ fn failure_reasons_have_stable_strings() {
             VolumeFailureReason::AttachOutcomeUnknown,
             "attach_outcome_unknown",
         ),
+        (VolumeFailureReason::PathNotEmpty, "path_not_empty"),
     ];
     assert_eq!(
         VolumeFailureReason::ALL,
@@ -109,4 +110,52 @@ fn failure_reasons_have_stable_strings() {
         error.to_string(),
         "unsupported volume failure reason 'timeout'"
     );
+}
+
+#[test]
+fn volume_subpath_accepts_relative_paths_without_parent_traversal() {
+    for raw in ["data", "a/b/c", ".hidden/..foo", "./nested", "nested/"] {
+        let subpath = VolumeSubpath::from_str(raw).expect("valid subpath");
+        assert_eq!(subpath.as_str(), raw);
+        assert_eq!(subpath.to_string(), raw);
+        assert_eq!(String::from(subpath.clone()), raw);
+        assert_eq!(
+            VolumeSubpath::try_from(raw.to_string()),
+            Ok(subpath.clone())
+        );
+        assert_eq!(format!("{subpath:?}"), format!("VolumeSubpath({raw:?})"));
+        #[cfg(feature = "serde")]
+        {
+            let json = serde_json::to_string(&subpath).expect("serializes");
+            assert_eq!(
+                serde_json::from_str::<VolumeSubpath>(&json).expect("parses"),
+                subpath
+            );
+        }
+    }
+}
+
+#[test]
+fn volume_subpath_rejects_empty_absolute_parent_and_control_paths() {
+    let cases = [
+        ("", VolumeSubpathParseError::Empty),
+        ("/", VolumeSubpathParseError::Absolute),
+        ("/data", VolumeSubpathParseError::Absolute),
+        ("..", VolumeSubpathParseError::ParentTraversal),
+        ("../a", VolumeSubpathParseError::ParentTraversal),
+        ("a/..", VolumeSubpathParseError::ParentTraversal),
+        ("a/../b", VolumeSubpathParseError::ParentTraversal),
+        (".", VolumeSubpathParseError::CurrentDirOnly),
+        ("./.", VolumeSubpathParseError::CurrentDirOnly),
+        ("a\0b", VolumeSubpathParseError::ControlChar),
+        ("a\nb", VolumeSubpathParseError::ControlChar),
+    ];
+    for (raw, expected) in cases {
+        assert_eq!(VolumeSubpath::parse(raw), Err(expected.clone()), "{raw:?}");
+        #[cfg(feature = "serde")]
+        {
+            let json = serde_json::to_string(raw).expect("serializes");
+            serde_json::from_str::<VolumeSubpath>(&json).expect_err("invalid subpath");
+        }
+    }
 }

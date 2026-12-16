@@ -165,6 +165,10 @@ pub struct SimState {
 
 /// Each script entry is consumed once, even on concurrent replay.
 /// Without a script the worker behaves like a pre-volume peer.
+///
+/// Keyed by `operation_id`, so distinct operations for multiple paths on the
+/// same volume record and replay independently while input changes under an
+/// existing `operation_id` are rejected.
 #[derive(Default)]
 pub(crate) struct VolumeJournal<Q, R> {
     pub(crate) calls: usize,

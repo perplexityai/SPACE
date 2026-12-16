@@ -4,6 +4,8 @@ pub mod connected;
 pub mod node_status_freshness;
 mod volume;
 
+pub use volume::AttachVolumeRequestError;
+
 pub mod proto {
     tonic::include_proto!("space.node.api.v1");
 

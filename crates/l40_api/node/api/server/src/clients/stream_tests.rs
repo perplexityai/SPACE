@@ -20,14 +20,29 @@ use tower::Service;
 #[tokio::test]
 async fn live_volume_calls_are_explicitly_unsupported() {
     let worker = WorkerApiService::new(clients());
-    let attach = worker.attach_volume(Request::new(Default::default())).await;
+    for request in [
+        Default::default(),
+        crate::proto::AttachVolumeRequest {
+            operation_id: "op-subpath".into(),
+            sandbox_id: "sbx-1".into(),
+            volume_id: "00000000-0000-4000-8000-000000000001".into(),
+            path: "/data/sub".into(),
+            access: crate::proto::VolumeAccess::Write.into(),
+            subpath: Some("nested/dir".into()),
+        },
+    ] {
+        let attach = worker
+            .attach_volume(Request::new(request))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            attach.outcome(),
+            crate::proto::attach_volume_response::Outcome::LiveAttachUnsupported
+        );
+        assert!(attach.safe_to_reuse());
+    }
     let detach = worker.detach_volume(Request::new(Default::default())).await;
-    let attach = attach.unwrap().into_inner();
-    assert_eq!(
-        attach.outcome(),
-        crate::proto::attach_volume_response::Outcome::LiveAttachUnsupported
-    );
-    assert!(attach.safe_to_reuse());
     let cleanup = detach.unwrap().into_inner();
     assert_eq!(
         cleanup.outcome(),

@@ -5,7 +5,20 @@ use crate::proto::{
     attach_volume_response::Outcome as AttachOutcome,
     detach_volume_response::Outcome as DetachOutcome,
 };
-use pplx_space_volume_model::{VolumeAccess, VolumeFailureReason};
+use pplx_space_volume_model::{
+    VolumeAccess, VolumeFailureReason, VolumeSubpath, VolumeSubpathParseError,
+};
+
+/// Error returned when an [`AttachVolumeRequest`] violates the attach wire contract.
+#[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
+pub enum AttachVolumeRequestError {
+    #[error("missing operation_id")]
+    MissingOperationId,
+    #[error("unsupported volume access {0}; only write access is supported")]
+    UnsupportedAccess(i32),
+    #[error("invalid volume subpath: {0}")]
+    InvalidSubpath(#[from] VolumeSubpathParseError),
+}
 
 impl From<VolumeAccess> for crate::proto::VolumeAccess {
     fn from(value: VolumeAccess) -> Self {
@@ -15,12 +28,31 @@ impl From<VolumeAccess> for crate::proto::VolumeAccess {
     }
 }
 
+impl AttachVolumeRequest {
+    /// Validate the attach wire contract: non-empty `operation_id`, write-only
+    /// `access`, and when `subpath` is present, a relative path without `..`.
+    /// An absent `subpath` mounts the whole volume.
+    pub fn validate(&self) -> Result<(), AttachVolumeRequestError> {
+        if self.operation_id.is_empty() {
+            return Err(AttachVolumeRequestError::MissingOperationId);
+        }
+        if self.access() != crate::proto::VolumeAccess::Write {
+            return Err(AttachVolumeRequestError::UnsupportedAccess(self.access));
+        }
+        if let Some(subpath) = self.subpath.as_deref() {
+            VolumeSubpath::parse(subpath)?;
+        }
+        Ok(())
+    }
+}
+
 impl AttachVolumeResponse {
     /// Preflight refusals are distinct from terminal operation failures.
     pub fn failure_reason(&self) -> Option<VolumeFailureReason> {
         match self.outcome() {
             AttachOutcome::DeviceAttachFailed => Some(VolumeFailureReason::DeviceAttachFailed),
             AttachOutcome::MountFailed => Some(VolumeFailureReason::MountFailed),
+            AttachOutcome::PathNotEmpty => Some(VolumeFailureReason::PathNotEmpty),
             AttachOutcome::AttachOutcomeUnknown | AttachOutcome::Unspecified => {
                 Some(VolumeFailureReason::AttachOutcomeUnknown)
             }
@@ -38,6 +70,7 @@ impl AttachVolumeResponse {
             self.outcome(),
             AttachOutcome::DeviceAttachFailed
                 | AttachOutcome::MountFailed
+                | AttachOutcome::PathNotEmpty
                 | AttachOutcome::LiveAttachUnsupported
                 | AttachOutcome::SandboxNotRunning
                 | AttachOutcome::NoFreeSlot
