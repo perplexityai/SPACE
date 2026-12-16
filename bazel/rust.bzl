@@ -401,6 +401,42 @@ _TEST_SUPPORT_STRIPPED_PACKAGES = (
     "crates/l40_api/control/plane",
 )
 
+# Wall-time budget for Rust test targets, replacing the per-test-case budget in
+# `ci/test-duration-budget.toml` with Bazel's own test timeout. Bazel's default
+# for a test that sets neither `size` nor `timeout` is 300 s; a Rust test here
+# gets `short` (60 s) unless it is listed below, so a test that slows down by an
+# order of magnitude fails instead of going unnoticed. `test:ci` also passes
+# `--test_verbose_timeout_warnings`, which reports a listed target whose
+# timeout is far above its measured run time.
+#
+# List a target only when its measured run time on RBE is 10 s or more, and
+# prefer splitting or sharding it over raising the budget again.
+_DEFAULT_TEST_TIMEOUT = "short"
+
+_TEST_TIMEOUTS = {
+    ("crates/l10_foundation/btrfs", "unit_test"): "moderate",
+    ("crates/l30_storage/db/migrate", "unit_test"): "moderate",
+    ("crates/l30_storage/sandbox/store", "unit_test"): "moderate",
+    ("crates/l30_storage/sbx/mgr/store", "unit_test"): "moderate",
+    ("crates/l40_api/cluster/controller/server", "unit_test"): "moderate",
+    ("crates/l40_api/control/plane", "unit_test"): "moderate",
+    ("crates/l40_api/credmgr/server", "unit_test"): "moderate",
+    ("crates/l40_api/data/plane/server", "unit_test"): "moderate",
+    ("crates/l40_api/internal/api/server", "unit_test"): "moderate",
+    ("crates/l40_api/node/mgr/server", "unit_test"): "moderate",
+    ("crates/l40_api/sbx/mgr/server", "unit_test"): "moderate",
+    ("crates/l40_api/spaced/guest/execution", "unit_test"): "moderate",
+    ("crates/l40_api/substrate/kubernetes", "unit_test"): "moderate",
+    ("crates/l40_api/template/mgr/server", "unit_test"): "moderate",
+}
+
+def _with_test_timeout(name, kwargs):
+    if kwargs.get("timeout") or kwargs.get("size"):
+        return kwargs
+    updated = dict(kwargs)
+    updated["timeout"] = _TEST_TIMEOUTS.get((native.package_name(), name), _DEFAULT_TEST_TIMEOUT)
+    return updated
+
 def space_rust_library(name, **kwargs):
     """Declares a Rust library target with workspace lint, isolated-feature, and Kind test-hook variants.
 
@@ -598,6 +634,9 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
         main_only_env["SPACE_CI_MAIN_ONLY_TESTS"] = "1"
         main_only_kwargs = dict(service_kwargs)
         main_only_kwargs.pop("shard_count", None)
+
+        # The benchmark gets the `large` budget, not the unit test's.
+        main_only_kwargs.pop("timeout", None)
         main_only_kwargs["size"] = "large"
         main_only_tags = list(service_tags)
         if "main-only" not in main_only_tags:
@@ -701,7 +740,7 @@ def space_rust_test(name, **kwargs):
         their outer wrapper test.
     """
     _register_crate_sources()
-    kwargs = _with_test_hooks_deps(_with_lint_config(kwargs))
+    kwargs = _with_test_timeout(name, _with_test_hooks_deps(_with_lint_config(kwargs)))
     tags = list(kwargs.get("tags") or [])
     needs_pg = "service-postgres" in tags
     needs_redis = "service-redis" in tags

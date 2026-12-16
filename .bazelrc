@@ -34,6 +34,11 @@ build:ci --nobuild_runfile_links
 build:ci --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=debuginfo
 test:ci --test_tag_filters=-external,-privileged-btrfs,-gateway-traffic,-kind-direct,-guest-kernel,-kind-smoke,-kind-firewall-rules,-main-only
 
+# Report tests whose timeout is far above their measured run time, so the
+# budgets in `bazel/rust.bzl` (`_TEST_TIMEOUTS`) and on shell and Python tests
+# stay close to what the tests need.
+test:ci --test_verbose_timeout_warnings
+
 # Run Clippy and rustfmt automatically on every Rust target built or tested.
 # rules_rust passes .rlib dependencies rather than .rmeta, which exposes extra
 # MIR to clippy::box_default on blake3::Hasher::new(); allow it to match Cargo.
