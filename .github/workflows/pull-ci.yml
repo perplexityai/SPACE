@@ -204,13 +204,15 @@ jobs:
             *) echo "Kind smoke selection returned '${KIND_NEEDED}'" >&2; exit 1 ;;
           esac
 
-      # The merge queue skips its copies of rust_static and common for an
-      # entry whose base and merge trees match a record (merge-queue-ci.yml).
+      # The merge queue skips its copies of rust_static, common and the Kind
+      # smoke for an entry whose base and merge trees match a record
+      # (merge-queue-ci.yml).
       # A day covers a PR enqueued after its last push; older records expire.
       # Only reuse depends on it, so a failed upload does not fail the check.
       - name: Record that this run passed these trees
         # The results the record certifies, stated here as well as implied by
-        # the gate above.
+        # the gate above, which alone holds the Kind smoke's: this step runs
+        # only after it passed.
         if: >-
           needs.kind_paths.outputs.record != '' &&
           needs.rust_static.result == 'success' && needs.common.result == 'success'

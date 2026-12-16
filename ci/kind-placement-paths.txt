@@ -42,6 +42,7 @@ space_smoke/registry.py
 space_smoke/__main__.py
 .github/workflows/kind-ci.yml
 .github/workflows/pull-ci.yml
+.github/workflows/merge-queue-ci.yml
 .github/workflows/main-ci.yml
 ci/kind-placement-paths.txt
 ci/scripts/kind-pull-needed.sh

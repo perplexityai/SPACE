@@ -15,14 +15,18 @@ jobs:
   # Queue candidates rerun Rust format, Clippy, and correctness checks against
   # the cumulative merge group. The Rust test build does not deny warnings, and
   # pull requests that each pass Clippy can still fail it together: one
-  # deprecates an item that another starts to use.
+  # deprecates an item that another starts to use. They rerun the Kind smoke
+  # too when the entry changes a Kind path (kind_paths below): Pull CI ran it
+  # on the base the pull request had then, and two pull requests that each
+  # pass it can fail it together.
   #
   # Unless Pull CI already passed the same trees: an entry whose base and
   # merge-group commit have the trees of a passing Pull CI run's base and
   # synthetic merge would rerun the same jobs on identical inputs. That is an
   # entry queued before main moved; for a stack whose bottom PR was on main's
   # head, each entry whose last Pull CI ran on the current head of the PR
-  # below it. Main CI still runs every check after the merge. Every other
+  # below it. That run's space-pull-ci also required the Kind smoke those
+  # trees select. Main CI still runs every check after the merge. Every other
   # entry starts its checks after this short job, which is bounded so a slow
   # API delays them by at most two minutes.
   reuse:
@@ -89,6 +93,73 @@ jobs:
       base_sha: ${{ github.event.merge_group.base_sha }}
       scope_base: ${{ github.event.merge_group.base_sha }}
 
+  # Pull CI's selection (pull-ci.yml's kind_paths), read against the entry's
+  # base: the smoke runs when this entry's own change touches a path in
+  # ci/kind-pull-paths.txt or ci/kind-placement-paths.txt. An entry that
+  # changes none adds nothing the smoke exercises to the entry ahead of it,
+  # whose own checks required the smoke if it needed one. The event carries no draft
+  # state or labels, so nothing defers or forces the smoke here.
+  kind_paths:
+    needs: reuse
+    if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' && needs.reuse.outputs.reused != 'true' }}
+    name: Select Kind smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      needed: ${{ steps.select.outputs.needed }}
+      console: ${{ steps.select.outputs.console }}
+      placement: ${{ steps.select.outputs.placement }}
+    steps:
+      - name: Check out SPACE
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge group and its base; the selector fetches a base this
+          # depth does not reach.
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Decide whether this entry needs the Kind smoke
+        id: select
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          # The same switch as pull-ci.yml's kind_paths; change both together.
+          SPACE_KIND_CONSOLE_SMOKE: 'off'
+        run: |
+          set -euo pipefail
+          needed="$(bash ci/scripts/kind-pull-needed.sh --merge-group-base "${BASE_SHA}")"
+          placement="$(SPACE_KIND_PULL_PATHS=ci/kind-placement-paths.txt \
+            bash ci/scripts/kind-pull-needed.sh --merge-group-base "${BASE_SHA}")"
+          if [[ "${needed}" == false ]]; then
+            needed="${placement}"
+          fi
+          console=false
+          case "${SPACE_KIND_CONSOLE_SMOKE}" in
+            on)
+              console="$(SPACE_KIND_PULL_PATHS=ci/kind-console-paths.txt \
+                bash ci/scripts/kind-pull-needed.sh --merge-group-base "${BASE_SHA}")"
+              if [[ "${needed}" == false ]]; then
+                needed="${console}"
+              fi
+              ;;
+            off) ;;
+            *) echo "SPACE_KIND_CONSOLE_SMOKE must be on or off, not '${SPACE_KIND_CONSOLE_SMOKE}'." >&2; exit 1 ;;
+          esac
+          printf 'needed=%s\nconsole=%s\nplacement=%s\n' "${needed}" "${console}" "${placement}" >>"${GITHUB_OUTPUT}"
+
+  # The lane Pull CI requires, with the same read-only permissions: no package
+  # write token, so a queue entry publishes nothing.
+  kind_smoke:
+    needs: kind_paths
+    if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' && needs.kind_paths.outputs.needed == 'true' }}
+    uses: ./.github/workflows/kind-ci.yml
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    with:
+      console_scenarios: ${{ needs.kind_paths.outputs.console == 'true' }}
+      placement_scenarios: ${{ needs.kind_paths.outputs.placement == 'true' }}
+
   space-pull-ci:
     if: always() && github.repository == 'perplexityai/SPACE'
     name: space-pull-ci
@@ -97,19 +168,33 @@ jobs:
       - reuse
       - rust_static
       - common
+      - kind_paths
+      - kind_smoke
     steps:
       - name: Require every merge-group check
         env:
           REUSED: ${{ needs.reuse.outputs.reused }}
           RUST_STATIC_RESULT: ${{ needs.rust_static.result }}
           COMMON_RESULT: ${{ needs.common.result }}
+          KIND_PATHS_RESULT: ${{ needs.kind_paths.result }}
+          KIND_NEEDED: ${{ needs.kind_paths.outputs.needed }}
+          KIND_SMOKE_RESULT: ${{ needs.kind_smoke.result }}
         run: |
           set -euo pipefail
           if [[ "${REUSED}" == true ]]; then
             # The lookup's log names the Pull CI run that passed these trees.
             test "${RUST_STATIC_RESULT}" = skipped
             test "${COMMON_RESULT}" = skipped
+            test "${KIND_PATHS_RESULT}" = skipped
+            test "${KIND_SMOKE_RESULT}" = skipped
             exit 0
           fi
           test "${RUST_STATIC_RESULT}" = success
           test "${COMMON_RESULT}" = success
+          # An unknown selection fails rather than skipping Kind.
+          test "${KIND_PATHS_RESULT}" = success
+          case "${KIND_NEEDED}" in
+            true) test "${KIND_SMOKE_RESULT}" = success ;;
+            false) test "${KIND_SMOKE_RESULT}" = skipped ;;
+            *) echo "Kind smoke selection returned '${KIND_NEEDED}'" >&2; exit 1 ;;
+          esac

@@ -2781,9 +2781,10 @@ and runs `build-rust-artifacts.sh` in incremental mode. The mirror keeps the
 mtimes of files whose content did not change, so Cargo recompiles only the
 crates whose inputs changed since main's build. Without a restored state, or
 when a part is missing or fails to unpack, the producer builds in Docker mode as
-before. The merge queue runs no Kind smoke, so for a PR that selects Kind its
-own run is the last Kind check before merge, and it tests incrementally built
-artifacts whenever a state restores. Building main's state cold keeps a saved
+before. The merge queue runs the Kind smoke only for an entry that changes a
+Kind path and whose trees no Pull CI run passed (`merge-queue-ci.yml`); for
+every other PR that selects Kind its own run is the last Kind check before
+merge. Both test incrementally built artifacts whenever a state restores. Building main's state cold keeps a saved
 state from inheriting a stale output of an earlier build, but an input Cargo
 does not track would carry main's compiled crate into a restoring PR; crates
 that embed a directory (`sqlx::migrate!`) watch it from a build script for that

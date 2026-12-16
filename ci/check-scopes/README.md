@@ -17,6 +17,8 @@ What counts as the change:
   entry's own change touches none of its inputs. That is safe while the merge
   queue requires every entry's group to pass, as it does today; requiring
   only the head of a group would let an entry ahead merge without its checks.
+  The Kind selector reads the same change there
+  (`ci/scripts/kind-pull-needed.sh --merge-group-base`).
 
 ## Files
 

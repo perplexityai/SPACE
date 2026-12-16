@@ -8,6 +8,7 @@
 # line, wherever it stands in the file.
 .github/workflows/kind-ci.yml
 .github/workflows/pull-ci.yml
+.github/workflows/merge-queue-ci.yml
 .github/workflows/main-ci.yml
 ci/kind-pull-paths.txt
 ci/scripts/kind-pull-needed.sh

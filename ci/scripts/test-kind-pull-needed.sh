@@ -227,4 +227,90 @@ assert_refused "SPACE_KIND_PULL_OPT_IN must be true or false" "a malformed opt-i
 assert_refused "SPACE_KIND_PULL_FORCE must be true or false" "a malformed force flag" \
     env SPACE_KIND_PULL_FORCE=on bash "${selector}" "${head}"
 
+# The merge queue's form: an entry's merge group against its base_sha, tree to
+# tree. Build the group of a one-commit entry that touches $@, on top of an
+# entry ahead of it that changed a Kind path, and leave it checked out. Prints
+# the base: the entry ahead.
+merge_group() {
+    git -C "${fixture}" checkout -q --detach "${base}"
+    mkdir -p "${fixture}/space_smoke"
+    printf 'ahead\n' >"${fixture}/space_smoke/entry-ahead.py"
+    git -C "${fixture}" add space_smoke/entry-ahead.py
+    git -C "${fixture}" commit -q -m entry-ahead
+    local ahead path
+    ahead="$(git -C "${fixture}" rev-parse HEAD)"
+    for path in "$@"; do
+        mkdir -p "${fixture}/$(dirname "${path}")"
+        printf 'change\n' >"${fixture}/${path}"
+        git -C "${fixture}" add -- "${path}"
+    done
+    git -C "${fixture}" commit -q -m entry
+    printf '%s\n' "${ahead}"
+}
+
+assert_merge_group_needed() {
+    local expected="$1"
+    shift
+    local group_base actual
+    group_base="$(merge_group "$@")"
+    actual="$(cd "${fixture}" && env -u GITHUB_ACTIONS bash "${selector}" --merge-group-base "${group_base}" 2>"${tmp_dir}/stderr")"
+    if [[ "${actual}" != "${expected}" ]]; then
+        echo "merge group $*: expected ${expected}, got ${actual}" >&2
+        cat "${tmp_dir}/stderr" >&2
+        exit 1
+    fi
+}
+
+assert_merge_group_needed true space_smoke/adapters.py
+assert_merge_group_needed true docs/unrelated.md crates/l40_api/template/mgr/server/src/volume.rs
+# The entry ahead changed a Kind path; this entry's own change does not.
+assert_merge_group_needed false docs/unrelated.md
+assert_merge_group_needed false crates/l30_storage/x/src/tests.rs
+SPACE_KIND_PULL_PATHS="${repo_root}/ci/kind-placement-paths.txt" \
+    assert_merge_group_needed true crates/l40_api/cluster/controller/server/src/warm_pool/probe.rs
+SPACE_KIND_PULL_PATHS="${repo_root}/ci/kind-placement-paths.txt" \
+    assert_merge_group_needed false docs/unrelated.md
+# A queued pull request is not a draft and the event has no labels: neither
+# flag defers or forces a merge group.
+SPACE_KIND_PULL_DRAFT=true assert_merge_group_needed true space_smoke/adapters.py
+SPACE_KIND_PULL_FORCE=true assert_merge_group_needed false docs/unrelated.md
+
+# A shallow checkout of the group fetches the base it lacks.
+git -C "${fixture}" config uploadpack.allowAnySHA1InWant true
+group_base="$(merge_group space_smoke/adapters.py)"
+git -c advice.detachedHead=false clone -q --depth=1 "file://${fixture}" "${tmp_dir}/shallow"
+if git -C "${tmp_dir}/shallow" cat-file -e "${group_base}^{commit}" 2>/dev/null; then
+    echo "the shallow fixture must not already hold the merge-group base" >&2
+    exit 1
+fi
+actual="$(cd "${tmp_dir}/shallow" && bash "${selector}" --merge-group-base "${group_base}" 2>"${tmp_dir}/stderr")"
+if [[ "${actual}" != true ]]; then
+    echo "a shallow merge group: expected true, got ${actual}" >&2
+    cat "${tmp_dir}/stderr" >&2
+    exit 1
+fi
+group_base="$(merge_group docs/unrelated.md)"
+rm -rf "${tmp_dir}/shallow"
+git -c advice.detachedHead=false clone -q --depth=1 "file://${fixture}" "${tmp_dir}/shallow"
+actual="$(cd "${tmp_dir}/shallow" && bash "${selector}" --merge-group-base "${group_base}" 2>"${tmp_dir}/stderr")"
+if [[ "${actual}" != false ]]; then
+    echo "a shallow merge group without a Kind path: expected false, got ${actual}" >&2
+    cat "${tmp_dir}/stderr" >&2
+    exit 1
+fi
+
+# A base the selector cannot read, or one that is the group itself, runs the
+# smoke rather than reading as "no change".
+merge_group docs/unrelated.md >/dev/null
+for unusable in 0123456789012345678901234567890123456789 HEAD; do
+    actual="$(cd "${fixture}" && bash "${selector}" --merge-group-base "${unusable}" 2>"${tmp_dir}/stderr")"
+    if [[ "${actual}" != true ]] || ! grep -qF "running the Kind smoke" "${tmp_dir}/stderr"; then
+        echo "merge-group base ${unusable}: expected true with a reason, got ${actual}" >&2
+        cat "${tmp_dir}/stderr" >&2
+        exit 1
+    fi
+done
+assert_refused "usage:" "a missing merge-group base" bash "${selector}" --merge-group-base
+assert_refused "usage:" "an extra merge-group argument" bash "${selector}" --merge-group-base "${base}" extra
+
 echo "kind-pull-needed: ok"

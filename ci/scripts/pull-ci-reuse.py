@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Let the merge queue reuse a Pull CI run that passed the same trees.
 
-A merge-queue entry's checks are Pull CI's rust_static and common jobs, run
-on the merge group's commit against its base. When a Pull CI run already
-passed for a synthetic merge with the same tree, against a base with the same
-tree, those jobs would rerun on identical inputs. Pull CI records each pass as
+A merge-queue entry's checks are Pull CI's rust_static and common jobs, and
+its Kind smoke when the entry changes a Kind path, run on the merge group's
+commit against its base. When a Pull CI run already passed for a synthetic
+merge with the same tree, against a base with the same tree, those jobs would
+rerun on identical inputs. Pull CI records each pass as
 an artifact named after both trees (`name`); the merge queue looks for one
 (`lookup`) and skips its copies of the jobs when it finds one.
 
