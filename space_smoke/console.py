@@ -557,7 +557,7 @@ class ConsoleAssertions:
         page.get_by_role("button", name="Log in").click()
         try:
             page.wait_for_url(re.compile(r"/dashboard(?:$|[/?])"))
-            page.get_by_text("Log out").first.wait_for()
+            page.get_by_role("button", name="Log out").or_(page.get_by_text("Log out")).first.wait_for()
         except Exception:  # noqa: BLE001 - judged below with the page as evidence
             pass
         self._fixture.verify(
@@ -1238,7 +1238,7 @@ class ConsoleAssertions:
             session.open(path)
             page = session.page
             notice = self._visible(page.get_by_text(NOT_FOR_YOU, exact=True))
-            menu = page.locator(".ant-menu-item").count()
+            menu = page.locator("aside.space-sidebar .space-nav-link, .ant-menu-item").count()
             leaked = hidden in session.text()
             self._fixture.verify(
                 notice and menu == 0 and not leaked,
@@ -1258,7 +1258,7 @@ class ConsoleAssertions:
         deep_link = f"/dashboard/sandboxes/{public_id}"
         session.open(deep_link)
         self.expect_page_resolved(session, deep_link, shows=public_id, what="the operator's deep link")
-        menu = session.page.locator(".ant-menu-item").count()
+        menu = session.page.locator("aside.space-sidebar .space-nav-link, .ant-menu-item").count()
         self._fixture.verify(
             menu == len(CONSOLE_MENU),
             "the operator does not get the console's navigation",
@@ -1392,8 +1392,8 @@ ROLE_LABELS = {"member": "Member", "organization_admin": "Organization Admin"}
 
 # The console's navigation, as an operator sees it.
 CONSOLE_MENU = (
-    "Overview", "Organizations", "Users", "API Keys", "Sandboxes",
-    "Credential Rules", "Templates", "Nodes", "Operations", "Audit log",
+    "Overview", "Sandboxes", "Nodes", "Templates & Pools",
+    "Operations", "Audit Log", "Organizations", "Access & Security",
 )
 
 

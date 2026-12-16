@@ -5,6 +5,7 @@ space_ts_library(
     srcs = [
         "api-key-columns.tsx",
         "auto-lifecycle.tsx",
+        "command-palette.tsx",
         "drain-preview.tsx",
         "drain-progress.tsx",
         "load-failure-result.tsx",
@@ -12,10 +13,12 @@ space_ts_library(
         "network-policy-generation-tag.tsx",
         "snapshot-rollback.tsx",
         "typed-confirm-modal.tsx",
+        "ui-primitives.tsx",
     ],
     visibility = ["//visibility:public"],
     deps = [
         "//:node_modules/@ant-design/icons",
+        "//:node_modules/@tabler/icons-react",
         "//:node_modules/@types/react",
         "//:node_modules/antd",
         "//:node_modules/react",

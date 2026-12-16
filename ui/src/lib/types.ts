@@ -783,10 +783,16 @@ export interface LoginResponse {
 
 export type Substrate = 'space' | 'k8s';
 
+export interface ExternalIdentity {
+  email: string;
+  display_name?: string | null;
+}
+
 export interface MeResponse {
   user: User;
   org: Organization;
   substrate: Substrate;
+  external_identity?: ExternalIdentity | null;
 }
 
 // One entry of `GET /admin/api/v1/templates/{name}/builds` (a bare array),

@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useMemo, useState, ReactNode } fr
 import { ConfigProvider } from 'antd';
 import { createCuriosityTheme } from './curiosity-theme';
 
-type ThemeMode = 'light' | 'dark' | 'auto';
+export type ThemeMode = 'light' | 'dark' | 'auto';
 
 interface ThemeContextType {
   mode: ThemeMode;
@@ -13,25 +13,28 @@ interface ThemeContextType {
 const ThemeContext = createContext<ThemeContextType>({
   mode: 'auto',
   setMode: () => {},
-  isDark: false,
+  isDark: true,
 });
 
 function getSystemDark() {
-  if (typeof window === 'undefined') return false;
+  if (typeof window === 'undefined') return true;
   return window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
+function getInitialMode(): ThemeMode {
+  if (typeof window === 'undefined') return 'auto';
+  const stored = localStorage.getItem('theme-mode') as ThemeMode | null;
+  if (stored && ['light', 'dark', 'auto'].includes(stored)) {
+    return stored;
+  }
+  return 'auto';
+}
+
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [mode, setModeState] = useState<ThemeMode>('auto');
-  const [systemDark, setSystemDark] = useState(false);
+  const [mode, setModeState] = useState<ThemeMode>(getInitialMode);
+  const [systemDark, setSystemDark] = useState(getSystemDark);
 
   useEffect(() => {
-    const stored = localStorage.getItem('theme-mode') as ThemeMode | null;
-    if (stored && ['light', 'dark', 'auto'].includes(stored)) {
-      setModeState(stored);
-    }
-    setSystemDark(getSystemDark());
-
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const handler = (e: MediaQueryListEvent) => setSystemDark(e.matches);
     mq.addEventListener('change', handler);
@@ -47,7 +50,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const appearance = useMemo(() => createCuriosityTheme({ isDark }), [isDark]);
 
   useEffect(() => {
-    document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
+    const scheme = isDark ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-color-scheme', scheme);
+    document.documentElement.style.colorScheme = scheme;
   }, [isDark]);
 
   return (

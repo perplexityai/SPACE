@@ -1,39 +1,71 @@
 import { theme } from 'antd';
 import type { ThemeConfig } from 'antd';
+import { CONSOLE_BRAND } from './brand-config.ts';
 
 type Tokens = NonNullable<ThemeConfig['token']>;
 
-// Curiosity subtly adjusts accent, status, and neutral hues.
+// Semantic product UI palette.
+// Ant Design's legacy eighth tag slot is mapped to neutral slate.
 const palettes = {
   light: {
-    page: '#f8fafb', surface: '#fdfefe', sidebar: '#e8edf0', text: '#172b39',
-    accent: '#007aa6', accentHover: '#006083', accentActive: '#004764', accentText: '#006a92',
+    page: '#FBFBFB',
+    surface: '#FFFFFF',
+    sidebar: '#F0F0F0',
+    text: '#0B2833',
+    accent: '#016A71',
+    accentHover: '#0C4F54',
+    accentActive: '#0F3639',
+    accentText: '#016A71',
     status: {
-      Success: ['#007748', '#007748'], Warning: ['#a23423', '#a23423'],
-      Error: ['#ae1654', '#ae1654'], Info: ['#006f99', '#006f99'],
+      Success: ['#016B1D', '#016B1D'],
+      Warning: ['#97431A', '#97431A'],
+      Error: ['#A23544', '#A23544'],
+      Info: ['#006495', '#006495'],
     },
     tags: {
-      blue: ['#0061b0', '#0061b0'], geekblue: ['#0060b6', '#0060b6'],
-      purple: ['#6741c8', '#6741c8'], gold: ['#7c5c00', '#7c5c00'],
-      green: ['#006f43', '#006f43'], orange: ['#a13625', '#a13625'],
-      red: ['#ae1754', '#ae1754'], cyan: ['#0e6589', '#0e6589'],
+      blue: ['#006495', '#006495'],
+      geekblue: ['#006495', '#006495'],
+      purple: ['#3D5560', '#3D5560'],
+      gold: ['#825503', '#825503'],
+      green: ['#016B1D', '#016B1D'],
+      orange: ['#97431A', '#97431A'],
+      red: ['#A23544', '#A23544'],
+      cyan: ['#016A71', '#016A71'],
     },
-    fill: '#1d2530', mutedOpacity: 0.75, borderOpacity: 0.15, fillOpacity: 0.035,
+    fill: '#1C1C1C',
+    mutedOpacity: 0.75,
+    borderOpacity: 0.15,
+    fillOpacity: 0.035,
   },
   dark: {
-    page: '#151719', surface: '#1c1e21', sidebar: '#101214', text: '#dde0e3',
-    accent: '#00a2e4', accentHover: '#007db3', accentActive: '#0070a1', accentText: '#00a4e5',
+    page: '#15171B',
+    surface: '#1B1D21',
+    sidebar: '#101216',
+    text: '#DBDEE3',
+    accent: '#4E99A3',
+    accentHover: '#64A6AF',
+    accentActive: '#3B828C',
+    accentText: '#4E99A3',
     status: {
-      Success: ['#00b96d', '#00a461'], Warning: ['#e3735c', '#da6b54'],
-      Error: ['#ed658d', '#e45d85'], Info: ['#01a4e6', '#0096d4'],
+      Success: ['#539E55', '#539E55'],
+      Warning: ['#D57141', '#D57141'],
+      Error: ['#DC6973', '#DC6973'],
+      Info: ['#5691C7', '#5691C7'],
     },
     tags: {
-      blue: ['#6a9df3', '#588bde'], geekblue: ['#699cff', '#5b8ff2'],
-      purple: ['#a888ff', '#9773ef'], gold: ['#c39615', '#b28800'],
-      green: ['#02b46b', '#00a461'], orange: ['#eb7d66', '#d86c56'],
-      red: ['#ef638c', '#e65a85'], cyan: ['#529dc8', '#4a94bf'],
+      blue: ['#5691C7', '#5691C7'],
+      geekblue: ['#77AADC', '#5691C7'],
+      purple: ['#8E9DA6', '#7A8B95'],
+      gold: ['#D1953A', '#C3882C'],
+      green: ['#539E55', '#539E55'],
+      orange: ['#D57141', '#D57141'],
+      red: ['#DC6973', '#DC6973'],
+      cyan: ['#64A6AF', '#4E99A3'],
     },
-    fill: '#dde0e3', mutedOpacity: 0.65, borderOpacity: 0.14, fillOpacity: 0.03,
+    fill: '#DBDEE3',
+    mutedOpacity: 0.68,
+    borderOpacity: 0.14,
+    fillOpacity: 0.035,
   },
 } as const;
 
@@ -73,16 +105,18 @@ export function createCuriosityTheme({
   const divider = translucent(palette.text, 0.07);
   const fill = translucent(palette.fill, palette.fillOpacity);
   const strongerFill = translucent(palette.fill, palette.fillOpacity * 2);
-  const accentBackground = translucent(palette.accent, 0.09);
+  const accentBackground = translucent(palette.accent, isDark ? 0.13 : 0.09);
+
   const token: Tokens = {
-    fontFamily: '"Inter", ui-sans-serif, system-ui, sans-serif',
+    fontFamily: CONSOLE_BRAND.fontSans,
+    fontFamilyCode: CONSOLE_BRAND.fontMono,
     fontSize: 14,
     fontSizeSM: 12,
     fontSizeHeading3: 20,
     lineHeight: 20 / 14,
-    fontWeightStrong: 600,
-    controlHeight: 32,
-    controlHeightSM: 24,
+    fontWeightStrong: isDark ? 550 : 600,
+    controlHeight: 34,
+    controlHeightSM: 26,
     controlHeightLG: 40,
     borderRadius: 8,
     borderRadiusSM: 6,
@@ -94,8 +128,8 @@ export function createCuriosityTheme({
     colorText: palette.text,
     colorTextSecondary: translucent(palette.text, palette.mutedOpacity),
     colorTextTertiary: translucent(palette.text, 0.5),
-    colorTextDisabled: translucent(palette.text, 0.2),
-    colorTextPlaceholder: translucent(palette.text, palette.mutedOpacity),
+    colorTextDisabled: translucent(palette.text, 0.22),
+    colorTextPlaceholder: translucent(palette.text, 0.52),
     colorTextLightSolid: palette.page,
     colorBorder: border,
     colorBorderSecondary: divider,
@@ -107,23 +141,27 @@ export function createCuriosityTheme({
     colorBgContainerDisabled: fill,
     colorBgTextHover: fill,
     colorBgTextActive: strongerFill,
-    colorBgMask: isDark ? translucent(palette.page, 0.7) : 'rgba(211, 216, 222, 0.7)',
+    colorBgMask: isDark ? 'rgba(16, 18, 22, 0.72)' : 'rgba(212, 212, 212, 0.70)',
     colorPrimary: palette.accent,
     colorPrimaryHover: palette.accentHover,
     colorPrimaryActive: palette.accentActive,
     colorPrimaryBg: accentBackground,
-    colorPrimaryBgHover: translucent(palette.accent, 0.055),
+    colorPrimaryBgHover: translucent(palette.accent, 0.065),
     colorPrimaryBorder: palette.accent,
     colorPrimaryBorderHover: palette.accentHover,
     colorPrimaryText: palette.accentText,
     colorPrimaryTextHover: palette.accentText,
     colorPrimaryTextActive: palette.accentText,
-    colorLink: palette.accentText,
-    colorLinkHover: palette.accentText,
-    colorLinkActive: palette.accentText,
-    controlOutline: translucent(palette.accent, 0.2),
-    boxShadow: '0 4px 20px rgba(0, 0, 0, 0.1)',
-    boxShadowSecondary: '0 4px 20px rgba(0, 0, 0, 0.1)',
+    // Keep generic links neutral so teal stays reserved for primary CTAs,
+    // active/selected states, and keyboard focus rings.
+    colorLink: palette.text,
+    colorLinkHover: translucent(palette.text, 0.78),
+    colorLinkActive: palette.text,
+    controlOutline: translucent(palette.accent, 0.22),
+    boxShadow: 'none',
+    boxShadowSecondary: isDark
+      ? '0 6px 14px rgba(0, 0, 0, 0.45)'
+      : '0 4px 12px rgba(11, 40, 51, 0.12)',
   };
 
   // Accent customization keeps its complete derived state family together.
@@ -146,20 +184,19 @@ export function createCuriosityTheme({
     const status = name as keyof typeof palette.status;
     token[`color${status}`] = color;
     token[`color${status}Text`] = color;
-    token[`color${status}Bg`] = translucent(tint, 0.09);
-    token[`color${status}Border`] = tint;
+    token[`color${status}Bg`] = translucent(tint, isDark ? 0.13 : 0.09);
+    token[`color${status}Border`] = translucent(tint, 0.26);
   }
 
   // Numbered Tag palettes are independent of semantic success/error tokens.
   for (const name of Object.keys(palette.tags) as (keyof typeof palette.tags)[]) {
     const [color, tint] = palette.tags[name];
     token[name] = color;
-    token[`${name}1`] = translucent(tint, name === 'red' || name === 'cyan' ? 0.09 : 0.16);
+    token[`${name}1`] = translucent(tint, isDark ? 0.13 : 0.09);
     token[`${name}2`] = token[`${name}1`];
-    token[`${name}3`] = translucent(tint, palette.borderOpacity);
+    token[`${name}3`] = translucent(tint, 0.24);
     token[`${name}6`] = color;
     token[`${name}7`] = color;
-    // Legacy and current keys serialize to the same CSS variable in Ant Design 6.
     for (const shade of [1, 2, 3, 6, 7] as const) {
       token[`${name}-${shade}`] = token[`${name}${shade}`];
     }
@@ -172,12 +209,10 @@ export function createCuriosityTheme({
     buttonClassName: isDark && !override ? 'curiosity-dark-primary' : '',
     surfaces: { page: palette.page, sidebar: palette.sidebar, sidebarBorder: border },
     config: {
-      // Derive dimensions and defaults, then preserve the explicit palette in both modes.
       algorithm: (seed) => ({ ...algorithm(seed), ...token }),
       token,
       components: {
         Table: {
-          // Fixed cells must stay opaque as other columns scroll behind them.
           headerBg: composite(palette.surface, palette.fill, palette.fillOpacity),
           rowHoverBg: composite(palette.surface, palette.fill, palette.fillOpacity),
           headerColor: token.colorTextSecondary,
@@ -185,12 +220,20 @@ export function createCuriosityTheme({
           headerSplitColor: divider,
         },
         Menu: {
-          itemBg: 'transparent', itemSelectedBg: selectedBackground,
-          itemSelectedColor: token.colorPrimaryText, itemHoverBg: fill, itemBorderRadius: 6, itemHeight: 40,
+          itemBg: 'transparent',
+          itemSelectedBg: selectedBackground,
+          itemSelectedColor: token.colorPrimaryText,
+          itemHoverBg: fill,
+          itemBorderRadius: 8,
+          itemHeight: 36,
         },
         Button: {
-          primaryShadow: 'none', defaultShadow: 'none', defaultBg: palette.surface,
-          defaultColor: palette.text, defaultBorderColor: border,
+          primaryShadow: 'none',
+          defaultShadow: 'none',
+          dangerShadow: 'none',
+          defaultBg: palette.surface,
+          defaultColor: palette.text,
+          defaultBorderColor: border,
         },
         Input: { activeBorderColor: primary, hoverBorderColor: primary },
         Select: { optionSelectedBg: selectedBackground, optionActiveBg: fill },
@@ -204,8 +247,7 @@ export function createCuriosityTheme({
   };
 }
 
-// The sandbox terminal stays dark in both modes, so its colors come from the
-// dark palette whatever the console's mode; ANSI hues follow its tag colors.
+// The sandbox terminal stays dark in both modes.
 const terminalPalette = palettes.dark;
 const brighten = (hex: string) => composite(hex, '#ffffff', 0.25);
 export const terminalColors = {
@@ -219,7 +261,7 @@ export const terminalColors = {
   green: terminalPalette.tags.green[0],
   yellow: terminalPalette.tags.gold[0],
   blue: terminalPalette.tags.blue[0],
-  magenta: terminalPalette.tags.purple[0],
+  magenta: terminalPalette.tags.orange[0],
   cyan: terminalPalette.tags.cyan[0],
   white: terminalPalette.text,
   brightBlack: composite(terminalPalette.sidebar, terminalPalette.text, 0.5),
@@ -227,7 +269,7 @@ export const terminalColors = {
   brightGreen: brighten(terminalPalette.tags.green[0]),
   brightYellow: brighten(terminalPalette.tags.gold[0]),
   brightBlue: brighten(terminalPalette.tags.blue[0]),
-  brightMagenta: brighten(terminalPalette.tags.purple[0]),
+  brightMagenta: brighten(terminalPalette.tags.orange[0]),
   brightCyan: brighten(terminalPalette.tags.cyan[0]),
   brightWhite: '#ffffff',
 } as const;

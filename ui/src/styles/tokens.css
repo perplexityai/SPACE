@@ -1,0 +1,216 @@
+/* ==========================================================================
+   SPACE Console — Semantic Product UI Tokens
+   ========================================================================== */
+
+:root,
+[data-color-scheme="light"] {
+  color-scheme: light;
+
+  /* --- Typography (OSS system defaults; overridden via brand-override.css) --- */
+  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* --- Surfaces & Backgrounds --- */
+  --bg-underlay: #F0F0F0;
+  --bg-base: #FBFBFB;
+  --bg-raised: #FFFFFF;
+  --bg-subtle: rgba(28, 28, 28, 0.035);
+  --bg-soft: rgba(28, 28, 28, 0.07);
+  --bg-recessed: rgba(15, 54, 57, 0.06);
+  --bg-inverse: #252525;
+  --bg-backdrop: rgba(212, 212, 212, 0.70);
+
+  /* --- Foreground / Text Hierarchy --- */
+  --fg-primary: #0B2833;
+  --fg-secondary: rgba(11, 40, 51, 0.75);
+  --fg-tertiary: rgba(11, 40, 51, 0.54);
+  --fg-disabled: rgba(11, 40, 51, 0.25);
+  --fg-inverse: #FBFBFB;
+
+  /* --- Borders --- */
+  --border-soft: rgba(11, 40, 51, 0.08);
+  --border-base: rgba(11, 40, 51, 0.15);
+  --border-focus: #016A71;
+  --border-heavy: rgba(11, 40, 51, 0.30);
+
+  /* --- Brand Accent --- */
+  --accent-strong: #016A71;
+  --accent-hover: #0C4F54;
+  --accent-active: #0F3639;
+  --accent-soft: rgba(1, 106, 113, 0.09);
+  --accent-subtle: rgba(1, 106, 113, 0.055);
+  --accent-border: rgba(1, 106, 113, 0.22);
+  --accent-on-strong: #FBFBFB;
+
+  /* --- Semantic Status: Positive --- */
+  --positive-fg: #016B1D;
+  --positive-bg-strong: #016B1D;
+  --positive-bg-soft: rgba(1, 107, 29, 0.09);
+  --positive-bg-subtle: rgba(1, 107, 29, 0.055);
+  --positive-border: rgba(1, 107, 29, 0.22);
+
+  /* --- Semantic Status: Warning --- */
+  --warning-fg: #97431A;
+  --warning-bg-strong: #97431A;
+  --warning-bg-soft: rgba(151, 67, 26, 0.09);
+  --warning-bg-subtle: rgba(151, 67, 26, 0.055);
+  --warning-border: rgba(151, 67, 26, 0.22);
+
+  /* --- Semantic Status: Negative --- */
+  --negative-fg: #A23544;
+  --negative-bg-strong: #A23544;
+  --negative-bg-soft: rgba(162, 53, 68, 0.09);
+  --negative-bg-subtle: rgba(162, 53, 68, 0.055);
+  --negative-border: rgba(162, 53, 68, 0.22);
+
+  /* --- Semantic Status: Info --- */
+  --info-fg: #006495;
+  --info-bg-strong: #006495;
+  --info-bg-soft: rgba(0, 100, 149, 0.09);
+  --info-border: rgba(0, 100, 149, 0.22);
+
+  /* --- Data Visualization Palette --- */
+  --viz-1-teal: #016A71;
+  --viz-2-blue: #006495;
+  --viz-3-green: #016B1D;
+  --viz-4-gold: #825503;
+  --viz-5-orange: #97431A;
+  --viz-6-crimson: #A23544;
+  --viz-7-neutral: rgba(11, 40, 51, 0.30);
+
+  /* --- Elevation (Tight shadows <= 8px or hairline borders, never ghost cards) --- */
+  --shadow-sm: 0 1px 2px rgba(11, 40, 51, 0.06);
+  --shadow-overlay: 0 4px 12px rgba(11, 40, 51, 0.12);
+
+  /* --- Optical Font Weights (Light) --- */
+  --fw-light: 300;
+  --fw-regular: 400;
+  --fw-medium: 500;
+  --fw-semibold: 600;
+  --fw-bold: 700;
+
+  /* --- Spacing & Layout --- */
+  --space-1: 4px;
+  --space-1-5: 6px;
+  --space-2: 8px;
+  --space-2-5: 10px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+
+  --header-height: 56px;
+  --sidebar-width: 236px;
+
+  /* --- Border Radii --- */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-pill: 9999px;
+
+  /* --- Motion Tokens --- */
+  --respond: cubic-bezier(0, 0, 0.38, 0.9);
+  --settle: cubic-bezier(0.2, 0, 0.38, 0.9);
+  --reveal: cubic-bezier(0, 0, 0.2, 1);
+  --unfold: cubic-bezier(0.4, 0.14, 0.3, 1);
+  --snap: cubic-bezier(0.12, 0, 0.08, 1);
+  --exit: cubic-bezier(0.2, 0, 1, 0.9);
+}
+
+[data-color-scheme="dark"] {
+  color-scheme: dark;
+
+  /* --- Surfaces & Backgrounds (Elevated = Lighter) --- */
+  --bg-underlay: #101216;
+  --bg-base: #15171B;
+  --bg-raised: #1B1D21;
+  --bg-subtle: rgba(219, 222, 227, 0.035);
+  --bg-soft: rgba(219, 222, 227, 0.07);
+  --bg-recessed: rgba(0, 0, 0, 0.26);
+  --bg-inverse: #DBDEE3;
+  --bg-backdrop: rgba(16, 18, 22, 0.72);
+
+  /* --- Foreground / Text Hierarchy --- */
+  --fg-primary: #DBDEE3;
+  --fg-secondary: rgba(219, 222, 227, 0.68);
+  --fg-tertiary: rgba(219, 222, 227, 0.50);
+  --fg-disabled: rgba(219, 222, 227, 0.22);
+  --fg-inverse: #15171B;
+
+  /* --- Borders --- */
+  --border-soft: rgba(219, 222, 227, 0.07);
+  --border-base: rgba(219, 222, 227, 0.14);
+  --border-focus: #4E99A3;
+  --border-heavy: rgba(219, 222, 227, 0.26);
+
+  /* --- Brand Accent (Dark) --- */
+  --accent-strong: #4E99A3;
+  --accent-hover: #64A6AF;
+  --accent-active: #3B828C;
+  --accent-soft: rgba(78, 153, 163, 0.13);
+  --accent-subtle: rgba(78, 153, 163, 0.065);
+  --accent-border: rgba(78, 153, 163, 0.26);
+  --accent-on-strong: #15171B;
+
+  /* --- Semantic Status: Positive --- */
+  --positive-fg: #539E55;
+  --positive-bg-strong: #539E55;
+  --positive-bg-soft: rgba(83, 158, 85, 0.13);
+  --positive-bg-subtle: rgba(83, 158, 85, 0.065);
+  --positive-border: rgba(83, 158, 85, 0.26);
+
+  /* --- Semantic Status: Warning --- */
+  --warning-fg: #D57141;
+  --warning-bg-strong: #D57141;
+  --warning-bg-soft: rgba(213, 113, 65, 0.13);
+  --warning-bg-subtle: rgba(213, 113, 65, 0.065);
+  --warning-border: rgba(213, 113, 65, 0.26);
+
+  /* --- Semantic Status: Negative --- */
+  --negative-fg: #DC6973;
+  --negative-bg-strong: #DC6973;
+  --negative-bg-soft: rgba(220, 105, 115, 0.13);
+  --negative-bg-subtle: rgba(220, 105, 115, 0.065);
+  --negative-border: rgba(220, 105, 115, 0.26);
+
+  /* --- Semantic Status: Info --- */
+  --info-fg: #5691C7;
+  --info-bg-strong: #5691C7;
+  --info-bg-soft: rgba(86, 145, 199, 0.13);
+  --info-border: rgba(86, 145, 199, 0.26);
+
+  /* --- Data Visualization Palette (Dark-shifted cool-clarity ramp) --- */
+  --viz-1-teal: #64A6AF;
+  --viz-2-blue: #77AADC;
+  --viz-3-green: #73B572;
+  --viz-4-gold: #D1953A;
+  --viz-5-orange: #E28A60;
+  --viz-6-crimson: #E7848A;
+  --viz-7-neutral: rgba(219, 222, 227, 0.28);
+
+  /* --- Elevation --- */
+  --shadow-sm: none;
+  --shadow-overlay: 0 6px 14px rgba(0, 0, 0, 0.45);
+
+  /* --- Optical Font Weights (Dark -50 halation compensation) --- */
+  --fw-light: 300;
+  --fw-regular: 350;
+  --fw-medium: 450;
+  --fw-semibold: 550;
+  --fw-bold: 650;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 120ms !important;
+    scroll-behavior: auto !important;
+  }
+}

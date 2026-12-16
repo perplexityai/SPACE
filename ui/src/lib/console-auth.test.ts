@@ -7,6 +7,7 @@ import {
   consoleRequestHeaders,
   parseConsoleAuthConfig,
   providerSignOutOnly,
+  resolveConsoleOperatorDisplay,
   safeLogoutUrl,
 } from './console-auth.ts';
 
@@ -98,4 +99,39 @@ test('only external sign-in without a logout URL leaves the user to sign out of 
   );
   assert.equal(providerSignOutOnly(PASSWORD_MODE), null);
   assert.equal(providerSignOutOnly(null), null);
+});
+
+test('operator display shows verified external identity and provider name when mapped to a shared local account', () => {
+  const resolved = resolveConsoleOperatorDisplay(
+    { display_name: 'Root Admin', email: 'root@local', role: 'organization_admin' },
+    { email: 'alex.rivera@example.com' },
+    { mode: 'external', providerName: 'Company SSO', logoutUrl: '/sso/logout' },
+    'Organization Admin',
+  );
+  assert.equal(resolved.label, 'alex.rivera@example.com');
+  assert.equal(resolved.subtitle, 'Via Company SSO');
+  assert.equal(resolved.initials, 'AR');
+  assert.equal(resolved.email, 'alex.rivera@example.com');
+  assert.match(resolved.tooltip, /alex\.rivera@example\.com/);
+  assert.match(resolved.tooltip, /Root Admin/);
+});
+
+test('operator display uses local account and role in password mode and single-token initials cleanly', () => {
+  const password = resolveConsoleOperatorDisplay(
+    { display_name: 'Root Admin', email: 'root@local', role: 'organization_admin' },
+    null,
+    PASSWORD_MODE,
+    'Organization Admin',
+  );
+  assert.equal(password.label, 'Root Admin');
+  assert.equal(password.subtitle, 'Organization Admin');
+  assert.equal(password.initials, 'RA');
+
+  const singleToken = resolveConsoleOperatorDisplay(
+    { display_name: 'Root Admin', email: 'root@local', role: 'organization_admin' },
+    { email: 'operator@example.com' },
+    { mode: 'external', providerName: 'Company SSO', logoutUrl: '/sso/logout' },
+    'Organization Admin',
+  );
+  assert.equal(singleToken.initials, 'OP');
 });

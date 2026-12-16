@@ -91,3 +91,45 @@ export function consoleRequestHeaders(
 // Where a 401 sends the browser. A full navigation lets the proxy run its
 // sign-in flow before the console loads again.
 export const SIGN_IN_AGAIN_PATH = '/login?reauth=1';
+
+export interface ConsoleOperatorDisplay {
+  label: string;
+  subtitle: string;
+  initials: string;
+  tooltip: string;
+  email: string;
+}
+
+function initialsForIdentity(displayName: string | null | undefined, email: string): string {
+  const cleanName = (displayName ?? '').trim();
+  const source = cleanName || email.split('@')[0]?.trim() || email.trim() || 'OP';
+  const parts = source.split(/[\s._-]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return source.slice(0, 2).toUpperCase();
+}
+
+// Resolve what the console sidebar shows for the signed-in operator.
+// When an external identity-aware proxy maps a verified user onto a shared
+// local SPACE account (for example root@local), prefer the verified external
+// identity as the primary label and show the external provider name in the
+// subtitle, while keeping the underlying local SPACE account in the tooltip.
+export function resolveConsoleOperatorDisplay(
+  user: { display_name?: string | null; email: string; role: string },
+  externalIdentity: { email: string; display_name?: string | null } | null,
+  authMode: ConsoleAuthMode | null,
+  formattedRole: string,
+): ConsoleOperatorDisplay {
+  const extEmail = externalIdentity?.email?.trim() || null;
+  const extName = externalIdentity?.display_name?.trim() || null;
+  const email = extEmail || user.email;
+  const label = extName || extEmail || user.display_name?.trim() || user.email;
+  const initials = initialsForIdentity(extName || (extEmail ? null : user.display_name), email);
+  const subtitle = authMode?.mode === 'external' ? `Via ${authMode.providerName}` : formattedRole;
+  const actingAsShared = Boolean(extEmail && extEmail !== user.email);
+  const tooltip = actingAsShared
+    ? `${extEmail} · ${subtitle} (as ${user.display_name?.trim() || user.email} · ${formattedRole})`
+    : `${label} · ${subtitle}`;
+  return { label, subtitle, initials, tooltip, email };
+}

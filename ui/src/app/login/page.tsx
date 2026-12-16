@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
 import { useLocation } from 'wouter';
+import { Alert, Button, Flex, Form, Input, Spin } from 'antd';
 import { takeSignInNotice } from '@/lib/sign-in-notice';
 import { useAuth } from '@/lib/auth';
 import { ConsoleAccessProblem, SIGN_IN_AGAIN_PATH } from '@/lib/console-auth';
-import { useCuriosityTheme } from '@/lib/theme';
-import { Button, Card, Form, Input, Alert, Typography, Flex, Spin } from 'antd';
-
-const { Title, Paragraph } = Typography;
+import { useTheme } from '@/lib/theme';
+import { CONSOLE_BRAND } from '@/lib/brand-config';
+import { DefaultSpaceSymbol, ThemeSwitcher } from '@/components/ui-primitives';
 
 const ACCESS_PROBLEM_TEXT: Record<ConsoleAccessProblem, { message: string; description: string }> = {
   unauthenticated: {
@@ -39,10 +39,11 @@ export default function LoginPage() {
   }, []);
   const [submitting, setSubmitting] = useState(false);
   const { user, loading, authMode, authModeError, accessProblem, login, logout, retry } = useAuth();
-  const { surfaces } = useCuriosityTheme();
+  const { mode, setMode, isDark } = useTheme();
   const [, setLocation] = useLocation();
 
   const external = authMode?.mode === 'external';
+  const logoSrc = isDark ? CONSOLE_BRAND.logoDarkUrl : CONSOLE_BRAND.logoLightUrl;
 
   // Someone already signed in (either mode) has nothing to do here.
   useEffect(() => {
@@ -57,20 +58,14 @@ export default function LoginPage() {
     try {
       await login(values.email, values.password);
       setLocation('/dashboard');
-    } catch (err: any) {
-      setError(err.message || 'Login failed');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Login failed');
     } finally {
       setSubmitting(false);
     }
   };
 
-  const title = (
-    <Title level={3} style={{ textAlign: 'center', marginBottom: 24 }}>
-      SPACE Management
-    </Title>
-  );
-
-  let body;
+  let body: React.ReactNode;
   if (authModeError) {
     body = (
       <>
@@ -88,7 +83,7 @@ export default function LoginPage() {
     );
   } else if (!authMode || (external && (loading || user))) {
     body = (
-      <Flex justify="center" style={{ padding: 24 }} data-testid="login-checking">
+      <Flex justify="center" style={{ paddingTop: 24, paddingBottom: 24 }} data-testid="login-checking">
         <Spin />
       </Flex>
     );
@@ -96,9 +91,18 @@ export default function LoginPage() {
     const problem = accessProblem ? ACCESS_PROBLEM_TEXT[accessProblem] : null;
     body = (
       <>
-        <Paragraph style={{ textAlign: 'center' }}>
+        <p
+          style={{
+            marginTop: 0,
+            marginBottom: 18,
+            fontSize: 13.5,
+            lineHeight: 1.5,
+            color: 'var(--fg-secondary)',
+            textAlign: 'center',
+          }}
+        >
           This console uses {authMode.providerName}. No SPACE password is needed.
-        </Paragraph>
+        </p>
         {problem && (
           <Alert
             type={accessProblem === 'forbidden' ? 'warning' : 'error'}
@@ -109,7 +113,7 @@ export default function LoginPage() {
             data-testid={`access-problem-${accessProblem}`}
           />
         )}
-        <Flex vertical gap={8}>
+        <Flex vertical gap={10}>
           {accessProblem === 'forbidden' ? null : (
             <Button
               type="primary"
@@ -133,19 +137,33 @@ export default function LoginPage() {
     body = (
       <>
         {notice && (
-          <Alert title={notice} type="info" showIcon closable style={{ marginBottom: 16 }} onClose={() => setNotice(null)} />
+          <Alert
+            title={notice}
+            type="info"
+            showIcon
+            closable
+            style={{ marginBottom: 16 }}
+            onClose={() => setNotice(null)}
+          />
         )}
         {error && (
-          <Alert title={error} type="error" showIcon closable style={{ marginBottom: 16 }} onClose={() => setError('')} />
+          <Alert
+            title={error}
+            type="error"
+            showIcon
+            closable
+            style={{ marginBottom: 16 }}
+            onClose={() => setError('')}
+          />
         )}
-        <Form layout="vertical" onFinish={handleSubmit} autoComplete="off">
-          <Form.Item label="Email" name="email" rules={[{ required: true }]}>
-            <Input size="large" />
+        <Form layout="vertical" onFinish={handleSubmit} autoComplete="off" requiredMark={false}>
+          <Form.Item label="Email" name="email" rules={[{ required: true, message: 'Enter your email address' }]}>
+            <Input size="large" placeholder="operator@company.com" autoComplete="username" />
           </Form.Item>
-          <Form.Item label="Password" name="password" rules={[{ required: true }]}>
-            <Input.Password size="large" />
+          <Form.Item label="Password" name="password" rules={[{ required: true, message: 'Enter your password' }]}>
+            <Input.Password size="large" placeholder="Password" autoComplete="current-password" />
           </Form.Item>
-          <Form.Item>
+          <Form.Item style={{ marginBottom: 0, marginTop: 8 }}>
             <Button type="primary" htmlType="submit" size="large" block loading={submitting}>
               Log in
             </Button>
@@ -156,11 +174,85 @@ export default function LoginPage() {
   }
 
   return (
-    <Flex align="center" justify="center" style={{ minHeight: '100vh', background: surfaces.page }}>
-      <Card style={{ width: 400, maxWidth: '100%' }}>
-        {title}
+    <div
+      style={{
+        position: 'relative',
+        minHeight: '100vh',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        paddingTop: 24,
+        paddingBottom: 24,
+        paddingLeft: 16,
+        paddingRight: 16,
+        backgroundColor: 'var(--bg-base)',
+        color: 'var(--fg-primary)',
+      }}
+    >
+      <div style={{ position: 'absolute', top: 20, right: 20 }}>
+        <ThemeSwitcher mode={mode} onChange={setMode} />
+      </div>
+
+      <section
+        className="space-panel"
+        style={{
+          width: 420,
+          maxWidth: '100%',
+          paddingTop: 32,
+          paddingBottom: 32,
+          paddingLeft: 28,
+          paddingRight: 28,
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            textAlign: 'center',
+            marginBottom: 24,
+          }}
+        >
+          {logoSrc ? (
+            <img
+              src={logoSrc}
+              alt={CONSOLE_BRAND.logoAlt}
+              width={28}
+              height={29}
+              style={{ display: 'block', marginBottom: 14 }}
+            />
+          ) : (
+            <div style={{ marginBottom: 14 }}>
+              <DefaultSpaceSymbol size={28} />
+            </div>
+          )}
+          <h1
+            style={{
+              margin: 0,
+              fontFamily: 'var(--font-sans)',
+              fontSize: 24,
+              lineHeight: 1.25,
+              fontWeight: 'var(--fw-semibold)',
+              letterSpacing: '-0.02em',
+              color: 'var(--fg-primary)',
+            }}
+          >
+            SPACE Console
+          </h1>
+          <p
+            style={{
+              marginTop: 6,
+              marginBottom: 0,
+              fontSize: 13.5,
+              color: 'var(--fg-secondary)',
+            }}
+          >
+            Control plane administration for cluster operators.
+          </p>
+        </div>
+
         {body}
-      </Card>
-    </Flex>
+      </section>
+    </div>
   );
 }

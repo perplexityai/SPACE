@@ -3,7 +3,11 @@ load("//bazel:ts.bzl", "space_ts_library")
 
 js_library(
     name = "globals_css",
-    srcs = ["app/globals.css"],
+    srcs = [
+        "app/globals.css",
+        "styles/brand-override.css",
+        "styles/tokens.css",
+    ],
     visibility = ["//ui:__subpackages__"],
 )
 
@@ -30,6 +34,7 @@ space_ts_library(
         "//:node_modules/react-dom",
         "//:node_modules/wouter",
         "//ui/src/app/dashboard",
+        "//ui/src/app/dashboard/access",
         "//ui/src/app/dashboard/api-keys",
         "//ui/src/app/dashboard/audit",
         "//ui/src/app/dashboard/credential-rules",
