@@ -4329,7 +4329,7 @@ fn gpu_pod_spec_supports_custom_runtime_class_and_omits_unset_optional_fields() 
     let network_policy_json = "{}".to_string();
     let gpu = SandboxGpuPodSpec::new(1)
         .with_runtime_class_name("gvisor-nvproxy-v2")
-        .with_gvisor_ready_node_selector("custom.pplx.ai/gpu-ready", "enabled")
+        .with_gvisor_ready_node_selector("example.com/gpu-ready", "enabled")
         .with_active_deadline_seconds(0);
 
     let pod = build_sandbox_pod(
@@ -4354,7 +4354,7 @@ fn gpu_pod_spec_supports_custom_runtime_class_and_omits_unset_optional_fields() 
     let node_selector = spec.node_selector.as_ref().expect("node selector");
     assert_eq!(
         node_selector
-            .get("custom.pplx.ai/gpu-ready")
+            .get("example.com/gpu-ready")
             .map(String::as_str),
         Some("enabled")
     );
