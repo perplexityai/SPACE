@@ -720,6 +720,57 @@ async fn a_policy_retry_does_not_hold_back_verification_keys() {
     );
 }
 
+/// A key push that never answers can't hold an attempt open: a failed policy
+/// still returns its error, so the queue schedules the retry, and a stalled
+/// push on its own is retried as a route-security error.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_verification_key_push_does_not_hold_the_attempt() {
+    let applied = || async {
+        Ok(NetGatewayRouteIdentityPushOutcome::Applied {
+            identity_profile_version: 1,
+        })
+    };
+    let stalled = |_| std::future::pending::<Result<(), Status>>();
+    let bound = ROUTE_VERIFICATION_KEYS_PUSH_TIMEOUT + Duration::from_secs(1);
+
+    let error = tokio::time::timeout(
+        bound,
+        reconcile_policy_and_route_security(
+            SandboxState::Started,
+            &SpaceApiRouteIdentity::default(),
+            applied(),
+            async { Err(Status::unavailable("could not confirm the net-gateway closed").into()) },
+            stalled,
+        ),
+    )
+    .await
+    .expect("a stalled key push must not hold a failed policy attempt")
+    .expect_err("the policy is retried");
+    assert!(matches!(
+        error,
+        NetworkPolicyReconcileError::Operation(status) if status.code() == tonic::Code::Unavailable
+    ));
+
+    let error = tokio::time::timeout(
+        bound,
+        reconcile_policy_and_route_security(
+            SandboxState::Started,
+            &SpaceApiRouteIdentity::default(),
+            applied(),
+            async { Ok(ApplyDecisionKind::Apply) },
+            stalled,
+        ),
+    )
+    .await
+    .expect("a stalled key push must not hold an applied policy's attempt")
+    .expect_err("the key push is retried");
+    assert!(matches!(
+        error,
+        NetworkPolicyReconcileError::Operation(status)
+            if status.code() == tonic::Code::DeadlineExceeded
+    ));
+}
+
 #[tokio::test]
 async fn transient_route_identity_failure_keeps_reconciliation_pending() {
     let operations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1541,11 +1592,14 @@ async fn a_withheld_policy_asks_the_gateway_to_drop_what_it_holds() {
         withhold_forward_rules(ForwardRulesGate::Unsupported, close(GatewayClose::Recheck)).await
     ));
     assert!(retried(
+        withhold_forward_rules(ForwardRulesGate::Unsupported, close(GatewayClose::Enforces)).await
+    ));
+    assert!(retried(
         withhold_forward_rules(ForwardRulesGate::Unanswered, close(GatewayClose::Closed)).await
     ));
     assert_eq!(
         closes.load(std::sync::atomic::Ordering::Relaxed),
-        3,
+        4,
         "every withheld policy asks for a close"
     );
 }

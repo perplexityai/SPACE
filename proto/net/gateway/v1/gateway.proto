@@ -169,6 +169,12 @@ message RefreshNetworkPolicyRequest {
   // Retired field; keep its wire number and name reserved.
   reserved 3;
   reserved "expected_compiled_policy_ref";
+  // Set when sandbox-manager asks a gateway that cannot enforce egress
+  // forward rules to drop its policy. A gateway that enforces them ignores
+  // the refresh and answers with its current state, since it may have
+  // replaced the gateway sandbox-manager checked. A gateway that predates
+  // this field enforces no forward rules, so refreshing is correct for it.
+  bool unless_enforcing_egress_forward_rules = 4;
 }
 
 message RefreshNetworkPolicyResponse {
@@ -188,6 +194,8 @@ message RefreshNetworkPolicyResponse {
   // refresh. sandbox-manager logs/emits this when it is not ready but still
   // treats READY + matching ref as start-gate success.
   InterceptionReadiness interception_readiness = 8;
+  // Whether this gateway enforces egress forward rules, as in GetStats.
+  bool supports_egress_forward_rules = 9;
 }
 
 message SetNoIdentityRequest {

@@ -338,14 +338,19 @@ pub(crate) async fn run_advertiser(
 /// Turns on replacing a running gateway that can't enforce a policy's
 /// forward rules with the installed one that can. Off by default: such a
 /// gateway is then treated like one the installed binary can't help, so the
-/// policy waits, and the gateway drops its current policy and stays closed,
-/// until an operator cycles it.
+/// policy waits until an operator cycles it. Meanwhile Sandbox Manager asks
+/// the gateway to drop its current policy, retrying until the gateway
+/// confirms; until then the previous policy can still be in force.
 pub(crate) const REPLACEMENT_ENABLED_ENV: &str =
     "SPACE_SBXMGR_FORWARD_RULES_GATEWAY_REPLACEMENT_ENABLED";
 
 /// Why a policy with forward rules was not delivered to a sandbox.
 pub(crate) const FORWARD_RULES_UNSUPPORTED: &str =
     "the sandbox's net-gateway cannot enforce egress forward rules";
+
+/// Why a synchronous policy update that found a gateway enforcing forward
+/// rules, in place of the one it checked, didn't deliver the policy.
+pub(crate) const FORWARD_RULES_GATEWAY_REPLACED: &str = "the sandbox's net-gateway was replaced by one that enforces egress forward rules; retry to deliver the policy";
 
 /// Why a synchronous policy update gave up before the gateway was ready.
 pub(crate) const FORWARD_RULES_UPGRADE_PENDING: &str = "could not confirm in time that the sandbox's net-gateway enforces egress forward rules; any replacement keeps running, retry";

@@ -465,6 +465,50 @@ pub(super) enum GatewayClose {
     /// The gateway didn't answer, or ended up somewhere else, such as after
     /// a policy change in between; reconcile it again.
     Recheck,
+    /// The gateway that answered enforces forward rules: it replaced the one
+    /// checked, so it was left alone and a later check delivers to it.
+    Enforces,
+}
+
+/// The refresh a close sends. A gateway that enforces forward rules ignores
+/// it, because a reconnect can deliver it to a gateway that replaced the one
+/// the close checked.
+fn close_request(
+    expected: &pplx_space_net_common::EffectiveNetworkPolicyRef,
+) -> pplx_space_net_gateway_client::proto::RefreshNetworkPolicyRequest {
+    pplx_space_net_gateway_client::proto::RefreshNetworkPolicyRequest {
+        expected_policy_ref: expected.to_string(),
+        reason: "reconcile".to_owned(),
+        unless_enforcing_egress_forward_rules: true,
+    }
+}
+
+/// What a close's refresh did, from the gateway's reply.
+fn close_outcome(
+    reply: &pplx_space_net_gateway_client::proto::RefreshNetworkPolicyResponse,
+) -> GatewayClose {
+    use pplx_space_net_gateway_client::proto::{NetworkPolicyErrorKind, NetworkState};
+    if reply.supports_egress_forward_rules {
+        GatewayClose::Enforces
+    } else if reply.state() == NetworkState::PolicyError
+        && reply.last_error_kind() == NetworkPolicyErrorKind::LoaderError
+    {
+        GatewayClose::Closed
+    } else {
+        GatewayClose::Recheck
+    }
+}
+
+/// The error a synchronous caller gets for a policy its gateway can't
+/// enforce, given what the close did (`None` without a live gateway). It
+/// rolls back on `FAILED_PRECONDITION`, so a gateway found enforcing forward
+/// rules, which a retry delivers to, answers `UNAVAILABLE` instead.
+pub(super) fn refusal_for_sync_caller(closed: Option<GatewayClose>) -> Status {
+    if closed == Some(GatewayClose::Enforces) {
+        Status::unavailable(crate::gateway_capabilities::FORWARD_RULES_GATEWAY_REPLACED)
+    } else {
+        Status::failed_precondition(crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED)
+    }
 }
 
 /// The ref to ask a gateway to fetch so that it pulls the refused policy: the
@@ -494,7 +538,7 @@ fn close_step(
 ) -> Result<pplx_space_net_common::EffectiveNetworkPolicyRef, GatewayClose> {
     use pplx_space_net_gateway_client::proto::{NetworkPolicyErrorKind, NetworkState};
     if stats.supports_egress_forward_rules {
-        return Err(GatewayClose::Recheck);
+        return Err(GatewayClose::Enforces);
     }
     if stats.network_state() == NetworkState::PolicyError
         && stats.last_network_error_kind() == NetworkPolicyErrorKind::LoaderError
@@ -556,14 +600,13 @@ impl SandboxManagerService {
 /// doesn't enforce, so it clears its policy and the sandbox's traffic stays
 /// closed until a gateway that enforces them takes over. A gateway already
 /// refused, or one that enforces forward rules because it replaced the one
-/// the caller checked, is left alone. The caller holds the sandbox's wake
-/// lock.
+/// the caller checked, is left alone, including one that replaced it after
+/// its stats answered. The caller holds the sandbox's wake lock.
 pub(super) async fn close_gateway_without_forward_rules(
     sandbox_id: &str,
     pid: Option<u32>,
     refused: &pplx_space_net_common::EffectiveNetworkPolicyRef,
 ) -> GatewayClose {
-    use pplx_space_net_gateway_client::proto::{NetworkPolicyErrorKind, NetworkState};
     let Ok(id) = sandbox_id.parse::<SandboxId>() else {
         return GatewayClose::Recheck;
     };
@@ -582,24 +625,11 @@ pub(super) async fn close_gateway_without_forward_rules(
             Err(outcome) => return Some(outcome),
         };
         let reply = client
-            .refresh_network_policy(
-                pplx_space_net_gateway_client::proto::RefreshNetworkPolicyRequest {
-                    expected_policy_ref: expected.to_string(),
-                    reason: "reconcile".to_owned(),
-                },
-            )
+            .refresh_network_policy(close_request(&expected))
             .await
             .ok()?
             .into_inner();
-        Some(
-            if reply.state() == NetworkState::PolicyError
-                && reply.last_error_kind() == NetworkPolicyErrorKind::LoaderError
-            {
-                GatewayClose::Closed
-            } else {
-                GatewayClose::Recheck
-            },
-        )
+        Some(close_outcome(&reply))
     })
     .await
     .ok()

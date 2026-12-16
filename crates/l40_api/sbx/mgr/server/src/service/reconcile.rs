@@ -11,6 +11,10 @@ use pplx_space_events::{
 use pplx_space_sandbox_model::SandboxRouteIdentityInvariantError;
 
 const ROUTE_VERIFICATION_BUNDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+/// Bounds a reconcile attempt's verification-key push, so a gateway that
+/// accepts the call and never answers can't hold the attempt, and with it the
+/// sandbox's retry, open.
+const ROUTE_VERIFICATION_KEYS_PUSH_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTO_LIFECYCLE_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 const AUTO_LIFECYCLE_RECONCILE_CONCURRENCY: usize = 8;
 /// How far a gated row's scan deadline is pushed out (see
@@ -116,7 +120,11 @@ where
         ForwardRulesGate::Deliver => Ok(None),
         ForwardRulesGate::Unsupported => {
             crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "unsupported");
-            if close().await == super::grpc_net_gateway::GatewayClose::Recheck {
+            if matches!(
+                close().await,
+                super::grpc_net_gateway::GatewayClose::Recheck
+                    | super::grpc_net_gateway::GatewayClose::Enforces
+            ) {
                 return Err(Status::unavailable(
                     "could not confirm the net-gateway dropped a policy it cannot enforce; retrying",
                 )
@@ -191,7 +199,16 @@ where
     let identity_result = route_identity_push.await;
     let policy_result = policy_reconcile.await;
     let route_security_result = match identity_result {
-        Ok(outcome) => route_security_push(outcome.identity_profile_version()).await,
+        Ok(outcome) => tokio::time::timeout(
+            ROUTE_VERIFICATION_KEYS_PUSH_TIMEOUT,
+            route_security_push(outcome.identity_profile_version()),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(Status::deadline_exceeded(
+                "net-gateway did not answer the verification-key push",
+            ))
+        }),
         Err(error) => Err(error),
     };
     let decision = policy_result?;

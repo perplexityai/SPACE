@@ -149,6 +149,12 @@ fn status_for_route_verification_update(error: RouteVerificationUpdateError) -> 
     }
 }
 
+/// Whether a refresh is ignored: a close of a gateway that can't enforce
+/// egress forward rules, received by one that can.
+fn declines_close(unless_enforcing_egress_forward_rules: bool, enforces: bool) -> bool {
+    unless_enforcing_egress_forward_rules && enforces
+}
+
 #[tonic::async_trait]
 impl NetGatewayControl for NetGatewayControlService {
     type ServicePortIngressStream = ServicePortIngressStream;
@@ -327,13 +333,17 @@ impl NetGatewayControl for NetGatewayControlService {
         let req = request.into_inner();
         let expected_policy_ref = parse_expected_policy_ref(&req.expected_policy_ref)?;
         let reason = NetworkStateReason::from_external(&req.reason);
+        let enforces = SUPPORTED_CAPABILITIES.contains(&EGRESS_FORWARD_RULES_CAPABILITY);
         // Cache pruning + TCP resweep run inside the state's post-install hook
         // (wired at construction), so every install path reconciles — no explicit
         // call needed here.
-        let snapshot = self
-            .network_state
-            .refresh(self.policy_loader.clone(), expected_policy_ref, reason)
-            .await;
+        let snapshot = if declines_close(req.unless_enforcing_egress_forward_rules, enforces) {
+            self.network_state.snapshot().await
+        } else {
+            self.network_state
+                .refresh(self.policy_loader.clone(), expected_policy_ref, reason)
+                .await
+        };
         Ok(Response::new(RefreshNetworkPolicyResponse {
             state: snapshot.mode as i32,
             installed_policy_ref: snapshot.installed_policy_ref,
@@ -342,6 +352,7 @@ impl NetGatewayControl for NetGatewayControlService {
             consecutive_hydration_failures: snapshot.consecutive_hydration_failures,
             interception_readiness: proto_interception_readiness(snapshot.interception_readiness)
                 as i32,
+            supports_egress_forward_rules: enforces,
         }))
     }
 

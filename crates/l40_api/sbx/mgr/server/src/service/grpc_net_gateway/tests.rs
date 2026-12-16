@@ -194,7 +194,10 @@ fn a_close_leaves_a_gateway_that_enforces_forward_rules_alone() {
         installed_policy_ref: refused.to_string(),
         ..Default::default()
     };
-    assert_eq!(close_step(&enforcing, &refused), Err(GatewayClose::Recheck));
+    assert_eq!(
+        close_step(&enforcing, &refused),
+        Err(GatewayClose::Enforces)
+    );
     let mut refused_already = GetStatsResponse::default();
     refused_already.set_network_state(NetworkState::PolicyError);
     refused_already.set_last_network_error_kind(NetworkPolicyErrorKind::LoaderError);
@@ -207,4 +210,50 @@ fn a_close_leaves_a_gateway_that_enforces_forward_rules_alone() {
         ..Default::default()
     };
     assert_eq!(close_step(&older, &refused), Ok(refused.clone()));
+}
+
+/// The close's refresh tells the gateway to ignore it if it enforces forward
+/// rules, since it can reach a gateway that replaced the one checked. A reply
+/// from such a gateway says so, and the close leaves it to a later delivery.
+#[test]
+fn a_close_is_declined_by_a_gateway_that_enforces_forward_rules() {
+    use pplx_space_net_gateway_client::proto::{
+        NetworkPolicyErrorKind, NetworkState, RefreshNetworkPolicyResponse,
+    };
+    let request = close_request(&policy_ref('a'));
+    assert!(request.unless_enforcing_egress_forward_rules);
+    assert_eq!(request.expected_policy_ref, policy_ref('a').to_string());
+
+    let declined = RefreshNetworkPolicyResponse {
+        supports_egress_forward_rules: true,
+        ..Default::default()
+    };
+    assert_eq!(close_outcome(&declined), GatewayClose::Enforces);
+    let mut refused = RefreshNetworkPolicyResponse::default();
+    refused.set_state(NetworkState::PolicyError);
+    refused.set_last_error_kind(NetworkPolicyErrorKind::LoaderError);
+    assert_eq!(close_outcome(&refused), GatewayClose::Closed);
+    let mut ready = RefreshNetworkPolicyResponse::default();
+    ready.set_state(NetworkState::Ready);
+    assert_eq!(close_outcome(&ready), GatewayClose::Recheck);
+}
+
+/// A synchronous caller rolls back on `FAILED_PRECONDITION`. When the close
+/// finds a gateway that enforces forward rules, which replaced the one
+/// checked, a retry delivers the policy, so that caller gets `UNAVAILABLE`.
+#[test]
+fn a_synchronous_caller_retries_when_the_close_finds_a_capable_gateway() {
+    use crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED;
+    let status = refusal_for_sync_caller(Some(GatewayClose::Enforces));
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    for closed in [
+        None,
+        Some(GatewayClose::Closed),
+        Some(GatewayClose::AlreadyClosed),
+        Some(GatewayClose::Recheck),
+    ] {
+        let status = refusal_for_sync_caller(closed);
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{closed:?}");
+        assert_eq!(status.message(), FORWARD_RULES_UNSUPPORTED);
+    }
 }
