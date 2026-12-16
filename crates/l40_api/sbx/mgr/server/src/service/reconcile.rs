@@ -184,15 +184,18 @@ where
     }
     // The identity result is held until policy reconciliation has run: policy
     // convergence does not depend on route identity, and failing out early
-    // would leave the gateway on a stale policy until the retry.
+    // would leave the gateway on a stale policy until the retry. Nor do
+    // verification keys depend on the policy, so they are pushed even when
+    // the policy is retried, as when a gateway close couldn't be confirmed;
+    // the policy's error is reported first.
     let identity_result = route_identity_push.await;
-    let decision = policy_reconcile.await?;
-    let identity_profile_version = identity_result
-        .map_err(NetworkPolicyReconcileError::route_security)?
-        .identity_profile_version();
-    route_security_push(identity_profile_version)
-        .await
-        .map_err(NetworkPolicyReconcileError::route_security)?;
+    let policy_result = policy_reconcile.await;
+    let route_security_result = match identity_result {
+        Ok(outcome) => route_security_push(outcome.identity_profile_version()).await,
+        Err(error) => Err(error),
+    };
+    let decision = policy_result?;
+    route_security_result.map_err(NetworkPolicyReconcileError::route_security)?;
     Ok(decision)
 }
 

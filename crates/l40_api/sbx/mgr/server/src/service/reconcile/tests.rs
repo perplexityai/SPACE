@@ -667,6 +667,59 @@ async fn route_security_failure_does_not_prevent_policy_reconciliation() {
     );
 }
 
+/// Verification keys don't wait for the policy: a pass whose policy is
+/// retried, as when a gateway close couldn't be confirmed, still pushes them,
+/// and reports the policy's error.
+#[tokio::test]
+async fn a_policy_retry_does_not_hold_back_verification_keys() {
+    let operations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let route_operations = operations.clone();
+    let policy_operations = operations.clone();
+    let route_key_operations = operations.clone();
+
+    let error = reconcile_policy_and_route_security(
+        SandboxState::Started,
+        &SpaceApiRouteIdentity::default(),
+        async move {
+            route_operations
+                .lock()
+                .expect("operations mutex poisoned")
+                .push("route_identity");
+            Ok(NetGatewayRouteIdentityPushOutcome::Applied {
+                identity_profile_version: 1,
+            })
+        },
+        async move {
+            policy_operations
+                .lock()
+                .expect("operations mutex poisoned")
+                .push("policy");
+            Err(Status::unavailable("could not confirm the net-gateway closed").into())
+        },
+        move |identity_profile_version| async move {
+            assert_eq!(identity_profile_version, Some(1));
+            route_key_operations
+                .lock()
+                .expect("operations mutex poisoned")
+                .push("route_keys");
+            Ok(())
+        },
+    )
+    .await
+    .expect_err("the policy is retried");
+
+    match error {
+        NetworkPolicyReconcileError::Operation(status) => {
+            assert_eq!(status.code(), tonic::Code::Unavailable);
+        }
+        other => panic!("expected the policy's error, got {other}"),
+    }
+    assert_eq!(
+        *operations.lock().expect("operations mutex poisoned"),
+        ["route_identity", "policy", "route_keys"]
+    );
+}
+
 #[tokio::test]
 async fn transient_route_identity_failure_keeps_reconciliation_pending() {
     let operations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
