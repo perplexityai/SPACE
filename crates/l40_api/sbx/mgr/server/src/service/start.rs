@@ -1948,10 +1948,18 @@ impl SandboxManagerService {
         // cold-boot backup was left behind across runtime-exit MarkStopped
         // (e.g. a transient fence-busy or rename error), retry its fenced
         // settlement here before checking vmstate_path so the stale pre-boot
-        // snapshot/ is retired and warm-start can restage cleanly.
+        // snapshot/ is retired and warm-start can restage cleanly. If an armed
+        // marker still remains after settlement, refuse warm-start before
+        // either base-snapshot staging or existing-vmstate reuse can proceed.
         if super::cold_boot_restore::has_armed_cold_boot_backup(self.cache_root(), &sandbox.id) {
             super::cold_boot_restore::settle_committed_cold_boot_on_startup(self, &sandbox.id)
                 .await;
+            if super::cold_boot_restore::has_armed_cold_boot_backup(self.cache_root(), &sandbox.id)
+            {
+                return Err(Status::failed_precondition(
+                    "cannot warm-start while a cold-boot backup is still armed; start cold instead",
+                ));
+            }
         }
 
         if !vmstate_path.exists() {
@@ -2039,33 +2047,25 @@ impl SandboxManagerService {
                 &memory_path,
             )
             .map_err(|e| Status::internal(format!("reflink snapshot.base: {e}")))?;
-        } else {
-            if super::cold_boot_restore::has_armed_cold_boot_backup(self.cache_root(), &sandbox.id)
-            {
-                return Err(Status::failed_precondition(
-                    "cannot warm-start while a cold-boot backup is still armed; start cold instead",
-                ));
-            }
-            if let Ok(producer) =
-                super::create_support::read_base_snapshot_execution_metadata(&snapshot_dir)
-            {
-                let legacy;
-                let execution = match sandbox.execution_metadata.as_ref() {
-                    Some(execution) => execution,
-                    None => {
-                        legacy = pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
-                            super::tail_support::host_architecture()
-                                .map_err(|error| Status::failed_precondition(error.to_string()))?,
-                            vec![],
-                        );
-                        &legacy
-                    }
-                };
-                if producer.execution().environment() != execution.environment() {
-                    return Err(Status::failed_precondition(
-                        "local snapshot was captured under another execution environment; start cold instead",
-                    ));
+        } else if let Ok(producer) =
+            super::create_support::read_base_snapshot_execution_metadata(&snapshot_dir)
+        {
+            let legacy;
+            let execution = match sandbox.execution_metadata.as_ref() {
+                Some(execution) => execution,
+                None => {
+                    legacy = pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+                        super::tail_support::host_architecture()
+                            .map_err(|error| Status::failed_precondition(error.to_string()))?,
+                        vec![],
+                    );
+                    &legacy
                 }
+            };
+            if producer.execution().environment() != execution.environment() {
+                return Err(Status::failed_precondition(
+                    "local snapshot was captured under another execution environment; start cold instead",
+                ));
             }
         }
 

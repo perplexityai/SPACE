@@ -946,6 +946,53 @@ async fn a_sealed_node_refuses_a_warm_start_before_it_restages_the_row() {
     assert_eq!(row.current_local_artifact_id, Some(pin));
 }
 
+#[tokio::test]
+async fn warm_start_refuses_unresolved_armed_cold_boot_backup_even_when_vmstate_is_absent() {
+    let scratch = tempfile::tempdir().unwrap();
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    crate::service::tests::service_tests::insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path()),
+    );
+    let sandbox_dir = service.cache_root().join(&id);
+    std::fs::create_dir_all(&sandbox_dir).unwrap();
+    // Uncommitted armed marker on a Stopped row with NO local snapshot/vmstate:
+    // settlement must leave the marker intact and warm-start must refuse BEFORE
+    // attempting base-snapshot staging.
+    let armed_path = sandbox_dir.join(".cold-boot-restore-armed.json");
+    std::fs::write(&armed_path, br#"{"committed":false}"#).unwrap();
+
+    let refused = service
+        .start_sandbox(
+            StartRequest {
+                sandbox_id: id.clone(),
+                from_warm: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        refused.code(),
+        tonic::Code::FailedPrecondition,
+        "{refused:?}"
+    );
+    assert!(
+        refused
+            .message()
+            .contains("cold-boot backup is still armed"),
+        "{refused:?}"
+    );
+    assert!(
+        armed_path.exists(),
+        "unresolved armed marker must stay intact after warm-start refusal"
+    );
+}
+
 /// A row in `state` as `insert_test_sandbox` writes it, without a template
 /// hash.
 fn insert_hashless_sandbox(conn: &crate::db::Connection, id: &str, state: SandboxState) {
