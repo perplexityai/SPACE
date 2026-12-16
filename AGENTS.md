@@ -41,6 +41,10 @@ its description matches the task.
 - Route database operations through the owning storage layer. The
   `space-data-store-development` skill defines the store boundary and guarded
   transition exceptions.
+- Store a config, spec or policy as one typed JSON document column (`JSONB` on
+  PostgreSQL), not one column per setting. A new setting is a new struct
+  field, not a migration. The `space-data-store-development` skill gives the
+  rule and its limits.
 - Existing validators and CI guards are the enforcement source. Do not restate
   their implementation in agent instructions.
 
