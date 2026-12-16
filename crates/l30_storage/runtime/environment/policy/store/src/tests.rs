@@ -888,8 +888,6 @@ async fn a_malformed_flag_fails_the_read_instead_of_reading_as_off() -> TestResu
             "{malformed} must fail the read"
         );
     }
-    // The schema refuses a config that isn't an object.
-    assert!(store_raw_config(p, "[]").await.is_err());
 
     // A set replaces the malformed value and keeps the generation semantics.
     assert_eq!(
@@ -897,6 +895,54 @@ async fn a_malformed_flag_fails_the_read_instead_of_reading_as_off() -> TestResu
         1
     );
     assert!(get_upgrade_on_restore_enabled(p).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_config_that_isnt_an_object_fails_the_read_and_the_set() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    // The schema takes any JSON, so the store is what refuses these. Arrays
+    // matter most: a derived struct would read `[true]` by position.
+    for (root, json_type) in [
+        ("[]", "array"),
+        ("[true]", "array"),
+        ("[false]", "array"),
+        ("null", "null"),
+        (r#""true""#, "string"),
+        ("1", "number"),
+        ("true", "boolean"),
+    ] {
+        store_raw_config(p, root).await?;
+        assert!(
+            matches!(
+                get_config(p).await,
+                Err(GetRuntimeEnvironmentConfigError::InvalidConfig(_))
+            ),
+            "{root} must fail the read"
+        );
+        assert!(
+            matches!(
+                get_upgrade_on_restore_enabled(p).await,
+                Err(GetRuntimeEnvironmentConfigError::InvalidConfig(_))
+            ),
+            "{root} must fail the flag read"
+        );
+        let generation = get_generation(p).await?;
+        match set_upgrade_on_restore_committed(p, true, Some(generation), "refused").await {
+            Err(SetUpgradeOnRestoreError::ConfigNotObject(found)) => {
+                assert_eq!(found, json_type, "{root}");
+            }
+            other => panic!("{root} must refuse the set, got {other:?}"),
+        }
+        assert_eq!(get_generation(p).await?, generation, "{root} wrote");
+        assert_eq!(
+            raw_config(p).await?,
+            serde_json::from_str::<serde_json::Value>(root)?
+        );
+    }
     Ok(())
 }
 

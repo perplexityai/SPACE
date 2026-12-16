@@ -6,15 +6,17 @@
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
-use serde::{Deserialize, Deserializer};
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 
 /// The cluster's runtime environment settings from the policy row's `config`.
 ///
-/// A key that isn't stored reads as its default. A stored key with the wrong
-/// type, `null` included, fails the read with
-/// [`GetRuntimeEnvironmentConfigError::InvalidConfig`] instead of reading as
-/// the default. Keys the store doesn't know are ignored here and kept in the
-/// row.
+/// The stored config must be a JSON object: an array, `null` or any other
+/// scalar fails the read with
+/// [`GetRuntimeEnvironmentConfigError::InvalidConfig`]. The schema doesn't
+/// constrain the column's shape, so this check is the one that holds. A key
+/// that isn't stored reads as its default. A stored key with the wrong type,
+/// `null` included, also fails the read instead of reading as the default.
+/// Keys the store doesn't know are ignored here and kept in the row.
 ///
 /// # Shape compatibility
 ///
@@ -39,9 +41,8 @@ use serde::{Deserialize, Deserializer};
 ///   stop writing the old key.
 ///
 /// There's no version field: these rules make one unnecessary.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ClusterRuntimeEnvironmentConfig {
-    #[serde(default, deserialize_with = "present_bool")]
     upgrade_on_restore_enabled: Option<bool>,
 }
 
@@ -53,13 +54,47 @@ impl ClusterRuntimeEnvironmentConfig {
     }
 }
 
-/// A stored key must hold a boolean. `Option<bool>` alone would read `null`
-/// as unset.
-fn present_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    bool::deserialize(deserializer).map(Some)
+// By hand rather than derived: a derived struct also deserializes from a
+// JSON array, by position, so `[true]` would read as enabled. This accepts
+// only an object, and a known key only with its own type, never coerced.
+impl<'de> Deserialize<'de> for ClusterRuntimeEnvironmentConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(ConfigVisitor)
+    }
+}
+
+struct ConfigVisitor;
+
+impl<'de> Visitor<'de> for ConfigVisitor {
+    type Value = ClusterRuntimeEnvironmentConfig;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a runtime environment config object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut config = ClusterRuntimeEnvironmentConfig::default();
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "upgrade_on_restore_enabled" => {
+                    if config.upgrade_on_restore_enabled.is_some() {
+                        return Err(de::Error::duplicate_field("upgrade_on_restore_enabled"));
+                    }
+                    config.upgrade_on_restore_enabled = Some(map.next_value::<bool>()?);
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(config)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -81,7 +116,8 @@ pub enum GetRuntimeEnvironmentConfigError {
 ///
 /// A schema without the `config` column (before its migration or after its
 /// rollback) reads as the default config, so no setting reads as granted
-/// before anyone could grant it. A missing policy row is an error.
+/// before anyone could grant it. A missing policy row is an error, and so is
+/// a stored config that isn't an object.
 pub async fn get_config(
     executor: impl Executor<'_>,
 ) -> Result<ClusterRuntimeEnvironmentConfig, GetRuntimeEnvironmentConfigError> {

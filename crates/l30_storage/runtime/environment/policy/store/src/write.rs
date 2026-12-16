@@ -166,6 +166,8 @@ pub enum SetUpgradeOnRestoreError {
     InvalidGeneration(i64),
     #[error("the runtime_environment_policy config migration has not been applied yet")]
     SchemaNotMigrated,
+    #[error("the runtime environment policy config is a JSON {0}, not an object")]
+    ConfigNotObject(String),
     #[error(transparent)]
     Database(#[from] DbError),
 }
@@ -420,7 +422,10 @@ where
 ///
 /// It writes only the `upgrade_on_restore_enabled` key of the row's `config`
 /// object, with `jsonb_set`, so every other key stays as it's stored. A stored
-/// value of the wrong type is replaced.
+/// value of the wrong type is replaced. A stored config that isn't an object
+/// is refused with [`SetUpgradeOnRestoreError::ConfigNotObject`] and nothing
+/// is written: there's no key to set in it, and replacing it would drop what
+/// it holds.
 pub async fn set_upgrade_on_restore_enabled<C>(
     tx: &mut C,
     enabled: bool,
@@ -431,11 +436,13 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     use SetUpgradeOnRestoreError as E;
-    // `lock_generation`'s query, inline because that returns `GetPolicyError`.
-    let current = sqlx::query_scalar::<_, i64>(sql!(
-        "SELECT generation
-         FROM runtime_environment_policy
-         WHERE singleton
+    // `lock_generation`'s query, inline because that returns `GetPolicyError`,
+    // plus the config's JSON type. `to_jsonb(p) -> 'config'` is `NULL` when
+    // the column doesn't exist; the update below then reports that.
+    let (current, config_type) = sqlx::query_as::<_, (i64, Option<String>)>(sql!(
+        "SELECT p.generation, jsonb_typeof(to_jsonb(p) -> 'config')
+         FROM runtime_environment_policy p
+         WHERE p.singleton
          FOR UPDATE"
     ))
     .fetch_optional((&mut *tx).into_sqlx())
@@ -445,6 +452,9 @@ where
     let current = u64::try_from(current).map_err(|_| E::InvalidGeneration(current))?;
     if let Some(expected) = expected_generation.filter(|&expected| expected != current) {
         return Err(E::StaleGeneration { expected, current });
+    }
+    if let Some(config_type) = config_type.filter(|t| t != "object") {
+        return Err(E::ConfigNotObject(config_type));
     }
     let update = sqlx::query(sql!(
         "UPDATE runtime_environment_policy

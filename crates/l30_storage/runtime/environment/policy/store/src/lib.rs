@@ -40,9 +40,11 @@
 //!   permission for a suspended sandbox to restore onto a newer runtime
 //!   environment. A config without the key and a schema without the `config`
 //!   column (before its migration or after its rollback) read as off. A
-//!   stored value that isn't a boolean and a missing row are errors, never
-//!   `true` or `false`, and a caller deciding whether to upgrade treats any
-//!   error as off.
+//!   stored value that isn't a boolean, a config that isn't a JSON object and
+//!   a missing row are errors, never `true` or `false`, and a caller deciding
+//!   whether to upgrade treats any error as off. The schema takes any JSON in
+//!   `config`, so the store checks the shape: a read refuses a non-object
+//!   config, and a set refuses to write into one.
 //! * **The singleton row must exist.** Nothing in the schema protects it from
 //!   a `DELETE`, so a missing row is an error for readers and writers alike,
 //!   never the bootstrap policy.
