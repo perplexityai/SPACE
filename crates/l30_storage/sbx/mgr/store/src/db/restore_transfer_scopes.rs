@@ -10,6 +10,23 @@ pub struct RestoreTransferScopeRow {
     pub staging_dir: String,
 }
 
+impl RestoreTransferScopeRow {
+    /// A legacy unowned scope has no attempt to order. Never let a partial
+    /// identity supersede a recorded owner or an older request cancel it.
+    pub fn admits_attempt(
+        &self,
+        generation: Option<ExecutionGeneration>,
+        attempt: Option<SandboxActivationAttemptId>,
+    ) -> bool {
+        match (self.execution_generation, self.activation_attempt_id) {
+            (None, None) => true,
+            (Some(old), Some(owner)) => matches!((generation, attempt),
+                (Some(new), Some(next)) if (new.get(), next) >= (old.get(), owner)),
+            previous => previous == (generation, attempt),
+        }
+    }
+}
+
 pub(super) fn restore_transfer_scope_from_row(
     row: &rusqlite::Row<'_>,
     first_column: usize,
@@ -297,19 +314,6 @@ pub(super) fn retire_restore_transfer_scope(conn: &Connection, sandbox_id: &str)
         params![sandbox_id],
     )?;
     Ok(())
-}
-
-pub fn retire_restore_transfer_scope_if_matches(
-    conn: &Connection,
-    sandbox_id: &str,
-    transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
-) -> Result<bool> {
-    let changed = conn.execute(
-        "DELETE FROM sandbox_restore_transfer_scopes
-          WHERE sandbox_id = ?1 AND transfer_scope_id = ?2",
-        params![sandbox_id, transfer_scope_id.to_string()],
-    )?;
-    Ok(changed == 1)
 }
 
 db_private_outside_tests! {

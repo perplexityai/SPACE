@@ -363,6 +363,21 @@ fn begin_refuses_everything_that_already_owns_the_sandbox() {
         begin(&conn, operation(), &suspended, envs.target_reference, false),
         BeginRuntimeUpgrade::MemoryLossUnauthorized
     );
+    assert!(
+        insert_restore_transfer_scope(
+            &conn,
+            &suspended,
+            pplx_space_snapshot_model::TransferScopeId::new(),
+            None,
+            None,
+            "/cache/staging",
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        begin(&conn, operation(), &suspended, envs.target_reference, true),
+        BeginRuntimeUpgrade::SandboxChanged
+    );
 
     let cleaning = sandbox(&conn, SandboxState::Stopped, &envs.source);
     conn.execute(

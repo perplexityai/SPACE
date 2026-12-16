@@ -67,23 +67,23 @@ pub(super) async fn prepare_suspend_restore_dir(
                 |source| crate::snapshot_restore::RestoreError::AdvanceRestorePhase { source },
             )?
     };
-    if let Some(existing_scope) = existing_scope {
+    if let Some(previous) = &existing_scope {
+        if !previous.admits_attempt(execution_generation, activation_attempt_id) {
+            return Err(RestoreError::AdmissionRejected(Status::aborted(
+                "restore transfer belongs to another activation",
+            )));
+        }
         service
-            .cancel_restore_transfer_scope_and_remove_staging(&sandbox_id, &existing_scope)
+            .cancel_restore_transfer_scope_and_remove_staging(&sandbox_id, previous)
             .await
             .map_err(|error| {
                 crate::snapshot_restore::RestoreError::Other(format!(
                     "cancel previous restore transfer scope for {sandbox_id}: {error}"
                 ))
             })?;
-        retire_in_place_scope(service, &sandbox_id, existing_scope.transfer_scope_id)?;
     }
 
-    let transfer_scope_id = service.create_restore_transfer_scope(
-        &sandbox_id,
-        execution_generation,
-        activation_attempt_id,
-    )?;
+    let transfer_scope_id = pplx_space_snapshot_model::TransferScopeId::new();
     let scope = crate::db::RestoreTransferScopeRow {
         transfer_scope_id,
         execution_generation,
@@ -103,7 +103,15 @@ pub(super) async fn prepare_suspend_restore_dir(
                 "restore execution identity is missing".into(),
             )
         })?;
-    if claim.is_some() && sandbox.node_execution_id != Some(execution_fence.current()) {
+    if sandbox.node_execution_id != Some(execution_fence.current())
+        || !crate::db::begin_in_place_restore(
+            &*service.db_conn().map_err(RestoreError::AdmissionRejected)?,
+            sandbox,
+            existing_scope.as_ref(),
+            &scope,
+        )
+        .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+    {
         return Err(RestoreError::AdmissionRejected(Status::aborted(
             "restore execution changed before staging",
         )));
@@ -147,7 +155,8 @@ pub(super) async fn prepare_suspend_restore_dir(
                          {transfer_scope_id}: {cleanup_error}"
                     ))
                 })?;
-            retire_in_place_scope(service, &sandbox_id, transfer_scope_id)?;
+            // Cancellation quiesces writers; it cannot undo canonical bytes
+            // already received. Keep the fence until a restage publishes.
             return Err(stage_error);
         }
     };
@@ -191,7 +200,38 @@ pub(in crate::service) async fn finish_in_place_restore(
             .map_err(RestoreError::AdmissionRejected)?;
         Some(handoff)
     } else {
-        retire_in_place_scope(service, sandbox_id, transfer_scope_id)?;
+        // A full, ordinary restage (including after disabling reuse) must
+        // replace the old pin too. As for local adoption, legacy captures
+        // without a producer id get a fresh local identity, not the old one.
+        let db = service.db_conn().map_err(RestoreError::AdmissionRejected)?;
+        let scope = crate::db::read::sandbox_view(&db, sandbox_id)
+            .restore_scope()
+            .scope()
+            .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+            .filter(|scope| scope.transfer_scope_id == transfer_scope_id)
+            .ok_or_else(|| {
+                RestoreError::AdmissionRejected(Status::aborted("in-place restore scope changed"))
+            })?;
+        if prepared.local_artifact_id.is_some()
+            && prepared.artifact_kind != Some(pplx_space_snapshot_model::ArtifactKind::Full)
+        {
+            return Err(RestoreError::Other(
+                "checkpoint restore requires a full artifact".into(),
+            ));
+        }
+        if !crate::db::repin_received_checkpoint(
+            &db,
+            sandbox,
+            crate::db::CheckpointTransfer::StageOnly(&scope),
+            prepared.local_artifact_id.unwrap_or_default(),
+            &prepared.snapshot_dir.to_string_lossy(),
+        )
+        .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+        {
+            return Err(RestoreError::AdmissionRejected(Status::aborted(
+                "in-place restore ownership changed",
+            )));
+        }
         None
     };
     Ok(RestoredSnapshotProvenance {

@@ -574,23 +574,6 @@ pub(super) struct ResolvedSandboxMemoryPolicy {
     pub(super) memory_headroom_mib: u64,
 }
 
-fn retire_in_place_scope(
-    service: &SandboxManagerService,
-    sandbox_id: &str,
-    transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
-) -> Result<(), crate::snapshot_restore::RestoreError> {
-    use crate::snapshot_restore::RestoreError;
-    let db = service.db_conn().map_err(RestoreError::AdmissionRejected)?;
-    if !crate::db::retire_restore_transfer_scope_if_matches(&db, sandbox_id, transfer_scope_id)
-        .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
-    {
-        return Err(RestoreError::Other(format!(
-            "restore transfer scope ownership changed for {sandbox_id}; retry"
-        )));
-    }
-    Ok(())
-}
-
 impl SandboxManagerService {
     fn resolve_start_context_route_identity(
         &self,
@@ -1539,6 +1522,14 @@ impl SandboxManagerService {
             drop(staging_guard);
         }
 
+        // Do not check out a stale pin on a source-local or legacy start.
+        // A prepared start instead owns the scope until it consumes it.
+        if restored_snapshot.preparation.is_none() {
+            self.require_published_checkpoint(&sandbox.id)?;
+            if restored_snapshot.storage_uri.is_some() {
+                sandbox = self.lookup_sandbox(&sandbox.id)?;
+            }
+        }
         let restore_lease = if let Some(local_artifact_id) = sandbox.current_local_artifact_id {
             let span = tracing::info_span!(
                 "sbxmgr.start.stage",

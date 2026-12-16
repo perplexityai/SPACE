@@ -182,6 +182,9 @@ fn adopt_suspended_local_artifact_impl(
     touch_sandbox: bool,
 ) -> Result<bool> {
     let tx = immediate_transaction(conn)?;
+    if restore_transfer_scope(&tx, id)?.is_some() {
+        return Ok(false);
+    }
     let changed = if touch_sandbox {
         tx.execute(
             "UPDATE sandboxes
@@ -247,35 +250,96 @@ pub fn publish_restored_suspended_artifact(
     )
 }
 
+fn owns_in_place_restore(
+    conn: &Connection,
+    before: &SandboxRow,
+    scope: Option<&RestoreTransferScopeRow>,
+) -> Result<bool> {
+    let id = &before.id;
+    let Some(row) = get_sandbox(conn, id)? else {
+        return Ok(false);
+    };
+    Ok(row.state.is_unowned(SandboxState::Suspended)
+        && row.node_execution_id.is_some()
+        && row.node_execution_id == before.node_execution_id
+        && row.uuid8 == before.uuid8
+        && row.current_local_artifact_id == before.current_local_artifact_id
+        && row.current_local_artifact_kind == before.current_local_artifact_kind
+        && row.current_local_artifact_origin == before.current_local_artifact_origin
+        && row.volume_encryption == before.volume_encryption
+        && !row.has_runtime_fields()
+        && row.cleanup_completion.is_none()
+        && row.cleanup_keep_filesystem.is_none()
+        && !has_cleanup_episode(conn, id)?
+        && restore_transfer_scope(conn, id)?.as_ref() == scope)
+}
+
+/// A cancelled writer can have replaced any subset of the canonical files.
+/// Never expose a scope-free interval between it and the next receive.
+pub fn begin_in_place_restore(
+    conn: &Connection,
+    before: &SandboxRow,
+    previous: Option<&RestoreTransferScopeRow>,
+    next: &RestoreTransferScopeRow,
+) -> Result<bool> {
+    let tx = immediate_transaction(conn)?;
+    if previous.is_some_and(|owner| {
+        !owner.admits_attempt(next.execution_generation, next.activation_attempt_id)
+    }) || !owns_in_place_restore(&tx, before, previous)?
+    {
+        return Ok(false);
+    }
+    if previous.is_some() {
+        retire_restore_transfer_scope(&tx, &before.id)?;
+    }
+    if !insert_restore_transfer_scope(
+        &tx,
+        &before.id,
+        next.transfer_scope_id,
+        next.execution_generation,
+        next.activation_attempt_id,
+        &next.staging_dir,
+    )? {
+        return Ok(false);
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Only the published pin under its original node execution and exact
+/// transfer owner can release this checkpoint for activation.
+pub fn consume_prepared_checkpoint(
+    conn: &Connection,
+    published: &SandboxRow,
+    scope: &RestoreTransferScopeRow,
+) -> Result<bool> {
+    let tx = immediate_transaction(conn)?;
+    if !owns_in_place_restore(&tx, published, Some(scope))? {
+        return Ok(false);
+    }
+    retire_restore_transfer_scope(&tx, &published.id)?;
+    tx.commit()?;
+    Ok(true)
+}
+
 /// An in-place receive overwrote the canonical checkpoint, not the sandbox
-/// row. Replace only the pin observed before the receive, leaving this exact
-/// transfer scope available for a retry until activation consumes it.
+/// row. Replace only the pin observed before the receive. A prepared receive
+/// keeps the scope for consumption; ordinary staging settles it here.
 pub fn repin_received_checkpoint(
     conn: &Connection,
     before: &SandboxRow,
-    scope: &RestoreTransferScopeRow,
+    transfer: CheckpointTransfer<'_>,
     artifact: LocalArtifactId,
     path: &str,
 ) -> Result<bool> {
     let tx = immediate_transaction(conn)?;
     let id = &before.id;
-    let Some(row) = get_sandbox(&tx, id)? else {
-        return Ok(false);
+    let scope = match transfer {
+        CheckpointTransfer::ForActivation(scope) if !before.volume_encryption => scope,
+        CheckpointTransfer::StageOnly(scope) => scope,
+        _ => return Ok(false),
     };
-    if !row.state.is_unowned(SandboxState::Suspended)
-        || row.node_execution_id.is_none()
-        || row.node_execution_id != before.node_execution_id
-        || row.uuid8 != before.uuid8
-        || row.current_local_artifact_id != before.current_local_artifact_id
-        || row.current_local_artifact_kind != before.current_local_artifact_kind
-        || row.current_local_artifact_origin != before.current_local_artifact_origin
-        || row.volume_encryption
-        || row.has_runtime_fields()
-        || row.cleanup_completion.is_some()
-        || row.cleanup_keep_filesystem.is_some()
-        || has_cleanup_episode(&tx, id)?
-        || restore_transfer_scope(&tx, id)?.as_ref() != Some(scope)
-    {
+    if !owns_in_place_restore(&tx, before, Some(scope))? {
         return Ok(false);
     }
     let changed = tx.execute(
@@ -294,6 +358,9 @@ pub fn repin_received_checkpoint(
         return Ok(false);
     }
     upsert_suspend_local_artifact(&tx, id, artifact, path)?;
+    if matches!(transfer, CheckpointTransfer::StageOnly(_)) {
+        retire_restore_transfer_scope(&tx, id)?;
+    }
     tx.commit()?;
     Ok(true)
 }

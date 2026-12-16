@@ -253,7 +253,10 @@ pub fn begin_activation_with_route_evidence(
     };
     let activation_state = kind.activation_state();
     let tx = immediate_transaction(conn)?;
-    if cleanup_episode(&tx, id)?.is_some() {
+    // A scoped receive may already have replaced the canonical files under
+    // the previous pin. Only publication or a verified handoff retires it.
+    // This is the common admission boundary for cold and checkpoint starts.
+    if cleanup_episode(&tx, id)?.is_some() || restore_transfer_scope(&tx, id)?.is_some() {
         tx.commit()?;
         return Ok(None);
     }

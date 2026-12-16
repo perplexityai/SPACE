@@ -1208,13 +1208,13 @@ pub(in crate::service) fn received_suspend(
     (service, prepared, staged, request)
 }
 
-// An in-place restore first retires any previous transfer scope. When that
+// An in-place restore first cancels any previous transfer scope. When that
 // scope cannot be cancelled, the restore stops and keeps the previous scope row
 // as the record of work still to clean up; it opens no new scope.
 //
 // The cancel fails deterministically only because
 // `cancel_restore_transfer_scope_and_remove_staging` compares the recorded
-// staging path with the sandbox and scope ids before it connects to the fixed
+// staging path with the sandbox and scope ids before it connects to the
 // volume-manager socket. If that check moves after the connect, this test
 // waits out the connect-retry budget instead.
 #[tokio::test]

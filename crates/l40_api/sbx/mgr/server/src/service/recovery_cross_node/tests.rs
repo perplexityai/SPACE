@@ -367,7 +367,7 @@ fn interrupted_restore_as_new_publishes_metadata_and_finalizes_as_stopped() {
     assert_eq!(published.sandbox_id.to_string(), sandbox_id);
 }
 
-fn disk_artifact_meta() -> (
+pub(in crate::service) fn disk_artifact_meta() -> (
     crate::snapshot_upload::SnapshotMeta,
     pplx_space_snapshot_model::SnapshotName,
 ) {
@@ -1880,8 +1880,6 @@ pub(in crate::service) fn received_checkpoint(
     pplx_space_sandbox_model::SpaceApiRouteIdentity,
     crate::service::restore_preparation::Preparation,
 ) {
-    use pplx_space_artifact_model::SnapshotArtifact;
-    use pplx_space_sandbox_model::{ExecutionGeneration, RouteGeneration};
     use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, TransferScopeId};
 
     let sandbox_id = SandboxId::new();
@@ -1891,7 +1889,6 @@ pub(in crate::service) fn received_checkpoint(
         SnapshotId::new()
     ))
     .unwrap();
-    let config = crate::snapshot_upload::SnapshotUploadConfig::from_uri(uri.as_wire()).unwrap();
     let (mut meta, _) = disk_artifact_meta();
     meta.sandbox_id = id.clone();
     meta.artifact_kind = Some(ArtifactKind::Full);
@@ -1912,15 +1909,7 @@ pub(in crate::service) fn received_checkpoint(
     super::insert_restoring_sandbox_row_from_snapshot(conn, &id, &meta, &uri, None).unwrap();
     assert!(crate::db::record_remote_restore_artifact_staging(conn, &id).unwrap());
     let row = crate::db::get_sandbox(conn, &id).unwrap().unwrap();
-    let route = pplx_space_sandbox_model::SpaceApiRouteIdentity {
-        sandbox_id: Some(sandbox_id),
-        route_generation: Some(RouteGeneration::new(3).unwrap()),
-        execution_generation: Some(ExecutionGeneration::new(3).unwrap()),
-        current_node_id: Some(crate::service::test_options::test_node_id()),
-        substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
-        activation_attempt_id: Some(RESTORE_ROUTE.parse().unwrap()),
-        pod_uid: Some("restore-pod".parse().unwrap()),
-    };
+    let route = restore_route(sandbox_id);
     let claim =
         crate::db::route_activation_claims::OpenRouteActivationClaim::for_cluster_fenced_identity(
             &route,
@@ -1946,6 +1935,32 @@ pub(in crate::service) fn received_checkpoint(
         )
         .unwrap()
     );
+    write_received(root, &prepared.source, &meta);
+    (meta, route, prepared)
+}
+
+pub(in crate::service) fn restore_route(
+    sandbox_id: SandboxId,
+) -> pplx_space_sandbox_model::SpaceApiRouteIdentity {
+    pplx_space_sandbox_model::SpaceApiRouteIdentity {
+        sandbox_id: Some(sandbox_id),
+        route_generation: Some(pplx_space_sandbox_model::RouteGeneration::new(3).unwrap()),
+        execution_generation: Some(generation(3)),
+        current_node_id: Some(crate::service::test_options::test_node_id()),
+        substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
+        activation_attempt_id: Some(RESTORE_ROUTE.parse().unwrap()),
+        pod_uid: Some("restore-pod".parse().unwrap()),
+    }
+}
+
+pub(in crate::service) fn write_received(
+    root: &std::path::Path,
+    uri: &ExactStorageUri,
+    meta: &crate::snapshot_upload::SnapshotMeta,
+) {
+    use pplx_space_artifact_model::SnapshotArtifact;
+    let sandbox_id = meta.sandbox_id.parse().unwrap();
+    let config = crate::snapshot_upload::SnapshotUploadConfig::from_uri(uri.as_wire()).unwrap();
     let snapshot = root.join("snapshot");
     std::fs::create_dir_all(&snapshot).unwrap();
     std::fs::create_dir_all(root.join("instance")).unwrap();
@@ -1957,7 +1972,12 @@ pub(in crate::service) fn received_checkpoint(
             serde_json::to_vec(&meta).unwrap(),
         ),
         ("vmstate", SnapshotArtifact::VmState, b"state".to_vec()),
-        ("memory", SnapshotArtifact::Memory, b"memory".to_vec()),
+        (
+            "memory",
+            SnapshotArtifact::Memory,
+            meta.local_artifact_id
+                .map_or_else(|| b"memory".to_vec(), |id| id.to_string().into_bytes()),
+        ),
         (
             "rootfs.btrfs-send",
             SnapshotArtifact::RootfsBtrfsSend,
@@ -1970,7 +1990,6 @@ pub(in crate::service) fn received_checkpoint(
             &path, sandbox_id, &config, kind,
         );
     }
-    (meta, route, prepared)
 }
 
 #[test]

@@ -13,24 +13,28 @@ use pplx_space_node_api_client::proto::{
 use pplx_space_sandbox_model::{RouteGeneration, SandboxActivationAttemptId};
 
 #[derive(Clone)]
-struct CurrencyClusterApi(GetExecutionCurrencyResponse);
+struct CurrencyClusterApi {
+    response: GetExecutionCurrencyResponse,
+    replies: Arc<std::sync::Mutex<std::collections::VecDeque<GetExecutionCurrencyResponse>>>,
+}
 
 impl CurrencyClusterApi {
     fn new(currency: ExecutionCurrency) -> Self {
-        Self(GetExecutionCurrencyResponse {
-            currency: currency.into(),
-            ..Default::default()
-        })
+        Self {
+            response: GetExecutionCurrencyResponse {
+                currency: currency.into(),
+                ..Default::default()
+            },
+            replies: Default::default(),
+        }
     }
 
     fn bound() -> Self {
-        Self(GetExecutionCurrencyResponse {
-            currency: ExecutionCurrency::Current.into(),
-            pod_uid: Some("restore-pod".into()),
-            route_activation_id: Some(
-                crate::service::recovery_cross_node::tests::RESTORE_ROUTE.into(),
-            ),
-        })
+        let mut api = Self::new(ExecutionCurrency::Current);
+        api.response.pod_uid = Some("restore-pod".into());
+        api.response.route_activation_id =
+            Some(crate::service::recovery_cross_node::tests::RESTORE_ROUTE.into());
+        api
     }
 }
 
@@ -43,7 +47,13 @@ impl tonic::server::UnaryService<GetExecutionCurrencyRequest> for CurrencyCluste
     type Future = std::future::Ready<Result<tonic::Response<Self::Response>, tonic::Status>>;
 
     fn call(&mut self, _: tonic::Request<GetExecutionCurrencyRequest>) -> Self::Future {
-        std::future::ready(Ok(tonic::Response::new(self.0.clone())))
+        let response = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| self.response.clone());
+        std::future::ready(Ok(tonic::Response::new(response)))
     }
 }
 
@@ -332,6 +342,241 @@ async fn prepared_restore_replaces_the_previous_suspend_pin() {
         assert!(retry.consume(&service.db_conn().unwrap()).is_err());
     })
     .await;
+}
+
+/// The receive writes canonical files before the second binding check.
+/// Neither a failed check nor a failed verification may turn those files
+/// into an ordinary local checkpoint, even after restarting without reuse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_restore_withholds_an_unpublished_in_place_replacement() {
+    let api = CurrencyClusterApi::bound();
+    api.replies
+        .lock()
+        .unwrap()
+        .extend([api.response.clone(), Default::default()]);
+    with_cluster_api(api, async || Box::pin(check_in_place_replacement()).await).await;
+}
+
+async fn check_in_place_replacement() {
+    use crate::service::{
+        create::tests::{restore_node_manager, suspended_local_snapshot},
+        recovery_cross_node::tests::{disk_artifact_meta, restore_route, write_received},
+        restore_preparation, start,
+    };
+    use pplx_space_node_mgr_client::proto as node;
+    use pplx_space_sbx_mgr_client::proto::{StartRequest, WakeTargetState};
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sandbox.sqlite");
+    crate::db::create_test_schema_on_disk(&db_path);
+    let conn = crate::db::Connection::open_at(&db_path).unwrap();
+    let original = suspended_local_snapshot(&conn, &dir.path().join("cache"));
+    let id = &original.id;
+    let root = dir.path().join("cache").join(id);
+    let route = restore_route(id.parse().unwrap());
+    let claim =
+        crate::db::route_activation_claims::OpenRouteActivationClaim::for_cluster_fenced_identity(
+            &route,
+            crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+        )
+        .unwrap();
+    let before = crate::db::get_sandbox(&conn, id).unwrap().unwrap();
+    let a = before.current_local_artifact_id.unwrap();
+    let b = LocalArtifactId::new();
+    let mut meta = disk_artifact_meta().0;
+    meta.sandbox_id = id.clone();
+    meta.execution = Some(
+        pplx_space_execution_spec::SnapshotExecutionMetadata::new(original.producer.clone())
+            .unwrap(),
+    );
+    meta.source.template_id = before.template.clone();
+    meta.source.content_hash = before.template_hash.clone();
+    meta.rootfs_diff_format = Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1.into());
+    meta.artifact_kind = Some(ArtifactKind::Full);
+    meta.artifact_origin = Some(ArtifactOrigin::Suspend);
+    meta.artifact_snapshot_name = None;
+    meta.local_artifact_id = Some(a);
+    let source = || {
+        format!(
+            "s3://snapshots/suspend/{id}/{}?region=us-east-1",
+            pplx_space_snapshot_model::SnapshotId::new()
+        )
+        .parse()
+        .unwrap()
+    };
+    write_received(&root, &source(), &meta);
+    let loaded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = loaded.clone();
+    let inspect = db_path.clone();
+    let node = restore_node_manager(&original, &Default::default())
+        .unary("LaunchSandbox", |_: node::LaunchSandboxRequest| {
+            Ok(node::LaunchSandboxResponse {
+                pid: 4242,
+                ..Default::default()
+            })
+        })
+        .unary("Launch", |_: node::LaunchRequest| {
+            Ok(node::LaunchResponse {
+                pid: 4243,
+                ..Default::default()
+            })
+        })
+        .unary("RestoreVmState", move |req: node::RestoreVmStateRequest| {
+            let directory = std::path::PathBuf::from(req.storage.unwrap().directory.unwrap());
+            let metadata: crate::snapshot_upload::SnapshotMeta =
+                serde_json::from_slice(&std::fs::read(directory.join("snapshot.json")).unwrap())
+                    .unwrap();
+            let db = crate::db::Connection::open_at(&inspect).unwrap();
+            observed.lock().unwrap().push((
+                std::fs::read_to_string(directory.join("memory")).unwrap(),
+                metadata.local_artifact_id,
+                crate::db::get_sandbox(&db, &req.sandbox_id)
+                    .unwrap()
+                    .unwrap()
+                    .current_local_artifact_id,
+                crate::db::restore_transfer_scope(&db, &req.sandbox_id).unwrap(),
+            ));
+            Ok(node::RestoreVmStateResponse {})
+        })
+        .unary("ResumeSandbox", |_: node::ResumeSandboxRequest| {
+            Ok(node::ResumeSandboxResponse::default())
+        })
+        .unary(
+            "CaptureSandboxEndpointProof",
+            |req: node::CaptureSandboxEndpointProofRequest| {
+                Ok(node::SandboxEndpointProof {
+                    spaced_host: Some(node::ProcessEndpointIdentity {
+                        pid: 4243,
+                        ..Default::default()
+                    }),
+                    runtime_process: Some(node::ProcessEndpointIdentity {
+                        pid: 4242,
+                        ..Default::default()
+                    }),
+                    vsock: Some(node::VsockEndpointIdentity {
+                        path: pplx_space_node_runtime_core::control::guest_socket_path(
+                            pplx_space_execution_spec::RuntimeKind::Firecracker,
+                            &req.sandbox_id,
+                        )
+                        .unwrap()
+                        .display()
+                        .to_string(),
+                        owner_uid: 10000,
+                        guest_cid: 3,
+                        ..Default::default()
+                    }),
+                    sandbox_id: req.sandbox_id,
+                })
+            },
+        )
+        .serve();
+    let manager = |conn, enabled| {
+        let mut options = crate::service::SandboxManagerServiceOptions::for_test_in(dir.path());
+        options.node_manager = node.connector();
+        let mut service = SandboxManagerService::new_with_options(conn, options);
+        service.reuse_restore_preparation = enabled;
+        service
+    };
+    let service = manager(conn, true);
+    restore_preparation::require_current(id, &claim)
+        .await
+        .unwrap();
+    let scope = service
+        .create_restore_transfer_scope(id, route.execution_generation, route.activation_attempt_id)
+        .unwrap();
+    let uri = source();
+    meta.local_artifact_id = Some(b);
+    write_received(&root, &uri, &meta);
+    let received = crate::snapshot_restore::RestorePrepared {
+        storage_uri: uri.as_wire().into(),
+        snapshot_dir: root.join("snapshot"),
+        local_artifact_id: Some(b),
+        artifact_kind: meta.artifact_kind,
+        meta,
+    };
+    let refuse_local = async |service: &SandboxManagerService| {
+        let request = StartRequest {
+            sandbox_id: id.clone(),
+            checkpoint: Some("suspend".into()),
+            blocking: true,
+            target_state: WakeTargetState::Paused as i32,
+            ..Default::default()
+        };
+        let result = Box::pin(service.start_sandbox_with_upgrade_authority(
+            request,
+            false,
+            crate::service::activation_support::IdentityFreeDirectActivationAuthority::LocalProducer,
+            start::StartAdmission::default(),
+        )).await;
+        assert!(
+            !node.calls().iter().any(|call| call == "LaunchSandbox"),
+            "unpublished checkpoint reached launch: loaded (memory, metadata, pin, scope) = {:?}",
+            loaded.lock().unwrap()
+        );
+        assert_eq!(result.unwrap_err().code(), tonic::Code::Unavailable);
+        let db = service.db_conn().unwrap();
+        assert_eq!(
+            crate::db::get_sandbox(&db, id)
+                .unwrap()
+                .unwrap()
+                .current_local_artifact_id,
+            Some(a)
+        );
+        assert_eq!(
+            crate::db::restore_transfer_scope(&db, id)
+                .unwrap()
+                .unwrap()
+                .transfer_scope_id,
+            scope
+        );
+    };
+    let finish = async |service: &SandboxManagerService| {
+        start::finish_in_place_restore(service, &before, scope, Some(&claim), received.clone())
+            .await
+    };
+    assert!(
+        matches!(finish(&service).await, Err(crate::snapshot_restore::RestoreError::AdmissionRejected(e)) if e.code()==tonic::Code::Unavailable)
+    );
+    refuse_local(&service).await;
+    drop(service);
+    let mut service = manager(crate::db::Connection::open_at(&db_path).unwrap(), false);
+    refuse_local(&service).await;
+    service.reuse_restore_preparation = true;
+    std::fs::remove_file(pplx_space_volmgr_client::verified_replica_provenance_path(
+        received.snapshot_dir.join("rootfs.btrfs-send"),
+    ))
+    .unwrap();
+    assert!(
+        matches!(finish(&service).await, Err(crate::snapshot_restore::RestoreError::AdmissionRejected(e)) if e.code()==tonic::Code::FailedPrecondition)
+    );
+    refuse_local(&service).await;
+    write_received(&root, &uri, &received.meta);
+    finish(&service).await.unwrap();
+    let response = with_completed_restore_scope(
+        &service,
+        scope,
+        Box::pin(service.start_sandbox(
+            StartRequest {
+                sandbox_id: id.clone(),
+                checkpoint: Some("suspend".into()),
+                suspend_restore_storage_uri: Some(received.storage_uri.clone()),
+                suspend_restore_source_node: Some("another-node".into()),
+                route_identity:
+                    crate::service::activation_support::space_api_route_identity_to_wire(&route),
+                ..Default::default()
+            },
+            false,
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.into_inner().pid, 4242);
+    assert_eq!(
+        *loaded.lock().unwrap(),
+        vec![(b.to_string(), Some(b), Some(b), None)]
+    );
+    service.shutdown_token.cancel();
+    service.task_tracker.close();
+    service.task_tracker.wait().await;
 }
 
 async fn with_completed_restore_scope<T>(

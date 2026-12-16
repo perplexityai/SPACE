@@ -1281,19 +1281,7 @@ impl SandboxManagerService {
         // Pre-fencing releases wrote scopes without attempt ownership. A
         // complete authoritative attempt may claim that legacy scope after
         // the same row-locked runtime-free check as a fenced successor.
-        let incoming_is_current_or_newer = match (
-            existing.execution_generation,
-            existing.activation_attempt_id,
-        ) {
-            (Some(existing_generation), Some(existing_attempt_id)) => {
-                execution_generation.get() > existing_generation.get()
-                    || (execution_generation == existing_generation
-                        && activation_attempt_id >= existing_attempt_id)
-            }
-            (None, None) => true,
-            _ => false,
-        };
-        if !incoming_is_current_or_newer {
+        if !existing.admits_attempt(Some(execution_generation), Some(activation_attempt_id)) {
             return Ok(None);
         }
 

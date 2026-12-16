@@ -151,13 +151,9 @@ impl Preparation {
     }
 
     pub(super) fn consume(&self, conn: &db::Connection) -> Result<(), Status> {
-        self.check_owner(conn, SandboxState::Suspended)?;
-        if !db::retire_restore_transfer_scope_if_matches(
-            conn,
-            &self.id.to_string(),
-            self.scope.transfer_scope_id,
-        )
-        .map_err(|e| Status::internal(format!("consume restore scope: {e}")))?
+        let published = self.check_owner(conn, SandboxState::Suspended)?;
+        if !db::consume_prepared_checkpoint(conn, &published, &self.scope)
+            .map_err(|e| Status::internal(format!("consume restore scope: {e}")))?
         {
             return Err(Status::aborted("prepared scope lost before launch"));
         }
@@ -343,6 +339,22 @@ fn hash_file_identity(hash: &mut Sha256, path: &Path) -> Option<()> {
 }
 
 impl SandboxManagerService {
+    /// Call under the artifact lock before reading a suspended checkpoint
+    /// on behalf of a local start, backup or drain publication.
+    pub(super) fn require_published_checkpoint(&self, id: &str) -> Result<(), Status> {
+        if db::read::sandbox_view(&*self.db_conn()?, id)
+            .restore_scope()
+            .scope()
+            .map_err(|e| Status::internal(format!("read pending restore: {e}")))?
+            .is_some()
+        {
+            return Err(Status::unavailable(
+                "checkpoint replacement is unfinished; retry remote restore",
+            ));
+        }
+        Ok(())
+    }
+
     /// A completion can survive either side of the atomic root rename.
     /// Never read through a staging path supplied by the database.
     pub(super) async fn prepared_restore(
@@ -480,7 +492,7 @@ impl SandboxManagerService {
                         || !db::repin_received_checkpoint(
                             &db,
                             &before,
-                            &owned.scope,
+                            db::CheckpointTransfer::ForActivation(&owned.scope),
                             owned.artifact,
                             &root.join("snapshot").to_string_lossy(),
                         )
