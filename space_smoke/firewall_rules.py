@@ -53,11 +53,13 @@ BLOCKED_PORT = 18081
 ALLOWED_PORT = 18082
 # What the run sets, keyed as the adapter keys them. The controller's
 # timings are the shortest that keep a check after every tick: a check two
-# ticks after issue, then one every five ticks. `ATTEMPT_DEADLINE_SECONDS`
-# stays above `WITHHELD_HOLD_SECONDS` (90 s) so withheld-report checks never
-# fail early, while avoiding the 600 s default wait in held-wakeup fault tests.
-# The proof's age stays at its default, which must exceed the 300 s report
-# window plus a revisit.
+# ticks after issue, then one every five ticks. The attempt deadline is
+# shorter than its 600 s default so the held-wakeup fault case fails in about
+# two and a half minutes rather than ten. It counts from issuance, and each
+# re-ask past it charges an attempt, so it must outlast a node's pass plus
+# `WITHHELD_HOLD_SECONDS` (90 s): that hold refuses an item that has failed,
+# and it ended 101 s after promotion in CI. The proof's age stays at its
+# default, which must exceed the 300 s report window plus a revisit.
 TICK_SECONDS = 2
 REVISIT_SECONDS = 10
 ATTEMPT_DEADLINE_SECONDS = 120
