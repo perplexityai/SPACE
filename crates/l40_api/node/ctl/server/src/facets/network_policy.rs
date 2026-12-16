@@ -60,6 +60,9 @@ pub(super) struct PassRecord {
     /// oldest first, and one deferred again keeps its place, so every
     /// inheritor in the backlog is reached.
     pub(super) deferred_inheritors: BTreeMap<SandboxId, u64>,
+    /// Items the pass didn't get to. The cluster gets their claimed refs back
+    /// without an attempt counted against them.
+    pub(super) unattempted: BTreeSet<String>,
     /// Templates whose default Sandbox Manager couldn't serve this pass. Their
     /// later inheritors aren't sent again, so one slow Template Manager fetch
     /// costs the pass once per template, not once per inheritor.
@@ -128,13 +131,6 @@ fn budget_spent() -> String {
     format!(
         "template-manager used this pass's {}s budget",
         TEMPLATE_PASS_BUDGET.as_secs()
-    )
-}
-
-fn inheritance_budget_spent() -> String {
-    format!(
-        "inheriting sandboxes used this pass's {}s budget",
-        INHERITANCE_PASS_BUDGET.as_secs()
     )
 }
 
@@ -342,6 +338,7 @@ pub(super) async fn refresh_network_policy(
     passed.map(|()| InboundFacetResult {
         stats,
         element_errors,
+        unattempted: pass.unattempted,
     })
 }
 
@@ -875,11 +872,12 @@ where
             );
             continue;
         }
-        // A deferred inheritor goes in the next pass's first batch.
+        // A deferred inheritor goes in the next pass's first batch, and its
+        // claimed ref, if any, goes back to the cluster unattempted.
         if inherit_template && pass.inheritance_spent >= INHERITANCE_PASS_BUDGET {
             pass.defer_inheritor(sandbox_id, deferred_place);
             note_forward_rules(&item, false, node_id, sandbox.generation, "");
-            record_element_error(element_errors, &item, &inheritance_budget_spent());
+            pass.unattempted.insert(item);
             continue;
         }
         let expected_template_default = inherit_template

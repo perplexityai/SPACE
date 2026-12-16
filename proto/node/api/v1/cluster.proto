@@ -1043,6 +1043,11 @@ message CompleteNodeReconcileRefsRequest {
   repeated FacetRef succeeded = 3;
   repeated FailedNodeReconcileRef failed = 4;
   optional NodeRole role = 5;
+  // Refs the node's pass didn't get to, such as sandboxes it deferred once its
+  // time budget ran out. Each is due again at once and counts no attempt. A
+  // server that predates this field ignores it, leaving the refs claimed until
+  // another claim takes them over.
+  repeated FacetRef released = 6;
 }
 
 message CompleteNodeReconcileRefsResponse {

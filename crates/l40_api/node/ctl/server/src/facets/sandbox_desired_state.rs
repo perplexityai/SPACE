@@ -289,6 +289,7 @@ pub(super) async fn refresh_sandbox_desired_state(
     Ok(InboundFacetResult {
         stats,
         element_errors,
+        ..InboundFacetResult::default()
     })
 }
 

@@ -2854,11 +2854,13 @@ async fn slow_inheritance_checks_share_a_pass_budget() {
             .iter()
             .any(|(sandbox_id, _)| *sandbox_id == override_.sandbox_id)
     );
+    // They weren't sent, so the cluster gets them back without an attempt
+    // counted against them.
     let last = inheritors[19].sandbox_id.parse::<SandboxId>().unwrap();
     assert!(pass.deferred_inheritors.contains_key(&last));
-    assert!(
-        element_errors[&format!("sandbox:{}", inheritors[19].sandbox_id)].contains("20s budget")
-    );
+    let last_item = format!("sandbox:{}", inheritors[19].sandbox_id);
+    assert!(pass.unattempted.contains(&last_item));
+    assert!(!element_errors.contains_key(&last_item));
 }
 
 /// A deferred inheritor keeps the place it took when first deferred, so

@@ -586,13 +586,17 @@ struct ReconcileStats {
 struct InboundFacetResult {
     stats: ReconcileStats,
     element_errors: BTreeMap<String, String>,
+    /// Elements the pass didn't get to, such as inheriting sandboxes it
+    /// deferred once its time budget ran out. Their claimed refs go back
+    /// released, counting no attempt.
+    unattempted: BTreeSet<String>,
 }
 
 impl InboundFacetResult {
     fn from_stats(stats: ReconcileStats) -> Self {
         Self {
             stats,
-            element_errors: BTreeMap::new(),
+            ..Self::default()
         }
     }
 }
@@ -2090,8 +2094,8 @@ impl NodeCtlWorker {
     }
 
     /// Report each claimed ref's outcome. Returns how many refs did not
-    /// complete: those that failed, or every ref when the completion could
-    /// not be sent and the claim is left to expire.
+    /// complete: those that failed or went back unattempted, or every ref
+    /// when the completion could not be sent and the claim is left to expire.
     async fn complete_cluster_reconcile_refs(
         &self,
         claim: ClusterReconcileClaim,
@@ -2102,7 +2106,7 @@ impl NodeCtlWorker {
         }
 
         let refs = claim.refs.len();
-        let (succeeded, failed) = partition_completed_refs(claim.refs, &report);
+        let (succeeded, failed, released) = partition_completed_refs(claim.refs, &report);
         let failed_refs = refs.saturating_sub(succeeded.len());
 
         let mut client = match connect_cluster_api().await {
@@ -2118,6 +2122,7 @@ impl NodeCtlWorker {
                 claim_token: claim.claim_token,
                 succeeded,
                 failed,
+                released,
                 role: proto_node_role(self.node_role),
             })
             .await
@@ -2239,12 +2244,20 @@ fn claimed_ref_sandbox_id(reference: &ProtoFacetRef) -> Option<String> {
         .map(|sandbox_id| sandbox_id.to_string())
 }
 
+/// Sort claimed refs into succeeded, failed and released: a ref whose element
+/// the pass didn't get to, or a whole-facet ref whose pass skipped elements
+/// but failed none, goes back released.
 fn partition_completed_refs(
     refs: Vec<dirty_state::FacetRef>,
     report: &BTreeMap<facets::FacetKind, Result<InboundFacetResult, String>>,
-) -> (Vec<ProtoFacetRef>, Vec<FailedNodeReconcileRef>) {
+) -> (
+    Vec<ProtoFacetRef>,
+    Vec<FailedNodeReconcileRef>,
+    Vec<ProtoFacetRef>,
+) {
     let mut succeeded = Vec::new();
     let mut failed = Vec::new();
+    let mut released = Vec::new();
     for reference in refs {
         let proto_ref = match proto_facet_ref(&reference) {
             Ok(proto_ref) => proto_ref,
@@ -2257,13 +2270,21 @@ fn partition_completed_refs(
             match facets::FacetKind::parse(&reference.facet).and_then(|facet| report.get(&facet)) {
                 Some(Err(error)) => Some(error.clone()),
                 Some(Ok(result)) => match reference.element.as_deref() {
+                    Some(element) if result.unattempted.contains(element) => {
+                        released.push(proto_ref);
+                        continue;
+                    }
                     Some(element) => result.element_errors.get(element).cloned(),
-                    None if result.element_errors.is_empty() => None,
-                    None => Some(format!(
+                    None if !result.element_errors.is_empty() => Some(format!(
                         "failed to reconcile {} {} item(s)",
                         result.element_errors.len(),
                         reference.facet
                     )),
+                    None if !result.unattempted.is_empty() => {
+                        released.push(proto_ref);
+                        continue;
+                    }
+                    None => None,
                 },
                 None => Some("node-ctl did not run claimed reconcile ref".to_string()),
             };
@@ -2276,7 +2297,7 @@ fn partition_completed_refs(
             succeeded.push(proto_ref);
         }
     }
-    (succeeded, failed)
+    (succeeded, failed, released)
 }
 
 fn inbound_reconciler_name(facet: facets::FacetKind) -> &'static str {

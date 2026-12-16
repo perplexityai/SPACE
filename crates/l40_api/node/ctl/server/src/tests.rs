@@ -55,14 +55,16 @@ fn completion_isolates_sandbox_desired_state_failures_by_ref() {
         Ok(InboundFacetResult {
             stats: ReconcileStats::default(),
             element_errors: BTreeMap::from([(failed_id.to_string(), "apply failed".to_string())]),
+            ..InboundFacetResult::default()
         }),
     )]);
 
-    let (succeeded, failed) = partition_completed_refs(refs, &report);
+    let (succeeded, failed, released) = partition_completed_refs(refs, &report);
 
     assert_eq!(succeeded.len(), 1);
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].error, "apply failed");
+    assert!(released.is_empty());
 }
 
 #[test]
@@ -77,14 +79,16 @@ fn completion_fails_full_scope_ref_when_any_element_failed() {
         Ok(InboundFacetResult {
             stats: ReconcileStats::default(),
             element_errors: BTreeMap::from([(failed_id.to_string(), "apply failed".to_string())]),
+            ..InboundFacetResult::default()
         }),
     )]);
 
-    let (succeeded, failed) = partition_completed_refs(refs, &report);
+    let (succeeded, failed, released) = partition_completed_refs(refs, &report);
 
     assert!(succeeded.is_empty());
     assert_eq!(failed.len(), 1);
     assert!(failed[0].error.contains("1 sandbox-desired-state item(s)"));
+    assert!(released.is_empty());
 }
 
 #[test]
@@ -104,7 +108,7 @@ fn completion_retries_every_ref_after_shared_dependency_failure() {
         Err("cluster API unavailable".to_string()),
     )]);
 
-    let (succeeded, failed) = partition_completed_refs(refs, &report);
+    let (succeeded, failed, released) = partition_completed_refs(refs, &report);
 
     assert!(succeeded.is_empty());
     assert_eq!(failed.len(), 2);
@@ -113,6 +117,48 @@ fn completion_retries_every_ref_after_shared_dependency_failure() {
             .iter()
             .all(|failure| failure.error == "cluster API unavailable")
     );
+    assert!(released.is_empty());
+}
+
+/// A ref whose element the pass didn't get to goes back released, and so
+/// does a whole-facet ref whose pass skipped an element but failed none.
+#[test]
+fn completion_releases_refs_the_pass_did_not_get_to() {
+    let skipped = "sandbox:019e6370-cfc9-7a43-9337-399c7b51a1d9";
+    let failed_element = "sandbox:019e6370-cfc9-7a43-9337-399c7b51a1da";
+    let refs = || {
+        vec![
+            dirty_state::FacetRef::new(dirty_state::FACET_NETWORK_POLICY, Some(skipped)),
+            dirty_state::FacetRef::new(dirty_state::FACET_NETWORK_POLICY, None::<String>),
+        ]
+    };
+    let report = |element_errors: BTreeMap<String, String>| {
+        BTreeMap::from([(
+            facets::FacetKind::NetworkPolicy,
+            Ok(InboundFacetResult {
+                element_errors,
+                unattempted: BTreeSet::from([skipped.to_string()]),
+                ..InboundFacetResult::default()
+            }),
+        )])
+    };
+
+    let (succeeded, failed, released) = partition_completed_refs(refs(), &report(BTreeMap::new()));
+    assert!(succeeded.is_empty());
+    assert!(failed.is_empty());
+    assert_eq!(released.len(), 2);
+
+    let (succeeded, failed, released) = partition_completed_refs(
+        refs(),
+        &report(BTreeMap::from([(
+            failed_element.to_string(),
+            "apply failed".to_string(),
+        )])),
+    );
+    assert!(succeeded.is_empty());
+    assert_eq!(released.len(), 1);
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0].error.contains("1 network-policy item(s)"));
 }
 
 #[tokio::test(start_paused = true)]
