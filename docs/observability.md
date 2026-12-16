@@ -801,8 +801,47 @@ cgroup excludes sidecars. Missing or unreadable usage is not reported as zero.
 | `sandbox.cgroup.memory.current_bytes` | distribution | `memory.current`, total bytes charged to the VM cgroup |
 | `sandbox.cgroup.memory.anon_bytes` | distribution | the `anon` field of `memory.stat`, when available |
 | `sandbox.cgroup.memory.sweep_truncated` | counter | one increment when the sampling sweep hits its deadline before visiting every candidate |
+| `sandbox.cgroup.memory.workingset_refault_file_per_sec` | distribution | per second: growth of `workingset_refault_file` in `memory.stat`, in pages |
+| `sandbox.cgroup.memory.local_max_events_per_sec` | distribution | per second: growth of `max` in `memory.events.local`, the times the VM cgroup itself reached its `memory.max` |
+| `sandbox.cgroup.io.read_bytes_per_sec` | distribution | per second: growth of `rbytes` in `io.stat`, counted per device |
+| `sandbox.cgroup.memory.vms_with_max_events` | gauge | VMs sampled in the latest sweep whose `local_max_events` grew; 0 when no VM is resident, and not emitted when no sampled VM had a comparable count |
 
-Both distributions have only two sandbox-specific dimensions:
+The rate distributions record one value per VM per sample: the counter's
+growth divided by the time it covers, normally the 30 seconds since the VM's
+previous sample, and longer for a VM a truncated sweep skipped. The first
+sweep after sandbox-manager has re-registered the VMs that survived its
+restart is a baseline and records nothing. After that, a cgroup that is new
+since the previous sweep counts its whole value from zero: a VM whose jailer
+cgroup was recreated (its directory's device and inode changed), and a VM
+that became resident since the previous sweep, so the first sample after a
+restore shows its restore-time reclaim. For a new cgroup the time runs from
+the start of the latest sweep at which the VM was not resident, or from the
+last sample of the cgroup it replaced, not from the cgroup's creation, so the
+first value understates the rate of a cgroup created late in that interval.
+A VM that
+leaves and returns with the same cgroup, which sandbox-manager keeps track of
+until the cgroup directory is gone, grows from its last sample. A VM that was
+resident at the first sweep but not sampled then has a baseline as its first
+sample. A counter that went backwards in the same cgroup records nothing for
+that interval. A counter the kernel does not report, or `io.stat` when the io
+controller is not enabled for VM cgroups, records nothing rather than zero.
+`io.stat` lists only devices the cgroup has used and drops a removed device's
+line, so read bytes are counted per device and a removed device subtracts
+nothing. A device whose `rbytes` was missing or malformed at the previous
+sample is a new baseline. I/O through a stacked device, such as device-mapper or a loop device
+over a file on NVMe, counts once per layer.
+
+These metrics cover only VM jailer cgroups. A sandbox's sidecar cgroup
+(`sbx-<id>`) has its own `memory.max` and feeds the parent's hierarchical
+`events{event:max}`, but no per-VM metric reports it.
+
+Snapshot-restored guests use Firecracker's `File` memory backend, so their
+clean guest pages are page cache charged to the VM cgroup, alongside host page
+cache for buffered rootfs I/O. A VM whose `local_max_events` and
+`workingset_refault_file` grow together is reclaiming and rereading its own
+guest memory or rootfs cache under its own `memory.max`.
+
+All distributions have only two sandbox-specific dimensions:
 
 - `cgroup_limit_bucket` describes the configured host cgroup limit
   (`memory.max`), not requested guest RAM. The upper-inclusive thresholds
@@ -1339,6 +1378,62 @@ counters give a node-level signal while sandboxes are still present,
 without requiring kernel log collection.
 
 [kernel-oom-cgroup-fields]: https://github.com/torvalds/linux/blob/v6.18/mm/memcontrol.c
+
+## Sandbox cgroup parent memory
+
+Node-manager reads the sandbox cgroup parent (`/sys/fs/cgroup/space`), which
+holds every VM and sidecar cgroup, every 15 seconds. Byte gauges and
+`memory.stat` counters the running kernel does not report are not emitted. An
+event key missing from an existing `memory.events` or `memory.events.local`
+reads 0; `local_events` is not emitted when `memory.events.local` is missing
+or malformed.
+
+| Metric | Type | Source |
+| --- | --- | --- |
+| `node_memory.space_cgroup.max_bytes` | gauge | `memory.max`, skipped when unlimited |
+| `node_memory.space_cgroup.current_bytes` | gauge | `memory.current` |
+| `node_memory.space_cgroup.{anon,file,kernel,pagetables,sec_pagetables,shmem}_bytes` | gauge | the same `memory.stat` keys |
+| `node_memory.space_cgroup.{file_mapped,file_dirty,file_writeback,active_file,inactive_file}_bytes` | gauge | the same `memory.stat` keys |
+| `node_memory.space_cgroup.headroom_bytes` | gauge | `memory.max` minus anonymous, kernel and shared memory |
+| `node_memory.space_cgroup.psi_some_avg10`, `psi_full_avg10` | gauge | `memory.pressure` |
+| `node_memory.space_cgroup.read_success` | gauge | 1 when the last read succeeded |
+| `node_memory.space_cgroup.dying_descendants` | gauge | `nr_dying_descendants` in `cgroup.stat`: removed cgroups still pinned by charged memory, usually page cache |
+| `node_memory.space_cgroup.events`, `events_cumulative` | counter, gauge | `memory.events`, tagged `event` |
+| `node_memory.space_cgroup.local_events`, `local_events_cumulative` | counter, gauge | `memory.events.local`, tagged `event` |
+| `node_memory.space_cgroup.memory_stat`, `memory_stat_cumulative` | counter, gauge | `memory.stat` counters, tagged `stat`: `workingset_refault_file`, `workingset_refault_anon`, `workingset_activate_file`, `pgmajfault`, `pgscan_direct`, `pgsteal_direct`, `pgscan_kswapd`, `pgsteal_kswapd` |
+| `node_memory.space_cgroup.io_bytes` | counter | `io.stat` bytes counted per device, tagged `direction` (`read`, `write`) |
+
+Each counter is the growth since the previous reading in the same
+node-manager process; each `_cumulative` gauge is the kernel's own count.
+`io_bytes` has no cumulative gauge. `io.stat` lists only the devices the
+subtree has used that still exist: a device-mapper device removed at sandbox
+teardown takes its line with it, so a sum over the listed devices is not a
+counter. Growth is counted per device instead: a device in both readings adds
+its increase, a device first listed since the previous reading adds its whole
+count, a device whose count fell or whose previous count was missing or
+malformed is a new baseline, and a removed device subtracts nothing. Devices
+are matched by number. A new device that takes a removed device's number
+between two readings is counted as that device, so growth is short by up to
+the smaller of the old device's last count and the new device's count. The
+first reading, and the first after an unreadable
+`io.stat`, is a baseline. Stacked devices, such as device-mapper over a loop
+device or NVMe, count a read once per layer. Use
+the gauges across restarts as described for `events_cumulative` under
+[Sandbox cgroup OOM kills](#sandbox-cgroup-oom-kills).
+
+`memory.events` is hierarchical: unless cgroup2 is mounted with
+`memory_localevents`, the parent's `max` count includes every VM or sidecar
+cgroup that reached its own `memory.max`. `memory.events.local` counts only
+the parent reaching its own limit. A rising `events{event:max}` with a flat
+`local_events{event:max}` therefore means child cgroups are at their caps, not
+the parent. The `memory.stat` counters are hierarchical too and include
+descendants that have since been removed. `pgscan_direct` counts direct
+reclaim of the subtree's memory whatever triggered it: a cgroup in the
+subtree at its `memory.max` or `memory.high`, the parent at its own limit, or
+the host short of free memory. `pgscan_kswapd` is the host's background
+reclaim. Compare `pgscan_direct` with `local_events{event:max}` to tell
+parent-cap reclaim from per-VM reclaim, and use the per-VM
+`sandbox.cgroup.memory.local_max_events_per_sec` to find the VMs.
 
 ## Guest memory in use
 

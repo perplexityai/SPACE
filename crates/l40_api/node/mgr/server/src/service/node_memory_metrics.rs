@@ -4,12 +4,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use pplx_space_cgroup_v2::memory::{CgroupMemoryEvents, read_cgroup_memory_state};
+use pplx_space_cgroup_v2::io::{CgroupIoBytes, read_cgroup_io_bytes};
+use pplx_space_cgroup_v2::memory::{
+    CgroupMemoryEvents, CgroupMemoryState, read_cgroup_memory_state,
+};
+use pplx_space_cgroup_v2::occupancy::read_nr_dying_descendants;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::metrics::node_memory;
+use crate::metrics::node_memory::{self, CumulativeFamily};
 
 const EMIT_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -43,20 +47,28 @@ pub fn start_node_memory_metrics(
     });
 }
 
-/// Reads the parent cgroup once per tick. It keeps the previous
-/// `memory.events` reading to count new events, and logs a read failure
-/// once and its recovery once; `read_success` carries the ongoing state.
+/// Reads the parent cgroup once per tick. It keeps the previous reading of
+/// every cumulative counter to count growth, and logs a read failure once
+/// and its recovery once; `read_success` carries the ongoing state.
 struct Sampler {
     cgroup_dir: PathBuf,
-    previous_events: Option<CgroupMemoryEvents>,
+    previous_counters: Option<Vec<Cumulative>>,
+    /// The previous `io.stat` reading, `None` after a failed read so the
+    /// next readable one is a baseline.
+    previous_io: Option<CgroupIoBytes>,
     failing: bool,
 }
+
+/// One cumulative kernel counter of the parent: its metric family, its tag
+/// value within the family, and its current value.
+pub(super) type Cumulative = (CumulativeFamily, &'static str, u64);
 
 impl Sampler {
     fn new(cgroup_dir: PathBuf) -> Self {
         Self {
             cgroup_dir,
-            previous_events: None,
+            previous_counters: None,
+            previous_io: None,
             failing: false,
         }
     }
@@ -84,30 +96,70 @@ impl Sampler {
         }
         node_memory::space_cgroup(&state);
         node_memory::space_cgroup_headroom(&state);
-        for (event, total) in event_counts(&state.events) {
-            node_memory::space_cgroup_events_cumulative(event, total);
+        // `io.stat` exists only with the io controller enabled, and
+        // `cgroup.stat` predates every supported kernel; neither failure
+        // hides the memory reading.
+        let io = read_cgroup_io_bytes(&self.cgroup_dir).ok();
+        if let Ok(Some(dying)) = read_nr_dying_descendants(&self.cgroup_dir) {
+            node_memory::space_cgroup_dying_descendants(dying);
         }
-        if let Some(previous) = self.previous_events.replace(state.events) {
-            for (event, count) in new_events(&previous, &state.events) {
-                node_memory::space_cgroup_events(event, count);
+        if let Some(io) = &io {
+            let growth = io.growth_since(self.previous_io.as_ref());
+            node_memory::space_cgroup_io_growth(growth);
+        }
+        self.previous_io = io;
+        let counters = cumulative_counters(&state);
+        for &(family, key, total) in &counters {
+            node_memory::space_cgroup_cumulative(family, key, total);
+        }
+        if let Some(previous) = self.previous_counters.replace(counters.clone()) {
+            for (family, key, count) in growth(&previous, &counters) {
+                node_memory::space_cgroup_growth(family, key, count);
             }
         }
         node_memory::space_cgroup_read_success(true);
     }
 }
 
-/// Each event's growth since `previous`, skipping events that did not grow.
-/// A counter that went backwards belongs to a recreated cgroup; its new
-/// value is the next baseline, not a count.
-fn new_events(
-    previous: &CgroupMemoryEvents,
-    current: &CgroupMemoryEvents,
-) -> Vec<(&'static str, u64)> {
-    event_counts(previous)
+/// Every cumulative counter of one reading. Every `memory.events` count
+/// appears, as does every `memory.events.local` count when that file is
+/// readable; an event key missing from an existing file reads 0. A
+/// `memory.stat` counter appears only when the kernel reports it, so a
+/// missing key emits nothing rather than 0.
+pub(super) fn cumulative_counters(state: &CgroupMemoryState) -> Vec<Cumulative> {
+    let mut counters: Vec<Cumulative> = event_counts(&state.events)
         .into_iter()
-        .zip(event_counts(current))
-        .filter(|((_, before), (_, after))| after > before)
-        .map(|((event, before), (_, after))| (event, after - before))
+        .map(|(event, total)| (CumulativeFamily::Events, event, total))
+        .collect();
+    if let Some(local) = &state.events_local {
+        counters.extend(
+            event_counts(local)
+                .into_iter()
+                .map(|(event, total)| (CumulativeFamily::LocalEvents, event, total)),
+        );
+    }
+    counters.extend(
+        state
+            .reclaim
+            .named()
+            .into_iter()
+            .filter_map(|(stat, total)| Some((CumulativeFamily::Stat, stat, total?))),
+    );
+    counters
+}
+
+/// Each counter's growth since `previous`, skipping counters that did not
+/// grow or that `previous` lacks. A counter that went backwards belongs to a
+/// recreated cgroup; its new value is the next baseline, not a count.
+pub(super) fn growth(previous: &[Cumulative], current: &[Cumulative]) -> Vec<Cumulative> {
+    current
+        .iter()
+        .filter_map(|&(family, key, after)| {
+            let &(_, _, before) = previous
+                .iter()
+                .find(|&&(f, k, _)| f == family && k == key)?;
+            (after > before).then(|| (family, key, after - before))
+        })
         .collect()
 }
 

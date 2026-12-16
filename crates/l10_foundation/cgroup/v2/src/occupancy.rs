@@ -19,6 +19,15 @@ pub fn cgroup_is_quiescent(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// The `nr_dying_descendants` field of `cgroup.stat`: removed descendant
+/// cgroups the kernel still holds, typically because page cache or other
+/// memory is still charged to them. `None` when the field is missing or does
+/// not parse; an unreadable file returns the read error unchanged.
+pub fn read_nr_dying_descendants(path: &Path) -> std::io::Result<Option<u64>> {
+    let stat = fs::read_to_string(path.join("cgroup.stat"))?;
+    Ok(crate::flat_keyed::keyed_u64(&stat, "nr_dying_descendants"))
+}
+
 /// Reads the `populated` field of `cgroup.events`. An unreadable file returns
 /// the read error unchanged (`NotFound` when the file or the directory is
 /// missing). Otherwise the first line whose fields are exactly `populated 0`

@@ -2,6 +2,7 @@
 //! (`/sys/fs/cgroup/space`), which holds every sandbox's VM and sidecar
 //! cgroups and carries the node's aggregate sandbox `memory.max`.
 
+use pplx_space_cgroup_v2::io::CgroupIoGrowth;
 use pplx_space_cgroup_v2::memory::CgroupMemoryState;
 use pplx_space_metrics_emit::{counter, gauge, tag};
 
@@ -28,6 +29,23 @@ pub fn space_cgroup(state: &CgroupMemoryState) {
         stat.sec_pagetables,
     );
     bytes("node_memory.space_cgroup.shmem_bytes", stat.shmem);
+    bytes(
+        "node_memory.space_cgroup.file_mapped_bytes",
+        stat.file_mapped,
+    );
+    bytes("node_memory.space_cgroup.file_dirty_bytes", stat.file_dirty);
+    bytes(
+        "node_memory.space_cgroup.file_writeback_bytes",
+        stat.file_writeback,
+    );
+    bytes(
+        "node_memory.space_cgroup.active_file_bytes",
+        stat.active_file,
+    );
+    bytes(
+        "node_memory.space_cgroup.inactive_file_bytes",
+        stat.inactive_file,
+    );
     if let Some(pressure) = state.pressure {
         gauge(
             "node_memory.space_cgroup.psi_some_avg10",
@@ -42,28 +60,86 @@ pub fn space_cgroup(state: &CgroupMemoryState) {
     }
 }
 
-/// New `memory.events` occurrences in the parent since the previous reading,
-/// counted per `event` (`low`, `high`, `max`, `oom`, `oom_kill`,
-/// `oom_group_kill`).
-pub fn space_cgroup_events(event: &'static str, count: u64) {
-    counter(
-        "node_memory.space_cgroup.events",
-        count,
-        &[tag("event", event)],
-    );
+/// A family of the parent's cumulative kernel counters. Each is emitted as a
+/// per-process growth counter and a cumulative gauge under the same tag.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CumulativeFamily {
+    /// `memory.events`, tagged `event`. Hierarchical: unless cgroup2 is
+    /// mounted with `memory_localevents`, it includes every descendant VM and
+    /// sidecar cgroup reaching its own limit.
+    Events,
+    /// `memory.events.local`, tagged `event`: the parent reaching its own
+    /// limit, without descendants.
+    LocalEvents,
+    /// Reclaim and refault counters of `memory.stat`, tagged `stat` with the
+    /// kernel's key. Hierarchical, in pages or events.
+    Stat,
 }
 
-/// The parent's cumulative `memory.events` count for `event`, as the kernel
-/// reports it, or 0 for an event the kernel does not expose. Unlike
-/// [`space_cgroup_events`], it needs no earlier reading in the same process,
-/// so a delta across node-manager restarts still counts the events that
-/// occurred between the old process's last reading and the new one's first.
-/// Not `events_total`: Prometheus already publishes the counter under that.
-pub fn space_cgroup_events_cumulative(event: &'static str, total: u64) {
+impl CumulativeFamily {
+    /// The growth counter name, cumulative gauge name and tag key.
+    const fn names(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Events => (
+                "node_memory.space_cgroup.events",
+                "node_memory.space_cgroup.events_cumulative",
+                "event",
+            ),
+            Self::LocalEvents => (
+                "node_memory.space_cgroup.local_events",
+                "node_memory.space_cgroup.local_events_cumulative",
+                "event",
+            ),
+            Self::Stat => (
+                "node_memory.space_cgroup.memory_stat",
+                "node_memory.space_cgroup.memory_stat_cumulative",
+                "stat",
+            ),
+        }
+    }
+}
+
+/// The growth of one parent counter since the previous reading in this
+/// process.
+pub fn space_cgroup_growth(family: CumulativeFamily, key: &'static str, count: u64) {
+    let (name, _, tag_key) = family.names();
+    counter(name, count, &[tag(tag_key, key)]);
+}
+
+/// One parent counter's cumulative value, as the kernel reports it. Unlike
+/// [`space_cgroup_growth`], it needs no earlier reading in the same process,
+/// so a delta across node-manager restarts still counts what happened
+/// between the old process's last reading and the new one's first.
+/// Not `*_total`: Prometheus already publishes the counters under that.
+pub fn space_cgroup_cumulative(family: CumulativeFamily, key: &'static str, total: u64) {
+    let (_, name, tag_key) = family.names();
+    gauge(name, total as f64, &[tag(tag_key, key)]);
+}
+
+/// Bytes the parent and its descendants read and wrote through block
+/// devices since the previous `io.stat` reading in this process, tagged
+/// `direction` (`read`, `write`). No cumulative gauge: the kernel drops a
+/// removed device's line, so a sum over the listed devices is not a counter.
+pub fn space_cgroup_io_growth(growth: CgroupIoGrowth) {
+    for (direction, bytes) in [("read", growth.read), ("write", growth.written)] {
+        if bytes > 0 {
+            counter(
+                "node_memory.space_cgroup.io_bytes",
+                bytes,
+                &[tag("direction", direction)],
+            );
+        }
+    }
+}
+
+/// `nr_dying_descendants` of the parent's `cgroup.stat`: removed sandbox
+/// cgroups the kernel keeps because memory, usually page cache, is still
+/// charged to them.
+pub fn space_cgroup_dying_descendants(count: u64) {
     gauge(
-        "node_memory.space_cgroup.events_cumulative",
-        total as f64,
-        &[tag("event", event)],
+        "node_memory.space_cgroup.dying_descendants",
+        count as f64,
+        &[],
     );
 }
 

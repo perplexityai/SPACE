@@ -825,6 +825,10 @@ pub struct SandboxWatchdog {
     node_manager: NodeManagerConnector,
     vm_outputs: crate::vm_diagnostics::VmOutputReaders,
     restored_guests: crate::vm_diagnostics::RestoredGuests,
+    /// Cancelled once startup recovery has re-registered the VMs that
+    /// survived a restart, so the per-VM memory sampler's first sweep sees
+    /// them.
+    recovered: CancellationToken,
 }
 
 #[derive(Clone, Default)]
@@ -910,10 +914,12 @@ impl SandboxWatchdog {
         );
         let restored_guests = crate::vm_diagnostics::RestoredGuests::default();
         let host_reads = diagnostics::host_reads();
+        let recovered = CancellationToken::new();
         if pplx_space_observability::metrics_enabled() {
             task_tracker.spawn(vm_memory::run(
                 Arc::clone(&sidecars),
                 host_reads.clone(),
+                recovered.clone(),
                 shutdown_token.child_token(),
             ));
         }
@@ -943,6 +949,7 @@ impl SandboxWatchdog {
             node_manager,
             vm_outputs: crate::vm_diagnostics::VmOutputReaders::new(shutdown_token.child_token()),
             restored_guests,
+            recovered,
         }
     }
 
@@ -1255,6 +1262,9 @@ impl SandboxWatchdog {
     /// "absent". A running VM silently dropped here is never probed for
     /// gateway staleness and becomes invisible to
     /// `cycle-net-gateway --stale` until the next restart.
+    ///
+    /// Afterwards, even when no VM survived, the per-VM memory sampler may
+    /// take its first sweep, which baselines the recovered VMs.
     pub async fn recover_all(&self) {
         self.recover_all_in(Path::new(RUN_DIR)).await;
     }
@@ -1292,6 +1302,7 @@ impl SandboxWatchdog {
             self.add_sandbox(sidecar_info_from_row(&row)).await;
             self.network_policy_reconcile_queue.enqueue(id);
         }
+        self.recovered.cancel();
     }
 }
 

@@ -1,7 +1,9 @@
 //! Distributions of memory charged to resident VM jailer cgroups.
 
+use std::time::Duration;
+
 use pplx_space_cgroup_v2::memory::CgroupMemoryLimit;
-use pplx_space_metrics_emit::{counter, distribution, metric_vocabulary, tag};
+use pplx_space_metrics_emit::{counter, distribution, gauge, metric_vocabulary, tag};
 use pplx_space_node_runtime_core::cgroup::DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB;
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -85,4 +87,63 @@ pub(crate) fn emit(
     if let Some(bytes) = anon_bytes {
         distribution("sandbox.cgroup.memory.anon_bytes", bytes as f64, tags);
     }
+}
+
+/// Growth of one VM cgroup's cumulative counters over `elapsed`. A counter
+/// that is unknown in either sample, or that went backwards, is `None`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct VmCgroupGrowth {
+    /// The time the growth covers: since the VM's previous sample, or for a
+    /// new cgroup, since the earliest time it can have been created.
+    pub(crate) elapsed: Duration,
+    /// `workingset_refault_file` of `memory.stat`, in pages: file pages,
+    /// including guest memory backed by a snapshot file, read back in soon
+    /// after this cgroup reclaimed them.
+    pub(crate) refault_file: Option<u64>,
+    /// `max` of `memory.events.local`: times this cgroup reached its own
+    /// `memory.max`.
+    pub(crate) local_max_events: Option<u64>,
+    /// `rbytes` of `io.stat`, per device.
+    pub(crate) io_read_bytes: Option<u64>,
+}
+
+/// One VM's counter growth as per-second rates, tagged like [`emit`].
+pub(crate) fn emit_growth(
+    growth: &VmCgroupGrowth,
+    cgroup_limit: CgroupLimitBucket,
+    age: AgeBucket,
+) {
+    let seconds = growth.elapsed.as_secs_f64();
+    if seconds <= 0.0 {
+        return;
+    }
+    let tags = &[
+        tag("cgroup_limit_bucket", cgroup_limit),
+        tag("age_bucket", age),
+    ];
+    for (name, value) in [
+        (
+            "sandbox.cgroup.memory.workingset_refault_file_per_sec",
+            growth.refault_file,
+        ),
+        (
+            "sandbox.cgroup.memory.local_max_events_per_sec",
+            growth.local_max_events,
+        ),
+        ("sandbox.cgroup.io.read_bytes_per_sec", growth.io_read_bytes),
+    ] {
+        if let Some(value) = value {
+            distribution(name, value as f64 / seconds, tags);
+        }
+    }
+}
+
+/// How many VM cgroups sampled in the latest sweep reached their own
+/// `memory.max` since their previous sample.
+pub(crate) fn vms_with_max_events(count: usize) {
+    gauge(
+        "sandbox.cgroup.memory.vms_with_max_events",
+        count as f64,
+        &[],
+    );
 }
