@@ -312,19 +312,14 @@ impl HostControl for SandboxManagerService {
             }
             result = self.resolve_gateway_network_policy(request) => result?,
         };
-        // Do not hold the lifecycle/state-writer lease across the credential
-        // manager or provider call above.
-        let state_writer = self.state_writer_lease_if_accepting("GetNetworkPolicyAck");
         // The gateway hasn't installed what it pulls yet, so a pull records
         // nothing. A policy not yet confirmed goes to the reconciler, which
-        // asks the gateway to confirm it and records it for that gateway. A
-        // draining process may still hydrate an existing gateway, but leaves
-        // the confirmation to the active owner.
+        // asks the gateway to confirm it and records it for that gateway.
         let applied = resolved.sandbox.applied_network_policy_generation
             == resolved.effective_policy.generation
             && resolved.sandbox.applied_network_policy_source
                 == Self::network_policy_applied_source(resolved.effective_policy.inherited);
-        if state_writer.is_some() && !applied {
+        if !applied {
             self.enqueue_network_policy_reconcile(resolved.sandbox.id.clone());
         }
         Ok(Response::new(resolved.into_response()))

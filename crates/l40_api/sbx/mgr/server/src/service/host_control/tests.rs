@@ -705,3 +705,23 @@ async fn a_pull_queues_a_confirmation_instead_of_recording_one() {
     )
     .await;
 }
+
+/// The queued confirmation takes no state-writer lease, so a pull that can't
+/// get one, while draining or at writer capacity, still queues it.
+#[tokio::test]
+async fn a_pull_queues_a_confirmation_without_a_state_writer_lease() {
+    with_agent(
+        Ok(resolved_network()),
+        false,
+        async |service, sandbox_id, _, _agent, mut client, _gateway| {
+            install_policy(&service, sandbox_id, &NetworkPolicyV1::allow_all());
+            let queue = service.network_policy_reconcile_queue.clone();
+            queue.drain_pending();
+            service.begin_draining_for_restart();
+
+            client.get_network_policy(policy_request()).await.unwrap();
+            assert!(queue.drain_pending().contains(&sandbox_id.to_string()));
+        },
+    )
+    .await;
+}
