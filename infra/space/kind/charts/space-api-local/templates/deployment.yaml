@@ -268,10 +268,6 @@ spec:
               value: {{ .Values.requestRateLimits.configMap | quote }}
             - name: SPACE_API_RATE_LIMITS_DEPLOYMENTS
               value: space-api
-            - name: POD_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
             {{- if .Values.eppo.secretName }}
             - name: EPPO_SDK_KEY
               valueFrom:

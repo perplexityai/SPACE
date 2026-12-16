@@ -283,7 +283,7 @@ redis:
 # SPACE_API_RATE_LIMIT_MODE). `mode` and `valkeyUrl` empty leave the binary's
 # defaults: off, and no store. The limits themselves live in the ConfigMap
 # named here, under `limits.json`, which the admin console edits
-# (PUT /admin/v1/rate-limits). The chart creates it without data, so an upgrade
+# (PUT /admin/api/v1/rate-limits). The chart creates it without data, so an upgrade
 # never reverts an edit; an empty ConfigMap means the built-in default. Saving
 # in the console rotates `space-api` so every replica reads the new limits.
 requestRateLimits:

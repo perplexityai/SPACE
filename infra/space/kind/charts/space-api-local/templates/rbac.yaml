@@ -155,10 +155,9 @@ metadata:
   labels:
     app.kubernetes.io/name: space-api
     app.kubernetes.io/instance: {{ .Release.Name }}
-  annotations:
-    # No `data`: an upgrade never reverts what the console wrote, and keep it
-    # on uninstall so a reinstall finds the limits.
-    helm.sh/resource-policy: keep
+# No `data`, so an upgrade never reverts what the console wrote. Teardown
+# deletes it with the namespace, and the next bring-up starts from the
+# built-in limits.
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

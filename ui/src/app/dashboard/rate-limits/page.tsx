@@ -49,14 +49,19 @@ export default function RateLimitsPage() {
   useEffect(load, []);
 
   const problem = rateLimitsProblem(draft);
-  const unchanged = stored !== null && draft === (stored.limits ?? '{}');
+  const busy = loading || saving;
 
+  // Saving the stored document unchanged is allowed: after a failed
+  // rotation, Reload and Save retries it.
   const save = () => {
     modal.confirm({
       title: 'Save rate limits',
       content: 'This will rotate the API pods. Continue?',
       okText: 'Save and rotate',
       onOk: async () => {
+        // A load still in flight must not overwrite what this save returns.
+        request.current += 1;
+        setLoading(false);
         setSaving(true);
         try {
           const body = await adminApi.put<StoredLimits>('/v1/rate-limits', {
@@ -84,7 +89,7 @@ export default function RateLimitsPage() {
     <Space direction="vertical" size="middle" style={{ width: '100%' }}>
       <Space style={{ justifyContent: 'space-between', width: '100%' }}>
         <Title level={3} style={{ margin: 0 }}>Rate limits</Title>
-        <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>Reload</Button>
+        <Button icon={<ReloadOutlined />} onClick={load} loading={loading} disabled={saving}>Reload</Button>
       </Space>
       <Paragraph type="secondary" style={{ margin: 0 }}>
         Cluster-wide requests per second for each public route, as a JSON object from route key
@@ -105,12 +110,12 @@ export default function RateLimitsPage() {
         autoSize={{ minRows: 8, maxRows: 24 }}
         spellCheck={false}
         style={{ fontFamily: 'monospace' }}
-        disabled={stored === null}
+        disabled={stored === null || busy}
         status={problem ? 'error' : undefined}
         aria-label="Rate limits JSON"
       />
       {problem && <Text type="danger">{problem}</Text>}
-      <Button type="primary" onClick={save} loading={saving} disabled={stored === null || unchanged || problem !== null}>
+      <Button type="primary" onClick={save} loading={saving} disabled={stored === null || busy || problem !== null}>
         Save
       </Button>
     </Space>
