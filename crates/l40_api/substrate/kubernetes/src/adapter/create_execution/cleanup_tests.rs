@@ -10,7 +10,6 @@ use axum::http::{Method, StatusCode as SC};
 use k8s_openapi::api::core::v1::{Pod, PodCondition as PC};
 use pplx_space_accounts::{Email, NodeId, OrgId, UserId};
 use pplx_space_k8s_ids::PodUid;
-use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_sandbox_model::{
     SandboxActivationAttemptId as AttId, SandboxId, SandboxTransitionTargetState as Target,
 };
@@ -49,10 +48,8 @@ async fn del_unclaimed(p: &PgPool, s: SandboxId, t: Option<Uuid>) -> bool {
     d
 }
 fn assert_500(e: SubstrateError) {
-    assert!(
-        matches!(e, SubstrateError::Failed { .. })
-            && ControllerError::from(e).status() == SC::INTERNAL_SERVER_ERROR
-    );
+    assert!(matches!(e, SubstrateError::Failed { .. }));
+    assert_eq!(ControllerError::from(e).status(), SC::INTERNAL_SERVER_ERROR);
 }
 async fn seed_running_exec(p: &PgPool, s: SandboxId, t: bool) -> sqlx::Result<()> {
     let q = sql!(
@@ -147,11 +144,11 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
 ) -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(5).await?;
     let (sec, ms) = (Duration::from_secs, Duration::from_millis);
-    let actor = ActorRef::new(
+    let (u, o) = (
         UserId::from_uuid(Uuid::from_u128(0x10)),
         OrgId::from_uuid(Uuid::from_u128(0x1)),
-        Email::parse("user@example.com")?,
     );
+    let actor = ActorRef::new(u, o, Email::parse("user@example.com")?);
     let tpl = pplx_space_template_model::TemplateName::parse("seed")?;
     let template_ref = TemplateRef {
         template: &tpl,
@@ -164,17 +161,20 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
         memory_mib: None,
         disk_mib: None,
     };
-    let env = BTreeMap::new();
-    let (auto_lifecycle, template_policy) = (Default::default(), NetworkPolicyV1::default());
     use C::*;
-    let (sid, fork_tok) = (SandboxId::new(), Uuid::now_v7());
+    let (sid, fork_tok, lock_nid) = (SandboxId::new(), Uuid::now_v7(), NodeId::new());
     let init_lc = if case == DiskFork {
         "restoring"
     } else {
         "creating"
     };
     ins_sbx(&db.pool, sid, init_lc).await?;
-    let lock_nid = NodeId::new();
+    if init_lc == "creating" {
+        let q = sql!(
+            "UPDATE sandboxes SET placement = 'unplaced', active_node_id = NULL WHERE id = $1"
+        );
+        sqlx::query(q).bind(sid.as_uuid()).execute(&db.pool).await?;
+    }
     if case == DiskFork {
         set_sbx_uuid(&db.pool, sid, true, fork_tok).await?;
     } else if matches!(case, SandboxLock) {
@@ -192,10 +192,8 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
     }
     let h = Arc::new(Hooks::default());
     let (h_svc, pool) = (Arc::clone(&h), db.pool.clone());
-    let (hung_del, hung_sw) = (
-        matches!(case, HungDel | UnschedDel),
-        matches!(case, HungStore | DiskFork | SandboxLock),
-    );
+    let hung_del = matches!(case, HungDel | UnschedDel);
+    let hung_sw = matches!(case, HungStore | DiskFork | SandboxLock);
     let (client, _) = scripted_kube_client_async(move |req| {
         let (h, db_pool) = (Arc::clone(&h_svc), pool.clone());
         async move {
@@ -220,6 +218,10 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                         h.locked.notified().await;
                     }
                     let pod_name = h.pod_name.lock().unwrap().clone().expect("GET after POST");
+                    assert_eq!(
+                        req.path,
+                        format!("/api/v1/namespaces/space/pods/{pod_name}")
+                    );
                     let uid = if case == C409Rep && h.dels.load(SeqCst) > 0 {
                         format!("{pod_name}-successor-uid")
                     } else {
@@ -277,7 +279,15 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                         kube_status(SC::INTERNAL_SERVER_ERROR, "Err")
                     } else if case == ThrottledDel && attempt == 0 {
                         let mut tx = db_pool.begin().await.unwrap();
-                        let taken = claim_mat(&mut *tx, sid, 1, Some(AttId::new()))
+                        let q = sql!(
+                            "SELECT activation_attempt_id FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+                        );
+                        let cur: Uuid = sqlx::query_scalar(q)
+                            .bind(sid.as_uuid())
+                            .fetch_one(&mut *tx)
+                            .await
+                            .unwrap();
+                        let taken = claim_mat(&mut *tx, sid, 1, Some(AttId::from_uuid(cur)))
                             .await
                             .unwrap();
                         tx.commit().await.unwrap();
@@ -362,11 +372,11 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
         template_ref: &template_ref,
         resources: &resources,
         disk_io_limits: Default::default(),
-        env: &env,
-        auto_lifecycle: &auto_lifecycle,
+        env: &BTreeMap::new(),
+        auto_lifecycle: &Default::default(),
         network_policy_override: None,
         network_policy_generation: 1,
-        template_network_policy: &template_policy,
+        template_network_policy: &Default::default(),
         template_network_policy_generation: 1,
         restore_from: None,
         restore_lease_token: (case == DiskFork).then_some(fork_tok),
@@ -392,6 +402,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
     }
     let t0 = std::time::Instant::now();
     let outcome = tokio::time::timeout(sec(5), sub.create_execution(request)).await;
+    let elapsed = t0.elapsed();
 
     let (queued_receipt, lock_task) = if case == SandboxLock {
         let qr = tokio::time::timeout(sec(5), qr_rx).await;
@@ -413,15 +424,11 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
         let _ = tx.send(());
         h.await.unwrap();
     }
-    let (err, ctrl_rm) = (
-        outcome.expect("watchdog").err().expect("Err"),
-        ctrl.expect("ctrl"),
-    );
-    assert!(t0.elapsed() < ms(if hung_del { 1_500 } else { 2_000 }));
-    let (exec_row, sbx_ex) = (
-        active_exec(&sub, sid).await,
-        sbx_lc(&db.pool, sid).await?.is_some(),
-    );
+    let err = outcome.expect("watchdog").err().expect("Err");
+    let ctrl_rm = ctrl.expect("ctrl");
+    assert!(elapsed < ms(if hung_del { 1_500 } else { 2_000 }));
+    let exec_row = active_exec(&sub, sid).await;
+    let sbx_ex = sbx_lc(&db.pool, sid).await?.is_some();
     let active_uid = exec_row.as_ref().and_then(Option::as_deref);
     let pn = h.pod_name.lock().unwrap().clone();
     let exp_uid = pn.as_deref().map_or(String::new(), |n| format!("{n}-uid"));
