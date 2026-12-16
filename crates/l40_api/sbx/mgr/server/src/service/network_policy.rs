@@ -23,15 +23,21 @@ const TEMPLATE_NETWORK_POLICY_FETCH_TIMEOUT: Duration =
     pplx_space_template_mgr_client::GRPC_REQUEST_TIMEOUT
         .saturating_add(pplx_space_common_grpc::DEFAULT_GRPC_CONNECT_RETRY_POLICY.max_elapsed);
 
+/// Whether Sandbox Manager accepts network policies with egress forward rules.
+/// It refuses them until guarded delivery can carry them, and advertises the
+/// capability only while it accepts them.
+pub(crate) const ACCEPTS_EGRESS_FORWARD_RULES: bool = false;
+
 /// Every protobuf policy Sandbox Manager receives or reads decodes here.
-/// Forward rules are refused until the gateway can enforce them, so none is
-/// stored or served on this node.
+/// Forward rules are refused while [`ACCEPTS_EGRESS_FORWARD_RULES`] is false.
+/// Once it is true, a policy the gateway can't enforce is still stored, and
+/// Sandbox Manager answers UNSUPPORTED and keeps that gateway's traffic closed.
 pub(crate) fn network_policy_from_proto(
     policy: &NetworkPolicyProto,
 ) -> Result<NetworkPolicyV1, Status> {
     let policy = NetworkPolicyV1::try_from(policy)
         .map_err(|err| Status::invalid_argument(err.to_string()))?;
-    if policy.has_egress_forward_rules() {
+    if policy.has_egress_forward_rules() && !ACCEPTS_EGRESS_FORWARD_RULES {
         return Err(Status::invalid_argument(
             pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED,
         ));

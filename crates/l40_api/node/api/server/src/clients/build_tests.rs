@@ -51,6 +51,7 @@ async fn builder_limits_system_submissions_to_bundled_templates() {
         node: NodeManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         tmpl: TemplateManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         build_mgr: pplx_space_build_mgr_client::client_with_token(channel, "test-token").unwrap(),
+        sbx_health_socket: pplx_space_sbx_mgr_client::SOCKET_PATH.into(),
         sbx_successor: None,
         write_handoff: Default::default(),
     };
@@ -128,6 +129,7 @@ async fn build_manager_rejection_of_gateway_credential_is_internal() {
         node: NodeManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         tmpl: TemplateManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         build_mgr: pplx_space_build_mgr_client::client_with_token(channel, "test-token").unwrap(),
+        sbx_health_socket: pplx_space_sbx_mgr_client::SOCKET_PATH.into(),
         sbx_successor: None,
         write_handoff: Default::default(),
     };

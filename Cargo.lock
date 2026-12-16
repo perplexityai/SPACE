@@ -7762,6 +7762,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tonic",
+ "tonic-health",
  "tower",
  "tracing",
 ]
@@ -10671,6 +10672,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic",
+ "tonic-health",
  "tracing",
  "tracing-subscriber",
  "uuid",

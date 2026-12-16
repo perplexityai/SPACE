@@ -72,6 +72,7 @@ space_rust_library(
         "//crates/l20_domain/api/route:lib",
         "//crates/l20_domain/host/layout:lib",
         "//crates/l20_domain/k8s/node/id:lib",
+        "//crates/l20_domain/net/common:lib",
         "//crates/l20_domain/network/roles:lib",
         "//crates/l20_domain/node/model:lib",
         "//crates/l20_domain/rpc/contracts:lib",

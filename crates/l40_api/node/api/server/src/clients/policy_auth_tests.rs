@@ -294,6 +294,159 @@ async fn policy_rpc_authentication_reaches_handlers() {
     }
 }
 
+/// node-api asks whether Sandbox Manager accepts egress forward rules before
+/// it forwards a create, adoption or policy update carrying them, in its
+/// sandbox or template policy, on the socket its backend names.
+#[tokio::test]
+async fn requests_carrying_forward_rules_need_sandbox_manager_to_accept_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let health_socket = dir.path().join("sandbox-manager.sock");
+    let (reporter, health_shutdown, health_server) =
+        crate::run::tests::spawn_sandbox_manager_health(&health_socket, false, false).await;
+    let (clients, calls, shutdown, mut servers) = backend().await;
+    let clients = clients.with_sbx_health_socket(health_socket);
+    let auth = auth_layer(
+        NodeRole::Worker,
+        false,
+        "space-api",
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let service = auth.layer(
+        tonic::service::Routes::new(WorkerApiServer::new(WorkerApiService::new(clients.clone())))
+            .add_service(WorkerApiInternalServer::new(WorkerApiService::new(clients))),
+    );
+    let rules = || {
+        Some(pplx_space_net_common::proto::NetworkPolicyV1 {
+            egress_forward_rules: vec![pplx_space_net_common::proto::EgressForwardRuleV1::default()],
+            ..Default::default()
+        })
+    };
+    let authority = PolicyAuthority::Cluster as i32;
+    let create = |network_policy, template_network_policy| sbx::CreateRequest {
+        network_policy,
+        network_policy_authority: authority,
+        template_network_policy,
+        template_network_policy_authority: authority,
+        ..Default::default()
+    };
+    let adopt = |network_policy, template_network_policy| sbx::AdoptPoolSandboxRequest {
+        network_policy,
+        network_policy_authority: authority,
+        template_network_policy,
+        template_network_policy_authority: authority,
+        ..Default::default()
+    };
+    for accepted in [false, true] {
+        reporter
+            .set_service_status(
+                pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
+                if accepted {
+                    tonic_health::ServingStatus::Serving
+                } else {
+                    tonic_health::ServingStatus::NotServing
+                },
+            )
+            .await;
+        let before = calls.load(Ordering::SeqCst);
+        let mut results = Vec::new();
+        for request in [create(rules(), None), create(None, rules())] {
+            results.push(
+                WorkerApiClient::new(service.clone())
+                    .create_sandbox(bearer(request, STATIC_TOKEN))
+                    .await
+                    .map(drop),
+            );
+        }
+        for request in [adopt(rules(), None), adopt(None, rules())] {
+            results.push(
+                WorkerApiInternalClient::new(service.clone())
+                    .adopt_pool_sandbox(bearer(request, STATIC_TOKEN))
+                    .await
+                    .map(drop),
+            );
+        }
+        results.push(
+            WorkerApiClient::new(service.clone())
+                .set_sandbox_network_policy(bearer(
+                    sbx::SetNetworkPolicyRequest {
+                        sandbox_id: SandboxId::new().to_string(),
+                        policy: rules(),
+                        authority,
+                        ..Default::default()
+                    },
+                    STATIC_TOKEN,
+                ))
+                .await
+                .map(drop),
+        );
+        let expected = if accepted {
+            Ok(())
+        } else {
+            Err(Code::FailedPrecondition)
+        };
+        for (index, result) in results.into_iter().enumerate() {
+            assert_eq!(
+                result.map_err(|status| status.code()),
+                expected,
+                "request {index}, accepted={accepted}"
+            );
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst) - before,
+            if accepted { 5 } else { 0 },
+            "forwarded only once accepted"
+        );
+    }
+    shutdown.cancel();
+    while let Some(result) = servers.join_next().await {
+        result.unwrap();
+    }
+    health_shutdown.cancel();
+    health_server.await.unwrap();
+}
+
+/// A Sandbox Manager that doesn't answer whether it accepts egress forward
+/// rules gets no request carrying them: node-api answers UNAVAILABLE and
+/// forwards nothing.
+#[tokio::test(start_paused = true)]
+async fn requests_carrying_forward_rules_wait_for_an_unanswered_sandbox_manager() {
+    let dir = tempfile::tempdir().unwrap();
+    let (clients, calls, shutdown, mut servers) = backend().await;
+    let clients = clients.with_sbx_health_socket(dir.path().join("absent.sock"));
+    let auth = auth_layer(
+        NodeRole::Worker,
+        false,
+        "space-api",
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let service = auth.layer(tonic::service::Routes::new(WorkerApiServer::new(
+        WorkerApiService::new(clients),
+    )));
+    let status = WorkerApiClient::new(service)
+        .set_sandbox_network_policy(bearer(
+            sbx::SetNetworkPolicyRequest {
+                sandbox_id: SandboxId::new().to_string(),
+                policy: Some(pplx_space_net_common::proto::NetworkPolicyV1 {
+                    egress_forward_rules: vec![
+                        pplx_space_net_common::proto::EgressForwardRuleV1::default(),
+                    ],
+                    ..Default::default()
+                }),
+                authority: PolicyAuthority::Cluster as i32,
+                ..Default::default()
+            },
+            STATIC_TOKEN,
+        ))
+        .await
+        .expect_err("not forwarded");
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "forwarded nothing");
+    shutdown.cancel();
+    while let Some(result) = servers.join_next().await {
+        result.unwrap();
+    }
+}
+
 pub(super) async fn backend() -> (
     BackendClients,
     Arc<AtomicUsize>,
@@ -402,6 +555,7 @@ async fn backend_with_scope(
         tmpl: TemplateManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         build_mgr: pplx_space_build_mgr_client::client_with_token(channel, STATIC_TOKEN)
             .expect("backend bearer"),
+        sbx_health_socket: pplx_space_sbx_mgr_client::SOCKET_PATH.into(),
         sbx_successor: None,
         write_handoff: Default::default(),
     };

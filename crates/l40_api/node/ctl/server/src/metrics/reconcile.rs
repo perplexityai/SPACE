@@ -8,6 +8,19 @@ use std::str::FromStr;
 
 use pplx_space_metrics_emit::{counter, tag};
 
+/// `node_ctl.network_policy.forward_rules_held`: network-policy items this
+/// node holds back because their Manager can't take their egress forward
+/// rules. Sent after every pass; a full pass drops items it no longer sees, so
+/// a value that stays above zero across full passes means a persistently
+/// blocked policy.
+pub fn forward_rules_held(held: usize) {
+    pplx_space_metrics_emit::gauge(
+        "node_ctl.network_policy.forward_rules_held",
+        held as f64,
+        &[],
+    );
+}
+
 pub fn claimed(count: u64) {
     counter("reconcile.queue.claimed", count, &[]);
 }

@@ -176,6 +176,12 @@ pub const OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE: &str =
 /// enforces egress forward rules.
 pub const EGRESS_FORWARD_RULES_HEALTH_SERVICE: &str =
     "space.sandbox-manager.capability.egress-forward-rules.v1";
+/// Serving only while Sandbox Manager accepts network policies with egress
+/// forward rules. Whether the node enforces them is the service above;
+/// Sandbox Manager answers a policy it accepts but can't enforce with
+/// UNSUPPORTED.
+pub const EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE: &str =
+    "space.sandbox-manager.capability.egress-forward-rules-policies.v1";
 
 pub fn restart_retry_on_successor_status(message: impl Into<String>) -> tonic::Status {
     mark_restart_retry_on_successor(tonic::Status::unavailable(message))
