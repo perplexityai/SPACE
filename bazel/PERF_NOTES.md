@@ -245,7 +245,13 @@ runner (4 vCPU), with base hashes generated once in the same job:
 | `bazel/patches/*.patch`, `bazel/worker/*.BUILD.bazel` | full generation | 5.6–7.6 s | Groups that depend on the patched repository |
 | `Cargo.lock` version bump | full generation | 11.0 s | All |
 | `crate.annotation` added in `bazel/crates.MODULE.bazel` | full generation | 10.9 s | Groups that depend on the crate |
+| A workspace member's `Cargo.toml` (also `.cargo/config.toml`, `pnpm-workspace.yaml`) | full generation, forced | 9.7–10.6 s | Groups that depend on a crate whose resolved features changed; none for a comment |
 | `README.md`, a legacy workflow, a docs page | derived or full | 0.3–7.9 s | None |
+
+A workspace member's `Cargo.toml` is not a target and no module file names it,
+so a derivation would not see it: enabling one `h2` feature in one member changed
+1,091 targets while the derived path reported none. `run-gate.sh` therefore
+passes those files as `--partialGraphRebuildPattern`.
 
 Full-generation times above reuse a running Bazel server. The first full
 generation on a fresh runner took 63.7 s, 74.8 s, and 76.1 s in three runs, which
