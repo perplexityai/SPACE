@@ -533,9 +533,9 @@ http_archive(
     name = "postgresql_linux_x86_64",
     build_file = "//bazel/itest:postgres.BUILD.bazel",
     dev_dependency = True,
-    sha256 = "f668fbc685cdcb71d6a82f57035bed7d97b059e2d8a1d3adf317ec36c5e861d2",
-    strip_prefix = "postgresql-16.16.0-x86_64-unknown-linux-gnu",
-    urls = ["https://github.com/theseus-rs/postgresql-binaries/releases/download/16.16.0/postgresql-16.16.0-x86_64-unknown-linux-gnu.tar.gz"],
+    sha256 = "77dd669eda3985ea8be26256f6af28d3c8414152ada713797555bb7423b4486a",
+    strip_prefix = "postgresql-16.15.0-x86_64-unknown-linux-gnu",
+    urls = ["https://github.com/theseus-rs/postgresql-binaries/releases/download/16.15.0/postgresql-16.15.0-x86_64-unknown-linux-gnu.tar.gz"],
 )
 
 http_archive(
