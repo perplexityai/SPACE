@@ -863,6 +863,14 @@ mod org;
 mod ports;
 mod queries;
 mod responses;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the restore admission gate calls it once it is wired"
+    )
+)]
+mod restore_upgrade_pause;
 pub mod spaced;
 pub(crate) use ingress::ingress_activation;
 pub(crate) use lifecycle::reconnect::record_reconnect_attempt;
