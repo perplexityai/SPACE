@@ -108,10 +108,11 @@ description or contributed to the change, and identify those parts. Size the
 description to the risk of the change, not to the effort behind it.
 
 GitHub fills in the template only in its web form. `gh pr create` does not use
-it unless you ask, and `--fill` writes the description from your commits
-instead. Copy the template, fill it in, and pass the copy with `--body-file`. In an interactive terminal,
-`gh pr create --template pull_request_template.md` starts the description from
-the template instead; `--template` takes the template's filename, not its path.
+it unless you ask, and `--fill` writes the description from your commits.
+Copy the template, fill it in, and pass the copy with `--body-file`. In an
+interactive terminal, `gh pr create --template pull_request_template.md`
+starts the description from the template; `--template` takes the template's
+filename, not its path.
 
 Many readers see the description long after the pull request merges, and they
 can see only this repository:
