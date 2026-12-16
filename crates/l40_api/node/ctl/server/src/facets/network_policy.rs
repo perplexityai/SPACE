@@ -216,6 +216,11 @@ pub(super) async fn refresh_network_policy(
                 .await
                 .map_err(|error| format!("cluster network policy refresh failed: {error}"))?
                 .into_inner();
+            // Each cluster answer and each applied batch is forward progress.
+            // The facet watchdog times the gaps between them, not the whole
+            // run, so a slow cluster read, template lookup and Template
+            // Manager budget in one batch don't add up against it.
+            progress.touch();
             let client = &mut client;
             let added = add_inherited_templates(
                 &mut response,
@@ -237,6 +242,7 @@ pub(super) async fn refresh_network_policy(
                 },
             )
             .await;
+            progress.touch();
             stats.templates_seen = stats.templates_seen.saturating_add(added);
             apply_network_policy_state(
                 response,
@@ -248,9 +254,6 @@ pub(super) async fn refresh_network_policy(
                 &mut element_errors,
             )
             .await?;
-            // Each fetched-and-applied batch is forward progress; the facet
-            // watchdog budgets time-per-batch, not time-per-run, so large
-            // nodes don't hit a fixed whole-run deadline.
             progress.touch();
         }
         Ok::<(), String>(())
