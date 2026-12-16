@@ -3,6 +3,8 @@
 # gazelle:ignore
 
 load("@aspect_rules_js//js:defs.bzl", "js_binary")
+load("@bazel_skylib//rules:diff_test.bzl", "diff_test")
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_itest//:itest.bzl", "service_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
@@ -690,6 +692,32 @@ py_test(
         "@pip//pyyaml",
         "@rules_python//python/runfiles",
     ],
+)
+
+# ---------------------------------------------------------------------------
+# Vendor-neutral observability links no Datadog SDK
+# ---------------------------------------------------------------------------
+# The `cargo tree --no-default-features --features otel` grep in
+# `ci/scripts/run-rust-checks.sh`, as a property of the build graph: the
+# otel-only library variant from `bazel/rust.bzl` must reach no Datadog crate.
+
+genquery(
+    name = "observability_otel_datadog_deps",
+    expression = "filter(\"crates(__|//:)(datadog|libdd-|opentelemetry-datadog|dogstatsd|cadence|statsd)\", deps(//crates/l10_foundation/observability:lib_feature_otel))",
+    scope = ["//crates/l10_foundation/observability:lib_feature_otel"],
+)
+
+write_file(
+    name = "no_deps",
+    out = "no_deps.txt",
+    content = [],
+)
+
+diff_test(
+    name = "observability_otel_datadog_free_test",
+    failure_message = "Vendor-neutral observability (features = otel) must not depend on a Datadog SDK",
+    file1 = ":no_deps",
+    file2 = ":observability_otel_datadog_deps",
 )
 
 # ---------------------------------------------------------------------------
