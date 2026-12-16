@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn empty_disk_slot_count_is_bounded() {
     assert_eq!(EmptyDiskSlots::MAX, 8);
+    assert_eq!(EmptyDiskSlot::BYTES, 1024 * 1024);
     assert_eq!(EmptyDiskSlots::new(8).unwrap().slots().count(), 8);
     for count in [9, u8::MAX] {
         let error = EmptyDiskSlots::new(count).unwrap_err();

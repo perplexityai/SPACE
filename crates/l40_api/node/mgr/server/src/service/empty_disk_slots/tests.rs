@@ -1,4 +1,5 @@
 use super::*;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 fn slots(count: u8) -> EmptyDiskSlots {
@@ -23,8 +24,16 @@ fn assert_fresh_empty_slots(jail: &Path, count: u8) {
         let path = jail.join(name);
         let metadata = std::fs::symlink_metadata(&path).unwrap();
         assert!(metadata.file_type().is_file(), "{path:?}");
-        // The guest sees a zero-capacity disk until a volume replaces the file.
-        assert_eq!(metadata.len(), 0, "{path:?}");
+        // Each slot is a 1 MiB sparse placeholder until a volume replaces the file.
+        assert_eq!(metadata.len(), 1024 * 1024, "{path:?}");
+        let mut file = std::fs::File::open(&path).unwrap();
+        let mut first = [1u8; 1];
+        file.read_exact(&mut first).unwrap();
+        assert_eq!(first, [0], "{path:?}");
+        file.seek(SeekFrom::Start(1024 * 1024 - 1)).unwrap();
+        let mut last = [1u8; 1];
+        file.read_exact(&mut last).unwrap();
+        assert_eq!(last, [0], "{path:?}");
         assert_eq!(metadata.nlink(), 1, "{path:?}");
         assert_eq!(metadata.permissions().mode() & 0o7777, 0o600, "{path:?}");
     }

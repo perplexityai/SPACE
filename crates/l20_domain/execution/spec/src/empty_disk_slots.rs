@@ -70,16 +70,16 @@ impl From<EmptyDiskSlots> for u32 {
     }
 }
 
-/// One empty placeholder drive. Its backing file is an empty, writable,
+/// One empty placeholder drive. Its backing file is a 1 MiB sparse, writable,
 /// regular file the node creates in the sandbox's jail for each launch:
-/// Firecracker fixes a drive's read-only flag at boot, and an empty file
-/// gives the guest a zero-capacity disk with nothing to read or write.
+/// Firecracker fixes a drive's read-only flag at boot, and a sparse 1 MiB
+/// placeholder gives the guest a writable slot until a volume replaces it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EmptyDiskSlot(u8);
 
 impl EmptyDiskSlot {
-    /// The size of a slot's backing file.
-    pub const BYTES: u64 = 0;
+    /// The size of a slot's backing file (1 MiB, sparse).
+    pub const BYTES: u64 = 1024 * 1024;
 
     pub fn drive_id(self) -> String {
         format!("slot_{}", self.0)
