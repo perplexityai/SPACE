@@ -738,6 +738,15 @@ async fn old_admin_retry_failed_unpins_unreceipted_failures_and_keeps_receipts()
     insert_pending(&db, rc, SubjectKind::Sandbox, &r_ids, 5).await?;
     let l_keep = lease_selected_items(&db, rc, &[r_ids[0]], LEASE, 1).await?;
     let l_fail = lease_selected_items(&db, rc, &[r_ids[1]], LEASE, 1).await?;
+    let l_other0 = lease_selected_items(&db, rc, &[r_ids[2]], LEASE, 1).await?;
+    assert!(
+        finish_item(
+            pool,
+            &l_other0[0],
+            &ItemOutcome::Retry(ItemError::new("retry"))
+        )
+        .await?
+    );
     let l_other = lease_selected_items(&db, rc, &[r_ids[2]], LEASE, 1).await?;
     assert!(
         finish_item(
@@ -1077,7 +1086,24 @@ async fn expired_canary_on_unreachable_worker_pauses_after_recovery_deadline() -
         .bind(cid).bind(sbx_b).execute(pool).await?;
 
         // Once the blocked canary passes its recovery deadline with no ready started peer, campaign pauses.
-        let blocked = pause_if_canary_blocked(&db, cid, std::time::Duration::ZERO)
+        let mut backdate = pool.begin().await?;
+        sqlx::query(sql!(
+            "ALTER TABLE runtime_upgrade_items DISABLE TRIGGER runtime_upgrade_items_set_updated_at"
+        ))
+        .execute(&mut *backdate)
+        .await?;
+        sqlx::query(sql!("UPDATE runtime_upgrade_items SET updated_at = clock_timestamp() - interval '301 seconds' WHERE campaign_id = $1 AND subject_id = $2"))
+            .bind(cid)
+            .bind(sbx_a)
+            .execute(&mut *backdate)
+            .await?;
+        sqlx::query(sql!(
+            "ALTER TABLE runtime_upgrade_items ENABLE TRIGGER runtime_upgrade_items_set_updated_at"
+        ))
+        .execute(&mut *backdate)
+        .await?;
+        backdate.commit().await?;
+        let blocked = pause_if_canary_blocked(&db, cid, std::time::Duration::from_secs(300))
             .await?
             .expect("blocked canary past recovery deadline must pause campaign");
         assert_eq!(blocked.subject_id, sbx_a);
