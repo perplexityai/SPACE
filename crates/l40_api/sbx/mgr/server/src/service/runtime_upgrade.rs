@@ -443,6 +443,15 @@ const SETTLE_POLL: Duration = Duration::from_millis(250);
 /// final. A catalog that can't be loaded is this binary's fault, not the
 /// request's: the failure is cached until sbx-manager restarts, which may load
 /// it, so it's left retryable.
+pub(super) fn check_certified_upgrade_edge(
+    source: &ExecutionMetadata,
+    target: EnvironmentReference,
+) -> Result<(), Status> {
+    require_certified_upgrade_edge(source, target).map_err(|refusal| match refusal {
+        Refusal::Final(status) | Refusal::Retry(status) | Refusal::FinalOn(status, _) => status,
+    })
+}
+
 fn require_certified_upgrade_edge(
     source: &ExecutionMetadata,
     target: EnvironmentReference,

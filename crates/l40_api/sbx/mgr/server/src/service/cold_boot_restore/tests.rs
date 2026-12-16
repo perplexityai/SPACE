@@ -1,0 +1,474 @@
+use super::*;
+use crate::node_manager_transport::fake::FakeNodeManager;
+use crate::service::SandboxOwner;
+use pplx_space_cpu_arch::Arch;
+use pplx_space_execution_catalog::catalog::CompiledEnvironment;
+use pplx_space_execution_spec::{
+    ArtifactComponentKind, ArtifactComponentMetadata, ArtifactVersion, ExecutionMetadata,
+    RuntimeKind,
+};
+use pplx_space_node_mgr_client::proto::{
+    CreateBtrfsSnapshotRequest, CreateBtrfsSnapshotResponse, DeleteBtrfsSnapshotRequest,
+    DeleteBtrfsSnapshotResponse,
+};
+use pplx_space_sandbox_model::{SandboxId, SandboxRuntimeLabel};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+const TARGET: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+#[test]
+fn parse_cold_boot_target_environment_enforces_checkpoint_and_target_state() {
+    assert!(is_suspend_checkpoint(SUSPEND_CHECKPOINT));
+    assert!(is_suspend_checkpoint(SUSPEND_COLD_BOOT_CHECKPOINT));
+    assert!(!is_suspend_checkpoint("stopped"));
+
+    let parsed = parse_cold_boot_target_environment(
+        SUSPEND_COLD_BOOT_CHECKPOINT,
+        SandboxState::Started,
+        Some(TARGET),
+    )
+    .expect("valid cold-boot target");
+    assert_eq!(parsed, Some(TARGET.parse().unwrap()));
+
+    // Ordinary suspend without target succeeds with None.
+    assert_eq!(
+        parse_cold_boot_target_environment(SUSPEND_CHECKPOINT, SandboxState::Started, None)
+            .unwrap(),
+        None
+    );
+
+    // Fail-closed: missing target on suspend-cold-boot (e.g. old shim skew).
+    assert_eq!(
+        parse_cold_boot_target_environment(
+            SUSPEND_COLD_BOOT_CHECKPOINT,
+            SandboxState::Started,
+            None,
+        )
+        .unwrap_err()
+        .code(),
+        tonic::Code::InvalidArgument
+    );
+
+    // Fail-closed: malformed target reference.
+    assert_eq!(
+        parse_cold_boot_target_environment(
+            SUSPEND_COLD_BOOT_CHECKPOINT,
+            SandboxState::Started,
+            Some("not-a-sha256"),
+        )
+        .unwrap_err()
+        .code(),
+        tonic::Code::InvalidArgument
+    );
+
+    // Fail-closed: non-Started target state.
+    assert_eq!(
+        parse_cold_boot_target_environment(
+            SUSPEND_COLD_BOOT_CHECKPOINT,
+            SandboxState::Paused,
+            Some(TARGET),
+        )
+        .unwrap_err()
+        .code(),
+        tonic::Code::InvalidArgument
+    );
+
+    // Fail-closed: stray target on ordinary suspend checkpoint.
+    assert_eq!(
+        parse_cold_boot_target_environment(
+            SUSPEND_CHECKPOINT,
+            SandboxState::Started,
+            Some(TARGET),
+        )
+        .unwrap_err()
+        .code(),
+        tonic::Code::InvalidArgument
+    );
+}
+
+#[test]
+fn should_rollback_cold_boot_requires_matching_armed_artifact() {
+    let first = LocalArtifactId::new();
+    let second = LocalArtifactId::new();
+    let armed = ArmedColdBootRollback {
+        checkpoint_local_artifact_id: Some(first),
+        previous_execution: None,
+    };
+    assert!(should_rollback_cold_boot(Some(&armed), Some(first)));
+    assert!(!should_rollback_cold_boot(Some(&armed), Some(second)));
+    assert!(!should_rollback_cold_boot(Some(&armed), None));
+    assert!(!should_rollback_cold_boot(None, Some(first)));
+    let empty = ArmedColdBootRollback {
+        checkpoint_local_artifact_id: None,
+        previous_execution: None,
+    };
+    assert!(!should_rollback_cold_boot(Some(&empty), None));
+}
+
+#[test]
+fn select_cold_boot_component_handles_stock_and_custom_kernels() {
+    let envs = CompiledEnvironment::for_architecture(Arch::X86_64).expect("compiled envs");
+    let target_env = envs
+        .iter()
+        .find(|e| e.definition().allows_pinned_guest_kernel())
+        .expect("pinned-kernel-capable compiled environment");
+    let target_ref = target_env.definition().reference();
+
+    let base = target_env
+        .definition()
+        .execution_requirements()
+        .expect("execution requirements");
+
+    let base_kernel = &base.components()[0];
+
+    // Stock compiled kernel (even without an environment binding) upgrades to target's stock kernel.
+    let stock_kernel = target_env.kernel().expect("stock kernel");
+    let stock_exec = ExecutionMetadata::new(
+        base.runtime().clone(),
+        base.guest(),
+        None,
+        vec![ArtifactComponentMetadata {
+            kind: ArtifactComponentKind::Kernel,
+            version: Some(stock_kernel.version.clone()),
+            digest: Some(stock_kernel.sha256),
+            role: base_kernel.role.clone(),
+            format: base_kernel.format.clone(),
+        }],
+    )
+    .unwrap();
+    assert!(
+        select_cold_boot_component(target_ref, &stock_exec)
+            .expect("stock kernel upgrades cleanly")
+            .is_none()
+    );
+
+    // Unbound custom kernel with sha256 digest is preserved when target allows pinned kernels.
+    let custom_digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+        .parse()
+        .unwrap();
+    let custom_exec = ExecutionMetadata::new(
+        base.runtime().clone(),
+        base.guest(),
+        None,
+        vec![ArtifactComponentMetadata {
+            kind: ArtifactComponentKind::Kernel,
+            version: Some(ArtifactVersion::parse("custom-6.6.0").unwrap()),
+            digest: Some(custom_digest),
+            role: base_kernel.role.clone(),
+            format: base_kernel.format.clone(),
+        }],
+    )
+    .unwrap();
+    let preserved = select_cold_boot_component(target_ref, &custom_exec)
+        .expect("custom kernel preserved")
+        .expect("custom boot component returned");
+    assert_eq!(preserved.digest, Some(custom_digest));
+
+    // Unhashed custom kernel fails closed instead of silently switching to stock.
+    let unhashed_custom = ExecutionMetadata::new(
+        base.runtime().clone(),
+        base.guest(),
+        None,
+        vec![ArtifactComponentMetadata {
+            kind: ArtifactComponentKind::Kernel,
+            version: Some(ArtifactVersion::parse("custom-unhashed").unwrap()),
+            digest: None,
+            role: None,
+            format: None,
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        select_cold_boot_component(target_ref, &unhashed_custom)
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+}
+
+#[test]
+fn certified_upgrade_edge_rejects_same_env_and_uncertified_target() {
+    let envs = CompiledEnvironment::for_architecture(Arch::X86_64).expect("compiled envs");
+    let source_env = envs
+        .iter()
+        .find(|e| !e.upgrade_targets().is_empty())
+        .expect("compiled env with certified upgrade edge");
+    let source_exec = source_env
+        .definition()
+        .execution_requirements()
+        .expect("source execution");
+    let certified_target = source_env.upgrade_targets()[0];
+    super::super::runtime_upgrade::check_certified_upgrade_edge(&source_exec, certified_target)
+        .expect("certified edge passes");
+
+    // Same-environment move is not a certified upgrade edge.
+    assert_eq!(
+        super::super::runtime_upgrade::check_certified_upgrade_edge(
+            &source_exec,
+            source_env.definition().reference(),
+        )
+        .unwrap_err()
+        .code(),
+        tonic::Code::FailedPrecondition
+    );
+
+    // Arbitrary uncertified target reference fails closed.
+    assert_eq!(
+        super::super::runtime_upgrade::check_certified_upgrade_edge(
+            &source_exec,
+            TARGET.parse().unwrap(),
+        )
+        .unwrap_err()
+        .code(),
+        tonic::Code::FailedPrecondition
+    );
+}
+
+fn insert_suspended_test_sandbox(
+    conn: &crate::db::Connection,
+    id: SandboxId,
+    execution: Option<&ExecutionMetadata>,
+) {
+    crate::db::insert_sandbox(
+        conn,
+        crate::db::InsertSandboxParams {
+            guest_image: Default::default(),
+            id: &id.to_string(),
+            uuid8: &SandboxRuntimeLabel::from_sandbox_id(id),
+            state: SandboxState::Suspended.into(),
+            template: "cold-boot-test",
+            template_hash: None,
+            user: &SandboxOwner::parse("user").unwrap(),
+            runtime: RuntimeKind::Firecracker.alias(),
+            snapshots_enabled: false,
+            rootfs_size_mb: Some(2048),
+            disk_io_limits: Default::default(),
+            pool_template: None,
+            volume_encryption: false,
+            process_env: &Default::default(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override: None,
+            network_policy_generation: 0,
+            network_policy_authority: crate::db::PolicyAuthority::Cluster,
+            auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+        },
+    )
+    .unwrap();
+    if let Some(exec) = execution {
+        crate::db::upsert_sandbox_execution_metadata(conn, &id.to_string(), exec).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn preserve_publishes_armed_marker_only_after_snapshot_and_clears_stale_without_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let db_path = dir.path().join("sandbox.sqlite");
+    crate::db::create_test_schema_on_disk(&db_path);
+    let conn = crate::db::Connection::open_at(&db_path).unwrap();
+    let id = SandboxId::new();
+    let artifact_id = LocalArtifactId::new();
+    insert_suspended_test_sandbox(&conn, id, None);
+
+    // 1) When instance/ exists and CreateBtrfsSnapshot fails, armed marker must NOT exist.
+    std::fs::create_dir_all(cache.join(id.to_string()).join("instance")).unwrap();
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let deletes_seen = deletes.clone();
+    let node_fail = FakeNodeManager::default()
+        .unary(
+            "DeleteBtrfsSnapshot",
+            move |_: DeleteBtrfsSnapshotRequest| {
+                deletes_seen.fetch_add(1, Ordering::SeqCst);
+                Ok(DeleteBtrfsSnapshotResponse::default())
+            },
+        )
+        .unary(
+            "CreateBtrfsSnapshot",
+            |_: CreateBtrfsSnapshotRequest| -> Result<CreateBtrfsSnapshotResponse, Status> {
+                Err(Status::internal("snapshot failed"))
+            },
+        )
+        .serve();
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        crate::service::SandboxManagerServiceOptions {
+            node_manager: node_fail.connector(),
+            create_cache_dir: Some(cache.clone()),
+            ..crate::service::SandboxManagerServiceOptions::for_test()
+        },
+    );
+    service
+        .local_artifacts
+        .adopt_suspended(&id.to_string(), artifact_id, "/tmp/snapshot")
+        .unwrap();
+    let row = service.lookup_sandbox(&id.to_string()).unwrap();
+    let mut client = connect_node(&service.node_manager).await.unwrap();
+    let err = preserve_before_cold_boot(&service, &mut client, &row)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Internal);
+    assert_eq!(deletes.load(Ordering::SeqCst), 1);
+    assert!(
+        !preserved_armed_path(&cache, &id.to_string()).exists(),
+        "failed snapshot must not publish armed rollback sidecar"
+    );
+
+    // 2) When instance/ is absent, stale snapshot is STILL deleted before arming.
+    std::fs::remove_dir_all(cache.join(id.to_string()).join("instance")).unwrap();
+    preserve_before_cold_boot(&service, &mut client, &row)
+        .await
+        .expect("preserve succeeds without instance/");
+    assert_eq!(deletes.load(Ordering::SeqCst), 2);
+    assert!(preserved_armed_path(&cache, &id.to_string()).exists());
+
+    service.shutdown_token.cancel();
+    service.task_tracker.close();
+    service.task_tracker.wait().await;
+}
+
+#[tokio::test]
+async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let db_path = dir.path().join("sandbox.sqlite");
+    crate::db::create_test_schema_on_disk(&db_path);
+    let conn = crate::db::Connection::open_at(&db_path).unwrap();
+    let id = SandboxId::new();
+    let artifact_id = LocalArtifactId::new();
+    let envs = CompiledEnvironment::for_architecture(Arch::X86_64).expect("compiled envs");
+    let target_exec = envs[1].definition().execution_requirements().unwrap();
+
+    // Start with a sandbox whose SQLite execution_metadata was written to E1
+    // during an aborted ColdBootRestore, while the armed record recorded None.
+    insert_suspended_test_sandbox(&conn, id, Some(&target_exec));
+    let sandbox_dir = cache.join(id.to_string());
+    std::fs::create_dir_all(&sandbox_dir).unwrap();
+    let armed = ArmedColdBootRollback {
+        checkpoint_local_artifact_id: Some(artifact_id),
+        previous_execution: None,
+    };
+    std::fs::write(
+        preserved_armed_path(&cache, &id.to_string()),
+        serde_json::to_vec(&armed).unwrap(),
+    )
+    .unwrap();
+
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        crate::service::SandboxManagerServiceOptions {
+            create_cache_dir: Some(cache.clone()),
+            ..crate::service::SandboxManagerServiceOptions::for_test()
+        },
+    );
+    service
+        .local_artifacts
+        .adopt_suspended(&id.to_string(), artifact_id, "/tmp/snapshot")
+        .unwrap();
+    let row = service.lookup_sandbox(&id.to_string()).unwrap();
+    assert_eq!(row.execution_metadata, Some(target_exec));
+
+    rollback_interrupted_cold_boot_restore(&service, &row)
+        .await
+        .expect("rollback clears aborted execution binding");
+
+    let after = service.lookup_sandbox(&id.to_string()).unwrap();
+    assert_eq!(
+        after.execution_metadata, None,
+        "rollback must clear execution_metadata when previous_execution was None"
+    );
+    assert!(!preserved_armed_path(&cache, &id.to_string()).exists());
+
+    service.shutdown_token.cancel();
+    service.task_tracker.close();
+    service.task_tracker.wait().await;
+}
+
+#[tokio::test]
+async fn cold_boot_start_rejects_unauthorized_peer_principal() {
+    use crate::proto::sandbox_manager_server::SandboxManager;
+    use pplx_space_host_layout::identities::users;
+    use pplx_space_uds_peer_auth::PeerIdentity;
+
+    let conn = crate::db::test_conn();
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        crate::service::SandboxManagerServiceOptions::for_test(),
+    );
+    let mut request = tonic::Request::new(crate::proto::StartRequest {
+        sandbox_id: SandboxId::new().to_string(),
+        checkpoint: Some(SUSPEND_COLD_BOOT_CHECKPOINT.to_string()),
+        cold_boot_target_environment: Some(TARGET.to_string()),
+        ..Default::default()
+    });
+    request.extensions_mut().insert(PeerIdentity::new(
+        users::SPACE_TMPLMGR.uid,
+        users::SPACE_TMPLMGR.primary_group.gid,
+        None,
+    ));
+
+    let err = SandboxManager::start(&service, request)
+        .await
+        .expect_err("space-tmplmgr must not trigger ColdBootRestore via Start");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    service.shutdown_token.cancel();
+    service.task_tracker.close();
+    service.task_tracker.wait().await;
+}
+
+#[tokio::test]
+async fn cold_boot_reattach_rejects_mismatched_live_environment() {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new();
+    let envs = CompiledEnvironment::for_architecture(Arch::X86_64).expect("compiled envs");
+    let e0_exec = envs[0].definition().execution_requirements().unwrap();
+    let e0_ref = envs[0].definition().reference();
+    let e1_ref = envs[1].definition().reference();
+
+    crate::service::tests::service_tests::insert_test_sandbox_with_runtime(
+        &conn,
+        &id.to_string(),
+        SandboxState::Started,
+    );
+    crate::db::upsert_sandbox_execution_metadata(&conn, &id.to_string(), &e0_exec).unwrap();
+
+    let service = crate::service::tests::service_tests::service_with_runtime_probe(conn, true);
+
+    // Mismatched target (live E0 vs requested E1) must fail closed.
+    let err = service
+        .start_sandbox(
+            crate::proto::StartRequest {
+                sandbox_id: id.to_string(),
+                checkpoint: Some(SUSPEND_COLD_BOOT_CHECKPOINT.to_string()),
+                cold_boot_target_environment: Some(e1_ref.to_string()),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .expect_err("reattach must fail when live environment != cold_boot_target_environment");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+    // Matching target (live E0 == requested E0) reattaches cleanly.
+    let resp = service
+        .start_sandbox(
+            crate::proto::StartRequest {
+                sandbox_id: id.to_string(),
+                checkpoint: Some(SUSPEND_COLD_BOOT_CHECKPOINT.to_string()),
+                cold_boot_target_environment: Some(e0_ref.to_string()),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .expect("reattach succeeds when live environment matches target")
+        .into_inner();
+    assert_eq!(resp.sandbox_id, id.to_string());
+
+    service.shutdown_token.cancel();
+    service.task_tracker.close();
+    service.task_tracker.wait().await;
+}

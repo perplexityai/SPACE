@@ -1671,13 +1671,6 @@ impl SandboxManagerService {
             )));
         }
 
-        // Crash-safe rollback: if an earlier ColdBootRestore failed or crashed
-        // before reaching Started, restore the preserved pre-boot `instance/`,
-        // `metadata.json`, and SQLite `execution_metadata` before either an
-        // ordinary E0 resume or a retried E1 cold boot proceeds.
-        super::cold_boot_restore::rollback_interrupted_cold_boot_restore(self, &sandbox).await?;
-        sandbox = self.lookup_sandbox(&sandbox.id)?;
-
         self.resolve_start_context_route_identity(&sandbox, ctx)?;
         // Ask before staging the snapshot and before `restore_started`, so a
         // retry the control plane already retired neither stages a snapshot
@@ -1695,6 +1688,14 @@ impl SandboxManagerService {
             self.refuse_retired_activation_retry(&sandbox.id, open_route_activation.as_ref()),
         )
         .await?;
+
+        // Crash-safe rollback runs only after route-identity and retired-retry
+        // checks authorize this restore attempt: if an earlier ColdBootRestore
+        // failed or crashed before reaching Started, restore the preserved
+        // pre-boot `instance/`, `metadata.json`, and SQLite `execution_metadata`
+        // before either an ordinary E0 resume or a retried E1 cold boot proceeds.
+        super::cold_boot_restore::rollback_interrupted_cold_boot_restore(self, &sandbox).await?;
+        sandbox = self.lookup_sandbox(&sandbox.id)?;
 
         let sandbox_dir = std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
         let local_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
@@ -2233,6 +2234,17 @@ impl SandboxManagerService {
                 return Err(Status::failed_precondition(
                     "restore retry targets a different execution",
                 ));
+            }
+            if let Some(target_env) = start_ctx.cold_boot_target_environment {
+                let live_env = sandbox
+                    .execution_metadata
+                    .as_ref()
+                    .and_then(pplx_space_execution_spec::ExecutionMetadata::environment);
+                if live_env != Some(target_env) {
+                    return Err(Status::failed_precondition(
+                        "cold-boot restore retry found a live runtime on a different execution environment",
+                    ));
+                }
             }
             tracing::info!(
                 sandbox_id = %sandbox.id,

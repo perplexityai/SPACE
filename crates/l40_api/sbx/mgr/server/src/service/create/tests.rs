@@ -932,11 +932,20 @@ async fn cold_boot_restore_preserves_after_allocate_and_before_prepare() {
     let compiled =
         pplx_space_node_runtime_core::catalog::CompiledEnvironment::for_architecture(Arch::X86_64)
             .unwrap();
-    let producer_definition = compiled[0].definition().clone();
+    let producer_env = compiled
+        .iter()
+        .find(|e| !e.upgrade_targets().is_empty())
+        .expect("compiled env with certified upgrade edge");
+    let producer_definition = producer_env.definition().clone();
     let producer = producer_definition.execution_requirements().unwrap();
-    let target_definition = compiled[1].definition().clone();
+    let target_ref = producer_env.upgrade_targets()[0];
+    let target_definition = compiled
+        .iter()
+        .find(|e| e.definition().reference() == target_ref)
+        .expect("certified target env")
+        .definition()
+        .clone();
     let target = target_definition.execution_requirements().unwrap();
-    let target_ref = target_definition.reference();
 
     let directory = tempfile::tempdir().unwrap();
     let cache = directory.path().join("cache");

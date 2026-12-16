@@ -832,7 +832,8 @@ impl SandboxManagerService {
                     Some(u64::from(requested_mib)),
                     node_memory_policy.guest_memory_max_mib,
                 )?
-                .unwrap_or(node_memory_policy.guest_memory_max_mib);
+                .unwrap_or(node_memory_policy.guest_memory_max_mib)
+                .min(self.config.max_memory_mib.unwrap_or(u32::MAX));
                 let guest_mem = pplx_space_byte_size::MemorySize::mib(u64::from(mem_mib))
                     .map_err(|error| Status::invalid_argument(error.to_string()))?;
                 (

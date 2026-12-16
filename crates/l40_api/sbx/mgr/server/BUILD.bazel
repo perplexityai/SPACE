@@ -463,6 +463,7 @@ space_rust_test(
         "src/service/cleanup_targets.rs",
         "src/service/cleanup_targets/tests.rs",
         "src/service/cold_boot_restore.rs",
+        "src/service/cold_boot_restore/tests.rs",
         "src/service/create.rs",
         "src/service/create/tests.rs",
         "src/service/create_support.rs",

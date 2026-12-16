@@ -573,6 +573,19 @@ pub fn upsert_sandbox_execution_metadata(
     Ok(())
 }
 
+pub fn clear_sandbox_execution_metadata(conn: &Connection, sandbox_id: &str) -> Result<()> {
+    let tx = immediate_transaction(conn)?;
+    tx.execute(
+        "UPDATE sandboxes
+         SET execution_metadata_json = NULL,
+             updated_at = ?2
+         WHERE id = ?1",
+        params![sandbox_id, now()?],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub(super) fn upsert_sandbox_execution_metadata_in_transaction(
     conn: &Connection,
     sandbox_id: &str,

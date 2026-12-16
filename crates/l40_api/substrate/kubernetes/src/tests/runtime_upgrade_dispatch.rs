@@ -1744,14 +1744,18 @@ async fn a_redrive_failing_after_its_upgrade_successor_was_sent_keeps_it(
     }));
     match failure {
         RedriveFailure::MetadataUnpersisted => {
-            sqlx::raw_sql(sql!(
+            // Under SPACE_TEST_POSTGRES_SCHEMA_VARIANT=execution-record-views,
+            // sandbox_k8s_executions is a compatibility view and PostgreSQL
+            // rejects row-level BEFORE triggers on views.
+            let table = pplx_space_db_test_fixtures::physical_table("sandbox_k8s_executions")?;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(format!(
                 "CREATE FUNCTION refuse_pod_uid() RETURNS trigger AS $$
                  BEGIN RAISE EXCEPTION 'pod metadata refused'; END $$ LANGUAGE plpgsql;
                  CREATE TRIGGER refuse_pod_uid
-                     BEFORE UPDATE OF pod_uid ON sandbox_k8s_executions
+                     BEFORE UPDATE OF pod_uid ON {table}
                      FOR EACH ROW WHEN (NEW.pod_uid IS NOT NULL)
                      EXECUTE FUNCTION refuse_pod_uid();"
-            ))
+            ))))
             .execute(&db.pool)
             .await?;
         }
