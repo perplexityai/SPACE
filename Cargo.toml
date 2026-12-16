@@ -35,6 +35,7 @@ members = [
     "crates/l50_app/volmgr/cli",
     "crates/test_support/mock/branching/key/provider/svc",
     "crates/l10_foundation/spaced/build",
+    "crates/l40_api/request/rate/limits/configmap",
     "crates/l40_api/spaced/guest/execution",
     "crates/l40_api/spaced/guest/file/watch",
     "crates/l40_api/spaced/guest/rpc/status",
