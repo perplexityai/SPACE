@@ -446,6 +446,34 @@ async fn launch_sandbox_refuses_invalid_requests_before_touching_the_jail() {
             unsupported_runtime.as_str(),
         ),
         (
+            "more empty disk slots than the maximum",
+            crate::proto::LaunchSandboxRequest {
+                empty_disk_slots: 9,
+                ..valid.clone()
+            },
+            Code::InvalidArgument,
+            "9 empty disk slots exceed the maximum of 8",
+        ),
+        (
+            "an empty disk slot count that wraps a byte",
+            crate::proto::LaunchSandboxRequest {
+                empty_disk_slots: 257,
+                ..valid.clone()
+            },
+            Code::InvalidArgument,
+            "257 empty disk slots exceed the maximum of 8",
+        ),
+        (
+            "empty disk slots on Cloud Hypervisor",
+            crate::proto::LaunchSandboxRequest {
+                runtime: "cloud-hypervisor".into(),
+                empty_disk_slots: 1,
+                ..valid.clone()
+            },
+            Code::InvalidArgument,
+            "empty disk slots need Firecracker",
+        ),
+        (
             "unspecified selection mode",
             crate::proto::LaunchSandboxRequest {
                 execution_selection_mode: Mode::Unspecified.into(),

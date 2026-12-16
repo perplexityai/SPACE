@@ -590,35 +590,21 @@ fn firecracker_boots_the_root_disk_first_then_each_empty_slot_in_order() {
 #[test]
 fn default_slots_render_the_configuration_from_before_slots() {
     assert_eq!(EmptyDiskSlots::default().count(), 0);
-    let text = configuration(RuntimeKind::Firecracker, &input()).unwrap();
-    assert!(
-        text.contains(r#""drives":[{"drive_id":"rootfs","is_read_only":false,"is_root_device":true,"path_on_host":"/rootfs.ext4","rate_limiter":{"bandwidth":{"refill_time":1000,"size":1048576},"ops":{"refill_time":1000,"size":100}}}]"#),
-        "{text}"
-    );
-}
-
-#[test]
-fn empty_disk_slot_count_is_bounded() {
-    assert_eq!(EmptyDiskSlots::MAX, 8);
-    assert_eq!(EmptyDiskSlots::ALL, EmptyDiskSlots::new(8).unwrap());
-    assert_eq!(EmptyDiskSlots::new(8).unwrap().slots().count(), 8);
-    for count in [9, u8::MAX] {
-        let error = EmptyDiskSlots::new(count).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            format!("{count} empty disk slots exceed the maximum of 8")
-        );
-        assert_eq!(EmptyDiskSlots::try_from(count), Err(error));
-    }
+    let config: Value =
+        serde_json::from_str(&configuration(RuntimeKind::Firecracker, &input()).unwrap()).unwrap();
     assert_eq!(
-        serde_json::from_value::<EmptyDiskSlots>(json!(1)).unwrap(),
-        EmptyDiskSlots::new(1).unwrap()
-    );
-    serde_json::from_value::<EmptyDiskSlots>(json!(9)).unwrap_err();
-    let slot = EmptyDiskSlots::new(3).unwrap().slots().last().unwrap();
-    assert_eq!(
-        (slot.drive_id(), slot.file_name()),
-        ("slot_2".into(), "slot_2.img".into())
+        config["drives"],
+        json!([{
+            "drive_id": "rootfs",
+            "path_on_host": "/rootfs.ext4",
+            "is_root_device": true,
+            "is_read_only": false,
+            "rate_limiter": {
+                "bandwidth": { "size": 1_048_576, "refill_time": 1000 },
+                "ops": { "size": 100, "refill_time": 1000 }
+            }
+        }]),
+        "{config}"
     );
 }
 
@@ -626,7 +612,7 @@ fn empty_disk_slot_count_is_bounded() {
 fn other_runtimes_ignore_empty_disk_slots() {
     let mut boot = input();
     let unslotted = configuration(RuntimeKind::CloudHypervisor, &boot).unwrap();
-    boot.empty_disk_slots = EmptyDiskSlots::ALL;
+    boot.empty_disk_slots = EmptyDiskSlots::new(EmptyDiskSlots::MAX).unwrap();
     assert_eq!(
         configuration(RuntimeKind::CloudHypervisor, &boot).unwrap(),
         unslotted
@@ -635,48 +621,4 @@ fn other_runtimes_ignore_empty_disk_slots() {
         configuration(RuntimeKind::Gvisor, &boot),
         Err(BootConfigError::UnsupportedRuntime(RuntimeKind::Gvisor))
     ));
-}
-
-#[test]
-fn cold_boot_empty_disk_slots_reads_back_what_was_rendered() {
-    for slots in [0, 1, 8] {
-        assert_eq!(
-            cold_boot_empty_disk_slots(&firecracker_config(slots)).unwrap(),
-            EmptyDiskSlots::new(slots).unwrap()
-        );
-    }
-}
-
-#[test]
-fn cold_boot_empty_disk_slots_refuses_drives_it_did_not_render() {
-    let config = firecracker_config(2);
-    let mut nine = firecracker_config(8);
-    nine["drives"].as_array_mut().unwrap().push(slot_drive(8));
-    let mut cases = vec![(json!({}), "no drives"), (nine, "too many")];
-    for (pointer, value) in [
-        ("/drives", json!([])),
-        ("/drives", json!("rootfs")),
-        ("/drives/0/is_root_device", json!(false)),
-        ("/drives/1/drive_id", json!("slot_1")),
-        ("/drives/2/path_on_host", json!("/etc/shadow")),
-        ("/drives/1/is_read_only", json!(true)),
-        ("/drives/1/is_root_device", json!(true)),
-        ("/drives/2/rate_limiter", json!({})),
-    ] {
-        let mut changed = config.clone();
-        match changed.pointer_mut(pointer) {
-            Some(field) => *field = value,
-            None => changed["drives"][2]["rate_limiter"] = value,
-        }
-        cases.push((changed, pointer));
-    }
-    for (config, case) in cases {
-        assert!(
-            matches!(
-                cold_boot_empty_disk_slots(&config),
-                Err(BootConfigError::Invalid(_))
-            ),
-            "{case}: {config}"
-        );
-    }
 }

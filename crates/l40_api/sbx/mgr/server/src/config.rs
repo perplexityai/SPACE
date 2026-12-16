@@ -39,6 +39,24 @@ pub struct SandboxConfig {
 pub const MAX_BALLOON_HINT_TIMEOUT_MS: u32 = 30_000;
 
 impl SandboxConfig {
+    /// The empty disk slots a cold boot renders. A builder boots none: it
+    /// produces a template's disk, which carries no drives. Every other owner,
+    /// including the template manager's pool donors and base-snapshot
+    /// producers, takes the node setting, because sandboxes restored from
+    /// their snapshots keep the drives those snapshots captured.
+    pub fn cold_boot_empty_disk_slots(
+        &self,
+        runtime: pplx_space_execution_spec::RuntimeKind,
+        owner: &pplx_space_accounts::SandboxOwnerKind,
+    ) -> EmptyDiskSlots {
+        if runtime != pplx_space_execution_spec::RuntimeKind::Firecracker
+            || *owner == pplx_space_accounts::SandboxOwnerKind::Builder
+        {
+            return EmptyDiskSlots::default();
+        }
+        self.empty_disk_slots
+    }
+
     pub fn disk_io_burst_secs(&self) -> NonZeroU32 {
         self.disk_io_burst_secs
             .unwrap_or(pplx_space_execution_spec::DEFAULT_DISK_IO_BURST_SECS)

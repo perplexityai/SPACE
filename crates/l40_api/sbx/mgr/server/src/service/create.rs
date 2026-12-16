@@ -185,6 +185,24 @@ fn ensure_snapshot_memory_allowed(
     Ok(Some(snapshot_memory_mib))
 }
 
+/// The empty disk slots a restore stages: exactly those its snapshot captured,
+/// whatever this node's setting is now. Only Firecracker boots slots.
+pub(super) fn restore_empty_disk_slots(
+    snapshot: &pplx_space_execution_spec::SnapshotExecutionMetadata,
+) -> Result<pplx_space_execution_spec::EmptyDiskSlots, Status> {
+    let slots = snapshot.empty_disk_slots();
+    if !slots.is_zero()
+        && snapshot.execution().runtime().kind
+            != pplx_space_execution_spec::RuntimeKind::Firecracker
+    {
+        return Err(Status::failed_precondition(format!(
+            "snapshot records {} empty disk slots on a runtime without them",
+            slots.count()
+        )));
+    }
+    Ok(slots)
+}
+
 /// An activation may carry an allocation explicitly; otherwise retain the
 /// captured allocation. Legacy snapshots without either source stay unknown.
 pub(super) fn restore_cpu_budget(
@@ -781,6 +799,7 @@ impl SandboxManagerService {
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
         let cpu_budget = restore_cpu_budget(vcpu, snapshot_execution.cpu_budget())?;
         let captured_memory = snapshot_execution.guest_memory();
+        let captured_slots = restore_empty_disk_slots(&snapshot_execution)?;
         let producer_execution = snapshot_execution.into_execution();
         if sandbox.execution_metadata.as_ref().is_some_and(|saved| {
             saved.runtime().kind != producer_execution.runtime().kind
@@ -805,7 +824,8 @@ impl SandboxManagerService {
             restored_guest_memory_mib(captured_memory, snapshot_memory_file_mib(&snapshot_dir)?)?,
             node_memory_policy.guest_memory_max_mib,
         )?;
-        let metadata_json = activation_metadata_json(sandbox, cpu_budget, captured_memory)?;
+        let metadata_json =
+            activation_metadata_json(sandbox, cpu_budget, captured_memory, captured_slots)?;
         let cgroup_memory_mib = snapshot_memory_mib
             .map(|memory_mib| node_memory_policy.cgroup_memory_mib_for_guest(memory_mib))
             .unwrap_or(node_memory_policy.cgroup_memory_mib);
@@ -1225,6 +1245,7 @@ impl SandboxManagerService {
                         execution_selection_mode: pplx_space_execution_common::proto::ExecutionSelectionMode::PersistedStateRestore
                             as i32,
                         rootfs_block_device_path: rootfs_block_device_path.clone(),
+                        empty_disk_slots: captured_slots.into(),
                     })
                     .instrument(tracing::info_span!(
                         "sbxmgr.restore.node.launch_firecracker",

@@ -2432,6 +2432,7 @@ fn publish_rebound_sandbox_artifact_metadata(
         })?;
     let cpu_budget = execution.cpu_budget();
     let guest_memory = execution.guest_memory();
+    let empty_disk_slots = execution.empty_disk_slots();
     let execution = execution.into_execution();
     let template = meta.source.template_id.parse().map_err(|error| {
         crate::snapshot_restore::RestoreError::Other(format!(
@@ -2456,7 +2457,8 @@ fn publish_rebound_sandbox_artifact_metadata(
         content_hash,
     )
     .with_cpu_budget(cpu_budget)
-    .with_guest_memory(guest_memory);
+    .with_guest_memory(guest_memory)
+    .with_empty_disk_slots(empty_disk_slots);
     let metadata_path = sandbox_dir.join("metadata.json");
     let bytes = serde_json::to_vec_pretty(&sandbox_metadata).map_err(|error| {
         crate::snapshot_restore::RestoreError::Other(format!(

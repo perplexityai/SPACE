@@ -144,6 +144,7 @@ fn checkpoint_sidecar_execution_metadata(
     Ok(SnapshotExecutionMetadata::new(metadata.execution)?
         .with_cpu_budget(metadata.cpu_budget)
         .with_guest_memory(metadata.guest_memory)
+        .with_empty_disk_slots(metadata.empty_disk_slots)
         .with_host_cpu(pplx_space_execution_spec::HostCpu::current().cloned()))
 }
 

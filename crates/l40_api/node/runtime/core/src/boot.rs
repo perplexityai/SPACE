@@ -8,7 +8,6 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 mod cloud_hypervisor;
 pub(crate) mod firecracker;
-pub use firecracker::cold_boot_empty_disk_slots;
 
 /// Resources for a catalog-qualified guest boot. The source selects direct
 /// kernel boot or firmware without making the lifecycle invent a kernel.
@@ -27,76 +26,12 @@ pub struct GuestBoot<'a> {
     pub builder: bool,
     pub source: BootSource,
     /// Empty drives the guest boots with after its root disk, so a volume
-    /// can back one later without a restart. Firecracker only.
+    /// can back one later without a restart. Firecracker only; zero renders
+    /// the same configuration as before slots existed.
     pub empty_disk_slots: EmptyDiskSlots,
 }
 
-/// The number of empty placeholder drives a Firecracker guest boots with.
-/// Firecracker can replace the file behind a drive the VM booted with, but
-/// cannot add a drive to a booted VM. Zero, the default, renders the same
-/// configuration as before slots existed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(try_from = "u8")]
-pub struct EmptyDiskSlots(u8);
-
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{0} empty disk slots exceed the maximum of {max}", max = EmptyDiskSlots::MAX)]
-pub struct TooManyEmptyDiskSlots(u8);
-
-impl EmptyDiskSlots {
-    /// Each slot is a virtio-mmio device with its own interrupt line, of
-    /// which an x86_64 Firecracker guest has 19 for all of its devices.
-    pub const MAX: u8 = 8;
-    /// The most slots any launch stages. A snapshot records the drives of the
-    /// VM it came from, whatever this node's configuration is now.
-    pub const ALL: Self = Self(Self::MAX);
-
-    pub const fn new(count: u8) -> Result<Self, TooManyEmptyDiskSlots> {
-        if count > Self::MAX {
-            Err(TooManyEmptyDiskSlots(count))
-        } else {
-            Ok(Self(count))
-        }
-    }
-
-    pub const fn count(self) -> u8 {
-        self.0
-    }
-
-    /// Slots in drive order. Each slot keeps its drive ID and file name
-    /// whatever the count, so the guest sees the same device for a slot.
-    pub fn slots(self) -> impl Iterator<Item = EmptyDiskSlot> {
-        (0..self.0).map(EmptyDiskSlot)
-    }
-}
-
-impl TryFrom<u8> for EmptyDiskSlots {
-    type Error = TooManyEmptyDiskSlots;
-    fn try_from(count: u8) -> Result<Self, Self::Error> {
-        Self::new(count)
-    }
-}
-
-/// One empty placeholder drive. Its backing file is an empty, writable,
-/// regular file the node creates in the sandbox's jail for each launch:
-/// Firecracker fixes a drive's read-only flag at boot, and an empty file
-/// gives the guest a zero-capacity disk with nothing to read or write.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EmptyDiskSlot(u8);
-
-impl EmptyDiskSlot {
-    /// The size of a slot's backing file.
-    pub const BYTES: u64 = 0;
-
-    pub fn drive_id(self) -> String {
-        format!("slot_{}", self.0)
-    }
-
-    /// The backing file's name in the jail root.
-    pub fn file_name(self) -> String {
-        format!("slot_{}.img", self.0)
-    }
-}
+pub use pplx_space_execution_spec::{EmptyDiskSlot, EmptyDiskSlots, TooManyEmptyDiskSlots};
 
 pub use pplx_space_execution_catalog::guest::{BootSource, GuestProfile, GuestShutdown};
 

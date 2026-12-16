@@ -103,6 +103,82 @@ fn restore_uses_explicit_or_captured_allocation_without_inventing_legacy_evidenc
 }
 
 #[test]
+fn empty_disk_slots_follow_the_vm_from_activation_to_capture_to_restore() {
+    use pplx_space_execution_spec::{EmptyDiskSlots, SnapshotExecutionMetadata};
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    crate::service::tests::service_tests::insert_test_sandbox(&conn, &id, SandboxState::Paused);
+    let mut row = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+    row.template_hash = None;
+    let root = tempfile::tempdir().unwrap();
+    let sandbox_dir = root.path().join(&id);
+    std::fs::create_dir(&sandbox_dir).unwrap();
+    let checkpoint = root.path().join("checkpoint");
+    std::fs::create_dir(&checkpoint).unwrap();
+    let checkpoint_dir = checkpoint.to_str().unwrap();
+
+    // A checkpoint from before slots existed restores without them.
+    let legacy = checkpoint_execution_metadata(checkpoint_dir).unwrap();
+    assert_eq!(
+        super::super::create::restore_empty_disk_slots(&legacy).unwrap(),
+        EmptyDiskSlots::default()
+    );
+
+    for count in [0, 3] {
+        let slots = EmptyDiskSlots::new(count).unwrap();
+        let activation = activation_metadata_json(&row, None, None, slots).unwrap();
+        // Zero writes the metadata it wrote before slots existed.
+        assert_eq!(
+            activation.contains("empty_disk_slots"),
+            count != 0,
+            "{activation}"
+        );
+        std::fs::write(sandbox_dir.join("metadata.json"), &activation).unwrap();
+
+        let captured = sandbox_snapshot_execution_metadata_in(root.path(), &row).unwrap();
+        assert_eq!(captured.empty_disk_slots(), slots);
+        std::fs::write(
+            checkpoint.join("runtime.json"),
+            serde_json::to_vec(&captured).unwrap(),
+        )
+        .unwrap();
+
+        // The restore stages what the snapshot captured; no node setting is
+        // consulted, and the restored VM records the same count again.
+        let restored = checkpoint_execution_metadata(checkpoint_dir).unwrap();
+        let staged = super::super::create::restore_empty_disk_slots(&restored).unwrap();
+        assert_eq!(staged, slots);
+        assert_eq!(
+            activation_metadata_json(&row, None, None, staged).unwrap(),
+            activation
+        );
+    }
+
+    // Only Firecracker snapshots can name slots.
+    let catalog = pplx_space_execution_catalog::catalog::CompiledEnvironment::for_architecture(
+        pplx_space_cpu_arch::Arch::X86_64,
+    )
+    .unwrap();
+    let cloud_hypervisor = catalog
+        .iter()
+        .find(|entry| entry.name() == "ch-54.0-windows-uefi")
+        .unwrap()
+        .definition()
+        .execution_requirements()
+        .unwrap();
+    let snapshot = SnapshotExecutionMetadata::new(cloud_hypervisor).unwrap();
+    super::super::create::restore_empty_disk_slots(&snapshot).unwrap();
+    assert_eq!(
+        super::super::create::restore_empty_disk_slots(
+            &snapshot.with_empty_disk_slots(EmptyDiskSlots::new(1).unwrap())
+        )
+        .unwrap_err()
+        .code(),
+        tonic::Code::FailedPrecondition
+    );
+}
+
+#[test]
 fn snapshot_identity_uses_durable_binding_when_artifact_metadata_is_missing_or_stale() {
     use pplx_space_artifact_model::SandboxArtifactMetadata;
     use pplx_space_cpu_arch::Arch;

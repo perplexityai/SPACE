@@ -1,4 +1,4 @@
-use super::{BootConfigError, EmptyDiskSlots, GuestBoot, object};
+use super::{EmptyDiskSlots, GuestBoot, object};
 use pplx_space_execution_spec::{BalloonConfig, BalloonMode, RateLimiter};
 use pplx_space_firecracker_api::FirecrackerBalloon;
 use serde_json::{Value, json};
@@ -78,37 +78,6 @@ fn drives(root: serde_json::Map<String, Value>, slots: EmptyDiskSlots) -> Vec<Va
             })
         }))
         .collect()
-}
-
-/// The empty slots a rendered cold-boot configuration declares, so the node
-/// stages exactly their backing files. Every drive after the root disk must be
-/// the next slot exactly as [`configuration`] renders it.
-pub fn cold_boot_empty_disk_slots(config: &Value) -> Result<EmptyDiskSlots, BootConfigError> {
-    let listed = config
-        .get("drives")
-        .and_then(Value::as_array)
-        .ok_or(BootConfigError::Invalid(
-            "Firecracker configuration has no drives",
-        ))?;
-    let Some((root, rest)) = listed.split_first() else {
-        return Err(BootConfigError::Invalid(
-            "Firecracker configuration has no drives",
-        ));
-    };
-    if root.get("is_root_device") != Some(&json!(true)) {
-        return Err(BootConfigError::Invalid("first drive is not the root disk"));
-    }
-    let count = u8::try_from(rest.len())
-        .ok()
-        .and_then(|count| EmptyDiskSlots::new(count).ok())
-        .ok_or(BootConfigError::Invalid("too many empty disk slots"))?;
-    let expected = drives(serde_json::Map::new(), count);
-    if rest.iter().ne(expected.iter().skip(1)) {
-        return Err(BootConfigError::Invalid(
-            "unexpected drive after the root disk",
-        ));
-    }
-    Ok(count)
 }
 
 /// A Firecracker `rate_limiter` object, as a drive or network interface

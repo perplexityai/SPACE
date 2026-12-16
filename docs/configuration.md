@@ -554,16 +554,24 @@ gives each Firecracker sandbox that cold-boots on the node that many empty
 drives after its root disk, so a volume can back one later without a restart.
 The root disk stays first (`/dev/vda`), and slot N is drive `slot_N`, backed by
 a new empty file `slot_N.img` in the sandbox's jail; the guest mounts none of
-them. 0 renders the same VM configuration as before the setting existed. Cloud
-Hypervisor sandboxes boot without slots.
+them. 0 renders the same VM configuration as before the setting existed and
+stages no slot files. Builder sandboxes, which produce template disks, and
+Cloud Hypervisor sandboxes boot without slots. Template pool donors and base
+snapshots take the node's setting.
 
-Like the balloon device, slots come from the cold boot: a sandbox restored from
-a snapshot, including a template's base snapshot or a pool donor, keeps the
-drives that snapshot captured. Every Firecracker restore stages all eight slot
-files, so a snapshot restores whatever the restoring node's setting is. A node
-without slot support cannot restore a snapshot taken with slots, so give every
-node that support before raising the setting on any of them.
+Like the balloon device, slots come from the cold boot. A snapshot records how
+many slots its VM booted with, and a restore, including one from a template's
+base snapshot or a pool donor, stages exactly that many, whatever the restoring
+node's setting is. Snapshots taken before the setting existed, or with 0, record
+none, keep their previous metadata and identity, and restore without slots.
+The count is part of the snapshot's artifact identity, so a snapshot with slots
+never matches one without.
 
+Raise the setting only after every node manager, sandbox manager, and API
+server that handles the node's snapshots supports slots; a component without
+that support drops the count, and the restore then fails instead of booting a
+VM without its drives. Before rolling any of them back, set 0 everywhere and let
+the snapshots taken with slots age out.
 
 ## Object storage and snapshots
 

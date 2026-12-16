@@ -330,6 +330,7 @@ impl NodeManagerService {
         }
         let (runtime, requested_runtime) =
             parse_runtime_request(&req.runtime, req.requested_execution.as_ref())?;
+        let empty_disk_slots = super::empty_disk_slots::requested(runtime, req.empty_disk_slots)?;
         let selection_mode = parse_execution_selection_mode(req.execution_selection_mode)?;
         if req.snapshot_restore != (selection_mode == ExecutionSelectionMode::PersistedStateRestore)
         {
@@ -575,11 +576,10 @@ impl NodeManagerService {
             .map_err(|e| Status::internal(format!("cannot copy config into jail: {e}")))?;
         }
 
-        if !standalone {
+        if !empty_disk_slots.is_zero() {
             let root = PathBuf::from(&jail_root);
-            let restore = req.snapshot_restore;
             spawn_lifecycle_blocking(&_lifecycle_permit, move || {
-                super::empty_disk_slots::stage(&root, restore)
+                super::empty_disk_slots::stage(&root, empty_disk_slots)
             })
             .await
             .map_err(|e| Status::internal(format!("stage empty disks task failed: {e}")))??;

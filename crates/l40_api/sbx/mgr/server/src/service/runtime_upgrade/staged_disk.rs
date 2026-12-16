@@ -262,6 +262,8 @@ fn staged_disk_metadata_json(
             producer.into_execution(),
             cpu_budget,
             guest_memory,
+            // A disk carries no drives; the cold boot it seeds records its own.
+            pplx_space_execution_spec::EmptyDiskSlots::default(),
         )?,
     )
 }
