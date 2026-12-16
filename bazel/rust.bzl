@@ -474,12 +474,23 @@ def _with_test_data(name, kwargs):
     updated["data"] = list(kwargs.get("data") or []) + extra
     return updated
 
+# Packages whose `unit_test` deps hold a `select()`, which a macro cannot
+# filter, and name a build script. Their documentation examples get the crates
+# listed here beside the library; the first has no example yet.
+_DOC_TEST_DEPS = {
+    "crates/l40_api/node/runtime/core": [],
+}
+
 def _doc_test_deps(deps):
     # A library and its `:lib_test_hooks` variant are one crate name; the
-    # library under test already brings the plain one.
+    # library under test already brings the plain one. A build script is not a
+    # crate, and the library carries what its own script emits.
+    override = _DOC_TEST_DEPS.get(native.package_name())
+    if override != None:
+        return override
     if type(deps) != "list":
         return deps
-    return [dep for dep in deps if not dep.endswith(":lib_test_hooks")]
+    return [dep for dep in deps if not dep.endswith((":lib_test_hooks", ":build_script"))]
 
 def _space_rust_doc_tests(unit_test_kwargs):
     """Runs the package's documentation examples, as `cargo test --doc` does.
