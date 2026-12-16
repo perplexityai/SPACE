@@ -390,8 +390,7 @@ impl SandboxManagerService {
         if template.is_empty() {
             return Err(Status::invalid_argument("template is required"));
         }
-        let policy = req
-            .policy
+        req.policy
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("policy is required"))
             .and_then(network_policy_from_proto)?;
@@ -441,21 +440,10 @@ impl SandboxManagerService {
             }
         }
 
-        // The reconciler keeps the policy from each inheritor whose gateway
-        // cannot enforce its forward rules. Without the capability on the
-        // installed binary, no gateway on this node can be brought up to it.
-        let unsupported = policy.has_egress_forward_rules()
-            && crate::gateway_capabilities::INSTALLED_GATEWAY
-                .installed_supports_forward_rules(crate::gateway_capabilities::gateway_program())
-                .await
-                == Some(false);
-
         Ok(Response::new(TemplateNetworkPolicyUpdatedResponse {
             matched_sandboxes: sandboxes.len() as u32,
             notified_gateways: queued_gateways,
-            apply_decision: apply_decision_to_proto(if unsupported {
-                ApplyDecisionKind::Unsupported
-            } else if queued_gateways > repair_gateways {
+            apply_decision: apply_decision_to_proto(if queued_gateways > repair_gateways {
                 ApplyDecisionKind::Apply
             } else if repair_gateways > 0 {
                 ApplyDecisionKind::Repair
