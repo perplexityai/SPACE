@@ -6339,7 +6339,7 @@ class KindHarness:
 
     def unblock_node_traffic(self, node_name: str, path: str) -> None:
         self._require_isolated_kind("node traffic faults")
-        if path == NODE_TRAFFIC_NODE_CTL_INTERNAL_API:
+        if path in (NODE_TRAFFIC_NODE_CTL_INTERNAL_API, NODE_TRAFFIC_OBJECT_STORE, NODE_TRAFFIC_DELAY_RESTORE):
             # By tag: node-ctl's cgroup or the pods' addresses may have changed.
             for line in self.smoke_traffic_rules(node_name):
                 parts = shlex.split(line)
