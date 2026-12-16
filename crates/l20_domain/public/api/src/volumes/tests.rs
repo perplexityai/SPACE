@@ -85,6 +85,7 @@ fn access_and_failure_reason_follow_the_model() {
     assert_eq!(
         PublicVolumeFailureReason::KNOWN_VALUES,
         [
+            "path_not_empty",
             "device_attach_failed",
             "mount_failed",
             "attach_outcome_unknown"
@@ -126,6 +127,24 @@ fn every_error_row_matches_the_contract() {
             PublicErrorCode::InvalidRequest,
             "Size must be positive.",
             None,
+        ),
+        (
+            VolumeApiError::PathInvalid,
+            PublicErrorCode::InvalidRequest,
+            "Path must be absolute.",
+            Some("volume_path_invalid"),
+        ),
+        (
+            VolumeApiError::PathReserved,
+            PublicErrorCode::InvalidRequest,
+            "Path is protected.",
+            Some("volume_path_reserved"),
+        ),
+        (
+            VolumeApiError::SubpathInvalid,
+            PublicErrorCode::InvalidRequest,
+            "Subpath must be relative, without `..`.",
+            Some("volume_subpath_invalid"),
         ),
         (
             VolumeApiError::PathOverlap,
@@ -206,6 +225,10 @@ fn terminal_errors_name_the_reason_and_the_operation_failed_code() {
     );
     let cases = [
         (
+            VolumeFailureReason::PathNotEmpty,
+            "The target exists and is not an empty directory.",
+        ),
+        (
             VolumeFailureReason::DeviceAttachFailed,
             "Could not connect the volume to the sandbox.",
         ),
@@ -267,6 +290,7 @@ mod wire {
             failure_reason: None,
             created_at: created_at(),
             attachments: Vec::new(),
+            latest_operation_id: None,
         }
     }
 
@@ -294,6 +318,7 @@ mod wire {
                 "failure_reason": null,
                 "created_at": "2026-12-14T20:00:00Z",
                 "attachments": [],
+                "latest_operation_id": null,
             }),
         );
     }
@@ -301,25 +326,40 @@ mod wire {
     #[test]
     fn attaching_volume_lists_its_pending_mount() {
         let mut volume = volume(VolumeState::Attaching);
+        volume.latest_operation_id = Some(operation_id());
         volume.attachments.push(PublicVolumeAttachment {
             sandbox_id: sandbox_id(),
             path: "/data".to_string(),
+            subpath: None,
             access: PublicVolumeAccess::Write,
             operation_id: operation_id(),
         });
-        let json = serde_json::to_value(&volume).expect("serializes");
+        let mut json = serde_json::to_value(&volume).expect("serializes");
         assert_eq!(json["state"], "attaching");
+        assert_eq!(json["latest_operation_id"], format!("op_{OPERATION_UUID}"));
         assert_eq!(
             json["attachments"],
             json!([{
                 "sandbox_id": format!("sbx_{SANDBOX_UUID}"),
                 "path": "/data",
+                "subpath": null,
                 "access": "write",
                 "operation_id": format!("op_{OPERATION_UUID}"),
             }])
         );
         assert_eq!(
-            serde_json::from_value::<PublicVolume>(json).expect("deserializes"),
+            serde_json::from_value::<PublicVolume>(json.clone()).expect("deserializes"),
+            volume
+        );
+        // Whole-volume responses before the new fields are still readable.
+        json.as_object_mut().expect("volume").remove("latest_operation_id");
+        json["attachments"][0]
+            .as_object_mut()
+            .expect("attachment")
+            .remove("subpath");
+        volume.latest_operation_id = None;
+        assert_eq!(
+            serde_json::from_value::<PublicVolume>(json).expect("older response"),
             volume
         );
     }
@@ -360,6 +400,7 @@ mod wire {
             &MountVolumeRequest {
                 volume_id: Some(volume_id()),
                 path: "/data".to_string(),
+                subpath: None,
                 access: PublicVolumeAccess::Write,
             },
             json!({
@@ -372,6 +413,31 @@ mod wire {
             serde_json::from_value(json!({"path": "/data", "access": "write"}))
                 .expect("a missing volume_id is the contract's 422, not a decode error");
         assert_eq!(missing.volume_id, None);
+    }
+
+    #[test]
+    fn sandbox_creation_accepts_the_live_mount_shape_in_an_array() {
+        let mounts = SandboxCreateMounts {
+            mounts: vec![MountVolumeRequest {
+                volume_id: Some(volume_id()),
+                path: "/data".to_string(),
+                subpath: Some("work/cache".to_string()),
+                access: PublicVolumeAccess::Write,
+            }],
+        };
+        assert_wire(
+            &mounts,
+            json!({"mounts": [{
+                "volume_id": format!("vol_{VOLUME_UUID}"),
+                "path": "/data",
+                "subpath": "work/cache",
+                "access": "write",
+            }]}),
+        );
+        assert_eq!(
+            serde_json::from_value::<SandboxCreateMounts>(json!({})).expect("no mounts"),
+            SandboxCreateMounts::default()
+        );
     }
 
     #[test]
@@ -454,6 +520,7 @@ mod in_memory {
         MountVolumeRequest {
             volume_id,
             path: path.to_string(),
+            subpath: None,
             access: PublicVolumeAccess::Write,
         }
     }
@@ -541,6 +608,15 @@ mod in_memory {
         );
         assert_eq!(
             ready(api.mount_volume(
+                TENANT,
+                &key("foreign-sandbox"),
+                other_sandbox,
+                mount(Some(volume.id), "/data")
+            )),
+            Err(VolumeApiError::NotFound)
+        );
+        assert_eq!(
+            ready(api.mount_volume(
                 "tenant_U",
                 &key("m"),
                 other_sandbox,
@@ -615,6 +691,68 @@ mod in_memory {
     }
 
     #[test]
+    fn create_admission_checks_the_whole_list_without_reserving_a_volume() {
+        let (api, sandbox_id, volume) = setup();
+        let mut request = SandboxCreateMounts {
+            mounts: vec![
+                mount(Some(volume.id), "/data"),
+                mount(Some(volume.id), "/cache"),
+            ],
+        };
+        assert_eq!(api.validate_create_mounts(TENANT, &request), Ok(()));
+        assert_eq!(
+            api.validate_create_mounts("tenant_U", &request),
+            Err(VolumeApiError::NotFound)
+        );
+        request.mounts[1].path = "/./data//cache".to_string();
+        assert_eq!(
+            api.validate_create_mounts(TENANT, &request),
+            Err(VolumeApiError::PathOverlap)
+        );
+        assert_eq!(ready(api.get_volume(TENANT, volume.id)), Ok(volume.clone()));
+        request.mounts.truncate(1);
+        ready(api.mount_volume(TENANT, &key("m"), sandbox_id, request.mounts[0].clone()))
+            .expect("not reserved by create admission");
+        assert_eq!(
+            api.validate_create_mounts(TENANT, &request),
+            Err(VolumeApiError::VolumeInUse)
+        );
+    }
+
+    #[test]
+    fn create_and_live_mounts_share_target_and_subpath_validation() {
+        let (api, sandbox_id, volume) = setup();
+        let api = api.with_protected_paths(vec!["/system/agent".to_string()]);
+        let check = |request: MountVolumeRequest, error| {
+            let create = SandboxCreateMounts {
+                mounts: vec![request.clone()],
+            };
+            assert_eq!(api.validate_create_mounts(TENANT, &create), Err(error));
+            assert_eq!(
+                ready(api.mount_volume(TENANT, &key("m"), sandbox_id, request)),
+                Err(error)
+            );
+        };
+        for path in ["relative", "/data/../system", "/bad\0path"] {
+            check(mount(Some(volume.id), path), VolumeApiError::PathInvalid);
+        }
+        for path in ["/", "/system", "/system/agent", "/system/./agent//bin"] {
+            check(mount(Some(volume.id), path), VolumeApiError::PathReserved);
+        }
+        for subpath in ["", "/root", "dir/../other", "../dir", "bad\0path"] {
+            let mut request = mount(Some(volume.id), "/data");
+            request.subpath = Some(subpath.to_string());
+            check(request, VolumeApiError::SubpathInvalid);
+        }
+        let mut request = mount(Some(volume.id), "/system/agents");
+        request.subpath = Some("dir/..name".to_string());
+        ready(api.mount_volume(TENANT, &key("m"), sandbox_id, request))
+            .expect("component boundaries, not string prefixes");
+        let reserved = ready(api.get_volume(TENANT, volume.id)).expect("reserved");
+        assert_eq!(reserved.attachments[0].subpath.as_deref(), Some("dir/..name"));
+    }
+
+    #[test]
     fn a_mount_reserves_the_volume_and_starts_an_attach_operation() {
         let (api, sandbox_id, volume) = setup();
         let accepted = ready(api.mount_volume(
@@ -628,11 +766,13 @@ mod in_memory {
 
         let reserved = ready(api.get_volume(TENANT, volume.id)).expect("still visible");
         assert_eq!(reserved.state, VolumeState::Attaching);
+        assert_eq!(reserved.latest_operation_id, Some(accepted.operation_id));
         assert_eq!(
             reserved.attachments,
             [PublicVolumeAttachment {
                 sandbox_id,
                 path: "/data".to_string(),
+                subpath: None,
                 access: PublicVolumeAccess::Write,
                 operation_id: accepted.operation_id,
             }]
@@ -680,27 +820,66 @@ mod in_memory {
             Err(VolumeApiError::IdempotencyConflict)
         );
         assert_eq!(
+            ready(api.mount_volume(
+                TENANT,
+                &key("m"),
+                sandbox_id,
+                MountVolumeRequest {
+                    subpath: Some("other".to_string()),
+                    ..request.clone()
+                },
+            )),
+            Err(VolumeApiError::IdempotencyConflict)
+        );
+        assert_eq!(
             ready(api.mount_volume(TENANT, &key("m"), PublicSandboxId::new(), request)),
             Err(VolumeApiError::IdempotencyConflict)
         );
     }
 
     #[test]
-    fn a_second_attachment_is_refused() {
+    fn a_pending_mount_blocks_another_and_success_binds_to_one_sandbox() {
         let (api, sandbox_id, volume) = setup();
-        ready(api.mount_volume(
+        let first = ready(api.mount_volume(
             TENANT,
             &key("m"),
             sandbox_id,
             mount(Some(volume.id), "/data"),
         ))
         .expect("first mount");
+        let next = mount(Some(volume.id), "/cache");
+        assert_eq!(
+            ready(api.mount_volume(TENANT, &key("m2"), sandbox_id, next.clone())),
+            Err(VolumeApiError::VolumeInUse)
+        );
         let other = PublicSandboxId::new();
         api.put_sandbox(other, sandbox(SandboxLifecycleState::Running, true));
         assert_eq!(
             ready(api.mount_volume(TENANT, &key("m2"), other, mount(Some(volume.id), "/data"))),
             Err(VolumeApiError::VolumeInUse)
         );
+        assert!(api.finish_mount(first.operation_id, Ok(())));
+        assert_eq!(
+            ready(api.mount_volume(TENANT, &key("m2"), other, next.clone())),
+            Err(VolumeApiError::VolumeInUse)
+        );
+        assert_eq!(
+            ready(api.mount_volume(
+                TENANT,
+                &key("m2"),
+                sandbox_id,
+                mount(Some(volume.id), "/data/cache"),
+            )),
+            Err(VolumeApiError::PathOverlap)
+        );
+        let second = ready(api.mount_volume(TENANT, &key("m2"), sandbox_id, next))
+            .expect("same sandbox, disjoint path");
+        assert!(api.finish_mount(second.operation_id, Ok(())));
+        let attached = ready(api.get_volume(TENANT, volume.id)).expect("still attached");
+        assert_eq!(attached.state, VolumeState::Attached);
+        assert_eq!(attached.attachments.len(), 2);
+        assert_eq!(attached.attachments[0].operation_id, first.operation_id);
+        assert_eq!(attached.attachments[1].operation_id, second.operation_id);
     }
 
     #[test]
@@ -849,6 +1028,59 @@ mod in_memory {
             "a finished mount stays finished"
         );
         assert!(!api.finish_mount(OperationId::new(), Ok(())));
+    }
+
+    #[test]
+    fn nonempty_target_releases_the_first_reservation_but_keeps_the_operation() {
+        let (api, sandbox_id, mut volume) = setup();
+        let request = mount(Some(volume.id), "/data");
+        let accepted =
+            ready(api.mount_volume(TENANT, &key("m"), sandbox_id, request.clone())).expect("ok");
+        let id = accepted.operation_id;
+        assert!(api.finish_mount(id, Err(VolumeFailureReason::PathNotEmpty)));
+        volume.latest_operation_id = Some(id);
+        assert_eq!(ready(api.get_volume(TENANT, volume.id)), Ok(volume.clone()));
+        let record = api.operation(TENANT, id).expect("pollable").record_json();
+        assert_eq!(record["state"], "failed");
+        assert_eq!(record["terminal_error"]["failure_reason"], "path_not_empty");
+        assert_eq!(
+            ready(api.mount_volume(TENANT, &key("m"), sandbox_id, request.clone())),
+            Ok(accepted)
+        );
+        ready(api.mount_volume(TENANT, &key("retry"), sandbox_id, request))
+            .expect("the target and volume are both reusable");
+    }
+
+    #[test]
+    fn failing_a_later_mount_restores_the_existing_attachments() {
+        let (api, sandbox_id, volume) = setup();
+        let first = ready(api.mount_volume(
+            TENANT,
+            &key("first"),
+            sandbox_id,
+            mount(Some(volume.id), "/data"),
+        ))
+        .expect("accepted");
+        assert!(api.finish_mount(first.operation_id, Ok(())));
+        let mut attached = ready(api.get_volume(TENANT, volume.id)).expect("attached");
+        for reason in VolumeFailureReason::ALL {
+            let next = ready(api.mount_volume(
+                TENANT,
+                &key(reason.as_str()),
+                sandbox_id,
+                mount(Some(volume.id), "/other"),
+            ))
+            .expect("a different target");
+            assert!(api.finish_mount(next.operation_id, Err(*reason)));
+            attached.latest_operation_id = Some(next.operation_id);
+            assert_eq!(ready(api.get_volume(TENANT, volume.id)), Ok(attached.clone()));
+            let record = api.operation(TENANT, next.operation_id).expect("pollable");
+            assert_eq!(record.state, OperationState::Failed);
+            assert_eq!(
+                record.terminal_error.expect("reason").failure_reason,
+                (*reason).into()
+            );
+        }
     }
 
     #[test]

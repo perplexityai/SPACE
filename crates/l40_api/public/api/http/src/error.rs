@@ -334,6 +334,9 @@ impl PublicApiError {
         let message = error.to_string();
         let mut rejected = match error {
             VolumeApiError::InvalidSize
+            | VolumeApiError::PathInvalid
+            | VolumeApiError::PathReserved
+            | VolumeApiError::SubpathInvalid
             | VolumeApiError::PathOverlap
             | VolumeApiError::MissingVolumeId => Self::bad_request(message),
             VolumeApiError::NotFound => Self::not_found(message),

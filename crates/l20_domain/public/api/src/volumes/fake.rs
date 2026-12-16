@@ -1,6 +1,6 @@
 //! In-memory [`VolumeApi`] for building the volume routes and their clients
-//! before the real store exists. Keeps the contract's rules (states, the one
-//! attachment, path overlap, expiry, idempotency and the refusal for each
+//! before the real store exists. Keeps the contract's rules (states, one
+//! sandbox, path overlap, expiry, idempotency and the refusal for each
 //! error row) and nothing else: no persistence, no node, no disk.
 //!
 //! A test drives what the real system would decide on its own: which
@@ -16,9 +16,8 @@ use pplx_space_volume_model::VolumeFailureReason;
 
 use super::{
     ATTACH_VOLUME_OPERATION_KIND, CreateVolumeRequest, MountVolumeRequest, PublicVolume,
-    PublicVolumeAttachment, PublicVolumeFailureReason, PublicVolumeId, UNUSED_VOLUME_EXPIRY,
-    VolumeApi, VolumeApiError, VolumeAttachTerminalError, VolumeLifetime, VolumeState,
-    mount_paths_overlap,
+    PublicVolumeAttachment, PublicVolumeId, SandboxCreateMounts, UNUSED_VOLUME_EXPIRY, VolumeApi,
+    VolumeApiError, VolumeAttachTerminalError, VolumeLifetime, VolumeState, mount_paths_overlap,
 };
 use crate::{
     IdempotencyKey, OperationId, OperationState, OperationTargetType, PublicSandboxId,
@@ -102,6 +101,7 @@ struct State {
 /// See the [module documentation](self).
 #[derive(Debug)]
 pub struct InMemoryVolumeApi {
+    protected_paths: Vec<String>,
     state: Mutex<State>,
 }
 
@@ -109,6 +109,7 @@ impl InMemoryVolumeApi {
     /// An empty fake whose clock reads `now`.
     pub fn new(now: time::OffsetDateTime) -> Self {
         Self {
+            protected_paths: Vec::new(),
             state: Mutex::new(State {
                 now,
                 storage_unavailable: false,
@@ -119,6 +120,30 @@ impl InMemoryVolumeApi {
                 mounts: BTreeMap::new(),
             }),
         }
+    }
+
+    pub fn with_protected_paths(mut self, paths: Vec<String>) -> Self {
+        self.protected_paths = paths;
+        self
+    }
+
+    /// Read-only admission for a new sandbox, not a live attach. No
+    /// reservation or operation is created by checking a list.
+    pub fn validate_create_mounts(
+        &self,
+        tenant_id: &str,
+        request: &SandboxCreateMounts,
+    ) -> Result<(), VolumeApiError> {
+        request.validate(&self.protected_paths)?;
+        let state = self.lock();
+        state.available()?;
+        for mount in &request.mounts {
+            let id = mount.volume_id.ok_or(VolumeApiError::MissingVolumeId)?;
+            if !matches!(state.volume(tenant_id, id)?.state, VolumeState::Available) {
+                return Err(VolumeApiError::VolumeInUse);
+            }
+        }
+        Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -154,10 +179,9 @@ impl InMemoryVolumeApi {
             .cloned()
     }
 
-    /// Ends a running mount as the node reported it: `Ok` attaches the
-    /// volume; `Err` fails the operation with that reason and leaves the
-    /// volume `failed_bound`, still reserved for the sandbox. Returns false,
-    /// changing nothing, for an unknown or already finished operation.
+    /// Completes a mount from the node's report. A nonempty target is
+    /// detected before connection. Only a first mount that may have exposed
+    /// the disk can leave the volume failed bound.
     pub fn finish_mount(
         &self,
         operation_id: OperationId,
@@ -174,27 +198,34 @@ impl InMemoryVolumeApi {
         };
         operation.completed_at = Some(now);
         let volume_id = operation.volume_id;
-        let (volume_state, failure_reason) = match outcome {
-            Ok(()) => {
-                operation.state = OperationState::Succeeded;
-                (VolumeState::Attached, None)
-            }
+        match outcome {
+            Ok(()) => operation.state = OperationState::Succeeded,
             Err(reason) => {
                 operation.state = OperationState::Failed;
                 operation.terminal_error =
                     Some(VolumeAttachTerminalError::new(reason, &operation.path));
-                (
-                    VolumeState::FailedBound,
-                    Some(PublicVolumeFailureReason::from(reason)),
-                )
             }
-        };
+        }
         let volume = state
             .volumes
             .get_mut(&volume_id)
             .expect("a running mount's volume cannot be deleted");
-        volume.state = volume_state;
-        volume.failure_reason = failure_reason;
+        volume.state = match outcome {
+            Ok(()) => VolumeState::Attached,
+            Err(_) if volume.attachments.len() > 1 => {
+                // Only the pending target is lost; earlier mounts still work.
+                volume.attachments.retain(|a| a.operation_id != operation_id);
+                VolumeState::Attached
+            }
+            Err(VolumeFailureReason::PathNotEmpty) => {
+                volume.attachments.clear();
+                VolumeState::Available
+            }
+            Err(reason) => {
+                volume.failure_reason = Some(reason.into());
+                VolumeState::FailedBound
+            }
+        };
         true
     }
 }
@@ -255,6 +286,7 @@ impl VolumeApi for InMemoryVolumeApi {
             failure_reason: None,
             created_at: state.now,
             attachments: Vec::new(),
+            latest_operation_id: None,
         };
         state.volumes.insert(volume.id, volume.clone());
         state.creates.insert(scope, (request, volume.clone()));
@@ -295,7 +327,6 @@ impl VolumeApi for InMemoryVolumeApi {
         sandbox_id: PublicSandboxId,
         request: MountVolumeRequest,
     ) -> Result<SandboxOperationResponse, VolumeApiError> {
-        let volume_id = request.volume_id.ok_or(VolumeApiError::MissingVolumeId)?;
         let mut state = self.lock();
         state.available()?;
         let scope = (tenant_id.to_string(), idempotency_key.clone());
@@ -306,6 +337,7 @@ impl VolumeApi for InMemoryVolumeApi {
                 Err(VolumeApiError::IdempotencyConflict)
             };
         }
+        let volume_id = request.validate(&self.protected_paths)?;
         let sandbox = state
             .sandboxes
             .get(&sandbox_id)
@@ -318,7 +350,12 @@ impl VolumeApi for InMemoryVolumeApi {
         if !sandbox.live_attach {
             return Err(VolumeApiError::LiveAttachUnsupported);
         }
-        if !matches!(volume.state, VolumeState::Available) {
+        let same_sandbox = matches!(volume.state, VolumeState::Attached)
+            && volume
+                .attachments
+                .first()
+                .is_some_and(|attachment| attachment.sandbox_id == sandbox_id);
+        if !matches!(volume.state, VolumeState::Available) && !same_sandbox {
             return Err(VolumeApiError::VolumeInUse);
         }
         let overlaps = state
@@ -340,9 +377,11 @@ impl VolumeApi for InMemoryVolumeApi {
             .get_mut(&volume_id)
             .expect("looked up above under the same lock");
         volume.state = VolumeState::Attaching;
+        volume.latest_operation_id = Some(operation_id);
         volume.attachments.push(PublicVolumeAttachment {
             sandbox_id,
             path: request.path.clone(),
+            subpath: request.subpath.clone(),
             access: request.access,
             operation_id,
         });

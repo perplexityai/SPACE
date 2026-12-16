@@ -1,11 +1,13 @@
-//! Public contract for volumes: block devices a tenant creates and then
-//! mounts at a path in one running sandbox.
+//! Public contract for volumes: block devices a tenant mounts at one or
+//! more disjoint paths in one sandbox.
 //!
 //! Interfaces only. No route serves these types yet: the paths below are not
 //! in [`crate::routes::NATIVE_V1_OPERATIONS`], so neither OpenAPI document
 //! names them. The routes that will serve them ship `incubating-hidden`
 //! ([`crate::routes::NativeOperationStatus::IncubatingHidden`]).
 //!
+//! - Sandbox creation takes a [`SandboxCreateMounts`] fragment. It is not
+//!   part of the published [`crate::CreateSandboxRequest`] yet.
 //! - `POST /v1/volumes` takes a [`CreateVolumeRequest`] and answers 201 with a
 //!   [`PublicVolume`].
 //! - `GET /v1/volumes/{volume_id}` answers 200 with a [`PublicVolume`].
@@ -15,12 +17,13 @@
 //!   operation, of kind [`ATTACH_VOLUME_OPERATION_KIND`] on target type
 //!   [`crate::OperationTargetType::Volume`], on `GET /v1/operations/{id}`.
 //!
-//! Both POSTs require an `Idempotency-Key`. A refusal before any operation
+//! The POSTs require an `Idempotency-Key`. A refusal before any operation
 //! starts is a [`VolumeApiError`], which uses the existing public error codes
 //! and names its case in a `reason` detail where the code alone is ambiguous.
 
 use std::fmt;
 
+use pplx_space_guest_process::{RelativeGuestPath, validate_guest_path_input};
 use pplx_space_volume_model::{VolumeAccess, VolumeFailureReason, VolumeId};
 
 #[cfg(feature = "serde")]
@@ -56,12 +59,16 @@ pub const ATTACH_VOLUME_OPERATION_KIND: &str = "attach_volume";
 /// lives as long as its sandbox.
 pub const UNUSED_VOLUME_EXPIRY: time::Duration = time::Duration::days(30);
 
+pub const INVALID_REQUEST_REASON_VOLUME_PATH_INVALID: &str = "volume_path_invalid";
+pub const INVALID_REQUEST_REASON_VOLUME_PATH_RESERVED: &str = "volume_path_reserved";
+pub const INVALID_REQUEST_REASON_VOLUME_SUBPATH_INVALID: &str = "volume_subpath_invalid";
+
 /// [`CONFLICT_REASON_DETAIL_KEY`] value of an `invalid_request` for a mount
 /// path that is, contains, or is inside another mount's path in the sandbox.
 pub const INVALID_REQUEST_REASON_VOLUME_PATH_OVERLAP: &str = "volume_path_overlap";
 
 /// [`CONFLICT_REASON_DETAIL_KEY`] value of a `conflict` for a volume that is
-/// not `available`: reserved by a pending mount, attached, or failed bound.
+/// busy, bound to another sandbox, or not available for deletion.
 pub const CONFLICT_REASON_VOLUME_IN_USE: &str = "volume_in_use";
 
 /// [`CONFLICT_REASON_DETAIL_KEY`] value of a `failed_precondition` for a
@@ -115,6 +122,7 @@ open_wire_enum!(VolumeState, "volume state", {
 });
 
 open_wire_enum!(PublicVolumeFailureReason, "volume failure reason", {
+    PathNotEmpty => "path_not_empty",
     DeviceAttachFailed => "device_attach_failed",
     MountFailed => "mount_failed",
     AttachOutcomeUnknown => "attach_outcome_unknown",
@@ -123,6 +131,7 @@ open_wire_enum!(PublicVolumeFailureReason, "volume failure reason", {
 impl From<VolumeFailureReason> for PublicVolumeFailureReason {
     fn from(value: VolumeFailureReason) -> Self {
         match value {
+            VolumeFailureReason::PathNotEmpty => Self::PathNotEmpty,
             VolumeFailureReason::DeviceAttachFailed => Self::DeviceAttachFailed,
             VolumeFailureReason::MountFailed => Self::MountFailed,
             VolumeFailureReason::AttachOutcomeUnknown => Self::AttachOutcomeUnknown,
@@ -140,6 +149,34 @@ pub struct CreateVolumeRequest {
     pub limit_mib: u64,
 }
 
+/// The mount list for sandbox creation. Keep it separate from the published
+/// request until create failure semantics and operation IDs are settled.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SandboxCreateMounts {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mounts: Vec<MountVolumeRequest>,
+}
+
+impl SandboxCreateMounts {
+    /// Check the entire list before reserving any volume. Reusing a volume
+    /// is allowed; reusing or nesting a target path is not.
+    pub fn validate(&self, protected_paths: &[String]) -> Result<(), VolumeApiError> {
+        for (index, mount) in self.mounts.iter().enumerate() {
+            mount.validate(protected_paths)?;
+            if self.mounts[..index]
+                .iter()
+                .any(|other| mount_paths_overlap(&mount.path, &other.path))
+            {
+                return Err(VolumeApiError::PathOverlap);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One entry in [`SandboxCreateMounts`], also the body of a live mount at
 /// `POST /v1/sandboxes/{sandbox_id}/mounts`.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -155,10 +192,41 @@ pub struct MountVolumeRequest {
     pub volume_id: Option<PublicVolumeId>,
     /// Absolute path inside the sandbox.
     pub path: String,
+    /// Relative directory inside the volume. Omit to mount the whole volume.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub subpath: Option<String>,
     pub access: PublicVolumeAccess,
 }
 
-/// One sandbox a volume is attached to, or reserved by a pending mount for.
+impl MountVolumeRequest {
+    /// The caller supplies the sandbox's protected paths. Checking actual
+    /// directory contents requires a separate preflight inside the guest.
+    pub fn validate(&self, protected_paths: &[String]) -> Result<PublicVolumeId, VolumeApiError> {
+        let volume_id = self.volume_id.ok_or(VolumeApiError::MissingVolumeId)?;
+        if !self.path.starts_with('/')
+            || self.path.split('/').any(|part| part == "..")
+            || validate_guest_path_input(&self.path).is_err()
+        {
+            return Err(VolumeApiError::PathInvalid);
+        }
+        if protected_paths
+            .iter()
+            .any(|protected| mount_paths_overlap(&self.path, protected))
+        {
+            return Err(VolumeApiError::PathReserved);
+        }
+        if let Some(subpath) = &self.subpath {
+            RelativeGuestPath::parse(subpath.as_str())
+                .map_err(|_| VolumeApiError::SubpathInvalid)?;
+        }
+        Ok(volume_id)
+    }
+}
+
+/// One mounted or reserved target in the volume's sandbox.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -169,6 +237,8 @@ pub struct PublicVolumeAttachment {
     )]
     pub sandbox_id: PublicSandboxId,
     pub path: String,
+    /// Null when the whole volume is mounted.
+    pub subpath: Option<String>,
     pub access: PublicVolumeAccess,
     /// The mount's operation; poll it while the volume is `attaching`.
     #[cfg_attr(
@@ -197,8 +267,18 @@ pub struct PublicVolume {
     #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339"))]
     #[cfg_attr(feature = "schema", schemars(schema_with = "crate::schema::date_time"))]
     pub created_at: time::OffsetDateTime,
-    /// At most one entry in v1; a pending mount counts.
+    /// Includes the pending target, if any. All targets share one sandbox.
     pub attachments: Vec<PublicVolumeAttachment>,
+    /// The last accepted mount, even if it failed and released its target.
+    #[cfg_attr(feature = "schema", schemars(schema_with = "optional_operation_id"))]
+    pub latest_operation_id: Option<OperationId>,
+}
+
+#[cfg(feature = "schema")]
+fn optional_operation_id(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "anyOf": [crate::schema::operation_id(generator), { "type": "null" }]
+    })
 }
 
 /// The `terminal_error` of a failed [`ATTACH_VOLUME_OPERATION_KIND`]
@@ -215,6 +295,9 @@ impl VolumeAttachTerminalError {
     /// The terminal error for a mount at `path` that failed for `reason`.
     pub fn new(reason: VolumeFailureReason, path: &str) -> Self {
         let message = match reason {
+            VolumeFailureReason::PathNotEmpty => {
+                "The target exists and is not an empty directory.".to_string()
+            }
             VolumeFailureReason::DeviceAttachFailed => {
                 "Could not connect the volume to the sandbox.".to_string()
             }
@@ -245,6 +328,12 @@ impl VolumeAttachTerminalError {
 pub enum VolumeApiError {
     #[error("Size must be positive.")]
     InvalidSize,
+    #[error("Path must be absolute.")]
+    PathInvalid,
+    #[error("Path is protected.")]
+    PathReserved,
+    #[error("Subpath must be relative, without `..`.")]
+    SubpathInvalid,
     #[error("Path overlaps another mount.")]
     PathOverlap,
     #[error("Missing volume_id.")]
@@ -268,6 +357,9 @@ pub enum VolumeApiError {
 impl VolumeApiError {
     pub const ALL: &'static [Self] = &[
         Self::InvalidSize,
+        Self::PathInvalid,
+        Self::PathReserved,
+        Self::SubpathInvalid,
         Self::PathOverlap,
         Self::MissingVolumeId,
         Self::NotFound,
@@ -280,9 +372,12 @@ impl VolumeApiError {
 
     pub const fn code(self) -> PublicErrorCode {
         match self {
-            Self::InvalidSize | Self::PathOverlap | Self::MissingVolumeId => {
-                PublicErrorCode::InvalidRequest
-            }
+            Self::InvalidSize
+            | Self::PathInvalid
+            | Self::PathReserved
+            | Self::SubpathInvalid
+            | Self::PathOverlap
+            | Self::MissingVolumeId => PublicErrorCode::InvalidRequest,
             Self::NotFound => PublicErrorCode::NotFound,
             Self::VolumeInUse | Self::SandboxNotRunning => PublicErrorCode::Conflict,
             Self::IdempotencyConflict => PublicErrorCode::IdempotencyConflict,
@@ -294,6 +389,9 @@ impl VolumeApiError {
     /// The value of the `reason` detail, when the case carries one.
     pub const fn reason(self) -> Option<&'static str> {
         match self {
+            Self::PathInvalid => Some(INVALID_REQUEST_REASON_VOLUME_PATH_INVALID),
+            Self::PathReserved => Some(INVALID_REQUEST_REASON_VOLUME_PATH_RESERVED),
+            Self::SubpathInvalid => Some(INVALID_REQUEST_REASON_VOLUME_SUBPATH_INVALID),
             Self::PathOverlap => Some(INVALID_REQUEST_REASON_VOLUME_PATH_OVERLAP),
             Self::VolumeInUse => Some(CONFLICT_REASON_VOLUME_IN_USE),
             Self::SandboxNotRunning => Some(CONFLICT_REASON_SANDBOX_NOT_RUNNING),

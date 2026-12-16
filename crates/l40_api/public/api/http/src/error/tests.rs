@@ -297,6 +297,9 @@ async fn volume_errors_answer_their_contract_rows() {
 
     let rows = [
         (VolumeApiError::InvalidSize, 400, "invalid_request", false),
+        (VolumeApiError::PathInvalid, 400, "invalid_request", false),
+        (VolumeApiError::PathReserved, 400, "invalid_request", false),
+        (VolumeApiError::SubpathInvalid, 400, "invalid_request", false),
         (VolumeApiError::PathOverlap, 400, "invalid_request", false),
         (
             VolumeApiError::MissingVolumeId,
