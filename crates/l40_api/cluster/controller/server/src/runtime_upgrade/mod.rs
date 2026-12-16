@@ -735,12 +735,6 @@ impl Reconciler {
         if self.pause_if_over_budget(campaign, report).await {
             return;
         }
-        if campaign.phase == CampaignPhase::Canary
-            && campaign.kind.paces_per_node()
-            && self.pause_if_canary_blocked(campaign, report).await
-        {
-            return;
-        }
         let plan = match driver.plan(campaign).await {
             Ok(Plan::Scan(plan)) => plan,
             Ok(Plan::Hold(reason)) => {
@@ -762,6 +756,12 @@ impl Reconciler {
                 return;
             }
         };
+        if campaign.phase == CampaignPhase::Canary
+            && campaign.kind.paces_per_node()
+            && self.pause_if_canary_blocked(campaign, report).await
+        {
+            return;
+        }
         let progress = self.find_subjects(driver, campaign, plan, report).await;
         if progress == PassProgress::PlanChanged {
             return;

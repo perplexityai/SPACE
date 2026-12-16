@@ -89,7 +89,7 @@ pub(crate) static NODE_BOUND_ROLLING_FIRST: LazyLock<String> = LazyLock::new(|| 
     let det_if = detached_receipt(6, "i.last_error", "i.subject_id", "o_row");
     let det_w = detached_receipt(6, "w.last_error", "w.subject_id", "o");
     sql!(format!(
-        "WITH RECURSIVE in_flight AS (
+        "WITH in_flight AS (
              SELECT o.node_id, count(*) AS items FROM runtime_upgrade_items i
              LEFT JOIN LATERAL (
                  SELECT o_row.node_id FROM sandbox_observed_states o_row
@@ -97,41 +97,16 @@ pub(crate) static NODE_BOUND_ROLLING_FIRST: LazyLock<String> = LazyLock::new(|| 
              ) o ON TRUE
              WHERE i.campaign_id = $1 AND i.phase = $4 GROUP BY o.node_id),
          in_flight_cluster AS (SELECT COALESCE(sum(items), 0)::bigint AS total FROM in_flight),
-         first_window AS MATERIALIZED (
-             SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i
-             WHERE (SELECT total FROM in_flight_cluster) < $5 AND i.campaign_id = $1 AND i.phase = $2 ORDER BY i.subject_id LIMIT $3),
-         pages AS (
-             SELECT 1 AS page_no, step.ready_ids, step.ready_nodes, cardinality(step.ready_ids)::bigint AS total_ready, step.scanned, step.max_id
-             FROM LATERAL (
-                 SELECT COALESCE(array_agg(w.subject_id ORDER BY w.subject_id) FILTER (WHERE obs.node_id IS NULL OR obs.node_ready), ARRAY[]::uuid[]) AS ready_ids,
-                        COALESCE(array_agg(obs.node_id ORDER BY w.subject_id) FILTER (WHERE obs.node_id IS NULL OR obs.node_ready), ARRAY[]::uuid[]) AS ready_nodes,
-                        count(*)::bigint AS scanned, (array_agg(w.subject_id ORDER BY w.subject_id DESC))[1] AS max_id
-                 FROM first_window w
-                 LEFT JOIN LATERAL (
-                     SELECT o.node_id, (nss.reachable IS TRUE AND {evidence}) AS node_ready
-                     FROM sandbox_observed_states o LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
-                     WHERE NOT {det_w} AND o.sandbox_id = w.subject_id LIMIT 1
-                 ) obs ON TRUE
-             ) step
-             UNION ALL
-             SELECT prev.page_no + 1, step.ready_ids, step.ready_nodes, prev.total_ready + cardinality(step.ready_ids)::bigint, step.scanned, step.max_id
-             FROM pages prev
-             CROSS JOIN LATERAL (
-                 SELECT COALESCE(array_agg(w.subject_id ORDER BY w.subject_id) FILTER (WHERE obs.node_id IS NULL OR obs.node_ready), ARRAY[]::uuid[]) AS ready_ids,
-                        COALESCE(array_agg(obs.node_id ORDER BY w.subject_id) FILTER (WHERE obs.node_id IS NULL OR obs.node_ready), ARRAY[]::uuid[]) AS ready_nodes,
-                        count(*)::bigint AS scanned, (array_agg(w.subject_id ORDER BY w.subject_id DESC))[1] AS max_id
-                 FROM (SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i WHERE i.campaign_id = $1 AND i.phase = $2 AND i.subject_id > prev.max_id ORDER BY i.subject_id LIMIT $3 OFFSET 0) w
-                 LEFT JOIN LATERAL (
-                     SELECT o.node_id, (nss.reachable IS TRUE AND {evidence}) AS node_ready
-                     FROM sandbox_observed_states o LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
-                     WHERE NOT {det_w} AND o.sandbox_id = w.subject_id LIMIT 1
-                 ) obs ON TRUE
-             ) step
-             WHERE prev.total_ready < $3 AND prev.scanned = $3 AND prev.max_id IS NOT NULL),
          pending AS (
-             SELECT u.subject_id, u.node_id FROM pages p
-             CROSS JOIN LATERAL unnest(p.ready_ids, p.ready_nodes) WITH ORDINALITY AS u(subject_id, node_id, ord)
-             ORDER BY p.page_no, u.ord LIMIT $3)
+             SELECT w.subject_id, obs.node_id FROM runtime_upgrade_items w
+             LEFT JOIN LATERAL (
+                 SELECT o.node_id, (nss.reachable IS TRUE AND {evidence}) AS node_ready
+                 FROM sandbox_observed_states o LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
+                 WHERE NOT {det_w} AND o.sandbox_id = w.subject_id LIMIT 1
+             ) obs ON TRUE
+             WHERE (SELECT total FROM in_flight_cluster) < $5 AND w.campaign_id = $1 AND w.phase = $2
+               AND (obs.node_id IS NULL OR obs.node_ready)
+             ORDER BY w.subject_id LIMIT $3)
          SELECT node_id, items, NULL::uuid AS subject_id FROM in_flight
          UNION ALL SELECT node_id, NULL::bigint, subject_id FROM pending",
     ))
@@ -222,7 +197,7 @@ pub(crate) static NODE_BOUND_CANARY_FIRST: LazyLock<String> = LazyLock::new(|| {
     let vs_i = valid_started(6, "i");
     let vs_sp = valid_started(6, "sp");
     sql!(format!(
-        "WITH RECURSIVE in_flight AS (
+        "WITH in_flight AS (
              SELECT o.node_id, count(*) AS items FROM runtime_upgrade_items i
              LEFT JOIN LATERAL (
                  SELECT o_row.node_id FROM sandbox_observed_states o_row
@@ -247,42 +222,17 @@ pub(crate) static NODE_BOUND_CANARY_FIRST: LazyLock<String> = LazyLock::new(|| {
                AND sp.campaign_id = $1 AND sp.phase = $2 AND {vs_sp}
                AND (obs.node_id IS NULL OR obs.node_ready)
              ORDER BY sp.subject_id LIMIT $3),
-         first_untouched AS MATERIALIZED (
-             SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i
-             WHERE NOT (SELECT yes FROM has_started) AND (SELECT total FROM in_flight_cluster) < $5
-               AND i.campaign_id = $1 AND i.phase = $2 ORDER BY i.subject_id LIMIT $3),
-         untouched_pages AS (
-             SELECT 1 AS page_no, step.ready_ids, step.ready_nodes, cardinality(step.ready_ids)::bigint AS total_ready, step.scanned, step.max_id
-             FROM LATERAL (
-                 SELECT COALESCE(array_agg(w.subject_id ORDER BY w.subject_id) FILTER (WHERE obs.node_id IS NULL OR obs.node_ready), ARRAY[]::uuid[]) AS ready_ids,
-                        COALESCE(array_agg(obs.node_id ORDER BY w.subject_id) FILTER (WHERE obs.node_id IS NULL OR obs.node_ready), ARRAY[]::uuid[]) AS ready_nodes,
-                        count(*)::bigint AS scanned, (array_agg(w.subject_id ORDER BY w.subject_id DESC))[1] AS max_id
-                 FROM first_untouched w
-                 LEFT JOIN LATERAL (
-                     SELECT o.node_id, (nss.reachable IS TRUE AND {evidence}) AS node_ready
-                     FROM sandbox_observed_states o LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
-                     WHERE NOT {det_w} AND o.sandbox_id = w.subject_id LIMIT 1
-                 ) obs ON TRUE
-             ) step
-             UNION ALL
-             SELECT prev.page_no + 1, step.ready_ids, step.ready_nodes, prev.total_ready + cardinality(step.ready_ids)::bigint, step.scanned, step.max_id
-             FROM untouched_pages prev
-             CROSS JOIN LATERAL (
-                 SELECT COALESCE(array_agg(w.subject_id ORDER BY w.subject_id) FILTER (WHERE obs.node_id IS NULL OR obs.node_ready), ARRAY[]::uuid[]) AS ready_ids,
-                        COALESCE(array_agg(obs.node_id ORDER BY w.subject_id) FILTER (WHERE obs.node_id IS NULL OR obs.node_ready), ARRAY[]::uuid[]) AS ready_nodes,
-                        count(*)::bigint AS scanned, (array_agg(w.subject_id ORDER BY w.subject_id DESC))[1] AS max_id
-                 FROM (SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i WHERE i.campaign_id = $1 AND i.phase = $2 AND i.subject_id > prev.max_id ORDER BY i.subject_id LIMIT $3 OFFSET 0) w
-                 LEFT JOIN LATERAL (
-                     SELECT o.node_id, (nss.reachable IS TRUE AND {evidence}) AS node_ready
-                     FROM sandbox_observed_states o LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
-                     WHERE NOT {det_w} AND o.sandbox_id = w.subject_id LIMIT 1
-                 ) obs ON TRUE
-             ) step
-             WHERE prev.total_ready < $3 AND prev.scanned = $3 AND prev.max_id IS NOT NULL),
          ready_untouched AS (
-             SELECT u.subject_id, u.node_id, 1::int4 AS priority FROM untouched_pages p
-             CROSS JOIN LATERAL unnest(p.ready_ids, p.ready_nodes) WITH ORDINALITY AS u(subject_id, node_id, ord)
-             ORDER BY p.page_no, u.ord LIMIT $3)
+             SELECT w.subject_id, obs.node_id, 1::int4 AS priority FROM runtime_upgrade_items w
+             LEFT JOIN LATERAL (
+                 SELECT o.node_id, (nss.reachable IS TRUE AND {evidence}) AS node_ready
+                 FROM sandbox_observed_states o LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
+                 WHERE NOT {det_w} AND o.sandbox_id = w.subject_id LIMIT 1
+             ) obs ON TRUE
+             WHERE NOT (SELECT yes FROM has_started) AND (SELECT total FROM in_flight_cluster) < $5
+               AND w.campaign_id = $1 AND w.phase = $2
+               AND (obs.node_id IS NULL OR obs.node_ready)
+             ORDER BY w.subject_id LIMIT $3)
          SELECT 0::int2 AS row_kind, node_id, items, NULL::uuid AS subject_id, NULL::int4 AS priority FROM in_flight
          UNION ALL SELECT 1::int2 AS row_kind, node_id, NULL::bigint, subject_id, priority FROM ready_started
          UNION ALL SELECT 1::int2 AS row_kind, node_id, NULL::bigint, subject_id, priority FROM ready_untouched",
