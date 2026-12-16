@@ -209,6 +209,11 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
             get(runtime_environments::list_runtime_environment_nodes),
         )
         .route(
+            "/runtime-environments/restore-upgrade",
+            get(runtime_environments::get_restore_upgrade)
+                .put(runtime_environments::set_restore_upgrade),
+        )
+        .route(
             "/runtime-environments/population",
             get(runtime_environments::get_runtime_environment_population),
         )

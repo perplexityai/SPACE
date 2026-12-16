@@ -388,3 +388,35 @@ async fn a_failed_enqueue_rolls_the_write_back() -> TestResult {
     assert_each_target_queued(&h.db.pool, &targets).await?;
     Ok(())
 }
+
+/// Nodes don't read the restore-upgrade flag, but they report the policy
+/// generation they applied, which its writes bump too.
+#[tokio::test(flavor = "current_thread")]
+async fn a_restore_upgrade_write_reconciles_and_a_refused_one_queues_nothing() -> TestResult {
+    let Some(h) = harness().await? else {
+        return Ok(());
+    };
+    let targets = seed_nodes(&h.db.pool).await?;
+    let path = "/admin/api/v1/runtime-environments/restore-upgrade";
+    let enable = json!({"action": "enable", "reason": "canary"});
+
+    // Refused: no If-Match, then a stale one.
+    let (status, body) = h.put(path, enable.clone()).await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{body}");
+    assert_nothing_queued(&h.db.pool).await?;
+    let (status, body) = h.put_if_match(path, enable.clone(), "5").await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+    assert_nothing_queued(&h.db.pool).await?;
+
+    let (status, body) = h.put_if_match(path, enable, "0").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_each_target_queued(&h.db.pool, &targets).await?;
+
+    drain_queues(&h.db.pool).await?;
+    let (status, body) = h
+        .put(path, json!({"action": "pause", "reason": "rollback"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_each_target_queued(&h.db.pool, &targets).await?;
+    Ok(())
+}

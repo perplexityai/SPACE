@@ -1,0 +1,212 @@
+//! `GET` and `PUT /runtime-environments/restore-upgrade`: the flag reads as
+//! paused until enabled, enabling needs `If-Match`, pausing doesn't, every
+//! accepted write bumps the generation and is audited, and refused writes
+//! change nothing.
+
+use super::*;
+
+const PATH: &str = "/admin/api/v1/runtime-environments/restore-upgrade";
+
+fn enable(reason: &str) -> Value {
+    json!({"action": "enable", "reason": reason})
+}
+
+fn pause(reason: &str) -> Value {
+    json!({"action": "pause", "reason": reason})
+}
+
+async fn enabled_in_store(pool: &PgPool) -> TestResult<bool> {
+    Ok(policy_store::get_upgrade_on_restore_enabled(pool).await?)
+}
+
+/// `(status_code, count)` of the persisted audit events for this route.
+async fn audited(pool: &PgPool) -> TestResult<Vec<(i32, usize)>> {
+    let events = pplx_space_admin_audit_store::list_newest(
+        pool,
+        pplx_space_admin_audit_store::count(pool).await?,
+    )
+    .await?;
+    let mut counts = BTreeMap::<i32, usize>::new();
+    for event in events.iter().filter(|event| {
+        event
+            .path
+            .ends_with("/runtime-environments/restore-upgrade")
+            && event.method == "PUT"
+    }) {
+        *counts.entry(event.status_code).or_default() += 1;
+    }
+    Ok(counts.into_iter().collect())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn enable_needs_if_match_and_pause_always_goes_through() -> TestResult {
+    let Some(h) = harness().await? else {
+        return Ok(());
+    };
+
+    let (status, body) = h.get(PATH).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"state": "paused", "enabled": false, "generation": 0, "policy_last_change": null})
+    );
+
+    // Enabling without If-Match is refused and writes nothing.
+    let (status, body) = h.put(PATH, enable("canary")).await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{body}");
+    assert_error_contains(&body, "If-Match");
+    assert_eq!(h.generation().await?, 0);
+
+    // With the generation read, in either If-Match form.
+    let (status, body) = h.put_if_match(PATH, enable("canary"), "\"0\"").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"state": "enabled", "enabled": true, "generation": 1})
+    );
+    assert!(enabled_in_store(&h.db.pool).await?);
+
+    let (status, body) = h.get(PATH).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "enabled");
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["generation"], 1);
+    assert_eq!(body["policy_last_change"]["reason"], "canary");
+    assert_eq!(
+        body["policy_last_change"]["updated_by_user_id"],
+        json!(h.user_id.to_string())
+    );
+
+    // A stale If-Match is refused, even on a pause, and changes nothing.
+    let (status, body) = h.put_if_match(PATH, pause("stale"), "0").await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+    assert_error_contains(&body, "generation 1, not 0");
+    assert_eq!(h.generation().await?, 1);
+    assert!(enabled_in_store(&h.db.pool).await?);
+
+    // A pause without If-Match goes through.
+    let (status, body) = h.put(PATH, pause("rollback")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"state": "paused", "enabled": false, "generation": 2})
+    );
+    assert!(!enabled_in_store(&h.db.pool).await?);
+
+    // Pausing again succeeds, bumps the generation and keeps its reason.
+    let (status, body) = h.put(PATH, pause("still paused")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["generation"], 3);
+    let (_, body) = h.get(PATH).await;
+    assert_eq!(body["state"], "paused");
+    assert_eq!(body["policy_last_change"]["reason"], "still paused");
+
+    // Every write is audited, refusals included.
+    assert_eq!(audited(&h.db.pool).await?, [(200, 3), (412, 1), (428, 1)]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn invalid_requests_are_refused_and_change_nothing() -> TestResult {
+    let Some(h) = harness().await? else {
+        return Ok(());
+    };
+    for (body, if_match, expected) in [
+        (
+            json!({"action": "resume", "reason": "r"}),
+            Some("0"),
+            "unknown variant",
+        ),
+        (json!({"action": "pause"}), None, "missing field"),
+        (
+            json!({"action": "pause", "reason": "r", "strand": true}),
+            None,
+            "unknown field",
+        ),
+        (
+            json!({"action": "enable", "reason": ""}),
+            Some("0"),
+            "reason",
+        ),
+        (pause("r"), Some("\"0"), "If-Match"),
+    ] {
+        let (status, response) = match if_match {
+            Some(if_match) => h.put_if_match(PATH, body.clone(), if_match).await,
+            None => h.put(PATH, body.clone()).await,
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {response}");
+        assert_error_contains(&response, expected);
+    }
+    assert_eq!(h.generation().await?, 0);
+    assert!(!enabled_in_store(&h.db.pool).await?);
+
+    // Only a managing-org admin reads or writes it.
+    let (_, member_token) =
+        insert_session_user(&h.db.pool, pplx_space_accounts_store::UserRole::Member).await?;
+    for (method, body) in [(Method::GET, None), (Method::PUT, Some(pause("r")))] {
+        let (status, response) = call(&h.app, &member_token, method, PATH, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+    }
+    assert_eq!(h.generation().await?, 0);
+    Ok(())
+}
+
+/// Before the column's migration (or after its rollback) the flag reads as
+/// paused and a write answers 503 without bumping the generation.
+#[tokio::test(flavor = "current_thread")]
+async fn without_the_column_status_reads_paused_and_writes_are_unavailable() -> TestResult {
+    let Some(h) = harness().await? else {
+        return Ok(());
+    };
+    sqlx::query(sql!(
+        "ALTER TABLE runtime_environment_policy DROP COLUMN upgrade_on_restore_enabled"
+    ))
+    .execute(&h.db.pool)
+    .await?;
+
+    let (status, body) = h.get(PATH).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "paused");
+    assert_eq!(body["generation"], 0);
+
+    for (body, if_match) in [(pause("r"), None), (enable("r"), Some("0"))] {
+        let (status, response) = match if_match {
+            Some(if_match) => h.put_if_match(PATH, body, if_match).await,
+            None => h.put(PATH, body).await,
+        };
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
+        assert_error_contains(&response, "migration");
+    }
+    assert_eq!(h.generation().await?, 0);
+    Ok(())
+}
+
+/// A write whose in-transaction audit event can't persist rolls back.
+#[tokio::test(flavor = "current_thread")]
+async fn a_write_whose_audit_event_fails_rolls_back() -> TestResult {
+    let Some(h) = harness().await? else {
+        return Ok(());
+    };
+    let pool = &h.db.pool;
+    sqlx::query(sql!(
+        "CREATE FUNCTION fail_restore_upgrade_audit() RETURNS trigger AS $$ \
+         BEGIN IF NEW.status_code = 200 THEN RAISE EXCEPTION 'audit'; END IF; RETURN NEW; END; \
+         $$ LANGUAGE plpgsql"
+    ))
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "CREATE TRIGGER reject_restore_upgrade_audit BEFORE INSERT ON admin_audit_events \
+         FOR EACH ROW EXECUTE FUNCTION fail_restore_upgrade_audit()"
+    ))
+    .execute(pool)
+    .await?;
+
+    let (status, body) = h.put_if_match(PATH, enable("canary"), "0").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(h.generation().await?, 0);
+    assert!(!enabled_in_store(pool).await?);
+    // The middleware records the failure instead.
+    assert_eq!(audited(pool).await?, [(500, 1)]);
+    Ok(())
+}

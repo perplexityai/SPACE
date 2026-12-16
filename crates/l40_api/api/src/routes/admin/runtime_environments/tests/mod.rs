@@ -1095,4 +1095,5 @@ mod memory;
 mod nodes;
 mod population;
 mod reconcile;
+mod restore_upgrade;
 mod writes;

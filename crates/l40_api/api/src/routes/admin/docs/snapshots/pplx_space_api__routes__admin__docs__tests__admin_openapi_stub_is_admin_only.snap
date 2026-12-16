@@ -146,6 +146,10 @@ expression: paths_by_method
   "/runtime-environments/population": [
     "get"
   ],
+  "/runtime-environments/restore-upgrade": [
+    "get",
+    "put"
+  ],
   "/runtime-environments/{environment_ref}/memory": [
     "put"
   ],

@@ -1287,6 +1287,51 @@ fn insert_runtime_environment_paths(paths: &mut Map<String, Value>) {
         }),
     );
     paths.insert(
+        "/runtime-environments/restore-upgrade".to_string(),
+        json!({
+            "get": {
+                "summary": "Get whether suspended sandboxes may restore onto a newer execution environment",
+                "description": "state is enabled or paused; paused also covers a cluster that never enabled it and one whose schema predates the flag. generation is the policy generation the flag was read at, in the same snapshot, so it's a valid If-Match for a later write. policy_last_change is the policy row's last change by any policy write, not only this flag's, and null at the bootstrap generation. Nothing on the restore path reads the flag yet.",
+                "responses": {
+                    "200": { "description": "Object with state (enabled or paused), enabled, generation and a nullable policy_last_change (updated_at, updated_by_user_id, reason)" },
+                    "403": { "description": "Managing organization administrator required" },
+                    "500": { "description": "The policy row is missing or a stored policy value this server can't read; the error names it" }
+                }
+            },
+            "put": {
+                "summary": "Enable or pause restores onto a newer execution environment",
+                "description": "Writes the flag on the policy row and increments the generation in the same transaction, recording the caller and reason, and queues a reconcile on every node so their applied generation catches up. Writing the value already stored still increments the generation. action=enable requires If-Match; action=pause doesn't, so a pause always goes through, but one that names a generation is refused at any other.",
+                "parameters": [if_match.clone()],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["action", "reason"],
+                                "properties": {
+                                    "action": { "type": "string", "enum": ["enable", "pause"] },
+                                    "reason": reason.clone()
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": { "description": "Object with the new state, enabled and generation" },
+                    "400": { "description": "Invalid body, action, reason or If-Match" },
+                    "403": { "description": "Managing organization administrator required" },
+                    "412": { "description": "If-Match named a generation other than the policy's current one; nothing changed" },
+                    "409": { "description": "The write conflicted with a concurrent admin write; nothing changed, retry the request" },
+                    "428": { "description": "action=enable without If-Match; nothing changed" },
+                    "500": { "description": "The policy row is missing, or the write or its audit event failed; nothing changed" },
+                    "503": { "description": "The flag's schema migration hasn't been applied yet, or the write lost a lock race; nothing changed, retry the request" }
+                }
+            }
+        }),
+    );
+    paths.insert(
         "/runtime-environments/{environment_ref}/memory".to_string(),
         json!({
             "put": {
