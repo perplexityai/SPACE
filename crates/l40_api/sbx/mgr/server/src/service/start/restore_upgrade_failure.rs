@@ -161,28 +161,33 @@ pub(super) fn resolve_failed_restore_upgrade(
             unsafe_reasons.push("the checkpoint's memory and VM state aren't on disk");
         }
         let evidence_text = restore_upgrade_evidence(failure, &unsafe_reasons);
-        let requested = crate::db::request_cleanup_episode(
-            &conn,
-            sandbox_id,
-            cleanup_id,
-            restore_upgrade_failure_reason_code(failure.stage),
-            &evidence_text,
-        )
-        .map_err(|e| Status::internal(format!("request restore upgrade cleanup: {e}")))?;
-        if requested == CleanupEpisodeRequestOutcome::Superseded {
-            return Ok(RestoreUpgradeResolution::Superseded);
-        }
+        let reason_code = restore_upgrade_failure_reason_code(failure.stage);
         if unsafe_reasons.is_empty() {
-            RestoreUpgradeResolution::Compensating
-        } else if crate::db::quarantine_cleanup_episode_for_job(
+            let requested = crate::db::request_cleanup_episode(
+                &conn,
+                sandbox_id,
+                cleanup_id,
+                reason_code,
+                &evidence_text,
+            )
+            .map_err(|e| Status::internal(format!("request restore upgrade cleanup: {e}")))?;
+            if requested == CleanupEpisodeRequestOutcome::Superseded {
+                RestoreUpgradeResolution::Superseded
+            } else {
+                RestoreUpgradeResolution::Compensating
+            }
+        } else if crate::db::request_and_quarantine_cleanup_episode_for_job(
             &conn,
             sandbox_id,
             cleanup_id,
+            reason_code,
             &evidence_text,
             job_id,
         )
         .map_err(|e| Status::internal(format!("quarantine failed restore upgrade: {e}")))?
         {
+            // One transaction, so a restart never finds a requested
+            // compensation recovery could run without these checks.
             RestoreUpgradeResolution::Quarantined
         } else {
             RestoreUpgradeResolution::Superseded
@@ -240,7 +245,7 @@ fn checkpoint_registered(
     checkpoint: LocalArtifactId,
 ) -> Result<bool, Status> {
     let read = |e| Status::internal(format!("read restore upgrade checkpoint: {e}"));
-    let Some(row) = crate::db::get_sandbox(conn, sandbox_id).map_err(read)? else {
+    let Some(row) = crate::db::read::sandbox(conn, sandbox_id).map_err(read)? else {
         return Ok(false);
     };
     if row.current_local_artifact_id != Some(checkpoint) {
