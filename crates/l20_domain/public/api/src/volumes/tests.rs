@@ -838,10 +838,9 @@ mod in_memory {
 
     struct MountPolicy<'a> {
         sandbox_id: PublicSandboxId,
-        volume_id: PublicVolumeId,
         context: policy::Context,
         calls: &'a std::sync::atomic::AtomicUsize,
-        steps: &'a [(&'a str, Option<policy::Outcome>)],
+        steps: Vec<(PublicVolumeId, &'static str, Option<policy::Outcome>)>,
     }
 
     impl policy::Evaluator for MountPolicy<'_> {
@@ -855,7 +854,8 @@ mod in_memory {
             let index = self
                 .calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let &(path, outcome) = self.steps.get(index).expect("unexpected policy evaluation");
+            let &(volume_id, path, outcome) =
+                self.steps.get(index).expect("unexpected policy evaluation");
             assert_eq!(
                 subject,
                 policy::Subject {
@@ -874,7 +874,7 @@ mod in_memory {
             assert_eq!(
                 resource,
                 policy::Resource {
-                    volume_id: self.volume_id,
+                    volume_id,
                     path,
                     subpath: Some("project"),
                 }
@@ -903,23 +903,26 @@ mod in_memory {
         let api = api
             .with_policy(MountPolicy {
                 sandbox_id,
-                volume_id: volume.id,
                 context: policy::Context::LiveMount,
                 calls: &calls,
-                steps: &[
-                    ("/data", Some(Deny)),
-                    ("/data", Some(AskUser)),
-                    ("/data", None),
-                    ("/data", Some(Allow)),
+                steps: vec![
+                    (volume.id, "/data", Some(Deny)),
+                    (volume.id, "/data", Some(AskUser)),
+                    (volume.id, "/data", None),
+                    (volume.id, "/data", Some(Allow)),
+                    (volume.id, "/cache", Some(Deny)),
                 ],
             })
             .with_protected_paths(vec!["/reserved".into()]);
-        let submit = |path| {
+        let submit = |idempotency_key, path| {
             let mut request = mount(Some(volume.id), path);
             request.subpath = Some("project".into());
-            ready(api.mount_volume(TENANT, &key("same"), sandbox_id, request))
+            ready(api.mount_volume(TENANT, &key(idempotency_key), sandbox_id, request))
         };
-        assert_eq!(submit("/reserved/sub"), Err(VolumeApiError::PathReserved));
+        assert_eq!(
+            submit("same", "/reserved/sub"),
+            Err(VolumeApiError::PathReserved)
+        );
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         for refusal in [
             VolumeApiError::PolicyDenied {
@@ -932,10 +935,11 @@ mod in_memory {
             },
             VolumeApiError::PolicyUnavailable,
         ] {
-            assert_eq!(submit("/data"), Err(refusal));
+            assert_eq!(submit("same", "/data"), Err(refusal));
+            assert_eq!(api.operation_count(), 0);
             assert_eq!(ready(api.get_volume(TENANT, volume.id)), Ok(volume.clone()));
         }
-        let accepted = submit("/data").expect("retry with original key");
+        let accepted = submit("same", "/data").expect("retry with original key");
         let operation = api
             .operation(TENANT, accepted.operation_id)
             .expect("accepted operation");
@@ -947,7 +951,7 @@ mod in_memory {
                 policy_version: "v3".into(),
             }
         );
-        assert_eq!(submit("/data"), Ok(accepted.clone()));
+        assert_eq!(submit("same", "/data"), Ok(accepted.clone()));
         assert!(api.finish_mount(accepted.operation_id, Ok(())));
         assert_eq!(
             ready(api.mount_volume(
@@ -959,30 +963,49 @@ mod in_memory {
             Err(VolumeApiError::PathOverlap)
         );
         assert_eq!(calls.load(Ordering::Relaxed), 4);
+        assert!(matches!(
+            submit("new", "/cache"),
+            Err(VolumeApiError::PolicyDenied { .. })
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
+        assert_eq!(api.operation_count(), 1);
     }
 
     #[test]
     fn create_validates_the_entire_list_before_policy_and_never_reserves() {
-        use policy::Outcome::{Allow, Deny};
+        use policy::Outcome::{Allow, AskUser, Deny};
         use std::sync::atomic::{AtomicUsize, Ordering};
         let (api, _, volume) = setup();
+        let second = ready(api.create_volume(
+            TENANT,
+            None,
+            &key("second"),
+            CreateVolumeRequest { limit_mib: 1 },
+        ))
+        .expect("second volume");
+        assert_ne!(volume.id, second.id);
         let sandbox_id = PublicSandboxId::new();
         let calls = AtomicUsize::new(0);
         let api = api.with_policy(MountPolicy {
             sandbox_id,
-            volume_id: volume.id,
             context: policy::Context::SandboxCreate,
             calls: &calls,
-            steps: &[
-                ("/data", Some(Allow)),
-                ("/cache", Some(Deny)),
-                ("/data", Some(Allow)),
+            steps: vec![
+                (volume.id, "/data", Some(Allow)),
+                (second.id, "/cache", Some(Deny)),
+                (volume.id, "/data", Some(Allow)),
+                (second.id, "/cache", Some(AskUser)),
+                (volume.id, "/data", Some(Allow)),
+                (second.id, "/cache", None),
+                (volume.id, "/data", Some(Allow)),
             ],
         });
         let mut first = mount(Some(volume.id), "/data");
         first.subpath = Some("project".into());
+        let mut other = mount(Some(second.id), "/data");
+        other.subpath = Some("project".into());
         let mut request = SandboxCreateMounts {
-            mounts: vec![first.clone(), first],
+            mounts: vec![first, other],
         };
         assert_eq!(
             api.validate_create_mounts(TENANT, sandbox_id, &request),
@@ -990,19 +1013,36 @@ mod in_memory {
         );
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         request.mounts[1].path = "/cache".into();
-        assert_eq!(
-            api.validate_create_mounts(TENANT, sandbox_id, &request),
-            Err(VolumeApiError::PolicyDenied {
+        for refusal in [
+            VolumeApiError::PolicyDenied {
                 rule_id: Some("rule-A".into()),
                 policy_version: "v3".into(),
-            })
-        );
+            },
+            VolumeApiError::ApprovalRequired {
+                rule_id: Some("rule-A".into()),
+                policy_version: "v3".into(),
+            },
+            VolumeApiError::PolicyUnavailable,
+        ] {
+            assert_eq!(
+                api.validate_create_mounts(TENANT, sandbox_id, &request),
+                Err(refusal)
+            );
+            assert_eq!(api.operation_count(), 0);
+            for original in [&volume, &second] {
+                assert_eq!(
+                    ready(api.get_volume(TENANT, original.id)).as_ref(),
+                    Ok(original)
+                );
+            }
+        }
         request.mounts.truncate(1);
         assert_eq!(
             api.validate_create_mounts(TENANT, sandbox_id, &request),
             Ok(())
         );
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(calls.load(Ordering::Relaxed), 7);
+        assert_eq!(api.operation_count(), 0);
         assert_eq!(ready(api.get_volume(TENANT, volume.id)), Ok(volume));
     }
 

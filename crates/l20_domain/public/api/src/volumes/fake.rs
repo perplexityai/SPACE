@@ -172,10 +172,16 @@ impl<P: policy::Evaluator> InMemoryVolumeApi<P> {
             }
             state.check_target(sandbox_id, &mount.path)?;
         }
+        // TODO: Once a create operation exists, record each allowed decision on it.
         for mount in &request.mounts {
             self.check_policy(tenant_id, sandbox_id, mount, policy::Context::SandboxCreate)?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn operation_count(&self) -> usize {
+        self.lock().operations.len()
     }
 
     fn check_policy(
