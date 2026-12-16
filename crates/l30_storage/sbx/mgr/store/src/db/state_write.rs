@@ -601,8 +601,8 @@ edge_table! {
     /// (`schedule_activation_cleanup`), startup recovery, cleanup recovery and
     /// a failed restore upgrade hand an armed episode to cleanup;
     /// `request_and_quarantine_cleanup_episode_for_job` does it in the same
-    /// transaction that quarantines the row. Create's guard can fire after its own
-    /// `created` write, or after the base-snapshot `suspended` write when
+    /// transaction that quarantines the row. Create's guard can fire after its
+    /// own `created` write, or after the base-snapshot `suspended` write when
     /// `complete_create` fails.
     ACTIVATION_CLEANUP_REQUEST: Recovery,
         of(&[Creating, Created, Starting, Suspended, Restoring]) => Required;

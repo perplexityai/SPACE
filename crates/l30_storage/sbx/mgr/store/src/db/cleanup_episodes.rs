@@ -479,9 +479,9 @@ pub fn request_cleanup_episode(
 /// requested episode that then can't be quarantined is an error, and it also
 /// changes no rows.
 ///
-/// As in the two-step path, the cleanup-requested event and the quarantine
-/// event's `entered_from` both name the stopping state, which no reader
-/// observes because it's written and replaced in this one transaction.
+/// The cleanup-requested event and the quarantine event's `entered_from` name
+/// the stopping state, as the two-step path's do, though here no reader
+/// observes it because it's written and replaced in this one transaction.
 pub fn request_and_quarantine_cleanup_episode_for_job(
     conn: &Connection,
     sandbox_id: &str,
