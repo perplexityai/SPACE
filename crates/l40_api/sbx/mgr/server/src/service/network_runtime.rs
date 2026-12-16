@@ -1243,15 +1243,40 @@ async fn bounded_network_policy_read(
         })
 }
 
-/// Whether a gateway's `GetNetworkPolicy` refusal says it hasn't installed a
-/// policy yet, as while its first pull is in flight.
-fn net_gateway_installing(status: &Status) -> bool {
-    status.code() == tonic::Code::FailedPrecondition
-        && status
-            .metadata()
-            .get("space-network-state")
-            .and_then(|state| state.to_str().ok())
-            .is_some_and(|state| matches!(state, "pending_policy" | "unspecified"))
+/// How long a reconcile leaves a gateway's policy install to finish before it
+/// refreshes the gateway anyway: twice the gateway's own 30 s install deadline,
+/// so a refresh its caller dropped part-way can't hold the policy back.
+const NET_GATEWAY_INSTALL_WAIT: Duration = Duration::from_secs(60);
+
+/// Whether the sandbox's gateway reports a policy install in progress. While
+/// one runs, the gateway still shows its previous policy, or none, and another
+/// pull would only repeat it. A gateway that can't say counts as not installing.
+pub(super) async fn net_gateway_installing(sandbox_id: &str) -> bool {
+    let state = tokio::time::timeout(NETWORK_POLICY_READ_TIMEOUT, async {
+        let mut client = pplx_space_net_gateway_client::connect(sandbox_id)
+            .await
+            .ok()?;
+        client
+            .get_network_state(pplx_space_net_gateway_client::proto::GetNetworkStateRequest {})
+            .await
+            .ok()
+            .map(Response::into_inner)
+    })
+    .await
+    .ok()
+    .flatten();
+    let now_unix_ms = u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap_or(0);
+    state.is_some_and(|state| net_gateway_install_in_progress(&state, now_unix_ms))
+}
+
+fn net_gateway_install_in_progress(
+    state: &pplx_space_net_gateway_client::proto::GetNetworkStateResponse,
+    now_unix_ms: u64,
+) -> bool {
+    state.state == pplx_space_net_gateway_client::proto::NetworkState::PendingPolicy as i32
+        && now_unix_ms
+            .checked_sub(state.last_transition_unix_ms)
+            .is_some_and(|age_ms| age_ms < NET_GATEWAY_INSTALL_WAIT.as_millis() as u64)
 }
 
 async fn read_network_policy(sandbox_id: &str) -> Result<FetchedNetworkPolicy, Status> {
@@ -1261,13 +1286,7 @@ async fn read_network_policy(sandbox_id: &str) -> Result<FetchedNetworkPolicy, S
     let response = client
         .get_network_policy(pplx_space_net_gateway_client::proto::GetNetworkPolicyRequest {})
         .await
-        .map_err(|error| {
-            if net_gateway_installing(&error) {
-                Status::unavailable("netgtw is still installing its network policy")
-            } else {
-                Status::internal(format!("GetNetworkPolicy failed: {error}"))
-            }
-        })?
+        .map_err(|error| Status::internal(format!("GetNetworkPolicy failed: {error}")))?
         .into_inner();
     let policy = response
         .policy

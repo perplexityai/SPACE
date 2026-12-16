@@ -105,7 +105,8 @@ enum InstalledPolicy {
     Matches,
     /// The gateway holds something else, or the read failed outright.
     Differs,
-    /// The gateway is still installing a policy, or didn't answer in time.
+    /// The gateway reports a policy install that started within the last
+    /// minute.
     Pending,
 }
 
@@ -1271,26 +1272,23 @@ impl SandboxManagerService {
             {
                 InstalledPolicy::Matches
             }
-            Ok(_) => InstalledPolicy::Differs,
-            // Installing a pull, or not answering in time: the read shows
-            // nothing either way.
-            Err(error)
-                if matches!(
-                    error.code(),
-                    tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
-                ) =>
-            {
-                InstalledPolicy::Pending
-            }
-            Err(error) => {
-                if markers_match {
-                    tracing::warn!(
-                        sandbox_id = %sandbox.id,
-                        %error,
-                        "failed to read net-gateway policy before repair; applying desired policy"
-                    );
+            // A gateway part-way through an install still shows its previous
+            // policy, or none; pulling again would only repeat that install.
+            read => {
+                if net_gateway_installing(&sandbox.id).await {
+                    InstalledPolicy::Pending
+                } else {
+                    if let Err(error) = read
+                        && markers_match
+                    {
+                        tracing::warn!(
+                            sandbox_id = %sandbox.id,
+                            %error,
+                            "failed to read net-gateway policy before repair; applying desired policy"
+                        );
+                    }
+                    InstalledPolicy::Differs
                 }
-                InstalledPolicy::Differs
             }
         };
         let (decision, pull) = match network_policy_delivery(markers_match, installed) {

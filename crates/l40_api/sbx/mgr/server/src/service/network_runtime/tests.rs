@@ -3,7 +3,7 @@ use super::{
     NetGatewayRouteVerificationKeyPushError, NetGatewayRouteVerificationKeyPushOutcome, Operation,
     Outcome, RefreshAbandonReason, bounded_network_policy_read, classify_route_identity_push,
     classify_route_verification_key_response, finish_route_identity_push,
-    finish_route_verification_key_push, net_gateway_client_span, net_gateway_installing,
+    finish_route_verification_key_push, net_gateway_client_span, net_gateway_install_in_progress,
     netgtw_launch_args, network_policy_refresh_error_to_status, push_route_identity,
     record_route_security_push_span, require_local_authority_peer,
     validate_route_verification_profile,
@@ -828,21 +828,40 @@ async fn a_gateway_that_never_answers_the_policy_read_times_out() {
 }
 
 #[test]
-fn a_gateway_without_a_policy_yet_reads_as_installing() {
-    let refusal = |state: &'static str| {
-        let mut status = tonic::Status::failed_precondition("network policy is not ready");
-        status
-            .metadata_mut()
-            .insert("space-network-state", state.parse().unwrap());
-        status
+fn only_a_recently_started_install_reads_as_installing() {
+    use pplx_space_net_gateway_client::proto::{GetNetworkStateResponse, NetworkState};
+    let now_ms: u64 = 1_000_000_000;
+    let state = |mode: NetworkState, transitioned_ms_ago: i64| GetNetworkStateResponse {
+        state: mode as i32,
+        last_transition_unix_ms: now_ms.saturating_add_signed(-transitioned_ms_ago),
+        ..GetNetworkStateResponse::default()
     };
-    assert!(net_gateway_installing(&refusal("pending_policy")));
-    assert!(net_gateway_installing(&refusal("unspecified")));
-    assert!(!net_gateway_installing(&refusal("policy_error")));
-    assert!(!net_gateway_installing(
-        &tonic::Status::failed_precondition("network policy is not ready")
+    assert!(net_gateway_install_in_progress(
+        &state(NetworkState::PendingPolicy, 1_000),
+        now_ms
     ));
-    assert!(!net_gateway_installing(&tonic::Status::unavailable(
-        "connection reset"
-    )));
+    assert!(net_gateway_install_in_progress(
+        &state(NetworkState::PendingPolicy, 59_999),
+        now_ms
+    ));
+    // Long past the gateway's own install deadline: a dropped refresh, not
+    // an install, so the reconcile refreshes it.
+    assert!(!net_gateway_install_in_progress(
+        &state(NetworkState::PendingPolicy, 60_000),
+        now_ms
+    ));
+    assert!(!net_gateway_install_in_progress(
+        &state(NetworkState::PendingPolicy, -1_000),
+        now_ms
+    ));
+    for settled in [
+        NetworkState::Ready,
+        NetworkState::PolicyError,
+        NetworkState::Unspecified,
+    ] {
+        assert!(!net_gateway_install_in_progress(
+            &state(settled, 1_000),
+            now_ms
+        ));
+    }
 }
