@@ -332,13 +332,19 @@ fn should_rollback_cold_boot(
     current_local_artifact_id: Option<LocalArtifactId>,
     current_storage_uri: Option<&str>,
 ) -> bool {
-    armed.is_some_and(|record| {
-        let local_matches = record.checkpoint_local_artifact_id.is_some()
-            && record.checkpoint_local_artifact_id == current_local_artifact_id;
-        let remote_matches = record.checkpoint_storage_uri.is_some()
-            && record.checkpoint_storage_uri.as_deref() == current_storage_uri;
-        local_matches || remote_matches
-    })
+    let Some(record) = armed else {
+        return false;
+    };
+    if let Some(armed_local_id) = record.checkpoint_local_artifact_id {
+        return current_local_artifact_id == Some(armed_local_id);
+    }
+    // URI-only armed record: refuse rollback if a newer local checkpoint
+    // identity now exists on the sandbox row.
+    if current_local_artifact_id.is_some() {
+        return false;
+    }
+    record.checkpoint_storage_uri.is_some()
+        && record.checkpoint_storage_uri.as_deref() == current_storage_uri
 }
 
 /// Restore preserved local `instance/`, `metadata.json`, and SQLite execution
@@ -375,10 +381,17 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
         sandbox.current_local_artifact_id,
         current_storage_uri,
     ) {
-        // Stale leftover from a previously committed restore (e.g. crash or
-        // delete failure after `Started` committed): discard without touching
+        // When an armed sidecar exists but this call has neither a local
+        // artifact ID nor a storage URI yet, leave the armed record intact so
+        // an identity-bearing retry can still roll it back. Otherwise discard
+        // stale leftovers from a previously committed restore without touching
         // the live disk or metadata.
-        discard_preserved_cold_boot_locked(cache_root, &service.node_manager, sandbox_id).await;
+        if armed.is_none()
+            || sandbox.current_local_artifact_id.is_some()
+            || current_storage_uri.is_some()
+        {
+            discard_preserved_cold_boot_locked(cache_root, &service.node_manager, sandbox_id).await;
+        }
         return Ok(());
     }
 

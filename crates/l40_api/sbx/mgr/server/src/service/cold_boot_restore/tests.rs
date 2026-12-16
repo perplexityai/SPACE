@@ -121,6 +121,12 @@ fn should_rollback_cold_boot_requires_matching_armed_artifact() {
         None,
         Some("s3://bucket/snap-2"),
     ));
+    // Contradictory newer local artifact ID prevents rollback of a URI-only armed record.
+    assert!(!should_rollback_cold_boot(
+        Some(&remote),
+        Some(first),
+        Some("s3://bucket/snap-1"),
+    ));
 
     let empty = ArmedColdBootRollback {
         attempt_id: None,
@@ -444,7 +450,7 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
         .adopt_suspended(&id.to_string(), artifact_id, "/tmp/snapshot")
         .unwrap();
     let row = service.lookup_sandbox(&id.to_string()).unwrap();
-    assert_eq!(row.execution_metadata, Some(target_exec));
+    assert_eq!(row.execution_metadata, Some(target_exec.clone()));
 
     rollback_interrupted_cold_boot_restore(&service, &row, None)
         .await
@@ -456,6 +462,47 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
         "rollback must clear execution_metadata when previous_execution was None"
     );
     assert!(!preserved_armed_path(&cache, &id.to_string()).exists());
+
+    // URI-only retry: calling rollback without any identity yet leaves the
+    // armed sidecar intact; retrying with the matching pre-stage URI rolls back
+    // the aborted execution metadata and removes the armed marker.
+    let id_uri = SandboxId::new();
+    let db = service.db_conn().unwrap();
+    insert_suspended_test_sandbox(&db, id_uri, Some(&target_exec));
+    drop(db);
+    let uri_dir = cache.join(id_uri.to_string());
+    std::fs::create_dir_all(&uri_dir).unwrap();
+    let uri_armed = ArmedColdBootRollback {
+        attempt_id: None,
+        checkpoint_local_artifact_id: None,
+        checkpoint_storage_uri: Some("s3://bucket/snap-uri".to_string()),
+        previous_execution: None,
+    };
+    std::fs::write(
+        preserved_armed_path(&cache, &id_uri.to_string()),
+        serde_json::to_vec(&uri_armed).unwrap(),
+    )
+    .unwrap();
+    let uri_row = service.lookup_sandbox(&id_uri.to_string()).unwrap();
+
+    // Without any identity, rollback does not discard the armed marker.
+    rollback_interrupted_cold_boot_restore(&service, &uri_row, None)
+        .await
+        .expect("unknown identity preserves armed marker");
+    assert!(preserved_armed_path(&cache, &id_uri.to_string()).exists());
+
+    // With the matching pre-stage URI, rollback clears aborted execution and disarms.
+    rollback_interrupted_cold_boot_restore(&service, &uri_row, Some("s3://bucket/snap-uri"))
+        .await
+        .expect("matching pre-stage URI rolls back");
+    assert_eq!(
+        service
+            .lookup_sandbox(&id_uri.to_string())
+            .unwrap()
+            .execution_metadata,
+        None
+    );
+    assert!(!preserved_armed_path(&cache, &id_uri.to_string()).exists());
 
     service.shutdown_token.cancel();
     service.task_tracker.close();

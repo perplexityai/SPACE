@@ -2150,3 +2150,97 @@ fn a_restoring_upgrade_pod_is_kept_whatever_the_resume_renders() {
         );
     }
 }
+
+#[test]
+fn cold_boot_restore_stale_reason_preserves_running_ordinary_and_replaces_terminal_or_wrong_target()
+{
+    let target_a: pplx_space_execution_spec::EnvironmentReference =
+        "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+            .parse()
+            .unwrap();
+    let target_b: pplx_space_execution_spec::EnvironmentReference =
+        "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+            .parse()
+            .unwrap();
+
+    let make_pod = |phase: &str, checkpoint: Option<&str>, target: Option<&str>| {
+        let mut pod = pod_with_phase(phase);
+        let annotations = pod
+            .metadata
+            .annotations
+            .get_or_insert_with(Default::default);
+        if let Some(cp) = checkpoint {
+            annotations.insert(
+                pplx_space_sandbox_pod::SANDBOX_CHECKPOINT_ANNOTATION.to_string(),
+                cp.to_string(),
+            );
+        }
+        if let Some(t) = target {
+            annotations.insert(
+                pplx_space_sandbox_pod::SANDBOX_RESTORE_TARGET_ENVIRONMENT_ANNOTATION.to_string(),
+                t.to_string(),
+            );
+        }
+        SandboxPodView::from(pod)
+    };
+
+    let target_a_str = target_a.to_string();
+    let target_b_str = target_b.to_string();
+    let cold_cp = Some(pplx_space_sandbox_pod::SUSPEND_COLD_BOOT_CHECKPOINT);
+
+    // Pair disabled: already-running cold-boot pod is allowed to finish.
+    assert_eq!(
+        ensure_pod::cold_boot_restore_stale_reason(
+            &make_pod("Running", cold_cp, Some(&target_a_str)),
+            None,
+        ),
+        None
+    );
+
+    // Matching cold-boot pod is reused.
+    assert_eq!(
+        ensure_pod::cold_boot_restore_stale_reason(
+            &make_pod("Pending", cold_cp, Some(&target_a_str)),
+            Some(target_a),
+        ),
+        None
+    );
+
+    // Wrong or missing cold-boot target is always replaced (even if Running).
+    assert!(
+        ensure_pod::cold_boot_restore_stale_reason(
+            &make_pod("Running", cold_cp, Some(&target_b_str)),
+            Some(target_a),
+        )
+        .is_some()
+    );
+    assert!(
+        ensure_pod::cold_boot_restore_stale_reason(
+            &make_pod("Running", cold_cp, None),
+            Some(target_a),
+        )
+        .is_some()
+    );
+
+    // Running ordinary suspend pod is preserved (no interruption of live work).
+    assert_eq!(
+        ensure_pod::cold_boot_restore_stale_reason(
+            &make_pod("Running", Some("suspend"), None),
+            Some(target_a),
+        ),
+        None
+    );
+
+    // Pending, Failed, or unrelated ordinary pods are replaced.
+    for (phase, cp) in [
+        ("Pending", Some("suspend")),
+        ("Failed", Some("suspend")),
+        ("Running", None),
+    ] {
+        assert!(
+            ensure_pod::cold_boot_restore_stale_reason(&make_pod(phase, cp, None), Some(target_a))
+                .is_some(),
+            "expected stale for phase={phase} cp={cp:?}"
+        );
+    }
+}

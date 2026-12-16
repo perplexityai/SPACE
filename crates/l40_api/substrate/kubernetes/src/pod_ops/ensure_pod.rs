@@ -131,20 +131,35 @@ pub(super) fn runtime_upgrade_stale_reason(
 }
 
 /// Whether `pod` lacks the requested `ColdBootRestore` checkpoint and target
-/// environment. When `cold_boot_target` is `None` (pair disabled), an
-/// already-running cold-boot pod is allowed to finish instead of being
-/// replaced.
+/// environment.
+/// - When `cold_boot_target` is `None` (pair disabled), an already-running
+///   cold-boot pod is allowed to finish instead of being replaced.
+/// - When `cold_boot_target` is `Some(target)`:
+///   - A pod carrying `suspend-cold-boot` must match `target` exactly; a
+///     missing, malformed, or mismatched target is replaced.
+///   - An already-`Running`, non-deleting ordinary `suspend` restore pod for
+///     this execution is preserved so mid-redrive pair enablement never
+///     interrupts live work. Pending, terminal, deleting, or unrelated pods are
+///     replaced.
 pub(super) fn cold_boot_restore_stale_reason(
     pod: &SandboxPodView,
     cold_boot_target: Option<pplx_space_execution_spec::EnvironmentReference>,
 ) -> Option<StalePodReason> {
     let target = cold_boot_target?;
-    let carries_checkpoint = pod.annotation(SandboxPodKey::Checkpoint)
-        == Some(pplx_space_sandbox_pod::SUSPEND_COLD_BOOT_CHECKPOINT);
-    let carries_target = pod
-        .annotation(SandboxPodKey::ColdBootTargetEnvironment)
-        .is_some_and(|raw| raw == target.to_string());
-    (!(carries_checkpoint && carries_target)).then_some(StalePodReason::RuntimeUpgradeNotCarried)
+    let checkpoint = pod.annotation(SandboxPodKey::Checkpoint);
+    let carried_target = pod.annotation(SandboxPodKey::ColdBootTargetEnvironment);
+    if checkpoint == Some(pplx_space_sandbox_pod::SUSPEND_COLD_BOOT_CHECKPOINT) {
+        return (carried_target != Some(target.to_string().as_str()))
+            .then_some(StalePodReason::RuntimeUpgradeNotCarried);
+    }
+    if checkpoint == Some("suspend")
+        && carried_target.is_none()
+        && !pod.is_deleting()
+        && pod.phase() == Some("Running")
+    {
+        return None;
+    }
+    Some(StalePodReason::RuntimeUpgradeNotCarried)
 }
 
 /// The answer of a materialization rendering `upgrade` that lost its ownership

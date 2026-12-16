@@ -1694,10 +1694,17 @@ impl SandboxManagerService {
         // failed or crashed before reaching Started, restore the preserved
         // pre-boot `instance/`, `metadata.json`, and SQLite `execution_metadata`
         // before either an ordinary E0 resume or a retried E1 cold boot proceeds.
+        // Staged snapshot provenance wins when present; before remote staging,
+        // use the exact storage URI selected on this restore request so a
+        // URI-only retry still rolls back an interrupted cold-boot attempt.
+        let rollback_storage_uri = restored_snapshot
+            .storage_uri
+            .as_deref()
+            .or(ctx.suspend_restore_storage_uri.as_deref());
         super::cold_boot_restore::rollback_interrupted_cold_boot_restore(
             self,
             &sandbox,
-            restored_snapshot.storage_uri.as_deref(),
+            rollback_storage_uri,
         )
         .await?;
         sandbox = self.lookup_sandbox(&sandbox.id)?;
