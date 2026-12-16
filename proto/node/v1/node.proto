@@ -150,6 +150,17 @@ service NodeManager {
   // snapshot, leaving every other snapshot in place. The runtime must be
   // stopped. Only `d-operation-` snapshots are accepted.
   rpc RestoreInstanceSnapshot(RestoreInstanceSnapshotRequest) returns (RestoreInstanceSnapshotResponse);
+  // Make an attempt's disk clone (see LaunchDiskSource) the sandbox's
+  // instance/ by atomically exchanging the two subvolumes. Unlike
+  // RestoreInstanceSnapshot it runs while the VM runs, and requires the VM's
+  // rootfs to be that clone, so the running VM keeps its disk and the
+  // displaced instance/ is left read-only under the clone's name, never
+  // written in place. A retry after the exchange reports already_committed.
+  // Only served when CloneCapabilitiesResponse.attempt_disk_launch is true.
+  rpc CommitAttemptDisk(CommitAttemptDiskRequest) returns (CommitAttemptDiskResponse);
+  // Read-only: whether an attempt's disk clone is absent, pending (instance/
+  // is still the clone's origin), or committed by CommitAttemptDisk.
+  rpc InspectAttemptDisk(InspectAttemptDiskRequest) returns (InspectAttemptDiskResponse);
   // Get exclusive disk usage for a batch of sandboxes.
   rpc GetDiskUsage(GetDiskUsageRequest) returns (GetDiskUsageResponse);
   // Flush host filesystem caches for the sandbox rootfs backing file.
@@ -822,6 +833,11 @@ message CloneCapabilitiesResponse {
   // node-manager leaves this false, and sandbox-manager then refuses a
   // runtime upgrade that would preserve such a copy before it fences.
   bool staged_checkpoint_disk = 2;
+  // PrepareSandbox and LaunchSandbox honor launch_disk_source, and
+  // CommitAttemptDisk and InspectAttemptDisk are served. An older
+  // node-manager leaves this false and would ignore launch_disk_source and
+  // boot instance/, so callers must refuse an attempt-disk launch without it.
+  bool attempt_disk_launch = 3;
 }
 
 message NetworkPoolStatusResponse {
@@ -942,6 +958,20 @@ message LaunchSandboxRequest {
   // still exists as the dm-snapshot origin behind the mapper.
   optional string rootfs_block_device_path = 11;
   ExecutionFence execution_fence = 12;
+  // Boot from this attempt's disk clone instead of instance/. Refused with
+  // rootfs_block_device_path, and for an encrypted disk.
+  optional LaunchDiskSource launch_disk_source = 13;
+}
+
+// A writable btrfs snapshot of the sandbox's own instance/, named
+// `snapshots/d-operation-restore-upgrade-<attempt_id>` and created with
+// CreateBtrfsSnapshot. node-manager derives the path from the id and refuses a
+// clone that's missing, read-only, not a snapshot of the current instance/, or
+// holds an encrypted disk. instance/ isn't opened or changed until
+// CommitAttemptDisk.
+message LaunchDiskSource {
+  // Canonical lowercase hyphenated UUID.
+  string attempt_id = 1;
 }
 
 message LaunchSandboxResponse {
@@ -965,6 +995,10 @@ message PrepareSandboxRequest {
   optional string artifact_template = 12;
   optional string content_hash = 13;
   ExecutionFence execution_fence = 14;
+  // Prepare the attempt's disk clone in place of instance/: an existing
+  // rootfs is kept, and resizing and ownership changes apply to the clone.
+  // The response's cache_dir and rootfs_path then name the clone.
+  optional LaunchDiskSource launch_disk_source = 15;
 }
 
 message PrepareSandboxResponse {
@@ -1237,6 +1271,29 @@ message RestoreInstanceSnapshotRequest {
   ExecutionFence execution_fence = 3;
 }
 message RestoreInstanceSnapshotResponse {}
+message CommitAttemptDiskRequest {
+  string sandbox_id = 1;
+  string attempt_id = 2;
+  ExecutionFence execution_fence = 3;
+}
+message CommitAttemptDiskResponse {
+  bool already_committed = 1;
+}
+message InspectAttemptDiskRequest {
+  string sandbox_id = 1;
+  string attempt_id = 2;
+}
+enum AttemptDiskState {
+  ATTEMPT_DISK_STATE_UNSPECIFIED = 0;
+  ATTEMPT_DISK_STATE_ABSENT = 1;
+  // The clone is a snapshot of the current instance/.
+  ATTEMPT_DISK_STATE_PENDING = 2;
+  // instance/ is the clone, and its origin sits under the clone's name.
+  ATTEMPT_DISK_STATE_COMMITTED = 3;
+}
+message InspectAttemptDiskResponse {
+  AttemptDiskState state = 1;
+}
 message DeleteBtrfsSnapshotRequest {
   string sandbox_id = 1;
   string snapshot_name = 2;

@@ -1,0 +1,177 @@
+//! Publish an attempt's disk clone as `instance/` while its VM runs. The
+//! exchange swaps directory entries only: the VM's open rootfs, bound from the
+//! clone at launch, keeps its inode, so it follows the clone into `instance/`.
+//! The displaced `instance/` lands under the clone's name and is made
+//! read-only, so nothing writes the protected disk in place.
+use std::ffi::OsStr;
+use std::fs::File;
+use std::path::Path;
+
+use tonic::{Request, Response, Status};
+
+use super::launch_source::{self, AttemptDisk, AttemptDiskState};
+use super::{ALLOW_NODE_ADMIN_OR_SBXMGR, NodeManagerService, artifact_fs, trusted_paths};
+use crate::proto::{
+    CommitAttemptDiskRequest, CommitAttemptDiskResponse, InspectAttemptDiskRequest,
+    InspectAttemptDiskResponse,
+};
+
+const ROOTFS: &str = "rootfs.ext4";
+
+/// A file's `(st_dev, st_ino)`. A bind mount reports its source's identity.
+type FileIdentity = (u64, u64);
+
+fn file_identity(directory: &File, name: &str) -> Result<Option<FileIdentity>, Status> {
+    match nix::sys::stat::fstatat(directory, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some((stat.st_dev, stat.st_ino))),
+        Err(nix::errno::Errno::ENOENT) => Ok(None),
+        Err(errno) => Err(artifact_fs::error(std::io::Error::from(errno))),
+    }
+}
+
+/// The identity of the rootfs bound into the sandbox's VM jail, if any.
+fn jail_rootfs(sandbox_id: &str) -> Result<Option<FileIdentity>, Status> {
+    let root = pplx_space_host_layout::paths::jail_root(sandbox_id);
+    match trusted_paths::open_directory(&root) {
+        Ok(jail) => file_identity(&jail, ROOTFS),
+        Err(error) if error.code() == tonic::Code::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Exchange a pending clone into `instance/`, or confirm an earlier exchange.
+/// `booted` is the identity of the running VM's rootfs. Returns whether the
+/// exchange had already happened.
+pub(super) fn commit_in(
+    sandbox: &File,
+    disk: &AttemptDisk,
+    booted: Option<FileIdentity>,
+) -> Result<bool, Status> {
+    let name = disk.snapshot_name();
+    let Some((instance, clone)) = launch_source::open_pair(sandbox, &name)? else {
+        return Err(Status::not_found(format!("attempt disk {name} is absent")));
+    };
+    let already_committed = match launch_source::state_of(&instance, &clone)? {
+        AttemptDiskState::Committed => true,
+        AttemptDiskState::Pending => {
+            if booted.is_none() || booted != file_identity(&clone, ROOTFS)? {
+                return Err(Status::failed_precondition(format!(
+                    "the running VM doesn't boot from attempt disk {name}"
+                )));
+            }
+            let snapshots = artifact_fs::directory(sandbox, "snapshots".as_ref())
+                .map_err(artifact_fs::error)?;
+            rustix::fs::renameat_with(
+                &snapshots,
+                OsStr::new(&name),
+                sandbox,
+                "instance",
+                rustix::fs::RenameFlags::EXCHANGE,
+            )
+            .map_err(|error| artifact_fs::error(std::io::Error::from(error)))?;
+            sandbox.sync_all().map_err(artifact_fs::error)?;
+            snapshots.sync_all().map_err(artifact_fs::error)?;
+            false
+        }
+        AttemptDiskState::Absent => {
+            return Err(Status::internal(format!("attempt disk {name} misread")));
+        }
+    };
+    // Also finishes a commit interrupted between the exchange and this step.
+    // `clone` was opened before the exchange, so reopen the displaced copy.
+    let displaced = launch_source::open_pair(sandbox, &name)?
+        .map(|(_, displaced)| displaced)
+        .ok_or_else(|| Status::internal(format!("displaced disk {name} vanished")))?;
+    artifact_fs::btrfs::set_readonly(&displaced, true).map_err(artifact_fs::error)?;
+    Ok(already_committed)
+}
+
+/// Refuse to delete a snapshot whose rootfs the sandbox's VM is running on.
+/// btrfs deletes a subvolume even while a file in it is bind-mounted, which
+/// would orphan the running disk.
+pub(super) fn refuse_if_booted(sandbox_id: &str, snapshot_dir: &Path) -> Result<(), Status> {
+    refuse_if_booted_from(jail_rootfs(sandbox_id)?, snapshot_dir)
+}
+
+fn refuse_if_booted_from(booted: Option<FileIdentity>, snapshot_dir: &Path) -> Result<(), Status> {
+    if booted.is_none() {
+        return Ok(());
+    }
+    let snapshot = match trusted_paths::open_directory(snapshot_dir) {
+        Ok(snapshot) => snapshot,
+        Err(error) if error.code() == tonic::Code::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if file_identity(&snapshot, ROOTFS)? == booted {
+        return Err(Status::failed_precondition(
+            "the running VM boots from this snapshot; commit or stop it first",
+        ));
+    }
+    Ok(())
+}
+
+fn sandbox_dir(disk: &AttemptDisk) -> Result<File, Status> {
+    trusted_paths::open_directory(disk.sandbox_dir().as_ref())
+}
+
+impl NodeManagerService {
+    pub(super) async fn commit_attempt_disk(
+        &self,
+        request: Request<CommitAttemptDiskRequest>,
+    ) -> Result<Response<CommitAttemptDiskResponse>, Status> {
+        self.authorize_peer(&request, "CommitAttemptDisk", ALLOW_NODE_ADMIN_OR_SBXMGR)?;
+        let req = request.into_inner();
+        let disk = AttemptDisk::parse(&req.sandbox_id, &req.attempt_id)?;
+        self.run_artifact_mutation(&req.sandbox_id, move |service| async move {
+            let sandbox_id = disk.sandbox_id().to_string();
+            let gate = service.lock_sandbox_cgroups(&sandbox_id).await;
+            service
+                .check_filesystem_execution(&sandbox_id, req.execution_fence.as_ref())
+                .await?;
+            service
+                .off_runtime("commit attempt disk", move || {
+                    let _gate = gate;
+                    let booted = match super::runtime::firecracker_before_jail_rebuild(&sandbox_id)?
+                    {
+                        Some(_) => jail_rootfs(&sandbox_id)?,
+                        None => None,
+                    };
+                    let already_committed = commit_in(&sandbox_dir(&disk)?, &disk, booted)?;
+                    Ok(Response::new(CommitAttemptDiskResponse {
+                        already_committed,
+                    }))
+                })
+                .await
+        })
+        .await
+    }
+
+    pub(super) async fn inspect_attempt_disk(
+        &self,
+        request: Request<InspectAttemptDiskRequest>,
+    ) -> Result<Response<InspectAttemptDiskResponse>, Status> {
+        use crate::proto::AttemptDiskState as Wire;
+        self.authorize_peer(&request, "InspectAttemptDisk", ALLOW_NODE_ADMIN_OR_SBXMGR)?;
+        let req = request.into_inner();
+        let disk = AttemptDisk::parse(&req.sandbox_id, &req.attempt_id)?;
+        self.off_runtime("inspect attempt disk", move || {
+            let observed = match sandbox_dir(&disk) {
+                Ok(sandbox) => launch_source::inspect(&sandbox, &disk)?,
+                Err(error) if error.code() == tonic::Code::NotFound => AttemptDiskState::Absent,
+                Err(error) => return Err(error),
+            };
+            let state = match observed {
+                AttemptDiskState::Absent => Wire::Absent,
+                AttemptDiskState::Pending => Wire::Pending,
+                AttemptDiskState::Committed => Wire::Committed,
+            };
+            Ok(Response::new(InspectAttemptDiskResponse {
+                state: state as i32,
+            }))
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests;

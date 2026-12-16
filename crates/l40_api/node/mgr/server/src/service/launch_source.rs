@@ -1,0 +1,236 @@
+//! Attempt-keyed disk clones. A clone is a writable btrfs snapshot of a
+//! sandbox's own `instance/` under `snapshots/`, named for one attempt. A
+//! launch boots from the clone so `instance/` keeps its bytes until
+//! [`super::commit_exchange`] publishes the clone. The clone's identity is its
+//! btrfs lineage: before the commit its parent UUID is `instance/`'s UUID, and
+//! after the exchange `instance/`'s parent UUID is the displaced copy's UUID.
+use std::ffi::OsStr;
+use std::fs::File;
+
+use pplx_space_host_layout::paths::INTERNAL_OPERATION_SNAPSHOT_PREFIX;
+use pplx_space_sandbox_model::SandboxId;
+use tonic::Status;
+use uuid::Uuid;
+
+use super::{artifact_fs, trusted_paths};
+
+/// The clone's name is this prefix and the attempt id. It's a `d-operation-`
+/// snapshot, so user snapshot listing, pruning and rollback skip it.
+const ATTEMPT_DISK_PREFIX: &str = "restore-upgrade-";
+const SNAPSHOTS: &str = "snapshots";
+const INSTANCE: &str = "instance";
+const ROOTFS: &str = "rootfs.ext4";
+/// Files that mark an encrypted disk. Its device stack is built over
+/// `instance/` itself, so a clone of it can't be booted in isolation.
+pub(super) const ENCRYPTED_DISK_FILES: [&str; 2] = [
+    super::encrypted_volumes::ROOTFS_COW_FILE,
+    crate::rootfs_dmcrypt::POOL_COW_FILE,
+];
+
+/// One sandbox's clone for one attempt, parsed from the wire.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AttemptDisk {
+    sandbox_id: SandboxId,
+    attempt_id: Uuid,
+}
+
+/// How the clone relates to `instance/`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AttemptDiskState {
+    Absent,
+    /// The clone is a snapshot of the current `instance/`.
+    Pending,
+    /// `instance/` is the clone, and its origin sits under the clone's name.
+    Committed,
+}
+
+impl AttemptDisk {
+    pub(super) fn parse(sandbox_id: &str, attempt_id: &str) -> Result<Self, Status> {
+        let sandbox_id = trusted_paths::canonical_sandbox_id(sandbox_id).map_err(|error| {
+            Status::invalid_argument(format!("sandbox_id: {}", error.message()))
+        })?;
+        let parsed = Uuid::try_parse(attempt_id)
+            .map_err(|error| Status::invalid_argument(format!("attempt_id: {error}")))?;
+        if parsed.hyphenated().to_string() != attempt_id {
+            return Err(Status::invalid_argument(
+                "attempt_id must use canonical UUID spelling",
+            ));
+        }
+        Ok(Self {
+            sandbox_id,
+            attempt_id: parsed,
+        })
+    }
+
+    pub(super) fn from_source(
+        sandbox_id: &str,
+        source: &crate::proto::LaunchDiskSource,
+    ) -> Result<Self, Status> {
+        Self::parse(sandbox_id, &source.attempt_id)
+    }
+
+    pub(super) fn sandbox_id(&self) -> &SandboxId {
+        &self.sandbox_id
+    }
+
+    pub(super) fn snapshot_name(&self) -> String {
+        format!(
+            "{INTERNAL_OPERATION_SNAPSHOT_PREFIX}{ATTEMPT_DISK_PREFIX}{}",
+            self.attempt_id.hyphenated()
+        )
+    }
+
+    /// `CACHE_DIR/<sandbox>/snapshots/<name>`, which stands in for
+    /// `instance/` in a preparation or launch.
+    pub(super) fn clone_dir(&self) -> String {
+        format!(
+            "{}/{}/{SNAPSHOTS}/{}",
+            super::CACHE_DIR,
+            self.sandbox_id,
+            self.snapshot_name()
+        )
+    }
+
+    pub(super) fn sandbox_dir(&self) -> String {
+        format!("{}/{}", super::CACHE_DIR, self.sandbox_id)
+    }
+}
+
+/// Open the clone for booting, or refuse. `sandbox` is the sandbox's cache
+/// directory. The returned directory is the pinned clone.
+pub(super) fn open_pending_clone(sandbox: &File, disk: &AttemptDisk) -> Result<File, Status> {
+    let name = disk.snapshot_name();
+    let (instance, clone) = match open_pair(sandbox, &name)? {
+        Some(pair) => pair,
+        None => return Err(Status::not_found(format!("attempt disk {name} is absent"))),
+    };
+    if state_of(&instance, &clone)? != AttemptDiskState::Pending {
+        return Err(Status::failed_precondition(format!(
+            "attempt disk {name} isn't a pending clone of this sandbox's instance"
+        )));
+    }
+    if artifact_fs::btrfs::is_readonly(&clone).map_err(artifact_fs::error)? {
+        return Err(Status::failed_precondition(format!(
+            "attempt disk {name} is read-only"
+        )));
+    }
+    require_plaintext_rootfs(&clone, &name)?;
+    Ok(clone)
+}
+
+/// Report the clone's state without changing anything.
+pub(super) fn inspect(sandbox: &File, disk: &AttemptDisk) -> Result<AttemptDiskState, Status> {
+    match open_pair(sandbox, &disk.snapshot_name())? {
+        None => Ok(AttemptDiskState::Absent),
+        Some((instance, clone)) => state_of(&instance, &clone),
+    }
+}
+
+/// `instance/` and the subvolume under the clone's name, or `None` when the
+/// name is absent. Both must be btrfs subvolume roots.
+pub(super) fn open_pair(sandbox: &File, name: &str) -> Result<Option<(File, File)>, Status> {
+    let snapshots = match artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()) {
+        Ok(snapshots) => snapshots,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(artifact_fs::error(error)),
+    };
+    let clone = match artifact_fs::directory(&snapshots, OsStr::new(name)) {
+        Ok(clone) => clone,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(artifact_fs::error(error)),
+    };
+    let instance = artifact_fs::directory(sandbox, INSTANCE.as_ref()).map_err(|error| {
+        Status::failed_precondition(format!("attempt disk has no instance: {error}"))
+    })?;
+    Ok(Some((instance, clone)))
+}
+
+/// Classify by lineage. Anything else, such as a clone of an older instance
+/// or a subvolume planted under the name, is refused rather than guessed at.
+pub(super) fn state_of(instance: &File, clone: &File) -> Result<AttemptDiskState, Status> {
+    let info = |directory: &File| {
+        artifact_fs::btrfs::info(directory)
+            .map(|(_, info)| info)
+            .map_err(|error| {
+                Status::failed_precondition(format!("attempt disk isn't a subvolume: {error}"))
+            })
+    };
+    let (instance, clone) = (info(instance)?, info(clone)?);
+    match (instance.uuid, clone.uuid) {
+        (Some(instance_uuid), Some(_)) if clone.parent_uuid == Some(instance_uuid) => {
+            Ok(AttemptDiskState::Pending)
+        }
+        (Some(_), Some(clone_uuid)) if instance.parent_uuid == Some(clone_uuid) => {
+            Ok(AttemptDiskState::Committed)
+        }
+        _ => Err(Status::failed_precondition(
+            "attempt disk isn't related to this sandbox's instance",
+        )),
+    }
+}
+
+fn require_plaintext_rootfs(clone: &File, name: &str) -> Result<(), Status> {
+    use pplx_space_sandbox_model::sandbox_storage::DiskFile;
+    for file in ENCRYPTED_DISK_FILES {
+        if artifact_fs::disk_file_at(clone, file)? != DiskFile::Absent {
+            return Err(Status::failed_precondition(format!(
+                "attempt disk {name} holds an encrypted disk, which can't boot from a clone"
+            )));
+        }
+    }
+    if artifact_fs::disk_file_at(clone, ROOTFS)? != DiskFile::Present {
+        return Err(Status::failed_precondition(format!(
+            "attempt disk {name} has no rootfs"
+        )));
+    }
+    Ok(())
+}
+
+/// The launch's attempt disk, refused alongside an encrypted rootfs device.
+pub(super) fn launch_disk(
+    req: &crate::proto::LaunchSandboxRequest,
+) -> Result<Option<AttemptDisk>, Status> {
+    let Some(source) = req.launch_disk_source.as_ref() else {
+        return Ok(None);
+    };
+    if req
+        .rootfs_block_device_path
+        .as_deref()
+        .is_some_and(|path| !path.is_empty())
+    {
+        return Err(Status::failed_precondition(
+            "an encrypted rootfs can't boot from an attempt disk",
+        ));
+    }
+    AttemptDisk::from_source(&req.sandbox_id, source).map(Some)
+}
+
+/// Validate the clone and open its rootfs through the pinned clone directory,
+/// so the file bound into the jail is the one validated here.
+pub(super) fn open_clone_rootfs(disk: &AttemptDisk) -> Result<File, Status> {
+    let sandbox = trusted_paths::open_directory(disk.sandbox_dir().as_ref())?;
+    let clone = open_pending_clone(&sandbox, disk)?;
+    trusted_paths::open_regular_file(&clone, ROOTFS.as_ref())
+}
+
+/// Resolve and validate a request's launch source off the async runtime.
+/// Returns the clone directory that replaces `instance/`.
+pub(super) async fn resolve_clone_dir(
+    sandbox_id: &str,
+    source: Option<&crate::proto::LaunchDiskSource>,
+) -> Result<Option<String>, Status> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    let disk = AttemptDisk::from_source(sandbox_id, source)?;
+    tokio::task::spawn_blocking(move || {
+        let sandbox = trusted_paths::open_directory(disk.sandbox_dir().as_ref())?;
+        open_pending_clone(&sandbox, &disk)?;
+        Ok(Some(disk.clone_dir()))
+    })
+    .await
+    .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
+}
+
+#[cfg(test)]
+mod tests;

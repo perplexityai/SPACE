@@ -1,0 +1,288 @@
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use super::*;
+use crate::service::artifact_fs::{self, btrfs};
+
+const SANDBOX: &str = "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f";
+const ATTEMPT: &str = "0193d1f4-6a2b-7c3d-8e4f-000000000001";
+const MIB: usize = 1 << 20;
+
+/// A disposable sandbox directory on real btrfs: `instance/` holds E0 and
+/// `snapshots/` is ready for the clone. `None` unless opted in.
+struct Fixture {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    sandbox: File,
+    disk: AttemptDisk,
+}
+
+impl Fixture {
+    fn new() -> Option<Self> {
+        // CI includes ignored tests; host mutation still requires explicit opt-in.
+        let Some(root) = std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR") else {
+            eprintln!(
+                "not opted in: set SPACE_NODEMGR_TEST_BTRFS_DIR to a disposable btrfs directory"
+            );
+            return None;
+        };
+        assert!(nix::unistd::geteuid().is_root());
+        let temp = tempfile::tempdir_in(root).unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let sandbox = trusted_paths::open_directory(&root).unwrap();
+        btrfs::create(&sandbox, "instance".as_ref()).unwrap();
+        std::fs::write(root.join("instance/rootfs.ext4"), vec![b'0'; MIB]).unwrap();
+        std::fs::create_dir(root.join("snapshots")).unwrap();
+        let disk = AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap();
+        Some(Self {
+            _temp: temp,
+            root,
+            sandbox,
+            disk,
+        })
+    }
+
+    fn snapshots(&self) -> File {
+        trusted_paths::open_directory(&self.root.join("snapshots")).unwrap()
+    }
+
+    fn instance(&self) -> File {
+        trusted_paths::open_directory(&self.root.join("instance")).unwrap()
+    }
+
+    fn clone_path(&self) -> PathBuf {
+        self.root.join("snapshots").join(self.disk.snapshot_name())
+    }
+
+    /// What sbx-mgr's CreateBtrfsSnapshot{writable} makes.
+    fn make_clone(&self, readonly: bool) -> File {
+        let name = self.disk.snapshot_name();
+        btrfs::snapshot(&self.instance(), &self.snapshots(), name.as_ref(), readonly).unwrap();
+        trusted_paths::open_directory(&self.clone_path()).unwrap()
+    }
+
+    /// Bind the clone's rootfs where the jail would, and return its identity.
+    fn boot(&self, clone: &File) -> (PathBuf, Option<FileIdentity>) {
+        let rootfs = trusted_paths::open_regular_file(clone, ROOTFS.as_ref()).unwrap();
+        let target =
+            trusted_paths::open_bind_target(&self.sandbox, "jail-rootfs".as_ref()).unwrap();
+        trusted_paths::bind_pinned_files(&rootfs, &target).unwrap();
+        (
+            self.root.join("jail-rootfs"),
+            file_identity(&self.sandbox, "jail-rootfs").unwrap(),
+        )
+    }
+
+    fn remove_subvolumes(&self) {
+        let snapshots = self.snapshots();
+        for name in artifact_fs::entries(&snapshots).unwrap() {
+            artifact_fs::remove_at(&snapshots, &name).unwrap();
+        }
+        artifact_fs::remove_at(&self.sandbox, "instance".as_ref()).unwrap();
+    }
+}
+
+fn first_byte(path: &Path) -> u8 {
+    let mut byte = [0];
+    File::open(path).unwrap().read_exact(&mut byte).unwrap();
+    byte[0]
+}
+
+fn code<T: std::fmt::Debug>(result: Result<T, Status>) -> tonic::Code {
+    result.unwrap_err().code()
+}
+
+#[test]
+#[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
+fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanly() {
+    let Some(fx) = Fixture::new() else { return };
+    let disk = &fx.disk;
+    assert_eq!(
+        launch_source::inspect(&fx.sandbox, disk).unwrap(),
+        AttemptDiskState::Absent
+    );
+    assert_eq!(
+        code(commit_in(&fx.sandbox, disk, None)),
+        tonic::Code::NotFound
+    );
+
+    let clone = fx.make_clone(false);
+    launch_source::open_pending_clone(&fx.sandbox, disk).unwrap();
+    assert_eq!(
+        launch_source::inspect(&fx.sandbox, disk).unwrap(),
+        AttemptDiskState::Pending
+    );
+    let (jail, booted) = fx.boot(&clone);
+
+    // Only the VM that boots from this clone can publish it.
+    let instance_rootfs = file_identity(&fx.instance(), ROOTFS).unwrap();
+    for wrong in [None, instance_rootfs] {
+        assert_eq!(
+            code(commit_in(&fx.sandbox, disk, wrong)),
+            tonic::Code::FailedPrecondition
+        );
+    }
+    assert_eq!(
+        launch_source::inspect(&fx.sandbox, disk).unwrap(),
+        AttemptDiskState::Pending
+    );
+    // Deleting the clone under the running VM is refused; other snapshots aren't affected.
+    assert_eq!(
+        code(refuse_if_booted_from(booted, &fx.clone_path())),
+        tonic::Code::FailedPrecondition
+    );
+    refuse_if_booted_from(booted, &fx.root.join("instance")).unwrap();
+    refuse_if_booted_from(None, &fx.clone_path()).unwrap();
+
+    // Writers opened before the commit: the jail bind, an fd and a loop device.
+    let mut writer = std::fs::OpenOptions::new().write(true).open(&jail).unwrap();
+    let loop_device = String::from_utf8(
+        std::process::Command::new("losetup")
+            .args(["-f", "--show"])
+            .arg(fx.clone_path().join(ROOTFS))
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert!(loop_device.starts_with("/dev/loop"), "{loop_device}");
+
+    assert!(!commit_in(&fx.sandbox, disk, booted).unwrap());
+    assert_eq!(
+        launch_source::inspect(&fx.sandbox, disk).unwrap(),
+        AttemptDiskState::Committed
+    );
+
+    writer.write_all(b"1").unwrap();
+    writer.sync_all().unwrap();
+    let mut device = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&loop_device)
+        .unwrap();
+    device.seek(SeekFrom::Start(MIB as u64 - 1)).unwrap();
+    device.write_all(b"1").unwrap();
+    device.sync_all().unwrap();
+    drop(device);
+    let published = fx.root.join("instance").join(ROOTFS);
+    assert_eq!(first_byte(&published), b'1');
+    let bytes = std::fs::read(&published).unwrap();
+    assert_eq!(bytes[MIB - 1], b'1');
+    assert_eq!(file_identity(&fx.instance(), ROOTFS).unwrap(), booted);
+
+    // E0 is intact under the clone's name and sealed against writes.
+    let displaced = trusted_paths::open_directory(&fx.clone_path()).unwrap();
+    assert!(btrfs::is_readonly(&displaced).unwrap());
+    assert!(
+        std::fs::read(fx.clone_path().join(ROOTFS))
+            .unwrap()
+            .iter()
+            .all(|b| *b == b'0')
+    );
+    // A committed attempt can't be launched again from the displaced E0.
+    assert_eq!(
+        code(launch_source::open_pending_clone(&fx.sandbox, disk)),
+        tonic::Code::FailedPrecondition
+    );
+    // A retry, even from a node-mgr that lost track of the VM, confirms.
+    assert!(commit_in(&fx.sandbox, disk, booted).unwrap());
+    assert!(commit_in(&fx.sandbox, disk, None).unwrap());
+    // The displaced E0 isn't running, so sbx-mgr may delete it.
+    refuse_if_booted_from(booted, &fx.clone_path()).unwrap();
+
+    assert!(
+        std::process::Command::new("losetup")
+            .args(["-d", &loop_device])
+            .status()
+            .unwrap()
+            .success()
+    );
+    drop(writer);
+    nix::mount::umount(jail.as_path()).unwrap();
+    fx.remove_subvolumes();
+}
+
+#[test]
+#[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
+fn a_commit_interrupted_after_the_exchange_seals_on_retry() {
+    let Some(fx) = Fixture::new() else { return };
+    let clone = fx.make_clone(false);
+    let (jail, _booted) = fx.boot(&clone);
+    rustix::fs::renameat_with(
+        fx.snapshots(),
+        OsStr::new(&fx.disk.snapshot_name()),
+        &fx.sandbox,
+        "instance",
+        rustix::fs::RenameFlags::EXCHANGE,
+    )
+    .unwrap();
+    let displaced = trusted_paths::open_directory(&fx.clone_path()).unwrap();
+    assert!(!btrfs::is_readonly(&displaced).unwrap());
+    // The restarted node-mgr may not see the VM, which doesn't matter once exchanged.
+    assert!(commit_in(&fx.sandbox, &fx.disk, None).unwrap());
+    assert!(btrfs::is_readonly(&displaced).unwrap());
+    nix::mount::umount(jail.as_path()).unwrap();
+    fx.remove_subvolumes();
+}
+
+#[test]
+#[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
+fn clones_that_cant_boot_safely_are_refused_and_leave_instance_alone() {
+    let Some(fx) = Fixture::new() else { return };
+    let disk = &fx.disk;
+    let refused = |fx: &Fixture| {
+        assert_eq!(
+            code(launch_source::open_pending_clone(&fx.sandbox, &fx.disk)),
+            tonic::Code::FailedPrecondition
+        );
+        assert!(
+            std::fs::read(fx.root.join("instance").join(ROOTFS))
+                .unwrap()
+                .iter()
+                .all(|b| *b == b'0')
+        );
+    };
+
+    // Read-only.
+    fx.make_clone(true);
+    refused(&fx);
+    artifact_fs::remove_at(&fx.snapshots(), disk.snapshot_name().as_ref()).unwrap();
+
+    // Encrypted: either the LUKS COW or the plaintext pool COW.
+    for cow in launch_source::ENCRYPTED_DISK_FILES {
+        fx.make_clone(false);
+        std::fs::write(fx.clone_path().join(cow), b"cow").unwrap();
+        refused(&fx);
+        artifact_fs::remove_at(&fx.snapshots(), disk.snapshot_name().as_ref()).unwrap();
+    }
+
+    // No rootfs.
+    fx.make_clone(false);
+    std::fs::remove_file(fx.clone_path().join(ROOTFS)).unwrap();
+    refused(&fx);
+    artifact_fs::remove_at(&fx.snapshots(), disk.snapshot_name().as_ref()).unwrap();
+
+    // Stale: the clone predates a restore that replaced instance/.
+    fx.make_clone(false);
+    std::fs::rename(fx.root.join("instance"), fx.root.join("restored-from")).unwrap();
+    let restored_from = trusted_paths::open_directory(&fx.root.join("restored-from")).unwrap();
+    btrfs::snapshot(&restored_from, &fx.sandbox, "instance".as_ref(), false).unwrap();
+    refused(&fx);
+    assert_eq!(
+        code(launch_source::inspect(&fx.sandbox, disk)),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        code(commit_in(&fx.sandbox, disk, None)),
+        tonic::Code::FailedPrecondition
+    );
+    artifact_fs::remove_at(&fx.sandbox, "restored-from".as_ref()).unwrap();
+
+    // Planted: an unrelated subvolume under the clone's name.
+    artifact_fs::remove_at(&fx.snapshots(), disk.snapshot_name().as_ref()).unwrap();
+    btrfs::create(&fx.snapshots(), disk.snapshot_name().as_ref()).unwrap();
+    std::fs::write(fx.clone_path().join(ROOTFS), b"planted").unwrap();
+    refused(&fx);
+    fx.remove_subvolumes();
+}

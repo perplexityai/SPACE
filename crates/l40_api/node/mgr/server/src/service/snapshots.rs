@@ -1113,8 +1113,10 @@ impl NodeManagerService {
 
         let guard = self.lock_sandbox_artifacts(&req.sandbox_id).await?;
         let claim = self.claim_sandbox_mutation(&req.sandbox_id)?;
+        let sandbox_id = req.sandbox_id.clone();
         self.off_runtime("delete btrfs snapshot", move || {
             let _ownership = (guard, claim);
+            super::commit_exchange::refuse_if_booted(&sandbox_id, Path::new(&snapshot_path))?;
             if !std::path::Path::new(&snapshot_path).exists() {
                 return Err(Status::not_found(format!(
                     "snapshot not found: {snapshot_path}"

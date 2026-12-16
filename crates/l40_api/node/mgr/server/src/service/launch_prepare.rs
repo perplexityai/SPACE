@@ -328,6 +328,7 @@ impl NodeManagerService {
         {
             super::trusted_paths::validate_rootfs_device(sandbox_id, path)?;
         }
+        let launch_disk = super::launch_source::launch_disk(req)?;
         let (runtime, requested_runtime) =
             parse_runtime_request(&req.runtime, req.requested_execution.as_ref())?;
         let selection_mode = parse_execution_selection_mode(req.execution_selection_mode)?;
@@ -548,9 +549,10 @@ impl NodeManagerService {
         let instance_dir = format!("{CACHE_DIR}/{sandbox_id}/instance");
         let jail_dir = jail_root.clone();
         spawn_lifecycle_blocking(&_lifecycle_permit, move || {
-            let source = match &rootfs_device {
-                Some(device) => super::trusted_paths::open_rootfs_device(Path::new(device))?,
-                None => open_instance_rootfs(Path::new(&instance_dir))?,
+            let source = match (&rootfs_device, &launch_disk) {
+                (Some(device), _) => super::trusted_paths::open_rootfs_device(Path::new(device))?,
+                (None, Some(disk)) => super::launch_source::open_clone_rootfs(disk)?,
+                (None, None) => open_instance_rootfs(Path::new(&instance_dir))?,
             };
             let jail = super::trusted_paths::open_directory(Path::new(&jail_dir))?;
             let target =
@@ -909,9 +911,18 @@ impl NodeManagerService {
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
         let uid = ownership.lease.sandbox_uid;
         let cache_paths = prepare_sandbox_cache_paths(sandbox_id);
-        let cache_dir = cache_paths.instance_dir;
+        // An attempt's disk clone stands in for instance/, which this
+        // preparation then never opens, resizes or reowns.
+        let (cache_dir, rootfs_path) = match super::launch_source::resolve_clone_dir(
+            sandbox_id,
+            req.launch_disk_source.as_ref(),
+        )
+        .await?
+        {
+            Some(clone) => (clone.clone(), format!("{clone}/rootfs.ext4")),
+            None => (cache_paths.instance_dir, cache_paths.rootfs),
+        };
         let run_dir = format!("{RUN_DIR}/{sandbox_id}");
-        let rootfs_path = cache_paths.rootfs;
         let config_path = format!("{run_dir}/vm-config.json");
         let log_path = format!("{run_dir}/fc.log");
         let sandbox_cache_dir = cache_paths.sandbox_dir;
