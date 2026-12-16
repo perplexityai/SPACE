@@ -1009,6 +1009,9 @@ async fn expired_canary_on_unreachable_worker_pauses_after_recovery_deadline() -
         let leased = lease_selected_items(&db, cid, &[sbx_a], LEASE, 1).await?;
         assert_eq!(leased.len(), 1);
         assert_eq!(leased[0].subject_id, sbx_a);
+        if kind == Fr {
+            assert!(mark_run_started(pool, &leased[0]).await?);
+        }
         set_reach(pool, w_dead, false).await?;
         sqlx::query(sql!(
             "UPDATE runtime_upgrade_items

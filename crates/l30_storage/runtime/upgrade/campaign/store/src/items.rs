@@ -987,7 +987,7 @@ pub async fn finish_item_phase(
                          WHEN NOT $28 AND starts_with({eb}, $39)
                          THEN left($41 || COALESCE(NULLIF(substr({eb}, char_length($39) + 1), ''), $45), $44)
                          WHEN $33 IS NOT NULL AND ({eb} = $36 OR starts_with({eb}, $37)) THEN $33
-                         WHEN $28 AND $11 IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10)) THEN $11
+                         WHEN ($28 OR $8 > 0) AND $11 IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10)) THEN $11
                          ELSE $32
                      END
                      WHEN $16 AND (last_error = $9 OR starts_with(last_error, $10))
