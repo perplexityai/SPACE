@@ -1,9 +1,12 @@
-import { Suspense, useEffect, useState } from 'react';
+import { Suspense, useEffect, useMemo, useState } from 'react';
 import { useLocation, useSearchParams } from 'wouter';
-import { Button, Space, Tabs, Typography } from 'antd';
-import { ReloadOutlined } from '@ant-design/icons';
+import { Alert, Button, Tabs, Tooltip } from 'antd';
+import { IconAdjustments, IconFlame, IconLayersSubtract, IconRefresh, IconTag } from '@tabler/icons-react';
+import { MetricCard, PageHeader, SectionPanel } from '@/components/ui-primitives';
 import { adminApi } from '@/lib/api';
+import { useAuth } from '@/lib/auth';
 import { listStateParams, parseListState, type TemplateListState } from '@/lib/template-list';
+import { isManagingOrgAdmin } from '@/lib/userRoles';
 import type { Organization } from '@/lib/types';
 import { useTemplatesData } from './use-templates-data';
 import { useTemplateActions } from './template-actions';
@@ -13,10 +16,8 @@ import NodeAvailabilityTable from './node-availability-table';
 import WarmPoolPoliciesTable from './warm-pool-policies-table';
 import SpacedVersions from './spaced-versions';
 import SystemTemplates from './system-templates';
-import { COMPACT_TABLE_STYLE } from './template-cells';
 import { useUrlView } from './use-url-view';
 
-const { Title } = Typography;
 const TEMPLATES_VIEW_REFRESH_KEY = 'dashboard:templates';
 
 type Tab = 'templates' | 'releases' | 'policies' | 'nodes' | 'spaced' | 'system';
@@ -25,7 +26,6 @@ const TABS: readonly Tab[] = ['templates', 'releases', 'policies', 'nodes', 'spa
 interface View {
   tab: Tab;
   list: TemplateListState;
-  // The All releases and Node availability searches.
   rq: string;
   nq: string;
 }
@@ -48,8 +48,6 @@ function viewParams(view: View): URLSearchParams {
   return params;
 }
 
-// `useSearchParams` needs a Suspense boundary for `next build`; the state is
-// read from the URL synchronously on mount, so the fallback never shows.
 export default function TemplatesPageRoute() {
   return (
     <Suspense fallback={null}>
@@ -58,22 +56,56 @@ export default function TemplatesPageRoute() {
   );
 }
 
-// The Templates page: the searchable template list, the views across
-// templates (every release, warm pool policies, node copies, spaced
-// versions) and the system-template rebuild, as tabs. The URL holds the tab,
-// search, filters, sort and page (`useUrlView`), so a view can be shared,
-// survives a reload, and follows links and Back.
 function TemplatesPage() {
   const [searchParams] = useSearchParams();
   const [pathname] = useLocation();
-  const data = useTemplatesData({ viewKey: TEMPLATES_VIEW_REFRESH_KEY });
-  const actions = useTemplateActions(data);
   const [view, update] = useUrlView(searchParams, pathname, parseView, viewParams);
+  const { user, cluster, substrate } = useAuth();
+  const supportsClusterPools = substrate === 'k8s';
+  const canAdminTemplates = isManagingOrgAdmin(user, cluster);
+  const activeTabKey: Tab =
+    (view.tab === 'policies' && !supportsClusterPools)
+    || ((view.tab === 'spaced' || view.tab === 'system') && !canAdminTemplates)
+      ? 'templates'
+      : view.tab;
+  const data = useTemplatesData({
+    viewKey: TEMPLATES_VIEW_REFRESH_KEY,
+    loadInventory: activeTabKey === 'templates' || activeTabKey === 'nodes',
+  });
+  const actions = useTemplateActions(data);
   const [orgs, setOrgs] = useState<Organization[] | null>(null);
 
   useEffect(() => {
     adminApi.get<Organization[]>('/v1/orgs').then(setOrgs).catch(() => setOrgs(null));
   }, []);
+
+  const poolSummary = useMemo(() => {
+    let readySlots = 0;
+    let targetSlots = 0;
+    let activePools = 0;
+    let degradedPools = 0;
+    for (const release of data.templateReleases) {
+      for (const pool of release.warm_pools) {
+        if (!pool.enabled) continue;
+        activePools += 1;
+        readySlots += pool.ready_slots;
+        targetSlots += pool.target_ready_slots;
+        if (pool.target_ready_slots > 0 && pool.ready_slots < pool.target_ready_slots) {
+          degradedPools += 1;
+        }
+      }
+    }
+    const activePolicies = data.warmPoolPolicies.filter((policy) => policy.enabled).length;
+    const totalPolicies = data.warmPoolPolicies.length;
+    return {
+      readySlots,
+      targetSlots,
+      activePools,
+      degradedPools,
+      activePolicies,
+      totalPolicies,
+    };
+  }, [data.templateReleases, data.warmPoolPolicies]);
 
   const items = [
     {
@@ -92,18 +124,42 @@ function TemplatesPage() {
     },
     {
       key: 'releases',
-      label: `All releases${data.releasesLoaded ? ` (${data.templateReleases.length})` : ''}`,
+      label: `Releases${data.releasesLoaded ? ` (${data.templateReleases.length})` : ''}`,
       children: <ReleasesTable data={data} actions={actions} search={view.rq} onSearch={(rq) => update({ rq })} />,
     },
     ...(data.supportsClusterPools ? [{
       key: 'policies',
-      label: 'Warm pool policies',
+      label: 'Warm pools',
       children: <WarmPoolPoliciesTable data={data} actions={actions} />,
     }] : []),
     {
       key: 'nodes',
-      label: 'Node availability',
-      children: <NodeAvailabilityTable data={data} actions={actions} search={view.nq} onSearch={(nq) => update({ nq })} />,
+      label: 'Nodes',
+      children: (
+        <>
+          {data.inventoryError ? (
+            <Alert
+              type={data.inventoryLoaded ? 'warning' : 'error'}
+              showIcon
+              style={{ marginBottom: 12 }}
+              title={`Could not load node inventory: ${data.inventoryError}`}
+              description={data.inventoryLoaded ? 'Showing the last loaded node inventory.' : undefined}
+              action={(
+                <Button
+                  size="small"
+                  loading={data.loadingInventory}
+                  onClick={() => void data.refreshInventory({ showLoading: !data.inventoryLoaded }).catch(() => undefined)}
+                >
+                  Retry
+                </Button>
+              )}
+            />
+          ) : null}
+          {!data.inventoryError || data.inventoryLoaded ? (
+            <NodeAvailabilityTable data={data} actions={actions} search={view.nq} onSearch={(nq) => update({ nq })} />
+          ) : null}
+        </>
+      ),
     },
     ...(data.canAdminTemplates ? [{
       key: 'spaced',
@@ -118,23 +174,90 @@ function TemplatesPage() {
 
   return (
     <div className="compact-table">
-      <style>{COMPACT_TABLE_STYLE}</style>
-      <Space align="center" style={{ width: '100%', justifyContent: 'space-between', marginBottom: 8 }}>
-        <Title level={3} style={{ margin: 0 }}>Templates</Title>
-        <Button
-          icon={<ReloadOutlined />}
-          loading={data.manualRefreshing}
-          disabled={data.refreshCooldown}
-          onClick={data.handleManualRefresh}
-        >
-          Refresh
-        </Button>
-      </Space>
-      <Tabs
-        activeKey={items.some((item) => item.key === view.tab) ? view.tab : 'templates'}
-        onChange={(key) => update({ tab: key as Tab }, 'push')}
-        items={items}
+      <PageHeader
+        title="Templates & Warm Pools"
+        subtitle="Manage base templates, pinned releases, rolling warm-pool policies, and node cache availability"
+        actions={(
+          <Tooltip title="Refresh templates">
+            <Button
+              shape="circle"
+              icon={<IconRefresh size={16} stroke={1.75} />}
+              loading={data.manualRefreshing}
+              disabled={data.refreshCooldown}
+              onClick={data.handleManualRefresh}
+              aria-label="Refresh templates"
+            />
+          </Tooltip>
+        )}
       />
+
+      <div className="space-metric-strip">
+        <MetricCard
+          label="Templates"
+          value={data.templatesLoaded ? data.templates.length : '-'}
+          meta="Catalog base templates"
+          icon={<IconLayersSubtract size={16} stroke={1.75} />}
+          onClick={() => update({ tab: 'templates' }, 'push')}
+        />
+        <MetricCard
+          label="Releases"
+          value={data.releasesLoaded ? data.templateReleases.length : '-'}
+          meta="Published across catalog"
+          icon={<IconTag size={16} stroke={1.75} />}
+          onClick={() => update({ tab: 'releases' }, 'push')}
+        />
+        <MetricCard
+          label="Warm pool slots"
+          value={data.supportsClusterPools ? (data.releasesLoaded ? `${poolSummary.readySlots} / ${poolSummary.targetSlots}` : '-') : 'n/a'}
+          tone={
+            !data.supportsClusterPools
+              ? 'neutral'
+              : poolSummary.degradedPools > 0
+                ? 'warning'
+                : poolSummary.readySlots > 0
+                  ? 'positive'
+                  : 'neutral'
+          }
+          meta={
+            data.supportsClusterPools
+              ? `${poolSummary.activePools} active pools · ${poolSummary.degradedPools} below target`
+              : 'Kubernetes clusters only'
+          }
+          icon={<IconFlame size={16} stroke={1.75} />}
+          onClick={data.supportsClusterPools ? () => update({ tab: 'policies' }, 'push') : undefined}
+        />
+        <MetricCard
+          label="Warm pool policies"
+          value={
+            !data.supportsClusterPools
+              ? 'n/a'
+              : data.warmPoolPoliciesLoaded && !data.warmPoolPoliciesError
+                ? poolSummary.activePolicies
+                : '-'
+          }
+          tone={data.supportsClusterPools && data.warmPoolPoliciesError ? 'warning' : 'neutral'}
+          meta={
+            !data.supportsClusterPools
+              ? 'Kubernetes clusters only'
+              : data.warmPoolPoliciesError
+                ? 'Could not load warm pool policies'
+                : data.warmPoolPoliciesLoaded
+                  ? `${poolSummary.totalPolicies} total rolling policies`
+                  : 'Loading policies...'
+          }
+          icon={<IconAdjustments size={16} stroke={1.75} />}
+          onClick={data.supportsClusterPools ? () => update({ tab: 'policies' }, 'push') : undefined}
+        />
+      </div>
+
+      <SectionPanel>
+        <Tabs
+          activeKey={activeTabKey}
+          onChange={(key) => update({ tab: key as Tab }, 'push')}
+          items={items}
+        />
+      </SectionPanel>
+
       {actions.modals}
     </div>
   );

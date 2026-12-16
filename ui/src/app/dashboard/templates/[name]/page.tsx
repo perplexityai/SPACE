@@ -1,7 +1,8 @@
 import { Suspense, useEffect, useMemo, useState } from 'react';
 import { Link, useLocation, useParams, useSearchParams } from 'wouter';
-import { Button, Popconfirm, Result, Space, Spin, Tabs, Tag, Tooltip, Typography } from 'antd';
-import { ArrowLeftOutlined, DeleteOutlined, ReloadOutlined } from '@ant-design/icons';
+import { Button, Popconfirm, Result, Space, Spin, Tabs, Tooltip, Typography } from 'antd';
+import { IconArrowLeft, IconRefresh, IconTrash } from '@tabler/icons-react';
+import { PageHeader, SectionPanel, StatusPill } from '@/components/ui-primitives';
 import { adminApi } from '@/lib/api';
 import { LATEST_TAG, shortHash } from '@/lib/template-format';
 import { linkableTemplates } from '@/lib/system-template-rebuild';
@@ -10,7 +11,7 @@ import { firstReadError } from '@/lib/template-reads';
 import type { Organization } from '@/lib/types';
 import { useTemplatesData } from '../use-templates-data';
 import { useTemplateActions } from '../template-actions';
-import { COMPACT_TABLE_STYLE, ReadErrorAlert } from '../template-cells';
+import { ReadErrorAlert } from '../template-cells';
 import { TemplateBuildsPanel } from '../template-builds';
 import TemplateOverview from '../template-overview';
 import TemplatePool from '../template-pool';
@@ -21,12 +22,11 @@ import SystemTemplateRebuild from '../system-template-rebuild';
 import { TEMPLATE_SECTIONS, templateSandboxesHref, type TemplateSection } from '../links';
 import { useUrlView } from '../use-url-view';
 
-const { Title, Text } = Typography;
+const { Title } = Typography;
 const SYSTEM_TEMPLATES = new Set(['seed', 'code-runtime']);
 
 interface View {
   tab: TemplateSection;
-  // The release a search named, marked in the Releases tab.
   release: string | null;
   rq: string;
   nq: string;
@@ -59,15 +59,11 @@ export default function TemplateDetailRoute() {
   );
 }
 
-// One template: its settings, releases, builds, warm pool, node copies and
-// sandboxes, as tabs whose choice is in the URL.
 function TemplateDetailPage() {
-  // Template names are URL-safe (`[A-Za-z0-9._-]`), so the segment is the name.
   const { name } = useParams<{ name: string }>();
   const [pathname, setLocation] = useLocation();
   const [searchParams] = useSearchParams();
   const data = useTemplatesData({ viewKey: `dashboard:templates:${name}`, templateName: name });
-  // A delete waits for its operation; by then the operator may have left.
   const actions = useTemplateActions(data, {
     onTemplateDeleted: () => {
       if (window.location.pathname === pathname) setLocation('/dashboard/templates');
@@ -96,7 +92,19 @@ function TemplateDetailPage() {
   })[0] : null), [template, data.templateReleases, data.releasesLoaded, data.inventory, data.inventoryLoaded, data.warmPoolPolicies, data.supportsClusterPools]);
 
   const back = (
-    <Link href="/dashboard/templates"><ArrowLeftOutlined /> Templates</Link>
+    <Link
+      href="/dashboard/templates"
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 6,
+        fontSize: 13,
+        color: 'var(--fg-secondary)',
+        textDecoration: 'none',
+      }}
+    >
+      <IconArrowLeft size={14} stroke={1.75} /> Templates
+    </Link>
   );
 
   if (data.templateMissing) {
@@ -114,7 +122,7 @@ function TemplateDetailPage() {
     if (readError) {
       return (
         <div>
-          <div style={{ marginBottom: 8 }}>{back}</div>
+          <div style={{ marginBottom: 10 }}>{back}</div>
           <ReadErrorAlert what={`template ${name}`} error={readError} data={data} style={{ maxWidth: 720 }} />
         </div>
       );
@@ -130,7 +138,17 @@ function TemplateDetailPage() {
     {
       key: 'overview',
       label: 'Overview',
-      children: <TemplateOverview template={template} current={row?.current ?? null} newest={row?.newest ?? null} releaseCount={releaseCount} orgLabel={orgLabel} data={data} actions={actions} />,
+      children: (
+        <TemplateOverview
+          template={template}
+          current={row?.current ?? null}
+          newest={row?.newest ?? null}
+          releaseCount={releaseCount}
+          orgLabel={orgLabel}
+          data={data}
+          actions={actions}
+        />
+      ),
     },
     {
       key: 'releases',
@@ -199,49 +217,69 @@ function TemplateDetailPage() {
 
   return (
     <div className="compact-table">
-      <style>{COMPACT_TABLE_STYLE}</style>
-      <div style={{ marginBottom: 4 }}>{back}</div>
-      <Space align="center" style={{ width: '100%', justifyContent: 'space-between', marginBottom: 8 }}>
-        <Space align="center" size={8} wrap>
-          <Title level={3} style={{ margin: 0 }}>{template.name}</Title>
-          <Tag style={{ marginInlineEnd: 0 }}>{orgLabel}</Tag>
-          {template.desired_state !== 'present' ? <Tag color="orange" style={{ marginInlineEnd: 0 }}>{template.desired_state}</Tag> : null}
-          {row?.current ? (
-            <Tooltip title={row.current.content_hash}>
-              <Text type="secondary">current <code>{shortHash(row.current.content_hash)}</code></Text>
+      <div style={{ marginBottom: 10 }}>{back}</div>
+      <PageHeader
+        title={template.name}
+        meta={(
+          <Space size={6} wrap>
+            <StatusPill tone="neutral">{orgLabel}</StatusPill>
+            {template.desired_state !== 'present' ? (
+              <StatusPill tone="warning">{template.desired_state}</StatusPill>
+            ) : null}
+            {row?.current ? (
+              <Tooltip title={row.current.content_hash}>
+                <span style={{ display: 'inline-flex' }}>
+                  <StatusPill tone="positive">
+                    <span>current</span>
+                    <code style={{ fontSize: 11.5 }}>{shortHash(row.current.content_hash)}</code>
+                  </StatusPill>
+                </span>
+              </Tooltip>
+            ) : row?.newest ? (
+              <Tooltip title={`No release holds ${LATEST_TAG}, so creating a sandbox by the template's name fails.`}>
+                <span style={{ display: 'inline-flex' }}>
+                  <StatusPill tone="warning">no {LATEST_TAG}</StatusPill>
+                </span>
+              </Tooltip>
+            ) : data.releasesLoaded ? (
+              <StatusPill tone="neutral">no release</StatusPill>
+            ) : null}
+          </Space>
+        )}
+        actions={(
+          <>
+            <Tooltip title="Refresh template">
+              <Button
+                shape="circle"
+                icon={<IconRefresh size={16} stroke={1.75} />}
+                loading={data.manualRefreshing}
+                disabled={data.refreshCooldown}
+                onClick={data.handleManualRefresh}
+                aria-label="Refresh template"
+              />
             </Tooltip>
-          ) : row?.newest ? (
-            <Tooltip title={`No release holds ${LATEST_TAG}, so creating a sandbox by the template's name fails.`}>
-              <Tag color="warning" style={{ marginInlineEnd: 0 }}>no {LATEST_TAG}</Tag>
-            </Tooltip>
-          ) : data.releasesLoaded ? <Tag style={{ marginInlineEnd: 0 }}>no release</Tag> : null}
-        </Space>
-        <Space>
-          <Button
-            icon={<ReloadOutlined />}
-            loading={data.manualRefreshing}
-            disabled={data.refreshCooldown}
-            onClick={data.handleManualRefresh}
-          >
-            Refresh
-          </Button>
-          <Popconfirm
-            title={`Delete template ${template.name}?`}
-            okText="Delete"
-            okType="danger"
-            onConfirm={() => actions.handleDelete(template.name)}
-          >
-            <Button
-              danger
-              icon={<DeleteOutlined />}
-              loading={actions.templateOperationRunning(`delete-template:${template.name}`)}
+            <Popconfirm
+              title={`Delete template ${template.name}?`}
+              okText="Delete"
+              okType="danger"
+              onConfirm={() => actions.handleDelete(template.name)}
             >
-              Delete
-            </Button>
-          </Popconfirm>
-        </Space>
-      </Space>
-      <Tabs activeKey={tab} onChange={(key) => update({ tab: key as TemplateSection }, 'push')} items={items} />
+              <Button
+                danger
+                icon={<IconTrash size={16} stroke={1.75} />}
+                loading={actions.templateOperationRunning(`delete-template:${template.name}`)}
+              >
+                Delete
+              </Button>
+            </Popconfirm>
+          </>
+        )}
+      />
+
+      <SectionPanel>
+        <Tabs activeKey={tab} onChange={(key) => update({ tab: key as TemplateSection }, 'push')} items={items} />
+      </SectionPanel>
+
       {actions.modals}
     </div>
   );

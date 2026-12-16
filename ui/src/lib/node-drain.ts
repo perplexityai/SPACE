@@ -19,6 +19,27 @@ export function typedConfirmationMatches(typed: string, phrase: string): boolean
   return phrase.length > 0 && typed.trim() === phrase;
 }
 
+export type DrainConfirmOutcome = 'proceed' | 'changed' | 'unavailable';
+
+// Verifies a v2 typed confirmation against a fresh single-node read from the
+// Admin API right before submitting, so confirmation integrity never depends
+// on reconciling potentially stale regular vs. ranked list caches. Fails
+// closed (`'unavailable'`) if the single-node check cannot complete.
+export async function verifyDrainBeforeConfirm<T>(params: {
+  requiresCheck: boolean;
+  fetchFresh: () => Promise<T>;
+  hasChanged: (fresh: T) => boolean;
+}): Promise<DrainConfirmOutcome> {
+  if (!params.requiresCheck) return 'proceed';
+  let fresh: T;
+  try {
+    fresh = await params.fetchFresh();
+  } catch {
+    return 'unavailable';
+  }
+  return params.hasChanged(fresh) ? 'changed' : 'proceed';
+}
+
 // ------------------------------------------------------------- refusals
 
 // A refused node action as the page shows it: one line per reason, and for
@@ -610,4 +631,114 @@ export function residencyLabel(mode: string): { label: string; tooltip: string }
     label: 'rows only',
     tooltip: "The gates count the database rows that place a sandbox on this node, whatever the node reports: a row the node's report omits (census absent) still holds the node.",
   };
+}
+
+// ------------------------------------------------------------- bounded drain-candidate fetch
+
+// Reads drain-candidate workers with a shared deadline on both the ranked census
+// read and its fallback read, so a stalled ranked read falls back and a stalled
+// fallback rejects instead of hanging manual/automatic refresh indefinitely.
+// Each request path records its own `readAtMs` when issued so a fallback read
+// started after a cancel is never timestamped with an earlier stalled ranked read.
+export async function fetchBoundedDrainCandidates<T>(
+  fetchRanked: (signal: AbortSignal) => Promise<T>,
+  fetchFallback: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  runWithTimeout: <R>(ms: number, fn: (signal: AbortSignal) => Promise<R>) => Promise<R>,
+  now: () => number = Date.now,
+  outerSignal?: AbortSignal,
+): Promise<{ data: T; fellBack: boolean; readAtMs: number }> {
+  const rankedReadAtMs = now();
+  try {
+    const data = await runWithTimeout(timeoutMs, fetchRanked);
+    return { data, fellBack: false, readAtMs: rankedReadAtMs };
+  } catch (err) {
+    if (outerSignal?.aborted) throw err;
+    const fallbackReadAtMs = now();
+    const data = await runWithTimeout(timeoutMs, fetchFallback);
+    return { data, fellBack: true, readAtMs: fallbackReadAtMs };
+  }
+}
+
+// Tracks node list reads and their loading flag:
+// - Publication is ordered monotonically by `(readAtMs, request)` so a fallback
+//   GET issued after an already-published GET still publishes its fresher rows,
+//   a successful poll superseded by a failing manual refresh still publishes
+//   its fresher rows, and an older GET finishing late never overwrites newer
+//   data.
+// - Loading clears when the latest started request settles (even if started
+//   with `showLoading: false` after a mutation), while superseded reads never
+//   clear loading early.
+export class NodesReadTracker {
+  private latest = 0;
+  private highestPublishedReadAtMs = -Infinity;
+  private highestPublishedRequest = 0;
+  private loading = false;
+
+  start(showLoading: boolean): { request: number; loading: boolean } {
+    this.latest += 1;
+    if (showLoading) {
+      this.loading = true;
+    }
+    return { request: this.latest, loading: this.loading };
+  }
+
+  isLatest(request: number): boolean {
+    return request === this.latest;
+  }
+
+  succeed(request: number, readAtMs = request): { isLatest: boolean; publish: boolean } {
+    const isLatest = request === this.latest;
+    const isNewer =
+      readAtMs > this.highestPublishedReadAtMs
+      || (readAtMs === this.highestPublishedReadAtMs && request > this.highestPublishedRequest);
+    if (isNewer) {
+      this.highestPublishedReadAtMs = readAtMs;
+      this.highestPublishedRequest = request;
+    }
+    return { isLatest, publish: isNewer };
+  }
+
+  settle(request: number): { isLatest: boolean; loading: boolean } {
+    const isLatest = request === this.latest;
+    if (isLatest) {
+      this.loading = false;
+    }
+    return { isLatest, loading: this.loading };
+  }
+
+  isLoading(): boolean {
+    return this.loading;
+  }
+}
+
+// Paces background drain-candidate polls after repeated failures so a degraded
+// Admin API / DB is not hammered on every 1-second tick when the candidate
+// refresh key remains stale.
+export class DrainCandidatesPollPacer {
+  private consecutiveFailures = 0;
+  private nextAllowedAtMs = 0;
+  private readonly baseDelayMs: number;
+  private readonly maxDelayMs: number;
+
+  constructor(baseDelayMs: number, maxDelayMs = 60_000) {
+    this.baseDelayMs = baseDelayMs;
+    this.maxDelayMs = maxDelayMs;
+  }
+
+  canPoll(now = Date.now()): boolean {
+    return now >= this.nextAllowedAtMs;
+  }
+
+  recordSuccess(): void {
+    this.consecutiveFailures = 0;
+    this.nextAllowedAtMs = 0;
+  }
+
+  recordFailure(now = Date.now()): number {
+    this.consecutiveFailures += 1;
+    const delayMs = Math.min(this.maxDelayMs, this.baseDelayMs * 2 ** (this.consecutiveFailures - 1));
+    this.nextAllowedAtMs = now + delayMs;
+    return delayMs;
+  }
 }

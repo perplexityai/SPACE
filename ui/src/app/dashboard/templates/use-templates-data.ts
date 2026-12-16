@@ -109,14 +109,17 @@ interface Options {
   viewKey: string;
   // Only this template (the template page), read with `GET /templates/{name}`.
   templateName?: string;
+  // Whether to load fleet-wide node template inventory immediately on mount.
+  // Defaults to false so `/v1/nodes/templates` is lazy-loaded only when the
+  // Nodes tab is opened (via `loadInventory: true` or `ensureInventory()`).
+  loadInventory?: boolean;
 }
 
 // What the Templates views read, and their refreshes. The list reads every
 // template; the template page reads its own, and `template` is null once
-// the API answers that it does not exist. Every view reads the releases, the
-// node inventory and the cluster's warm pools: the API has no per-template
-// form of those reads.
-export function useTemplatesData({ viewKey, templateName }: Options) {
+// the API answers that it does not exist. Node inventory (`/v1/nodes/templates`)
+// is lazy-loaded only when needed so large fleets do not fan out on mount.
+export function useTemplatesData({ viewKey, templateName, loadInventory = false }: Options) {
   const { message } = App.useApp();
   const { user, cluster, substrate } = useAuth();
   const [templateReleases, setTemplateReleases] = useState<TemplateRelease[]>([]);
@@ -131,8 +134,11 @@ export function useTemplatesData({ viewKey, templateName }: Options) {
   const [baseSnapshotPolicies, setBaseSnapshotPolicies] = useState<Record<string, BaseSnapshotPolicy>>({});
   const [inventory, setInventory] = useState<NodeTemplateInventory[]>([]);
   const [inventoryLoaded, setInventoryLoaded] = useState(false);
+  const [inventoryError, setInventoryError] = useState<string | null>(null);
   const [clusterPools, setClusterPools] = useState<ClusterPoolConfig[]>([]);
   const [warmPoolPolicies, setWarmPoolPolicies] = useState<WarmPoolPolicy[]>([]);
+  const [warmPoolPoliciesLoaded, setWarmPoolPoliciesLoaded] = useState(false);
+  const [warmPoolPoliciesError, setWarmPoolPoliciesError] = useState<string | null>(null);
   const [warmPoolPolicyCapabilities, setWarmPoolPolicyCapabilities] = useState<WarmPoolPolicyCapabilities>({});
   const [loadingReleases, setLoadingReleases] = useState(true);
   // A promotion's state is read from the releases; until they first load it
@@ -152,7 +158,8 @@ export function useTemplatesData({ viewKey, templateName }: Options) {
   }));
   const [periodicAttempts] = useState(() => attemptGate(VIEW_REFRESH_STALE_MS));
   const [loadingTemplates, setLoadingTemplates] = useState(true);
-  const [loadingInventory, setLoadingInventory] = useState(true);
+  const [loadingInventory, setLoadingInventory] = useState(loadInventory);
+  const inventoryWanted = useRef(loadInventory);
   const [spacedCounts, setSpacedCounts] = useState<SpacedCounts | null>(null);
   const [spacedCountsError, setSpacedCountsError] = useState<string | null>(null);
   // The spaced counts are read once a view shows them, then on Refresh.
@@ -317,9 +324,13 @@ export function useTemplatesData({ viewKey, templateName }: Options) {
           value: (items) => {
             setInventory(items);
             setInventoryLoaded(true);
+            setInventoryError(null);
           },
           // Keep the last rendered view when node-api inventory is briefly unavailable.
-          error: (err) => console.warn(errorMessage(err)),
+          error: (err) => {
+            console.warn(errorMessage(err));
+            setInventoryError(errorMessage(err));
+          },
         },
       );
     } catch (err) {
@@ -349,6 +360,8 @@ export function useTemplatesData({ viewKey, templateName }: Options) {
   const refreshWarmPoolPolicies = async (mode: ReadMode = 'next') => {
     if (!supportsClusterPools) {
       setWarmPoolPolicies([]);
+      setWarmPoolPoliciesLoaded(false);
+      setWarmPoolPoliciesError(null);
       return [];
     }
     try {
@@ -356,7 +369,17 @@ export function useTemplatesData({ viewKey, templateName }: Options) {
         reads.policies,
         mode,
         (signal) => adminApi.get<WarmPoolPolicy[]>('/v1/warm-pool-policies', { signal }),
-        { value: setWarmPoolPolicies, error: () => undefined },
+        {
+          value: (items) => {
+            setWarmPoolPolicies(items);
+            setWarmPoolPoliciesLoaded(true);
+            setWarmPoolPoliciesError(null);
+          },
+          error: (err) => {
+            console.warn(errorMessage(err));
+            setWarmPoolPoliciesError(errorMessage(err));
+          },
+        },
       );
     } catch (err) {
       throw refreshFailure(err, 'warm pool policies');
@@ -383,6 +406,16 @@ export function useTemplatesData({ viewKey, templateName }: Options) {
     ).catch(() => ({}));
   };
 
+  const ensureInventory = () => {
+    if (inventoryWanted.current && !inventoryError) return;
+    inventoryWanted.current = true;
+    void refreshInventory({ showLoading: !inventoryLoaded, mode: 'poll' }).catch(() => undefined);
+  };
+
+  useEffect(() => {
+    if (loadInventory) ensureInventory();
+  }, [loadInventory]);
+
   // Open builds panels and the list's latest-build cells read again on each
   // refresh, answered or failed: a failed refresh must not leave their
   // unread rows unread. Only a refresh whose reads all answered makes the
@@ -397,7 +430,7 @@ export function useTemplatesData({ viewKey, templateName }: Options) {
       refreshTemplateReleases({ showLoading, mode }),
       spaced ? refreshSpacedCounts(mode) : Promise.resolve(),
       refreshTemplates({ showLoading, includeBaseSnapshotPolicies, mode }),
-      refreshInventory({ showLoading, mode }),
+      inventoryWanted.current ? refreshInventory({ showLoading, mode }) : Promise.resolve(),
       refreshClusterPools(mode),
       refreshWarmPoolPolicies(mode),
       refreshWarmPoolPolicyCapabilities(mode),
@@ -432,7 +465,7 @@ export function useTemplatesData({ viewKey, templateName }: Options) {
   };
 
   useEffect(() => {
-    loadingRef.current = loadingReleases || loadingTemplates || loadingInventory;
+    loadingRef.current = loadingReleases || loadingTemplates || (inventoryWanted.current && loadingInventory);
   }, [loadingReleases, loadingTemplates, loadingInventory]);
 
   useEffect(() => {
@@ -440,6 +473,11 @@ export function useTemplatesData({ viewKey, templateName }: Options) {
     setTemplateMissing(false);
     setTemplatesLoaded(false);
     setTemplatesError(null);
+    setInventoryError(null);
+    setWarmPoolPoliciesLoaded(false);
+    setWarmPoolPoliciesError(null);
+    if (loadInventory) inventoryWanted.current = true;
+    setLoadingInventory(inventoryWanted.current);
     void refresh({ includeBaseSnapshotPolicies: withBaseSnapshotPolicy }).catch((err: unknown) => {
       if (reportableFailure(err)) message.error(errorMessage(err));
     });
@@ -448,6 +486,7 @@ export function useTemplatesData({ viewKey, templateName }: Options) {
       clearInterval(interval);
       // A read started for the previous template or substrate never writes.
       for (const slot of Object.values(reads)) slot.reset();
+      inventoryWanted.current = false;
     };
   }, [substrate, templateName]);
 
@@ -571,16 +610,20 @@ export function useTemplatesData({ viewKey, templateName }: Options) {
     loadingInventory,
     inventory,
     inventoryLoaded,
+    inventoryError,
     availabilityRows,
     templateCapableNodes,
     baseSnapshotPolicies,
     clusterPools,
     clusterPoolById,
     warmPoolPolicies,
+    warmPoolPoliciesLoaded,
+    warmPoolPoliciesError,
     warmPoolPolicyCapabilities,
     spacedCounts,
     spacedCountsError,
     showSpacedCounts,
+    ensureInventory,
     refreshGeneration,
     manualRefreshing,
     refreshCooldown,
