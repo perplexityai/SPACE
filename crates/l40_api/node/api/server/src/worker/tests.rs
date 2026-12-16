@@ -100,6 +100,33 @@ fn public_worker_api_never_accepts_an_explicit_operation_owner() {
     }
 }
 
+#[test]
+fn public_worker_api_never_accepts_cold_boot_restore_selectors() {
+    reject_public_cold_boot_restore(&None, &None).unwrap();
+    reject_public_cold_boot_restore(&Some("suspend".to_string()), &None).unwrap();
+    assert_eq!(
+        reject_public_cold_boot_restore(&Some("suspend-cold-boot".to_string()), &None)
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        reject_public_cold_boot_restore(&None, &Some("sha256:1111".to_string()))
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        reject_public_cold_boot_restore(
+            &Some("suspend-cold-boot".to_string()),
+            &Some("sha256:1111".to_string()),
+        )
+        .unwrap_err()
+        .code(),
+        tonic::Code::InvalidArgument
+    );
+}
+
 #[tokio::test]
 async fn service_port_ingress_first_frame_wait_is_bounded() {
     let error = read_service_port_ingress_first_frame(
