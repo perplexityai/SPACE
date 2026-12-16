@@ -299,6 +299,20 @@ space_py_test(
     ],
 )
 
+expand_template(
+    name = "seed_rootfs_image_test_config",
+    out = "seed_rootfs_image_test.resolved.yaml",
+    substitutions = select({
+        "@platforms//cpu:arm64": {
+            "{SEED_ARCH}": "arm64",
+        },
+        "@platforms//cpu:x86_64": {
+            "{SEED_ARCH}": "amd64",
+        },
+    }),
+    template = "seed_rootfs_image_test.yaml",
+)
+
 space_oci_image_test(
     name = "seed_rootfs_image_test",
     args = select({
@@ -311,7 +325,7 @@ space_oci_image_test(
             "linux/amd64",
         ],
     }),
-    configs = ["seed_rootfs_image_test.yaml"],
+    configs = [":seed_rootfs_image_test_config"],
     image = ":seed_rootfs_image",
     target_compatible_with = _LINUX_SEED_COMPATIBLE,
 )

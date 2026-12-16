@@ -20,4 +20,5 @@ if ((${#files[@]} == 0)); then
   exit 0
 fi
 
-sed -i -E "s#https?://((archive|security)\.ubuntu\.com/ubuntu|ports\.ubuntu\.com/ubuntu-ports)/?#${mirror}#g" "${files[@]}"
+escaped_mirror="$(printf '%s' "${mirror}" | sed -e 's/[\\&#]/\\&/g')"
+sed -i -E "s#https?://((archive|security)\.ubuntu\.com/ubuntu|ports\.ubuntu\.com/ubuntu-ports)/?#${escaped_mirror}#g" "${files[@]}"
