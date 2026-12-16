@@ -45,6 +45,10 @@ const POSTGRES_BIN_ENV: &str = "SPACE_TEST_POSTGRES_BIN";
 /// before the server binds it.
 const LOCAL_POSTGRES_ATTEMPTS: u32 = 3;
 
+/// How long a fixture waits for its local server's launcher to exit before it
+/// kills the launcher. The launcher allows the server 10 seconds to stop.
+const LOCAL_POSTGRES_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Numbers this process's local servers, for their `cluster_name`.
 static LOCAL_POSTGRES_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
@@ -117,7 +121,22 @@ impl Drop for LocalPostgresProcess {
         if !signaled {
             let _ = self.0.kill();
         }
-        let _ = self.0.wait();
+        // The launcher stops the server within its own bound. Should the
+        // launcher itself not exit, kill it: a test must not hang in teardown.
+        let deadline = removal_started + LOCAL_POSTGRES_STOP_TIMEOUT;
+        loop {
+            match self.0.try_wait() {
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                    break;
+                }
+                Ok(Some(_)) | Err(_) => break,
+            }
+        }
         eprintln!(
             "pg_test_support: local postgres removal {:.2}s",
             removal_started.elapsed().as_secs_f64()

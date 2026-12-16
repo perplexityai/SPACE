@@ -111,10 +111,38 @@ export LC_ALL=C
 pg_stage=""
 pg_data=""
 child_pid=""
+# Stops the server and waits for it to exit. `child_pid` is not always the
+# server: as root it is the subshell that dropped privileges, and signalling
+# that leaves the server running. So this signals the postmaster by the PID it
+# recorded. SIGINT is a fast shutdown, which ends client sessions; SIGTERM
+# would wait for every session to close, and a test can still hold one when it
+# stops its server. A server that has not exited after 10 seconds is killed.
+stop_postgres() {
+  local postmaster_pid=""
+  if [[ -n "${pg_data}" && -r "${pg_data}/postmaster.pid" ]]; then
+    postmaster_pid="$(head -n 1 "${pg_data}/postmaster.pid" 2>/dev/null || true)"
+  fi
+  if [[ ! "${postmaster_pid}" =~ ^[0-9]+$ ]]; then
+    return 0
+  fi
+  kill -INT "${postmaster_pid}" 2>/dev/null || return 0
+  local waited=0
+  while kill -0 "${postmaster_pid}" 2>/dev/null; do
+    if [[ "${waited}" -ge 100 ]]; then
+      kill -KILL "${postmaster_pid}" 2>/dev/null || true
+      break
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+}
+
 cleanup() {
   if [[ -n "${child_pid}" ]]; then
+    stop_postgres
     kill -TERM "${child_pid}" 2>/dev/null || true
     wait "${child_pid}" 2>/dev/null || true
+    child_pid=""
   fi
   if [[ -n "${pg_data}" ]]; then
     rm -rf "${pg_data}"
