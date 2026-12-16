@@ -2451,7 +2451,7 @@ async fn a_sandbox_inheriting_a_held_template_is_held() {
 /// sandbox swapping its override for the older default the node still has.
 #[tokio::test]
 async fn a_sandbox_only_pass_reconciles_the_inherited_template_first() {
-    use network_policy::{ForwardRuleReaders, add_inherited_templates, sandbox_hold};
+    use network_policy::{ForwardRuleReaders, add_inherited_templates};
     use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
     let sandbox = |template: &str, source: NetworkPolicySource| SandboxNetworkPolicyState {
         sandbox_id: SandboxId::new().to_string(),
@@ -2504,26 +2504,33 @@ async fn a_sandbox_only_pass_reconciles_the_inherited_template_first() {
     )
     .await;
 
-    let mut refusing = ForwardRuleReaders::new(|_| std::future::ready(false));
+    let inheritors: Vec<String> = response.sandboxes[..2]
+        .iter()
+        .map(|sandbox| format!("sandbox:{}", sandbox.sandbox_id))
+        .collect();
+    let override_id = response.sandboxes[2].sandbox_id.clone();
+    let mut managers = FakeManagers::default();
+    let mut element_errors = BTreeMap::new();
     network_policy::apply_network_policy_state(
-        GetNodeNetworkPolicyStateResponse {
-            templates: response.templates,
-            sandboxes: Vec::new(),
-        },
+        response,
         &mut ReconcileStats::default(),
         "node-1",
-        &mut FakeManagers::default(),
-        &mut refusing,
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(false)),
         &mut BTreeSet::new(),
-        &mut BTreeMap::new(),
+        &mut element_errors,
     )
     .await
     .unwrap();
-    let template_held = network_policy::forward_rules_held("template:late-template");
-    assert!(template_held);
-    assert!(
-        sandbox_hold(None, template_held, template_held, &mut refusing)
-            .await
-            .is_some()
+    assert!(network_policy::forward_rules_held("template:late-template"));
+    for item in &inheritors {
+        assert!(network_policy::forward_rules_held(item), "{item} held");
+        assert!(element_errors.contains_key(item), "{item} retried");
+    }
+    assert!(managers.applied_templates.is_empty(), "nothing sent");
+    assert_eq!(
+        managers.applied_sandboxes,
+        [(override_id, false)],
+        "only the override reaches Sandbox Manager"
     );
 }
