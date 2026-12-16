@@ -1243,6 +1243,17 @@ async fn bounded_network_policy_read(
         })
 }
 
+/// Whether a gateway's `GetNetworkPolicy` refusal says it hasn't installed a
+/// policy yet, as while its first pull is in flight.
+fn net_gateway_installing(status: &Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition
+        && status
+            .metadata()
+            .get("space-network-state")
+            .and_then(|state| state.to_str().ok())
+            .is_some_and(|state| matches!(state, "pending_policy" | "unspecified"))
+}
+
 async fn read_network_policy(sandbox_id: &str) -> Result<FetchedNetworkPolicy, Status> {
     let mut client = pplx_space_net_gateway_client::connect(sandbox_id)
         .await
@@ -1250,7 +1261,13 @@ async fn read_network_policy(sandbox_id: &str) -> Result<FetchedNetworkPolicy, S
     let response = client
         .get_network_policy(pplx_space_net_gateway_client::proto::GetNetworkPolicyRequest {})
         .await
-        .map_err(|error| Status::internal(format!("GetNetworkPolicy failed: {error}")))?
+        .map_err(|error| {
+            if net_gateway_installing(&error) {
+                Status::unavailable("netgtw is still installing its network policy")
+            } else {
+                Status::internal(format!("GetNetworkPolicy failed: {error}"))
+            }
+        })?
         .into_inner();
     let policy = response
         .policy

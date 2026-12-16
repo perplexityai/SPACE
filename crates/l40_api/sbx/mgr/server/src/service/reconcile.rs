@@ -97,20 +97,53 @@ fn queued_network_policy_result(
     }
 }
 
+/// What a read of the running gateway's policy showed against the effective
+/// policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InstalledPolicy {
+    /// The gateway holds the effective policy and reference.
+    Matches,
+    /// The gateway holds something else, or the read failed outright.
+    Differs,
+    /// The gateway is still installing a policy, or didn't answer in time.
+    Pending,
+}
+
+/// How the per-sandbox reconcile delivers the effective policy.
+#[derive(Debug, Eq, PartialEq)]
+enum NetworkPolicyDelivery {
+    /// The applied record stands.
+    Skip,
+    /// Try again later without asking the gateway to pull.
+    Wait,
+    /// Record `decision`, after asking the gateway to pull again if `pull`.
+    Deliver {
+        decision: ApplyDecisionKind,
+        pull: bool,
+    },
+}
+
 /// How the per-sandbox reconcile delivers the effective policy, given whether
-/// the applied record matches it and whether the running gateway already
-/// holds it: `None` when the record stands, or the decision and whether the
-/// gateway has to pull the policy again. A gateway that already holds the
-/// policy, such as one that pulled it at launch, is recorded as it is, since
-/// a pull of a policy with credential rules fetches its credentials again.
+/// the applied record matches it and what the running gateway holds. A
+/// gateway that already holds the policy, such as one that pulled it at
+/// launch, is recorded as it is, and one still installing a pull is left to
+/// finish it, since a pull of a policy with credential rules fetches its
+/// credentials again.
 fn network_policy_delivery(
     markers_match: bool,
-    installed: bool,
-) -> Option<(ApplyDecisionKind, bool)> {
+    installed: InstalledPolicy,
+) -> NetworkPolicyDelivery {
     match (markers_match, installed) {
-        (true, true) => None,
-        (true, false) => Some((ApplyDecisionKind::Repair, true)),
-        (false, installed) => Some((ApplyDecisionKind::Apply, !installed)),
+        (_, InstalledPolicy::Pending) => NetworkPolicyDelivery::Wait,
+        (true, InstalledPolicy::Matches) => NetworkPolicyDelivery::Skip,
+        (true, _) => NetworkPolicyDelivery::Deliver {
+            decision: ApplyDecisionKind::Repair,
+            pull: true,
+        },
+        (false, installed) => NetworkPolicyDelivery::Deliver {
+            decision: ApplyDecisionKind::Apply,
+            pull: installed != InstalledPolicy::Matches,
+        },
     }
 }
 
@@ -1229,12 +1262,25 @@ impl SandboxManagerService {
             == effective_policy.generation
             && sandbox.applied_network_policy_source == applied_source;
         let installed = match fetch_network_policy(&sandbox.id).await {
-            Ok(current_policy) => {
-                current_policy.policy == effective_policy.policy
+            Ok(current_policy)
+                if current_policy.policy == effective_policy.policy
                     && pplx_space_net_common::effective_network_policy_refs_match(
                         &current_policy.installed_policy_ref,
                         &effective_policy_ref.to_string(),
-                    )
+                    ) =>
+            {
+                InstalledPolicy::Matches
+            }
+            Ok(_) => InstalledPolicy::Differs,
+            // Installing a pull, or not answering in time: the read shows
+            // nothing either way.
+            Err(error)
+                if matches!(
+                    error.code(),
+                    tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+                ) =>
+            {
+                InstalledPolicy::Pending
             }
             Err(error) => {
                 if markers_match {
@@ -1244,12 +1290,21 @@ impl SandboxManagerService {
                         "failed to read net-gateway policy before repair; applying desired policy"
                     );
                 }
-                false
+                InstalledPolicy::Differs
             }
         };
-        let Some((decision, pull)) = network_policy_delivery(markers_match, installed) else {
-            crate::metrics::reconcile::apply_skipped(FACET_NETWORK_POLICY, "idempotent");
-            return Ok(ApplyDecisionKind::Skip);
+        let (decision, pull) = match network_policy_delivery(markers_match, installed) {
+            NetworkPolicyDelivery::Skip => {
+                crate::metrics::reconcile::apply_skipped(FACET_NETWORK_POLICY, "idempotent");
+                return Ok(ApplyDecisionKind::Skip);
+            }
+            NetworkPolicyDelivery::Wait => {
+                return Err(Status::unavailable(
+                    "the net-gateway hasn't finished installing its policy; retrying",
+                )
+                .into());
+            }
+            NetworkPolicyDelivery::Deliver { decision, pull } => (decision, pull),
         };
         // Every queued and periodic delivery passes here, so a policy the
         // gateway cannot enforce stays unapplied until a later pass finds it

@@ -3,9 +3,10 @@ use super::{
     NetGatewayRouteVerificationKeyPushError, NetGatewayRouteVerificationKeyPushOutcome, Operation,
     Outcome, RefreshAbandonReason, bounded_network_policy_read, classify_route_identity_push,
     classify_route_verification_key_response, finish_route_identity_push,
-    finish_route_verification_key_push, net_gateway_client_span, netgtw_launch_args,
-    network_policy_refresh_error_to_status, push_route_identity, record_route_security_push_span,
-    require_local_authority_peer, validate_route_verification_profile,
+    finish_route_verification_key_push, net_gateway_client_span, net_gateway_installing,
+    netgtw_launch_args, network_policy_refresh_error_to_status, push_route_identity,
+    record_route_security_push_span, require_local_authority_peer,
+    validate_route_verification_profile,
 };
 use crate::db::PolicyAuthority;
 use crate::state::SandboxState;
@@ -824,4 +825,24 @@ async fn a_gateway_that_never_answers_the_policy_read_times_out() {
     .await
     .expect("the read is bounded");
     assert!(matches!(read, Err(status) if status.code() == tonic::Code::DeadlineExceeded));
+}
+
+#[test]
+fn a_gateway_without_a_policy_yet_reads_as_installing() {
+    let refusal = |state: &'static str| {
+        let mut status = tonic::Status::failed_precondition("network policy is not ready");
+        status
+            .metadata_mut()
+            .insert("space-network-state", state.parse().unwrap());
+        status
+    };
+    assert!(net_gateway_installing(&refusal("pending_policy")));
+    assert!(net_gateway_installing(&refusal("unspecified")));
+    assert!(!net_gateway_installing(&refusal("policy_error")));
+    assert!(!net_gateway_installing(
+        &tonic::Status::failed_precondition("network policy is not ready")
+    ));
+    assert!(!net_gateway_installing(&tonic::Status::unavailable(
+        "connection reset"
+    )));
 }

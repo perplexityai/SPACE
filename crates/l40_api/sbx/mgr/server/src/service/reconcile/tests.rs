@@ -1606,17 +1606,31 @@ async fn a_withheld_policy_asks_the_gateway_to_drop_what_it_holds() {
 
 #[test]
 fn a_gateway_holding_the_effective_policy_is_confirmed_without_a_pull() {
-    assert_eq!(network_policy_delivery(true, true), None);
+    use InstalledPolicy::{Differs, Matches, Pending};
+    let deliver = |decision, pull| NetworkPolicyDelivery::Deliver { decision, pull };
     assert_eq!(
-        network_policy_delivery(false, true),
-        Some((ApplyDecisionKind::Apply, false))
+        network_policy_delivery(true, Matches),
+        NetworkPolicyDelivery::Skip
     );
     assert_eq!(
-        network_policy_delivery(true, false),
-        Some((ApplyDecisionKind::Repair, true))
+        network_policy_delivery(false, Matches),
+        deliver(ApplyDecisionKind::Apply, false)
     );
     assert_eq!(
-        network_policy_delivery(false, false),
-        Some((ApplyDecisionKind::Apply, true))
+        network_policy_delivery(true, Differs),
+        deliver(ApplyDecisionKind::Repair, true)
+    );
+    assert_eq!(
+        network_policy_delivery(false, Differs),
+        deliver(ApplyDecisionKind::Apply, true)
+    );
+    // A gateway still installing a pull is left to finish it.
+    assert_eq!(
+        network_policy_delivery(false, Pending),
+        NetworkPolicyDelivery::Wait
+    );
+    assert_eq!(
+        network_policy_delivery(true, Pending),
+        NetworkPolicyDelivery::Wait
     );
 }
