@@ -1120,7 +1120,8 @@ impl CancelGuard {
     /// Called just before the pod create is sent. From here until its
     /// response arrives, a pod this call cannot see may exist, and only the
     /// claim's execution row still names it — so the guard stops releasing.
-    pub(super) fn begin_pod_create(&mut self) {
+    pub(super) fn begin_pod_create(&mut self, claim_updated_at: time::OffsetDateTime) {
+        self.claim_updated_at = Some(claim_updated_at);
         self.pod_create_in_flight = true;
     }
 
@@ -1192,7 +1193,9 @@ impl Drop for CancelGuard {
             let Some(store) = self.store.take() else {
                 return;
             };
-            if self.pod_create_in_flight {
+            if self.pod_create_in_flight
+                && let Some(ts) = self.claim_updated_at
+            {
                 tracing::warn!(sandbox_id = %self.sandbox_id, pod_name = %self.pod_name, "create_execution cancelled or unconfirmed while pod create was in flight — fencing late receipts");
                 let (sid, gen_id, att, tok) = (
                     self.sandbox_id,
@@ -1201,15 +1204,10 @@ impl Drop for CancelGuard {
                     self.restore_lease_token,
                 );
                 self.task_tracker.spawn(async move {
-                    let _ = retry_mark_failed_create_deleting(
-                        &store,
-                        sid,
-                        gen_id,
-                        att,
-                        tok,
-                        tokio::time::Instant::now() + Duration::from_secs(30),
-                    )
-                    .await;
+                    let dl = tokio::time::Instant::now() + Duration::from_secs(30);
+                    let _ =
+                        retry_mark_failed_create_deleting(&store, sid, gen_id, att, tok, ts, dl)
+                            .await;
                 });
                 return;
             }
@@ -1264,7 +1262,7 @@ impl Drop for CancelGuard {
                 let overall_dl = tokio::time::Instant::now() + CANCEL_DELETE_TIMEOUT;
                 let Some(pod_uid) = pod_uid else {
                     tracing::warn!(%sandbox_id, %pod_name, "cancel cleanup: pod has no UID; fencing late receipts");
-                    let _ = retry_mark_failed_create_deleting(&store, sandbox_id, generation, activation_attempt_id, restore_lease_token, overall_dl).await;
+                    let _ = retry_mark_failed_create_deleting(&store, sandbox_id, generation, activation_attempt_id, restore_lease_token, claim_updated_at, overall_dl).await;
                     return;
                 };
                 let mut backoff = Duration::from_millis(250);
@@ -1292,7 +1290,7 @@ impl Drop for CancelGuard {
                                 let _ = tokio::time::timeout_at(disarm_dl, store.disarm_created_pod_attempt(sandbox_id, generation, activation_attempt_id, (Some(pod_uid.as_str()), claim_updated_at), disarm_dl)).await;
                             }
                             let mark_dl = (tokio::time::Instant::now() + CANCEL_RETIRE_BUDGET).min(overall_dl);
-                            match tokio::time::timeout_at(mark_dl, store.mark_failed_create_sandbox_deleting_for_cleanup(sandbox_id, generation, activation_attempt_id, restore_lease_token, mark_dl)).await {
+                            match tokio::time::timeout_at(mark_dl, store.mark_failed_create_sandbox_deleting_for_cleanup(sandbox_id, generation, activation_attempt_id, restore_lease_token, (Some(pod_uid.as_str()), claim_updated_at), mark_dl)).await {
                                 Ok(Ok(crate::store::CleanupDeletingMarkOutcome::MarkedDeleting)) => break (false, Some(overall_dl)),
                                 Ok(Ok(crate::store::CleanupDeletingMarkOutcome::AttemptNoLongerEligible | crate::store::CleanupDeletingMarkOutcome::SandboxMissing)) => return,
                                 Ok(Err(_)) | Err(_) => {
@@ -1464,6 +1462,7 @@ async fn retry_mark_failed_create_deleting(
     generation: i64,
     att: SandboxActivationAttemptId,
     restore_lease_token: Option<uuid::Uuid>,
+    claim_updated_at: time::OffsetDateTime,
     overall_dl: tokio::time::Instant,
 ) -> Option<crate::store::CleanupDeletingMarkOutcome> {
     let mut backoff = Duration::from_millis(250);
@@ -1480,6 +1479,7 @@ async fn retry_mark_failed_create_deleting(
                 generation,
                 att,
                 restore_lease_token,
+                (None, claim_updated_at),
                 dl,
             ),
         )

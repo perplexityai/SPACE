@@ -568,11 +568,10 @@ async fn try_delete_unclaimed_failed_create(
     restore_lease_token: Option<Uuid>,
     context: &'static str,
 ) -> bool {
-    let result: Result<bool, DbError> = async {
+    let budget = Duration::from_millis(1_500);
+    let result: Result<Result<bool, DbError>, _> = tokio::time::timeout(budget, async {
         let mut tx = db.begin().await?;
-        let _ = tx
-            .lower_local_lock_timeout(Duration::from_millis(1_500))
-            .await?;
+        let _ = tx.lower_local_lock_timeout(budget).await?;
         let deleted = sandbox_store::create::delete_failed_create_if_unclaimed(
             &mut tx,
             sandbox_id,
@@ -581,12 +580,16 @@ async fn try_delete_unclaimed_failed_create(
         .await?;
         tx.commit().await?;
         Ok(deleted)
-    }
+    })
     .await;
     match result {
-        Ok(removed) => removed,
-        Err(error) => {
+        Ok(Ok(removed)) => removed,
+        Ok(Err(error)) => {
             tracing::warn!(%sandbox_id, %error, "{context}");
+            false
+        }
+        Err(_) => {
+            tracing::warn!(%sandbox_id, "{context}: timed out");
             false
         }
     }

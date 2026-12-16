@@ -356,7 +356,7 @@ impl KubernetesSubstrate {
         };
         // From here until the response, the apiserver may accept a pod this
         // call never learns, so the guard keeps the claim that names it.
-        cancel_guard.begin_pod_create();
+        cancel_guard.begin_pod_create(execution.updated_at);
         let (pod, parsed_pod_uid) = match create_sandbox_pod(&self.k8s, pod_request)
             .instrument(tracing::info_span!(
                 "substrate.k8s.create_pod",
@@ -388,11 +388,8 @@ impl KubernetesSubstrate {
                     "kubernetes_api",
                     None,
                 );
-                // Only retire the execution claim when Kubernetes definitively
-                // rejected creation before persisting the pod (4xx other than 408).
-                // On ambiguous transport/5xx/408 errors, preserve the claim and
-                // disarm attempt completion so `delete_failed_create_if_unclaimed`
-                // cannot drop the sandbox row while an unseen pod may schedule.
+                // Retire only on definitive 4xx (non-408) rejection; on ambiguous errors,
+                // keep the claim and disarm completion so cleanup can't drop a live sandbox.
                 let store_lock_timeout =
                     bounded_store_lock_timeout(self.budgets.post_cleanup_store_write);
                 if crate::create_rejected_by_api_server(&err) {
@@ -451,6 +448,7 @@ impl KubernetesSubstrate {
                                     execution.generation,
                                     activation_attempt_id,
                                     request.restore_lease_token,
+                                    (None, execution.updated_at),
                                     fallback_deadline,
                                 ),
                             )
@@ -657,14 +655,8 @@ impl KubernetesSubstrate {
                 // `create_pending` and skip the binding it never got. If the
                 // pod isn't preservable (no IP/state still `creating`, terminal,
                 // or unscheduled), fall through to teardown.
-                // Bound the pre-DELETE preserve and absence checks under one
-                // shared `preserve_decision` deadline inside the post-budget
-                // response margin: `preservable_create_node` and
-                // `read_sandbox_pod` can each fall through to an apiserver GET
-                // on a cache miss, so sharing one deadline keeps pre-cleanup
-                // checks plus `post_cleanup_store_write` plus
-                // `failed_create_cleanup` strictly inside
-                // `NODE_RPC_TIMEOUT − CREATE_READY_BUDGET`.
+                // Share one `preserve_decision` deadline across `preservable_create_node` and
+                // `read_sandbox_pod` so pre-cleanup + store write + DELETE stay inside margin.
                 let preserve_deadline = Instant::now() + self.budgets.preserve_decision;
                 if create_wait_should_preserve_node_work(&err)
                     && let Ok(Some(node_id)) = tokio::time::timeout_at(
@@ -746,14 +738,8 @@ impl KubernetesSubstrate {
                     ExecutionChanged,
                     AlreadyRetired,
                 }
-                // Verify ownership before issuing DELETE, WITHOUT retiring
-                // `sandbox_k8s_executions` yet: the active execution row is the
-                // durable cleanup owner that keeps `delete_failed_create_if_unclaimed`
-                // from erasing the `sandboxes` row if the pod DELETE times out
-                // or fails. Bound the Postgres lock wait inside the transaction
-                // (`lower_local_lock_timeout`) so a contended execution-row lock
-                // aborts server-side and releases the `sandboxes` row lock before
-                // the controller's cleanup runs.
+                // Verify ownership without retiring yet (keeps `delete_failed_create_if_unclaimed`
+                // fenced on DELETE timeout/failure), bounding lock wait server-side.
                 let pre_check_started = Instant::now();
                 let pre_check_budget = self.budgets.post_cleanup_store_write;
                 let Some(pre_check_lock_timeout) = bounded_store_lock_timeout(pre_check_budget)
@@ -824,6 +810,7 @@ impl KubernetesSubstrate {
                                     g,
                                     activation_attempt_id,
                                     request.restore_lease_token,
+                                    (pod_uid.as_deref(), execution.updated_at),
                                     fallback_deadline,
                                 ),
                             )
@@ -840,13 +827,8 @@ impl KubernetesSubstrate {
                     }
                 };
                 let pre_check_elapsed = pre_check_started.elapsed();
-                // Bound the UID-fenced pod `DELETE` (including throttling
-                // retries) to `self.budgets.failed_create_cleanup` inside the
-                // post-budget response margin (`PRESERVE_DECISION_BUDGET +
-                // POST_CLEANUP_STORE_WRITE_BUDGET + FAILED_CREATE_CLEANUP_BUDGET
-                // < NODE_RPC_TIMEOUT − CREATE_READY_BUDGET`). `Ok` or `NotFound`
-                // means Kubernetes accepted deletion or confirmed absence; only
-                // then do we retire the active execution row below.
+                // Bound UID-fenced pod DELETE (with retries) to `failed_create_cleanup`;
+                // retire the active execution row below only after `Ok` or `NotFound`.
                 enum PodDeleteOutcome {
                     AcceptedOrAbsent,
                     PreconditionFailed,
@@ -1041,22 +1023,16 @@ pub(super) fn create_ready_timeout_error(create_ready: Duration) -> SubstrateErr
     }
 }
 
-/// Derive a server-side Postgres `lock_timeout` strictly shorter than `budget`
-/// so a contended `FOR UPDATE` aborts on the server with `55P03` and rolls back
-/// (releasing any earlier `sandboxes` row lock) before the Rust-side timeout
-/// drops the future.
+/// Server-side Postgres `lock_timeout` shorter than `budget` so contended `FOR UPDATE`
+/// aborts with `55P03` and releases locks before the Rust timeout drops the future.
 fn bounded_store_lock_timeout(budget: Duration) -> Option<Duration> {
     let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
     let scaled_ms = (budget_ms.saturating_mul(3) / 4).min(budget_ms.saturating_sub(1));
     (scaled_ms >= 1).then(|| Duration::from_millis(scaled_ms))
 }
 
-/// Collapse every retryable readiness or substrate error to non-retryable
-/// [`SubstrateError::Failed`] when failed-create pod cleanup was not confirmed
-/// (pod DELETE timed out/failed, or execution tracking could not be retired).
-/// Mirrors `on_demand_create_terminal_error` so callers never receive a 503
-/// retry that allocates a second `SandboxId` while the first pod can still
-/// schedule or run.
+/// Demote retryable errors to [`SubstrateError::Failed`] when cleanup wasn't
+/// confirmed so callers don't retry with a second `SandboxId` while a pod may run.
 fn demote_unconfirmed_failed_create_error(error: SubstrateError) -> SubstrateError {
     match error {
         SubstrateError::Unavailable { message }

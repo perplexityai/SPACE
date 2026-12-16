@@ -6,18 +6,12 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-/// Wall-clock bound on the best-effort `DELETE /pods/{name}` step (including
-/// throttling retries) during failed-create cleanup in `create_execution`.
-/// Runs after `CREATE_READY_BUDGET` and up to `PRESERVE_DECISION_BUDGET` have
-/// elapsed, and alongside `POST_CLEANUP_STORE_WRITE_BUDGET` inside the
-/// post-budget response margin (`5s + 5s + 2s = 12s < 15s`).
+/// Wall-clock bound on failed-create `DELETE /pods/{name}` (including retries)
+/// inside the post-budget response margin (`5s + 5s + 2s = 12s < 15s`).
 pub(super) const FAILED_CREATE_CLEANUP_BUDGET: Duration = Duration::from_secs(5);
 
-/// Wall-clock bound on post-readiness / failed-create Postgres execution-row
-/// retirement writes (`forget_created_pod_tracking`,
-/// `execution_generation_retired`, and `forget_pod_tracking_if_generation_and_attempt`)
-/// so database lock contention during cleanup cannot push `create_execution`
-/// past `NODE_RPC_TIMEOUT`.
+/// Wall-clock bound on failed-create Postgres execution-row retirement writes
+/// so lock contention can't push `create_execution` past `NODE_RPC_TIMEOUT`.
 pub(super) const POST_CLEANUP_STORE_WRITE_BUDGET: Duration = Duration::from_secs(2);
 
 const _: () = assert!(
@@ -51,11 +45,9 @@ pub(super) struct SubstrateBudgets {
     pub(super) create_ready_phase_margin: Duration,
     /// [`super::PRESERVE_DECISION_BUDGET`].
     pub(super) preserve_decision: Duration,
-    /// [`FAILED_CREATE_CLEANUP_BUDGET`]: wall-clock cap on the pod `DELETE`
-    /// (including throttling retries) during failed-create cleanup.
+    /// Wall-clock cap on failed-create pod `DELETE` (including retries).
     pub(super) failed_create_cleanup: Duration,
-    /// [`POST_CLEANUP_STORE_WRITE_BUDGET`]: wall-clock cap on Postgres
-    /// execution-tracking retirement writes during failed-create cleanup.
+    /// Wall-clock cap on failed-create Postgres retirement writes.
     pub(super) post_cleanup_store_write: Duration,
     /// [`super::adapter::TEARDOWN_SUSPEND_DURABILITY_BUDGET`].
     pub(super) suspend_durability: Duration,

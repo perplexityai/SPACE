@@ -6,15 +6,14 @@ use crate::{
     support::CancelGuard,
     test_fixtures::{
         KubeReply, kube_status, pod_reply, scripted_kube_client, scripted_kube_client_async,
-        substrate_with_inventory_caches_and_pool,
+        substrate_with_inventory_caches_and_pool as sub_with_pool,
     },
 };
-use axum::http::{Method, StatusCode};
+use axum::http::{Method, StatusCode as SC};
 use k8s_openapi::api::core::v1::Pod;
 use pplx_space_accounts::NodeId;
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_net_common::NetworkPolicyV1;
-use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_model::{
     SandboxActivationAttemptId as AttId, SandboxId, SandboxTransitionTargetState as Target,
 };
@@ -35,121 +34,92 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     time::Duration,
 };
 use tokio::sync::{Notify, oneshot};
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
-
-async fn begin_started(
-    s: &K8sSub,
-    sid: SandboxId,
-    att: AttId,
-) -> Result<crate::SandboxExecutionRow, SubstrateError> {
-    s.store
-        .begin_activation_execution_row(sid, att, Target::Started)
-        .await
-}
-fn receipt_rows(sid: SandboxId, gen_id: i64, att: Uuid) -> serde_json::Value {
-    serde_json::json!([{"sandbox_id": sid.as_uuid(), "published_lifecycle": "started", "transition_receipt_kind": "activation_completed", "transition_receipt_execution_generation": gen_id, "transition_receipt_activation_attempt_id": att, "transition_receipt_target_state": "started"}])
+fn receipt_rows(s: SandboxId, g: i64, a: Uuid) -> serde_json::Value {
+    serde_json::json!([{"sandbox_id": s.as_uuid(), "published_lifecycle": "started", "transition_receipt_kind": "activation_completed", "transition_receipt_execution_generation": g, "transition_receipt_activation_attempt_id": a, "transition_receipt_target_state": "started"}])
 }
 async fn sbx_lc(p: &PgPool, s: SandboxId) -> sqlx::Result<Option<String>> {
-    sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
+    let q = sql!("SELECT lifecycle FROM sandboxes WHERE id = $1");
+    sqlx::query_scalar(q)
         .bind(s.as_uuid())
         .fetch_optional(p)
         .await
 }
-async fn del_unclaimed(pool: &PgPool, sid: SandboxId, tok: Option<Uuid>) -> Result<bool, DbError> {
-    let mut tx = pool.begin().await?;
-    let d = delete_failed_create_if_unclaimed(&mut *tx, sid, tok).await?;
-    tx.commit().await?;
-    Ok(d)
+async fn del_unclaimed(p: &PgPool, s: SandboxId, t: Option<Uuid>) -> bool {
+    let mut tx = p.begin().await.unwrap();
+    let d = delete_failed_create_if_unclaimed(&mut *tx, s, t)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    d
 }
-async fn release_lock(lt: Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>) {
-    if let Some((tx, h)) = lt {
-        let _ = tx.send(());
-        h.await.expect("lock holder");
-    }
+fn assert_500(e: SubstrateError) {
+    assert!(matches!(e, SubstrateError::Failed { .. }));
+    assert_eq!(ControllerError::from(e).status(), SC::INTERNAL_SERVER_ERROR);
 }
-fn assert_demoted_500(err: SubstrateError) {
-    assert!(matches!(err, SubstrateError::Failed { .. }));
-    assert_eq!(
-        ControllerError::from(err).status(),
-        StatusCode::INTERNAL_SERVER_ERROR
+async fn seed_running_exec(p: &PgPool, s: SandboxId, t: bool) -> sqlx::Result<()> {
+    let q = sql!(
+        "UPDATE sandbox_k8s_executions SET state = 'running', pod_ip = '10.0.0.42'::INET, activation_attempt_target_state = CASE WHEN $2 THEN 'started' ELSE activation_attempt_target_state END, route_activation_id = COALESCE(route_activation_id, gen_random_uuid()) WHERE sandbox_id = $1 AND active"
     );
-}
-async fn active_gen_att(pool: &PgPool, sid: SandboxId) -> sqlx::Result<(i64, Option<Uuid>)> {
-    sqlx::query_as(sql!("SELECT generation, activation_attempt_id FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active")).bind(sid.as_uuid()).fetch_one(pool).await
-}
-async fn seed_running_exec(pool: &PgPool, sid: SandboxId, set_target: bool) -> sqlx::Result<()> {
-    sqlx::query(sql!("UPDATE sandbox_k8s_executions SET state = 'running', pod_ip = '10.0.0.42'::INET, activation_attempt_target_state = CASE WHEN $2 THEN 'started' ELSE activation_attempt_target_state END, route_activation_id = COALESCE(route_activation_id, gen_random_uuid()) WHERE sandbox_id = $1 AND active")).bind(sid.as_uuid()).bind(set_target).execute(pool).await?;
+    sqlx::query(q).bind(s.as_uuid()).bind(t).execute(p).await?;
     Ok(())
 }
-async fn drain_cancel(tt: &TaskTracker, msg: &str) {
+async fn drain_cancel(tt: &TaskTracker) {
     tt.close();
     tokio::time::timeout(Duration::from_secs(10), tt.wait())
         .await
-        .expect(msg);
+        .unwrap();
 }
-async fn active_exec(s: &K8sSub, sid: SandboxId) -> Option<Option<String>> {
-    s.store
-        .active_execution_status(sid)
-        .await
-        .expect("exec")
-        .map(|e| e.pod_uid.map(|u| u.to_string()))
+async fn active_exec(s: &K8sSub, id: SandboxId) -> Option<Option<String>> {
+    let r = s.store.active_execution_status(id).await.expect("exec");
+    r.map(|e| e.pod_uid.map(|u| u.to_string()))
 }
-fn captured_uid(p: &Mutex<Option<String>>) -> String {
-    p.lock()
-        .unwrap()
-        .as_deref()
-        .map_or_else(String::new, |n| format!("{n}-uid"))
-}
-async fn set_active_node(p: &PgPool, s: SandboxId, n: NodeId) -> sqlx::Result<()> {
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
-    ))
-    .bind(s.as_uuid())
-    .bind(n.as_uuid())
-    .execute(p)
-    .await?;
-    Ok(())
-}
-async fn set_restore_lease(pool: &PgPool, sid: SandboxId, tok: Uuid) -> sqlx::Result<()> {
-    sqlx::query(sql!("UPDATE sandboxes SET restore_lease_token = $2, restore_lease_expires_at = NOW() + INTERVAL '60 seconds' WHERE id = $1")).bind(sid.as_uuid()).bind(tok).execute(pool).await?;
+async fn set_sbx_uuid(p: &PgPool, s: SandboxId, lease: bool, u: Uuid) -> sqlx::Result<()> {
+    let q = if lease {
+        sql!(
+            "UPDATE sandboxes SET restore_lease_token = $2, restore_lease_expires_at = NOW() + INTERVAL '60 seconds' WHERE id = $1"
+        )
+    } else {
+        sql!("UPDATE sandboxes SET active_node_id = $2 WHERE id = $1")
+    };
+    sqlx::query(q).bind(s.as_uuid()).bind(u).execute(p).await?;
     Ok(())
 }
 async fn lock_row(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, q: &'static str, s: SandboxId) {
-    sqlx::query(sqlx::AssertSqlSafe(sql!(q)))
+    let q = sqlx::AssertSqlSafe(sql!(q));
+    sqlx::query(q)
         .bind(s.as_uuid())
         .fetch_one(&mut **tx)
         .await
-        .expect("lock row");
+        .unwrap();
 }
 fn pod_with_uid(name: &str, uid: &str) -> Pod {
     serde_json::from_value(serde_json::json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "space", "uid": uid, "resourceVersion": "1"}, "status": {"phase": "Running"}})).expect("pod")
 }
-
 #[tokio::test]
 async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store_write()
 -> TestResult {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum CleanupCase {
         HungDel,
-        UnschedHungDel,
+        UnschedDel,
         ThrottledDel,
         HungStore,
-        PostDeleteHungStore,
+        PostDelHung,
         CancelDel,
-        Conflict409Same,
-        Conflict409Rep,
+        C409Same,
+        C409Rep,
         AmbiguousPost,
-        DiskForkHungStore,
+        DiskFork,
         SandboxLock,
-        RejectedPostHung,
+        RejPostHung,
     }
-
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(5).await?;
     let actor = ActorRef::new(
         pplx_space_accounts::UserId::from_uuid(Uuid::from_u128(0x10)),
@@ -171,35 +141,35 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
     let env = BTreeMap::new();
     let auto_lifecycle = pplx_space_auto_lifecycle::AutoLifecyclePolicy::default();
     let template_policy = NetworkPolicyV1::default();
-
     use CleanupCase::*;
-    for case in [
+    let cases = [
         HungDel,
-        UnschedHungDel,
+        UnschedDel,
         ThrottledDel,
         HungStore,
-        PostDeleteHungStore,
+        PostDelHung,
         CancelDel,
-        Conflict409Same,
-        Conflict409Rep,
+        C409Same,
+        C409Rep,
         AmbiguousPost,
-        DiskForkHungStore,
+        DiskFork,
         SandboxLock,
-        RejectedPostHung,
-    ] {
+        RejPostHung,
+    ];
+    for case in cases {
         let sandbox_id = SandboxId::new();
         let fork_tok = Uuid::now_v7();
-        let init_lc = if case == DiskForkHungStore {
+        let init_lc = if case == DiskFork {
             "restoring"
         } else {
             "creating"
         };
         insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, init_lc).await?;
-        let sandbox_lock_node_id = NodeId::new();
-        if case == DiskForkHungStore {
-            set_restore_lease(&db.pool, sandbox_id, fork_tok).await?;
+        let lock_nid = NodeId::new();
+        if case == DiskFork {
+            set_sbx_uuid(&db.pool, sandbox_id, true, fork_tok).await?;
         } else if matches!(case, SandboxLock) {
-            set_active_node(&db.pool, sandbox_id, sandbox_lock_node_id).await?;
+            set_sbx_uuid(&db.pool, sandbox_id, false, lock_nid.as_uuid()).await?;
         }
         #[derive(Default)]
         struct Hooks {
@@ -213,26 +183,27 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
         }
         let h = Arc::new(Hooks::default());
         let (h_svc, db_pool_svc) = (Arc::clone(&h), db.pool.clone());
-        let is_hung_delete = matches!(case, HungDel | UnschedHungDel);
-        let is_hung_store_write = matches!(case, HungStore | DiskForkHungStore | SandboxLock);
+        let (hung_del, hung_sw) = (
+            matches!(case, HungDel | UnschedDel),
+            matches!(case, HungStore | DiskFork | SandboxLock),
+        );
         let (client, _) = scripted_kube_client_async(move |req| {
             let (h, db_pool) = (Arc::clone(&h_svc), db_pool_svc.clone());
             async move {
                 match req.method {
                     Method::POST => {
                         if case == AmbiguousPost {
-                            return kube_status(StatusCode::SERVICE_UNAVAILABLE, "Unavailable");
+                            return kube_status(SC::SERVICE_UNAVAILABLE, "503");
                         }
-                        if case == RejectedPostHung {
+                        if case == RejPostHung {
                             h.get_seen.notify_one();
                             h.locked.notified().await;
-                            return kube_status(StatusCode::FORBIDDEN, "Forbidden");
+                            return kube_status(SC::FORBIDDEN, "403");
                         }
-                        let pod_name = req
-                            .body
-                            .as_ref()
+                        let b = req.body.as_ref();
+                        let pod_name = b
                             .and_then(|b| b["metadata"]["name"].as_str())
-                            .expect("POST pod name")
+                            .unwrap()
                             .to_owned();
                         *h.pod_name.lock().unwrap() = Some(pod_name.clone());
                         let mut created = pod_with_uid(&pod_name, &format!("{pod_name}-uid"));
@@ -240,12 +211,12 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                         pod_reply(&created)
                     }
                     Method::GET => {
-                        if is_hung_store_write && h.gets.fetch_add(1, Ordering::SeqCst) == 0 {
+                        if hung_sw && h.gets.fetch_add(1, SeqCst) == 0 {
                             h.get_seen.notify_one();
                             h.locked.notified().await;
                         }
                         let pod_name = h.pod_name.lock().unwrap().clone().expect("GET after POST");
-                        let uid = if case == Conflict409Rep && h.dels.load(Ordering::SeqCst) > 0 {
+                        let uid = if case == C409Rep && h.dels.load(SeqCst) > 0 {
                             format!("{pod_name}-successor-uid")
                         } else {
                             format!("{pod_name}-uid")
@@ -253,102 +224,93 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                         let mut pending = pod_with_uid(&pod_name, &uid);
                         let st = pending.status.get_or_insert_default();
                         st.phase = Some("Pending".into());
-                        if case == UnschedHungDel || is_hung_store_write {
-                            st.conditions = Some(vec![k8s_openapi::api::core::v1::PodCondition {
+                        if case == UnschedDel || hung_sw {
+                            let c = k8s_openapi::api::core::v1::PodCondition {
                                 type_: "PodScheduled".into(),
                                 status: "False".into(),
                                 reason: Some("Unschedulable".into()),
                                 ..Default::default()
-                            }]);
+                            };
+                            st.conditions = Some(vec![c]);
                         }
                         pod_reply(&pending)
                     }
                     Method::DELETE => {
-                        let captured = h
+                        let cap = h
                             .pod_name
                             .lock()
                             .unwrap()
                             .clone()
                             .expect("DELETE after POST");
-                        let (want_path, want_uid) = (
-                            format!("/api/v1/namespaces/space/pods/{captured}"),
-                            format!("{captured}-uid"),
+                        let (wp, wu) = (
+                            format!("/api/v1/namespaces/space/pods/{cap}"),
+                            format!("{cap}-uid"),
                         );
-                        let got_uid = req
+                        let gu = req
                             .body
                             .as_ref()
                             .and_then(|b| b["preconditions"]["uid"].as_str());
-                        let target_ok = req.path == want_path && got_uid == Some(want_uid.as_str());
-                        if !target_ok {
-                            if case == CancelDel && h.dels.load(Ordering::SeqCst) > 0 {
-                                return kube_status(StatusCode::NOT_FOUND, "NotFound");
+                        if req.path != wp || gu != Some(wu.as_str()) {
+                            if case == CancelDel && h.dels.load(SeqCst) > 0 {
+                                return kube_status(SC::NOT_FOUND, "404");
                             }
-                            panic!(
-                                "DELETE target mismatch: path={} (want {want_path}) uid={got_uid:?} (want {want_uid})",
-                                req.path
-                            );
+                            panic!("DELETE mismatch: {} != {wp} / {gu:?} != {wu}", req.path);
                         }
-                        let attempt = h.dels.fetch_add(1, Ordering::SeqCst);
-                        if is_hung_delete && attempt == 0 {
+                        let attempt = h.dels.fetch_add(1, SeqCst);
+                        if hung_del && attempt == 0 {
                             let ok: bool = sqlx::query_scalar(sql!("SELECT activation_attempt_id IS NOT NULL AND activation_attempt_target_state IS NULL AND activation_attempt_expires_at > NOW() FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active")).bind(sandbox_id.as_uuid()).fetch_one(&db_pool).await.expect("row at DELETE");
-                            h.disarmed_live.store(ok, Ordering::SeqCst);
+                            h.disarmed_live.store(ok, SeqCst);
                         }
-                        if (case == PostDeleteHungStore) && attempt == 0 {
+                        if (case == PostDelHung) && attempt == 0 {
                             h.get_seen.notify_one();
                             h.locked.notified().await;
-                            h.del_ok.store(true, Ordering::SeqCst);
-                            return kube_status(StatusCode::OK, "Success");
+                            h.del_ok.store(true, SeqCst);
+                            return kube_status(SC::OK, "OK");
                         }
                         if case == CancelDel {
                             if attempt == 0 {
                                 h.get_seen.notify_one();
                                 return std::future::pending::<KubeReply>().await;
                             }
-                            return kube_status(StatusCode::INTERNAL_SERVER_ERROR, "InternalError");
+                            return kube_status(SC::INTERNAL_SERVER_ERROR, "Err");
                         }
-                        if is_hung_delete && attempt == 0 {
+                        if hung_del && attempt == 0 {
                             std::future::pending::<KubeReply>().await
-                        } else if is_hung_delete {
+                        } else if hung_del {
                             h.locked.notified().await;
-                            kube_status(StatusCode::OK, "Success")
-                        } else if case == Conflict409Same || (case == Conflict409Rep) {
-                            kube_status(StatusCode::CONFLICT, "Conflict")
+                            kube_status(SC::OK, "OK")
+                        } else if case == C409Same || (case == C409Rep) {
+                            kube_status(SC::CONFLICT, "409")
                         } else if case == SandboxLock {
-                            kube_status(StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
+                            kube_status(SC::INTERNAL_SERVER_ERROR, "Err")
                         } else if case == ThrottledDel && attempt == 0 {
-                            kube_status(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests")
+                            kube_status(SC::TOO_MANY_REQUESTS, "429")
                         } else {
-                            kube_status(StatusCode::OK, "Success")
+                            kube_status(SC::OK, "OK")
                         }
                     }
                     other => panic!("unexpected method {other}"),
                 }
             }
         });
-
-        let mut substrate =
-            substrate_with_inventory_caches_and_pool(vec![], vec![], db.pool.clone());
+        let mut substrate = sub_with_pool(vec![], vec![], db.pool.clone());
         substrate.k8s.client = client;
-        let create_ready =
-            Duration::from_millis(if case == UnschedHungDel || is_hung_store_write {
-                10_000
-            } else {
-                120
-            });
+        let ms = Duration::from_millis;
+        let cr = ms(if case == UnschedDel || hung_sw {
+            10_000
+        } else {
+            120
+        });
         substrate.budgets = crate::budgets::SubstrateBudgets {
-            create_ready,
-            create_ready_phase_margin: Duration::from_millis(60),
-            preserve_decision: Duration::from_millis(60),
-            failed_create_cleanup: Duration::from_millis(400),
-            post_cleanup_store_write: Duration::from_millis(120),
+            create_ready: cr,
+            create_ready_phase_margin: ms(60),
+            preserve_decision: ms(60),
+            failed_create_cleanup: ms(400),
+            post_cleanup_store_write: ms(120),
             ..substrate.budgets
         };
-
         let (qr_tx, qr_rx) = oneshot::channel();
-        let lock_task = if is_hung_store_write
-            || (case == PostDeleteHungStore)
-            || (case == RejectedPostHung)
-        {
+        let lock_task = if hung_sw || matches!(case, PostDelHung | RejPostHung) {
             let pool = db.pool.clone();
             let h = Arc::clone(&h);
             let (release_tx, release_rx) = oneshot::channel();
@@ -359,33 +321,32 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                     _ = &mut release_rx => return,
                 }
                 let mut tx = pool.begin().await.expect("begin lock tx");
-                if case == RejectedPostHung {
+                if case == RejPostHung {
                     lock_row(&mut tx, "SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active FOR UPDATE", sandbox_id).await;
                 } else if case == SandboxLock {
-                    tx.rollback().await.expect("rollback");
-                    seed_running_exec(&pool, sandbox_id, true)
-                        .await
-                        .expect("seed");
-                    tx = pool.begin().await.expect("begin");
+                    tx.rollback().await.unwrap();
+                    seed_running_exec(&pool, sandbox_id, true).await.unwrap();
+                    tx = pool.begin().await.unwrap();
                     lock_row(
                         &mut tx,
                         "SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE",
                         sandbox_id,
                     )
                     .await;
-                    let (gen_id, orig_att) = active_gen_att(&pool, sandbox_id).await.expect("exec");
+                    let (gen_id, orig_att) = sqlx::query_as::<_, (i64, Option<Uuid>)>(sql!("SELECT generation, activation_attempt_id FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active")).bind(sandbox_id.as_uuid()).fetch_one(&pool).await.unwrap();
                     let rows = receipt_rows(sandbox_id, gen_id, orig_att.expect("attempt id"));
                     let (p_q, r_q) = (pool.clone(), rows.clone());
                     let jh = tokio::spawn(async move {
-                        release_completed_activations(&p_q, sandbox_lock_node_id, r_q).await
+                        release_completed_activations(&p_q, lock_nid, r_q).await
                     });
                     tokio::time::timeout(Duration::from_secs(5), async {
-                        while !sqlx::query_scalar::<_, bool>(sql!("SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = current_database())")).fetch_one(&pool).await.expect("poll pg_locks") {
-                            assert!(!jh.is_finished(), "queued receipt exited before blocking");
+                        let q = sql!("SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = current_database())");
+                        while !sqlx::query_scalar::<_, bool>(q).fetch_one(&pool).await.unwrap() {
+                            assert!(!jh.is_finished());
                             tokio::time::sleep(Duration::from_millis(10)).await;
                         }
-                    }).await.expect("queued receipt did not block on sandboxes row lock");
-                    let _ = qr_tx.send((sandbox_lock_node_id, rows, jh));
+                    }).await.expect("queued receipt blocked");
+                    let _ = qr_tx.send((lock_nid, rows, jh));
                 } else {
                     lock_row(&mut tx, "SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND pod_uid IS NOT NULL FOR UPDATE", sandbox_id).await;
                 }
@@ -397,7 +358,6 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
         } else {
             None
         };
-
         let request = CreateExecutionRequest {
             metric_identity: SandboxApiMetricIdentity::native("create"),
             sandbox_id,
@@ -412,7 +372,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
             template_network_policy: &template_policy,
             template_network_policy_generation: 1,
             restore_from: None,
-            restore_lease_token: (case == DiskForkHungStore).then_some(fork_tok),
+            restore_lease_token: (case == DiskFork).then_some(fork_tok),
             wait_until_ready: false,
             command_ready_wait: None,
             volume_encryption: false,
@@ -431,11 +391,17 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
             })
             .await
             .expect("create_execution never reached pending cleanup DELETE");
-            drain_cancel(&substrate.task_tracker, "cancel guard").await;
-            assert!(h.dels.load(Ordering::SeqCst) >= 2);
+            drain_cancel(&substrate.task_tracker).await;
+            assert!(h.dels.load(SeqCst) >= 2);
             assert_eq!(
                 active_exec(&substrate, sandbox_id).await.flatten(),
-                Some(captured_uid(&h.pod_name))
+                Some(
+                    h.pod_name
+                        .lock()
+                        .unwrap()
+                        .as_deref()
+                        .map_or(String::new(), |n| format!("{n}-uid"))
+                )
             );
             continue;
         }
@@ -443,10 +409,12 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
         let outcome =
             tokio::time::timeout(Duration::from_secs(5), substrate.create_execution(request)).await;
         let elapsed = started.elapsed();
-
         let (queued_receipt, lock_task) = if case == SandboxLock {
             let qr = tokio::time::timeout(Duration::from_secs(5), qr_rx).await;
-            release_lock(lock_task).await;
+            if let Some((tx, h)) = lock_task {
+                let _ = tx.send(());
+                h.await.unwrap();
+            }
             let qr = qr
                 .expect("queued receipt timeout")
                 .expect("queued receipt handle");
@@ -454,44 +422,47 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
         } else {
             (None, lock_task)
         };
-        let tok = (case == DiskForkHungStore).then_some(fork_tok);
+        let tok = (case == DiskFork).then_some(fork_tok);
         let ctrl = tokio::time::timeout(
             Duration::from_secs(1),
             del_unclaimed(&db.pool, sandbox_id, tok),
         )
         .await;
-
-        release_lock(lock_task).await;
-
+        if let Some((tx, h)) = lock_task {
+            let _ = tx.send(());
+            h.await.unwrap();
+        }
         let outcome = outcome.expect("cleanup watchdog");
-        let controller_removed = ctrl.expect("controller cleanup")?;
-        let max_el = Duration::from_millis(if is_hung_delete { 900 } else { 2_000 });
+        let ctrl_rm = ctrl.expect("controller cleanup");
+        let max_el = Duration::from_millis(if hung_del { 900 } else { 2_000 });
         assert!(elapsed < max_el, "cleanup took {elapsed:?} > {max_el:?}");
         let err = outcome.err().expect("failed create must return Err");
         let exec_row = active_exec(&substrate, sandbox_id).await;
         let active_uid = exec_row.as_ref().and_then(Option::as_deref);
-        let sandbox_row_exists = sbx_lc(&db.pool, sandbox_id).await?.is_some();
-        let expected_uid = captured_uid(&h.pod_name);
-        let dels = h.dels.load(Ordering::SeqCst);
+        let sbx_ex = sbx_lc(&db.pool, sandbox_id).await?.is_some();
+        let exp_uid = h
+            .pod_name
+            .lock()
+            .unwrap()
+            .as_deref()
+            .map_or(String::new(), |n| format!("{n}-uid"));
+        let dels = h.dels.load(SeqCst);
         match case {
-            HungDel | UnschedHungDel => {
-                assert_demoted_500(err);
-                assert!(
-                    dels >= 1
-                        && active_uid == Some(expected_uid.as_str())
-                        && h.disarmed_live.load(Ordering::SeqCst)
-                        && !controller_removed
-                        && sandbox_row_exists
-                );
+            HungDel | UnschedDel => {
+                assert_500(err);
+                assert!(dels >= 1 && active_uid == Some(exp_uid.as_str()) && !ctrl_rm && sbx_ex);
+                assert!(h.disarmed_live.load(SeqCst));
                 h.locked.notify_one();
-                drain_cancel(&substrate.task_tracker, "cancel guard retries DELETE").await;
+                drain_cancel(&substrate.task_tracker).await;
                 assert!(
-                    h.dels.load(Ordering::SeqCst) == 2
-                        && active_exec(&substrate, sandbox_id).await.is_none()
+                    h.dels.load(SeqCst) == 2 && active_exec(&substrate, sandbox_id).await.is_none()
                 );
                 let (sid2, u, att2) = (SandboxId::new(), PodUid::parse("uid-bf-1")?, AttId::new());
                 insert_unplaced_k8s_sandbox(&db.pool, sid2, "creating").await?;
-                let cl = begin_started(&substrate, sid2, att2).await?;
+                let cl = substrate
+                    .store
+                    .begin_activation_execution_row(sid2, att2, Target::Started)
+                    .await?;
                 let set_exec = |uid: Option<&str>, ip: Option<&str>, st: &str| {
                     sqlx::query(sql!("UPDATE sandbox_k8s_executions SET pod_uid = $2, pod_ip = $3::INET, state = $4 WHERE sandbox_id = $1 AND active"))
                         .bind(sid2.as_uuid()).bind(uid).bind(ip).bind(st).execute(&db.pool)
@@ -499,7 +470,7 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                 set_exec(Some(u.as_str()), Some("10.0.0.9"), "running").await?;
                 let (st, k) = (&substrate.store, (sid2, cl.generation, att2));
                 let sec = Duration::from_secs;
-                let (b2, b3600, b1) = (sec(2), sec(3600), sec(1));
+                let (b2, b3600) = (sec(2), sec(3600));
                 let dl2 = tokio::time::Instant::now() + b2;
                 let disarm = |u_t, ts| {
                     st.disarm_created_pod_attempt(sid2, cl.generation, att2, (u_t, ts), dl2)
@@ -512,20 +483,36 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                     .check_created_pod_cleanup_ownership(k, (&u, cl.updated_at), (b2, b3600))
                     .await?;
                 let row: (Option<String>, Option<String>, String) = sqlx::query_as(sql!("SELECT activation_attempt_target_state, host(pod_ip), state FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active")).bind(sid2.as_uuid()).fetch_one(&db.pool).await?;
-                assert!(
-                    matches!(short, CreatedPodCleanupOwnership::Unmatched)
-                        && row
-                            == (
-                                Some("started".into()),
-                                Some("10.0.0.9".into()),
-                                "running".into()
-                            )
+                assert!(matches!(short, CreatedPodCleanupOwnership::Unmatched));
+                assert_eq!(
+                    row,
+                    (
+                        Some("started".into()),
+                        Some("10.0.0.9".into()),
+                        "running".into()
+                    )
                 );
                 let mut tx = db.pool.begin().await?;
                 assert!(
                     claim_pod_materialization(&mut *tx, sid2, cl.generation, Some(att2)).await?
                 );
                 tx.commit().await?;
+                let mk = st
+                    .mark_failed_create_sandbox_deleting_for_cleanup(
+                        sid2,
+                        cl.generation,
+                        att2,
+                        None,
+                        (Some(u.as_str()), cl.updated_at),
+                        dl2,
+                    )
+                    .await?;
+                assert!(
+                    matches!(
+                        mk,
+                        crate::store::CleanupDeletingMarkOutcome::AttemptNoLongerEligible
+                    ) && sbx_lc(&db.pool, sid2).await?.as_deref() == Some("creating")
+                );
                 assert!(
                     !disarm(Some(u.as_str()), cl.updated_at).await?
                         && !disarm(None, cl.updated_at).await?
@@ -536,61 +523,60 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                 .bind(sid2.as_uuid())
                 .fetch_one(&db.pool)
                 .await?;
-                let own = st
-                    .check_created_pod_cleanup_ownership(k, (&u, post_ts), (b2, b1))
-                    .await?;
                 assert!(
-                    matches!(own, CreatedPodCleanupOwnership::Owned(_))
+                    disarm(Some(u.as_str()), post_ts).await?
                         && active_exec(&substrate, sid2).await.flatten().as_deref()
                             == Some(u.as_str())
                 );
             }
-            ThrottledDel => assert!(
-                matches!(err, SubstrateError::Timeout { .. })
-                    && dels == 2
-                    && exec_row.is_none()
-                    && controller_removed
-                    && !sandbox_row_exists
-            ),
-            HungStore | DiskForkHungStore => {
-                assert_demoted_500(err);
-                assert!(!controller_removed && sandbox_row_exists);
+            ThrottledDel => {
+                assert!(matches!(err, SubstrateError::Timeout { .. }) && dels == 2 && !sbx_ex);
+                assert!(exec_row.is_none() && ctrl_rm);
+            }
+            HungStore | DiskFork => {
+                assert_500(err);
+                assert!(!ctrl_rm && sbx_ex);
                 assert_eq!(
                     sbx_lc(&db.pool, sandbox_id).await?.as_deref(),
                     Some("deleting")
                 );
-                if case == DiskForkHungStore {
+                if case == DiskFork {
                     let (sid_r, tok_r) = (SandboxId::new(), Uuid::now_v7());
                     insert_unplaced_k8s_sandbox(&db.pool, sid_r, "restoring").await?;
-                    set_restore_lease(&db.pool, sid_r, tok_r).await?;
-                    begin_started(&substrate, sid_r, AttId::new()).await?;
-                    assert!(!del_unclaimed(&db.pool, sid_r, Some(tok_r)).await?);
+                    set_sbx_uuid(&db.pool, sid_r, true, tok_r).await?;
+                    substrate
+                        .store
+                        .begin_activation_execution_row(sid_r, AttId::new(), Target::Started)
+                        .await?;
+                    assert!(!del_unclaimed(&db.pool, sid_r, Some(tok_r)).await);
                 } else if matches!(case, HungStore) {
                     let (sid3, u3, att3) =
                         (SandboxId::new(), PodUid::parse("uid-cg-fb")?, AttId::new());
                     insert_unplaced_k8s_sandbox(&db.pool, sid3, "creating").await?;
-                    let cl3 = begin_started(&substrate, sid3, att3).await?;
+                    let cl3 = substrate
+                        .store
+                        .begin_activation_execution_row(sid3, att3, Target::Started)
+                        .await?;
                     let mut ex_tx = db.pool.begin().await?;
                     lock_row(&mut ex_tx, "SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active FOR UPDATE", sid3).await;
                     let (tt3, mut k8s3) = (TaskTracker::new(), substrate.k8s.clone());
-                    let (c3, log3) = scripted_kube_client(|req| {
-                        assert_eq!(req.method, Method::DELETE);
-                        kube_status(StatusCode::OK, "Success")
+                    let (c3, log3) = scripted_kube_client(|r| {
+                        assert_eq!(r.method, Method::DELETE);
+                        kube_status(SC::OK, "OK")
                     });
                     k8s3.client = c3;
-                    let (ct, st3) = (substrate.cancel_tracker.clone(), substrate.store.clone());
-                    let pod3 = cl3.pod_name.clone();
+                    let (ct, st3, p3) = (
+                        substrate.cancel_tracker.clone(),
+                        substrate.store.clone(),
+                        cl3.pod_name.clone(),
+                    );
                     let mut cg =
                         CancelGuard::new(sid3, cl3.pod_name, cl3.generation, att3, ct, tt3.clone());
                     cg.arm(k8s3, st3, Some(u3), cl3.updated_at);
                     drop(cg);
                     tokio::time::timeout(Duration::from_secs(3), async {
-                        while sbx_lc(&db.pool, sid3)
-                            .await
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default()
-                            != "deleting"
+                        while sbx_lc(&db.pool, sid3).await.ok().flatten().as_deref()
+                            != Some("deleting")
                         {
                             tokio::time::sleep(Duration::from_millis(25)).await;
                         }
@@ -598,22 +584,25 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                     .await
                     .expect("deleting mark commits while lock blocks disarm");
                     let _ = ex_tx.rollback().await;
-                    drain_cancel(&tt3, "fallback cancel guard completes").await;
+                    drain_cancel(&tt3).await;
                     let reqs = log3.lock().unwrap();
                     let uid = reqs[0]
                         .body
                         .as_ref()
                         .and_then(|b| b["preconditions"]["uid"].as_str());
-                    let want = format!("/api/v1/namespaces/space/pods/{pod3}");
                     assert_eq!(
                         (reqs.len(), reqs[0].path.as_str(), uid),
-                        (1, want.as_str(), Some("uid-cg-fb"))
+                        (
+                            1,
+                            format!("/api/v1/namespaces/space/pods/{p3}").as_str(),
+                            Some("uid-cg-fb")
+                        )
                     );
                 }
                 let nid = NodeId::new();
-                set_active_node(&db.pool, sandbox_id, nid).await?;
+                set_sbx_uuid(&db.pool, sandbox_id, false, nid.as_uuid()).await?;
                 seed_running_exec(&db.pool, sandbox_id, false).await?;
-                let (gid, aid) = active_gen_att(&db.pool, sandbox_id).await?;
+                let (gid, aid) = sqlx::query_as::<_, (i64, Option<Uuid>)>(sql!("SELECT generation, activation_attempt_id FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active")).bind(sandbox_id.as_uuid()).fetch_one(&db.pool).await?;
                 let rows = receipt_rows(sandbox_id, gid, aid.expect("armed attempt"));
                 let rel = release_completed_activations(&db.pool, nid, rows).await?;
                 let rem: Option<Uuid> = sqlx::query_scalar(sql!("SELECT activation_attempt_id FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active")).bind(sandbox_id.as_uuid()).fetch_one(&db.pool).await?;
@@ -627,60 +616,45 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                 tx.commit().await?;
                 assert!(sbx_lc(&db.pool, sandbox_id).await?.is_none());
             }
-            PostDeleteHungStore => {
-                assert_demoted_500(err);
-                assert!(
-                    dels == 1
-                        && h.del_ok.load(Ordering::SeqCst)
-                        && active_uid == Some(expected_uid.as_str())
-                        && !controller_removed
-                        && sandbox_row_exists
-                );
+            PostDelHung => {
+                assert_500(err);
+                assert!(dels == 1 && h.del_ok.load(SeqCst) && !ctrl_rm && sbx_ex);
+                assert_eq!(active_uid, Some(exp_uid.as_str()));
             }
-            Conflict409Same => {
-                assert_demoted_500(err);
-                drain_cancel(&substrate.task_tracker, "same-uid 409 cancel guard").await;
+            C409Same => {
+                assert_500(err);
+                drain_cancel(&substrate.task_tracker).await;
                 let u_now = active_exec(&substrate, sandbox_id).await.flatten();
                 let ex = sbx_lc(&db.pool, sandbox_id).await?.is_some();
-                assert!(
-                    !controller_removed
-                        && h.dels.load(Ordering::SeqCst) >= 2
-                        && u_now.as_deref() == Some(expected_uid.as_str())
-                        && ex
-                );
+                assert!(!ctrl_rm && h.dels.load(SeqCst) >= 2 && ex);
+                assert_eq!(u_now.as_deref(), Some(exp_uid.as_str()));
             }
-            Conflict409Rep => {
-                assert_demoted_500(err);
+            C409Rep => {
+                assert_500(err);
                 assert!(dels == 1 && exec_row.is_none());
             }
             AmbiguousPost => {
                 let target: Option<String> = sqlx::query_scalar(sql!("SELECT activation_attempt_target_state FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active")).bind(sandbox_id.as_uuid()).fetch_one(&db.pool).await?;
-                assert!(
-                    matches!(err, SubstrateError::Failed { .. })
-                        && dels == 0
-                        && exec_row.is_some()
-                        && target.is_none()
-                        && !controller_removed
-                        && sandbox_row_exists
-                );
+                assert!(matches!(err, SubstrateError::Failed { .. }) && dels == 0 && !ctrl_rm);
+                assert!(exec_row.is_some() && target.is_none() && sbx_ex);
             }
             SandboxLock => {
-                assert_demoted_500(err);
+                assert_500(err);
                 let (nid, rows, jh) = queued_receipt.expect("queued receipt handle");
                 assert!(jh.await.expect("queued receipt task")?.is_empty());
-                drain_cancel(&substrate.task_tracker, "cancel guard retry completes").await;
+                drain_cancel(&substrate.task_tracker).await;
                 let rel = release_completed_activations(&db.pool, nid, rows).await?;
-                assert!(
-                    h.dels.load(Ordering::SeqCst) == 1
-                        && active_exec(&substrate, sandbox_id).await.is_some()
-                        && rel.is_empty()
-                        && sbx_lc(&db.pool, sandbox_id).await?.as_deref() != Some("started")
+                assert!(h.dels.load(SeqCst) == 1 && rel.is_empty());
+                assert!(active_exec(&substrate, sandbox_id).await.is_some());
+                assert_ne!(
+                    sbx_lc(&db.pool, sandbox_id).await?.as_deref(),
+                    Some("started")
                 );
             }
-            RejectedPostHung => {
+            RejPostHung => {
                 assert!(matches!(err, SubstrateError::Failed { .. }) && dels == 0);
-                drain_cancel(&substrate.task_tracker, "retire rejected POST").await;
-                assert!(!active_exec(&substrate, sandbox_id).await.is_some());
+                drain_cancel(&substrate.task_tracker).await;
+                assert!(active_exec(&substrate, sandbox_id).await.is_none());
             }
             CancelDel => unreachable!(),
         }
