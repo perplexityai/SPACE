@@ -1,4 +1,5 @@
-//! Which ConfigMap holds the limits and which Deployments read it.
+//! Which ConfigMap holds the limits and which Deployments read it, both in
+//! the Kubernetes client's namespace (in a pod, its own).
 
 use pplx_space_env_vars::{Environment, ProcessEnvironment};
 
@@ -6,8 +7,6 @@ use pplx_space_env_vars::{Environment, ProcessEnvironment};
 pub const CONFIGMAP_ENV: &str = "SPACE_API_RATE_LIMITS_CONFIGMAP";
 /// The Deployments rotated after a change, comma separated.
 pub const DEPLOYMENTS_ENV: &str = "SPACE_API_RATE_LIMITS_DEPLOYMENTS";
-/// The namespace of both; unset or blank means the client's default.
-pub const NAMESPACE_ENV: &str = "POD_NAMESPACE";
 /// The Deployments rotated when [`DEPLOYMENTS_ENV`] is unset or blank.
 pub const DEFAULT_DEPLOYMENTS: &str = "space-api";
 
@@ -16,8 +15,6 @@ pub struct LimitsStoreConfig {
     pub configmap: String,
     /// Never empty.
     pub deployments: Vec<String>,
-    /// `None`: the Kubernetes client's default namespace.
-    pub namespace: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -55,11 +52,9 @@ impl LimitsStoreConfig {
                 message: "names no Deployment".to_owned(),
             });
         }
-        let namespace = read(env, NAMESPACE_ENV)?;
         Ok(Some(Self {
             configmap,
             deployments,
-            namespace: (!namespace.is_empty()).then_some(namespace),
         }))
     }
 }

@@ -20,11 +20,10 @@ fn config(
     ))
 }
 
-fn store(deployments: &[&str], namespace: Option<&str>) -> Option<LimitsStoreConfig> {
+fn store(deployments: &[&str]) -> Option<LimitsStoreConfig> {
     Some(LimitsStoreConfig {
         configmap: "space-api-rate-limits".to_owned(),
         deployments: deployments.iter().map(|name| (*name).to_owned()).collect(),
-        namespace: namespace.map(str::to_owned),
     })
 }
 
@@ -34,26 +33,24 @@ fn the_settings_resolve_per_variable() {
         // No ConfigMap is no store, whatever else is set.
         (vec![], None),
         (vec![(CONFIGMAP_ENV, " "), (DEPLOYMENTS_ENV, ",")], None),
-        // Just the ConfigMap rotates space-api in the client's namespace.
+        // Just the ConfigMap rotates space-api.
         (
             vec![(CONFIGMAP_ENV, " space-api-rate-limits ")],
-            store(&["space-api"], None),
+            store(&["space-api"]),
         ),
         (
             vec![
                 (CONFIGMAP_ENV, "space-api-rate-limits"),
                 (DEPLOYMENTS_ENV, " "),
-                (NAMESPACE_ENV, " "),
             ],
-            store(&["space-api"], None),
+            store(&["space-api"]),
         ),
         (
             vec![
                 (CONFIGMAP_ENV, "space-api-rate-limits"),
                 (DEPLOYMENTS_ENV, " space-api , space-api-canary,"),
-                (NAMESPACE_ENV, "space"),
             ],
-            store(&["space-api", "space-api-canary"], Some("space")),
+            store(&["space-api", "space-api-canary"]),
         ),
     ] {
         assert_eq!(config(&vars), Ok(expected), "{vars:?}");

@@ -43,7 +43,6 @@ fn store(
     let config = LimitsStoreConfig {
         configmap: "space-api-rate-limits".to_owned(),
         deployments: vec!["space-api".to_owned(), "space-api-canary".to_owned()],
-        namespace: None,
     };
     (
         LimitsStore::new(kube::Client::new(service, "space"), config),
@@ -159,22 +158,32 @@ async fn an_out_of_date_view_conflicts_and_bad_documents_are_refused() {
         );
         assert_eq!(log.lock().expect("log").len(), 1, "{code}");
     }
-    for document in ["", " ", "[]", r#"{"a": 0}"#] {
+    // A blank or `0` version would be no precondition at all.
+    let oversized = format!(r#"{{"default": 1{}}}"#, " ".repeat(64 * 1024));
+    for (document, version) in [
+        ("", None),
+        (" ", None),
+        ("[]", None),
+        (r#"{"a": 0}"#, None),
+        (oversized.as_str(), None),
+        ("{}", Some("")),
+        ("{}", Some("0")),
+    ] {
         let (store, log) = store(|_, _| status(StatusCode::INTERNAL_SERVER_ERROR));
         let error = store
-            .replace(document, None, "ops@example.com")
+            .replace(document, version, "ops@example.com")
             .await
-            .expect_err(document);
+            .expect_err("refused");
         assert!(
             matches!(error, LimitsStoreError::Invalid(_)),
-            "{document:?}: {error}"
+            "{version:?}: {error}"
         );
         assert!(log.lock().expect("log").is_empty());
     }
 }
 
-/// A refused rotation says the limits were already saved, so a second save
-/// only retries it.
+/// A refused rotation says the limits were already saved, so a reload and a
+/// second save retries it.
 #[tokio::test]
 async fn a_failed_rotation_says_the_limits_were_saved() {
     let (store, _) = store(|method, path| match (method, path) {

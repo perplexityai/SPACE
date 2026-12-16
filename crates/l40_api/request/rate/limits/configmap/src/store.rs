@@ -32,14 +32,18 @@ pub enum LimitsStoreError {
     #[error("the limits changed since they were loaded; reload and try again")]
     Conflict,
     #[error(
-        "the limits were saved, but rotating {deployment} failed ({message}); save again to retry"
+        "the limits were saved, but rotating {deployment} failed ({message}); reload and save again to retry"
     )]
     RotationFailed { deployment: String, message: String },
     #[error("the Kubernetes API failed: {0}")]
     Kubernetes(String),
 }
 
-/// The limits ConfigMap and the Deployments that read it, in one namespace.
+/// The largest limits document [`LimitsStore::replace`] stores.
+const MAX_LIMITS_BYTES: usize = 64 * 1024;
+
+/// The limits ConfigMap and the Deployments that read it, in the client's
+/// namespace.
 #[derive(Clone)]
 pub struct LimitsStore {
     configmaps: Api<ConfigMap>,
@@ -59,18 +63,15 @@ impl LimitsStore {
     }
 
     pub fn new(client: kube::Client, config: LimitsStoreConfig) -> Self {
-        let namespace = config
-            .namespace
-            .unwrap_or_else(|| client.default_namespace().to_owned());
         tracing::info!(
             configmap = config.configmap,
-            namespace,
+            namespace = client.default_namespace(),
             deployments = ?config.deployments,
             "request rate limits kept in a ConfigMap"
         );
         Self {
-            configmaps: Api::namespaced(client.clone(), &namespace),
-            deployments: Api::namespaced(client, &namespace),
+            configmaps: Api::default_namespaced(client.clone()),
+            deployments: Api::default_namespaced(client),
             configmap: config.configmap,
             rotated: config.deployments,
         }
@@ -101,7 +102,21 @@ impl LimitsStore {
                 "the document is empty; send {} for the default limits".to_owned(),
             ));
         }
+        // The pods read the document as one environment variable, which
+        // Linux caps at 128 KiB; a bigger one would stop them starting.
+        if limits.len() > MAX_LIMITS_BYTES {
+            return Err(LimitsStoreError::Invalid(format!(
+                "the document is over {MAX_LIMITS_BYTES} bytes"
+            )));
+        }
         RequestRateLimits::parse(limits).map_err(LimitsStoreError::Invalid)?;
+        // The apiserver reads a blank or `0` resourceVersion as no
+        // precondition, which would make this an unconditional overwrite.
+        if version.is_some_and(|version| matches!(version.trim(), "" | "0")) {
+            return Err(LimitsStoreError::Invalid(
+                "version must be the one the limits were loaded at".to_owned(),
+            ));
+        }
         let now = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .map_err(|error| LimitsStoreError::Kubernetes(error.to_string()))?;

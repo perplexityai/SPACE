@@ -16,7 +16,6 @@ mod store;
 
 pub use config::{
     CONFIGMAP_ENV, DEFAULT_DEPLOYMENTS, DEPLOYMENTS_ENV, LimitsStoreConfig, LimitsStoreConfigError,
-    NAMESPACE_ENV,
 };
 pub use store::{LimitsStore, LimitsStoreError, StoredLimits};
 
