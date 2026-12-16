@@ -68,6 +68,8 @@ pg_runfiles_root="$(cd "$(dirname "${initdb_abs}")/.." && pwd)"
 
 # Use TCP-only (`-k ""`) because Bazel sandbox `$TEST_TMPDIR` paths exceed
 # Linux's 107-byte Unix-domain `sun_path` limit.
+# Keep GUC parity with `space_start_test_postgres` in `ci/scripts/lib/test-deps.sh`:
+# disabling JIT prevents LLVM compilation from saturating concurrent test runs.
 pg_args=(
   -h 127.0.0.1
   -p "${port}"
@@ -77,6 +79,7 @@ pg_args=(
   -c synchronous_commit=off
   -c full_page_writes=off
   -c max_connections=200
+  -c jit=off
 )
 
 # Stage a physical copy of only the filtered PostgreSQL runfiles tree (which
