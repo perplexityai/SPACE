@@ -14,13 +14,13 @@ _LINUX_SEED_COMPATIBLE = select({
 })
 
 _SEED_ARCH = select({
-    "@platforms//cpu:arm64": "arm64",
-    "@platforms//cpu:x86_64": "amd64",
+    "//bazel:linux_aarch64": "arm64",
+    "//bazel:linux_x86_64": "amd64",
 })
 
 _SEED_ARCH_FLAG = select({
-    "@platforms//cpu:arm64": ["arm64"],
-    "@platforms//cpu:x86_64": ["amd64"],
+    "//bazel:linux_aarch64": ["arm64"],
+    "//bazel:linux_x86_64": ["amd64"],
 })
 
 # Expose individual hermetic e2fsprogs binaries from upstream BCR
@@ -48,9 +48,10 @@ _SEED_ARCH_FLAG = select({
 cacerts(
     name = "seed_cacerts",
     package = select({
-        "@platforms//cpu:arm64": "@seed_resolute_apt//ca-certificates/arm64:data",
-        "@platforms//cpu:x86_64": "@seed_resolute_apt//ca-certificates/amd64:data",
+        "//bazel:linux_aarch64": "@seed_resolute_apt//ca-certificates/arm64:data",
+        "//bazel:linux_x86_64": "@seed_resolute_apt//ca-certificates/amd64:data",
     }),
+    target_compatible_with = _LINUX_SEED_COMPATIBLE,
 )
 
 py_binary(
@@ -303,24 +304,25 @@ expand_template(
     name = "seed_rootfs_image_test_config",
     out = "seed_rootfs_image_test.resolved.yaml",
     substitutions = select({
-        "@platforms//cpu:arm64": {
+        "//bazel:linux_aarch64": {
             "{SEED_ARCH}": "arm64",
         },
-        "@platforms//cpu:x86_64": {
+        "//bazel:linux_x86_64": {
             "{SEED_ARCH}": "amd64",
         },
     }),
+    target_compatible_with = _LINUX_SEED_COMPATIBLE,
     template = "seed_rootfs_image_test.yaml",
 )
 
 space_oci_image_test(
     name = "seed_rootfs_image_test",
     args = select({
-        "@platforms//cpu:arm64": [
+        "//bazel:linux_aarch64": [
             "--platform",
             "linux/arm64",
         ],
-        "@platforms//cpu:x86_64": [
+        "//bazel:linux_x86_64": [
             "--platform",
             "linux/amd64",
         ],
