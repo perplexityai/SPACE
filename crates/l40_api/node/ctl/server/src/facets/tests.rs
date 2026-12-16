@@ -2054,6 +2054,12 @@ struct FakeManagers {
     template_delay: Duration,
     /// Sandboxes whose local policy can't be read, and why.
     unreadable: BTreeMap<SandboxId, String>,
+    /// How long the local policy read takes.
+    local_read_delay: Duration,
+    /// The facet progress marker, and its last touch when the local read
+    /// started.
+    progress: Option<crate::FacetProgress>,
+    progress_at_local_read: Option<tokio::time::Instant>,
     sandbox_decision: Option<NetworkPolicyApplyDecision>,
     applied_templates: Vec<String>,
     applied_sandboxes: Vec<(String, bool)>,
@@ -2083,6 +2089,8 @@ impl network_policy::PolicyManagers for FakeManagers {
         &mut self,
         _sandboxes: &[SandboxNetworkPolicyState],
     ) -> Result<network_policy::LocalSandboxNetworkPolicies, String> {
+        self.progress_at_local_read = self.progress.as_ref().map(|progress| progress.last());
+        tokio::time::sleep(self.local_read_delay).await;
         Ok(network_policy::LocalSandboxNetworkPolicies {
             failed: self.unreadable.clone(),
             ..Default::default()
@@ -3012,17 +3020,19 @@ async fn a_sandbox_only_pass_reconciles_the_inherited_template_first() {
     );
 }
 
-/// Applying a batch's templates counts as progress for the facet watchdog, so
-/// Template Manager's budget and the local policy read that follows it don't
-/// add up against one quiet period.
+/// Applying a batch's templates and the local policy read each count as
+/// progress for the facet watchdog, so Template Manager's budget and a slow
+/// local read don't add up against one quiet period.
 #[tokio::test(start_paused = true)]
-async fn a_pass_reports_progress_once_its_templates_are_applied() {
+async fn a_pass_reports_progress_around_the_local_read() {
     use network_policy::ForwardRuleReaders;
     use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
     let progress = crate::FacetProgress::new();
     let started = progress.last();
     let mut managers = FakeManagers {
         template_delay: Duration::from_secs(4),
+        local_read_delay: Duration::from_secs(60),
+        progress: Some(progress.clone()),
         ..Default::default()
     };
     let mut record = network_policy::PassRecord {
@@ -3047,5 +3057,14 @@ async fn a_pass_reports_progress_once_its_templates_are_applied() {
     )
     .await
     .unwrap();
-    assert_eq!(progress.last(), started + Duration::from_secs(4));
+    assert_eq!(
+        managers.progress_at_local_read,
+        Some(started + Duration::from_secs(4)),
+        "touched once the templates are applied, before the local read"
+    );
+    assert_eq!(
+        progress.last(),
+        started + Duration::from_secs(64),
+        "touched again once the local read returns"
+    );
 }
