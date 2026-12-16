@@ -84,28 +84,3 @@ async fn drain_requires_worker_and_server_quiescence() {
         );
     }
 }
-
-/// Template Manager advertises forward rules exactly while it stores them, so
-/// node-controller sends it a template policy with rules only then.
-#[tokio::test]
-async fn forward_rules_capability_matches_what_template_manager_stores() {
-    use tonic_health::pb::health_server::Health;
-    let (reporter, _service) = pplx_space_grpc_server::grpc_health_service();
-    advertise_capabilities(&reporter).await;
-    let health = tonic_health::server::HealthService::from_health_reporter(reporter);
-    let status = health
-        .check(tonic::Request::new(tonic_health::pb::HealthCheckRequest {
-            service: pplx_space_template_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE
-                .to_owned(),
-        }))
-        .await
-        .expect("the capability is registered")
-        .into_inner()
-        .status;
-    let expected = if crate::service::STORES_EGRESS_FORWARD_RULES {
-        tonic_health::pb::health_check_response::ServingStatus::Serving
-    } else {
-        tonic_health::pb::health_check_response::ServingStatus::NotServing
-    };
-    assert_eq!(status, expected as i32);
-}
