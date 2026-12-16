@@ -120,7 +120,14 @@ class RuntimeEnvironmentPolicyUpgradeOnRestoreTest(unittest.TestCase):
         self.set_flag(False)
         apply_migrations(self.url, [DOWN])
         self.assertIsNone(self.column())
-        self.assertEqual(self.shape(), self.before)
+        # Toggling the flag fired the set_updated_at trigger, so compare the row without it.
+        rows, *rest = self.shape()
+        before_rows, *before_rest = self.before
+        self.assertEqual(
+            [{k: v for k, v in r.items() if k != "updated_at"} for r in rows],
+            [{k: v for k, v in r.items() if k != "updated_at"} for r in before_rows],
+        )
+        self.assertEqual(rest, before_rest)
         apply_migrations(self.url, [UP])
         self.assertEqual(self.flag(), [(False,)])
 
