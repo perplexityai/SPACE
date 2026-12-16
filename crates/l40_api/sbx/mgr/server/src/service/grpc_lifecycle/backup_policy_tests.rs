@@ -1257,6 +1257,7 @@ async fn get_network_policy_reports_each_sandbox_policy_source() {
             &inherited,
             crate::db::NetworkPolicyAppliedSource::Template,
             2,
+            None,
         )
         .unwrap()
     );
@@ -1337,6 +1338,64 @@ async fn get_network_policy_reports_each_sandbox_policy_source() {
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::NotFound);
     drain_service_tasks(&service).await;
+}
+
+/// A gateway that replaces another at an unchanged generation hasn't applied
+/// the policy yet. The detail node-controller reads says so until the new
+/// gateway confirms it, rather than reporting the old gateway's confirmation.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_gateway_reports_the_policy_unapplied_until_it_confirms() {
+    use pplx_space_net_common::proto::NetworkPolicySource;
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Started);
+    crate::db::set_network_policy_fields(
+        &conn,
+        &id,
+        Some(&NetworkPolicyV1::deny_all()),
+        3,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
+    crate::db::update_netgtw_pid(&conn, &id, 10_042, 4_242).unwrap();
+    crate::db::mark_network_policy_applied(
+        &conn,
+        &id,
+        crate::db::NetworkPolicyAppliedSource::Override,
+        3,
+        Some(4_242),
+    )
+    .unwrap();
+    crate::db::replace_netgtw_pid(&conn, &id, 10_042, Some(4_242), 4_243).unwrap();
+    let service = service_with_template_policy(conn, Egress::Allow, 5).await;
+    let applied = async || {
+        let detail = service
+            .get_network_policy(internal_request(crate::proto::GetNetworkPolicyRequest {
+                sandbox_ids: vec![id.clone()],
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .policies
+            .remove(0);
+        (
+            detail.effective_generation,
+            detail.applied_generation,
+            detail.applied_source,
+        )
+    };
+
+    assert_eq!(
+        applied().await,
+        (3, 0, NetworkPolicySource::Unspecified as i32)
+    );
+    service
+        .mark_network_policy_applied(&id, false, 3, Some(4_243))
+        .unwrap();
+    assert_eq!(
+        applied().await,
+        (3, 3, NetworkPolicySource::Override as i32)
+    );
 }
 
 /// A refusal returns promptly. A blocking kill that passes its barrier

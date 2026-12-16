@@ -1120,7 +1120,13 @@ pub(super) fn update_runtime_fields_with_activation_owner(
          space_api_route_activation_attempt_id = ?14,
          space_api_route_identity_provenance = ?15,
          spaced_endpoint_proof_json = ?16,
-         updated_at = ?17
+         updated_at = ?17,
+         applied_network_policy_generation = CASE
+             WHEN netgtw_pid IS ?6 THEN applied_network_policy_generation ELSE 0
+         END,
+         applied_network_policy_source = CASE
+             WHEN netgtw_pid IS ?6 THEN applied_network_policy_source ELSE ''
+         END
          WHERE id = ?18
            AND NOT EXISTS (
                SELECT 1
@@ -1873,9 +1879,20 @@ pub fn update_guest_uptime(conn: &Connection, id: &str, secs: u64) -> Result<()>
 /// deleted by concurrent cleanup mid-launch) is an error: silently returning
 /// `Ok` would leave the just-launched gateway permanently unauthorized
 /// without tripping the caller's launch-failure cleanup.
+///
+/// A different gateway hasn't applied anything yet, so registering one clears
+/// the applied network policy until it confirms the policy itself.
 pub fn update_netgtw_pid(conn: &Connection, id: &str, uid: u32, netgtw_pid: u32) -> Result<()> {
     let changed = conn.execute(
-        "UPDATE sandboxes SET uid = ?1, netgtw_pid = ?2, updated_at = ?3 WHERE id = ?4",
+        "UPDATE sandboxes
+         SET uid = ?1, netgtw_pid = ?2, updated_at = ?3,
+             applied_network_policy_generation = CASE
+                 WHEN netgtw_pid IS ?2 THEN applied_network_policy_generation ELSE 0
+             END,
+             applied_network_policy_source = CASE
+                 WHEN netgtw_pid IS ?2 THEN applied_network_policy_source ELSE ''
+             END
+         WHERE id = ?4",
         params![uid, netgtw_pid, now()?, id],
     )?;
     if changed != 1 {
@@ -1887,7 +1904,9 @@ pub fn update_netgtw_pid(conn: &Connection, id: &str, uid: u32, netgtw_pid: u32)
 /// Commit a watchdog replacement only while the persisted endpoint authority
 /// still matches the observation that initiated the restart. A concurrent
 /// caller may already have committed the same live replacement; confirming
-/// that PID is idempotent, while any different PID remains protected.
+/// that PID is idempotent, while any different PID remains protected. The
+/// replacement hasn't applied the network policy yet, as in
+/// [`update_netgtw_pid`].
 pub fn replace_netgtw_pid(
     conn: &Connection,
     id: &str,
@@ -1897,7 +1916,13 @@ pub fn replace_netgtw_pid(
 ) -> Result<()> {
     let changed = conn.execute(
         "UPDATE sandboxes
-         SET netgtw_pid = ?1, updated_at = ?2
+         SET netgtw_pid = ?1, updated_at = ?2,
+             applied_network_policy_generation = CASE
+                 WHEN netgtw_pid IS ?1 THEN applied_network_policy_generation ELSE 0
+             END,
+             applied_network_policy_source = CASE
+                 WHEN netgtw_pid IS ?1 THEN applied_network_policy_source ELSE ''
+             END
          WHERE id = ?3
            AND uid = ?4
            AND (netgtw_pid IS ?5 OR netgtw_pid = ?1)",

@@ -1277,14 +1277,18 @@ impl SandboxManagerService {
             sandbox_id,
             effective_policy.inherited,
             effective_policy.generation,
+            sandbox.netgtw_pid,
         )
     }
 
+    /// Record a policy the net-gateway confirmed. `netgtw_pid` is the gateway
+    /// registered before the caller asked it to confirm.
     pub(super) fn mark_network_policy_applied(
         &self,
         sandbox_id: &str,
         inherited: bool,
         generation: u64,
+        netgtw_pid: Option<u32>,
     ) -> Result<(), Status> {
         let db = self.db_conn()?;
         crate::db::mark_network_policy_applied(
@@ -1292,6 +1296,7 @@ impl SandboxManagerService {
             sandbox_id,
             Self::network_policy_applied_source(inherited),
             generation,
+            netgtw_pid,
         )
         .map_err(|e| Status::internal(format!("db network_policy applied failed: {e}")))?;
         Ok(())

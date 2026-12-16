@@ -3405,16 +3405,34 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Apply);
     assert!(
-        mark_network_policy_applied(&conn, "sandbox-1", NetworkPolicyAppliedSource::Override, 1)
-            .unwrap()
+        mark_network_policy_applied(
+            &conn,
+            "sandbox-1",
+            NetworkPolicyAppliedSource::Override,
+            1,
+            None
+        )
+        .unwrap()
     );
     assert!(
-        !mark_network_policy_applied(&conn, "sandbox-1", NetworkPolicyAppliedSource::Override, 1)
-            .unwrap()
+        !mark_network_policy_applied(
+            &conn,
+            "sandbox-1",
+            NetworkPolicyAppliedSource::Override,
+            1,
+            None
+        )
+        .unwrap()
     );
     assert!(
-        mark_network_policy_applied(&conn, "sandbox-1", NetworkPolicyAppliedSource::Template, 1)
-            .unwrap()
+        mark_network_policy_applied(
+            &conn,
+            "sandbox-1",
+            NetworkPolicyAppliedSource::Template,
+            1,
+            None
+        )
+        .unwrap()
     );
 
     let row = get_sandbox(&conn, "sandbox-1").unwrap().unwrap();
@@ -3425,6 +3443,125 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
         NetworkPolicyAppliedSource::Template
     );
     assert!(row.network_policy_override.is_none());
+}
+
+fn applied_network_policy(conn: &Connection, id: &str) -> (u64, NetworkPolicyAppliedSource) {
+    let row = get_sandbox(conn, id).unwrap().unwrap();
+    (
+        row.applied_network_policy_generation,
+        row.applied_network_policy_source,
+    )
+}
+
+#[test]
+fn replacing_the_net_gateway_clears_the_applied_network_policy() {
+    let conn = test_conn();
+    insert_test_sandbox(
+        &conn,
+        TestSandboxInsert::new("sandbox-1", "sandbox1", SandboxState::Started),
+    );
+    update_netgtw_pid(&conn, "sandbox-1", 10_042, 4_242).unwrap();
+    mark_network_policy_applied(
+        &conn,
+        "sandbox-1",
+        NetworkPolicyAppliedSource::Override,
+        3,
+        Some(4_242),
+    )
+    .unwrap();
+
+    replace_netgtw_pid(&conn, "sandbox-1", 10_042, Some(4_242), 4_242).unwrap();
+    assert_eq!(
+        applied_network_policy(&conn, "sandbox-1"),
+        (3, NetworkPolicyAppliedSource::Override),
+        "confirming the same gateway keeps what it applied"
+    );
+
+    replace_netgtw_pid(&conn, "sandbox-1", 10_042, Some(4_242), 4_243).unwrap();
+    assert_eq!(
+        applied_network_policy(&conn, "sandbox-1"),
+        (0, NetworkPolicyAppliedSource::Unknown)
+    );
+
+    assert!(
+        !mark_network_policy_applied(
+            &conn,
+            "sandbox-1",
+            NetworkPolicyAppliedSource::Override,
+            3,
+            Some(4_242)
+        )
+        .unwrap(),
+        "the replaced gateway's confirmation doesn't count"
+    );
+    assert!(
+        mark_network_policy_applied(
+            &conn,
+            "sandbox-1",
+            NetworkPolicyAppliedSource::Override,
+            3,
+            Some(4_243)
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        applied_network_policy(&conn, "sandbox-1"),
+        (3, NetworkPolicyAppliedSource::Override)
+    );
+}
+
+#[test]
+fn a_relaunched_net_gateway_has_not_applied_its_predecessors_policy() {
+    let conn = test_conn();
+    let sandbox_id = SandboxId::new();
+    let id = sandbox_id.to_string();
+    insert_test_sandbox(
+        &conn,
+        TestSandboxInsert::new(&id, "sandbox1", SandboxState::Started),
+    );
+    update_netgtw_pid(&conn, &id, 10_042, 4_242).unwrap();
+    mark_network_policy_applied(
+        &conn,
+        &id,
+        NetworkPolicyAppliedSource::Template,
+        5,
+        Some(4_242),
+    )
+    .unwrap();
+
+    update_netgtw_pid(&conn, &id, 10_042, 4_242).unwrap();
+    clear_runtime_fields(&conn, &id).unwrap();
+    assert_eq!(
+        applied_network_policy(&conn, &id),
+        (5, NetworkPolicyAppliedSource::Template),
+        "re-registering the same gateway or stopping keeps what the last gateway applied"
+    );
+
+    update_netgtw_pid(&conn, &id, 10_042, 4_243).unwrap();
+    assert_eq!(
+        applied_network_policy(&conn, &id),
+        (0, NetworkPolicyAppliedSource::Unknown)
+    );
+
+    mark_network_policy_applied(
+        &conn,
+        &id,
+        NetworkPolicyAppliedSource::Template,
+        5,
+        Some(4_243),
+    )
+    .unwrap();
+    update_runtime_fields(
+        &conn,
+        sandbox_id,
+        runtime_fields(ExecutionGeneration::new(7).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(
+        applied_network_policy(&conn, &id),
+        (0, NetworkPolicyAppliedSource::Unknown),
+        "an activation that registers a new gateway"
+    );
 }
 
 #[test]
