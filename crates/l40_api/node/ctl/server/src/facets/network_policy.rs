@@ -94,7 +94,7 @@ pub(super) async fn refresh_network_policy(
     scope: FacetScope,
     progress: crate::FacetProgress,
     sandbox_listing: &InboundSandboxListing,
-) -> Result<ReconcileStats, String> {
+) -> Result<InboundFacetResult, String> {
     let full_pass = matches!(scope, FacetScope::Full);
     let (templates, sandbox_ids) = match resolve_network_policy_scope(scope, sandbox_listing).await
     {
@@ -112,10 +112,11 @@ pub(super) async fn refresh_network_policy(
     let mut seen = BTreeSet::new();
     if templates.is_empty() && sandbox_ids.is_empty() {
         finish_forward_rules_pass(full_pass.then_some(&seen));
-        return Ok(stats);
+        return Ok(InboundFacetResult::from_stats(stats));
     }
     let mut readers = ForwardRuleReaders::new(manager_accepts_forward_rules);
     let mut asked: BTreeSet<String> = templates.iter().cloned().collect();
+    let mut element_errors = BTreeMap::new();
 
     let requests = network_policy_state_requests(
         node_id,
@@ -152,8 +153,15 @@ pub(super) async fn refresh_network_policy(
                 })
                 .await?;
             stats.templates_seen = stats.templates_seen.saturating_add(added);
-            apply_network_policy_state(response, &mut stats, node_id, &mut readers, &mut seen)
-                .await?;
+            apply_network_policy_state(
+                response,
+                &mut stats,
+                node_id,
+                &mut readers,
+                &mut seen,
+                &mut element_errors,
+            )
+            .await?;
             // Each fetched-and-applied batch is forward progress; the facet
             // watchdog budgets time-per-batch, not time-per-run, so large
             // nodes don't hit a fixed whole-run deadline.
@@ -165,7 +173,10 @@ pub(super) async fn refresh_network_policy(
     // Published after a failed pass too, but only a complete full pass knows
     // which held items are gone.
     finish_forward_rules_pass((full_pass && passed.is_ok()).then_some(&seen));
-    passed.map(|()| stats)
+    passed.map(|()| InboundFacetResult {
+        stats,
+        element_errors,
+    })
 }
 
 /// A Manager node-controller hands network policies to.
@@ -260,30 +271,46 @@ pub(super) async fn manager_accepts_forward_rules(manager: Manager) -> bool {
     .unwrap_or(false)
 }
 
-/// Why a sandbox item is held rather than sent, if it is. An inheriting
-/// sandbox waits while its template's policy is held (`template_held`):
-/// inheriting would swap its override for the older template default this
-/// node still has. Otherwise it is judged by what is sent, its own forward
-/// rules, held only when Sandbox Manager doesn't accept them. A policy
-/// Sandbox Manager accepts but can't enforce is still sent, so it can answer
-/// UNSUPPORTED and keep the gateway's traffic closed.
+/// Why a sandbox item waits rather than being sent this pass.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SandboxWait {
+    /// Held for forward rules a Manager can't take, its own or its
+    /// template's.
+    Held(&'static str),
+    /// Its template's policy failed to apply this pass.
+    TemplateFailed,
+}
+
+/// Why a sandbox item waits rather than being sent, if it does. An
+/// inheriting sandbox waits while its template's policy didn't apply this
+/// pass (`template_failed`), held or not (`template_held`): inheriting would
+/// swap its override for the older template default this node still has.
+/// Otherwise it is judged by what is sent, its own forward rules, held only
+/// when Sandbox Manager doesn't accept them. A policy Sandbox Manager accepts
+/// but can't enforce is still sent, so it can answer UNSUPPORTED and keep the
+/// gateway's traffic closed.
 pub(super) async fn sandbox_hold<P, Fut>(
     policy: Option<&ProtoNetworkPolicyV1>,
-    inherit_template: bool,
+    template_failed: bool,
     template_held: bool,
     readers: &mut ForwardRuleReaders<P>,
-) -> Option<&'static str>
+) -> Option<SandboxWait>
 where
     P: FnMut(Manager) -> Fut,
     Fut: Future<Output = bool>,
 {
-    if inherit_template && template_held {
-        return Some("its template's network policy is held");
+    if template_held {
+        return Some(SandboxWait::Held("its template's network policy is held"));
+    }
+    if template_failed {
+        return Some(SandboxWait::TemplateFailed);
     }
     if policy.is_some_and(|policy| !policy.egress_forward_rules.is_empty())
         && !readers.accepts(Manager::Sandbox).await
     {
-        return Some("sandbox-manager doesn't accept forward rules");
+        return Some(SandboxWait::Held(
+            "sandbox-manager doesn't accept forward rules",
+        ));
     }
     None
 }
@@ -392,6 +419,7 @@ pub(super) async fn apply_network_policy_state<P, Fut>(
     node_id: &str,
     readers: &mut ForwardRuleReaders<P>,
     seen: &mut BTreeSet<String>,
+    element_errors: &mut BTreeMap<String, String>,
 ) -> Result<(), String>
 where
     P: FnMut(Manager) -> Fut,
@@ -403,43 +431,36 @@ where
         };
         let item = format!("template:{}", template.template);
         seen.insert(item.clone());
-        // An item a Manager can't take is held, never an error: an error
-        // would stop the rest of this node's pass.
+        // An item that isn't applied is an item error, not a pass error: the
+        // rest of this node's pass goes on, and the cluster retries the item.
         // Template Manager stores the default, and Sandbox Manager reads it
         // for every inheriting sandbox, so both must accept it.
         if !policy.egress_forward_rules.is_empty()
             && !(readers.accepts(Manager::Template).await
                 && readers.accepts(Manager::Sandbox).await)
         {
-            note_forward_rules(
-                &item,
-                true,
-                node_id,
-                template.generation,
-                "a Manager doesn't accept forward rules",
-            );
+            let reason = "a Manager doesn't accept forward rules";
+            note_forward_rules(&item, true, node_id, template.generation, reason);
+            record_element_error(element_errors, &item, reason);
             continue;
         }
         match apply_template_policy(&template.template, policy, template.generation, false).await {
             Ok(decision) => {
                 let unsupported = decision == NetworkPolicyApplyDecision::Unsupported;
-                note_forward_rules(
-                    &item,
-                    unsupported,
-                    node_id,
-                    template.generation,
-                    "template-manager answered unsupported",
-                );
+                let reason = "template-manager answered unsupported";
+                note_forward_rules(&item, unsupported, node_id, template.generation, reason);
+                if unsupported {
+                    record_element_error(element_errors, &item, reason);
+                }
                 if apply_decision_counts_as_applied(decision) {
                     stats.templates_applied = stats.templates_applied.saturating_add(1);
                 }
             }
-            Err(error) => {
-                return Err(format!(
-                    "failed to apply template network policy {}: {error}",
-                    template.template
-                ));
-            }
+            Err(error) => record_element_error(
+                element_errors,
+                &item,
+                &format!("failed to apply template network policy: {error}"),
+            ),
         }
     }
     let sandboxes = response.sandboxes;
@@ -447,7 +468,7 @@ where
     for sandbox in sandboxes {
         let sandbox_id =
             parse_sandbox_id(&sandbox.sandbox_id).map_err(|error| error.to_string())?;
-        let item = format!("sandbox:{}", sandbox.sandbox_id);
+        let item = NetworkPolicyTarget::sandbox(sandbox_id).as_element_string();
         seen.insert(item.clone());
         if sandbox_policy_reconcile_action(&sandbox, &sandbox_id, &local_sandbox_policies)
             == SandboxPolicyReconcileAction::Skip
@@ -464,15 +485,27 @@ where
             sandbox.policy
         };
         // Every pass applies or holds an inheriting sandbox's template before
-        // the sandbox (`add_inherited_templates`), so this is this pass's
-        // answer.
-        let template_held =
-            inherit_template && forward_rules_held(&format!("template:{}", sandbox.template));
-        if let Some(reason) =
-            sandbox_hold(policy.as_ref(), inherit_template, template_held, readers).await
-        {
-            note_forward_rules(&item, true, node_id, sandbox.generation, reason);
-            continue;
+        // the sandbox (`add_inherited_templates`), so the template's item
+        // error, if any, is this pass's answer.
+        let template_item = format!("template:{}", sandbox.template);
+        let template_failed = inherit_template && element_errors.contains_key(&template_item);
+        let template_held = template_failed && forward_rules_held(&template_item);
+        match sandbox_hold(policy.as_ref(), template_failed, template_held, readers).await {
+            Some(SandboxWait::Held(reason)) => {
+                note_forward_rules(&item, true, node_id, sandbox.generation, reason);
+                record_element_error(element_errors, &item, reason);
+                continue;
+            }
+            Some(SandboxWait::TemplateFailed) => {
+                note_forward_rules(&item, false, node_id, sandbox.generation, "");
+                record_element_error(
+                    element_errors,
+                    &item,
+                    "its template's network policy failed to apply",
+                );
+                continue;
+            }
+            None => {}
         }
         match apply_sandbox_policy(
             &sandbox.sandbox_id,
@@ -484,13 +517,12 @@ where
         .await
         {
             Ok(decision) => {
-                note_forward_rules(
-                    &item,
-                    decision == NetworkPolicyApplyDecision::Unsupported,
-                    node_id,
-                    sandbox.generation,
-                    "sandbox-manager answered unsupported: the node's net-gateway can't enforce them",
-                );
+                let unsupported = decision == NetworkPolicyApplyDecision::Unsupported;
+                let reason = "sandbox-manager answered unsupported: the node's net-gateway can't enforce them";
+                note_forward_rules(&item, unsupported, node_id, sandbox.generation, reason);
+                if unsupported {
+                    record_element_error(element_errors, &item, reason);
+                }
                 if apply_decision_counts_as_applied(decision) {
                     stats.sandboxes_applied = stats.sandboxes_applied.saturating_add(1);
                 }
