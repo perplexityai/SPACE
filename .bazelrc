@@ -74,7 +74,12 @@ build:kind-release --output_groups=-clippy_checks,-rustfmt_checks
 # `--config=bb-workflow`'s `minimal` setting without duplicate-config warnings.
 # `test` inherits `build` in Bazel, so `build:kind-*` already applies to
 # `bazel test` and expands `test:kind`.
-build:kind --config=release
+#
+# Kind lanes build unstamped, so the images and a Kind test result are the
+# same for every commit that does not change their inputs
+# (bazel/systemtest/README.md, "Result caching"). `--nostamp` is explicit so
+# an earlier `--config=release` on the command line does not stamp them.
+build:kind --nostamp
 build:kind --config=kind-release
 test:kind --strategy=TestRunner=local
 build:kind-direct --config=kind

@@ -5,10 +5,13 @@ shapes those tools print, and build records live in a temporary state dir.
 """
 
 import copy
+import hashlib
 import importlib.util
+import io
 import json
 import pathlib
 import sys
+import tarfile
 
 import pytest
 
@@ -142,3 +145,95 @@ def test_build_descriptor_time_is_the_source_commit_time(tmp_path, monkeypatch, 
         provenance.docker_build(["docker", "build", "--build-arg", "SPACE_BUILD_TIME", "."], identity, False)
     expected = "2023-11-14T22:13:20Z" if identity == COMMIT else None
     assert [env.get("SPACE_BUILD_TIME") for env in environments] == [expected, expected]
+
+
+def image_tarball(path: pathlib.Path, labels: dict[str, str]) -> str:
+    """Write a `docker save` tarball holding only its config; returns the config digest."""
+    config = json.dumps({"config": {"Labels": labels}}).encode()
+    digest = hashlib.sha256(config).hexdigest()
+    manifest = json.dumps([{"Config": f"blobs/sha256/{digest}", "RepoTags": [], "Layers": []}]).encode()
+    with tarfile.open(path, "w") as archive:
+        for name, data in (("manifest.json", manifest), (f"blobs/sha256/{digest}", config)):
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    return f"sha256:{digest}"
+
+
+def import_tarball(tmp_path, labels: dict[str, str]) -> tuple[str, dict]:
+    """Import a space-api tarball with `labels`; returns its digest and the build record."""
+    digest = image_tarball(tmp_path / "space-api.tar", labels)
+    manifest = tmp_path / "tarballs.json"
+    manifest.write_text(json.dumps({"space-api": str(tmp_path / "space-api.tar")}))
+    code = provenance.main(
+        ["import-tarball", "--cluster", CLUSTER, "--image", "space-api", "--manifest", str(manifest)]
+    )
+    assert code == 0
+    return digest, json.loads((tmp_path / "provenance" / CLUSTER / "space-api.json").read_text())
+
+
+@pytest.fixture
+def checkout(tmp_path, monkeypatch):
+    """A clean checkout at COMMIT, with records in a temporary state dir."""
+    monkeypatch.setattr(provenance, "PROVENANCE_DIR", tmp_path / "provenance")
+    monkeypatch.setattr(provenance, "checkout_commit", lambda: COMMIT[:12])
+    monkeypatch.setattr(provenance, "snapshot", lambda: f"{COMMIT}:clean:idle")
+
+
+def test_unstamped_tarball_is_imported_and_then_checked_by_content(checkout, tmp_path, monkeypatch):
+    # What a Bazel build without --stamp labels an image.
+    unstamped = {provenance.REVISION_LABEL: "unknown"}
+    digest, record = import_tarball(tmp_path, unstamped)
+    assert (record["identity"], record["certified_clean"]) == ("unknown", False)
+    assert record["config_digest"] == digest
+
+    monkeypatch.setattr(provenance, "local_image_names", lambda: ["space-api"])
+    monkeypatch.setattr(provenance, "worktree_status", lambda: "")
+    pods = [api_pod("a", "5d8f7c9b6a", image_id=digest)]
+
+    def run(args, timeout=60):
+        if args[0] == "kubectl":
+            return json.dumps({"items": pods})
+        return json.dumps({"info": {"imageSpec": {"config": {"Labels": unstamped}}}})
+
+    monkeypatch.setattr(provenance, "run", run)
+    code, report = check(tmp_path)
+    assert (code, [c["verdict"] for c in report["containers"]]) == (0, ["latest"])
+
+    # The same record still refuses a container running other content.
+    pods[:] = [api_pod("a", "5d8f7c9b6a", image_id=OLDER)]
+    code, report = check(tmp_path)
+    assert (code, [c["verdict"] for c in report["containers"]]) == (1, ["stale image"])
+
+
+def test_stamped_tarball_of_this_commit_is_imported(checkout, tmp_path):
+    _, record = import_tarball(tmp_path, {provenance.REVISION_LABEL: COMMIT})
+    assert (record["identity"], record["certified_clean"]) == (COMMIT, True)
+
+
+@pytest.mark.parametrize(
+    "labels, refusal",
+    [
+        ({}, "missing a stamped"),
+        ({provenance.REVISION_LABEL: ""}, "missing a stamped"),
+        ({provenance.REVISION_LABEL: "d" * 40}, "does not match checkout HEAD"),
+    ],
+)
+def test_tarball_with_no_label_or_another_commit_is_refused(checkout, tmp_path, labels, refusal):
+    with pytest.raises(SystemExit, match=refusal):
+        import_tarball(tmp_path, labels)
+
+
+def test_unstamped_image_from_the_docker_daemon_is_still_refused(checkout, monkeypatch):
+    # A `:local` daemon tag can outlive the build that made it, so only its
+    # commit label shows it is this checkout's.
+    def run(args, timeout=60):
+        assert args[:3] == ["docker", "image", "inspect"]
+        return json.dumps([{"Id": LATEST, "Config": {"Labels": {provenance.REVISION_LABEL: "unknown"}}}])
+
+    monkeypatch.setattr(provenance, "run", run)
+    with pytest.raises(SystemExit, match="missing a stamped"):
+        provenance.main(
+            ["import", "--cluster", CLUSTER, "--image", "space-api",
+             "--source", "space-api:local", "--target", "space-api:tilt-1"]
+        )

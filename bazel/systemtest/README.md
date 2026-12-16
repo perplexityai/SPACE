@@ -51,8 +51,8 @@ Configured in [`.bazelrc`](../../.bazelrc):
   `pipelined_compilation=True` and fast unoptimized exec-configuration build
   scripts to cut Kind CI compile time — and skipping redundant opt-mode Clippy
   and `rustfmt` aspects (already enforced by the primary Bazel CI job).
-- `--config=kind`: composes `--config=release` (workspace status stamping for
-  `STABLE_GIT_SHA`), `--config=kind-release`,
+- `--config=kind`: composes `--nostamp` (see
+  [Result caching](#result-caching)), `--config=kind-release`,
   `--remote_download_outputs=toplevel`, and `--strategy=TestRunner=local`.
 - `--config=kind-direct`: alias for `--config=kind` used by the Direct
   substrate lane.
@@ -186,18 +186,31 @@ What decides a hit:
   prepare the host the tests run on.
 - The test's `env` and the values of its `env_inherit` variables, which
   include `SPACE_SMOKE_SHARD` and `PATH`.
-- The commit. `--config=kind` is stamped: the image revision labels and
-  `/etc/space/build-git-sha` carry `STABLE_GIT_SHA`, and
-  [`image-provenance.py`](../../infra/space/kind/scripts/image-provenance.py)
-  rejects a prebuilt image whose label is not the checkout's commit. A result
-  is therefore reused only by another run of the same commit, such as a job
-  re-run. A different commit with an identical tree still misses.
 
-What must not vary between two builds of the same commit: anything that
-reaches the test. A stamped `py_binary` records the build time, so the two in
-the Kind inputs (`//space_smoke:space_smoke_bin`, `//docker:space_cluster_smoke`)
-set `stamp = 0`. Without that the test input changed on every invocation and
-no result could ever be reused.
+The commit is not an input. `--config=kind` sets `--nostamp`, so the images
+carry `org.opencontainers.image.revision=unknown` and `/etc/space/build-git-sha`
+holds `unknown`, and a commit that changes none of the inputs above reuses the
+result. Three things keep it that way:
+
+- [`image-provenance.py`](../../infra/space/kind/scripts/image-provenance.py)
+  accepts an unstamped image when it is a tarball from the plugin's manifest
+  (`import-tarball`), and still checks every running container against that
+  tarball's config digest. A stamped tarball must still name the checkout's
+  commit, and an image taken from the Docker daemon must still be stamped.
+- The two `py_binary` targets in the Kind inputs
+  (`//space_smoke:space_smoke_bin`, `//docker:space_cluster_smoke`) set
+  `stamp = 0`, because a stamped `py_binary` records the build time.
+- The commit must not decide a test's outcome. Bring-up still reads
+  `git rev-parse HEAD` from the checkout, for the workloads' `service.version`
+  and the Rust artifact handoff; that names the run in telemetry and is not a
+  declared input.
+
+The unstamped worker image has no guest-update catalog, which only stamped
+builds mint. The legacy Kind lanes have none either, and only `manual`-tier
+scenarios need it.
+
+Stamped images are still built and checked by
+`bazel-main-artifacts-ci.yml` (`--config=release`).
 
 What is not in the key: the runner image and the tools on it. Bump
 [`kind_host_salt.txt`](./kind_host_salt.txt) when they change in a way that
@@ -218,13 +231,13 @@ from BuildBuddy
 
 | Build | Same commit | New commit, identical tree |
 | --- | --- | --- |
-| `--config=kind-direct`, stamped `py_binary` | test ran again, 252.6 s | not measured |
-| `--config=kind-direct`, `stamp = 0` | `(cached)`, 49.6 s | test ran again |
-| `--config=kind-direct --nostamp` | `(cached)`, 44.5 s and 38.2 s | `(cached)` |
+| Stamped, stamped `py_binary` | test ran again, 252.6 s | not measured |
+| Stamped, `stamp = 0` | `(cached)`, 49.6 s | test ran again |
+| Unstamped, `stamp = 0` (what `--config=kind` builds) | `(cached)`, 44.5 s and 38.2 s | `(cached)`, 30.7 s and 24.5 s |
 
-The uncached test took 248.7 s to 272.9 s in the same jobs. The `--nostamp`
-row needed the provenance check relaxed on a throwaway branch and is not what
-CI runs today.
+The uncached test took 248.7 s to 272.9 s in the same jobs. The new-commit
+figures are a lower bound: that step reused the Bazel server and a disk cache
+the step before it had filled.
 
 ### Image loading (`kind-load-image.py`)
 
