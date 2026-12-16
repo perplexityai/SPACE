@@ -2537,7 +2537,8 @@ async fn templates_the_budget_cut_off_go_first_next_pass() {
 /// An inheriting sandbox goes to Sandbox Manager with the template default
 /// this pass applied, so Sandbox Manager keeps the sandbox's override until
 /// it serves that default. A sandbox Sandbox Manager refuses for that reason
-/// is an item error, and the rest of the batch still goes out.
+/// is an item error, and so is every later inheritor of that template in the
+/// pass, without asking again. The rest of the batch still goes out.
 #[tokio::test]
 async fn an_inheritor_is_sent_with_the_default_this_pass_applied() {
     use network_policy::ForwardRuleReaders;
@@ -2549,8 +2550,9 @@ async fn an_inheritor_is_sent_with_the_default_this_pass_applied() {
         generation: 2,
         template: "cold".to_owned(),
     };
-    let waiting = sandbox(NetworkPolicySource::Template);
     let inheritor = sandbox(NetworkPolicySource::Template);
+    let waiting = sandbox(NetworkPolicySource::Template);
+    let later = sandbox(NetworkPolicySource::Template);
     let override_ = sandbox(NetworkPolicySource::Override);
     let mut managers = FakeManagers::default();
     managers.sandbox_refusals.insert(
@@ -2567,7 +2569,12 @@ async fn an_inheritor_is_sent_with_the_default_this_pass_applied() {
                 policy: Some(ProtoNetworkPolicyV1::default()),
                 generation: 7,
             }],
-            sandboxes: vec![waiting.clone(), inheritor.clone(), override_.clone()],
+            sandboxes: vec![
+                inheritor.clone(),
+                waiting.clone(),
+                later.clone(),
+                override_.clone(),
+            ],
         },
         &mut ReconcileStats::default(),
         "node-1",
@@ -2582,14 +2589,19 @@ async fn an_inheritor_is_sent_with_the_default_this_pass_applied() {
     assert_eq!(
         managers.expected_template_generations,
         [
-            (waiting.sandbox_id.clone(), Some(7)),
             (inheritor.sandbox_id, Some(7)),
+            (waiting.sandbox_id.clone(), Some(7)),
             (override_.sandbox_id, None),
         ]
     );
-    let item = format!("sandbox:{}", waiting.sandbox_id);
-    assert_eq!(element_errors.keys().collect::<Vec<_>>(), [&item]);
-    assert!(element_errors[&item].contains("has not reconciled"));
+    let waiting = format!("sandbox:{}", waiting.sandbox_id);
+    let later = format!("sandbox:{}", later.sandbox_id);
+    assert_eq!(
+        element_errors.keys().collect::<BTreeSet<_>>(),
+        BTreeSet::from([&waiting, &later])
+    );
+    assert!(element_errors[&waiting].contains("has not reconciled"));
+    assert!(element_errors[&later].contains("earlier in this pass"));
 }
 
 /// Templates deferred again wait behind the ones already waiting, so a

@@ -53,6 +53,10 @@ pub(super) struct PassRecord {
     /// Inheriting sandboxes that waited because their template was deferred.
     /// The next pass asks for them in its first batch.
     pub(super) deferred_inheritors: BTreeSet<SandboxId>,
+    /// Templates whose default Sandbox Manager couldn't serve this pass. Their
+    /// later inheritors aren't sent again, so one slow Template Manager fetch
+    /// costs the pass once per template, not once per inheritor.
+    pub(super) templates_not_served: BTreeSet<String>,
     /// The facet run's progress marker, touched after each slow step of a
     /// batch so the watchdog times the gaps between them.
     pub(super) progress: Option<crate::FacetProgress>,
@@ -822,6 +826,15 @@ where
             }
             None => {}
         }
+        if inherit_template && pass.templates_not_served.contains(&sandbox.template) {
+            note_forward_rules(&item, false, node_id, sandbox.generation, "");
+            record_element_error(
+                element_errors,
+                &item,
+                "sandbox-manager didn't serve the template's default earlier in this pass",
+            );
+            continue;
+        }
         let expected_template_default = inherit_template
             .then(|| pass.template_defaults.get(&sandbox.template))
             .flatten();
@@ -846,9 +859,13 @@ where
                     stats.sandboxes_applied = stats.sandboxes_applied.saturating_add(1);
                 }
             }
-            // Sandbox Manager doesn't serve the template's default yet. The
-            // sandbox keeps its override, and the cluster retries the item.
+            // Sandbox Manager couldn't serve the template's default: the
+            // sandbox keeps its override, or already inherits and only the
+            // reply failed. Either way the cluster retries the item.
             Err(status) if pplx_space_sbx_mgr_client::is_template_policy_dependency(&status) => {
+                if inherit_template {
+                    pass.templates_not_served.insert(sandbox.template.clone());
+                }
                 note_forward_rules(&item, false, node_id, sandbox.generation, "");
                 record_element_error(
                     element_errors,

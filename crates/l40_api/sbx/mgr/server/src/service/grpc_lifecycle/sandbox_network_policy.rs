@@ -43,8 +43,8 @@ impl SandboxManagerService {
     /// this Manager serves meets the one the caller expects, so it can't take
     /// an older default Template Manager has already replaced. A first check
     /// against an older cached default drops it, so the second fetches what
-    /// Template Manager serves now. Refusals carry the template-policy
-    /// dependency marker.
+    /// Template Manager serves now. Refusals from that check carry the
+    /// template-policy dependency marker; a malformed hint is invalid.
     async fn require_expected_template_default(
         &self,
         template: &str,
