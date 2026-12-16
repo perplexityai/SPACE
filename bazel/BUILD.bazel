@@ -52,6 +52,11 @@ exports_files(
     visibility = ["//crates:__subpackages__"],
 )
 
+exports_files(
+    ["workspace_status.sh"],
+    visibility = ["//:__pkg__"],
+)
+
 alias(
     name = "protoc",
     actual = "//bazel/core:protoc",

@@ -8,6 +8,11 @@ BASE_SHA="${BASE_SHA:-}"
 BASE_CACHE_HIT="${BASE_CACHE_HIT:-false}"
 BASE_HASHES_PATH="${BASE_HASHES_PATH:-${RUNNER_TEMP:-/tmp}/bazel-diff-cache/base_pg.json}"
 
+# Impacted when a Bazel workflow, a shared action or the Bazel launcher changes
+# (see //:bazel_ci_config). Those files decide how every lane runs, so the target
+# opens every group; it is matched like any other pattern, from the target diff.
+CI_CONFIG_TARGET="//:bazel_ci_config"
+
 mapfile -t group_lines < <(printf '%s\n' "${GATE_GROUPS:-}" | sed '/^[[:space:]]*$/d')
 group_names=()
 declare -A group_patterns=()
@@ -126,6 +131,7 @@ summary_lines=()
 
 for name in "${group_names[@]}"; do
   IFS=',' read -r -a pats <<< "${group_patterns[${name}]}"
+  pats+=("${CI_CONFIG_TARGET}")
   matched_target=""
   while IFS= read -r raw_target; do
     # Normalize Bazel 8/9 canonical root repo prefix ("@@//pkg:target" -> "//pkg:target").

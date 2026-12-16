@@ -495,6 +495,22 @@ filegroup(
     visibility = ["//bazel/systemtest:__pkg__"],
 )
 
+# Files outside the Bazel graph that decide how every Bazel CI lane runs: the
+# Bazel workflows, the actions they share and the Bazel launcher. The bazel-diff
+# gate opens every group when this target is impacted, so a change to how CI
+# runs is decided by the same target diff as a change to what it runs.
+filegroup(
+    name = "bazel_ci_config",
+    srcs = glob([
+        ".github/actions/bazel-diff-gate/**",
+        ".github/actions/setup-buildbuddy/**",
+        ".github/workflows/bazel-*.yml",
+    ]) + [
+        "tools/ci/bazel.sh",
+        "//bazel:workspace_status.sh",
+    ],
+)
+
 filegroup(
     name = "agent_plugins",
     srcs = glob([".agents/plugins/**"]),

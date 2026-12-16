@@ -165,7 +165,8 @@ Evaluated on SPACE `main` (`ae8fd88`) on a 4 vCPU / 7.8 GiB RAM Linux runner
    (`.bazelrc`, `tools/buildbuddy.bazelrc`, `.bazelversion`, `MODULE.bazel`,
    `MODULE.bazel.lock`) and saves `base_pg.json` to `actions/cache` under
    `bazel-diff-v83-${{ github.sha }}`.
-2. **Pre-flight `diff-gate` job (`ubuntu-24.04`, ~15–30 s).** Each of the 3
+2. **Pre-flight `diff-gate` job (`ubuntu-24.04`, ~15–30 s when the head
+   hashes derive without Bazel).** Each of the 4
    PR-triggered `no-remote-exec` workflows invokes
    [`.github/actions/bazel-diff-gate/action.yml`](../.github/actions/bazel-diff-gate/action.yml)
    before provisioning heavy 16-core or host-privileged runners:
@@ -176,14 +177,12 @@ Evaluated on SPACE `main` (`ae8fd88`) on a 4 vCPU / 7.8 GiB RAM Linux runner
      `//scripts/tests:test_firecracker_kernel_build`, and
      `//ci/scripts:test_guest_kernel_ci`
    - [`.github/workflows/bazel-host-tests-ci.yml`](../.github/workflows/bazel-host-tests-ci.yml):
-     `//bazel:privileged_btrfs_rust_tests` + `//bazel:run_privileged_test`
-     (`run_btrfs`), and `//bazel:gateway_traffic_bins` +
-     `//bazel:gateway_traffic_test` (`run_gateway`)
-   - Note: [`.github/workflows/bazel-kind-matrix-ci.yml`](../.github/workflows/bazel-kind-matrix-ci.yml)
-     currently triggers only on `push` to `main`, `schedule`, and
-     `workflow_dispatch` (no `pull_request` trigger), so it omits `diff-gate`
-     to avoid an always-fail-open serial checkout job on `main`; it can wire
-     `diff-gate` if `pull_request` triggers are added later.
+     `//bazel:privileged_btrfs_rust_tests` + `//bazel:run_privileged_test` +
+     `//ci/scripts:with-nocow-test-filesystem.sh` (`run_btrfs`), and
+     `//bazel:gateway_traffic_bins` + `//bazel:gateway_traffic_test` +
+     `//ci/scripts:ensure-uv.sh` (`run_gateway`)
+   - [`.github/workflows/bazel-kind-matrix-ci.yml`](../.github/workflows/bazel-kind-matrix-ci.yml):
+     the 14 `//bazel/systemtest:kind_smoke_shard_<n>_test` targets
 3. **Why RBE-cached lanes are intentionally NOT gated.** Standard Bazel lanes
    (`bazel-ci.yml` `bazel test --config=ci //...` and `lint`) already rely on
    BuildBuddy RBE action and test caching (~98–99% cache hit rate on warm PRs)
@@ -202,13 +201,25 @@ skip a required test:
 - **Non-PR events always run.** `push`, `merge_group`, `schedule`, and
   `workflow_dispatch` emit `should_run=true` immediately without downloading or
   invoking `bazel-diff`.
-- **Global config and workflow edits always run.** If `git diff --no-renames
-  --name-only "$BASE_SHA...HEAD"` touches `.github/workflows/bazel-*.yml`,
-  `.github/actions/bazel-diff-gate/**`, `.github/actions/setup-buildbuddy/**`,
-  `.bazelrc`, `tools/buildbuddy.bazelrc`, `tools/ci/bazel.sh`, `.bazelversion`,
-  `MODULE.bazel`, `MODULE.bazel.lock`, or workflow-specific host/runtime scripts
-  (`extra-fail-open-paths`), the precheck fails open immediately with zero
-  Bazel startup cost, eliminating `.bazelrc` and runner-script false negatives.
+- **CI configuration is a target, not a path list.** `//:bazel_ci_config`
+  holds `.github/workflows/bazel-*.yml`, `.github/actions/bazel-diff-gate/**`,
+  `.github/actions/setup-buildbuddy/**`, `tools/ci/bazel.sh`, and
+  `bazel/workspace_status.sh`. `run-gate.sh` adds that target to every group,
+  so a change to how the lanes run opens all of them through the same target
+  diff as a source change. The gate reads no `git diff` output and keeps no
+  changed-path list; `precheck.sh` only picks the base commit.
+- **Global Bazel configuration is seeded.** `.bazelrc`,
+  `tools/buildbuddy.bazelrc`, `.bazelversion`, `MODULE.bazel`, and
+  `MODULE.bazel.lock` are `--seed-filepaths` entries, so they hash into every
+  target and a change to one opens every group.
+- **Module-level files are followed by `bazel-diff`.** A patch, a repository
+  `build_file`, `Cargo.lock`, or an included `*.MODULE.bazel` segment forces a
+  full generation and impacts the targets that depend on the repositories it
+  defines. An edit that leaves the resolved repositories unchanged (a comment
+  in `Cargo.lock`) impacts only the targets that name the file.
+- **Scripts a workflow runs around `bazel test` are named in its groups.**
+  `bazel-host-tests-ci.yml` lists `//ci/scripts:with-nocow-test-filesystem.sh`
+  and `//ci/scripts:ensure-uv.sh` next to the tests they wrap.
 - **Cache-miss worktree fallback.** If `bazel-diff-v83-${BASE_SHA}` is not yet
   cached, the gate computes `BASE_SHA` hashes in a temporary detached git
   worktree (seeded by any fallback `bazel-diff-v83-` cache entry if present).
@@ -220,3 +231,26 @@ skip a required test:
   download/checksum failure, Bazel setup failure, or any non-zero `bazel-diff`
   exit emits `should_run=true` (and `"true"` for every group) with a workflow
   warning.
+
+### What the gate costs and what opens it
+
+Measured by driving `run-gate.sh` through one-file commits on an `ubuntu-24.04`
+runner (4 vCPU), with base hashes generated once in the same job:
+
+| Change | Path taken | Evaluation | Groups opened |
+| --- | --- | --- | --- |
+| Content edit to a source file (`Tiltfile`, a Kind script, a Rust source, a Bazel workflow) | derived, no Bazel | 0.3 s | Only the groups whose targets depend on the file; all groups for a `//:bazel_ci_config` file |
+| File added, deleted, or renamed | full generation | 5.6–8.0 s | Same as above |
+| Seed file (`.bazelrc`, `tools/buildbuddy.bazelrc`, `MODULE.bazel`, `MODULE.bazel.lock`) | full generation | 7.2–7.7 s | All |
+| `bazel/patches/*.patch`, `bazel/worker/*.BUILD.bazel` | full generation | 5.6–7.6 s | Groups that depend on the patched repository |
+| `Cargo.lock` version bump | full generation | 11.0 s | All |
+| `crate.annotation` added in `bazel/crates.MODULE.bazel` | full generation | 10.9 s | Groups that depend on the crate |
+| `README.md`, a legacy workflow, a docs page | derived or full | 0.3–7.9 s | None |
+
+Full-generation times above reuse a running Bazel server. The first full
+generation on a fresh runner took 63.7 s, 74.8 s, and 76.1 s in three runs, which
+is what a pull request pays in the gate job when it needs one.
+
+Known gap: `shim/**` opens no Kind group, because Kind bring-up builds the shim
+on the host from the checkout rather than taking `//shim:containerd-shim-space-v2`
+from Bazel.
