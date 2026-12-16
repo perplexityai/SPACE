@@ -7,10 +7,11 @@ use tonic::Status;
 
 use crate::service::SandboxManagerService;
 use crate::service::cleanup_support::read_node_execution_fence;
-use crate::service::create_support::RestoredSnapshotProvenance;
+use crate::service::create_support::{self, RestoredSnapshotProvenance};
 use crate::service::recovery_cross_node::{
     RestoreSourceSelection, SuspendRestoreDecision, SuspendRestorePlacement, decide_suspend_restore,
 };
+use crate::service::restore_preparation;
 use crate::service::suspend_snapshot_publication::canonical_suspend_snapshot_dir;
 
 pub(super) const LOCAL_INSTANCE_DIR: &str = "instance";
@@ -45,36 +46,14 @@ pub(super) fn local_suspend_snapshot_materialized(
 
 pub(super) async fn prepare_suspend_restore_dir(
     service: &SandboxManagerService,
-    owner: &pplx_space_accounts::SandboxOwner,
+    sandbox: &crate::db::SandboxRow,
     sandbox_id: String,
     storage_uri: Option<String>,
     execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
-) -> Result<crate::snapshot_restore::RestorePrepared, crate::snapshot_restore::RestoreError> {
-    let retire_scope = |
-        transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
-    | -> Result<(), crate::snapshot_restore::RestoreError> {
-        let db = service.db.lock().map_err(|_| {
-            crate::snapshot_restore::RestoreError::Other(
-                "sandbox database mutex poisoned".to_string(),
-            )
-        })?;
-        let retired = crate::db::retire_restore_transfer_scope_if_matches(
-            &db,
-            &sandbox_id,
-            transfer_scope_id,
-        )
-        .map_err(|source| {
-            crate::snapshot_restore::RestoreError::AdvanceRestorePhase { source }
-        })?;
-        if !retired {
-            return Err(crate::snapshot_restore::RestoreError::Other(format!(
-                "restore transfer scope ownership changed for {sandbox_id}; retry"
-            )));
-        }
-        Ok(())
-    };
-
+    claim: Option<&crate::db::route_activation_claims::OpenRouteActivationClaim>,
+) -> Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError> {
+    use crate::snapshot_restore::RestoreError;
     let existing_scope = {
         let db = service.db.lock().map_err(|_| {
             crate::snapshot_restore::RestoreError::Other(
@@ -88,23 +67,23 @@ pub(super) async fn prepare_suspend_restore_dir(
                 |source| crate::snapshot_restore::RestoreError::AdvanceRestorePhase { source },
             )?
     };
-    if let Some(existing_scope) = existing_scope {
+    if let Some(previous) = &existing_scope {
+        if !previous.admits_attempt(execution_generation, activation_attempt_id) {
+            return Err(RestoreError::AdmissionRejected(Status::aborted(
+                "restore transfer belongs to another activation",
+            )));
+        }
         service
-            .cancel_restore_transfer_scope_and_remove_staging(&sandbox_id, &existing_scope)
+            .cancel_restore_transfer_scope_and_remove_staging(&sandbox_id, previous)
             .await
             .map_err(|error| {
                 crate::snapshot_restore::RestoreError::Other(format!(
                     "cancel previous restore transfer scope for {sandbox_id}: {error}"
                 ))
             })?;
-        retire_scope(existing_scope.transfer_scope_id)?;
     }
 
-    let transfer_scope_id = service.create_restore_transfer_scope(
-        &sandbox_id,
-        execution_generation,
-        activation_attempt_id,
-    )?;
+    let transfer_scope_id = pplx_space_snapshot_model::TransferScopeId::new();
     let scope = crate::db::RestoreTransferScopeRow {
         transfer_scope_id,
         execution_generation,
@@ -124,6 +103,20 @@ pub(super) async fn prepare_suspend_restore_dir(
                 "restore execution identity is missing".into(),
             )
         })?;
+    if sandbox.node_execution_id != Some(execution_fence.current())
+        || !crate::db::begin_in_place_restore(
+            &*service.db_conn().map_err(RestoreError::AdmissionRejected)?,
+            sandbox,
+            existing_scope.as_ref(),
+            &scope,
+        )
+        .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+    {
+        return Err(RestoreError::AdmissionRejected(Status::aborted(
+            "restore execution changed before staging",
+        )));
+    }
+    let owner = &sandbox.user;
     let prepared = match storage_uri.as_deref() {
         Some(storage_uri) => {
             crate::snapshot_restore::prepare_restore_dir_from_uri(
@@ -162,18 +155,95 @@ pub(super) async fn prepare_suspend_restore_dir(
                          {transfer_scope_id}: {cleanup_error}"
                     ))
                 })?;
-            retire_scope(transfer_scope_id)?;
+            // Cancellation quiesces writers; it cannot undo canonical bytes
+            // already received. Keep the fence until a restage publishes.
             return Err(stage_error);
         }
     };
 
-    retire_scope(transfer_scope_id)?;
-    Ok(prepared)
+    finish_in_place_restore(service, sandbox, transfer_scope_id, claim, prepared).await
+}
+
+pub(in crate::service) async fn finish_in_place_restore(
+    service: &SandboxManagerService,
+    sandbox: &crate::db::SandboxRow,
+    transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
+    claim: Option<&crate::db::route_activation_claims::OpenRouteActivationClaim>,
+    prepared: crate::snapshot_restore::RestorePrepared,
+) -> Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError> {
+    use crate::snapshot_restore::RestoreError;
+    let sandbox_id = &sandbox.id;
+    let preparation = if let Some((claim, artifact)) =
+        restore_preparation::admit_checkpoint(claim, &prepared.meta).await?
+    {
+        let source = pplx_space_artifact_model::ExactStorageUri::parse(&prepared.storage_uri)
+            .map_err(|e| RestoreError::Other(e.to_string()))?;
+        let handoff = restore_preparation::Preparation::new(
+            sandbox_id
+                .parse()
+                .map_err(|_| RestoreError::Other("invalid restore sandbox".into()))?,
+            transfer_scope_id,
+            claim,
+            sandbox
+                .node_execution_id
+                .ok_or_else(|| RestoreError::Other("missing restore execution".into()))?,
+            source,
+            artifact,
+        );
+        service
+            .seal_preparation(
+                &handoff,
+                &service.cache_root().join(sandbox_id),
+                Some(sandbox),
+            )
+            .await
+            .map_err(RestoreError::AdmissionRejected)?;
+        Some(handoff)
+    } else {
+        // A full, ordinary restage (including after disabling reuse) must
+        // replace the old pin too. As for local adoption, legacy captures
+        // without a producer id get a fresh local identity, not the old one.
+        let db = service.db_conn().map_err(RestoreError::AdmissionRejected)?;
+        let scope = crate::db::read::sandbox_view(&db, sandbox_id)
+            .restore_scope()
+            .scope()
+            .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+            .filter(|scope| scope.transfer_scope_id == transfer_scope_id)
+            .ok_or_else(|| {
+                RestoreError::AdmissionRejected(Status::aborted("in-place restore scope changed"))
+            })?;
+        if prepared.local_artifact_id.is_some()
+            && prepared.artifact_kind != Some(pplx_space_snapshot_model::ArtifactKind::Full)
+        {
+            return Err(RestoreError::Other(
+                "checkpoint restore requires a full artifact".into(),
+            ));
+        }
+        if !crate::db::repin_received_checkpoint(
+            &db,
+            sandbox,
+            crate::db::CheckpointTransfer::StageOnly(&scope),
+            prepared.local_artifact_id.unwrap_or_default(),
+            &prepared.snapshot_dir.to_string_lossy(),
+        )
+        .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+        {
+            return Err(RestoreError::AdmissionRejected(Status::aborted(
+                "in-place restore ownership changed",
+            )));
+        }
+        None
+    };
+    Ok(RestoredSnapshotProvenance {
+        preparation,
+        storage_uri: Some(prepared.storage_uri),
+        local_artifact_id: prepared.local_artifact_id.map(|id| id.to_string()),
+    })
 }
 
 pub(super) async fn stage_remote_suspend_restore_if_needed<F, Fut>(
     sandbox_id: &str,
-    cache_dir: &std::path::Path,
+    service: &SandboxManagerService,
     restore_placement: SuspendRestorePlacement,
     selected_uri: Option<&str>,
     restored_snapshot: &mut RestoredSnapshotProvenance,
@@ -182,14 +252,29 @@ pub(super) async fn stage_remote_suspend_restore_if_needed<F, Fut>(
 where
     F: FnOnce(String, Option<String>) -> Fut,
     Fut: std::future::Future<
-            Output = Result<
-                crate::snapshot_restore::RestorePrepared,
-                crate::snapshot_restore::RestoreError,
-            >,
+            Output = Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError>,
         >,
 {
-    let local_snapshot_missing = !local_suspend_snapshot_materialized(cache_dir, sandbox_id);
-    if !local_snapshot_missing
+    let cache_dir = service.cache_root();
+    // Runtime files can finish before a failed receive. The scope rules out
+    // local use, but does not authorize overwriting a possibly live instance,
+    // even when the request already selected a remote URI.
+    let pending = matches!(
+        restore_placement,
+        SuspendRestorePlacement::SourceNode | SuspendRestorePlacement::Legacy
+    ) && service.checkpoint_replacement_pending(sandbox_id)?;
+    if pending
+        && ((service.sandbox_runtime_live)(sandbox_id)
+            || create_support::sandbox_rootfs_exists_in(cache_dir, sandbox_id)
+                .map_err(|e| Status::unavailable(format!("inspect suspended rootfs: {e}")))?)
+    {
+        return Err(Status::unavailable(
+            "checkpoint replacement pending; refusing to overwrite a potentially live instance",
+        ));
+    }
+    let local_snapshot_unusable =
+        pending || !local_suspend_snapshot_materialized(cache_dir, sandbox_id);
+    if !local_snapshot_unusable
         && let Some(staged_uri) = selected_uri.and_then(|selected_uri| {
             (restored_snapshot.storage_uri.as_deref() == Some(selected_uri)).then_some(selected_uri)
         })
@@ -205,7 +290,7 @@ where
     let remote_stage_reason = match decide_suspend_restore(
         restore_placement,
         selected_uri.is_some(),
-        local_snapshot_missing,
+        local_snapshot_unusable,
     ) {
         SuspendRestoreDecision::UseLocal => None,
         SuspendRestoreDecision::StageRemote(reason) => Some(reason),
@@ -230,9 +315,7 @@ where
         let prepared = stage(sandbox_id.to_string(), selected_uri.map(ToOwned::to_owned)).await;
         match prepared {
             Ok(prepared) => {
-                restored_snapshot.storage_uri = Some(prepared.storage_uri);
-                restored_snapshot.local_artifact_id =
-                    prepared.local_artifact_id.map(|id| id.to_string());
+                *restored_snapshot = prepared;
                 tracing::info!(
                     sandbox_id,
                     reason = %remote_stage_reason,
@@ -240,20 +323,12 @@ where
                     "restore: staged suspend snapshot from S3"
                 );
             }
-            Err(RestoreError::SnapshotNotRegistered(_))
-                if remote_stage_reason == RestoreSourceSelection::RemoteLocalFilesMissing =>
-            {
+            Err(
+                RestoreError::SnapshotNotRegistered(_) | RestoreError::ClusterApiUnconfigured(_),
+            ) if remote_stage_reason == RestoreSourceSelection::RemoteLocalFilesMissing => {
                 return Err(Status::failed_precondition(format!(
-                    "sandbox {sandbox_id} is Suspended but local snapshot files are \
-                     missing and no S3 snapshot is registered to stage from"
-                )));
-            }
-            Err(RestoreError::ClusterApiUnconfigured(_))
-                if remote_stage_reason == RestoreSourceSelection::RemoteLocalFilesMissing =>
-            {
-                return Err(Status::failed_precondition(format!(
-                    "sandbox {sandbox_id} is Suspended but local snapshot files are \
-                     missing and no S3 snapshot is registered to stage from"
+                    "sandbox {sandbox_id} is Suspended but has no usable local snapshot \
+                     and no S3 snapshot is registered to stage from"
                 )));
             }
             Err(

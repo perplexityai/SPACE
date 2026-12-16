@@ -182,6 +182,9 @@ fn adopt_suspended_local_artifact_impl(
     touch_sandbox: bool,
 ) -> Result<bool> {
     let tx = immediate_transaction(conn)?;
+    if restore_transfer_scope(&tx, id)?.is_some() {
+        return Ok(false);
+    }
     let changed = if touch_sandbox {
         tx.execute(
             "UPDATE sandboxes
@@ -238,12 +241,152 @@ pub fn publish_restored_suspended_artifact(
     local_artifact_id: LocalArtifactId,
     local_path: &str,
 ) -> Result<()> {
+    publish_suspended_checkpoint(
+        conn,
+        id,
+        local_artifact_id,
+        local_path,
+        CheckpointTransfer::Ordinary,
+    )
+}
+
+fn owns_in_place_restore(
+    conn: &Connection,
+    before: &SandboxRow,
+    scope: Option<&RestoreTransferScopeRow>,
+) -> Result<bool> {
+    let id = &before.id;
+    let Some(row) = get_sandbox(conn, id)? else {
+        return Ok(false);
+    };
+    Ok(row.state.is_unowned(SandboxState::Suspended)
+        && row.node_execution_id.is_some()
+        && row.node_execution_id == before.node_execution_id
+        && row.uuid8 == before.uuid8
+        && row.current_local_artifact_id == before.current_local_artifact_id
+        && row.current_local_artifact_kind == before.current_local_artifact_kind
+        && row.current_local_artifact_origin == before.current_local_artifact_origin
+        && row.volume_encryption == before.volume_encryption
+        && !row.has_runtime_fields()
+        && row.cleanup_completion.is_none()
+        && row.cleanup_keep_filesystem.is_none()
+        && !has_cleanup_episode(conn, id)?
+        && restore_transfer_scope(conn, id)?.as_ref() == scope)
+}
+
+/// A cancelled writer can have replaced any subset of the canonical files.
+/// Never expose a scope-free interval between it and the next receive.
+pub fn begin_in_place_restore(
+    conn: &Connection,
+    before: &SandboxRow,
+    previous: Option<&RestoreTransferScopeRow>,
+    next: &RestoreTransferScopeRow,
+) -> Result<bool> {
+    let tx = immediate_transaction(conn)?;
+    if previous.is_some_and(|owner| {
+        !owner.admits_attempt(next.execution_generation, next.activation_attempt_id)
+    }) || !owns_in_place_restore(&tx, before, previous)?
+    {
+        return Ok(false);
+    }
+    if previous.is_some() {
+        retire_restore_transfer_scope(&tx, &before.id)?;
+    }
+    if !insert_restore_transfer_scope(
+        &tx,
+        &before.id,
+        next.transfer_scope_id,
+        next.execution_generation,
+        next.activation_attempt_id,
+        &next.staging_dir,
+    )? {
+        return Ok(false);
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Only the published pin under its original node execution and exact
+/// transfer owner can release this checkpoint for activation.
+pub fn consume_prepared_checkpoint(
+    conn: &Connection,
+    published: &SandboxRow,
+    scope: &RestoreTransferScopeRow,
+) -> Result<bool> {
+    let tx = immediate_transaction(conn)?;
+    if !owns_in_place_restore(&tx, published, Some(scope))? {
+        return Ok(false);
+    }
+    retire_restore_transfer_scope(&tx, &published.id)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// An in-place receive overwrote the canonical checkpoint, not the sandbox
+/// row. Replace only the pin observed before the receive. A prepared receive
+/// keeps the scope for consumption; ordinary staging settles it here.
+pub fn repin_received_checkpoint(
+    conn: &Connection,
+    before: &SandboxRow,
+    transfer: CheckpointTransfer<'_>,
+    artifact: LocalArtifactId,
+    path: &str,
+) -> Result<bool> {
+    let tx = immediate_transaction(conn)?;
+    let id = &before.id;
+    let scope = match transfer {
+        CheckpointTransfer::ForActivation(scope) if !before.volume_encryption => scope,
+        CheckpointTransfer::StageOnly(scope) => scope,
+        _ => return Ok(false),
+    };
+    if !owns_in_place_restore(&tx, before, Some(scope))? {
+        return Ok(false);
+    }
+    let changed = tx.execute(
+        "UPDATE sandboxes
+         SET current_local_artifact_id = ?1, current_local_artifact_kind = 'full',
+             current_local_artifact_origin = 'suspend', updated_at = ?2
+         WHERE id = ?3 AND unowned_state = 'suspended'
+           AND (current_local_artifact_id IS NULL OR
+                (current_local_artifact_kind = 'full' AND current_local_artifact_origin = 'suspend'))
+           AND NOT EXISTS (SELECT 1 FROM local_artifacts
+                           WHERE sandbox_id = ?3 AND artifact_origin = 'suspend'
+                             AND (state != 'ready' OR local_artifact_id IS NOT sandboxes.current_local_artifact_id))",
+        params![artifact.to_string(), now()?, id],
+    )?;
+    if changed != 1 {
+        return Ok(false);
+    }
+    upsert_suspend_local_artifact(&tx, id, artifact, path)?;
+    if matches!(transfer, CheckpointTransfer::StageOnly(_)) {
+        retire_restore_transfer_scope(&tx, id)?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Both prepared paths must still own the exact transfer at publication.
+/// Only a checkpoint activation needs to consume it in a later transaction.
+pub enum CheckpointTransfer<'a> {
+    Ordinary,
+    ForActivation(&'a RestoreTransferScopeRow),
+    StageOnly(&'a RestoreTransferScopeRow),
+}
+
+pub fn publish_suspended_checkpoint(
+    conn: &Connection,
+    id: &str,
+    local_artifact_id: LocalArtifactId,
+    local_path: &str,
+    transfer: CheckpointTransfer<'_>,
+) -> Result<()> {
     publish_restored_artifact_impl(
         conn,
         id,
         local_artifact_id,
         local_path,
         RestoredArtifactPublication {
+            transfer,
             state: "suspended",
             kind: ArtifactKind::Full,
             origin: ArtifactOrigin::Suspend,
@@ -284,6 +427,7 @@ pub fn publish_restored_stopped_artifact(
         local_artifact_id,
         local_path,
         RestoredArtifactPublication {
+            transfer: CheckpointTransfer::Ordinary,
             state: "stopped",
             kind: ArtifactKind::Disk,
             origin: ArtifactOrigin::Stop,
@@ -299,7 +443,8 @@ pub fn publish_restored_stopped_artifact(
 
 /// The lifecycle a restore finalize publishes, and what it does to the row
 /// besides pinning the artifact.
-struct RestoredArtifactPublication {
+struct RestoredArtifactPublication<'a> {
+    transfer: CheckpointTransfer<'a>,
     state: &'static str,
     kind: ArtifactKind,
     origin: ArtifactOrigin,
@@ -355,7 +500,7 @@ enum StaleArtifactDedupe {
 /// Both publications open an immediate transaction, delete the stale row the
 /// arm's `StaleArtifactDedupe` names (same origin, or same path or id), insert the new
 /// artifact, CAS the sandbox row out of `restoring` while it is still unpinned,
-/// and retire the transfer scope. Keeping one copy is what makes a change to
+/// and settle the transfer scope. Keeping one copy is what makes a change to
 /// the CAS or the dedupe land on both arms instead of only the one the author
 /// happened to be looking at.
 fn publish_restored_artifact_impl(
@@ -363,9 +508,17 @@ fn publish_restored_artifact_impl(
     id: &str,
     local_artifact_id: LocalArtifactId,
     local_path: &str,
-    publication: RestoredArtifactPublication,
+    publication: RestoredArtifactPublication<'_>,
 ) -> Result<()> {
     let tx = immediate_transaction(conn)?;
+    if let CheckpointTransfer::ForActivation(scope) | CheckpointTransfer::StageOnly(scope) =
+        publication.transfer
+        && (restore_transfer_scope(&tx, id)?.as_ref() != Some(scope)
+            || !get_sandbox(&tx, id)?.is_some_and(|row| row.is_retryable_interrupted_restore())
+            || has_cleanup_episode(&tx, id)?)
+    {
+        return Err(Error::no_rows());
+    }
     // Remove the predecessor that would collide on the path or the primary key
     // this is about to claim; see `StaleArtifactDedupe` for why the predicate
     // differs per arm. A row at the same path no longer owns bytes the restore
@@ -426,7 +579,9 @@ fn publish_restored_artifact_impl(
     if publication.clear_runtime {
         clear_runtime_fields(&tx, id)?;
     }
-    retire_restore_transfer_scope(&tx, id)?;
+    if !matches!(publication.transfer, CheckpointTransfer::ForActivation(_)) {
+        retire_restore_transfer_scope(&tx, id)?;
+    }
     tx.commit()?;
     Ok(())
 }

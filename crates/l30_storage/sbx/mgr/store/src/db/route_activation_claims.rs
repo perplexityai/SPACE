@@ -15,7 +15,7 @@ use rusqlite::params;
 
 use crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 /// Durable idempotency record for one exact Kubernetes activation.
 ///
 /// This is not an exclusive lease: the matching pod and attempt may continue
@@ -51,6 +51,14 @@ impl OpenRouteActivationClaim {
     /// The execution the claimed activation runs.
     pub fn execution_generation(&self) -> ExecutionGeneration {
         self.execution_generation
+    }
+
+    pub fn pod_uid(&self) -> &PodUid {
+        &self.pod_uid
+    }
+
+    pub fn activation_attempt_id(&self) -> SandboxActivationAttemptId {
+        self.activation_attempt_id
     }
 
     pub fn requested_generation(&self) -> u64 {

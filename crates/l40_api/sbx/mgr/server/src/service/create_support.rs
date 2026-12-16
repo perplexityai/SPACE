@@ -235,6 +235,7 @@ pub(super) struct RuntimeActivatedEvent<'a> {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct RestoredSnapshotProvenance {
+    pub(super) preparation: Option<super::restore_preparation::Preparation>,
     pub(super) storage_uri: Option<String>,
     pub(super) local_artifact_id: Option<String>,
 }

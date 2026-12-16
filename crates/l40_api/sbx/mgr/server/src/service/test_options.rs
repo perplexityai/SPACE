@@ -46,9 +46,8 @@ impl SandboxManagerServiceOptions {
     /// - the credential-manager and node-manager sockets are paths under
     ///   `scratch` that nothing binds, so every call to either fails to
     ///   connect;
-    /// - the volume-manager socket that snapshot uploads stage and observe
-    ///   their transfers through is a path under `scratch` that nothing binds.
-    ///   Only snapshot uploads use it: restore, fork, cleanup and the
+    /// - the volume-manager socket for snapshot uploads and the prepared
+    ///   restore writer barrier is unbound. Pulls, fork, cleanup and the
     ///   btrfs-send capability probe still dial the host's fixed
     ///   volume-manager socket;
     /// - the host-control socket is only passed through to node-manager's

@@ -277,7 +277,7 @@ fn fork_metadata_is_bound_to_the_new_sandbox_identity() {
     .expect("fork artifacts are projected onto the new sandbox identity");
 }
 
-fn write_test_replica_provenance(
+pub(crate) fn write_test_replica_provenance(
     path: &Path,
     sandbox_id: SandboxId,
     config: &SnapshotUploadConfig,
@@ -530,7 +530,7 @@ fn canonical_restore_exchange_publishes_replacement_and_scopes_the_old_root() {
     };
 
     write_canonical_restore_exchange_receipt(
-        &staged,
+        &staged.sandbox_dir,
         sandbox_id,
         transfer_scope_id,
         execution_generation,
@@ -641,7 +641,7 @@ fn same_source_exchange_receipt_recovers_cleanup_after_commit_gap() {
         filesystem_scope_id: None,
     };
     write_canonical_restore_exchange_receipt(
-        &staged,
+        &staged.sandbox_dir,
         sandbox_id,
         transfer_scope_id,
         execution_generation,

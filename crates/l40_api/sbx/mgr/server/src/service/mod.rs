@@ -79,6 +79,7 @@ mod gateway_authority;
 mod guest_update;
 pub(crate) mod network_policy;
 mod restart_admission;
+mod restore_preparation;
 mod runtime_upgrade;
 mod suspend_snapshot_publication;
 mod template_apps;
@@ -336,6 +337,7 @@ pub struct SandboxManagerService {
     network_credentials_enabled: bool,
     /// [`STAGED_CHECKPOINT_DISK_ENV`], read once at startup.
     staged_checkpoint_disk: bool,
+    reuse_restore_preparation: bool,
     /// Retain unresolved execution-fenced suspend captures across drain passes.
     drain_retain_paused_capture: bool,
     /// Whether a gateway that can't enforce a policy's forward rules is
@@ -998,9 +1000,9 @@ pub struct SandboxManagerServiceOptions {
         Option<Arc<pplx_space_api_route::ed25519::SpaceApiRouteEd25519VerificationBundle>>,
     /// Every node-manager client the service and its subsystems use.
     pub node_manager: NodeManagerConnector,
-    /// The volume-manager socket that snapshot uploads stage their transfers
-    /// with and observe them through. Restore, fork, cleanup and the
-    /// btrfs-send capability probe still dial the fixed volume-manager socket.
+    /// The volume-manager socket for snapshot uploads and the prepared
+    /// restore writer barrier. Pulls, fork, cleanup and the btrfs-send
+    /// capability probe still dial the fixed volume-manager socket.
     pub volume_manager_socket_path: PathBuf,
     /// Every template-manager `GetTemplate` the service and its subsystems ask.
     pub template_resolver: Arc<dyn crate::template_resolver::TemplateResolver>,
@@ -1842,6 +1844,10 @@ impl SandboxManagerService {
             ),
             staged_checkpoint_disk: pplx_space_env_vars::env_flag_var(
                 STAGED_CHECKPOINT_DISK_ENV,
+                false,
+            ),
+            reuse_restore_preparation: pplx_space_env_vars::env_flag_var(
+                "SPACE_SBXMGR_REUSE_RESTORE_PREPARATION",
                 false,
             ),
             drain_retain_paused_capture: pplx_space_env_vars::env_flag_var(

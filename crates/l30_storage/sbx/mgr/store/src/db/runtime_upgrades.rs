@@ -695,6 +695,7 @@ pub fn begin_runtime_upgrade(
     if sandbox.state != new.observed.state
         || sandbox.current_local_artifact_id != new.observed.current_local_artifact_id
         || sandbox.execution_metadata.as_ref() != new.observed.execution
+        || restore_transfer_scope(&tx, new.sandbox_id)?.is_some()
     {
         return Ok(BeginRuntimeUpgrade::SandboxChanged);
     }

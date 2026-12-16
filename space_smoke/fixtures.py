@@ -4249,6 +4249,75 @@ class SuspendCodecAssertions:
 
         return self._control.other_sandbox_worker_node(node_name)
 
+    def reconnect_cross_node(self, source: str, snapshot: SnapshotRowFacts) -> None:
+        """On a dedicated short-CRI-budget bench, force a retry of the same pod."""
+        from concurrent.futures import ThreadPoolExecutor
+        from space_smoke.adapters import NODE_TRAFFIC_DELAY_RESTORE
+
+        test, control = self._fixture, self._control
+        if not control.exercise_restore_deadline():
+            test.reconnect_by_id()
+            return
+        node = self.other_sandbox_worker(source)
+        subject = test.sandbox.sandbox_id
+        path = NODE_TRAFFIC_DELAY_RESTORE
+        matches = [row for row in control.ready_full_snapshots(subject)
+                   if row.snapshot_id == snapshot.snapshot_id and row.storage_uri == snapshot.storage_uri]
+        test.verify(len(matches) == 1 and bool(matches[0].artifact_id), "no exact ready checkpoint")
+        test.record("suspend_artifact_id", matches[0].artifact_id)
+        test.verify(not control.smoke_traffic_rules(node), "worker already has an active fault")
+        unblock = self._scope.defer(
+            "restore destination object-store access",
+            lambda: control.unblock_node_traffic(node, path), critical=True,
+        )
+        with ThreadPoolExecutor(max_workers=1) as calls:
+            try:
+                control.block_node_traffic(node, path)
+                wake = calls.submit(test.reconnect_by_id)
+                deadline = time.monotonic() + 45
+                while True:
+                    pod = control.sandbox_pod_placement(subject)
+                    if pod and pod.node_name == node and control.restore_start_timed_out(pod):
+                        break
+                    test.verify(time.monotonic() < deadline and not wake.done(),
+                                "restore did not outlive the first CRI request", pod=str(pod))
+                    test.wait(0.5)
+                test.record("timed_out_restore_pod", pod.pod_uid)
+                test.record("restore_generation", pod.execution_generation)
+                pending = control.transfer_jobs(node, subject)
+                test.record("pending_restore_jobs", [(job.job_id, job.status) for job in pending])
+                test.verify(bool(pending) and not control.restored_instance_id(node, subject),
+                            "deadline did not interrupt a real restore transfer")
+            finally:
+                unblock.release()
+            test.verify(not control.smoke_traffic_rules(node), "traffic fault survived cleanup")
+            deadline = time.monotonic() + 60
+            while not (prepared := control.restored_instance_id(node, subject)):
+                test.verify(time.monotonic() < deadline, "restore never prepared an instance")
+                test.wait(0.2)
+            test.record("prepared_subvolume", prepared)
+            document = control.restore_pod_document(pod.pod_name) or {}
+            test.verify(not wake.done() and document.get("status", {}).get("phase") == "Pending",
+                        "instance was not observed before launch")
+            wake.result()
+        landed = test.cross_node_restore.current_placement()
+        test.verify(landed == pod, "retry replaced the timed-out execution")
+        doc = control.restore_pod_document(landed.pod_name) or {}
+        uri = doc.get("metadata", {}).get("annotations", {}).get(RESTORE_STORAGE_URI_ANNOTATION)
+        test.verify(uri == snapshot.storage_uri, "retry selected another snapshot")
+        jobs = control.transfer_jobs(node, subject)
+        pulls = [(job.job_id, PurePosixPath(job.local_path).name) for job in jobs
+                 if job.status == "completed"]
+        running = control.restored_instance_id(node, subject)
+        test.record("running_subvolume", running)
+        test.record("restore_downloads", pulls)
+        expected = {"snapshot.json", "memory", "vmstate", "rootfs.btrfs-send"}
+        test.verify(running == prepared and len(pulls) == len(expected)
+                    and {name for _, name in pulls} == expected
+                    and {job.job_id for job in pending} <= {job_id for job_id, _ in pulls},
+                    "retry rebuilt the instance or downloaded the checkpoint twice",
+                    prepared=prepared, running=running, downloads=pulls)
+
     def expect_streamed_upload(self, node_name: str, *, timeout: float = 120) -> TransferJobView:
         """volume-manager streamed the backup's rootfs from the retained source.
 

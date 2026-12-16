@@ -292,7 +292,10 @@ async fn exercise_recovery(restore: bool) {
                     &db,
                     &id,
                     SandboxState::Started,
-                    Some(episode.id),
+                    RestoreCompletion {
+                        cleanup_id: Some(episode.id),
+                        ..Default::default()
+                    },
                     network_ready,
                 )
                 .await

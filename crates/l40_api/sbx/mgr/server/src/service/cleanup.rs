@@ -600,6 +600,18 @@ impl std::fmt::Display for CleanupCompletionDisposition {
 }
 
 impl SandboxManagerService {
+    pub(super) fn restore_staging_root(
+        &self,
+        id: SandboxId,
+        scope: pplx_space_snapshot_model::TransferScopeId,
+    ) -> std::path::PathBuf {
+        pplx_space_host_layout::paths::sandbox_restore_staging_dir_in(
+            self.cache_root(),
+            &id.to_string(),
+            &scope.to_string(),
+        )
+    }
+
     pub(super) async fn cancel_restore_transfer_scope_and_remove_staging(
         &self,
         sandbox_id: &str,
@@ -609,19 +621,18 @@ impl SandboxManagerService {
         let id = SandboxId::from_str(sandbox_id).map_err(|error| {
             Status::failed_precondition(format!("invalid restore scope sandbox: {error}"))
         })?;
-        let staging_dir = crate::snapshot_restore::remote_restore_metadata_staging_dir(
+        let expected = crate::snapshot_restore::remote_restore_metadata_staging_dir(
             &id.to_string(),
             transfer_scope_id,
         );
-        if scope.staging_dir != staging_dir.to_string_lossy() {
+        if scope.staging_dir != expected.to_string_lossy() {
             return Err(Status::failed_precondition(
                 "restore staging path does not match sandbox and transfer scope; preserving evidence",
             ));
         }
 
-        let client = pplx_space_volmgr_client::lazy(std::path::Path::new(
-            pplx_space_volmgr_client::VOLMGR_SOCKET,
-        ));
+        let staging_dir = self.restore_staging_root(id, transfer_scope_id);
+        let client = pplx_space_volmgr_client::lazy(&self.volume_manager_socket_path);
         pplx_space_volmgr_client::cancel_transfer_scope(client, transfer_scope_id)
             .await
             .map_err(|error| {

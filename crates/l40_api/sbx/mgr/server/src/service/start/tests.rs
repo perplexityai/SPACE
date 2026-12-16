@@ -366,12 +366,11 @@ fn write_suspend_snapshot_files(
 async fn an_ambiguous_restore_source_is_permanent_not_a_retry_response() {
     // No selected URI: the stage-in asks the control plane where to restore
     // from, and it refuses.
-    let directory = tempfile::tempdir().unwrap();
     let sandbox_id = SandboxId::new().to_string();
     let mut provenance = RestoredSnapshotProvenance::default();
     let error = stage_remote_suspend_restore_if_needed(
         &sandbox_id,
-        directory.path(),
+        &SandboxManagerService::for_test(crate::db::test_conn()),
         SuspendRestorePlacement::RemoteOnly,
         None,
         &mut provenance,
@@ -396,12 +395,11 @@ async fn an_ambiguous_restore_source_is_permanent_not_a_retry_response() {
 
 #[tokio::test]
 async fn restore_rootfs_policy_failure_is_permanent_not_a_retry_response() {
-    let directory = tempfile::tempdir().unwrap();
     let sandbox_id = SandboxId::new().to_string();
     let mut provenance = RestoredSnapshotProvenance::default();
     let error = stage_remote_suspend_restore_if_needed(
         &sandbox_id,
-        directory.path(),
+        &SandboxManagerService::for_test(crate::db::test_conn()),
         SuspendRestorePlacement::RemoteOnly,
         Some("s3://test/selected-snapshot?region=us-east-1"),
         &mut provenance,
@@ -428,9 +426,11 @@ async fn run_selected_remote_stage_for_test(
     stage_local_artifact_id: Option<LocalArtifactId>,
 ) -> (Vec<(String, Option<String>)>, RestoredSnapshotProvenance) {
     let stage_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut service = SandboxManagerService::for_test(crate::db::test_conn());
+    service.create_cache_dir = Some(cache_dir.to_owned());
     stage_remote_suspend_restore_if_needed(
         sandbox_id,
-        cache_dir,
+        &service,
         SuspendRestorePlacement::RemoteOnly,
         Some(storage_uri),
         &mut restored_snapshot,
@@ -443,12 +443,10 @@ async fn run_selected_remote_stage_for_test(
                     .push((sandbox_id, storage_uri.clone()));
                 let storage_uri = storage_uri.expect("selected restore URI");
                 async move {
-                    Ok(crate::snapshot_restore::RestorePrepared {
-                        snapshot_dir: std::path::PathBuf::from("/unused/snapshot"),
-                        storage_uri,
-                        local_artifact_id: stage_local_artifact_id,
-                        artifact_kind: stage_local_artifact_id
-                            .map(|_| pplx_space_snapshot_model::ArtifactKind::Full),
+                    Ok(RestoredSnapshotProvenance {
+                        preparation: None,
+                        storage_uri: Some(storage_uri),
+                        local_artifact_id: stage_local_artifact_id.map(|id| id.to_string()),
                     })
                 }
             }
@@ -461,6 +459,84 @@ async fn run_selected_remote_stage_for_test(
         .into_inner()
         .expect("stage call lock poisoned");
     (stage_calls, restored_snapshot)
+}
+
+#[tokio::test]
+async fn selected_remote_stage_retries_a_fenced_local_checkpoint_but_not_a_live_instance() {
+    use crate::db::{RestoreTransferScopeRow, begin_in_place_restore};
+    use pplx_space_snapshot_model::TransferScopeId;
+
+    let selected = "s3://snapshots/suspend/selected?region=us-east-1";
+    for (placement, uri) in [
+        (SuspendRestorePlacement::SourceNode, Some(selected)),
+        (SuspendRestorePlacement::Legacy, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let id = SandboxId::new().to_string();
+        let conn = crate::db::test_conn();
+        insert_suspended_test_sandbox(&conn, &id);
+        let mut service = SandboxManagerService::new_with_options(
+            conn,
+            crate::service::SandboxManagerServiceOptions::for_test_in(dir.path()),
+        );
+        let stage = async |service: &SandboxManagerService, expected_calls| {
+            let mut calls = 0;
+            let result = stage_remote_suspend_restore_if_needed(
+                &id,
+                service,
+                placement,
+                uri,
+                &mut RestoredSnapshotProvenance::default(),
+                |sandbox, source| {
+                    assert_eq!(sandbox, id);
+                    assert_eq!(source.as_deref(), uri);
+                    calls += 1;
+                    std::future::ready(Ok(RestoredSnapshotProvenance::default()))
+                },
+            )
+            .await;
+            assert_eq!(calls, expected_calls);
+            result
+        };
+        write_suspend_snapshot_files(
+            service.cache_root(),
+            &id,
+            LOCAL_SNAPSHOT_DIR,
+            crate::snapshot_upload::COMMON_VM_ARTIFACTS,
+        );
+        stage(&service, 0).await.expect("healthy local checkpoint");
+
+        // A failed receive can leave both runtime files but no instance.
+        let scope = TransferScopeId::new();
+        let owner = RestoreTransferScopeRow {
+            transfer_scope_id: scope,
+            execution_generation: None,
+            activation_attempt_id: None,
+            staging_dir: crate::snapshot_restore::remote_restore_metadata_staging_dir(&id, scope)
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let row = service.lookup_sandbox(&id).unwrap();
+        assert!(begin_in_place_restore(&service.db_conn().unwrap(), &row, None, &owner).unwrap());
+        stage(&service, 1)
+            .await
+            .expect("retry must enter ordinary staging");
+        write_cache_file(service.cache_root(), &id, "instance/rootfs.ext4");
+        assert_eq!(
+            stage(&service, 0).await.unwrap_err().code(),
+            tonic::Code::Unavailable
+        );
+        std::fs::remove_file(service.cache_root().join(&id).join("instance/rootfs.ext4")).unwrap();
+        service.sandbox_runtime_live = Arc::new(|_| true);
+        assert_eq!(
+            stage(&service, 0).await.unwrap_err().code(),
+            tonic::Code::Unavailable
+        );
+        assert_eq!(
+            crate::db::restore_transfer_scope(&service.db_conn().unwrap(), &id).unwrap(),
+            Some(owner)
+        );
+    }
 }
 
 #[test]
@@ -546,6 +622,7 @@ async fn selected_remote_stage_skips_when_cross_node_encrypted_snapshot_already_
         &encrypted_artifacts,
     );
     let restored_snapshot = RestoredSnapshotProvenance {
+        preparation: None,
         storage_uri: Some(storage_uri.clone()),
         local_artifact_id: Some(local_artifact_id.to_string()),
     };
@@ -688,6 +765,7 @@ async fn selected_remote_stage_runs_when_selected_uri_differs_from_staged_uri() 
         crate::snapshot_upload::COMMON_VM_ARTIFACTS,
     );
     let restored_snapshot = RestoredSnapshotProvenance {
+        preparation: None,
         storage_uri: Some(staged_uri),
         local_artifact_id: None,
     };
@@ -722,6 +800,7 @@ async fn selected_remote_stage_runs_when_already_staged_snapshot_is_partial() {
         &format!("{LOCAL_SNAPSHOT_DIR}/{}", first_artifact.local_name),
     );
     let restored_snapshot = RestoredSnapshotProvenance {
+        preparation: None,
         storage_uri: Some(storage_uri.clone()),
         local_artifact_id: None,
     };
@@ -1158,13 +1237,62 @@ fn missing_row_restore_without_a_cluster_api_reports_the_sandbox_not_found() {
         });
 }
 
-// An in-place restore first retires any previous transfer scope. When that
+pub(in crate::service) fn received_suspend(
+    scratch: &std::path::Path,
+    shape: crate::service::recovery_cross_node::tests::Checkpoint,
+) -> (
+    SandboxManagerService,
+    crate::service::restore_preparation::Preparation,
+    crate::snapshot_restore::RestorePrepared,
+    StartRequest,
+) {
+    let conn = crate::db::test_conn();
+    let staging = scratch.join("received");
+    let (meta, route, prepared) =
+        crate::service::recovery_cross_node::tests::received_checkpoint(&conn, &staging, shape);
+    let mut service = SandboxManagerService::new_with_options(
+        conn,
+        crate::service::SandboxManagerServiceOptions::for_test_in(scratch),
+    );
+    service.reuse_restore_preparation = true;
+    let storage_uri = prepared.source.as_wire().to_owned();
+    let request = StartRequest {
+        sandbox_id: meta.sandbox_id.clone(),
+        checkpoint: Some(SUSPEND_CHECKPOINT.into()),
+        suspend_restore_storage_uri: Some(storage_uri.clone()),
+        suspend_restore_source_node: Some("another-node".into()),
+        route_identity: space_api_route_identity_to_wire(&route),
+        ..Default::default()
+    };
+    let ctx = StartSandboxContext::from_request_on_node(
+        &request,
+        &NodeIdentitySource::node_id_file(scratch.join("node-id")),
+    )
+    .unwrap();
+    assert_eq!(
+        ctx.preparation_claim(&service).as_ref(),
+        Some(&prepared.claim)
+    );
+    std::fs::create_dir_all(service.cache_root()).unwrap();
+    let root = service.cache_root().join(&meta.sandbox_id);
+    std::fs::rename(staging, &root).unwrap();
+    let staged = crate::snapshot_restore::RestorePrepared {
+        storage_uri,
+        snapshot_dir: root.join("snapshot"),
+        artifact_kind: meta.artifact_kind,
+        local_artifact_id: meta.local_artifact_id,
+        meta,
+    };
+    (service, prepared, staged, request)
+}
+
+// An in-place restore first cancels any previous transfer scope. When that
 // scope cannot be cancelled, the restore stops and keeps the previous scope row
 // as the record of work still to clean up; it opens no new scope.
 //
 // The cancel fails deterministically only because
 // `cancel_restore_transfer_scope_and_remove_staging` compares the recorded
-// staging path with the sandbox and scope ids before it connects to the fixed
+// staging path with the sandbox and scope ids before it connects to the
 // volume-manager socket. If that check moves after the connect, this test
 // waits out the connect-retry budget instead.
 #[tokio::test]
@@ -1175,7 +1303,7 @@ async fn suspend_restore_dir_keeps_a_previous_scope_it_cannot_cancel() {
     let previous = crate::db::RestoreTransferScopeRow {
         transfer_scope_id: pplx_space_snapshot_model::TransferScopeId::new(),
         execution_generation: Some(ExecutionGeneration::new(2).unwrap()),
-        activation_attempt_id: Some(SandboxActivationAttemptId::new()),
+        activation_attempt_id: Some("019c0000-0000-7000-8000-000000000002".parse().unwrap()),
         staging_dir: "/synthetic/foreign/staging".to_owned(),
     };
     assert!(
@@ -1191,13 +1319,44 @@ async fn suspend_restore_dir_keeps_a_previous_scope_it_cannot_cancel() {
     );
     let service = SandboxManagerService::for_test(conn);
 
+    // A stale caller must not even try to cancel the current writer. The
+    // invalid path below would fail differently if it reached cancellation.
+    let row = service.lookup_sandbox(&id).unwrap();
+    for (generation, attempt) in [
+        (
+            Some(ExecutionGeneration::new(1).unwrap()),
+            previous.activation_attempt_id,
+        ),
+        (
+            previous.execution_generation,
+            Some("019c0000-0000-7000-8000-000000000001".parse().unwrap()),
+        ),
+    ] {
+        let error = prepare_suspend_restore_dir(
+            &service,
+            &row,
+            id.clone(),
+            None,
+            generation,
+            attempt,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, crate::snapshot_restore::RestoreError::AdmissionRejected(status)
+            if status.code() == tonic::Code::Aborted)
+        );
+    }
+
     let error = prepare_suspend_restore_dir(
         &service,
-        &service.lookup_sandbox(&id).unwrap().user,
+        &row,
         id.clone(),
         Some("s3://snapshots/suspend/synthetic?region=us-east-1".to_owned()),
         Some(ExecutionGeneration::new(3).unwrap()),
         Some(SandboxActivationAttemptId::new()),
+        None,
     )
     .await
     .expect_err("an uncancelled previous scope must stop the restore");
