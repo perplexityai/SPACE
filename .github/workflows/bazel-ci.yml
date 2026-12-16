@@ -71,6 +71,12 @@ jobs:
           for exe in "${WINDOWS_GUEST_TESTS[@]}"; do
             cp "$exe" "windows-guest-tests/$(basename "$exe")"
           done
+      - name: Run main-only tests
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bazel test --config=ci --test_tag_filters=main-only --test_output=errors //...
       - name: Upload Windows guest test binaries
         id: upload-windows-guest-tests
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

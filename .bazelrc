@@ -32,7 +32,7 @@ build --@rules_rust//rust/settings:extra_exec_rustc_flags=-Copt-level=0,-Ccodege
 # builds preserve full debuginfo.
 build:ci --nobuild_runfile_links
 build:ci --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=debuginfo
-test:ci --test_tag_filters=-external,-privileged-btrfs,-gateway-traffic,-kind-direct,-guest-kernel,-kind-smoke,-kind-firewall-rules
+test:ci --test_tag_filters=-external,-privileged-btrfs,-gateway-traffic,-kind-direct,-guest-kernel,-kind-smoke,-kind-firewall-rules,-main-only
 
 # Run Clippy and rustfmt automatically on every Rust target built or tested.
 # rules_rust passes .rlib dependencies rather than .rmeta, which exposes extra

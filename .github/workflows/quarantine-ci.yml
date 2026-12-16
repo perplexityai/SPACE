@@ -12,7 +12,7 @@ jobs:
     if: github.repository == 'perplexityai/SPACE'
     name: Quarantined smoke backlog (non-blocking)
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     # This check fails visibly but required aggregate gates never depend on it.
     # A failed inventory must say unknown, never zero. The job fails on its own
     # without failing the Pull CI run that calls this workflow: its caller
@@ -21,6 +21,8 @@ jobs:
     permissions:
       contents: read
     env:
+      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+      BB_READ_ONLY: "1"
       SPACE_SMOKE_SCENARIO_PACKAGES: ""
     steps:
       - name: Check out SPACE without persisted credentials
@@ -29,11 +31,16 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
+
       - name: Inventory registry quarantine declarations
         id: inventory
         continue-on-error: true
         run: |
-          python3 -m space_smoke.quarantine_backlog \
+          bazel run //space_smoke:quarantine_backlog -- \
+            --revision "${GITHUB_SHA}" \
             --summary "$GITHUB_STEP_SUMMARY" --annotations \
             --json "$RUNNER_TEMP/quarantine-backlog.json"
 

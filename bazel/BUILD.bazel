@@ -522,6 +522,20 @@ cargo_vet_test(
     tool = ":cargo_vet_bin",
 )
 
+test_suite(
+    name = "dependency_vetting_tests",
+    tags = [
+        "external",
+        "no-remote-exec",
+        "requires-network",
+    ],
+    tests = [
+        ":cargo_deny_test",
+        ":cargo_vet_test",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 # ---------------------------------------------------------------------------
 # Isolated-feature Rust Clippy targets (`run-rust-checks.sh` parity)
 # ---------------------------------------------------------------------------

@@ -577,6 +577,30 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
         **service_kwargs
     )
 
+    if native.package_name() == "crates/l40_api/snapshot/retention" and name == "unit_test":
+        main_only_env = dict(itest_env)
+        main_only_env["SPACE_CI_MAIN_ONLY_TESTS"] = "1"
+        main_only_kwargs = dict(service_kwargs)
+        main_only_kwargs.pop("shard_count", None)
+        main_only_kwargs["size"] = "large"
+        main_only_tags = list(service_tags)
+        if "main-only" not in main_only_tags:
+            main_only_tags.append("main-only")
+        _service_test(
+            name = "main_only_test",
+            test = ":" + wrapper_name,
+            services = services,
+            data = service_data,
+            args = [
+                "$(rlocationpath :" + raw_name + ")",
+                "--exact",
+                "tests::postgres::benchmark_postgres_reconciler_current_and_week_policy",
+            ],
+            env = _prefix_manifest_dir(main_only_env),
+            tags = main_only_tags,
+            **main_only_kwargs
+        )
+
 def _private_cgroup_ns_rust_test(name, **kwargs):
     if not _DEV_TEST_RULES_ENABLED:
         return

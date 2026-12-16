@@ -279,3 +279,11 @@ py_binary(
         "@pip//typing_extensions",  # keep
     ],
 )
+
+py_binary(
+    name = "quarantine_backlog",
+    srcs = ["quarantine_backlog.py"],
+    main = "quarantine_backlog.py",
+    visibility = ["//visibility:public"],
+    deps = [":space_smoke"],
+)
