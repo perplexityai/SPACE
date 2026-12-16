@@ -1421,6 +1421,9 @@ message AuthorizeLocalCopyCleanupRequest {
     string suspended_artifact_id = 6;
     string refused_artifact_id = 7;
     string transfer_scope_id = 8;
+    // A split Create's exact, cluster-fenced continuation. Never a disk,
+    // capture or download. Only true with the original pod UID is valid.
+    bool created_initialization = 10;
   }
   uint64 drain_generation = 9;
 }

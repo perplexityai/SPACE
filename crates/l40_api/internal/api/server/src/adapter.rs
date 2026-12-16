@@ -1659,6 +1659,19 @@ impl ClusterApi for ClusterApiService {
             }));
         };
         let (authorized, refusal) = match req.copy.as_ref() {
+            Some(Copy::CreatedInitialization(true)) => (
+                k8s_executions::backup_generation_fence::can_discard_initialization(
+                    &mut tx,
+                    sandbox,
+                    generation,
+                    node,
+                    &pod()?,
+                    route,
+                )
+                .await
+                .map_err(failure)?,
+                "initialization ownership or retirement not established",
+            ),
             Some(Copy::SuspendedArtifactId(id)) => {
                 let copy = restore_pin::SuspendedCopy {
                     node,

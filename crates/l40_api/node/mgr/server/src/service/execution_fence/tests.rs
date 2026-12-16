@@ -213,7 +213,23 @@ async fn allocation_queued_behind_retirement_cannot_rebind_the_empty_slot() {
     let fence = ExecutionFence::new(SandboxActivationAttemptId::new(), None);
     service.pool.bind_execution(&sandbox, fence).unwrap();
     assert!(!service.pool.no_execution_owners().unwrap());
+    let inspect = || {
+        let mut inspect = Request::new(InspectSandboxRequest {
+            sandbox_id: sandbox.clone(),
+            check_initialization: true,
+            ..Default::default()
+        });
+        inspect
+            .extensions_mut()
+            .insert(pplx_space_uds_peer_auth::PeerIdentity::new(0, 0, None));
+        service.inspect_sandbox(inspect)
+    };
+    assert!(!inspect().await.unwrap().into_inner().initialization_idle);
     let cleanup = service.claim_sandbox_mutation(&sandbox).unwrap();
+    assert_eq!(
+        inspect().await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
     let mut request = Request::new(AllocateRequest {
         sandbox_id: sandbox.clone(),
         execution_fence: Some(fence.into()),

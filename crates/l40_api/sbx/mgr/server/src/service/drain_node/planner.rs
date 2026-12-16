@@ -165,6 +165,9 @@ impl DrainRow {
 /// Something the planner wants started.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum PlannedAction {
+    DisposeCreated {
+        sandbox_id: String,
+    },
     DisposeDownload {
         sandbox_id: String,
     },
@@ -424,7 +427,7 @@ pub(super) struct PlanInputs {
     pub(super) hold_running: bool,
     /// Only on a live, opted-in evacuating pass, never a preview.
     pub(super) dispose_suspended: bool,
-    pub(super) dispose_downloads: bool,
+    pub(super) dispose_unpublished: bool,
     pub(super) interrupted_downloads: BTreeSet<String>,
     /// The pass's time, against which a failed action's retry backoff runs.
     pub(super) now: Instant,
@@ -442,7 +445,7 @@ impl Default for PlanInputs {
             active_uploads: BTreeSet::new(),
             hold_running: false,
             dispose_suspended: false,
-            dispose_downloads: false,
+            dispose_unpublished: false,
             interrupted_downloads: BTreeSet::new(),
             now: Instant::now(),
         }
@@ -1176,9 +1179,9 @@ impl DrainPlan {
 impl PlannedAction {
     pub(super) fn target(&self) -> (&str, DrainAction) {
         match self {
-            Self::Dispose { sandbox_id, .. } | Self::DisposeDownload { sandbox_id } => {
-                (sandbox_id, DrainAction::Dispose)
-            }
+            Self::Dispose { sandbox_id, .. }
+            | Self::DisposeDownload { sandbox_id }
+            | Self::DisposeCreated { sandbox_id } => (sandbox_id, DrainAction::Dispose),
             Self::Suspend { sandbox_id, .. } => (sandbox_id, DrainAction::Suspend),
             Self::PublishSnapshot { sandbox_id } => (sandbox_id, DrainAction::PublishSnapshot),
             Self::Upload { sandbox_id, .. } | Self::CheckCapture { sandbox_id, .. } => {
@@ -1196,6 +1199,7 @@ impl PlannedAction {
             Self::Suspend { .. }
             | Self::PublishSnapshot { .. }
             | Self::Dispose { .. }
+            | Self::DisposeCreated { .. }
             | Self::DisposeDownload { .. } => None,
         }
     }
@@ -1203,7 +1207,9 @@ impl PlannedAction {
     /// The action as it runs, with what it holds.
     pub(super) fn running(&self) -> RunningAction {
         match self {
-            Self::Dispose { .. } | Self::DisposeDownload { .. } => RunningAction::Dispose,
+            Self::Dispose { .. } | Self::DisposeDownload { .. } | Self::DisposeCreated { .. } => {
+                RunningAction::Dispose
+            }
             Self::Suspend { snapshot_bytes, .. } => RunningAction::Suspend {
                 reserved_bytes: *snapshot_bytes,
             },
@@ -1278,9 +1284,11 @@ pub(super) fn plan_with_findings(
     let mut windowed = Vec::new();
     for (row, stage) in &stages {
         let id = &row.sandbox_id;
-        if inputs.dispose_downloads
-            && inputs.interrupted_downloads.contains(id)
-            && row.lifecycle.is_unowned(SandboxState::Restoring)
+        let created = row.lifecycle.is_unowned(SandboxState::Created);
+        if inputs.dispose_unpublished
+            && (created
+                || (inputs.interrupted_downloads.contains(id)
+                    && row.lifecycle.is_unowned(SandboxState::Restoring)))
             && !row.pool_member
             && row.erase_safety == SandboxEraseSafety::Safe
             && row.pin.is_none()
@@ -1291,8 +1299,14 @@ pub(super) fn plan_with_findings(
             } else {
                 windowed.push(Windowed {
                     order: WindowOrder::Artifact,
-                    action: PlannedAction::DisposeDownload {
-                        sandbox_id: id.clone(),
+                    action: if created {
+                        PlannedAction::DisposeCreated {
+                            sandbox_id: id.clone(),
+                        }
+                    } else {
+                        PlannedAction::DisposeDownload {
+                            sandbox_id: id.clone(),
+                        }
                     },
                     reported: true,
                     holds_slot: false,

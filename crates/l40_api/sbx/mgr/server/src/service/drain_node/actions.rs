@@ -472,6 +472,10 @@ impl SandboxManagerService {
             return Ok(());
         }
         match action {
+            PlannedAction::DisposeCreated { sandbox_id } => {
+                self.dispose_created_initialization(generation, &sandbox_id)
+                    .await
+            }
             PlannedAction::DisposeDownload { sandbox_id } => {
                 self.drain_restore_download(generation, &sandbox_id).await
             }

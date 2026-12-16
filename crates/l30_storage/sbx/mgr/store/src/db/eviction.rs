@@ -104,6 +104,142 @@ pub fn claim_retired_resident(
     Ok(Some(job))
 }
 
+/// The two halves of a split Create: its completion and the specific
+/// pod's continuation. Neither the lifecycle nor a high-water mark alone
+/// says which launch the worker could still accept.
+#[derive(Debug, PartialEq)]
+pub struct CreatedInitialization {
+    pub generation: ExecutionGeneration,
+    pub pod: PodUid,
+    pub route: SandboxActivationAttemptId,
+    sandbox: SandboxId,
+    node: pplx_space_accounts::NodeId,
+    seal: u64,
+    label: SandboxRuntimeLabel,
+    owner: SandboxOwner,
+    execution: SandboxActivationAttemptId,
+    receipt: String,
+}
+
+pub(crate) fn created_initialization(
+    conn: &Connection,
+    sandbox: SandboxId,
+    node: pplx_space_accounts::NodeId,
+    seal: u64,
+) -> Result<Option<CreatedInitialization>> {
+    use crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance;
+    let id = &sandbox.to_string();
+    let Some(row) = read::sandbox(conn, id)? else {
+        return Ok(None);
+    };
+    let (Some(execution), Some(route)) = (
+        row.node_execution_id,
+        read::route_identity_adoption(conn, sandbox)?.retained_evidence(),
+    ) else {
+        return Ok(None);
+    };
+    if !row.state.is_unowned(SandboxState::Created)
+        || !row.user.is_platform_user()
+        || row.pool_template.is_some()
+        || row.has_runtime_fields()
+        || row.spaced_endpoint_proof.is_some()
+        || row.erase_safety() != SandboxEraseSafety::Safe
+        || row.current_local_artifact_id.is_some()
+        || row.restore_operation.is_some()
+        || row.cleanup_completion.is_some()
+        || row.cleanup_keep_filesystem.is_some()
+        || row.failure_reason.is_some()
+        || route.provenance != RouteIdentityProvenance::ClusterFenced
+        || route.substrate != NodeManagedBy::Kubernetes
+        || !read::activation_seal(conn)?.is_some_and(|s| s.sealed && s.generation == seal)
+        || cleanup_episode(conn, id)?.is_some()
+        || restore_transfer_scope(conn, id)?.is_some()
+        || unretired_runtime_upgrade(conn, id)?.is_some()
+        || active_teardown_suspend_operation(conn, id)?.is_some()
+        || auto_lifecycle_delete_receipts::pending_receipt_for_sandbox(conn, sandbox)?.is_some()
+    {
+        return Ok(None);
+    }
+    // Cold Start clears the create receipt and binds an allocation token
+    // before launch. Its MarkCreated compensation preserves the filesystem
+    // and the continuation, but cannot restore this create receipt.
+    let Some((uid, receipt)) = conn.query_row(sql!(
+        "SELECT c.pod_uid, s.transition_receipt_id FROM sandboxes s
+           JOIN sandbox_open_route_activations c ON c.sandbox_id = s.id
+          WHERE s.id = ?1 AND c.node_id = ?2 AND c.execution_generation = ?3
+            AND c.route_generation = ?3 AND c.activation_attempt_id = ?4
+            AND c.substrate_kind = 'k8s' AND c.identity_provenance = 'cluster_fenced'
+            AND s.transition_receipt_kind = 'activation_completed'
+            AND s.transition_receipt_target_state = 'created'
+            AND s.transition_receipt_execution_generation = ?3
+            AND s.transition_receipt_activation_attempt_id = ?4
+            AND s.node_execution_retired = 1 AND s.previous_node_execution_id IS NULL
+            AND s.space_api_route_generation IS NULL AND s.space_api_route_node_id IS NULL
+            AND s.space_api_route_execution_generation IS NULL AND s.space_api_route_pod_uid IS NULL
+            AND s.space_api_route_activation_attempt_id IS NULL
+            AND s.space_api_route_substrate_kind IS NULL AND s.space_api_route_identity_provenance IS NULL
+            AND s.last_observed_route_generation IS NULL
+            AND s.suspend_attempt_artifact_id IS NULL AND s.suspend_predecessor_artifact_id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM local_artifacts WHERE sandbox_id = ?1)
+            AND NOT EXISTS (SELECT 1 FROM sandbox_quarantine_state WHERE sandbox_id = ?1)
+            AND NOT EXISTS (SELECT 1 FROM jobs WHERE subject_id = ?1
+                            AND status NOT IN ('completed','failed','cancelled'))"
+    ), params![id, node.to_string(), route.execution_generation.get(), route.activation_attempt_id.to_string()],
+    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? else { return Ok(None) };
+    Ok(Some(CreatedInitialization {
+        sandbox,
+        node,
+        seal,
+        owner: row.user,
+        label: row.uuid8,
+        execution,
+        receipt,
+        pod: PodUid::parse(&uid).map_err(Error::to_sql_conversion)?,
+        generation: route.execution_generation,
+        route: route.activation_attempt_id,
+    }))
+}
+
+/// The caller retains the sender exclusions through receiver inspection.
+/// Close the continuation and transfer only its teardown identity (never
+/// routing credentials) to the ordinary durable DeleteRow job atomically.
+pub fn claim_created_initialization(
+    conn: &Connection,
+    approved: &CreatedInitialization,
+) -> Result<bool, cleanup_jobs::CleanupJobError> {
+    let tx = immediate_transaction(conn)?;
+    let id = approved.sandbox.to_string();
+    if created_initialization(&tx, approved.sandbox, approved.node, approved.seal)?.as_ref()
+        != Some(approved)
+        || !route_activation_claims::close_claim(&tx, &id)?
+        || tx.execute(
+            sql!(
+                "UPDATE sandboxes SET state = 'deleting', cleanup_state = 'required',
+                cleanup_completion = 'delete_row', cleanup_keep_filesystem = 0,
+                space_api_route_execution_generation = ?3, space_api_route_pod_uid = ?4,
+                state_changed_at = ?1, updated_at = ?1
+              WHERE id = ?2 AND unowned_state = 'created'"
+            ),
+            params![now()?, id, approved.generation.get(), approved.pod.as_str()],
+        )? != 1
+    {
+        return Ok(false);
+    }
+    persist_copy_cleanup(
+        &tx,
+        approved.sandbox,
+        approved.label.clone(),
+        approved.generation,
+        cleanup_jobs::RetiredPod {
+            drain_generation: approved.seal,
+            uid: approved.pod.clone(),
+            route: approved.route,
+        },
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
 /// A settled capture and its exact local incarnation. Kept only across the
 /// authorization RPC; a restart must read and ask again. The live route
 /// credentials have already been cleared by MarkSuspended.

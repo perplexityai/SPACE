@@ -1040,12 +1040,12 @@ fn a_failure_is_the_reason_of_its_work_which_is_retried() {
     assert_eq!(reason_of(&other_kind, "a", "upload"), None);
 }
 
-/// Multiple workers can retain a Created row without a capture. Neither
-/// another copy nor its generation makes this an abandoned download or
-/// an unregistered resident capture. Leave both for the create owner.
+/// A split Create/Wake can strand an independently owned initialization
+/// on each worker. Consult the owner only on a worker-bound evacuation.
 #[tokio::test]
-async fn created_copies_without_capture_wait_on_each_worker() {
-    use crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance;
+async fn split_creates_request_disposal_on_each_worker_but_never_preempt_a_wake() {
+    use crate::auto_lifecycle_delete_receipts::{RouteEvidence, RouteIdentityProvenance};
+    use crate::db::{self, route_activation_claims::OpenRouteActivationClaim};
     use pplx_space_sandbox_model::{
         ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SpaceApiRouteIdentity,
     };
@@ -1053,16 +1053,11 @@ async fn created_copies_without_capture_wait_on_each_worker() {
     let id = sandbox.to_string();
     for generation in [1, 2] {
         let worker = pplx_space_accounts::NodeId::new();
-        let conn = crate::db::test_conn();
-        // Seed the route through the existing writer for resident rows,
-        // then model the stranded logical row without runtime or capture.
-        crate::db::fixture::insert_test_sandbox(&conn, &id, SandboxState::Paused);
-        crate::db::update_user(
-            &conn,
-            &id,
-            &pplx_space_accounts::SandboxOwner::platform_user(pplx_space_accounts::UserId::new()),
-        )
-        .unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("manager.db");
+        db::create_test_schema_on_disk(&path);
+        let open = || db::Connection::open_at(&path).unwrap();
+        let conn = open();
         let identity = SpaceApiRouteIdentity {
             sandbox_id: Some(sandbox),
             current_node_id: Some(worker),
@@ -1072,22 +1067,66 @@ async fn created_copies_without_capture_wait_on_each_worker() {
             activation_attempt_id: Some(SandboxActivationAttemptId::new()),
             substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
         };
-        crate::db::update_space_api_route_identity(
-            &conn,
-            sandbox,
-            &identity,
-            RouteIdentityProvenance::ClusterFenced,
+        let provenance = RouteIdentityProvenance::ClusterFenced;
+        let owner =
+            pplx_space_accounts::SandboxOwner::platform_user(pplx_space_accounts::UserId::new());
+        let cleanup_id = SandboxCleanupEpisodeId::new();
+        db::test_fixtures::state_write_fixtures::with_sandbox_params(
+            &id,
+            SandboxState::Creating,
+            |_| {},
+            |params| {
+                db::insert_sandbox_with_cleanup_episode_and_route_evidence(
+                    &conn,
+                    db::InsertSandboxParams {
+                        user: &owner,
+                        ..params
+                    },
+                    db::CleanupEpisodeSpec {
+                        id: cleanup_id,
+                        completion: db::CleanupCompletion::DeleteRow,
+                        keep_filesystem: false,
+                        entered_from_state: None,
+                        activation_state: SandboxState::Creating,
+                        execution_generation: identity.execution_generation,
+                        activation_attempt_id: identity.activation_attempt_id,
+                    },
+                    RouteEvidence::from_identity(&identity, provenance),
+                    OpenRouteActivationClaim::for_cluster_fenced_identity(&identity, provenance)
+                        .as_ref(),
+                    None,
+                )
+            },
         )
         .unwrap();
-        crate::db::test_fixtures::state_write_fixtures::force_state(
-            &conn,
-            &id,
-            SandboxState::Created,
-        );
+        crate::service::create_support::write_create_completed(&conn, &id).unwrap();
+        assert!(db::complete_create(&conn, &id, cleanup_id, true).unwrap());
         let (mut service, first) = sealed_service_with(conn, 7);
         service.local_node_id = Some(worker);
         service.node_managed_by = Some(pplx_space_node_model::NodeManagedBy::Kubernetes);
-        service.drain_retain_paused_capture = true;
+        let run = scratch.path().join("run");
+        let cache = scratch.path().join("cache");
+        service.cleanup_run_dir = Some(run.clone());
+        service.create_cache_dir = Some(cache.clone());
+        std::fs::create_dir_all(cache.join(&id)).unwrap();
+        service.require_empty_initialization(&id).await.unwrap();
+        for retained in [cache.join(&id).join("instance"), run.join(&id)] {
+            std::fs::create_dir_all(&retained).unwrap();
+            assert_eq!(
+                service
+                    .require_empty_initialization(&id)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::FailedPrecondition
+            );
+            std::fs::remove_dir(retained).unwrap();
+        }
+        let wake = service.auto_lifecycle.wake_lock(&id).lock_owned().await;
+        let held = service
+            .finish_drain(7, &first, DrainScans::default(), work_of(&service))
+            .await;
+        assert_eq!(held.pending[0].wait(), WireWait::External);
         service.drain_actions.set_cleanup_generation(Some(7));
         let report = service
             .finish_drain(7, &first, DrainScans::default(), work_of(&service))
@@ -1095,12 +1134,117 @@ async fn created_copies_without_capture_wait_on_each_worker() {
         assert!(report.evacuated.is_empty() && report.blocked.is_empty());
         assert_eq!(report.pending.len(), 1);
         assert_eq!(report.pending[0].sandbox_id, id);
-        assert_eq!(report.pending[0].wait(), WireWait::External);
-        assert!(service.drain_actions.running().is_empty());
+        assert_eq!(report.pending[0].wait(), WireWait::Moving);
+        service.drain_actions.wait_idle().await;
+        drop(wake);
         let row = service.lookup_sandbox(&id).unwrap();
         assert!(row.state.is_unowned(SandboxState::Created));
         assert!(row.current_local_artifact_id.is_none());
-        assert_eq!(row.space_api_route_identity, identity);
+        assert!(
+            db::route_activation_claims::claim_exists(&service.db_conn().unwrap(), &id).unwrap()
+        );
+        drop(service);
+        let conn = open();
+        let proof = db::read::created_initialization(&conn, sandbox, worker, 7)
+            .unwrap()
+            .unwrap();
+        assert_eq!(Some(&proof.pod), identity.pod_uid.as_ref());
+        assert!(
+            db::read::created_initialization(&conn, sandbox, pplx_space_accounts::NodeId::new(), 7)
+                .unwrap()
+                .is_none()
+        );
+        if generation == 1 {
+            // A failed cold Start retains its disk and the exact same
+            // continuation, but not the split Create's completion.
+            let claim =
+                OpenRouteActivationClaim::for_cluster_fenced_identity(&identity, provenance)
+                    .unwrap();
+            let episode = db::begin_activation_with_route_evidence(
+                &conn,
+                &id,
+                SandboxState::Created,
+                db::ActivationKind::ColdStart,
+                identity.execution_generation,
+                identity.activation_attempt_id,
+                db::ActivationRouteAdmission {
+                    evidence: RouteEvidence::from_identity(&identity, provenance),
+                    open_claim: Some(&claim),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert!(episode.keep_filesystem);
+            db::request_cleanup_episode(
+                &conn,
+                &id,
+                episode.id,
+                SandboxQuarantineReasonCode::ColdActivationInterrupted,
+                "activation failed",
+            )
+            .unwrap();
+            db::complete_cleanup_episode_for_job(&conn, &id, episode.id, None)
+                .unwrap()
+                .unwrap();
+            drop(conn);
+            let conn = open();
+            assert!(
+                db::read::sandbox(&conn, &id)
+                    .unwrap()
+                    .unwrap()
+                    .state
+                    .is_unowned(SandboxState::Created)
+            );
+            assert!(
+                db::read::sandbox_view(&conn, &id)
+                    .route_claim()
+                    .rolled_back(&claim)
+                    .unwrap()
+            );
+            assert!(!db::claim_created_initialization(&conn, &proof).unwrap());
+            assert!(db::route_activation_claims::claim_exists(&conn, &id).unwrap());
+            continue;
+        }
+        assert!(db::claim_created_initialization(&conn, &proof).unwrap());
+        drop(conn);
+        let conn = open();
+        assert!(!db::route_activation_claims::claim_exists(&conn, &id).unwrap());
+        assert!(!db::claim_created_initialization(&conn, &proof).unwrap());
+        let jobs = db::read::retired_drain_pods(&conn, 7).unwrap();
+        assert_eq!(jobs.len(), 1);
+        let (job, completed) = &jobs[0];
+        assert!(!completed && db::cleanup_jobs::current(&conn, job).unwrap());
+        assert_eq!(job.execution_generation, identity.execution_generation);
+        assert_eq!(job.retired_pod.as_ref().unwrap().route, proof.route);
+        assert!(!db::read::sealed_store_empty(&conn, 7).unwrap());
+        let [job_id] = db::cleanup_jobs::due_job_ids(&conn, job.priority(), &[], 2)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(db::cleanup_jobs::mark_running(&conn, &job_id).unwrap());
+        // A crash after the filesystem effect leaves the ordinary job,
+        // not a second claim or an implicit completion.
+        std::fs::remove_dir(cache.join(&id)).unwrap();
+        drop(conn);
+        let conn = open();
+        assert_eq!(db::cleanup_jobs::reset_running(&conn).unwrap(), 1);
+        assert!(db::cleanup_jobs::current(&conn, job).unwrap());
+        assert!(db::cleanup_jobs::mark_running(&conn, &job_id).unwrap());
+        db::complete_row_intent_cleanup_for_job(
+            &conn,
+            &id,
+            job.completion,
+            None,
+            None,
+            Some(&job_id),
+        )
+        .unwrap();
+        drop(conn);
+        let conn = open();
+        assert!(db::read::sandbox(&conn, &id).unwrap().is_none());
+        assert!(db::read::sealed_store_empty(&conn, 7).unwrap());
+        assert!(db::read::retired_drain_pods(&conn, 7).unwrap()[0].1);
     }
 }
 

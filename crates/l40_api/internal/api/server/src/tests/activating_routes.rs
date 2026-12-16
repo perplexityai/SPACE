@@ -27,7 +27,7 @@ async fn resolve(fixture: &ClusterFixture, session_id: &str) -> Result<(), Statu
 /// Queue a `kind` operation on `sandbox_id`, as the API records one, and
 /// carry it to `state`: the API's inline claim for `running`, then its
 /// completion for `succeeded`.
-async fn record_operation(
+pub(super) async fn record_operation(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
     kind: OperationKind,

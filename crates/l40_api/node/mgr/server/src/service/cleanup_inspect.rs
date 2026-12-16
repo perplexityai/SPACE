@@ -721,6 +721,43 @@ impl NodeManagerService {
     ) -> Result<Response<InspectSandboxResponse>, Status> {
         self.authorize_peer(&request, "InspectSandbox", ALLOW_NODE_STATUS)?;
         validate_sandbox_id(&request.get_ref().sandbox_id)?;
+        if request.get_ref().check_initialization {
+            let service = self.clone();
+            let sandbox_id = request.into_inner().sandbox_id;
+            let id = super::trusted_paths::canonical_sandbox_id(&sandbox_id)?;
+            return self
+                .off_runtime("inspect initialization", move || {
+                    // Includes admitted work queued behind the limiter and work
+                    // detached from an RPC waiter. The sender holds its seal and
+                    // activation fence until it records the durable delete job.
+                    let _claim = service.claim_sandbox_mutation(&sandbox_id)?;
+                    let idle = service
+                        .pool
+                        .execution_fence(&sandbox_id)
+                        .map_err(slot_store_status)?
+                        .is_none()
+                        && service
+                            .pool
+                            .get_record(&sandbox_id)
+                            .map_err(slot_store_status)?
+                            .is_none()
+                        && service
+                            .pool
+                            .dirty_infos_for_sandbox(&sandbox_id)
+                            .map_err(slot_store_status)?
+                            .is_empty()
+                        && !service.cleanup_operations.operations.contains_key(&id);
+                    if idle {
+                        super::execution_fence::require_stopped_instance(&sandbox_id)?;
+                    }
+                    Ok(Response::new(InspectSandboxResponse {
+                        sandbox_id,
+                        initialization_idle: idle,
+                        ..Default::default()
+                    }))
+                })
+                .await;
+        }
         if request.get_ref().execution_only {
             let service = self.clone();
             let sandbox_id = request.into_inner().sandbox_id;
@@ -839,6 +876,7 @@ impl NodeManagerService {
         };
 
         Ok(Response::new(InspectSandboxResponse {
+            initialization_idle: false,
             execution_fence: self
                 .pool
                 .execution_fence(sandbox_id)

@@ -60,6 +60,16 @@ pub fn retired_drain_pods(
     Ok(jobs)
 }
 
+/// A completed split Create, not an activation rollback to Created.
+pub fn created_initialization(
+    conn: &Connection,
+    sandbox: pplx_space_sandbox_model::SandboxId,
+    node: pplx_space_accounts::NodeId,
+    seal: u64,
+) -> Result<Option<crate::db::CreatedInitialization>> {
+    crate::db::created_initialization(conn, sandbox, node, seal)
+}
+
 /// A sealed, settled suspend eligible to request exact disposal.
 pub fn suspend_disposal(
     conn: &Connection,

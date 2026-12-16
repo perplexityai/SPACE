@@ -166,6 +166,101 @@ async fn legacy_wake_admits_only_the_live_adoption_before_acknowledgement() -> T
 }
 
 #[tokio::test]
+async fn initialization_requires_exact_retirement_or_no_placement_owner() -> TestResult {
+    use pplx_space_public_api::OperationKind;
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let pool = &fixture.db.pool;
+    let (id, ip, _, other) = seed_sandbox_on_source_of_two_nodes(pool).await?;
+    let home = node_at(pool, ip).await?;
+    let mut copy = run_routed_execution(pool, id, home, LocalArtifactId::new()).await?;
+    copy.copy = Some(LocalCopy::CreatedInitialization(true));
+    let ask = |req| {
+        fixture
+            .service
+            .authorize_local_copy_cleanup(request_from_node(req, ip))
+    };
+    assert!(!ask(copy.clone()).await?.into_inner().authorized);
+    let mut tx = pool.begin().await?;
+    assert!(row_locks::lock_exists(&mut *tx, id).await?);
+    assert!(retire::finish_generation(&mut *tx, id, 1, "replaced").await?);
+    assert!(
+        quarantine::converge_activation_rollback(
+            &mut *tx,
+            home,
+            id,
+            SandboxTransitionTargetState::Created,
+            false,
+        )
+        .await?
+    );
+    tx.commit().await?;
+    // Retirement cannot remove a placement still targeting this worker.
+    assert!(!ask(copy.clone()).await?.into_inner().authorized);
+    let mut tx = pool.begin().await?;
+    assert!(row_locks::lock_exists(&mut *tx, id).await?);
+    assert!(pod_tracking::unplace_after_pod_teardown(&mut *tx, id).await?);
+    tx.commit().await?;
+    assert!(ask(copy.clone()).await?.into_inner().authorized);
+    assert_eq!(sandbox_row(pool, id).await?.lifecycle, "created");
+    let mut wrong = copy.clone();
+    wrong.route_activation_id = SandboxActivationAttemptId::new().to_string();
+    assert!(!ask(wrong).await?.into_inner().authorized);
+    place_sandbox_on_node(pool, id, other).await?;
+    claim_execution(pool, id, 2).await?;
+    assert!(!ask(copy.clone()).await?.into_inner().authorized);
+    let next = SandboxActivationAttemptId::new();
+    activation_fence::claim_attempt_initializing_route(
+        &mut *pool.acquire().await?,
+        id,
+        2,
+        next,
+        "started",
+        300,
+    )
+    .await?
+    .ok_or("missing successor")?;
+    assert!(
+        materialize::record_pod_metadata(pool, id, 2, Some(&pod_uid(id, 2)), Some("10.80.0.41"))
+            .await?
+    );
+    assert!(materialize::record_node_name(pool, id, &other.to_string()).await?);
+    assert_eq!(
+        activation_fence::complete_attempt(pool, id, 2, next).await?,
+        1
+    );
+    assert!(ask(copy.clone()).await?.into_inner().authorized);
+    assert_eq!(sandbox_row(pool, id).await?.active_node_id, Some(other));
+    assert!(newest_execution(pool, id).await?.active);
+
+    // Public create admission and pool reservation can both precede
+    // insertion of the logical sandbox.
+    for state in ["queued", "running", "succeeded", "pool"] {
+        let missing = SandboxId::new();
+        copy.sandbox_id = missing.to_string();
+        assert!(ask(copy.clone()).await?.into_inner().authorized);
+        if state == "pool" {
+            reserve_test_pool_slot(&fixture, missing).await?;
+        } else {
+            super::activating_routes::record_operation(
+                pool,
+                missing,
+                OperationKind::CreateSandbox,
+                state,
+            )
+            .await?;
+        }
+        assert_eq!(
+            ask(copy.clone()).await?.into_inner().authorized,
+            state == "succeeded",
+            "{state}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn only_the_exact_retired_route_releases_its_unregistered_capture_or_download() -> TestResult
 {
     let Some(fixture) = cluster_fixture().await? else {

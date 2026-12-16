@@ -693,8 +693,8 @@ impl SandboxManagerService {
             mut inputs,
         } = self.read_plan_reads()?.with_work(work);
         inputs.hold_running = !(sealed && self.drain_actions.evacuating(generation));
-        inputs.dispose_downloads = sealed && self.drain_actions.cleaning(generation);
-        inputs.dispose_suspended = inputs.dispose_downloads && self.drain_retain_paused_capture;
+        inputs.dispose_unpublished = sealed && self.drain_actions.cleaning(generation);
+        inputs.dispose_suspended = inputs.dispose_unpublished && self.drain_retain_paused_capture;
         if sealed {
             // Read after the work's running actions: `DrainActions::finish`
             // records a failure before its action leaves `running`, and

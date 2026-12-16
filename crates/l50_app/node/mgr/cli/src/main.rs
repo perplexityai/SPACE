@@ -444,6 +444,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     template: None,
                     execution_only: false,
                     cgroup_only: false,
+                    check_initialization: false,
                 })
                 .await
                 .map_err(|e| format!("ERROR: {e}"))?

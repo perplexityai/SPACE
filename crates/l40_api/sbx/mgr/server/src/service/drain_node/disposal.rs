@@ -1,4 +1,4 @@
-//! Handoff of a committed suspend, never of a resident or staged upload.
+//! Disposal of a committed suspend or an abandoned split Create.
 
 use std::path::Path;
 use std::time::Duration;
@@ -71,6 +71,110 @@ impl SandboxManagerService {
                 .any(|s| s == id)
         {
             return Err(Status::aborted("drain cancelled or producer still active"));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn dispose_created_initialization(
+        &self,
+        seal: u64,
+        id: &str,
+    ) -> Result<(), Status> {
+        let unknown = || Status::failed_precondition("no exclusive, completed initialization");
+        let busy = || Status::aborted("another operation owns the initialization");
+        let sandbox = id.parse().map_err(|_| unknown())?;
+        let node = self.local_node_id.ok_or_else(unknown)?;
+        let _wake = self
+            .auto_lifecycle
+            .wake_lock(id)
+            .try_lock_owned()
+            .map_err(|_| busy())?;
+        let _artifact = self
+            .write_gate
+            .try_lock(id, DrainCompatible::Eviction)
+            .ok_or_else(busy)?;
+        let CleanupLockTryResult::Acquired(_cleanup) = self.try_cleanup_fence(id) else {
+            return Err(busy());
+        };
+        let _staging = self.auto_lifecycle.try_staging_guard(id).ok_or_else(busy)?;
+        self.check_disposal_seal(id, seal)?;
+        let copy = db::read::created_initialization(&*self.db_conn()?, sandbox, node, seal)
+            .map_err(|e| Status::internal(format!("read initialization: {e}")))?
+            .ok_or_else(unknown)?;
+        self.authorize_copy_cleanup(
+            seal,
+            id,
+            copy.generation,
+            copy.route,
+            copy.pod.as_str(),
+            Copy::CreatedInitialization(true),
+        )
+        .await?;
+        let mut request =
+            tonic::Request::new(pplx_space_node_mgr_client::proto::InspectSandboxRequest {
+                sandbox_id: id.to_owned(),
+                check_initialization: true,
+                ..Default::default()
+            });
+        request.set_timeout(Duration::from_secs(5));
+        let receiver = self
+            .node_manager
+            .lazy()
+            .inspect_sandbox(request)
+            .await?
+            .into_inner();
+        if receiver.sandbox_id != id
+            || !receiver.initialization_idle
+            || receiver.execution_fence.is_some()
+        {
+            return Err(unknown());
+        }
+        self.require_empty_initialization(id).await?;
+        self.check_disposal_seal(id, seal)?;
+        if !db::claim_created_initialization(&*self.db_conn()?, &copy)
+            .map_err(|e| Status::internal(format!("schedule initialization cleanup: {e}")))?
+        {
+            return Err(busy());
+        }
+        self.ensure_cleanup_executor();
+        self.cleanup_executor.notify();
+        Ok(())
+    }
+
+    /// Logical Create makes only a cache root. Start can leave a writable
+    /// instance or a partially staged base snapshot before changing state.
+    /// DeleteRow removes the whole directory, so even unknown entries hold.
+    pub(super) async fn require_empty_initialization(&self, id: &str) -> Result<(), Status> {
+        let io = |e| Status::unavailable(format!("inspect initialization: {e}"));
+        let retained =
+            || Status::failed_precondition("runtime or retained initialization contents");
+        let run = Path::new(pplx_space_host_layout::paths::SANDBOX_RUN_DIR);
+        #[cfg(test)]
+        let run = self.cleanup_run_dir.as_deref().unwrap_or(run);
+        if (self.sandbox_runtime_live)(id) {
+            return Err(retained());
+        }
+        match tokio::fs::symlink_metadata(run.join(id)).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(e)),
+            Ok(_) => return Err(retained()),
+        }
+        let root = self.cache_root().join(id);
+        match tokio::fs::symlink_metadata(&root).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io(e)),
+            Ok(meta) if !meta.is_dir() => return Err(retained()),
+            Ok(_) => {}
+        }
+        if tokio::fs::read_dir(root)
+            .await
+            .map_err(io)?
+            .next_entry()
+            .await
+            .map_err(io)?
+            .is_some()
+        {
+            return Err(retained());
         }
         Ok(())
     }

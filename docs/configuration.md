@@ -583,6 +583,15 @@ and a joined producer. Keep the existing `SPACE_DRAIN_RETAIN_PAUSED_CAPTURE`
 prerequisite; missing provenance is not permission. Do not use a prior
 snapshot to release a live or quarantined copy.
 
+For a split Create interrupted before the first Wake, the worker checks the
+original completion and continuation, an empty cache and an idle receiver.
+The cluster must confirm the exact replacement or establish that the parent
+and all placement and pending owners are absent. No snapshot is needed for
+that initialization. A failed Start can also leave a Created row, but it can
+retain a writable disk and is not covered. Older peers cannot confirm this
+cleanup. A durable capture refused for disposal can still be reported as
+evacuated; a worker retaining it is not empty.
+
 Unpublished remote restore inputs are cache. The worker checks the original
 route and transfer scope, joins transfers, and removes only attributed
 staging files. It does not require the source to remain available. A later
@@ -592,22 +601,26 @@ An unmarked instance could be an exchanged runtime disk and is held.
 Unmarked input-only files require local replica evidence for the exact source.
 
 Before starting a Kubernetes worker with `SPACE_SBXMGR_EXECUTION_ADMISSION_ENABLED`
-on, upgrade every serving and rollback internal API to support
-`CheckExecutionAdmission`, including resident adoption. Keep that support
-while any such worker serves: an unavailable or older API blocks activation.
-With the switch off, existing retry checks remain but a delayed request can
-recreate a discarded copy after unseal or restart once local evidence is
-gone. The switch is independent of cleanup. Before cleanup, verify the backup registration
-fence, recovery-pin retention and readers,
-node-manager's marked-instance checks and volume-manager's scoped cancellation
-on all serving and rollback versions before using the new drain behavior.
+on, upgrade every serving internal API to support `CheckExecutionAdmission`,
+including resident adoption. An unavailable or older API blocks activation
+on that worker. The switch defaults off and is independent of cleanup.
+Before cleanup, verify the serving stack's exact-copy authorization, backup
+registration fence, recovery-pin retention and readers, node-manager checks
+and volume-manager scoped cancellation. An unsupported authorization or
+missing receiver confirmation leaves the copy in place.
 Keep new drains off during the transition and settle existing ones before
 upgrading their controller. An old controller does not request new cleanup.
-Do not put a worker that has discarded data back in service with an older
-binary that admits an unknown first activation. Disable new drains, keep
-the worker sealed, finish accepted cleanup and replace the worker if a
-downgrade below the admission prerequisite is unavoidable. Neither pod
-deletion nor a completed local cleanup certifies a machine for termination.
+Neither pod deletion nor a completed local cleanup certifies a machine
+for termination.
+
+Redeploying the same worker with admission off removes the fresh placement
+check, not the existing local identity, seal or retry checks. After cleanup,
+restart and unseal, a delayed Create can recreate a retired copy once the
+bounded receipt is gone. Accepted download cleanup still owns its source
+and transfer scope in either mode. Rolling back to older binaries can also
+allow a later restore to take that scope while the old cleanup job is still
+pending. There is no minimum rollback version here; neither path is proven
+safe.
 
 ## Authentication, TLS and credentials
 

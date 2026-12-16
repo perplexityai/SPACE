@@ -1045,6 +1045,8 @@ message InspectSandboxRequest {
   // leaves every non-cgroup field at its default, and an unknown sandbox
   // answers OK with cgroup_exists = false.
   bool cgroup_only = 7;
+  // Check a split Create before disposal, under receiver mutation exclusion.
+  bool check_initialization = 8;
 }
 
 message InspectSandboxResponse {
@@ -1104,6 +1106,8 @@ message InspectSandboxResponse {
   bool slot_allocated = 50;
   optional string template = 51;
   ExecutionFence execution_fence = 60;
+  // Affirmative only for check_initialization. An older peer cannot attest.
+  bool initialization_idle = 61;
 }
 
 message CaptureSandboxEndpointProofRequest {

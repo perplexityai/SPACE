@@ -12,6 +12,7 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_k8s_ids::PodUid;
+use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxActivationAttemptId, SandboxId};
 use pplx_space_snapshot_model::LocalArtifactId;
@@ -103,6 +104,74 @@ where
     .bind(pod.as_str())
     .bind(route)
     .bind(artifact.as_uuid())
+    .fetch_one(tx.into_sqlx())
+    .await?)
+}
+
+/// Caller holds the evacuating worker lock. Lock the logical row before
+/// checking the execution and independent reservations. A replacement can
+/// run elsewhere, but must not have selected this worker or the same pod.
+///
+/// A split Create retains its original pod and route. If its entire parent
+/// disappeared, a new placement receives a new route and pod UID. Replaying
+/// the old request after unseal is fenced only with fresh admission enabled.
+/// A still-known sandbox instead requires a positive, immutable retirement.
+/// This never cancels another operation or unplaces a sandbox.
+pub async fn can_discard_initialization<C>(
+    tx: &mut C,
+    sandbox: SandboxId,
+    generation: ExecutionGeneration,
+    node: NodeId,
+    pod: &PodUid,
+    route: SandboxActivationAttemptId,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let present = crate::row_locks::lock_exists(&mut *tx, sandbox).await?;
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT EXISTS (
+           SELECT FROM node_k8s n LEFT JOIN sandboxes s ON s.id = $1
+            WHERE n.node_id = $3 AND (s.id IS NOT NULL) = $7
+              AND NOT EXISTS (SELECT FROM kubernetes_pool_slots WHERE reserved_sandbox_id = $1)
+              AND NOT EXISTS (SELECT FROM public_operations op
+                    WHERE op.state IN ('queued', 'running')
+                      AND (op.target_id IN ($1::uuid::text, 'sbx_' || $1::uuid::text)
+                           OR (op.kind = 'fork_sandbox'
+                               AND op.payload_json #>> '{payload,target_sandbox_id}' = $1::uuid::text)))
+              AND NOT EXISTS (SELECT FROM sandbox_runtime_upgrade_dispatches d
+                    WHERE d.sandbox_id = $1 AND (d.settled_at IS NULL OR d.disk_backup_owed))
+              AND NOT EXISTS (SELECT FROM node_local_backup_pending
+                    WHERE sandbox_id = $1 AND node_id = $3)
+              AND (
+                (s.id IS NULL
+                 AND NOT EXISTS (SELECT FROM sandbox_k8s_executions WHERE sandbox_id = $1)
+                 AND NOT EXISTS (SELECT FROM sandbox_archives WHERE sandbox_id = $1))
+                OR
+                (s.managed_by = $6 AND s.lifecycle IN ('created','suspended','started','paused','stopped')
+                 AND s.active_node_id IS DISTINCT FROM $3 AND s.target_node_id IS DISTINCT FROM $3
+                 AND s.restore_lease_token IS NULL AND s.evacuation_restore_target IS NULL
+                 AND NOT EXISTS (SELECT FROM sandbox_k8s_executions live
+                      WHERE live.sandbox_id = $1 AND live.active
+                        AND (live.generation <= $2 OR live.pod_uid IS NULL OR live.pod_uid = $4
+                             OR live.route_activation_id IS NULL OR live.route_activation_id = $5
+                             OR live.k8s_node_name IS NULL OR live.k8s_node_name = n.k8s_node_name
+                             OR live.activation_attempt_id IS NOT NULL))
+                 AND EXISTS (SELECT FROM sandbox_k8s_executions e
+                      WHERE e.sandbox_id = $1 AND e.generation = $2 AND e.pod_uid = $4
+                        AND e.k8s_node_name = n.k8s_node_name AND e.route_activation_id = $5
+                        AND NOT e.active AND e.state = 'replaced' AND e.terminated_at IS NOT NULL
+                      FOR SHARE OF e))
+              )
+        )"
+    ))
+    .bind(sandbox)
+    .bind(generation.get())
+    .bind(node)
+    .bind(pod.as_str())
+    .bind(route)
+    .bind(SubstrateKind::Kubernetes)
+    .bind(present)
     .fetch_one(tx.into_sqlx())
     .await?)
 }

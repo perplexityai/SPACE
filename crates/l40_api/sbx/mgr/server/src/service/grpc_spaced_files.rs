@@ -225,6 +225,7 @@ impl SandboxManagerService {
             slot: Some(slot),
             template: Some(sandbox.template.clone()),
             execution_only: false,
+            check_initialization: false,
             // Stats reads only cgroup figures. A node-manager without this
             // mode answers the full inspection from the identity above.
             cgroup_only: true,
