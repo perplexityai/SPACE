@@ -453,6 +453,26 @@ fn an_episode_requested_without_automatic_recovery_is_settled() {
 }
 
 #[test]
+fn a_safe_failure_on_an_already_requested_episode_leaves_that_request() {
+    let upgrade = armed_upgrade(ActivationKind::Restore);
+    upgrade.request(SandboxQuarantineReasonCode::RestoreResumeFailed);
+    let before = upgrade.rows();
+
+    let resolution = upgrade.resolve(
+        &upgrade.failure(ActivationFailureStage::RestorePrepare),
+        CONFIRMED,
+    );
+
+    assert_eq!(
+        resolution.unwrap(),
+        RestoreUpgradeResolution::AlreadyCompensating
+    );
+    // The earlier request's reason and message stand, and nothing is
+    // requested again.
+    assert_eq!(upgrade.rows(), before);
+}
+
+#[test]
 fn an_episode_requested_for_automatic_recovery_is_refused() {
     let upgrade = armed_upgrade(ActivationKind::Restore);
     // The ordinary restore's code, not the upgrade's.

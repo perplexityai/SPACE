@@ -527,7 +527,9 @@ edge_table! {
     CLEANUP_COMPLETE_STOPPED: Recovery, OWNED => Stopped;
     /// As above for `mark_suspended`.
     CLEANUP_COMPLETE_SUSPENDED: Recovery, OWNED => Suspended;
-    /// `quarantine_cleanup_episode_for_job`, `quarantine_refused_suspend_backup`,
+    /// `quarantine_cleanup_episode_for_job`,
+    /// `request_and_quarantine_cleanup_episode_for_job` (a failed restore
+    /// upgrade that isn't locally safe), `quarantine_refused_suspend_backup`,
     /// and `apply_cleanup_state` for a
     /// `quarantine` completion or a `mark_suspended` completion without a
     /// suspend artifact.
@@ -596,8 +598,10 @@ edge_table! {
     cleanup:
 
     /// `request_cleanup_episode`: the activation cleanup guard
-    /// (`schedule_activation_cleanup`), startup recovery and cleanup recovery
-    /// hand an armed episode to cleanup. Create's guard can fire after its own
+    /// (`schedule_activation_cleanup`), startup recovery, cleanup recovery and
+    /// a failed restore upgrade hand an armed episode to cleanup;
+    /// `request_and_quarantine_cleanup_episode_for_job` does it in the same
+    /// transaction that quarantines the row. Create's guard can fire after its own
     /// `created` write, or after the base-snapshot `suspended` write when
     /// `complete_create` fails.
     ACTIVATION_CLEANUP_REQUEST: Recovery,

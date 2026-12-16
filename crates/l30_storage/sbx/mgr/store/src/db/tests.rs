@@ -4602,6 +4602,7 @@ fn a_failed_activation_is_requested_and_quarantined_together_or_not_at_all() {
         .unwrap()
         .expect("a suspended sandbox should enter Starting");
     let reason = SandboxQuarantineReasonCode::RestoreSpacedHostLaunchFailed;
+    let before = super::test_fixtures::database_rows(&conn);
 
     assert!(
         !request_and_quarantine_cleanup_episode_for_job(
@@ -4625,7 +4626,37 @@ fn a_failed_activation_is_requested_and_quarantined_together_or_not_at_all() {
         get_sandbox(&conn, &sandbox_id).unwrap().unwrap().state,
         SandboxStatus::from(SandboxState::Starting),
     );
+    assert_eq!(super::test_fixtures::database_rows(&conn), before);
 
+    // The cleanup job finishes in the same transaction, so a job that can't
+    // finish keeps the request back too.
+    request_and_quarantine_cleanup_episode_for_job(
+        &conn,
+        &sandbox_id,
+        episode.id,
+        reason,
+        "restore failed",
+        Some(&JobId::new()),
+    )
+    .expect_err("an unknown cleanup job can't finish");
+    assert_eq!(super::test_fixtures::database_rows(&conn), before);
+
+    let job = JobId::new();
+    pplx_space_common_jobs::db::insert_job(
+        conn.raw(),
+        pplx_space_common_jobs::db::InsertJob {
+            job_id: &job,
+            kind: cleanup_jobs::KIND,
+            payload: "{}",
+            subject_id: Some(&sandbox_id),
+            dedup_key: Some(&sandbox_id),
+            max_attempts: i32::MAX,
+            traceparent: None,
+            priority: Default::default(),
+        },
+    )
+    .unwrap();
+    assert!(pplx_space_common_jobs::db::mark_job_running(conn.raw(), &job).unwrap());
     assert!(
         request_and_quarantine_cleanup_episode_for_job(
             &conn,
@@ -4633,9 +4664,17 @@ fn a_failed_activation_is_requested_and_quarantined_together_or_not_at_all() {
             episode.id,
             reason,
             "restore failed",
-            None,
+            Some(&job),
         )
         .unwrap()
+    );
+    assert_ne!(
+        pplx_space_common_jobs::db::get_job(conn.raw(), &job)
+            .unwrap()
+            .unwrap()
+            .status,
+        "running",
+        "the cleanup job finishes with the quarantine"
     );
     let row = get_sandbox(&conn, &sandbox_id).unwrap().unwrap();
     assert_eq!(row.state, SandboxStatus::from(SandboxState::Quarantined));
@@ -4644,6 +4683,41 @@ fn a_failed_activation_is_requested_and_quarantined_together_or_not_at_all() {
         "no requested compensation is left for recovery to run"
     );
     assert_quarantine_invariants(&conn, "after a requested and quarantined activation");
+}
+
+#[test]
+fn an_already_requested_activation_is_quarantined_with_its_first_reason() {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new();
+    let sandbox_id = id.to_string();
+    insert_test_sandbox(
+        &conn,
+        TestSandboxInsert::new(&sandbox_id, "restore2", SandboxState::Suspended),
+    );
+    let episode = begin_start(&conn, &sandbox_id, SandboxState::Suspended)
+        .unwrap()
+        .expect("a suspended sandbox should enter Starting");
+    let first = SandboxQuarantineReasonCode::RestoreResumeFailed;
+    request_cleanup_episode(&conn, &sandbox_id, episode.id, first, "first failure").unwrap();
+
+    assert!(
+        request_and_quarantine_cleanup_episode_for_job(
+            &conn,
+            &sandbox_id,
+            episode.id,
+            SandboxQuarantineReasonCode::RestoreSpacedHostLaunchFailed,
+            "second failure",
+            None,
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        get_sandbox(&conn, &sandbox_id).unwrap().unwrap().state,
+        SandboxStatus::from(SandboxState::Quarantined),
+    );
+    let audit = super::test_fixtures::quarantine_audit(&conn, id).unwrap();
+    assert_eq!(audit.reason_code, first.as_str());
+    assert_quarantine_invariants(&conn, "after quarantining an already requested activation");
 }
 
 /// The adoption witness a claimed candidate carries.

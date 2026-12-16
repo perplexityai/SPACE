@@ -475,8 +475,13 @@ pub fn request_cleanup_episode(
 
 /// Request a failed activation's cleanup and quarantine it for an operator in
 /// one transaction, so recovery never sees a requested compensation it could
-/// run. Returns false, changing no rows, when the episode is superseded or
-/// can't be quarantined.
+/// run. Returns false, changing no rows, when the episode is superseded. A
+/// requested episode that then can't be quarantined is an error, and it also
+/// changes no rows.
+///
+/// As in the two-step path, the cleanup-requested event and the quarantine
+/// event's `entered_from` both name the stopping state, which no reader
+/// observes because it's written and replaced in this one transaction.
 pub fn request_and_quarantine_cleanup_episode_for_job(
     conn: &Connection,
     sandbox_id: &str,
@@ -494,7 +499,11 @@ pub fn request_and_quarantine_cleanup_episode_for_job(
     let Some(quarantined) =
         quarantine_cleanup_episode_in(&tx, sandbox_id, cleanup_id, failure_message, job_id)?
     else {
-        return Ok(false);
+        // Dropping `tx` rolls the request back, so the episode stays armed
+        // and unrequested rather than left for recovery to run.
+        return Err(RequestAndQuarantineCleanupEpisodeError::NotQuarantinable {
+            sandbox_id: sandbox_id.to_owned(),
+        });
     };
     tx.commit()?;
     if let Some(requested) = requested {
@@ -512,6 +521,10 @@ pub enum RequestAndQuarantineCleanupEpisodeError {
     Request(#[from] RequestCleanupEpisodeError),
     #[error(transparent)]
     Quarantine(#[from] MarkQuarantinedError),
+    /// The episode was requested but couldn't be quarantined, so neither
+    /// write was kept.
+    #[error("sandbox {sandbox_id}'s requested cleanup episode can't be quarantined")]
+    NotQuarantinable { sandbox_id: String },
 }
 
 struct CleanupRequestedEvent {

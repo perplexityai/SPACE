@@ -76,6 +76,10 @@ pub(super) enum RestoreUpgradeResolution {
     /// The cleanup episode is requested, and running it returns the row to
     /// `suspended` with its checkpoint.
     Compensating,
+    /// An earlier failure already requested the cleanup episode, and whoever
+    /// requested it runs it. The row keeps that request's reason and message,
+    /// not this failure's evidence, and the caller mustn't schedule it again.
+    AlreadyCompensating,
     /// The row is quarantined for an operator with its checkpoint.
     Quarantined,
     /// Another episode or attempt owns the row, so nothing changed.
@@ -106,7 +110,8 @@ pub(super) fn restore_upgrade_failure_reason_code(
 /// checkpoint is `failure.checkpoint` with its memory and VM state under
 /// `cache_dir`, then requests the episode with
 /// [`restore_upgrade_failure_reason_code`]. With every check and all of
-/// `evidence` confirmed, the caller runs that cleanup as usual. Otherwise
+/// `evidence` confirmed, the caller runs that cleanup as usual, unless the
+/// result is [`RestoreUpgradeResolution::AlreadyCompensating`]. Otherwise
 /// this quarantines the row in its place, before the cleanup executor can see
 /// the request, and the caller mustn't schedule it. Nothing on disk is touched.
 ///
@@ -157,6 +162,8 @@ pub(super) fn resolve_failed_restore_upgrade(
         if !checkpoint_registered(&conn, sandbox_id, failure.checkpoint)? {
             unsafe_reasons.push("the row's checkpoint isn't the one the restore started from");
         }
+        // Checked under the lock so the files and the row are judged
+        // together; it's a few `stat` calls.
         if !local_suspend_snapshot_materialized(cache_dir, sandbox_id) {
             unsafe_reasons.push("the checkpoint's memory and VM state aren't on disk");
         }
@@ -171,10 +178,12 @@ pub(super) fn resolve_failed_restore_upgrade(
                 &evidence_text,
             )
             .map_err(|e| Status::internal(format!("request restore upgrade cleanup: {e}")))?;
-            if requested == CleanupEpisodeRequestOutcome::Superseded {
-                RestoreUpgradeResolution::Superseded
-            } else {
-                RestoreUpgradeResolution::Compensating
+            match requested {
+                CleanupEpisodeRequestOutcome::Requested => RestoreUpgradeResolution::Compensating,
+                CleanupEpisodeRequestOutcome::AlreadyRequested => {
+                    RestoreUpgradeResolution::AlreadyCompensating
+                }
+                CleanupEpisodeRequestOutcome::Superseded => RestoreUpgradeResolution::Superseded,
             }
         } else if crate::db::request_and_quarantine_cleanup_episode_for_job(
             &conn,
@@ -193,7 +202,10 @@ pub(super) fn resolve_failed_restore_upgrade(
             RestoreUpgradeResolution::Superseded
         }
     };
-    if resolution != RestoreUpgradeResolution::Superseded {
+    if matches!(
+        resolution,
+        RestoreUpgradeResolution::Compensating | RestoreUpgradeResolution::Quarantined
+    ) {
         mark_sandbox_dirty(db, sandbox_id);
     }
     Ok(resolution)
