@@ -42,12 +42,27 @@ pub(super) struct PassRecord {
     /// Template Manager didn't answer within [`TEMPLATE_APPLY_TIMEOUT`], so
     /// the rest of the pass doesn't wait on it again.
     pub(super) template_manager_unanswered: bool,
+    /// Time the pass has spent waiting on Template Manager, against
+    /// [`TEMPLATE_PASS_BUDGET`].
+    pub(super) template_manager_spent: Duration,
 }
 
 /// How long Template Manager may take to store one template's default. The
 /// pass waits once: a Template Manager that accepts connections but doesn't
 /// answer must not keep the pass from sandboxes that don't depend on it.
 const TEMPLATE_APPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a pass may wait on Template Manager across all its templates.
+/// Slow answers that each beat [`TEMPLATE_APPLY_TIMEOUT`] must still leave
+/// most of the facet watchdog's time for sandboxes that don't depend on them.
+const TEMPLATE_PASS_BUDGET: Duration = Duration::from_secs(30);
+
+fn budget_spent() -> String {
+    format!(
+        "template-manager used this pass's {}s budget",
+        TEMPLATE_PASS_BUDGET.as_secs()
+    )
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SandboxPolicyReconcileAction {
@@ -575,13 +590,22 @@ where
         }
         let applied = if pass.template_manager_unanswered {
             Err("template-manager didn't answer earlier in this pass".to_owned())
+        } else if pass.template_manager_spent >= TEMPLATE_PASS_BUDGET {
+            Err(budget_spent())
         } else {
-            tokio::time::timeout(
-                TEMPLATE_APPLY_TIMEOUT,
+            let wait =
+                TEMPLATE_APPLY_TIMEOUT.min(TEMPLATE_PASS_BUDGET - pass.template_manager_spent);
+            let started = tokio::time::Instant::now();
+            let applied = tokio::time::timeout(
+                wait,
                 managers.apply_template(&template.template, policy.clone(), template.generation),
             )
-            .await
-            .unwrap_or_else(|_| {
+            .await;
+            pass.template_manager_spent += started.elapsed();
+            applied.unwrap_or_else(|_| {
+                if wait < TEMPLATE_APPLY_TIMEOUT {
+                    return Err(budget_spent());
+                }
                 pass.template_manager_unanswered = true;
                 Err(format!(
                     "template-manager didn't answer within {}s",

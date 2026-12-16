@@ -2050,6 +2050,8 @@ struct FakeManagers {
     templates: BTreeMap<String, Result<NetworkPolicyApplyDecision, String>>,
     /// Templates Template Manager accepts but never answers.
     unanswered_templates: BTreeSet<String>,
+    /// How long Template Manager takes to answer each template.
+    template_delay: Duration,
     /// Sandboxes whose local policy can't be read, and why.
     unreadable: BTreeMap<SandboxId, String>,
     sandbox_decision: Option<NetworkPolicyApplyDecision>,
@@ -2067,6 +2069,9 @@ impl network_policy::PolicyManagers for FakeManagers {
         self.applied_templates.push(template.to_owned());
         if self.unanswered_templates.contains(template) {
             std::future::pending::<()>().await;
+        }
+        if !self.template_delay.is_zero() {
+            tokio::time::sleep(self.template_delay).await;
         }
         self.templates
             .get(template)
@@ -2393,6 +2398,63 @@ async fn an_unanswered_template_does_not_hold_back_unrelated_sandboxes() {
         element_errors.keys().collect::<Vec<_>>(),
         [inheritor_item.as_str(), "template:next", "template:stuck"]
     );
+}
+
+/// A Template Manager that answers each template just inside its timeout
+/// gets 30 seconds of the pass in total. The templates it didn't get to are
+/// item errors, and an unrelated override still reaches Sandbox Manager well
+/// inside the facet watchdog's 90 seconds.
+#[tokio::test(start_paused = true)]
+async fn slow_template_answers_leave_the_pass_time_for_sandboxes() {
+    use network_policy::ForwardRuleReaders;
+    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
+    let names = (0..20).map(|i| format!("slow-{i}")).collect::<Vec<_>>();
+    let override_ = SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Override as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: names[0].clone(),
+    };
+    let mut managers = FakeManagers {
+        template_delay: Duration::from_millis(4_600),
+        ..Default::default()
+    };
+    for name in &names {
+        managers
+            .templates
+            .insert(name.clone(), Err("template-manager unavailable".to_owned()));
+    }
+    let mut element_errors = BTreeMap::new();
+    let started = tokio::time::Instant::now();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: names
+                .iter()
+                .map(|name| TemplateNetworkPolicyState {
+                    template: name.clone(),
+                    policy: Some(ProtoNetworkPolicyV1::default()),
+                    generation: 2,
+                })
+                .collect(),
+            sandboxes: vec![override_.clone()],
+        },
+        &mut ReconcileStats::default(),
+        "node-1",
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut network_policy::PassRecord::default(),
+        &mut element_errors,
+    )
+    .await
+    .expect("slow templates don't fail the pass");
+
+    // Six answers at 4.6 s, then the seventh is cut off at the 30 s mark.
+    assert_eq!(started.elapsed(), Duration::from_secs(30));
+    assert_eq!(managers.applied_templates, names[..7]);
+    assert_eq!(managers.applied_sandboxes, [(override_.sandbox_id, false)]);
+    assert_eq!(element_errors.len(), names.len());
+    assert!(element_errors["template:slow-19"].contains("30s budget"));
 }
 
 /// A template whose default fails to apply doesn't stop the pass: the next
