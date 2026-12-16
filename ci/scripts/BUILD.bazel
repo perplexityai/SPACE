@@ -154,6 +154,8 @@ _MODERATE_SH_TESTS = {
     "test-setup-nextest-postgres.sh": True,
 }
 
+# Checks the AWS CLI and curl that the legacy CI image ships (`aws configure
+# export-credentials`, `curl --aws-sigv4`), so it only means something there.
 _EXTERNAL_SH_TESTS = {
     "test-guest-kernel-publish.sh": True,
 }
