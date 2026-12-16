@@ -2095,6 +2095,7 @@ mod cleanup;
 mod cleanup_executor;
 mod cleanup_support;
 mod cleanup_targets;
+mod cold_boot_restore_intent;
 mod create;
 mod create_support;
 mod guest_image;
