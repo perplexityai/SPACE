@@ -8,6 +8,7 @@ mod metrics;
 pub(crate) mod mirror;
 pub(crate) mod public;
 mod public_docs;
+pub mod rate_limit;
 mod session_auth;
 
 use axum::{
@@ -45,6 +46,9 @@ pub struct AppState {
     /// reconnect operations. Guardrail against a single client saturating the
     /// Kubernetes control-plane API. See [`crate::client_concurrency`].
     pub client_concurrency: crate::client_concurrency::ClientConcurrencyLimiter,
+    /// Cluster-wide request-rate limits, checked by middleware in front of
+    /// every public route before auth. See [`rate_limit`].
+    pub request_rate_limiter: rate_limit::ApiRateLimiter,
     /// Per-org and per-user live-sandbox limits for native creates. See
     /// [`crate::native_sandbox_limits`].
     pub native_sandbox_limits: crate::native_sandbox_limits::NativeSandboxLimits,
@@ -130,6 +134,8 @@ pub enum AppStateError {
     NativeHiddenOperations(#[from] hidden_operations::HiddenOperationsConfigError),
     #[error("{0}")]
     DrainV2MaxEvacuatingNodes(String),
+    #[error("request rate limit configuration failed: {0}")]
+    RequestRateLimit(String),
 }
 
 /// A failed [`AppState::session_user`] lookup, for this crate's database
@@ -367,6 +373,11 @@ impl AppState {
             template_controller,
             client_classification,
             client_concurrency,
+            request_rate_limiter: rate_limit::ApiRateLimiter::from_config(
+                pplx_space_request_rate_limits::RequestRateLimitConfig::from_env()
+                    .map_err(|error| AppStateError::RequestRateLimit(error.to_string()))?,
+            )
+            .map_err(AppStateError::RequestRateLimit)?,
             native_sandbox_limits,
             readiness,
             drain_signal,
@@ -501,12 +512,26 @@ fn admin_shared_host_router(state: AppState) -> Router<AppState> {
     admin::shared_host_router(state)
 }
 
+/// Wrap `routes` in the request-rate limit middleware. It sits outside every
+/// layer the routes carry, so a refused request does no auth or handler work.
+/// Health, readiness, internal and admin routes stay outside it.
+fn rate_limited(state: &AppState, routes: Router<AppState>) -> Router<AppState> {
+    routes.layer(middleware::from_fn_with_state(
+        state.request_rate_limiter.clone(),
+        rate_limit::limit_request_rate,
+    ))
+}
+
 pub fn router(state: AppState) -> Router {
+    let public = rate_limited(
+        &state,
+        public_api_router(state.clone())
+            .merge(session_auth_router(state.clone()))
+            .merge(e2b_dedicated_host_router(state.clone())),
+    );
     service_router()
         .merge(internal_router())
-        .merge(public_api_router(state.clone()))
-        .merge(session_auth_router(state.clone()))
-        .merge(e2b_dedicated_host_router(state.clone()))
+        .merge(public)
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(
             state,
@@ -519,12 +544,16 @@ pub fn router(state: AppState) -> Router {
 }
 
 pub fn shared_host_router(state: AppState) -> Router {
+    let public = rate_limited(
+        &state,
+        public_api_router(state.clone())
+            .merge(session_auth_router(state.clone()))
+            .merge(e2b_dedicated_host_router(state.clone()))
+            .nest(E2B_API_PATH_ROOT, e2b_path_router(state.clone())),
+    );
     service_router()
         .merge(internal_router())
-        .merge(public_api_router(state.clone()))
-        .merge(session_auth_router(state.clone()))
-        .merge(e2b_dedicated_host_router(state.clone()))
-        .nest(E2B_API_PATH_ROOT, e2b_path_router(state.clone()))
+        .merge(public)
         .merge(admin_shared_host_router(state.clone()))
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(
@@ -605,13 +634,19 @@ fn sandbox_path_segment(raw_path: &str) -> Option<&str> {
 /// on the suffix. Left alone, stop, start, suspend, wake and pause would share
 /// one span name and `http.route`. A request whose method or action the
 /// manifest does not declare keeps the mounted route, so the set of names
-/// stays bounded and never names a route that does not exist.
+/// stays bounded and never names a route that does not exist. The suffix is
+/// read from the segment decoded as the handler's path extractor decodes it,
+/// so `sbx_1%3Awake` names the wake route the handler dispatches it to.
 fn native_action_route(
     method: &axum::http::Method,
     matched_route: &str,
     raw_path: &str,
 ) -> Option<String> {
-    let (_, action) = raw_path.rsplit_once('/')?.1.rsplit_once(':')?;
+    let segment = raw_path.rsplit_once('/')?.1;
+    let segment = percent_encoding::percent_decode_str(segment)
+        .decode_utf8()
+        .ok()?;
+    let (_, action) = segment.rsplit_once(':')?;
     pplx_space_public_api::routes::NATIVE_V1_OPERATIONS
         .iter()
         .find_map(|operation| {
