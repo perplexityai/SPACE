@@ -94,7 +94,7 @@ jobs:
           if-no-files-found: ignore
 
   lint:
-    name: Bazel shadow lint (Gazelle & Buildifier)
+    name: Bazel shadow lint (Gazelle, Buildifier & gofmt)
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 30
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
@@ -132,6 +132,19 @@ jobs:
             '*.bazel' '*.bzl' '**/BUILD' 'BUILD' '**/WORKSPACE' 'WORKSPACE' '*.sh'
           git ls-files -z -- '*.bazel' '*.bzl' '**/BUILD' 'BUILD' '**/WORKSPACE' 'WORKSPACE' |
             xargs -0 -r "$BUILDIFIER" -mode=check -lint=warn
+      - name: Check gofmt with the Bazel Go SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          # gofmt from the Go SDK pinned in MODULE.bazel, over every tracked
+          # shim Go file, generated protobuf code included.
+          GOROOT="$(bazel run --config=ci @rules_go//go -- env GOROOT)"
+          UNFORMATTED="$(git ls-files -z -- 'shim/*.go' | xargs -0 -r "$GOROOT/bin/gofmt" -l)"
+          if [[ -n "$UNFORMATTED" ]]; then
+            echo "::error::gofmt found unformatted files:"
+            printf '%s\n' "$UNFORMATTED"
+            exit 1
+          fi
 
   windows-guest:
     name: Bazel shadow Windows guest tests
