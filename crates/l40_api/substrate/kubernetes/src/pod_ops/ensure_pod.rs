@@ -135,8 +135,11 @@ pub(super) fn runtime_upgrade_stale_reason(
 /// - When `cold_boot_target` is `None` (pair disabled), an already-running
 ///   cold-boot pod is allowed to finish instead of being replaced.
 /// - When `cold_boot_target` is `Some(target)`:
-///   - A pod carrying `suspend-cold-boot` must match `target` exactly; a
-///     missing, malformed, or mismatched target is replaced.
+///   - A pod carrying `suspend-cold-boot` with the exact `target` is reused.
+///   - A `Running`, non-deleting `suspend-cold-boot` pod carrying another valid
+///     `EnvironmentReference` keeps its in-flight restore intent stable so a
+///     mid-restore pair + cluster-default change never deletes live work.
+///     Missing/malformed targets and non-`Running` mismatched pods are replaced.
 ///   - An already-`Running`, non-deleting ordinary `suspend` restore pod for
 ///     this execution is preserved so mid-redrive pair enablement never
 ///     interrupts live work. Pending, terminal, deleting, or unrelated pods are
@@ -149,8 +152,21 @@ pub(super) fn cold_boot_restore_stale_reason(
     let checkpoint = pod.annotation(SandboxPodKey::Checkpoint);
     let carried_target = pod.annotation(SandboxPodKey::ColdBootTargetEnvironment);
     if checkpoint == Some(pplx_space_sandbox_pod::SUSPEND_COLD_BOOT_CHECKPOINT) {
-        return (carried_target != Some(target.to_string().as_str()))
-            .then_some(StalePodReason::RuntimeUpgradeNotCarried);
+        if carried_target == Some(target.to_string().as_str()) {
+            return None;
+        }
+        if !pod.is_deleting()
+            && pod.phase() == Some("Running")
+            && carried_target
+                .and_then(|raw| {
+                    raw.parse::<pplx_space_execution_spec::EnvironmentReference>()
+                        .ok()
+                })
+                .is_some()
+        {
+            return None;
+        }
+        return Some(StalePodReason::RuntimeUpgradeNotCarried);
     }
     if checkpoint == Some("suspend")
         && carried_target.is_none()

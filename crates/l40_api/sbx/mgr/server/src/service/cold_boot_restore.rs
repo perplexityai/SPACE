@@ -237,19 +237,19 @@ fn write_metadata_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<(
 
 /// Preserve local `instance/` (via read-only btrfs snapshot when present),
 /// `metadata.json`, and prior SQLite `execution_metadata` before the first
-/// mutation of a `ColdBootRestore` attempt. Requires a stable checkpoint
-/// identity (`local_artifact_id` or `storage_uri`) before mutating disk or
-/// SQLite, and publishes the armed rollback marker only after any stale
-/// snapshot is cleared and this attempt's own snapshot (when `instance/`
+/// mutation of a `ColdBootRestore` attempt. Uses the worker row's own
+/// `current_local_artifact_id` (not remote producer snapshot metadata) and/or
+/// `checkpoint_storage_uri` so arming and recovery compare the exact same
+/// checkpoint identity, and publishes the armed rollback marker only after any
+/// stale snapshot is cleared and this attempt's own snapshot (when `instance/`
 /// exists) has succeeded.
 pub(super) async fn preserve_before_cold_boot(
     service: &SandboxManagerService,
     node_client: &mut NodeManagerGrpcClient,
     sandbox: &crate::db::SandboxRow,
-    checkpoint_local_artifact_id: Option<LocalArtifactId>,
     checkpoint_storage_uri: Option<&str>,
 ) -> Result<Uuid, Status> {
-    let effective_artifact_id = checkpoint_local_artifact_id.or(sandbox.current_local_artifact_id);
+    let effective_artifact_id = sandbox.current_local_artifact_id;
     let effective_storage_uri = checkpoint_storage_uri
         .map(str::trim)
         .filter(|uri| !uri.is_empty());
@@ -327,37 +327,62 @@ pub(super) async fn preserve_before_cold_boot(
     Ok(attempt_id)
 }
 
-fn should_rollback_cold_boot(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ColdBootRollbackOutcome {
+    Settled,
+    KeptArmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColdBootRollbackDecision {
+    Rollback,
+    DiscardStale,
+    KeepArmed,
+}
+
+fn classify_cold_boot_rollback(
     armed: Option<&ArmedColdBootRollback>,
     current_local_artifact_id: Option<LocalArtifactId>,
     current_storage_uri: Option<&str>,
-) -> bool {
+) -> ColdBootRollbackDecision {
     let Some(record) = armed else {
-        return false;
+        return ColdBootRollbackDecision::DiscardStale;
     };
     if let Some(armed_local_id) = record.checkpoint_local_artifact_id {
-        return current_local_artifact_id == Some(armed_local_id);
+        return match current_local_artifact_id {
+            Some(current_id) if current_id == armed_local_id => ColdBootRollbackDecision::Rollback,
+            Some(_) => ColdBootRollbackDecision::DiscardStale,
+            // Never discard an armed local-pin backup when the caller has no
+            // local pin yet (even if a storage URI is present).
+            None => ColdBootRollbackDecision::KeepArmed,
+        };
     }
-    // URI-only armed record: refuse rollback if a newer local checkpoint
-    // identity now exists on the sandbox row.
+    let Some(armed_uri) = record.checkpoint_storage_uri.as_deref() else {
+        return ColdBootRollbackDecision::DiscardStale;
+    };
+    // URI-only armed record: a newer local checkpoint pin on the row proves
+    // the backup is stale.
     if current_local_artifact_id.is_some() {
-        return false;
+        return ColdBootRollbackDecision::DiscardStale;
     }
-    record.checkpoint_storage_uri.is_some()
-        && record.checkpoint_storage_uri.as_deref() == current_storage_uri
+    match current_storage_uri {
+        Some(uri) if uri == armed_uri => ColdBootRollbackDecision::Rollback,
+        Some(_) => ColdBootRollbackDecision::DiscardStale,
+        None => ColdBootRollbackDecision::KeepArmed,
+    }
 }
 
 /// Restore preserved local `instance/`, `metadata.json`, and SQLite execution
 /// metadata if a previous `ColdBootRestore` attempt failed or crashed before
 /// reaching `Started`. Only rolls back when an armed sidecar is present and
-/// matches the sandbox's current checkpoint artifact; any stale snapshot left
-/// behind after a committed `Started` transition is discarded without touching
-/// `instance/`.
+/// matches the sandbox's current checkpoint artifact; any proven stale snapshot
+/// left behind after a committed `Started` transition is discarded without
+/// touching `instance/`, while ambiguous calls leave the armed sidecar intact.
 pub(super) async fn rollback_interrupted_cold_boot_restore(
     service: &SandboxManagerService,
     sandbox: &crate::db::SandboxRow,
     current_storage_uri: Option<&str>,
-) -> Result<(), Status> {
+) -> Result<ColdBootRollbackOutcome, Status> {
     let lock = cold_boot_backup_lock(&sandbox.id);
     let _backup_guard = lock.lock().await;
     let cache_root = service.cache_root();
@@ -376,23 +401,19 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
         None
     };
 
-    if !should_rollback_cold_boot(
+    match classify_cold_boot_rollback(
         armed.as_ref(),
         sandbox.current_local_artifact_id,
         current_storage_uri,
     ) {
-        // When an armed sidecar exists but this call has neither a local
-        // artifact ID nor a storage URI yet, leave the armed record intact so
-        // an identity-bearing retry can still roll it back. Otherwise discard
-        // stale leftovers from a previously committed restore without touching
-        // the live disk or metadata.
-        if armed.is_none()
-            || sandbox.current_local_artifact_id.is_some()
-            || current_storage_uri.is_some()
-        {
+        ColdBootRollbackDecision::Rollback => {}
+        ColdBootRollbackDecision::DiscardStale => {
             discard_preserved_cold_boot_locked(cache_root, &service.node_manager, sandbox_id).await;
+            return Ok(ColdBootRollbackOutcome::Settled);
         }
-        return Ok(());
+        ColdBootRollbackDecision::KeepArmed => {
+            return Ok(ColdBootRollbackOutcome::KeptArmed);
+        }
     }
 
     if snap_path.exists() {
@@ -443,7 +464,7 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
     }
     remove_sidecar_file(sandbox_id, &armed_path);
 
-    Ok(())
+    Ok(ColdBootRollbackOutcome::Settled)
 }
 
 /// Disarm rollback and discard the temporary pre-boot snapshot and metadata

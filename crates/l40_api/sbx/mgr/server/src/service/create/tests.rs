@@ -1106,6 +1106,14 @@ async fn cold_boot_restore_preserves_after_allocate_and_before_prepare() {
             ..SandboxManagerServiceOptions::for_test()
         },
     );
+    service
+        .local_artifacts
+        .adopt_suspended(
+            &id.to_string(),
+            pplx_space_snapshot_model::LocalArtifactId::new(),
+            "/tmp/snapshot",
+        )
+        .unwrap();
     let row = service.lookup_sandbox(&id.to_string()).unwrap();
 
     let error = tokio::time::timeout(

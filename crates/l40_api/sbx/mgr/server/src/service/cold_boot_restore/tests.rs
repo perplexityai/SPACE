@@ -90,19 +90,36 @@ fn parse_cold_boot_target_environment_enforces_checkpoint_and_target_state() {
 }
 
 #[test]
-fn should_rollback_cold_boot_requires_matching_armed_artifact() {
+fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambiguity() {
     let first = LocalArtifactId::new();
     let second = LocalArtifactId::new();
     let armed = ArmedColdBootRollback {
         attempt_id: None,
         checkpoint_local_artifact_id: Some(first),
-        checkpoint_storage_uri: None,
+        checkpoint_storage_uri: Some("s3://bucket/snap-1".to_string()),
         previous_execution: None,
     };
-    assert!(should_rollback_cold_boot(Some(&armed), Some(first), None));
-    assert!(!should_rollback_cold_boot(Some(&armed), Some(second), None));
-    assert!(!should_rollback_cold_boot(Some(&armed), None, None));
-    assert!(!should_rollback_cold_boot(None, Some(first), None));
+    assert_eq!(
+        classify_cold_boot_rollback(Some(&armed), Some(first), None),
+        ColdBootRollbackDecision::Rollback
+    );
+    assert_eq!(
+        classify_cold_boot_rollback(Some(&armed), Some(second), None),
+        ColdBootRollbackDecision::DiscardStale
+    );
+    // Missing local pin is ambiguous even when a storage URI is present: keep armed.
+    assert_eq!(
+        classify_cold_boot_rollback(Some(&armed), None, None),
+        ColdBootRollbackDecision::KeepArmed
+    );
+    assert_eq!(
+        classify_cold_boot_rollback(Some(&armed), None, Some("s3://bucket/snap-1")),
+        ColdBootRollbackDecision::KeepArmed
+    );
+    assert_eq!(
+        classify_cold_boot_rollback(None, Some(first), None),
+        ColdBootRollbackDecision::DiscardStale
+    );
 
     // Remote-only checkpoint identity matches by storage_uri when local artifact ID is absent.
     let remote = ArmedColdBootRollback {
@@ -111,22 +128,23 @@ fn should_rollback_cold_boot_requires_matching_armed_artifact() {
         checkpoint_storage_uri: Some("s3://bucket/snap-1".to_string()),
         previous_execution: None,
     };
-    assert!(should_rollback_cold_boot(
-        Some(&remote),
-        None,
-        Some("s3://bucket/snap-1"),
-    ));
-    assert!(!should_rollback_cold_boot(
-        Some(&remote),
-        None,
-        Some("s3://bucket/snap-2"),
-    ));
-    // Contradictory newer local artifact ID prevents rollback of a URI-only armed record.
-    assert!(!should_rollback_cold_boot(
-        Some(&remote),
-        Some(first),
-        Some("s3://bucket/snap-1"),
-    ));
+    assert_eq!(
+        classify_cold_boot_rollback(Some(&remote), None, Some("s3://bucket/snap-1")),
+        ColdBootRollbackDecision::Rollback
+    );
+    assert_eq!(
+        classify_cold_boot_rollback(Some(&remote), None, Some("s3://bucket/snap-2")),
+        ColdBootRollbackDecision::DiscardStale
+    );
+    assert_eq!(
+        classify_cold_boot_rollback(Some(&remote), None, None),
+        ColdBootRollbackDecision::KeepArmed
+    );
+    // Contradictory newer local artifact ID marks a URI-only armed record stale.
+    assert_eq!(
+        classify_cold_boot_rollback(Some(&remote), Some(first), Some("s3://bucket/snap-1")),
+        ColdBootRollbackDecision::DiscardStale
+    );
 
     let empty = ArmedColdBootRollback {
         attempt_id: None,
@@ -134,7 +152,10 @@ fn should_rollback_cold_boot_requires_matching_armed_artifact() {
         checkpoint_storage_uri: None,
         previous_execution: None,
     };
-    assert!(!should_rollback_cold_boot(Some(&empty), None, None));
+    assert_eq!(
+        classify_cold_boot_rollback(Some(&empty), None, None),
+        ColdBootRollbackDecision::DiscardStale
+    );
 }
 
 #[test]
@@ -357,7 +378,7 @@ async fn preserve_publishes_armed_marker_only_after_snapshot_and_clears_stale_wi
         .unwrap();
     let row = service.lookup_sandbox(&id.to_string()).unwrap();
     let mut client = connect_node(&service.node_manager).await.unwrap();
-    let err = preserve_before_cold_boot(&service, &mut client, &row, None, None)
+    let err = preserve_before_cold_boot(&service, &mut client, &row, None)
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Internal);
@@ -369,7 +390,7 @@ async fn preserve_publishes_armed_marker_only_after_snapshot_and_clears_stale_wi
 
     // 2) When instance/ is absent, stale snapshot is STILL deleted before arming.
     std::fs::remove_dir_all(cache.join(id.to_string()).join("instance")).unwrap();
-    preserve_before_cold_boot(&service, &mut client, &row, None, None)
+    preserve_before_cold_boot(&service, &mut client, &row, None)
         .await
         .expect("preserve succeeds without instance/");
     assert_eq!(deletes.load(Ordering::SeqCst), 2);
@@ -387,7 +408,7 @@ async fn preserve_publishes_armed_marker_only_after_snapshot_and_clears_stale_wi
         )
         .serve();
     let mut fail_client = connect_node(&node_del_fail.connector()).await.unwrap();
-    let err = preserve_before_cold_boot(&service, &mut fail_client, &row, None, None)
+    let err = preserve_before_cold_boot(&service, &mut fail_client, &row, None)
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Internal);
@@ -399,7 +420,7 @@ async fn preserve_publishes_armed_marker_only_after_snapshot_and_clears_stale_wi
     // 4) Refuses to arm when neither local artifact ID nor storage URI is available.
     let mut unpinned_row = row.clone();
     unpinned_row.current_local_artifact_id = None;
-    let err = preserve_before_cold_boot(&service, &mut client, &unpinned_row, None, None)
+    let err = preserve_before_cold_boot(&service, &mut client, &unpinned_row, None)
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition);
@@ -486,15 +507,21 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
     let uri_row = service.lookup_sandbox(&id_uri.to_string()).unwrap();
 
     // Without any identity, rollback does not discard the armed marker.
-    rollback_interrupted_cold_boot_restore(&service, &uri_row, None)
-        .await
-        .expect("unknown identity preserves armed marker");
+    assert_eq!(
+        rollback_interrupted_cold_boot_restore(&service, &uri_row, None)
+            .await
+            .expect("unknown identity preserves armed marker"),
+        ColdBootRollbackOutcome::KeptArmed
+    );
     assert!(preserved_armed_path(&cache, &id_uri.to_string()).exists());
 
     // With the matching pre-stage URI, rollback clears aborted execution and disarms.
-    rollback_interrupted_cold_boot_restore(&service, &uri_row, Some("s3://bucket/snap-uri"))
-        .await
-        .expect("matching pre-stage URI rolls back");
+    assert_eq!(
+        rollback_interrupted_cold_boot_restore(&service, &uri_row, Some("s3://bucket/snap-uri"))
+            .await
+            .expect("matching pre-stage URI rolls back"),
+        ColdBootRollbackOutcome::Settled
+    );
     assert_eq!(
         service
             .lookup_sandbox(&id_uri.to_string())
@@ -639,10 +666,10 @@ async fn late_discard_does_not_delete_newer_attempts_backup() {
     let mut client = connect_node(&service.node_manager).await.unwrap();
 
     // Arm attempt 1, then a later attempt 2 overwrites the backup.
-    let attempt_1 = preserve_before_cold_boot(&service, &mut client, &row, None, None)
+    let attempt_1 = preserve_before_cold_boot(&service, &mut client, &row, None)
         .await
         .expect("arm attempt 1");
-    let attempt_2 = preserve_before_cold_boot(&service, &mut client, &row, None, None)
+    let attempt_2 = preserve_before_cold_boot(&service, &mut client, &row, None)
         .await
         .expect("arm attempt 2");
     assert_ne!(attempt_1, attempt_2);

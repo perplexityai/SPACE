@@ -2206,17 +2206,32 @@ fn cold_boot_restore_stale_reason_preserves_running_ordinary_and_replaces_termin
         None
     );
 
-    // Wrong or missing cold-boot target is always replaced (even if Running).
-    assert!(
+    // Different valid cold-boot target: Running pod stays stable, Pending/Failed is replaced.
+    assert_eq!(
         ensure_pod::cold_boot_restore_stale_reason(
             &make_pod("Running", cold_cp, Some(&target_b_str)),
+            Some(target_a),
+        ),
+        None
+    );
+    assert!(
+        ensure_pod::cold_boot_restore_stale_reason(
+            &make_pod("Pending", cold_cp, Some(&target_b_str)),
+            Some(target_a),
+        )
+        .is_some()
+    );
+    // Missing or malformed cold-boot target is always replaced (even if Running).
+    assert!(
+        ensure_pod::cold_boot_restore_stale_reason(
+            &make_pod("Running", cold_cp, None),
             Some(target_a),
         )
         .is_some()
     );
     assert!(
         ensure_pod::cold_boot_restore_stale_reason(
-            &make_pod("Running", cold_cp, None),
+            &make_pod("Running", cold_cp, Some("not-a-digest")),
             Some(target_a),
         )
         .is_some()

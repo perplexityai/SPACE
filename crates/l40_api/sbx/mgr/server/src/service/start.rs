@@ -1701,7 +1701,7 @@ impl SandboxManagerService {
             .storage_uri
             .as_deref()
             .or(ctx.suspend_restore_storage_uri.as_deref());
-        super::cold_boot_restore::rollback_interrupted_cold_boot_restore(
+        let rollback_outcome = super::cold_boot_restore::rollback_interrupted_cold_boot_restore(
             self,
             &sandbox,
             rollback_storage_uri,
@@ -1752,6 +1752,26 @@ impl SandboxManagerService {
             )
             .await?;
             drop(staging_guard);
+        }
+
+        if rollback_outcome == super::cold_boot_restore::ColdBootRollbackOutcome::KeptArmed {
+            let post_stage_uri = restored_snapshot
+                .storage_uri
+                .as_deref()
+                .or(ctx.suspend_restore_storage_uri.as_deref());
+            if super::cold_boot_restore::rollback_interrupted_cold_boot_restore(
+                self,
+                &sandbox,
+                post_stage_uri,
+            )
+            .await?
+                == super::cold_boot_restore::ColdBootRollbackOutcome::KeptArmed
+            {
+                return Err(Status::failed_precondition(
+                    "cannot resolve interrupted cold-boot rollback identity before restore",
+                ));
+            }
+            sandbox = self.lookup_sandbox(&sandbox.id)?;
         }
 
         let restore_lease = if let Some(local_artifact_id) = sandbox.current_local_artifact_id {

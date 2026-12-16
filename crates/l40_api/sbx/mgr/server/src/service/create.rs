@@ -1049,10 +1049,6 @@ impl SandboxManagerService {
                 self,
                 &mut node_client,
                 sandbox,
-                restored_snapshot
-                    .local_artifact_id
-                    .as_deref()
-                    .and_then(|raw| raw.parse().ok()),
                 restored_snapshot.storage_uri.as_deref(),
             )
             .await
