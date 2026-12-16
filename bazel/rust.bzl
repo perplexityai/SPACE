@@ -6,7 +6,7 @@ load("@rules_rs//rs:rust_binary.bzl", _rust_binary = "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", _rust_library = "rust_library")
 load("@rules_rs//rs:rust_proc_macro.bzl", _rust_proc_macro = "rust_proc_macro")
 load("@rules_rs//rs:rust_test.bzl", _rust_test = "rust_test")
-load("@rules_rust//rust:rust_doc_test.bzl", _rust_doc_test = "rust_doc_test")
+load("@rules_rust//rust:defs.bzl", _rust_doc_test = "rust_doc_test")
 load(
     "@space_dev_test_rules//:defs.bzl",
     _DEV_TEST_RULES_ENABLED = "ENABLED",
@@ -500,8 +500,8 @@ def _space_rust_doc_tests(unit_test_kwargs):
         timeout = _DEFAULT_TEST_TIMEOUT,
         crate = ":lib",
         crate_features = lib.get("crate_features"),
-        proc_macro_deps = unit_test_kwargs.get("proc_macro_deps"),
-        deps = _doc_test_deps(unit_test_kwargs.get("deps")),
+        proc_macro_deps = unit_test_kwargs.get("proc_macro_deps") or [],
+        deps = _doc_test_deps(unit_test_kwargs.get("deps") or []),
     )
     for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), "lib"), ()):
         variant = _with_isolated_feature_variant(unit_test_kwargs, features, excluded_dep_prefixes)
@@ -510,8 +510,8 @@ def _space_rust_doc_tests(unit_test_kwargs):
             timeout = _DEFAULT_TEST_TIMEOUT,
             crate = ":lib_" + suffix,
             crate_features = list(features),
-            proc_macro_deps = variant.get("proc_macro_deps"),
-            deps = _doc_test_deps(variant.get("deps")),
+            proc_macro_deps = variant.get("proc_macro_deps") or [],
+            deps = _doc_test_deps(variant.get("deps") or []),
         )
 
 def space_rust_library(name, **kwargs):
