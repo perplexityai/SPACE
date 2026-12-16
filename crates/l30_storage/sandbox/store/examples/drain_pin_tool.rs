@@ -1,11 +1,13 @@
 //! One-time drain pin tool: a committed operator example, not part of any
-//! service. An operator runs it once per drained v2 node, under the
-//! deployment's change approval, after the drain reaches `drained` and before
-//! the node is terminated. See "Pin captures after a v2 drain" in
-//! `docs/troubleshooting.md`.
+//! service. An operator runs it once per v2 node in `drained` or
+//! `terminating`, under the deployment's change approval: preferably after
+//! the drain reaches `drained` and before `:terminate`, and in any case
+//! before the controller lets the node go. Once it has, the tool refuses the
+//! node, and its unpinned rows keep refusing wakes. See "Pin captures after
+//! a v2 drain" in `docs/troubleshooting.md`.
 //!
 //! Pins a `suspended`, unpinned sandbox whose restore refuses as unordered
-//! to the full suspend capture its own drained v2 node took during the drain,
+//! to the full suspend capture its own v2 node took during the drain,
 //! through the store's guarded write (`restore_pin::pin_restore_source`),
 //! after a positive proof per row. Modes:
 //!
@@ -19,7 +21,9 @@
 //!   evidence, pins through the store while the locks are held, then verifies
 //!   that nothing the proof rests on moved and the restore selector picks the
 //!   pinned capture. Every row's end is journaled; a stop doesn't undo a pin
-//!   that committed.
+//!   that committed. A node that moved from `drained` to `terminating` since
+//!   the dry run is no drift; a row that no longer names the node is
+//!   refused, and the run goes on.
 //!
 //! Exit status: 0 when the run left nothing refused or unpinned, 2 when it
 //! finished with a candidate refused or left unpinned (or, for a dry run,
@@ -131,9 +135,12 @@ impl NodeFacts {
         if self.drain_engine.as_deref() != Some("v2") {
             r.push("node_not_v2_drain".to_owned());
         }
-        if self.drain_phase.as_deref() != Some("drained") {
+        // `terminating` too: a rollout may request `:terminate` as soon as
+        // the node shows `drained`, and the row keeps the drain's columns
+        // and stored report until the controller lets the node go.
+        if !matches!(self.drain_phase.as_deref(), Some("drained" | "terminating")) {
             r.push(format!(
-                "node_not_drained({})",
+                "node_not_drained_or_terminating({})",
                 self.drain_phase.as_deref().unwrap_or("none")
             ));
         }
@@ -1040,7 +1047,7 @@ async fn pin_row(
     if !node_ok {
         t1.rollback().await?;
         return Ok(RowEnd::Stop(
-            "node no longer drained as recorded; stopping".to_owned(),
+            "node neither drained nor terminating as recorded; stopping".to_owned(),
             v.refusals,
         ));
     }
@@ -1429,6 +1436,25 @@ mod tests {
         Ok(())
     }
 
+    /// The let-go: the controller clears the phase and every v2 column.
+    const LET_GO: &str = sql!(
+        "UPDATE nodes SET drain_phase = NULL, drain_mode = NULL, drain_started_at = NULL, drain_engine = NULL, drain_status = NULL WHERE id = $1"
+    );
+
+    /// Moves a `drained` node to `terminating` as an accepted `:terminate`
+    /// does, then refreshes its stored report under a new stamp, as each
+    /// terminating tick does until the fence; `fenced` also records the
+    /// instance to terminate.
+    async fn terminating(pool: &PgPool, n: NodeId, fenced: bool) -> TestResult {
+        let done = sqlx::query(sql!("UPDATE nodes SET drain_phase = 'terminating', drain_status = drain_status || jsonb_build_object('terminate_requested_at', 2, 'terminate_attempt', 1) || jsonb_build_object('report', jsonb_set(jsonb_set(drain_status -> 'report', '{reported_at}', '2'::jsonb), '{terminate_attempt}', '1'::jsonb)) || CASE WHEN $2 THEN jsonb_build_object('terminate_instance', 'i-00000000000000001') ELSE '{}'::jsonb END WHERE id = $1 AND drain_phase = 'drained'"))
+            .bind(n)
+            .bind(fenced)
+            .execute(pool)
+            .await?;
+        assert_eq!(done.rows_affected(), 1);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn snap(
         pool: &PgPool,
@@ -1624,6 +1650,96 @@ mod tests {
         Ok(())
     }
 
+    /// A rollout may request `:terminate` as soon as the node shows
+    /// `drained`: the node keeps its drain columns and a refreshed report
+    /// until it is let go, and the pin still applies there, unfenced or
+    /// fenced, from an allowlist written at either phase.
+    #[tokio::test(flavor = "current_thread")]
+    async fn pin_applies_on_a_terminating_node() -> TestResult {
+        let db = pg_test_db().await?;
+        let p = &db.pool;
+        let dir = private_dir()?;
+        for (i, (fenced, allow_at_drained)) in [(false, false), (true, false), (false, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let s = scene(p).await?;
+            let al = if allow_at_drained {
+                let al = allow(p, &s).await?;
+                terminating(p, s.node, fenced).await?;
+                al
+            } else {
+                terminating(p, s.node, fenced).await?;
+                let v = verdict(p, &s).await?;
+                assert_eq!(v.refusals, Vec::<String>::new(), "{}", v.line(s.node, None));
+                allow(p, &s).await?
+            };
+            assert_eq!(al.rows.len(), 1);
+            let mut j = Journal::create(&dir.join(format!("{i}.jsonl")))?;
+            let sum = pin(p, s.node, &al, &mut j, 8).await?;
+            assert_eq!(counts(&sum), (1, 0, 0), "case {i}");
+            assert_eq!(current(p, s.sb).await?, Some(s.capture), "case {i}");
+            assert!(
+                matches!(
+                    selection(p, s.sb).await?,
+                    RestoreSourceSelection::Selected(_)
+                ),
+                "case {i}"
+            );
+        }
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A candidate released off the node between the dry run (its target
+    /// and active node cleared, its execution retired) is refused without a
+    /// write, and the run goes on to pin the next row.
+    #[tokio::test(flavor = "current_thread")]
+    async fn pin_refuses_a_row_released_since_the_dry_run_and_goes_on() -> TestResult {
+        let db = pg_test_db().await?;
+        let p = &db.pool;
+        let dir = private_dir()?;
+        let s = scene(p).await?;
+        let host: String = sqlx::query_scalar(sql!(
+            "SELECT k8s_node_name FROM node_k8s WHERE node_id = $1"
+        ))
+        .bind(s.node)
+        .fetch_one(p)
+        .await?;
+        let (sb2, capture2) = paused(p, s.node, &host, true).await?;
+        let al = allow(p, &s).await?;
+        assert_eq!(al.rows.len(), 2);
+        terminating(p, s.node, false).await?;
+        let released = sqlx::query(sql!(
+            "UPDATE sandboxes SET active_node_id = NULL, target_node_id = NULL, placement = 'unplaced', command_ready_pending = FALSE, placement_changed_at = NULL WHERE id = $1"
+        ))
+        .bind(s.sb)
+        .execute(p)
+        .await?;
+        assert_eq!(released.rows_affected(), 1);
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions SET state = 'forgotten', updated_at = NOW() WHERE sandbox_id = $1"
+        ))
+        .bind(s.sb)
+        .execute(p)
+        .await?;
+        let mut j = Journal::create(&dir.join("j.jsonl"))?;
+        let sum = pin(p, s.node, &al, &mut j, 8).await?;
+        assert_eq!(counts(&sum), (1, 0, 1));
+        assert_eq!(sum.refused_by_reason.get("target_not_this_node"), Some(&1));
+        assert_eq!(current(p, s.sb).await?, None);
+        assert_eq!(current(p, sb2).await?, Some(capture2));
+        let recs = journal(&dir.join("j.jsonl"))?;
+        let refused = recs
+            .iter()
+            .rev()
+            .find(|r| r["sandbox_id"] == json!(s.sb.to_string()))
+            .ok_or("no record for the released row")?;
+        assert_eq!(refused["phase"], "refused");
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn each_refusal_reason() -> TestResult {
         let db = pg_test_db().await?;
@@ -1751,7 +1867,35 @@ mod tests {
                 sql!(
                     "UPDATE nodes SET drain_phase = 'draining' WHERE id = $2 AND $1::UUID IS NOT NULL AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
                 ),
-                "node_not_drained(draining)",
+                "node_not_drained_or_terminating(draining)",
+            ),
+            // Let go or undrained: every drain column cleared.
+            (
+                sql!(
+                    "UPDATE nodes SET drain_phase = NULL, drain_mode = NULL, drain_started_at = NULL, drain_engine = NULL, drain_status = NULL WHERE id = $2 AND $1::UUID IS NOT NULL AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
+                ),
+                "node_not_drained_or_terminating(none)",
+            ),
+            // A cancel pending: the v2 engine with no phase.
+            (
+                sql!(
+                    "UPDATE nodes SET drain_phase = NULL WHERE id = $2 AND $1::UUID IS NOT NULL AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
+                ),
+                "node_not_drained_or_terminating(none)",
+            ),
+            // A v1 drain in `terminating`.
+            (
+                sql!(
+                    "UPDATE nodes SET drain_engine = NULL, drain_phase = 'terminating' WHERE id = $2 AND $1::UUID IS NOT NULL AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
+                ),
+                "node_not_v2_drain",
+            ),
+            // `terminating`, but its report isn't finished.
+            (
+                sql!(
+                    "UPDATE nodes SET drain_phase = 'terminating', drain_status = jsonb_set(drain_status, '{report,pending}', '[{\"sandbox_id\": \"x\"}]'::jsonb) WHERE id = $2 AND $1::UUID IS NOT NULL AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
+                ),
+                "node_report_not_finished",
             ),
             (
                 sql!(
@@ -1942,17 +2086,15 @@ mod tests {
         let dir = private_dir()?;
         let s = scene(p).await?;
         let al = allow(p, &s).await?;
-        sqlx::query(sql!(
-            "UPDATE nodes SET drain_phase = 'terminating' WHERE id = $1"
-        ))
-        .bind(s.node)
-        .execute(p)
-        .await?;
+        sqlx::query(LET_GO).bind(s.node).execute(p).await?;
         let mut j = Journal::create(&dir.join("a.jsonl"))?;
         let e = pin(p, s.node, &al, &mut j, 8)
             .await
             .expect_err("node not drained");
-        assert!(e.to_string().contains("no longer drained"), "{e}");
+        assert!(
+            e.to_string().contains("neither drained nor terminating"),
+            "{e}"
+        );
         assert_eq!(current(p, s.sb).await?, None);
 
         // The lifecycle token moved in the database since the dry run.
@@ -2000,25 +2142,25 @@ mod tests {
     }
 
     /// The proof-to-write window: while `pin` holds its fence, a drain
-    /// phase flip on another connection can't commit.
+    /// phase flip on another connection can't commit: here the let-go of a
+    /// `terminating` node.
     #[tokio::test(flavor = "current_thread")]
     async fn fence_blocks_an_intervening_drain_phase_flip() -> TestResult {
         let db = pg_test_db().await?;
         let p = &db.pool;
         let s = scene(p).await?;
+        terminating(p, s.node, false).await?;
         let mut t1 = p.begin().await?;
         fence(&mut t1, s.node, s.sb).await?;
         let mut other = p.acquire().await?;
         sqlx::query(sql!("SET lock_timeout = '200ms'"))
             .execute(&mut *other)
             .await?;
-        let e = sqlx::query(sql!(
-            "UPDATE nodes SET drain_phase = 'terminating' WHERE id = $1"
-        ))
-        .bind(s.node)
-        .execute(&mut *other)
-        .await
-        .expect_err("the fence must block the flip");
+        let e = sqlx::query(LET_GO)
+            .bind(s.node)
+            .execute(&mut *other)
+            .await
+            .expect_err("the fence must block the flip");
         let code = e
             .as_database_error()
             .and_then(|d| d.code())
@@ -2031,12 +2173,11 @@ mod tests {
             .expect_err("the fence must block orphaning the capture");
         assert!(e.as_database_error().is_some(), "{e}");
         t1.rollback().await?;
-        sqlx::query(sql!(
-            "UPDATE nodes SET drain_phase = 'terminating' WHERE id = $1"
-        ))
-        .bind(s.node)
-        .execute(&mut *other)
-        .await?;
+        let let_go = sqlx::query(LET_GO)
+            .bind(s.node)
+            .execute(&mut *other)
+            .await?;
+        assert_eq!(let_go.rows_affected(), 1);
         Ok(())
     }
 
@@ -2137,7 +2278,10 @@ mod tests {
         let e = pin(p, s.node, &al, &mut j, 8)
             .await
             .expect_err("a moved drain start stops the run");
-        assert!(e.to_string().contains("no longer drained"), "{e}");
+        assert!(
+            e.to_string().contains("neither drained nor terminating"),
+            "{e}"
+        );
         let recs = journal(&dir.join("j.jsonl"))?;
         let last = recs.last().ok_or("no records")?;
         assert_eq!(last["phase"], "stopped");
