@@ -8,7 +8,6 @@ use sqlx::PgPool;
 
 use super::*;
 use crate::models::User;
-use pplx_space_feature_flags::{FeatureFlagClient, SPACE_API_TIMEOUT_LOCK_BYPASS_FLAG};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 
@@ -285,14 +284,10 @@ async fn timeout_update_under_row_lock(
     Ok((result, waited?, decisions))
 }
 
-/// One simulated worker registered as a Direct node, an actor, and the
-/// timeout lock-bypass flag in each state the rows below read.
+/// One simulated worker registered as a Direct node, an actor, and a controller.
 struct TimeoutLockFixture {
     db: pplx_space_db_test_fixtures::TestDb,
     actor: User,
-    enabled: FeatureFlagClient,
-    disabled: FeatureFlagClient,
-    absent: FeatureFlagClient,
     controller: SandboxController,
     policy: AutoLifecyclePolicy,
     node: pplx_space_accounts::NodeId,
@@ -305,12 +300,7 @@ async fn timeout_lock_fixture() -> TestResult<TimeoutLockFixture> {
     // connection.
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(3).await?;
     let actor = insert_actor(&db.pool).await?;
-    let enabled =
-        FeatureFlagClient::fixed_bools([(SPACE_API_TIMEOUT_LOCK_BYPASS_FLAG.key(), true)]);
-    let disabled =
-        FeatureFlagClient::fixed_bools([(SPACE_API_TIMEOUT_LOCK_BYPASS_FLAG.key(), false)]);
-    let absent = FeatureFlagClient::disabled();
-    let controller = direct_sandbox_controller(&db.pool).with_feature_flags(enabled.clone());
+    let controller = direct_sandbox_controller(&db.pool);
     let policy = crate::e2b::auto_lifecycle_policy(90, true, false);
     let node = pplx_space_accounts::NodeId::new();
     let worker = pplx_space_node_api_sim::SimWorkerHarness::builder(node.to_string())
@@ -342,9 +332,6 @@ async fn timeout_lock_fixture() -> TestResult<TimeoutLockFixture> {
     Ok(TimeoutLockFixture {
         db,
         actor,
-        enabled,
-        disabled,
-        absent,
         controller,
         policy,
         node,
@@ -425,21 +412,16 @@ enum Seed {
     Running,
 }
 
-/// What an ineligible request asks, and with the gate in which state.
+/// What an ineligible request asks.
 #[derive(Clone, Copy, Debug)]
 enum Call {
     Unchanged,
-    FlagOff,
-    FlagAbsent,
     Changed,
     Conflicting,
 }
 
-/// Ineligible requests retain locking even with unchanged intent. Gate
-/// rollback and missing configuration must also restore that behavior.
+/// Ineligible requests retain locking even with unchanged intent.
 #[rstest::rstest]
-#[case::flag_off("created", Seed::K8s, Call::FlagOff, "locked_flag_off")]
-#[case::flag_absent("created", Seed::K8s, Call::FlagAbsent, "locked_flag_off")]
 #[case::changed("created", Seed::K8s, Call::Changed, "locked_policy_changed")]
 #[case::conflicting("created", Seed::K8s, Call::Conflicting, "locked_expected_mismatch")]
 #[case::started_k8s("started", Seed::K8s, Call::Unchanged, "locked_presence_unknown")]
@@ -487,17 +469,12 @@ async fn an_ineligible_timeout_update_waits_for_the_row_lock(
     } = &fixture;
     let conflicting = crate::e2b::auto_lifecycle_policy(120, true, false);
     let case = format!("{lifecycle} {seed:?} {call:?}");
-    let flags = match call {
-        Call::FlagOff => &fixture.disabled,
-        Call::FlagAbsent => &fixture.absent,
-        Call::Unchanged | Call::Changed | Call::Conflicting => &fixture.enabled,
-    };
     let (timeout, expected) = match call {
         Call::Changed => (120, policy),
         Call::Conflicting => (90, &conflicting),
-        Call::Unchanged | Call::FlagOff | Call::FlagAbsent => (90, policy),
+        Call::Unchanged => (90, policy),
     };
-    let controller = fixture.controller.clone().with_feature_flags(flags.clone());
+    let controller = &fixture.controller;
     let sandbox = seed_timeout_sandbox(
         &db.pool,
         actor,
@@ -517,7 +494,7 @@ async fn an_ineligible_timeout_update_waits_for_the_row_lock(
     assert_eq!(ownership.proves_no_execution(), seed == Seed::K8s, "{case}");
     let (result, waited, decisions) = timeout_update_under_row_lock(
         &db.pool,
-        &controller,
+        controller,
         &sandbox,
         timeout,
         expected,

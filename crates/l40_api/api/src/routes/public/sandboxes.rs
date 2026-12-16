@@ -80,11 +80,9 @@ const DEFAULT_SANDBOX_LIST_LIMIT: u16 = 100;
 const MAX_SANDBOX_LIST_LIMIT: u16 = 1000;
 const SANDBOX_METRICS_STREAM_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_NATIVE_IDLE_TIMEOUT_SECS: u64 = 6 * 60 * 60;
-/// Env master for claiming a warm-pool slot at native-create admission.
+/// Env gate for claiming a warm-pool slot at native-create admission.
 const NATIVE_CREATE_POOL_CLAIM_ENV: &str = "SPACE_NATIVE_CREATE_POOL_CLAIM_ENABLED";
 const DEFAULT_NATIVE_CREATE_POOL_CLAIM_ENABLED: bool = false;
-/// The constant cluster subject the admission-claim flag is evaluated on.
-const NATIVE_CREATE_POOL_CLAIM_FLAG_SUBJECT: &str = "space-cluster";
 
 pub async fn create_sandbox(
     State(state): State<AppState>,
@@ -110,11 +108,11 @@ pub async fn create_sandbox(
         context.egress_profiles = Some(selected);
         context
     });
-    let pool_claims =
-        native_create_pool_claim_enabled(&state.feature_flags).then(|| NativeCreatePoolClaims {
-            controller: &state.sandbox_controller,
-            inline: inline_create::InlineCreate::from_env(&state),
-        });
+    let pool_claims = native_create_pool_claims_for_env(
+        std::env::var(NATIVE_CREATE_POOL_CLAIM_ENV).ok().as_deref(),
+        &state.sandbox_controller,
+        || inline_create::InlineCreate::from_env(&state),
+    );
     let response = create_native_sandbox_operation(
         &state.pool,
         org.id,
@@ -137,20 +135,21 @@ pub async fn create_sandbox(
     ))
 }
 
-/// Whether native creates claim a warm-pool slot at admission: the
-/// `SPACE_NATIVE_CREATE_POOL_CLAIM_ENABLED` env master (off by default) under
-/// the `space-native-create-pool-claim` flag (falls back off), by the
-/// env-master-first gate policy.
-fn native_create_pool_claim_enabled(
-    feature_flags: &pplx_space_feature_flags::FeatureFlagClient,
-) -> bool {
-    native_create_pool_claim_gate(
-        pplx_space_env_vars::env_flag_var(
-            NATIVE_CREATE_POOL_CLAIM_ENV,
-            DEFAULT_NATIVE_CREATE_POOL_CLAIM_ENABLED,
-        ),
-        feature_flags,
-    )
+/// Build admission-time warm-pool claim wiring when
+/// `SPACE_NATIVE_CREATE_POOL_CLAIM_ENABLED` is truthy (off by default).
+fn native_create_pool_claims_for_env<'a>(
+    value: Option<&str>,
+    controller: &'a SandboxController,
+    inline: impl FnOnce() -> Option<inline_create::InlineCreate>,
+) -> Option<NativeCreatePoolClaims<'a>> {
+    native_create_pool_claim_enabled_from_env(value).then(|| NativeCreatePoolClaims {
+        controller,
+        inline: inline(),
+    })
+}
+
+fn native_create_pool_claim_enabled_from_env(value: Option<&str>) -> bool {
+    pplx_space_env_vars::env_flag(value, DEFAULT_NATIVE_CREATE_POOL_CLAIM_ENABLED)
 }
 
 /// Log the settings that decide what this process runs inline, as they took
@@ -186,17 +185,6 @@ pub(crate) fn log_inline_configuration(inline: &InlineOperations) {
         inline_test_hold_secs = config.test_hold.map_or(0, |hold| hold.as_secs()),
         "native inline execution configuration"
     );
-}
-
-fn native_create_pool_claim_gate(
-    env_enabled: bool,
-    feature_flags: &pplx_space_feature_flags::FeatureFlagClient,
-) -> bool {
-    feature_flags.gate_enabled(
-        env_enabled,
-        pplx_space_feature_flags::SPACE_NATIVE_CREATE_POOL_CLAIM_FLAG,
-        NATIVE_CREATE_POOL_CLAIM_FLAG_SUBJECT,
-    )
 }
 
 /// Admission-time warm-pool claiming for native creates.

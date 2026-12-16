@@ -2282,7 +2282,6 @@ async fn admission_rejections_are_retryable_with_a_retry_after_hint() {
 /// Kubernetes substrate's pool store and synthetic slots.
 #[cfg(feature = "kubernetes")]
 mod admission_pool_claim {
-    use pplx_space_feature_flags::{FeatureFlagClient, SPACE_NATIVE_CREATE_POOL_CLAIM_FLAG};
     use pplx_space_public_api::PublicSandboxId;
 
     use super::super::admission_test_fixture::AdmissionPoolFixture;
@@ -2301,20 +2300,13 @@ mod admission_pool_claim {
     }
 
     #[test]
-    fn the_gate_is_off_unless_both_the_env_master_and_the_flag_are_on() {
-        let flag_on =
-            FeatureFlagClient::fixed_bools([(SPACE_NATIVE_CREATE_POOL_CLAIM_FLAG.key(), true)]);
-        let flag_off =
-            FeatureFlagClient::fixed_bools([(SPACE_NATIVE_CREATE_POOL_CLAIM_FLAG.key(), false)]);
-        let no_provider = FeatureFlagClient::disabled();
-
+    fn admission_pool_claim_switch_follows_env_var_and_defaults_off() {
         const { assert!(!DEFAULT_NATIVE_CREATE_POOL_CLAIM_ENABLED) };
-        assert!(native_create_pool_claim_gate(true, &flag_on));
-        assert!(!native_create_pool_claim_gate(false, &flag_on));
-        assert!(!native_create_pool_claim_gate(true, &flag_off));
-        // A rollout gate: no provider means no rollout.
-        assert!(!native_create_pool_claim_gate(true, &no_provider));
-        assert!(!native_create_pool_claim_gate(false, &no_provider));
+        assert!(!native_create_pool_claim_enabled_from_env(None));
+        assert!(!native_create_pool_claim_enabled_from_env(Some("false")));
+        assert!(!native_create_pool_claim_enabled_from_env(Some("0")));
+        assert!(native_create_pool_claim_enabled_from_env(Some("true")));
+        assert!(native_create_pool_claim_enabled_from_env(Some("1")));
     }
 
     /// Off is today's path: a fresh ID, no claim in the payload, and the
@@ -2322,9 +2314,14 @@ mod admission_pool_claim {
     #[tokio::test(flavor = "current_thread")]
     async fn disabled_admission_takes_a_fresh_id_and_leaves_the_pool_alone() -> TestDbResult<()> {
         let fixture = AdmissionPoolFixture::new(1).await?;
+        let controller = fixture.controller();
         let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
         let response = fixture
-            .create(None, "admission-disabled", fixture.request())
+            .create_with(
+                native_create_pool_claims_for_env(None, &controller, || None),
+                "admission-disabled",
+                fixture.request(),
+            )
             .await
             .expect("create is recorded");
         let counters = capture.finish();
@@ -2351,7 +2348,11 @@ mod admission_pool_claim {
         let controller = fixture.controller();
         let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
         let response = fixture
-            .create(Some(&controller), "admission-hit", fixture.request())
+            .create_with(
+                native_create_pool_claims_for_env(Some("true"), &controller, || None),
+                "admission-hit",
+                fixture.request(),
+            )
             .await
             .expect("create is recorded");
         let counters = capture.finish();
