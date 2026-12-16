@@ -414,6 +414,14 @@ pub(in crate::routes::public) fn controller_error(error: ControllerError) -> Pub
                 .with_classification(ResponseOrigin::Node, ResponseKind::BackendStatus),
             retry_after,
         ),
+        // This service stopped waiting on the sandbox (408), or a hop on the
+        // way did (504). The sandbox may only be slow, so it is answered as a
+        // file call that ran out of time is, not as a server fault.
+        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => with_retry_after_hint(
+            PublicApiError::service_unavailable("sandbox did not answer in time")
+                .with_classification(ResponseOrigin::Node, ResponseKind::Timeout),
+            retry_after,
+        ),
         status if status.is_server_error() => {
             tracing::warn!(%error, "native port operation failed");
             PublicApiError::internal()
