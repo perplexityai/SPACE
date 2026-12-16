@@ -1797,11 +1797,12 @@ impl KubernetesSubstrate {
             .await
         {
             Some(orphaned) => Err(sealed_wake_refusal(orphaned, &node_said)),
-            None => Err(SubstrateError::Unavailable {
+            None => Err(SubstrateError::Timeout {
                 message: format!(
                     "sandbox {sandbox_id}'s execution pod {} is no longer active; retry",
                     execution.pod_name
                 ),
+                phase: None,
             }),
         }
     }

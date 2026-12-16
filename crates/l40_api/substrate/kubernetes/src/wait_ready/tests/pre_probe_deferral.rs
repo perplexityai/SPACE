@@ -477,7 +477,7 @@ async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
         .observe(&event, jiff::Timestamp::now(), Instant::now());
 
     let err = fut.await.expect_err("stale sealed refusal");
-    assert!(matches!(err, SubstrateError::Unavailable { .. }), "{err:?}");
+    assert!(matches!(err, SubstrateError::Timeout { phase: None, .. }));
     let seal_msg = "node activations are sealed";
     assert_eq!(
         sub.store
