@@ -41,7 +41,8 @@ BEGIN
 END;
 $$;
 
--- squawk-ignore ban-drop-column
 ALTER TABLE runtime_environment_policy
+    -- squawk-ignore ban-drop-constraint
     DROP CONSTRAINT runtime_environment_policy_config_is_object,
+    -- squawk-ignore ban-drop-column
     DROP COLUMN config;
