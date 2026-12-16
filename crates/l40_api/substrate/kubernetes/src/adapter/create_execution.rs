@@ -394,14 +394,11 @@ impl KubernetesSubstrate {
                 );
                 // Retire only on definitive 4xx (non-408) rejection; on ambiguous errors,
                 // keep the claim and disarm completion so cleanup can't drop a live sandbox.
-                use tokio::time::{Instant as TInst, timeout, timeout_at};
-                let (pcb, g, tok) = (
-                    self.budgets.post_cleanup_store_write,
-                    execution.generation,
-                    request.restore_lease_token,
-                );
+                use tokio::time::{Instant as TInst, timeout};
+                let pcb = self.budgets.post_cleanup_store_write;
+                let (g, tok) = (execution.generation, request.restore_lease_token);
                 let lt = bounded_store_lock_timeout(pcb);
-                if crate::create_rejected_by_api_server(&err) {
+                let defuse = if crate::create_rejected_by_api_server(&err) {
                     cancel_guard.clear_pod_create_in_flight();
                     let ff = self.store.forget_pod_tracking_if_generation_and_attempt(
                         sandbox_uuid,
@@ -410,30 +407,18 @@ impl KubernetesSubstrate {
                         Some((execution.updated_at, tok)),
                         lt,
                     );
-                    match timeout(pcb, ff).await {
-                        Ok(Ok(_)) => cancel_guard.defuse(),
-                        other => {
-                            tracing::warn!(%sandbox_id, generation = g, ?other, "rejected pod create claim release unconfirmed — handing off to cancel guard")
-                        }
-                    }
-                } else if lt.is_some() {
-                    use crate::store::DisarmCreatedPodAttemptOutcome as DisOut;
+                    matches!(timeout(pcb, ff).await, Ok(Ok(_)))
+                } else if self.budgets.bounded_failed_create_cleanup && lt.is_some() {
                     let k = (sandbox_uuid, g, activation_attempt_id, tok);
                     let w = (None, exec_ts.0, exec_ts.1);
-                    let dl = TInst::now() + pcb;
-                    let dr = timeout_at(dl, self.store.disarm_created_pod_attempt(k, w, dl)).await;
-                    let rel = matches!(dr, Ok(Ok(DisOut::AlreadyReleasedSameExecution)));
-                    let ok = matches!(dr, Ok(Ok(DisOut::Disarmed | DisOut::UnmatchedOrSuperseded)));
-                    let mf = self
-                        .store
-                        .mark_or_fence_failed_create(k, w, TInst::now() + pcb, rel);
-                    if ok || mf.await.is_some() {
-                        cancel_guard.defuse();
-                    } else {
-                        tracing::warn!(%sandbox_id, generation = g, "ambiguous pod create fallback unconfirmed — handing off to cancel guard");
-                    }
+                    self.store.try_revoke_once(k, w, TInst::now() + pcb).await
                 } else {
+                    true
+                };
+                if defuse {
                     cancel_guard.defuse();
+                } else {
+                    tracing::warn!(%sandbox_id, generation = g, "pod create error cleanup unconfirmed — handing off to cancel guard");
                 }
                 return Err(SubstrateError::Failed {
                     message: format!("failed to create sandbox pod: {err}"),
@@ -629,15 +614,34 @@ impl KubernetesSubstrate {
                 // through) rather than overrunning the margin and re-tripping
                 // the latency cliff.
                 let t0 = Instant::now();
-                let preserve_deadline = t0 + self.budgets.preserve_decision;
-                let node_preserve_deadline = t0 + self.budgets.preserve_decision / 2;
-                if create_wait_should_preserve_node_work(&err)
-                    && let Ok(Some(node_id)) = tokio::time::timeout_at(
-                        node_preserve_deadline,
+                let pdl = t0 + self.budgets.preserve_decision;
+                let err_defers_cleanup =
+                    is_nodemgr_unreachable(&err) || matches!(err, SubstrateError::Timeout { .. });
+                let (mut pod_authoritatively_missing, mut abs_done) = (false, !err_defers_cleanup);
+                let abs_check = || async {
+                    let f = self.read_sandbox_pod_uncached(&pod_name);
+                    matches!(tokio::time::timeout_at(pdl, f).await, Ok(Ok(None)))
+                };
+                let preserved = if create_wait_should_preserve_node_work(&err) {
+                    let half = t0 + self.budgets.preserve_decision / 2;
+                    let mut pf = std::pin::pin!(tokio::time::timeout_at(
+                        pdl,
                         self.preservable_create_node(sandbox_uuid, &pod_name),
-                    )
-                    .await
-                {
+                    ));
+                    let mut af = std::pin::pin!(async {
+                        tokio::time::sleep_until(half).await;
+                        abs_check().await
+                    });
+                    loop {
+                        tokio::select! {
+                            r = &mut pf => break r.ok().flatten(),
+                            m = &mut af, if !abs_done => { pod_authoritatively_missing = m; abs_done = true; }
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(node_id) = preserved {
                     tracing::warn!(
                         sandbox_id = %sandbox_id,
                         pod_name = %pod_name,
@@ -657,38 +661,9 @@ impl KubernetesSubstrate {
                         command_ready: false,
                     });
                 }
-                // Cascade-amplifier short-circuit: when the failure looks
-                // like node-mgr is unreachable *and* the pod is
-                // authoritatively absent (cache + apiserver GET both say
-                // it's gone), defer cleanup to the orphaned-sandbox
-                // reconciler. `read_sandbox_pod` falls back to a real GET
-                // on cache misses, so a reflector-lag false-miss can't
-                // strand the row in `creating` — the reconciler's
-                // `OrphanKind::Normal` path skips Present pods, and we
-                // only want to defer when there's nothing for it to miss.
-                // Otherwise fall through to the synchronous delete and
-                // let the downstream cascade controls (sbx-mgr cleanup
-                // cap, node-mgr per-method limiter) absorb the load.
-                //
-                // The outer ALB-budget timeout synthesizes a generic
-                // `Timeout` that carries no node-mgr signal, so during a
-                // node-mgr brownout `is_nodemgr_unreachable` would miss it and
-                // re-enter the synchronous delete that feeds the brownout.
-                // Treat a budget timeout with an authoritatively-absent pod the
-                // same way: defer to the reconciler — there's nothing to delete
-                // anyway, and it keeps the cascade protection intact.
-                let err_defers_cleanup =
-                    is_nodemgr_unreachable(&err) || matches!(err, SubstrateError::Timeout { .. });
-                let pod_authoritatively_missing = err_defers_cleanup
-                    && Instant::now() < preserve_deadline
-                    && matches!(
-                        tokio::time::timeout_at(
-                            preserve_deadline,
-                            self.read_sandbox_pod(&pod_name)
-                        )
-                        .await,
-                        Ok(Ok(None))
-                    );
+                if !abs_done && Instant::now() < pdl {
+                    pod_authoritatively_missing = abs_check().await;
+                }
                 if pod_authoritatively_missing {
                     cancel_guard.mark_cause(CancelCause::NodeMgrUnreachable);
                     return Err(err);
@@ -705,12 +680,42 @@ impl KubernetesSubstrate {
                     );
                     return bail(cancel_guard, err);
                 };
+                let (st, g, att) = (&self.store, execution.generation, activation_attempt_id);
+                let ts = execution.updated_at;
+                let is_ret = || async {
+                    st.execution_generation_retired(sandbox_uuid, g, &pod_name)
+                        .await
+                        .unwrap_or(false)
+                };
+                let ret_f = |lt| st.forget_created_pod_tracking(sandbox_uuid, g, att, uid, ts, lt);
+                if !self.budgets.bounded_failed_create_cleanup {
+                    use crate::store::PodTrackingCleanup as C;
+                    let chg = match ret_f(None).await {
+                        Ok(C::Retired) => false,
+                        Ok(C::ExecutionChanged) => true,
+                        Ok(C::Unmatched) if is_ret().await => false,
+                        _ => return bail(cancel_guard, err),
+                    };
+                    let ok = match delete_sandbox_pod_if_uid(&self.k8s, &pod_name, uid).await {
+                        Ok(()) => true,
+                        Err(e) => {
+                            classify_fenced_pod_delete_error(&e)
+                                == Some(crate::FencedPodDeleteOutcome::NotFound)
+                        }
+                    };
+                    cancel_guard.defuse();
+                    return Err(if ok && !chg {
+                        err
+                    } else {
+                        err.demoted_after_side_effect()
+                    });
+                }
+                use crate::store::{
+                    CreatedPodCleanupOwnership as Own, DisarmCreatedPodAttemptOutcome as DisOut,
+                    PodTrackingCleanup as C, delete_pod_if_uid_confirmed as dc,
+                };
                 use tokio::time::{Instant as TInst, timeout, timeout_at};
-                let (g, pre_t0, pcb) = (
-                    execution.generation,
-                    Instant::now(),
-                    self.budgets.post_cleanup_store_write,
-                );
+                let (pre_t0, pcb) = (Instant::now(), self.budgets.post_cleanup_store_write);
                 let Some(pclt) = bounded_store_lock_timeout(pcb) else {
                     return bail(cancel_guard, err);
                 };
@@ -719,66 +724,43 @@ impl KubernetesSubstrate {
                     Changed,
                     Retired,
                 }
-                use crate::store::{
-                    CleanupDeletingMarkOutcome as Dmo, CreatedPodCleanupOwnership as Own,
-                    DisarmCreatedPodAttemptOutcome as DisOut,
-                };
                 let own_f = async {
-                    match self
-                        .store
-                        .check_created_pod_cleanup_ownership(
-                            (sandbox_uuid, g, activation_attempt_id),
-                            (uid, execution.updated_at),
-                            (pclt, pcb),
-                        )
-                        .await
-                    {
+                    let (a, b, c) = ((sandbox_uuid, g, att), (uid, ts), (pclt, pcb));
+                    match st.check_created_pod_cleanup_ownership(a, b, c).await {
                         Ok(Own::Owned(dl)) => Ok(Some(Plan::Retire(dl))),
                         Ok(Own::ExecutionChanged) => Ok(Some(Plan::Changed)),
-                        Ok(Own::Unmatched) => Ok(self
-                            .store
-                            .execution_generation_retired(sandbox_uuid, g, &pod_name)
-                            .await
-                            .unwrap_or(false)
-                            .then_some(Plan::Retired)),
+                        Ok(Own::Unmatched) => Ok(is_ret().await.then_some(Plan::Retired)),
                         Err(e) => Err(e),
                     }
                 };
+                let k = (sandbox_uuid, g, att, request.restore_lease_token);
                 let plan = match timeout(pcb, own_f).await {
                     Ok(Ok(Some(plan))) => plan,
-                    pre_check => {
-                        let w = (pod_uid.as_deref(), exec_ts.0, exec_ts.1);
-                        let (att, tok) = (activation_attempt_id, request.restore_lease_token);
-                        let k = (sandbox_uuid, g, att, tok);
-                        let mut rel = false;
-                        if !matches!(pre_check, Ok(Ok(None))) {
-                            let dl = TInst::now() + pcb;
-                            match timeout_at(dl, self.store.disarm_created_pod_attempt(k, w, dl))
-                                .await
-                            {
-                                Ok(Ok(DisOut::Disarmed)) => {
-                                    tracing::warn!(%sandbox_id, generation = g, "disarmed execution without sandbox lock — handing off pod delete to cancel guard");
-                                    return Err(demote_unconfirmed_failed_create_error(err));
-                                }
-                                Ok(Ok(DisOut::AlreadyReleasedSameExecution)) => rel = true,
-                                _ => {}
-                            }
-                        }
-                        let mf =
-                            self.store
-                                .mark_or_fence_failed_create(k, w, TInst::now() + pcb, rel);
-                        let mark = mf.await;
-                        let done_mark = matches!(
-                            mark,
-                            Some(Dmo::AttemptNoLongerEligible | Dmo::SandboxMissing)
-                        );
-                        if done_mark || (pod_uid.is_none() && mark == Some(Dmo::MarkedDeleting)) {
+                    Ok(Ok(None)) => {
+                        let f = st.fence_late_started(k, pod_uid.as_deref(), TInst::now() + pcb);
+                        if f.await == Some(false) {
                             return bail(cancel_guard, err);
                         }
-                        if mark == Some(Dmo::MarkedDeleting) {
-                            cancel_guard.mark_deleting_committed();
+                        return Err(demote_unconfirmed_failed_create_error(err));
+                    }
+                    _ => {
+                        let (w, dl) = (
+                            (pod_uid.as_deref(), exec_ts.0, exec_ts.1),
+                            TInst::now() + pcb,
+                        );
+                        match timeout_at(dl, st.disarm_created_pod_attempt(k, w, dl)).await {
+                            Ok(Ok(DisOut::UnmatchedOrSuperseded)) => {
+                                return bail(cancel_guard, err);
+                            }
+                            Ok(Ok(DisOut::AlreadyReleasedSameExecution))
+                                if st.fence_late_started(k, w.0, TInst::now() + pcb).await
+                                    == Some(false) =>
+                            {
+                                return bail(cancel_guard, err);
+                            }
+                            _ => {}
                         }
-                        tracing::warn!(%sandbox_id, generation = g, "failed-create deleting fallback handing off to cancel guard");
+                        tracing::warn!(%sandbox_id, generation = g, "failed-create cleanup handing off to cancel guard");
                         return Err(demote_unconfirmed_failed_create_error(err));
                     }
                 };
@@ -789,25 +771,17 @@ impl KubernetesSubstrate {
                     _ => Some(cap),
                 };
                 let del_out = match del_dl {
-                    Some(dl) => {
-                        crate::store::delete_pod_if_uid_confirmed(
-                            &self.k8s,
-                            (&pod_name, uid),
-                            dl,
-                            true,
-                        )
-                        .await
-                    }
+                    Some(dl) => dc(&self.k8s, (&pod_name, uid), dl, true).await,
                     None => None,
                 };
-                let Some(preserve_retryable_err) = del_out else {
+                let Some(preserve_retryable) = del_out else {
                     if matches!(plan, Plan::Retire(_)) {
                         return Err(demote_unconfirmed_failed_create_error(err));
                     }
                     return bail(cancel_guard, err);
                 };
                 match plan {
-                    Plan::Retired if preserve_retryable_err => {
+                    Plan::Retired if preserve_retryable => {
                         cancel_guard.defuse();
                         return Err(err);
                     }
@@ -815,34 +789,17 @@ impl KubernetesSubstrate {
                     Plan::Retire(_) => {
                         let rb = pcb.saturating_sub(pre_elapsed);
                         let Some(rlt) = bounded_store_lock_timeout(rb) else {
-                            tracing::warn!(%sandbox_id, generation = g, "post-cleanup store write budget exhausted before retire");
                             return bail(cancel_guard, err);
                         };
-                        use crate::store::PodTrackingCleanup as C;
                         let rf = async {
-                            let (att, ts) = (activation_attempt_id, execution.updated_at);
-                            let out = self
-                                .store
-                                .forget_created_pod_tracking(
-                                    sandbox_uuid,
-                                    g,
-                                    att,
-                                    uid,
-                                    ts,
-                                    Some(rlt),
-                                )
-                                .await?;
-                            let r = matches!(out, C::Retired)
-                                || (matches!(out, C::Unmatched)
-                                    && self
-                                        .store
-                                        .execution_generation_retired(sandbox_uuid, g, &pod_name)
-                                        .await
-                                        .unwrap_or(false));
-                            Ok::<_, SubstrateError>(r)
+                            let out = ret_f(Some(rlt)).await?;
+                            Ok::<_, SubstrateError>(
+                                matches!(out, C::Retired)
+                                    || (matches!(out, C::Unmatched) && is_ret().await),
+                            )
                         };
                         let ret = timeout(rb, rf).await;
-                        if matches!(ret, Ok(Ok(true))) && preserve_retryable_err {
+                        if matches!(ret, Ok(Ok(true))) && preserve_retryable {
                             cancel_guard.defuse();
                             return Err(err);
                         }
@@ -914,9 +871,9 @@ fn demote_unconfirmed_failed_create_error(error: SubstrateError) -> SubstrateErr
         | E::NodeTombstoned { .. }
         | E::EvacuationClaimLost { .. } => error.demoted_after_side_effect(),
         other => {
-            let msg = other.to_string();
+            let m = other.to_string();
             E::Failed {
-                message: msg.strip_suffix("; retry").unwrap_or(&msg).to_string(),
+                message: m.strip_suffix("; retry").unwrap_or(&m).into(),
             }
         }
     }

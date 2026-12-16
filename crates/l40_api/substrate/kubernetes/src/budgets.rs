@@ -6,18 +6,14 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-/// Wall-clock bound on failed-create `DELETE /pods/{name}` inside the response margin.
 pub(super) const FAILED_CREATE_CLEANUP_BUDGET: Duration = Duration::from_secs(5);
-/// Wall-clock bound on failed-create Postgres execution-row retirement writes.
 pub(super) const POST_CLEANUP_STORE_WRITE_BUDGET: Duration = Duration::from_secs(2);
-
 const _: () = assert!(
     super::PRESERVE_DECISION_BUDGET.as_millis()
         + FAILED_CREATE_CLEANUP_BUDGET.as_millis()
         + POST_CLEANUP_STORE_WRITE_BUDGET.as_millis()
         < pplx_space_substrate::NODE_RPC_TIMEOUT.as_millis()
             - super::CREATE_READY_BUDGET.as_millis(),
-    "failed-create cleanup budgets must fit inside the post-budget response margin",
 );
 
 /// The budgets of `create_execution`'s readiness wait and preserve decision,
@@ -82,6 +78,8 @@ pub(super) struct SubstrateBudgets {
     /// the dispatcher's retry deferral keeps retrying a fenced restore claim
     /// in place before it hands the wait back.
     pub(super) retry_deferral_grace: Duration,
+    /// Gate bounded failed-create cleanup + late-start receipt revert (default off during N/N+1).
+    pub(super) bounded_failed_create_cleanup: bool,
 }
 
 impl SubstrateBudgets {
@@ -104,6 +102,7 @@ impl SubstrateBudgets {
         readiness_quiet_reflector: super::READINESS_QUIET_REFLECTOR,
         readiness_unseen_pod_fallback: super::READINESS_UNSEEN_POD_FALLBACK,
         retry_deferral_grace: super::execution::RETRY_DEFERRAL_GRACE,
+        bounded_failed_create_cleanup: false,
     };
 
     /// The outer backstop and the phase-aware inner deadline for a readiness
@@ -129,6 +128,12 @@ impl SubstrateBudgets {
 
 impl Default for SubstrateBudgets {
     fn default() -> Self {
-        Self::DEFAULT
+        Self {
+            bounded_failed_create_cleanup: pplx_space_env_vars::env_flag_var(
+                "SPACE_BOUNDED_FAILED_CREATE_CLEANUP",
+                false,
+            ),
+            ..Self::DEFAULT
+        }
     }
 }

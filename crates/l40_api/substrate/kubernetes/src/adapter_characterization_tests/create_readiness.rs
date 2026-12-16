@@ -316,6 +316,8 @@ enum PodAfterFailure {
     /// Scheduled on a node missing from the cache whose apiserver read never
     /// answers, so the preserve decision cannot finish.
     ScheduledOnUncachedNode,
+    /// Answers past half of `preserve_decision` but before the full deadline.
+    ScheduledAfterHalfPreserve,
     /// Marked for deletion.
     Terminating,
     /// Gone.
@@ -439,6 +441,12 @@ impl ApiserverState {
     PodAfterFailure::ScheduledOnUncachedNode,
     CleanupDelete::Accepted,
     ExpectedEnd::TornDown(ExpectedError::TimeoutWithoutPhase)
+)]
+#[case::second_half_preserve_decision_preserves_pod(
+    ReadinessFailure::OuterBudget,
+    PodAfterFailure::ScheduledAfterHalfPreserve,
+    CleanupDelete::Accepted,
+    ExpectedEnd::PreservedOnNode
 )]
 #[case::outer_budget_defers_cleanup_of_a_vanished_pod(
     ReadinessFailure::OuterBudget,
@@ -614,6 +622,10 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                         }
                         (true, PodAfterFailure::ScheduledOnUncachedNode) => {
                             pod_reply(&running_pod(&pod_name, sandbox_id, Some(UNCACHED_NODE)))
+                        }
+                        (true, PodAfterFailure::ScheduledAfterHalfPreserve) => {
+                            tokio::time::sleep(TEST_PRESERVE_DECISION * 3 / 5).await;
+                            pod_reply(&running_pod(&pod_name, sandbox_id, Some(WORKER_NODE)))
                         }
                         _ => {
                             let mut pod = running_pod(&pod_name, sandbox_id, Some(WORKER_NODE));
@@ -873,11 +885,11 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
             let q = sql!(
                 "SELECT s.lifecycle, e.activation_attempt_target_state FROM sandboxes s LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active WHERE s.id = $1"
             );
-            let (lc, tgt): (String, Option<String>) = sqlx::query_as(q)
+            let r: (String, Option<String>) = sqlx::query_as(q)
                 .bind(sandbox_id.as_uuid())
                 .fetch_one(&db.pool)
                 .await?;
-            assert!(active == 1 && (tgt.is_none() || lc == "deleting"));
+            assert!(active == 1 && r.1.is_none() && r.0 == "creating");
             assert_eq!(substrate.cancel_tracker.recorded_cancels(), 1);
         }
     }
