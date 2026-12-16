@@ -158,7 +158,7 @@ async fn an_out_of_date_view_conflicts_and_bad_documents_are_refused() {
         );
         assert_eq!(log.lock().expect("log").len(), 1, "{code}");
     }
-    // A blank or `0` version would be no precondition at all.
+    // A blank or zero version would be no precondition at all.
     let oversized = format!(r#"{{"default": 1{}}}"#, " ".repeat(64 * 1024));
     for (document, version) in [
         ("", None),
@@ -168,6 +168,7 @@ async fn an_out_of_date_view_conflicts_and_bad_documents_are_refused() {
         (oversized.as_str(), None),
         ("{}", Some("")),
         ("{}", Some("0")),
+        ("{}", Some("00")),
     ] {
         let (store, log) = store(|_, _| status(StatusCode::INTERNAL_SERVER_ERROR));
         let error = store

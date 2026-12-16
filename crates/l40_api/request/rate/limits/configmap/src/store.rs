@@ -110,9 +110,10 @@ impl LimitsStore {
             )));
         }
         RequestRateLimits::parse(limits).map_err(LimitsStoreError::Invalid)?;
-        // The apiserver reads a blank or `0` resourceVersion as no
-        // precondition, which would make this an unconditional overwrite.
-        if version.is_some_and(|version| matches!(version.trim(), "" | "0")) {
+        // The apiserver parses resourceVersion as an integer and reads blank
+        // or zero (`0`, `00`, ...) as no precondition, which would make this
+        // an unconditional overwrite.
+        if version.is_some_and(|version| version.trim().trim_start_matches('0').is_empty()) {
             return Err(LimitsStoreError::Invalid(
                 "version must be the one the limits were loaded at".to_owned(),
             ));
