@@ -1505,6 +1505,17 @@ orders and identifies policy versions only within one schema lifetime. `updated_
 on either table isn't policy history: deleting a user changes it through the
 `ON DELETE SET NULL` cascade.
 
+The policy row also holds a cluster-wide restore-upgrade switch, which starts
+paused. Operators read it with `space-admin-cli runtime restore-upgrade status`
+(`GET .../restore-upgrade`), which shows the state, the policy generation and
+the policy row's last change, and set it with `runtime restore-upgrade enable
+--reason TEXT --if-generation N` or `runtime restore-upgrade pause --reason TEXT
+[--if-generation N]` (`PUT .../restore-upgrade`). An enable needs the generation
+`status` showed, so an enable from a stale read can't undo someone else's
+pause; a pause doesn't, so it works without a fresh read. Every accepted write
+raises the generation, a repeated pause included, so re-read before the next
+conditional write. A stale generation is refused with 412 and writes nothing.
+
 ### Resolving creates to template twins
 
 A template release can have *twins*: other `template_releases` rows with the

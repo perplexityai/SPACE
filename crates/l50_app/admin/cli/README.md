@@ -32,6 +32,9 @@ space-admin-cli runtime env default <environment> --reason TEXT [--strand] [--if
 space-admin-cli runtime env state <environment> <allowed|deprecated|blocked> --reason TEXT [--strand] [--if-generation N] [--json]
 space-admin-cli runtime env nodes [--after NODE_ID | --all] [--json]
 space-admin-cli runtime env population [--json]
+space-admin-cli runtime restore-upgrade status [--json]
+space-admin-cli runtime restore-upgrade enable --reason TEXT --if-generation N [--json]
+space-admin-cli runtime restore-upgrade pause --reason TEXT [--if-generation N] [--json]
 space-admin-cli runtime campaign start --kind <templates|sandboxes|sandbox_memory_drops> --from <environment> --to <environment> \
   --wave-size N --failure-budget N --reason TEXT [--canary-size 0|1] [--per-node N] [--include-running] [--json]
 space-admin-cli runtime campaign pause <campaign> --reason TEXT [--if-generation N] [--json]
@@ -73,6 +76,14 @@ state, so mark the ones to keep `allowed` before setting it. `--if-generation`
 takes the generation `runtime env list` showed and refuses the write if the
 policy has changed since, so a write from a stale read can't undo someone
 else's, such as re-allowing an environment another operator just blocked. See "Cluster desired policy" in
+[Execution environments](../../../../docs/execution-environments.md).
+
+`runtime restore-upgrade` reads and sets the cluster-wide switch for upgrading
+suspended sandboxes on a deprecated environment when they're restored, through
+`/admin/api/v1/runtime-environments/restore-upgrade`. `enable` requires
+`--if-generation` from `status`; `pause` accepts it but doesn't need it, so an
+urgent pause works without a fresh read. Every accepted write, a repeated pause
+included, raises the policy generation. See "Cluster desired policy" in
 [Execution environments](../../../../docs/execution-environments.md).
 
 `runtime campaign` starts and steers runtime upgrade campaigns through

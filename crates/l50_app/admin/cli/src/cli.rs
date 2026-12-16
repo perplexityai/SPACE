@@ -188,6 +188,52 @@ pub(crate) enum RuntimeCommands {
         #[command(subcommand)]
         command: RuntimeUpgradeCommands,
     },
+    /// Show, enable or pause upgrading deprecated environments when a
+    /// suspended sandbox is restored
+    /// (/admin/api/v1/runtime-environments/restore-upgrade).
+    RestoreUpgrade {
+        #[command(subcommand)]
+        command: RuntimeRestoreUpgradeCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum RuntimeRestoreUpgradeCommands {
+    /// Show whether restore upgrades are enabled, the policy generation to
+    /// pass as `--if-generation`, and the last policy change.
+    Status {
+        /// Emit the raw JSON response instead of a formatted view.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable restore upgrades for the cluster.
+    Enable {
+        /// Why, recorded with you on the policy.
+        #[arg(long)]
+        reason: String,
+        /// Apply only if the policy is still at this generation (the one
+        /// `runtime restore-upgrade status` showed). Required: an enable
+        /// from a stale read could undo someone else's pause.
+        #[arg(long, value_name = "GENERATION")]
+        if_generation: u64,
+        /// Emit the raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pause restore upgrades for the cluster. Pausing an already-paused
+    /// cluster succeeds and still advances the generation.
+    Pause {
+        /// Why, recorded with you on the policy.
+        #[arg(long)]
+        reason: String,
+        /// Apply only if the policy is still at this generation. Optional, so
+        /// an urgent pause doesn't need a fresh read first.
+        #[arg(long, value_name = "GENERATION")]
+        if_generation: Option<u64>,
+        /// Emit the raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
