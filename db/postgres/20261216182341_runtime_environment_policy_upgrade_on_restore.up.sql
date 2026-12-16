@@ -2,8 +2,8 @@ SET LOCAL lock_timeout = '1s';
 SET LOCAL statement_timeout = '5s';
 
 -- Durable per-cluster permission to upgrade a suspended sandbox to a newer
--- runtime environment when it restores. It's off until an operator enables it
--- through the policy store; nothing reads or writes it yet.
+-- runtime environment when it restores. It's added off and changes only when
+-- an operator enables it for the cluster.
 --
 -- A constant default changes only the catalog, so the seeded policy row isn't
 -- rewritten and reads as FALSE. Every policy read and write names its columns,
