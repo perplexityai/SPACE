@@ -660,5 +660,30 @@ async fn cleanup_deleting_fallback_fences_successor_and_blocks_late_receipt() ->
     let fork_row = crate::get(pool, fork_sid).await?.expect("fork row");
     assert_eq!(fork_row.lifecycle, "deleting");
     assert!(fork_row.restore_lease_token.is_none());
+    use pplx_space_sandbox_model::SandboxActivationAttemptId as Att;
+    let lid = SandboxId::from_uuid(insert_sandbox(pool, None, "started").await?);
+    let (a, b) = (Att::new(), Att::new());
+    crate::k8s_executions::claim::insert_creating_claim(pool, lid, 1, "sbx-late", "space").await?;
+    let uq = sql!(
+        "UPDATE sandbox_k8s_executions SET state='running', pod_uid='pod-b', route_activation_id=$2, activation_attempt_id=NULL WHERE sandbox_id=$1 AND active"
+    );
+    sqlx::query(uq)
+        .bind(lid.as_uuid())
+        .bind(b.as_uuid())
+        .execute(pool)
+        .await?;
+    let mut tx = pool.begin().await?;
+    for (att, u, exp) in [
+        (a, Some("pod-a"), false),
+        (a, None, false),
+        (b, Some("pod-b"), true),
+    ] {
+        assert_eq!(
+            create::fence_late_started_failed_create_for_cleanup(&mut *tx, lid, 1, att, u).await?,
+            exp
+        );
+    }
+    tx.commit().await?;
+    assert_eq!(crate::get(pool, lid).await?.unwrap().lifecycle, "deleting");
     Ok(())
 }

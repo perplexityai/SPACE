@@ -1041,11 +1041,6 @@ impl K8sStore {
 mod k8s_store_postgres_tests;
 
 impl K8sStore {
-    fn remaining_lock_timeout(deadline: tokio::time::Instant) -> Option<std::time::Duration> {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        (remaining >= std::time::Duration::from_millis(1)).then_some(remaining)
-    }
-
     fn pod_witness_ok(
         (uid, ip_none, ts): (Option<&str>, bool, time::OffsetDateTime),
         (exp_uid, exp_ts): (Option<&str>, time::OffsetDateTime),
@@ -1062,20 +1057,10 @@ impl K8sStore {
         generation: i64,
         att: SandboxActivationAttemptId,
         restore_lease_token: Option<Uuid>,
-        witness: (Option<&str>, time::OffsetDateTime),
+        witness: PodWitness<'_>,
         deadline: tokio::time::Instant,
     ) -> Result<CleanupDeletingMarkOutcome, SubstrateError> {
-        let mut tx = self.pool.begin().await.db_context("begin")?;
-        let Some(lock_timeout) = Self::remaining_lock_timeout(deadline) else {
-            return Err(SubstrateError::Timeout {
-                message: "cleanup deleting mark lock timeout exhausted".into(),
-                phase: None,
-            });
-        };
-        let _ = tx
-            .lower_local_lock_timeout(lock_timeout)
-            .await
-            .db_context("lock_timeout")?;
+        let mut tx = self.begin_bounded_tx(deadline).await?;
         let outcome =
             pplx_space_sandbox_store::create::mark_failed_create_sandbox_deleting_for_cleanup(
                 &mut tx,
@@ -1102,23 +1087,33 @@ impl K8sStore {
         Ok(outcome)
     }
 
-    async fn begin_bounded_tx(&self, dl: TInst) -> Result<Tx<'_>, SubstrateError> {
-        let lt = Self::remaining_lock_timeout(dl).ok_or_else(|| SubstrateError::Timeout {
+    async fn lower_tx_lock_timeout(tx: &mut Tx<'_>, dl: TInst) -> Result<(), SubstrateError> {
+        let rem = dl.saturating_duration_since(TInst::now());
+        let lt = rem
+            .checked_sub(Duration::from_millis(25))
+            .unwrap_or(rem / 2);
+        let to = || SubstrateError::Timeout {
             message: "lock timeout".into(),
             phase: None,
-        })?;
-        let mut tx = self.pool.begin().await.db_context("begin")?;
+        };
+        let lt = (lt >= Duration::from_millis(1))
+            .then_some(lt)
+            .ok_or_else(to)?;
         let _ = tx
             .lower_local_lock_timeout(lt)
             .await
             .db_context("lock_timeout")?;
+        Ok(())
+    }
+    async fn begin_bounded_tx(&self, dl: TInst) -> Result<Tx<'_>, SubstrateError> {
+        let mut tx = self.pool.begin().await.db_context("begin")?;
+        Self::lower_tx_lock_timeout(&mut tx, dl).await?;
         Ok(tx)
     }
-
     pub(crate) async fn disarm_created_pod_attempt(
         &self,
-        k: (SandboxId, i64, SandboxActivationAttemptId, Option<Uuid>),
-        witness: (Option<&str>, time::OffsetDateTime),
+        k: CreateKey,
+        witness: PodWitness<'_>,
         dl: TInst,
     ) -> Result<DisarmCreatedPodAttemptOutcome, SubstrateError> {
         use DisarmCreatedPodAttemptOutcome as Out;
@@ -1134,14 +1129,15 @@ impl K8sStore {
                 Some(None) => tok_cleared = true,
                 _ => return Ok(Out::UnmatchedOrSuperseded),
             }
+            Self::lower_tx_lock_timeout(&mut tx, dl).await?;
         }
         let Some(t) = self.lock_tracked_pod_in(&mut tx, sid, g).await? else {
             return Ok(Out::UnmatchedOrSuperseded);
         };
-        let owner = af::lock_attempt_owner(&mut tx, sid, g)
+        let own = af::lock_attempt_owner(&mut tx, sid, g)
             .await
             .db_context("own")?;
-        let rel = owner
+        let rel = own
             .as_ref()
             .is_some_and(|o| o.activation_attempt_id.is_none());
         let cur = t
@@ -1150,46 +1146,39 @@ impl K8sStore {
             .map(str::trim)
             .filter(|u| !u.is_empty());
         let same_uid = witness.0.is_none_or(|w| cur.is_none() || cur == Some(w));
+        let rel_out = if rel {
+            Out::AlreadyReleasedSameExecution
+        } else {
+            Out::UnmatchedOrSuperseded
+        };
         if tok_cleared || !Self::pod_witness_ok((cur, t.pod_ip.is_none(), t.updated_at), witness) {
-            return Ok(if same_uid && rel {
-                Out::AlreadyReleasedSameExecution
+            return Ok(if same_uid {
+                rel_out
             } else {
                 Out::UnmatchedOrSuperseded
             });
         }
-        if cur.is_none()
-            && let Some(uid) = witness.0
-        {
-            let ra = owner.and_then(|o| {
+        if let (None, Some(uid)) = (cur, witness.0) {
+            let ra = own.and_then(|o| {
                 o.route_activation_id
                     .map(SandboxActivationAttemptId::from_uuid)
             });
-            let _ = pt::backfill_missing_pod_uid_if_updated_at(
-                &mut tx,
-                sid,
-                (Some(g), Some(att), uid, ra, Some(witness.1)),
-            )
-            .await
-            .db_context("backfill")?;
+            let args = (Some(g), Some(att), uid, ra, Some(witness.1));
+            let _ = pt::backfill_missing_pod_uid_if_updated_at(&mut tx, sid, args)
+                .await
+                .db_context("bf")?;
         }
         let ok = af::disarm_attempt_completion(&mut tx, sid, g, att)
             .await
             .db_context("disarm")?
             == 1;
         tx.commit().await.db_context("commit")?;
-        Ok(if ok {
-            Out::Disarmed
-        } else if rel {
-            Out::AlreadyReleasedSameExecution
-        } else {
-            Out::UnmatchedOrSuperseded
-        })
+        Ok(if ok { Out::Disarmed } else { rel_out })
     }
-
     pub(crate) async fn retry_disarm_created_pod_attempt(
         &self,
-        k: (SandboxId, i64, SandboxActivationAttemptId, Option<Uuid>),
-        w: (Option<&str>, time::OffsetDateTime),
+        k: CreateKey,
+        w: PodWitness<'_>,
         dl: TInst,
     ) {
         let mut bo = Duration::from_millis(50);
@@ -1206,66 +1195,98 @@ impl K8sStore {
             bo = (bo * 2).min(Duration::from_millis(500));
         }
     }
-
-    async fn fence_late_started(&self, sid: SandboxId, g: i64, dl: TInst) -> bool {
+    pub(crate) async fn fence_late_started(
+        &self,
+        k: (SandboxId, i64, SandboxActivationAttemptId),
+        u: Option<&str>,
+        dl: TInst,
+    ) -> Option<bool> {
+        use pplx_space_sandbox_store::create::fence_late_started_failed_create_for_cleanup as fc;
         let s = (TInst::now() + Duration::from_millis(350)).min(dl);
-        let fut = async {
-            use pplx_space_sandbox_store::create::fence_late_started_failed_create_for_cleanup as fence;
+        let f = async {
             let mut tx = self.begin_bounded_tx(s).await?;
-            let _ = fence(&mut tx, sid, g).await.db_context("fence")?;
-            tx.commit().await.db_context("commit")
+            let ok = fc(&mut tx, k.0, k.1, k.2, u).await.db_context("fence")?;
+            tx.commit().await.db_context("commit")?;
+            Ok::<_, SubstrateError>(ok)
         };
-        matches!(timeout_at(s, fut).await, Ok(Ok(())))
+        timeout_at(s, f).await.ok().and_then(Result::ok)
     }
-
+    pub(crate) async fn mark_or_fence_failed_create(
+        &self,
+        k: CreateKey,
+        w: PodWitness<'_>,
+        dl: TInst,
+        rel: bool,
+    ) -> Option<CleanupDeletingMarkOutcome> {
+        use CleanupDeletingMarkOutcome as Dmo;
+        let m = if rel {
+            Dmo::AttemptNoLongerEligible
+        } else {
+            timeout_at(
+                dl,
+                self.mark_failed_create_sandbox_deleting_for_cleanup(k.0, k.1, k.2, k.3, w, dl),
+            )
+            .await
+            .ok()?
+            .ok()?
+        };
+        if m == Dmo::AttemptNoLongerEligible
+            && self.fence_late_started((k.0, k.1, k.2), w.0, dl).await?
+        {
+            return Some(Dmo::MarkedDeleting);
+        }
+        Some(m)
+    }
     pub(crate) async fn retry_revoke_failed_create_until_shutdown(
         &self,
         k: (SandboxId, i64, SandboxActivationAttemptId),
         tok: Option<Uuid>,
-        w: (Option<&str>, time::OffsetDateTime),
+        w: PodWitness<'_>,
         shutdown: &tokio_util::sync::CancellationToken,
     ) {
         use CleanupDeletingMarkOutcome as Dmo;
         use DisarmCreatedPodAttemptOutcome as Out;
-        let Ok(_backlog) = self.revoke_backlog_sem.clone().try_acquire_owned() else {
+        let Ok(_bl) = self.revoke_backlog_sem.clone().try_acquire_owned() else {
             return;
         };
-        let overall = TInst::now() + Duration::from_secs(if cfg!(test) { 5 } else { 300 });
-        let (mut bo, mut marked) = (Duration::from_millis(100), false);
+        let (overall, mut bo, mut marked) = (
+            TInst::now() + Duration::from_secs(if cfg!(test) { 5 } else { 300 }),
+            Duration::from_millis(100),
+            false,
+        );
         while !shutdown.is_cancelled() && TInst::now() < overall {
             let db_p = tokio::select! {
                 () = shutdown.cancelled() => return,
                 () = sleep_until(overall) => return,
                 p = self.revoke_db_sem.acquire() => match p { Ok(p) => p, Err(_) => return },
             };
-            let s = (TInst::now() + Duration::from_millis(350)).min(overall);
-            let dr = timeout_at(
-                s,
-                self.disarm_created_pod_attempt((k.0, k.1, k.2, tok), w, s),
-            )
-            .await;
+            let (ck, s) = (
+                (k.0, k.1, k.2, tok),
+                (TInst::now() + Duration::from_millis(350)).min(overall),
+            );
+            let dr = timeout_at(s, self.disarm_created_pod_attempt(ck, w, s)).await;
             let done = match dr {
                 Ok(Ok(Out::Disarmed | Out::UnmatchedOrSuperseded)) => true,
                 Ok(Ok(Out::AlreadyReleasedSameExecution)) => {
-                    self.fence_late_started(k.0, k.1, overall).await
+                    self.fence_late_started(k, w.0, overall).await.is_some()
                 }
                 _ if marked => false,
-                _ => {
-                    let ms = (TInst::now() + Duration::from_millis(350)).min(overall);
-                    let mf = self
-                        .mark_failed_create_sandbox_deleting_for_cleanup(k.0, k.1, k.2, tok, w, ms);
-                    match timeout_at(ms, mf).await {
-                        Ok(Ok(Dmo::MarkedDeleting)) if w.0.is_some() => {
-                            marked = true;
-                            false
-                        }
-                        Ok(Ok(Dmo::MarkedDeleting | Dmo::SandboxMissing)) => true,
-                        Ok(Ok(Dmo::AttemptNoLongerEligible)) => {
-                            self.fence_late_started(k.0, k.1, overall).await
-                        }
-                        _ => false,
+                _ => match self
+                    .mark_or_fence_failed_create(
+                        ck,
+                        w,
+                        (TInst::now() + Duration::from_millis(350)).min(overall),
+                        false,
+                    )
+                    .await
+                {
+                    Some(Dmo::MarkedDeleting) if w.0.is_some() => {
+                        marked = true;
+                        false
                     }
-                }
+                    Some(_) => true,
+                    None => false,
+                },
             };
             drop(db_p);
             if done {
@@ -1281,6 +1302,8 @@ impl K8sStore {
     }
 }
 
+pub(crate) type CreateKey = (SandboxId, i64, SandboxActivationAttemptId, Option<Uuid>);
+pub(crate) type PodWitness<'a> = (Option<&'a str>, time::OffsetDateTime);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DisarmCreatedPodAttemptOutcome {
     Disarmed,

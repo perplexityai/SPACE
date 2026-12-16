@@ -770,9 +770,10 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
             "the create's own wait ends it: {elapsed:?}"
         );
     }
-    if matches!(expected, ExpectedEnd::ContendedCleanup(_))
-        || matches!(cleanup_delete, CleanupDelete::Rejected)
-    {
+    if matches!(
+        (expected, cleanup_delete),
+        (ExpectedEnd::ContendedCleanup(_), _) | (_, CleanupDelete::Rejected)
+    ) {
         substrate.task_tracker.close();
         tokio::time::timeout(Duration::from_secs(10), substrate.task_tracker.wait())
             .await
@@ -787,18 +788,13 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
         .clone()
         .expect("the pod was created");
     let deletes = requests_matching(&log, &Method::DELETE);
+    let uid_s = format!("{pod_name}-uid");
     let assert_fenced_delete = |d: &crate::test_fixtures::KubeRequest| {
         let u = d
             .body
             .as_ref()
             .and_then(|b| b["preconditions"]["uid"].as_str());
-        assert_eq!(
-            (&d.path, u),
-            (
-                &pod_path(&pod_name),
-                Some(format!("{pod_name}-uid").as_str())
-            )
-        );
+        assert_eq!((&d.path, u), (&pod_path(&pod_name), Some(uid_s.as_str())));
     };
     let active = active_execution_count(&db.pool, sandbox_id).await?;
     match expected {
@@ -869,43 +865,26 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
             assert_eq!(substrate.cancel_tracker.current_count(), 1);
         }
         ExpectedEnd::ContendedCleanup(error) => {
-            let outcome = outcome.err().ok_or("expected the create to fail")?;
+            let outcome = outcome.err().ok_or("expected create to fail")?;
             assert!(
                 error.matches(&outcome),
                 "expected {error:?}, got {outcome:?}"
             );
-            assert_eq!(
-                state.delete_during_table_lock.load(Ordering::SeqCst),
-                0,
-                "no DELETE may arrive while the table lock is held"
-            );
-            assert_eq!(
-                deletes.len(),
-                1,
-                "cancel guard retry deletes the pod once the lock clears"
-            );
+            assert_eq!(state.delete_during_table_lock.load(Ordering::SeqCst), 0);
+            assert_eq!(deletes.len(), 1);
             assert_fenced_delete(&deletes[0]);
-            let lc: String =
-                sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-                    .bind(sandbox_id.as_uuid())
-                    .fetch_one(&db.pool)
-                    .await?;
-            let target: Option<String> = sqlx::query_scalar(sql!(
-                "SELECT activation_attempt_target_state FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
-            ))
-            .bind(sandbox_id.as_uuid())
-            .fetch_optional(&db.pool)
-            .await?
-            .flatten();
-            assert_eq!(
-                active, 1,
-                "unconfirmed 500 DELETE must retain active execution"
+            let q = sql!(
+                "SELECT s.lifecycle, e.activation_attempt_target_state FROM sandboxes s LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active WHERE s.id = $1"
             );
+            let (lc, tgt): (String, Option<String>) = sqlx::query_as(q)
+                .bind(sandbox_id.as_uuid())
+                .fetch_one(&db.pool)
+                .await?;
             assert!(
-                target.is_none() || lc == "deleting",
-                "retained execution must be disarmed or sandbox marked deleting (target={target:?}, lifecycle={lc})"
+                active == 1
+                    && (tgt.is_none() || lc == "deleting")
+                    && substrate.cancel_tracker.current_count() == 1
             );
-            assert_eq!(substrate.cancel_tracker.current_count(), 1);
         }
     }
     Ok(())
@@ -1102,13 +1081,11 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
     let cur = sub.store.active_execution_status(sid).await?;
     let active = usize::from(cur.is_some());
     assert!(matches!(res, Err(SubstrateError::Failed { .. })));
-    assert_eq!(
-        sub.cancel_tracker.current_count(),
-        u64::from(matches!(
-            post_pod,
-            PostCreatePod::PostGetUnavailableDeleteConflict | PostCreatePod::TerminatingSameUid
-        ))
+    let bg = matches!(
+        post_pod,
+        PostCreatePod::PostGetUnavailableDeleteConflict | PostCreatePod::TerminatingSameUid
     );
+    assert_eq!(sub.cancel_tracker.current_count(), u64::from(bg));
     let expected = match post_pod {
         PostCreatePod::TakenOverBySuspend => ((true, 1, 0), 2, 1),
         PostCreatePod::StaleSameUidDegradedWatch => ((false, 0, 1), 2, 2),
