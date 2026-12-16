@@ -43,8 +43,11 @@ impl SandboxManagerService {
     /// this Manager serves meets the one the caller expects, so it can't take
     /// an older default Template Manager has already replaced. A first check
     /// against an older cached default drops it, so the second fetches what
-    /// Template Manager serves now. Refusals from that check carry the
-    /// template-policy dependency marker; a malformed hint is invalid.
+    /// Template Manager serves now. A locally owned default takes precedence
+    /// over the expected one, but the cached copy can predate a local change
+    /// whose invalidation hasn't arrived, so it is fetched again before the
+    /// override goes. Refusals from that check carry the template-policy
+    /// dependency marker; a malformed hint is invalid.
     async fn require_expected_template_default(
         &self,
         template: &str,
@@ -61,6 +64,10 @@ impl SandboxManagerService {
         let policies = &self.template_network_policies;
         match policies.require_hint(template, &expected, true).await {
             Err(status) if status.code() == tonic::Code::Unavailable => {
+                policies.require_hint(template, &expected, true).await
+            }
+            Ok(Some(served)) if served.authority == crate::db::PolicyAuthority::Local => {
+                policies.invalidate(template).await;
                 policies.require_hint(template, &expected, true).await
             }
             checked => checked,

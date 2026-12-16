@@ -1788,6 +1788,53 @@ async fn an_inheritor_takes_the_expected_default_once_template_manager_serves_it
     drain_service_tasks(&service).await;
 }
 
+/// A locally owned default takes precedence over the cluster's, but the cached
+/// one can predate a local change whose invalidation hasn't arrived. Before an
+/// override goes, Sandbox Manager checks the local default Template Manager
+/// serves now, so the sandbox never inherits the stale one.
+#[tokio::test]
+async fn an_inheritor_never_takes_a_stale_local_default() {
+    let template_manager = Arc::new(crate::template_resolver::fake::FakeTemplateResolver::new(
+        move || {
+            let mut response =
+                tonic::Response::new(pplx_space_template_mgr_client::proto::GetTemplateResponse {
+                    network_policy: Some(wire_policy(Egress::Deny)),
+                    network_policy_generation: 8,
+                    network_policy_authority: policy_proto::PolicyAuthority::Local as i32,
+                    ..Default::default()
+                });
+            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                .receipt(&mut response);
+            Ok(response)
+        },
+    ));
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    let stale = EffectiveNetworkPolicy::new(
+        stored_policy(Egress::Allow),
+        7,
+        PolicyAuthority::Local,
+        true,
+    );
+    service.template_network_policies.invalidate("seed").await;
+    service
+        .template_network_policies
+        .get_or_fetch_with("seed", move |_| async move { Ok(stale) })
+        .await
+        .unwrap();
+
+    service
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+        .await
+        .expect("the local default takes precedence");
+
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert!(row.network_policy_override.is_none());
+    let effective = service.effective_network_policy(&row).await.unwrap();
+    assert_eq!(effective.policy, stored_policy(Egress::Deny));
+    assert_eq!(template_manager.lookups().len(), 1);
+    drain_service_tasks(&service).await;
+}
+
 /// While the default Sandbox Manager can serve doesn't meet the one
 /// node-controller expects, the sandbox keeps its override and the answer is
 /// a template-policy dependency status.
