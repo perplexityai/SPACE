@@ -401,6 +401,7 @@ test('clickTarget finds a button by its visible text when an icon label leads it
   assert.equal(clickTarget(NODE_PAGE_BUTTONS, '  Check  v2 drain readiness '), 0);
   assert.equal(clickTarget(NODE_PAGE_BUTTONS, 'eye Check v2 drain readiness'), 0, 'the whole accessible name still works');
   assert.equal(clickTarget(NODE_PAGE_BUTTONS, 'Refresh'), 1, 'a later button is found at its own place');
+  assert.equal(clickTarget(NODE_PAGE_BUTTONS, 'reload Refresh'), 1, 'and by its whole accessible name');
   assert.equal(clickTarget(NODE_PAGE_BUTTONS, 'Forced drain'), 3);
   assert.equal(clickTarget(NODES_LIST_BUTTONS, 'Check all listed workers'), 0);
   assert.equal(clickTarget(NODES_LIST_BUTTONS, 'Check all'), null, 'a label never picks a longer button');
