@@ -2172,6 +2172,47 @@ async fn a_template_default_that_does_not_apply_holds_back_only_its_inheritors()
     }
 }
 
+/// A template whose default fails to apply doesn't stop the pass: the next
+/// template is still sent, and only the failed one is an item error.
+#[tokio::test]
+async fn a_template_that_fails_to_apply_does_not_stop_the_next() {
+    use network_policy::ForwardRuleReaders;
+    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
+    let template = |name: &str| TemplateNetworkPolicyState {
+        template: name.to_owned(),
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+    };
+    let mut managers = FakeManagers::default();
+    managers.templates.insert(
+        "failing".to_owned(),
+        Err("template-manager unavailable".to_owned()),
+    );
+    let mut stats = ReconcileStats::default();
+    let mut element_errors = BTreeMap::new();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: vec![template("failing"), template("next")],
+            sandboxes: Vec::new(),
+        },
+        &mut stats,
+        "node-1",
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut BTreeSet::new(),
+        &mut element_errors,
+    )
+    .await
+    .expect("a template that fails to apply doesn't fail the pass");
+
+    assert_eq!(managers.applied_templates, ["failing", "next"]);
+    assert_eq!(stats.templates_applied, 1);
+    assert_eq!(
+        element_errors.keys().collect::<Vec<_>>(),
+        ["template:failing"]
+    );
+}
+
 /// A sandbox policy Sandbox Manager answers UNSUPPORTED for was sent, so
 /// Sandbox Manager can close the gateway, and is held and an item error, so
 /// the cluster retries it.
