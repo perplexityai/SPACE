@@ -132,9 +132,7 @@ resource "aws_eks_node_group" "custom" {
     aws_iam_role_policy_attachment.node_managed,
   ]
 
-  tags = merge(var.common_tags, {
-    Name = "${var.name}-${each.key}"
-  })
+  tags = local.node_group_tags[each.key]
 
   # Default 60min is too short for large pools rolling at max_unavailable=1.
   timeouts {
@@ -225,9 +223,7 @@ resource "aws_eks_node_group" "managed" {
     aws_iam_role_policy_attachment.node_managed,
   ]
 
-  tags = merge(var.common_tags, {
-    Name = "${var.name}-${each.key}"
-  })
+  tags = local.node_group_tags[each.key]
 
   timeouts {
     update = var.node_group_update_timeout
