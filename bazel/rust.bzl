@@ -6,6 +6,7 @@ load("@rules_rs//rs:rust_binary.bzl", _rust_binary = "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", _rust_library = "rust_library")
 load("@rules_rs//rs:rust_proc_macro.bzl", _rust_proc_macro = "rust_proc_macro")
 load("@rules_rs//rs:rust_test.bzl", _rust_test = "rust_test")
+load("@rules_rust//rust:rust_doc_test.bzl", _rust_doc_test = "rust_doc_test")
 load(
     "@space_dev_test_rules//:defs.bzl",
     _DEV_TEST_RULES_ENABLED = "ENABLED",
@@ -243,6 +244,24 @@ _ISOLATED_FEATURE_VARIANTS = {
             ),
         ),
     ),
+    # `cargo clippy -p pplx-space-observability --no-default-features
+    # --features otel`: vendor-neutral observability has to compile with no
+    # Datadog SDK to link. `//bazel:observability_otel_datadog_free_test`
+    # asserts the same for the variant's whole dependency graph.
+    ("crates/l10_foundation/observability", "lib"): (
+        (
+            "feature_otel",
+            ["opentelemetry-otlp", "otel", "otlp-metrics"],
+            ("@crates//:datadog-",),
+        ),
+    ),
+    ("crates/l10_foundation/observability", "unit_test"): (
+        (
+            "feature_otel",
+            ["opentelemetry-otlp", "otel", "otlp-metrics"],
+            ("@crates//:datadog-",),
+        ),
+    ),
     ("crates/l10_foundation/job/id", "lib"): (
         ("feature_serde", ["serde"], ("//crates/l10_foundation/sql/codec:lib",)),
         ("feature_sqlx", ["pplx-space-sql-codec", "sqlx"], ("@crates//:serde-",)),
@@ -430,6 +449,10 @@ _TEST_TIMEOUTS = {
     ("crates/l40_api/template/mgr/server", "unit_test"): "moderate",
 }
 
+# Crates a library's documentation examples use beyond the library's own
+# dependencies (Cargo's dev-dependencies), keyed by package.
+_DOC_TEST_DEPS = {}
+
 def _with_test_timeout(name, kwargs):
     if kwargs.get("timeout") or kwargs.get("size"):
         return kwargs
@@ -437,8 +460,17 @@ def _with_test_timeout(name, kwargs):
     updated["timeout"] = _TEST_TIMEOUTS.get((native.package_name(), name), _DEFAULT_TEST_TIMEOUT)
     return updated
 
+def _space_rust_doc_test(lib_name):
+    """Runs the documentation examples of `lib_name`, as `cargo test --doc` does."""
+    _rust_doc_test(
+        name = "doc_test" if lib_name == "lib" else lib_name + "_doc_test",
+        timeout = _DEFAULT_TEST_TIMEOUT,
+        crate = ":" + lib_name,
+        deps = _DOC_TEST_DEPS.get(native.package_name(), []),
+    )
+
 def space_rust_library(name, **kwargs):
-    """Declares a Rust library target with workspace lint, isolated-feature, and Kind test-hook variants.
+    """Declares a Rust library target with workspace lint, doctest, isolated-feature, and Kind test-hook variants.
 
     Args:
       name: Name of the library target.
@@ -448,11 +480,13 @@ def space_rust_library(name, **kwargs):
     linted = _with_lint_config(kwargs)
     lib_kwargs = _without_test_support_feature(linted) if (name == "lib" and native.package_name() in _TEST_SUPPORT_STRIPPED_PACKAGES) else linted
     _space_rust_library(name = name, **_with_kind_test_hooks(name, lib_kwargs))
+    _space_rust_doc_test(name)
     for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), name), ()):
         _space_rust_library(
             name = name + "_" + suffix,
             **_with_isolated_feature_variant(linted, features, excluded_dep_prefixes)
         )
+        _space_rust_doc_test(name + "_" + suffix)
     if name == "lib" and native.package_name() in _TEST_HOOKS_LIBRARY_PACKAGES:
         test_hooks_kwargs = dict(_with_test_hooks_deps(linted, strict = True))
         tags = list(test_hooks_kwargs.get("tags") or [])
