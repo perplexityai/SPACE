@@ -289,7 +289,8 @@ impl Filesystem for SpacedHostService {
             Err(error) => {
                 // A caller's input failure says nothing about bridge health.
                 // Keep the cached channel and its generation for other RPCs.
-                if matches!(&error, write_relay::RelayError::Downstream(_)) {
+                let downstream = matches!(&error, write_relay::RelayError::Downstream(_));
+                if downstream {
                     self.inner
                         .bridge_guest_filesystem_client
                         .clear_if_generation(client_generation)
@@ -302,7 +303,13 @@ impl Filesystem for SpacedHostService {
                     body_started_at,
                     BridgeRpcOutcome::from_unbounded_status(&status),
                 );
-                Err(host_relay_status(
+                // The caller's own upload failing is not the guest's answer.
+                let relay = if downstream {
+                    host_relay_status
+                } else {
+                    tag_relayed_status
+                };
+                Err(relay(
                     status,
                     "bridge_guest_write",
                     "bridge_guest_filesystem",
