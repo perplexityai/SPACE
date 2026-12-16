@@ -226,7 +226,6 @@ space_rust_test(
     crate_name = "it",
     crate_root = "tests/it.rs",
     edition = "2024",
-    tags = ["external"],
     visibility = ["//visibility:public"],
     deps = [
         ":lib",

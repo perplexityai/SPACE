@@ -203,7 +203,6 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/node/api/client",
     },
-    tags = ["external"],
     visibility = ["//visibility:public"],
     deps = [
         ":build_script",  # keep
@@ -259,7 +258,6 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/node/api/client",
     },
-    tags = ["external"],
     visibility = ["//visibility:public"],
     deps = [
         ":build_script",  # keep

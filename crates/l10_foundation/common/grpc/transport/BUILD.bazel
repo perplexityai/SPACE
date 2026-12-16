@@ -177,7 +177,6 @@ space_rust_test(
     crate_name = "client_transport_failure",
     crate_root = "tests/client_transport_failure.rs",
     edition = "2024",
-    tags = ["external"],
     visibility = ["//visibility:public"],
     deps = [
         ":lib",
@@ -210,7 +209,6 @@ space_rust_test(
     crate_name = "retry",
     crate_root = "tests/retry.rs",
     edition = "2024",
-    tags = ["external"],
     visibility = ["//visibility:public"],
     deps = [
         ":lib",

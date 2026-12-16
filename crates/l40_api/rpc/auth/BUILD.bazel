@@ -175,7 +175,6 @@ space_rust_test(
     crate_name = "auth_layer_e2e",
     crate_root = "tests/auth_layer_e2e.rs",
     edition = "2024",
-    tags = ["external"],
     visibility = ["//visibility:public"],
     deps = [
         ":lib",

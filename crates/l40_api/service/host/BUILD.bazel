@@ -84,7 +84,6 @@ space_rust_test(
     crate_name = "logging_process",
     crate_root = "tests/logging_process.rs",
     edition = "2024",
-    tags = ["external"],
     visibility = ["//visibility:public"],
     deps = [
         ":lib",

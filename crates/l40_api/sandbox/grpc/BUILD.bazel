@@ -100,7 +100,6 @@ space_rust_test(
     rustc_env = {
         "INSTA_WORKSPACE_ROOT": ".",
     },
-    tags = ["external"],
     visibility = ["//visibility:public"],
     deps = [
         ":lib",
