@@ -383,6 +383,11 @@ pub(super) async fn preserve_before_cold_boot(
             &bytes,
         )
         .map_err(|error| Status::internal(format!("preserve metadata.json: {error}")))?;
+    } else {
+        remove_sidecar_file(
+            &sandbox.id,
+            &preserved_metadata_path(cache_root, &sandbox.id),
+        );
     }
 
     let instance_dir = sandbox_dir.join("instance");
@@ -630,7 +635,8 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
             let lane = super::suspend_snapshot_publication::suspend_snapshot_staging_parent_dir(
                 &sandbox_dir,
             );
-            let garbage = lane.join(format!("cold-boot-instance-{}", Uuid::now_v7()));
+            let garbage =
+                super::suspend_snapshot_publication::garbage_suspend_snapshot_dir(&sandbox_dir);
             match std::fs::create_dir_all(&lane)
                 .and_then(|()| std::fs::rename(&live_instance_dir, &garbage))
             {
@@ -652,22 +658,36 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
     }
 
     let live_metadata_path = cache_root.join(sandbox_id).join("metadata.json");
-    if meta_path.exists() {
-        let bytes = std::fs::read(&meta_path)
-            .map_err(|error| Status::internal(format!("read preserved metadata.json: {error}")))?;
-        write_metadata_file_atomic(&live_metadata_path, &bytes)
-            .map_err(|error| Status::internal(format!("restore metadata.json: {error}")))?;
-        remove_sidecar_file(sandbox_id, &meta_path);
-    } else if armed.as_ref().and_then(|record| record.metadata_existed) == Some(false) {
-        match std::fs::remove_file(&live_metadata_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(Status::internal(format!(
-                    "remove partial cold-boot metadata.json: {error}"
-                )));
+    match armed.as_ref().and_then(|record| record.metadata_existed) {
+        Some(false) => {
+            match std::fs::remove_file(&live_metadata_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(Status::internal(format!(
+                        "remove partial cold-boot metadata.json: {error}"
+                    )));
+                }
             }
+            remove_sidecar_file(sandbox_id, &meta_path);
         }
+        Some(true) => {
+            let bytes = std::fs::read(&meta_path).map_err(|error| {
+                Status::internal(format!("read preserved metadata.json: {error}"))
+            })?;
+            write_metadata_file_atomic(&live_metadata_path, &bytes)
+                .map_err(|error| Status::internal(format!("restore metadata.json: {error}")))?;
+            remove_sidecar_file(sandbox_id, &meta_path);
+        }
+        None if meta_path.exists() => {
+            let bytes = std::fs::read(&meta_path).map_err(|error| {
+                Status::internal(format!("read preserved metadata.json: {error}"))
+            })?;
+            write_metadata_file_atomic(&live_metadata_path, &bytes)
+                .map_err(|error| Status::internal(format!("restore metadata.json: {error}")))?;
+            remove_sidecar_file(sandbox_id, &meta_path);
+        }
+        None => {}
     }
 
     let db = service.db_conn()?;
@@ -752,11 +772,35 @@ pub(super) async fn record_committed_before_stop(
     }
     let lock = cold_boot_backup_lock(sandbox_id);
     let _backup_guard = lock.lock().await;
-    if let Ok(live_row) = service.lookup_sandbox(sandbox_id)
-        && is_committed_cold_boot_state(live_row.state)
+    let bytes = match std::fs::read(&armed_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(Status::unavailable(format!(
+                "read armed cold-boot marker before stop: {error}"
+            )));
+        }
+    };
+    let mut record: ArmedColdBootRollback = serde_json::from_slice(&bytes).map_err(|error| {
+        Status::unavailable(format!(
+            "decode armed cold-boot marker before stop: {error}"
+        ))
+    })?;
+    if record.committed {
+        return Ok(());
+    }
+    let live_row = match service.lookup_sandbox(sandbox_id) {
+        Ok(row) => row,
+        Err(status) if status.code() == tonic::Code::NotFound => return Ok(()),
+        Err(status) => {
+            return Err(Status::unavailable(format!(
+                "lookup sandbox before stop commit proof: {}",
+                status.message()
+            )));
+        }
+    };
+    if is_committed_cold_boot_state(live_row.state)
         && let Some(live_gen) = live_row.space_api_route_identity.execution_generation
-        && let Ok(bytes) = std::fs::read(&armed_path)
-        && let Ok(mut record) = serde_json::from_slice::<ArmedColdBootRollback>(&bytes)
         && record.execution_generation == Some(live_gen)
         && record.target_environment.is_none_or(|armed_target| {
             live_row

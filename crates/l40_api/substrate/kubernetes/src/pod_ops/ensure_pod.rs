@@ -2412,13 +2412,18 @@ impl KubernetesSubstrate {
                         });
                     }
                     Ok(None) => {
-                        // Confirmed absent, or refused outright: no pod of
-                        // this create runs.
-                        witness.state = UpgradePod::Absent;
-                        let _ = self
-                            .store
-                            .abandon_created_unmaterialized_create_claim(sandbox.id, &claim)
-                            .await?;
+                        // Only a fresh claim this call minted (`claim.created`)
+                        // with an explicit rejection proves no pod of this
+                        // create can land. A reused claim may still have an
+                        // earlier in-flight POST for the same pod name, so keep
+                        // `UpgradePod::MayRun` until absence is established.
+                        if claim.created {
+                            witness.state = UpgradePod::Absent;
+                            let _ = self
+                                .store
+                                .abandon_created_unmaterialized_create_claim(sandbox.id, &claim)
+                                .await?;
+                        }
                         return Err(SubstrateError::Failed {
                             message: create_error,
                         });

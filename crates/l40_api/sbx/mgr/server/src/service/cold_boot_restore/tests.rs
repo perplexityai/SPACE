@@ -561,9 +561,16 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
         committed: false,
         previous_execution: None,
     };
-    // Simulate a partial E1 metadata.json and instance/ written before the cold
-    // boot failed: rollback must remove both because both existed=false.
+    // Simulate a partial E1 metadata.json, a stale leftover metadata backup from
+    // an earlier failed arm, and a partial instance/ written before the cold
+    // boot failed: rollback must honor metadata_existed=false (removing live
+    // metadata.json instead of restoring the stale backup) and retire instance/.
     std::fs::write(sandbox_dir.join("metadata.json"), br#"{"partial":true}"#).unwrap();
+    std::fs::write(
+        preserved_metadata_path(&cache, &id.to_string()),
+        br#"{"stale":true}"#,
+    )
+    .unwrap();
     std::fs::create_dir_all(sandbox_dir.join("instance")).unwrap();
     std::fs::write(sandbox_dir.join("instance/rootfs.ext4"), b"e1-writes").unwrap();
     std::fs::write(
@@ -1150,26 +1157,40 @@ async fn discard_retains_marker_on_snapshot_delete_or_proof_failure_and_stop_rec
         },
     );
 
-    // 1) Failed commit-proof persistence (unwritable sandbox dir) must NOT retire
-    //    snapshot/ or remove the armed marker, AND must refuse Stop/exit-recovery
-    //    admission so the sole Started/Paused evidence cannot be erased.
-    std::fs::set_permissions(&sandbox_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-    discard_preserved_cold_boot(&service, &id.to_string(), attempt_id, true).await;
-    let stop_err = record_committed_before_stop(&service, &id.to_string())
+    // 1) Ambiguous/corrupt armed marker decode fails closed with Unavailable
+    //    (privilege-independent) so Stop/exit recovery never skips commit proof.
+    let valid_armed_bytes = std::fs::read(&armed_path).unwrap();
+    std::fs::write(&armed_path, b"{not-valid-json").unwrap();
+    let decode_err = record_committed_before_stop(&service, &id.to_string())
         .await
-        .expect_err("MarkStopped admission must refuse when commit-proof persistence fails");
-    assert_eq!(stop_err.code(), tonic::Code::Unavailable);
-    std::fs::set_permissions(&sandbox_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(
-        armed_path.exists(),
-        "failed proof persistence must keep armed marker"
-    );
-    assert!(
-        snap_dir.exists(),
-        "failed proof persistence must not retire snapshot/"
-    );
+        .expect_err("corrupt armed marker must fail closed before MarkStopped");
+    assert_eq!(decode_err.code(), tonic::Code::Unavailable);
+    std::fs::write(&armed_path, &valid_armed_bytes).unwrap();
 
-    // 2) Once writable again, retry of record_committed_before_stop succeeds and
+    // 2) Failed commit-proof persistence (unwritable sandbox dir, skipped only
+    //    when running with CAP_DAC_OVERRIDE/root) must NOT retire snapshot/ or
+    //    remove the armed marker, AND must refuse Stop/exit-recovery admission.
+    if pplx_space_test_env::unprivileged_or_skip(
+        "refuse unwritable armed marker updates without CAP_DAC_OVERRIDE",
+    ) {
+        std::fs::set_permissions(&sandbox_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        discard_preserved_cold_boot(&service, &id.to_string(), attempt_id, true).await;
+        let stop_err = record_committed_before_stop(&service, &id.to_string())
+            .await
+            .expect_err("MarkStopped admission must refuse when commit-proof persistence fails");
+        assert_eq!(stop_err.code(), tonic::Code::Unavailable);
+        std::fs::set_permissions(&sandbox_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            armed_path.exists(),
+            "failed proof persistence must keep armed marker"
+        );
+        assert!(
+            snap_dir.exists(),
+            "failed proof persistence must not retire snapshot/"
+        );
+    }
+
+    // 3) Once writable again, retry of record_committed_before_stop succeeds and
     //    persists committed=true while row is Started so MarkStopped preserves proof.
     record_committed_before_stop(&service, &id.to_string())
         .await

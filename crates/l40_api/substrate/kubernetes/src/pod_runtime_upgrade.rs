@@ -1005,15 +1005,30 @@ impl KubernetesSubstrate {
         };
         match self.read_sandbox_pod_uncached_bounded(pod_name).await {
             Ok(Some(pod)) => {
-                matches_execution(&pod) && super::pod_ops::pod_runs_node_work_on_create(&pod)
+                if matches_execution(&pod) {
+                    super::pod_ops::pod_runs_node_work_on_create(&pod)
+                } else {
+                    // A different pod is at this name; if the execution had a
+                    // recorded UID, that earlier pod vanished without confirmed
+                    // termination (e.g. force-delete) so fail closed unless the
+                    // cache proves it was an ordinary pod.
+                    execution.pod_uid.is_some()
+                }
             }
             Ok(None) => {
-                execution.pod_uid.is_none()
-                    && execution_pod_create_in_flight(execution.state)
-                    && self
-                        .lookup_sandbox_pod(pod_name)
+                if execution.pod_uid.is_some() {
+                    // A force-deleted pod returns 404 before worker process
+                    // termination is confirmed. Only release cleanly if a
+                    // matching cached view proves the pod didn't run node work
+                    // on create; otherwise fail closed.
+                    self.lookup_sandbox_pod(pod_name)
                         .filter(|pod| matches_execution(pod))
-                        .is_some_and(|pod| super::pod_ops::pod_runs_node_work_on_create(&pod))
+                        .is_none_or(|pod| super::pod_ops::pod_runs_node_work_on_create(&pod))
+                } else {
+                    // Without a recorded UID, an in-flight create POST may
+                    // still land on the API server and start node work.
+                    execution_pod_create_in_flight(execution.state)
+                }
             }
             Err(_) => true,
         }
