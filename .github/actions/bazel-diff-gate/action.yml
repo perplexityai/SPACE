@@ -7,11 +7,7 @@ inputs:
     required: false
     default: gate
   groups:
-    description: Newline-separated list of 'group_name=pattern1,pattern2,...' target groups to intersect with impacted targets (required in gate mode)
-    required: false
-    default: ""
-  extra-fail-open-paths:
-    description: Optional newline-separated workspace path globs that trigger immediate fail-open in gate mode
+    description: Newline-separated list of 'group_name=pattern1,pattern2,...' target groups to intersect with impacted targets (required in gate mode). //:bazel_ci_config is added to every group.
     required: false
     default: ""
 
@@ -64,13 +60,12 @@ runs:
     # -------------------------------------------------------------------------
     # Gate mode (pre-flight check for no-remote-exec Bazel CI workflows)
     # -------------------------------------------------------------------------
-    - name: Precheck event and global config/workflow fail-open paths
+    - name: Select the base commit
       id: precheck
       if: inputs.mode == 'gate'
       shell: bash
       env:
         GATE_GROUPS: ${{ inputs.groups }}
-        EXTRA_FAIL_OPEN_PATHS: ${{ inputs.extra-fail-open-paths }}
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       run: bash "${GITHUB_ACTION_PATH}/precheck.sh"

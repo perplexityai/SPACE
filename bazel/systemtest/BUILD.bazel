@@ -12,6 +12,21 @@ _KIND_RUST_BUILD = select({
     "//conditions:default": "release",
 })
 
+# Everything a Kind test reads that is not a Bazel output. The tests run on the
+# host against the checkout (`SPACE_REPO_ROOT`), so these are declared here to
+# keep the dependency graph honest rather than read through runfiles.
+_KIND_HOST_DATA = [
+    # Bump to rerun every Kind test after a host change Bazel cannot see.
+    "kind_host_salt.txt",
+    "//:kind_host_inputs",
+    # The workflows prepare the host the tests run on (KVM, sysctl limits, the
+    # pre-created cluster), so a workflow change must not reuse a cached pass.
+    "//:bazel_ci_config",
+    # The runner is selected by toolchain resolution, which `bazel query` (and
+    # so bazel-diff) does not follow. Naming it keeps a runner change visible.
+    "//bazel/systemtest/runner",
+]
+
 systemtest_plugin(
     name = "kind_plugin",
     binary = "//bazel/systemtest/plugin",
@@ -70,7 +85,7 @@ expand_template(
 sh_binary(
     name = "kind_direct_smoke_inner",
     srcs = [":kind_direct_smoke_script"],
-    data = [
+    data = _KIND_HOST_DATA + [
         "//docker:kind_service_images_manifest",
         "//space_smoke:space_smoke_bin",
     ],
@@ -117,8 +132,8 @@ systemtest(
     fixtures = [":kind_direct_cluster"],
     tags = [
         "kind-direct",
-        "local",
         "no-remote-exec",
+        "no-sandbox",
     ],
     target_compatible_with = [
         "@platforms//os:linux",
@@ -194,7 +209,7 @@ expand_template(
 sh_binary(
     name = "kind_kubernetes_smoke_inner",
     srcs = [":kind_kubernetes_smoke_script"],
-    data = [
+    data = _KIND_HOST_DATA + [
         "//docker:kind_service_images_manifest",
         "//space_smoke:space_smoke_bin",
     ],
@@ -254,8 +269,8 @@ _KIND_SMOKE_SHARD_COUNT = 14
         fixtures = [":kind_kubernetes_cluster"],
         tags = [
             "kind-smoke",
-            "local",
             "no-remote-exec",
+            "no-sandbox",
         ],
         target_compatible_with = [
             "@platforms//os:linux",
@@ -292,8 +307,8 @@ _KIND_FIREWALL_RULES_SCENARIOS = {
         fixtures = [":kind_kubernetes_no_telemetry_cluster"],
         tags = [
             "kind-firewall-rules",
-            "local",
             "no-remote-exec",
+            "no-sandbox",
         ],
         target_compatible_with = [
             "@platforms//os:linux",

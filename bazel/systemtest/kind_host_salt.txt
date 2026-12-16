@@ -1,0 +1,8 @@
+# Kind host salt. The Kind tests declare this file as `data`, so changing it
+# changes every Kind test's inputs: bazel-diff reruns the lanes and no cached
+# result from before the change can be reused.
+#
+# Bump the number when something the tests depend on changed outside the
+# repository, for example a GitHub runner image update that moved the kernel,
+# Docker, or Go. Say why in the commit message.
+1

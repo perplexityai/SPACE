@@ -269,6 +269,10 @@ py_binary(
     name = "space_smoke_bin",
     srcs = ["__main__.py"],
     main = "__main__.py",
+    # A stamped py_binary records the build time, which differs on every
+    # invocation. Kind tests run this under `--config=kind` (stamped), so the
+    # default would give them a new input, and a cache miss, on every run.
+    stamp = 0,
     visibility = ["//visibility:public"],
     deps = [
         ":space_smoke",

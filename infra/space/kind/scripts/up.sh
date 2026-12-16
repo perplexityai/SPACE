@@ -151,6 +151,8 @@ TILT_SETTINGS=(
   SPACE_KIND_RUST_PROFILE=release
   SPACE_KIND_RUST_INCREMENTAL_CODEGEN=0
   SPACE_KIND_BUILD_CACHE_REPOSITORY=
+  # install-shim.sh: the prebuilt shim to install instead of building ./shim
+  SPACE_SHIM_BIN=
   # telemetry_config.py OPTIONS
   SPACE_KIND_DATADOG_MODE=off
   SPACE_KIND_DATADOG_UNBOUNDED=

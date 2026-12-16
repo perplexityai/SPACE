@@ -438,7 +438,17 @@ def inspect_tarball(tar_path: Path) -> tuple[str, dict[str, str]]:
     return f"sha256:{digest}", labels
 
 
-def _validate_prebuilt_labels(source_desc: str, labels: dict[str, str], rust_build: str | None) -> tuple[str, str, bool]:
+# The revision label of an image built without stamping (Bazel's default).
+UNSTAMPED_REVISION = "unknown"
+
+
+def _validate_prebuilt_labels(
+    source_desc: str,
+    labels: dict[str, str],
+    rust_build: str | None,
+    *,
+    allow_unstamped: bool = False,
+) -> tuple[str, str, bool]:
     # Weakened Safeguards Are Justified: `--rust-build` is optional only for
     # pure-Go Kind helper images (`space-kind-sts-bridge`, `space-kind-fake-ec2`),
     # which contain no Rust binaries and carry no `kind-rust-build` label.
@@ -451,6 +461,15 @@ def _validate_prebuilt_labels(source_desc: str, labels: dict[str, str], rust_bui
                 f"label {actual_build!r}, expected {rust_build!r}"
             )
     revision = (labels.get(REVISION_LABEL) or "").strip()
+    if allow_unstamped and revision == UNSTAMPED_REVISION:
+        # Weakened Safeguards Are Justified: a tarball comes from the manifest
+        # the caller built for this run, not from a daemon tag an earlier
+        # build may have left behind, so its commit label is not what proves
+        # it current. Leaving the commit out keeps the image, and a test
+        # result that depends on it, the same across commits that do not
+        # change it. `check` still compares each running container's config
+        # digest with this tarball's. A stamped tarball is validated below.
+        return revision, checkout_commit() or "unknown", False
     if not revision or revision == "unknown":
         raise SystemExit(
             f"image-provenance: prebuilt image {source_desc} is missing a stamped "
@@ -506,7 +525,9 @@ def import_tarball(args: argparse.Namespace) -> int:
         )
     tar_path = Path(tar_entry)
     config, labels = inspect_tarball(tar_path)
-    revision, commit, clean = _validate_prebuilt_labels(str(tar_path), labels, args.rust_build)
+    revision, commit, clean = _validate_prebuilt_labels(
+        str(tar_path), labels, args.rust_build, allow_unstamped=True
+    )
     ref = f"{args.image}:tilt-{hex_digest(config)[:16]}"
     record = {
         "image": args.image,
