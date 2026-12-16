@@ -321,13 +321,92 @@ impl VolumeAttachTerminalError {
     }
 }
 
+/// A synchronous admission boundary, independent of the backing policy implementation.
+pub mod policy {
+    use super::{PublicSandboxId, PublicVolumeAccess, PublicVolumeId};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct Subject<'a> {
+        pub tenant_id: &'a str,
+        pub sandbox_id: PublicSandboxId,
+        /// Always absent in v1. Creator attribution is not verified identity.
+        pub verified_principal: Option<&'a str>,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum Action {
+        Mount { access: PublicVolumeAccess },
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct Resource<'a> {
+        pub volume_id: PublicVolumeId,
+        pub path: &'a str,
+        pub subpath: Option<&'a str>,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum Context {
+        SandboxCreate,
+        LiveMount,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum Outcome {
+        Allow,
+        Deny,
+        AskUser,
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct Decision {
+        pub outcome: Outcome,
+        pub rule_id: Option<String>,
+        pub policy_version: String,
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("Volume policy evaluation unavailable.")]
+    pub struct EvaluationError;
+
+    pub trait Evaluator: Send + Sync {
+        /// Evaluate locally without I/O or side effects. A failure is not a grant.
+        fn evaluate(
+            &self,
+            subject: Subject<'_>,
+            action: Action,
+            resource: Resource<'_>,
+            context: Context,
+        ) -> Result<Decision, EvaluationError>;
+    }
+
+    #[derive(Debug, Default)]
+    pub struct NoRules;
+
+    impl Evaluator for NoRules {
+        fn evaluate(
+            &self,
+            _: Subject<'_>,
+            _: Action,
+            _: Resource<'_>,
+            _: Context,
+        ) -> Result<Decision, EvaluationError> {
+            Ok(Decision {
+                outcome: Outcome::Allow,
+                rule_id: None,
+                policy_version: "none".into(),
+            })
+        }
+    }
+}
+
 /// A volume request refused before any operation starts.
 ///
 /// Each case answers with an existing [`PublicErrorCode`]; clients branch on
 /// the code and, where several cases share one, the `reason` detail. The HTTP
 /// status and `retryable` come from the API's error contract, except
 /// [`Self::MissingVolumeId`], which answers 422 like the body decoder.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum VolumeApiError {
     #[error("Size must be positive.")]
     InvalidSize,
@@ -355,25 +434,48 @@ pub enum VolumeApiError {
     LiveAttachUnsupported,
     #[error("Storage temporarily unavailable.")]
     StorageUnavailable,
+    #[error("Volume mount denied by policy.")]
+    PolicyDenied {
+        rule_id: Option<String>,
+        policy_version: String,
+    },
+    #[error("Volume mount requires approval.")]
+    ApprovalRequired {
+        rule_id: Option<String>,
+        policy_version: String,
+    },
+    #[error("Volume policy temporarily unavailable.")]
+    PolicyUnavailable,
 }
 
 impl VolumeApiError {
-    pub const ALL: &'static [Self] = &[
-        Self::InvalidSize,
-        Self::PathInvalid,
-        Self::PathReserved,
-        Self::SubpathInvalid,
-        Self::PathOverlap,
-        Self::MissingVolumeId,
-        Self::NotFound,
-        Self::VolumeInUse,
-        Self::SandboxNotRunning,
-        Self::IdempotencyConflict,
-        Self::LiveAttachUnsupported,
-        Self::StorageUnavailable,
-    ];
+    pub fn all() -> Vec<Self> {
+        vec![
+            Self::InvalidSize,
+            Self::PathInvalid,
+            Self::PathReserved,
+            Self::SubpathInvalid,
+            Self::PathOverlap,
+            Self::MissingVolumeId,
+            Self::NotFound,
+            Self::VolumeInUse,
+            Self::SandboxNotRunning,
+            Self::IdempotencyConflict,
+            Self::LiveAttachUnsupported,
+            Self::StorageUnavailable,
+            Self::PolicyDenied {
+                rule_id: None,
+                policy_version: "none".into(),
+            },
+            Self::ApprovalRequired {
+                rule_id: None,
+                policy_version: "none".into(),
+            },
+            Self::PolicyUnavailable,
+        ]
+    }
 
-    pub const fn code(self) -> PublicErrorCode {
+    pub const fn code(&self) -> PublicErrorCode {
         match self {
             Self::InvalidSize
             | Self::PathInvalid
@@ -385,12 +487,15 @@ impl VolumeApiError {
             Self::VolumeInUse | Self::SandboxNotRunning => PublicErrorCode::Conflict,
             Self::IdempotencyConflict => PublicErrorCode::IdempotencyConflict,
             Self::LiveAttachUnsupported => PublicErrorCode::FailedPrecondition,
-            Self::StorageUnavailable => PublicErrorCode::ServiceUnavailable,
+            Self::PolicyDenied { .. } | Self::ApprovalRequired { .. } => PublicErrorCode::Forbidden,
+            Self::StorageUnavailable | Self::PolicyUnavailable => {
+                PublicErrorCode::ServiceUnavailable
+            }
         }
     }
 
     /// The value of the `reason` detail, when the case carries one.
-    pub const fn reason(self) -> Option<&'static str> {
+    pub const fn reason(&self) -> Option<&'static str> {
         match self {
             Self::PathInvalid => Some(INVALID_REQUEST_REASON_VOLUME_PATH_INVALID),
             Self::PathReserved => Some(INVALID_REQUEST_REASON_VOLUME_PATH_RESERVED),
@@ -403,19 +508,37 @@ impl VolumeApiError {
             | Self::MissingVolumeId
             | Self::NotFound
             | Self::IdempotencyConflict
-            | Self::StorageUnavailable => None,
+            | Self::StorageUnavailable
+            | Self::PolicyUnavailable => None,
+            Self::PolicyDenied { .. } => Some("volume_policy_denied"),
+            Self::ApprovalRequired { .. } => Some("volume_approval_required"),
         }
     }
 
-    /// The envelope's `details`: the `reason`, when there is one.
-    pub fn details(self) -> Vec<PublicErrorDetail> {
-        self.reason()
-            .map(|reason| PublicErrorDetail {
-                key: CONFLICT_REASON_DETAIL_KEY.to_string(),
-                value: reason.to_string(),
-            })
-            .into_iter()
-            .collect()
+    pub fn details(&self) -> Vec<PublicErrorDetail> {
+        let mut details = Vec::new();
+        let mut push = |key: &str, value: Option<&str>| {
+            if let Some(value) = value {
+                details.push(PublicErrorDetail {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                });
+            }
+        };
+        push(CONFLICT_REASON_DETAIL_KEY, self.reason());
+        if let Self::PolicyDenied {
+            rule_id,
+            policy_version,
+        }
+        | Self::ApprovalRequired {
+            rule_id,
+            policy_version,
+        } = self
+        {
+            push("rule_id", rule_id.as_deref());
+            push("policy_version", Some(policy_version));
+        }
+        details
     }
 }
 

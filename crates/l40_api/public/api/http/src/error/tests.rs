@@ -333,14 +333,38 @@ async fn volume_errors_answer_their_contract_rows() {
             "service_unavailable",
             true,
         ),
+        (
+            VolumeApiError::PolicyDenied {
+                rule_id: None,
+                policy_version: "none".into(),
+            },
+            403,
+            "forbidden",
+            false,
+        ),
+        (
+            VolumeApiError::ApprovalRequired {
+                rule_id: None,
+                policy_version: "none".into(),
+            },
+            403,
+            "forbidden",
+            false,
+        ),
+        (
+            VolumeApiError::PolicyUnavailable,
+            503,
+            "service_unavailable",
+            true,
+        ),
     ];
     assert_eq!(
-        rows.iter().map(|row| row.0).collect::<Vec<_>>(),
-        VolumeApiError::ALL
+        rows.iter().map(|row| row.0.clone()).collect::<Vec<_>>(),
+        VolumeApiError::all()
     );
     for (error, status, code, retryable) in rows {
         let response = scope_request_id(REQUEST_ID.to_string(), async {
-            axum::response::IntoResponse::into_response(PublicApiError::volume(error))
+            axum::response::IntoResponse::into_response(PublicApiError::volume(error.clone()))
         })
         .await;
         assert_eq!(response.status().as_u16(), status, "{error:?}");
@@ -348,6 +372,10 @@ async fn volume_errors_answer_their_contract_rows() {
             serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         let details = match error.reason() {
+            Some(reason) if status == 403 => serde_json::json!([
+                {"key": "reason", "value": reason},
+                {"key": "policy_version", "value": "none"},
+            ]),
             Some(reason) => serde_json::json!([{"key": "reason", "value": reason}]),
             None => serde_json::json!([]),
         };
@@ -361,6 +389,39 @@ async fn volume_errors_answer_their_contract_rows() {
                 "details": details,
             }),
             "{error:?}"
+        );
+    }
+    for (error, reason) in [
+        (
+            VolumeApiError::PolicyDenied {
+                rule_id: Some("deny-A".into()),
+                policy_version: "v3".into(),
+            },
+            "volume_policy_denied",
+        ),
+        (
+            VolumeApiError::ApprovalRequired {
+                rule_id: Some("deny-A".into()),
+                policy_version: "v3".into(),
+            },
+            "volume_approval_required",
+        ),
+    ] {
+        let response = scope_request_id(REQUEST_ID.to_string(), async {
+            axum::response::IntoResponse::into_response(PublicApiError::volume(error))
+        })
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            body["details"],
+            serde_json::json!([
+                {"key": "reason", "value": reason},
+                {"key": "rule_id", "value": "deny-A"},
+                {"key": "policy_version", "value": "v3"},
+            ])
         );
     }
 }

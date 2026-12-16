@@ -194,26 +194,53 @@ fn every_error_row_matches_the_contract() {
             "Storage temporarily unavailable.",
             None,
         ),
+        (
+            VolumeApiError::PolicyDenied {
+                rule_id: None,
+                policy_version: "none".into(),
+            },
+            PublicErrorCode::Forbidden,
+            "Volume mount denied by policy.",
+            Some("volume_policy_denied"),
+        ),
+        (
+            VolumeApiError::ApprovalRequired {
+                rule_id: None,
+                policy_version: "none".into(),
+            },
+            PublicErrorCode::Forbidden,
+            "Volume mount requires approval.",
+            Some("volume_approval_required"),
+        ),
+        (
+            VolumeApiError::PolicyUnavailable,
+            PublicErrorCode::ServiceUnavailable,
+            "Volume policy temporarily unavailable.",
+            None,
+        ),
     ];
     assert_eq!(
-        rows.iter().map(|row| row.0).collect::<Vec<_>>(),
-        VolumeApiError::ALL
+        rows.iter().map(|row| row.0.clone()).collect::<Vec<_>>(),
+        VolumeApiError::all()
     );
     for (error, code, message, reason) in rows {
         assert_eq!(error.code(), code, "{error:?}");
         assert_eq!(error.to_string(), message, "{error:?}");
         assert_eq!(error.reason(), reason, "{error:?}");
-        let details = error.details();
-        match reason {
-            Some(reason) => assert_eq!(
-                details,
-                [PublicErrorDetail {
-                    key: "reason".to_string(),
-                    value: reason.to_string(),
-                }]
-            ),
-            None => assert!(details.is_empty(), "{error:?}"),
+        let mut expected = Vec::new();
+        if let Some(reason) = reason {
+            expected.push(PublicErrorDetail {
+                key: "reason".into(),
+                value: reason.into(),
+            });
         }
+        if code == PublicErrorCode::Forbidden {
+            expected.push(PublicErrorDetail {
+                key: "policy_version".into(),
+                value: "none".into(),
+            });
+        }
+        assert_eq!(error.details(), expected, "{error:?}");
     }
 }
 
@@ -738,14 +765,17 @@ mod in_memory {
                 mount(Some(volume.id), "/cache"),
             ],
         };
-        assert_eq!(api.validate_create_mounts(TENANT, &request), Ok(()));
         assert_eq!(
-            api.validate_create_mounts("tenant_U", &request),
+            api.validate_create_mounts(TENANT, sandbox_id, &request),
+            Ok(())
+        );
+        assert_eq!(
+            api.validate_create_mounts("tenant_U", sandbox_id, &request),
             Err(VolumeApiError::NotFound)
         );
         request.mounts[1].path = "/./data//cache".to_string();
         assert_eq!(
-            api.validate_create_mounts(TENANT, &request),
+            api.validate_create_mounts(TENANT, sandbox_id, &request),
             Err(VolumeApiError::PathOverlap)
         );
         assert_eq!(ready(api.get_volume(TENANT, volume.id)), Ok(volume.clone()));
@@ -753,7 +783,7 @@ mod in_memory {
         ready(api.mount_volume(TENANT, &key("m"), sandbox_id, request.mounts[0].clone()))
             .expect("not reserved by create admission");
         assert_eq!(
-            api.validate_create_mounts(TENANT, &request),
+            api.validate_create_mounts(TENANT, sandbox_id, &request),
             Err(VolumeApiError::VolumeInUse)
         );
     }
@@ -762,11 +792,14 @@ mod in_memory {
     fn create_and_live_mounts_share_target_and_subpath_validation() {
         let (api, sandbox_id, volume) = setup();
         let api = api.with_protected_paths(vec!["/system/agent".to_string()]);
-        let check = |request: MountVolumeRequest, error| {
+        let check = |request: MountVolumeRequest, error: VolumeApiError| {
             let create = SandboxCreateMounts {
                 mounts: vec![request.clone()],
             };
-            assert_eq!(api.validate_create_mounts(TENANT, &create), Err(error));
+            assert_eq!(
+                api.validate_create_mounts(TENANT, sandbox_id, &create),
+                Err(error.clone())
+            );
             assert_eq!(
                 ready(api.mount_volume(TENANT, &key("m"), sandbox_id, request)),
                 Err(error)
@@ -803,6 +836,176 @@ mod in_memory {
         );
     }
 
+    struct MountPolicy<'a> {
+        sandbox_id: PublicSandboxId,
+        volume_id: PublicVolumeId,
+        context: policy::Context,
+        calls: &'a std::sync::atomic::AtomicUsize,
+        steps: &'a [(&'a str, Option<policy::Outcome>)],
+    }
+
+    impl policy::Evaluator for MountPolicy<'_> {
+        fn evaluate(
+            &self,
+            subject: policy::Subject<'_>,
+            action: policy::Action,
+            resource: policy::Resource<'_>,
+            context: policy::Context,
+        ) -> Result<policy::Decision, policy::EvaluationError> {
+            let index = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let &(path, outcome) = self.steps.get(index).expect("unexpected policy evaluation");
+            assert_eq!(
+                subject,
+                policy::Subject {
+                    tenant_id: TENANT,
+                    sandbox_id: self.sandbox_id,
+                    verified_principal: None,
+                }
+            );
+            assert_eq!(
+                action,
+                policy::Action::Mount {
+                    access: PublicVolumeAccess::Write
+                }
+            );
+            assert_eq!(context, self.context);
+            assert_eq!(
+                resource,
+                policy::Resource {
+                    volume_id: self.volume_id,
+                    path,
+                    subpath: Some("project"),
+                }
+            );
+            Ok(policy::Decision {
+                outcome: outcome.ok_or(policy::EvaluationError)?,
+                rule_id: Some("rule-A".into()),
+                policy_version: "v3".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn live_policy_refusals_do_not_reserve_or_consume_the_key() {
+        use policy::Outcome::{Allow, AskUser, Deny};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (api, sandbox_id, _) = setup();
+        let volume = ready(api.create_volume(
+            TENANT,
+            Some("unverified-user"),
+            &key("named"),
+            CreateVolumeRequest { limit_mib: 1 },
+        ))
+        .expect("volume with attribution");
+        let calls = AtomicUsize::new(0);
+        let api = api
+            .with_policy(MountPolicy {
+                sandbox_id,
+                volume_id: volume.id,
+                context: policy::Context::LiveMount,
+                calls: &calls,
+                steps: &[
+                    ("/data", Some(Deny)),
+                    ("/data", Some(AskUser)),
+                    ("/data", None),
+                    ("/data", Some(Allow)),
+                ],
+            })
+            .with_protected_paths(vec!["/reserved".into()]);
+        let submit = |path| {
+            let mut request = mount(Some(volume.id), path);
+            request.subpath = Some("project".into());
+            ready(api.mount_volume(TENANT, &key("same"), sandbox_id, request))
+        };
+        assert_eq!(submit("/reserved/sub"), Err(VolumeApiError::PathReserved));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        for refusal in [
+            VolumeApiError::PolicyDenied {
+                rule_id: Some("rule-A".into()),
+                policy_version: "v3".into(),
+            },
+            VolumeApiError::ApprovalRequired {
+                rule_id: Some("rule-A".into()),
+                policy_version: "v3".into(),
+            },
+            VolumeApiError::PolicyUnavailable,
+        ] {
+            assert_eq!(submit("/data"), Err(refusal));
+            assert_eq!(ready(api.get_volume(TENANT, volume.id)), Ok(volume.clone()));
+        }
+        let accepted = submit("/data").expect("retry with original key");
+        let operation = api
+            .operation(TENANT, accepted.operation_id)
+            .expect("accepted operation");
+        assert_eq!(
+            operation.policy_decision,
+            policy::Decision {
+                outcome: Allow,
+                rule_id: Some("rule-A".into()),
+                policy_version: "v3".into(),
+            }
+        );
+        assert_eq!(submit("/data"), Ok(accepted.clone()));
+        assert!(api.finish_mount(accepted.operation_id, Ok(())));
+        assert_eq!(
+            ready(api.mount_volume(
+                TENANT,
+                &key("overlap"),
+                sandbox_id,
+                mount(Some(volume.id), "/data/other")
+            )),
+            Err(VolumeApiError::PathOverlap)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn create_validates_the_entire_list_before_policy_and_never_reserves() {
+        use policy::Outcome::{Allow, Deny};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (api, _, volume) = setup();
+        let sandbox_id = PublicSandboxId::new();
+        let calls = AtomicUsize::new(0);
+        let api = api.with_policy(MountPolicy {
+            sandbox_id,
+            volume_id: volume.id,
+            context: policy::Context::SandboxCreate,
+            calls: &calls,
+            steps: &[
+                ("/data", Some(Allow)),
+                ("/cache", Some(Deny)),
+                ("/data", Some(Allow)),
+            ],
+        });
+        let mut first = mount(Some(volume.id), "/data");
+        first.subpath = Some("project".into());
+        let mut request = SandboxCreateMounts {
+            mounts: vec![first.clone(), first],
+        };
+        assert_eq!(
+            api.validate_create_mounts(TENANT, sandbox_id, &request),
+            Err(VolumeApiError::PathOverlap)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        request.mounts[1].path = "/cache".into();
+        assert_eq!(
+            api.validate_create_mounts(TENANT, sandbox_id, &request),
+            Err(VolumeApiError::PolicyDenied {
+                rule_id: Some("rule-A".into()),
+                policy_version: "v3".into(),
+            })
+        );
+        request.mounts.truncate(1);
+        assert_eq!(
+            api.validate_create_mounts(TENANT, sandbox_id, &request),
+            Ok(())
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(ready(api.get_volume(TENANT, volume.id)), Ok(volume));
+    }
+
     #[test]
     fn a_mount_reserves_the_volume_and_starts_an_attach_operation() {
         let (api, sandbox_id, volume) = setup();
@@ -833,6 +1036,14 @@ mod in_memory {
             .operation(TENANT, accepted.operation_id)
             .expect("operation exists");
         assert_eq!(operation.state, OperationState::Running);
+        assert_eq!(
+            operation.policy_decision,
+            policy::Decision {
+                outcome: policy::Outcome::Allow,
+                rule_id: None,
+                policy_version: "none".into(),
+            }
+        );
         assert_eq!(api.operation("tenant_U", accepted.operation_id), None);
         let record = operation.record_json();
         assert_eq!(record["kind"], "attach_volume");
@@ -1026,13 +1237,16 @@ mod in_memory {
         api.set_storage_unavailable(true);
         let unavailable = Err(VolumeApiError::StorageUnavailable);
         assert_eq!(
-            api.validate_create_mounts(TENANT, &SandboxCreateMounts::default()),
+            api.validate_create_mounts(TENANT, sandbox_id, &SandboxCreateMounts::default()),
             Ok(())
         );
         let request = SandboxCreateMounts {
             mounts: vec![mount(Some(volume.id), "/data")],
         };
-        assert_eq!(api.validate_create_mounts(TENANT, &request), unavailable);
+        assert_eq!(
+            api.validate_create_mounts(TENANT, sandbox_id, &request),
+            unavailable
+        );
         assert_eq!(
             ready(api.create_volume(
                 TENANT,

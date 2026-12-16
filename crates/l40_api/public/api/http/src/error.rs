@@ -345,7 +345,12 @@ impl PublicApiError {
             }
             VolumeApiError::IdempotencyConflict => Self::idempotency_conflict(message),
             VolumeApiError::LiveAttachUnsupported => Self::failed_precondition(message),
-            VolumeApiError::StorageUnavailable => Self::service_unavailable(message),
+            VolumeApiError::PolicyDenied { .. } | VolumeApiError::ApprovalRequired { .. } => {
+                Self::forbidden(message)
+            }
+            VolumeApiError::StorageUnavailable | VolumeApiError::PolicyUnavailable => {
+                Self::service_unavailable(message)
+            }
         };
         debug_assert_eq!(rejected.code, error.code());
         rejected.details = error.details();

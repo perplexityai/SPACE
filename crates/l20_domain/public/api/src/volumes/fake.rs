@@ -18,6 +18,7 @@ use super::{
     ATTACH_VOLUME_OPERATION_KIND, CreateVolumeRequest, MountVolumeRequest, PublicVolume,
     PublicVolumeAttachment, PublicVolumeId, SandboxCreateMounts, UNUSED_VOLUME_EXPIRY, VolumeApi,
     VolumeApiError, VolumeAttachTerminalError, VolumeLifetime, VolumeState, mount_paths_overlap,
+    policy,
 };
 use crate::{
     IdempotencyKey, OperationId, OperationState, OperationTargetType, PublicSandboxId,
@@ -48,6 +49,8 @@ pub struct FakeMountOperation {
     pub sandbox_id: PublicSandboxId,
     pub volume_id: PublicVolumeId,
     pub path: String,
+    /// Admission audit data, not a reusable grant or part of the public operation.
+    pub policy_decision: policy::Decision,
     pub state: OperationState,
     pub terminal_error: Option<VolumeAttachTerminalError>,
     pub created_at: time::OffsetDateTime,
@@ -108,7 +111,8 @@ struct State {
 
 /// See the [module documentation](self).
 #[derive(Debug)]
-pub struct InMemoryVolumeApi {
+pub struct InMemoryVolumeApi<P = policy::NoRules> {
+    policy: P,
     protected_paths: Vec<String>,
     state: Mutex<State>,
 }
@@ -117,6 +121,7 @@ impl InMemoryVolumeApi {
     /// An empty fake whose clock reads `now`.
     pub fn new(now: time::OffsetDateTime) -> Self {
         Self {
+            policy: policy::NoRules,
             protected_paths: Vec::new(),
             state: Mutex::new(State {
                 now,
@@ -130,6 +135,16 @@ impl InMemoryVolumeApi {
             }),
         }
     }
+}
+
+impl<P: policy::Evaluator> InMemoryVolumeApi<P> {
+    pub fn with_policy<Q: policy::Evaluator>(self, policy: Q) -> InMemoryVolumeApi<Q> {
+        InMemoryVolumeApi {
+            policy,
+            protected_paths: self.protected_paths,
+            state: self.state,
+        }
+    }
 
     pub fn with_protected_paths(mut self, paths: Vec<String>) -> Self {
         self.protected_paths = paths;
@@ -141,6 +156,7 @@ impl InMemoryVolumeApi {
     pub fn validate_create_mounts(
         &self,
         tenant_id: &str,
+        sandbox_id: PublicSandboxId,
         request: &SandboxCreateMounts,
     ) -> Result<(), VolumeApiError> {
         if request.mounts.is_empty() {
@@ -154,8 +170,51 @@ impl InMemoryVolumeApi {
             if !matches!(state.volume(tenant_id, id)?.state, VolumeState::Available) {
                 return Err(VolumeApiError::VolumeInUse);
             }
+            state.check_target(sandbox_id, &mount.path)?;
+        }
+        for mount in &request.mounts {
+            self.check_policy(tenant_id, sandbox_id, mount, policy::Context::SandboxCreate)?;
         }
         Ok(())
+    }
+
+    fn check_policy(
+        &self,
+        tenant_id: &str,
+        sandbox_id: PublicSandboxId,
+        mount: &MountVolumeRequest,
+        context: policy::Context,
+    ) -> Result<policy::Decision, VolumeApiError> {
+        let decision = self
+            .policy
+            .evaluate(
+                policy::Subject {
+                    tenant_id,
+                    sandbox_id,
+                    verified_principal: None,
+                },
+                policy::Action::Mount {
+                    access: mount.access,
+                },
+                policy::Resource {
+                    volume_id: mount.volume_id.ok_or(VolumeApiError::MissingVolumeId)?,
+                    path: &mount.path,
+                    subpath: mount.subpath.as_deref(),
+                },
+                context,
+            )
+            .map_err(|_| VolumeApiError::PolicyUnavailable)?;
+        match decision.outcome {
+            policy::Outcome::Allow => Ok(decision),
+            policy::Outcome::Deny => Err(VolumeApiError::PolicyDenied {
+                rule_id: decision.rule_id,
+                policy_version: decision.policy_version,
+            }),
+            policy::Outcome::AskUser => Err(VolumeApiError::ApprovalRequired {
+                rule_id: decision.rule_id,
+                policy_version: decision.policy_version,
+            }),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -286,6 +345,21 @@ impl InMemoryVolumeApi {
 }
 
 impl State {
+    fn check_target(&self, sandbox_id: PublicSandboxId, path: &str) -> Result<(), VolumeApiError> {
+        let overlaps = self
+            .volumes
+            .values()
+            .flat_map(|volume| &volume.attachments)
+            .chain(self.fenced_targets.values())
+            .any(|attachment| {
+                attachment.sandbox_id == sandbox_id && mount_paths_overlap(&attachment.path, path)
+            });
+        if overlaps {
+            return Err(VolumeApiError::PathOverlap);
+        }
+        Ok(())
+    }
+
     fn available(&self) -> Result<(), VolumeApiError> {
         if self.storage_unavailable {
             return Err(VolumeApiError::StorageUnavailable);
@@ -312,7 +386,7 @@ impl State {
     }
 }
 
-impl VolumeApi for InMemoryVolumeApi {
+impl<P: policy::Evaluator> VolumeApi for InMemoryVolumeApi<P> {
     async fn create_volume(
         &self,
         tenant_id: &str,
@@ -415,18 +489,9 @@ impl VolumeApi for InMemoryVolumeApi {
         if !matches!(volume.state, VolumeState::Available) && !same_sandbox {
             return Err(VolumeApiError::VolumeInUse);
         }
-        let overlaps = state
-            .volumes
-            .values()
-            .flat_map(|volume| &volume.attachments)
-            .chain(state.fenced_targets.values())
-            .any(|attachment| {
-                attachment.sandbox_id == sandbox_id
-                    && mount_paths_overlap(&attachment.path, &request.path)
-            });
-        if overlaps {
-            return Err(VolumeApiError::PathOverlap);
-        }
+        state.check_target(sandbox_id, &request.path)?;
+        let policy_decision =
+            self.check_policy(tenant_id, sandbox_id, &request, policy::Context::LiveMount)?;
 
         let operation_id = OperationId::new();
         let now = state.now;
@@ -451,6 +516,7 @@ impl VolumeApi for InMemoryVolumeApi {
                 sandbox_id,
                 volume_id,
                 path: request.path.clone(),
+                policy_decision,
                 state: OperationState::Running,
                 terminal_error: None,
                 created_at: now,
