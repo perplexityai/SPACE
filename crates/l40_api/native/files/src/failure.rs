@@ -75,6 +75,7 @@ impl WorkerFailure {
                 refused_before_start: false,
                 refused_for_successor: false,
                 guest_path_not_found: false,
+                transport_lost: false,
             };
         }
         if pplx_space_common_grpc::is_client_transport_failure(status) {
