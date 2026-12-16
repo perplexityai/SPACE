@@ -49,6 +49,9 @@ pub(super) struct PassRecord {
     /// had already used the budget or stopped answering. The next pass sends
     /// them first, so the same leading templates can't use every budget.
     pub(super) deferred_templates: BTreeSet<String>,
+    /// Inheriting sandboxes that waited because their template was deferred.
+    /// The next pass asks for them in its first batch.
+    pub(super) deferred_inheritors: BTreeSet<SandboxId>,
 }
 
 /// How long Template Manager may take to store one template's default. The
@@ -63,6 +66,8 @@ const TEMPLATE_PASS_BUDGET: Duration = Duration::from_secs(30);
 
 /// [`PassRecord::deferred_templates`] from the last pass that finished.
 static DEFERRED_TEMPLATES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// [`PassRecord::deferred_inheritors`] from the last pass that finished.
+static DEFERRED_INHERITORS: Mutex<BTreeSet<SandboxId>> = Mutex::new(BTreeSet::new());
 
 fn budget_spent() -> String {
     format!(
@@ -129,24 +134,17 @@ pub(super) fn network_policy_state_requests(
         .collect()
 }
 
-/// The templates a pass asks the internal API for with its first request.
-/// A full pass adds the deferred templates the node doesn't list, ones only
-/// inheriting sandboxes name: fetched with a later batch, they would wait
-/// behind the first batch's templates every pass. A triggered pass asks only
-/// for its own items.
-pub(super) fn templates_to_ask(
-    mut templates: Vec<String>,
-    deferred: &BTreeSet<String>,
-    full_pass: bool,
-) -> Vec<String> {
-    if full_pass {
-        for template in deferred {
-            if !templates.contains(template) {
-                templates.push(template.clone());
-            }
-        }
-    }
-    templates
+/// Put the inheriting sandboxes in `deferred_inheritors` first, so the
+/// first batch fetches their templates. A template only inheritors name
+/// comes with its inheritor's batch, and in a later batch it would wait
+/// behind the first batch's templates every pass.
+pub(super) fn deferred_inheritors_first(
+    sandbox_ids: &mut [String],
+    deferred_inheritors: &BTreeSet<SandboxId>,
+) {
+    sandbox_ids.sort_by_key(|sandbox_id| {
+        !parse_sandbox_id(sandbox_id).is_ok_and(|id| deferred_inheritors.contains(&id))
+    });
 }
 
 pub(super) async fn refresh_network_policy(
@@ -157,19 +155,23 @@ pub(super) async fn refresh_network_policy(
     sandbox_listing: &InboundSandboxListing,
 ) -> Result<InboundFacetResult, String> {
     let full_pass = matches!(scope, FacetScope::Full);
-    let (templates, sandbox_ids) = match resolve_network_policy_scope(scope, sandbox_listing).await
-    {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            finish_forward_rules_pass(None);
-            return Err(error);
-        }
-    };
+    let (templates, mut sandbox_ids) =
+        match resolve_network_policy_scope(scope, sandbox_listing).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                finish_forward_rules_pass(None);
+                return Err(error);
+            }
+        };
     let deferred_templates = DEFERRED_TEMPLATES
         .lock()
         .map(|deferred| deferred.clone())
         .unwrap_or_default();
-    let templates = templates_to_ask(templates, &deferred_templates, full_pass);
+    let deferred_inheritors = DEFERRED_INHERITORS
+        .lock()
+        .map(|deferred| deferred.clone())
+        .unwrap_or_default();
+    deferred_inheritors_first(&mut sandbox_ids, &deferred_inheritors);
     let mut stats = ReconcileStats {
         templates_seen: templates.len() as u64,
         sandboxes_seen: sandbox_ids.len() as u64,
@@ -177,6 +179,7 @@ pub(super) async fn refresh_network_policy(
     };
     let mut pass = PassRecord {
         deferred_templates,
+        deferred_inheritors,
         ..PassRecord::default()
     };
     if templates.is_empty() && sandbox_ids.is_empty() {
@@ -249,12 +252,19 @@ pub(super) async fn refresh_network_policy(
     // which held items are gone.
     finish_forward_rules_pass((full_pass && passed.is_ok()).then_some(&pass.seen));
     if full_pass && passed.is_ok() {
-        // A deferred template the internal API didn't return is gone.
+        // A complete full pass saw every item the node still has.
         pass.deferred_templates
             .retain(|template| pass.seen.contains(&format!("template:{template}")));
+        pass.deferred_inheritors.retain(|sandbox_id| {
+            pass.seen
+                .contains(&NetworkPolicyTarget::sandbox(*sandbox_id).as_element_string())
+        });
     }
     if let Ok(mut deferred) = DEFERRED_TEMPLATES.lock() {
         *deferred = pass.deferred_templates;
+    }
+    if let Ok(mut deferred) = DEFERRED_INHERITORS.lock() {
+        *deferred = pass.deferred_inheritors;
     }
     passed.map(|()| InboundFacetResult {
         stats,
@@ -696,6 +706,7 @@ where
             parse_sandbox_id(&sandbox.sandbox_id).map_err(|error| error.to_string())?;
         let item = NetworkPolicyTarget::sandbox(sandbox_id).as_element_string();
         pass.seen.insert(item.clone());
+        pass.deferred_inheritors.remove(&sandbox_id);
         if let Some(error) = local_sandbox_policies.failed.get(&sandbox_id) {
             record_element_error(
                 element_errors,
@@ -737,6 +748,9 @@ where
                 continue;
             }
             Some(SandboxWait::TemplateFailed) => {
+                if pass.deferred_templates.contains(&sandbox.template) {
+                    pass.deferred_inheritors.insert(sandbox_id);
+                }
                 note_forward_rules(&item, false, node_id, sandbox.generation, "");
                 record_element_error(
                     element_errors,

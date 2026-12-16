@@ -2515,11 +2515,11 @@ async fn templates_the_budget_cut_off_go_first_next_pass() {
 }
 
 /// A template only an inheriting sandbox names is fetched with that
-/// sandbox's batch. When the budget runs out before it, the next full pass
-/// asks for it with the first request, so it goes ahead of the templates the
-/// node lists instead of waiting behind them every pass.
+/// sandbox's batch. When the budget runs out before it, the next pass puts
+/// the sandbox in its first batch, so the template comes with the first
+/// response and goes ahead of the templates the node lists.
 #[tokio::test(start_paused = true)]
-async fn a_full_pass_asks_first_for_a_template_a_later_batch_deferred() {
+async fn an_inheritor_whose_template_was_deferred_goes_in_the_first_batch() {
     use network_policy::{ForwardRuleReaders, add_inherited_templates};
     use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
     let state = |name: &str| TemplateNetworkPolicyState {
@@ -2527,9 +2527,12 @@ async fn a_full_pass_asks_first_for_a_template_a_later_batch_deferred() {
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
     };
+    let fetch =
+        |names: Vec<String>| std::future::ready(Ok(names.iter().map(|name| state(name)).collect()));
     let listed = (0..8).map(|i| format!("t-{i}")).collect::<Vec<_>>();
+    let inheritor_id = SandboxId::new();
     let inheritor = SandboxNetworkPolicyState {
-        sandbox_id: SandboxId::new().to_string(),
+        sandbox_id: inheritor_id.to_string(),
         source: NetworkPolicySource::Template as i32,
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
@@ -2542,7 +2545,7 @@ async fn a_full_pass_asks_first_for_a_template_a_later_batch_deferred() {
     let mut readers = ForwardRuleReaders::new(|_| std::future::ready(true));
 
     // First pass: the listed templates use the budget in the first batch, so
-    // the inheritor's template, fetched with the second batch, isn't sent.
+    // the template the second batch's inheritor names isn't sent.
     let mut first = network_policy::PassRecord::default();
     let mut asked: BTreeSet<String> = listed.iter().cloned().collect();
     let batches = [
@@ -2556,10 +2559,7 @@ async fn a_full_pass_asks_first_for_a_template_a_later_batch_deferred() {
         },
     ];
     for mut response in batches {
-        add_inherited_templates(&mut response, &mut asked, &mut BTreeMap::new(), |names| {
-            std::future::ready(Ok(names.iter().map(|name| state(name)).collect()))
-        })
-        .await;
+        add_inherited_templates(&mut response, &mut asked, &mut BTreeMap::new(), fetch).await;
         network_policy::apply_network_policy_state(
             response,
             &mut ReconcileStats::default(),
@@ -2573,29 +2573,40 @@ async fn a_full_pass_asks_first_for_a_template_a_later_batch_deferred() {
         .unwrap();
     }
     assert!(first.deferred_templates.contains("late"));
+    assert!(first.deferred_inheritors.contains(&inheritor_id));
 
-    // Next full pass: the first request asks for it, and it is sent first.
+    // Next pass: the inheritor is in the first batch, and its template is
+    // sent first.
+    let mut sandbox_ids = vec![SandboxId::new().to_string(), inheritor.sandbox_id.clone()];
+    network_policy::deferred_inheritors_first(&mut sandbox_ids, &first.deferred_inheritors);
     let requests = network_policy::network_policy_state_requests(
         "node-1",
         None,
-        network_policy::templates_to_ask(listed.clone(), &first.deferred_templates, true),
-        vec![inheritor.sandbox_id.clone()],
+        listed.clone(),
+        sandbox_ids,
         1,
     );
-    assert!(requests[0].templates.contains(&"late".to_owned()));
+    assert_eq!(
+        requests[0].sandbox_ids,
+        std::slice::from_ref(&inheritor.sandbox_id)
+    );
+    let mut response = GetNodeNetworkPolicyStateResponse {
+        templates: requests[0]
+            .templates
+            .iter()
+            .map(|name| state(name))
+            .collect(),
+        sandboxes: vec![inheritor.clone()],
+    };
+    let mut asked: BTreeSet<String> = listed.iter().cloned().collect();
+    add_inherited_templates(&mut response, &mut asked, &mut BTreeMap::new(), fetch).await;
     let mut second = network_policy::PassRecord {
         deferred_templates: first.deferred_templates.clone(),
+        deferred_inheritors: first.deferred_inheritors.clone(),
         ..Default::default()
     };
     network_policy::apply_network_policy_state(
-        GetNodeNetworkPolicyStateResponse {
-            templates: requests[0]
-                .templates
-                .iter()
-                .map(|name| state(name))
-                .collect(),
-            sandboxes: Vec::new(),
-        },
+        response,
         &mut ReconcileStats::default(),
         "node-1",
         &mut managers,
@@ -2606,10 +2617,13 @@ async fn a_full_pass_asks_first_for_a_template_a_later_batch_deferred() {
     .await
     .unwrap();
     assert!(second.template_defaults.contains_key("late"));
-    // A triggered pass asks only for what it was given.
     assert!(
-        network_policy::templates_to_ask(Vec::new(), &first.deferred_templates, false).is_empty()
+        managers
+            .applied_sandboxes
+            .iter()
+            .any(|(sandbox_id, _)| *sandbox_id == inheritor.sandbox_id)
     );
+    assert!(second.deferred_inheritors.is_empty());
 }
 
 /// A template whose default fails to apply doesn't stop the pass: the next
