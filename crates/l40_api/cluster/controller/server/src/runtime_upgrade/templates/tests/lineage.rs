@@ -427,3 +427,35 @@ async fn a_cycle_of_bases_fails_without_retrying() -> TestResult {
     assert_eq!(fixture.twin("left", &left_hash).await?, None);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn base_twin_commit_pins_canary_across_default_change() -> TestResult {
+    let Some(fx) = Fixture::new().await? else {
+        return Ok(());
+    };
+    for n in ["base", "other", "derived"] {
+        fx.template(n).await?;
+    }
+    let (_, bh) = fx.release("base", 0x1b, None).await?;
+    let (_, oh) = fx.release("other", 0x1c, None).await?;
+    let (_, dh) = fx.release("derived", 0x1d, Some(("base", &bh))).await?;
+    fx.set_default(fx.e1).await?;
+    let cid = fx.campaign(CampaignPhase::Canary, 1).await?;
+    let trig = "CREATE FUNCTION flip_def() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN          IF NEW.template_name='base' THEN          UPDATE runtime_environment_policy SET default_environment_ref=NULL WHERE singleton;          END IF; RETURN NEW; END $$;          CREATE TRIGGER flip_def AFTER INSERT ON template_releases FOR EACH ROW EXECUTE FUNCTION flip_def();";
+    sqlx::raw_sql(trig).execute(fx.pool()).await?;
+    let rec = fx.reconciler();
+    for _ in 0..2 {
+        fx.tick(&rec).await;
+    }
+    assert!(fx.twin("base", &bh).await?.is_some() && fx.twin("derived", &dh).await?.is_none());
+    sqlx::raw_sql("DROP TRIGGER flip_def ON template_releases; DROP FUNCTION flip_def();")
+        .execute(fx.pool())
+        .await?;
+    fx.set_default(fx.e1).await?;
+    for _ in 0..2 {
+        fx.tick(&rec).await;
+    }
+    assert!(fx.twin("derived", &dh).await?.is_some() && fx.twin("other", &oh).await?.is_none());
+    assert_eq!(fx.counts(cid).await?.done, 1);
+    Ok(())
+}

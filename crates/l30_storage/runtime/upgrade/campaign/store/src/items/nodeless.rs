@@ -286,8 +286,8 @@ const NODELESS_SELECTED: &str = sql!(
     "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4)
      SELECT (SELECT total FROM in_flight), ARRAY(SELECT i.subject_id FROM runtime_upgrade_items i
          WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.subject_kind = $6 AND i.phase = $2 AND i.subject_id = ANY($7)
-           AND (NOT $8 OR (i.started = TRUE AND CASE WHEN i.last_error IS NULL OR starts_with(i.last_error, 'before fresh run started: ') THEN FALSE WHEN i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: ') THEN TRUE ELSE FALSE END)
-                OR NOT EXISTS (SELECT 1 FROM runtime_upgrade_items s WHERE s.campaign_id = $1 AND s.phase = $2 AND s.started = TRUE AND CASE WHEN s.last_error IS NULL OR starts_with(s.last_error, 'before fresh run started: ') THEN FALSE WHEN s.attempts > 0 OR s.last_error = 'run started' OR starts_with(s.last_error, 'after partial move: ') THEN TRUE ELSE FALSE END))
+           AND (NOT $8 OR ((i.started = TRUE OR $9) AND CASE WHEN i.last_error IS NULL OR starts_with(i.last_error, 'before fresh run started: ') THEN FALSE WHEN i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: ') THEN TRUE ELSE FALSE END)
+                OR NOT EXISTS (SELECT 1 FROM runtime_upgrade_items s WHERE s.campaign_id = $1 AND s.phase = $2 AND (s.started = TRUE OR $9) AND CASE WHEN s.last_error IS NULL OR starts_with(s.last_error, 'before fresh run started: ') THEN FALSE WHEN s.attempts > 0 OR s.last_error = 'run started' OR starts_with(s.last_error, 'after partial move: ') THEN TRUE ELSE FALSE END))
          ORDER BY array_position($7, i.subject_id), i.subject_id LIMIT $3)"
 );
 
@@ -427,6 +427,7 @@ pub(super) async fn nodeless_candidates(
             .bind(h.subject_kind.as_str())
             .bind(s)
             .bind(h.canary)
+            .bind(is_templates)
     } else if h.canary {
         match (is_templates, tpl_pinned, after) {
             (true, true, Some(cur)) => head(TEMPLATES_CANARY_AFTER).bind(cur),

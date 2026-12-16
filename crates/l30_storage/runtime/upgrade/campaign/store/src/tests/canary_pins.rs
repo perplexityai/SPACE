@@ -35,6 +35,10 @@ async fn sel_ids(d: &Db, c: CampaignId, ids: &[Uuid], l: u32) -> TestResult<Vec<
     let v = lease_selected_items(d, c, ids, LEASE, l).await?;
     Ok(v.iter().map(|i| i.subject_id).collect())
 }
+async fn fin(p: &PgPool, it: &LeasedItem, o: ItemOutcome) -> TestResult {
+    assert!(finish_item(p, it, &o).await?);
+    Ok(())
+}
 
 async fn started_flag(p: &PgPool, cid: CampaignId, sid: Uuid) -> TestResult<bool> {
     Ok(sqlx::query_scalar(sql!(
@@ -115,20 +119,13 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
         // Retry, mark_leased_partial_move+Release, redrive_expired, and mixed-version partial-move
         // receipts promote/keep started=true and pin the canary across all selection verbs.
         let l1 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
-        assert!(finish_item(pool, &l1[0], &ItemOutcome::Release(ItemError::new("gated"))).await?);
+        fin(pool, &l1[0], ItemOutcome::Release(ItemError::new("gated"))).await?;
         assert_eq!(sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0], ids[0]);
         reset_all(pool, cid).await?;
         let l_r = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
-        assert!(finish_item(pool, &l_r[0], &ItemOutcome::Retry(ItemError::new("retry"))).await?);
+        fin(pool, &l_r[0], ItemOutcome::Retry(ItemError::new("retry"))).await?;
         let l_sk = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
-        assert!(
-            finish_item(
-                pool,
-                &l_sk[0],
-                &ItemOutcome::Skipped(ItemError::new("done"))
-            )
-            .await?
-        );
+        fin(pool, &l_sk[0], ItemOutcome::Skipped(ItemError::new("done"))).await?;
         // Simulate a skipped row left with `started = TRUE` by an older writer; new insert_pending
         // clears `started = FALSE` on reopen so untouched items stay ahead of it.
         sqlx::query(sql!(
@@ -151,16 +148,14 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
         // Mixed-version skip-and-reopen: even if an older insert_pending omits `started = FALSE`,
         // finish_item_phase(Skipped) already cleared `started`, so reopened items stay unpinned.
         let l_r2 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
-        assert!(finish_item(pool, &l_r2[0], &ItemOutcome::Retry(ItemError::new("retry"))).await?);
+        fin(pool, &l_r2[0], ItemOutcome::Retry(ItemError::new("retry"))).await?;
         let l_sk2 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
-        assert!(
-            finish_item(
-                pool,
-                &l_sk2[0],
-                &ItemOutcome::Skipped(ItemError::new("done"))
-            )
-            .await?
-        );
+        fin(
+            pool,
+            &l_sk2[0],
+            ItemOutcome::Skipped(ItemError::new("done")),
+        )
+        .await?;
         assert!(
             !started_flag(pool, cid, ids[1]).await?,
             "{kind:?}: finish_item(Skipped) must clear stored started=FALSE"
@@ -180,28 +175,19 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
         let mut tx = pool.begin().await?;
         assert!(mark_leased_partial_move(&mut *tx, &l_pm[0]).await?);
         tx.commit().await?;
-        assert!(
-            finish_item(
-                pool,
-                &l_pm[0],
-                &ItemOutcome::Release(ItemError::new("held"))
-            )
-            .await?
-        );
+        fin(pool, &l_pm[0], ItemOutcome::Release(ItemError::new("held"))).await?;
         assert_eq!(sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0], ids[1]);
         reset_all(pool, cid).await?;
 
         // retry_failed clears `started` on ordinary failures so untouched subjects can lease,
         // while preserving `started` on failed items carrying a progress receipt.
         let l_fail = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
-        assert!(
-            finish_item(
-                pool,
-                &l_fail[0],
-                &ItemOutcome::Failed(ItemError::new("boom"))
-            )
-            .await?
-        );
+        fin(
+            pool,
+            &l_fail[0],
+            ItemOutcome::Failed(ItemError::new("boom")),
+        )
+        .await?;
         assert!(
             !started_flag(pool, cid, ids[1]).await?,
             "{kind:?}: finish_item(Failed) without receipt must clear stored started=FALSE"
@@ -226,14 +212,12 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
             let mut tx = pool.begin().await?;
             assert!(mark_leased_partial_move(&mut *tx, &l_pmf[0]).await?);
             tx.commit().await?;
-            assert!(
-                finish_item(
-                    pool,
-                    &l_pmf[0],
-                    &ItemOutcome::Failed(ItemError::new("partial"))
-                )
-                .await?
-            );
+            fin(
+                pool,
+                &l_pmf[0],
+                ItemOutcome::Failed(ItemError::new("partial")),
+            )
+            .await?;
             pause_campaign(&db, cid, &PhaseChange::default()).await?;
             resume_campaign(&db, cid, &PhaseChange::default(), true).await?;
             assert_eq!(sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0], ids[1]);
@@ -252,14 +236,7 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
 
         set_mark(pool, (cid, ids[1]), (false, 0, Some(RUN_STARTED))).await?;
         let l_mv = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
-        assert!(
-            finish_item(
-                pool,
-                &l_mv[0],
-                &ItemOutcome::Release(ItemError::new("held"))
-            )
-            .await?
-        );
+        fin(pool, &l_mv[0], ItemOutcome::Release(ItemError::new("held"))).await?;
         assert_eq!(sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?[0], ids[1]);
         reset_all(pool, cid).await?;
 
@@ -645,9 +622,9 @@ async fn old_admin_retry_failed_unpins_unreceipted_failures_and_keeps_receipts()
         // Partial rollback / rollback+roll-forward: HEAD Retry (sets started=TRUE) -> HEAD ordinary Failed
         // -> old-admin retry_failed must NOT leave ids[1] pinned ahead of untouched subjects on any lease path.
         let l_r = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
-        assert!(finish_item(pool, &l_r[0], &ItemOutcome::Retry(ItemError::new("retry"))).await?);
+        fin(pool, &l_r[0], ItemOutcome::Retry(ItemError::new("retry"))).await?;
         let l_f = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
-        assert!(finish_item(pool, &l_f[0], &ItemOutcome::Failed(ItemError::new("boom"))).await?);
+        fin(pool, &l_f[0], ItemOutcome::Failed(ItemError::new("boom"))).await?;
         assert!(
             !started_flag(pool, cid, ids[1]).await?,
             "{kind:?}: ordinary Failed must clear stored started=FALSE before old-admin retry"
@@ -660,14 +637,7 @@ async fn old_admin_retry_failed_unpins_unreceipted_failures_and_keeps_receipts()
         let first = lease_items(&db, cid, LEASE, 3).await?;
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].subject_id, first_expected, "{kind:?}: lease_items");
-        assert!(
-            finish_item(
-                pool,
-                &first[0],
-                &ItemOutcome::Release(ItemError::new("rel"))
-            )
-            .await?
-        );
+        fin(pool, &first[0], ItemOutcome::Release(ItemError::new("rel"))).await?;
 
         let mut cur = Some(ids[1]);
         assert_eq!(
@@ -680,7 +650,7 @@ async fn old_admin_retry_failed_unpins_unreceipted_failures_and_keeps_receipts()
         // Final-attempt redrive_expired without receipt -> old-admin retry_failed also stays unpinned.
         // Record a nonempty Retry first so `started = TRUE` before the final lease expires.
         let l_r1 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
-        assert!(finish_item(pool, &l_r1[0], &ItemOutcome::Retry(ItemError::new("try1"))).await?);
+        fin(pool, &l_r1[0], ItemOutcome::Retry(ItemError::new("try1"))).await?;
         let l_exp = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
         sqlx::query(sql!(
             "UPDATE runtime_upgrade_items SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE campaign_id = $1 AND subject_id = $2"
@@ -709,14 +679,12 @@ async fn old_admin_retry_failed_unpins_unreceipted_failures_and_keeps_receipts()
             let mut tx = pool.begin().await?;
             assert!(mark_leased_partial_move(&mut *tx, &l_pm[0]).await?);
             tx.commit().await?;
-            assert!(
-                finish_item(
-                    pool,
-                    &l_pm[0],
-                    &ItemOutcome::Failed(ItemError::new("partial"))
-                )
-                .await?
-            );
+            fin(
+                pool,
+                &l_pm[0],
+                ItemOutcome::Failed(ItemError::new("partial")),
+            )
+            .await?;
             pause_campaign(&db, cid, &PhaseChange::default()).await?;
             old_admin_retry_to_canary(cid).await?;
             let mut cur = Some(ids[1]);
@@ -739,23 +707,19 @@ async fn old_admin_retry_failed_unpins_unreceipted_failures_and_keeps_receipts()
     let l_keep = lease_selected_items(&db, rc, &[r_ids[0]], LEASE, 1).await?;
     let l_fail = lease_selected_items(&db, rc, &[r_ids[1]], LEASE, 1).await?;
     let l_other0 = lease_selected_items(&db, rc, &[r_ids[2]], LEASE, 1).await?;
-    assert!(
-        finish_item(
-            pool,
-            &l_other0[0],
-            &ItemOutcome::Retry(ItemError::new("retry"))
-        )
-        .await?
-    );
+    fin(
+        pool,
+        &l_other0[0],
+        ItemOutcome::Retry(ItemError::new("retry")),
+    )
+    .await?;
     let l_other = lease_selected_items(&db, rc, &[r_ids[2]], LEASE, 1).await?;
-    assert!(
-        finish_item(
-            pool,
-            &l_fail[0],
-            &ItemOutcome::Failed(ItemError::new("boom"))
-        )
-        .await?
-    );
+    fin(
+        pool,
+        &l_fail[0],
+        ItemOutcome::Failed(ItemError::new("boom")),
+    )
+    .await?;
     assert!(!started_flag(pool, rc, r_ids[1]).await?);
     pause_campaign(&db, rc, &PhaseChange::default()).await?;
     old_admin_retry_to_canary(rc).await?;
@@ -766,28 +730,24 @@ async fn old_admin_retry_failed_unpins_unreceipted_failures_and_keeps_receipts()
     let mut tx1 = db.begin().await?;
     assert!(mark_leased_partial_move(&mut tx1, &l_keep[0]).await?);
     tx1.commit().await?;
-    assert!(
-        finish_item(
-            pool,
-            &l_keep[0],
-            &ItemOutcome::Retry(ItemError::new("after"))
-        )
-        .await?
-    );
+    fin(
+        pool,
+        &l_keep[0],
+        ItemOutcome::Retry(ItemError::new("after")),
+    )
+    .await?;
 
     // Keep l_other live while checking stamp refusal, then release it to free the canary slot
     // before asserting r_ids[1] still cannot lease while receipt-bearing r_ids[0] can.
     let mut tx2 = db.begin().await?;
     assert!(!mark_leased_partial_move(&mut tx2, &l_other[0]).await?);
     tx2.rollback().await?;
-    assert!(
-        finish_item(
-            pool,
-            &l_other[0],
-            &ItemOutcome::Release(ItemError::new("free"))
-        )
-        .await?
-    );
+    fin(
+        pool,
+        &l_other[0],
+        ItemOutcome::Release(ItemError::new("free")),
+    )
+    .await?;
     assert!(
         lease_selected_items(&db, rc, &[r_ids[1]], LEASE, 1)
             .await?
@@ -826,7 +786,7 @@ async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receip
         for errs in [&[""][..], &["timeout", ""][..]] {
             for &err in errs {
                 let l = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
-                assert!(finish_item(pool, &l[0], &ItemOutcome::Retry(ItemError::new(err))).await?);
+                fin(pool, &l[0], ItemOutcome::Retry(ItemError::new(err))).await?;
             }
             assert!(
                 !started_flag(pool, cid, ids[1]).await?,
@@ -852,7 +812,7 @@ async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receip
         // 1. Stale started=TRUE with last_error=NULL (left by an older writer) -> Release("busy")
         // writes UNSTARTED_PREFIX and must clear started=FALSE so Canary leases an untouched subject first.
         let l1 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
-        assert!(finish_item(pool, &l1[0], &ItemOutcome::Retry(ItemError::new(""))).await?);
+        fin(pool, &l1[0], ItemOutcome::Retry(ItemError::new(""))).await?;
         let l2 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
         sqlx::query(sql!(
             "UPDATE runtime_upgrade_items SET started = TRUE, last_error = NULL
@@ -862,7 +822,7 @@ async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receip
         .bind(ids[1])
         .execute(pool)
         .await?;
-        assert!(finish_item(pool, &l2[0], &ItemOutcome::Release(ItemError::new("busy"))).await?);
+        fin(pool, &l2[0], ItemOutcome::Release(ItemError::new("busy"))).await?;
         assert!(
             !started_flag(pool, cid, ids[1]).await?,
             "{kind:?}: unstarted release after empty retry must persist started=FALSE"
@@ -880,9 +840,9 @@ async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receip
 
         // 2. Adjacent control: Retry with non-empty error -> Release("busy") preserves started=TRUE.
         let l3 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
-        assert!(finish_item(pool, &l3[0], &ItemOutcome::Retry(ItemError::new("rpc err"))).await?);
+        fin(pool, &l3[0], ItemOutcome::Retry(ItemError::new("rpc err"))).await?;
         let l4 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
-        assert!(finish_item(pool, &l4[0], &ItemOutcome::Release(ItemError::new("busy"))).await?);
+        fin(pool, &l4[0], ItemOutcome::Release(ItemError::new("busy"))).await?;
         assert_eq!(
             sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?,
             vec![ids[1]],
@@ -894,14 +854,12 @@ async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receip
         // promotes started=TRUE so Canary stays pinned on the previously-attempted subject.
         set_mark(pool, (cid, ids[1]), (false, 1, Some("timeout"))).await?;
         let l_leg = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
-        assert!(
-            finish_item(
-                pool,
-                &l_leg[0],
-                &ItemOutcome::Release(ItemError::new("busy"))
-            )
-            .await?
-        );
+        fin(
+            pool,
+            &l_leg[0],
+            ItemOutcome::Release(ItemError::new("busy")),
+        )
+        .await?;
         assert_eq!(
             sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?,
             vec![ids[1]],
@@ -914,7 +872,7 @@ async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receip
         let mut tx = pool.begin().await?;
         assert!(mark_leased_partial_move(&mut *tx, &l5[0]).await?);
         tx.commit().await?;
-        assert!(finish_item(pool, &l5[0], &ItemOutcome::Release(ItemError::new("held"))).await?);
+        fin(pool, &l5[0], ItemOutcome::Release(ItemError::new("held"))).await?;
         assert_eq!(
             sel_ids(&db, cid, &[ids[0], ids[1]], 1).await?,
             vec![ids[1]],
@@ -975,6 +933,12 @@ async fn template_canary_upgrade_preserves_legacy_retry_over_newer_untouched_rel
     insert_pending(&db, cid, SubjectKind::TemplateRelease, &[rel_a, rel_b], 5).await?;
 
     // Old controller left release A pending with attempts=1, last_error='timeout', started=FALSE.
+    set_mark(pool, (cid, rel_a), (false, 1, Some("timeout"))).await?;
+
+    // Selected lease of untouched [B] must return empty while legacy retry A owns the canary.
+    assert!(sel_ids(&db, cid, &[rel_b], 3).await?.is_empty());
+    assert_eq!(sel_ids(&db, cid, &[rel_a], 3).await?, vec![rel_a]);
+    reset_all(pool, cid).await?;
     set_mark(pool, (cid, rel_a), (false, 1, Some("timeout"))).await?;
 
     // First unrestricted lease_items_after call must select A, not the newer untouched B.

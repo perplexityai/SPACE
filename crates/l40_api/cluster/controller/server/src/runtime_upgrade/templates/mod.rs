@@ -403,7 +403,10 @@ impl CampaignDriver for TemplateDriver {
     }
 
     async fn upgrade(&self, campaign: &Campaign, item: &LeasedItem) -> ItemOutcome {
-        match self.move_release(campaign, item.subject_id).await {
+        match self
+            .move_leased_release(campaign, item.subject_id, Some(item))
+            .await
+        {
             Ok(Moved::Done) => ItemOutcome::Done,
             Ok(Moved::Skipped(reason)) => ItemOutcome::Skipped(ItemError::new(reason)),
             Err(MoveError::Retry(reason)) => ItemOutcome::Retry(ItemError::new(reason)),
@@ -443,10 +446,20 @@ impl TemplateDriver {
     /// and the lease order can't put the base's item first. A canary's one
     /// item therefore moves its build's lineage up to the first base that
     /// already has a twin, and the bases' own items then end done.
+    #[cfg(test)]
     async fn move_release(
         &self,
         campaign: &Campaign,
         release_id: Uuid,
+    ) -> Result<Moved, MoveError> {
+        self.move_leased_release(campaign, release_id, None).await
+    }
+
+    async fn move_leased_release(
+        &self,
+        campaign: &Campaign,
+        release_id: Uuid,
+        item: Option<&LeasedItem>,
     ) -> Result<Moved, MoveError> {
         // The prepared levels, `release_id`'s first, and the base references
         // between them: `bases[..k]` led from `release_id` to level `k`, so
@@ -508,7 +521,7 @@ impl TemplateDriver {
         let mut moved = Moved::Done;
         for (depth, level) in levels.into_iter().enumerate().rev() {
             moved = self
-                .commit_twin(campaign, level)
+                .commit_twin(campaign, item, depth > 0, level)
                 .await
                 .map_err(|error| through_bases(error, &bases, depth))?;
             // A base that went away while the item ran has no twin, so the
@@ -629,6 +642,8 @@ impl TemplateDriver {
     async fn commit_twin(
         &self,
         campaign: &Campaign,
+        item: Option<&LeasedItem>,
+        is_base: bool,
         level: Box<PreparedTwin>,
     ) -> Result<Moved, MoveError> {
         let PreparedTwin {
@@ -726,6 +741,17 @@ impl TemplateDriver {
             }
         };
         copy_pools(&mut tx, campaign, &subject, inserted).await?;
+        if is_base
+            && new
+            && let Some(leased) = item
+            && !pplx_space_runtime_upgrade_campaign_store::mark_leased_partial_move(&mut tx, leased)
+                .await
+                .map_err(|e| MoveError::database("recording base twin partial progress", e))?
+        {
+            return Err(MoveError::Released(
+                "lease lost before base twin commit".into(),
+            ));
+        }
         tx.commit()
             .await
             .map_err(|error| MoveError::database("inserting the twin", error))?;
