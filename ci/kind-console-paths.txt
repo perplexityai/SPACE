@@ -17,7 +17,7 @@ Tiltfile
 # the routes the console reaches around it: sign-in and the operator gate, and
 # the debug routes it reads.
 crates/l40_api/api/src/routes/admin/**
-crates/l40_api/api/src/routes/session_auth.rs
+crates/l40_api/control/plane/src/routes/session_auth.rs
 crates/l40_api/api/src/routes/debug/**
 # The scenarios, their Playwright pin, and the code that drives them: the
 # browser adapter, the runner's browser selection, the operator API the Kind
@@ -41,5 +41,5 @@ space_smoke/fixtures.py
 !crates/**/*_test_fixture.rs
 !crates/**/*_test_fixtures.rs
 !crates/**/*_test_support.rs
-!crates/l40_api/api/src/controllers/test_fixtures.rs
+!crates/l40_api/control/plane/src/controllers/test_fixtures.rs
 !crates/l40_api/api/src/routes/admin/test_fixtures.rs

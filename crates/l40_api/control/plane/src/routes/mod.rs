@@ -207,12 +207,6 @@ impl AppState {
         }
     }
 
-    #[cfg(test)]
-    pub async fn from_pool(pool: sqlx::PgPool) -> Result<Self, AppStateError> {
-        Self::from_shared_credentials_pool(pplx_space_postgres_pool::CredentialsPool::shared(pool))
-            .await
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub async fn from_shared_credentials_pool(
         credentials_pool: pplx_space_postgres_pool::CredentialsPool,
@@ -626,6 +620,14 @@ fn native_action_route(
                 && operation.path().strip_suffix(action)?.ends_with(':'))
             .then(|| format!("{prefix}{}", operation.relative_path()))
         })
+}
+
+#[cfg(test)]
+impl AppState {
+    pub async fn from_pool(pool: sqlx::PgPool) -> Result<Self, AppStateError> {
+        Self::from_shared_credentials_pool(pplx_space_postgres_pool::CredentialsPool::shared(pool))
+            .await
+    }
 }
 
 #[cfg(test)]

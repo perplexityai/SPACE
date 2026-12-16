@@ -3,11 +3,11 @@ use sqlx::PgPool;
 use crate::controllers::substrate::{Substrate, direct::DirectSubstrate};
 
 // The sim worker's process credentials, which Direct's tests also use.
+#[cfg(feature = "kubernetes")]
+pub(crate) use pplx_space_node_api_sim::enter_sim_worker_process_with;
 pub(crate) use pplx_space_node_api_sim::{
     enter_sim_worker_process, enter_sim_worker_process_with_owned_token_files,
 };
-#[cfg(feature = "kubernetes")]
-pub(crate) use pplx_space_node_api_sim::enter_sim_worker_process_with;
 
 #[cfg(feature = "kubernetes")]
 pub(crate) mod kubernetes;

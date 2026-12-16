@@ -113,12 +113,12 @@ crates/l40_api/cluster/controller/server/src/public_operation_dispatcher/**
 # sandbox-operation services, and the data plane. native.m1_generated_sdk_conformance
 # exercises them end to end.
 crates/l20_domain/public/api/**
-crates/l40_api/api/src/routes/public*
-crates/l40_api/api/src/routes/public/**
-crates/l40_api/api/src/routes/public_docs/**
-crates/l40_api/api/src/public_sandbox_operations*
-crates/l40_api/api/src/public_sandbox_operations/**
-crates/l40_api/api/src/public_sandbox_projection.rs
+crates/l40_api/control/plane/src/routes/public*
+crates/l40_api/control/plane/src/routes/public/**
+crates/l40_api/control/plane/src/routes/public_docs/**
+crates/l40_api/control/plane/src/public_sandbox_operations*
+crates/l40_api/control/plane/src/public_sandbox_operations/**
+crates/l40_api/control/plane/src/public_sandbox_projection.rs
 crates/l40_api/data/plane/**
 crates/l50_app/data/plane/svc/**
 # The per-key lock the data plane takes each route refresh slot from.
@@ -178,5 +178,5 @@ crates/l20_domain/rpc/status/protocol/**
 !crates/**/*_test_fixture.rs
 !crates/**/*_test_fixtures.rs
 !crates/**/*_test_support.rs
-!crates/l40_api/api/src/controllers/test_fixtures.rs
+!crates/l40_api/control/plane/src/controllers/test_fixtures.rs
 !crates/l40_api/api/src/routes/admin/test_fixtures.rs
