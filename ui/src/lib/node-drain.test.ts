@@ -12,6 +12,7 @@ import {
   groupHolds,
   holdGatesLabel,
   holdGroup,
+  holdSandboxFilter,
   holdSentence,
   heartbeat,
   historyMayBeTruncated,
@@ -21,6 +22,7 @@ import {
   STALE_SERIOUS_MS,
   terminateRefusal,
   typedConfirmationMatches,
+  unlistedReasons,
 } from './node-drain.ts';
 
 const NODE = '0b4f5c1e-7d2a-4c9b-9f31-2a6e8d0c5b17';
@@ -332,15 +334,88 @@ test('groups come in panel order, skip empty ones and keep the API row order', (
     hold('resident', { sandbox_id: 'r1' }), hold('census_absent'), hold('termination_blocking'), hold('resident', { sandbox_id: 'r2' }),
     hold('census_absent', { sandbox_id: 'listed', counted_by: NOT_COUNTED }),
   ];
-  const gentle = groupHolds(rows, 'gentle');
+  const gentle = groupHolds(rows, 'gentle', NOW);
   assert.deepEqual(gentle.map((g) => g.key), ['needs_you', 'waiting_on_users', 'blocks_terminate', 'not_counted']);
   assert.deepEqual(gentle[1].rows.map((r) => r.sandbox_id), ['r1', 'r2']);
   assert.deepEqual(gentle[3].rows.map((r) => r.sandbox_id), ['listed']);
   assert.deepEqual(gentle.map((g) => g.title), ['Needs you', 'Waiting on users', 'Blocks terminate', 'Listed, not counted']);
-  assert.deepEqual(groupHolds(rows, 'forced').map((g) => g.key), ['needs_you', 'handled_automatically', 'blocks_terminate', 'not_counted']);
+  assert.deepEqual(groupHolds(rows, 'forced', NOW).map((g) => g.key), ['needs_you', 'handled_automatically', 'blocks_terminate', 'not_counted']);
   assert.deepEqual(HOLD_GROUPS.map((g) => g.key), ['needs_you', 'handled_automatically', 'waiting_on_users', 'blocks_terminate', 'not_counted']);
   assert.deepEqual(HOLD_GROUPS.map((g) => g.title), ['Needs you', 'Handled automatically', 'Waiting on users', 'Blocks terminate', 'Listed, not counted']);
-  assert.deepEqual(groupHolds([], 'none'), []);
+  assert.deepEqual(groupHolds([], 'none', NOW), []);
+});
+
+test('only needs-you opens; each kind keeps its rows, full age range and distinct gates', () => {
+  const snapshots = Array.from({ length: 163 }, (_, i) => hold('local_only_snapshot', {
+    sandbox_id: `snapshot-${i}`, lifecycle_changed_at: iso(NOW - (i + 1) * 60_000),
+  }));
+  const residents = Array.from({ length: 32 }, (_, i) => hold('resident', { sandbox_id: `resident-${i}` }));
+  const groups = groupHolds([
+    ...snapshots, ...residents,
+    hold('upload_in_flight', { lifecycle_changed_at: 'unknown' }),
+    hold('stuck_transient'),
+    hold('stuck_transient', { sandbox_id: 'drain-only', counted_by: { ...NOT_COUNTED, drain: true }, lifecycle_changed_at: 'unknown' }),
+    hold('termination_blocking'), hold('resident', { counted_by: NOT_COUNTED }),
+  ], 'gentle', NOW);
+  assert.deepEqual(groups.map((g) => [g.key, g.open, g.kinds.map((k) => [k.reason, k.rows.length])]), [
+    ['needs_you', true, [['stuck_transient', 2]]],
+    ['handled_automatically', false, [['local_only_snapshot', 163], ['upload_in_flight', 1]]],
+    ['waiting_on_users', false, [['resident', 32]]],
+    ['blocks_terminate', false, [['termination_blocking', 1]]],
+    ['not_counted', false, [['resident', 1]]],
+  ]);
+  assert.deepEqual(groups[1].kinds[0].rows, snapshots);
+  assert.equal(groups[1].kinds[0].age, '1m 0s – 2h 43m');
+  assert.equal(groups[1].kinds[1].age, 'unknown');
+  assert.equal(groups[2].kinds[0].age, '15m 0s');
+  assert.equal(groups[2].kinds[0].gates, 'drain and terminate');
+  assert.equal(groups[0].kinds[0].gates, '1 drain and terminate · 1 drain');
+  assert.equal(groups[0].kinds[0].age, '15m 0s · some unknown');
+  assert.match(groups[0].kinds[0].explanation, /longer than the stuck threshold/);
+  assert.match(groups[1].kinds[0].explanation, /no durable snapshot/);
+  assert.equal(groups[4].kinds[0].gates, 'neither');
+  assert.equal(groups[4].kinds[0].explanation, 'Neither gate counts these rows; they are listed for context.');
+});
+
+test('a newer hold reason remains visible for inspection without assuming a remedy', () => {
+  const unknown = hold('new_reason');
+  const [group] = groupHolds([unknown], 'none', NOW);
+  assert.ok(group, 'the unknown reason must still have a group');
+  assert.equal(group.key, 'needs_you');
+  assert.equal(group.kinds[0].explanation, 'Unrecognized reason. Inspect the rows before acting.');
+  assert.match(holdSentence(unknown, NOW, 600, 'none', null), /new_reason/);
+});
+
+test('the same evacuation explanation covers a restore and a parked stopped sandbox', () => {
+  const groups = groupHolds(['restoring', 'stopped'].map((lifecycle) => hold('evacuating', { lifecycle })), 'parked', NOW);
+  assert.deepEqual(groups.map((g) => g.key), ['handled_automatically', 'blocks_terminate']);
+  for (const group of groups) assert.match(group.kinds[0].explanation, /claimed these sandboxes and has not finished/);
+});
+
+test('a truncated read subtracts every listed row, including uncounted rows, from each reason total', () => {
+  const holds = [hold('resident'), hold('resident', { counted_by: NOT_COUNTED }), hold('upload_in_flight')];
+  const reason_counts = { resident: 5, upload_in_flight: 1, termination_blocking: 15 };
+  assert.deepEqual(unlistedReasons({ holds, reason_counts, truncated: true }), [
+    { reason: 'resident', missing: 3 }, { reason: 'termination_blocking', missing: 15 },
+  ]);
+  assert.deepEqual(unlistedReasons({ holds, truncated: true }), []);
+  assert.deepEqual(unlistedReasons({ holds, reason_counts, truncated: false }), []);
+});
+
+test('one holds filter accepts sandbox references and partial IDs across reasons', () => {
+  const id = 'adc454ba-1111-4222-8333-000000000013';
+  const compact = id.replaceAll('-', '');
+  const target = hold('resident', { sandbox_id: id });
+  const rows = [hold('transient', { sandbox_id: OTHER }), target];
+  for (const input of [id, compact, `sbx_${id}`, `sandbox:${id}`, `space-sbx-${compact}-g12`, ` "${id.toUpperCase()}" `, '54BA1111', 'SBX_54ba-1111']) {
+    const filter = holdSandboxFilter(input);
+    assert.ok(filter);
+    assert.deepEqual(rows.filter(filter), [target], input);
+  }
+});
+
+test('empty ID fragments do not open every hold reason', () => {
+  for (const input of ['  ', 'sbx_', '-', ' SBX_--- ']) assert.equal(holdSandboxFilter(input), null, input);
 });
 
 test('each reason reads as one sentence built from its facts', () => {

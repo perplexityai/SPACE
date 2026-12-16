@@ -23,7 +23,7 @@ import {
   closesOnDrainChange,
   drainChanged,
   drainSeen,
-  holdWhy,
+  holdNotice,
   isV2DrainBody,
   v2DrainBodyFor,
   v2DrainRefusal,
@@ -457,8 +457,9 @@ test('a hold refused on a node with no drain says its drain has ended', () => {
 
 // A v2 drain's holds panel says no v1 sentence, which would tell the operator
 // to force the drain or start a stopped sandbox.
-test("a v2 node's holds say the v2 drain's sentence, a v1 node's its own", () => {
-  assert.equal(holdWhy({ drain_engine: 'v2' }, () => 'v1 sentence'), V2_HOLD_SENTENCE);
+test("only a v2 drain replaces the rows' action sentences with a panel notice", () => {
+  assert.equal(holdNotice({ drain_engine: 'v2' }), V2_HOLD_SENTENCE);
   assert.doesNotMatch(V2_HOLD_SENTENCE, /[Ff]orced|start it/);
-  assert.equal(holdWhy({}, () => 'v1 sentence'), 'v1 sentence');
+  assert.equal(holdNotice({}), null);
+  assert.equal(holdNotice({ drain_engine: 'v1' }), null);
 });

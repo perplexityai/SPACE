@@ -503,10 +503,9 @@ export function v2HoldRefusal(err: unknown): V2DrainRefusal | null {
 export const V2_HOLD_SENTENCE =
   "The v2 drain's progress panel says what it waits on; a stopped sandbox here holds the drain until it is deleted.";
 
-// The holds panel's Why for a row of `node`: a v2 drain's neutral sentence,
-// or the v1 drain's own (`v1`, `holdSentence` in `node-drain.ts`).
-export function holdWhy(node: Pick<AdminNodeResponse, 'drain_engine'>, v1: () => string): string {
-  return isV2Drain(node) ? V2_HOLD_SENTENCE : v1();
+// A panel notice replaces the individual v1 action sentences.
+export function holdNotice(node: Pick<AdminNodeResponse, 'drain_engine'>): string | null {
+  return isV2Drain(node) ? V2_HOLD_SENTENCE : null;
 }
 
 // The prefix of the `drain_last_error` the cluster controller writes when a
