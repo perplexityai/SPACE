@@ -262,9 +262,10 @@ async fn a_stale_generation_is_refused_and_writes_nothing() {
 async fn refusals_keep_the_server_error_and_add_the_next_step() {
     for (status, hint) in [
         (StatusCode::PRECONDITION_REQUIRED, "--if-generation"),
-        (StatusCode::SERVICE_UNAVAILABLE, "lost a lock race"),
+        (StatusCode::SERVICE_UNAVAILABLE, "otherwise retry"),
         (StatusCode::CONFLICT, "concurrent admin write"),
-        (StatusCode::INTERNAL_SERVER_ERROR, ""),
+        (StatusCode::INTERNAL_SERVER_ERROR, "may have landed"),
+        (StatusCode::BAD_REQUEST, ""),
         (StatusCode::FORBIDDEN, ""),
         (StatusCode::UNAUTHORIZED, ""),
     ] {
@@ -300,4 +301,23 @@ async fn refusals_keep_the_server_error_and_add_the_next_step() {
         })
         .await;
     }
+}
+
+#[tokio::test]
+async fn a_pause_that_fails_in_transport_says_it_may_have_landed() {
+    // Bind and drop a listener, so the port is closed and nothing answers.
+    let addr = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let client = AdminClient::new(&format!("http://{addr}"), "synthetic-token").unwrap();
+    let error = client
+        .runtime_command(restore_upgrade(&["pause", "--reason", "r"]))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CliError::Transport(_)), "{error:?}");
+    let message = error.to_string();
+    assert!(message.contains("may have landed"), "{message}");
+    assert!(message.contains(STATUS_CHECK), "{message}");
 }

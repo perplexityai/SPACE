@@ -1,8 +1,9 @@
-//! `space-admin-cli runtime restore-upgrade ...`: the cluster-wide switch that
-//! lets a suspended sandbox on a deprecated environment be upgraded when it's
-//! restored, through `/admin/api/v1/runtime-environments/restore-upgrade`. The
-//! server owns authorization, validation and the generation check; this module
-//! sends requests and renders what comes back.
+//! `space-admin-cli runtime restore-upgrade ...`: the cluster-wide switch for
+//! whether a suspended sandbox may restore onto a newer environment, through
+//! `/admin/api/v1/runtime-environments/restore-upgrade`. Nothing on the restore
+//! path reads it yet, so enabling it changes no restore. The server owns
+//! authorization, validation and the generation check; this module sends
+//! requests and renders what comes back.
 
 use serde::Deserialize;
 
@@ -129,7 +130,10 @@ fn explain_refusal(error: CliError) -> CliError {
         409 => format!(
             "A concurrent admin write conflicted, so nothing was written. Retry; for an enable, re-read with `{STATUS_CHECK}` first."
         ),
-        503 => "Restore upgrades aren't available right now (the migration isn't applied, or the write lost a lock race; the error says which), so nothing was written.".to_string(),
+        503 => "Nothing was written. If the error names the migration, it isn't applied on this cluster yet; otherwise retry.".to_string(),
+        500 => format!(
+            "The write may have landed; check with `{STATUS_CHECK}` before retrying."
+        ),
         _ => return CliError::Api { status, body },
     };
     CliError::Api {

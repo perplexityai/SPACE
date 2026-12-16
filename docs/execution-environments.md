@@ -1509,8 +1509,8 @@ on either table isn't policy history: deleting a user changes it through the
 state, the generation it was read at and the policy's last change.
 `runtime restore-upgrade enable --reason TEXT --if-generation N` and
 `runtime restore-upgrade pause --reason TEXT [--if-generation N]` send the
-writes. Every accepted write, a repeated pause included, raises the generation,
-so re-read with `status` before the next conditional write.
+writes. A repeated pause still raises the generation, so re-read with `status`
+before the next conditional write.
 
 ### Resolving creates to template twins
 

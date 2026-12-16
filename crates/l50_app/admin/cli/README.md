@@ -78,9 +78,10 @@ policy has changed since, so a write from a stale read can't undo someone
 else's, such as re-allowing an environment another operator just blocked. See "Cluster desired policy" in
 [Execution environments](../../../../docs/execution-environments.md).
 
-`runtime restore-upgrade` reads and sets the cluster-wide switch for upgrading
-suspended sandboxes on a deprecated environment when they're restored, through
-`/admin/api/v1/runtime-environments/restore-upgrade`. `enable` requires
+`runtime restore-upgrade` reads and sets the cluster-wide switch for whether a
+suspended sandbox may restore onto a newer environment, through
+`/admin/api/v1/runtime-environments/restore-upgrade`. Nothing on the restore
+path reads it yet, so enabling it changes no restore. `enable` requires
 `--if-generation` from `status`; `pause` accepts it but doesn't need it, so an
 urgent pause works without a fresh read. Every accepted write, a repeated pause
 included, raises the policy generation. See "Cluster desired policy" in

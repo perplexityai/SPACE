@@ -188,8 +188,9 @@ pub(crate) enum RuntimeCommands {
         #[command(subcommand)]
         command: RuntimeUpgradeCommands,
     },
-    /// Show, enable or pause upgrading deprecated environments when a
-    /// suspended sandbox is restored
+    /// Show, enable or pause the cluster's restore-upgrade switch: whether a
+    /// suspended sandbox may restore onto a newer environment. Nothing on the
+    /// restore path reads it yet, so enabling it changes no restore
     /// (/admin/api/v1/runtime-environments/restore-upgrade).
     RestoreUpgrade {
         #[command(subcommand)]
