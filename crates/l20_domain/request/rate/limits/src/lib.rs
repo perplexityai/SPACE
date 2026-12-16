@@ -6,17 +6,21 @@
 //! `POST /v2/sandboxes/{sandboxID}/connect`. Routes not listed get the
 //! document's `default`, or [`DEFAULT_RPS`].
 //!
-//! [`RequestRateLimits::parse`] reads the limits document, and
-//! [`RequestRateLimitConfig`] reads the process's settings from its
-//! environment. Charging the buckets is `pplx-space-rate-limit`'s; storing
-//! them is the caller's.
+//! This crate is the one place request-rate limit settings are parsed.
+//! [`RequestRateLimits::parse`] reads the limits document, for space-api at
+//! startup and for the admin API's editor before it stores one, and
+//! `config` reads every setting from the environment: space-api's
+//! ([`RequestRateLimitConfig`]) and the editor's ([`LimitsStoreConfig`]).
+//! Charging the buckets is `pplx-space-rate-limit`'s; storing them is the
+//! caller's.
 
 use std::collections::HashMap;
 
 use pplx_space_rate_limit::Quota;
 
 pub use config::{
-    LIMITS_ENV, MODE_ENV, RequestRateLimitConfig, RequestRateLimitConfigError, STORE_URL_ENV,
+    CONFIGMAP_ENV, DEFAULT_DEPLOYMENTS, DEPLOYMENTS_ENV, LIMITS_ENV, LimitsStoreConfig, MODE_ENV,
+    RequestRateLimitConfig, RequestRateLimitConfigError, STORE_URL_ENV,
 };
 
 mod config;
@@ -29,7 +33,14 @@ pub const DEFAULT_RPS: f64 = 1000.0;
 /// floor keeps it sane.
 pub const MIN_RPS: f64 = 0.001;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// The largest limits document. A process reads the document as one
+/// environment variable, which Linux caps at 128 KiB, so a bigger one could
+/// stop it starting.
+pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
+
+/// How space-api applies the limits. Reads from `off` (or blank), `observe`
+/// or `enforce` with [`str::parse`], and displays as the same word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RateLimitMode {
     /// No limiting.
     #[default]
@@ -41,18 +52,6 @@ pub enum RateLimitMode {
 }
 
 impl RateLimitMode {
-    /// `off` (or blank), `observe` or `enforce`.
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim() {
-            "" | "off" => Ok(Self::Off),
-            "observe" => Ok(Self::Observe),
-            "enforce" => Ok(Self::Enforce),
-            other => Err(format!(
-                "unknown mode {other:?}; expected off, observe or enforce"
-            )),
-        }
-    }
-
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -62,12 +61,57 @@ impl RateLimitMode {
     }
 }
 
+impl std::fmt::Display for RateLimitMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for RateLimitMode {
+    type Err = ParseRateLimitModeError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim() {
+            "" | "off" => Ok(Self::Off),
+            "observe" => Ok(Self::Observe),
+            "enforce" => Ok(Self::Enforce),
+            other => Err(ParseRateLimitModeError {
+                raw: other.to_owned(),
+            }),
+        }
+    }
+}
+
+/// A mode that is not `off`, `observe` or `enforce`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown mode {raw:?}; expected off, observe or enforce")]
+pub struct ParseRateLimitModeError {
+    /// The trimmed value that didn't parse.
+    pub raw: String,
+}
+
+/// Why a limits document was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum ParseLimitsError {
+    #[error("the document is over {MAX_DOCUMENT_BYTES} bytes")]
+    TooLarge { bytes: usize },
+    #[error("the document is not a JSON object of limits: {source}")]
+    Json {
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("{route}: every limit must be at least {MIN_RPS}, not {rps}")]
+    BelowMinimum { route: String, rps: f64 },
+}
+
 /// Cluster-wide limits in requests per second, by route key, and the limit
-/// of every route not listed.
+/// of every route not listed. Every limit is finite and at least
+/// [`MIN_RPS`]: the fields are private so only [`Self::new`] and
+/// [`Self::parse`], which check that, build one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestRateLimits {
-    pub default: f64,
-    pub routes: HashMap<String, f64>,
+    default: f64,
+    routes: HashMap<String, f64>,
 }
 
 impl Default for RequestRateLimits {
@@ -80,30 +124,59 @@ impl Default for RequestRateLimits {
 }
 
 impl RequestRateLimits {
+    /// Limits of `default` for every route not in `routes`, refused if any
+    /// limit is under [`MIN_RPS`] or not finite.
+    pub fn new(default: f64, routes: HashMap<String, f64>) -> Result<Self, ParseLimitsError> {
+        check("default", default)?;
+        for (route, rps) in &routes {
+            check(route, *rps)?;
+        }
+        Ok(Self { default, routes })
+    }
+
     /// Parse a limits document: a JSON object from route key to that
     /// route's limit, plus an optional `default`, every limit a number of at
     /// least [`MIN_RPS`], such as
-    /// `{"default": 1000, "POST /v1/sandboxes": 200}`.
-    pub fn parse(document: &str) -> Result<Self, String> {
-        let mut routes: HashMap<String, f64> =
-            serde_json::from_str(document).map_err(|error| error.to_string())?;
-        if let Some((route, _)) = routes
-            .iter()
-            .find(|(_, rps)| !(rps.is_finite() && **rps >= MIN_RPS))
-        {
-            return Err(format!("{route}: every limit must be at least {MIN_RPS}"));
+    /// `{"default": 1000, "POST /v1/sandboxes": 200}`. A blank document is
+    /// the default limits; one over [`MAX_DOCUMENT_BYTES`] is an error.
+    ///
+    /// Every reader and writer of the document goes through this, so a
+    /// document the editor stores is one space-api starts with.
+    pub fn parse(document: &str) -> Result<Self, ParseLimitsError> {
+        if document.len() > MAX_DOCUMENT_BYTES {
+            return Err(ParseLimitsError::TooLarge {
+                bytes: document.len(),
+            });
         }
-        Ok(Self {
-            default: routes.remove("default").unwrap_or(DEFAULT_RPS),
-            routes,
-        })
+        if document.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        let mut routes: HashMap<String, f64> =
+            serde_json::from_str(document).map_err(|source| ParseLimitsError::Json { source })?;
+        let default = routes.remove("default").unwrap_or(DEFAULT_RPS);
+        Self::new(default, routes)
+    }
+
+    /// The limit of every route not listed.
+    pub fn default_rps(&self) -> f64 {
+        self.default
+    }
+
+    /// How many routes have their own limit.
+    pub fn route_count(&self) -> usize {
+        self.routes.len()
+    }
+
+    /// `route`'s limit: its own, or [`Self::default_rps`].
+    pub fn rps(&self, route: &str) -> f64 {
+        self.routes.get(route).copied().unwrap_or(self.default)
     }
 
     /// The bucket one request to `route` is charged to, `<prefix>:cluster:<route>`,
     /// and its quota: one second of the route's limit, and at least one
     /// token so a limit under 1 rps can ever admit.
     pub fn bucket(&self, prefix: &str, route: &str) -> (String, Quota) {
-        let rps = self.routes.get(route).copied().unwrap_or(self.default);
+        let rps = self.rps(route);
         (
             format!("{prefix}:cluster:{route}"),
             Quota {
@@ -111,6 +184,17 @@ impl RequestRateLimits {
                 burst: rps.max(1.0),
             },
         )
+    }
+}
+
+fn check(route: &str, rps: f64) -> Result<(), ParseLimitsError> {
+    if rps.is_finite() && rps >= MIN_RPS {
+        Ok(())
+    } else {
+        Err(ParseLimitsError::BelowMinimum {
+            route: route.to_owned(),
+            rps,
+        })
     }
 }
 

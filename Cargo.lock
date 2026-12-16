@@ -8765,7 +8765,6 @@ dependencies = [
  "http-body-util",
  "k8s-openapi",
  "kube",
- "pplx-space-env-vars",
  "pplx-space-kube-client",
  "pplx-space-request-rate-limits",
  "serde",

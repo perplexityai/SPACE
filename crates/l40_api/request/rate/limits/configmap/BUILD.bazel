@@ -3,12 +3,10 @@ load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 space_rust_library(
     name = "lib",
     srcs = [
-        "src/config.rs",
         "src/lib.rs",
         "src/store.rs",
     ],
     aliases = {
-        "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
         "//crates/l10_foundation/kube/client:lib": "pplx_space_kube_client",
         "//crates/l20_domain/request/rate/limits:lib": "pplx_space_request_rate_limits",
     },
@@ -17,7 +15,6 @@ space_rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
-        "//crates/l10_foundation/env/vars:lib",
         "//crates/l10_foundation/kube/client:lib",
         "//crates/l20_domain/request/rate/limits:lib",
         "@crates//:k8s-openapi-0.28.0",
@@ -33,14 +30,11 @@ space_rust_library(
 space_rust_test(
     name = "unit_test",
     srcs = [
-        "src/config.rs",
-        "src/config/tests.rs",
         "src/lib.rs",
         "src/store.rs",
         "src/store/tests.rs",
     ],
     aliases = {
-        "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
         "//crates/l10_foundation/kube/client:lib": "pplx_space_kube_client",
         "//crates/l20_domain/request/rate/limits:lib": "pplx_space_request_rate_limits",
     },
@@ -49,7 +43,6 @@ space_rust_test(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
-        "//crates/l10_foundation/env/vars:lib",
         "//crates/l10_foundation/kube/client:lib",
         "//crates/l20_domain/request/rate/limits:lib",
         "@crates//:http-1.5.0",

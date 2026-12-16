@@ -13,7 +13,6 @@ workspace = true
 [dependencies]
 k8s-openapi = { workspace = true, features = ["v1_32"] }
 kube = { workspace = true, default-features = false, features = ["aws-lc-rs", "client", "config", "rustls-tls"] }
-pplx-space-env-vars = { workspace = true }
 pplx-space-kube-client = { workspace = true }
 pplx-space-request-rate-limits = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

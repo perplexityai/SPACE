@@ -17,8 +17,10 @@ use axum::{
 use pplx_space_http_server::HttpSpanMetadata;
 use pplx_space_public_api_http::{PublicApiError, respond_with_public_request_id};
 use pplx_space_rate_limit::{Taken, charge};
+#[cfg(not(feature = "kubernetes"))]
+use pplx_space_request_rate_limits::CONFIGMAP_ENV;
 use pplx_space_request_rate_limits::{
-    RateLimitMode, RequestRateLimitConfig, RequestRateLimits, STORE_URL_ENV,
+    LimitsStoreConfig, RateLimitMode, RequestRateLimitConfig, RequestRateLimits, STORE_URL_ENV,
 };
 use pplx_space_sandbox_admission_store::RequestRateBucket;
 
@@ -67,8 +69,8 @@ impl ApiRateLimiter {
     pub fn new(mode: RateLimitMode, bucket: RequestRateBucket, limits: RequestRateLimits) -> Self {
         tracing::info!(
             mode = mode.as_str(),
-            default_rps = limits.default,
-            routes = limits.routes.len(),
+            default_rps = limits.default_rps(),
+            routes = limits.route_count(),
             "request rate limits configured"
         );
         if mode == RateLimitMode::Off {
@@ -225,7 +227,7 @@ pub struct RateLimitSettings {
 impl RateLimitSettings {
     #[cfg(feature = "kubernetes")]
     pub async fn from_env() -> Result<Self, String> {
-        use pplx_space_request_rate_limits_configmap::{LimitsStore, LimitsStoreConfig};
+        use pplx_space_request_rate_limits_configmap::LimitsStore;
         let Some(config) = LimitsStoreConfig::from_env().map_err(|error| error.to_string())? else {
             return Ok(Self::default());
         };
@@ -236,12 +238,11 @@ impl RateLimitSettings {
 
     #[cfg(not(feature = "kubernetes"))]
     pub async fn from_env() -> Result<Self, String> {
-        const CONFIGMAP_ENV: &str = "SPACE_API_RATE_LIMITS_CONFIGMAP";
-        match std::env::var(CONFIGMAP_ENV) {
-            Ok(name) if !name.trim().is_empty() => Err(format!(
+        match LimitsStoreConfig::from_env().map_err(|error| error.to_string())? {
+            Some(_) => Err(format!(
                 "{CONFIGMAP_ENV} needs a build with the kubernetes feature"
             )),
-            _ => Ok(Self::default()),
+            None => Ok(Self::default()),
         }
     }
 
