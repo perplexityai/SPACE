@@ -493,13 +493,17 @@ impl K8sStore {
         sandbox_id: SandboxId,
         generation: i64,
         activation_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
+        claim_witness: Option<(Ts, Option<Uuid>)>,
         lock_timeout: Option<std::time::Duration>,
     ) -> Result<bool, SubstrateError> {
+        let guard = claim_witness.map_or(GenerationCleanupGuard::Unchecked, |(ts, tok)| {
+            GenerationCleanupGuard::Revoked((None, ts), tok)
+        });
         self.finish_execution_and_clear_pod_tracking_if_generation(
             sandbox_id,
             generation,
             Some(activation_attempt_id),
-            GenerationCleanupGuard::Unchecked,
+            guard,
             "forgotten",
             StartedSuspendRecoveryOperation::TerminalPodCleanup,
             PodTrackingCleanupCause::ExplicitTeardown,

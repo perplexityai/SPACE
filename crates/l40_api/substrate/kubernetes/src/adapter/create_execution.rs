@@ -241,7 +241,7 @@ impl KubernetesSubstrate {
         // orphaned-sandbox reconciler, which acts once the execution has been
         // unmodified for `CREATE_AGE_THRESHOLD_SECS`, or for the
         // transient-lifecycle sweeper's age-out.
-        cancel_guard.arm_claim(self.store.clone());
+        cancel_guard.arm_claim(self.store.clone(), execution.updated_at);
 
         // Resolve the per-sandbox setup once through the shared routine, then
         // encode it into the pod spec. Warm-pool adoption resolves the same
@@ -356,7 +356,7 @@ impl KubernetesSubstrate {
         };
         // From here until the response, the apiserver may accept a pod this
         // call never learns, so the guard keeps the claim that names it.
-        cancel_guard.begin_pod_create(execution.updated_at);
+        cancel_guard.begin_pod_create();
         let (pod, parsed_pod_uid) = match create_sandbox_pod(&self.k8s, pod_request)
             .instrument(tracing::info_span!(
                 "substrate.k8s.create_pod",
@@ -400,6 +400,7 @@ impl KubernetesSubstrate {
                             sandbox_uuid,
                             execution.generation,
                             activation_attempt_id,
+                            Some((execution.updated_at, request.restore_lease_token)),
                             store_lock_timeout,
                         ),
                     )

@@ -1109,22 +1109,18 @@ impl CancelGuard {
     /// Arm the guard for the execution claim alone. Called right after the
     /// claim, so that every exit before the pod exists gives the claim back
     /// without touching Kubernetes.
-    pub(super) fn arm_claim(&mut self, store: K8sStore) {
+    pub(super) fn arm_claim(&mut self, store: K8sStore, claim_updated_at: time::OffsetDateTime) {
         self.store = Some(store);
-    }
-
-    pub(super) fn set_restore_lease_token(&mut self, token: Option<uuid::Uuid>) {
-        self.restore_lease_token = token;
-    }
-
-    /// Called just before the pod create is sent. From here until its
-    /// response arrives, a pod this call cannot see may exist, and only the
-    /// claim's execution row still names it — so the guard stops releasing.
-    pub(super) fn begin_pod_create(&mut self, claim_updated_at: time::OffsetDateTime) {
         self.claim_updated_at = Some(claim_updated_at);
+    }
+
+    pub(super) fn set_restore_lease_token(&mut self, t: Option<uuid::Uuid>) {
+        self.restore_lease_token = t;
+    }
+    /// Mark pod create in flight so `Drop` fences late receipts instead of releasing.
+    pub(super) fn begin_pod_create(&mut self) {
         self.pod_create_in_flight = true;
     }
-
     pub(super) fn clear_pod_create_in_flight(&mut self) {
         self.pod_create_in_flight = false;
     }
@@ -1161,6 +1157,8 @@ impl CancelGuard {
                 self.sandbox_id,
                 self.generation,
                 self.activation_attempt_id,
+                self.claim_updated_at
+                    .map(|ts| (ts, self.restore_lease_token)),
             )
             .await;
         }
@@ -1197,7 +1195,7 @@ impl Drop for CancelGuard {
                 && let Some(ts) = self.claim_updated_at
             {
                 tracing::warn!(sandbox_id = %self.sandbox_id, pod_name = %self.pod_name, "create_execution cancelled or unconfirmed while pod create was in flight — fencing late receipts");
-                let (sid, gen_id, att, tok) = (
+                let (sid, g, att, tok) = (
                     self.sandbox_id,
                     self.generation,
                     self.activation_attempt_id,
@@ -1206,8 +1204,7 @@ impl Drop for CancelGuard {
                 self.task_tracker.spawn(async move {
                     let dl = tokio::time::Instant::now() + Duration::from_secs(30);
                     let _ =
-                        retry_mark_failed_create_deleting(&store, sid, gen_id, att, tok, ts, dl)
-                            .await;
+                        retry_mark_failed_create_deleting(&store, sid, g, att, tok, ts, dl).await;
                 });
                 return;
             }
@@ -1226,6 +1223,8 @@ impl Drop for CancelGuard {
                     self.sandbox_id,
                     self.generation,
                     self.activation_attempt_id,
+                    self.claim_updated_at
+                        .map(|ts| (ts, self.restore_lease_token)),
                 )
                 .instrument(tracing::info_span!(
                     "substrate.k8s.cancel_release_claim",
@@ -1342,6 +1341,7 @@ async fn release_claimed_execution(
     sandbox_id: SandboxId,
     generation: i64,
     activation_attempt_id: SandboxActivationAttemptId,
+    claim_witness: Option<(time::OffsetDateTime, Option<uuid::Uuid>)>,
 ) {
     match tokio::time::timeout(
         Duration::from_secs(5),
@@ -1349,6 +1349,7 @@ async fn release_claimed_execution(
             sandbox_id,
             generation,
             activation_attempt_id,
+            claim_witness,
             Some(Duration::from_secs(4)),
         ),
     )
