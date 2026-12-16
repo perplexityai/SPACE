@@ -5,12 +5,11 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use pplx_space_accounts::OrgId;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor, Tx, db::SqlxExecutor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_portability::restore_retry_suspended_revert_snapshot_exists;
-use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
+use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
@@ -62,7 +61,7 @@ async fn lock_sandbox_read_committed(
 }
 
 use super::{
-    FULL_SUSPEND_PIN, MemoryDropCandidate, MemoryDropRefusal, NODE_GONE, UNENCRYPTED, UNPLACED,
+    CandidateRow, FULL_SUSPEND_PIN, MemoryDropCandidate, MemoryDropRefusal, NODE_GONE, UNPLACED,
     candidate_from_row, durable_copy, millis, newest_full_snapshot, refusal_from_tail,
 };
 
@@ -84,7 +83,8 @@ static CANDIDATE_FOR_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
     let durable = durable_copy();
     let newest = newest_full_snapshot();
     sql!(format!(
-        "SELECT s.org_id, s.current_local_artifact_id, sn.id, ssl.storage_connection_string
+        "SELECT s.org_id, s.current_local_artifact_id, sn.id, ssl.storage_connection_string,
+                COALESCE(s.volume_encryption, FALSE), s.content_hash, sn.content_hash
            FROM sandboxes s
            JOIN snapshots sn ON sn.sandbox_id = s.id
            JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
@@ -94,7 +94,6 @@ static CANDIDATE_FOR_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
             AND ({safe_revert})
             AND (s.lifecycle_changed_at IS NULL OR sn.timestamp < s.lifecycle_changed_at)
             AND {UNPLACED}
-            AND {UNENCRYPTED}
             AND {FULL_SUSPEND_PIN}
             AND {durable}
             AND {newest}
@@ -116,7 +115,6 @@ static REFUSAL_FOR_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
                 ), FALSE) AS dropped,
                 COALESCE(({LIVE_RESTORE_LEASE}), FALSE) AS lease_live,
                 COALESCE(({UNPLACED}), FALSE) AS unplaced,
-                COALESCE(({UNENCRYPTED}), FALSE) AS unencrypted,
                 COALESCE(({FULL_SUSPEND_PIN}), FALSE) AS full_suspend_pin,
                 EXISTS (
                     SELECT 1
@@ -162,6 +160,8 @@ static COMMIT_FOR_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
             AND s.restore_lease_expires_at > clock_timestamp()
             AND s.current_local_artifact_id = $3
             AND s.current_local_artifact_kind = 'full'
+            AND COALESCE(s.volume_encryption, FALSE) = $5
+            AND s.content_hash IS NOT DISTINCT FROM $6
             AND EXISTS (
                 SELECT 1
                   FROM snapshots sn
@@ -219,13 +219,13 @@ async fn fetch_candidate_for_restore(
     sandbox_id: SandboxId,
     token: Uuid,
 ) -> Result<Option<MemoryDropCandidate>, DbError> {
-    type Row = (OrgId, LocalArtifactId, SnapshotId, String);
-    let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(CANDIDATE_FOR_RESTORE_SQL.as_str()))
-        .bind(sandbox_id)
-        .bind(SubstrateKind::Kubernetes)
-        .bind(token)
-        .fetch_optional(exec)
-        .await?;
+    let row: Option<CandidateRow> =
+        sqlx::query_as(sqlx::AssertSqlSafe(CANDIDATE_FOR_RESTORE_SQL.as_str()))
+            .bind(sandbox_id)
+            .bind(SubstrateKind::Kubernetes)
+            .bind(token)
+            .fetch_optional(exec)
+            .await?;
     Ok(row.map(candidate_from_row))
 }
 
@@ -239,8 +239,8 @@ async fn fetch_candidate_for_restore(
 /// so a `restoring` row whose `current_local_artifact_id` was overwritten by a
 /// post-claim failed restore attempt is never projected over the pre-restore
 /// checkpoint. Every other precondition matches [`super::candidate`]:
-/// Kubernetes, unplaced, unencrypted, pinned to a ready durable `full`
-/// `suspend` artifact that's the newest full snapshot, and off a gone node.
+/// Kubernetes, unplaced, pinned to a ready durable `full` `suspend` artifact
+/// that's the newest full snapshot, and off a gone node.
 pub async fn candidate_for_restore(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -295,14 +295,14 @@ pub async fn refusal_for_restore(
     sandbox_id: SandboxId,
     token: Uuid,
 ) -> Result<Option<RestoreDropRefusal>, DbError> {
-    type Row = (bool, bool, bool, bool, bool, bool, bool, bool, bool);
+    type Row = (bool, bool, bool, bool, bool, bool, bool, bool);
     let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(REFUSAL_FOR_RESTORE_SQL.as_str()))
         .bind(sandbox_id)
         .bind(SubstrateKind::Kubernetes)
         .bind(token)
         .fetch_optional(executor.into_sqlx())
         .await?;
-    let Some((k8s, drop, live, unp, unenc, full, dur, new, gone)) = row else {
+    let Some((k8s, drop, live, unp, full, dur, new, gone)) = row else {
         return Ok(Some(RestoreDropRefusal::Refused(
             MemoryDropRefusal::NotFound,
         )));
@@ -318,7 +318,7 @@ pub async fn refusal_for_restore(
     if !live {
         return Ok(Some(RestoreDropRefusal::LostLease));
     }
-    Ok(refusal_from_tail((unp, unenc, full, dur, new, gone)).map(RestoreDropRefusal::Refused))
+    Ok(refusal_from_tail((unp, full, dur, new, gone)).map(RestoreDropRefusal::Refused))
 }
 
 /// **Guarded transition.** Extend the caller's live restore lease on `restoring`
@@ -392,6 +392,8 @@ pub async fn commit_for_restore(
         .bind(disk_artifact_id)
         .bind(candidate.pinned_artifact_id)
         .bind(token)
+        .bind(candidate.volume_encryption)
+        .bind(&candidate.sandbox_content_hash)
         .execute(tx.as_sqlx())
         .await?;
     Ok(result.rows_affected() == 1)
