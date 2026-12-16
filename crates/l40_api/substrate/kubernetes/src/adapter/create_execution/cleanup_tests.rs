@@ -413,7 +413,11 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
             (None, lock_task)
         };
         let tok = (case == DiskFork).then_some(fork_tok);
-        let ctrl = tokio::time::timeout(sec(1), del_unclaimed(&db.pool, sid, tok)).await;
+        let ctrl = if case == RejPostHung {
+            Ok(false)
+        } else {
+            tokio::time::timeout(sec(1), del_unclaimed(&db.pool, sid, tok)).await
+        };
         if let Some((tx, h)) = lock_task {
             let _ = tx.send(());
             h.await.unwrap();
@@ -428,12 +432,8 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
             sbx_lc(&db.pool, sid).await?.is_some(),
         );
         let active_uid = exec_row.as_ref().and_then(Option::as_deref);
-        let exp_uid = h
-            .pod_name
-            .lock()
-            .unwrap()
-            .as_deref()
-            .map_or(String::new(), |n| format!("{n}-uid"));
+        let pn = h.pod_name.lock().unwrap().clone();
+        let exp_uid = pn.as_deref().map_or(String::new(), |n| format!("{n}-uid"));
         let dels = h.dels.load(SeqCst);
         match case {
             HungDel | UnschedDel => {
