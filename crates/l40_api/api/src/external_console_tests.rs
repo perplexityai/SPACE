@@ -211,7 +211,7 @@ async fn fixture() -> TestResult<Fixture> {
     let ecw_key = format!("ecw-{suffix}");
     seed_key(&pool, &ecw_key, org_id, &["ecw"]).await?;
 
-    let password_state = AppState::from_pool(pool.clone()).await?;
+    let password_state = crate::routes::test_app_state_from_pool(pool.clone()).await?;
     let mut external_state = password_state.clone();
     external_state.external_console = Some(console(external_settings()?));
     let mut mixed_state = password_state.clone();

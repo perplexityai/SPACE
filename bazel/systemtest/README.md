@@ -31,9 +31,11 @@ and reproducible:
    [`tools/buildbuddy.bazelrc`](../../tools/buildbuddy.bazelrc).
 2. **Local host Kind execution (`rules_systemtest`).** The Kind cluster itself
    requires host KVM (`/dev/kvm`), Docker, device-mapper targets, and elevated
-   `inotify`/`aio` sysctl limits, so the `systemtest` targets carry the `local`
-   and `no-remote-exec` tags and run with `--strategy=TestRunner=local` under
-   `--config=kind`. Bazel downloads the top-level OCI tarballs and binaries
+   `inotify`/`aio` sysctl limits, so the `systemtest` targets carry the
+   `no-remote-exec` and `no-sandbox` tags and run with
+   `--strategy=TestRunner=local` under `--config=kind`. They are not tagged
+   `local`, which would also forbid caching their results (see
+   [Result caching](#result-caching)). Bazel downloads the top-level OCI tarballs and binaries
    (`--remote_download_outputs=toplevel`), and the `rules_systemtest` fixture
    plugin loads them into the local Kind cluster without rebuilding inside
    Docker.
@@ -49,8 +51,8 @@ Configured in [`.bazelrc`](../../.bazelrc):
   `pipelined_compilation=True` and fast unoptimized exec-configuration build
   scripts to cut Kind CI compile time — and skipping redundant opt-mode Clippy
   and `rustfmt` aspects (already enforced by the primary Bazel CI job).
-- `--config=kind`: composes `--config=release` (workspace status stamping for
-  `STABLE_GIT_SHA`), `--config=kind-release`,
+- `--config=kind`: composes `--nostamp` (see
+  [Result caching](#result-caching)), `--config=kind-release`,
   `--remote_download_outputs=toplevel`, and `--strategy=TestRunner=local`.
 - `--config=kind-direct`: alias for `--config=kind` used by the Direct
   substrate lane.
@@ -127,6 +129,117 @@ invoke `smoke-kind-typed.sh` (or `smoke-kind-e2e.sh` + `kind-typed-shard.sh`
 for Kubernetes). On failure, they collect node diagnostics into
 `TEST_UNDECLARED_OUTPUTS_DIR` via
 `infra/space/kind/scripts/collect-failure-telemetry.py`.
+
+### Declared host inputs
+
+The Kind tests are not hermetic: they run on the host, `cd` into the checkout
+(`SPACE_REPO_ROOT`), and let Tilt, Helm, and the bring-up scripts read files
+from it directly. Those files are still declared to Bazel. Both inner test
+binaries list `_KIND_HOST_DATA` as `data`:
+
+- [`//:kind_host_inputs`](../../BUILD.bazel) is everything the lanes read from
+  the checkout that is not already a Bazel dependency: `Tiltfile`,
+  `infra/space/kind/**`, `infra/space/observability/**`, the smoke entry scripts
+  and their libraries, and the CI helper scripts the jobs call.
+- [`kind_host_salt.txt`](./kind_host_salt.txt) is a manual switch. Bump it to
+  rerun every Kind test after a change Bazel cannot see, such as a GitHub
+  runner image update. The runner image, kernel, Docker, and the `kind`,
+  `kubectl`, `helm`, and `tilt` binaries on `PATH` are not tracked by Bazel.
+- `//bazel/systemtest/runner` is named because `bazel query` does not follow
+  toolchain resolution.
+
+This makes `deps(//bazel/systemtest:<test>)` the single answer to "what does a
+Kind run depend on". The `bazel-diff` gate uses it to decide whether a pull
+request needs the lane, so the Kind workflows keep no path list of their own.
+
+The list is measured. To re-measure it, age the access time of every checkout
+file before the job starts, run the lane, and list the files whose access time
+moved:
+
+```bash
+git status --porcelain >/dev/null && git config core.trustctime false
+find . -path ./.git -prune -o -type f -exec touch -a -d '2000-01-01T00:00:00Z' {} +
+# ... run the Kind lane ...
+find . -path ./.git -prune -o -type f -newerat '2001-01-01T00:00:00Z' -print
+```
+
+Every tracked file in that list must be in `deps()` of the test, be a Bazel
+configuration file (`MODULE.bazel`, `.bazelrc`, lockfiles, patches), or be a
+workflow file.
+
+The containerd shim is not on that list because bring-up does not build it. The
+images manifest names `//shim:containerd-shim-space-v2`, the plugin resolves it
+from runfiles and passes it to `infra/space/kind/scripts/install-shim.sh` as
+`SPACE_SHIM_BIN`, and the script installs that binary as it is. A local Tilt run
+without the plugin still builds the shim from `shim/` with the host Go
+toolchain.
+
+### Result caching
+
+A passing Kind test result can be reused. A run whose inputs match an earlier
+passing run reports `(cached) PASSED` and never brings a cluster up. Pass
+`--nocache_test_results` when you need the test to run, for example to inspect
+a live cluster.
+
+What decides a hit:
+
+- Every declared input: the images, binaries and seed that Bazel builds,
+  `_KIND_HOST_DATA` above, and `//:bazel_ci_config`, because the workflows
+  prepare the host the tests run on.
+- The test's `env` and the values of its `env_inherit` variables, which
+  include `SPACE_SMOKE_SHARD` and `PATH`.
+
+The commit is not an input. `--config=kind` sets `--nostamp`, so the images
+carry `org.opencontainers.image.revision=unknown` and `/etc/space/build-git-sha`
+holds `unknown`, and a commit that changes none of the inputs above reuses the
+result. Three things keep it that way:
+
+- [`image-provenance.py`](../../infra/space/kind/scripts/image-provenance.py)
+  accepts an unstamped image when it is a tarball from the plugin's manifest
+  (`import-tarball`), and still checks every running container against that
+  tarball's config digest. A stamped tarball must still name the checkout's
+  commit, and an image taken from the Docker daemon must still be stamped.
+- The two `py_binary` targets in the Kind inputs
+  (`//space_smoke:space_smoke_bin`, `//docker:space_cluster_smoke`) set
+  `stamp = 0`, because a stamped `py_binary` records the build time.
+- The commit must not decide a test's outcome. Bring-up still reads
+  `git rev-parse HEAD` from the checkout, for the workloads' `service.version`
+  and the Rust artifact handoff; that names the run in telemetry and is not a
+  declared input.
+
+The unstamped worker image has no guest-update catalog, which only stamped
+builds mint. The legacy Kind lanes have none either, and only `manual`-tier
+scenarios need it.
+
+Stamped images are still built and checked by
+`bazel-main-artifacts-ci.yml` (`--config=release`).
+
+What is not in the key: the runner image and the tools on it. Bump
+[`kind_host_salt.txt`](./kind_host_salt.txt) when they change in a way that
+matters.
+
+Who writes a result: only a job that holds the BuildBuddy writer key, which
+is bound to pushes to `main`. Kind Direct writes there; pull requests and
+merge-queue runs read what `main` wrote. The Kind matrix and firewall shards
+are read-only by design, so their results are never uploaded.
+
+What a hit costs: Bazel has to assemble the eight image tarballs locally
+before it can look the test up, because `OCITarball` is `no-remote-cache`.
+Measured on one Kind Direct shard with a fresh Bazel server and output base,
+where only the test result was in a local cache and every build action came
+from BuildBuddy
+([first run](https://github.com/perplexityai/SPACE/actions/runs/49837846245),
+[second run](https://github.com/perplexityai/SPACE/actions/runs/49841552081)):
+
+| Build | Same commit | New commit, identical tree |
+| --- | --- | --- |
+| Stamped, stamped `py_binary` | test ran again, 252.6 s | not measured |
+| Stamped, `stamp = 0` | `(cached)`, 49.6 s | test ran again |
+| Unstamped, `stamp = 0` (what `--config=kind` builds) | `(cached)`, 44.5 s and 38.2 s | `(cached)`, 30.7 s and 24.5 s |
+
+The uncached test took 248.7 s to 272.9 s in the same jobs. The new-commit
+figures are a lower bound: that step reused the Bazel server and a disk cache
+the step before it had filled.
 
 ### Image loading (`kind-load-image.py`)
 
@@ -353,9 +466,8 @@ running Bazel twice.
 host-test `no-remote-exec` lanes) also runs a lightweight `diff-gate`
 pre-flight job backed by `Tinder/bazel-diff` (`--partialGraph` +
 `--seed-filepaths`) so PRs that do not impact their transitive Bazel targets
-skip heavy 16-core runner provisioning (`bazel-kind-matrix-ci.yml` currently
-triggers only on `push`/`schedule`/`workflow_dispatch` and omits `diff-gate`
-until `pull_request` triggers are added); see
+skip heavy 16-core runner provisioning, and `bazel-kind-matrix-ci.yml` gates its
+pull request runs the same way. The gate decides from the target diff alone; see
 [Target-impact gating for `no-remote-exec` workflows (`bazel-diff`)](../PERF_NOTES.md#target-impact-gating-for-no-remote-exec-workflows-bazel-diff)
 in `bazel/PERF_NOTES.md`.
 
@@ -420,7 +532,8 @@ in `bazel/PERF_NOTES.md`.
    - `SPACE_KIND_SKIP_TEARDOWN=1`: leaves the Kind cluster running after the
      test exits so you can inspect pods and logs with `kubectl --context
      kind-space-local`. Tear it down afterward with
-     `bash infra/space/kind/scripts/teardown.sh`.
+     `bash infra/space/kind/scripts/teardown.sh`. Add `--nocache_test_results`:
+     a cached pass starts no cluster, so there is nothing to leave running.
 
 ## Troubleshooting and common pitfalls
 

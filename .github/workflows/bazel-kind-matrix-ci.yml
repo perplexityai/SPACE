@@ -105,18 +105,6 @@ jobs:
           mode: gate
           groups: |
             should_run=//bazel/systemtest:kind_smoke_shard_1_test,//bazel/systemtest:kind_smoke_shard_2_test,//bazel/systemtest:kind_smoke_shard_3_test,//bazel/systemtest:kind_smoke_shard_4_test,//bazel/systemtest:kind_smoke_shard_5_test,//bazel/systemtest:kind_smoke_shard_6_test,//bazel/systemtest:kind_smoke_shard_7_test,//bazel/systemtest:kind_smoke_shard_8_test,//bazel/systemtest:kind_smoke_shard_9_test,//bazel/systemtest:kind_smoke_shard_10_test,//bazel/systemtest:kind_smoke_shard_11_test,//bazel/systemtest:kind_smoke_shard_12_test,//bazel/systemtest:kind_smoke_shard_13_test,//bazel/systemtest:kind_smoke_shard_14_test
-          extra-fail-open-paths: |
-            Tiltfile
-            infra/space/kind/*
-            infra/space/observability/*
-            scripts/tests/smoke-kind-*.sh
-            scripts/tests/lib/bootstrap-kind-stack.sh
-            scripts/tests/lib/kind-typed-shard.sh
-            scripts/tests/lib/space-api-ops.sh
-            scripts/lib/space-smoke-prereqs.sh
-            examples/first_sandbox.py
-            ci/mirrored-images.txt
-            ci/scripts/mirror-images.sh
 
   kind-smoke:
     name: Kind / Firecracker Smoke (${{ format('{0}/14', matrix.shard) }}, Bazel systemtest shadow)

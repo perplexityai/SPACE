@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::metrics::cluster_reconciler::{HydrationOutcome, OutcomeEvent};
-use pplx_space_api::controllers::substrate::{
+use pplx_space_control_plane::controllers::substrate::{
     CommandReadyProbe, ExecutionRoutabilityCheck, NodeApiTarget, ObservedPodIdentity,
     PodFenceMismatch, PodIdentityFence, RecordedExecution, RetireExecutionOutcome,
     RetireExecutionRequest, RetireFence, RetireStopRoute, RuntimeClient, Substrate,
@@ -28,7 +28,7 @@ use super::{
     CommandReadyPendingCandidate, FailGuard, FailedCleanupCandidate, FirstActivation,
     RevertedToSuspended, SweepSink, is_activation_owned,
 };
-use pplx_space_api::controllers::substrate::AbandonedRestoreRetirement;
+use pplx_space_control_plane::controllers::substrate::AbandonedRestoreRetirement;
 
 /// Max preserved `command_ready_pending` rows resolved per tick. Each costs one
 /// non-recovering guest probe (bounded by the configured probe timeout), so the

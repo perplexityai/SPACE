@@ -26,7 +26,16 @@ pub(crate) async fn execution_currency_on_cluster(
     sandbox_id: &str,
     generation: pplx_space_sandbox_model::ExecutionGeneration,
 ) -> pplx_space_node_api_client::proto::ExecutionCurrency {
-    use pplx_space_node_api_client::proto::{ExecutionCurrency, GetExecutionCurrencyRequest};
+    execution_binding_on_cluster(sandbox_id, generation)
+        .await
+        .currency()
+}
+
+pub(crate) async fn execution_binding_on_cluster(
+    sandbox_id: &str,
+    generation: pplx_space_sandbox_model::ExecutionGeneration,
+) -> pplx_space_node_api_client::proto::GetExecutionCurrencyResponse {
+    use pplx_space_node_api_client::proto::GetExecutionCurrencyRequest;
     let ask = async {
         let mut cluster = pplx_space_node_api_client::cluster::connect_from_env()
             .await
@@ -37,7 +46,7 @@ pub(crate) async fn execution_currency_on_cluster(
                 execution_generation: generation.get(),
             })
             .await
-            .map(|reply| reply.into_inner().currency())
+            .map(tonic::Response::into_inner)
             .map_err(|status| format!("{:?}: {}", status.code(), status.message()))
     };
     match tokio::time::timeout(EXECUTION_CURRENCY_TIMEOUT, ask).await {
@@ -45,12 +54,12 @@ pub(crate) async fn execution_currency_on_cluster(
         Ok(Err(error)) => {
             tracing::warn!(sandbox_id, %generation, %error,
                 "could not ask whether a retried activation's execution is current");
-            ExecutionCurrency::Unspecified
+            Default::default()
         }
         Err(_) => {
             tracing::warn!(sandbox_id, %generation,
                 "asking whether a retried activation's execution is current timed out");
-            ExecutionCurrency::Unspecified
+            Default::default()
         }
     }
 }

@@ -22,15 +22,6 @@
       },
       "targeting": {}
     },
-    "space-api-timeout-lock-bypass": {
-      "state": "ENABLED",
-      "defaultVariant": "off",
-      "variants": {
-        "on": true,
-        "off": false
-      },
-      "targeting": {}
-    },
     "space-api-client-concurrency-quotas": {
       "state": "ENABLED",
       "defaultVariant": "env",
@@ -57,15 +48,6 @@
         "example": {
           "domains": ["egress-proxy.example.test"]
         }
-      },
-      "targeting": {}
-    },
-    "space-native-create-pool-claim": {
-      "state": "ENABLED",
-      "defaultVariant": "off",
-      "variants": {
-        "on": true,
-        "off": false
       },
       "targeting": {}
     },

@@ -175,7 +175,7 @@ fn admin_openapi_value() -> Value {
             "/nodes/{node_id}:terminate": {
                 "post": {
                     "summary": "Terminate a fully drained node",
-                    "description": "A v2 node moves from drained to terminating without asking the node; any other phase is a 409. Under the aws terminator, the cluster controller's terminating tick then makes one fresh DrainNode call and fences the instance only if its report lists nothing pending or blocked, every sandbox it lists finished no longer needs the node (a suspended one only once a user wake would restore exactly its reported artifact from the catalog, or once that artifact is durable too while both of a wake's selections load the same other full capture at a usable storage location and the row lives on another node with nothing active), and nothing names the node (no sandbox row outside failed and deleted, active or target, and no active execution). With the first two true, it first releases the placement of each suspended sandbox it can prove a wake restores from a durable remote copy, and retires that sandbox's execution record on the node; the drain before :terminate releases none. A report that fails either of the first two, another Node under the node's name, a failed call, or no instance to terminate returns the node to drained with why in drain_last_error, and the operator retries; while that release is unfinished, something still names the node, or another DrainNode call is in progress, the node stays terminating and the next tick checks again. A :terminate refused after part of that release committed leaves the released placements and retired execution records as they are on the drained node: nothing rolls them back, and a second :terminate or an :undrain finds them so.",
+                    "description": "A v2 node moves from drained to terminating without asking the node; any other phase is a 409. Under the aws terminator, the cluster controller requires a fresh DrainNode report for this generation and fences the recorded instance only if the machine identity still matches, the report lists nothing pending or blocked, every sandbox it lists finished no longer needs the node (a suspended one only once a user wake would restore exactly its reported artifact from the catalog, or once that artifact is durable too while both of a wake's selections load the same other full capture at a usable storage location and the row lives on another node with nothing active), and nothing names the node (no sandbox row outside failed and deleted, active or target, and no active execution). After a clean report but before fencing, it releases the placement of each suspended sandbox it can prove a wake restores from a durable remote copy, and retires that sandbox's execution record on the node; the drain before :terminate releases none. An unfinished report, a different Node under the same name, a failed call or a missing instance normally returns the node to drained with why in drain_last_error. If another DrainNode call is in progress, the controller retries on the next tick. During the first 60 seconds from acceptance of a numbered request, normal ticks recheck pending work only when every entry names a non-running sandbox waiting on external with code LifecycleSettling or RecheckRequired and nothing is blocked or unrecorded. A later clean check can lead to termination without a second request. This window does not limit the first check or interrupt an in-flight call. If the last report for this attempt is still pending when the window expires, the node returns to drained without another call. Check drain.pending[].sandbox_id and drain.pending[].reason (when present) on GET /nodes/{node_id}. Pin repair and reference holds after a clean report can span ticks independently of that window. Upgrade all APIs serving :terminate before controllers so each request gets its own number. Older controllers may refuse immediately and may lack attempt guards. Quiesce requests before rollback and downgrade controllers first. An old API can carry over an expired attempt after a failed call; if refused, retry through an upgraded API. Neither refusal nor :undrain rolls back placement releases or execution retirements that already committed.",
                     "parameters": [
                         { "name": "node_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
                     ],
@@ -396,6 +396,7 @@ fn admin_openapi_value() -> Value {
     insert_admin_sandbox_action_paths(paths);
     insert_identity_profile_paths(paths);
     insert_audit_event_paths(paths);
+    insert_rate_limit_paths(paths);
     firewall_rules::insert_firewall_rules_paths(paths);
     insert_debug_paths(paths);
     insert_runtime_environment_paths(paths);
@@ -1109,6 +1110,47 @@ fn insert_audit_event_paths(paths: &mut Map<String, Value>) {
                     "200": { "description": "Audit event list" },
                     "400": { "description": "Invalid pagination limit" },
                     "403": { "description": "Caller is not a managing organization admin" }
+                }
+            }
+        }),
+    );
+}
+
+fn insert_rate_limit_paths(paths: &mut Map<String, Value>) {
+    paths.insert(
+        "/rate-limits".to_string(),
+        json!({
+            "get": {
+                "summary": "Read the cluster's request-rate limits",
+                "description": "Requires a managing-organization administrator. limits is the SPACE_API_REQUEST_RATE_LIMITS document the API pods read at startup, null when none is stored (every route gets default_rps); version is what a replace must send back.",
+                "responses": {
+                    "200": { "description": "Stored limits" },
+                    "403": { "description": "Caller is not a managing-organization administrator" },
+                    "404": { "description": "This deployment keeps its limits outside the admin API" }
+                }
+            },
+            "put": {
+                "summary": "Replace the request-rate limits and rotate the API pods",
+                "description": "Requires a managing-organization administrator. Stores limits only if the stored version still equals version (null: nothing stored yet), stamps who saved it and when, then restarts the API Deployments so every replica reads it. A 503 after the store says the limits were saved but a rotation failed; saving again retries it.",
+                "requestBody": {
+                    "required": true,
+                    "content": { "application/json": { "schema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["limits"],
+                        "properties": {
+                            "limits": { "type": "string", "description": "A JSON object from route key to requests per second, plus an optional default" },
+                            "version": { "type": ["string", "null"] }
+                        }
+                    } } }
+                },
+                "responses": {
+                    "200": { "description": "Stored; the API Deployments are rotating" },
+                    "400": { "description": "The limits do not parse" },
+                    "403": { "description": "Caller is not a managing-organization administrator" },
+                    "404": { "description": "This deployment keeps its limits outside the admin API" },
+                    "409": { "description": "The limits changed since version" },
+                    "503": { "description": "Kubernetes refused the store or a rotation" }
                 }
             }
         }),

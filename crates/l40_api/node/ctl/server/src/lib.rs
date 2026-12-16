@@ -114,7 +114,7 @@ const CLUSTER_RPC_MAX_BATCH_SIZE: usize = 200;
 /// multi-batch run on a large node therefore gets a budget that scales with
 /// the work it is actually completing, while a wedged run (hung RPC or local
 /// apply) is still detected within one quiet period.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct FacetProgress(Arc<Mutex<tokio::time::Instant>>);
 
 impl FacetProgress {

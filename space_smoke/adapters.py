@@ -1354,6 +1354,7 @@ KIND_OBJECT_STORE_POD_SELECTOR = "app.kubernetes.io/name=space-object-store"
 KIND_NODE_API_PORT = 9800
 # The node-local paths `block_node_traffic` cuts.
 NODE_TRAFFIC_OBJECT_STORE = "object-store"
+NODE_TRAFFIC_DELAY_RESTORE = "delay-restore"
 NODE_TRAFFIC_NODE_API = "node-api"
 # node-ctl's own calls to the Internal API, by its container's cgroup.
 NODE_TRAFFIC_NODE_CTL_INTERNAL_API = "node-ctl-internal-api"
@@ -4278,6 +4279,33 @@ class KindHarness:
             e.strip() for e in stdout.splitlines() if e.strip().startswith("instance")
         )
 
+    def exercise_restore_deadline(self) -> bool:
+        return self.environment.get("SPACE_SMOKE_RESTORE_DEADLINE") == "1"
+
+    def restore_start_timed_out(self, pod: SandboxPodPlacement) -> bool:
+        events = self.kubectl(
+            "get", "events", "--field-selector",
+            f"involvedObject.uid={pod.pod_uid},reason=FailedCreatePodSandBox",
+            "-o", "json", namespace=KIND_SANDBOX_NAMESPACE, timeout=10,
+        )
+        return any(
+            "DeadlineExceeded" in event["message"]
+            for event in json.loads(_require_ok(events, "read restore pod events"))["items"]
+        )
+
+    def restored_instance_id(self, node_name: str, sandbox_id: str) -> str | None:
+        path = shlex.quote(f"{SANDBOX_CACHE_ROOT}/{_sql_uuid(sandbox_id)}/instance")
+        result = self._node_shell_exec(
+            node_name,
+            f"test -f {path}/rootfs.ext4 || exit 4; "
+            f"btrfs subvolume show {path} >/dev/null || exit 3; "
+            f"btrfs inspect-internal rootid {path}",
+            timeout=10,
+        )
+        if result.returncode == 4:
+            return None
+        return _require_ok(result, "identify restored instance subvolume").strip()
+
     def sandbox_instance_is_subvolume(self, node_name: str, sandbox_id: str) -> bool:
         path = shlex.quote(f"{SANDBOX_CACHE_ROOT}/{_sql_uuid(sandbox_id)}/instance")
         result = self._node_shell_exec(
@@ -6315,7 +6343,7 @@ class KindHarness:
 
     def unblock_node_traffic(self, node_name: str, path: str) -> None:
         self._require_isolated_kind("node traffic faults")
-        if path == NODE_TRAFFIC_NODE_CTL_INTERNAL_API:
+        if path in (NODE_TRAFFIC_NODE_CTL_INTERNAL_API, NODE_TRAFFIC_OBJECT_STORE, NODE_TRAFFIC_DELAY_RESTORE):
             # By tag: node-ctl's cgroup or the pods' addresses may have changed.
             for line in self.smoke_traffic_rules(node_name):
                 parts = shlex.split(line)
@@ -6350,7 +6378,7 @@ class KindHarness:
 
     def _node_traffic_rules(self, node_name: str, path: str) -> list[tuple[str, ...]]:
         tag = ("-m", "comment", "--comment", f"space-smoke-{path}")
-        if path == NODE_TRAFFIC_OBJECT_STORE:
+        if path in (NODE_TRAFFIC_OBJECT_STORE, NODE_TRAFFIC_DELAY_RESTORE):
             # The object store's pod, as the node's pods (FORWARD) and host
             # processes (OUTPUT) reach it once its Service is translated.
             listing = self.kubectl(
@@ -6365,8 +6393,11 @@ class KindHarness:
             ]
             if not ips:
                 raise RuntimeError("the object store has no pod IP to block")
+            # Hold the original request rather than spending its retries on
+            # immediate connection refusals when testing a caller deadline.
+            action = ("DROP",) if path == NODE_TRAFFIC_DELAY_RESTORE else ("REJECT", "--reject-with", "tcp-reset")
             return [
-                (chain, "-d", ip, "-p", "tcp", *tag, "-j", "REJECT", "--reject-with", "tcp-reset")
+                (chain, "-d", ip, "-p", "tcp", *tag, "-j", *action)
                 for ip in ips
                 for chain in ("FORWARD", "OUTPUT")
             ]

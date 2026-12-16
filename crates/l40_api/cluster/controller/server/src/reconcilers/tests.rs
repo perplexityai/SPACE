@@ -141,8 +141,11 @@ fn the_drain_v2_runs_only_with_the_node_drain() {
         (Some("true"), true, true),
     ] {
         match flag {
-            Some(flag) => env.set(pplx_space_api::controllers::DrainV2Switch::ENV, flag),
-            None => env.remove(pplx_space_api::controllers::DrainV2Switch::ENV),
+            Some(flag) => env.set(
+                pplx_space_control_plane::controllers::DrainV2Switch::ENV,
+                flag,
+            ),
+            None => env.remove(pplx_space_control_plane::controllers::DrainV2Switch::ENV),
         }
         let got = ensure_drain_v2_has_its_loop(&env, node_drain);
         let case = format!("{flag:?} node_drain={node_drain}");
@@ -170,8 +173,11 @@ fn drain_writers_follow_the_drain_v2_switch() {
         (Some("1"), false),
     ] {
         match flag {
-            Some(flag) => env.set(pplx_space_api::controllers::DrainV2Switch::ENV, flag),
-            None => env.remove(pplx_space_api::controllers::DrainV2Switch::ENV),
+            Some(flag) => env.set(
+                pplx_space_control_plane::controllers::DrainV2Switch::ENV,
+                flag,
+            ),
+            None => env.remove(pplx_space_control_plane::controllers::DrainV2Switch::ENV),
         }
         assert_eq!(
             DrainWriters::from_environment(&env).runs_v1(),

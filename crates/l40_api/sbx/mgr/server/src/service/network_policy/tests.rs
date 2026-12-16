@@ -148,7 +148,18 @@ async fn template_policy_hints_are_admission_requirements_not_cache_authority() 
             hint_authority,
             true,
         );
-        let admission_error = cache.require_hint("seed", &hint, true).await.err();
+        let admission = cache.require_hint("seed", &hint, true).await;
+        // Admission returns the owner's answer, not the caller's hint.
+        if let Ok(admitted) = &admission {
+            let admitted = admitted
+                .as_ref()
+                .expect("an inheriting caller gets the owner's policy");
+            assert_eq!(
+                (admitted.generation, admitted.authority),
+                (generation, source_authority)
+            );
+        }
+        let admission_error = admission.err();
         // The hint is checked against the cached owner answer, not a new lookup.
         assert!(templates.lookups().is_empty());
         assert_eq!(admission_error.as_ref().map(|error| error.code()), expected);
@@ -681,4 +692,42 @@ fn network_policy_proto_rejects_egress_forward_rules() {
         err.message(),
         pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED
     );
+}
+
+/// Sandbox Manager advertises accepting policies with forward rules exactly
+/// while its decoder takes them, so node-controller sends it one only then.
+/// A refusal must be the forward-rule refusal, and the same policy without
+/// its rules decodes, so an unrelated parse failure can't satisfy the test.
+#[tokio::test]
+async fn forward_rule_policy_capability_matches_what_the_decoder_accepts() {
+    use tonic_health::pb::health_check_response::ServingStatus;
+    use tonic_health::pb::health_server::Health;
+    let mut rule_free = policy_with_egress_forward_rule();
+    rule_free.egress.forward_rules.clear();
+    network_policy_from_proto(&NetworkPolicyProto::from(&rule_free))
+        .expect("the rule-free control decodes");
+    let expected = match network_policy_from_proto(&NetworkPolicyProto::from(
+        &policy_with_egress_forward_rule(),
+    )) {
+        Ok(_) => ServingStatus::Serving,
+        Err(status) => {
+            assert_eq!(
+                status.message(),
+                pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED
+            );
+            ServingStatus::NotServing
+        }
+    };
+    let (reporter, _service) = pplx_space_grpc_server::grpc_health_service();
+    crate::gateway_capabilities::advertise_policy_acceptance(&reporter).await;
+    let status = tonic_health::server::HealthService::from_health_reporter(reporter)
+        .check(tonic::Request::new(tonic_health::pb::HealthCheckRequest {
+            service: pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE
+                .to_owned(),
+        }))
+        .await
+        .expect("the capability is registered")
+        .into_inner()
+        .status;
+    assert_eq!(status, expected as i32);
 }

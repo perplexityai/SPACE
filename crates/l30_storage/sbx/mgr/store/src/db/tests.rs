@@ -3035,6 +3035,78 @@ fn restored_disk_as_new_becomes_a_stopped_sandbox_without_donor_runtime_identity
 }
 
 #[test]
+fn in_place_restage_never_unfences_a_partial_replacement() {
+    let conn = test_conn();
+    let (id, original) = state_write_fixtures::insert_suspended_with_artifact(&conn);
+    let before = get_sandbox(&conn, &id).unwrap().unwrap();
+    let scope = |generation| RestoreTransferScopeRow {
+        transfer_scope_id: pplx_space_snapshot_model::TransferScopeId::new(),
+        execution_generation: Some(ExecutionGeneration::new(generation).unwrap()),
+        activation_attempt_id: Some(SandboxActivationAttemptId::new()),
+        staging_dir: format!("/cache/staging-{generation}"),
+    };
+    let previous = scope(2);
+    let next = scope(3);
+    assert!(begin_in_place_restore(&conn, &before, None, &previous).unwrap());
+    assert!(!begin_in_place_restore(&conn, &before, Some(&previous), &scope(1)).unwrap());
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER fail_claim BEFORE INSERT ON sandbox_restore_transfer_scopes
+         BEGIN SELECT RAISE(ABORT, 'interrupted handover'); END;",
+    )
+    .unwrap();
+    begin_in_place_restore(&conn, &before, Some(&previous), &next).unwrap_err();
+    conn.execute_batch("DROP TRIGGER fail_claim").unwrap();
+    assert_eq!(
+        restore_transfer_scope(&conn, &id).unwrap().as_ref(),
+        Some(&previous)
+    );
+    let activate = |kind| {
+        begin_activation_with_route_evidence(
+            &conn,
+            &id,
+            SandboxState::Suspended,
+            kind,
+            None,
+            None,
+            ActivationRouteAdmission::default(),
+        )
+        .unwrap()
+    };
+    assert!(activate(ActivationKind::ColdStart).is_none());
+    assert!(begin_in_place_restore(&conn, &before, Some(&previous), &next).unwrap());
+    let replacement = LocalArtifactId::new();
+    let publish = |owner| {
+        repin_received_checkpoint(
+            &conn,
+            &before,
+            CheckpointTransfer::StageOnly(owner),
+            replacement,
+            "/cache/snapshot",
+        )
+        .unwrap()
+    };
+    assert!(!publish(&previous));
+    assert_eq!(
+        get_sandbox(&conn, &id)
+            .unwrap()
+            .unwrap()
+            .current_local_artifact_id,
+        Some(original)
+    );
+    assert!(activate(ActivationKind::Restore).is_none());
+    assert!(publish(&next));
+    assert_eq!(
+        get_sandbox(&conn, &id)
+            .unwrap()
+            .unwrap()
+            .current_local_artifact_id,
+        Some(replacement)
+    );
+    assert!(restore_transfer_scope(&conn, &id).unwrap().is_none());
+    assert!(activate(ActivationKind::Restore).is_some());
+}
+
+#[test]
 fn legacy_suspended_artifact_adoption_keeps_first_published_identity() {
     let conn = test_conn();
     insert_test_sandbox(
@@ -6320,6 +6392,22 @@ fn retryable_restore_scope_handoff_rejects_a_after_b_and_admits_c() {
             .activation_attempt_id,
         Some(attempt_c)
     );
+
+    // B and C share a physical scope. B's delayed upgrade stage must not
+    // publish its pin or retire C's transfer.
+    let before = database_rows(&conn);
+    assert!(
+        publish_suspended_checkpoint(
+            &conn,
+            &sandbox_id_string,
+            LocalArtifactId::new(),
+            "/cache/snapshot",
+            CheckpointTransfer::StageOnly(&claimed_b),
+        )
+        .unwrap_err()
+        .is_no_rows()
+    );
+    assert_eq!(database_rows(&conn), before);
 
     publish_restored_suspended_without_artifact(&conn, &sandbox_id_string).unwrap();
     assert_eq!(

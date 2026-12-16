@@ -80,11 +80,17 @@ async fn restore_completion_requires_gateway_readiness_only_when_starting() {
 
         // No gateway exists. A restored snapshot alone must not authorize
         // publishing Started, while a drain restore may remain Paused.
-        let result = mark_restore_after_network_ready(&db, &sandbox_id, final_state, None, async {
-            refresh_network_policy(&db, &sandbox_id, None, "snapshot-restore")
-                .await
-                .map_err(network_policy_refresh_error_to_status)
-        })
+        let result = mark_restore_after_network_ready(
+            &db,
+            &sandbox_id,
+            final_state,
+            Default::default(),
+            async {
+                refresh_network_policy(&db, &sandbox_id, None, "snapshot-restore")
+                    .await
+                    .map_err(network_policy_refresh_error_to_status)
+            },
+        )
         .await;
         if !should_succeed {
             let error = result.expect_err("restore succeeded without a ready gateway");
@@ -129,9 +135,14 @@ async fn restore_defers_guest_readiness_only_while_paused() {
         // before Started. No guest exists to answer this synthetic sandbox.
         crate::db::set_pool_template(&conn, &id, Some("seed")).unwrap();
         let db = crate::db::SharedConnection::new(conn);
-        let result =
-            complete_restore_and_mark_final(db.clone(), &id, &BTreeMap::new(), final_state, None)
-                .await;
+        let result = complete_restore_and_mark_final(
+            db.clone(),
+            &id,
+            &BTreeMap::new(),
+            final_state,
+            Default::default(),
+        )
+        .await;
         if final_state == SandboxState::Started {
             let status = result.expect_err("snapshot alone cannot establish guest compatibility");
             assert!(matches!(
@@ -178,7 +189,7 @@ async fn started_restore_reports_the_restored_agent_on_guest_ready() {
             &id,
             &BTreeMap::new(),
             final_state,
-            None,
+            Default::default(),
             async {
                 Ok(WaitReadyResponse {
                     guest_uptime: Some(prost_types::Duration {
@@ -316,7 +327,10 @@ async fn restore_publication_waits_for_network_readiness_and_preserves_activatio
             &db,
             &sandbox_id,
             SandboxState::Started,
-            Some(episode.id),
+            RestoreCompletion {
+                cleanup_id: Some(episode.id),
+                ..Default::default()
+            },
             async { ready_rx.await.unwrap() },
         );
         tokio::pin!(completion);
@@ -648,7 +662,7 @@ async fn restore_final_state_db_error_is_propagated() {
         "sandbox-1",
         &BTreeMap::new(),
         SandboxState::Paused,
-        None,
+        Default::default(),
     )
     .await;
 
@@ -671,7 +685,7 @@ async fn restore_final_state_requires_a_restoring_row() {
         "missing-sandbox",
         &BTreeMap::new(),
         SandboxState::Paused,
-        None,
+        Default::default(),
     )
     .await;
 
@@ -724,7 +738,10 @@ async fn restore_finalizer_retains_cleanup_until_state_persistence_succeeds() {
             final_state,
             Some(snapshot_dir.to_string_lossy().into_owned()),
             cleanup_guard,
-            cleanup_id,
+            RestoreCompletion {
+                cleanup_id: Some(cleanup_id),
+                ..Default::default()
+            },
         )
         .unwrap();
 

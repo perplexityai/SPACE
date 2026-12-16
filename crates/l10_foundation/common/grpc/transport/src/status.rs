@@ -78,6 +78,42 @@ impl RetryableNotReady {
     }
 }
 
+/// A relay on the way to the guest lost its own connection to the next hop
+/// before that hop answered ([`pplx_space_guest_status::RELAY_TRANSPORT_LOST`]).
+/// The status the relay's client made for that loss carries its transport
+/// error only as a local source, which does not cross the wire: relayed as
+/// it is, it reaches the API as a bare `Internal` or `Unknown`, which reads
+/// as the server's own fault. The relay answers it with [`Self::into_status`]
+/// instead, and hops after it relay that unchanged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RelayTransportLost;
+
+// The relay drops the failed connection; the next call dials a new one.
+const RELAY_TRANSPORT_LOST_RETRY_AFTER: Duration = Duration::from_secs(1);
+
+impl RelayTransportLost {
+    pub fn from_status(status: &Status) -> Option<Self> {
+        (status.code() == Code::Unavailable
+            && status
+                .metadata()
+                .get(pplx_space_guest_status::ERROR_REASON_METADATA_KEY)
+                .and_then(|value| value.to_str().ok())
+                == Some(pplx_space_guest_status::RELAY_TRANSPORT_LOST))
+        .then_some(Self)
+    }
+
+    /// UNAVAILABLE, marked, with a retry hint. Not a refusal made before the
+    /// call started: the next hop may have received it.
+    pub fn into_status(self, message: impl Into<String>) -> Status {
+        let mut status = Status::unavailable(message.into());
+        status.metadata_mut().insert(
+            pplx_space_guest_status::ERROR_REASON_METADATA_KEY,
+            MetadataValue::from_static(pplx_space_guest_status::RELAY_TRANSPORT_LOST),
+        );
+        with_retry_after(status, RELAY_TRANSPORT_LOST_RETRY_AFTER)
+    }
+}
+
 /// Classify only errors from a TCP connect to an authenticated guest endpoint.
 /// Internal RPC socket errors must never pass through this boundary.
 pub fn guest_service_connect_status(error: &std::io::Error) -> Status {

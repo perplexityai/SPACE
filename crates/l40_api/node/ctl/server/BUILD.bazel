@@ -129,6 +129,7 @@ space_rust_library(
         "@crates//:tokio-util-0.7.19",
         "@crates//:toml-1.1.6+spec-1.1.0",
         "@crates//:tonic-0.14.6",
+        "@crates//:tonic-health-0.14.6",
         "@crates//:tracing-0.1.44",
     ],
 )
@@ -264,6 +265,7 @@ space_rust_library(
         "@crates//:tokio-util-0.7.19",
         "@crates//:toml-1.1.6+spec-1.1.0",
         "@crates//:tonic-0.14.6",
+        "@crates//:tonic-health-0.14.6",
         "@crates//:tracing-0.1.44",
     ],
 )
@@ -427,6 +429,7 @@ space_rust_test(
         "@crates//:tokio-util-0.7.19",
         "@crates//:toml-1.1.6+spec-1.1.0",
         "@crates//:tonic-0.14.6",
+        "@crates//:tonic-health-0.14.6",
         "@crates//:tower-0.5.3",
         "@crates//:tracing-0.1.44",
     ],

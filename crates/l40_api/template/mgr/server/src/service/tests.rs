@@ -3228,3 +3228,41 @@ fn template_network_policy_proto_rejects_egress_forward_rules() {
         pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED
     );
 }
+
+/// Template Manager advertises forward rules exactly while its decoder stores
+/// them, so node-controller sends it a template policy with rules only then.
+/// A refusal must be the forward-rule refusal, and the same policy without
+/// its rules decodes, so an unrelated parse failure can't satisfy the test.
+#[tokio::test]
+async fn forward_rules_capability_matches_what_the_decoder_stores() {
+    use tonic_health::pb::health_check_response::ServingStatus;
+    use tonic_health::pb::health_server::Health;
+    let mut rule_free = policy_with_egress_forward_rule();
+    rule_free.egress.forward_rules.clear();
+    proto_network_policy_to_common(&NetworkPolicyProto::from(&rule_free))
+        .expect("the rule-free control decodes");
+    let expected = match proto_network_policy_to_common(&NetworkPolicyProto::from(
+        &policy_with_egress_forward_rule(),
+    )) {
+        Ok(_) => ServingStatus::Serving,
+        Err(status) => {
+            assert_eq!(
+                status.message(),
+                pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED
+            );
+            ServingStatus::NotServing
+        }
+    };
+    let (reporter, _service) = pplx_space_grpc_server::grpc_health_service();
+    crate::run::advertise_capabilities(&reporter).await;
+    let status = tonic_health::server::HealthService::from_health_reporter(reporter)
+        .check(tonic::Request::new(tonic_health::pb::HealthCheckRequest {
+            service: pplx_space_template_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE
+                .to_owned(),
+        }))
+        .await
+        .expect("the capability is registered")
+        .into_inner()
+        .status;
+    assert_eq!(status, expected as i32);
+}

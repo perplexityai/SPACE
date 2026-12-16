@@ -11,6 +11,10 @@ use pplx_space_events::{
 use pplx_space_sandbox_model::SandboxRouteIdentityInvariantError;
 
 const ROUTE_VERIFICATION_BUNDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+/// Bounds a reconcile attempt's verification-key push, so a gateway that
+/// accepts the call and never answers can't hold the attempt, and with it the
+/// sandbox's retry, open.
+const ROUTE_VERIFICATION_KEYS_PUSH_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTO_LIFECYCLE_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 const AUTO_LIFECYCLE_RECONCILE_CONCURRENCY: usize = 8;
 /// How far a gated row's scan deadline is pushed out (see
@@ -93,6 +97,49 @@ fn queued_network_policy_result(
     }
 }
 
+/// What the per-sandbox reconcile does with the forward-rules gate's answer
+/// for its policy: `None` to deliver it, or the decision to return without
+/// delivering it. A gateway that can't enforce the rules is asked, by
+/// `close`, to drop the policy it holds. So is one whose check went
+/// unanswered: the running gateway may have refused the rules while its
+/// replacement couldn't be checked or made, and the close asks it again
+/// first, leaving alone one that enforces them or doesn't answer.
+/// Unsupported then ends the pass. An unanswered check, or a close that
+/// couldn't be confirmed, is an error, so the queue retries with backoff
+/// rather than waiting for the next periodic pass.
+async fn withhold_forward_rules<C, F>(
+    gate: crate::gateway_capabilities::ForwardRulesGate,
+    close: C,
+) -> Result<Option<ApplyDecisionKind>, NetworkPolicyReconcileError>
+where
+    C: FnOnce() -> F,
+    F: std::future::Future<Output = super::grpc_net_gateway::GatewayClose>,
+{
+    use crate::gateway_capabilities::ForwardRulesGate;
+    match gate {
+        ForwardRulesGate::Deliver => Ok(None),
+        ForwardRulesGate::Unsupported => {
+            crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "unsupported");
+            if matches!(
+                close().await,
+                super::grpc_net_gateway::GatewayClose::Recheck
+                    | super::grpc_net_gateway::GatewayClose::Enforces
+            ) {
+                return Err(Status::unavailable(
+                    "could not confirm the net-gateway dropped a policy it cannot enforce; retrying",
+                )
+                .into());
+            }
+            Ok(Some(ApplyDecisionKind::Unsupported))
+        }
+        ForwardRulesGate::Unanswered => {
+            crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "gateway");
+            close().await;
+            Err(Status::unavailable(crate::gateway_capabilities::FORWARD_RULES_UNANSWERED).into())
+        }
+    }
+}
+
 async fn reconcile_policy_and_route_security<I, P, R, F>(
     state: impl Into<SandboxStatus>,
     identity: &SpaceApiRouteIdentity,
@@ -145,15 +192,27 @@ where
     }
     // The identity result is held until policy reconciliation has run: policy
     // convergence does not depend on route identity, and failing out early
-    // would leave the gateway on a stale policy until the retry.
+    // would leave the gateway on a stale policy until the retry. Nor do
+    // verification keys depend on the policy, so they are pushed even when
+    // the policy is retried, as when a gateway close couldn't be confirmed;
+    // the policy's error is reported first.
     let identity_result = route_identity_push.await;
-    let decision = policy_reconcile.await?;
-    let identity_profile_version = identity_result
-        .map_err(NetworkPolicyReconcileError::route_security)?
-        .identity_profile_version();
-    route_security_push(identity_profile_version)
+    let policy_result = policy_reconcile.await;
+    let route_security_result = match identity_result {
+        Ok(outcome) => tokio::time::timeout(
+            ROUTE_VERIFICATION_KEYS_PUSH_TIMEOUT,
+            route_security_push(outcome.identity_profile_version()),
+        )
         .await
-        .map_err(NetworkPolicyReconcileError::route_security)?;
+        .unwrap_or_else(|_| {
+            Err(Status::deadline_exceeded(
+                "net-gateway did not answer the verification-key push",
+            ))
+        }),
+        Err(error) => Err(error),
+    };
+    let decision = policy_result?;
+    route_security_result.map_err(NetworkPolicyReconcileError::route_security)?;
     Ok(decision)
 }
 
@@ -1177,6 +1236,19 @@ impl SandboxManagerService {
         } else {
             ApplyDecisionKind::Apply
         };
+        // Every queued and periodic delivery passes here, so a policy the
+        // gateway cannot enforce stays unapplied until a later pass finds it
+        // can.
+        let gate = self
+            .forward_rules_gate(sandbox, effective_policy.policy.has_egress_forward_rules())
+            .await;
+        if let Some(withheld) = withhold_forward_rules(gate, || {
+            self.close_unenforceable_gateway(sandbox, &effective_policy_ref)
+        })
+        .await?
+        {
+            return Ok(withheld);
+        }
         refresh_network_policy(
             &self.db,
             &sandbox.id,

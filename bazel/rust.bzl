@@ -336,6 +336,7 @@ def _with_kind_test_hooks(name, kwargs):
 _TEST_HOOKS_LIBRARY_PACKAGES = (
     "crates/l40_api/api",
     "crates/l40_api/build/mgr/engine",
+    "crates/l40_api/control/plane",
     "crates/l40_api/credmgr/server",
     "crates/l40_api/data/plane/sessions",
     "crates/l40_api/internal/api/server",
@@ -347,6 +348,7 @@ _TEST_HOOKS_DEP_REWRITES = {
     "//crates/l10_foundation/test/hooks:lib": "//crates/l10_foundation/test/hooks:lib_test_hooks",
     "//crates/l40_api/api:lib": "//crates/l40_api/api:lib_test_hooks",
     "//crates/l40_api/build/mgr/engine:lib": "//crates/l40_api/build/mgr/engine:lib_test_hooks",
+    "//crates/l40_api/control/plane:lib": "//crates/l40_api/control/plane:lib_test_hooks",
     "//crates/l40_api/credmgr/server:lib": "//crates/l40_api/credmgr/server:lib_test_hooks",
     "//crates/l40_api/data/plane/sessions:lib": "//crates/l40_api/data/plane/sessions:lib_test_hooks",
     "//crates/l40_api/internal/api/server:lib": "//crates/l40_api/internal/api/server:lib_test_hooks",
@@ -386,6 +388,19 @@ def _with_test_hooks_deps(kwargs, strict = False):
         }
     return updated
 
+def _without_test_support_feature(kwargs):
+    features = kwargs.get("crate_features")
+    if type(features) != "list" or "test-support" not in features:
+        return kwargs
+    updated = dict(kwargs)
+    updated["crate_features"] = [f for f in features if f != "test-support"]
+    return updated
+
+_TEST_SUPPORT_STRIPPED_PACKAGES = (
+    "crates/l40_api/api",
+    "crates/l40_api/control/plane",
+)
+
 def space_rust_library(name, **kwargs):
     """Declares a Rust library target with workspace lint, isolated-feature, and Kind test-hook variants.
 
@@ -395,7 +410,8 @@ def space_rust_library(name, **kwargs):
     """
     _register_crate_sources()
     linted = _with_lint_config(kwargs)
-    _space_rust_library(name = name, **_with_kind_test_hooks(name, linted))
+    lib_kwargs = _without_test_support_feature(linted) if (name == "lib" and native.package_name() in _TEST_SUPPORT_STRIPPED_PACKAGES) else linted
+    _space_rust_library(name = name, **_with_kind_test_hooks(name, lib_kwargs))
     for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), name), ()):
         _space_rust_library(
             name = name + "_" + suffix,

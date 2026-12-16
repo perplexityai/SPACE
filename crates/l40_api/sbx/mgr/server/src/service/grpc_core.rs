@@ -231,10 +231,11 @@ impl SandboxManagerService {
             }
             // A requested-ID reuse returns before the policy decodes, so the
             // forward-rule refusal runs here, ahead of every path.
-            if req
-                .network_policy
-                .as_ref()
-                .is_some_and(|policy| !policy.egress_forward_rules.is_empty())
+            if !super::network_policy::ACCEPTS_EGRESS_FORWARD_RULES
+                && req
+                    .network_policy
+                    .as_ref()
+                    .is_some_and(|policy| !policy.egress_forward_rules.is_empty())
             {
                 return Err(Status::invalid_argument(
                     pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED,

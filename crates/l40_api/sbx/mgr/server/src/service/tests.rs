@@ -847,6 +847,234 @@ pub(crate) mod service_tests {
         assert_eq!(donor.state, SandboxStatus::from(SandboxState::Paused));
     }
 
+    /// An inheriting adoption that sent no template hint waits for the
+    /// template's policy before it claims a donor, so a call cancelled during
+    /// that wait leaves the donor in the pool.
+    #[tokio::test]
+    async fn pool_adoption_cancelled_waiting_for_the_inherited_policy_leaves_donor_unclaimed() {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new();
+        insert_pool_donor(&conn, id);
+        let service = service_for_teardown_test(conn);
+        let cache = service.template_network_policies.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (fail, failure) = tokio::sync::oneshot::channel();
+        let fetch = tokio::spawn(async move {
+            cache
+                .get_or_fetch_with("seed", |_| async move {
+                    started.send(()).unwrap();
+                    failure.await.unwrap();
+                    Err(Status::unavailable("template owner unavailable"))
+                })
+                .await
+        });
+        ready.await.unwrap();
+        {
+            let adoption =
+                service.adopt_pool_sandbox(internal_request(pool_adoption_request(None)));
+            tokio::pin!(adoption);
+            assert!(futures_util::poll!(&mut adoption).is_pending());
+        }
+        fail.send(()).unwrap();
+        fetch.await.unwrap().unwrap_err();
+        let donor = crate::db::get_sandbox(&service.db.lock().unwrap(), &id.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(donor.pool_template.as_deref(), Some("seed"));
+        assert_eq!(donor.user, TEMPLATE_MANAGER_SANDBOX_OWNER);
+        assert_eq!(donor.state, SandboxStatus::from(SandboxState::Paused));
+    }
+
+    /// Restart admission runs an adoption on its own task, which outlives a
+    /// caller that disconnects. One that disconnects while the adoption waits
+    /// for the template's policy still leaves the donor in the pool.
+    #[tokio::test]
+    async fn pool_adoption_whose_caller_disconnects_waiting_for_the_inherited_policy_leaves_donor_unclaimed()
+     {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new();
+        insert_pool_donor(&conn, id);
+        let service = service_for_teardown_test(conn);
+        let cache = service.template_network_policies.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (fail, failure) = tokio::sync::oneshot::channel();
+        let fetch = tokio::spawn(async move {
+            cache
+                .get_or_fetch_with("seed", |_| async move {
+                    started.send(()).unwrap();
+                    failure.await.unwrap();
+                    Err(Status::unavailable("template owner unavailable"))
+                })
+                .await
+        });
+        ready.await.unwrap();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let result_tx = std::sync::Mutex::new(Some(result_tx));
+        let mut admitted = tower::Layer::layer(
+            &service.restart_admission_layer(),
+            tower::service_fn({
+                let service = service.clone();
+                move |_: http::Request<()>| {
+                    let service = service.clone();
+                    let result_tx = result_tx.lock().unwrap().take().unwrap();
+                    async move {
+                        let adopted = service
+                            .adopt_pool_sandbox(internal_request(pool_adoption_request(None)))
+                            .await
+                            .map(|_| ());
+                        result_tx.send(adopted).unwrap();
+                        Ok::<_, std::convert::Infallible>(http::Response::new(
+                            tonic::body::Body::default(),
+                        ))
+                    }
+                }
+            }),
+        );
+        let response = tower::Service::call(
+            &mut admitted,
+            http::Request::builder()
+                .uri("/space.sandbox.manager.v1.SandboxManager/AdoptPoolSandbox")
+                .body(())
+                .unwrap(),
+        );
+        // The adoption joins the policy fetch, then its caller disconnects.
+        tokio::task::yield_now().await;
+        drop(response);
+        fail.send(()).unwrap();
+        fetch.await.unwrap().unwrap_err();
+
+        let error = result_rx.await.unwrap().unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Cancelled);
+        let donor = crate::db::get_sandbox(&service.db.lock().unwrap(), &id.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(donor.pool_template.as_deref(), Some("seed"));
+        assert_eq!(donor.user, TEMPLATE_MANAGER_SANDBOX_OWNER);
+    }
+
+    /// Run `request` as an adoption through restart admission, as the server
+    /// does. Returns the caller's response, which disconnects the caller when
+    /// dropped, and the result the handler reached on its own task.
+    fn adopt_through_restart_admission(
+        service: &SandboxManagerService,
+        request: AdoptPoolSandboxRequest,
+    ) -> (
+        impl std::future::Future<Output = impl Sized>,
+        tokio::sync::oneshot::Receiver<Result<(), Status>>,
+    ) {
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let call = std::sync::Mutex::new(Some((result_tx, request)));
+        let mut admitted = tower::Layer::layer(
+            &service.restart_admission_layer(),
+            tower::service_fn({
+                let service = service.clone();
+                move |_: http::Request<()>| {
+                    let service = service.clone();
+                    let (result_tx, request) = call.lock().unwrap().take().unwrap();
+                    async move {
+                        let adopted = service
+                            .adopt_pool_sandbox(internal_request(request))
+                            .await
+                            .map(|_| ());
+                        result_tx.send(adopted).unwrap();
+                        Ok::<_, std::convert::Infallible>(http::Response::new(
+                            tonic::body::Body::default(),
+                        ))
+                    }
+                }
+            }),
+        );
+        let response = tower::Service::call(
+            &mut admitted,
+            http::Request::builder()
+                .uri("/space.sandbox.manager.v1.SandboxManager/AdoptPoolSandbox")
+                .body(())
+                .unwrap(),
+        );
+        (response, result_rx)
+    }
+
+    /// One whose caller disconnects while its template hint is checked
+    /// against Template Manager leaves the donor in the pool too.
+    #[tokio::test]
+    async fn pool_adoption_whose_caller_disconnects_checking_its_hint_leaves_donor_unclaimed() {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new();
+        insert_pool_donor(&conn, id);
+        let service = service_for_teardown_test(conn);
+        let policy = pplx_space_net_common::proto::NetworkPolicyV1::from(
+            &pplx_space_net_common::NetworkPolicyV1::deny_all(),
+        );
+        let owner = super::network_policy::template_network_policy_from_proto(
+            Some(&policy),
+            3,
+            crate::db::PolicyAuthority::Cluster.as_proto_i32(),
+        )
+        .unwrap()
+        .unwrap();
+        let cache = service.template_network_policies.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let fetch = tokio::spawn(async move {
+            cache
+                .get_or_fetch_with("seed", |_| async move {
+                    started.send(()).unwrap();
+                    answered.await.unwrap();
+                    Ok(owner)
+                })
+                .await
+        });
+        ready.await.unwrap();
+        let mut request = pool_adoption_request(None);
+        request.template_network_policy = Some(policy);
+        request.template_network_policy_generation = 3;
+        let (response, result) = adopt_through_restart_admission(&service, request);
+        // The adoption joins the policy fetch, then its caller disconnects.
+        // It must end while the fetch is still blocked: one that waited for
+        // the fetch would be stopped only by the later post-claim check.
+        tokio::task::yield_now().await;
+        drop(response);
+        let error = tokio::time::timeout(Duration::from_secs(5), result)
+            .await
+            .expect("the adoption ends while its hint is still being checked")
+            .unwrap()
+            .unwrap_err();
+        answer.send(()).unwrap();
+        fetch.await.unwrap().unwrap();
+
+        assert_eq!(error.code(), tonic::Code::Cancelled);
+        let donor = crate::db::get_sandbox(&service.db.lock().unwrap(), &id.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(donor.pool_template.as_deref(), Some("seed"));
+        assert_eq!(donor.user, TEMPLATE_MANAGER_SANDBOX_OWNER);
+    }
+
+    /// One whose caller is gone by the time the claimed donor's gateway is
+    /// checked gives the donor back rather than commit an adoption nobody
+    /// receives.
+    #[tokio::test]
+    async fn pool_adoption_whose_caller_disconnects_after_the_claim_gives_the_donor_back() {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new();
+        insert_pool_donor(&conn, id);
+        let service = service_for_teardown_test(conn);
+        let mut request = pool_adoption_request(None);
+        request.network_policy = Some(pplx_space_net_common::proto::NetworkPolicyV1::from(
+            &pplx_space_net_common::NetworkPolicyV1::deny_all(),
+        ));
+        let (response, result) = adopt_through_restart_admission(&service, request);
+        drop(response);
+
+        let error = result.await.unwrap().unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Cancelled);
+        let donor = crate::db::get_sandbox(&service.db.lock().unwrap(), &id.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(donor.pool_template.as_deref(), Some("seed"));
+        assert_eq!(donor.user, TEMPLATE_MANAGER_SANDBOX_OWNER);
+    }
+
     #[tokio::test]
     async fn identity_free_pool_adoption_mints_route_identity() {
         let conn = crate::db::test_conn();
@@ -1394,6 +1622,66 @@ pub(crate) mod service_tests {
             assert_eq!(error.retires_donor(), retires_donor, "{code:?}");
             assert_eq!(error.code(), code);
         }
+    }
+
+    #[test]
+    fn pool_adoption_waits_for_an_unresolved_policy_only_on_a_running_gateway() {
+        let unresolved = || Err(Status::deadline_exceeded("template-manager timed out"));
+
+        let error = super::grpc_pool_wait_clone::inherited_policy_to_check(unresolved(), true)
+            .expect_err("a running gateway must not be claimed with an unknown policy");
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+
+        assert_eq!(
+            super::grpc_pool_wait_clone::inherited_policy_to_check(unresolved(), false)
+                .expect("a donor without a running gateway takes its policy at launch"),
+            None
+        );
+        let resolved = super::network_policy::EffectiveNetworkPolicy::new(
+            NetworkPolicyV1::deny_all(),
+            3,
+            crate::db::PolicyAuthority::Cluster,
+            true,
+        );
+        assert_eq!(
+            super::grpc_pool_wait_clone::inherited_policy_to_check(Ok(resolved), true)
+                .expect("a resolved policy is checked"),
+            Some(NetworkPolicyV1::deny_all())
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_adoption_hydration_checks_a_policy_the_commit_did_not() {
+        use crate::gateway_capabilities::{FORWARD_RULES_UNSUPPORTED, ForwardRulesGate};
+        let resolved = NetworkPolicyV1::allow_all();
+
+        // The first lookup failed, so nothing was checked before the commit.
+        let error =
+            super::grpc_pool_wait_clone::recheck_hydration_policy(None, &resolved, || async {
+                ForwardRulesGate::Unsupported
+            })
+            .await
+            .expect_err("an unchecked policy must not reach a gateway that refuses it");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(error.message(), FORWARD_RULES_UNSUPPORTED);
+
+        // The template changed between the check and hydration.
+        let error = super::grpc_pool_wait_clone::recheck_hydration_policy(
+            Some(&NetworkPolicyV1::deny_all()),
+            &resolved,
+            || async { ForwardRulesGate::Unanswered },
+        )
+        .await
+        .expect_err("an unanswered gateway must not receive the newer policy");
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+
+        super::grpc_pool_wait_clone::recheck_hydration_policy(
+            Some(&resolved),
+            &resolved,
+            || async { panic!("the policy checked before the commit is not checked again") },
+        )
+        .await
+        .expect("the checked policy is installed");
     }
 
     #[test]

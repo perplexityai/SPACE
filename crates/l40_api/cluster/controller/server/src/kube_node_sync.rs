@@ -19,7 +19,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use pplx_space_api::controllers::substrate::kubernetes::KubernetesSubstrate;
+use pplx_space_control_plane::controllers::substrate::kubernetes::KubernetesSubstrate;
 use tokio_util::sync::CancellationToken;
 
 use crate::env_config;

@@ -20,6 +20,12 @@ pub trait FileCallFailure: fmt::Display {
     /// Sandbox-manager's restart handoff refused the call before dispatch,
     /// so the sandbox never saw it and its successor will serve it again.
     fn is_refused_for_successor(&self) -> bool;
+    /// A connection on the way to the sandbox was lost before the sandbox
+    /// answered: this service's own, or one a relay reported
+    /// ([`pplx_space_common_grpc::RelayTransportLost`]).
+    fn is_transport_lost(&self) -> bool {
+        false
+    }
     /// The sandbox was refused the call because it is at rest and its wake
     /// policy does not let this request wake it, with the state it was in.
     fn sandbox_not_running(&self) -> Option<(SandboxId, SandboxLifecycle)> {
@@ -40,6 +46,7 @@ pub struct WorkerFailure {
     refused_before_start: bool,
     refused_for_successor: bool,
     guest_path_not_found: bool,
+    transport_lost: bool,
 }
 
 impl WorkerFailure {
@@ -54,6 +61,21 @@ impl WorkerFailure {
                 refused_before_start: false,
                 refused_for_successor: false,
                 guest_path_not_found: false,
+                transport_lost: false,
+            };
+        }
+        if is_older_guest_directory_not_empty(status) {
+            // The answer a current guest gives the same refusal, message
+            // included: the path's state refuses the call, which the caller
+            // fixes, so it is not a server fault to retry.
+            return Self {
+                status: StatusCode::PRECONDITION_FAILED,
+                message: status.message().to_owned(),
+                retry_after: None,
+                refused_before_start: false,
+                refused_for_successor: false,
+                guest_path_not_found: false,
+                transport_lost: false,
             };
         }
         if pplx_space_common_grpc::is_client_transport_failure(status) {
@@ -68,6 +90,7 @@ impl WorkerFailure {
                 refused_before_start: pplx_space_common_grpc::is_client_connect_failure(status),
                 refused_for_successor: false,
                 guest_path_not_found: false,
+                transport_lost: true,
             };
         }
         // The backend's own message, not tonic's `code: …, message: …`
@@ -86,6 +109,10 @@ impl WorkerFailure {
             refused_before_start: pplx_space_common_grpc::is_refused_before_start(status),
             refused_for_successor,
             guest_path_not_found: pplx_space_rpc_status_protocol::is_guest_path_not_found(status),
+            // A relay toward the guest lost its connection before the guest
+            // answered; its retry hint is read above.
+            transport_lost: pplx_space_common_grpc::RelayTransportLost::from_status(status)
+                .is_some(),
         }
     }
 
@@ -124,6 +151,10 @@ impl FileCallFailure for WorkerFailure {
     fn is_refused_for_successor(&self) -> bool {
         self.refused_for_successor
     }
+
+    fn is_transport_lost(&self) -> bool {
+        self.transport_lost
+    }
 }
 
 /// Whether a guest filesystem call failed because the sandbox's disk or quota
@@ -135,6 +166,21 @@ fn is_guest_storage_full(status: &tonic::Status) -> bool {
             .get(pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY)
             .and_then(|reason| reason.to_str().ok())
             == Some(pplx_space_guest_process::status::GUEST_STORAGE_FULL)
+}
+
+/// What a Linux guest whose errno mapping predates ENOTEMPTY sends, as
+/// `Internal`, when a directory that still has entries refuses the call (a
+/// rename onto it, or a non-recursive remove): Rust's rendering of the
+/// `io::Error` for errno 39, with nothing added. Current guests answer the
+/// same refusal as `FailedPrecondition`; guests that are not updated keep
+/// this exact text, so it is matched whole, and anything else stays a
+/// server error.
+const OLDER_GUEST_DIRECTORY_NOT_EMPTY: &str = "Directory not empty (os error 39)";
+
+/// Whether `status` is an older guest's [`OLDER_GUEST_DIRECTORY_NOT_EMPTY`]
+/// refusal.
+fn is_older_guest_directory_not_empty(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Internal && status.message() == OLDER_GUEST_DIRECTORY_NOT_EMPTY
 }
 
 fn http_status_for_grpc_code(code: tonic::Code) -> StatusCode {
@@ -189,6 +235,13 @@ pub enum FileCallErrorKind {
         retry_after: Option<Duration>,
     },
     Unavailable {
+        message: String,
+        retry_after: Option<Duration>,
+    },
+    /// A connection on the way to the sandbox was lost before it answered.
+    /// The operation may have taken effect, so mutations retry only with the
+    /// same key.
+    TransportLost {
         message: String,
         retry_after: Option<Duration>,
     },
@@ -248,6 +301,12 @@ pub fn file_call_error(failure: &impl FileCallFailure) -> FileCallError {
             message: failure.to_string(),
             retry_after,
         },
+        StatusCode::SERVICE_UNAVAILABLE if failure.is_transport_lost() => {
+            FileCallErrorKind::TransportLost {
+                message: failure.to_string(),
+                retry_after,
+            }
+        }
         StatusCode::SERVICE_UNAVAILABLE => FileCallErrorKind::Unavailable {
             message: failure.to_string(),
             retry_after,

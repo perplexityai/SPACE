@@ -24,6 +24,28 @@ exports_files(
     visibility = ["//scripts/tests:__pkg__"],
 )
 
+# Run by bazel-host-tests-ci.yml around `bazel test`, so no test depends on
+# them. That workflow names them in its bazel-diff gate groups.
+filegroup(
+    name = "bazel_host_test_wrappers",
+    srcs = [
+        "ensure-uv.sh",
+        "with-nocow-test-filesystem.sh",
+    ],
+)
+
+# Read from the checkout by the Kind lanes; see //:kind_host_inputs.
+filegroup(
+    name = "kind_host_inputs",
+    srcs = [
+        "background-step.sh",
+        "go-mod-download.sh",
+        "lib/test-deps.sh",
+        "mirror-images.sh",
+    ],
+    visibility = ["//:__pkg__"],
+)
+
 _SH_TEST_DATA = {
     "test-background-step.sh": [
         "background-step.sh",

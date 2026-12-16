@@ -1,6 +1,6 @@
 use pplx_space_accounts::{NodeId, OrgId};
-use pplx_space_api::public_template_operations::DeleteTemplateOperationPayload;
 use pplx_space_artifact_model::ExactStorageUri;
+use pplx_space_control_plane::public_template_operations::DeleteTemplateOperationPayload;
 use pplx_space_durations::PositiveDuration;
 use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_node_model::{NodeRole, SubstrateKind};

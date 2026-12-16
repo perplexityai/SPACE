@@ -26,6 +26,12 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+pub(super) use restore_policy::{ensure_wake_recovery_lifecycle, should_join_started_recovery};
+use restore_policy::{
+    parse_sandbox_lifecycle, restore_transition_target_state,
+    sandbox_lifecycle_to_wake_target_proto,
+};
+
 /// Backoff shared by both follower joins (started recovery and the user
 /// restore lease): first poll after the initial delay, doubling to the max.
 const RECOVERY_JOIN_INITIAL_DELAY: Duration = Duration::from_millis(100);
@@ -115,78 +121,6 @@ enum StartedRecoveryClaimOutcome {
     },
 }
 
-pub(super) fn should_join_started_recovery(
-    lifecycle: SandboxLifecycle,
-    target_state: SandboxLifecycle,
-) -> bool {
-    lifecycle == SandboxLifecycle::Started && target_state == SandboxLifecycle::Started
-}
-
-fn parse_sandbox_lifecycle(lifecycle: &str) -> Result<SandboxLifecycle, SubstrateError> {
-    normalize_lifecycle(lifecycle)
-        .parse::<SandboxLifecycle>()
-        .map_err(|err| SubstrateError::Conflict {
-            message: format!("invalid sandbox lifecycle for recovery: {err}"),
-        })
-}
-
-/// Map a `SandboxLifecycle` target into the proto `WakeTargetState`
-/// wire enum that sbx-mgr's `Wake` and `Start` accept. `Started`, `Paused`
-/// and `Stopped` are the restore targets; anything else is a caller bug (and
-/// the substrate-trait `restore_execution` enforces `Started` at its boundary,
-/// so the user-API path is unaffected). `Stopped` is the drain's re-placement
-/// of an evacuated stopped sandbox, which
-/// [`KubernetesSubstrate::restore_execution_inner`] admits for evacuation
-/// restores only.
-fn sandbox_lifecycle_to_wake_target_proto(
-    lifecycle: SandboxLifecycle,
-) -> Result<i32, SubstrateError> {
-    use pplx_space_sbx_mgr_client::proto::WakeTargetState;
-    match restore_transition_target_state(lifecycle)? {
-        SandboxTransitionTargetState::Started => Ok(WakeTargetState::Started as i32),
-        SandboxTransitionTargetState::Paused => Ok(WakeTargetState::Paused as i32),
-        SandboxTransitionTargetState::Stopped => Ok(WakeTargetState::Stopped as i32),
-        other => Err(SubstrateError::Conflict {
-            message: format!("restore target {other:?} has no wake target state"),
-        }),
-    }
-}
-
-/// The activation-attempt target a restore to `lifecycle` records, and the one
-/// definition of which restore targets exist.
-/// [`sandbox_lifecycle_to_wake_target_proto`] maps through it, and
-/// [`KubernetesSubstrate::restore_execution_inner`] calls that before claiming.
-fn restore_transition_target_state(
-    lifecycle: SandboxLifecycle,
-) -> Result<SandboxTransitionTargetState, SubstrateError> {
-    match lifecycle {
-        SandboxLifecycle::Started => Ok(SandboxTransitionTargetState::Started),
-        SandboxLifecycle::Paused => Ok(SandboxTransitionTargetState::Paused),
-        SandboxLifecycle::Stopped => Ok(SandboxTransitionTargetState::Stopped),
-        other => Err(SubstrateError::Conflict {
-            message: format!(
-                "restore target_state must be Started, Paused or Stopped, got {other}"
-            ),
-        }),
-    }
-}
-
-pub(super) fn ensure_wake_recovery_lifecycle(sandbox: &Sandbox) -> Result<(), SubstrateError> {
-    let lifecycle = parse_sandbox_lifecycle(&sandbox.lifecycle)?;
-    if lifecycle == SandboxLifecycle::Suspending {
-        Err(SubstrateError::suspend_in_flight(sandbox.id))
-    } else if is_wake_recovery_lifecycle(&sandbox.lifecycle) {
-        Ok(())
-    } else {
-        Err(SubstrateError::Conflict {
-            message: format!(
-                "sandbox cannot be woken while lifecycle is {}",
-                sandbox.lifecycle
-            ),
-        })
-    }
-}
-
 /// What [`KubernetesSubstrate::reclaim_lapsed_restore`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LapsedRestoreReclaim {
@@ -265,131 +199,6 @@ impl RestoreClaimHandling {
 }
 
 impl KubernetesSubstrate {
-    /// Decide a lease winner's live cap (`CapPolicy::ReserveAtClaim`, RFC
-    /// Decision 6). A fresh claim from `suspended` gives the sandbox a new
-    /// runtime for certain, so it reserves before its charge and becomes
-    /// `Reserved`. (`FreshFromStopped` is evacuation-only, whose charge is
-    /// uncapped, so it never reaches this arm with `ReserveAtClaim`.) A
-    /// takeover of a lapsed `restoring` lease can reuse the pod an earlier
-    /// attempt built, so it becomes `Check` and is decided where a pod would be
-    /// created. Any other policy passes through.
-    async fn decide_restore_claim_cap(
-        &self,
-        charge: &RecoveryCharge,
-        sandbox_id: SandboxId,
-        claim: RestoreClaim,
-    ) -> Result<
-        (
-            RecoveryCharge,
-            Option<pplx_space_substrate::client_live_cap::LiveReservation>,
-        ),
-        SubstrateError,
-    > {
-        if charge.cap() != CapPolicy::ReserveAtClaim {
-            return Ok((charge.clone(), None));
-        }
-        match claim {
-            RestoreClaim::FreshFromSuspended { .. } | RestoreClaim::FreshFromStopped => {
-                let record = self.unresolved_record(charge, sandbox_id).await?;
-                let live = charge.reserve_live_cap(sandbox_id, record.as_ref()).await?;
-                Ok((charge.with_cap(CapPolicy::Reserved), live))
-            }
-            RestoreClaim::RedroveRestoring { .. } => {
-                let checked = charge.with_cap(CapPolicy::Check);
-                self.precheck_live_cap_before_takeover_charge(&checked, sandbox_id)
-                    .await?;
-                Ok((checked, None))
-            }
-        }
-    }
-
-    /// The sandbox's record, for a charge that didn't resolve its client at
-    /// entry; every lease-claiming caller resolved it, so this reads nothing
-    /// for them.
-    async fn unresolved_record(
-        &self,
-        charge: &RecoveryCharge,
-        sandbox_id: SandboxId,
-    ) -> Result<Option<pplx_space_accounts::ClientId>, SubstrateError> {
-        Ok(match charge.attribution().key() {
-            KeyResolution::Unresolved => {
-                self.store
-                    .require_sandbox(sandbox_id)
-                    .await?
-                    .activating_client_id
-            }
-            KeyResolution::Resolved(_) => None,
-        })
-    }
-
-    /// Before a lease takeover's charge: the takeover's cap is decided where
-    /// a pod would be created (`Check`), after its token is spent. When no
-    /// reusable pod is visible, a read-only pre-check refuses a client at its
-    /// cap first, so each retry of a takeover doesn't spend a token only to
-    /// be refused. A refusal here is a refused charge: the caller releases
-    /// the claim.
-    pub(super) async fn precheck_live_cap_before_takeover_charge(
-        &self,
-        charge: &RecoveryCharge,
-        sandbox_id: SandboxId,
-    ) -> Result<(), SubstrateError> {
-        // With no cap configured, skip the pod-store scan and the record
-        // read: they only feed the check.
-        if charge.state() != ChargeState::Enforce
-            || charge.cap() != CapPolicy::Check
-            || !charge.live_cap_configured()
-            || self.sandbox_has_reusable_pod(sandbox_id)
-        {
-            return Ok(());
-        }
-        let record = self.unresolved_record(charge, sandbox_id).await?;
-        charge.precheck_live_cap(sandbox_id, record.as_ref()).await
-    }
-
-    /// Before a deferred cold charge that runs ahead of
-    /// `ensure_pod_exists`'s decision: when the reflector shows no reusable
-    /// pod for the sandbox, a read-only pre-check of the live cap refuses a
-    /// client at its cap before it spends a cluster token on every retry. A
-    /// reusable pod is reused, so the pre-check is skipped and a running
-    /// sandbox is never refused.
-    pub(super) async fn precheck_live_cap_before_cold_charge(
-        &self,
-        charge: &RecoveryCharge,
-        sandbox: &Sandbox,
-    ) -> Result<(), SubstrateError> {
-        if charge.state() != ChargeState::Enforce
-            || !matches!(charge.cap(), CapPolicy::Check | CapPolicy::ReserveAtClaim)
-            || !charge.live_cap_configured()
-            || self.sandbox_has_reusable_pod(sandbox.id)
-        {
-            return Ok(());
-        }
-        charge
-            .precheck_live_cap(sandbox.id, sandbox.activating_client_id.as_ref())
-            .await
-    }
-
-    /// Whether the reflector holds a pod for `sandbox_id`, labeled or not,
-    /// that this activation can reuse: not being deleted, and either ready or
-    /// still `Pending` (starting) without the scheduler having marked it
-    /// Unschedulable. A pod left on a lost node keeps its `Running` phase but
-    /// stops reading as ready once the node does, and an unschedulable pinned
-    /// restore pod is about to be replaced by a re-drive, so neither skips the
-    /// pre-check for the replacement it's about to need.
-    fn sandbox_has_reusable_pod(&self, sandbox_id: SandboxId) -> bool {
-        let sandbox_id = sandbox_id.to_string();
-        self.pod_store
-            .find(|pod| {
-                (pod.is_ready()
-                    || (pod.phase() == Some("Pending") && pod.unschedulable_message().is_none()))
-                    && !pod.is_deleting()
-                    && !pod.is_terminal()
-                    && pod.annotation_or_label(super::sandbox_pod_view::SandboxPodKey::SandboxId)
-                        == Some(sandbox_id.as_str())
-            })
-            .is_some()
-    }
-
     async fn publish_started_recovery_completion(
         &self,
         sandbox_id: SandboxId,
@@ -507,103 +316,6 @@ impl KubernetesSubstrate {
             UserRestoreObservation::InFlight { .. }
             | UserRestoreObservation::Claimable
             | UserRestoreObservation::StartedUnroutable => Ok(None),
-        }
-    }
-
-    /// Best-effort rollback of a failed fresh restore claim to `suspended`
-    /// (see [`K8sStore::revert_restore_claim_to_suspended`]). When the
-    /// rollback retired the claim's execution, its pod is deleted here too.
-    /// That delete is best-effort: a pod it misses belongs to no active
-    /// execution, so the orphaned-restore-pod GC and the next restore's
-    /// lingering-pod sweep both reap it.
-    pub(super) async fn revert_failed_restore_claim(
-        &self,
-        sandbox_id: SandboxId,
-        restore_claim: RestoreClaim,
-        activation_attempt: Option<(SandboxActivationAttemptId, i64)>,
-    ) {
-        let outcome = match self
-            .store
-            .revert_restore_claim_to_suspended(
-                sandbox_id,
-                restore_claim.restore_lease_token(),
-                activation_attempt,
-                self.k8s.abandoned_restore_retirement,
-            )
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    error = %err,
-                    "failed to restore suspended lifecycle after Kubernetes restore failure"
-                );
-                return;
-            }
-        };
-        crate::metrics::sandbox::restore::claim_reverted(outcome.metric_outcome());
-        match outcome {
-            RestoreClaimRevert::ExecutionRetired { pod_name } => {
-                // A retired generation is never reused, so the name can't
-                // belong to a successor.
-                if let Err(err) = self.delete_tracked_pods(vec![pod_name]).await {
-                    tracing::warn!(
-                        sandbox_id = %sandbox_id,
-                        error = %err,
-                        "failed to delete the pod of an abandoned restore; it has no active \
-                         execution, so orphan GC or the next restore removes it"
-                    );
-                }
-            }
-            RestoreClaimRevert::ExecutionLeftActive => tracing::warn!(
-                sandbox_id = %sandbox_id,
-                "reverted a failed restore with an execution still active: either restore \
-                 selection isn't proven to choose a durable pre-restore source, or the claim \
-                 reused that execution rather than creating it"
-            ),
-            RestoreClaimRevert::LifecycleOnly | RestoreClaimRevert::NotReverted => {}
-        }
-    }
-
-    /// Best-effort release of a restore claim whose deferred admission
-    /// charge was rejected: a fresh suspended claim rolls back to
-    /// `suspended`; a redrive keeps the row `restoring` and only frees the
-    /// lease so another caller can claim it.
-    async fn release_rejected_restore_claim(
-        &self,
-        sandbox_id: SandboxId,
-        restore_claim: RestoreClaim,
-    ) {
-        let result = match restore_claim {
-            RestoreClaim::FreshFromSuspended { .. } => {
-                return self
-                    .revert_failed_restore_claim(sandbox_id, restore_claim, None)
-                    .await;
-            }
-            RestoreClaim::RedroveRestoring {
-                restore_lease_token: Some(token),
-            } => {
-                self.store
-                    .release_user_restore_lease(sandbox_id, token)
-                    .await
-            }
-            // Unreachable as written: only the evacuation claim produces this
-            // variant, and evacuation restores are exempt,
-            // so no deferred charge can reject one. If it ever is, leaving
-            // the row `restoring` is the release, for the reason
-            // `RestoreClaim::FreshFromStopped` gives.
-            RestoreClaim::FreshFromStopped
-            | RestoreClaim::RedroveRestoring {
-                restore_lease_token: None,
-            } => Ok(()),
-        };
-        if let Err(error) = result {
-            tracing::warn!(
-                sandbox_id = %sandbox_id,
-                error = %error,
-                "failed to release restore claim after admission rejection"
-            );
         }
     }
 
@@ -3304,6 +3016,9 @@ impl Drop for UnstartedLiveHandoffGuard {
         }
     }
 }
+
+mod restore_admission;
+mod restore_policy;
 
 #[cfg(test)]
 mod tests;

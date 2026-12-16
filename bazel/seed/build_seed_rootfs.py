@@ -1,7 +1,7 @@
 """Build a hermetic, unprivileged Firecracker seed ext4 rootfs image.
 
 Split into two cacheable stages:
-1. ``base`` (``//bazel/seed:base_rootfs``): assembles the Ubuntu 24.04 (noble)
+1. ``base`` (``//bazel/seed:base_rootfs``): assembles the Ubuntu 26.04 (resolute)
    minimal bootable ext4 image from Bazel-managed ``rules_distroless`` apt
    layers, CA certificates, and checked-in static guest configuration under
    ``bazel/seed/rootfs_files/``. Has zero dependency on ``spaced`` or
@@ -164,6 +164,12 @@ _DEBIAN_ALTERNATIVES: tuple[tuple[str, str, str], ...] = (
     ("which", "usr/bin/which", "/usr/bin/which.debianutils"),
     ("pager", "usr/bin/pager", "/usr/bin/more"),
     ("rmt", "usr/sbin/rmt", "/usr/sbin/rmt-tar"),
+    # Ubuntu 26.04 registers sudo-rs (priority 50) above sudo.ws (40), so the
+    # minimal cloud image behind templates/firecracker/recipes/seed.toml
+    # resolves sudo to sudo-rs; match it.
+    ("sudo", "usr/bin/sudo", "/usr/lib/cargo/bin/sudo"),
+    ("sudoedit", "usr/bin/sudoedit", "/usr/lib/cargo/bin/sudo"),
+    ("visudo", "usr/sbin/visudo", "/usr/lib/cargo/bin/visudo"),
 )
 
 
@@ -721,7 +727,7 @@ def build_base_ext4_image(
     mke2fs_config: Path | None = None,
     e2fsck_config: Path | None = None,
 ) -> None:
-    """Assemble base Ubuntu 24.04 + static config tree and pack a shrunk ext4 image."""
+    """Assemble base Ubuntu 26.04 + static config tree and pack a shrunk ext4 image."""
     env = mke2fs_env(mke2fs_config=mke2fs_config, e2fsck_config=e2fsck_config)
 
     with tempfile.TemporaryDirectory(prefix="space-seed-base-rootfs-") as tmp:
@@ -860,7 +866,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    base_parser = subparsers.add_parser("base", help="Build the cached base Ubuntu 24.04 ext4 image")
+    base_parser = subparsers.add_parser("base", help="Build the cached base Ubuntu 26.04 ext4 image")
     base_parser.add_argument("--apt-tar", required=True, type=Path)
     base_parser.add_argument("--cacerts-tar", required=True, type=Path)
     base_parser.add_argument("--rootfs-files-dir", type=Path, default=None)

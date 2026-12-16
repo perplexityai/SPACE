@@ -188,6 +188,63 @@ where
     Ok(())
 }
 
+/// The inherited policy a donor is checked against before its claim. A donor
+/// whose gateway is running is hydrated with that policy right after the
+/// claim, so while it can't be resolved the adoption waits for a retry. Any
+/// other donor takes its policy when its gateway starts.
+pub(super) fn inherited_policy_to_check(
+    resolved: Result<super::network_policy::EffectiveNetworkPolicy, Status>,
+    live_gateway: bool,
+) -> Result<Option<pplx_space_net_common::NetworkPolicy>, Status> {
+    match resolved {
+        Ok(resolved) => Ok(Some(resolved.policy)),
+        Err(status) if live_gateway => Err(Status::unavailable(format!(
+            "the pool donor's inherited network policy is not resolvable yet: {}",
+            status.message()
+        ))),
+        Err(status) => {
+            tracing::info!(
+                %status,
+                "adopting a donor whose inherited network policy is not resolvable yet"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Hydration installs the policy resolved after the commit. When that differs
+/// from the one checked before it (the first lookup failed, or the template
+/// changed in between), `check` asks again.
+pub(super) async fn recheck_hydration_policy<CF, CFut>(
+    checked: Option<&pplx_space_net_common::NetworkPolicy>,
+    resolved: &pplx_space_net_common::NetworkPolicy,
+    check: CF,
+) -> Result<(), Status>
+where
+    CF: FnOnce() -> CFut,
+    CFut: std::future::Future<Output = crate::gateway_capabilities::ForwardRulesGate>,
+{
+    if checked == Some(resolved) {
+        return Ok(());
+    }
+    forward_rules_gate_status(check().await)
+}
+
+fn forward_rules_gate_status(
+    gate: crate::gateway_capabilities::ForwardRulesGate,
+) -> Result<(), Status> {
+    use crate::gateway_capabilities::{
+        FORWARD_RULES_UNANSWERED, FORWARD_RULES_UNSUPPORTED, ForwardRulesGate,
+    };
+    match gate {
+        ForwardRulesGate::Deliver => Ok(()),
+        ForwardRulesGate::Unsupported => {
+            Err(Status::failed_precondition(FORWARD_RULES_UNSUPPORTED))
+        }
+        ForwardRulesGate::Unanswered => Err(Status::unavailable(FORWARD_RULES_UNANSWERED)),
+    }
+}
+
 impl SandboxManagerService {
     pub(super) async fn adopt_pool_sandbox(
         &self,
@@ -294,12 +351,23 @@ impl SandboxManagerService {
         let requested_route_identity =
             space_api_route_identity_from_wire(req.route_identity.as_ref())?;
 
-        if let Some(policy) = template_network_policy.as_ref() {
-            self.template_network_policies
-                .require_hint(template, policy, network_policy_override.is_none())
-                .await?;
-        }
-
+        // Restart admission keeps this handler running after its caller
+        // disconnects, so the hint check ends at a disconnect, before any
+        // donor is claimed, like the policy wait below.
+        let owner_template_policy = match template_network_policy.as_ref() {
+            Some(policy) => {
+                super::restart_admission::observe_unless_caller_cancelled(
+                    template,
+                    self.template_network_policies.require_hint(
+                        template,
+                        policy,
+                        network_policy_override.is_none(),
+                    ),
+                )
+                .await??
+            }
+            None => None,
+        };
         let required_user = if Self::is_template_manager_peer(&peer) {
             Some(&TEMPLATE_MANAGER_SANDBOX_OWNER)
         } else {
@@ -311,6 +379,7 @@ impl SandboxManagerService {
         // remembered, so a retry asks the node nothing new.
         let mut admissions = DonorAdmissions::default();
         let mut lost: Vec<String> = Vec::new();
+        let mut adopted_policy = None;
         let (sandbox, _wake) = loop {
             let candidates: Vec<_> = {
                 let db = self.db_conn()?;
@@ -346,6 +415,26 @@ impl SandboxManagerService {
                 DonorChoice::Admitted(candidate) => *candidate,
                 DonorChoice::Refused(refused) => return Ok(PoolAdoption::NoUsableDonor(refused)),
             };
+            // The policy the adopted donor will hold, for the forward-rules
+            // check below: the override, else the template owner's policy the
+            // caller's hint was checked against, else the template's policy
+            // resolved here. It is resolved before a donor is claimed, and the
+            // wait ends when the caller disconnects, so the pool is left
+            // untouched. Hydration checks again whatever it resolves anew.
+            if adopted_policy.is_none() {
+                adopted_policy = Some(match (&network_policy_override, &owner_template_policy) {
+                    (Some(policy), _) => Some(policy.clone()),
+                    (None, Some(owner)) => Some(owner.policy.clone()),
+                    (None, None) => inherited_policy_to_check(
+                        super::restart_admission::observe_unless_caller_cancelled(
+                            &candidate.id,
+                            self.template_network_policies.get_or_fetch(template),
+                        )
+                        .await?,
+                        Self::sandbox_has_live_net_gateway(&candidate),
+                    )?,
+                });
+            }
             // Hold the same canonical fence as cloning through hydration and rollback.
             match self.claim_pool_donor(
                 &candidate.id,
@@ -363,6 +452,7 @@ impl SandboxManagerService {
                 Err(status) => return Err(status),
             }
         };
+        let adopted_policy = adopted_policy.flatten();
         let id = sandbox.id.clone();
         let adoption_result: Result<Response<AdoptPoolSandboxResponse>, PoolAdoptionFailure> =
             async {
@@ -430,6 +520,19 @@ impl SandboxManagerService {
                     req.network_policy_generation,
                     network_policy_authority,
                 );
+                // Roll the adoption back rather than hand forward rules to a
+                // gateway that cannot enforce them, or commit an adoption for a
+                // caller that has disconnected, which restart admission doesn't
+                // stop: the donor goes back to the pool. A replacement the check
+                // started keeps running on its own task.
+                let gate = super::restart_admission::observe_unless_caller_cancelled(&id, async {
+                    match adopted_policy.as_ref() {
+                        Some(policy) => Some(self.forward_rules_check(&sandbox, policy).await),
+                        None => None,
+                    }
+                })
+                .await?;
+                gate.map_or(Ok(()), forward_rules_gate_status)?;
                 let route_identity_changed = sandbox.space_api_route_identity != route_identity;
                 self.apply_route_identity_mutation(sandbox_id, "pool_adoption", || {
                     let db = self.db_conn()?;
@@ -475,8 +578,19 @@ impl SandboxManagerService {
                 })?;
 
                 let adopted = self.lookup_sandbox(&id)?;
-                if Self::sandbox_has_live_net_gateway(&adopted) {
-                    let effective_policy = self.effective_network_policy(&adopted).await?;
+                let live_gateway = Self::sandbox_has_live_net_gateway(&adopted);
+                let effective_policy = if live_gateway {
+                    Some(self.effective_network_policy(&adopted).await?)
+                } else {
+                    None
+                };
+                if let Some(effective_policy) = effective_policy {
+                    recheck_hydration_policy(
+                        adopted_policy.as_ref(),
+                        &effective_policy.policy,
+                        || self.forward_rules_check(&adopted, &effective_policy.policy),
+                    )
+                    .await?;
                     let effective_policy_ref =
                         effective_network_policy_ref(&adopted, &effective_policy)?;
                     let route_verification_bundle =

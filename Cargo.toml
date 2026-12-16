@@ -35,6 +35,7 @@ members = [
     "crates/l50_app/volmgr/cli",
     "crates/test_support/mock/branching/key/provider/svc",
     "crates/l10_foundation/spaced/build",
+    "crates/l40_api/request/rate/limits/configmap",
     "crates/l40_api/spaced/guest/execution",
     "crates/l40_api/spaced/guest/file/watch",
     "crates/l40_api/spaced/guest/rpc/status",
@@ -141,6 +142,7 @@ members = [
     "crates/l40_api/public/operation/engine",
     "crates/l40_api/accounts/auth",
     "crates/l40_api/api",
+    "crates/l40_api/control/plane",
     "crates/l40_api/federated/identity/resolver",
     "crates/l40_api/substrate/core",
     "crates/l40_api/substrate/direct",
@@ -482,6 +484,7 @@ zstd = { version = "0.14.3", features = ["zstdmt"] }
 # internal
 pplx-space-accounts-auth = { path = "crates/l40_api/accounts/auth" }
 pplx-space-api = { path = "crates/l40_api/api" }
+pplx-space-control-plane = { path = "crates/l40_api/control/plane" }
 pplx-space-api-route = { path = "crates/l20_domain/api/route" }
 pplx-space-aws-client = { path = "crates/l10_foundation/aws/client" }
 pplx-space-s3-http-client = { path = "crates/l10_foundation/s3/http/client" }
@@ -503,6 +506,8 @@ pplx-space-common-cli = { path = "crates/l10_foundation/common/cli" }
 pplx-space-connection-admission = { path = "crates/l10_foundation/connection/admission" }
 pplx-space-common-grpc = { path = "crates/l10_foundation/common/grpc/transport" }
 pplx-space-span-hook = { path = "crates/l10_foundation/span/hook" }
+pplx-space-request-rate-limits = { path = "crates/l20_domain/request/rate/limits" }
+pplx-space-request-rate-limits-configmap = { path = "crates/l40_api/request/rate/limits/configmap" }
 pplx-space-request-spans = { path = "crates/l20_domain/request/spans" }
 pplx-space-grpc-lb = { path = "crates/l10_foundation/grpc/lb" }
 pplx-space-aes-gcm-stream = { path = "crates/l10_foundation/aes/gcm/stream" }
@@ -754,6 +759,9 @@ strip = true
 # without optimization. Keep debug information and unwind support while
 # reducing the generated code and unwind tables.
 [profile.test.package.pplx-space-api]
+opt-level = 1
+
+[profile.test.package.pplx-space-control-plane]
 opt-level = 1
 
 [profile.test.package.pplx-space-sbx-mgr]

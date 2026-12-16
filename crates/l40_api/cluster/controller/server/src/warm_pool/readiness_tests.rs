@@ -13,12 +13,12 @@ use kube::{
     client::{Body as KubeBody, ClientBuilder},
     runtime::{reflector, watcher::Event},
 };
-use pplx_space_api::controllers::substrate::{
-    direct::DirectSubstrate, environment_placement::EnvironmentPlacementGate,
-};
 use pplx_space_byte_size::MemorySize;
 use pplx_space_cluster_pool::{ManualPoolConfigSpec, NewPoolSlot, PoolSlot, PoolSlotState};
 use pplx_space_content_digest::{ContentHash, Digest};
+use pplx_space_control_plane::controllers::substrate::{
+    direct::DirectSubstrate, environment_placement::EnvironmentPlacementGate,
+};
 use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_execution_spec::{EnvironmentReference, VcpuCount};
 use pplx_space_node_model::{

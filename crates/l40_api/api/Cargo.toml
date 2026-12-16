@@ -12,11 +12,12 @@ workspace = true
 
 [features]
 default = []
-federated-identity = []
+federated-identity = ["pplx-space-control-plane/federated-identity"]
 # The environment overrides of `pplx_space_test_hooks::test_hook`, here and in
 # the admission engines, which the test images turn on. Enabled from a normal
 # dependency, a workspace-wide release build would ship them.
 test-hooks = [
+    "pplx-space-control-plane/test-hooks",
     "pplx-space-public-operation-engine/test-hooks",
     "pplx-space-sandbox-admission/test-hooks",
     "pplx-space-test-hooks/test-hooks",
@@ -24,19 +25,31 @@ test-hooks = [
 # Test-only constructors for other crates' tests, through a dev-dependency:
 # with `kubernetes`, the Kubernetes adapter's
 # (`KubernetesSubstrate::with_seeded_caches` and its `test_fixtures`).
-test-support = ["pplx-space-substrate-kubernetes?/test-support"]
+test-support = [
+    "pplx-space-control-plane/test-support",
+    "pplx-space-substrate-kubernetes?/test-support",
+]
 kubernetes = [
     "dep:kube",
     "dep:k8s-openapi",
+    "dep:pplx-space-request-rate-limits-configmap",
     "dep:pplx-space-sandbox-pod",
+    "pplx-space-control-plane/kubernetes",
     "pplx-space-sandbox-lifecycle/kubernetes",
     "pplx-space-rpc-auth/k8s",
     "pplx-space-substrate/kubernetes",
     "pplx-space-substrate-placement/kubernetes",
     "dep:pplx-space-substrate-kubernetes",
 ]
-otel = ["pplx-space-observability/otel"]
-datadog = ["otel", "pplx-space-observability/datadog"]
+otel = [
+    "pplx-space-control-plane/otel",
+    "pplx-space-observability/otel",
+]
+datadog = [
+    "otel",
+    "pplx-space-control-plane/datadog",
+    "pplx-space-observability/datadog",
+]
 # Deprecated for one release; use otel and datadog.
 datadog-otel = ["otel", "datadog"]
 
@@ -92,6 +105,7 @@ uuid = { workspace = true, features = ["v5", "v7", "serde"] }
 # The recipe adapter keeps system builds on the same TOML contract as the builder CLI.
 pplx-space-accounts = { workspace = true, features = ["serde"] }
 pplx-space-accounts-auth = { workspace = true }
+pplx-space-control-plane = { workspace = true }
 pplx-space-admin-audit-store = { workspace = true }
 pplx-space-api-route = { workspace = true }
 pplx-space-auto-lifecycle = { workspace = true, features = ["serde"] }
@@ -159,6 +173,8 @@ pplx-space-runtime-upgrade-campaign-store = { workspace = true }
 pplx-space-template-release-store = { workspace = true }
 pplx-space-sandbox-quarantine-store = { workspace = true }
 pplx-space-sandbox-residency = { workspace = true }
+pplx-space-request-rate-limits = { workspace = true }
+pplx-space-request-rate-limits-configmap = { workspace = true, optional = true }
 pplx-space-sandbox-admission = { workspace = true }
 pplx-space-sandbox-store = { workspace = true }
 pplx-space-sandbox-teardown = { workspace = true }
@@ -178,6 +194,7 @@ pplx-space-test-hooks = { workspace = true }
 
 [dev-dependencies]
 pplx-space-accounts-auth = { workspace = true, features = ["test-support"] }
+pplx-space-control-plane = { workspace = true, features = ["test-support"] }
 pplx-space-credential-injection = { workspace = true }
 pplx-space-credential-injection-store = { workspace = true }
 pplx-space-cluster-trigger-queue = { workspace = true, features = ["test-support"] }
@@ -202,7 +219,6 @@ pplx-space-federated-identity = { workspace = true }
 pplx-space-node-test-fixtures = { workspace = true }
 pplx-space-snapshot-test-fixtures = { workspace = true }
 pplx-space-sandbox-admission = { workspace = true, features = ["test-support"] }
-pplx-space-sandbox-admission-store = { workspace = true, features = ["test-support"] }
 pplx-space-sandbox-portability = { workspace = true, features = ["test-support"] }
 pplx-space-sandbox-lifecycle = { workspace = true, features = ["test-support"] }
 pplx-space-sandbox-store = { workspace = true, features = ["test-support"] }

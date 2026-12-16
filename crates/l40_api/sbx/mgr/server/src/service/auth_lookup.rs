@@ -904,13 +904,14 @@ impl SandboxManagerService {
         });
         if let Err(e) = resumed {
             let reason = format!("resume failed: {e}");
-            let observation = observe_vm_state(
-                &sandbox_id_typed,
+            let (vm_state, probe_error) = observe_after_failed_resident_mutation(
+                sandbox_id_typed,
                 "resident resume response reconciliation",
+                &e,
                 &self.node_manager,
             )
             .await;
-            let reason = match observation.unobservable_reason() {
+            let reason = match probe_error {
                 Some(probe_error) => format!("{reason}; {probe_error}"),
                 None => reason,
             };
@@ -918,7 +919,7 @@ impl SandboxManagerService {
                 &self.db,
                 &sandbox.id,
                 Status::internal(reason),
-                observation.state(),
+                vm_state,
             )?;
         }
 
@@ -963,18 +964,18 @@ impl SandboxManagerService {
                 {
                     Ok(_) => (Some(VmState::Paused), status),
                     Err(pause_error) => {
-                        let observation = observe_vm_state(
-                            &sandbox_id_typed,
+                        let (vm_state, probe_error) = observe_after_failed_resident_mutation(
+                            sandbox_id_typed,
                             "resident resume guest setup rollback",
+                            &pause_error,
                             &self.node_manager,
                         )
                         .await;
-                        let probe_detail = observation
-                            .unobservable_reason()
+                        let probe_detail = probe_error
                             .map(|reason| format!("; {reason}"))
                             .unwrap_or_default();
                         (
-                            observation.state(),
+                            vm_state,
                             Status::internal(format!(
                                 "{}; rollback pause failed: {pause_error}{probe_detail}",
                                 status.message()
@@ -1355,6 +1356,69 @@ fn restore_resident_resume_prior_state(
     }
     mark_sandbox_dirty(db, sandbox_id);
     Ok(())
+}
+
+/// The runtime state a resident resume reports after a node mutation (the
+/// resume, or the rollback pause) failed with `mutation_error`, and the probe
+/// detail for its failure reason when no state was established.
+///
+/// The first read is the single read this path has always made, and any
+/// state it returns is used as before, whatever the failure.
+///
+/// Only when that first read is unobservable, and the failure passes
+/// [`is_unavailable_without_transport_failure`], does
+/// `observe_stable_resident_state` read again. Node-manager's pause and resume
+/// handlers answer `Unavailable` only before issuing this request's runtime
+/// call, for example while sandbox cleanup or reset holds the sandbox, so this
+/// request did not start a change to the VM.
+///
+/// Every other failure keeps the single read and quarantines when it is
+/// unobservable. A `DeadlineExceeded` or `Cancelled` mutation can leave this
+/// request's change running on the node after the caller stopped waiting,
+/// and `GetVmState` does not wait for it. An `Unavailable` the client made
+/// itself because its transport failed may have reached the node. A
+/// `FailedPrecondition` refusal, such as an execution-fence refusal, keeps the
+/// single read because `GetVmState` checks only the sandbox ID, so an unfenced
+/// observation must not override the node's explicit refusal.
+///
+/// Three residuals remain. The typed transport check cannot establish the
+/// origin of every `Unavailable`: it errs towards not counting a failure as
+/// transport-made, so a client-made status without a transport source is
+/// still read again. A refusal says nothing about other work on the sandbox,
+/// such as the cleanup or reset that caused it, which may still change the VM
+/// between or after the reads. A first read that answers is used as before,
+/// even though a detached mutation can still change the VM after it.
+async fn observe_after_failed_resident_mutation(
+    sandbox_id: SandboxId,
+    probe_context: &'static str,
+    mutation_error: &Status,
+    node_manager: &crate::node_manager_transport::NodeManagerConnector,
+) -> (Option<VmState>, Option<String>) {
+    let first_error = match observe_vm_state(&sandbox_id, probe_context, node_manager).await {
+        crate::runtime_reconciliation::VmStateObservation::Observed(state) => {
+            return (Some(state), None);
+        }
+        crate::runtime_reconciliation::VmStateObservation::Unobservable(reason) => reason,
+    };
+    if !is_unavailable_without_transport_failure(mutation_error) {
+        return (None, Some(first_error));
+    }
+    match crate::runtime_reconciliation::observe_stable_resident_state(
+        sandbox_id,
+        |id| async move { observe_vm_state(&id, probe_context, node_manager).await },
+    )
+    .await
+    {
+        Ok(state) => (Some(state), None),
+        Err(error) => (None, Some(format!("{first_error}; {error}"))),
+    }
+}
+
+/// Whether `status` is `Unavailable` and its source chain carries no evidence
+/// that the client made it because its transport to node-manager failed.
+fn is_unavailable_without_transport_failure(status: &Status) -> bool {
+    status.code() == tonic::Code::Unavailable
+        && !pplx_space_common_grpc::is_client_transport_failure(status)
 }
 
 pub(super) fn finish_resident_resume_after_guest_setup(

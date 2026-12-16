@@ -28,8 +28,7 @@ use super::network_runtime::{
 };
 use super::recovery_cross_node::{
     CrossNodeRestoreRequest, CrossNodeRestoreStagingAdmission, CrossNodeRestoreTarget,
-    RestoreArtifactAsNewContext, RestoreSourceSelection, SuspendRestoreDecision,
-    SuspendRestorePlacement, codec_from_local_sidecar, decide_suspend_restore,
+    RestoreArtifactAsNewContext, SuspendRestorePlacement, codec_from_local_sidecar,
     suspend_restore_placement,
 };
 use super::restart_admission::wait_for_activation_admission;
@@ -80,6 +79,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tonic::{Response, Status};
 use tracing::Instrument;
+
+mod restore_staging;
+
+#[cfg(test)]
+pub(super) use restore_staging::finish_in_place_restore;
+use restore_staging::{prepare_suspend_restore_dir, stage_remote_suspend_restore_if_needed};
 
 fn resolve_missing_checkpoint_restore_route_identity(
     sandbox_id: SandboxId,
@@ -274,6 +279,28 @@ fn interrupted_restore_action(
 }
 
 impl StartSandboxContext {
+    fn preparation_claim(
+        &self,
+        service: &SandboxManagerService,
+    ) -> Option<crate::db::route_activation_claims::OpenRouteActivationClaim> {
+        if !service.reuse_restore_preparation
+            || self.suspend_restore_storage_uri.is_none()
+            || !matches!(
+                self.restore_placement,
+                SuspendRestorePlacement::OtherNode | SuspendRestorePlacement::RemoteOnly
+            )
+            || self.checkpoint != SUSPEND_CHECKPOINT
+            || self.target_state != SandboxState::Started
+        {
+            return None;
+        }
+        super::activation_support::open_route_activation_claim(
+            &self.space_api_route_identity,
+            self.route_identity_provenance,
+            self.open_activation_claim_eligible,
+        )
+    }
+
     fn from_request(req: &StartRequest) -> Result<Self, Status> {
         Self::from_request_on_node(req, &NodeIdentitySource::from_process())
     }
@@ -478,33 +505,6 @@ impl NodeSandboxMemoryPolicy {
     }
 }
 
-const LOCAL_INSTANCE_DIR: &str = "instance";
-
-fn snapshot_artifacts_materialized(
-    dir: &std::path::Path,
-    artifacts: &[crate::snapshot_upload::Artifact],
-) -> bool {
-    artifacts
-        .iter()
-        .all(|artifact| dir.join(artifact.local_name).exists())
-}
-
-fn local_suspend_snapshot_materialized(cache_dir: &std::path::Path, sandbox_id: &str) -> bool {
-    let sandbox_dir = cache_dir.join(sandbox_id);
-    let snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
-    let instance_dir = sandbox_dir.join(LOCAL_INSTANCE_DIR);
-
-    let plaintext_snapshot =
-        snapshot_artifacts_materialized(&snapshot_dir, crate::snapshot_upload::COMMON_VM_ARTIFACTS);
-    let encrypted_artifacts = crate::snapshot_upload::encrypted_vm_artifacts();
-    let same_node_encrypted_snapshot =
-        snapshot_artifacts_materialized(&instance_dir, &encrypted_artifacts);
-    let cross_node_encrypted_snapshot =
-        snapshot_artifacts_materialized(&snapshot_dir, &encrypted_artifacts);
-
-    plaintext_snapshot || same_node_encrypted_snapshot || cross_node_encrypted_snapshot
-}
-
 const NET_GATEWAY_LAUNCH_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 async fn settle_net_gateway_launch_task(
@@ -572,246 +572,6 @@ pub(super) struct ResolvedSandboxMemoryPolicy {
     pub(super) guest_memory_max_mib: u32,
     pub(super) cgroup_memory_max_mib: u64,
     pub(super) memory_headroom_mib: u64,
-}
-
-async fn prepare_suspend_restore_dir(
-    service: &SandboxManagerService,
-    owner: &pplx_space_accounts::SandboxOwner,
-    sandbox_id: String,
-    storage_uri: Option<String>,
-    execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
-    activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
-) -> Result<crate::snapshot_restore::RestorePrepared, crate::snapshot_restore::RestoreError> {
-    let retire_scope = |
-        transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
-    | -> Result<(), crate::snapshot_restore::RestoreError> {
-        let db = service.db.lock().map_err(|_| {
-            crate::snapshot_restore::RestoreError::Other(
-                "sandbox database mutex poisoned".to_string(),
-            )
-        })?;
-        let retired = crate::db::retire_restore_transfer_scope_if_matches(
-            &db,
-            &sandbox_id,
-            transfer_scope_id,
-        )
-        .map_err(|source| {
-            crate::snapshot_restore::RestoreError::AdvanceRestorePhase { source }
-        })?;
-        if !retired {
-            return Err(crate::snapshot_restore::RestoreError::Other(format!(
-                "restore transfer scope ownership changed for {sandbox_id}; retry"
-            )));
-        }
-        Ok(())
-    };
-
-    let existing_scope = {
-        let db = service.db.lock().map_err(|_| {
-            crate::snapshot_restore::RestoreError::Other(
-                "sandbox database mutex poisoned".to_string(),
-            )
-        })?;
-        crate::db::read::sandbox_view(&db, &sandbox_id)
-            .restore_scope()
-            .scope()
-            .map_err(
-                |source| crate::snapshot_restore::RestoreError::AdvanceRestorePhase { source },
-            )?
-    };
-    if let Some(existing_scope) = existing_scope {
-        service
-            .cancel_restore_transfer_scope_and_remove_staging(&sandbox_id, &existing_scope)
-            .await
-            .map_err(|error| {
-                crate::snapshot_restore::RestoreError::Other(format!(
-                    "cancel previous restore transfer scope for {sandbox_id}: {error}"
-                ))
-            })?;
-        retire_scope(existing_scope.transfer_scope_id)?;
-    }
-
-    let transfer_scope_id = service.create_restore_transfer_scope(
-        &sandbox_id,
-        execution_generation,
-        activation_attempt_id,
-    )?;
-    let scope = crate::db::RestoreTransferScopeRow {
-        transfer_scope_id,
-        execution_generation,
-        activation_attempt_id,
-        staging_dir: crate::snapshot_restore::remote_restore_metadata_staging_dir(
-            &sandbox_id,
-            transfer_scope_id,
-        )
-        .to_string_lossy()
-        .into_owned(),
-    };
-    // Capture authority before downloads, never refresh it when a stale request retries.
-    let execution_fence = read_node_execution_fence(&service.db, &sandbox_id)
-        .map_err(|error| crate::snapshot_restore::RestoreError::Other(error.to_string()))?
-        .ok_or_else(|| {
-            crate::snapshot_restore::RestoreError::Other(
-                "restore execution identity is missing".into(),
-            )
-        })?;
-    let prepared = match storage_uri.as_deref() {
-        Some(storage_uri) => {
-            crate::snapshot_restore::prepare_restore_dir_from_uri(
-                &sandbox_id,
-                owner,
-                execution_fence,
-                storage_uri,
-                transfer_scope_id,
-                &service.node_manager,
-                service.template_resolver.as_ref(),
-            )
-            .await
-        }
-        None => {
-            crate::snapshot_restore::prepare_restore_dir(
-                &sandbox_id,
-                owner,
-                execution_fence,
-                transfer_scope_id,
-                &service.node_manager,
-                service.template_resolver.as_ref(),
-            )
-            .await
-        }
-    };
-
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
-        Err(stage_error) => {
-            service
-                .cancel_restore_transfer_scope_and_remove_staging(&sandbox_id, &scope)
-                .await
-                .map_err(|cleanup_error| {
-                    crate::snapshot_restore::RestoreError::Other(format!(
-                        "{stage_error}; cancel failed in-place restore transfer scope \
-                         {transfer_scope_id}: {cleanup_error}"
-                    ))
-                })?;
-            retire_scope(transfer_scope_id)?;
-            return Err(stage_error);
-        }
-    };
-
-    retire_scope(transfer_scope_id)?;
-    Ok(prepared)
-}
-
-async fn stage_remote_suspend_restore_if_needed<F, Fut>(
-    sandbox_id: &str,
-    cache_dir: &std::path::Path,
-    restore_placement: SuspendRestorePlacement,
-    selected_uri: Option<&str>,
-    restored_snapshot: &mut RestoredSnapshotProvenance,
-    stage: F,
-) -> Result<(), Status>
-where
-    F: FnOnce(String, Option<String>) -> Fut,
-    Fut: std::future::Future<
-            Output = Result<
-                crate::snapshot_restore::RestorePrepared,
-                crate::snapshot_restore::RestoreError,
-            >,
-        >,
-{
-    let local_snapshot_missing = !local_suspend_snapshot_materialized(cache_dir, sandbox_id);
-    if !local_snapshot_missing
-        && let Some(staged_uri) = selected_uri.and_then(|selected_uri| {
-            (restored_snapshot.storage_uri.as_deref() == Some(selected_uri)).then_some(selected_uri)
-        })
-    {
-        tracing::info!(
-            sandbox_id,
-            storage_uri = staged_uri,
-            "restore: selected suspend snapshot was already staged earlier in this request"
-        );
-        return Ok(());
-    }
-
-    let remote_stage_reason = match decide_suspend_restore(
-        restore_placement,
-        selected_uri.is_some(),
-        local_snapshot_missing,
-    ) {
-        SuspendRestoreDecision::UseLocal => None,
-        SuspendRestoreDecision::StageRemote(reason) => Some(reason),
-    };
-
-    if let Some(remote_stage_reason) = remote_stage_reason {
-        let local_instance_rootfs = cache_dir
-            .join(sandbox_id)
-            .join(LOCAL_INSTANCE_DIR)
-            .join("rootfs.ext4");
-        if remote_stage_reason == RestoreSourceSelection::RemoteLocalFilesMissing
-            && local_instance_rootfs.exists()
-        {
-            return Err(Status::failed_precondition(format!(
-                "sandbox {sandbox_id} is Suspended but instance/rootfs.ext4 is present; \
-                 refusing to stage from S3 to avoid overwriting potentially-live \
-                 guest writes"
-            )));
-        }
-
-        use crate::snapshot_restore::RestoreError;
-        let prepared = stage(sandbox_id.to_string(), selected_uri.map(ToOwned::to_owned)).await;
-        match prepared {
-            Ok(prepared) => {
-                restored_snapshot.storage_uri = Some(prepared.storage_uri);
-                restored_snapshot.local_artifact_id =
-                    prepared.local_artifact_id.map(|id| id.to_string());
-                tracing::info!(
-                    sandbox_id,
-                    reason = %remote_stage_reason,
-                    storage_uri = restored_snapshot.storage_uri.as_deref(),
-                    "restore: staged suspend snapshot from S3"
-                );
-            }
-            Err(RestoreError::SnapshotNotRegistered(_))
-                if remote_stage_reason == RestoreSourceSelection::RemoteLocalFilesMissing =>
-            {
-                return Err(Status::failed_precondition(format!(
-                    "sandbox {sandbox_id} is Suspended but local snapshot files are \
-                     missing and no S3 snapshot is registered to stage from"
-                )));
-            }
-            Err(RestoreError::ClusterApiUnconfigured(_))
-                if remote_stage_reason == RestoreSourceSelection::RemoteLocalFilesMissing =>
-            {
-                return Err(Status::failed_precondition(format!(
-                    "sandbox {sandbox_id} is Suspended but local snapshot files are \
-                     missing and no S3 snapshot is registered to stage from"
-                )));
-            }
-            Err(
-                RestoreError::SnapshotNotRegistered(_) | RestoreError::ClusterApiUnconfigured(_),
-            ) => {
-                return Err(Status::unavailable(format!(
-                    "newer ready suspend snapshot for sandbox {sandbox_id} could not be staged"
-                )));
-            }
-            Err(RestoreError::AdmissionRejected(status)) => return Err(status),
-            Err(error @ RestoreError::RestoreSourceUnordered(..)) => {
-                return Err(pplx_space_sbx_mgr_client::restore_source_unordered_status(
-                    error.to_string(),
-                ));
-            }
-            Err(error @ RestoreError::RootfsPolicy(..)) => {
-                return Err(Status::failed_precondition(error.to_string()));
-            }
-            Err(reason) => {
-                return Err(Status::unavailable(format!(
-                    "suspend snapshot stage-in failed: {reason}"
-                )));
-            }
-        }
-    }
-
-    Ok(())
 }
 
 impl SandboxManagerService {
@@ -1106,6 +866,7 @@ impl SandboxManagerService {
         let cross_node_start = DeferredRestoreStart::new("cross_node", cross_node_codec_at_start);
         match self
             .run_cross_node_restore(CrossNodeRestoreRequest {
+                preparation_claim: ctx.preparation_claim(self),
                 sandbox_id,
                 storage_uri: ctx.suspend_restore_storage_uri.as_deref(),
                 execution_generation: ctx.execution_generation,
@@ -1147,6 +908,7 @@ impl SandboxManagerService {
                 );
                 let restored_snapshot = match provenance {
                     Some(provenance) => RestoredSnapshotProvenance {
+                        preparation: provenance.preparation,
                         storage_uri: Some(provenance.storage_uri),
                         local_artifact_id: provenance.local_artifact_id,
                     },
@@ -1338,6 +1100,11 @@ impl SandboxManagerService {
     /// stage is admitted sealed too, since a drain already waits on its row.
     pub(super) async fn stage_missing_checkpoint(&self, req: StartRequest) -> Result<(), Status> {
         let mut start_ctx = StartSandboxContext::from_request(&req)?;
+        // A cold boot won't consume a checkpoint handoff. Retire the exact
+        // transfer at publication: a retry leaves an already suspended row alone.
+        if start_ctx.restore_target == CrossNodeRestoreTarget::SuspendedCheckpoint {
+            start_ctx.restore_target = CrossNodeRestoreTarget::UpgradeCheckpoint;
+        }
         match self.resolve_start_sandbox_target(&req.sandbox_id, &start_ctx, false)? {
             // A stage interrupted after adopting the row: finish it, as a
             // restore's retry would, and still launch nothing.
@@ -1369,9 +1136,8 @@ impl SandboxManagerService {
                 match checkpoint_restore_retry_action(&sandbox, SandboxState::Started, runtime_live)
                 {
                     CheckpointRestoreRetryAction::ResumeRestoring => {
-                        Box::pin(self.resume_interrupted_stage(&sandbox, &mut start_ctx))
-                            .await
-                            .map(drop)
+                        Box::pin(self.resume_interrupted_stage(&sandbox, &mut start_ctx)).await?;
+                        Ok(())
                     }
                     // Only a restore's own retry, or the transient-lifecycle
                     // sweep, retires one with runtime, pin or cleanup
@@ -1401,8 +1167,8 @@ impl SandboxManagerService {
                     "sbxmgr.start.runtime_upgrade_stage",
                     sandbox_id = %sandbox_id
                 ))
-                .await
-                .map(drop)
+                .await?;
+                Ok(())
             }
         }
     }
@@ -1421,6 +1187,7 @@ impl SandboxManagerService {
             "restore.cross_node.retry_stage",
             &sandbox.id,
             self.run_cross_node_restore(CrossNodeRestoreRequest {
+                preparation_claim: ctx.preparation_claim(self),
                 sandbox_id: &sandbox.id,
                 storage_uri: ctx.suspend_restore_storage_uri.as_deref(),
                 execution_generation: ctx.execution_generation,
@@ -1522,6 +1289,7 @@ impl SandboxManagerService {
                     let provenance = self.resume_interrupted_stage(&sandbox, ctx).await?;
                     restored_snapshot.storage_uri = Some(provenance.storage_uri);
                     restored_snapshot.local_artifact_id = provenance.local_artifact_id;
+                    restored_snapshot.preparation = provenance.preparation;
                     remote_stage_completed = true;
                     sandbox = self.lookup_sandbox(&sandbox.id)?;
                 }
@@ -1689,7 +1457,10 @@ impl SandboxManagerService {
             sandbox = self.lookup_sandbox(&sandbox.id)?;
         }
 
-        if !remote_stage_completed {
+        let claim = ctx
+            .preparation_claim(self)
+            .filter(|_| !sandbox.volume_encryption);
+        if !remote_stage_completed && restored_snapshot.preparation.is_none() {
             let staging_lock = self.auto_lifecycle.staging_lock(&sandbox.id);
             let staging_guard = start_stage(
                 "restore.staging_lock_wait",
@@ -1697,31 +1468,68 @@ impl SandboxManagerService {
                 wait_for_activation_admission(&sandbox.id, staging_lock.lock()),
             )
             .await?;
-            start_stage(
-                "restore.remote_suspend_stage",
-                &sandbox.id,
-                stage_remote_suspend_restore_if_needed(
+            let binding = claim
+                .as_ref()
+                .zip(ctx.suspend_restore_storage_uri.as_deref());
+            if let Some((claim, uri)) = binding
+                && restored_snapshot.storage_uri.is_none()
+            {
+                super::restore_preparation::require_current(&sandbox.id, claim).await?;
+                let source = pplx_space_artifact_model::ExactStorageUri::parse(uri)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                if (self.sandbox_runtime_live)(&sandbox.id) || sandbox.has_runtime_fields() {
+                    return Err(Status::failed_precondition(
+                        "refusing to stage over a live instance",
+                    ));
+                }
+                if let Some(prepared) = self
+                    .prepared_restore(&sandbox, claim, &source, ctx.restore_target)
+                    .await?
+                {
+                    restored_snapshot.storage_uri = Some(uri.to_owned());
+                    restored_snapshot.local_artifact_id = Some(prepared.artifact.to_string());
+                    restored_snapshot.preparation = Some(prepared);
+                }
+            }
+            if restored_snapshot.preparation.is_none() {
+                start_stage(
+                    "restore.remote_suspend_stage",
                     &sandbox.id,
-                    self.cache_root(),
-                    ctx.restore_placement,
-                    ctx.suspend_restore_storage_uri.as_deref(),
-                    &mut restored_snapshot,
-                    |sandbox_id, storage_uri| {
-                        prepare_suspend_restore_dir(
-                            self,
-                            &sandbox.user,
-                            sandbox_id,
-                            storage_uri,
-                            ctx.execution_generation,
-                            ctx.space_api_route_identity.activation_attempt_id,
-                        )
-                    },
-                ),
-            )
-            .await?;
+                    stage_remote_suspend_restore_if_needed(
+                        &sandbox.id,
+                        self,
+                        ctx.restore_placement,
+                        ctx.suspend_restore_storage_uri.as_deref(),
+                        &mut restored_snapshot,
+                        |sandbox_id, storage_uri| {
+                            prepare_suspend_restore_dir(
+                                self,
+                                &sandbox,
+                                sandbox_id,
+                                storage_uri,
+                                ctx.execution_generation,
+                                ctx.space_api_route_identity.activation_attempt_id,
+                                claim.as_ref(),
+                            )
+                        },
+                    ),
+                )
+                .await?;
+            }
+            if let Some(prepared) = &restored_snapshot.preparation {
+                sandbox = prepared.check_owner(&*self.db_conn()?, SandboxState::Suspended)?;
+            }
             drop(staging_guard);
         }
 
+        // Do not check out a stale pin on a source-local or legacy start.
+        // A prepared start instead owns the scope until it consumes it.
+        if restored_snapshot.preparation.is_none() {
+            self.require_published_checkpoint(&sandbox.id)?;
+            if restored_snapshot.storage_uri.is_some() {
+                sandbox = self.lookup_sandbox(&sandbox.id)?;
+            }
+        }
         let restore_lease = if let Some(local_artifact_id) = sandbox.current_local_artifact_id {
             let span = tracing::info_span!(
                 "sbxmgr.start.stage",
@@ -1973,6 +1781,7 @@ impl SandboxManagerService {
                 route_identity_provenance: ctx.route_identity_provenance,
                 open_activation_claim_eligible: ctx.open_activation_claim_eligible,
                 restored_snapshot: RestoredSnapshotProvenance {
+                    preparation: None,
                     storage_uri: ctx.suspend_restore_storage_uri.clone(),
                     local_artifact_id: None,
                 },

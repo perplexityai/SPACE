@@ -390,7 +390,7 @@ async fn validate_req(
 
 /// Whether cold-boot restore from a `disk`-pinned `suspended` sandbox is
 /// implemented in this build.
-pub const DISK_PINNED_RESTORE_SUPPORTED: bool = false;
+pub use crate::drain_probe::DISK_PINNED_RESTORE_SUPPORTED;
 
 pub(in crate::routes::admin) async fn set_runtime_environment_memory(
     State(state): State<AppState>,

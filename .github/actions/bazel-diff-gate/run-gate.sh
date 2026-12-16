@@ -8,6 +8,18 @@ BASE_SHA="${BASE_SHA:-}"
 BASE_CACHE_HIT="${BASE_CACHE_HIT:-false}"
 BASE_HASHES_PATH="${BASE_HASHES_PATH:-${RUNNER_TEMP:-/tmp}/bazel-diff-cache/base_pg.json}"
 
+# Impacted when a Bazel workflow, a shared action or the Bazel launcher changes
+# (see //:bazel_ci_config). Those files decide how every lane runs, so the target
+# opens every group; it is matched like any other pattern, from the target diff.
+CI_CONFIG_TARGET="//:bazel_ci_config"
+
+# Files Bazel reads while resolving external repositories that are neither
+# targets nor named by a module file, so `--partialGraph` cannot tell from the
+# tree that they change the graph. A feature enabled in a workspace member's
+# Cargo.toml changes the crates that member's dependents build against. A change
+# to one of these makes Bazel recompute the graph instead of deriving it.
+REBUILD_PATTERNS="Cargo.toml,.cargo/config.toml,pnpm-workspace.yaml"
+
 mapfile -t group_lines < <(printf '%s\n' "${GATE_GROUPS:-}" | sed '/^[[:space:]]*$/d')
 group_names=()
 declare -A group_patterns=()
@@ -78,6 +90,7 @@ else
     generate-hashes
     --workspacePath "${BASE_WT}"
     --partialGraph
+    --partialGraphRebuildPattern "${REBUILD_PATTERNS}"
     -s "${SEED_FILEPATHS}"
   )
   # If restore-keys provided a nearby main base hash file, seed --baseHashes
@@ -97,6 +110,7 @@ echo "bazel-diff gate: generating head hashes with --partialGraph"
 if ! "${BAZEL_DIFF_BIN}" generate-hashes \
   --workspacePath "${WORKSPACE}" \
   --partialGraph \
+  --partialGraphRebuildPattern "${REBUILD_PATTERNS}" \
   --baseHashes "${effective_base_hashes}" \
   -s "${SEED_FILEPATHS}" \
   "${WORK_DIR}/head_pg.json"; then
@@ -126,6 +140,7 @@ summary_lines=()
 
 for name in "${group_names[@]}"; do
   IFS=',' read -r -a pats <<< "${group_patterns[${name}]}"
+  pats+=("${CI_CONFIG_TARGET}")
   matched_target=""
   while IFS= read -r raw_target; do
     # Normalize Bazel 8/9 canonical root repo prefix ("@@//pkg:target" -> "//pkg:target").

@@ -86,7 +86,7 @@ use pplx_space_snapshot_model::LocalArtifactId;
 use std::time::{Duration, Instant};
 
 use crate::metrics::cluster_reconciler::{self as metrics, Loop, Mode, OutcomeEvent, ReapOutcome};
-use pplx_space_api::controllers::substrate::kubernetes::{
+use pplx_space_control_plane::controllers::substrate::kubernetes::{
     K8sBlockingDeleteOutcome, KubernetesSubstrate, SandboxPodKey, SandboxPodView,
 };
 use pplx_space_durations::PositiveDuration;

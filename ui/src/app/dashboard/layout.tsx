@@ -7,6 +7,7 @@ import { providerSignOutOnly } from '@/lib/console-auth';
 import { App, Layout, Menu, Typography, Button, ConfigProvider, Avatar, Space, Segmented, Modal, Result } from 'antd';
 import {
   DashboardOutlined,
+  ThunderboltOutlined,
   TeamOutlined,
   UserOutlined,
   CloudServerOutlined,
@@ -41,6 +42,7 @@ const menuItems: DashboardMenuItem[] = [
   { key: '/dashboard/nodes', icon: <ClusterOutlined />, label: <Link href="/dashboard/nodes">Nodes</Link> },
   { key: '/dashboard/operations', icon: <UnorderedListOutlined />, label: <Link href="/dashboard/operations">Operations</Link> },
   { key: '/dashboard/audit', icon: <AuditOutlined />, label: <Link href="/dashboard/audit">Audit log</Link> },
+  { key: '/dashboard/rate-limits', icon: <ThunderboltOutlined />, label: <Link href="/dashboard/rate-limits">Rate limits</Link> },
 ];
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {

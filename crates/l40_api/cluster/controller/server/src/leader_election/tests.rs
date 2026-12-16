@@ -14,7 +14,7 @@ use pplx_space_durations::PositiveDuration;
 /// the controller's lease name and the pod's `HOSTNAME` as its identity.
 #[test]
 fn each_substrate_passes_whether_it_drives_the_kubernetes_api() {
-    use pplx_space_api::controllers::substrate::SubstrateCapabilities;
+    use pplx_space_control_plane::controllers::substrate::SubstrateCapabilities;
 
     use super::{Election, ElectionSkip, ProcessHost};
 

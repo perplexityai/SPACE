@@ -9,6 +9,10 @@
 //!
 //! The same row and fake show that a resume is admitted, without waiting for
 //! activation limiter capacity, before node-manager is asked to resume the VM.
+//!
+//! The same row and fake, also answering `GetVmState` from a script, show how
+//! a resume settles the row when a node mutation fails: the resume itself, or
+//! the rollback pause after guest setup fails.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -16,7 +20,10 @@ use std::time::Duration;
 
 use pplx_space_accounts::SandboxOwner;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
-use pplx_space_node_mgr_client::proto::{ResumeSandboxRequest, ResumeSandboxResponse};
+use pplx_space_node_mgr_client::proto::{
+    GetVmStateRequest, GetVmStateResponse, PauseSandboxRequest, PauseSandboxResponse,
+    ResumeSandboxRequest, ResumeSandboxResponse, VmState as WireVmState,
+};
 use pplx_space_sandbox_model::{
     ExecutionGeneration, RouteGeneration, SandboxId, SandboxRuntimeLabel, SpaceApiRouteIdentity,
 };
@@ -24,7 +31,7 @@ use tonic::{Code, Status};
 
 use super::BEGIN_BARRIER;
 use crate::db::test_fixtures::state_write_fixtures::snapshot;
-use crate::node_manager_transport::fake::FakeNodeManager;
+use crate::node_manager_transport::fake::{FakeNodeManager, ServedNodeManager};
 use crate::proto::ResumeRequest;
 use crate::service::activation_support::internal_request;
 use crate::service::cleanup_executor::TestAdmissionBarrier;
@@ -445,4 +452,229 @@ async fn resident_resume_is_admitted_before_the_vm_resumes(
     tokio::time::timeout(WAIT, service.task_tracker.wait())
         .await
         .expect("service tasks stop within 30 seconds of shutdown");
+}
+
+/// A `GetVmState` handler that answers each call with the next scripted read,
+/// `None` as an unavailable node-manager, and fails every call past the end.
+fn scripted_vm_state(
+    reads: &[Option<WireVmState>],
+) -> impl Fn(GetVmStateRequest) -> Result<GetVmStateResponse, Status> + Send + Sync + 'static {
+    let reads = Mutex::new(
+        reads
+            .iter()
+            .copied()
+            .collect::<std::collections::VecDeque<_>>(),
+    );
+    move |_| match reads.lock().unwrap().pop_front().flatten() {
+        Some(state) => Ok(GetVmStateResponse {
+            state: state as i32,
+        }),
+        None => Err(Status::unavailable("test VM state unavailable")),
+    }
+}
+
+/// How a failed resident resume left the row.
+#[derive(Debug, PartialEq)]
+enum Settled {
+    /// Restored to `paused`, with no failure reason.
+    Paused,
+    /// Quarantined as a failed resident resume.
+    Quarantined,
+}
+
+/// Resume the paused pool member against `node_manager` with a one-second
+/// ready timeout, and return the caller's result and how the row settled.
+async fn resume_and_settle(node_manager: &ServedNodeManager) -> (Result<(), Status>, Settled) {
+    let scratch = tempfile::tempdir().unwrap();
+    let conn = crate::db::test_conn();
+    let sandbox_id = SandboxId::new();
+    let id = sandbox_id.to_string();
+    insert_paused_pool_member(&conn, sandbox_id, &scratch.path().to_string_lossy());
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            node_manager: node_manager.connector(),
+            ..SandboxManagerServiceOptions::for_test_in(scratch.path())
+        },
+    );
+    let result = tokio::time::timeout(
+        WAIT,
+        service.resume(internal_request(ResumeRequest {
+            sandbox_id: id.clone(),
+            ready_timeout_secs: Some(1),
+            ..Default::default()
+        })),
+    )
+    .await
+    .expect("the resume finishes within 30 seconds")
+    .map(drop);
+    let settled = {
+        let db = service.db_conn().unwrap();
+        let row = crate::db::get_sandbox(&db, &id).unwrap().unwrap();
+        let reason = crate::db::current_quarantine_reason_wire_value(&db, &id).unwrap();
+        if row.state == SandboxStatus::from(SandboxState::Paused) {
+            assert_eq!(row.failure_reason, None);
+            assert_eq!(reason, None);
+            Settled::Paused
+        } else {
+            assert_eq!(row.state, SandboxStatus::from(SandboxState::Quarantined));
+            assert_eq!(
+                reason.as_deref(),
+                Some(
+                    pplx_space_sandbox_model::SandboxQuarantineReasonCode::ResidentResumeFailed
+                        .as_str()
+                )
+            );
+            Settled::Quarantined
+        }
+    };
+    service.shutdown_token.cancel();
+    service.task_tracker.close();
+    tokio::time::timeout(WAIT, service.task_tracker.wait())
+        .await
+        .expect("service tasks stop within 30 seconds of shutdown");
+    (result, settled)
+}
+
+fn vm_state_reads(node_manager: &ServedNodeManager) -> usize {
+    node_manager
+        .calls()
+        .iter()
+        .filter(|call| *call == "GetVmState")
+        .count()
+}
+
+/// A failed `ResumeSandbox` settles the row from the runtime state. A first
+/// read that fails is read again until two reads agree only when the resume
+/// failed `Unavailable` with no client transport failure in its source, as
+/// node-manager answers before issuing this request's runtime call; this
+/// request then started no change, though other work on the sandbox may.
+/// Any other failure keeps the single read: a `FailedPrecondition` fence
+/// refusal, since `GetVmState` does not check the execution the resume was
+/// fenced to, and a `DeadlineExceeded` resume, which can still land after
+/// later reads.
+#[tokio::test]
+async fn failed_resident_resume_settles_from_the_runtime_state() {
+    use WireVmState::{Paused, Running};
+    let unavailable = Code::Unavailable;
+    let refused = Code::FailedPrecondition;
+    let timed_out = Code::DeadlineExceeded;
+    for (resume_code, reads, expected, expected_reads) in [
+        // A failed first read beside a transient resume failure.
+        (
+            unavailable,
+            &[None, Some(Paused), Some(Paused)][..],
+            Settled::Paused,
+            3,
+        ),
+        (
+            unavailable,
+            &[None, None, None, None][..],
+            Settled::Quarantined,
+            4,
+        ),
+        // No two consecutive equal resident reads.
+        (
+            unavailable,
+            &[None, Some(Running), Some(Paused), Some(Running)][..],
+            Settled::Quarantined,
+            4,
+        ),
+        // A fence refusal keeps the single read.
+        (
+            refused,
+            &[None, Some(Paused), Some(Paused)][..],
+            Settled::Quarantined,
+            1,
+        ),
+        // A timed-out resume can still thaw the VM after later reads.
+        (
+            timed_out,
+            &[None, Some(Paused), Some(Paused)][..],
+            Settled::Quarantined,
+            1,
+        ),
+        // A first read that answers is used as it is.
+        (unavailable, &[Some(Paused)][..], Settled::Paused, 1),
+    ] {
+        let node_manager = FakeNodeManager::default()
+            .unary(
+                "ResumeSandbox",
+                move |_: ResumeSandboxRequest| -> Result<ResumeSandboxResponse, Status> {
+                    Err(Status::new(resume_code, "test resume failed"))
+                },
+            )
+            .unary("GetVmState", scripted_vm_state(reads))
+            .serve();
+
+        let (result, settled) = resume_and_settle(&node_manager).await;
+
+        let case = format!("{resume_code:?} {reads:?}");
+        let error = result.expect_err(&case);
+        assert!(
+            error.message().starts_with("resume failed:"),
+            "{case}: {error:?}"
+        );
+        assert_eq!(settled, expected, "{case}: {error:?}");
+        assert_eq!(vm_state_reads(&node_manager), expected_reads, "{case}");
+    }
+}
+
+/// Guest setup fails after the VM resumed and the rollback pause is refused
+/// `Unavailable`: a failed first read is read again, two paused reads restore
+/// `paused`, and two running reads quarantine the row.
+#[tokio::test]
+async fn failed_rollback_pause_settles_from_the_runtime_state() {
+    use WireVmState::{Paused, Running};
+    for (reads, expected) in [
+        (&[None, Some(Paused), Some(Paused)][..], Settled::Paused),
+        (
+            &[None, Some(Running), Some(Running)][..],
+            Settled::Quarantined,
+        ),
+    ] {
+        let node_manager = FakeNodeManager::default()
+            .unary("ResumeSandbox", |_: ResumeSandboxRequest| {
+                Ok(ResumeSandboxResponse {})
+            })
+            .unary("PauseSandbox", |_: PauseSandboxRequest| {
+                Err::<PauseSandboxResponse, _>(Status::unavailable("test pause failed"))
+            })
+            .unary("GetVmState", scripted_vm_state(reads))
+            .serve();
+
+        let (result, settled) = resume_and_settle(&node_manager).await;
+
+        let case = format!("{reads:?}");
+        let error = result.expect_err(&case);
+        assert!(
+            error.message().contains("rollback pause failed: "),
+            "{case}: {error:?}"
+        );
+        assert_eq!(settled, expected, "{case}: {error:?}");
+        assert_eq!(vm_state_reads(&node_manager), 3, "{case}");
+    }
+}
+
+/// Only an `Unavailable` with no client transport failure in its source chain
+/// is read again. A wire-decoded status has no source; a status the client
+/// made from a lost connection keeps the I/O error as its source.
+#[test]
+fn only_an_unavailable_without_a_transport_failure_is_read_again() {
+    use super::super::is_unavailable_without_transport_failure;
+
+    assert!(is_unavailable_without_transport_failure(
+        &Status::unavailable("synthetic refusal")
+    ));
+    let mut transport = Status::unavailable("transport error");
+    transport.set_source(Arc::new(std::io::Error::from(
+        std::io::ErrorKind::ConnectionReset,
+    )));
+    assert!(!is_unavailable_without_transport_failure(&transport));
+    for code in [Code::DeadlineExceeded, Code::FailedPrecondition] {
+        assert!(
+            !is_unavailable_without_transport_failure(&Status::new(code, "synthetic failure")),
+            "{code:?}"
+        );
+    }
 }

@@ -148,7 +148,7 @@ pub const DEFAULT_GPU_SANDBOX_RUNTIME_CLASS: &str = "gvisor";
 pub const NVIDIA_GPU_RESOURCE: &str = "nvidia.com/gpu";
 
 /// Node selector key requiring a gVisor-GPU-ready worker node.
-pub const GPU_GVISOR_READY_NODE_SELECTOR_KEY: &str = "space-gpu.pplx.ai/gvisor-ready";
+pub const GPU_GVISOR_READY_NODE_SELECTOR_KEY: &str = "space.pplx.net/gvisor-ready";
 
 /// Node selector value paired with [`GPU_GVISOR_READY_NODE_SELECTOR_KEY`].
 pub const GPU_GVISOR_READY_NODE_SELECTOR_VALUE: &str = "true";
@@ -549,7 +549,7 @@ pub struct SandboxGpuPodSpec {
     pub runtime_class_name: Option<String>,
     /// Node selector key requiring a gVisor-GPU-ready worker node. When `None`
     /// or empty, defaults to [`GPU_GVISOR_READY_NODE_SELECTOR_KEY`]
-    /// (`"space-gpu.pplx.ai/gvisor-ready"`).
+    /// (`"space.pplx.net/gvisor-ready"`).
     ///
     /// Additive only: [`build_sandbox_pod`] preserves any existing key in the
     /// deployment's base `node_selector` (the configured worker discriminator

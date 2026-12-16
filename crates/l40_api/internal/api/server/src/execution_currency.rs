@@ -23,18 +23,23 @@ impl ClusterApiService {
         // Scoped to the execution's own node, the way the node-bound reads are
         // scoped to sandboxes placed on the caller: only the node that may run
         // the runtime learns whether it may.
-        let active = pplx_space_sandbox_store::k8s_executions::generation_active_on_nodes(
+        let execution = pplx_space_sandbox_store::k8s_executions::execution_currency_on_nodes(
             &self.db, sandbox_id, generation, &node_ids,
         )
         .await
         .map_err(|e| Status::internal(format!("execution currency lookup: {e}")))?;
-        let currency = match active {
-            Some(true) => ExecutionCurrency::Current,
-            Some(false) => ExecutionCurrency::Retired,
-            None => ExecutionCurrency::Unspecified,
+        let reply = match execution {
+            Some(row) if row.active => GetExecutionCurrencyResponse {
+                currency: ExecutionCurrency::Current.into(),
+                pod_uid: row.pod_uid,
+                route_activation_id: row.route_activation_id.map(|id| id.to_string()),
+            },
+            Some(_) => GetExecutionCurrencyResponse {
+                currency: ExecutionCurrency::Retired.into(),
+                ..Default::default()
+            },
+            None => GetExecutionCurrencyResponse::default(),
         };
-        Ok(Response::new(GetExecutionCurrencyResponse {
-            currency: currency.into(),
-        }))
+        Ok(Response::new(reply))
     }
 }

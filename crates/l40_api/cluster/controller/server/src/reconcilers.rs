@@ -94,13 +94,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use pplx_space_api::controllers::substrate::{
-    NodeApiTarget, Substrate, SubstrateError, SubstrateTwinWorkerReader,
-};
-use pplx_space_api::egress_profiles::EgressProfiles;
 use pplx_space_cluster_reconciler::{
     TriggerEndpointResolver, TriggerFanoutConfig, TriggerNodeApiTarget, metrics, trigger_fanout,
 };
+use pplx_space_control_plane::controllers::substrate::{
+    NodeApiTarget, Substrate, SubstrateError, SubstrateTwinWorkerReader,
+};
+use pplx_space_control_plane::egress_profiles::EgressProfiles;
 use pplx_space_net_common::tls_interception_exemptions::TlsInterceptionExemptions;
 use pplx_space_postgres_pool::Db;
 use sqlx::PgPool;
@@ -234,7 +234,7 @@ impl TerminatorKind {
 /// Whether `SPACE_DRAIN_V2_ENABLED` is on.
 fn drain_v2_enabled(env: &dyn pplx_space_env_vars::Environment) -> bool {
     pplx_space_env_vars::env_flag(
-        env.var(pplx_space_api::controllers::DrainV2Switch::ENV)
+        env.var(pplx_space_control_plane::controllers::DrainV2Switch::ENV)
             .ok()
             .as_deref(),
         false,

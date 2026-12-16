@@ -130,6 +130,10 @@ expression: paths_by_method
     "get",
     "post"
   ],
+  "/rate-limits": [
+    "get",
+    "put"
+  ],
   "/runtime-environments": [
     "get"
   ],

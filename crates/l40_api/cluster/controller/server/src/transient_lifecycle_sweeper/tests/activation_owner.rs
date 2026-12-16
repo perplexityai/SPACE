@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use pplx_space_api::controllers::substrate::{AbandonedRestoreRetirement, RetireFence};
+use pplx_space_control_plane::controllers::substrate::{AbandonedRestoreRetirement, RetireFence};
 use pplx_space_db_test_fixtures::{pg_test_db, pg_test_db_with_max_connections};
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId, SandboxLifecycle};

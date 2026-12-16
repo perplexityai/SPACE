@@ -34,11 +34,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pplx_space_accounts::{NodeId, OrgId, UserId};
-use pplx_space_api::controllers::substrate::direct::DirectSubstrate;
-use pplx_space_api::controllers::substrate::{
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_control_plane::controllers::substrate::direct::DirectSubstrate;
+use pplx_space_control_plane::controllers::substrate::{
     AbandonedRestoreRetirement, PodIdentityFence, RecordedExecution, RetireFence, Substrate,
 };
-use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_db_test_fixtures::{
     SEED_ORG_ID, SEED_USER_ID, pg_test_db, pg_test_db_with_max_connections,
 };

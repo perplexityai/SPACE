@@ -10,7 +10,7 @@ Seed creation is split into a cacheable build-time stage and an unprivileged run
 
 `bazel build //bazel/seed:rootfs` produces `bazel-bin/bazel/seed/rootfs.ext4` (build `//bazel/seed:seed_manifest` to produce the matching `rootfs.ext4.sha256` digest file and `seed-manifest.json`):
 
-1. Extracts `@seed_noble_apt//:flat` (Ubuntu 24.04 `noble` packages from `rules_distroless`) with `usrmerge` normalization (`/bin`, `/sbin`, `/lib`, `/lib64` normalized under `/usr/*`).
+1. Extracts `@seed_resolute_apt//:flat` (Ubuntu 26.04 `resolute` packages from `rules_distroless`) with `usrmerge` normalization (`/bin`, `/sbin`, `/lib`, `/lib64` normalized under `/usr/*`).
 2. Installs the Bazel-built guest binaries (`//crates/l50_app/spaced/guest/cli:spaced` and `//crates/l50_app/spaced/guest/svc:spaced-svc`), CA certificate bundle (`:seed_cacerts`), and synthesized Debian `postinst` / SPACE systemd configuration (`/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/gshadow`, PAM, OpenSSH, `space.target`, `spaced.service`, `ssh.socket`).
 3. Populates the ext4 filesystem unprivileged via upstream BCR `e2fsprogs@1.47.4.bcr.1` (`mke2fs -d`, `debugfs -w`, `e2fsck -fn`, `tune2fs -T`, `resize2fs -M`, +100 MiB headroom resize, and final `e2fsck -fn`).
 
@@ -41,9 +41,9 @@ To consume the immutable seed rootfs in `build-manager` with zero Stage 2 `debug
 
 The guest Ubuntu package graph is fully pinned and verified by Bazel:
 
-- **Frozen archive snapshot**: `MODULE.bazel` defines the `seed_noble_apt` `apt.install` dependency set against a dated snapshot (`https://snapshot.ubuntu.com/ubuntu/20260401T000000Z`) covering `noble`, `noble-updates`, and `noble-security` (`amd64`).
+- **Frozen archive snapshot**: `MODULE.bazel` defines the `seed_resolute_apt` `apt.install` dependency set against a dated snapshot (`https://snapshot.ubuntu.com/ubuntu/20260908T000000Z`) covering `resolute`, `resolute-updates`, and `resolute-security` (`amd64`). The snapshot date tracks the minimal cloud image date in `templates/firecracker/recipes/seed.toml`; move both together.
 - **Transitive lockfile pinning**: `MODULE.bazel.lock` embeds the complete `lock_content` resolved by `rules_distroless`, pinning every `Packages` index and every direct and transitive `.deb` package by exact version, URL, byte size, and SHA-256 digest. Bazel verifies these digests under `--lockfile_mode=error` and caches fetched `.deb` repos in `--repo_contents_cache`.
-- **Updating or adding packages**: Edit the `packages` list (or snapshot URI) under `seed_noble_apt` in `MODULE.bazel`, then refresh `MODULE.bazel.lock` (for example with `bazel mod deps --lockfile_mode=update` or `bazel build //bazel/seed:rootfs --lockfile_mode=update`) and run `bazel test //bazel/seed/...`.
+- **Updating or adding packages**: Edit the `packages` list (or snapshot URI) under `seed_resolute_apt` in `MODULE.bazel`, then refresh `MODULE.bazel.lock` (for example with `bazel mod deps --lockfile_mode=update` or `bazel build //bazel/seed:rootfs --lockfile_mode=update`) and run `bazel test //bazel/seed/...`.
 
 ## Why Legacy `rootfs-builder.sh` Required Privileged Loop-Mounts
 

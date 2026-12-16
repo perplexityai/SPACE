@@ -64,6 +64,7 @@ struct CanonicalRestoreExchangeReceipt {
 /// Outcome of a successful [`prepare_restore_dir`] call.
 #[derive(Clone, Debug)]
 pub struct RestorePrepared {
+    pub(crate) meta: crate::snapshot_upload::SnapshotMeta,
     /// Directory where the artifacts were placed
     /// (`/space/cache/sandboxes/<id>/snapshot`).
     pub snapshot_dir: PathBuf,
@@ -686,7 +687,7 @@ pub(crate) fn exchange_remote_restore_metadata(
 }
 
 pub(crate) fn write_canonical_restore_exchange_receipt(
-    stage: &RestoreMetadataStaged,
+    root: &Path,
     sandbox_id: SandboxId,
     transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
     execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
@@ -708,9 +709,7 @@ pub(crate) fn write_canonical_restore_exchange_receipt(
         ))
     })?;
     crate::snapshot_scheduler::write_file_atomic(
-        stage
-            .sandbox_dir
-            .join(CANONICAL_RESTORE_EXCHANGE_RECEIPT_FILENAME),
+        root.join(CANONICAL_RESTORE_EXCHANGE_RECEIPT_FILENAME),
         &bytes,
     )
     .map_err(|source| {
@@ -870,13 +869,7 @@ fn publish_remote_restore_metadata_to(
             canonical_sandbox_dir.display()
         )));
     } else {
-        std::fs::rename(&stage.sandbox_dir, &canonical_sandbox_dir).map_err(|source| {
-            RestoreError::RenamePath {
-                from: stage.sandbox_dir.clone(),
-                to: canonical_sandbox_dir.clone(),
-                source,
-            }
-        })?;
+        publish_staged_root(&stage.sandbox_dir, &canonical_sandbox_dir)?;
     }
 
     stage.sandbox_dir = canonical_sandbox_dir;
@@ -885,12 +878,38 @@ fn publish_remote_restore_metadata_to(
     Ok(())
 }
 
+pub(crate) fn publish_staged_root(from: &Path, to: &Path) -> Result<(), RestoreError> {
+    #[cfg(target_os = "linux")]
+    let published = rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        from,
+        rustix::fs::CWD,
+        to,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map_err(std::io::Error::from);
+    #[cfg(not(target_os = "linux"))]
+    let published = {
+        if to.try_exists().unwrap_or(true) {
+            return Err(RestoreError::Other(
+                "restore destination already occupied".into(),
+            ));
+        }
+        std::fs::rename(from, to)
+    };
+    published.map_err(|source| RestoreError::RenamePath {
+        from: from.to_owned(),
+        to: to.to_owned(),
+        source,
+    })
+}
+
 pub(crate) async fn recover_published_remote_restore(
+    canonical_sandbox_dir: PathBuf,
     sandbox_id: SandboxId,
     expected_storage_uri: &ExactStorageUri,
     restore_as_new: Option<(SandboxId, ArtifactKind)>,
 ) -> Result<Option<PublishedRemoteRestore>, RestoreError> {
-    let canonical_sandbox_dir = PathBuf::from(paths::sandbox_cache_dir(&sandbox_id.to_string()));
     let expected_storage_uri = expected_storage_uri.clone();
     tokio::task::spawn_blocking(move || {
         recover_published_remote_restore_at(
@@ -1393,6 +1412,7 @@ pub async fn prepare_restore_dir(
         storage_uri: staged.storage_uri,
         local_artifact_id: staged.meta.local_artifact_id,
         artifact_kind: staged.meta.artifact_kind,
+        meta: staged.meta,
     })
 }
 
@@ -1430,6 +1450,7 @@ pub async fn prepare_restore_dir_from_uri(
         storage_uri: staged.storage_uri,
         local_artifact_id: staged.meta.local_artifact_id,
         artifact_kind: staged.meta.artifact_kind,
+        meta: staged.meta,
     })
 }
 
@@ -3068,4 +3089,4 @@ fn template_pull_error(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -13,7 +13,7 @@ use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use uuid::Uuid;
 
 use super::*;
-use pplx_space_api::controllers::substrate::kubernetes::SandboxPodView;
+use pplx_space_control_plane::controllers::substrate::kubernetes::SandboxPodView;
 use pplx_space_sandbox_portability::execution_supersession::{
     ExecutionSupersessionRow, execution_generation_superseded,
 };

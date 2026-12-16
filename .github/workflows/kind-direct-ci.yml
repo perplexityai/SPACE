@@ -13,8 +13,8 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
-      - crates/l40_api/api/src/controllers/substrate/**
-      - crates/l40_api/api/src/controllers/substrate.rs
+      - crates/l40_api/control/plane/src/controllers/substrate/**
+      - crates/l40_api/control/plane/src/controllers/substrate.rs
       - crates/l40_api/sandbox/lifecycle/src/substrate/**
       - crates/l40_api/sandbox/lifecycle/src/substrate.rs
       - crates/l40_api/substrate/core/src/**

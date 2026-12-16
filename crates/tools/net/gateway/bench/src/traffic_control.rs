@@ -419,6 +419,7 @@ async fn command(command: Command) -> anyhow::Result<()> {
                 .refresh_network_policy(proto::RefreshNetworkPolicyRequest {
                     expected_policy_ref: expected.clone(),
                     reason: "traffic-test".into(),
+                    unless_enforcing_egress_forward_rules: false,
                 })
                 .await?
                 .into_inner();

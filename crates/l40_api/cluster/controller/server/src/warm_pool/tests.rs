@@ -23,10 +23,10 @@ use kube::{
     client::{Body as KubeBody, ClientBuilder},
     runtime::{reflector, watcher::Event},
 };
-use pplx_space_api::controllers::substrate::direct::DirectSubstrate;
 use pplx_space_byte_size::MemorySize;
 use pplx_space_cluster_pool::{NewPoolSlot, PoolSlot, PoolSlotState};
 use pplx_space_content_digest::{ContentHash, Digest};
+use pplx_space_control_plane::controllers::substrate::direct::DirectSubstrate;
 use pplx_space_db_test_fixtures::{TestDb, pg_test_db};
 use pplx_space_execution_spec::VcpuCount;
 use pplx_space_node_model::{NodeGroupId, NodeGroupName, NodeRole};
@@ -3060,7 +3060,7 @@ async fn receipt_backstops_are_noops_inside_the_cadence_interval() {
 /// and requires its label.
 #[tokio::test]
 async fn refill_creates_pool_pods_that_require_the_release_environment() -> TestResult {
-    use pplx_space_api::controllers::substrate::environment_placement::EnvironmentPlacementGate;
+    use pplx_space_control_plane::controllers::substrate::environment_placement::EnvironmentPlacementGate;
     const E1: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
     let db = pg_test_db().await?;
     let store = WarmPoolStore::new(Db::from(db.pool.clone()));
@@ -3129,12 +3129,12 @@ async fn refill_creates_pool_pods_that_require_the_release_environment() -> Test
     let [pod] = creates.as_slice() else {
         panic!("expected one pool pod create, got {}", creates.len());
     };
-    let pod = pplx_space_api::controllers::substrate::kubernetes::SandboxPodView::from(
+    let pod = pplx_space_control_plane::controllers::substrate::kubernetes::SandboxPodView::from(
         serde_json::from_value::<Pod>(pod.clone())?,
     );
     assert_eq!(
         pod.annotation(
-            pplx_space_api::controllers::substrate::kubernetes::SandboxPodKey::Environment
+            pplx_space_control_plane::controllers::substrate::kubernetes::SandboxPodKey::Environment
         ),
         Some(E1)
     );
@@ -3148,7 +3148,7 @@ async fn refill_creates_pool_pods_that_require_the_release_environment() -> Test
 /// list) is what the pods have to require.
 #[tokio::test]
 async fn refill_requires_the_environment_a_holder_reported_during_the_tick() -> TestResult {
-    use pplx_space_api::controllers::substrate::environment_placement::EnvironmentPlacementGate;
+    use pplx_space_control_plane::controllers::substrate::environment_placement::EnvironmentPlacementGate;
     const E1: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
     let db = pg_test_db().await?;
     let store = WarmPoolStore::new(Db::from(db.pool.clone()));
@@ -3266,12 +3266,12 @@ async fn refill_requires_the_environment_a_holder_reported_during_the_tick() -> 
     let [pod] = creates.as_slice() else {
         panic!("expected one pool pod create, got {}", creates.len());
     };
-    let pod = pplx_space_api::controllers::substrate::kubernetes::SandboxPodView::from(
+    let pod = pplx_space_control_plane::controllers::substrate::kubernetes::SandboxPodView::from(
         serde_json::from_value::<Pod>(pod.clone())?,
     );
     assert_eq!(
         pod.annotation(
-            pplx_space_api::controllers::substrate::kubernetes::SandboxPodKey::Environment
+            pplx_space_control_plane::controllers::substrate::kubernetes::SandboxPodKey::Environment
         ),
         Some(E1)
     );
@@ -3285,7 +3285,7 @@ async fn refill_requires_the_environment_a_holder_reported_during_the_tick() -> 
 /// reads as unbound, so the refill creates as it would with the gate off.
 #[tokio::test]
 async fn a_stalled_environment_read_is_bounded_and_shadow_places_as_off() -> TestResult {
-    use pplx_space_api::controllers::substrate::environment_placement::EnvironmentPlacementGate;
+    use pplx_space_control_plane::controllers::substrate::environment_placement::EnvironmentPlacementGate;
     let on = stalled_environment_read_tick(EnvironmentPlacementGate::On, 0x47).await?;
     assert_eq!(on.created_slots, 0);
     assert_eq!(on.failed_required_operations, 1);
@@ -3298,7 +3298,7 @@ async fn a_stalled_environment_read_is_bounded_and_shadow_places_as_off() -> Tes
 /// One reconcile tick of a fresh pool config under `gate`, while a lock on the
 /// inventory table stalls the environment read.
 async fn stalled_environment_read_tick(
-    gate: pplx_space_api::controllers::substrate::environment_placement::EnvironmentPlacementGate,
+    gate: pplx_space_control_plane::controllers::substrate::environment_placement::EnvironmentPlacementGate,
     digest_byte: u8,
 ) -> TestResult<ReconcileSummary> {
     // Room for the lock's holder and the abandoned read's connection.
@@ -3369,7 +3369,7 @@ async fn stalled_environment_read_tick(
 /// than succeeded, as it does for an unresolved candidate set.
 #[tokio::test]
 async fn refill_books_a_failed_environment_read_when_the_gate_is_on() -> TestResult {
-    use pplx_space_api::controllers::substrate::environment_placement::EnvironmentPlacementGate;
+    use pplx_space_control_plane::controllers::substrate::environment_placement::EnvironmentPlacementGate;
     let db = pg_test_db().await?;
     let store = WarmPoolStore::new(Db::from(db.pool.clone()));
     let template_name = TemplateName::parse("app-runtime")?;

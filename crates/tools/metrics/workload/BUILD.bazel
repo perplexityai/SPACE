@@ -6,7 +6,7 @@ space_rust_binary(
     aliases = {
         "//crates/l10_foundation/observability:lib": "pplx_space_observability",
         "//crates/l20_domain/cluster/id:lib": "pplx_space_cluster_id",
-        "//crates/l40_api/api:lib": "pplx_space_api",
+        "//crates/l40_api/control/plane:lib": "pplx_space_control_plane",
         "//crates/l40_api/node/mgr/server:lib": "pplx_space_node_mgr",
         "//crates/l40_api/sandbox/metrics:lib": "pplx_space_sandbox_metrics",
         "//crates/l40_api/sbx/mgr/server:lib": "pplx_space_sbx_mgr",
@@ -19,7 +19,7 @@ space_rust_binary(
     deps = [
         "//crates/l10_foundation/observability:lib",
         "//crates/l20_domain/cluster/id:lib",
-        "//crates/l40_api/api:lib",
+        "//crates/l40_api/control/plane:lib",
         "//crates/l40_api/node/mgr/server:lib",
         "//crates/l40_api/sandbox/metrics:lib",
         "//crates/l40_api/sbx/mgr/server:lib",
@@ -34,7 +34,7 @@ space_rust_test(
     aliases = {
         "//crates/l10_foundation/observability:lib": "pplx_space_observability",
         "//crates/l20_domain/cluster/id:lib": "pplx_space_cluster_id",
-        "//crates/l40_api/api:lib": "pplx_space_api",
+        "//crates/l40_api/control/plane:lib": "pplx_space_control_plane",
         "//crates/l40_api/node/mgr/server:lib": "pplx_space_node_mgr",
         "//crates/l40_api/sandbox/metrics:lib": "pplx_space_sandbox_metrics",
         "//crates/l40_api/sbx/mgr/server:lib": "pplx_space_sbx_mgr",
@@ -47,7 +47,7 @@ space_rust_test(
     deps = [
         "//crates/l10_foundation/observability:lib",
         "//crates/l20_domain/cluster/id:lib",
-        "//crates/l40_api/api:lib",
+        "//crates/l40_api/control/plane:lib",
         "//crates/l40_api/node/mgr/server:lib",
         "//crates/l40_api/sandbox/metrics:lib",
         "//crates/l40_api/sbx/mgr/server:lib",

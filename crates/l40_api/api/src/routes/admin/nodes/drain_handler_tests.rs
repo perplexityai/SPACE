@@ -71,7 +71,7 @@ use crate::user_role::UserRole;
 /// each test runs in a child process pinned to Direct (see
 /// [`super::tests::enter_direct_test_process`]) and swaps this substrate in.
 async fn kubernetes_state(pool: &PgPool) -> TestResult<AppState> {
-    let mut state = AppState::from_pool(pool.clone()).await?;
+    let mut state = crate::routes::test_app_state_from_pool(pool.clone()).await?;
     // `from_pool` reads `SPACE_DRAIN_V2_ENABLED` from the process: pin it
     // off, and let each test that needs drain v2 turn it on.
     state.drain_v2_enabled = false;

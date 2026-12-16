@@ -18,10 +18,10 @@ use kube::{
     client::{Body as KubeBody, ClientBuilder},
     runtime::{reflector, watcher::Event},
 };
-use pplx_space_api::controllers::substrate::kubernetes::SandboxPodView;
 use pplx_space_byte_size::MemorySize;
 use pplx_space_cluster_pool::{PoolSlot, PoolSlotCounts, PoolSlotState, WarmPoolStore};
 use pplx_space_content_digest::{ContentHash, Digest};
+use pplx_space_control_plane::controllers::substrate::kubernetes::SandboxPodView;
 use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_execution_spec::VcpuCount;
 use pplx_space_sandbox_model::SandboxId;

@@ -295,6 +295,33 @@ async fn check_sandbox_manager_capabilities(
     Ok(())
 }
 
+/// Refuse a policy with egress forward rules while this node's Sandbox
+/// Manager doesn't advertise accepting them. A rule-free policy isn't checked.
+/// Whether the gateway enforces them is Sandbox Manager's answer for each
+/// sandbox: it answers UNSUPPORTED and closes a gateway that can't.
+pub(crate) async fn require_forward_rules_capability(
+    socket_path: &Path,
+    has_rules: bool,
+) -> Result<(), tonic::Status> {
+    if !has_rules {
+        return Ok(());
+    }
+    match sandbox_manager_capability_serving(
+        socket_path,
+        pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
+    )
+    .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(tonic::Status::failed_precondition(
+            "this node's sandbox-manager does not accept egress forward rules",
+        )),
+        Err(error) => Err(tonic::Status::unavailable(format!(
+            "cannot check whether this node's sandbox-manager accepts egress forward rules: {error}"
+        ))),
+    }
+}
+
 fn spawn_sandbox_manager_capability_bridge(
     capability: &'static str,
     health_reporter: HealthReporter,
@@ -695,12 +722,14 @@ pub async fn run(
                     .build_v1()?;
                 let (health_reporter, health_service) =
                     pplx_space_grpc_server::grpc_health_service();
-                health_reporter
-                    .set_service_status(
-                        pplx_space_sbx_mgr_client::OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE,
-                        ReporterServingStatus::NotServing,
-                    )
-                    .await;
+                for capability in [
+                    pplx_space_sbx_mgr_client::OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE,
+                    pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
+                ] {
+                    health_reporter
+                        .set_service_status(capability, ReporterServingStatus::NotServing)
+                        .await;
+                }
                 let activation_policy_capability_task = spawn_sandbox_manager_capability_bridge(
                     pplx_space_sbx_mgr_client::ACTIVATION_POLICY_HEALTH_SERVICE,
                     health_reporter.clone(),
@@ -709,6 +738,12 @@ pub async fn run(
                 );
                 let operation_receipt_capability_task = spawn_sandbox_manager_capability_bridge(
                     pplx_space_sbx_mgr_client::OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE,
+                    health_reporter.clone(),
+                    PathBuf::from(pplx_space_sbx_mgr_client::SOCKET_PATH),
+                    shutdown_token.clone(),
+                );
+                let forward_rules_capability_task = spawn_sandbox_manager_capability_bridge(
+                    pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
                     health_reporter,
                     PathBuf::from(pplx_space_sbx_mgr_client::SOCKET_PATH),
                     shutdown_token.clone(),
@@ -760,6 +795,7 @@ pub async fn run(
                     .await;
                 shutdown_token.cancel();
                 let _ = operation_receipt_capability_task.await;
+                let _ = forward_rules_capability_task.await;
                 if let Err(error) = activation_policy_capability_task.await {
                     tracing::warn!(%error, "activation policy capability bridge failed");
                 }
@@ -829,4 +865,4 @@ pub async fn run(
     Ok(())
 }
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

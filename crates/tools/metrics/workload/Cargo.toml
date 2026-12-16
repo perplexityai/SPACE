@@ -26,7 +26,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 tracing = { workspace = true }
 
 # internal
-pplx-space-api = { workspace = true }
+pplx-space-control-plane = { workspace = true }
 pplx-space-cluster-id = { workspace = true }
 pplx-space-node-mgr = { workspace = true }
 pplx-space-observability = { workspace = true, default-features = false }

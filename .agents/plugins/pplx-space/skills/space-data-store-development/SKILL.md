@@ -325,6 +325,74 @@ write statement in it that names a table a store owns
 external I/O (network calls, object storage, waits on another service) runs
 while its transaction is open. archcheck does not check for it.
 
+## Configs and specs: one typed document, not a column per setting
+
+This section covers configs, specs, policies and limits: values that say how
+something should be set up or behave, written by its owner and read as a unit.
+It does not cover lifecycle or observed state, timestamps, identifiers,
+generations, fencing tokens, or any value that a statement filters, joins,
+sorts, indexes, aggregates or compares in a guarded write. Those stay columns.
+
+- Store a new config or spec as one PostgreSQL `JSONB NOT NULL` column that
+  holds a JSON object. On SQLite, use one `TEXT` column that holds a JSON
+  object. On PostgreSQL, don't keep JSON in a `TEXT` column, or a config in a
+  delimited string or in one enum value that stands for several settings. Name
+  the column for what it configures (`pool_config`, `resources`), not for its
+  encoding. Back it with one Rust struct that derives serde, and pass it across
+  the store API as that type (the `Json<T>` rules above).
+- A new setting for something that already has a config document is a new
+  field on its struct. It is not a new column or a migration. Do not add a
+  setting column beside a config document, and do not spread one config
+  across several columns.
+- Keys stay columns, as do settings a statement must filter, join, index or
+  constrain on (for a pool: template, runtime and shape). Keep each value in
+  one place. Never copy a document field into a column that writers must keep
+  in sync.
+- Validate the document in the application where it is written: in the
+  struct's constructor or in the API request type. Add no database constraint
+  on its shape or contents ("Constraints: application first").
+- Mixed versions (root `AGENTS.md`, "Mixed-version safety"):
+  - Give each new field `#[serde(default)]`, with a default that keeps the old
+    behavior. Skip serializing it at that default (`skip_serializing_if`), so a
+    document stays byte-identical for older readers until the field is set.
+  - The type read from the row must accept fields it does not know. Put
+    `deny_unknown_fields` on the API request type, never on the stored type.
+  - A writer that reads, changes and writes back the document must keep fields
+    it does not know, for example by flattening them into a
+    `serde_json::Map`. Otherwise an older release drops a newer release's
+    settings.
+- Debt, not precedent: `warm_pool_policies` and `kubernetes_pool_configs` keep
+  a pool's settings as one column each. There, adding a setting takes a
+  migration and an edit to every `INSERT`, upsert and `RETURNING` list. A
+  retired setting keeps its column, and one setting is repeated across tables
+  with separate column defaults. Converting an existing table is its own PR,
+  with its own mixed-version plan. Don't fold it into an unrelated change.
+
+## Constraints: application first
+
+Enforce rules in the application by default: in the Rust type that a store
+verb binds, or in the verb itself. That covers value sets, ranges and limits,
+formats, a JSON document's shape, and the rules inside a config. A schema
+constraint repeats that type in a second place. Every change to it is then a
+migration that has to deploy before the code that relies on it and has to be
+undone safely on rollback, and adding one to an existing table has to check
+every existing row before it covers them.
+
+Put a constraint in the schema only for a rule the application cannot keep by
+itself:
+
+- Identity and uniqueness: a primary key, and a `UNIQUE` constraint or unique
+  index that concurrent writers or an `ON CONFLICT` target rely on. Two
+  transactions can each find no row and both insert; only the index refuses
+  the second.
+- `NOT NULL` on a column that every release always writes.
+
+Any other new constraint, including a `CHECK` that relates several columns of
+a row and a foreign key, needs a sentence in the PR description that says why
+the application cannot keep that rule. Existing `CHECK`s and foreign keys are
+not precedent. Remove one only in its own migration, following "PostgreSQL
+migrations" below.
+
 ## PostgreSQL migrations
 
 - Squawk is a generic safety lint, not proof that a migration is safe for SPACE
@@ -359,8 +427,8 @@ while its transaction is open. archcheck does not check for it.
   restored list, because a `NOT VALID` `CHECK` still evaluates every later
   update to them, including `ON DELETE SET NULL` cascades. Follow
   `db/postgres/20261016013700_drop_public_operations_kind_check.down.sql`.
-  Keep `CHECK`s for ranges, formats, and other rules that don't grow, along
-  with primary keys, `UNIQUE`, foreign keys, and `NOT NULL`.
+  Which constraints belong in the schema at all is in "Constraints:
+  application first" above.
 - Prefer explicit statements and Rust-managed transactions over dense CTE
   chains. Generate application-owned identifiers and labels in application code.
 - Use `space_uuid_v7()` for database-owned UUIDs. A UUIDv4 exception requires

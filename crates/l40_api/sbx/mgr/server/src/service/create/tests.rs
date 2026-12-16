@@ -515,16 +515,16 @@ enum Seal {
 /// A suspended pool member whose restore source is its registered local
 /// suspend snapshot. The snapshot's artifact was last touched at the epoch,
 /// so a touch shows whichever second it lands in.
-struct SuspendedLocalSnapshot {
-    id: String,
+pub(in crate::service) struct SuspendedLocalSnapshot {
+    pub(in crate::service) id: String,
     local_artifact_id: String,
     definition: pplx_space_execution_common::environment::EnvironmentDefinition,
-    producer: pplx_space_execution_spec::ExecutionMetadata,
+    pub(in crate::service) producer: pplx_space_execution_spec::ExecutionMetadata,
 }
 
 /// Inserts a [`SuspendedLocalSnapshot`] and writes the files its restore
 /// reads under `cache`.
-fn suspended_local_snapshot(
+pub(in crate::service) fn suspended_local_snapshot(
     conn: &crate::db::Connection,
     cache: &std::path::Path,
 ) -> SuspendedLocalSnapshot {
@@ -606,7 +606,7 @@ fn suspended_local_snapshot(
 
 /// A node-manager that answers a restore of `snapshot` up to its VM launch,
 /// counting the network allocations it makes in `allocations`.
-fn restore_node_manager(
+pub(in crate::service) fn restore_node_manager(
     snapshot: &SuspendedLocalSnapshot,
     allocations: &Arc<std::sync::atomic::AtomicUsize>,
 ) -> crate::node_manager_transport::fake::FakeNodeManager {

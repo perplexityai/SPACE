@@ -34,6 +34,47 @@ use pplx_space_snapshot_model::LocalArtifactId;
 use std::collections::BTreeMap;
 use tokio::sync::oneshot;
 
+#[tokio::test(start_paused = true)]
+async fn policy_check_reserves_refresh_time_after_waiting_for_the_wake_lock() {
+    use super::sandbox_network_policy::{PolicyCheck, check_before_refresh};
+    use std::time::Duration;
+
+    let mut request = tonic::Request::new(());
+    request.set_timeout(Duration::from_secs(5));
+    let budget = pplx_space_common_grpc::GrpcRetryContext::none()
+        .with_grpc_timeout_metadata(request.metadata());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        check_before_refresh(
+            &budget,
+            std::future::pending::<crate::gateway_capabilities::ForwardRulesGate>()
+        )
+        .await,
+        PolicyCheck::TimedOut
+    );
+    assert_eq!(
+        budget.remaining(),
+        Some(super::NETWORK_POLICY_SYNC_REFRESH_TIMEOUT)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn policy_check_with_no_time_left_for_the_refresh_does_not_start() {
+    use super::sandbox_network_policy::{PolicyCheck, check_before_refresh};
+    use std::time::Duration;
+
+    let mut request = tonic::Request::new(());
+    request.set_timeout(super::NETWORK_POLICY_SYNC_REFRESH_TIMEOUT + Duration::from_millis(500));
+    let budget = pplx_space_common_grpc::GrpcRetryContext::none()
+        .with_grpc_timeout_metadata(request.metadata());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let check = async { panic!("the check must not start without time to refresh") };
+    assert_eq!(
+        check_before_refresh(&budget, check).await,
+        PolicyCheck::<crate::gateway_capabilities::ForwardRulesGate>::TooShort
+    );
+}
+
 // Regression: a forwarded node-api caller (peer principal `space-nodeapi`) must
 // not be able to set `authority=local`. `Local` pins a node-local, cluster-immune
 // policy, so before this gate any node-api-allowlisted ServiceAccount could pin an

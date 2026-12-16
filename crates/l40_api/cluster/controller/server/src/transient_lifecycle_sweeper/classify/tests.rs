@@ -2,7 +2,7 @@ use pplx_space_sandbox_model::SandboxId;
 use std::time::Duration;
 
 use super::*;
-use pplx_space_api::controllers::substrate::RetireFence;
+use pplx_space_control_plane::controllers::substrate::RetireFence;
 
 /// Every verdict, for exhaustive table-driven tests.
 const PROBE_VERDICTS: &[ProbeVerdict] = &[

@@ -54,6 +54,19 @@ fn require_policy_mutation_authority<T>(request: &Request<T>) -> Result<(), Stat
     )
 }
 
+/// Refuse a request carrying egress forward rules in any of `policies` unless
+/// the Sandbox Manager `clients` reach accepts them.
+async fn require_forward_rules_accepted(
+    clients: &BackendClients,
+    policies: [Option<&pplx_space_net_common::proto::NetworkPolicyV1>; 2],
+) -> Result<(), Status> {
+    let has_rules = policies
+        .into_iter()
+        .flatten()
+        .any(|policy| !policy.egress_forward_rules.is_empty());
+    crate::run::require_forward_rules_capability(clients.sbx_health_socket(), has_rules).await
+}
+
 fn check_policy_mutation_authority(
     authority: Option<NetworkPolicyMutationAuthority>,
 ) -> Result<(), Status> {
@@ -831,6 +844,14 @@ impl WorkerApi for WorkerApiService {
                 require_policy_mutation_authority(&r)?;
             }
         }
+        require_forward_rules_accepted(
+            &self.clients,
+            [
+                r.get_ref().network_policy.as_ref(),
+                r.get_ref().template_network_policy.as_ref(),
+            ],
+        )
+        .await?;
         if r.get_ref().autostart {
             self.ensure_disk_allocation_open("CreateSandbox").await?;
         }
@@ -999,7 +1020,23 @@ impl WorkerApi for WorkerApiService {
         r: Request<pplx_space_sbx_mgr_client::proto::SetNetworkPolicyRequest>,
     ) -> Result<Response<pplx_space_sbx_mgr_client::proto::SetNetworkPolicyResponse>, Status> {
         require_policy_mutation_authority(&r)?;
-        fwd_sbx!(self, "SetSandboxNetworkPolicy", set_network_policy, r)
+        // Include the sandbox permit wait and any restart handoff in the
+        // deadline that Sandbox Manager sees on each attempt.
+        let budget = GrpcRetryContext::none().with_grpc_timeout_metadata(r.metadata());
+        require_forward_rules_accepted(&self.clients, [r.get_ref().policy.as_ref(), None]).await?;
+        self.limited_sbx_unary(
+            SandboxBudget::Shared,
+            RpcReplaySafety::RequiresProof,
+            "SetSandboxNetworkPolicy",
+            r,
+            move |mut client, mut request| {
+                if let Some(remaining) = budget.remaining() {
+                    request.set_timeout(remaining);
+                }
+                async move { client.set_network_policy(request).await }
+            },
+        )
+        .await
     }
 
     async fn spaced_get_status(
@@ -1552,6 +1589,14 @@ impl WorkerApiInternal for WorkerApiService {
                 require_policy_mutation_authority(&r)?;
             }
         }
+        require_forward_rules_accepted(
+            &self.clients,
+            [
+                r.get_ref().network_policy.as_ref(),
+                r.get_ref().template_network_policy.as_ref(),
+            ],
+        )
+        .await?;
         let response = fwd_sbx_handoff!(self, "AdoptPoolSandbox", adopt_pool_sandbox, r)?;
         record_sandbox_id(&tracing::Span::current(), &response.get_ref().sandbox_id);
         Ok(response)

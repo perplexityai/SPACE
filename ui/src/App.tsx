@@ -18,6 +18,7 @@ import NodesPage from '@/app/dashboard/nodes/page';
 import NodeDetailPage from '@/app/dashboard/nodes/[id]/page';
 import OperationsPage from '@/app/dashboard/operations/page';
 import AuditPage from '@/app/dashboard/audit/page';
+import RateLimitsPage from '@/app/dashboard/rate-limits/page';
 
 export default function App() {
   return (
@@ -46,6 +47,7 @@ export default function App() {
                 <Route path="/dashboard/nodes/:id">{(params) => <NodeDetailPage key={params.id} />}</Route>
                 <Route path="/dashboard/operations" component={OperationsPage} />
                 <Route path="/dashboard/audit" component={AuditPage} />
+                <Route path="/dashboard/rate-limits" component={RateLimitsPage} />
                 <Route>
                   <Redirect to="/dashboard" replace />
                 </Route>

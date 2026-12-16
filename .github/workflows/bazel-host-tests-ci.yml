@@ -37,11 +37,8 @@ jobs:
         with:
           mode: gate
           groups: |
-            run_btrfs=//bazel:privileged_btrfs_rust_tests,//bazel:run_privileged_test
-            run_gateway=//bazel:gateway_traffic_bins,//bazel:gateway_traffic_test
-          extra-fail-open-paths: |
-            ci/scripts/with-nocow-test-filesystem.sh
-            ci/scripts/ensure-uv.sh
+            run_btrfs=//bazel:privileged_btrfs_rust_tests,//bazel:run_privileged_test,//ci/scripts:with-nocow-test-filesystem.sh
+            run_gateway=//bazel:gateway_traffic_bins,//bazel:gateway_traffic_test,//ci/scripts:ensure-uv.sh
 
   gateway-traffic:
     name: Bazel shadow Gateway traffic

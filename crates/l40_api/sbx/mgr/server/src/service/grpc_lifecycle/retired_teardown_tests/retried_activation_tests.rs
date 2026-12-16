@@ -4,17 +4,38 @@
 //! plane may have retired that execution.
 
 use super::*;
+use crate::service::recovery_cross_node::tests::Checkpoint;
+use crate::service::start::tests::received_suspend;
 
 use pplx_space_node_api_client::proto::{
     ExecutionCurrency, GetExecutionCurrencyRequest, GetExecutionCurrencyResponse,
 };
 use pplx_space_sandbox_model::{RouteGeneration, SandboxActivationAttemptId};
 
-/// A cluster-api stub whose `GetExecutionCurrency` answers `currency` for
-/// every execution.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CurrencyClusterApi {
-    currency: ExecutionCurrency,
+    response: GetExecutionCurrencyResponse,
+    replies: Arc<std::sync::Mutex<std::collections::VecDeque<GetExecutionCurrencyResponse>>>,
+}
+
+impl CurrencyClusterApi {
+    fn new(currency: ExecutionCurrency) -> Self {
+        Self {
+            response: GetExecutionCurrencyResponse {
+                currency: currency.into(),
+                ..Default::default()
+            },
+            replies: Default::default(),
+        }
+    }
+
+    fn bound() -> Self {
+        let mut api = Self::new(ExecutionCurrency::Current);
+        api.response.pod_uid = Some("restore-pod".into());
+        api.response.route_activation_id =
+            Some(crate::service::recovery_cross_node::tests::RESTORE_ROUTE.into());
+        api
+    }
 }
 
 impl tonic::server::NamedService for CurrencyClusterApi {
@@ -26,9 +47,13 @@ impl tonic::server::UnaryService<GetExecutionCurrencyRequest> for CurrencyCluste
     type Future = std::future::Ready<Result<tonic::Response<Self::Response>, tonic::Status>>;
 
     fn call(&mut self, _: tonic::Request<GetExecutionCurrencyRequest>) -> Self::Future {
-        std::future::ready(Ok(tonic::Response::new(GetExecutionCurrencyResponse {
-            currency: self.currency.into(),
-        })))
+        let response = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| self.response.clone());
+        std::future::ready(Ok(tonic::Response::new(response)))
     }
 }
 
@@ -50,7 +75,7 @@ where
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         let path = request.uri().path().to_owned();
-        let stub = *self;
+        let stub = self.clone();
         Box::pin(async move {
             if path.ends_with("/GetExecutionCurrency") {
                 let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
@@ -186,9 +211,7 @@ async fn retry_of_begun_restore() -> Result<(), tonic::Status> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retried_activation_of_a_retired_execution_does_not_start() {
-    let retired = CurrencyClusterApi {
-        currency: ExecutionCurrency::Retired,
-    };
+    let retired = CurrencyClusterApi::new(ExecutionCurrency::Retired);
     with_cluster_api(retired, async || {
         let error = retry_of_begun_restore()
             .await
@@ -198,13 +221,654 @@ async fn a_retried_activation_of_a_retired_execution_does_not_start() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_restore_requires_the_current_binding_after_receive() {
+    use tonic::Code::{FailedPrecondition, Unavailable};
+    let api = CurrencyClusterApi::bound();
+    let mut other_pod = api.response.clone();
+    other_pod.pod_uid = Some("successor".into());
+    let mut other_route = api.response.clone();
+    other_route.route_activation_id = Some(SandboxActivationAttemptId::new().to_string());
+    let cases = [
+        (
+            CurrencyClusterApi::new(ExecutionCurrency::Retired).response,
+            FailedPrecondition,
+        ),
+        (
+            CurrencyClusterApi::new(ExecutionCurrency::Unspecified).response,
+            Unavailable,
+        ),
+        (
+            CurrencyClusterApi::new(ExecutionCurrency::Current).response,
+            Unavailable,
+        ),
+        (other_pod, FailedPrecondition),
+        (other_route, FailedPrecondition),
+    ];
+    api.replies
+        .lock()
+        .unwrap()
+        .extend(cases.iter().map(|(reply, _)| reply.clone()));
+    with_cluster_api(api, async || {
+        for (reply, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = crate::db::test_conn();
+            let (id, prepared) =
+                crate::service::recovery_cross_node::tests::reconstructed_checkpoint(
+                    &conn,
+                    dir.path(),
+                );
+            let service = SandboxManagerService::for_test(conn);
+            let refused = service
+                .seal_preparation(&prepared, dir.path(), None)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code(), expected, "{reply:?}: {refused}");
+            assert!(prepared.matches(dir.path()), "the receive really completed");
+            let row = service.lookup_sandbox(&id).unwrap();
+            assert!(row.is_retryable_interrupted_restore());
+            assert_eq!(row.node_execution_id, Some(prepared.node_execution));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_restore_replaces_the_previous_suspend_pin() {
+    use crate::service::start::finish_in_place_restore;
+    with_cluster_api(CurrencyClusterApi::bound(), async || {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, received, staged, _) = received_suspend(dir.path(), Checkpoint::Current);
+        let id = &staged.meta.sandbox_id;
+        let previous = LocalArtifactId::new();
+        let execution = staged.meta.execution.as_ref().unwrap().execution();
+        {
+            let db = service.db_conn().unwrap();
+            crate::db::upsert_sandbox_execution_metadata(&db, id, execution).unwrap();
+            crate::db::publish_suspended_checkpoint(
+                &db,
+                id,
+                previous,
+                &staged.snapshot_dir.to_string_lossy(),
+                crate::db::CheckpointTransfer::ForActivation(&received.scope),
+            )
+            .unwrap();
+        }
+        let before = service.lookup_sandbox(id).unwrap();
+        assert_eq!(before.current_local_artifact_id, Some(previous));
+        assert_eq!(before.execution_metadata.as_ref(), Some(execution));
+        let scope = received.scope.transfer_scope_id;
+
+        // A completed receive cannot publish over a different scope or
+        // silently fall back to an unverified launch.
+        let finish = |scope| {
+            finish_in_place_restore(
+                &service,
+                &before,
+                scope,
+                Some(&received.claim),
+                staged.clone(),
+            )
+        };
+        let stale = pplx_space_snapshot_model::TransferScopeId::new();
+        let refused = finish(stale).await.unwrap_err();
+        let crate::snapshot_restore::RestoreError::AdmissionRejected(status) = refused else {
+            panic!("unexpected staging failure: {refused}");
+        };
+        assert_eq!(status.code(), tonic::Code::Aborted);
+        assert_eq!(
+            service
+                .lookup_sandbox(id)
+                .unwrap()
+                .current_local_artifact_id,
+            Some(previous)
+        );
+        assert!(!received.matches(&service.cache_root().join(id)));
+
+        let completed = finish(scope).await.unwrap();
+        let published = completed.preparation.unwrap();
+        let row = published
+            .check_owner(&service.db_conn().unwrap(), SandboxState::Suspended)
+            .unwrap();
+        assert_eq!(row.current_local_artifact_id, Some(received.artifact));
+        assert_eq!(
+            completed.local_artifact_id,
+            Some(received.artifact.to_string())
+        );
+
+        // Drop the caller's proof. Only the writer barrier is served on retry;
+        // there is no second pull, receive input or node-manager.
+        drop(published);
+        std::fs::remove_file(staged.snapshot_dir.join("rootfs.btrfs-send")).unwrap();
+        let retry = with_completed_restore_scope(
+            &service,
+            scope,
+            service.prepared_restore(
+                &row,
+                &received.claim,
+                &received.source,
+                crate::service::recovery_cross_node::CrossNodeRestoreTarget::SuspendedCheckpoint,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(retry.scope, received.scope);
+        let lease = service
+            .local_artifacts
+            .check_out_for_restore(row.current_local_artifact_id.unwrap())
+            .unwrap();
+        assert_eq!(lease.id(), received.artifact);
+        assert_eq!(lease.local_path(), staged.snapshot_dir.to_string_lossy());
+        retry.consume(&service.db_conn().unwrap()).unwrap();
+        assert!(retry.consume(&service.db_conn().unwrap()).is_err());
+    })
+    .await;
+}
+
+/// The receive overwrites A with B. Refusal at admission leaves A pinned;
+/// refusal after verification leaves B pinned. Neither pin authorizes a
+/// local restore while the transfer is open, even after restarting without reuse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_restore_withholds_an_unpublished_in_place_replacement() {
+    let api = CurrencyClusterApi::bound();
+    api.replies.lock().unwrap().extend([
+        api.response.clone(), // before receive
+        Default::default(),   // refuse admission
+        api.response.clone(), // admit, but verification fails
+        api.response.clone(), // admit the verified replacement
+        Default::default(),   // refuse activation after repinning
+    ]);
+    with_cluster_api(api, async || Box::pin(check_in_place_replacement()).await).await;
+}
+
+async fn check_in_place_replacement() {
+    use crate::service::{
+        create::tests::{restore_node_manager, suspended_local_snapshot},
+        recovery_cross_node::tests::{disk_artifact_meta, restore_route, write_received},
+        restore_preparation, start,
+    };
+    use pplx_space_node_mgr_client::proto as node;
+    use pplx_space_sbx_mgr_client::proto::{StartRequest, WakeTargetState};
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sandbox.sqlite");
+    crate::db::create_test_schema_on_disk(&db_path);
+    let conn = crate::db::Connection::open_at(&db_path).unwrap();
+    let original = suspended_local_snapshot(&conn, &dir.path().join("cache"));
+    let id = &original.id;
+    let root = dir.path().join("cache").join(id);
+    let route = restore_route(id.parse().unwrap());
+    let claim =
+        crate::db::route_activation_claims::OpenRouteActivationClaim::for_cluster_fenced_identity(
+            &route,
+            crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+        )
+        .unwrap();
+    let before = crate::db::get_sandbox(&conn, id).unwrap().unwrap();
+    let a = before.current_local_artifact_id.unwrap();
+    let b = LocalArtifactId::new();
+    let mut meta = disk_artifact_meta().0;
+    meta.sandbox_id = id.clone();
+    meta.execution = Some(
+        pplx_space_execution_spec::SnapshotExecutionMetadata::new(original.producer.clone())
+            .unwrap(),
+    );
+    meta.source.template_id = before.template.clone();
+    meta.source.content_hash = before.template_hash.clone();
+    meta.rootfs_diff_format = Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1.into());
+    meta.artifact_kind = Some(ArtifactKind::Full);
+    meta.artifact_origin = Some(ArtifactOrigin::Suspend);
+    meta.artifact_snapshot_name = None;
+    meta.local_artifact_id = Some(a);
+    let source = || {
+        format!(
+            "s3://snapshots/suspend/{id}/{}?region=us-east-1",
+            pplx_space_snapshot_model::SnapshotId::new()
+        )
+        .parse()
+        .unwrap()
+    };
+    write_received(&root, &source(), &meta);
+    let loaded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = loaded.clone();
+    let inspect = db_path.clone();
+    let node = restore_node_manager(&original, &Default::default())
+        .unary("LaunchSandbox", |_: node::LaunchSandboxRequest| {
+            Ok(node::LaunchSandboxResponse {
+                pid: 4242,
+                ..Default::default()
+            })
+        })
+        .unary("Launch", |_: node::LaunchRequest| {
+            Ok(node::LaunchResponse {
+                pid: 4243,
+                ..Default::default()
+            })
+        })
+        .unary("RestoreVmState", move |req: node::RestoreVmStateRequest| {
+            let directory = std::path::PathBuf::from(req.storage.unwrap().directory.unwrap());
+            let metadata: crate::snapshot_upload::SnapshotMeta =
+                serde_json::from_slice(&std::fs::read(directory.join("snapshot.json")).unwrap())
+                    .unwrap();
+            let db = crate::db::Connection::open_at(&inspect).unwrap();
+            observed.lock().unwrap().push((
+                std::fs::read_to_string(directory.join("memory")).unwrap(),
+                metadata.local_artifact_id,
+                crate::db::get_sandbox(&db, &req.sandbox_id)
+                    .unwrap()
+                    .unwrap()
+                    .current_local_artifact_id,
+                crate::db::restore_transfer_scope(&db, &req.sandbox_id).unwrap(),
+            ));
+            Ok(node::RestoreVmStateResponse {})
+        })
+        .unary("ResumeSandbox", |_: node::ResumeSandboxRequest| {
+            Ok(node::ResumeSandboxResponse::default())
+        })
+        .unary(
+            "CaptureSandboxEndpointProof",
+            |req: node::CaptureSandboxEndpointProofRequest| {
+                Ok(node::SandboxEndpointProof {
+                    spaced_host: Some(node::ProcessEndpointIdentity {
+                        pid: 4243,
+                        ..Default::default()
+                    }),
+                    runtime_process: Some(node::ProcessEndpointIdentity {
+                        pid: 4242,
+                        ..Default::default()
+                    }),
+                    vsock: Some(node::VsockEndpointIdentity {
+                        path: pplx_space_node_runtime_core::control::guest_socket_path(
+                            pplx_space_execution_spec::RuntimeKind::Firecracker,
+                            &req.sandbox_id,
+                        )
+                        .unwrap()
+                        .display()
+                        .to_string(),
+                        owner_uid: 10000,
+                        guest_cid: 3,
+                        ..Default::default()
+                    }),
+                    sandbox_id: req.sandbox_id,
+                })
+            },
+        )
+        .serve();
+    let manager = |conn, enabled| {
+        let mut options = crate::service::SandboxManagerServiceOptions::for_test_in(dir.path());
+        options.node_manager = node.connector();
+        let mut service = SandboxManagerService::new_with_options(conn, options);
+        service.reuse_restore_preparation = enabled;
+        service
+    };
+    let service = manager(conn, true);
+    restore_preparation::require_current(id, &claim)
+        .await
+        .unwrap();
+    let scope = service
+        .create_restore_transfer_scope(id, route.execution_generation, route.activation_attempt_id)
+        .unwrap();
+    let uri = source();
+    meta.local_artifact_id = Some(b);
+    write_received(&root, &uri, &meta);
+    let received = crate::snapshot_restore::RestorePrepared {
+        storage_uri: uri.as_wire().into(),
+        snapshot_dir: root.join("snapshot"),
+        local_artifact_id: Some(b),
+        artifact_kind: meta.artifact_kind,
+        meta,
+    };
+    let refuse_local = async |service: &SandboxManagerService, pin| {
+        let request = StartRequest {
+            sandbox_id: id.clone(),
+            checkpoint: Some("suspend".into()),
+            blocking: true,
+            target_state: WakeTargetState::Paused as i32,
+            ..Default::default()
+        };
+        let result = Box::pin(service.start_sandbox_with_upgrade_authority(
+            request,
+            false,
+            crate::service::activation_support::IdentityFreeDirectActivationAuthority::LocalProducer,
+            start::StartAdmission::default(),
+        )).await;
+        assert!(
+            !node.calls().iter().any(|call| call == "LaunchSandbox"),
+            "fenced checkpoint reached launch: loaded (memory, metadata, pin, scope) = {:?}",
+            loaded.lock().unwrap()
+        );
+        assert!(loaded.lock().unwrap().is_empty());
+        assert_eq!(result.unwrap_err().code(), tonic::Code::Unavailable);
+        let db = service.db_conn().unwrap();
+        assert_eq!(
+            crate::db::get_sandbox(&db, id)
+                .unwrap()
+                .unwrap()
+                .current_local_artifact_id,
+            Some(pin)
+        );
+        assert_eq!(
+            crate::db::restore_transfer_scope(&db, id)
+                .unwrap()
+                .unwrap()
+                .transfer_scope_id,
+            scope
+        );
+    };
+    let finish = async |service: &SandboxManagerService| {
+        start::finish_in_place_restore(service, &before, scope, Some(&claim), received.clone())
+            .await
+    };
+    assert!(
+        matches!(finish(&service).await, Err(crate::snapshot_restore::RestoreError::AdmissionRejected(e)) if e.code()==tonic::Code::Unavailable)
+    );
+    refuse_local(&service, a).await;
+    drop(service);
+    let mut service = manager(crate::db::Connection::open_at(&db_path).unwrap(), false);
+    refuse_local(&service, a).await;
+    service.reuse_restore_preparation = true;
+    std::fs::remove_file(pplx_space_volmgr_client::verified_replica_provenance_path(
+        received.snapshot_dir.join("rootfs.btrfs-send"),
+    ))
+    .unwrap();
+    assert!(
+        matches!(finish(&service).await, Err(crate::snapshot_restore::RestoreError::AdmissionRejected(e)) if e.code()==tonic::Code::FailedPrecondition)
+    );
+    refuse_local(&service, a).await;
+    write_received(&root, &uri, &received.meta);
+    assert!(
+        matches!(finish(&service).await, Err(crate::snapshot_restore::RestoreError::AdmissionRejected(e)) if e.code()==tonic::Code::Unavailable)
+    );
+    drop(service);
+    let mut service = manager(crate::db::Connection::open_at(&db_path).unwrap(), false);
+    refuse_local(&service, b).await;
+
+    // Retry from B's durable row and receipt, not the pre-receive row for A.
+    service.reuse_restore_preparation = true;
+    let response = with_completed_restore_scope(
+        &service,
+        scope,
+        Box::pin(service.start_sandbox(
+            StartRequest {
+                sandbox_id: id.clone(),
+                checkpoint: Some("suspend".into()),
+                suspend_restore_storage_uri: Some(received.storage_uri.clone()),
+                suspend_restore_source_node: Some("another-node".into()),
+                route_identity:
+                    crate::service::activation_support::space_api_route_identity_to_wire(&route),
+                ..Default::default()
+            },
+            false,
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.into_inner().pid, 4242);
+    assert_eq!(
+        *loaded.lock().unwrap(),
+        vec![(b.to_string(), Some(b), Some(b), None)]
+    );
+    service.shutdown_token.cancel();
+    service.task_tracker.close();
+    service.task_tracker.wait().await;
+}
+
+async fn with_completed_restore_scope<T>(
+    service: &SandboxManagerService,
+    scope: pplx_space_snapshot_model::TransferScopeId,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    use pplx_space_volmgr_client::proto as vol;
+    let listener = tokio::net::UnixListener::bind(&service.volume_manager_socket_path).unwrap();
+    let rpc = tower::service_fn(
+        move |request: http::Request<tonic::body::Body>| async move {
+            assert!(request.uri().path().ends_with("/CancelTransfer"));
+            let response = answer(request, move |req: vol::CancelTransferRequest| {
+                let expected =
+                    vol::cancel_transfer_request::Selector::TransferScopeId(scope.to_string());
+                assert_eq!(req.selector, Some(expected));
+                Ok(vol::CancelTransferResponse::default())
+            })
+            .await;
+            Ok::<_, std::convert::Infallible>(response)
+        },
+    );
+    let server = tonic::transport::Server::builder().serve_with_incoming(
+        rpc,
+        tokio_stream::wrappers::UnixListenerStream::new(listener),
+    );
+    tokio::select! {
+        result = server => panic!("writer barrier stopped: {result:?}"),
+        output = operation => output,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_restore_retries_only_the_proven_exchange_remnant() {
+    use crate::service::recovery_cross_node::{
+        CrossNodeRestoreRequest, CrossNodeRestoreStagingAdmission, CrossNodeRestoreTarget,
+        tests::write_received,
+    };
+    use pplx_space_node_mgr_client::{execution_fence::InstanceTarget, proto as node};
+    with_cluster_api(CurrencyClusterApi::bound(), async || {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut service, received, staged, request) =
+            received_suspend(dir.path(), Checkpoint::Current);
+        let id = &request.sandbox_id;
+        let sandbox = id.parse().unwrap();
+        let scope = received.scope.transfer_scope_id;
+        let root = service.cache_root().join(id);
+        let displaced = service.restore_staging_root(sandbox, scope);
+        service
+            .seal_preparation(&received, &root, None)
+            .await
+            .unwrap();
+        std::fs::remove_file(staged.snapshot_dir.join("rootfs.btrfs-send")).unwrap();
+        std::fs::create_dir_all(&displaced).unwrap();
+        let old = format!(
+            "s3://snapshots/suspend/{id}/{}?region=us-east-1",
+            pplx_space_snapshot_model::SnapshotId::new()
+        )
+        .parse()
+        .unwrap();
+        crate::snapshot_restore::write_canonical_restore_exchange_receipt(
+            &root,
+            sandbox,
+            scope,
+            received.claim.execution_generation(),
+            received.claim.activation_attempt_id(),
+            &old,
+            &received.source,
+        )
+        .unwrap();
+        let fail = std::sync::atomic::AtomicBool::new(true);
+        let node = crate::node_manager_transport::fake::FakeNodeManager::default()
+            .unary(
+                "BtrfsDeleteSandboxInstance",
+                move |req: node::BtrfsDeleteSandboxInstanceRequest| {
+                    assert_eq!(req.target, Some(InstanceTarget::RestoreScope(scope).into()));
+                    if fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        return Err(tonic::Status::unavailable("interrupted old-root removal"));
+                    }
+                    Ok(node::BtrfsDeleteSandboxInstanceResponse {})
+                },
+            )
+            .serve();
+        service.node_manager = node.connector();
+        let retry = || {
+            Box::pin(service.run_cross_node_restore(CrossNodeRestoreRequest {
+                preparation_claim: Some(received.claim.clone()),
+                sandbox_id: id,
+                storage_uri: Some(received.source.as_wire()),
+                execution_generation: received.scope.execution_generation,
+                activation_attempt_id: received.scope.activation_attempt_id,
+                first_materialization: None,
+                recovery: None,
+                restore_artifact_as_new: None,
+                target: CrossNodeRestoreTarget::SuspendedCheckpoint,
+                staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
+            }))
+        };
+        with_completed_restore_scope(&service, scope, async {
+            // Unknown contents do not authorize removal.
+            assert!(matches!(retry().await, Err(crate::snapshot_restore::RestoreError::AdmissionRejected(error)) if error.code() == tonic::Code::FailedPrecondition));
+            assert!(node.calls().is_empty());
+            assert!(displaced.exists());
+            write_received(&displaced, &old, &staged.meta);
+            assert!(matches!(retry().await, Err(crate::snapshot_restore::RestoreError::AdmissionRejected(error)) if error.code() == tonic::Code::Unavailable));
+            assert!(displaced.exists());
+            received
+                .check_owner(&service.db_conn().unwrap(), SandboxState::Restoring)
+                .unwrap();
+            let result = retry().await.unwrap().unwrap();
+            let handoff = result
+                .preparation
+                .expect("exchange must not bypass consumption");
+            assert!(!displaced.exists());
+            assert_eq!(node.calls(), ["BtrfsDeleteSandboxInstance"; 2]);
+            assert!(handoff.matches(&root));
+            assert_eq!(handoff.scope, received.scope);
+            let db = service.db_conn().unwrap();
+            handoff.consume(&db).unwrap();
+            assert_eq!(handoff.consume(&db).unwrap_err().code(), tonic::Code::Aborted);
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_restore_upgrade_stage_retires_the_scope_before_cold_boot() {
+    with_cluster_api(CurrencyClusterApi::bound(), async || {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, received, _, request) = received_suspend(dir.path(), Checkpoint::Current);
+        let id = request.sandbox_id.clone();
+        // Resume after the root rename, before publication of the suspended row.
+        service
+            .seal_preparation(&received, &service.cache_root().join(&id), None)
+            .await
+            .unwrap();
+        // Interrupt retirement. A retry leaves a suspended row alone, so it
+        // must not be possible to commit that row with the stage still open.
+        service.db_conn().unwrap().execute_batch(
+            "CREATE TEMP TRIGGER interrupt_stage BEFORE DELETE ON sandbox_restore_transfer_scopes
+             BEGIN SELECT RAISE(ABORT, 'interrupted retirement'); END;",
+        ).unwrap();
+        let interrupted =
+            with_completed_restore_scope(&service, received.scope.transfer_scope_id, async {
+                service
+                    .stage_missing_checkpoint(request.clone())
+                    .await
+                    .unwrap_err();
+                let interrupted = service.lookup_sandbox(&id).unwrap();
+                {
+                    let db = service.db_conn().unwrap();
+                    db.execute_batch("DROP TRIGGER interrupt_stage").unwrap();
+                    assert_eq!(
+                        crate::db::restore_transfer_scope(&db, &id)
+                            .unwrap()
+                            .as_ref(),
+                        Some(&received.scope)
+                    );
+                }
+                service.stage_missing_checkpoint(request).await.unwrap();
+                interrupted
+            })
+            .await;
+        let row = service.lookup_sandbox(&id).unwrap();
+        assert!(row.state.is_unowned(SandboxState::Suspended));
+        assert_eq!(row.current_local_artifact_id, Some(received.artifact));
+        let db = service.db_conn().unwrap();
+        assert!(crate::db::startup_resident_witness_current(&db, &row).unwrap());
+        assert!(interrupted.is_retryable_interrupted_restore());
+        assert!(
+            crate::db::restore_transfer_scope(&db, &id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(received.consume(&db).is_err());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_restore_keeps_legacy_execution_on_the_ordinary_path() {
+    use crate::service::{restore_preparation, start, tail_support};
+    with_cluster_api(CurrencyClusterApi::bound(), async || {
+        for shape in [Checkpoint::VersionOne, Checkpoint::WithoutArtifactId] {
+            let dir = tempfile::tempdir().unwrap();
+            let (service, received, staged, request) = received_suspend(dir.path(), shape);
+            let id = &staged.meta.sandbox_id;
+            let claim = &received.claim;
+            restore_preparation::require_current(id, claim)
+                .await
+                .unwrap();
+            let execution =
+                tail_support::checkpoint_execution_metadata(&staged.snapshot_dir.to_string_lossy())
+                    .unwrap();
+            assert_eq!(
+                execution.into_execution(),
+                pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+                    tail_support::host_architecture().unwrap(),
+                    vec![]
+                )
+            );
+            assert!(
+                restore_preparation::admit_checkpoint(Some(claim), &staged.meta)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            // Recover the complete canonical root without a receipt or
+            // another pull. No transfer or node service is listening.
+            service.stage_missing_checkpoint(request).await.unwrap();
+            let row = service.lookup_sandbox(id).unwrap();
+            assert!(row.state.is_unowned(SandboxState::Suspended));
+            assert_eq!(row.current_local_artifact_id, staged.meta.local_artifact_id);
+            assert!(
+                crate::db::restore_transfer_scope(&service.db_conn().unwrap(), id)
+                    .unwrap()
+                    .is_none()
+            );
+
+            let scope = service
+                .create_restore_transfer_scope(
+                    id,
+                    Some(claim.execution_generation()),
+                    Some(claim.activation_attempt_id()),
+                )
+                .unwrap();
+            let ordinary =
+                start::finish_in_place_restore(&service, &row, scope, Some(claim), staged.clone())
+                    .await
+                    .unwrap();
+            assert!(ordinary.preparation.is_none());
+            assert_eq!(
+                ordinary.local_artifact_id,
+                staged.meta.local_artifact_id.map(|id| id.to_string())
+            );
+            assert!(
+                crate::db::restore_transfer_scope(&service.db_conn().unwrap(), id)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                !service
+                    .cache_root()
+                    .join(id)
+                    .join(restore_preparation::RECEIPT)
+                    .exists()
+            );
+        }
+    })
+    .await;
+}
+
 /// With no rollback behind it, only an answer that the execution was retired
 /// holds a retry back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retried_activation_of_a_current_execution_starts() {
-    let current = CurrencyClusterApi {
-        currency: ExecutionCurrency::Current,
-    };
+    let current = CurrencyClusterApi::new(ExecutionCurrency::Current);
     with_cluster_api(current, async || {
         retry_of_begun_restore()
             .await
@@ -215,9 +879,7 @@ async fn a_retried_activation_of_a_current_execution_starts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retried_activation_the_cluster_cannot_place_starts() {
-    let unknown = CurrencyClusterApi {
-        currency: ExecutionCurrency::Unspecified,
-    };
+    let unknown = CurrencyClusterApi::new(ExecutionCurrency::Unspecified);
     with_cluster_api(unknown, async || {
         retry_of_begun_restore()
             .await
@@ -242,9 +904,7 @@ async fn a_retried_activation_against_a_control_plane_without_the_question_start
 /// control plane isn't asked about.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_first_activation_is_not_asked() {
-    let retired = CurrencyClusterApi {
-        currency: ExecutionCurrency::Retired,
-    };
+    let retired = CurrencyClusterApi::new(ExecutionCurrency::Retired);
     with_cluster_api(retired, async || {
         let (service, _, claim, _) = begun_restore();
         let other = SandboxId::new().to_string();
@@ -270,9 +930,7 @@ async fn a_first_activation_is_not_asked() {
 /// before any snapshot lookup or volume-manager call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retried_checkpoint_restore_of_a_retired_execution_is_refused_before_staging() {
-    let retired = CurrencyClusterApi {
-        currency: ExecutionCurrency::Retired,
-    };
+    let retired = CurrencyClusterApi::new(ExecutionCurrency::Retired);
     with_cluster_api(retired, async || {
         // The restore's first attempt failed, and its runtime cleanup rolled
         // the row back to `suspended` with the claim kept open for the retry.
@@ -330,9 +988,7 @@ async fn a_retried_checkpoint_restore_of_a_retired_execution_is_refused_before_s
 /// receipt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retried_activation_this_node_rolled_back_needs_the_control_plane_to_say_it_is_current() {
-    let unknown = CurrencyClusterApi {
-        currency: ExecutionCurrency::Unspecified,
-    };
+    let unknown = CurrencyClusterApi::new(ExecutionCurrency::Unspecified);
     with_cluster_api(unknown, async || {
         let error = retry_of_rolled_back_restore()
             .await
@@ -356,9 +1012,7 @@ async fn a_retried_activation_this_node_rolled_back_does_not_start_unanswered() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retried_activation_this_node_rolled_back_does_not_start_once_retired() {
-    let retired = CurrencyClusterApi {
-        currency: ExecutionCurrency::Retired,
-    };
+    let retired = CurrencyClusterApi::new(ExecutionCurrency::Retired);
     with_cluster_api(retired, async || {
         let error = retry_of_rolled_back_restore()
             .await
@@ -373,9 +1027,7 @@ async fn a_retried_activation_this_node_rolled_back_does_not_start_once_retired(
 /// possible.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retried_activation_this_node_rolled_back_starts_while_still_current() {
-    let current = CurrencyClusterApi {
-        currency: ExecutionCurrency::Current,
-    };
+    let current = CurrencyClusterApi::new(ExecutionCurrency::Current);
     with_cluster_api(current, async || {
         retry_of_rolled_back_restore()
             .await
@@ -389,9 +1041,7 @@ async fn a_retried_activation_this_node_rolled_back_starts_while_still_current()
 /// The retry of that claim still follows the rollback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retried_activation_rolled_back_under_an_operation_attempt_does_not_start_unconfirmed() {
-    let unknown = CurrencyClusterApi {
-        currency: ExecutionCurrency::Unspecified,
-    };
+    let unknown = CurrencyClusterApi::new(ExecutionCurrency::Unspecified);
     with_cluster_api(unknown, async || {
         let operation = SandboxActivationAttemptId::new();
         let (service, id, claim) = rolled_back_restore(Some(operation));
@@ -445,9 +1095,7 @@ async fn a_retry_waiting_on_a_rollback_cleanup_sees_its_receipt() {
         ResolveExecutionEnvironmentResponse,
     };
     use pplx_space_sandbox_model::SandboxRuntimeLabel;
-    let unknown = CurrencyClusterApi {
-        currency: ExecutionCurrency::Unspecified,
-    };
+    let unknown = CurrencyClusterApi::new(ExecutionCurrency::Unspecified);
     with_cluster_api(unknown, async || {
         let compiled =
             pplx_space_node_runtime_core::catalog::CompiledEnvironment::for_architecture(

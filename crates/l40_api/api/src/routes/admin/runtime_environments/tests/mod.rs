@@ -543,7 +543,7 @@ async fn harness_with_connections(max_connections: u32) -> TestResult<Option<Har
 }
 
 async fn harness_on(db: Fixture) -> TestResult<Option<Harness>> {
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     harness_with_state(db, state).await
 }
 
@@ -565,7 +565,7 @@ async fn harness_booting_twins() -> TestResult<Option<Harness>> {
         crate::controllers::substrate::environment_placement::EnvironmentPlacementGate::On;
     let substrate = crate::controllers::substrate::Substrate::from_kubernetes(kubernetes);
     assert!(substrate.boots_template_twins());
-    let mut state = AppState::from_pool(db.pool.clone()).await?;
+    let mut state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     state.sandbox_controller = crate::controllers::sandbox::SandboxController::new(substrate);
     harness_with_state(db, state).await
 }

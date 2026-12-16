@@ -1,18 +1,21 @@
 //! The network-policy facet: inbound refresh and apply, and outbound publish.
 
 use super::*;
+use std::sync::{LazyLock, Mutex};
 
 #[derive(Debug, Default)]
 pub(super) struct LocalSandboxNetworkPolicies {
     pub(super) policies: BTreeMap<SandboxId, NetworkPolicyDetail>,
     pub(super) missing: BTreeSet<SandboxId>,
+    /// Sandboxes whose policy Sandbox Manager couldn't read, and why.
+    pub(super) failed: BTreeMap<SandboxId, String>,
 }
 
 impl LocalSandboxNetworkPolicies {
     pub(super) fn from_policies(policies: BTreeMap<SandboxId, NetworkPolicyDetail>) -> Self {
         Self {
             policies,
-            missing: BTreeSet::new(),
+            ..Self::default()
         }
     }
 
@@ -27,6 +30,69 @@ impl LocalSandboxNetworkPolicies {
     pub(super) fn is_missing(&self, sandbox_id: &SandboxId) -> bool {
         self.missing.contains(sandbox_id)
     }
+}
+
+/// What a pass has done so far, across its batches.
+#[derive(Debug, Default)]
+pub(super) struct PassRecord {
+    /// Every item the pass saw.
+    pub(super) seen: BTreeSet<String>,
+    /// The default each template took this pass.
+    pub(super) template_defaults: BTreeMap<String, ProtoNetworkPolicyV1>,
+    /// Template Manager didn't answer within [`TEMPLATE_APPLY_TIMEOUT`], so
+    /// the rest of the pass doesn't wait on it again.
+    pub(super) template_manager_unanswered: bool,
+    /// Time the pass has spent waiting on Template Manager, against
+    /// [`TEMPLATE_PASS_BUDGET`].
+    pub(super) template_manager_spent: Duration,
+    /// Templates a pass didn't get an answer for because Template Manager
+    /// had already used the budget or stopped answering, oldest first. The
+    /// next pass sends them first in this order, and a template deferred
+    /// again keeps its place, so every template in the backlog is reached.
+    pub(super) deferred_templates: Vec<String>,
+    /// Inheriting sandboxes that waited because their template was deferred.
+    /// The next pass asks for them in its first batch.
+    pub(super) deferred_inheritors: BTreeSet<SandboxId>,
+    /// The facet run's progress marker, touched after each slow step of a
+    /// batch so the watchdog times the gaps between them.
+    pub(super) progress: Option<crate::FacetProgress>,
+}
+
+impl PassRecord {
+    fn touch(&self) {
+        if let Some(progress) = &self.progress {
+            progress.touch();
+        }
+    }
+}
+
+/// How long Template Manager may take to store one template's default. The
+/// pass waits once: a Template Manager that accepts connections but doesn't
+/// answer must not keep the pass from sandboxes that don't depend on it.
+const TEMPLATE_APPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a pass may wait on Template Manager across all its templates.
+/// Slow answers that each beat [`TEMPLATE_APPLY_TIMEOUT`] must still leave
+/// most of the facet watchdog's time for sandboxes that don't depend on them.
+const TEMPLATE_PASS_BUDGET: Duration = Duration::from_secs(30);
+
+/// [`PassRecord::deferred_templates`] from the last pass that finished.
+static DEFERRED_TEMPLATES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// [`PassRecord::deferred_inheritors`] from the last pass that finished.
+static DEFERRED_INHERITORS: Mutex<BTreeSet<SandboxId>> = Mutex::new(BTreeSet::new());
+
+/// Add `template` to the back of `deferred` unless it is already waiting.
+fn defer(deferred: &mut Vec<String>, template: &str) {
+    if !deferred.iter().any(|waiting| waiting == template) {
+        deferred.push(template.to_owned());
+    }
+}
+
+fn budget_spent() -> String {
+    format!(
+        "template-manager used this pass's {}s budget",
+        TEMPLATE_PASS_BUDGET.as_secs()
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,22 +153,63 @@ pub(super) fn network_policy_state_requests(
         .collect()
 }
 
+/// Put the inheriting sandboxes in `deferred_inheritors` first, so the
+/// first batch fetches their templates. A template only inheritors name
+/// comes with its inheritor's batch, and in a later batch it would wait
+/// behind the first batch's templates every pass.
+pub(super) fn deferred_inheritors_first(
+    sandbox_ids: &mut [String],
+    deferred_inheritors: &BTreeSet<SandboxId>,
+) {
+    sandbox_ids.sort_by_key(|sandbox_id| {
+        !parse_sandbox_id(sandbox_id).is_ok_and(|id| deferred_inheritors.contains(&id))
+    });
+}
+
 pub(super) async fn refresh_network_policy(
     node_id: &str,
     node_role: Option<NodeRole>,
     scope: FacetScope,
     progress: crate::FacetProgress,
     sandbox_listing: &InboundSandboxListing,
-) -> Result<ReconcileStats, String> {
-    let (templates, sandbox_ids) = resolve_network_policy_scope(scope, sandbox_listing).await?;
+) -> Result<InboundFacetResult, String> {
+    let full_pass = matches!(scope, FacetScope::Full);
+    let (templates, mut sandbox_ids) =
+        match resolve_network_policy_scope(scope, sandbox_listing).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                finish_forward_rules_pass(None);
+                return Err(error);
+            }
+        };
+    let deferred_templates = DEFERRED_TEMPLATES
+        .lock()
+        .map(|deferred| deferred.clone())
+        .unwrap_or_default();
+    let deferred_inheritors = DEFERRED_INHERITORS
+        .lock()
+        .map(|deferred| deferred.clone())
+        .unwrap_or_default();
+    deferred_inheritors_first(&mut sandbox_ids, &deferred_inheritors);
     let mut stats = ReconcileStats {
         templates_seen: templates.len() as u64,
         sandboxes_seen: sandbox_ids.len() as u64,
         ..ReconcileStats::default()
     };
+    let mut pass = PassRecord {
+        deferred_templates,
+        deferred_inheritors,
+        progress: Some(progress.clone()),
+        ..PassRecord::default()
+    };
     if templates.is_empty() && sandbox_ids.is_empty() {
-        return Ok(stats);
+        finish_forward_rules_pass(full_pass.then_some(&pass.seen));
+        return Ok(InboundFacetResult::from_stats(stats));
     }
+    let mut readers = ForwardRuleReaders::new(manager_accepts_forward_rules);
+    let mut asked: BTreeSet<String> = templates.iter().cloned().collect();
+    let mut element_errors = BTreeMap::new();
+    let mut managers = LocalManagers::default();
 
     let requests = network_policy_state_requests(
         node_id,
@@ -111,74 +218,603 @@ pub(super) async fn refresh_network_policy(
         sandbox_ids,
         crate::CLUSTER_RPC_MAX_BATCH_SIZE,
     );
-    let mut client = connect_cluster_api()
-        .await
-        .map_err(|error| error.to_string())?;
-    for request in requests {
-        let response = client
-            .get_node_network_policy_state(request)
+    let passed = async {
+        let mut client = connect_cluster_api()
             .await
-            .map_err(|error| format!("cluster network policy refresh failed: {error}"))?
-            .into_inner();
-        apply_network_policy_state(response, &mut stats).await?;
-        // Each fetched-and-applied batch is forward progress; the facet
-        // watchdog budgets time-per-batch, not time-per-run, so large nodes
-        // don't hit a fixed whole-run deadline.
-        progress.touch();
+            .map_err(|error| error.to_string())?;
+        for request in requests {
+            let mut response = client
+                .get_node_network_policy_state(request)
+                .await
+                .map_err(|error| format!("cluster network policy refresh failed: {error}"))?
+                .into_inner();
+            // Each cluster answer and each applied batch is forward progress.
+            // The facet watchdog times the gaps between them, not the whole
+            // run, so a slow cluster read, template lookup and Template
+            // Manager budget in one batch don't add up against it.
+            progress.touch();
+            let client = &mut client;
+            let added = add_inherited_templates(
+                &mut response,
+                &mut asked,
+                &mut element_errors,
+                |templates| async move {
+                    let request = GetNodeNetworkPolicyStateRequest {
+                        node_id: node_id.to_owned(),
+                        templates,
+                        sandbox_ids: Vec::new(),
+                        role: proto_node_role(node_role),
+                    };
+                    Ok(client
+                        .get_node_network_policy_state(request)
+                        .await
+                        .map_err(|error| format!("cluster network policy refresh failed: {error}"))?
+                        .into_inner()
+                        .templates)
+                },
+            )
+            .await;
+            progress.touch();
+            stats.templates_seen = stats.templates_seen.saturating_add(added);
+            apply_network_policy_state(
+                response,
+                &mut stats,
+                node_id,
+                &mut managers,
+                &mut readers,
+                &mut pass,
+                &mut element_errors,
+            )
+            .await?;
+            progress.touch();
+        }
+        Ok::<(), String>(())
     }
-    Ok(stats)
+    .await;
+    // Published after a failed pass too, but only a complete full pass knows
+    // which held items are gone.
+    finish_forward_rules_pass((full_pass && passed.is_ok()).then_some(&pass.seen));
+    if full_pass && passed.is_ok() {
+        // A complete full pass saw every item the node still has.
+        pass.deferred_templates
+            .retain(|template| pass.seen.contains(&format!("template:{template}")));
+        pass.deferred_inheritors.retain(|sandbox_id| {
+            pass.seen
+                .contains(&NetworkPolicyTarget::sandbox(*sandbox_id).as_element_string())
+        });
+    }
+    if let Ok(mut deferred) = DEFERRED_TEMPLATES.lock() {
+        *deferred = pass.deferred_templates;
+    }
+    if let Ok(mut deferred) = DEFERRED_INHERITORS.lock() {
+        *deferred = pass.deferred_inheritors;
+    }
+    passed.map(|()| InboundFacetResult {
+        stats,
+        element_errors,
+    })
 }
 
-pub(super) async fn apply_network_policy_state(
-    response: GetNodeNetworkPolicyStateResponse,
+/// The calls a pass makes to this node's Managers, so tests can stand in
+/// for them.
+pub(super) trait PolicyManagers {
+    async fn apply_template(
+        &mut self,
+        template: &str,
+        policy: ProtoNetworkPolicyV1,
+        generation: u64,
+    ) -> Result<NetworkPolicyApplyDecision, String>;
+
+    async fn local_sandbox_policies(
+        &mut self,
+        sandboxes: &[SandboxNetworkPolicyState],
+    ) -> Result<LocalSandboxNetworkPolicies, String>;
+
+    async fn apply_sandbox(
+        &mut self,
+        sandbox_id: &str,
+        policy: Option<ProtoNetworkPolicyV1>,
+        inherit_template: bool,
+        generation: u64,
+    ) -> Result<NetworkPolicyApplyDecision, String>;
+}
+
+/// A connection a pass opens on first use and keeps for the rest of it. A
+/// failed connect is kept too: a Manager that is down then costs the pass one
+/// connect budget instead of one per item, so the items after it still run
+/// within the facet watchdog.
+pub(super) struct PassConnection<C>(Option<Result<C, String>>);
+
+impl<C> Default for PassConnection<C> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<C> PassConnection<C> {
+    pub(super) async fn get(
+        &mut self,
+        connect: impl Future<Output = Result<C, String>>,
+    ) -> Result<&mut C, String> {
+        let connection = match self.0.take() {
+            Some(connection) => connection,
+            None => connect.await,
+        };
+        self.0
+            .insert(connection)
+            .as_mut()
+            .map_err(|error| error.clone())
+    }
+}
+
+/// This node's Template Manager and Sandbox Manager, over their sockets, for
+/// one pass.
+#[derive(Default)]
+pub(super) struct LocalManagers {
+    template_manager: PassConnection<pplx_space_template_mgr_client::TemplateManagerGrpcClient>,
+}
+
+impl PolicyManagers for LocalManagers {
+    async fn apply_template(
+        &mut self,
+        template: &str,
+        policy: ProtoNetworkPolicyV1,
+        generation: u64,
+    ) -> Result<NetworkPolicyApplyDecision, String> {
+        let client = self
+            .template_manager
+            .get(connect_template_manager())
+            .await?;
+        apply_template_policy(client, template, policy, generation).await
+    }
+
+    async fn local_sandbox_policies(
+        &mut self,
+        sandboxes: &[SandboxNetworkPolicyState],
+    ) -> Result<LocalSandboxNetworkPolicies, String> {
+        fetch_local_sandbox_network_policies(sandboxes).await
+    }
+
+    async fn apply_sandbox(
+        &mut self,
+        sandbox_id: &str,
+        policy: Option<ProtoNetworkPolicyV1>,
+        inherit_template: bool,
+        generation: u64,
+    ) -> Result<NetworkPolicyApplyDecision, String> {
+        apply_sandbox_policy(sandbox_id, policy, inherit_template, generation, false).await
+    }
+}
+
+/// A Manager node-controller hands network policies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Manager {
+    Sandbox,
+    Template,
+}
+
+/// Whether each Manager accepts policies with egress forward rules, asked at
+/// most once per pass and only when an item has them. Accepting isn't
+/// enforcing: Sandbox Manager answers a policy its gateway can't enforce with
+/// UNSUPPORTED and keeps that gateway's traffic closed, so node-controller
+/// still sends it the policy.
+pub(super) struct ForwardRuleReaders<P> {
+    ask: P,
+    sandbox_manager: Option<bool>,
+    template_manager: Option<bool>,
+}
+
+impl<P, Fut> ForwardRuleReaders<P>
+where
+    P: FnMut(Manager) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    pub(super) fn new(ask: P) -> Self {
+        Self {
+            ask,
+            sandbox_manager: None,
+            template_manager: None,
+        }
+    }
+
+    pub(super) async fn accepts(&mut self, manager: Manager) -> bool {
+        let known = match manager {
+            Manager::Sandbox => self.sandbox_manager,
+            Manager::Template => self.template_manager,
+        };
+        if let Some(accepts) = known {
+            return accepts;
+        }
+        let accepts = (self.ask)(manager).await;
+        match manager {
+            Manager::Sandbox => self.sandbox_manager = Some(accepts),
+            Manager::Template => self.template_manager = Some(accepts),
+        }
+        accepts
+    }
+}
+
+/// How long a Manager may take to say whether it takes forward rules.
+const FORWARD_RULES_CAPABILITY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether `manager` advertises accepting policies with egress forward rules
+/// on its health service. No answer reads as no: the item waits for a later
+/// pass.
+pub(super) async fn manager_accepts_forward_rules(manager: Manager) -> bool {
+    use tonic_health::pb::health_check_response::ServingStatus;
+    let (name, socket, service) = match manager {
+        Manager::Sandbox => (
+            "sandbox-manager",
+            pplx_space_sbx_mgr_client::SOCKET_PATH,
+            pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
+        ),
+        Manager::Template => (
+            "template-manager",
+            pplx_space_template_mgr_client::SOCKET_PATH,
+            pplx_space_template_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
+        ),
+    };
+    tokio::time::timeout(FORWARD_RULES_CAPABILITY_TIMEOUT, async {
+        let channel = pplx_space_common_grpc::connect_uds_channel_with_retry(
+            name,
+            std::path::Path::new(socket),
+            pplx_space_common_grpc::DEFAULT_GRPC_CONNECT_RETRY_POLICY,
+        )
+        .await
+        .ok()?;
+        let response = tonic_health::pb::health_client::HealthClient::new(
+            pplx_space_common_grpc::trace_grpc_client_transport(channel),
+        )
+        .check(tonic_health::pb::HealthCheckRequest {
+            service: service.to_owned(),
+        })
+        .await
+        .ok()?;
+        Some(response.into_inner().status == ServingStatus::Serving as i32)
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+/// Why a sandbox item waits rather than being sent this pass.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SandboxWait {
+    /// Held for forward rules a Manager can't take, its own or its
+    /// template's.
+    Held(&'static str),
+    /// Its template's policy didn't apply this pass, or isn't the one the
+    /// cluster now gives it.
+    TemplateFailed,
+}
+
+/// Why a sandbox item waits rather than being sent, if it does. An
+/// inheriting sandbox waits while its template's policy didn't apply this
+/// pass, or isn't the one the cluster now gives it (`template_failed`), held
+/// or not (`template_held`): inheriting would swap its override for an older
+/// template default this node still has.
+/// Otherwise it is judged by what is sent, its own forward rules, held only
+/// when Sandbox Manager doesn't accept them. A policy Sandbox Manager accepts
+/// but can't enforce is still sent, so it can answer UNSUPPORTED and keep the
+/// gateway's traffic closed.
+pub(super) async fn sandbox_hold<P, Fut>(
+    policy: Option<&ProtoNetworkPolicyV1>,
+    template_failed: bool,
+    template_held: bool,
+    readers: &mut ForwardRuleReaders<P>,
+) -> Option<SandboxWait>
+where
+    P: FnMut(Manager) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    if template_held {
+        return Some(SandboxWait::Held("its template's network policy is held"));
+    }
+    if template_failed {
+        return Some(SandboxWait::TemplateFailed);
+    }
+    if policy.is_some_and(|policy| !policy.egress_forward_rules.is_empty())
+        && !readers.accepts(Manager::Sandbox).await
+    {
+        return Some(SandboxWait::Held(
+            "sandbox-manager doesn't accept forward rules",
+        ));
+    }
+    None
+}
+
+/// Network-policy items held back because a Manager can't accept their egress
+/// forward rules, or answered UNSUPPORTED for them.
+#[derive(Default)]
+pub(super) struct HeldForwardRules {
+    held: BTreeSet<String>,
+}
+
+impl HeldForwardRules {
+    /// Record whether `item` is held now; true when it just became held.
+    pub(super) fn record(&mut self, item: &str, held: bool) -> bool {
+        if held {
+            self.held.insert(item.to_owned())
+        } else {
+            self.held.remove(item);
+            false
+        }
+    }
+
+    /// After a full pass, forget the items it no longer saw.
+    pub(super) fn retain_seen(&mut self, seen: &BTreeSet<String>) {
+        self.held.retain(|item| seen.contains(item));
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.held.len()
+    }
+}
+
+static HELD_FORWARD_RULES: LazyLock<Mutex<HeldForwardRules>> = LazyLock::new(Mutex::default);
+
+/// Whether `item` is held now, as of this pass or an earlier one.
+pub(super) fn forward_rules_held(item: &str) -> bool {
+    HELD_FORWARD_RULES
+        .lock()
+        .is_ok_and(|tracker| tracker.held.contains(item))
+}
+
+/// Record whether `item` is held for its forward rules, logging when it
+/// becomes held.
+fn note_forward_rules(item: &str, held: bool, node_id: &str, generation: u64, reason: &str) {
+    let newly_held = HELD_FORWARD_RULES
+        .lock()
+        .is_ok_and(|mut tracker| tracker.record(item, held));
+    if newly_held {
+        tracing::warn!(
+            node_id,
+            item,
+            generation,
+            reason,
+            "holding a network policy with egress forward rules this node can't take; a later pass retries"
+        );
+    }
+}
+
+/// Publish how many items are held, after forgetting those a full pass
+/// (`seen` is its items) no longer saw.
+fn finish_forward_rules_pass(seen: Option<&BTreeSet<String>>) {
+    let held = HELD_FORWARD_RULES.lock().map_or(0, |mut tracker| {
+        if let Some(seen) = seen {
+            tracker.retain_seen(seen);
+        }
+        tracker.len()
+    });
+    crate::metrics::reconcile::forward_rules_held(held);
+}
+
+/// Add to `response` the templates its inheriting sandboxes take their
+/// policy from that this pass hasn't asked for (`asked`), by `fetch`, and
+/// return how many it added. A failed fetch is an item error for each
+/// template it asked for. An inheriting sandbox takes whatever default
+/// the node has, so its template is applied, or held, before it in the same
+/// pass, even in a sandbox-only pass that runs before its template's.
+pub(super) async fn add_inherited_templates<F, Fut>(
+    response: &mut GetNodeNetworkPolicyStateResponse,
+    asked: &mut BTreeSet<String>,
+    element_errors: &mut BTreeMap<String, String>,
+    fetch: F,
+) -> u64
+where
+    F: FnOnce(Vec<String>) -> Fut,
+    Fut: Future<
+        Output = Result<Vec<pplx_space_node_api_client::proto::TemplateNetworkPolicyState>, String>,
+    >,
+{
+    let unasked: Vec<String> = response
+        .sandboxes
+        .iter()
+        .filter(|sandbox| sandbox.source == NetworkPolicySource::Template as i32)
+        .map(|sandbox| sandbox.template.clone())
+        .filter(|template| !template.is_empty() && asked.insert(template.clone()))
+        .collect();
+    if unasked.is_empty() {
+        return 0;
+    }
+    let templates = match fetch(unasked.clone()).await {
+        Ok(templates) => templates,
+        Err(error) => {
+            for template in unasked {
+                record_element_error(element_errors, &format!("template:{template}"), &error);
+            }
+            return 0;
+        }
+    };
+    let added = templates.len() as u64;
+    response.templates.extend(templates);
+    added
+}
+
+pub(super) async fn apply_network_policy_state<P, Fut>(
+    mut response: GetNodeNetworkPolicyStateResponse,
     stats: &mut ReconcileStats,
-) -> Result<(), String> {
+    node_id: &str,
+    managers: &mut impl PolicyManagers,
+    readers: &mut ForwardRuleReaders<P>,
+    pass: &mut PassRecord,
+    element_errors: &mut BTreeMap<String, String>,
+) -> Result<(), String>
+where
+    P: FnMut(Manager) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    response.templates.sort_by_key(|template| {
+        pass.deferred_templates
+            .iter()
+            .position(|deferred| *deferred == template.template)
+            .unwrap_or(usize::MAX)
+    });
     for template in response.templates {
         let Some(policy) = template.policy else {
             continue;
         };
-        match apply_template_policy(&template.template, policy, template.generation, false).await {
+        let item = format!("template:{}", template.template);
+        pass.seen.insert(item.clone());
+        // An item that isn't applied is an item error, not a pass error: the
+        // rest of this node's pass goes on, and the cluster retries the item.
+        // Template Manager stores the default, and Sandbox Manager reads it
+        // for every inheriting sandbox, so both must accept it.
+        if !policy.egress_forward_rules.is_empty()
+            && !(readers.accepts(Manager::Template).await
+                && readers.accepts(Manager::Sandbox).await)
+        {
+            let reason = "a Manager doesn't accept forward rules";
+            note_forward_rules(&item, true, node_id, template.generation, reason);
+            record_element_error(element_errors, &item, reason);
+            continue;
+        }
+        let applied = if pass.template_manager_unanswered {
+            defer(&mut pass.deferred_templates, &template.template);
+            Err("template-manager didn't answer earlier in this pass".to_owned())
+        } else if pass.template_manager_spent >= TEMPLATE_PASS_BUDGET {
+            defer(&mut pass.deferred_templates, &template.template);
+            Err(budget_spent())
+        } else {
+            let wait =
+                TEMPLATE_APPLY_TIMEOUT.min(TEMPLATE_PASS_BUDGET - pass.template_manager_spent);
+            let started = tokio::time::Instant::now();
+            let applied = tokio::time::timeout(
+                wait,
+                managers.apply_template(&template.template, policy.clone(), template.generation),
+            )
+            .await;
+            pass.template_manager_spent += started.elapsed();
+            match applied {
+                Err(_) if wait < TEMPLATE_APPLY_TIMEOUT => {
+                    defer(&mut pass.deferred_templates, &template.template);
+                    Err(budget_spent())
+                }
+                Err(_) => {
+                    pass.deferred_templates
+                        .retain(|waiting| *waiting != template.template);
+                    pass.template_manager_unanswered = true;
+                    Err(format!(
+                        "template-manager didn't answer within {}s",
+                        TEMPLATE_APPLY_TIMEOUT.as_secs()
+                    ))
+                }
+                Ok(answer) => {
+                    pass.deferred_templates
+                        .retain(|waiting| *waiting != template.template);
+                    answer
+                }
+            }
+        };
+        match applied {
             Ok(decision) => {
+                let unsupported = decision == NetworkPolicyApplyDecision::Unsupported;
+                let reason = "template-manager answered unsupported";
+                note_forward_rules(&item, unsupported, node_id, template.generation, reason);
+                match template_decision_error(decision) {
+                    Some(error) => record_element_error(element_errors, &item, error),
+                    None => {
+                        pass.template_defaults
+                            .insert(template.template.clone(), policy);
+                    }
+                }
                 if apply_decision_counts_as_applied(decision) {
                     stats.templates_applied = stats.templates_applied.saturating_add(1);
                 }
             }
             Err(error) => {
-                return Err(format!(
-                    "failed to apply template network policy {}: {error}",
-                    template.template
-                ));
+                note_forward_rules(&item, false, node_id, template.generation, "");
+                record_element_error(
+                    element_errors,
+                    &item,
+                    &format!("failed to apply template network policy: {error}"),
+                );
             }
         }
     }
+    // Template Manager's budget and the local read, which can wait on
+    // Sandbox Manager's template fetches, each get their own quiet period.
+    pass.touch();
     let sandboxes = response.sandboxes;
-    let local_sandbox_policies = fetch_local_sandbox_network_policies(&sandboxes).await?;
+    let local_sandbox_policies = managers.local_sandbox_policies(&sandboxes).await?;
+    pass.touch();
     for sandbox in sandboxes {
         let sandbox_id =
             parse_sandbox_id(&sandbox.sandbox_id).map_err(|error| error.to_string())?;
+        let item = NetworkPolicyTarget::sandbox(sandbox_id).as_element_string();
+        pass.seen.insert(item.clone());
+        pass.deferred_inheritors.remove(&sandbox_id);
+        if let Some(error) = local_sandbox_policies.failed.get(&sandbox_id) {
+            record_element_error(
+                element_errors,
+                &item,
+                &format!("failed to read the local sandbox network policy: {error}"),
+            );
+            continue;
+        }
         if sandbox_policy_reconcile_action(&sandbox, &sandbox_id, &local_sandbox_policies)
             == SandboxPolicyReconcileAction::Skip
         {
+            note_forward_rules(&item, false, node_id, sandbox.generation, "");
             continue;
         }
         let source = NetworkPolicySource::try_from(sandbox.source)
             .unwrap_or(NetworkPolicySource::Unspecified);
         let inherit_template = source == NetworkPolicySource::Template;
+        // Every pass applies or holds an inheriting sandbox's template before
+        // the sandbox (`add_inherited_templates`), once. The sandbox takes
+        // that default only if it is the one the cluster now gives it: the
+        // template can change between this pass's batches.
+        let template_item = format!("template:{}", sandbox.template);
+        let template_failed = inherit_template
+            && !sandbox.template.is_empty()
+            && pass
+                .template_defaults
+                .get(&sandbox.template)
+                .is_none_or(|applied| sandbox.policy.as_ref() != Some(applied));
         let policy = if inherit_template {
             None
         } else {
             sandbox.policy
         };
-        match apply_sandbox_policy(
-            &sandbox.sandbox_id,
-            policy,
-            inherit_template,
-            sandbox.generation,
-            false,
-        )
-        .await
+        let template_held = template_failed && forward_rules_held(&template_item);
+        match sandbox_hold(policy.as_ref(), template_failed, template_held, readers).await {
+            Some(SandboxWait::Held(reason)) => {
+                note_forward_rules(&item, true, node_id, sandbox.generation, reason);
+                record_element_error(element_errors, &item, reason);
+                continue;
+            }
+            Some(SandboxWait::TemplateFailed) => {
+                if pass.deferred_templates.contains(&sandbox.template) {
+                    pass.deferred_inheritors.insert(sandbox_id);
+                }
+                note_forward_rules(&item, false, node_id, sandbox.generation, "");
+                record_element_error(
+                    element_errors,
+                    &item,
+                    "its template's network policy didn't apply this pass or has changed since",
+                );
+                continue;
+            }
+            None => {}
+        }
+        match managers
+            .apply_sandbox(
+                &sandbox.sandbox_id,
+                policy,
+                inherit_template,
+                sandbox.generation,
+            )
+            .await
         {
             Ok(decision) => {
+                let unsupported = decision == NetworkPolicyApplyDecision::Unsupported;
+                let reason = "sandbox-manager answered unsupported: the node's net-gateway can't enforce them";
+                note_forward_rules(&item, unsupported, node_id, sandbox.generation, reason);
+                if unsupported {
+                    record_element_error(element_errors, &item, reason);
+                }
                 if apply_decision_counts_as_applied(decision) {
                     stats.sandboxes_applied = stats.sandboxes_applied.saturating_add(1);
                 }
@@ -211,56 +847,65 @@ pub(super) async fn fetch_local_sandbox_network_policies(
         .map_err(|error| format!("connect sbx-manager: {error}"))?;
     match fetch_sandbox_network_policies(&mut client, &sandbox_ids).await {
         Ok(policies) => Ok(LocalSandboxNetworkPolicies::from_policies(policies)),
-        Err(error) if should_fallback_to_individual_policy_fetch(&error) => {
+        // One sandbox can fail the whole read: one that is gone, or an
+        // inheritor whose default Sandbox Manager can't fetch.
+        Err(error) => {
             tracing::debug!(
                 %error,
-                "batched sandbox network policy fetch hit a missing sandbox; retrying individually"
+                "batched sandbox network policy read failed; reading each sandbox"
             );
-            fetch_local_sandbox_network_policies_individually(&mut client, &sandbox_ids).await
+            Ok(
+                read_each_sandbox_network_policy(&sandbox_ids, |sandbox_id| {
+                    let mut client = client.clone();
+                    async move {
+                        fetch_sandbox_network_policies(&mut client, &[sandbox_id])
+                            .await
+                            .map(|mut policies| policies.remove(&sandbox_id))
+                    }
+                })
+                .await,
+            )
         }
-        Err(error) => Err(error.to_string()),
     }
 }
 
-pub(super) async fn fetch_local_sandbox_network_policies_individually(
-    client: &mut pplx_space_sbx_mgr_client::SandboxManagerGrpcClient,
+/// Read each sandbox's policy with its own `read`, for when the batched read
+/// fails. A read that fails is that sandbox's failure, not the batch's. The
+/// reads run at once: Sandbox Manager fetches a template's default once for
+/// all its inheritors waiting on it, so a slow Template Manager costs the
+/// batch one fetch timeout instead of one per inheritor.
+pub(super) async fn read_each_sandbox_network_policy<F, Fut>(
     sandbox_ids: &[SandboxId],
-) -> Result<LocalSandboxNetworkPolicies, String> {
+    read: F,
+) -> LocalSandboxNetworkPolicies
+where
+    F: Fn(SandboxId) -> Fut,
+    Fut: Future<Output = Result<Option<NetworkPolicyDetail>, SandboxInventoryEnrichmentError>>,
+{
+    let reads = sandbox_ids.iter().map(|&sandbox_id| {
+        let read = &read;
+        async move { (sandbox_id, read(sandbox_id).await) }
+    });
     let mut local = LocalSandboxNetworkPolicies::default();
-    for sandbox_id in sandbox_ids {
-        match fetch_sandbox_network_policies(client, std::slice::from_ref(sandbox_id)).await {
-            Ok(mut policies) => {
-                if let Some(policy) = policies.remove(sandbox_id) {
-                    local.policies.insert(*sandbox_id, policy);
-                } else {
-                    tracing::debug!(
-                        %sandbox_id,
-                        "sandbox-manager returned no network policy for local sandbox"
-                    );
-                    local.insert_missing(*sandbox_id);
-                }
+    for (sandbox_id, read) in futures_util::future::join_all(reads).await {
+        match read {
+            Ok(Some(policy)) => {
+                local.policies.insert(sandbox_id, policy);
             }
-            Err(error) if should_fallback_to_individual_policy_fetch(&error) => {
-                tracing::debug!(
-                    %sandbox_id,
-                    "skipping network policy reconcile for sandbox missing locally"
-                );
-                local.insert_missing(*sandbox_id);
+            Ok(None) => {
+                local.insert_missing(sandbox_id);
             }
-            Err(error) => return Err(error.to_string()),
+            Err(SandboxInventoryEnrichmentError::GetNetworkPolicies(status))
+                if status.code() == tonic::Code::NotFound =>
+            {
+                local.insert_missing(sandbox_id);
+            }
+            Err(error) => {
+                local.failed.insert(sandbox_id, error.to_string());
+            }
         }
     }
-    Ok(local)
-}
-
-pub(super) fn should_fallback_to_individual_policy_fetch(
-    error: &SandboxInventoryEnrichmentError,
-) -> bool {
-    matches!(
-        error,
-        SandboxInventoryEnrichmentError::GetNetworkPolicies(status)
-            if status.code() == tonic::Code::NotFound
-    )
+    local
 }
 
 pub(super) fn sandbox_policy_reconcile_action(
@@ -315,6 +960,24 @@ pub(super) fn sandbox_policy_needs_apply(
 
 pub(super) fn apply_decision_from_proto(value: i32) -> NetworkPolicyApplyDecision {
     NetworkPolicyApplyDecision::try_from(value).unwrap_or(NetworkPolicyApplyDecision::Unspecified)
+}
+
+/// Why Template Manager's answer leaves a template's default unapplied, if
+/// it does. A skip keeps a default at least as new, or one a local operator
+/// owns.
+fn template_decision_error(decision: NetworkPolicyApplyDecision) -> Option<&'static str> {
+    match decision {
+        NetworkPolicyApplyDecision::Apply
+        | NetworkPolicyApplyDecision::Repair
+        | NetworkPolicyApplyDecision::Skip => None,
+        NetworkPolicyApplyDecision::Conflict => {
+            Some("template-manager holds a different policy at this generation")
+        }
+        NetworkPolicyApplyDecision::Unsupported => Some("template-manager answered unsupported"),
+        NetworkPolicyApplyDecision::Unspecified => {
+            Some("template-manager answered without an apply decision")
+        }
+    }
 }
 
 pub(super) fn apply_decision_counts_as_applied(decision: NetworkPolicyApplyDecision) -> bool {
@@ -379,19 +1042,22 @@ pub(super) fn resolve_network_policy_publish_scope(
     }
 }
 
-pub async fn apply_template_policy(
+async fn connect_template_manager()
+-> Result<pplx_space_template_mgr_client::TemplateManagerGrpcClient, String> {
+    pplx_space_template_mgr_client::connect()
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "cannot connect to template-manager");
+            format!("connect template-manager: {error}")
+        })
+}
+
+async fn apply_template_policy(
+    client: &mut pplx_space_template_mgr_client::TemplateManagerGrpcClient,
     template: &str,
     policy: ProtoNetworkPolicyV1,
     generation: u64,
-    sync_cluster: bool,
 ) -> Result<NetworkPolicyApplyDecision, String> {
-    let mut client = match pplx_space_template_mgr_client::connect().await {
-        Ok(client) => client,
-        Err(error) => {
-            tracing::warn!(template, %error, "cannot connect to template-manager");
-            return Err(format!("connect template-manager: {error}"));
-        }
-    };
     match client
         .update_template_settings(local_manager_request(
             UpdateTemplateSettingsRequest {
@@ -402,7 +1068,7 @@ pub async fn apply_template_policy(
                 network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
                 auto_lifecycle_authority: PolicyAuthority::Cluster.as_proto_i32(),
             },
-            sync_cluster,
+            false,
         ))
         .await
     {

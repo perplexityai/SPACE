@@ -55,6 +55,17 @@ exports_files(
     visibility = ["//visibility:public"],
 )
 
+# Read from the checkout by the Kind lanes; see //:kind_host_inputs.
+filegroup(
+    name = "kind_host_inputs",
+    srcs = [
+        "check-m1-sdk-generation.sh",
+        "lib/space-loop-devices.sh",
+        "lib/space-smoke-prereqs.sh",
+    ],
+    visibility = ["//:__pkg__"],
+)
+
 filegroup(
     name = "netgtw_traffic_srcs",
     srcs = glob(

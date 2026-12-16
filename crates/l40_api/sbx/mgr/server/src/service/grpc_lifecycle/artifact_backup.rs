@@ -1162,6 +1162,9 @@ impl SandboxManagerService {
         // Re-resolve only the canonical identity: the selector may match a
         // different sandbox after waiting behind deletion or publication.
         let sandbox = self.lookup_sandbox(&id)?;
+        if sandbox.state.is_unowned(SandboxState::Suspended) {
+            self.require_published_checkpoint(&id)?;
+        }
         Ok((sandbox, guard))
     }
 

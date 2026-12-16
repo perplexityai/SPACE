@@ -460,6 +460,59 @@ filegroup(
     visibility = ["//scripts/tests:__pkg__"],
 )
 
+# Checkout files the Kind lanes read from the host through `SPACE_REPO_ROOT`
+# (Tilt, Helm charts, bring-up scripts) instead of from runfiles. Declaring them
+# as `data` of the Kind tests makes the test deps the single source of truth for
+# what a Kind run depends on, so `bazel-diff` can gate the lanes and the test
+# action key covers them. The list is measured, not guessed: see "Declared host
+# inputs" in bazel/systemtest/README.md.
+filegroup(
+    name = "kind_host_inputs",
+    srcs = glob(
+        [
+            "infra/space/kind/**",
+            "infra/space/observability/**",
+        ],
+        exclude = [
+            # Not tracked: Helm dependency output, Python bytecode and local
+            # secrets that bring-up writes into the checkout.
+            "infra/space/kind/charts/datadog-agent-local/charts/**",
+            "infra/space/kind/private.env",
+            "infra/space/observability/charts/*/charts/**",
+            "**/__pycache__/**",
+        ],
+    ) + [
+        "Tiltfile",
+        "examples/first_sandbox.py",
+        "//ci:kind-direct-known-failures.txt",
+        "//ci:mirrored-images.txt",
+        "//ci/scripts:kind_host_inputs",
+        "//infra/space/identity:node-identities.sh",
+        "//scripts:kind_host_inputs",
+        "//scripts/tests:kind_host_inputs",
+        "//templates/firecracker/seed:Dockerfile",
+    ],
+    visibility = ["//bazel/systemtest:__pkg__"],
+)
+
+# Files outside the Bazel graph that decide how every Bazel CI lane runs: the
+# Bazel workflows, the actions they share and the Bazel launcher. The bazel-diff
+# gate opens every group when this target is impacted, so a change to how CI
+# runs is decided by the same target diff as a change to what it runs.
+filegroup(
+    name = "bazel_ci_config",
+    srcs = glob([
+        ".github/actions/bazel-diff-gate/**",
+        ".github/actions/setup-buildbuddy/**",
+        ".github/workflows/bazel-*.yml",
+    ]) + [
+        "tools/ci/bazel.sh",
+        "//bazel:workspace_status.sh",
+    ],
+    # Kind tests list it as data: the workflows prepare the host they run on.
+    visibility = ["//bazel/systemtest:__pkg__"],
+)
+
 filegroup(
     name = "agent_plugins",
     srcs = glob([".agents/plugins/**"]),

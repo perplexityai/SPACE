@@ -397,7 +397,6 @@ impl FacetKind {
             Self::NetworkPolicy => {
                 refresh_network_policy(node_id, node_role, scope, progress, pass.sandbox_listing)
                     .await
-                    .map(InboundFacetResult::from_stats)
             }
             Self::SandboxDesiredState => {
                 refresh_sandbox_desired_state(

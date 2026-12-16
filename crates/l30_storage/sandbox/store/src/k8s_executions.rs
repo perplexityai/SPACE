@@ -95,18 +95,27 @@ pub async fn active_execution(
     .await?)
 }
 
+/// One observation of the generation and its bootstrap route, not the
+/// independent (and renewable) operation lease.
+#[derive(sqlx::FromRow)]
+pub struct ExecutionCurrency {
+    pub active: bool,
+    pub pod_uid: Option<String>,
+    pub route_activation_id: Option<SandboxActivationAttemptId>,
+}
+
 /// Whether the sandbox's execution `generation` is its active one, when
 /// that execution's pod was placed on one of `node_ids` (its Kubernetes node
 /// is registered as one of them). `None` when there is no such execution, or
 /// it ran elsewhere.
-pub async fn generation_active_on_nodes(
+pub async fn execution_currency_on_nodes(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     generation: ExecutionGeneration,
     node_ids: &[NodeId],
-) -> Result<Option<bool>, DbError> {
-    Ok(sqlx::query_scalar::<_, bool>(sql!(
-        "SELECT e.active
+) -> Result<Option<ExecutionCurrency>, DbError> {
+    Ok(sqlx::query_as::<_, ExecutionCurrency>(sql!(
+        "SELECT e.active, e.pod_uid, e.route_activation_id
            FROM sandbox_k8s_executions e
            JOIN node_k8s nk ON nk.k8s_node_name = e.k8s_node_name
           WHERE e.sandbox_id = $1

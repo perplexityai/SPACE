@@ -251,6 +251,10 @@ An `ADD COLUMN` is safe only while the previous release never inserts without
 a column list (`INSERT INTO t VALUES (…)`) and never reads `SELECT *` by
 position. The stores' code does neither; keep it that way.
 
+Before adding a column that holds a setting, read "Configs and specs" in the
+`space-data-store-development` skill: a new setting usually belongs in the
+config document, not in a new column.
+
 Everything else needs a marker of one of two kinds. `schema` covers any other
 `ALTER` of an existing table, such as a rename or a dropped column; a `DROP` of
 an existing table, index, view or trigger; `CREATE UNIQUE INDEX` on an existing

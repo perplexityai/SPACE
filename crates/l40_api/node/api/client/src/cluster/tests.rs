@@ -1,6 +1,37 @@
 use super::*;
 
 #[test]
+fn execution_currency_keeps_retirement_and_restore_evidence_distinct_on_the_wire() {
+    use crate::proto::{ExecutionCurrency, GetExecutionCurrencyResponse};
+    use prost::Message;
+
+    // An older peer knows the capture decision but not the restore binding.
+    #[derive(Clone, Message)]
+    struct RetirementReply {
+        #[prost(enumeration = "ExecutionCurrency", tag = "1")]
+        currency: i32,
+        #[prost(bool, tag = "2")]
+        discard_unregistered_capture: bool,
+    }
+
+    let retired = RetirementReply {
+        currency: ExecutionCurrency::Retired.into(),
+        discard_unregistered_capture: true,
+    };
+    let reply = GetExecutionCurrencyResponse::decode(retired.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(reply.currency(), ExecutionCurrency::Retired);
+    assert_eq!((reply.pod_uid, reply.route_activation_id), (None, None));
+
+    // CURRENT, route activation (field 3), pod UID (field 4).
+    let current = GetExecutionCurrencyResponse::decode(&b"\x08\x01\x1a\x01r\x22\x01p"[..]).unwrap();
+    assert_eq!(current.route_activation_id.as_deref(), Some("r"));
+    assert_eq!(current.pod_uid.as_deref(), Some("p"));
+    let old = RetirementReply::decode(current.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(old.currency(), ExecutionCurrency::Current);
+    assert!(!old.discard_unregistered_capture);
+}
+
+#[test]
 fn endpoint_discovery_accepts_only_off_and_kubernetes() {
     for value in ["off", " off ", "OFF"] {
         assert_eq!(value.parse(), Ok(EndpointDiscovery::Off));

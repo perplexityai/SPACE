@@ -237,8 +237,7 @@ their `space.resources` metadata when it names both vCPU and memory.
 
 Native `POST /v1/sandboxes` creates publish their sandbox ID when the request
 is admitted, before execution. With admission-time claiming enabled
-(`SPACE_NATIVE_CREATE_POOL_CLAIM_ENABLED` and the
-`space-native-create-pool-claim` flag), an eligible create claims a ready slot
+(`SPACE_NATIVE_CREATE_POOL_CLAIM_ENABLED`), an eligible create claims a ready slot
 in the same transaction that records it. It takes the slot's reserved ID as
 its public ID, and the claim travels in the operation for the executor to
 bind. Otherwise native creates cold-boot. Admission outcomes are `hit`,

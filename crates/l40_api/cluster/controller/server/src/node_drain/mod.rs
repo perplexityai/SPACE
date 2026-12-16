@@ -183,7 +183,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::metrics::node_drain as node_drain_metrics;
-use pplx_space_api::controllers::substrate::NODE_RPC_BLOCKING_BUDGET;
+use pplx_space_control_plane::controllers::substrate::NODE_RPC_BLOCKING_BUDGET;
 use pplx_space_durations::PositiveDuration;
 use pplx_space_node_model::NodeDrainMode;
 use pplx_space_postgres_pool::DbError;
@@ -3341,7 +3341,7 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
         for (sandbox_id, outcome) in outcomes {
             match outcome {
                 Ok(Ok(())) => {
-                    pplx_space_api::metrics::node_drain::local_snapshot_promotion(
+                    pplx_space_control_plane::metrics::node_drain::local_snapshot_promotion(
                         &node_label,
                         "backup_enqueued",
                     );
@@ -3359,7 +3359,7 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                     // customer's next wake/restore call gets a clean
                     // lifecycle error rather than a confusing
                     // snapshot-not-found.
-                    pplx_space_api::metrics::node_drain::local_snapshot_promotion(
+                    pplx_space_control_plane::metrics::node_drain::local_snapshot_promotion(
                         &node_label,
                         "failed_artifact_missing",
                     );
@@ -3461,7 +3461,7 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                             }
                         }
                     };
-                    pplx_space_api::metrics::node_drain::local_snapshot_promotion(
+                    pplx_space_control_plane::metrics::node_drain::local_snapshot_promotion(
                         &node_label,
                         outcome,
                     );
@@ -3469,7 +3469,7 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                 Ok(Err(PromoteError::UnnamedWithheld(detail))) => {
                     // Nothing went to the node, so this isn't a failure of it;
                     // the next tick re-reads the marker.
-                    pplx_space_api::metrics::node_drain::local_snapshot_promotion(
+                    pplx_space_control_plane::metrics::node_drain::local_snapshot_promotion(
                         &node_label,
                         "unnamed_withheld",
                     );
@@ -3481,7 +3481,7 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                     );
                 }
                 Ok(Err(err)) => {
-                    pplx_space_api::metrics::node_drain::local_snapshot_promotion(
+                    pplx_space_control_plane::metrics::node_drain::local_snapshot_promotion(
                         &node_label,
                         "failed",
                     );
@@ -3493,7 +3493,7 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                     );
                 }
                 Err(_) => {
-                    pplx_space_api::metrics::node_drain::local_snapshot_promotion(
+                    pplx_space_control_plane::metrics::node_drain::local_snapshot_promotion(
                         &node_label,
                         "failed",
                     );
@@ -3654,7 +3654,10 @@ impl<S: NodeDrainSink, T: InstanceTerminator> Reconciler<S, T> {
                     "node_gone_retry"
                 }
             };
-            pplx_space_api::metrics::node_drain::local_snapshot_promotion(&node_label, outcome);
+            pplx_space_control_plane::metrics::node_drain::local_snapshot_promotion(
+                &node_label,
+                outcome,
+            );
         }
     }
 

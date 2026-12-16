@@ -177,7 +177,7 @@ pub(super) async fn return_drained<S: DrainV2Sink>(
     generation: u64,
     refused: &str,
 ) -> NodeOutcome {
-    match sink.return_drained(node.id, generation, refused).await {
+    match sink.return_drained(node, generation, refused).await {
         Ok(true) => {
             tracing::warn!(node_id = %node.id, refused, "node_drain v2: returned the node to drained");
             NodeOutcome::moved(NodeStep::Returned)

@@ -10,7 +10,7 @@
 //! original `startTime`). The reconciler measures continuous-`ContainerCreating`
 //! age with an in-memory observation clock instead.
 
-use pplx_space_api::controllers::substrate::kubernetes::{SandboxPodKey, SandboxPodView};
+use pplx_space_control_plane::controllers::substrate::kubernetes::{SandboxPodKey, SandboxPodView};
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_pod::SANDBOX_POOL_ROLE_WARM;

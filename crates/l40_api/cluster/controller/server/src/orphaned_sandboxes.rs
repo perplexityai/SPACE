@@ -116,12 +116,12 @@ use pplx_space_sandbox_store::orphan::{self, OrphanGuard};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use pplx_space_api::reconcile_queue::ReconcileElementRef;
+use pplx_space_control_plane::reconcile_queue::ReconcileElementRef;
 
-use pplx_space_api::controllers::substrate::kubernetes::{
+use pplx_space_cluster_pool::WarmPoolStore;
+use pplx_space_control_plane::controllers::substrate::kubernetes::{
     K8sBlockingDeleteError, K8sBlockingDeleteOutcome, KubernetesSubstrate, SandboxPodView,
 };
-use pplx_space_cluster_pool::WarmPoolStore;
 
 use crate::gone_node_write_off::emit_lost_and_failed;
 

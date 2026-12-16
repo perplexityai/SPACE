@@ -69,6 +69,7 @@ fn clients_with_channel(channel: tonic::transport::Channel) -> BackendClients {
         tmpl: TemplateManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         build_mgr: pplx_space_build_mgr_client::client_with_token(channel, "stream-test-token")
             .unwrap(),
+        sbx_health_socket: pplx_space_sbx_mgr_client::SOCKET_PATH.into(),
         sbx_successor: None,
         write_handoff: Default::default(),
     }
