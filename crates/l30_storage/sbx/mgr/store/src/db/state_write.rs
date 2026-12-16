@@ -557,7 +557,9 @@ edge_table! {
     ORPHAN_QUARANTINE_INSERT: Recovery, INSERT => Quarantined;
     /// `recover_pause_failed_quarantine` from the watchdog.
     PAUSE_FAILED_QUARANTINE_RECOVERY_STARTED: Recovery, of(&[Quarantined]) => Started;
-    /// `recover_pause_failed_quarantine` with a paused VM.
+    /// `recover_pause_failed_quarantine` with a paused VM, and
+    /// `recover_resident_resume_failed_quarantine_to_paused` once
+    /// node-manager confirms the VM is paused.
     PAUSE_FAILED_QUARANTINE_RECOVERY_PAUSED: Recovery, of(&[Quarantined]) => Paused;
     /// `restore_adopt_orphan_or_insert_sandbox_in_transaction`'s conflict
     /// branch: orphan materialization or a cross-node restore insert adopts

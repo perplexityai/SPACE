@@ -328,6 +328,13 @@ pub(super) mod service_tests {
                     tonic::Code::InvalidArgument,
                 ),
                 (
+                    "GetVmStateExclusive",
+                    Rpc::get_vm_state_exclusive(&service, request(&peer))
+                        .await
+                        .unwrap_err(),
+                    mutation_code,
+                ),
+                (
                     "CaptureVmState",
                     Rpc::capture_vm_state(&service, request(&peer))
                         .await

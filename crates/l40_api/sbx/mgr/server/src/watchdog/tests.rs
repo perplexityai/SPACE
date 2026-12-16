@@ -2,6 +2,9 @@ use super::*;
 use pplx_space_accounts::NodeId;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_k8s_ids::PodUid;
+use pplx_space_node_mgr_client::proto::{
+    GetVmStateExclusiveRequest, GetVmStateExclusiveResponse, VmState as WireVmState,
+};
 use pplx_space_sandbox_model::{
     ExecutionGeneration, RouteGeneration, SandboxId, SandboxQuarantineNextAction,
     SandboxQuarantineReasonCode, SandboxQuarantineSource, SandboxRuntimeLabel,
@@ -93,6 +96,7 @@ pub(super) fn test_health() -> SandboxHealth {
         last_console_tail_at: None,
         guest_unresponsive: None,
         node_lease_backoff: None,
+        resident_resume_unconfirmed: None,
     }
 }
 
@@ -1104,35 +1108,87 @@ fn pause_failed_recovery_requires_two_matching_firecracker_states() {
     );
 }
 
-async fn pause_failed_recovery_fixture(
-    firecracker_state: VmState,
-) -> (
+type QuarantineRecoveryFixture = (
     crate::db::SharedConnection,
     Arc<SnapshotScheduler>,
     NodeWriteGate,
     HealthLifecycleEpochs,
     SandboxId,
-) {
+);
+
+async fn pause_failed_recovery_fixture(firecracker_state: VmState) -> QuarantineRecoveryFixture {
+    let observation = |_| {
+        let mut observation = sample(HealthProbeOutcome::Success);
+        observation.firecracker_state = Some(firecracker_state);
+        observation
+    };
+    sbx_manager_quarantine_fixture(
+        crate::state::SandboxState::Pausing,
+        SandboxQuarantineReasonCode::PauseFailed,
+        0,
+        None,
+        (0..HEALTH_SUCCESS_THRESHOLD).map(observation).collect(),
+    )
+    .await
+}
+
+/// A row sbx-manager quarantined from `from_state` for `reason`, entered
+/// `age_secs` ago, routed at `execution_generation`, with `observations` as
+/// its Firecracker probe history.
+async fn sbx_manager_quarantine_fixture(
+    from_state: crate::state::SandboxState,
+    reason: SandboxQuarantineReasonCode,
+    age_secs: u64,
+    execution_generation: Option<i64>,
+    observations: Vec<HealthObservation>,
+) -> QuarantineRecoveryFixture {
     let sandbox_id = SandboxId::new();
     let sandbox_id_string = sandbox_id.to_string();
     let conn = crate::db::test_conn();
-    insert_test_sandbox(
-        &conn,
-        &sandbox_id_string,
-        crate::state::SandboxState::Pausing,
-    );
+    insert_test_sandbox(&conn, &sandbox_id_string, from_state);
     assert!(
         crate::db::mark_quarantined_from_state(
             &conn,
             &sandbox_id_string,
-            crate::state::SandboxState::Pausing,
+            from_state,
             SandboxQuarantineSource::SbxManager,
-            SandboxQuarantineReasonCode::PauseFailed,
-            "pause response was ambiguous",
+            reason,
+            "runtime outcome was ambiguous",
             SandboxQuarantineNextAction::RequiresOperatorAttention,
         )
-        .expect("pause-failed quarantine must be recorded")
+        .expect("sbx-manager quarantine must be recorded")
     );
+    let entered_at = crate::db::now_epoch_i64().expect("clock must be valid")
+        - i64::try_from(age_secs).expect("age must fit");
+    conn.execute(
+        "UPDATE sandbox_quarantine_state SET entered_at = ?2 WHERE sandbox_id = ?1",
+        [sandbox_id_string.clone(), entered_at.to_string()],
+    )
+    .expect("quarantine entry time must be writable");
+    // A Kubernetes route with a pod identity and a node execution, the
+    // scope a resident resume failure recovers in. A pause failure needs
+    // neither, so its rows keep the plain fixture's route.
+    if reason == SandboxQuarantineReasonCode::ResidentResumeFailed {
+        conn.execute(
+            "UPDATE sandboxes
+                SET space_api_route_execution_generation = ?2,
+                    space_api_route_pod_uid = 'pod-uid-synthetic',
+                    space_api_route_substrate_kind = 'k8s',
+                    node_execution_id = ?3
+              WHERE id = ?1",
+            (
+                sandbox_id_string.as_str(),
+                execution_generation,
+                pplx_space_sandbox_model::SandboxActivationAttemptId::new().to_string(),
+            ),
+        )
+        .expect("route identity must be writable");
+    } else {
+        assert_eq!(
+            execution_generation, None,
+            "a pause failure fixture routes no generation"
+        );
+    }
     let db = crate::db::SharedConnection::new(conn);
     let auto_lifecycle = crate::auto_lifecycle::AutoLifecycleCoordinator::default();
     let write_gate = NodeWriteGate::unsealed_for_test(auto_lifecycle.clone());
@@ -1150,9 +1206,7 @@ async fn pause_failed_recovery_fixture(
         .add_sandbox(sandbox_id_string.clone(), "seed".to_string())
         .await;
     let mut health = test_health();
-    for _ in 0..HEALTH_SUCCESS_THRESHOLD {
-        let mut observation = sample(HealthProbeOutcome::Success);
-        observation.firecracker_state = Some(firecracker_state);
+    for observation in observations {
         health
             .health_components
             .push(HealthComponent::Firecracker, observation);
@@ -1175,11 +1229,13 @@ async fn pause_failed_recovery_fixture(
 async fn pause_failed_recovery_applies_node_side_effects() {
     let (db, snapshot_scheduler, write_gate, lifecycle_epochs, sandbox_id) =
         pause_failed_recovery_fixture(VmState::Paused).await;
-    reconcile_pause_failed_quarantine(
+    // A pause failure never asks node-manager to confirm.
+    reconcile_sbx_manager_quarantine(
         &db,
         snapshot_scheduler.as_ref(),
         &write_gate,
         &lifecycle_epochs,
+        &crate::node_manager_transport::fake::unbound_in_absent_dir(),
         &sandbox_id,
         0,
     )
@@ -1223,11 +1279,12 @@ async fn pause_failed_recovery_revalidates_epoch_after_artifact_lock() {
         let write_gate = write_gate.clone();
         let lifecycle_epochs = lifecycle_epochs.clone();
         tokio::spawn(async move {
-            reconcile_pause_failed_quarantine(
+            reconcile_sbx_manager_quarantine(
                 &db,
                 snapshot_scheduler.as_ref(),
                 &write_gate,
                 &lifecycle_epochs,
+                &crate::node_manager_transport::fake::unbound_in_absent_dir(),
                 &sandbox_id,
                 0,
             )
@@ -1250,6 +1307,304 @@ async fn pause_failed_recovery_revalidates_epoch_after_artifact_lock() {
         );
     }
     assert!(snapshot_scheduler.is_active(&sandbox_id_string).await);
+}
+
+fn firecracker_observation(state: Option<VmState>) -> HealthObservation {
+    let mut observation = sample(HealthProbeOutcome::Success);
+    observation.firecracker_state = state;
+    observation
+}
+
+const RRF_OLD_ENOUGH_SECS: u64 = RESIDENT_RESUME_FAILED_RECOVERY_MIN_AGE.as_secs() + 30;
+
+/// How the fake node-manager answers `GetVmStateExclusive`.
+#[derive(Clone, Copy, Debug)]
+enum Confirmation {
+    State(WireVmState),
+    Refused(tonic::Code),
+    /// An older node-manager without the RPC.
+    Unimplemented,
+    /// Node-manager accepts the call and never answers.
+    Stalled,
+}
+
+struct ResidentResumeFailedPass {
+    recovered: Option<crate::state::SandboxStatus>,
+    /// Every confirmation request node-manager received.
+    confirmations: Vec<GetVmStateExclusiveRequest>,
+    /// The row's node execution id, which the confirmation must fence on.
+    node_execution_id: String,
+    /// Whether the watchdog held the row's write gate during each
+    /// confirmation.
+    gate_held: Vec<bool>,
+}
+
+/// Run one watchdog recovery pass over a resident-resume-failed row at
+/// `execution_generation`, with node-manager answering `confirmation`, and
+/// `during_confirmation` run inside the confirmation.
+async fn resident_resume_failed_pass(
+    execution_generation: Option<i64>,
+    age_secs: u64,
+    observations: Vec<HealthObservation>,
+    confirmation: Confirmation,
+    during_confirmation: impl Fn(
+        HealthLifecycleEpochs,
+        String,
+    ) -> futures_util::future::BoxFuture<'static, ()>
+    + Send
+    + Sync
+    + 'static,
+) -> ResidentResumeFailedPass {
+    let (db, snapshot_scheduler, write_gate, lifecycle_epochs, sandbox_id) =
+        sbx_manager_quarantine_fixture(
+            crate::state::SandboxState::Resuming,
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            age_secs,
+            execution_generation,
+            observations,
+        )
+        .await;
+    let sandbox_id_string = sandbox_id.to_string();
+    let confirmations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let gate_held = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stalled = crate::node_manager_transport::fake::StalledNodeManager::bind();
+    let fake = match confirmation {
+        Confirmation::Unimplemented => {
+            crate::node_manager_transport::fake::FakeNodeManager::default()
+        }
+        _ => {
+            let confirmations = Arc::clone(&confirmations);
+            let gate_held = Arc::clone(&gate_held);
+            let write_gate = write_gate.clone();
+            let lifecycle_epochs = lifecycle_epochs.clone();
+            let during_confirmation = Arc::new(during_confirmation);
+            crate::node_manager_transport::fake::FakeNodeManager::default().unary_async(
+                "GetVmStateExclusive",
+                move |request: GetVmStateExclusiveRequest| {
+                    let confirmations = Arc::clone(&confirmations);
+                    let gate_held = Arc::clone(&gate_held);
+                    let write_gate = write_gate.clone();
+                    let lifecycle_epochs = lifecycle_epochs.clone();
+                    let during_confirmation = Arc::clone(&during_confirmation);
+                    async move {
+                        let id = request.sandbox_id.clone();
+                        confirmations.lock().unwrap().push(request);
+                        let reader = tokio::time::timeout(
+                            Duration::from_millis(20),
+                            write_gate.lock_for_read(&id, crate::service::write_gate::Reader::Test),
+                        )
+                        .await;
+                        gate_held.lock().unwrap().push(reader.is_err());
+                        drop(reader);
+                        during_confirmation(lifecycle_epochs, id).await;
+                        match confirmation {
+                            Confirmation::State(state) => Ok(GetVmStateExclusiveResponse {
+                                state: state.into(),
+                            }),
+                            Confirmation::Refused(code) => {
+                                Err(tonic::Status::new(code, "synthetic refusal"))
+                            }
+                            Confirmation::Unimplemented | Confirmation::Stalled => {
+                                unreachable!("not served")
+                            }
+                        }
+                    }
+                },
+            )
+        }
+    }
+    .serve();
+    let node_manager = match confirmation {
+        Confirmation::Stalled => stalled.connector(),
+        _ => fake.connector(),
+    };
+    reconcile_sbx_manager_quarantine(
+        &db,
+        snapshot_scheduler.as_ref(),
+        &write_gate,
+        &lifecycle_epochs,
+        &node_manager,
+        &sandbox_id,
+        0,
+    )
+    .await;
+    let db = db.lock().expect("database mutex must not be poisoned");
+    let row = crate::db::get_sandbox(&db, &sandbox_id_string)
+        .expect("sandbox state must be readable")
+        .expect("sandbox must exist");
+    let confirmations = confirmations.lock().unwrap().clone();
+    let gate_held = gate_held.lock().unwrap().clone();
+    ResidentResumeFailedPass {
+        recovered: (row.state
+            != crate::state::SandboxStatus::from(crate::state::SandboxState::Quarantined))
+        .then_some(row.state),
+        confirmations,
+        node_execution_id: row
+            .node_execution_id
+            .expect("fixture sets a node execution")
+            .to_string(),
+        gate_held,
+    }
+}
+
+async fn resident_resume_failed_answer(
+    age_secs: u64,
+    observations: Vec<HealthObservation>,
+    confirmation: Confirmation,
+) -> ResidentResumeFailedPass {
+    resident_resume_failed_pass(Some(2), age_secs, observations, confirmation, nothing).await
+}
+
+fn nothing(_: HealthLifecycleEpochs, _: String) -> futures_util::future::BoxFuture<'static, ()> {
+    Box::pin(async {})
+}
+
+fn stable(state: Option<VmState>) -> Vec<HealthObservation> {
+    (0..HEALTH_SUCCESS_THRESHOLD)
+        .map(|_| firecracker_observation(state))
+        .collect()
+}
+
+const PAUSED: Confirmation = Confirmation::State(WireVmState::Paused);
+
+fn recovered_to_paused(pass: &ResidentResumeFailedPass) -> bool {
+    pass.recovered
+        == Some(crate::state::SandboxStatus::from(
+            crate::state::SandboxState::Paused,
+        ))
+}
+
+#[test]
+fn resident_resume_failed_guard_outlasts_requests_in_callers_hands() {
+    // Node-manager lets a request wait for its claim at most
+    // SANDBOX_CLAIM_WAIT_TIMEOUT and ends it at REQUEST_TIMEOUT; both are
+    // the constants node-manager's server applies.
+    assert!(
+        RESIDENT_RESUME_FAILED_RECOVERY_MIN_AGE
+            > pplx_space_node_mgr_client::REQUEST_TIMEOUT
+                + pplx_space_node_mgr_client::SANDBOX_CLAIM_WAIT_TIMEOUT
+    );
+}
+
+#[tokio::test]
+async fn resident_resume_failed_recovers_only_after_node_manager_confirms_paused() {
+    let pass =
+        resident_resume_failed_answer(RRF_OLD_ENOUGH_SECS, stable(Some(VmState::Paused)), PAUSED)
+            .await;
+    assert!(recovered_to_paused(&pass));
+    let [confirmation] = pass.confirmations.as_slice() else {
+        panic!("one confirmation expected, got {:?}", pass.confirmations);
+    };
+    assert_eq!(
+        confirmation
+            .execution_fence
+            .as_ref()
+            .map(|fence| fence.execution_id.as_str()),
+        Some(pass.node_execution_id.as_str()),
+        "the confirmation fences on the row's node execution"
+    );
+    assert_eq!(
+        pass.gate_held,
+        [true],
+        "the write gate spans the confirmation"
+    );
+}
+
+#[tokio::test]
+async fn resident_resume_failed_stays_quarantined_unless_node_manager_answers_paused() {
+    for confirmation in [
+        Confirmation::Refused(tonic::Code::Unavailable),
+        Confirmation::Refused(tonic::Code::FailedPrecondition),
+        Confirmation::Refused(tonic::Code::Internal),
+        Confirmation::Refused(tonic::Code::DeadlineExceeded),
+        Confirmation::Unimplemented,
+        Confirmation::Stalled,
+        Confirmation::State(WireVmState::Running),
+        Confirmation::State(WireVmState::NotStarted),
+        Confirmation::State(WireVmState::Shutdown),
+        Confirmation::State(WireVmState::Unspecified),
+    ] {
+        let pass = resident_resume_failed_answer(
+            RRF_OLD_ENOUGH_SECS,
+            stable(Some(VmState::Paused)),
+            confirmation,
+        )
+        .await;
+        assert_eq!(pass.recovered, None, "{confirmation:?}");
+    }
+}
+
+#[tokio::test]
+async fn resident_resume_failed_lifecycle_edge_during_confirmation_stays_quarantined() {
+    let pass = resident_resume_failed_pass(
+        Some(2),
+        RRF_OLD_ENOUGH_SECS,
+        stable(Some(VmState::Paused)),
+        PAUSED,
+        |lifecycle_epochs, id| Box::pin(async move { lifecycle_epochs.record_edge(&id).await }),
+    )
+    .await;
+    assert_eq!(pass.confirmations.len(), 1);
+    assert_eq!(pass.recovered, None);
+}
+
+#[tokio::test]
+async fn resident_resume_failed_without_stable_paused_probes_is_never_confirmed() {
+    // A stable Running reading recovers a pause failure to Started, but a
+    // resident resume failure only to a stable pause; node-manager is never
+    // asked about a VM that reads anything else.
+    let mut unreadable = stable(Some(VmState::Paused));
+    unreadable.last_mut().expect("threshold is nonzero").outcome = HealthProbeOutcome::Timeout;
+    let mut one_paused = stable(Some(VmState::Paused));
+    one_paused.truncate(HEALTH_SUCCESS_THRESHOLD - 1);
+    for observations in [
+        stable(Some(VmState::Running)),
+        stable(Some(VmState::NotStarted)),
+        stable(Some(VmState::Shutdown)),
+        stable(None),
+        unreadable,
+        one_paused,
+    ] {
+        let pass = resident_resume_failed_answer(RRF_OLD_ENOUGH_SECS, observations, PAUSED).await;
+        assert_eq!(pass.recovered, None);
+        assert!(pass.confirmations.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn resident_resume_failed_generation_one_or_unknown_is_never_confirmed() {
+    // The shim stops a generation-1 pod instead of suspending it, so a
+    // recovered generation-1 row would let a pod deletion destroy the VM.
+    // The store tests cover zero and unreadable generations and the other
+    // scope guards.
+    for execution_generation in [Some(1), None] {
+        let pass = resident_resume_failed_pass(
+            execution_generation,
+            RRF_OLD_ENOUGH_SECS,
+            stable(Some(VmState::Paused)),
+            PAUSED,
+            nothing,
+        )
+        .await;
+        assert_eq!(pass.recovered, None, "generation {execution_generation:?}");
+        assert!(pass.confirmations.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn resident_resume_failed_younger_than_guard_is_never_confirmed() {
+    // Whole-second clocks: a margin either side of the guard, which the
+    // store tests pin exactly.
+    let guard = RESIDENT_RESUME_FAILED_RECOVERY_MIN_AGE.as_secs();
+    for age_secs in [0, guard - 30] {
+        let pass =
+            resident_resume_failed_answer(age_secs, stable(Some(VmState::Paused)), PAUSED).await;
+        assert_eq!(pass.recovered, None, "age {age_secs}s");
+        assert!(pass.confirmations.is_empty());
+    }
+    let pass =
+        resident_resume_failed_answer(guard + 30, stable(Some(VmState::Paused)), PAUSED).await;
+    assert!(recovered_to_paused(&pass));
 }
 
 #[test]

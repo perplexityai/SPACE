@@ -14,7 +14,8 @@ use tracing::Instrument as _;
 
 type CleanupOperationResult = Result<CleanupSandboxResponse, Status>;
 const CLEANUP_OPERATION_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
-const CLEANUP_PHASE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+const CLEANUP_PHASE_ACQUIRE_TIMEOUT: Duration =
+    pplx_space_node_mgr_client::SANDBOX_CLAIM_WAIT_TIMEOUT;
 const CLEANUP_CLAIM_WARNING_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(super) async fn wait_for_cleanup_phase<T>(

@@ -7662,6 +7662,425 @@ fn pause_failed_recovery_requires_exact_quarantine_fence() {
     }
 }
 
+const RRF_TEST_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(240);
+/// Old enough for [`RRF_TEST_MIN_AGE`] against the wall clock with margin.
+const RRF_TEST_OLD_SECS: i64 = 3_600;
+
+/// A Kubernetes `resident_resume_failed` row at generation 2 with a pod
+/// identity and a node execution, which entered quarantine `age_secs` ago.
+fn resident_resume_failed_test_row(conn: &Connection, age_secs: i64) -> SandboxId {
+    let sandbox_id = SandboxId::new();
+    let id = sandbox_id.to_string();
+    insert_test_sandbox(
+        conn,
+        TestSandboxInsert::new(&id, "resumbx", SandboxState::Resuming),
+    );
+    assert!(
+        mark_quarantined_from_state(
+            conn,
+            &id,
+            SandboxState::Resuming,
+            SandboxQuarantineSource::SbxManager,
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            "resume failed; runtime state unobservable",
+            SandboxQuarantineNextAction::RequiresOperatorAttention,
+        )
+        .unwrap()
+    );
+    set_resident_resume_failed_entered_at(conn, &sandbox_id, now_epoch_i64().unwrap() - age_secs);
+    conn.execute(
+        "UPDATE sandboxes
+            SET space_api_route_execution_generation = 2,
+                space_api_route_pod_uid = 'pod-uid-synthetic',
+                space_api_route_substrate_kind = 'k8s',
+                node_execution_id = ?2
+          WHERE id = ?1",
+        params![id, SandboxActivationAttemptId::new().to_string()],
+    )
+    .unwrap();
+    sandbox_id
+}
+
+fn set_resident_resume_failed_entered_at(conn: &Connection, sandbox_id: &SandboxId, at: i64) {
+    conn.execute(
+        "UPDATE sandbox_quarantine_state SET entered_at = ?2 WHERE sandbox_id = ?1",
+        params![sandbox_id.to_string(), at.to_string()],
+    )
+    .unwrap();
+}
+
+fn rrf_candidate(
+    conn: &Connection,
+    sandbox_id: &SandboxId,
+) -> Option<ResidentResumeFailedRecovery> {
+    resident_resume_failed_recovery_candidate(conn, sandbox_id, RRF_TEST_MIN_AGE).unwrap()
+}
+
+fn recovered_state(conn: &Connection, sandbox_id: &SandboxId) -> (String, Option<String>, bool) {
+    conn.query_row(
+        "SELECT s.state, s.failure_reason,
+                NOT EXISTS (SELECT 1 FROM sandbox_quarantine_state WHERE sandbox_id = s.id)
+           FROM sandboxes s
+          WHERE s.id = ?1",
+        params![sandbox_id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn resident_resume_failed_quarantine_recovers_to_paused_for_its_candidate() {
+    let conn = test_conn();
+    let sandbox_id = resident_resume_failed_test_row(&conn, RRF_TEST_OLD_SECS);
+    let candidate = rrf_candidate(&conn, &sandbox_id).expect("eligible row");
+    assert_eq!(candidate.execution_generation(), 2);
+    let node_execution_id: String = conn
+        .query_row(
+            "SELECT node_execution_id FROM sandboxes WHERE id = ?1",
+            params![sandbox_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(candidate.execution_fence().execution_id, node_execution_id);
+    assert_eq!(
+        recovered_state(&conn, &sandbox_id),
+        (
+            "quarantined".to_string(),
+            Some("resume failed; runtime state unobservable".to_string()),
+            false
+        ),
+        "reading the candidate changes nothing"
+    );
+    assert!(
+        recover_resident_resume_failed_quarantine_to_paused(
+            &conn,
+            &sandbox_id,
+            &candidate,
+            RRF_TEST_MIN_AGE
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        recovered_state(&conn, &sandbox_id),
+        ("paused".to_string(), None, true)
+    );
+    assert!(
+        !recover_resident_resume_failed_quarantine_to_paused(
+            &conn,
+            &sandbox_id,
+            &candidate,
+            RRF_TEST_MIN_AGE
+        )
+        .unwrap()
+    );
+}
+
+#[test]
+fn resident_resume_failed_age_guard_admits_exactly_its_minimum_age() {
+    const NOW: i64 = 1_900_000_000;
+    let guard = i64::try_from(RRF_TEST_MIN_AGE.as_secs()).unwrap();
+    for (age, eligible) in [
+        (0, false),
+        (guard - 1, false),
+        (guard, true),
+        (guard + 1, true),
+    ] {
+        let conn = test_conn();
+        let sandbox_id = resident_resume_failed_test_row(&conn, RRF_TEST_OLD_SECS);
+        set_resident_resume_failed_entered_at(&conn, &sandbox_id, NOW - age);
+        // The candidate read takes one clock reading.
+        let candidate = {
+            let _clock = crate::db::test_clock::ticking_from(NOW);
+            rrf_candidate(&conn, &sandbox_id)
+        };
+        assert_eq!(candidate.is_some(), eligible, "age {age}s");
+        let Some(candidate) = candidate else { continue };
+        // The CAS reads the age again: an entry time rewritten younger
+        // than the guard after the candidate refuses.
+        let _clock = crate::db::test_clock::ticking_from(NOW);
+        set_resident_resume_failed_entered_at(&conn, &sandbox_id, NOW - guard + 1);
+        assert!(
+            !recover_resident_resume_failed_quarantine_to_paused(
+                &conn,
+                &sandbox_id,
+                &candidate,
+                RRF_TEST_MIN_AGE
+            )
+            .unwrap(),
+            "age {age}s rewritten younger"
+        );
+    }
+}
+
+#[test]
+fn resident_resume_failed_below_generation_two_stays_quarantined() {
+    // Non-vacuity: the same old-enough fixture at generation 2 is eligible.
+    for (execution_generation, eligible) in [
+        ("1", false),
+        ("0", false),
+        ("NULL", false),
+        ("'two'", false),
+        ("2", true),
+    ] {
+        let conn = test_conn();
+        let sandbox_id = resident_resume_failed_test_row(&conn, RRF_TEST_OLD_SECS);
+        conn.execute(
+            &format!(
+                "UPDATE sandboxes SET space_api_route_execution_generation = {execution_generation}
+                  WHERE id = ?1"
+            ),
+            params![sandbox_id.to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            rrf_candidate(&conn, &sandbox_id).is_some(),
+            eligible,
+            "generation {execution_generation}"
+        );
+    }
+}
+
+#[test]
+fn resident_resume_failed_with_unreadable_entry_time_stays_quarantined() {
+    let conn = test_conn();
+    let sandbox_id = resident_resume_failed_test_row(&conn, RRF_TEST_OLD_SECS);
+    conn.execute(
+        "UPDATE sandbox_quarantine_state SET entered_at = 'not-a-time' WHERE sandbox_id = ?1",
+        params![sandbox_id.to_string()],
+    )
+    .unwrap();
+    assert_eq!(rrf_candidate(&conn, &sandbox_id), None);
+}
+
+/// Mutations that take a row out of scope: no pod identity or one the row
+/// reader would not decode, a substrate other than Kubernetes (including an
+/// unset one), a warm-pool member, no node execution to fence on, and a
+/// cleanup episode or restore transfer scope for the row.
+fn resident_resume_failed_out_of_scope_mutations() -> [(&'static str, &'static str); 10] {
+    [
+        (
+            "no pod UID",
+            "UPDATE sandboxes SET space_api_route_pod_uid = NULL WHERE id = ?1",
+        ),
+        (
+            "blank pod UID",
+            "UPDATE sandboxes SET space_api_route_pod_uid = '' WHERE id = ?1",
+        ),
+        (
+            "whitespace-only pod UID",
+            "UPDATE sandboxes SET space_api_route_pod_uid = '   ' WHERE id = ?1",
+        ),
+        (
+            "non-text pod UID",
+            "UPDATE sandboxes SET space_api_route_pod_uid = X'706f64' WHERE id = ?1",
+        ),
+        (
+            "Direct substrate",
+            "UPDATE sandboxes SET space_api_route_substrate_kind = 'space' WHERE id = ?1",
+        ),
+        (
+            "unset substrate",
+            "UPDATE sandboxes SET space_api_route_substrate_kind = NULL WHERE id = ?1",
+        ),
+        (
+            "warm-pool member",
+            "UPDATE sandboxes SET pool_template = 'pooltpl' WHERE id = ?1",
+        ),
+        (
+            "no node execution",
+            "UPDATE sandboxes SET node_execution_id = NULL WHERE id = ?1",
+        ),
+        (
+            "cleanup episode",
+            "INSERT INTO sandbox_cleanup_episodes (
+                 sandbox_id, cleanup_id, completion, keep_filesystem, phase,
+                 activation_state, created_at, requested_at
+             ) VALUES (?1, '019a0000-0000-7000-8000-0000000000c1', 'delete_pool_clone', FALSE,
+                       'requested', 'creating', 0, 0)",
+        ),
+        (
+            "restore transfer scope",
+            "INSERT INTO sandbox_restore_transfer_scopes (sandbox_id, transfer_scope_id, staging_dir)
+             VALUES (?1, '019a0000-0000-7000-8000-0000000000c2', '/staging/synthetic')",
+        ),
+    ]
+}
+
+#[test]
+fn resident_resume_failed_out_of_scope_rows_stay_quarantined() {
+    // Non-vacuity: the unmutated fixture is eligible.
+    let conn = test_conn();
+    let sandbox_id = resident_resume_failed_test_row(&conn, RRF_TEST_OLD_SECS);
+    assert!(rrf_candidate(&conn, &sandbox_id).is_some());
+    for (scope, mutation) in resident_resume_failed_out_of_scope_mutations() {
+        let conn = test_conn();
+        let sandbox_id = resident_resume_failed_test_row(&conn, RRF_TEST_OLD_SECS);
+        conn.execute(mutation, params![sandbox_id.to_string()])
+            .unwrap();
+        assert_eq!(rrf_candidate(&conn, &sandbox_id), None, "{scope}");
+        assert!(!recovered_state(&conn, &sandbox_id).2, "{scope}");
+    }
+}
+
+#[test]
+fn resident_resume_failed_recovery_rechecks_every_guard_against_its_candidate() {
+    let changes = resident_resume_failed_out_of_scope_mutations()
+        .into_iter()
+        .chain([
+            (
+                "another quarantine source",
+                "UPDATE sandbox_quarantine_state SET source = 'node_state_publish' WHERE sandbox_id = ?1",
+            ),
+            (
+                "another episode",
+                "UPDATE sandbox_quarantine_state
+                    SET quarantine_id = '019a0000-0000-7000-8000-0000000000c3'
+                  WHERE sandbox_id = ?1",
+            ),
+            (
+                "another execution",
+                "UPDATE sandboxes SET node_execution_id = '019a0000-0000-7000-8000-0000000000c4'
+                  WHERE id = ?1",
+            ),
+            (
+                "another generation",
+                "UPDATE sandboxes SET space_api_route_execution_generation = 3 WHERE id = ?1",
+            ),
+            (
+                "another pod UID",
+                "UPDATE sandboxes SET space_api_route_pod_uid = 'pod-uid-replaced' WHERE id = ?1",
+            ),
+            ("left quarantine", "UPDATE sandboxes SET state = 'started' WHERE id = ?1"),
+        ]);
+    for (change, mutation) in changes {
+        let conn = test_conn();
+        let sandbox_id = resident_resume_failed_test_row(&conn, RRF_TEST_OLD_SECS);
+        let candidate = rrf_candidate(&conn, &sandbox_id).expect("eligible row");
+        conn.execute(mutation, params![sandbox_id.to_string()])
+            .unwrap();
+        assert!(
+            !recover_resident_resume_failed_quarantine_to_paused(
+                &conn,
+                &sandbox_id,
+                &candidate,
+                RRF_TEST_MIN_AGE
+            )
+            .unwrap(),
+            "{change}"
+        );
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM sandboxes WHERE id = ?1",
+                params![sandbox_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_ne!(state, "paused", "{change}");
+    }
+}
+
+/// An access-idle policy whose stages take `actions` in order.
+fn rrf_idle_policy(actions: &[AutoLifecycleIdleAction]) -> String {
+    let policy = AutoLifecyclePolicy {
+        wake: Default::default(),
+        condition_sets: BTreeMap::from([(
+            AutoLifecycleConditionSetId::AccessIdle,
+            AutoLifecycleConditionSet::access_idle(),
+        )]),
+        stages: actions
+            .iter()
+            .zip(1..)
+            .map(|(action, step)| AutoLifecycleStage {
+                condition_set: AutoLifecycleConditionSetId::AccessIdle,
+                at: 300 * step,
+                action: *action,
+            })
+            .collect(),
+    }
+    .normalized();
+    serde_json::to_string(&policy).unwrap()
+}
+
+fn set_rrf_policy(conn: &Connection, sandbox_id: &SandboxId, policy_json: &str) {
+    conn.execute(
+        "UPDATE sandboxes SET auto_lifecycle_json = ?2 WHERE id = ?1",
+        params![sandbox_id.to_string(), policy_json],
+    )
+    .unwrap();
+}
+
+#[test]
+fn resident_resume_failed_with_a_stop_policy_stays_quarantined() {
+    use AutoLifecycleIdleAction::{Delete, Stop, Suspend};
+    let kept = [
+        ("stop", rrf_idle_policy(&[Stop])),
+        ("suspend then stop", rrf_idle_policy(&[Suspend, Stop])),
+        ("unreadable", "{not a policy".to_owned()),
+    ];
+    for (policy, json) in &kept {
+        // At the candidate read.
+        let conn = test_conn();
+        let sandbox_id = resident_resume_failed_test_row(&conn, RRF_TEST_OLD_SECS);
+        set_rrf_policy(&conn, &sandbox_id, json);
+        assert_eq!(rrf_candidate(&conn, &sandbox_id), None, "{policy}");
+        // At the CAS, for a policy that changed after the candidate read.
+        let conn = test_conn();
+        let sandbox_id = resident_resume_failed_test_row(&conn, RRF_TEST_OLD_SECS);
+        let candidate = rrf_candidate(&conn, &sandbox_id).expect("eligible row");
+        set_rrf_policy(&conn, &sandbox_id, json);
+        assert!(
+            !recover_resident_resume_failed_quarantine_to_paused(
+                &conn,
+                &sandbox_id,
+                &candidate,
+                RRF_TEST_MIN_AGE
+            )
+            .unwrap(),
+            "{policy}"
+        );
+        assert_eq!(
+            recovered_state(&conn, &sandbox_id).0,
+            "quarantined",
+            "{policy}"
+        );
+    }
+    for (policy, json) in [
+        ("suspend", rrf_idle_policy(&[Suspend])),
+        ("suspend then delete", rrf_idle_policy(&[Suspend, Delete])),
+    ] {
+        let conn = test_conn();
+        let sandbox_id = resident_resume_failed_test_row(&conn, RRF_TEST_OLD_SECS);
+        set_rrf_policy(&conn, &sandbox_id, &json);
+        let candidate = rrf_candidate(&conn, &sandbox_id).expect(policy);
+        assert!(
+            recover_resident_resume_failed_quarantine_to_paused(
+                &conn,
+                &sandbox_id,
+                &candidate,
+                RRF_TEST_MIN_AGE
+            )
+            .unwrap(),
+            "{policy}"
+        );
+        assert_eq!(recovered_state(&conn, &sandbox_id).0, "paused", "{policy}");
+    }
+}
+
+#[test]
+fn reason_specific_sbx_manager_recovery_does_not_cross_reasons() {
+    // A pause failure is never a resident-resume candidate, and the
+    // pause-failed path never recovers a resident resume failure.
+    let conn = test_conn();
+    let pause_failed = pause_failed_test_row(&conn);
+    assert_eq!(rrf_candidate(&conn, &pause_failed), None);
+    let resident = resident_resume_failed_test_row(&conn, RRF_TEST_OLD_SECS);
+    assert!(
+        !recover_pause_failed_quarantine(&conn, &resident, PauseFailedRecoveryTarget::Paused)
+            .unwrap()
+    );
+    assert!(rrf_candidate(&conn, &resident).is_some());
+}
+
 // The production collision shape: a launch-failure row keeps its
 // registration, then a later sandbox's gateway is assigned the same
 // (pid, uid). The stale Failed row must not shadow (two-match) or
@@ -9279,9 +9698,9 @@ fn every_recovery_table_writer_is_fenced_or_explicitly_exempt() {
              a live lease and a foreign owner with its own probe",
         ),
         (
-            "recover_pause_failed_quarantine",
-            "a separate non-claim recovery path; pins the episode it read in the \
-             same transaction and fails typed on a row-count mismatch",
+            "retire_sbx_manager_quarantine",
+            "the pause-failed and resident-resume-failed non-claim recovery path; retires the episode its caller \
+             read in the same transaction and fails typed on a row-count mismatch",
         ),
         (
             "claim_quarantine_recovery_candidate",
