@@ -33,6 +33,13 @@ pub struct FakeSandbox {
     pub live_attach: bool,
 }
 
+/// Evidence for the entire lifetime of a failed first attachment.
+#[derive(Clone, Copy, Debug)]
+pub struct FakeVolumeCleanupEvidence {
+    pub disconnected: bool,
+    pub never_exposed_to_workload: bool,
+}
+
 /// A mount operation as `GET /v1/operations/{id}` would report it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FakeMountOperation {
@@ -86,6 +93,7 @@ struct State {
     sandboxes: BTreeMap<PublicSandboxId, FakeSandbox>,
     volumes: BTreeMap<PublicVolumeId, PublicVolume>,
     operations: BTreeMap<OperationId, FakeMountOperation>,
+    fenced_targets: BTreeMap<OperationId, PublicVolumeAttachment>,
     creates: BTreeMap<(String, IdempotencyKey), (CreateVolumeRequest, PublicVolume)>,
     #[allow(clippy::type_complexity)]
     mounts: BTreeMap<
@@ -116,6 +124,7 @@ impl InMemoryVolumeApi {
                 sandboxes: BTreeMap::new(),
                 volumes: BTreeMap::new(),
                 operations: BTreeMap::new(),
+                fenced_targets: BTreeMap::new(),
                 creates: BTreeMap::new(),
                 mounts: BTreeMap::new(),
             }),
@@ -209,17 +218,23 @@ impl InMemoryVolumeApi {
                     Some(VolumeAttachTerminalError::new(reason, &operation.path));
             }
         }
-        let volume = state
-            .volumes
+        let State {
+            volumes,
+            fenced_targets,
+            ..
+        } = &mut *state;
+        let volume = volumes
             .get_mut(&volume_id)
             .expect("a running mount's volume cannot be deleted");
         volume.state = match outcome {
             Ok(()) => VolumeState::Attached,
-            Err(_) if volume.attachments.len() > 1 => {
-                // Only the pending target is lost; earlier mounts still work.
-                volume
-                    .attachments
-                    .retain(|a| a.operation_id != operation_id);
+            Err(reason) if volume.attachments.len() > 1 => {
+                // Only one mount can be pending. Earlier mounts keep the disk
+                // attached; a failed target is not necessarily unmounted.
+                let pending = volume.attachments.pop().expect("pending target");
+                if reason != VolumeFailureReason::PathNotEmpty {
+                    fenced_targets.insert(operation_id, pending);
+                }
                 VolumeState::Attached
             }
             Err(VolumeFailureReason::PathNotEmpty) => {
@@ -231,6 +246,41 @@ impl InMemoryVolumeApi {
                 VolumeState::FailedBound
             }
         };
+        true
+    }
+
+    /// Report a confirmed unmount for this attempt only. A later attempt
+    /// at the same path has its own fence.
+    pub fn confirm_target_unmounted(&self, operation_id: OperationId) -> bool {
+        self.lock().fenced_targets.remove(&operation_id).is_some()
+    }
+
+    /// Release a failed first attachment only when the device was never
+    /// exposed and is now disconnected. Cleanup does not renew the lease.
+    pub fn recover_failed_mount(
+        &self,
+        operation_id: OperationId,
+        proof: FakeVolumeCleanupEvidence,
+    ) -> bool {
+        if !proof.disconnected || !proof.never_exposed_to_workload {
+            return false;
+        }
+        let mut state = self.lock();
+        let now = state.now;
+        let Some(volume) = state.volumes.values_mut().find(|volume| {
+            matches!(volume.state, VolumeState::FailedBound)
+                && volume.latest_operation_id == Some(operation_id)
+        }) else {
+            return false;
+        };
+        if now >= volume.created_at + UNUSED_VOLUME_EXPIRY {
+            let id = volume.id;
+            state.volumes.remove(&id);
+        } else {
+            volume.attachments.clear();
+            volume.failure_reason = None;
+            volume.state = VolumeState::Available;
+        }
         true
     }
 }
@@ -266,6 +316,7 @@ impl VolumeApi for InMemoryVolumeApi {
     async fn create_volume(
         &self,
         tenant_id: &str,
+        owner_header_user: Option<&str>,
         idempotency_key: &IdempotencyKey,
         request: CreateVolumeRequest,
     ) -> Result<PublicVolume, VolumeApiError> {
@@ -285,6 +336,7 @@ impl VolumeApi for InMemoryVolumeApi {
         let volume = PublicVolume {
             id: PublicVolumeId::new(),
             tenant_id: tenant_id.to_string(),
+            created_by: owner_header_user.map(str::to_owned),
             limit_mib: request.limit_mib,
             lifetime: VolumeLifetime::Sandbox,
             state: VolumeState::Available,
@@ -367,6 +419,7 @@ impl VolumeApi for InMemoryVolumeApi {
             .volumes
             .values()
             .flat_map(|volume| &volume.attachments)
+            .chain(state.fenced_targets.values())
             .any(|attachment| {
                 attachment.sandbox_id == sandbox_id
                     && mount_paths_overlap(&attachment.path, &request.path)

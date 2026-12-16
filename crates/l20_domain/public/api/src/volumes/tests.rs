@@ -284,6 +284,7 @@ mod wire {
         PublicVolume {
             id: volume_id(),
             tenant_id: "tenant_T".to_string(),
+            created_by: None,
             limit_mib: 51200,
             lifetime: VolumeLifetime::Sandbox,
             state,
@@ -312,6 +313,7 @@ mod wire {
             json!({
                 "id": format!("vol_{VOLUME_UUID}"),
                 "tenant_id": "tenant_T",
+                "created_by": null,
                 "limit_mib": 51200,
                 "lifetime": "sandbox",
                 "state": "available",
@@ -352,9 +354,9 @@ mod wire {
             volume
         );
         // Whole-volume responses before the new fields are still readable.
-        json.as_object_mut()
-            .expect("volume")
-            .remove("latest_operation_id");
+        let fields = json.as_object_mut().expect("volume");
+        fields.remove("latest_operation_id");
+        fields.remove("created_by");
         json["attachments"][0]
             .as_object_mut()
             .expect("attachment")
@@ -500,7 +502,7 @@ mod in_memory {
     use std::task::{Context, Poll, Waker};
 
     use super::*;
-    use crate::volumes::fake::{FakeSandbox, InMemoryVolumeApi};
+    use crate::volumes::fake::{FakeSandbox, FakeVolumeCleanupEvidence, InMemoryVolumeApi};
     use crate::{OperationState, SandboxLifecycleState};
 
     const TENANT: &str = "tenant_T";
@@ -545,6 +547,7 @@ mod in_memory {
         api.put_sandbox(sandbox_id, sandbox(SandboxLifecycleState::Running, true));
         let volume = ready(api.create_volume(
             TENANT,
+            None,
             &key("create-1"),
             CreateVolumeRequest { limit_mib: 51200 },
         ))
@@ -556,6 +559,7 @@ mod in_memory {
     fn create_returns_an_available_volume_for_the_caller() {
         let (api, _, volume) = setup();
         assert_eq!(volume.tenant_id, TENANT);
+        assert_eq!(volume.created_by, None);
         assert_eq!(volume.limit_mib, 51200);
         assert_eq!(volume.lifetime, VolumeLifetime::Sandbox);
         assert_eq!(volume.state, VolumeState::Available);
@@ -569,7 +573,12 @@ mod in_memory {
     fn create_refuses_a_zero_size() {
         let api = InMemoryVolumeApi::new(now());
         assert_eq!(
-            ready(api.create_volume(TENANT, &key("k"), CreateVolumeRequest { limit_mib: 0 })),
+            ready(api.create_volume(
+                TENANT,
+                None,
+                &key("k"),
+                CreateVolumeRequest { limit_mib: 0 }
+            )),
             Err(VolumeApiError::InvalidSize)
         );
     }
@@ -579,6 +588,7 @@ mod in_memory {
         let (api, _, volume) = setup();
         let replay = ready(api.create_volume(
             TENANT,
+            Some("later-user"),
             &key("create-1"),
             CreateVolumeRequest { limit_mib: 51200 },
         ));
@@ -586,6 +596,7 @@ mod in_memory {
         assert_eq!(
             ready(api.create_volume(
                 TENANT,
+                None,
                 &key("create-1"),
                 CreateVolumeRequest { limit_mib: 1 }
             )),
@@ -593,11 +604,26 @@ mod in_memory {
         );
         let other_tenant = ready(api.create_volume(
             "tenant_U",
+            Some("user-a"),
             &key("create-1"),
             CreateVolumeRequest { limit_mib: 1 },
         ))
         .expect("keys are scoped to the tenant");
         assert_eq!(other_tenant.tenant_id, "tenant_U");
+        assert_eq!(other_tenant.created_by.as_deref(), Some("user-a"));
+        assert_eq!(
+            ready(api.get_volume("tenant_U", other_tenant.id)),
+            Ok(other_tenant.clone())
+        );
+        assert_eq!(
+            ready(api.create_volume(
+                "tenant_U",
+                Some("user-b"),
+                &key("create-1"),
+                CreateVolumeRequest { limit_mib: 1 }
+            )),
+            Ok(other_tenant)
+        );
     }
 
     #[test]
@@ -919,6 +945,7 @@ mod in_memory {
         .expect("first mount");
         let second = ready(api.create_volume(
             TENANT,
+            None,
             &key("create-2"),
             CreateVolumeRequest { limit_mib: 1 },
         ))
@@ -943,6 +970,7 @@ mod in_memory {
         // The same path in another sandbox is fine.
         let third = ready(api.create_volume(
             TENANT,
+            None,
             &key("create-3"),
             CreateVolumeRequest { limit_mib: 1 },
         ))
@@ -1006,8 +1034,13 @@ mod in_memory {
         };
         assert_eq!(api.validate_create_mounts(TENANT, &request), unavailable);
         assert_eq!(
-            ready(api.create_volume(TENANT, &key("c"), CreateVolumeRequest { limit_mib: 1 }))
-                .map(|_| ()),
+            ready(api.create_volume(
+                TENANT,
+                None,
+                &key("c"),
+                CreateVolumeRequest { limit_mib: 1 }
+            ))
+            .map(|_| ()),
             unavailable
         );
         assert_eq!(
@@ -1116,7 +1149,55 @@ mod in_memory {
                 record.terminal_error.expect("reason").failure_reason,
                 (*reason).into()
             );
+            assert_eq!(
+                api.confirm_target_unmounted(next.operation_id),
+                *reason != VolumeFailureReason::PathNotEmpty
+            );
         }
+    }
+
+    #[test]
+    fn uncertain_additional_target_fences_overlaps_but_not_disjoint_mounts() {
+        let (api, sandbox_id, volume) = setup();
+        let submit = |k: &str, path: &str| {
+            ready(api.mount_volume(TENANT, &key(k), sandbox_id, mount(Some(volume.id), path)))
+        };
+        let first = submit("first", "/data").expect("first mount");
+        assert!(api.finish_mount(first.operation_id, Ok(())));
+        let attached = ready(api.get_volume(TENANT, volume.id)).expect("attached");
+        api.put_sandbox(sandbox_id, sandbox(SandboxLifecycleState::Running, false));
+        assert_eq!(
+            submit("second", "/work/cache"),
+            Err(VolumeApiError::LiveAttachUnsupported)
+        );
+        assert_eq!(ready(api.get_volume(TENANT, volume.id)), Ok(attached));
+        api.put_sandbox(sandbox_id, sandbox(SandboxLifecycleState::Running, true));
+
+        let second = submit("second", "/work/cache").expect("retry after refusal");
+        assert!(api.finish_mount(
+            second.operation_id,
+            Err(VolumeFailureReason::AttachOutcomeUnknown)
+        ));
+        for path in ["/work/cache", "/work", "/./work//cache/sub"] {
+            assert_eq!(submit("retry", path), Err(VolumeApiError::PathOverlap));
+        }
+        let sibling = submit("sibling", "/work/log").expect("disjoint");
+        assert!(api.finish_mount(sibling.operation_id, Ok(())));
+        assert!(api.confirm_target_unmounted(second.operation_id));
+        let retry = submit("retry", "/work/cache").expect("confirmed unmounted");
+        assert!(api.finish_mount(retry.operation_id, Err(VolumeFailureReason::MountFailed)));
+        assert!(!api.confirm_target_unmounted(second.operation_id));
+        assert_eq!(
+            submit("again", "/work/cache"),
+            Err(VolumeApiError::PathOverlap)
+        );
+        assert!(api.confirm_target_unmounted(retry.operation_id));
+        let preflight = submit("again", "/work/cache").expect("new fence cleared");
+        assert!(api.finish_mount(
+            preflight.operation_id,
+            Err(VolumeFailureReason::PathNotEmpty)
+        ));
+        submit("new", "/work/cache").expect("preflight never mounted the target");
     }
 
     #[test]
@@ -1167,5 +1248,60 @@ mod in_memory {
             ready(api.delete_volume(TENANT, volume.id)),
             Err(VolumeApiError::VolumeInUse)
         );
+
+        let proof = FakeVolumeCleanupEvidence {
+            disconnected: true,
+            never_exposed_to_workload: true,
+        };
+        let id = accepted.operation_id;
+        assert!(!api.recover_failed_mount(
+            id,
+            FakeVolumeCleanupEvidence {
+                disconnected: false,
+                ..proof
+            }
+        ));
+        assert!(!api.recover_failed_mount(
+            id,
+            FakeVolumeCleanupEvidence {
+                never_exposed_to_workload: false,
+                ..proof
+            }
+        ));
+        assert_eq!(ready(api.get_volume(TENANT, volume.id)), Ok(failed));
+        api.set_now(now() + UNUSED_VOLUME_EXPIRY - time::Duration::seconds(1));
+        assert!(api.recover_failed_mount(id, proof));
+        let mut available = volume;
+        available.latest_operation_id = Some(id);
+        assert_eq!(
+            ready(api.get_volume(TENANT, available.id)),
+            Ok(available.clone())
+        );
+
+        let retry = ready(api.mount_volume(
+            TENANT,
+            &key("m2"),
+            sandbox_id,
+            mount(Some(available.id), "/data"),
+        ))
+        .expect("available again");
+        assert!(api.finish_mount(
+            retry.operation_id,
+            Err(VolumeFailureReason::AttachOutcomeUnknown)
+        ));
+        assert!(!api.recover_failed_mount(id, proof));
+        api.set_now(now() + UNUSED_VOLUME_EXPIRY);
+        assert_eq!(
+            ready(api.get_volume(TENANT, available.id))
+                .expect("reserved")
+                .state,
+            VolumeState::FailedBound
+        );
+        assert!(api.recover_failed_mount(retry.operation_id, proof));
+        assert_eq!(
+            ready(api.get_volume(TENANT, available.id)),
+            Err(VolumeApiError::NotFound)
+        );
+        assert!(api.operation(TENANT, retry.operation_id).is_some());
     }
 }

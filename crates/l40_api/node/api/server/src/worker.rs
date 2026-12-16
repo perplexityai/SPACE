@@ -899,14 +899,10 @@ impl WorkerApi for WorkerApiService {
         &self,
         _: Request<crate::proto::AttachVolumeRequest>,
     ) -> Result<Response<crate::proto::AttachVolumeResponse>, Status> {
-        // Refused before touching any device, so this call connected and
-        // exposed nothing.
+        // This refusal says nothing about existing mounts of the same device.
         Ok(Response::new(crate::proto::AttachVolumeResponse {
             outcome: crate::proto::attach_volume_response::Outcome::LiveAttachUnsupported.into(),
-            cleanup: Some(crate::proto::VolumeCleanupEvidence {
-                disconnected: true,
-                never_exposed_to_workload: true,
-            }),
+            cleanup: None,
         }))
     }
 

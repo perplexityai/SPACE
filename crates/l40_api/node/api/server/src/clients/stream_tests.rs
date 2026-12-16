@@ -40,7 +40,8 @@ async fn live_volume_calls_are_explicitly_unsupported() {
             attach.outcome(),
             crate::proto::attach_volume_response::Outcome::LiveAttachUnsupported
         );
-        assert!(attach.safe_to_reuse());
+        assert_eq!(attach.cleanup, None);
+        assert!(!attach.safe_to_reuse());
     }
     let detach = worker.detach_volume(Request::new(Default::default())).await;
     let cleanup = detach.unwrap().into_inner();

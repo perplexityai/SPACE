@@ -332,6 +332,7 @@ async fn volume_client_requires_proof_and_never_retries_a_lost_reply() {
     };
     for (i, (outcome, cleanup, reusable)) in [
         (Attach::Attached, Some(proof), false),
+        (Attach::LiveAttachUnsupported, Some(proof), false),
         (Attach::DeviceAttachFailed, Some(proof), true),
         (
             Attach::MountFailed,

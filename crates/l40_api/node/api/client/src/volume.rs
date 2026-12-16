@@ -82,7 +82,6 @@ impl AttachVolumeResponse {
             AttachOutcome::DeviceAttachFailed
                 | AttachOutcome::MountFailed
                 | AttachOutcome::PathNotEmpty
-                | AttachOutcome::LiveAttachUnsupported
                 | AttachOutcome::SandboxNotRunning
                 | AttachOutcome::NoFreeSlot
         ) && self

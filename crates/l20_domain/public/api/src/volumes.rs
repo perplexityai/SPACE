@@ -259,6 +259,8 @@ pub struct PublicVolume {
     )]
     pub id: PublicVolumeId,
     pub tenant_id: String,
+    /// Unverified user from the sandbox owner header at creation, never an authorization input.
+    pub created_by: Option<String>,
     pub limit_mib: u64,
     pub lifetime: VolumeLifetime,
     pub state: VolumeState,
@@ -433,10 +435,12 @@ pub fn mount_paths_overlap(left: &str, right: &str) -> bool {
 /// authenticated caller's tenant; a volume or sandbox of another tenant
 /// answers [`VolumeApiError::NotFound`].
 pub trait VolumeApi {
-    /// `POST /v1/volumes`.
+    /// `POST /v1/volumes`. Pass the unverified sandbox owner header user
+    /// separately from the request body and authenticated tenant.
     fn create_volume(
         &self,
         tenant_id: &str,
+        owner_header_user: Option<&str>,
         idempotency_key: &IdempotencyKey,
         request: CreateVolumeRequest,
     ) -> impl Future<Output = Result<PublicVolume, VolumeApiError>> + Send;
