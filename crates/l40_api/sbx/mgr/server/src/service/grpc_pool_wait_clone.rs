@@ -294,11 +294,20 @@ impl SandboxManagerService {
         let requested_route_identity =
             space_api_route_identity_from_wire(req.route_identity.as_ref())?;
 
+        // Restart admission keeps this handler running after its caller
+        // disconnects, so the hint check ends at a disconnect, before any
+        // donor is claimed, like the policy wait below.
         let owner_template_policy = match template_network_policy.as_ref() {
             Some(policy) => {
-                self.template_network_policies
-                    .require_hint(template, policy, network_policy_override.is_none())
-                    .await?
+                super::restart_admission::observe_unless_caller_cancelled(
+                    template,
+                    self.template_network_policies.require_hint(
+                        template,
+                        policy,
+                        network_policy_override.is_none(),
+                    ),
+                )
+                .await??
             }
             None => None,
         };
@@ -462,11 +471,19 @@ impl SandboxManagerService {
                     network_policy_authority,
                 );
                 // Roll the adoption back rather than hand forward rules to a
-                // gateway that cannot enforce them. Decided before the commit
-                // below, so a call cancelled while a gateway is checked
-                // commits nothing.
-                if let Some(policy) = adopted_policy.as_ref() {
-                    match self.forward_rules_check(&sandbox, policy).await {
+                // gateway that cannot enforce them, or commit an adoption for a
+                // caller that has disconnected, which restart admission doesn't
+                // stop: the donor goes back to the pool. A replacement the check
+                // started keeps running on its own task.
+                let gate = super::restart_admission::observe_unless_caller_cancelled(&id, async {
+                    match adopted_policy.as_ref() {
+                        Some(policy) => Some(self.forward_rules_check(&sandbox, policy).await),
+                        None => None,
+                    }
+                })
+                .await?;
+                if let Some(gate) = gate {
+                    match gate {
                         crate::gateway_capabilities::ForwardRulesGate::Deliver => {}
                         crate::gateway_capabilities::ForwardRulesGate::Unsupported => {
                             return Err(Status::failed_precondition(

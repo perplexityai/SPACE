@@ -149,7 +149,11 @@ async fn an_equal_sized_build_renamed_over_the_path_is_probed() {
     let supported = Some(names(&[
         pplx_space_net_gateway_client::EGRESS_FORWARD_RULES_CAPABILITY,
     ]));
-    assert!(cache.refresh(&program, counting_probe(&calls, supported)).await);
+    assert!(
+        cache
+            .refresh(&program, counting_probe(&calls, supported))
+            .await
+    );
 
     let staged = dir.path().join("staged");
     std::fs::write(&staged, "build two").unwrap();
