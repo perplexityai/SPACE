@@ -218,6 +218,20 @@ version = "0.8.2"
             self.assertIn("mknod vsock c 10 241", joined)
             self.assertIn("sif /dev/vsock mode 020666", joined)
 
+    def test_populate_base_overlay_arm64_uses_ubuntu_ports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            staging = Path(tmp) / "staging"
+            staging.mkdir()
+            meta: dict[str, build_seed_rootfs.InodeMeta] = {}
+            build_seed_rootfs.populate_base_overlay(staging, meta, arch="arm64")
+
+            sources = (staging / "etc/apt/sources.list.d/ubuntu.sources").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("URIs: http://ports.ubuntu.com/ubuntu-ports/", sources)
+            self.assertNotIn("archive.ubuntu.com", sources)
+            self.assertNotIn("security.ubuntu.com", sources)
+
     def test_mke2fs_determinism_settings(self) -> None:
         default_env = build_seed_rootfs.mke2fs_env({"PATH": "/usr/bin"})
         self.assertEqual(default_env["E2FSPROGS_FAKE_TIME"], build_seed_rootfs._FIXED_EXT4_TIME)

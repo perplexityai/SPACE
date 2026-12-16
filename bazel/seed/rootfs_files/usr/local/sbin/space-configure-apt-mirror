@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-mirror="${SPACE_UBUNTU_APT_MIRROR:-https://archive.ubuntu.com/ubuntu}"
+case "$(uname -m)" in
+  aarch64|arm64)
+    default_mirror="https://ports.ubuntu.com/ubuntu-ports"
+    ;;
+  *)
+    default_mirror="https://archive.ubuntu.com/ubuntu"
+    ;;
+esac
+mirror="${SPACE_UBUNTU_APT_MIRROR:-${default_mirror}}"
 mkdir -p /etc/apt/apt.conf.d
 cat > /etc/apt/apt.conf.d/99space-apt-mirror <<'APTCONF'
 Acquire::GzipIndexes "true";
@@ -12,4 +20,4 @@ if ((${#files[@]} == 0)); then
   exit 0
 fi
 
-sed -i -E "s#https?://(archive|security)\.ubuntu\.com/ubuntu/?#${mirror}#g" "${files[@]}"
+sed -i -E "s#https?://((archive|security)\.ubuntu\.com/ubuntu|ports\.ubuntu\.com/ubuntu-ports)/?#${mirror}#g" "${files[@]}"

@@ -413,11 +413,21 @@ def default_rootfs_files_dir() -> Path:
     return marker.parent.parent
 
 
+_ARM64_UBUNTU_SOURCES = """\
+Types: deb
+URIs: http://ports.ubuntu.com/ubuntu-ports/
+Suites: resolute resolute-updates resolute-backports resolute-security
+Components: main universe restricted multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+"""
+
+
 def populate_base_overlay(
     staging: Path,
     meta: dict[str, InodeMeta],
     *,
     rootfs_files_dir: Path | None = None,
+    arch: str = "amd64",
 ) -> None:
     """Apply usrmerge symlinks, Debian postinst essentials, and static SPACE config."""
     files_dir = default_rootfs_files_dir() if rootfs_files_dir is None else rootfs_files_dir
@@ -490,6 +500,9 @@ def populate_base_overlay(
 
     # 3. Static guest configuration files from bazel/seed/rootfs_files/.
     for rel, mode, uid, gid in _STATIC_ROOTFS_FILES:
+        if rel == "etc/apt/sources.list.d/ubuntu.sources" and arch == "arm64":
+            _write_file(staging, meta, rel, _ARM64_UBUNTU_SOURCES, mode=mode, uid=uid, gid=gid)
+            continue
         src = files_dir / rel
         if not src.is_file():
             raise FileNotFoundError(f"Missing static rootfs file: {src}")
@@ -726,6 +739,7 @@ def build_base_ext4_image(
     rootfs_files_dir: Path | None = None,
     mke2fs_config: Path | None = None,
     e2fsck_config: Path | None = None,
+    arch: str = "amd64",
 ) -> None:
     """Assemble base Ubuntu 26.04 + static config tree and pack a shrunk ext4 image."""
     env = mke2fs_env(mke2fs_config=mke2fs_config, e2fsck_config=e2fsck_config)
@@ -738,7 +752,7 @@ def build_base_ext4_image(
 
         extract_tar_usrmerge(apt_tar, staging, meta, apply_usrmerge=True, prune=True)
         extract_tar_usrmerge(cacerts_tar, staging, meta, apply_usrmerge=False, prune=False)
-        populate_base_overlay(staging, meta, rootfs_files_dir=rootfs_files_dir)
+        populate_base_overlay(staging, meta, rootfs_files_dir=rootfs_files_dir, arch=arch)
 
         fixups_path = tmp_dir / "fixups.cmd"
         fixups_path.write_text(
@@ -867,6 +881,7 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     base_parser = subparsers.add_parser("base", help="Build the cached base Ubuntu 26.04 ext4 image")
+    base_parser.add_argument("--arch", choices=("amd64", "arm64"), default="amd64")
     base_parser.add_argument("--apt-tar", required=True, type=Path)
     base_parser.add_argument("--cacerts-tar", required=True, type=Path)
     base_parser.add_argument("--rootfs-files-dir", type=Path, default=None)
@@ -902,6 +917,7 @@ def main() -> None:
             output_path=args.output,
             mke2fs_config=args.mke2fs_config,
             e2fsck_config=args.e2fsck_config,
+            arch=args.arch,
         )
     elif args.command == "overlay":
         e2fsprogs_bins = _find_e2fsprogs_bins(

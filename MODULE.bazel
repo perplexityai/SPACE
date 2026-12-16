@@ -727,7 +727,10 @@ use_repo(apt, "worker_noble_apt")
 # (release-20260908), so both seed paths resolve the same archive state.
 apt.sources_list(
     allow_unsigned = True,
-    architectures = ["amd64"],
+    architectures = [
+        "amd64",
+        "arm64",
+    ],
     components = [
         "main",
         "universe",
