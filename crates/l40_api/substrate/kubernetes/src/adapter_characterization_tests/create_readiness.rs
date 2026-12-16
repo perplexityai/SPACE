@@ -776,12 +776,9 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
         substrate.task_tracker.close();
         tokio::time::timeout(Duration::from_secs(10), substrate.task_tracker.wait())
             .await
-            .map_err(|_| "contended cleanup cancel guard must complete after lock release")?;
+            .map_err(|_| "cancel guard")?;
     } else {
-        assert!(
-            substrate.task_tracker.is_empty(),
-            "no cleanup is left running in the background"
-        );
+        assert!(substrate.task_tracker.is_empty(), "no background cleanup");
     }
     let pod_name = state
         .pod_name
@@ -791,12 +788,16 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
         .expect("the pod was created");
     let deletes = requests_matching(&log, &Method::DELETE);
     let assert_fenced_delete = |d: &crate::test_fixtures::KubeRequest| {
-        assert_eq!(d.path, pod_path(&pod_name));
+        let u = d
+            .body
+            .as_ref()
+            .and_then(|b| b["preconditions"]["uid"].as_str());
         assert_eq!(
-            d.body
-                .as_ref()
-                .and_then(|b| b["preconditions"]["uid"].as_str()),
-            Some(format!("{pod_name}-uid").as_str())
+            (&d.path, u),
+            (
+                &pod_path(&pod_name),
+                Some(format!("{pod_name}-uid").as_str())
+            )
         );
     };
     let active = active_execution_count(&db.pool, sandbox_id).await?;
@@ -844,12 +845,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                     (1, Some("successor-uid"))
                 );
             } else if matches!(cleanup_delete, CleanupDelete::Rejected) {
-                // Rejected DELETE leaves the pod's fate unknown, so the active
-                // execution row stays in place as the durable cleanup owner.
-                assert_eq!(
-                    active, 1,
-                    "rejected DELETE must retain the active execution for reconciliation"
-                );
+                assert_eq!(active, 1, "rejected DELETE retains active execution");
             } else {
                 assert_eq!(active, 0, "the execution must be retired");
             }

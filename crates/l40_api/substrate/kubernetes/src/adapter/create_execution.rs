@@ -739,8 +739,6 @@ impl KubernetesSubstrate {
                     ExecutionChanged,
                     AlreadyRetired,
                 }
-                // Verify ownership without retiring yet (keeps `delete_failed_create_if_unclaimed`
-                // fenced on DELETE timeout/failure), bounding lock wait server-side.
                 let pre_check_started = Instant::now();
                 let pre_check_budget = self.budgets.post_cleanup_store_write;
                 let Some(pre_check_lock_timeout) = bounded_store_lock_timeout(pre_check_budget)
@@ -823,13 +821,14 @@ impl KubernetesSubstrate {
                         {
                             return bail(cancel_guard, err);
                         }
+                        if matches!(mark, Ok(Ok(Dmo::MarkedDeleting))) {
+                            cancel_guard.mark_deleting_committed();
+                        }
                         tracing::warn!(%sandbox_id, generation = g, "failed-create deleting fallback handing off to cancel guard");
                         return Err(demote_unconfirmed_failed_create_error(err));
                     }
                 };
                 let pre_check_elapsed = pre_check_started.elapsed();
-                // Bound UID-fenced pod DELETE (with retries) to `failed_create_cleanup`;
-                // retire the active execution row below only after `Ok` or `NotFound`.
                 enum PodDeleteOutcome {
                     AcceptedOrAbsent,
                     PreconditionFailed,

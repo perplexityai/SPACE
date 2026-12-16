@@ -1107,7 +1107,10 @@ impl K8sStore {
     ) -> Result<bool, SubstrateError> {
         let mut tx = self.pool.begin().await.db_context("begin")?;
         let Some(lock_timeout) = Self::remaining_lock_timeout(deadline) else {
-            return Ok(false);
+            return Err(SubstrateError::Timeout {
+                message: "disarm lock timeout exhausted".into(),
+                phase: None,
+            });
         };
         let _ = tx
             .lower_local_lock_timeout(lock_timeout)
@@ -1161,19 +1164,45 @@ impl K8sStore {
 
     pub(crate) async fn retry_disarm_created_pod_attempt(
         &self,
-        key: (SandboxId, i64, SandboxActivationAttemptId),
+        k: (SandboxId, i64, SandboxActivationAttemptId),
         w: (Option<&str>, time::OffsetDateTime),
         dl: tokio::time::Instant,
     ) {
         let mut bo = Duration::from_millis(50);
         while let Some(rem) = dl.checked_duration_since(tokio::time::Instant::now()) {
-            let step = (tokio::time::Instant::now() + Duration::from_millis(350)).min(dl);
-            let fut = self.disarm_created_pod_attempt(key.0, key.1, key.2, w, step);
-            if matches!(tokio::time::timeout_at(step, fut).await, Ok(Ok(_))) || rem.is_zero() {
+            let s = (tokio::time::Instant::now() + Duration::from_millis(350)).min(dl);
+            let f = self.disarm_created_pod_attempt(k.0, k.1, k.2, w, s);
+            if matches!(tokio::time::timeout_at(s, f).await, Ok(Ok(_))) || rem.is_zero() {
                 return;
             }
             tokio::time::sleep(bo.min(rem)).await;
             bo = (bo * 2).min(Duration::from_millis(500));
+        }
+    }
+
+    pub(crate) async fn retry_mark_failed_create_deleting(
+        &self,
+        k: (SandboxId, i64, SandboxActivationAttemptId),
+        tok: Option<uuid::Uuid>,
+        ts: time::OffsetDateTime,
+        dl: tokio::time::Instant,
+    ) {
+        let mut bo = Duration::from_millis(250);
+        while let Some(rem) = dl.checked_duration_since(tokio::time::Instant::now()) {
+            let s = (tokio::time::Instant::now() + Duration::from_secs(2)).min(dl);
+            let f = self.mark_failed_create_sandbox_deleting_for_cleanup(
+                k.0,
+                k.1,
+                k.2,
+                tok,
+                (None, ts),
+                s,
+            );
+            if matches!(tokio::time::timeout_at(s, f).await, Ok(Ok(_))) || rem.is_zero() {
+                return;
+            }
+            tokio::time::sleep(bo.min(rem)).await;
+            bo = (bo * 2).min(Duration::from_secs(1));
         }
     }
 }
