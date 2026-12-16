@@ -3011,3 +3011,41 @@ async fn a_sandbox_only_pass_reconciles_the_inherited_template_first() {
         "only the override reaches Sandbox Manager"
     );
 }
+
+/// Applying a batch's templates counts as progress for the facet watchdog, so
+/// Template Manager's budget and the local policy read that follows it don't
+/// add up against one quiet period.
+#[tokio::test(start_paused = true)]
+async fn a_pass_reports_progress_once_its_templates_are_applied() {
+    use network_policy::ForwardRuleReaders;
+    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
+    let progress = crate::FacetProgress::new();
+    let started = progress.last();
+    let mut managers = FakeManagers {
+        template_delay: Duration::from_secs(4),
+        ..Default::default()
+    };
+    let mut record = network_policy::PassRecord {
+        progress: Some(progress.clone()),
+        ..Default::default()
+    };
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: vec![TemplateNetworkPolicyState {
+                template: "t-1".to_owned(),
+                policy: Some(ProtoNetworkPolicyV1::default()),
+                generation: 2,
+            }],
+            sandboxes: Vec::new(),
+        },
+        &mut ReconcileStats::default(),
+        "node-1",
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut record,
+        &mut BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(progress.last(), started + Duration::from_secs(4));
+}

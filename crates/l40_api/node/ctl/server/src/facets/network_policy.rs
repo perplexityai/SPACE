@@ -53,6 +53,17 @@ pub(super) struct PassRecord {
     /// Inheriting sandboxes that waited because their template was deferred.
     /// The next pass asks for them in its first batch.
     pub(super) deferred_inheritors: BTreeSet<SandboxId>,
+    /// The facet run's progress marker, touched after each slow step of a
+    /// batch so the watchdog times the gaps between them.
+    pub(super) progress: Option<crate::FacetProgress>,
+}
+
+impl PassRecord {
+    fn touch(&self) {
+        if let Some(progress) = &self.progress {
+            progress.touch();
+        }
+    }
 }
 
 /// How long Template Manager may take to store one template's default. The
@@ -188,6 +199,7 @@ pub(super) async fn refresh_network_policy(
     let mut pass = PassRecord {
         deferred_templates,
         deferred_inheritors,
+        progress: Some(progress.clone()),
         ..PassRecord::default()
     };
     if templates.is_empty() && sandbox_ids.is_empty() {
@@ -721,8 +733,12 @@ where
             }
         }
     }
+    // Template Manager's budget and the local read, which can wait on
+    // Sandbox Manager's template fetches, each get their own quiet period.
+    pass.touch();
     let sandboxes = response.sandboxes;
     let local_sandbox_policies = managers.local_sandbox_policies(&sandboxes).await?;
+    pass.touch();
     for sandbox in sandboxes {
         let sandbox_id =
             parse_sandbox_id(&sandbox.sandbox_id).map_err(|error| error.to_string())?;
