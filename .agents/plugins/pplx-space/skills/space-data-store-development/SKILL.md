@@ -325,6 +325,49 @@ write statement in it that names a table a store owns
 external I/O (network calls, object storage, waits on another service) runs
 while its transaction is open. archcheck does not check for it.
 
+## Configs and specs: one typed document, not a column per setting
+
+This section covers configs, specs, policies and limits: values that say how
+something should be set up or behave, written by its owner and read as a unit.
+It does not cover lifecycle or observed state, timestamps, identifiers,
+generations, fencing tokens, or any value that a statement filters, joins,
+sorts, indexes, aggregates or compares in a guarded write. Those stay columns.
+
+- Store a new config or spec as one PostgreSQL `JSONB NOT NULL` column that
+  holds a JSON object, with `CHECK (jsonb_typeof(<column>) = 'object')`. On
+  SQLite, use one `TEXT` column that holds a JSON object. On PostgreSQL, don't
+  keep JSON in a `TEXT` column, or a config in a delimited string or in one
+  enum value that stands for several settings. Name the column for
+  what it configures (`pool_config`, `resources`), not for its encoding. Back
+  it with one Rust struct that derives serde, and pass it across the store API
+  as that type (the `Json<T>` rules above).
+- A new setting for something that already has a config document is a new
+  field on its struct. It is not a new column or a migration. Do not add a
+  setting column beside a config document, and do not spread one config
+  across several columns.
+- Keys stay columns, as do settings a statement must filter, join, index or
+  constrain on (for a pool: template, runtime and shape). Keep each value in
+  one place. Never copy a document field into a column that writers must keep
+  in sync.
+- Validate the document where it is written: in the struct's constructor or in
+  the API request type. The database `CHECK` covers only the shape.
+- Mixed versions (root `AGENTS.md`, "Mixed-version safety"):
+  - Give each new field `#[serde(default)]`, with a default that keeps the old
+    behavior. Skip serializing it at that default (`skip_serializing_if`), so a
+    document stays byte-identical for older readers until the field is set.
+  - The type read from the row must accept fields it does not know. Put
+    `deny_unknown_fields` on the API request type, never on the stored type.
+  - A writer that reads, changes and writes back the document must keep fields
+    it does not know, for example by flattening them into a
+    `serde_json::Map`. Otherwise an older release drops a newer release's
+    settings.
+- Debt, not precedent: `warm_pool_policies` and `kubernetes_pool_configs` keep
+  a pool's settings as one column each. There, adding a setting takes a
+  migration and an edit to every `INSERT`, upsert and `RETURNING` list. A
+  retired setting keeps its column, and one setting is repeated across tables
+  with separate column defaults. Converting an existing table is its own PR,
+  with its own mixed-version plan. Don't fold it into an unrelated change.
+
 ## PostgreSQL migrations
 
 - Squawk is a generic safety lint, not proof that a migration is safe for SPACE
