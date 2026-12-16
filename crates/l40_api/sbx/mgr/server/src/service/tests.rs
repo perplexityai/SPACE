@@ -1619,6 +1619,66 @@ pub(crate) mod service_tests {
     }
 
     #[test]
+    fn pool_adoption_waits_for_an_unresolved_policy_only_on_a_running_gateway() {
+        let unresolved = || Err(Status::deadline_exceeded("template-manager timed out"));
+
+        let error = super::grpc_pool_wait_clone::inherited_policy_to_check(unresolved(), true)
+            .expect_err("a running gateway must not be claimed with an unknown policy");
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+
+        assert_eq!(
+            super::grpc_pool_wait_clone::inherited_policy_to_check(unresolved(), false)
+                .expect("a donor without a running gateway takes its policy at launch"),
+            None
+        );
+        let resolved = super::network_policy::EffectiveNetworkPolicy::new(
+            NetworkPolicyV1::deny_all(),
+            3,
+            crate::db::PolicyAuthority::Cluster,
+            true,
+        );
+        assert_eq!(
+            super::grpc_pool_wait_clone::inherited_policy_to_check(Ok(resolved), true)
+                .expect("a resolved policy is checked"),
+            Some(NetworkPolicyV1::deny_all())
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_adoption_hydration_checks_a_policy_the_commit_did_not() {
+        use crate::gateway_capabilities::{FORWARD_RULES_UNSUPPORTED, ForwardRulesGate};
+        let resolved = NetworkPolicyV1::allow_all();
+
+        // The first lookup failed, so nothing was checked before the commit.
+        let error =
+            super::grpc_pool_wait_clone::recheck_hydration_policy(None, &resolved, || async {
+                ForwardRulesGate::Unsupported
+            })
+            .await
+            .expect_err("an unchecked policy must not reach a gateway that refuses it");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(error.message(), FORWARD_RULES_UNSUPPORTED);
+
+        // The template changed between the check and hydration.
+        let error = super::grpc_pool_wait_clone::recheck_hydration_policy(
+            Some(&NetworkPolicyV1::deny_all()),
+            &resolved,
+            || async { ForwardRulesGate::Unanswered },
+        )
+        .await
+        .expect_err("an unanswered gateway must not receive the newer policy");
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+
+        super::grpc_pool_wait_clone::recheck_hydration_policy(
+            Some(&resolved),
+            &resolved,
+            || async { panic!("the policy checked before the commit is not checked again") },
+        )
+        .await
+        .expect("the checked policy is installed");
+    }
+
+    #[test]
     fn pool_adoption_rollback_failure_preserves_the_original_status_code() {
         let error = super::grpc_pool_wait_clone::pool_adoption_rollback_failure(
             Status::invalid_argument("malformed policy"),
