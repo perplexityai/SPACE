@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	gatewaypb "github.com/perplexityai/SPACE/shim/proto/net/gateway/v1"
@@ -66,4 +67,28 @@ func TestApplyColdBootRestoreRequest(t *testing.T) {
 			t.Fatalf("unexpected ColdBootTargetEnvironment=%v", *req.ColdBootTargetEnvironment)
 		}
 	})
+}
+
+// A target with no checkpoint never reaches the Start branch, so Create itself
+// must refuse it before the ordinary create path makes a fresh sandbox.
+func TestCreateRefusesColdBootTargetWithoutCheckpoint(t *testing.T) {
+	client := &requiredEnvironmentClient{}
+	err := createPod(t, client, map[string]string{
+		sandboxRestoreTargetEnvironmentAnnotation: "sha256:" + strings.Repeat("1", 64),
+	})
+	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), sandboxRestoreTargetEnvironmentAnnotation) {
+		t.Fatalf("Create error = %v, want InvalidArgument naming %s", err, sandboxRestoreTargetEnvironmentAnnotation)
+	}
+	if len(client.creates) != 0 || client.probes != 0 {
+		t.Fatalf("sandbox-manager saw %d creates and %d probes, want none", len(client.creates), client.probes)
+	}
+
+	// Without the target, the same pod creates as before.
+	client = &requiredEnvironmentClient{}
+	if err := createPod(t, client, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.creates) != 1 {
+		t.Fatalf("creates = %d, want 1", len(client.creates))
+	}
 }

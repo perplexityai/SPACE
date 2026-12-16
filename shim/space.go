@@ -516,6 +516,14 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 	if parseErr != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid sandbox runtime upgrade annotations: %v", parseErr)
 	}
+	// A restore target only means something on a cold-boot checkpoint start.
+	// Without a checkpoint the pod would take the ordinary create path below,
+	// so refuse it here rather than silently creating a fresh sandbox.
+	if !useStartRPC && spec.sandboxRestoreTargetEnvironment() != nil {
+		err := coldBootTargetWithoutCheckpoint()
+		emitShimStepError("create", "cold_boot_restore", "cold_boot_restore", err)
+		return nil, err
+	}
 	if artifactRestore != nil {
 		artifactRestore.DiskIoMaxOperationsPerSec = sandboxDiskIOMaxOperationsPerSec
 		artifactRestore.DiskIoMaxBandwidthMibPerSec = sandboxDiskIOMaxBandwidthMiBPerSec
@@ -2634,17 +2642,21 @@ func (s *ociSpec) sandboxRestoreTargetEnvironment() *string {
 	return ptr(value)
 }
 
+func coldBootTargetWithoutCheckpoint() error {
+	return status.Errorf(
+		codes.InvalidArgument,
+		"%s requires %s=%s",
+		sandboxRestoreTargetEnvironmentAnnotation,
+		sandboxCheckpointAnnotation,
+		suspendColdBootCheckpoint,
+	)
+}
+
 func applyColdBootRestoreRequest(request *pb.StartRequest, targetEnv *string) error {
 	isColdBoot := request.Checkpoint != nil && *request.Checkpoint == suspendColdBootCheckpoint
 	if !isColdBoot {
 		if targetEnv != nil {
-			return status.Errorf(
-				codes.InvalidArgument,
-				"%s requires %s=%s",
-				sandboxRestoreTargetEnvironmentAnnotation,
-				sandboxCheckpointAnnotation,
-				suspendColdBootCheckpoint,
-			)
+			return coldBootTargetWithoutCheckpoint()
 		}
 		return nil
 	}
