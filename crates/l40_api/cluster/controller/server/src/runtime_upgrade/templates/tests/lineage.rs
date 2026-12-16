@@ -459,3 +459,91 @@ async fn base_twin_commit_pins_canary_across_default_change() -> TestResult {
     assert_eq!(fx.counts(cid).await?.done, 1);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn existing_base_twin_pool_copy_pins_canary_and_lost_lease_rolls_back() -> TestResult {
+    // (a) Lost lease during base twin commit rolls back the base twin and releases derived for retry.
+    let Some(fx) = Fixture::new().await? else {
+        return Ok(());
+    };
+    for n in ["base", "derived"] {
+        fx.template(n).await?;
+    }
+    let (_, bh) = fx.release("base", 0x2b, None).await?;
+    let (derived, dh) = fx.release("derived", 0x2d, Some(("base", &bh))).await?;
+    fx.set_default(fx.e1).await?;
+    let cid = fx.campaign(CampaignPhase::Canary, 1).await?;
+    let expire = format!(
+        "CREATE FUNCTION exp_l() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN          IF NEW.template_name='base' THEN          UPDATE runtime_upgrade_items SET lease_expires_at = clock_timestamp() - interval '1 second'          WHERE campaign_id='{cid}' AND subject_id='{derived}'; END IF; RETURN NEW; END $$;          CREATE TRIGGER exp_l AFTER INSERT ON template_releases FOR EACH ROW EXECUTE FUNCTION exp_l();"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(expire))
+        .execute(fx.pool())
+        .await?;
+    let rec = fx.reconciler();
+    for _ in 0..2 {
+        fx.tick(&rec).await;
+    }
+    assert!(fx.twin("base", &bh).await?.is_none() && fx.twin("derived", &dh).await?.is_none());
+    assert_eq!(fx.counts(cid).await?.pending, 2);
+
+    // (b) Existing base twin + copied manual pool config (new=false, copied>0) pins derived across default hold.
+    let Some(fx2) = Fixture::new().await? else {
+        return Ok(());
+    };
+    for n in ["base", "other", "derived"] {
+        fx2.template(n).await?;
+    }
+    let (base2, bh2) = fx2.release("base", 0x3b, None).await?;
+    fx2.manual_pool(base2).await?;
+    let (der2, dh2) = fx2.release("derived", 0x3d, Some(("base", &bh2))).await?;
+    let (_, oh2) = fx2.release("other", 0x3c, None).await?;
+    fx2.set_default(fx2.e1).await?;
+    let cid2 = fx2.campaign(CampaignPhase::Canary, 1).await?;
+    let db2 = Db::from(fx2.pool().clone());
+    store::insert_pending(
+        &db2,
+        cid2,
+        store::SubjectKind::TemplateRelease,
+        &[base2, der2],
+        5,
+    )
+    .await?;
+    let leased =
+        store::lease_selected_items(&db2, cid2, &[der2], std::time::Duration::from_secs(60), 1)
+            .await?;
+    let cmp2 = store::list_unfinished(&db2)
+        .await?
+        .into_iter()
+        .find(|c| c.id == cid2)
+        .expect("campaign");
+    let drv2 = fx2.driver();
+    let Ok(Prepared::Ready(level, _)) = drv2.prepare_twin(&cmp2, base2).await else {
+        panic!("expected ready");
+    };
+    // Simulate registration winning the base twin insert before commit_twin runs.
+    assert!(drv2.move_release(&cmp2, base2).await.is_ok());
+    sqlx::query("DELETE FROM kubernetes_pool_configs WHERE template_release_id <> $1")
+        .bind(base2)
+        .execute(fx2.pool())
+        .await?;
+    assert!(
+        drv2.commit_twin(&cmp2, Some(&leased[0]), true, level)
+            .await
+            .is_ok()
+    );
+    assert!(
+        store::finish_item(
+            &db2,
+            &leased[0],
+            &store::ItemOutcome::Release(store::ItemError::new("default moved"))
+        )
+        .await?
+    );
+    let rec2 = fx2.reconciler();
+    for _ in 0..3 {
+        fx2.tick(&rec2).await;
+    }
+    assert!(fx2.twin("derived", &dh2).await?.is_some() && fx2.twin("other", &oh2).await?.is_none());
+    assert_eq!(fx2.counts(cid2).await?.done, 1);
+    Ok(())
+}

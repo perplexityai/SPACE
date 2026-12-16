@@ -982,6 +982,18 @@ async fn template_canary_upgrade_preserves_legacy_retry_over_newer_untouched_rel
     let unblocked = lease_items_after(&db, cid, &mut None, LEASE, 3).await?;
     assert_eq!(unblocked.len(), 1);
     assert_eq!(unblocked[0].subject_id, rel_a);
+    // Pausing mid-lease must still allow partial-move receipt recording (and O(1) re-stamp) while refusing new leases.
+    pause_campaign(&db, cid, &PhaseChange::default()).await?;
+    let mut ptx = db.begin().await?;
+    assert!(mark_leased_partial_move(&mut ptx, &unblocked[0]).await?);
+    assert!(mark_leased_partial_move(&mut ptx, &unblocked[0]).await?);
+    ptx.commit().await?;
+    assert!(started_flag(pool, cid, rel_a).await?);
+    assert!(
+        lease_items_after(&db, cid, &mut None, LEASE, 3)
+            .await?
+            .is_empty()
+    );
     Ok(())
 }
 

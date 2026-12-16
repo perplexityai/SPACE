@@ -740,9 +740,9 @@ impl TemplateDriver {
                 )));
             }
         };
-        copy_pools(&mut tx, campaign, &subject, inserted).await?;
+        let copied = copy_pools(&mut tx, campaign, &subject, inserted).await?;
         if is_base
-            && new
+            && (new || copied > 0)
             && let Some(leased) = item
             && !pplx_space_runtime_upgrade_campaign_store::mark_leased_partial_move(&mut tx, leased)
                 .await
@@ -1031,7 +1031,7 @@ async fn copy_pools(
     campaign: &Campaign,
     subject: &ReleaseSubject,
     twin: Uuid,
-) -> Result<(), MoveError> {
+) -> Result<u64, MoveError> {
     let mut originals = releases::releases_of_hash_in_partition(
         &mut *conn,
         &subject.template_name,
@@ -1047,6 +1047,5 @@ async fn copy_pools(
         conn, &originals, twin,
     )
     .await
-    .map(|_| ())
     .map_err(|error| MoveError::database("copying the release's pool configs", error))
 }

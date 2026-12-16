@@ -151,24 +151,82 @@ where
 /// progress, fenced by the campaign phase lock, handoff lock, `canary`
 /// exclusivity, and `sandbox_memory_drops` single-drop finality. Pass an open
 /// transaction.
+async fn lock_partial_move_campaign_phase<C>(
+    tx: &mut C,
+    id: CampaignId,
+) -> Result<Option<(String, CampaignPhase)>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let (rol, can, pau) = (
+        CampaignPhase::Rolling.as_str(),
+        CampaignPhase::Canary.as_str(),
+        CampaignPhase::Paused.as_str(),
+    );
+    let p: Option<String> = sqlx::query_scalar(sql!(
+        "SELECT phase FROM runtime_upgrade_campaigns WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await?;
+    let Some(p) = p else { return Ok(None) };
+    if p == rol
+        && let Some(k) = sqlx::query_scalar::<_, String>(sql!(
+            "SELECT kind FROM runtime_upgrade_campaigns WHERE id = $1 AND phase = $2 FOR SHARE"
+        ))
+        .bind(id)
+        .bind(rol)
+        .fetch_optional((&mut *tx).into_sqlx())
+        .await?
+    {
+        return Ok(Some((k, CampaignPhase::Rolling)));
+    }
+    if p == can || p == rol || p == pau {
+        let lp = [can, rol, pau];
+        let l: Option<(String, String)> = sqlx::query_as(sql!(
+            "SELECT kind, phase FROM runtime_upgrade_campaigns WHERE id = $1 AND phase = ANY($2) FOR UPDATE"
+        ))
+        .bind(id)
+        .bind(&lp[..])
+        .fetch_optional((&mut *tx).into_sqlx())
+        .await?;
+        return Ok(l.and_then(|(k, ph)| ph.parse::<CampaignPhase>().ok().map(|cp| (k, cp))));
+    }
+    Ok(None)
+}
+
 pub async fn mark_leased_partial_move<C>(tx: &mut C, item: &LeasedItem) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    let Some((lk, lp)) = lock_leasing_campaign_phase(&mut *tx, item.campaign_id, None).await?
-    else {
+    let Some((lk, lp)) = lock_partial_move_campaign_phase(&mut *tx, item.campaign_id).await? else {
         return Ok(false);
     };
     lock_lease_handoff(&mut *tx, item.subject_kind, Handoff::Renewal).await?;
-    let q0 = sql!(
-        "SELECT 1 FROM runtime_upgrade_items WHERE campaign_id = $1 AND subject_kind = $2 AND subject_id = $3 FOR UPDATE"
-    );
-    sqlx::query(q0)
-        .bind(item.campaign_id)
-        .bind(item.subject_kind.as_str())
-        .bind(item.subject_id)
-        .fetch_optional((&mut *tx).into_sqlx())
-        .await?;
+    let row: Option<(bool, Option<bool>)> = sqlx::query_as(sql!(
+        "SELECT started, (last_error = $4 OR starts_with(last_error, $5))
+         FROM runtime_upgrade_items
+         WHERE campaign_id = $1 AND subject_kind = $2 AND subject_id = $3
+           AND phase = $6 AND lease_token = $7 AND lease_expires_at > clock_timestamp()
+         FOR UPDATE"
+    ))
+    .bind(item.campaign_id)
+    .bind(item.subject_kind.as_str())
+    .bind(item.subject_id)
+    .bind(RUN_STARTED)
+    .bind(STARTED_HOLD_PREFIX)
+    .bind(ItemPhase::InFlight.as_str())
+    .bind(item.lease_token)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await?;
+    let Some((started, has_receipt)) = row else {
+        return Ok(false);
+    };
+    // O(1) PK fast path: once this lease already pinned the item with a partial-move
+    // receipt, skip the competing-receipt scan (except single-drop finality refusal).
+    if started && has_receipt == Some(true) {
+        return Ok(lk != CampaignKind::SandboxMemoryDrops.as_str());
+    }
     let q = sqlx::query(sql!(
         "UPDATE runtime_upgrade_items
          SET started = TRUE,
