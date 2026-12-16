@@ -490,17 +490,44 @@ fn policy_facets_pull_periodically_but_do_not_publish_unprompted() {
     );
 }
 
-#[test]
-fn network_policy_fetch_fallback_only_handles_not_found() {
-    let not_found = SandboxInventoryEnrichmentError::GetNetworkPolicies(tonic::Status::not_found(
-        "missing sandbox",
-    ));
-    assert!(should_fallback_to_individual_policy_fetch(&not_found));
+/// When the batched read fails, each sandbox's policy is read on its own: a
+/// sandbox whose read fails fails alone, one Sandbox Manager doesn't have is
+/// missing, and the reads run at once, so slow ones overlap instead of adding
+/// up against the pass's watchdog.
+#[tokio::test(start_paused = true)]
+async fn each_sandbox_policy_is_read_on_its_own_and_at_once() {
+    let [found, absent, unknown, unreadable] = std::array::from_fn(|_| SandboxId::new());
+    let started = tokio::time::Instant::now();
+    let local = network_policy::read_each_sandbox_network_policy(
+        &[found, absent, unknown, unreadable],
+        |sandbox_id| async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if sandbox_id == found {
+                Ok(Some(NetworkPolicyDetail::default()))
+            } else if sandbox_id == absent {
+                Ok(None)
+            } else if sandbox_id == unknown {
+                Err(SandboxInventoryEnrichmentError::GetNetworkPolicies(
+                    tonic::Status::not_found("missing sandbox"),
+                ))
+            } else {
+                Err(SandboxInventoryEnrichmentError::GetNetworkPolicies(
+                    tonic::Status::unavailable("template policy wait timed out"),
+                ))
+            }
+        },
+    )
+    .await;
 
-    let unavailable = SandboxInventoryEnrichmentError::GetNetworkPolicies(
-        tonic::Status::unavailable("sbx-manager unavailable"),
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_secs(5),
+        "the reads overlap"
     );
-    assert!(!should_fallback_to_individual_policy_fetch(&unavailable));
+    assert_eq!(local.policies.keys().collect::<Vec<_>>(), [&found]);
+    assert_eq!(local.missing, BTreeSet::from([absent, unknown]));
+    assert_eq!(local.failed.keys().collect::<Vec<_>>(), [&unreadable]);
+    assert!(local.failed[&unreadable].contains("template policy wait timed out"));
 }
 
 #[derive(Default)]
@@ -2017,10 +2044,12 @@ async fn a_pass_connects_to_a_manager_once() {
 /// Stands in for this node's Managers: answers each template from
 /// `templates` (`Apply` when absent) and each sandbox with `Apply`, records
 /// what reached them, and has no local sandbox policies, so every sandbox is
-/// sent.
+/// sent unless its read fails (`unreadable`).
 #[derive(Default)]
 struct FakeManagers {
     templates: BTreeMap<String, Result<NetworkPolicyApplyDecision, String>>,
+    /// Sandboxes whose local policy can't be read, and why.
+    unreadable: BTreeMap<SandboxId, String>,
     sandbox_decision: Option<NetworkPolicyApplyDecision>,
     applied_templates: Vec<String>,
     applied_sandboxes: Vec<(String, bool)>,
@@ -2044,7 +2073,10 @@ impl network_policy::PolicyManagers for FakeManagers {
         &mut self,
         _sandboxes: &[SandboxNetworkPolicyState],
     ) -> Result<network_policy::LocalSandboxNetworkPolicies, String> {
-        Ok(network_policy::LocalSandboxNetworkPolicies::default())
+        Ok(network_policy::LocalSandboxNetworkPolicies {
+            failed: self.unreadable.clone(),
+            ..Default::default()
+        })
     }
 
     async fn apply_sandbox(
@@ -2084,7 +2116,7 @@ async fn rule_bearing_templates_are_held_without_failing_the_pass() {
         std::future::ready(false)
     });
     let mut stats = ReconcileStats::default();
-    let mut seen = BTreeSet::new();
+    let mut pass = network_policy::PassRecord::default();
     let mut element_errors = BTreeMap::new();
     let mut managers = FakeManagers::default();
     network_policy::apply_network_policy_state(
@@ -2096,7 +2128,7 @@ async fn rule_bearing_templates_are_held_without_failing_the_pass() {
         "node-1",
         &mut managers,
         &mut readers,
-        &mut seen,
+        &mut pass,
         &mut element_errors,
     )
     .await
@@ -2179,7 +2211,7 @@ async fn a_template_default_that_does_not_apply_holds_back_only_its_inheritors()
             "node-1",
             &mut managers,
             &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
-            &mut BTreeSet::new(),
+            &mut network_policy::PassRecord::default(),
             &mut element_errors,
         )
         .await
@@ -2204,6 +2236,108 @@ async fn a_template_default_that_does_not_apply_holds_back_only_its_inheritors()
             "{case}: not held for forward rules"
         );
     }
+}
+
+/// A pass applies a template's default once, in the first batch that needs
+/// it. An inheritor in a later batch whose default differs, because the
+/// template changed between batches, waits for the next pass instead of
+/// taking the default this node holds.
+#[tokio::test]
+async fn an_inheritor_waits_when_its_template_changed_between_batches() {
+    use network_policy::ForwardRuleReaders;
+    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
+    let inheritor = |action| SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Template as i32,
+        policy: Some(test_network_policy(action)),
+        generation: 2,
+        template: "edited".to_owned(),
+    };
+    let before = inheritor(EgressDefaultAction::Allow);
+    let after = inheritor(EgressDefaultAction::Deny);
+    let mut managers = FakeManagers::default();
+    let mut pass = network_policy::PassRecord::default();
+    let mut element_errors = BTreeMap::new();
+    let batches = [
+        GetNodeNetworkPolicyStateResponse {
+            templates: vec![TemplateNetworkPolicyState {
+                template: "edited".to_owned(),
+                policy: Some(test_network_policy(EgressDefaultAction::Allow)),
+                generation: 2,
+            }],
+            sandboxes: vec![before.clone()],
+        },
+        GetNodeNetworkPolicyStateResponse {
+            templates: Vec::new(),
+            sandboxes: vec![after.clone()],
+        },
+    ];
+    for batch in batches {
+        network_policy::apply_network_policy_state(
+            batch,
+            &mut ReconcileStats::default(),
+            "node-1",
+            &mut managers,
+            &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+            &mut pass,
+            &mut element_errors,
+        )
+        .await
+        .expect("a changed template doesn't fail the pass");
+    }
+
+    assert_eq!(managers.applied_sandboxes, [(before.sandbox_id, true)]);
+    assert_eq!(
+        element_errors.keys().collect::<Vec<_>>(),
+        [&format!("sandbox:{}", after.sandbox_id)]
+    );
+}
+
+/// A sandbox whose local policy can't be read, such as an inheritor whose
+/// default Sandbox Manager can't fetch, is an item error for the cluster to
+/// retry, and the rest of its batch still goes out.
+#[tokio::test]
+async fn an_unreadable_sandbox_policy_does_not_hold_back_its_batch() {
+    use network_policy::ForwardRuleReaders;
+    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
+    let sandbox = |source: NetworkPolicySource| SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: source as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: "cold".to_owned(),
+    };
+    let inheritor = sandbox(NetworkPolicySource::Template);
+    let override_ = sandbox(NetworkPolicySource::Override);
+    let mut managers = FakeManagers::default();
+    managers.unreadable.insert(
+        inheritor.sandbox_id.parse().unwrap(),
+        "template policy wait timed out".to_owned(),
+    );
+    let mut element_errors = BTreeMap::new();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: vec![TemplateNetworkPolicyState {
+                template: "cold".to_owned(),
+                policy: Some(ProtoNetworkPolicyV1::default()),
+                generation: 2,
+            }],
+            sandboxes: vec![inheritor.clone(), override_.clone()],
+        },
+        &mut ReconcileStats::default(),
+        "node-1",
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut network_policy::PassRecord::default(),
+        &mut element_errors,
+    )
+    .await
+    .expect("an unreadable sandbox doesn't fail the pass");
+
+    assert_eq!(managers.applied_sandboxes, [(override_.sandbox_id, false)]);
+    let item = format!("sandbox:{}", inheritor.sandbox_id);
+    assert_eq!(element_errors.keys().collect::<Vec<_>>(), [&item]);
+    assert!(element_errors[&item].contains("template policy wait timed out"));
 }
 
 /// A template whose default fails to apply doesn't stop the pass: the next
@@ -2233,7 +2367,7 @@ async fn a_template_that_fails_to_apply_does_not_stop_the_next() {
         "node-1",
         &mut managers,
         &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
-        &mut BTreeSet::new(),
+        &mut network_policy::PassRecord::default(),
         &mut element_errors,
     )
     .await
@@ -2279,7 +2413,7 @@ async fn a_sandbox_policy_answered_unsupported_is_held_and_retried() {
         "node-1",
         &mut managers,
         &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
-        &mut BTreeSet::new(),
+        &mut network_policy::PassRecord::default(),
         &mut element_errors,
     )
     .await
@@ -2326,7 +2460,7 @@ async fn a_template_lookup_that_fails_holds_back_only_its_inheritors() {
         "node-1",
         &mut managers,
         &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
-        &mut BTreeSet::new(),
+        &mut network_policy::PassRecord::default(),
         &mut element_errors,
     )
     .await
@@ -2346,7 +2480,7 @@ async fn a_rule_bearing_template_needs_both_managers_to_accept() {
         std::future::ready(manager == Manager::Template)
     });
     let mut stats = ReconcileStats::default();
-    let mut seen = BTreeSet::new();
+    let mut pass = network_policy::PassRecord::default();
     let mut managers = FakeManagers::default();
     network_policy::apply_network_policy_state(
         GetNodeNetworkPolicyStateResponse {
@@ -2368,7 +2502,7 @@ async fn a_rule_bearing_template_needs_both_managers_to_accept() {
         "node-1",
         &mut managers,
         &mut readers,
-        &mut seen,
+        &mut pass,
         &mut BTreeMap::new(),
     )
     .await
@@ -2517,7 +2651,7 @@ async fn a_sandbox_only_pass_reconciles_the_inherited_template_first() {
         "node-1",
         &mut managers,
         &mut ForwardRuleReaders::new(|_| std::future::ready(false)),
-        &mut BTreeSet::new(),
+        &mut network_policy::PassRecord::default(),
         &mut element_errors,
     )
     .await
