@@ -1694,7 +1694,12 @@ impl SandboxManagerService {
         // failed or crashed before reaching Started, restore the preserved
         // pre-boot `instance/`, `metadata.json`, and SQLite `execution_metadata`
         // before either an ordinary E0 resume or a retried E1 cold boot proceeds.
-        super::cold_boot_restore::rollback_interrupted_cold_boot_restore(self, &sandbox).await?;
+        super::cold_boot_restore::rollback_interrupted_cold_boot_restore(
+            self,
+            &sandbox,
+            restored_snapshot.storage_uri.as_deref(),
+        )
+        .await?;
         sandbox = self.lookup_sandbox(&sandbox.id)?;
 
         let sandbox_dir = std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
@@ -2227,7 +2232,8 @@ impl SandboxManagerService {
                 (self.sandbox_runtime_live)(&sandbox.id),
             )
         {
-            if start_ctx.activation_auto_lifecycle.is_some()
+            if (start_ctx.activation_auto_lifecycle.is_some()
+                || start_ctx.cold_boot_target_environment.is_some())
                 && start_ctx.space_api_route_identity.execution_generation
                     != sandbox.space_api_route_identity.execution_generation
             {
@@ -2245,6 +2251,12 @@ impl SandboxManagerService {
                         "cold-boot restore retry found a live runtime on a different execution environment",
                     ));
                 }
+                super::cold_boot_restore::discard_committed_cold_boot_on_reattach(
+                    self.cache_root(),
+                    &self.node_manager,
+                    &sandbox.id,
+                )
+                .await;
             }
             tracing::info!(
                 sandbox_id = %sandbox.id,

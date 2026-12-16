@@ -96,18 +96,39 @@ fn should_rollback_cold_boot_requires_matching_armed_artifact() {
     let armed = ArmedColdBootRollback {
         attempt_id: None,
         checkpoint_local_artifact_id: Some(first),
+        checkpoint_storage_uri: None,
         previous_execution: None,
     };
-    assert!(should_rollback_cold_boot(Some(&armed), Some(first)));
-    assert!(!should_rollback_cold_boot(Some(&armed), Some(second)));
-    assert!(!should_rollback_cold_boot(Some(&armed), None));
-    assert!(!should_rollback_cold_boot(None, Some(first)));
+    assert!(should_rollback_cold_boot(Some(&armed), Some(first), None));
+    assert!(!should_rollback_cold_boot(Some(&armed), Some(second), None));
+    assert!(!should_rollback_cold_boot(Some(&armed), None, None));
+    assert!(!should_rollback_cold_boot(None, Some(first), None));
+
+    // Remote-only checkpoint identity matches by storage_uri when local artifact ID is absent.
+    let remote = ArmedColdBootRollback {
+        attempt_id: None,
+        checkpoint_local_artifact_id: None,
+        checkpoint_storage_uri: Some("s3://bucket/snap-1".to_string()),
+        previous_execution: None,
+    };
+    assert!(should_rollback_cold_boot(
+        Some(&remote),
+        None,
+        Some("s3://bucket/snap-1"),
+    ));
+    assert!(!should_rollback_cold_boot(
+        Some(&remote),
+        None,
+        Some("s3://bucket/snap-2"),
+    ));
+
     let empty = ArmedColdBootRollback {
         attempt_id: None,
         checkpoint_local_artifact_id: None,
+        checkpoint_storage_uri: None,
         previous_execution: None,
     };
-    assert!(!should_rollback_cold_boot(Some(&empty), None));
+    assert!(!should_rollback_cold_boot(Some(&empty), None, None));
 }
 
 #[test]
@@ -191,8 +212,12 @@ fn select_cold_boot_component_handles_stock_and_custom_kernels() {
     );
 }
 
-#[test]
-fn certified_upgrade_edge_rejects_same_env_and_uncertified_target() {
+#[tokio::test]
+async fn resolve_cold_boot_target_rejects_uncertified_edges_before_node_lookup() {
+    use pplx_space_node_mgr_client::proto::{
+        ResolveExecutionEnvironmentRequest, ResolveExecutionEnvironmentResponse,
+    };
+
     let envs = CompiledEnvironment::for_architecture(Arch::X86_64).expect("compiled envs");
     let source_env = envs
         .iter()
@@ -206,26 +231,44 @@ fn certified_upgrade_edge_rejects_same_env_and_uncertified_target() {
     super::super::runtime_upgrade::check_certified_upgrade_edge(&source_exec, certified_target)
         .expect("certified edge passes");
 
-    // Same-environment move is not a certified upgrade edge.
-    assert_eq!(
-        super::super::runtime_upgrade::check_certified_upgrade_edge(
-            &source_exec,
-            source_env.definition().reference(),
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let lookups_seen = lookups.clone();
+    let node = FakeNodeManager::default()
+        .unary(
+            "ResolveExecutionEnvironment",
+            move |_: ResolveExecutionEnvironmentRequest| -> Result<ResolveExecutionEnvironmentResponse, Status> {
+                lookups_seen.fetch_add(1, Ordering::SeqCst);
+                Err(Status::internal("should not reach node-manager for uncertified edge"))
+            },
         )
+        .serve();
+    let mut client = connect_node(&node.connector()).await.unwrap();
+
+    // Same-environment move is rejected before node-manager lookup.
+    assert_eq!(
+        resolve_cold_boot_target(
+            &mut client,
+            source_env.definition().reference(),
+            &source_exec,
+        )
+        .await
         .unwrap_err()
         .code(),
         tonic::Code::FailedPrecondition
     );
 
-    // Arbitrary uncertified target reference fails closed.
+    // Arbitrary uncertified target reference is rejected before node-manager lookup.
     assert_eq!(
-        super::super::runtime_upgrade::check_certified_upgrade_edge(
-            &source_exec,
-            TARGET.parse().unwrap(),
-        )
-        .unwrap_err()
-        .code(),
+        resolve_cold_boot_target(&mut client, TARGET.parse().unwrap(), &source_exec)
+            .await
+            .unwrap_err()
+            .code(),
         tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        lookups.load(Ordering::SeqCst),
+        0,
+        "uncertified targets must fail before querying node-manager"
     );
 }
 
@@ -308,7 +351,7 @@ async fn preserve_publishes_armed_marker_only_after_snapshot_and_clears_stale_wi
         .unwrap();
     let row = service.lookup_sandbox(&id.to_string()).unwrap();
     let mut client = connect_node(&service.node_manager).await.unwrap();
-    let err = preserve_before_cold_boot(&service, &mut client, &row)
+    let err = preserve_before_cold_boot(&service, &mut client, &row, None, None)
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Internal);
@@ -320,11 +363,40 @@ async fn preserve_publishes_armed_marker_only_after_snapshot_and_clears_stale_wi
 
     // 2) When instance/ is absent, stale snapshot is STILL deleted before arming.
     std::fs::remove_dir_all(cache.join(id.to_string()).join("instance")).unwrap();
-    preserve_before_cold_boot(&service, &mut client, &row)
+    preserve_before_cold_boot(&service, &mut client, &row, None, None)
         .await
         .expect("preserve succeeds without instance/");
     assert_eq!(deletes.load(Ordering::SeqCst), 2);
     assert!(preserved_armed_path(&cache, &id.to_string()).exists());
+
+    // 3) When DeleteBtrfsSnapshot fails without instance/, preserve fails and
+    // does NOT publish the armed rollback marker.
+    std::fs::remove_file(preserved_armed_path(&cache, &id.to_string())).unwrap();
+    let node_del_fail = FakeNodeManager::default()
+        .unary(
+            "DeleteBtrfsSnapshot",
+            |_: DeleteBtrfsSnapshotRequest| -> Result<DeleteBtrfsSnapshotResponse, Status> {
+                Err(Status::internal("stale delete failed"))
+            },
+        )
+        .serve();
+    let mut fail_client = connect_node(&node_del_fail.connector()).await.unwrap();
+    let err = preserve_before_cold_boot(&service, &mut fail_client, &row, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Internal);
+    assert!(
+        !preserved_armed_path(&cache, &id.to_string()).exists(),
+        "failed stale-snapshot delete must not publish armed rollback sidecar"
+    );
+
+    // 4) Refuses to arm when neither local artifact ID nor storage URI is available.
+    let mut unpinned_row = row.clone();
+    unpinned_row.current_local_artifact_id = None;
+    let err = preserve_before_cold_boot(&service, &mut client, &unpinned_row, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
 
     service.shutdown_token.cancel();
     service.task_tracker.close();
@@ -351,6 +423,7 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
     let armed = ArmedColdBootRollback {
         attempt_id: None,
         checkpoint_local_artifact_id: Some(artifact_id),
+        checkpoint_storage_uri: None,
         previous_execution: None,
     };
     std::fs::write(
@@ -373,7 +446,7 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
     let row = service.lookup_sandbox(&id.to_string()).unwrap();
     assert_eq!(row.execution_metadata, Some(target_exec));
 
-    rollback_interrupted_cold_boot_restore(&service, &row)
+    rollback_interrupted_cold_boot_restore(&service, &row, None)
         .await
         .expect("rollback clears aborted execution binding");
 
@@ -519,10 +592,10 @@ async fn late_discard_does_not_delete_newer_attempts_backup() {
     let mut client = connect_node(&service.node_manager).await.unwrap();
 
     // Arm attempt 1, then a later attempt 2 overwrites the backup.
-    let attempt_1 = preserve_before_cold_boot(&service, &mut client, &row)
+    let attempt_1 = preserve_before_cold_boot(&service, &mut client, &row, None, None)
         .await
         .expect("arm attempt 1");
-    let attempt_2 = preserve_before_cold_boot(&service, &mut client, &row)
+    let attempt_2 = preserve_before_cold_boot(&service, &mut client, &row, None, None)
         .await
         .expect("arm attempt 2");
     assert_ne!(attempt_1, attempt_2);

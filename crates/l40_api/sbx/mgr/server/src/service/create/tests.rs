@@ -1125,7 +1125,12 @@ async fn cold_boot_restore_preserves_after_allocate_and_before_prepare() {
             route_identity_provenance:
                 crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
             open_activation_claim_eligible: false,
-            restored_snapshot: RestoredSnapshotProvenance::default(),
+            restored_snapshot: RestoredSnapshotProvenance {
+                local_artifact_id: Some(
+                    pplx_space_snapshot_model::LocalArtifactId::new().to_string(),
+                ),
+                ..RestoredSnapshotProvenance::default()
+            },
             expected_node_execution: None,
         }),
     )

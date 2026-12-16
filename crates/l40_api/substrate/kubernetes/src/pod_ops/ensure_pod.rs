@@ -130,6 +130,23 @@ pub(super) fn runtime_upgrade_stale_reason(
         .then_some(StalePodReason::RuntimeUpgradeNotRendered)
 }
 
+/// Whether `pod` lacks the requested `ColdBootRestore` checkpoint and target
+/// environment. When `cold_boot_target` is `None` (pair disabled), an
+/// already-running cold-boot pod is allowed to finish instead of being
+/// replaced.
+pub(super) fn cold_boot_restore_stale_reason(
+    pod: &SandboxPodView,
+    cold_boot_target: Option<pplx_space_execution_spec::EnvironmentReference>,
+) -> Option<StalePodReason> {
+    let target = cold_boot_target?;
+    let carries_checkpoint = pod.annotation(SandboxPodKey::Checkpoint)
+        == Some(pplx_space_sandbox_pod::SUSPEND_COLD_BOOT_CHECKPOINT);
+    let carries_target = pod
+        .annotation(SandboxPodKey::ColdBootTargetEnvironment)
+        .is_some_and(|raw| raw == target.to_string());
+    (!(carries_checkpoint && carries_target)).then_some(StalePodReason::RuntimeUpgradeNotCarried)
+}
+
 /// The answer of a materialization rendering `upgrade` that lost its ownership
 /// of the execution: retryable, since the activation that owns the execution
 /// drives it, and the caller would otherwise wait on this pod's upgrade until
@@ -308,8 +325,11 @@ impl KubernetesSubstrate {
         claim: &SandboxExecutionClaim,
         pod: &SandboxPodView,
         suspend_restore_storage_uri: Option<&str>,
-        upgrade: Option<&PodUpgrade>,
-        upgrade_kept: bool,
+        (upgrade, upgrade_kept, cold_boot_target_environment): (
+            Option<&PodUpgrade>,
+            bool,
+            Option<pplx_space_execution_spec::EnvironmentReference>,
+        ),
     ) -> Result<Option<StalePodReason>, SubstrateError> {
         // A kept pod's upgrade is there only to settle that pod
         // (`PodMaterializationOwnership::runtime_upgrade_kept`), so the pod
@@ -339,6 +359,9 @@ impl KubernetesSubstrate {
             return Ok(Some(StalePodReason::PodRevoked));
         }
         if let Some(reason) = runtime_upgrade_stale_reason(pod, upgrade, &sandbox.lifecycle) {
+            return Ok(Some(reason));
+        }
+        if let Some(reason) = cold_boot_restore_stale_reason(pod, cold_boot_target_environment) {
             return Ok(Some(reason));
         }
         // Pod phase and restore annotations do not identify a STOP episode.
@@ -424,7 +447,11 @@ impl KubernetesSubstrate {
         own: (Option<uuid::Uuid>, Option<SandboxActivationAttemptId>),
         existing: &SandboxPodView,
         suspend_restore_storage_uri: Option<&str>,
-        (upgrade, upgrade_kept): (Option<&PodUpgrade>, bool),
+        (upgrade, upgrade_kept, cold_boot_target_environment): (
+            Option<&PodUpgrade>,
+            bool,
+            Option<pplx_space_execution_spec::EnvironmentReference>,
+        ),
         witness: &mut UpgradePodWitness,
     ) -> Result<bool, SubstrateError> {
         let Some(reason) = self
@@ -433,8 +460,7 @@ impl KubernetesSubstrate {
                 claim,
                 existing,
                 suspend_restore_storage_uri,
-                upgrade,
-                upgrade_kept,
+                (upgrade, upgrade_kept, cold_boot_target_environment),
             )
             .await?
         else {
@@ -1105,6 +1131,7 @@ impl KubernetesSubstrate {
             let ok_upg = |p: &SandboxPodView| {
                 runtime_upgrade_stale_reason(p, runtime_upgrade.as_ref(), &sandbox.lifecycle)
                     .is_none()
+                    && cold_boot_restore_stale_reason(p, cold_boot_target_environment).is_none()
             };
             let not_rev = |p: &SandboxPodView| {
                 !self
@@ -1473,6 +1500,8 @@ impl KubernetesSubstrate {
                             &sandbox.lifecycle,
                         )
                         .is_some()
+                        || cold_boot_restore_stale_reason(&pod, cold_boot_target_environment)
+                            .is_some()
                 });
             if !runtime_upgrade_rejects_pod
                 && !stale_restore_execution_create(
@@ -1518,8 +1547,11 @@ impl KubernetesSubstrate {
                         &claim,
                         existing,
                         suspend_restore_storage_uri,
-                        runtime_upgrade.as_ref(),
-                        runtime_upgrade_kept,
+                        (
+                            runtime_upgrade.as_ref(),
+                            runtime_upgrade_kept,
+                            cold_boot_target_environment,
+                        ),
                     )
                     .await?
                 {
@@ -1673,8 +1705,11 @@ impl KubernetesSubstrate {
                         &claim,
                         &existing,
                         suspend_restore_storage_uri,
-                        runtime_upgrade.as_ref(),
-                        runtime_upgrade_kept,
+                        (
+                            runtime_upgrade.as_ref(),
+                            runtime_upgrade_kept,
+                            cold_boot_target_environment,
+                        ),
                     )
                     .await?
                 {
@@ -2139,7 +2174,11 @@ impl KubernetesSubstrate {
                         materialization_own,
                         &existing,
                         suspend_restore_storage_uri,
-                        (runtime_upgrade.as_ref(), runtime_upgrade_kept),
+                        (
+                            runtime_upgrade.as_ref(),
+                            runtime_upgrade_kept,
+                            cold_boot_target_environment,
+                        ),
                         witness,
                     )
                     .await
@@ -2182,7 +2221,11 @@ impl KubernetesSubstrate {
                                 materialization_own,
                                 &existing,
                                 suspend_restore_storage_uri,
-                                (runtime_upgrade.as_ref(), runtime_upgrade_kept),
+                                (
+                                    runtime_upgrade.as_ref(),
+                                    runtime_upgrade_kept,
+                                    cold_boot_target_environment,
+                                ),
                                 witness,
                             )
                             .await

@@ -45,6 +45,8 @@ struct ArmedColdBootRollback {
     #[serde(default)]
     attempt_id: Option<Uuid>,
     checkpoint_local_artifact_id: Option<LocalArtifactId>,
+    #[serde(default)]
+    checkpoint_storage_uri: Option<String>,
     previous_execution: Option<ExecutionMetadata>,
 }
 
@@ -206,16 +208,57 @@ fn remove_sidecar_file(sandbox_id: &str, path: &Path) {
     }
 }
 
+fn write_metadata_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "metadata atomic write path has no parent",
+        )
+    })?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(contents)?;
+    temporary.as_file().sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o660))?;
+    }
+    temporary.persist(path).map_err(|error| error.error)?;
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Preserve local `instance/` (via read-only btrfs snapshot when present),
 /// `metadata.json`, and prior SQLite `execution_metadata` before the first
-/// mutation of a `ColdBootRestore` attempt. Publishes the armed rollback marker
-/// only after any stale snapshot is cleared and this attempt's own snapshot
-/// (when `instance/` exists) has succeeded.
+/// mutation of a `ColdBootRestore` attempt. Requires a stable checkpoint
+/// identity (`local_artifact_id` or `storage_uri`) before mutating disk or
+/// SQLite, and publishes the armed rollback marker only after any stale
+/// snapshot is cleared and this attempt's own snapshot (when `instance/`
+/// exists) has succeeded.
 pub(super) async fn preserve_before_cold_boot(
     service: &SandboxManagerService,
     node_client: &mut NodeManagerGrpcClient,
     sandbox: &crate::db::SandboxRow,
+    checkpoint_local_artifact_id: Option<LocalArtifactId>,
+    checkpoint_storage_uri: Option<&str>,
 ) -> Result<Uuid, Status> {
+    let effective_artifact_id = checkpoint_local_artifact_id.or(sandbox.current_local_artifact_id);
+    let effective_storage_uri = checkpoint_storage_uri
+        .map(str::trim)
+        .filter(|uri| !uri.is_empty());
+    if effective_artifact_id.is_none() && effective_storage_uri.is_none() {
+        return Err(Status::failed_precondition(
+            "cold-boot restore requires a stable checkpoint identity before mutating disk",
+        ));
+    }
+
     let lock = cold_boot_backup_lock(&sandbox.id);
     let _backup_guard = lock.lock().await;
     let cache_root = service.cache_root();
@@ -269,7 +312,8 @@ pub(super) async fn preserve_before_cold_boot(
     let attempt_id = Uuid::now_v7();
     let armed = ArmedColdBootRollback {
         attempt_id: Some(attempt_id),
-        checkpoint_local_artifact_id: sandbox.current_local_artifact_id,
+        checkpoint_local_artifact_id: effective_artifact_id,
+        checkpoint_storage_uri: effective_storage_uri.map(str::to_string),
         previous_execution: sandbox.execution_metadata.clone(),
     };
     let armed_bytes = serde_json::to_vec(&armed)
@@ -286,10 +330,14 @@ pub(super) async fn preserve_before_cold_boot(
 fn should_rollback_cold_boot(
     armed: Option<&ArmedColdBootRollback>,
     current_local_artifact_id: Option<LocalArtifactId>,
+    current_storage_uri: Option<&str>,
 ) -> bool {
     armed.is_some_and(|record| {
-        record.checkpoint_local_artifact_id.is_some()
-            && record.checkpoint_local_artifact_id == current_local_artifact_id
+        let local_matches = record.checkpoint_local_artifact_id.is_some()
+            && record.checkpoint_local_artifact_id == current_local_artifact_id;
+        let remote_matches = record.checkpoint_storage_uri.is_some()
+            && record.checkpoint_storage_uri.as_deref() == current_storage_uri;
+        local_matches || remote_matches
     })
 }
 
@@ -302,6 +350,7 @@ fn should_rollback_cold_boot(
 pub(super) async fn rollback_interrupted_cold_boot_restore(
     service: &SandboxManagerService,
     sandbox: &crate::db::SandboxRow,
+    current_storage_uri: Option<&str>,
 ) -> Result<(), Status> {
     let lock = cold_boot_backup_lock(&sandbox.id);
     let _backup_guard = lock.lock().await;
@@ -321,7 +370,11 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
         None
     };
 
-    if !should_rollback_cold_boot(armed.as_ref(), sandbox.current_local_artifact_id) {
+    if !should_rollback_cold_boot(
+        armed.as_ref(),
+        sandbox.current_local_artifact_id,
+        current_storage_uri,
+    ) {
         // Stale leftover from a previously committed restore (e.g. crash or
         // delete failure after `Started` committed): discard without touching
         // the live disk or metadata.
@@ -357,11 +410,8 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
     if meta_path.exists() {
         let bytes = std::fs::read(&meta_path)
             .map_err(|error| Status::internal(format!("read preserved metadata.json: {error}")))?;
-        crate::snapshot_scheduler::write_file_atomic(
-            cache_root.join(sandbox_id).join("metadata.json"),
-            &bytes,
-        )
-        .map_err(|error| Status::internal(format!("restore metadata.json: {error}")))?;
+        write_metadata_file_atomic(&cache_root.join(sandbox_id).join("metadata.json"), &bytes)
+            .map_err(|error| Status::internal(format!("restore metadata.json: {error}")))?;
         remove_sidecar_file(sandbox_id, &meta_path);
     }
 
@@ -405,6 +455,25 @@ pub(super) async fn discard_preserved_cold_boot(
         return;
     };
     if record.attempt_id != Some(expected_attempt_id) {
+        return;
+    }
+    discard_preserved_cold_boot_locked(cache_root, node_manager, sandbox_id).await;
+}
+
+/// Settle any leftover armed cold-boot marker and backup when a retry
+/// reattaches to a live `Started` runtime (for example after a manager restart
+/// between committing `Started` and running the post-commit finalizer).
+pub(super) async fn discard_committed_cold_boot_on_reattach(
+    cache_root: &Path,
+    node_manager: &crate::node_manager_transport::NodeManagerConnector,
+    sandbox_id: &str,
+) {
+    let lock = cold_boot_backup_lock(sandbox_id);
+    let _backup_guard = lock.lock().await;
+    if !preserved_armed_path(cache_root, sandbox_id).exists()
+        && !preserved_metadata_path(cache_root, sandbox_id).exists()
+        && !preserved_snapshot_path(cache_root, sandbox_id).exists()
+    {
         return;
     }
     discard_preserved_cold_boot_locked(cache_root, node_manager, sandbox_id).await;
