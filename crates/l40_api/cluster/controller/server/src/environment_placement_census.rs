@@ -2,7 +2,7 @@
 //! still starting, are on nodes the environment placement gate, on, would not
 //! have placed them on, as the
 //! `environment_placement.running_pods` gauge
-//! (`pplx_space_api::metrics::environment_placement`).
+//! (`pplx_space_control_plane::metrics::environment_placement`).
 //!
 //! kube-scheduler chooses a pod's node, so on Kubernetes "would the gate
 //! refuse this placement" can be asked only after the fact. While the gate is
@@ -33,11 +33,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kube::runtime::reflector::Store;
-use pplx_space_api::controllers::substrate::environment_placement::EnvironmentPlacementGate;
-use pplx_space_api::controllers::substrate::kubernetes::{
+use pplx_space_control_plane::controllers::substrate::environment_placement::EnvironmentPlacementGate;
+use pplx_space_control_plane::controllers::substrate::kubernetes::{
     K8sCaches, ReflectorReady, SandboxPodKey, SandboxPodView,
 };
-use pplx_space_api::metrics::environment_placement::{
+use pplx_space_control_plane::metrics::environment_placement::{
     self as metrics, PendingPodReason, RunningPodPlacement,
 };
 use pplx_space_execution_spec::EnvironmentReference;

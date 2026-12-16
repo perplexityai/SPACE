@@ -3,61 +3,15 @@
 //! preview call the admin API makes of a node.
 
 use super::*;
-use crate::controllers::substrate::Substrate;
 use pplx_space_node_model::NodeRole;
 use pplx_space_node_registration_store::drain_v2::StoredV2Status;
 
-/// The flag that lets `:drain` start a v2 drain
-/// ([`crate::controllers::DrainV2Switch`]). The API's stop gate doesn't read
-/// it: it follows the drain a node records.
-pub const DRAIN_V2_ENABLED_ENV: &str = crate::controllers::DrainV2Switch::ENV;
-
-/// The environment variable that bounds how many nodes v2 drains evacuate
-/// at once.
-pub const DRAIN_V2_MAX_EVACUATING_NODES_ENV: &str = "SPACE_DRAIN_V2_MAX_EVACUATING_NODES";
-
-/// How many nodes v2 drains evacuate at once by default
-/// ([`DRAIN_V2_MAX_EVACUATING_NODES_ENV`]). Each node runs its own window of
-/// suspends and uploads (sandbox-manager's `SPACE_DRAIN_NODE_WINDOW`, 8), so
-/// 4 nodes put at most 32 sandboxes' suspends and uploads in flight across
-/// the cluster, half the 64 the v1 drain shared with its restores.
-pub const DEFAULT_DRAIN_V2_MAX_EVACUATING_NODES: usize = 4;
-
-/// The largest cap [`DRAIN_V2_MAX_EVACUATING_NODES_ENV`] may set.
-pub const MAX_DRAIN_V2_MAX_EVACUATING_NODES: usize = 1024;
-
-/// The cap `raw`, [`DRAIN_V2_MAX_EVACUATING_NODES_ENV`]'s value, sets: unset
-/// is the default; anything but a number from 1 to
-/// [`MAX_DRAIN_V2_MAX_EVACUATING_NODES`] is refused while drain v2 is
-/// `enabled`. With drain v2 off no `:drain` reads the cap, so an invalid
-/// value must not stop the API from starting: it is logged once, here, and
-/// the default kept.
-pub fn drain_v2_max_evacuating_nodes(enabled: bool, raw: Option<&str>) -> Result<usize, String> {
-    let Some(raw) = raw else {
-        return Ok(DEFAULT_DRAIN_V2_MAX_EVACUATING_NODES);
-    };
-    let cap = raw
-        .trim()
-        .parse::<usize>()
-        .ok()
-        .filter(|cap| (1..=MAX_DRAIN_V2_MAX_EVACUATING_NODES).contains(cap))
-        .ok_or_else(|| {
-            format!(
-                "{DRAIN_V2_MAX_EVACUATING_NODES_ENV} must be a number from 1 to \
-                 {MAX_DRAIN_V2_MAX_EVACUATING_NODES}, not {raw:?}"
-            )
-        });
-    match cap {
-        Err(error) if !enabled => {
-            tracing::warn!(
-                %error,
-                "{DRAIN_V2_ENABLED_ENV} is off, so the invalid evacuation cap is ignored"
-            );
-            Ok(DEFAULT_DRAIN_V2_MAX_EVACUATING_NODES)
-        }
-        cap => cap,
-    }
-}
+#[cfg(test)]
+pub(super) use crate::drain_probe::{
+    DEFAULT_DRAIN_V2_MAX_EVACUATING_NODES, DRAIN_NODE_PROBE_TIMEOUT,
+    MAX_DRAIN_V2_MAX_EVACUATING_NODES, V2DrainPreview, V2DrainProbe, drain_v2_max_evacuating_nodes,
+};
+use crate::drain_probe::{DRAIN_V2_ENABLED_ENV, DRAIN_V2_MAX_EVACUATING_NODES_ENV};
 
 /// The longest hold a v2 drain takes, a year: what bounds the deadline's
 /// arithmetic.
@@ -618,91 +572,6 @@ pub(super) fn drain_v2_node_refusals(
     .filter_map(Result::err)
     .map(|refusal| refusal.message)
     .collect()
-}
-
-/// A node's answer to [`V2DrainProbe::preview`].
-pub type V2DrainPreview<'a> = std::pin::Pin<
-    Box<
-        dyn std::future::Future<
-                Output = Result<
-                    pplx_space_sbx_mgr_client::proto::PreviewDrainNodeResponse,
-                    DrainPreviewError,
-                >,
-            > + Send
-            + 'a,
-    >,
->;
-
-/// The `PreviewDrainNode` call the node page and `:drain`'s up-front
-/// stopped-sandbox check ask for. Production calls the
-/// node through its node-api ([`NodeApiV2DrainProbe`]); tests script it.
-/// The admin API makes no `DrainNode` call: only the cluster controller
-/// drives a drain.
-pub trait V2DrainProbe: Send + Sync {
-    /// The node's answer to `PreviewDrainNode`: what an evacuating v2 drain
-    /// would find on it now, with nothing changed on the node. The preview
-    /// handler bounds it (`DRAIN_PREVIEW_DEADLINE` in
-    /// `nodes/drain_preview.rs`).
-    fn preview<'a>(
-        &'a self,
-        substrate: &'a Substrate,
-        target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
-    ) -> V2DrainPreview<'a>;
-
-    /// The readiness GET needs a complete inventory; drain-start does not.
-    fn preview_readiness<'a>(
-        &'a self,
-        substrate: &'a Substrate,
-        target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
-    ) -> V2DrainPreview<'a> {
-        self.preview(substrate, target)
-    }
-}
-
-/// [`V2DrainProbe`] through the node's internal node-api.
-pub struct NodeApiV2DrainProbe;
-
-/// How long the `PreviewDrainNode` call waits for the node's answer, once
-/// connected.
-pub(super) const DRAIN_NODE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-impl V2DrainProbe for NodeApiV2DrainProbe {
-    fn preview<'a>(
-        &'a self,
-        substrate: &'a Substrate,
-        target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
-    ) -> V2DrainPreview<'a> {
-        Box::pin(probe_preview(substrate, target, false))
-    }
-
-    fn preview_readiness<'a>(
-        &'a self,
-        substrate: &'a Substrate,
-        target: &'a crate::controllers::substrate::OwnedNodeApiTarget,
-    ) -> V2DrainPreview<'a> {
-        Box::pin(probe_preview(substrate, target, true))
-    }
-}
-
-async fn probe_preview(
-    substrate: &Substrate,
-    target: &crate::controllers::substrate::OwnedNodeApiTarget,
-    include_orphan_inventory: bool,
-) -> Result<pplx_space_sbx_mgr_client::proto::PreviewDrainNodeResponse, DrainPreviewError> {
-    let mut client = crate::controllers::substrate::connect_internal_node_api_client_for_target(
-        substrate,
-        &target.as_target(),
-        DRAIN_NODE_PROBE_TIMEOUT,
-    )
-    .await
-    .map_err(|error| DrainPreviewError::Unreachable(error.to_string()))?;
-    client
-        .preview_drain_node(pplx_space_sbx_mgr_client::proto::PreviewDrainNodeRequest {
-            include_orphan_inventory,
-        })
-        .await
-        .map(tonic::Response::into_inner)
-        .map_err(DrainPreviewError::from_status)
 }
 
 /// RFC 3339 of Unix seconds `seconds`; `None` out of range.

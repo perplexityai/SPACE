@@ -3,7 +3,7 @@ use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_template_model::BuildRunId;
 
 use super::*;
-use crate::public_template_operations::tests::{
+use crate::routes::admin::test_fixtures::template_delete_fixtures::{
     claimed_delete_operation, insert_policy, insert_pool_config, insert_pool_slot, insert_release,
 };
 use pplx_space_cluster_pool::{PoolConfigOwner, PoolSlotState};
@@ -2304,8 +2304,10 @@ async fn an_admin_release_delete_and_the_template_mark_queue_rather_than_deadloc
     .ok_or("the release is gone")?;
 
     let operation =
-        crate::public_template_operations::tests::create_delete_operation(&db.pool, &template)
-            .await?;
+        crate::routes::admin::test_fixtures::template_delete_fixtures::create_delete_operation(
+            &db.pool, &template,
+        )
+        .await?;
 
     // The release's only tag, `prod`, locked as a tag move locks it.
     let mut holder = db.pool.begin().await?;

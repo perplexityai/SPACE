@@ -7,7 +7,7 @@ use std::str::FromStr;
 use k8s_openapi::api::core::v1::Node;
 use kube::api::{Patch, PatchParams};
 
-use pplx_space_api::controllers::substrate::connect_internal_node_api_client_for_target;
+use pplx_space_control_plane::controllers::substrate::connect_internal_node_api_client_for_target;
 use pplx_space_postgres_pool::TxSettings as _;
 use pplx_space_sandbox_store::drain_terminate::evacuation_verdict::ReportedEvacuation;
 use pplx_space_sandbox_store::drain_terminate::pin_repair::{

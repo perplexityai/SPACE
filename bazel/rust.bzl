@@ -336,6 +336,7 @@ def _with_kind_test_hooks(name, kwargs):
 _TEST_HOOKS_LIBRARY_PACKAGES = (
     "crates/l40_api/api",
     "crates/l40_api/build/mgr/engine",
+    "crates/l40_api/control/plane",
     "crates/l40_api/credmgr/server",
     "crates/l40_api/data/plane/sessions",
     "crates/l40_api/internal/api/server",
@@ -347,6 +348,7 @@ _TEST_HOOKS_DEP_REWRITES = {
     "//crates/l10_foundation/test/hooks:lib": "//crates/l10_foundation/test/hooks:lib_test_hooks",
     "//crates/l40_api/api:lib": "//crates/l40_api/api:lib_test_hooks",
     "//crates/l40_api/build/mgr/engine:lib": "//crates/l40_api/build/mgr/engine:lib_test_hooks",
+    "//crates/l40_api/control/plane:lib": "//crates/l40_api/control/plane:lib_test_hooks",
     "//crates/l40_api/credmgr/server:lib": "//crates/l40_api/credmgr/server:lib_test_hooks",
     "//crates/l40_api/data/plane/sessions:lib": "//crates/l40_api/data/plane/sessions:lib_test_hooks",
     "//crates/l40_api/internal/api/server:lib": "//crates/l40_api/internal/api/server:lib_test_hooks",

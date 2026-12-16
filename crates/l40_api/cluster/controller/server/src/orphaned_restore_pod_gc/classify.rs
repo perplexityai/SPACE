@@ -9,7 +9,7 @@
 //! timestamp — see the reconciler's `first_seen_orphan` doc.
 
 use jiff::Timestamp;
-use pplx_space_api::controllers::substrate::kubernetes::{SandboxPodKey, SandboxPodView};
+use pplx_space_control_plane::controllers::substrate::kubernetes::{SandboxPodKey, SandboxPodView};
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_pod::SANDBOX_POOL_ROLE_WARM;

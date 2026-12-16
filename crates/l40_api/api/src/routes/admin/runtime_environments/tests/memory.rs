@@ -386,7 +386,12 @@ async fn audit_persistence_is_atomic_with_memory_policy_commit_and_disconnect() 
     };
     let (p, e0, e1) = (&h.db.pool, environment(0), environment(1));
     let sc = base.sandbox_controller.clone();
-    let cached = || sc.cached_runtime_policy_for_test();
+    let cached = || {
+        sc.substrate()
+            .as_kubernetes()
+            .expect("cached_runtime_policy_for_test requires kubernetes")
+            .cached_runtime_policy_for_test()
+    };
     assert_eq!(cached().await?.policy.default_environment, None);
     assert_eq!(h.set_default(e1).await.0, StatusCode::OK);
     assert_eq!(cached().await?.policy.default_environment, Some(e1));

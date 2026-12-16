@@ -488,44 +488,5 @@ fn u64_to_i64(value: u64) -> i64 {
     i64::try_from(value).expect("disk I/O request was range validated")
 }
 
-impl From<WarmPoolPolicyRecord> for WarmPoolPolicyResponse {
-    fn from(row: WarmPoolPolicyRecord) -> Self {
-        let disk_io_limits = row
-            .disk_io_max_operations_per_sec
-            .zip(row.disk_io_max_bandwidth_mib_per_sec)
-            .and_then(|(operations, bandwidth)| {
-                Some((
-                    u64::try_from(operations).ok()?,
-                    u64::try_from(bandwidth).ok()?,
-                ))
-            });
-        Self {
-            template_name: row.template_name,
-            runtime: row.runtime,
-            vcpu: row.vcpu.cast_unsigned(),
-            memory_mib: row.memory_mib.cast_unsigned(),
-            disk_mib: row.disk_mib.and_then(|value| u32::try_from(value).ok()),
-            min_ready_slots: row.min_ready_slots.cast_unsigned(),
-            max_ready_slots: row.max_ready_slots.cast_unsigned(),
-            refill_per_tick: row.refill_per_tick.cast_unsigned(),
-            max_warming_slots: row.max_warming_slots.cast_unsigned(),
-            retain_releases: row.retain_releases.cast_unsigned(),
-            retain_shape_on_miss: true,
-            disk_io_max_operations_per_sec: disk_io_limits.map(|limits| limits.0),
-            disk_io_max_bandwidth_mib_per_sec: disk_io_limits.map(|limits| limits.1),
-            disk_io_source: disk_io_limits.map(|_| "warm_pool"),
-            enabled: row.enabled,
-            created_at: row
-                .created_at
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_default(),
-            updated_at: row
-                .updated_at
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_default(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests;

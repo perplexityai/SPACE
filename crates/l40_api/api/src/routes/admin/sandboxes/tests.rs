@@ -1923,9 +1923,8 @@ mod cross_org_routes {
 #[tokio::test]
 async fn admin_create_is_admitted_for_the_sandbox_it_records()
 -> pplx_space_db_test_fixtures::TestDbResult<()> {
-    use crate::controllers::sandbox::lifecycle::user_admission::{
-        UserLifecycleRequest, recorded::admitted,
-    };
+    use crate::controllers::sandbox::lifecycle::user_admission::UserLifecycleRequest;
+    use pplx_space_sandbox_lifecycle::user_admission::recorded::admitted;
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let created = create_sandbox_for_org(
         &Db::from(db.pool.clone()),

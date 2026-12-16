@@ -23,15 +23,15 @@ use k8s_openapi::api::core::v1::Pod;
 #[cfg(test)]
 use kube::Api;
 use kube::{Client, Error as KubeError, runtime::reflector::Store};
-use pplx_space_api::controllers::substrate::environment_placement::pool_pod_environment;
-use pplx_space_api::controllers::substrate::kubernetes::SandboxPodView;
-use pplx_space_api::controllers::substrate::{ReflectorReady, Substrate};
-use pplx_space_api::node_group_placement::{
-    NodeGroupPlacementResolveError, NodeGroupPlacementResolver, PlacementSubject,
-    ResolvePath as NodeGroupResolvePath, ResolvedPlacement,
-};
 use pplx_space_cluster_pool::{
     PoolConfig, PoolConfigRead, PoolSlot, PoolSlotCounts, WarmPoolStore,
+};
+use pplx_space_control_plane::controllers::substrate::environment_placement::pool_pod_environment;
+use pplx_space_control_plane::controllers::substrate::kubernetes::SandboxPodView;
+use pplx_space_control_plane::controllers::substrate::{ReflectorReady, Substrate};
+use pplx_space_control_plane::node_group_placement::{
+    NodeGroupPlacementResolveError, NodeGroupPlacementResolver, PlacementSubject,
+    ResolvePath as NodeGroupResolvePath, ResolvedPlacement,
 };
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_pod::{DEFAULT_SANDBOX_PROXY_PORT, PodEnvironment, SandboxPodConfigValues};
@@ -342,7 +342,7 @@ enum TimedIoError<E> {
 type PoolEnvironmentRead = Result<
     Option<PodEnvironment>,
     TimedIoError<
-        pplx_space_api::controllers::substrate::environment_placement::BoundEnvironmentError,
+        pplx_space_control_plane::controllers::substrate::environment_placement::BoundEnvironmentError,
     >,
 >;
 

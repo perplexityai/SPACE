@@ -3,17 +3,19 @@ use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use pplx_space_api::cluster_admission::{ClusterSandboxAdmission, ClusterSandboxAdmissionConfig};
-use pplx_space_api::controllers::sandbox::SandboxController;
-use pplx_space_api::controllers::substrate::Substrate;
-use pplx_space_api::egress_profiles::EgressProfiles;
-use pplx_space_api::fork_operation_executor::ForkSandboxOperationExecutor;
-use pplx_space_api::public_sandbox_memory_operations::SandboxMemoryDropOperationExecutor;
-use pplx_space_api::public_sandbox_operations::{
+use pplx_space_control_plane::cluster_admission::{
+    ClusterSandboxAdmission, ClusterSandboxAdmissionConfig,
+};
+use pplx_space_control_plane::controllers::sandbox::SandboxController;
+use pplx_space_control_plane::controllers::substrate::Substrate;
+use pplx_space_control_plane::egress_profiles::EgressProfiles;
+use pplx_space_control_plane::fork_operation_executor::ForkSandboxOperationExecutor;
+use pplx_space_control_plane::public_sandbox_memory_operations::SandboxMemoryDropOperationExecutor;
+use pplx_space_control_plane::public_sandbox_operations::{
     CreateSandboxOperationExecutor, SandboxLifecycleOperationExecutor,
     UpdateSandboxOperationExecutor,
 };
-use pplx_space_api::public_template_operations::DeleteTemplateOperationExecutor;
+use pplx_space_control_plane::public_template_operations::DeleteTemplateOperationExecutor;
 use pplx_space_feature_flags::FeatureFlagClient;
 use pplx_space_net_common::tls_interception_exemptions::TlsInterceptionExemptions;
 use pplx_space_postgres_pool::Db;
@@ -266,10 +268,12 @@ impl NativePublicOperationExecutor {
                 ClusterSandboxAdmissionConfig::from_env(),
                 feature_flags.clone(),
             )
-            .with_live_cap(pplx_space_api::client_live_cap::ClientLiveCap::new(
-                substrate,
-                feature_flags,
-            )),
+            .with_live_cap(
+                pplx_space_control_plane::client_live_cap::ClientLiveCap::new(
+                    substrate,
+                    feature_flags,
+                ),
+            ),
             route_ed25519_authority,
             grant_audience,
             tls_interception_exemptions,

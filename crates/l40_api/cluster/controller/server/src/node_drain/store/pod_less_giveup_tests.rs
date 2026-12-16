@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
 use pplx_space_accounts::OrgId;
-use pplx_space_api::controllers::substrate::kubernetes::GenerationTeardownEvidence;
 use pplx_space_artifact_model::ExactStorageUri;
 use pplx_space_cluster_pool::ClaimedSlotBindSource;
+use pplx_space_control_plane::controllers::substrate::kubernetes::GenerationTeardownEvidence;
 use pplx_space_db_test_fixtures::SEED_ORG_ID;
 use pplx_space_db_test_fixtures::{pg_test_db, pg_test_db_with_max_connections};
 use pplx_space_durations::PositiveDuration;

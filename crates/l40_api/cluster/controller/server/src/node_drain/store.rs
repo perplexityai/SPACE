@@ -5,21 +5,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pplx_space_accounts::NodeId;
-use pplx_space_api::controllers::substrate::ActivationOptions;
+use pplx_space_control_plane::controllers::substrate::ActivationOptions;
 #[cfg(test)]
-use pplx_space_api::controllers::substrate::kubernetes::refresh_stopped_upgrade_reservation;
-use pplx_space_api::controllers::substrate::kubernetes::{
+use pplx_space_control_plane::controllers::substrate::kubernetes::refresh_stopped_upgrade_reservation;
+use pplx_space_control_plane::controllers::substrate::kubernetes::{
     GenerationTeardownEvidence, KubernetesSubstrate, LeftoverPodRemoval, LeftoverStoppedUpgrade,
     StoppedEvacuationOpening, leftover_stopped_upgrade, observe_generation_teardown_with_node_api,
     open_stopped_evacuation,
 };
-use pplx_space_api::controllers::substrate::{
+use pplx_space_control_plane::controllers::substrate::{
     EnqueuedArtifactBackup, NodeApiTarget, NodeReportedArtifact, NodeSchedulability,
     NodeSchedulabilityRequest, OwnedNodeApiTarget, PublishedLocalArtifact, SubstrateAdapter,
     SubstrateError, WaitReadyTimeoutPhase, connect_retrying_node_api_client_for_target,
     enqueue_artifact_backup_with_node_api, sandbox_state_with_node_api,
 };
-use pplx_space_api::reconcile_queue::{ReconcileRef, enqueue_sandbox_reconcile};
+use pplx_space_control_plane::reconcile_queue::{ReconcileRef, enqueue_sandbox_reconcile};
 use pplx_space_durations::PositiveDuration;
 use pplx_space_events::{
     SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
@@ -59,7 +59,7 @@ use pplx_space_sandbox_store::stopped_evacuations::{LongestStall, StoppedEvacuat
 use pplx_space_snapshot_model::{ArtifactKind, BackupSource, LocalArtifactId};
 use pplx_space_snapshot_store::lost::{self as snapshot_lost, FailedUpload};
 
-use pplx_space_api::metrics::sandbox::api::SandboxApiMetricIdentity;
+use pplx_space_control_plane::metrics::sandbox::api::SandboxApiMetricIdentity;
 use pplx_space_node_api_client::NodeApiClient;
 use pplx_space_postgres_pool::{Db, DbError, DbErrorKind, Executor};
 use sqlx::PgPool;
@@ -2596,7 +2596,7 @@ impl SubstrateSink {
             // than by a knob. What's faked is the Kubernetes half between them
             // in production: the pod delete, and the tracking clear, which
             // leaves a `stopped` row placed.
-            use pplx_space_api::controllers::substrate::kubernetes::{
+            use pplx_space_control_plane::controllers::substrate::kubernetes::{
                 release_stopped_evacuation_placement, retire_executions_predating_current_stop,
             };
             if !retire_executions_predating_current_stop(self.pool.clone(), sandbox_id).await? {

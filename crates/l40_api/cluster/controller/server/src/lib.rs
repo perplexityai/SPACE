@@ -6,8 +6,8 @@
 //! a deployment that needs private wiring can supply its own `main` against
 //! this library without copying any of the service.
 
-use pplx_space_api::controllers::substrate::{Substrate, SubstrateAdapter};
-use pplx_space_api::egress_profiles::EgressProfilesConfigError;
+use pplx_space_control_plane::controllers::substrate::{Substrate, SubstrateAdapter};
+use pplx_space_control_plane::egress_profiles::EgressProfilesConfigError;
 use pplx_space_net_common::tls_interception_exemptions::{
     TlsInterceptionExemptions, TlsInterceptionExemptionsConfigError,
 };
@@ -94,7 +94,7 @@ pub enum RunClusterControllerError {
     #[error("failed to initialize the cluster-controller space_creds pool: {0}")]
     CredentialsPool(#[source] pplx_space_postgres_pool::DatabaseConnectOptionsError),
     #[error("substrate init failed: {0}")]
-    Substrate(#[source] pplx_space_api::controllers::substrate::SubstrateError),
+    Substrate(#[source] pplx_space_control_plane::controllers::substrate::SubstrateError),
     /// `SPACE_DRAIN_V2_ENABLED` is on where the node drain, which runs the v2
     /// loop, is off.
     #[error("invalid drain v2 configuration: {0}")]
@@ -171,7 +171,7 @@ pub async fn run_with(
     let tls_interception_exemptions = TlsInterceptionExemptions::from_environment(std::env::var(
         pplx_space_net_common::tls_interception_exemptions::ENV_VAR,
     ))?;
-    let egress_profiles = pplx_space_api::egress_profiles::from_env()?;
+    let egress_profiles = pplx_space_control_plane::egress_profiles::from_env()?;
     let firewall_rules =
         firewall_rules_rollout::Config::from_environment(&pplx_space_env_vars::ProcessEnvironment)
             .map_err(RunClusterControllerError::FirewallRulesController)?;
@@ -197,7 +197,7 @@ pub async fn run_with(
         .await
         .map_err(RunClusterControllerError::Substrate)?
         .with_memory_drop(
-            pplx_space_api::controllers::sandbox::memory_drop::MemoryDrop::restore_from_env(),
+            pplx_space_control_plane::controllers::sandbox::memory_drop::MemoryDrop::restore_from_env(),
         );
     // A drain v2 switch the node drain can't serve fails here too, in every
     // replica before leader election can mark it Ready, so a rollout that

@@ -8,8 +8,8 @@ use kube::{
     Api,
     api::{DeleteParams, Preconditions},
 };
-use pplx_space_api::controllers::substrate::SubstrateAdapter;
 use pplx_space_cluster_pool::{PoolConfig, PoolError, PoolSlot, WarmPoolStore};
+use pplx_space_control_plane::controllers::substrate::SubstrateAdapter;
 use pplx_space_sandbox_store::delete::delete_with_dependents;
 use uuid::Uuid;
 

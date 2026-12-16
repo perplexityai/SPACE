@@ -2,7 +2,7 @@
 //! No custom recorder/exporter; see scripts/tests/observability/metrics/README.md.
 use std::time::Duration;
 
-use pplx_space_api::metrics::sandbox::api;
+use pplx_space_control_plane::metrics::sandbox::api;
 use pplx_space_node_mgr::metrics::node_manager;
 use pplx_space_sandbox_metrics::publication;
 use pplx_space_sbx_mgr::metrics::sandbox::worker;

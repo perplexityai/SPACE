@@ -3,7 +3,7 @@
 //! has its own switch.
 
 use super::*;
-use pplx_space_api::retry_deferral::defer_retry_wait;
+use pplx_space_control_plane::retry_deferral::defer_retry_wait;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::{SnapshotId, SnapshotState};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -492,7 +492,7 @@ async fn native_delete_behind_an_upload(
             target_type: Some(OperationTargetType::Sandbox),
             target_id: Some(&target_id),
             payload_json:
-                pplx_space_api::public_sandbox_operations::SandboxLifecycleOperationPayload {
+                pplx_space_control_plane::public_sandbox_operations::SandboxLifecycleOperationPayload {
                     sandbox_id: public_sandbox_id,
                     action: pplx_space_public_api::SandboxLifecycleAction::Delete,
                     rollback: None,

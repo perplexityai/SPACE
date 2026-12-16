@@ -4,8 +4,10 @@
 use std::time::{Duration, Instant};
 
 use pplx_space_accounts::OrgId;
-use pplx_space_api::public_sandbox_operations::{DeleteIfIdle, SandboxLifecycleOperationPayload};
 use pplx_space_cluster_id::{ClusterId, process_cluster_id};
+use pplx_space_control_plane::public_sandbox_operations::{
+    DeleteIfIdle, SandboxLifecycleOperationPayload,
+};
 use pplx_space_feature_flags::{BoolFlag, FeatureFlagClient, JsonFlag};
 use pplx_space_idempotency_key::IdempotencyKey;
 use pplx_space_node_model::SubstrateKind;

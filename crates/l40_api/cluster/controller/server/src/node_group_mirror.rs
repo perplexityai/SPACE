@@ -38,7 +38,7 @@ use std::mem::DropGuard;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pplx_space_api::controllers::substrate::kubernetes::KubernetesSubstrate;
+use pplx_space_control_plane::controllers::substrate::kubernetes::KubernetesSubstrate;
 use pplx_space_node_model::NodeGroupId;
 use pplx_space_sandbox_pod::SANDBOX_NODE_GROUP_LABEL;
 use sqlx::PgPool;

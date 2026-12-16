@@ -2,12 +2,12 @@ use pplx_space_accounts::OrgId;
 use pplx_space_accounts::UserId;
 
 use super::*;
-use pplx_space_api::public_sandbox_operations::CreateSandboxOperationPayload;
 use pplx_space_api_route::{
     ed25519::SPACE_API_ROUTE_ED25519_ISSUER_ENV,
     ed25519::SPACE_API_ROUTE_ED25519_SIGNING_KEY_ID_ENV,
     ed25519::SPACE_API_ROUTE_ED25519_SIGNING_KEY_PATH_ENV, ed25519::SpaceApiRouteEd25519Authority,
 };
+use pplx_space_control_plane::public_sandbox_operations::CreateSandboxOperationPayload;
 use pplx_space_execution_spec::RuntimeKind;
 use pplx_space_public_api::{
     OperationId, OperationTargetType, PublicOperationEventType, PublicSandboxId, SandboxResources,
@@ -54,7 +54,9 @@ fn direct_native_executor(
     egress_profiles: EgressProfiles,
 ) -> NativePublicOperationExecutor {
     let substrate = Substrate::from_direct(
-        pplx_space_api::controllers::substrate::direct::DirectSubstrate::new(pool.clone()),
+        pplx_space_control_plane::controllers::substrate::direct::DirectSubstrate::new(
+            pool.clone(),
+        ),
     );
     NativePublicOperationExecutor::with_cluster_admission(
         pool.clone(),
@@ -936,7 +938,7 @@ async fn native_executor_requeues_create_when_cluster_admission_rejects() -> Tes
 
 #[tokio::test]
 async fn native_executor_persists_operator_policy_on_update_and_template_reset() -> TestResult {
-    use pplx_space_api::public_sandbox_operations::UpdateSandboxOperationPayload;
+    use pplx_space_control_plane::public_sandbox_operations::UpdateSandboxOperationPayload;
     use pplx_space_public_api::{SandboxNetworkPolicyPatch, UpdateSandboxRequest};
 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;

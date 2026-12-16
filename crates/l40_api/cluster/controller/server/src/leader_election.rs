@@ -54,7 +54,7 @@ pub(crate) use pplx_space_kube_leader_election::*;
 
 use std::path::PathBuf;
 
-use pplx_space_api::controllers::substrate::SubstrateCapabilities;
+use pplx_space_control_plane::controllers::substrate::SubstrateCapabilities;
 
 /// The single logical lease every cluster-controller replica contends for.
 const LEASE_NAME: &str = "cluster-controller";

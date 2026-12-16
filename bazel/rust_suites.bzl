@@ -41,6 +41,7 @@ POSTGRES_BACKED_RUST_TESTS = [
     "//crates/l30_storage/template/test/fixtures:unit_test",
     "//crates/l40_api/accounts/auth:unit_test",
     "//crates/l40_api/api:unit_test",
+    "//crates/l40_api/control/plane:unit_test",
     "//crates/l40_api/build/mgr/engine:integration_oci_public_api",
     "//crates/l40_api/build/mgr/engine:unit_test",
     "//crates/l40_api/cluster/controller/server:unit_test",
@@ -70,6 +71,7 @@ REDIS_BACKED_RUST_TESTS = [
     "//crates/l10_foundation/redis/limiter:unit_test",
     "//crates/l30_storage/sandbox/admission/store:unit_test",
     "//crates/l40_api/api:unit_test",
+    "//crates/l40_api/control/plane:unit_test",
     "//crates/l40_api/sandbox/admission:unit_test",
 ]
 

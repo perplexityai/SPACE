@@ -472,7 +472,10 @@ async fn delete_template(
 ) -> pplx_space_test_env::TestResult<time::OffsetDateTime> {
     let name = pplx_space_template_model::TemplateName::parse(template)?;
     let operation =
-        crate::public_template_operations::tests::create_delete_operation(pool, &name).await?;
+        crate::routes::admin::test_fixtures::template_delete_fixtures::create_delete_operation(
+            pool, &name,
+        )
+        .await?;
     let mut tx = pool.begin().await?;
     let requested_at = pplx_space_template_store::templates::insert_if_absent(
         &mut *tx,

@@ -2,7 +2,7 @@
 //! This deliberately does not dispose of local artifacts or retire a live pod.
 
 use k8s_openapi::api::core::v1::Pod;
-use pplx_space_api::controllers::substrate::{
+use pplx_space_control_plane::controllers::substrate::{
     NodeApiTarget, ObservedSandboxState, connect_node_api_client_for_target,
     kubernetes::KubernetesSubstrate, sandbox_states_with_client,
 };
@@ -148,7 +148,7 @@ enum RecoveryError {
     #[error("pod absence probe failed: {0}")]
     Kubernetes(#[from] kube::Error),
     #[error("worker absence probe failed: {0}")]
-    Worker(#[from] pplx_space_api::controllers::substrate::SubstrateError),
+    Worker(#[from] pplx_space_control_plane::controllers::substrate::SubstrateError),
     #[error("recovery transaction failed: {0}")]
     Database(#[from] DbError),
 }

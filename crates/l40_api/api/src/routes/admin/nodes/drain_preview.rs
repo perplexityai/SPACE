@@ -16,8 +16,7 @@ use pplx_space_node_registration_store::drain_v2::{
 };
 use pplx_space_postgres_pool::{DbError, DbErrorKind};
 use pplx_space_rpc_contracts::drain_node_signals::{
-    DRAIN_CALL_IN_PROGRESS_MARKER, PREVIEW_EVIDENCE_ERROR_METADATA, PREVIEW_NODE_READ_FAILED,
-    PREVIEW_ORPHAN_INVENTORY_INCOMPLETE, PREVIEW_RECHECK_REQUIRED,
+    PREVIEW_EVIDENCE_ERROR_METADATA, PREVIEW_ORPHAN_INVENTORY_INCOMPLETE, PREVIEW_RECHECK_REQUIRED,
 };
 use pplx_space_sbx_mgr_client::proto::{ArtifactKind, DrainReport, DrainWait};
 
@@ -37,174 +36,12 @@ use super::drain_readiness::{self, Code, Readiness, Source};
 /// `ui/src/lib/drain-preview.ts`), so it covers the whole request.
 pub(super) const DRAIN_PREVIEW_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Why a drain preview got no answer from the node.
-#[derive(Clone, Debug, thiserror::Error)]
-pub enum DrainPreviewError {
-    /// A read of the node's rows from the admin API's database ran out of
-    /// time, the preview's deadline or the database's own bounds, before the
-    /// preview asked the node anything; the authorization checks ahead of the
-    /// reads answer a pool timeout with 500, as on every admin endpoint.
-    #[error("{0}")]
-    DatabaseTimeout(String),
-    /// The node's node-api couldn't be reached, or the call didn't get
-    /// through to its sandbox-manager in time.
-    #[error("{0}")]
-    Unreachable(String),
-    /// The node's node-api or sandbox-manager predates the preview.
-    #[error("{0}")]
-    Unsupported(String),
-    /// Another preview was in progress on the node: `Aborted` carrying
-    /// [`DRAIN_CALL_IN_PROGRESS_MARKER`]. Retryable contention, which changed
-    /// nothing.
-    #[error("{0}")]
-    Busy(String),
-    /// The node is sealed against VM activations: `FailedPrecondition`
-    /// carrying [`ACTIVATIONS_SEALED_MARKER`]. A preview previews only an
-    /// unsealed node.
-    ///
-    /// [`ACTIVATIONS_SEALED_MARKER`]: pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER
-    #[error("{0}")]
-    Sealed(String),
-    /// The node answered without a report. That says nothing about what a
-    /// drain would find, so it is a failure, not an empty preview.
-    #[error("the node answered the drain preview without a report")]
-    NoReport,
-    /// The node refused or failed the preview otherwise.
-    #[error("{0}")]
-    Failed(tonic::Status),
-}
-
-impl DrainPreviewError {
-    /// `status` the node answered a preview with, by what it means for the
-    /// caller. A node-api or sandbox-manager without `PreviewDrainNode`
-    /// answers `Unimplemented`. The client's own request timeout surfaces as
-    /// `Cancelled` carrying [`tonic::TimeoutExpired`]; any other `Cancelled`,
-    /// a handler that panicked among them, is a failure of the node's. An
-    /// `Aborted` or `FailedPrecondition` is busy or sealed only with the
-    /// node's marker for it: without one, it is a failure of the node's too.
-    pub(super) fn from_status(status: tonic::Status) -> Self {
-        match status.code() {
-            tonic::Code::Aborted if status.message().contains(DRAIN_CALL_IN_PROGRESS_MARKER) => {
-                Self::Busy(format!(
-                    "another drain preview is in progress on the node; retry shortly: {status}"
-                ))
-            }
-            _ if crate::controllers::is_activation_sealed(&status) => {
-                Self::Sealed(status.message().to_owned())
-            }
-            _ if matches!(
-                preview_evidence_error(&status),
-                Some(
-                    PREVIEW_ORPHAN_INVENTORY_INCOMPLETE
-                        | PREVIEW_NODE_READ_FAILED
-                        | PREVIEW_RECHECK_REQUIRED
-                )
-            ) =>
-            {
-                Self::Failed(status)
-            }
-            tonic::Code::Unimplemented => Self::Unsupported(format!(
-                "the node's sandbox-manager or node-api doesn't support drain previews: {status}"
-            )),
-            tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => {
-                Self::Unreachable(format!("the node didn't answer: {status}"))
-            }
-            _ if timed_out(&status) => {
-                Self::Unreachable(format!("the node didn't answer in time: {status}"))
-            }
-            _ => Self::Failed(status),
-        }
-    }
-
-    /// How long a caller is told to wait before it asks again, for a
-    /// refusal it should retry.
-    pub(super) const fn retry_after(&self) -> Option<std::time::Duration> {
-        match self {
-            Self::Busy(_) => Some(DRAIN_PREVIEW_BUSY_RETRY_AFTER),
-            _ => None,
-        }
-    }
-
-    /// The answer the admin API gives for it: the `error` message, and a
-    /// `reason` a caller can tell the cases apart by. A node that gave no
-    /// usable evidence (unreachable, no report, a failed preview) is a 503,
-    /// never a 502 or 504 (see [`preview_within`]).
-    pub(super) fn response(&self) -> (StatusCode, Json<serde_json::Value>) {
-        let (status, reason, error) = match self {
-            Self::DatabaseTimeout(message) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "database_timeout",
-                message.clone(),
-            ),
-            Self::Unreachable(message) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "node_unreachable",
-                format!("node unreachable: {message}"),
-            ),
-            Self::Unsupported(message) => (
-                StatusCode::NOT_IMPLEMENTED,
-                "node_version_unsupported",
-                message.clone(),
-            ),
-            Self::Busy(message) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "node_busy",
-                message.clone(),
-            ),
-            Self::Sealed(message) => (
-                StatusCode::CONFLICT,
-                ORPHANED_SEAL_REASON,
-                format!(
-                    "the node is sealed against VM activations, but no v2 drain of it is \
-                     recorded: an orphaned seal. With drain v2 enabled and no `refusals` listed, \
-                     `:drain {{engine: v2, hold_seconds: N}}` then `:undrain` heals it. \
-                     Otherwise, send the node a `DrainNode` cancel under the generation it is \
-                     sealed under (docs/troubleshooting.md, 'An orphaned seal'). The node said: \
-                     {message}"
-                ),
-            ),
-            Self::NoReport => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "node_report_missing",
-                format!("{self}: what a drain would find on it is unknown"),
-            ),
-            Self::Failed(status) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "node_preview_failed",
-                format!("drain preview failed: {status}"),
-            ),
-        };
-        (
-            status,
-            Json(serde_json::json!({ "error": error, "reason": reason })),
-        )
-    }
-}
-
-/// How long a preview refused because another one was in progress is told
-/// to wait before it asks again.
-pub(super) const DRAIN_PREVIEW_BUSY_RETRY_AFTER: std::time::Duration =
-    std::time::Duration::from_secs(5);
+pub(super) use crate::drain_probe::DrainPreviewError;
+#[cfg(test)]
+pub(super) use crate::drain_probe::{DRAIN_PREVIEW_BUSY_RETRY_AFTER, ORPHANED_SEAL_REASON};
 
 /// The `reason` of the 409 a preview of a node with a v2 drain gets.
 pub(super) const DRAIN_IN_PROGRESS_REASON: &str = "drain_v2_in_progress";
-
-/// The `reason` of the 409 a preview of a sealed node with no v2 drain
-/// recorded gets.
-pub(super) const ORPHANED_SEAL_REASON: &str = "orphaned_seal";
-
-/// Whether `status` is the client's own request timeout: tonic reports it
-/// with a [`tonic::TimeoutExpired`] in its source chain.
-fn timed_out(status: &tonic::Status) -> bool {
-    let mut source = std::error::Error::source(status);
-    while let Some(error) = source {
-        if error.is::<tonic::TimeoutExpired>() {
-            return true;
-        }
-        source = error.source();
-    }
-    false
-}
 
 /// The preview as the admin API returns it: the node's report, each entry
 /// under the keys of the stored v2 report (`StoredV2Report`), a wait or an

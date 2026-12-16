@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use pplx_space_api::public_sandbox_operations::SandboxLifecycleOperationPayload;
 use pplx_space_auto_lifecycle::{
     AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleIdleAction,
     AutoLifecyclePolicy, AutoLifecycleStage, AutoLifecycleWakePolicy,
 };
 use pplx_space_cluster_id::ClusterId;
+use pplx_space_control_plane::public_sandbox_operations::SandboxLifecycleOperationPayload;
 use pplx_space_db_test_fixtures::try_pg_test_db;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_public_api::OperationKind;

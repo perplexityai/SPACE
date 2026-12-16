@@ -69,8 +69,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pplx_space_api::controllers::substrate::TwinWorkerReader;
 use pplx_space_artifact_model::{TRUSTED_TEMPLATE_STORAGE_BUCKETS_ENV, TrustedStorageBuckets};
+use pplx_space_control_plane::controllers::substrate::TwinWorkerReader;
 use pplx_space_env_vars::Environment;
 use pplx_space_postgres_pool::Db;
 use pplx_space_runtime_upgrade_campaign_store::{

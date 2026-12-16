@@ -27,7 +27,7 @@ use super::GoneCandidate;
 use crate::orphaned_nodes::{InstanceLookup, InstanceLookupOutcome};
 
 #[cfg(feature = "kubernetes")]
-use pplx_space_api::controllers::substrate::kubernetes::KubernetesSubstrate;
+use pplx_space_control_plane::controllers::substrate::kubernetes::KubernetesSubstrate;
 
 /// A node must be absent from the reflector for at least this long before the
 /// presence detector calls it gone. Bridges transient absence during Node

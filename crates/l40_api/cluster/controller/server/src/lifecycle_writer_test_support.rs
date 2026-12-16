@@ -13,13 +13,13 @@ use std::time::Duration;
 use axum::response::IntoResponse;
 use k8s_openapi::api::core::v1::Pod;
 use pplx_space_accounts::NodeId;
-use pplx_space_api::controllers::substrate::kubernetes::{
-    KubernetesSubstrate, TEST_SANDBOX_NAMESPACE,
-};
 use pplx_space_bearer_token::{
     SPACE_NODE_API_INTERNAL_TOKEN_PATH_ENV, SPACE_NODE_API_TOKEN_PATH_ENV,
 };
 use pplx_space_common_grpc::internal_transport::INSECURE_DEV_ENV;
+use pplx_space_control_plane::controllers::substrate::kubernetes::{
+    KubernetesSubstrate, TEST_SANDBOX_NAMESPACE,
+};
 use pplx_space_db_test_fixtures::TestDb;
 use pplx_space_node_model::{NodeDrainMode, NodeRole};
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};

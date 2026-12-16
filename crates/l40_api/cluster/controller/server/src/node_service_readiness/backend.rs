@@ -13,7 +13,7 @@ use kube::runtime::{
     reflector::{self, Store},
     watcher,
 };
-use pplx_space_api::controllers::substrate::kubernetes::KubernetesSubstrate;
+use pplx_space_control_plane::controllers::substrate::kubernetes::KubernetesSubstrate;
 
 use super::{
     NodeLabelState, NodeLocalComponent, NodeServicesReady, ReconcilerConfig, ServicePod,

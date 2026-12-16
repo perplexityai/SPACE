@@ -9,7 +9,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::*;
-use pplx_space_api::controllers::substrate::kubernetes::SandboxPodView;
+use pplx_space_control_plane::controllers::substrate::kubernetes::SandboxPodView;
 
 const THRESHOLD_SECS: u64 = 600;
 

@@ -17,9 +17,134 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use super::*;
-use crate::controllers::sandbox::list_page::admin::tests::{
-    Owner, SeedObservation, SeedSandbox, seed_observation, seed_owner, seed_sandbox,
-};
+use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts_store::{NewOrganization, organizations, users};
+use pplx_space_node_model::SubstrateKind;
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sql_locator::sql;
+use time::OffsetDateTime;
+
+/// An org and one of its users, for seeded sandboxes to belong to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Owner {
+    pub(crate) org_id: OrgId,
+    pub(crate) user_id: UserId,
+}
+
+pub(crate) async fn seed_org(pool: &PgPool) -> TestDbResult<OrgId> {
+    let id = Uuid::now_v7();
+    let org = organizations::create_organization(
+        pool,
+        NewOrganization {
+            id: OrgId::from_uuid(id),
+            name: format!("Org {id}"),
+            slug: format!("org-{}", id.simple()),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
+    .await?;
+    Ok(org.id)
+}
+
+pub(crate) async fn seed_user(pool: &PgPool, org_id: OrgId) -> TestDbResult<Owner> {
+    let user_id = UserId::new();
+    users::create_user(
+        pool,
+        NewUser {
+            id: user_id,
+            email: format!("{user_id}@example.invalid"),
+            password_hash: "synthetic-password-hash".to_owned(),
+            display_name: "Sandbox list tests".to_owned(),
+            org_id,
+            role: UserRole::Member,
+        },
+    )
+    .await?;
+    Ok(Owner { org_id, user_id })
+}
+
+pub(crate) async fn seed_owner(pool: &PgPool) -> TestDbResult<Owner> {
+    let org_id = seed_org(pool).await?;
+    seed_user(pool, org_id).await
+}
+
+/// A sandbox row to seed; unset fields take the column defaults.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SeedSandbox {
+    pub(crate) id: Option<SandboxId>,
+    pub(crate) name: Option<&'static str>,
+    pub(crate) lifecycle: Option<&'static str>,
+    pub(crate) template: Option<&'static str>,
+    pub(crate) active_node_id: Option<NodeId>,
+    pub(crate) created_at: Option<OffsetDateTime>,
+    /// Kubernetes unless set.
+    pub(crate) managed_by: Option<SubstrateKind>,
+}
+
+pub(crate) async fn seed_sandbox(
+    pool: &PgPool,
+    owner: Owner,
+    seed: SeedSandbox,
+) -> TestDbResult<SandboxId> {
+    let id = seed.id.unwrap_or_default();
+    sqlx::query(sql!(
+        "INSERT INTO sandboxes (
+             id, name, user_id, org_id, managed_by, lifecycle, placement,
+             network_policy_generation, template_id, active_node_id, created_at
+         )
+         VALUES ($1, $2, $3, $4, $5, COALESCE($6, 'started'), 'placed', 1, $7, $8,
+                 COALESCE($9, NOW()))"
+    ))
+    .bind(id)
+    .bind(seed.name)
+    .bind(owner.user_id)
+    .bind(owner.org_id)
+    .bind(seed.managed_by.unwrap_or(SubstrateKind::Kubernetes))
+    .bind(seed.lifecycle)
+    .bind(seed.template)
+    .bind(seed.active_node_id)
+    .bind(seed.created_at)
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+/// What a node reports for a sandbox, which need not have a sandbox row.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SeedObservation {
+    pub(crate) status: Option<&'static str>,
+    pub(crate) template: Option<&'static str>,
+    pub(crate) pool_template: Option<&'static str>,
+    pub(crate) image_hash: Option<&'static str>,
+    pub(crate) spaced_version: Option<&'static str>,
+}
+
+pub(crate) async fn seed_observation(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    seed: SeedObservation,
+) -> TestDbResult<()> {
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_observed_states (
+             sandbox_id, node_id, status, template, pool_template, image_hash, spaced_version
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7)"
+    ))
+    .bind(sandbox_id)
+    .bind(node_id)
+    .bind(seed.status)
+    .bind(seed.template)
+    .bind(seed.pool_template)
+    .bind(seed.image_hash)
+    .bind(seed.spaced_version)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
 
 const SEED_ORG: Uuid = pplx_space_db_test_fixtures::SEED_ORG_ID;
 
