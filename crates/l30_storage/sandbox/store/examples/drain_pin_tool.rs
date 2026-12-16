@@ -21,9 +21,11 @@
 //!   pinned capture. Every row's end is journaled; a stop doesn't undo a pin
 //!   that committed.
 //!
-//! Exit status: 0 when every candidate is pinned or needs no pin, 2 when a
-//! run finished with a candidate refused or left unpinned, 1 on an error or
-//! a stop.
+//! Exit status: 0 when the run left nothing refused or unpinned, 2 when it
+//! finished with a candidate refused or left unpinned (or, for a dry run,
+//! the node failing its own checks), 1 on an error or a stop. A `pin` run's
+//! 0 covers only its allowlist; only a dry run's 0 says the node has no
+//! candidate left.
 //!
 //! The connection string comes from `DRAIN_PIN_DATABASE_URL` and is never
 //! printed.
@@ -154,15 +156,26 @@ impl NodeFacts {
 }
 
 /// A present report is an object with the two stamps `StoredV2Report`
-/// requires; finished means `pending`, `blocked` and `unrecorded` are empty
+/// requires, `reported_at` and `evacuated_grew_at`, each an `i64` the
+/// controller always writes: a JSON integer in range, never null. A null, a
+/// string or a fraction is no report the controller wrote. Finished means `pending`, `blocked` and `unrecorded` are empty
 /// (`StoredV2Report::finished`). The pin run reads it under its share lock
 /// on the node row.
 async fn node_facts(conn: &mut PgConnection, node: NodeId) -> R<Option<NodeFacts>> {
     Ok(sqlx::query_as::<_, NodeFacts>(sql!(
         "SELECT n.drain_engine, n.drain_phase, n.drain_started_at,
-                COALESCE(jsonb_typeof(n.drain_status -> 'report') = 'object'
-                         AND (n.drain_status -> 'report') ? 'reported_at'
-                         AND (n.drain_status -> 'report') ? 'evacuated_grew_at', FALSE) AS has_report,
+                COALESCE(CASE
+                    WHEN jsonb_typeof(n.drain_status -> 'report') = 'object'
+                     AND jsonb_typeof(n.drain_status -> 'report' -> 'reported_at') = 'number'
+                     AND jsonb_typeof(n.drain_status -> 'report' -> 'evacuated_grew_at') = 'number'
+                    THEN (n.drain_status -> 'report' ->> 'reported_at')::NUMERIC % 1 = 0
+                     AND (n.drain_status -> 'report' ->> 'reported_at')::NUMERIC
+                         BETWEEN -9223372036854775808 AND 9223372036854775807
+                     AND (n.drain_status -> 'report' ->> 'evacuated_grew_at')::NUMERIC % 1 = 0
+                     AND (n.drain_status -> 'report' ->> 'evacuated_grew_at')::NUMERIC
+                         BETWEEN -9223372036854775808 AND 9223372036854775807
+                    ELSE FALSE
+                END, FALSE) AS has_report,
                 jsonb_array_length(COALESCE(n.drain_status -> 'report' -> 'pending', '[]'::jsonb))
                   + jsonb_array_length(COALESCE(n.drain_status -> 'report' -> 'blocked', '[]'::jsonb))
                   + jsonb_array_length(COALESCE(n.drain_status -> 'report' -> 'unrecorded', '[]'::jsonb))
@@ -581,7 +594,8 @@ async fn dry_run(
     };
     if ids.len() > max_candidates {
         return Err(err(format!(
-            "more than {max_candidates} candidates; refusing (raise --max-candidates)"
+            "more than {max_candidates} candidates; refusing (--max-candidates goes up to {}; a node with more needs a maintainer)",
+            4 * max_batch()
         )));
     }
     let mut verdicts = Vec::with_capacity(ids.len());
@@ -707,16 +721,32 @@ fn set(rec: &mut Value, key: &str, value: Value) {
 
 struct Journal {
     file: File,
+    /// Tests: appends after this many fail, as a full disk would.
+    #[cfg(test)]
+    fail_after: Option<usize>,
+    #[cfg(test)]
+    appended: usize,
 }
 
 impl Journal {
     fn create(path: &Path) -> R<Self> {
         Ok(Self {
             file: create_private(path)?,
+            #[cfg(test)]
+            fail_after: None,
+            #[cfg(test)]
+            appended: 0,
         })
     }
 
     fn append(&mut self, mut rec: Value) -> R {
+        #[cfg(test)]
+        {
+            if self.fail_after.is_some_and(|n| self.appended >= n) {
+                return Err(err("synthetic journal failure"));
+            }
+            self.appended += 1;
+        }
         if let Value::Object(m) = &mut rec {
             m.insert("at".to_owned(), json!(ts(OffsetDateTime::now_utc())));
         }
@@ -867,6 +897,22 @@ struct Progress {
     after: Option<Value>,
 }
 
+fn tri(v: Option<bool>) -> &'static str {
+    v.map_or("unknown", |b| if b { "true" } else { "false" })
+}
+
+#[cfg(test)]
+thread_local! {
+    static STOP_LINES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A stop's line, to stderr.
+fn emit_stop(line: &str) {
+    eprintln!("drain_pin_tool: {line}");
+    #[cfg(test)]
+    STOP_LINES.with(|l| l.borrow_mut().push(line.to_owned()));
+}
+
 const STOP_NOTE: &str = "the run stopped here; stopping does not undo a pin that committed";
 
 async fn pin(
@@ -933,22 +979,24 @@ async fn pin_with(
         set(&mut rec, "before", json!(progress.before));
         set(&mut rec, "after", json!(progress.after));
         set(&mut rec, "note", json!(STOP_NOTE));
-        journal.append(rec)?;
-        println!(
+        // Said before the append: a journal that failed after a committed
+        // pin likely fails this append too, and the operator must still
+        // learn the row and its pin state.
+        let line = format!(
             "sandbox={} stopped pinned={} verified={} reasons={}",
             a.sandbox_id,
-            progress
-                .pinned
-                .map_or("unknown", |p| if p { "true" } else { "false" }),
-            progress
-                .verified
-                .map_or("unknown", |p| if p { "true" } else { "false" }),
+            tri(progress.pinned),
+            tri(progress.verified),
             if reasons.is_empty() {
                 "-".to_owned()
             } else {
                 reasons.join(",")
             }
         );
+        emit_stop(&line);
+        journal
+            .append(rec)
+            .map_err(|e| err(format!("{line}; the journal append failed: {e}")))?;
         println!("{}", sum.line(done, al.rows.len()));
         return Err(err(format!("{stop}; {STOP_NOTE}")));
     }
@@ -1265,9 +1313,10 @@ fn connect_kind(e: &sqlx::Error) -> &'static str {
 }
 
 /// Exit status of a run that finished but left a candidate refused or
-/// unpinned: a dry run that lists any candidate, or a pin run that refused
-/// a row. Exit 0 means every candidate is pinned or needs no pin; 1 is an
-/// error or a stop.
+/// unpinned: a dry run that lists any candidate or whose node fails its own
+/// checks, or a pin run that refused a row of its allowlist. A pin run's 0
+/// covers only that allowlist; a dry run's 0 means the node has no candidate
+/// left. 1 is an error or a stop.
 const EXIT_INCOMPLETE: i32 = 2;
 
 /// Returns whether the run left nothing refused or unpinned.
@@ -1315,7 +1364,14 @@ async fn run(argv: &[String]) -> R<bool> {
         f.write_all(allow_text(node, &out).as_bytes())?;
         f.sync_data()?;
     }
-    Ok(out.verdicts.is_empty())
+    Ok(dry_run_complete(&out))
+}
+
+/// A dry run is complete, exit 0, only when the node lists no candidate and
+/// passes its own checks: a missing, undrained or unreported node with no
+/// candidate is not done.
+fn dry_run_complete(out: &DryRun) -> bool {
+    out.verdicts.is_empty() && out.node_refusals.is_empty()
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -1726,6 +1782,32 @@ mod tests {
                     "UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,unrecorded}', '[{\"sandbox_id\": \"x\"}]'::jsonb) WHERE id = $2 AND $1::UUID IS NOT NULL AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
                 ),
                 "node_report_not_finished",
+            ),
+            // Report stamps the controller never writes: null, a string, a
+            // fraction.
+            (
+                sql!(
+                    "UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,reported_at}', 'null'::jsonb) WHERE id = $2 AND $1::UUID IS NOT NULL AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
+                ),
+                "node_report_missing",
+            ),
+            (
+                sql!(
+                    "UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,reported_at}', '\"1\"'::jsonb) WHERE id = $2 AND $1::UUID IS NOT NULL AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
+                ),
+                "node_report_missing",
+            ),
+            (
+                sql!(
+                    "UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,evacuated_grew_at}', 'null'::jsonb) WHERE id = $2 AND $1::UUID IS NOT NULL AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
+                ),
+                "node_report_missing",
+            ),
+            (
+                sql!(
+                    "UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,evacuated_grew_at}', '1.5'::jsonb) WHERE id = $2 AND $1::UUID IS NOT NULL AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
+                ),
+                "node_report_missing",
             ),
             // The node's report names another capture of the sandbox.
             (
@@ -2346,6 +2428,60 @@ mod tests {
         let e = run(&pin_argv("8")).await.expect_err("no database");
         assert!(e.to_string().contains("is not set"), "{e}");
         assert!(!jp.exists(), "connect refusal left {jp:?}");
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A dry run exits 0 only with no candidate and a node that passes its
+    /// own checks.
+    #[tokio::test(flavor = "current_thread")]
+    async fn dry_run_status_needs_no_candidate_and_a_passing_node() -> TestResult {
+        let db = pg_test_db().await?;
+        let p = &db.pool;
+        let missing = dry_run(p, NodeId::new(), None, 4).await?;
+        assert!(missing.verdicts.is_empty());
+        assert!(
+            !dry_run_complete(&missing),
+            "a missing node is not done: {:?}",
+            missing.node_refusals
+        );
+        let clean = node(p, &host()).await?;
+        drain(p, clean).await?;
+        let run = dry_run(p, clean, None, 4).await?;
+        assert!(run.node_refusals.is_empty(), "{:?}", run.node_refusals);
+        assert!(
+            dry_run_complete(&run),
+            "a clean drained node with no candidate is done"
+        );
+        let s = scene(p).await?;
+        assert!(!dry_run_complete(&dry_run(p, s.node, None, 4).await?));
+        Ok(())
+    }
+
+    /// A journal that fails after a committed pin still leaves the row and
+    /// its pin state on stderr, said before the failing append.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_journal_failure_after_the_pin_still_names_the_row() -> TestResult {
+        let db = pg_test_db().await?;
+        let p = &db.pool;
+        let dir = private_dir()?;
+        let s = scene(p).await?;
+        let al = allow(p, &s).await?;
+        let mut j = Journal::create(&dir.join("j.jsonl"))?;
+        j.fail_after = Some(1);
+        STOP_LINES.with(|l| l.borrow_mut().clear());
+        let e = pin(p, s.node, &al, &mut j, 8)
+            .await
+            .expect_err("the journal fails after the intent record");
+        assert!(e.to_string().contains("journal append failed"), "{e}");
+        assert_eq!(
+            current(p, s.sb).await?,
+            Some(s.capture),
+            "the pin committed"
+        );
+        let want = format!("sandbox={} stopped pinned=true", s.sb);
+        let lines = STOP_LINES.with(|l| l.borrow().clone());
+        assert!(lines.iter().any(|l| l.starts_with(&want)), "{lines:?}");
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
