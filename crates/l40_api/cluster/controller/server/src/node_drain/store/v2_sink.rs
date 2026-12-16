@@ -10,24 +10,22 @@ use kube::api::{Patch, PatchParams};
 use pplx_space_control_plane::controllers::substrate::connect_internal_node_api_client_for_target;
 use pplx_space_postgres_pool::TxSettings as _;
 use pplx_space_sandbox_store::drain_terminate::evacuation_verdict::ReportedEvacuation;
-use pplx_space_sandbox_store::drain_terminate::pin_repair::{
-    MAX_REPAIR_BATCH, active_only_candidates, pin_repair_candidates, repair_pins,
-};
+use pplx_space_sandbox_store::drain_terminate::retire_terminated_node_executions;
 use pplx_space_sbx_mgr_client::proto::{DrainEvacuated, DrainNodeRequest, DrainNodeResponse};
 use uuid::Uuid;
 
 use pplx_space_node_registration_store::drain_v2::{
     LockedV2Node, StoredV2Report, advance_v2_drained, evacuated_still_suspended, finish_v2_cancel,
-    let_go_v2_node, list_v2_node_rows, read_locked_v2_node, record_terminate_held,
-    record_v2_dispatched, record_v2_report, record_v2_terminated_observed, return_v2_drained,
-    v2_node_as_listed, write_fence, write_v2_status,
+    let_go_v2_node, list_v2_node_rows, read_locked_v2_node, record_v2_dispatched, record_v2_report,
+    record_v2_terminated_observed, return_v2_drained, v2_node_as_listed, write_fence,
+    write_v2_status,
 };
 
 use super::*;
 use crate::node_drain::guarded_delete::{self, GuardedDelete, NodeIdentity};
 use crate::node_drain::v2::{
-    CordonFailure, DrainCallError, DrainV2Sink, EvacuationRecord, Fence, NodeMachine, PinRepair,
-    RepairBatch, RepairWork, TerminatedDelete, V2Node,
+    CordonFailure, DrainCallError, DrainV2Sink, EvacuationRecord, Fence, NodeMachine,
+    TerminatedDelete, V2Node,
 };
 
 /// How long one `DrainNode` call may take; the node answers without waiting.
@@ -187,15 +185,6 @@ async fn set_v2_node_schedulability(
     }
 }
 
-/// How long an active execution owns a restore, which the pin repair reads
-/// as a restore in flight.
-fn execution_ownership_ttl_secs() -> i64 {
-    i64::try_from(
-        pplx_space_rpc_contracts::restore_ownership::RESTORE_EXECUTION_OWNERSHIP_TTL.as_secs(),
-    )
-    .unwrap_or(i64::MAX)
-}
-
 pub(crate) async fn list_v2_nodes(pool: &PgPool) -> Result<Vec<V2Node>, sqlx::Error> {
     let rows = list_v2_node_rows(pool).await?;
     Ok(rows
@@ -240,14 +229,10 @@ async fn lock_v2_node(
         .map_err(sqlx::Error::from)
 }
 
-/// How long one pin repair batch waits for a lock, the node's row's or a
-/// candidate's, before it gives up and leaves the rest to the next tick.
-const REPAIR_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
-
 /// Whether `locked`, the row a v2 transaction locked, is still the unfenced
 /// drain `node` was listed as, in `phase` under `generation`, holding the
-/// clean report the tick stored at `reported_at`: the evidence the pin
-/// repair and the fence act on. The row must carry the Kubernetes UID the
+/// clean report the tick stored at `reported_at`: the evidence the fence
+/// acts on. The row must carry the Kubernetes UID the
 /// tick listed, and the instance it listed when it listed one; an instance
 /// recorded since a listing that had none, under the same UID, is the same
 /// Kubernetes Node's.
@@ -273,114 +258,19 @@ fn locked_as_listed(
         && locked.report_terminate_attempt == node.terminate_attempt
 }
 
-/// One batch of the pin repair of `node`, listed `terminating` under
-/// `generation`, in a short transaction of its own whose lock waits
-/// [`REPAIR_LOCK_TIMEOUT`] bounds: take `work`'s rows, up to
-/// [`MAX_REPAIR_BATCH`] after its cursor (the active-only ones read first,
-/// before any lock, so a slow read never holds the node's lock; the target
-/// keyset's under it), lock the node's row, re-check under it that the row
-/// is still that generation's `terminating` node, unfenced, as the tick
-/// listed it, holding the clean report it stored at `reported_at`
-/// ([`locked_as_listed`]), and only then
-/// lock the rows and release the proven ones
-/// ([`pplx_space_sandbox_store::drain_terminate::pin_repair::repair_pins`]),
-/// retiring their executions on the node's name. `listed` maps the rows the
-/// report lists evacuated to the full capture listed. The commit releases
-/// every lock; a lock wait cut off is [`PinRepair::Contended`], and nothing
-/// changed. A node listed in any other phase, or whose row under the lock is
-/// no longer `terminating` (a `draining` or `drained` one among them, or one
-/// undrained since), is [`PinRepair::Moved`], and nothing changed: a drain
-/// alone releases no pin. No drain accounting is written: a pin it clears is
-/// not an evacuation.
-pub(crate) async fn repair_v2_pins(
-    pool: &PgPool,
-    node: &V2Node,
-    generation: i64,
-    reported_at: i64,
-    listed: &HashMap<SandboxId, Uuid>,
-    work: RepairWork,
-) -> Result<PinRepair, sqlx::Error> {
-    match repair_v2_pins_once(pool, node, generation, reported_at, listed, work).await {
-        Err(error) if pplx_space_postgres_pool::contention::is_lock_contention(&error) => {
-            Ok(PinRepair::Contended)
-        }
-        result => result,
-    }
-}
-
-async fn repair_v2_pins_once(
-    pool: &PgPool,
-    node: &V2Node,
-    generation: i64,
-    reported_at: i64,
-    listed: &HashMap<SandboxId, Uuid>,
-    work: RepairWork,
-) -> Result<PinRepair, sqlx::Error> {
-    if node.phase.as_deref() != Some("terminating") {
-        return Ok(PinRepair::Moved);
-    }
-    let mut tx = pool.begin().await?;
-    tx.set_local_lock_timeout(REPAIR_LOCK_TIMEOUT).await?;
-    // The active-only read runs before the node's lock, so a slow read never
-    // holds it; it authorizes nothing, since each row is locked and proved
-    // again under the lock.
-    let active = match work {
-        RepairWork::Active { after } => {
-            active_only_candidates(&mut *tx, node.id, after, MAX_REPAIR_BATCH).await?
-        }
-        RepairWork::Target { .. } => Vec::new(),
-    };
-    let Some(locked) = lock_v2_node(&mut tx, node.id).await? else {
-        return Ok(PinRepair::Moved);
-    };
-    if !locked_as_listed(&locked, node, "terminating", generation, reported_at) {
-        return Ok(PinRepair::Moved);
-    }
-    let candidates = match work {
-        RepairWork::Active { .. } => active,
-        RepairWork::Target { after } => {
-            pin_repair_candidates(&mut *tx, node.id, after, MAX_REPAIR_BATCH).await?
-        }
-    };
-    let batch = repair_pins(
-        &mut *tx,
-        node.id,
-        locked.k8s_node_name.as_deref(),
-        &candidates,
-        listed,
-        execution_ownership_ttl_secs(),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(PinRepair::Batch(RepairBatch {
-        released: batch.released,
-        held: batch.held,
-        last: candidates.last().copied(),
-        end: candidates.len() < MAX_REPAIR_BATCH as usize,
-    }))
-}
-
-/// How many of the rows the pin repair held a refused fence names.
-const HELD_SAMPLE: usize = 3;
-
 /// The terminate transaction of the v2 node under `generation`, under its
 /// row lock, once the terminating tick's fresh check found nothing pending
-/// or blocked and its pin repair pass reached the last row: the row must
-/// still be that generation's `terminating` node, unfenced, holding the
-/// clean report the tick stored at `reported_at`, on the machine it listed
-/// ([`locked_as_listed`]). Then nothing may name the node (the require-empty
-/// predicate, [`pplx_space_sandbox_store::drain_terminate::node_references`]),
-/// and `drain_status.terminate_instance` records `node_k8s.instance_id`,
-/// the instance to terminate. It writes no sandbox row: the pin repair,
-/// which ran before it, is the drain's only release. A refusal of the
-/// predicate records what holds the node in `drain_last_error`: up to
-/// [`HELD_SAMPLE`] of `held`, the rows the repair held, each with why it
-/// can't release it, then the references that hold the node
-/// (`terminate held: <sandbox>: <reason>; ...; references: <references>`), or
-/// the references alone when the repair held none. A v2 drain
-/// never moves a stopped sandbox: the node reports one pending, so the
-/// fresh check never lets this run while the node holds one, and a stopped
-/// row that still names the node holds it like any other reference.
+/// or blocked: the row must still be that generation's `terminating` node,
+/// unfenced, holding the clean report the tick stored at `reported_at`, on
+/// the machine it listed ([`locked_as_listed`]). Then
+/// `drain_status.terminate_instance` records `node_k8s.instance_id`, the
+/// instance to terminate. That report, bound to the machine, is the whole
+/// check: rows and executions that still name the node don't hold the
+/// fence, since the node holds nobody's only copy. It writes no sandbox
+/// row; the let-go of the fenced node retires its suspended rows' executions
+/// ([`let_go_v2`], [`delete_v2_terminated`]). A v2 drain never moves a
+/// stopped sandbox: the node reports one pending, so the fresh check never
+/// lets this run while the node holds one.
 ///
 /// The fence binds the fresh answer to the machine it came from: a
 /// registration that moved the Kubernetes UID or the recorded instance since
@@ -393,7 +283,6 @@ pub(crate) async fn fence_v2_node(
     node: &V2Node,
     generation: i64,
     reported_at: i64,
-    held: &[(SandboxId, String)],
 ) -> Result<Fence, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let Some(locked) = lock_v2_node(&mut tx, node.id).await? else {
@@ -405,36 +294,24 @@ pub(crate) async fn fence_v2_node(
     let Some(instance_id) = locked.instance_id else {
         return Ok(Fence::NoInstance);
     };
-    let references = pplx_space_sandbox_store::drain_terminate::node_references(
-        &mut *tx,
-        node.id,
-        locked.k8s_node_name.as_deref(),
-        guarded_delete::REFERENCE_SAMPLE,
-    )
-    .await?;
-    if !references.is_empty() {
-        let held_text = if held.is_empty() {
-            format!("terminate held: {references}")
-        } else {
-            let reasons = held
-                .iter()
-                .take(HELD_SAMPLE)
-                .map(|(sandbox_id, why)| format!("{sandbox_id}: {why}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            format!("terminate held: {reasons}; references: {references}")
-        };
-        record_terminate_held(&mut *tx, node.id, &held_text).await?;
-        tx.commit().await?;
-        return Ok(Fence::Held(held_text));
-    }
     write_fence(&mut *tx, node.id, &instance_id).await?;
     tx.commit().await?;
     Ok(Fence::Fenced(instance_id))
 }
 
+/// How long the retirement of a let-go fenced node's executions waits for
+/// one of their row locks, under the node's, before the transaction gives
+/// up, changing nothing, and the next tick retries the let-go.
+const RETIRE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Let go of the v2 node under `generation`, in the phase and with the
-/// fence the tick read, under its row lock.
+/// fence the tick read, under its row lock. A fenced node's let-go also
+/// retires its suspended rows' executions in the same transaction
+/// ([`retire_terminated_node_executions`]): the tick lets it go only once
+/// its machine is terminated. The retirement needs the locked row to still
+/// record the fenced instance, as the fence and the guarded delete do: a
+/// registration since, of another machine under the node's name, keeps its
+/// executions, and the let-go alone goes ahead.
 pub(crate) async fn let_go_v2(
     pool: &PgPool,
     node_id: NodeId,
@@ -444,10 +321,14 @@ pub(crate) async fn let_go_v2(
     trace: &str,
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    if !guarded_delete::lock_node(&mut *tx, node_id).await? {
+    let Some(locked) = lock_v2_node(&mut tx, node_id).await? else {
         return Ok(false);
-    }
+    };
     let cleared = let_go_v2_node(&mut *tx, node_id, generation, phase, fence, trace).await?;
+    if cleared && fence.is_some() && locked.instance_id.as_deref() == fence {
+        tx.set_local_lock_timeout(RETIRE_LOCK_TIMEOUT).await?;
+        retire_terminated_node_executions(&mut *tx, node_id).await?;
+    }
     tx.commit().await?;
     Ok(cleared)
 }
@@ -460,7 +341,9 @@ pub(crate) async fn let_go_v2(
 /// guarded delete ([`guarded_delete::delete_locked_node`]) checks the
 /// registered instance, the UID the tick read, a stale heartbeat and that
 /// nothing names the node. A row or execution guard that refuses lets the
-/// node go in the same transaction instead.
+/// node go in the same transaction instead, retiring its suspended rows'
+/// executions
+/// ([`retire_terminated_node_executions`]).
 pub(crate) async fn delete_v2_terminated(
     pool: &PgPool,
     node: &V2Node,
@@ -515,6 +398,8 @@ pub(crate) async fn delete_v2_terminated(
                 &trace,
             )
             .await?;
+            tx.set_local_lock_timeout(RETIRE_LOCK_TIMEOUT).await?;
+            retire_terminated_node_executions(&mut *tx, node.id).await?;
             tx.commit().await?;
             Ok(TerminatedDelete::LetGo(trace))
         }
@@ -877,42 +762,15 @@ impl DrainV2Sink for V2Sink {
             .map_err(|error| error.to_string())
     }
 
-    async fn repair_pins(
-        &self,
-        node: &V2Node,
-        generation: u64,
-        reported_at: i64,
-        listed: &HashMap<SandboxId, Uuid>,
-        work: RepairWork,
-    ) -> Result<PinRepair, String> {
-        repair_v2_pins(
-            &self.pool,
-            node,
-            generation_i64(generation)?,
-            reported_at,
-            listed,
-            work,
-        )
-        .await
-        .map_err(|error| error.to_string())
-    }
-
     async fn fence(
         &self,
         node: &V2Node,
         generation: u64,
         reported_at: i64,
-        held: &[(SandboxId, String)],
     ) -> Result<Fence, String> {
-        fence_v2_node(
-            &self.pool,
-            node,
-            generation_i64(generation)?,
-            reported_at,
-            held,
-        )
-        .await
-        .map_err(|error| error.to_string())
+        fence_v2_node(&self.pool, node, generation_i64(generation)?, reported_at)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn record_dispatched(

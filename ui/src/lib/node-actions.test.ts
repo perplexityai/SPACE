@@ -212,7 +212,7 @@ test('the upload result says what the call left out from its deferred and trunca
 // A v2 node's undrain says it stays cordoned until the controller cancels
 // the drain; its start and terminate say what the drain doesn't move and what
 // holds a terminate.
-test("a v2 drain's texts: its undrain, its start's stopped sandboxes and refused stops, its held terminate", () => {
+test("a v2 drain's texts: its undrain, its start's stopped sandboxes and refused stops, its terminate", () => {
   const v2 = (drain_phase: string | null) => ({ ...node(drain_phase, null), drain_engine: 'v2' });
   const undrain = nodeActions(v2('draining'), 'k8s').find((a) => a.action === 'undrain');
   assert.ok(undrain);
@@ -226,6 +226,6 @@ test("a v2 drain's texts: its undrain, its start's stopped sandboxes and refused
   assert.match(V2_TERMINATE_ENDS, /check again for 60 seconds from acceptance/);
   assert.match(V2_TERMINATE_ENDS, /termination without another confirmation/);
   assert.match(V2_TERMINATE_ENDS, /Refusal or expiry returns the node to drained/);
-  assert.match(V2_TERMINATE_ENDS, /terminate held/);
+  assert.match(V2_TERMINATE_ENDS, /doesn't keep it from terminating/);
   assert.match(V2_TERMINATE_ENDS, /can still be undrained until the instance is fenced/);
 });

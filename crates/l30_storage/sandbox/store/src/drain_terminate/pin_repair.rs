@@ -2,7 +2,9 @@
 //! terminating node once a user wake would restore each of them elsewhere,
 //! from the catalog, exactly as it would on the node.
 //!
-//! The controller runs it in short batches, each in its own transaction,
+//! The v2 drain's terminate doesn't run it: its fence follows the node's
+//! fresh, finished report alone ([`super`]). The readiness preview reads its
+//! proof. A caller runs it in short batches, each in its own transaction,
 //! where it locks the node's row and re-checks the drain under that lock
 //! before the batch locks any row (the caller's half). Here, a batch:
 //!
@@ -34,23 +36,13 @@
 //!    machine once the fence follows (but see below for an undrain before
 //!    the fence).
 //!
-//! Every other row keeps naming the node, so the terminate's reference
-//! check ([`super::node_references`]) refuses the node and names it. An
-//! empty batch, or one whose locks the caller couldn't get, never stands for
-//! "nothing names the node": only that check does.
+//! Every other row keeps naming the node. An empty batch, or one whose
+//! locks the caller couldn't get, never stands for "nothing names the
+//! node".
 //!
-//! Only `:terminate` runs it: a terminating node's fresh clean report runs
-//! the repair before the fence. A drain alone releases nothing, so on a node
-//! `:terminate` has not run on, `draining` or `drained`, an undrain leaves
-//! every row and execution as the drain found them. A released row keeps its
-//! lifecycle and is placed nowhere. An undrain doesn't undo a release: once a
-//! batch has committed, an undrain after `:terminate` and before the fence
-//! leaves its rows released and their executions retired, and nothing rolls
-//! them back. Neither does a refused `:terminate`: a pass that spans ticks
-//! can meet a failed or non-empty fresh report, and one that reached its end
-//! can find no instance recorded, and either returns the node to `drained`
-//! with the committed batches' rows still released and their executions
-//! retired, as a second `:terminate` or an `:undrain` finds them.
+//! A released row keeps its lifecycle and is placed nowhere. An undrain
+//! doesn't undo a release: a committed batch leaves its rows released and
+//! their executions on the node's name retired.
 //! A pod the node still runs for such an execution is then tracked by none.
 //! Before a wake creates its restore pod, pod creation deletes the sandbox's
 //! pods of strictly older generations, and creates no successor while such a
