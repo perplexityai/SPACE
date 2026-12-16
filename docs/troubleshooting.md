@@ -419,11 +419,14 @@ SELECT n.drain_phase,
  WHERE n.id = '<node id>';
 ```
 
-Stop unless `heartbeat_fresh` is `false`: the drain lets a node go only once its heartbeat is stale, by the API's node-status rule (`node_heartbeat_fresh`). A heartbeat is fresh while the node's `node_status_snapshots` row is `reachable` and its `stale_after` is still ahead of the database clock; each status publication sets `stale_after` to its time plus two of the node's status poll intervals plus 30 seconds, at most 10 minutes (2 minutes 30 seconds at node-ctl's default 60-second interval). A fresh heartbeat means the node still publishes, whatever EC2 says of its instance: it may be running and sealed, and clearing its drain would leave it sealed with no drain recorded. Don't let it go; find out which machine publishes. Confirm in AWS that this instance is the machine that is gone. Then confirm it is the machine the node registered, as the drain itself requires before it lets a node go: `kubectl get node <k8s node name> -o jsonpath='{.spec.providerID}'` answers `NotFound`, or names that instance (`aws:///<zone>/<instance id>`). A live Node that names another instance, or none, means the recorded instance is stale and the machine may still be running, sealed under the drain: don't let it go. Then fill in the values you verified. Write `NULL`, unquoted, for an undrained node's phase or an unfenced node's fence. The statement locks the row, and clears the drain only if every value still matches and the heartbeat is still stale, so a same-name replacement that registered in the meantime, a drain that moved on, or a node whose heartbeat came back is left as it is. It touches no sandbox row.
+Stop unless `heartbeat_fresh` is `false`: the drain lets a node go only once its heartbeat is stale, by the API's node-status rule (`node_heartbeat_fresh`). A heartbeat is fresh while the node's `node_status_snapshots` row is `reachable` and its `stale_after` is still ahead of the database clock; each status publication sets `stale_after` to its time plus two of the node's status poll intervals plus 30 seconds, at most 10 minutes (2 minutes 30 seconds at node-ctl's default 60-second interval). A fresh heartbeat means the node still publishes, whatever EC2 says of its instance: it may be running and sealed, and clearing its drain would leave it sealed with no drain recorded. Don't let it go; find out which machine publishes. Confirm in AWS that this instance is the machine that is gone. Then confirm it is the machine the node registered, as the drain itself requires before it lets a node go: `kubectl get node <k8s node name> -o jsonpath='{.spec.providerID}'` answers `NotFound`, or names that instance (`aws:///<zone>/<instance id>`). A live Node that names another instance, or none, means the recorded instance is stale and the machine may still be running, sealed under the drain: don't let it go. Then fill in the values you verified. Write `NULL`, unquoted, for an undrained node's phase or an unfenced node's fence. The statement locks the row, and clears the drain only if every value still matches and the heartbeat is still stale, so a same-name replacement that registered in the meantime, a drain that moved on, or a node whose heartbeat came back is left as it is. For a fenced node whose fence is the instance you verified, it also retires, as the drain's own let-go does, the active executions of `suspended` sandboxes on the node's Kubernetes name as `forgotten`, so their next wake isn't refused until execution ownership expires. An unfenced node's let-go writes no execution. It writes no `sandboxes` row. Run it as one transaction, with the drain's own 2-second lock timeout:
 
 ```sql
+BEGIN;
+SET LOCAL lock_timeout = '2s';
 WITH verified AS (
-  SELECT n.id
+  SELECT n.id, k.instance_id, k.k8s_node_name,
+         n.drain_status->>'terminate_instance' AS fence
     FROM nodes n JOIN node_k8s k ON k.node_id = n.id
    WHERE n.id = '<node id>'
      AND n.drain_engine = 'v2'
@@ -437,16 +440,32 @@ WITH verified AS (
             WHERE s.node_id = n.id AND s.reachable AND s.stale_after > NOW()
          )
      FOR UPDATE OF n, k
+), let_go AS (
+  UPDATE nodes n
+     SET drain_phase = NULL, drain_mode = NULL, drain_started_at = NULL,
+         drain_engine = NULL, drain_status = NULL,
+         drain_last_error = 'v2 drain let go by an operator: machine gone'
+    FROM verified
+   WHERE n.id = verified.id
+  RETURNING n.id
+), retired AS (
+  UPDATE sandbox_k8s_executions e
+     SET active = FALSE, state = 'forgotten', pod_ip = NULL,
+         terminated_at = COALESCE(e.terminated_at, NOW()), updated_at = NOW()
+    FROM verified v
+   WHERE v.fence IS NOT NULL AND v.fence = v.instance_id
+     AND e.active
+     AND e.k8s_node_name = v.k8s_node_name
+     AND EXISTS (SELECT 1 FROM sandboxes s
+                  WHERE s.id = e.sandbox_id AND s.lifecycle = 'suspended')
+  RETURNING e.sandbox_id
 )
-UPDATE nodes n
-   SET drain_phase = NULL, drain_mode = NULL, drain_started_at = NULL,
-       drain_engine = NULL, drain_status = NULL,
-       drain_last_error = 'v2 drain let go by an operator: machine gone'
-  FROM verified
- WHERE n.id = verified.id;
+SELECT (SELECT count(*) FROM let_go) AS let_go,
+       (SELECT count(*) FROM retired) AS retired;
+COMMIT;
 ```
 
-`UPDATE 1` let the node go. `UPDATE 0` means the row no longer matches what you verified, or its heartbeat is fresh again: read it again, verify it again in AWS, and only then retry with the new values.
+`let_go` 1 let the node go, and `retired` counts the executions it retired. `let_go` 0 (and `retired` 0) means the row no longer matches what you verified, or its heartbeat is fresh again: read it again, verify it again in AWS, and only then retry with the new values. A `lock timeout` error changed nothing: `ROLLBACK` and run it again.
 
 **Monitors before turning drain v2 on.** Alert on `node_drain.v2.orphaned_seal_refusals` (any orphaned seal), and on `node_drain.v2.unanswered` reading 1 for a node for more than 15 minutes (a drain or cancel the node doesn't answer).
 

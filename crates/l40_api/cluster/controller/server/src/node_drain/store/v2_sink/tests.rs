@@ -1269,6 +1269,7 @@ async fn the_terminate_transaction_fences_on_the_clean_report_alone() -> TestRes
         "another report stored since",
         "a newer clean report stored since",
         "a report with an entry pending",
+        "undrained since the listing",
     ] {
         let reached = if matches!(case, "drained" | "legacy request and report") {
             Reached::Drained
@@ -1353,6 +1354,8 @@ async fn the_terminate_transaction_fences_on_the_clean_report_alone() -> TestRes
                 node.instance_id = Some("i-0000000000000b0b0".to_owned());
             }
             "an instance recorded since a listing with none" => node.instance_id = None,
+            // `:undrain` clears the phase after the tick listed `terminating`.
+            "undrained since the listing" => move_on(pool, node_id, MoveOn::Undrained).await?,
             _ => {}
         }
         let reported_at = if case == "another report stored since" {
@@ -1389,6 +1392,11 @@ async fn the_terminate_transaction_fences_on_the_clean_report_alone() -> TestRes
             "no instance" => {
                 assert_eq!(fence, Fence::NoInstance, "{case}");
                 assert_eq!(stored.as_ref(), Some(&status), "{case}");
+            }
+            "undrained since the listing" => {
+                assert_eq!(fence, Fence::Moved, "{case}");
+                assert_eq!(fenced, None, "{case}");
+                assert_eq!(listed(pool, node_id).await?.phase, None, "{case}");
             }
             _ => {
                 assert_eq!(fence, Fence::Moved, "{case}");

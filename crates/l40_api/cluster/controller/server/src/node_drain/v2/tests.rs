@@ -1250,12 +1250,23 @@ async fn terminate_rechecks_cleanup_then_fences_on_the_clean_report() {
     assert!(called(&sink, "error", &sink.nodes[0]));
 
     // The local report clears within the window: the clean report alone
-    // lets the same request fence, with no second confirmation.
+    // lets the same request fence, with no second confirmation. Here the
+    // terminate transaction fails, so the node stays unfenced.
     sink.nodes[0].db_now += 5;
     sink.nodes[0].report = Some(sink.stored());
     sink.responses.insert((id, false), Ok(response(5, &[])));
-    assert_eq!(tick(&sink, &authority, &state).await.fenced, [id]);
+    sink.fence_error = Some("terminate transaction failed".into());
+    let failed = tick(&sink, &authority, &state).await;
+    assert!(failed.fenced.is_empty() && failed.returned.is_empty());
     assert_eq!(sink.requests().len(), 2);
+
+    // Past the recheck window, the same attempt whose last stored report is
+    // clean makes a fresh call, and the fence follows on its clean report.
+    sink.nodes[0].db_now += 120;
+    sink.nodes[0].report = Some(sink.stored());
+    sink.fence_error = None;
+    assert_eq!(tick(&sink, &authority, &state).await.fenced, [id]);
+    assert_eq!(sink.requests().len(), 3, "the fence needs a fresh call");
     assert!(authority.terminated().is_empty());
     sink.nodes[0].fence = Some(INSTANCE.to_owned());
     assert_eq!(tick(&sink, &authority, &state).await.dispatched, [id]);

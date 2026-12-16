@@ -222,9 +222,10 @@ async fn insert_pin_node(pool: &PgPool, name: &str) -> TestResult<NodeId> {
 /// the teardown accepts the absent pod with no in-VM request (the execution
 /// has no address and the apiserver no pod to give one), retires the
 /// execution's tracking, and the delete finalizes. Before it, the row and its
-/// execution name A to the terminate's reference read (the pin repair holds
-/// such a row for lack of a ready copy); after the committed delete no
-/// sandbox or execution row is left, and that read no longer names it.
+/// execution name A to the guarded delete's reference read (the pin repair
+/// proof holds such a row for lack of a ready copy); after the committed
+/// delete no sandbox or execution row is left, and that read no longer names
+/// it.
 #[rstest::rstest]
 #[case::running_no_snapshot("running", None)]
 #[case::running_failed_snapshot("running", Some("failed"))]
