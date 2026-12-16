@@ -567,18 +567,23 @@ fn mark_cold_boot_committed_locked(
     if record.committed {
         return;
     }
-    record.committed = true;
-    if let Ok(bytes) = serde_json::to_vec(record)
-        && let Err(error) = crate::snapshot_scheduler::write_file_atomic(
+    let mut updated = record.clone();
+    updated.committed = true;
+    match serde_json::to_vec(&updated).and_then(|bytes| {
+        crate::snapshot_scheduler::write_file_atomic(
             preserved_armed_path(cache_root, sandbox_id),
             &bytes,
         )
-    {
-        tracing::warn!(
-            sandbox_id,
-            %error,
-            "failed to persist committed flag on armed cold-boot marker"
-        );
+        .map_err(serde_json::Error::io)
+    }) {
+        Ok(()) => record.committed = true,
+        Err(error) => {
+            tracing::warn!(
+                sandbox_id,
+                %error,
+                "failed to persist committed flag on armed cold-boot marker"
+            );
+        }
     }
 }
 

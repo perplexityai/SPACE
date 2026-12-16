@@ -1944,6 +1944,16 @@ impl SandboxManagerService {
         let snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
         let vmstate_path = snapshot_dir.join("vmstate");
 
+        // Periodic recovery does not scan Stopped rows, so if a committed
+        // cold-boot backup was left behind across runtime-exit MarkStopped
+        // (e.g. a transient fence-busy or rename error), retry its fenced
+        // settlement here before checking vmstate_path so the stale pre-boot
+        // snapshot/ is retired and warm-start can restage cleanly.
+        if super::cold_boot_restore::has_armed_cold_boot_backup(self.cache_root(), &sandbox.id) {
+            super::cold_boot_restore::settle_committed_cold_boot_on_startup(self, &sandbox.id)
+                .await;
+        }
+
         if !vmstate_path.exists() {
             // Prefer the base snapshot of the sandbox's own environment's
             // build; see `sandbox_template_preference`.

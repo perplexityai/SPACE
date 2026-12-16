@@ -983,12 +983,26 @@ async fn reattach_cleanup_only_discards_matching_committed_generation_and_preser
     }
     {
         let db = service.db.lock().unwrap();
-        db.execute(
-            "UPDATE sandboxes SET state = 'stopped' WHERE id = ?1",
-            [id.to_string()],
-        )
-        .unwrap();
+        crate::db::test_fixtures::state_write_fixtures::stop(&db, &id.to_string());
     }
+    let stopped_row = service.lookup_sandbox(&id.to_string()).unwrap();
+    assert_eq!(
+        stopped_row.state,
+        crate::state::SandboxStatus::from(SandboxState::Stopped)
+    );
+    assert_eq!(
+        stopped_row.space_api_route_identity.execution_generation,
+        Some(gen1),
+        "MarkStopped must retain execution_generation for committed cold-boot settlement"
+    );
+    assert_eq!(
+        stopped_row
+            .execution_metadata
+            .as_ref()
+            .and_then(pplx_space_execution_spec::ExecutionMetadata::environment),
+        Some(target_env),
+        "MarkStopped must retain execution_metadata for committed cold-boot settlement"
+    );
     settle_committed_cold_boot_on_startup(&service, &id.to_string()).await;
     assert!(
         !preserved_armed_path(&cache, &id.to_string()).exists(),
