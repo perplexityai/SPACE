@@ -113,7 +113,8 @@ impl AdminClient {
 }
 
 /// Add what to do next to the refusals an operator can act on. The server's
-/// error body stays first and unchanged.
+/// error body stays first and unchanged, and the hint doesn't depend on its
+/// message, which the server may reword.
 fn explain_refusal(error: CliError) -> CliError {
     let CliError::Api { status, body } = error else {
         return error;
@@ -125,7 +126,10 @@ fn explain_refusal(error: CliError) -> CliError {
         428 => format!(
             "The server requires the expected generation; pass --if-generation from `{STATUS_CHECK}`."
         ),
-        503 => "Restore upgrades aren't available on this cluster right now (migration not applied or database read-only; the error says which), so nothing was written.".to_string(),
+        409 => format!(
+            "A concurrent admin write conflicted, so nothing was written. Retry; for an enable, re-read with `{STATUS_CHECK}` first."
+        ),
+        503 => "Restore upgrades aren't available right now (the migration isn't applied, or the write lost a lock race; the error says which), so nothing was written.".to_string(),
         _ => return CliError::Api { status, body },
     };
     CliError::Api {

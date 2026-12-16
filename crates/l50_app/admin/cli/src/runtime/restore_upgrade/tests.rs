@@ -262,8 +262,9 @@ async fn a_stale_generation_is_refused_and_writes_nothing() {
 async fn refusals_keep_the_server_error_and_add_the_next_step() {
     for (status, hint) in [
         (StatusCode::PRECONDITION_REQUIRED, "--if-generation"),
-        (StatusCode::SERVICE_UNAVAILABLE, "migration not applied"),
-        (StatusCode::CONFLICT, ""),
+        (StatusCode::SERVICE_UNAVAILABLE, "lost a lock race"),
+        (StatusCode::CONFLICT, "concurrent admin write"),
+        (StatusCode::INTERNAL_SERVER_ERROR, ""),
         (StatusCode::FORBIDDEN, ""),
         (StatusCode::UNAUTHORIZED, ""),
     ] {
