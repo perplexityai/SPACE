@@ -14,8 +14,10 @@
 //! about the change: the admin API's write handlers queue the node
 //! reconciles in that same transaction. [`set_legacy_unbound_allowed`] has no
 //! handler yet; the one that calls it has to queue them too.
-//! [`set_upgrade_on_restore_enabled`] has no handler or reader on the restore
-//! path yet either, and [`get_upgrade_on_restore_enabled`] reads it.
+//! [`set_upgrade_on_restore_enabled`] has no handler yet either, and nothing
+//! on the restore path calls [`get_upgrade_on_restore_enabled`] yet. It's also
+//! the one verb that takes the caller's expected generation and refuses a
+//! stale one before writing.
 //!
 //! # Rules the store enforces
 //!
@@ -450,7 +452,10 @@ where
 /// runs before the column's migration or after its rollback never reads a
 /// permission no one granted. A missing policy row is an error, never `false`
 /// or `true`; a caller deciding whether to upgrade treats every error as
-/// "don't". Takes no lock.
+/// "don't". Takes no lock, and the flag isn't part of [`get_record`]: a
+/// caller that reports it together with the generation (as an `ETag` for a
+/// later conditional write) reads both in one snapshot, such as one
+/// `REPEATABLE READ` transaction, or after [`lock_generation`].
 pub async fn get_upgrade_on_restore_enabled(
     executor: impl Executor<'_>,
 ) -> Result<bool, GetPolicyError> {
