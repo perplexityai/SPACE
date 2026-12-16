@@ -821,7 +821,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                     Some("127.0.0.1")
                 )
             );
-            assert_eq!(substrate.cancel_tracker.current_count(), 0);
+            assert_eq!(substrate.cancel_tracker.recorded_cancels(), 0);
         }
         ExpectedEnd::TornDown(error) => {
             let outcome = outcome.err().ok_or("expected the create to fail")?;
@@ -846,9 +846,8 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                 assert_eq!(active, 0, "the execution must be retired");
             }
             assert_eq!(
-                substrate.cancel_tracker.current_count(),
-                u64::from(rejected),
-                "unconfirmed rejected DELETE hands off to cancel guard; confirmed cleanups do not"
+                substrate.cancel_tracker.recorded_cancels(),
+                u64::from(rejected)
             );
         }
         ExpectedEnd::Deferred(error) => {
@@ -862,15 +861,13 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                 active, 1,
                 "the claim is left for reconciliation when cleanup does not run"
             );
-            assert_eq!(substrate.cancel_tracker.current_count(), 1);
+            assert_eq!(substrate.cancel_tracker.recorded_cancels(), 1);
         }
         ExpectedEnd::ContendedCleanup(error) => {
-            let outcome = outcome.err().ok_or("expected create to fail")?;
+            let err = outcome.err().ok_or("expected create to fail")?;
             assert!(
-                error.matches(&outcome),
-                "expected {error:?}, got {outcome:?}"
+                error.matches(&err) && state.delete_during_table_lock.load(Ordering::SeqCst) == 0
             );
-            assert_eq!(state.delete_during_table_lock.load(Ordering::SeqCst), 0);
             assert_eq!(deletes.len(), 1);
             assert_fenced_delete(&deletes[0]);
             let q = sql!(
@@ -880,11 +877,8 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                 .bind(sandbox_id.as_uuid())
                 .fetch_one(&db.pool)
                 .await?;
-            assert!(
-                active == 1
-                    && (tgt.is_none() || lc == "deleting")
-                    && substrate.cancel_tracker.current_count() == 1
-            );
+            assert!(active == 1 && (tgt.is_none() || lc == "deleting"));
+            assert_eq!(substrate.cancel_tracker.recorded_cancels(), 1);
         }
     }
     Ok(())
@@ -1085,7 +1079,7 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
         post_pod,
         PostCreatePod::PostGetUnavailableDeleteConflict | PostCreatePod::TerminatingSameUid
     );
-    assert_eq!(sub.cancel_tracker.current_count(), u64::from(bg));
+    assert_eq!(sub.cancel_tracker.recorded_cancels(), u64::from(bg));
     let expected = match post_pod {
         PostCreatePod::TakenOverBySuspend => ((true, 1, 0), 2, 1),
         PostCreatePod::StaleSameUidDegradedWatch => ((false, 0, 1), 2, 2),

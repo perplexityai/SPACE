@@ -783,47 +783,17 @@ impl KubernetesSubstrate {
                     Plan::Retire(dl) => (now < dl).then(|| dl.min(cap)),
                     _ => Some(cap),
                 };
-                let del_out = if let Some(dl) = del_dl {
-                    use crate::{
-                        FencedPodDeleteOutcome as Fdo, support::DeleteConflictCheck as Dcc,
-                    };
-                    let df =
-                        pod_ops::retry_kube_throttling("delete_pod_after_failed_create", || {
-                            delete_sandbox_pod_if_uid(&self.k8s, &pod_name, uid)
-                        });
-                    match timeout_at(dl, df).await {
-                        Ok(Ok(())) => Some(true),
-                        Ok(Err(e)) => match classify_fenced_pod_delete_error(&e) {
-                            Some(Fdo::NotFound) => Some(true),
-                            Some(Fdo::PreconditionFailed) => {
-                                match crate::support::confirm_delete_conflict_uid(
-                                    &self.k8s, &pod_name, uid, dl,
-                                )
-                                .await
-                                {
-                                    Dcc::Absent => Some(true),
-                                    Dcc::Replaced => {
-                                        tracing::warn!(%sandbox_id, %pod_name, error = %e, "created pod UID replaced after 409");
-                                        Some(false)
-                                    }
-                                    Dcc::StillPresentOrInconclusive => {
-                                        tracing::warn!(%sandbox_id, %pod_name, error = %e, "DELETE 409 unconfirmed");
-                                        None
-                                    }
-                                }
-                            }
-                            _ => {
-                                tracing::error!(%sandbox_id, %pod_name, error = %e, "failed to delete sandbox pod during creation cleanup");
-                                None
-                            }
-                        },
-                        Err(_) => {
-                            tracing::warn!(%sandbox_id, %pod_name, budget_ms = self.budgets.failed_create_cleanup.as_millis(), "timed out deleting pod during creation cleanup");
-                            None
-                        }
+                let del_out = match del_dl {
+                    Some(dl) => {
+                        crate::store::delete_pod_if_uid_confirmed(
+                            &self.k8s,
+                            (&pod_name, uid),
+                            dl,
+                            true,
+                        )
+                        .await
                     }
-                } else {
-                    None
+                    None => None,
                 };
                 let Some(preserve_retryable_err) = del_out else {
                     if matches!(plan, Plan::Retire(_)) {

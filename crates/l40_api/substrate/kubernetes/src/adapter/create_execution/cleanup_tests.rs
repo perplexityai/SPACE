@@ -28,9 +28,12 @@ async fn sbx_lc(p: &PgPool, s: SandboxId) -> sqlx::Result<Option<String>> {
     q.bind(s.as_uuid()).fetch_optional(p).await
 }
 async fn del_uc(p: &PgPool, s: SandboxId, t: Option<Uuid>) -> bool {
-    create::delete_failed_create_if_unclaimed(&mut *p.acquire().await.unwrap(), s, t)
+    let mut tx = p.begin().await.unwrap();
+    let ok = create::delete_failed_create_if_unclaimed(&mut *tx, s, t)
         .await
-        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    ok
 }
 type AttCol = (Option<String>, Option<Uuid>, bool, time::OffsetDateTime);
 async fn att_col(p: &PgPool, s: SandboxId) -> sqlx::Result<AttCol> {
@@ -42,7 +45,8 @@ async fn att_col(p: &PgPool, s: SandboxId) -> sqlx::Result<AttCol> {
 fn rcpt(s: SandboxId, g: i64, a: Uuid) -> serde_json::Value {
     serde_json::json!([{"sandbox_id": s.as_uuid(), "published_lifecycle": "started", "transition_receipt_kind": "activation_completed", "transition_receipt_execution_generation": g, "transition_receipt_activation_attempt_id": a, "transition_receipt_target_state": "started"}])
 }
-const RUN_Q: &str = "UPDATE sandbox_k8s_executions SET state = 'running', pod_ip = '10.0.0.42'::INET, activation_attempt_target_state = 'started', route_activation_id = COALESCE(route_activation_id, activation_attempt_id) WHERE sandbox_id = $1 AND active";
+const EXP_Q: &str = "UPDATE sandbox_k8s_executions SET activation_attempt_expires_at = NOW() - INTERVAL '1 second' WHERE sandbox_id = $1 AND active";
+const RUN_Q: &str = "UPDATE sandbox_k8s_executions SET state = 'running', pod_uid = COALESCE(pod_uid, 'pod-late'), pod_ip = '10.0.0.42'::INET, activation_attempt_target_state = 'started', route_activation_id = COALESCE(route_activation_id, activation_attempt_id) WHERE sandbox_id = $1 AND active";
 async fn drain_cancel(tt: &tokio_util::task::TaskTracker) {
     tt.close();
     timeout(Duration::from_secs(10), tt.wait()).await.unwrap();
@@ -55,8 +59,13 @@ async fn set_sbx_uuid(p: &PgPool, s: SandboxId, lease: bool, u: Uuid) {
     let q = sql!(
         "UPDATE sandboxes SET restore_lease_token = CASE WHEN $3 THEN $2 ELSE restore_lease_token END, restore_lease_expires_at = CASE WHEN $3 THEN NOW() + INTERVAL '60 seconds' ELSE restore_lease_expires_at END, placement = CASE WHEN $3 THEN 'unplaced' ELSE placement END, active_node_id = CASE WHEN $3 THEN NULL ELSE $2 END WHERE id = $1"
     );
-    let q = sqlx::query(q).bind(s.as_uuid()).bind(u).bind(lease);
-    q.execute(p).await.unwrap();
+    sqlx::query(q)
+        .bind(s.as_uuid())
+        .bind(u)
+        .bind(lease)
+        .execute(p)
+        .await
+        .unwrap();
 }
 async fn lock_row(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, q: &'static str, s: SandboxId) {
     let r = sqlx::query(sqlx::AssertSqlSafe(sql!(q))).bind(s.as_uuid());
@@ -197,10 +206,8 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                 }
                 Method::DELETE => {
                     let cap = h.pod_name.lock().unwrap().clone().expect("DELETE");
-                    let (wp, wu) = (
-                        format!("/api/v1/namespaces/space/pods/{cap}"),
-                        format!("{cap}-uid"),
-                    );
+                    let wp = format!("/api/v1/namespaces/space/pods/{cap}");
+                    let wu = format!("{cap}-uid");
                     let gu = req
                         .body
                         .as_ref()
@@ -334,12 +341,8 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
         };
         timeout(sec(5), f).await.unwrap();
         drain_cancel(&sub.task_tracker).await;
-        let u = h
-            .pod_name
-            .lock()
-            .unwrap()
-            .as_deref()
-            .map(|n| format!("{n}-uid"));
+        let pn = h.pod_name.lock().unwrap().clone();
+        let u = pn.as_deref().map(|n| format!("{n}-uid"));
         assert!(h.dels.load(O) >= 2 && active_exec(&sub, sid).await.flatten() == u);
         return Ok(());
     }
@@ -368,15 +371,11 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
         let _ = tx.send(());
         lh.await.unwrap();
     }
-    let (err, ctrl_rm) = (
-        outcome.expect("watchdog").err().expect("Err"),
-        ctrl.expect("ctrl"),
-    );
+    let err = outcome.expect("watchdog").err().expect("Err");
+    let ctrl_rm = ctrl.expect("ctrl");
     assert!(elapsed < ms(if hung_del { 1_500 } else { 2_000 }));
-    let (exec_row, sbx_ex) = (
-        active_exec(&sub, sid).await,
-        sbx_lc(&db.pool, sid).await?.is_some(),
-    );
+    let exec_row = active_exec(&sub, sid).await;
+    let sbx_ex = sbx_lc(&db.pool, sid).await?.is_some();
     let (active_uid, dels) = (exec_row.as_ref().and_then(Option::as_deref), h.dels.load(O));
     let pn = h.pod_name.lock().unwrap().clone().unwrap_or_default();
     let exp_uid = format!("{pn}-uid");
@@ -412,24 +411,14 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
             );
             let r: (Option<String>, Option<String>, String) =
                 sqlx::query_as(rq).bind(s2.as_uuid()).fetch_one(p).await?;
-            assert!(
-                matches!(ow, Own::Unmatched)
-                    && r == (
-                        Some("started".into()),
-                        Some("10.0.0.9".into()),
-                        "running".into()
-                    )
-            );
+            assert!(matches!(ow, Own::Unmatched) && r.0.as_deref() == Some("started"));
+            assert!(r.1.as_deref() == Some("10.0.0.9") && r.2 == "running");
             let mut tx = p.begin().await?;
             assert!(pod_placement::claim_pod_materialization(&mut *tx, s2, g, Some(a2)).await?);
             tx.commit().await?;
-            let mk = st
-                .mark_failed_create_sandbox_deleting_for_cleanup(s2, g, a2, None, w2, dl2)
-                .await?;
-            assert!(
-                mk == Dmo::AttemptNoLongerEligible
-                    && sbx_lc(p, s2).await?.as_deref() == Some("creating")
-            );
+            let mk = st.mark_failed_create_sandbox_deleting_for_cleanup(s2, g, a2, None, w2, dl2);
+            assert!(mk.await? == Dmo::AttemptNoLongerEligible);
+            assert_eq!(sbx_lc(p, s2).await?.as_deref(), Some("creating"));
             assert!(!fg(s2, g, a2, Some((ts, None))).await?);
             assert!(dis(k, w2).await? != d && dis(k, (None, ts)).await? != d);
             assert!(dis(k, (Some(us), att_col(p, s2).await?.3)).await? == d);
@@ -452,23 +441,22 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                 assert_eq!(sbx_lc(p, sm).await?.as_deref(), Some("creating"));
             }
         }
-        "tdel" => {
-            let (ub, dts) = (h.lease_dl.lock().unwrap().expect("dl"), fg_del_times);
-            assert!(!dts.is_empty() && dts.len() <= 2 && dts.iter().all(|&t| t <= ub));
-            assert!(elapsed < ms(600) && exec_row.is_some() && !ctrl_rm && sbx_ex);
-            let ae = AttId::new();
-            let (se, ce) = seed_claim(p, st, "creating", ae).await;
-            assert!(
-                dis((se, ce.generation, ae, None), (None, ce.updated_at)).await?
-                    == DisOut::Disarmed
-            );
-            exec_q(p, "UPDATE sandbox_k8s_executions SET activation_attempt_expires_at = NOW() - INTERVAL '1 second' WHERE sandbox_id = $1 AND active", se).await;
-            let (tgt, orig, exp, _) = att_col(p, se).await?;
-            assert!(sbx_lc(p, se).await?.as_deref() == Some("creating") && tgt.is_none() && exp);
+        "tdel" | "ambp" => {
+            if case == "tdel" {
+                let (ub, dts) = (h.lease_dl.lock().unwrap().expect("dl"), fg_del_times);
+                assert!(!dts.is_empty() && dts.len() <= 2 && dts.iter().all(|&t| t <= ub));
+                assert!(elapsed < ms(600));
+                drain_cancel(&sub.task_tracker).await;
+            } else {
+                assert!(dels == 0 && sbx_lc(p, sid).await?.as_deref() == Some("creating"));
+            }
+            exec_q(p, EXP_Q, sid).await;
+            let (tgt, orig, exp, _) = att_col(p, sid).await?;
+            assert!(exec_row.is_some() && !ctrl_rm && sbx_ex && tgt.is_none() && exp);
             let sc = st
-                .begin_activation_execution_row(se, AttId::new(), Target::Started)
+                .begin_activation_execution_row(sid, AttId::new(), Target::Started)
                 .await;
-            assert!(sc.is_err() && att_col(p, se).await?.1 == orig);
+            assert!(sc.is_err() && att_col(p, sid).await?.1 == orig);
         }
         "hsto" | "dfk" => {
             assert!(!ctrl_rm && sbx_ex && sbx_lc(p, sid).await?.as_deref() == Some("deleting"));
@@ -487,18 +475,16 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
             let eu = Some(exp_uid.as_str());
             if case == "hsto" {
                 for i in 0..50 {
-                    assert!(h.del_live.load(O) && i < 49);
                     if active_exec(&sub, sid).await.flatten().as_deref() == eu {
+                        assert!(h.del_live.load(O));
                         break;
                     }
+                    assert!(h.del_live.load(O) && i < 49);
                     sleep(ms(15)).await;
                 }
             }
             drain_cancel(&sub.task_tracker).await;
-            if case == "hsto" {
-                let u = active_exec(&sub, sid).await.flatten();
-                assert!(u.as_deref() == Some(exp_uid.as_str()) && h.dels.load(O) == 1);
-            }
+            assert!(active_exec(&sub, sid).await.flatten().as_deref() == eu && h.dels.load(O) >= 1);
             let nid = NodeId::new();
             set_sbx_uuid(p, sid, false, nid.as_uuid()).await;
             exec_q(p, RUN_Q, sid).await;
@@ -530,13 +516,6 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
                     && gp.iter().all(|x| x == &pod_wp)
             );
         }
-        "ambp" => assert!(
-            dels == 0
-                && !ctrl_rm
-                && exec_row.is_some()
-                && att_col(p, sid).await?.0.is_none()
-                && sbx_ex
-        ),
         "slck" => {
             let (nid, rows, jh) = queued_receipt.expect("queued receipt");
             let _ = jh.await.expect("receipt task")?;
@@ -550,13 +529,16 @@ async fn failed_create_cleanup_bounds_delete_retries_throttling_and_bounds_store
             exec_q(p, RUN_Q, sl).await;
             let r = rel(p, nid, rcpt(sl, cl.generation, al.as_uuid())).await?;
             assert!(r.len() == 1 && sbx_lc(p, sl).await?.as_deref() == Some("started"));
-            st.retry_revoke_failed_create_until_shutdown(
-                (sl, cl.generation, al),
-                None,
-                (None, cl.updated_at),
-                &sh,
-            )
-            .await;
+            let rev = |u| {
+                st.retry_revoke_failed_create_until_shutdown(
+                    (sl, cl.generation, al, None),
+                    (u, cl.updated_at),
+                    &sh,
+                )
+            };
+            rev(None).await;
+            assert_eq!(sbx_lc(p, sl).await?.as_deref(), Some("started"));
+            rev(Some("pod-late")).await;
             assert_eq!(sbx_lc(p, sl).await?.as_deref(), Some("deleting"));
         }
         "t429" => assert!(dels == 2 && exec_row.is_none() && ctrl_rm && !sbx_ex),

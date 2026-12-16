@@ -713,19 +713,17 @@ pub async fn fence_late_started_failed_create_for_cleanup<C>(
     tx: &mut C,
     sid: SandboxId,
     g: i64,
-    att: SandboxActivationAttemptId,
-    pod_uid: Option<&str>,
+    pod_uid: &str,
 ) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
     let q = sql!(
-        "WITH sbx AS (SELECT id FROM sandboxes WHERE id = $1 AND LOWER(TRIM(lifecycle)) = 'started' AND restore_lease_token IS NULL FOR UPDATE),          ex AS (SELECT e.sandbox_id FROM sandbox_k8s_executions e JOIN sbx ON sbx.id = e.sandbox_id WHERE e.active AND e.generation = $2 AND e.activation_attempt_id IS NULL AND e.route_activation_id = $3 AND ($4::text IS NULL OR NULLIF(BTRIM(e.pod_uid), '') = $4) FOR UPDATE OF e)          UPDATE sandboxes s SET lifecycle = 'deleting', restore_lease_token = NULL, restore_lease_expires_at = NULL FROM ex WHERE s.id = ex.sandbox_id"
+        "WITH sbx AS (SELECT id FROM sandboxes WHERE id = $1 AND LOWER(TRIM(lifecycle)) = 'started' AND restore_lease_token IS NULL FOR UPDATE),          ex AS (SELECT e.sandbox_id FROM sandbox_k8s_executions e JOIN sbx ON sbx.id = e.sandbox_id WHERE e.active AND e.generation = $2 AND e.activation_attempt_id IS NULL AND NULLIF(BTRIM($3::text), '') IS NOT NULL AND NULLIF(BTRIM(e.pod_uid), '') = NULLIF(BTRIM($3::text), '') FOR UPDATE OF e)          UPDATE sandboxes s SET lifecycle = 'deleting', restore_lease_token = NULL, restore_lease_expires_at = NULL FROM ex WHERE s.id = ex.sandbox_id"
     );
     let r = sqlx::query(q)
         .bind(sid.as_uuid())
         .bind(g)
-        .bind(att.as_uuid())
         .bind(pod_uid)
         .execute(tx.into_sqlx())
         .await?;
