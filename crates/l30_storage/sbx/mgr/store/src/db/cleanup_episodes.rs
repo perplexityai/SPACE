@@ -480,8 +480,9 @@ pub fn request_cleanup_episode(
 /// changes no rows.
 ///
 /// The cleanup-requested event and the quarantine event's `entered_from` name
-/// the stopping state, as the two-step path's do, though here no reader
-/// observes it because it's written and replaced in this one transaction.
+/// the stopping state, as the two-step path's do. The stopping lifecycle
+/// itself is written and replaced in this one transaction, but the label
+/// persists in the quarantine episode's `entered_from_state` and event.
 pub fn request_and_quarantine_cleanup_episode_for_job(
     conn: &Connection,
     sandbox_id: &str,
@@ -499,8 +500,8 @@ pub fn request_and_quarantine_cleanup_episode_for_job(
     let Some(quarantined) =
         quarantine_cleanup_episode_in(&tx, sandbox_id, cleanup_id, failure_message, job_id)?
     else {
-        // Dropping `tx` rolls the request back, so the episode stays armed
-        // and unrequested rather than left for recovery to run.
+        // Dropping `tx` rolls the request back: an armed episode stays
+        // unrequested, and one requested earlier keeps that request.
         return Err(RequestAndQuarantineCleanupEpisodeError::NotQuarantinable {
             sandbox_id: sandbox_id.to_owned(),
         });

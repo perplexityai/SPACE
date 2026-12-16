@@ -20,15 +20,16 @@ use std::path::Path;
 
 use pplx_space_accounts::JobId;
 use pplx_space_sandbox_model::{
-    SandboxActivationAttemptId, SandboxCleanupEpisodeId, SandboxQuarantineReasonCode,
+    SandboxActivationAttemptId, SandboxCleanupEpisodeId, SandboxId, SandboxQuarantineReasonCode,
 };
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use tonic::Status;
 
-use super::restore_staging::local_suspend_snapshot_materialized;
 use crate::db::{CleanupCompletion, CleanupEpisode, CleanupEpisodeRequestOutcome};
 use crate::node_state_sync::mark_sandbox_dirty;
+use crate::retained_source::RetainedSourceVerdicts;
 use crate::service::activation_support::ActivationFailureStage;
+use crate::service::suspend_snapshot_publication::validate_canonical_suspend_snapshot_for_recovery;
 
 #[cfg(test)]
 mod tests;
@@ -74,7 +75,9 @@ pub(super) struct RestoreUpgradeFailure<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RestoreUpgradeResolution {
     /// The cleanup episode is requested, and running it returns the row to
-    /// `suspended` with its checkpoint.
+    /// `suspended` with its checkpoint. The caller dispatches it with
+    /// `schedule_async_cleanup` itself: `schedule_activation_cleanup` would
+    /// find the episode already requested and dispatch nothing.
     Compensating,
     /// An earlier failure already requested the cleanup episode, and whoever
     /// requested it runs it. The row keeps that request's reason and message,
@@ -106,10 +109,10 @@ pub(super) fn restore_upgrade_failure_reason_code(
 ///
 /// `cleanup_id` is the episode the activation armed, which completes to
 /// `suspended` and keeps its filesystem. Under one hold of the database lock,
-/// this checks that the failed attempt still owns the row and that the row's
-/// checkpoint is `failure.checkpoint` with its memory and VM state under
-/// `cache_dir`, then requests the episode with
-/// [`restore_upgrade_failure_reason_code`]. With every check and all of
+/// this checks that the failed attempt still owns the row, that the row's
+/// registered full suspend artifact is `failure.checkpoint`, and that the
+/// canonical suspend snapshot under `cache_dir` validates as that artifact,
+/// then requests the episode with [`restore_upgrade_failure_reason_code`]. With every check and all of
 /// `evidence` confirmed, the caller runs that cleanup as usual, unless the
 /// result is [`RestoreUpgradeResolution::AlreadyCompensating`]. Otherwise
 /// this quarantines the row in its place, before the cleanup executor can see
@@ -121,8 +124,27 @@ pub(super) fn restore_upgrade_failure_reason_code(
 /// `Superseded`.
 ///
 /// An episode another failure already requested is settled only when its
-/// recorded reason has no automatic recovery policy. That one, or an episode
-/// that wouldn't keep the filesystem, is refused without changing any row.
+/// recorded reason has no automatic recovery policy. That one, an episode
+/// that wouldn't keep the filesystem, or a sandbox with an unretired runtime
+/// upgrade, is refused without changing any row: a runtime upgrade's own
+/// rollback owns its failed boot.
+///
+/// The caller:
+/// - holds the sandbox's artifact lock across the call, and gathers
+///   `verdicts` for the sandbox's cache directory under it, so the snapshot
+///   can't change between validation and the row write. A retained source
+///   without a verdict doesn't validate, which holds the row;
+/// - attempts keep-filesystem teardown of the new runtime first, and passes
+///   `new_runtime_gone: Unknown` when it didn't finish. A held row keeps the
+///   checkpoint pinned, but nothing here proves the disk is quiescent;
+/// - disarms its activation cleanup guard before calling, so an error here
+///   isn't followed by an ordinary request with the stage's own code;
+/// - owns `job_id` on every result but `Quarantined`, the only one that
+///   finishes it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent input the activation's failure path already holds"
+)]
 pub(super) fn resolve_failed_restore_upgrade(
     db: &crate::db::SharedConnection,
     cache_dir: &Path,
@@ -130,6 +152,7 @@ pub(super) fn resolve_failed_restore_upgrade(
     cleanup_id: SandboxCleanupEpisodeId,
     failure: &RestoreUpgradeFailure<'_>,
     evidence: RestoreUpgradeEvidence,
+    verdicts: &RetainedSourceVerdicts,
     job_id: Option<&JobId>,
 ) -> Result<RestoreUpgradeResolution, Status> {
     let resolution = {
@@ -158,16 +181,24 @@ pub(super) fn resolve_failed_restore_upgrade(
                 code.as_str(),
             )));
         }
+        if let Some(operation_id) = crate::db::read::unretired_runtime_upgrade(&conn, sandbox_id)
+            .map_err(|e| Status::internal(format!("read restore upgrade fence: {e}")))?
+        {
+            return Err(Status::failed_precondition(format!(
+                "runtime upgrade {operation_id} hasn't retired, and its rollback owns the failure"
+            )));
+        }
         let mut unsafe_reasons = caller_unsafe_reasons(evidence);
         if !checkpoint_registered(&conn, sandbox_id, failure.checkpoint)? {
             unsafe_reasons.push("the row's checkpoint isn't the one the restore started from");
         }
-        // Checked under the lock so the files and the row are judged
-        // together; it's a few `stat` calls.
-        if !local_suspend_snapshot_materialized(cache_dir, sandbox_id) {
-            unsafe_reasons.push("the checkpoint's memory and VM state aren't on disk");
+        // Read under the database lock so the files and the row are judged
+        // together; the caller's artifact lock keeps the files still.
+        if !snapshot_is_checkpoint(cache_dir, sandbox_id, failure.checkpoint, verdicts) {
+            unsafe_reasons.push("the checkpoint's suspend snapshot doesn't validate on disk");
         }
-        let evidence_text = restore_upgrade_evidence(failure, &unsafe_reasons);
+        let evidence_text =
+            restore_upgrade_evidence(failure, &unsafe_reasons, episode.quarantine_reason_code);
         let reason_code = restore_upgrade_failure_reason_code(failure.stage);
         if unsafe_reasons.is_empty() {
             let requested = crate::db::request_cleanup_episode(
@@ -260,7 +291,10 @@ fn checkpoint_registered(
     let Some(row) = crate::db::read::sandbox(conn, sandbox_id).map_err(read)? else {
         return Ok(false);
     };
-    if row.current_local_artifact_id != Some(checkpoint) {
+    if row.current_local_artifact_id != Some(checkpoint)
+        || row.current_local_artifact_kind != Some(ArtifactKind::Full)
+        || row.current_local_artifact_origin != Some(ArtifactOrigin::Suspend)
+    {
         return Ok(false);
     }
     let artifact =
@@ -273,9 +307,24 @@ fn checkpoint_registered(
     }))
 }
 
+/// Whether the canonical suspend snapshot validates as `checkpoint`. The
+/// encrypted same-node layout isn't canonical, so it doesn't.
+fn snapshot_is_checkpoint(
+    cache_dir: &Path,
+    sandbox_id: &str,
+    checkpoint: LocalArtifactId,
+    verdicts: &RetainedSourceVerdicts,
+) -> bool {
+    sandbox_id.parse::<SandboxId>().is_ok_and(|sandbox_id| {
+        validate_canonical_suspend_snapshot_for_recovery(cache_dir, sandbox_id, verdicts)
+            .is_ok_and(|artifact| artifact.local_artifact_id == checkpoint)
+    })
+}
+
 fn restore_upgrade_evidence(
     failure: &RestoreUpgradeFailure<'_>,
     unsafe_reasons: &[&str],
+    earlier_reason: Option<SandboxQuarantineReasonCode>,
 ) -> String {
     let attempt = failure
         .activation_attempt_id
@@ -288,9 +337,14 @@ fn restore_upgrade_evidence(
             unsafe_reasons.join(", and ")
         )
     };
+    // An earlier request keeps its reason code, which may differ from the
+    // stage's.
+    let earlier = earlier_reason.map_or_else(String::new, |code| {
+        format!("; the cleanup was already requested with {}", code.as_str())
+    });
     format!(
         "{RESTORE_UPGRADE_FAILURE_EVIDENCE} at {:?} (activation attempt {attempt}, \
-         checkpoint {}): {}; {disposition}",
+         checkpoint {}): {}; {disposition}{earlier}",
         failure.stage, failure.checkpoint, failure.detail,
     )
 }

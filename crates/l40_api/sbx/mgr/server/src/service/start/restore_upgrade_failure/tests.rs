@@ -1,6 +1,8 @@
 use super::*;
 use crate::db::{ActivationKind, CleanupEpisode};
-use crate::service::suspend_snapshot_publication::LOCAL_SNAPSHOT_DIR;
+use crate::service::suspend_snapshot_publication::{
+    LOCAL_SNAPSHOT_DIR, write_full_suspend_artifact,
+};
 use crate::service::tests::service_tests::insert_test_sandbox;
 use crate::state::SandboxState;
 use pplx_space_sandbox_model::{SandboxId, SandboxQuarantineNextAction, SandboxQuarantineSource};
@@ -84,6 +86,7 @@ impl ArmedUpgrade {
             self.episode.id,
             failure,
             evidence,
+            &Default::default(),
             None,
         )
     }
@@ -126,8 +129,8 @@ impl ArmedUpgrade {
     }
 }
 
-/// A suspended sandbox with an adopted suspend checkpoint, its memory and VM
-/// state on disk, whose upgrading activation of `kind` armed a cleanup
+/// A suspended sandbox with an adopted suspend checkpoint, its canonical
+/// suspend snapshot on disk, whose upgrading activation of `kind` armed a cleanup
 /// episode and then failed.
 fn armed_upgrade(kind: ActivationKind) -> ArmedUpgrade {
     let conn = crate::db::test_conn();
@@ -160,9 +163,7 @@ fn armed_upgrade(kind: ActivationKind) -> ArmedUpgrade {
     let cache = tempfile::tempdir().unwrap();
     let snapshot_dir = cache.path().join(&id).join(LOCAL_SNAPSHOT_DIR);
     std::fs::create_dir_all(&snapshot_dir).unwrap();
-    for artifact in crate::snapshot_upload::COMMON_VM_ARTIFACTS {
-        std::fs::write(snapshot_dir.join(artifact.local_name), b"checkpoint").unwrap();
-    }
+    write_full_suspend_artifact(&snapshot_dir, &id, checkpoint, b"checkpoint");
     ArmedUpgrade {
         db: crate::db::SharedConnection::new(conn),
         cache,
@@ -279,7 +280,7 @@ fn a_locally_safe_failure_returns_to_suspended_with_its_checkpoint() {
 #[test]
 fn each_unconfirmed_safety_fact_holds_the_row_for_an_operator() {
     type Unsafe = fn(&ArmedUpgrade, &mut RestoreUpgradeFailure<'_>, &mut RestoreUpgradeEvidence);
-    let cases: [(&str, Unsafe); 5] = [
+    let cases: [(&str, Unsafe); 6] = [
         (
             "the new environment's runtime isn't confirmed gone",
             |_, _, evidence| evidence.new_runtime_gone = Verified::Unknown,
@@ -297,7 +298,14 @@ fn each_unconfirmed_safety_fact_holds_the_row_for_an_operator() {
             |_, failure, _| failure.checkpoint = LocalArtifactId::new(),
         ),
         (
-            "the checkpoint's memory and VM state aren't on disk",
+            "the checkpoint's suspend snapshot doesn't validate on disk",
+            |upgrade, _, _| {
+                let other = LocalArtifactId::new();
+                write_full_suspend_artifact(&upgrade.snapshot_dir(), &upgrade.id(), other, b"x");
+            },
+        ),
+        (
+            "the checkpoint's suspend snapshot doesn't validate on disk",
             |upgrade, _, _| {
                 for artifact in crate::snapshot_upload::COMMON_VM_ARTIFACTS {
                     std::fs::rename(
@@ -396,6 +404,51 @@ fn a_held_upgrade_is_neither_retried_nor_restored() {
     let row = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
     assert_eq!(row.state.lifecycle(), SandboxState::Quarantined);
     assert_eq!(row.current_local_artifact_id, Some(upgrade.checkpoint));
+    let audit = crate::db::test_fixtures::quarantine_audit(&conn, upgrade.sandbox_id).unwrap();
+    assert_eq!(
+        audit.reason_code,
+        SandboxQuarantineReasonCode::RestoreActivationInterrupted.as_str(),
+        "the retrying stage's own code isn't recorded"
+    );
+}
+
+#[test]
+fn an_unretired_runtime_upgrade_keeps_its_failure() {
+    let upgrade = armed_upgrade(ActivationKind::Restore);
+    let id = upgrade.id();
+    let before = {
+        let conn = upgrade.db.lock().unwrap();
+        // A fenced upgrade row, written directly because the fixture's
+        // activation is already armed.
+        conn.execute(
+            "INSERT INTO sandbox_runtime_upgrades (
+                 operation_id, sandbox_id, target_environment, target_state,
+                 authorization_id, authorization_reason, memory_loss_authorized,
+                 source_state, previous_execution_metadata_json, phase,
+                 created_at, updated_at
+             ) VALUES (?1, ?2, 'e1', 'started', 'a', 'r', 1, 'suspended', '{}',
+                       'fenced', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [uuid::Uuid::now_v7().to_string(), id.clone()],
+        )
+        .unwrap();
+        crate::db::get_sandbox(&conn, &id).unwrap().unwrap()
+    };
+
+    let resolution = upgrade.resolve(
+        &upgrade.failure(ActivationFailureStage::RestoreResume),
+        CONFIRMED,
+    );
+
+    let error = resolution.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    let after = crate::db::get_sandbox(&upgrade.db.lock().unwrap(), &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after.state, before.state,
+        "the upgrade's rollback owns the row"
+    );
+    assert_eq!(after.failure_reason, before.failure_reason);
 }
 
 #[test]
@@ -412,6 +465,7 @@ fn a_newer_owner_changes_nothing() {
         SandboxCleanupEpisodeId::new(),
         &failure,
         CONFIRMED,
+        &Default::default(),
         None,
     );
     let other_attempt = RestoreUpgradeFailure {
@@ -525,6 +579,7 @@ fn an_episode_that_completes_elsewhere_is_refused() {
         episode.id,
         &failure,
         CONFIRMED,
+        &Default::default(),
         None,
     )
     .unwrap_err();
