@@ -95,7 +95,7 @@ impl Drop for TimedContainer {
 
 /// What keeps a fixture's own server running, held only to drop.
 enum OwnedPostgres {
-    Container { _container: TimedContainer },
+    Container { _container: Box<TimedContainer> },
     Process { _process: LocalPostgresProcess },
 }
 
@@ -401,7 +401,7 @@ pub(crate) async fn postgres_fixture() -> TestResult<Option<PostgresFixture>> {
         server,
         database: "postgres".to_owned(),
         _owner: Some(Arc::new(OwnedPostgres::Container {
-            _container: container,
+            _container: Box::new(container),
         })),
     }))
 }
