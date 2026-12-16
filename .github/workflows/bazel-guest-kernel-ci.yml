@@ -51,10 +51,9 @@ jobs:
     permissions:
       contents: read
       packages: read
-    # Shadow lane: non-blocking during migration while the Bazel guest-kernel
-    # smoke target proves parity with main-ci.yml's guest_kernel job.
-    # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
-    continue-on-error: true
+    # Shadow lane: not a required check during migration while the Bazel
+    # guest-kernel smoke target proves parity with main-ci.yml's guest_kernel
+    # job.
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
       BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}

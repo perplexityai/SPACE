@@ -95,10 +95,8 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.run_kind_smoke == true))
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 180
-    # Shadow lane: non-blocking during migration while the Bazel-native
+    # Shadow lane: not a required check during migration while the Bazel-native
     # `rules_oci` + `rules_systemtest` 14-shard Kind matrix proves parity with `kind-ci.yml`.
-    # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
-    continue-on-error: true
     env:
       BB_READ_ONLY: "1"
     strategy:
@@ -300,11 +298,10 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.run_kind_firewall_rules == true))
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 240
-    # Shadow lane: non-blocking parity for all 4 scenarios from
+    # Shadow lane: parity for all 4 scenarios from
     # `kind-firewall-rules-ci.yml` via the Bazel-native `rules_oci` +
-    # `rules_systemtest` Kind fixture using `--config=kind-test-hooks`.
-    # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
-    continue-on-error: true
+    # `rules_systemtest` Kind fixture using `--config=kind-test-hooks`. Not a
+    # required check.
     strategy:
       fail-fast: false
       matrix:

@@ -24,10 +24,9 @@ jobs:
     name: Bazel shadow Rust format
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 15
-    # Non-blocking during the Bazel shadow CI rollout while verifying rustfmt,
-    # Rust error policy, and env-contract parity; remove once Bazel replaces
-    # `rust-static-ci.yml`.
-    continue-on-error: true
+    # Not a required check during the Bazel shadow CI rollout while verifying
+    # rustfmt, Rust error policy, and env-contract parity; make it required
+    # once Bazel replaces `rust-static-ci.yml`.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,10 +65,9 @@ jobs:
     name: Bazel shadow Rust clippy & archcheck
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 30
-    # Non-blocking during the Bazel shadow CI rollout while verifying workspace
-    # Clippy, Windows guest Clippy, and archcheck parity; remove once Bazel
-    # replaces `rust-static-ci.yml`.
-    continue-on-error: true
+    # Not a required check during the Bazel shadow CI rollout while verifying
+    # workspace Clippy, Windows guest Clippy, and archcheck parity; make it
+    # required once Bazel replaces `rust-static-ci.yml`.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

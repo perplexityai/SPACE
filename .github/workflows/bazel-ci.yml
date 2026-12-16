@@ -24,7 +24,6 @@ jobs:
     name: Bazel shadow build and test
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 60
-    continue-on-error: true
     outputs:
       windows_guest_tests_uploaded: ${{ steps.upload-windows-guest-tests.outcome == 'success' }}
       windows_guest_tests_artifact: windows-guest-tests-${{ github.run_id }}-${{ github.run_attempt }}
@@ -92,7 +91,6 @@ jobs:
     name: Bazel shadow lint (Gazelle & Buildifier)
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 30
-    continue-on-error: true
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
       BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
@@ -132,12 +130,14 @@ jobs:
   windows-guest:
     name: Bazel shadow Windows guest tests
     needs: bazel
-    if: ${{ needs.bazel.outputs.windows_guest_tests_uploaded == 'true' }}
+    # Runs whenever the binaries were uploaded, including when a later step of
+    # the build and test job failed.
+    if: ${{ !cancelled() && needs.bazel.outputs.windows_guest_tests_uploaded == 'true' }}
     runs-on: windows-2025
     timeout-minutes: 15
-    # Non-blocking during the Bazel shadow CI rollout while verifying Windows
-    # guest parity; remove once Bazel replaces the legacy CI job.
-    continue-on-error: true
+    # Not a required check during the Bazel shadow CI rollout while verifying
+    # Windows guest parity; make it required once Bazel replaces the legacy CI
+    # job.
     steps:
       - name: Download cross-compiled Windows guest test binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
