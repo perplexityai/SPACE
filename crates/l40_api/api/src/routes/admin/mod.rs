@@ -433,7 +433,7 @@ pub(super) async fn require_admin_auth(
             .resolve(&state.pool, &method, request.headers())
             .await
         {
-            ExternalConsoleAuth::Principal(principal) => Some(*principal),
+            ExternalConsoleAuth::Principal(principal) => Some((principal.user, principal.org)),
             ExternalConsoleAuth::NotConsole if state.password_sessions_possible() => None,
             ExternalConsoleAuth::NotConsole => {
                 return PublicApiError::unauthorized("Console sign-in is required").into_response();

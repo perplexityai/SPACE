@@ -75,10 +75,28 @@ async fn run_as_console_user(
     next: Next,
     user: User,
     org: Organization,
+    authenticated_email: Option<String>,
 ) -> Response {
     request.extensions_mut().insert(AuthUser(user));
     request.extensions_mut().insert(AuthOrg(org));
+    if let Some(email) = authenticated_email {
+        request.extensions_mut().insert(AuthExternalEmail(email));
+    }
     next.run(request).await
+}
+
+/// Verified external identity email when an external console authenticator
+/// mapped a proxy-authenticated sign-in onto a local SPACE account.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthExternalEmail(pub String);
+
+impl std::fmt::Debug for AuthExternalEmail {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("AuthExternalEmail")
+            .field(&"<redacted>")
+            .finish()
+    }
 }
 
 /// Console session auth for the `/auth/v1` routes.
@@ -97,8 +115,14 @@ pub async fn require_auth(State(state): State<AppState>, request: Request, next:
             .await
         {
             ExternalConsoleAuth::Principal(principal) => {
-                let (user, org) = *principal;
-                return run_as_console_user(request, next, user, org).await;
+                return run_as_console_user(
+                    request,
+                    next,
+                    principal.user,
+                    principal.org,
+                    principal.authenticated_email,
+                )
+                .await;
             }
             ExternalConsoleAuth::NotConsole if state.password_sessions_possible() => {}
             ExternalConsoleAuth::NotConsole => {
@@ -118,7 +142,7 @@ pub async fn require_auth(State(state): State<AppState>, request: Request, next:
     };
 
     match state.session_user(token).await {
-        Ok(Some((user, org))) => run_as_console_user(request, next, user, org).await,
+        Ok(Some((user, org))) => run_as_console_user(request, next, user, org, None).await,
         Ok(None) => {
             crate::routes::public::error::PublicApiError::unauthorized("Invalid or expired session")
                 .into_response()
@@ -319,8 +343,14 @@ pub async fn require_native_auth(
                     return PublicApiError::forbidden("console sign-in may not assert an owner")
                         .into_response();
                 }
-                let (user, org) = *principal;
-                return run_as_console_user(request, next, user, org).await;
+                return run_as_console_user(
+                    request,
+                    next,
+                    principal.user,
+                    principal.org,
+                    principal.authenticated_email,
+                )
+                .await;
             }
             ExternalConsoleAuth::Denied(error) => return error.into_response(),
             ExternalConsoleAuth::NotConsole => {}
@@ -341,7 +371,7 @@ pub async fn require_native_auth(
                     return PublicApiError::forbidden("sessions may not assert an owner")
                         .into_response();
                 }
-                return run_as_console_user(request, next, user, org).await;
+                return run_as_console_user(request, next, user, org, None).await;
             }
             Ok(None) => {}
             Err(error) => {

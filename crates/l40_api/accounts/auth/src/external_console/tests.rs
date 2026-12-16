@@ -253,8 +253,24 @@ fn auth_config_serializes_as_the_console_contract() -> TestResult {
 
 #[test]
 fn identity_debug_does_not_print_the_email() {
-    let rendered = format!("{:?}", ExternalConsoleIdentity::new("person@example.test"));
+    let identity = ExternalConsoleIdentity::new("person@example.test")
+        .with_authenticated_email("  employee@example.test  ");
+    assert_eq!(
+        identity.authenticated_email(),
+        Some("employee@example.test")
+    );
+    let rendered = format!("{identity:?}");
     assert!(!rendered.contains("person@example.test"), "{rendered}");
+    assert!(!rendered.contains("employee@example.test"), "{rendered}");
+}
+
+#[test]
+fn identity_trims_blank_authenticated_email_to_none() {
+    for raw in ["", "   ", "\t\n"] {
+        let identity =
+            ExternalConsoleIdentity::new("person@example.test").with_authenticated_email(raw);
+        assert_eq!(identity.authenticated_email(), None);
+    }
 }
 
 // ---------------------------------------------------------------------------

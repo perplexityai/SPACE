@@ -92,6 +92,7 @@ const MAX_PASSWORD_SESSION_EMAILS: usize = 16;
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExternalConsoleIdentity {
     email: String,
+    authenticated_email: Option<String>,
 }
 
 impl ExternalConsoleIdentity {
@@ -99,11 +100,25 @@ impl ExternalConsoleIdentity {
     pub fn new(email: impl Into<String>) -> Self {
         Self {
             email: email.into(),
+            authenticated_email: None,
         }
+    }
+
+    /// The verified external identity when the deployment maps an external
+    /// sign-in (for example, an SSO account) onto a shared local SPACE user.
+    pub fn with_authenticated_email(mut self, email: impl Into<String>) -> Self {
+        let email = email.into();
+        let trimmed = email.trim();
+        self.authenticated_email = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
     }
 
     pub fn email(&self) -> &str {
         &self.email
+    }
+
+    pub fn authenticated_email(&self) -> Option<&str> {
+        self.authenticated_email.as_deref()
     }
 }
 
@@ -114,6 +129,10 @@ impl fmt::Debug for ExternalConsoleIdentity {
         formatter
             .debug_struct("ExternalConsoleIdentity")
             .field("email", &"<redacted>")
+            .field(
+                "authenticated_email",
+                &self.authenticated_email.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -449,6 +468,15 @@ impl fmt::Debug for ExternalConsole {
     }
 }
 
+/// The verified SPACE principal resolved for an external console request,
+/// together with the verified external email when the authenticator mapped
+/// an external identity onto a shared local account.
+pub struct ExternalConsolePrincipal {
+    pub user: User,
+    pub org: Organization,
+    pub authenticated_email: Option<String>,
+}
+
 /// How a console gate resolved a request in external mode.
 pub enum ExternalConsoleAuth {
     /// Not a console request: the console gates refuse unless some account
@@ -457,7 +485,7 @@ pub enum ExternalConsoleAuth {
     /// credential.
     NotConsole,
     /// The verified identity's SPACE user and organization.
-    Principal(Box<(User, Organization)>),
+    Principal(Box<ExternalConsolePrincipal>),
     /// Refused. The response is final; no other credential is consulted.
     Denied(PublicApiError),
 }
@@ -535,9 +563,13 @@ impl ExternalConsole {
         }
 
         match crate::auth::get_external_console_user(db, identity.email()).await {
-            Ok(Some(principal)) => {
+            Ok(Some((user, org))) => {
                 ConsoleDecision::Accepted.record();
-                ExternalConsoleAuth::Principal(Box::new(principal))
+                ExternalConsoleAuth::Principal(Box::new(ExternalConsolePrincipal {
+                    user,
+                    org,
+                    authenticated_email: identity.authenticated_email().map(str::to_owned),
+                }))
             }
             Ok(None) => {
                 ConsoleDecision::NoUser.record();
