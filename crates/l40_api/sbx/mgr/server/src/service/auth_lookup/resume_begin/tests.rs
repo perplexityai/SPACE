@@ -545,14 +545,17 @@ fn vm_state_reads(node_manager: &ServedNodeManager) -> usize {
 }
 
 /// A failed `ResumeSandbox` settles the row from the runtime state. A first
-/// read that fails is read again until two reads agree, unless node-manager
-/// refused the resume with `FailedPrecondition`: then the single read stands,
-/// since `GetVmState` does not check the execution the resume was fenced to.
+/// read that fails is read again until two reads agree only when node-manager
+/// refused the resume with `Unavailable`, before sending it to the runtime.
+/// Any other code keeps the single read: a `FailedPrecondition` fence refusal,
+/// since `GetVmState` does not check the execution the resume was fenced to,
+/// and a `DeadlineExceeded` resume, which can still land after later reads.
 #[tokio::test]
 async fn failed_resident_resume_settles_from_the_runtime_state() {
     use WireVmState::{Paused, Running};
     let unavailable = Code::Unavailable;
     let refused = Code::FailedPrecondition;
+    let timed_out = Code::DeadlineExceeded;
     for (resume_code, reads, expected, expected_reads) in [
         // A failed first read beside a transient resume failure.
         (
@@ -576,6 +579,13 @@ async fn failed_resident_resume_settles_from_the_runtime_state() {
         // A fence refusal keeps the single read.
         (
             refused,
+            &[None, Some(Paused), Some(Paused)][..],
+            Settled::Quarantined,
+            1,
+        ),
+        // A timed-out resume can still thaw the VM after later reads.
+        (
+            timed_out,
             &[None, Some(Paused), Some(Paused)][..],
             Settled::Quarantined,
             1,

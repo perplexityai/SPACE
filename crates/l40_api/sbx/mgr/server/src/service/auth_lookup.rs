@@ -1363,14 +1363,28 @@ fn restore_resident_resume_prior_state(
 /// detail for its failure reason when no state was established.
 ///
 /// The first read is the single read this path has always made, and any
-/// state it returns is used as before. Only when that read is unobservable
-/// does `observe_stable_resident_state` read again, so one transient probe
-/// failure beside a transient mutation failure is not a permanent quarantine.
-/// A `FailedPrecondition` mutation, such as an execution-fence refusal, keeps
-/// the single read: `GetVmState` checks only the sandbox ID, so an unfenced
-/// observation must not override the node's explicit refusal. Matching reads
-/// are not an execution fence either; a detached node mutation can still change
-/// the VM after them, as it could after the single read.
+/// state it returns is used as before, whatever the code.
+///
+/// Only an `Unavailable` mutation reads again through
+/// `observe_stable_resident_state` when that first read is unobservable.
+/// Node-manager answers `Unavailable` when it refuses the pause or resume
+/// before sending it to the runtime, for example while sandbox cleanup or
+/// reset holds the sandbox, so nothing can still be changing the VM and
+/// matching reads settle it.
+///
+/// Every other code keeps the single read and quarantines when it is
+/// unobservable. A `DeadlineExceeded` or `Cancelled` mutation can leave the
+/// change running on the node after the caller stopped waiting, and
+/// `GetVmState` does not wait for it, so later reads cannot show the VM will
+/// stay as they found it. No other code shows the node refused before the
+/// runtime call either. A `FailedPrecondition` refusal, such as an
+/// execution-fence refusal, keeps the single read as well: `GetVmState` checks
+/// only the sandbox ID.
+///
+/// Two residuals remain. A transport-level `Unavailable` after the request was
+/// sent cannot be told apart from a refusal by its code. A first read that
+/// answers is used as before, even though a detached mutation can still change
+/// the VM after it.
 async fn observe_after_failed_resident_mutation(
     sandbox_id: SandboxId,
     probe_context: &'static str,
@@ -1383,7 +1397,7 @@ async fn observe_after_failed_resident_mutation(
         }
         crate::runtime_reconciliation::VmStateObservation::Unobservable(reason) => reason,
     };
-    if mutation_code == tonic::Code::FailedPrecondition {
+    if mutation_code != tonic::Code::Unavailable {
         return (None, Some(first_error));
     }
     match crate::runtime_reconciliation::observe_stable_resident_state(
