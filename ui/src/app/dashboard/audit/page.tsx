@@ -1,13 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'wouter';
-import { Alert, Button, Input, Select, Space, Table, Tag, Tooltip, Typography } from 'antd';
-import { ReloadOutlined } from '@ant-design/icons';
+import { Alert, Button, Checkbox, Input, Select, Space, Table, Tooltip, Typography } from 'antd';
+import { IconRefresh, IconSearch } from '@tabler/icons-react';
 import type { ColumnsType } from 'antd/es/table';
 
+import { PageHeader, SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
 import { adminApi } from '@/lib/api';
+import { publicSandboxIdFromAny } from '@/lib/sandbox-id';
 import { tablePagination } from '@/lib/table-pagination';
 
-const { Title, Text } = Typography;
+const { Text } = Typography;
 
 // `GET /admin/api/v1/audit-events`: one row per admin API request other than
 // GET, HEAD and OPTIONS that passed the operator check, whatever its status,
@@ -17,6 +19,10 @@ interface AuditEvent {
   actor_user_id: string | null;
   actor_org_id: string | null;
   actor_email: string | null;
+  target_org_id?: string | null;
+  target_type?: string | null;
+  target_id?: string | null;
+  target_user_id?: string | null;
   method: string;
   path: string;
   status_code: number;
@@ -25,12 +31,132 @@ interface AuditEvent {
   created_at: string;
 }
 
+const HTTP_METHODS = ['ALL', 'POST', 'PUT', 'PATCH', 'DELETE', 'GET'] as const;
+type MethodFilter = (typeof HTTP_METHODS)[number];
+
+function methodTone(method: string): SemanticTone {
+  switch (method.toUpperCase()) {
+    case 'DELETE':
+      return 'negative';
+    case 'POST':
+      return 'info';
+    case 'PUT':
+      return 'warning';
+    case 'GET':
+      return 'neutral';
+    default:
+      return 'neutral';
+  }
+}
+
+function formatCoveredSpan(events: AuditEvent[]): string | null {
+  if (events.length < 2) return null;
+  let minMs = Infinity;
+  let maxMs = -Infinity;
+  for (const event of events) {
+    const ms = Date.parse(event.created_at);
+    if (!Number.isFinite(ms)) continue;
+    if (ms < minMs) minMs = ms;
+    if (ms > maxMs) maxMs = ms;
+  }
+  if (!Number.isFinite(minMs) || !Number.isFinite(maxMs) || maxMs <= minMs) return null;
+  const totalSecs = Math.max(1, Math.round((maxMs - minMs) / 1000));
+  if (totalSecs < 60) return `${totalSecs}s`;
+  const mins = Math.floor(totalSecs / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+}
+
+function targetHref(type: string, id: string): string | null {
+  switch (type.toLowerCase()) {
+    case 'sandbox':
+    case 'sandboxes':
+      return `/dashboard/sandboxes/${publicSandboxIdFromAny(id)}`;
+    case 'node':
+    case 'nodes':
+      return `/dashboard/nodes/${encodeURIComponent(id)}`;
+    case 'org':
+    case 'orgs':
+    case 'organization':
+      return `/dashboard/orgs/${encodeURIComponent(id)}`;
+    case 'user':
+    case 'users':
+      return `/dashboard/users/${encodeURIComponent(id)}`;
+    case 'template':
+    case 'templates':
+      return `/dashboard/templates/${encodeURIComponent(id)}`;
+    default:
+      return null;
+  }
+}
+
+function renderAuditTarget(event: AuditEvent) {
+  const type = event.target_type?.trim() || null;
+  const id = event.target_id?.trim() || null;
+
+  if (type && id) {
+    const href = targetHref(type, id);
+    const label = type.toLowerCase() === 'sandbox' ? publicSandboxIdFromAny(id) : id;
+    return (
+      <Space size={6} wrap>
+        <StatusPill tone="neutral">{type}</StatusPill>
+        {href ? (
+          <Link href={href} style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+            <code className="space-mono" style={{ fontSize: 12 }}>{label}</code>
+          </Link>
+        ) : (
+          <code className="space-mono" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{label}</code>
+        )}
+      </Space>
+    );
+  }
+
+  if (event.target_user_id) {
+    return (
+      <Space size={6} wrap>
+        <StatusPill tone="neutral">user</StatusPill>
+        <Link href={`/dashboard/users/${encodeURIComponent(event.target_user_id)}`}>
+          <code className="space-mono" style={{ fontSize: 12 }}>{event.target_user_id}</code>
+        </Link>
+      </Space>
+    );
+  }
+
+  if (event.target_org_id) {
+    return (
+      <Space size={6} wrap>
+        <StatusPill tone="neutral">org</StatusPill>
+        <Link href={`/dashboard/orgs/${encodeURIComponent(event.target_org_id)}`}>
+          <code className="space-mono" style={{ fontSize: 12 }}>{event.target_org_id}</code>
+        </Link>
+      </Space>
+    );
+  }
+
+  if (type || id) {
+    return (
+      <code className="space-mono" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
+        {[type, id].filter(Boolean).join(':')}
+      </code>
+    );
+  }
+
+  return <Text type="secondary">-</Text>;
+}
+
 export default function AuditPage() {
   const [events, setEvents] = useState<AuditEvent[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [limit, setLimit] = useState(100);
+  const [limit, setLimit] = useState(250);
   const [query, setQuery] = useState('');
+  const [methodFilter, setMethodFilter] = useState<MethodFilter>('ALL');
+  const [failuresOnly, setFailuresOnly] = useState(false);
   // Only the newest request may write its answer.
   const request = useRef(0);
 
@@ -55,62 +181,189 @@ export default function AuditPage() {
 
   useEffect(load, [limit]);
 
-  // The API has no filters, so search the loaded page.
+  const failedCount = useMemo(
+    () => events.filter((e) => !e.success).length,
+    [events],
+  );
+  const coveredSpan = useMemo(() => formatCoveredSpan(events), [events]);
+
+  // The API has no filters, so filter the loaded page client-side.
   const needle = query.trim().toLowerCase();
-  const rows = needle
-    ? events.filter((e) => [e.actor_email, e.method, e.path, String(e.status_code)].some((v) => v?.toLowerCase().includes(needle)))
-    : events;
+  const rows = useMemo(() => {
+    return events.filter((e) => {
+      if (failuresOnly && e.success) return false;
+      if (methodFilter !== 'ALL' && e.method.toUpperCase() !== methodFilter) return false;
+      if (!needle) return true;
+      return [
+        e.actor_email,
+        e.actor_user_id,
+        e.method,
+        e.path,
+        String(e.status_code),
+        e.target_type,
+        e.target_id,
+        e.target_org_id,
+        e.target_user_id,
+      ].some((v) => v?.toLowerCase().includes(needle));
+    });
+  }, [events, failuresOnly, methodFilter, needle]);
 
   const columns: ColumnsType<AuditEvent> = [
-    { title: 'When', dataIndex: 'created_at', width: 180, render: (v: string) => <Tooltip title={v}>{new Date(v).toLocaleString()}</Tooltip> },
     {
-      title: 'Actor', dataIndex: 'actor_email', width: 220,
-      render: (v: string | null, e) => (e.actor_user_id ? <Link href={`/dashboard/users/${e.actor_user_id}`}>{v || e.actor_user_id}</Link> : v || '—'),
+      title: 'When',
+      dataIndex: 'created_at',
+      width: 170,
+      render: (v: string) => (
+        <Tooltip title={v}>
+          <span className="space-tabular" style={{ whiteSpace: 'nowrap', fontSize: 12.5 }}>
+            {new Date(v).toLocaleString()}
+          </span>
+        </Tooltip>
+      ),
     },
-    { title: 'Method', dataIndex: 'method', width: 90, render: (v: string) => <Tag>{v}</Tag> },
-    { title: 'Path', dataIndex: 'path', render: (v: string) => <code>{v}</code> },
     {
-      title: 'Result', dataIndex: 'status_code', width: 100,
-      render: (v: number, e) => <Tag color={e.success ? 'green' : 'red'}>{v}</Tag>,
+      title: 'Actor',
+      dataIndex: 'actor_email',
+      width: 195,
+      render: (v: string | null, e) =>
+        e.actor_user_id ? (
+          <Link href={`/dashboard/users/${e.actor_user_id}`} style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+            {v || e.actor_user_id}
+          </Link>
+        ) : (
+          v || '-'
+        ),
     },
-    { title: 'Duration', dataIndex: 'duration_ms', width: 100, render: (v: number) => `${v} ms` },
+    {
+      title: 'Target',
+      key: 'target',
+      width: 240,
+      render: (_, e) => renderAuditTarget(e),
+    },
+    {
+      title: 'Method',
+      dataIndex: 'method',
+      width: 88,
+      render: (v: string) => (
+        <StatusPill tone={methodTone(v)}>
+          <span className="space-mono">{v}</span>
+        </StatusPill>
+      ),
+    },
+    {
+      title: 'Path',
+      dataIndex: 'path',
+      render: (v: string) => (
+        <code className="space-mono" style={{ overflowWrap: 'anywhere', wordBreak: 'break-word', fontSize: 12 }}>
+          {v}
+        </code>
+      ),
+    },
+    {
+      title: 'Status',
+      dataIndex: 'status_code',
+      width: 85,
+      render: (v: number, e) => (
+        <StatusPill tone={e.success ? 'positive' : 'negative'}>
+          <span className="space-tabular">{v}</span>
+        </StatusPill>
+      ),
+    },
+    {
+      title: 'Duration',
+      dataIndex: 'duration_ms',
+      width: 96,
+      align: 'right',
+      render: (v: number) => <span className="space-tabular">{v} ms</span>,
+    },
   ];
+
+  const hasFilter = Boolean(needle || methodFilter !== 'ALL' || failuresOnly);
+  const windowSummary = events.length > 0
+    ? `${events.length} newest writes${coveredSpan ? ` spanning ${coveredSpan}` : ''}`
+    : null;
 
   return (
     <div>
-      <Space align="center" style={{ width: '100%', justifyContent: 'space-between' }}>
-        <div>
-          <Title level={3} style={{ marginBottom: 4 }}>Audit log</Title>
-          <Text type="secondary">
-            Every admin API request other than reads (GET, HEAD, OPTIONS) made by a signed-in operator, including refused
-            ones, newest first. Console actions sent through the public API appear under Operations.
+      <PageHeader
+        title="Audit Log"
+        subtitle="Immutable record of operator actions and control-plane mutations"
+        actions={
+          <Tooltip title="Refresh audit log">
+            <Button
+              shape="circle"
+              icon={<IconRefresh size={16} stroke={1.75} />}
+              onClick={load}
+              loading={loading}
+              aria-label="Refresh audit log"
+            />
+          </Tooltip>
+        }
+      />
+
+      <div className="space-filter-bar">
+        <Input
+          allowClear
+          prefix={<IconSearch size={15} stroke={1.75} style={{ color: 'var(--fg-tertiary)' }} />}
+          placeholder="Search actor, target, method, path, or status"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          style={{ width: 340, maxWidth: '100%' }}
+        />
+        <Select<MethodFilter>
+          value={methodFilter}
+          onChange={setMethodFilter}
+          style={{ width: 130 }}
+          aria-label="HTTP method"
+          options={HTTP_METHODS.map((m) => ({
+            value: m,
+            label: m === 'ALL' ? 'All methods' : m,
+          }))}
+        />
+        <Checkbox
+          checked={failuresOnly}
+          onChange={(e) => setFailuresOnly(e.target.checked)}
+        >
+          Failures only{failedCount > 0 ? ` (${failedCount})` : ''}
+        </Checkbox>
+        <Select
+          value={limit}
+          onChange={setLimit}
+          style={{ width: 135 }}
+          aria-label="Limit"
+          options={[50, 100, 250].map((n) => ({ value: n, label: `Newest ${n}` }))}
+        />
+        {windowSummary ? (
+          <Text type="secondary" className="space-tabular" style={{ marginLeft: 'auto', fontSize: 12.5 }}>
+            {hasFilter ? `${rows.length} matching · ` : ''}{windowSummary}
           </Text>
-        </div>
-        <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>Refresh</Button>
-      </Space>
-      <Space wrap style={{ margin: '16px 0' }}>
-        <Input allowClear placeholder="Search actor, method, path or status" value={query} onChange={(e) => setQuery(e.target.value)} style={{ width: 360 }} />
-        <Select value={limit} onChange={setLimit} style={{ width: 140 }} options={[50, 100, 250].map((n) => ({ value: n, label: `Newest ${n}` }))} />
-      </Space>
+        ) : null}
+      </div>
+
       {error ? (
         <Alert
           type="error"
           showIcon
           title={events.length ? `${error}. The rows below are from the previous load.` : error}
-          style={{ marginBottom: 12 }}
+          style={{ marginBottom: 14 }}
         />
       ) : null}
-      <Table
-        columns={columns}
-        dataSource={rows}
-        rowKey="id"
-        size="small"
-        loading={loading}
-        pagination={tablePagination('events')}
-        // "Not loaded" only when there is nothing to show; rows kept from the
-        // previous load can still fail to match the search.
-        locale={{ emptyText: error && events.length === 0 ? 'Not loaded' : needle ? 'No events match' : 'No audit events' }}
-      />
+
+      <SectionPanel noPadding>
+        <Table
+          className="compact-table"
+          columns={columns}
+          dataSource={rows}
+          rowKey="id"
+          size="small"
+          loading={loading}
+          scroll={{ x: 1020 }}
+          pagination={tablePagination('events')}
+          locale={{
+            emptyText: error && events.length === 0 ? 'Not loaded' : hasFilter ? 'No events match' : 'No audit events',
+          }}
+        />
+      </SectionPanel>
     </div>
   );
 }

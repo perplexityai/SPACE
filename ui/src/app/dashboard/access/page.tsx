@@ -37,17 +37,17 @@ export default function AccessPage() {
           {
             key: 'users',
             label: 'Users',
-            children: activeTab === 'users' ? <UsersPage /> : null,
+            children: activeTab === 'users' ? <UsersPage embedded /> : null,
           },
           {
             key: 'api-keys',
             label: 'API Keys',
-            children: activeTab === 'api-keys' ? <ApiKeysPage /> : null,
+            children: activeTab === 'api-keys' ? <ApiKeysPage embedded /> : null,
           },
           {
             key: 'credential-rules',
             label: 'Credential Rules',
-            children: activeTab === 'credential-rules' ? <CredentialRulesPage /> : null,
+            children: activeTab === 'credential-rules' ? <CredentialRulesPage embedded /> : null,
           },
         ]}
       />

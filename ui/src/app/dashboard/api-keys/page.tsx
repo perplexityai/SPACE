@@ -2,8 +2,8 @@ import { Suspense, useEffect, useState } from 'react';
 import { useSearchParams } from 'wouter';
 import {
   Alert,
+  App,
   Button,
-  Card,
   Checkbox,
   Form,
   Input,
@@ -13,18 +13,19 @@ import {
   Space,
   Switch,
   Table,
+  Tooltip,
   Typography,
-  App,
 } from 'antd';
-import { CopyOutlined, DeleteOutlined, PlusOutlined } from '@ant-design/icons';
+import { IconCopy, IconInfoCircle, IconPlus, IconRefresh, IconTrash } from '@tabler/icons-react';
 import type { ColumnsType } from 'antd/es/table';
 
-import { adminApi } from '@/lib/api';
-import { useAuth } from '@/lib/auth';
+import { PageHeader, SectionPanel, StatusPill } from '@/components/ui-primitives';
 import { isUnknownFieldRejection } from '@/lib/admin-fallback';
+import { adminApi } from '@/lib/api';
 import {
   KEY_CROSS_ORG_UNSUPPORTED,
   KEY_USER_CHOICE_UNSUPPORTED,
+  LAST_USED_CAVEAT,
   canCreateKey,
   createKeyBody,
   crossOrgKeyRefused,
@@ -34,7 +35,7 @@ import {
   keyActsAsText,
   keyActsAsUnknownText,
 } from '@/lib/api-keys';
-import { apiKeyColumns } from '@/components/api-key-columns';
+import { useAuth } from '@/lib/auth';
 import type {
   AdminUser,
   ApiKeyMetadata,
@@ -43,7 +44,7 @@ import type {
   Organization,
 } from '@/lib/types';
 
-const { Paragraph, Text, Title } = Typography;
+const { Paragraph, Text } = Typography;
 
 type CreateApiKeyValues = {
   name: string;
@@ -51,16 +52,19 @@ type CreateApiKeyValues = {
   user_id?: string | null;
 };
 
-// `useSearchParams` needs a Suspense boundary in the app router.
-export default function ApiKeysPage() {
+function formatDate(value: string): string {
+  return new Date(value).toLocaleString();
+}
+
+export default function ApiKeysPage({ embedded = false }: { embedded?: boolean }) {
   return (
     <Suspense fallback={null}>
-      <ApiKeysPageContent />
+      <ApiKeysPageContent embedded={embedded} />
     </Suspense>
   );
 }
 
-function ApiKeysPageContent() {
+function ApiKeysPageContent({ embedded }: { embedded: boolean }) {
   // `?org=<id>` opens a given organization's keys (linked from its page).
   const [searchParams] = useSearchParams();
   const requestedOrgId = searchParams.get('org');
@@ -72,18 +76,12 @@ function ApiKeysPageContent() {
   const [loading, setLoading] = useState(false);
   const [includeRevoked, setIncludeRevoked] = useState(false);
   const [reloadKeys, setReloadKeys] = useState(0);
-  // The selected organization's users, whom a new key can act as.
   const [orgUsers, setOrgUsers] = useState<AdminUser[] | null>(null);
   const [orgUsersError, setOrgUsersError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [creating, setCreating] = useState(false);
-  // The created key with the organization and user it was created for, as
-  // the dialog that shows its secret names them.
   const [created, setCreated] = useState<{ key: CreatedApiKey; orgName: string; actsAs: string } | null>(null);
-  // The organization a create was refused for with the 403 a release that
-  // creates keys only for the operator's own answers (`crossOrgKeyRefused`).
   const [crossOrgRefusedFor, setCrossOrgRefusedFor] = useState<string | null>(null);
-  // Picking an organization asks the API afresh, also for the refused one.
   useEffect(() => setCrossOrgRefusedFor(null), [orgId]);
   const [reloadUsers, setReloadUsers] = useState(0);
   const [form] = Form.useForm<CreateApiKeyValues>();
@@ -97,9 +95,9 @@ function ApiKeysPageContent() {
         if (!active) return;
         setOrganizations(loaded);
         const preferred =
-          loaded.find((candidate) => candidate.id === requestedOrgId)
-          || loaded.find((candidate) => candidate.id === signedInOrg?.id)
-          || loaded[0];
+          loaded.find((candidate) => candidate.id === requestedOrgId) ||
+          loaded.find((candidate) => candidate.id === signedInOrg?.id) ||
+          loaded[0];
         setOrgId(preferred?.id);
       })
       .catch((error) => {
@@ -121,8 +119,6 @@ function ApiKeysPageContent() {
     let active = true;
     setKeys([]);
     setLoading(true);
-    // Releases before revocation records ignore `include_revoked` and list
-    // only live keys.
     adminApi
       .get<ApiKeyMetadata[]>(`/v1/orgs/${orgId}/api-keys${includeRevoked ? '?include_revoked=true' : ''}`)
       .then((loadedKeys) => {
@@ -162,17 +158,24 @@ function ApiKeysPageContent() {
 
   const ownOrg = !!orgId && orgId === signedInOrg?.id;
   const orgName = organizations.find((organization) => organization.id === orgId)?.name ?? 'this organization';
-  const actsAs = orgId && signedInUser && orgUsers
-    ? keyActsAs({ orgId, caller: signedInUser, users: orgUsers, chosenUserId })
-    : null;
+  const actsAs =
+    orgId && signedInUser && orgUsers
+      ? keyActsAs({ orgId, caller: signedInUser, users: orgUsers, chosenUserId })
+      : null;
   const usersLoading = !!orgId && orgUsers === null && orgUsersError === null;
   const crossOrgUnsupported = crossOrgKeyRefused(crossOrgRefusedFor, orgId);
-  const createAllowed = canCreateKey({ usersLoading, ownOrg, userChosen: actsAs?.kind === 'chosen', crossOrgUnsupported });
-  const actsAsExtra = !ownOrg && crossOrgUnsupported
-    ? KEY_CROSS_ORG_UNSUPPORTED
-    : actsAs
-      ? keyActsAsText(actsAs)
-      : keyActsAsUnknownText({ ownOrg, usersError: orgUsersError });
+  const createAllowed = canCreateKey({
+    usersLoading,
+    ownOrg,
+    userChosen: actsAs?.kind === 'chosen',
+    crossOrgUnsupported,
+  });
+  const actsAsExtra =
+    !ownOrg && crossOrgUnsupported
+      ? KEY_CROSS_ORG_UNSUPPORTED
+      : actsAs
+        ? keyActsAsText(actsAs)
+        : keyActsAsUnknownText({ ownOrg, usersError: orgUsersError });
 
   const openCreate = () => {
     form.resetFields();
@@ -187,8 +190,6 @@ function ApiKeysPageContent() {
       const result = await adminApi.post<CreatedApiKey>(`/v1/orgs/${orgId}/api-keys`, createKeyBody(values));
       setKeys((current) => [result.api_key, ...current]);
       setCreateOpen(false);
-      // The key's user as the API stored it; the preview only when an older
-      // release does not say.
       const stored = keyActorText(result.api_key);
       setCreated({
         key: result,
@@ -214,7 +215,6 @@ function ApiKeysPageContent() {
   const revokeKey = async (key: ApiKeyMetadata) => {
     try {
       await adminApi.delete<void>(`/v1/orgs/${key.org_id}/api-keys/${key.id}`);
-      // Read again: with revoked keys shown, the row stays, marked revoked.
       setKeys((current) => current.filter((candidate) => candidate.id !== key.id));
       setReloadKeys((value) => value + 1);
       message.success('API key revoked');
@@ -234,69 +234,185 @@ function ApiKeysPageContent() {
   };
 
   const columns: ColumnsType<ApiKeyMetadata> = [
-    ...apiKeyColumns(),
+    {
+      title: 'Name',
+      dataIndex: 'name',
+      render: (name: string, key) => (
+        <Space size={6}>
+          <span style={{ fontWeight: 500 }}>{name}</span>
+          {key.revoked_at ? (
+            <Tooltip title={`Revoked ${formatDate(key.revoked_at)}`}>
+              <StatusPill tone="negative">revoked</StatusPill>
+            </Tooltip>
+          ) : null}
+        </Space>
+      ),
+    },
+    {
+      title: 'Key ID',
+      dataIndex: 'id',
+      render: (id: string) => (
+        <Text className="space-mono" code copyable>
+          {id}
+        </Text>
+      ),
+    },
+    {
+      title: 'Allowed APIs',
+      dataIndex: 'allowed_surfaces',
+      render: (surfaces: ApiSurface[]) => (
+        <Space size={4} wrap>
+          {surfaces.map((surface) => (
+            <StatusPill key={surface} tone={surface === 'native' ? 'info' : 'neutral'}>
+              {surface === 'native' ? 'SPACE' : 'E2B-compatible'}
+            </StatusPill>
+          ))}
+        </Space>
+      ),
+    },
+    {
+      title: 'Acts as',
+      dataIndex: 'created_by_email',
+      render: (_: string | null, key) => {
+        const actor = keyActorText(key);
+        return actor.recorded ? actor.text : <Text type="secondary">{actor.text}</Text>;
+      },
+    },
+    {
+      title: 'Created',
+      dataIndex: 'created_at',
+      render: (value: string) => <span className="space-tabular">{formatDate(value)}</span>,
+    },
+    {
+      title: (
+        <Tooltip title={LAST_USED_CAVEAT}>
+          <Space size={4}>
+            <span>Last used</span>
+            <IconInfoCircle size={14} stroke={1.75} />
+          </Space>
+        </Tooltip>
+      ),
+      dataIndex: 'last_used_at',
+      render: (value: string | null | undefined) => {
+        if (value === undefined) return null;
+        return value ? <span className="space-tabular">{formatDate(value)}</span> : <Text type="secondary">Never</Text>;
+      },
+    },
+    {
+      title: 'Revoked',
+      dataIndex: 'revoked_at',
+      render: (value: string | null | undefined) =>
+        value ? <span className="space-tabular">{formatDate(value)}</span> : null,
+    },
     {
       title: '',
       key: 'actions',
+      width: 64,
       align: 'right',
-      render: (_, key) => (key.revoked_at ? null : (
-        <Popconfirm
-          title="Revoke this API key?"
-          description="Clients using it will immediately lose access."
-          okText="Revoke"
-          okButtonProps={{ danger: true }}
-          onConfirm={() => revokeKey(key)}
-        >
-          <Button danger type="text" icon={<DeleteOutlined />} aria-label={`Revoke ${key.name}`} />
-        </Popconfirm>
-      )),
+      render: (_, key) =>
+        key.revoked_at ? null : (
+          <Popconfirm
+            title="Revoke this API key?"
+            description="Clients using it will immediately lose access."
+            okText="Revoke"
+            okButtonProps={{ danger: true }}
+            onConfirm={() => revokeKey(key)}
+          >
+            <Button
+              danger
+              type="text"
+              size="small"
+              icon={<IconTrash size={15} stroke={1.75} />}
+              aria-label={`Revoke ${key.name}`}
+            />
+          </Popconfirm>
+        ),
     },
   ];
 
+  const refreshButton = (
+    <Tooltip title="Refresh API keys">
+      <Button
+        shape="circle"
+        icon={<IconRefresh size={16} stroke={1.75} />}
+        onClick={() => setReloadKeys((v) => v + 1)}
+        loading={loading}
+        disabled={!orgId}
+        aria-label="Refresh API keys"
+      />
+    </Tooltip>
+  );
+
+  const createButton = (
+    <Button
+      type="primary"
+      icon={<IconPlus size={16} stroke={1.75} />}
+      onClick={openCreate}
+      disabled={!orgId}
+    >
+      Create API key
+    </Button>
+  );
+
   return (
     <div>
-      <Space align="start" style={{ width: '100%', justifyContent: 'space-between', marginBottom: 24 }}>
-        <div>
-          <Title level={3} style={{ marginBottom: 4 }}>API Keys</Title>
-          <Text type="secondary">Organization-scoped credentials for the SPACE and E2B-compatible APIs.</Text>
-        </div>
-        <Button
-          type="primary"
-          icon={<PlusOutlined />}
-          onClick={openCreate}
-          disabled={!orgId}
-        >
-          Create API key
-        </Button>
-      </Space>
+      {!embedded ? (
+        <PageHeader
+          title="API Keys"
+          subtitle="Organization-scoped credentials for the SPACE and E2B-compatible APIs"
+          actions={
+            <>
+              {refreshButton}
+              {createButton}
+            </>
+          }
+        />
+      ) : null}
 
-      <Card>
-        <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-          <Space wrap size={16}>
-            <Select
-              value={orgId}
-              onChange={setOrgId}
-              style={{ width: 360, maxWidth: '100%' }}
-              placeholder="Select an organization"
-              options={organizations.map((organization) => ({
-                label: organization.id === signedInOrg?.id ? `${organization.name} (mine)` : organization.name,
-                value: organization.id,
-              }))}
-            />
-            <Space size={8}>
-              <Switch size="small" checked={includeRevoked} onChange={setIncludeRevoked} aria-label="Show revoked keys" />
-              <Text>Show revoked keys</Text>
-            </Space>
-          </Space>
-          <Table
-            rowKey="id"
-            columns={columns}
-            dataSource={keys}
-            loading={loading}
-            pagination={false}
+      <div className="space-filter-bar" style={{ justifyContent: 'space-between' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', flex: '1 1 auto' }}>
+          <Select
+            value={orgId}
+            onChange={setOrgId}
+            style={{ width: 320, maxWidth: '100%' }}
+            placeholder="Select an organization"
+            aria-label="Organization"
+            options={organizations.map((organization) => ({
+              label: organization.id === signedInOrg?.id ? `${organization.name} (mine)` : organization.name,
+              value: organization.id,
+            }))}
           />
-        </Space>
-      </Card>
+          <Space size={8}>
+            <Switch
+              size="small"
+              checked={includeRevoked}
+              onChange={setIncludeRevoked}
+              aria-label="Show revoked keys"
+            />
+            <Text style={{ fontSize: 13 }}>Show revoked</Text>
+          </Space>
+        </div>
+        {embedded ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {refreshButton}
+            {createButton}
+          </div>
+        ) : null}
+      </div>
+
+      <SectionPanel noPadding>
+        <Table
+          className="compact-table"
+          rowKey="id"
+          columns={columns}
+          dataSource={keys}
+          loading={loading}
+          size="small"
+          scroll={{ x: 900 }}
+          pagination={false}
+          locale={{ emptyText: 'No API keys for this organization' }}
+        />
+      </SectionPanel>
 
       <Modal
         title={`Create an API key for ${orgName}`}
@@ -309,11 +425,7 @@ function ApiKeysPageContent() {
         destroyOnHidden
       >
         <Form form={form} layout="vertical" onFinish={createKey} preserve={false}>
-          <Form.Item
-            name="name"
-            label="Name"
-            rules={[{ required: true }, { max: 128 }]}
-          >
+          <Form.Item name="name" label="Name" rules={[{ required: true }, { max: 128 }]}>
             <Input placeholder="CI production" autoComplete="off" />
           </Form.Item>
           <Form.Item
@@ -331,23 +443,32 @@ function ApiKeysPageContent() {
           <Form.Item
             name="user_id"
             label="Acts as"
-            // The API picks no user for another organization's key.
             rules={ownOrg ? [] : [{ required: true, message: 'Choose the user the key acts as' }]}
-            extra={(
+            extra={
               <Space size={4} wrap>
                 <span>{actsAsExtra}</span>
                 {orgUsersError ? (
-                  <Button type="link" size="small" style={{ padding: 0 }} onClick={() => setReloadUsers((value) => value + 1)}>
+                  <Button
+                    type="link"
+                    size="small"
+                    style={{ padding: 0 }}
+                    onClick={() => setReloadUsers((value) => value + 1)}
+                  >
                     Retry
                   </Button>
                 ) : null}
                 {crossOrgUnsupported ? (
-                  <Button type="link" size="small" style={{ padding: 0 }} onClick={() => setCrossOrgRefusedFor(null)}>
+                  <Button
+                    type="link"
+                    size="small"
+                    style={{ padding: 0 }}
+                    onClick={() => setCrossOrgRefusedFor(null)}
+                  >
                     Try again
                   </Button>
                 ) : null}
               </Space>
-            )}
+            }
           >
             <Select
               allowClear
@@ -384,10 +505,12 @@ function ApiKeysPageContent() {
         <Paragraph>
           <Text strong>{created?.key.api_key.name}</Text> acts as {created?.actsAs} in {created?.orgName}.
         </Paragraph>
-        <Paragraph code style={{ wordBreak: 'break-all' }}>
+        <Paragraph code className="space-mono" style={{ wordBreak: 'break-all' }}>
           {created?.key.secret}
         </Paragraph>
-        <Button icon={<CopyOutlined />} onClick={copySecret}>Copy API key</Button>
+        <Button icon={<IconCopy size={15} stroke={1.75} />} onClick={copySecret}>
+          Copy API key
+        </Button>
       </Modal>
     </div>
   );
