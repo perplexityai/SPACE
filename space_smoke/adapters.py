@@ -8801,6 +8801,180 @@ class KindHarness:
                 release()
 
     @contextlib.contextmanager
+    def legacy_resident_admission(
+        self, node_name: str, sandbox_id: str, pause: Callable[[], None], wake: Callable[[], None],
+    ) -> Iterator[None]:
+        self._require_isolated_kind("legacy resident admission")
+        node, sandbox = validate_node_name(node_name), _sql_uuid(sandbox_id)
+        ownership = self._cordon_lease_ownership
+        placement = self.sandbox_pod_placement(sandbox)
+        if ownership is None or placement is None or placement.node_name != node:
+            raise SmokeConfigurationError("expected a leased worker and a bound resident")
+        daemon = f"space-{NODE_SANDBOX_MANAGER}"
+        key = "SPACE_SBXMGR_EXECUTION_ADMISSION_ENABLED"
+        standing = self._daemonset_env_literal(daemon, NODE_SANDBOX_MANAGER, key)
+
+        def apply(value: str | None) -> None:
+            self._set_daemonset_env(
+                {daemon: value}, NODE_SANDBOX_MANAGER, key, ownership=ownership, what="execution admission",
+            )
+            if any(self._node_service_env(n, NODE_SANDBOX_MANAGER, key).get(key) != value
+                   for n in self.sandbox_pool_nodes()):
+                raise RuntimeError("worker did not take the requested admission setting")
+
+        try:
+            apply("true")
+            yield
+            pause()
+            self._renew_lease(ownership, "model a route-less resident")
+            exact = (f"sandbox_id = '{sandbox}' AND generation = {int(placement.execution_generation)} "
+                     f"AND pod_uid = '{_sql_uuid(placement.pod_uid)}' AND k8s_node_name = '{node}' "
+                     "AND active AND state = 'running' AND activation_attempt_id IS NULL")
+            route = _sql_uuid(self._psql(
+                f"SELECT route_activation_id FROM sandbox_k8s_executions WHERE {exact}",
+                action="identify the original route",
+            ))
+            try:
+                changed = self._psql(
+                    f"UPDATE sandbox_k8s_executions SET route_activation_id = NULL WHERE {exact} "
+                    f"AND route_activation_id = '{route}' AND EXISTS "
+                    f"(SELECT FROM sandboxes WHERE id = '{sandbox}' AND lifecycle = 'paused')",
+                    action="recreate the legacy paused execution",
+                )
+                if changed != "UPDATE 1":
+                    raise RuntimeError("the paused execution changed")
+                wake()
+                adopted = _sql_uuid(self._psql(
+                    f"SELECT route_activation_id FROM sandbox_k8s_executions WHERE {exact}",
+                    action="read the acknowledged resident route",
+                ))
+                if adopted == route:
+                    raise RuntimeError("the acknowledged Wake did not publish a new route")
+            finally:
+                self._psql(
+                    f"UPDATE sandbox_k8s_executions SET route_activation_id = '{route}' WHERE {exact} "
+                    "AND route_activation_id IS NULL", action="restore only an unclaimed test route",
+                )
+        finally:
+            apply(standing)
+
+    def abandoned_initializations(
+        self, node_name: str, node_id: str, sandbox_id: str, drain: Callable[[], int],
+    ) -> Sequence[str]:
+        """Interrupt the shim's split Create/Wake on an otherwise empty worker."""
+        from space_smoke.credmgr_socket import _fields, _string_field, _varint, relayed_channel
+
+        self._require_isolated_kind("abandoned split Create")
+        ownership = self._cordon_lease_ownership
+        if ownership is None or node_name not in self.sandbox_pool_nodes():
+            raise SmokeConfigurationError("split Create requires a leased sandbox worker")
+        node, worker, resident = validate_node_name(node_name), _sql_uuid(node_id), _sql_uuid(sandbox_id)
+        key = "SPACE_SBXMGR_EXECUTION_ADMISSION_ENABLED"
+        if any(self._node_service_env(n, NODE_SANDBOX_MANAGER, key).get(key) is not None
+               for n in self.sandbox_pool_nodes()):
+            raise SmokeConfigurationError("the split Create fault requires default worker admission")
+        self._renew_lease(ownership, "interrupt split Create")
+        user, template, digest, last = self._psql(
+            f"""SELECT user_id, template_id, content_hash,
+                       (SELECT max(generation) FROM sandbox_k8s_executions WHERE sandbox_id = s.id)
+                  FROM sandboxes s WHERE id = '{resident}' AND lifecycle = 'suspended'
+                   AND active_node_id IS NULL AND EXISTS (
+                       SELECT FROM node_k8s WHERE node_id = '{worker}' AND k8s_node_name = '{node}')""",
+            action="read the suspended sandbox's exact template binding",
+        ).split("|")
+        user = _sql_uuid(user)
+
+        def new_id() -> str:
+            return _sql_uuid(self._psql("SELECT space_uuid_v7()", action="allocate test identity"))
+
+        # manager.proto CreateRequest and DrainNodeRequest; gateway.proto SpaceApiRouteIdentity.
+        def number(field: int, value: int) -> bytes:
+            return _varint(field << 3) + _varint(value)
+
+        def nested(field: int, data: bytes) -> bytes:
+            return _varint(field << 3 | 2) + _varint(len(data)) + data
+
+        argv = relay_argv(
+            ["kubectl", "--context", self.config.context, "-n", KIND_NAMESPACE],
+            self._node_shell_pod(node), KIND_NODE_SHELL_CONTAINER,
+            "/space/run/sandbox-manager/sandbox-manager.sock", user="root", groups=(),
+        )
+        absent = new_id()
+        expected: dict[str, tuple[int, str, str]] = {}
+        with relayed_channel(argv) as channel, contextlib.ExitStack() as cleanup:
+            def rpc(method: str, payload: bytes) -> bytes:
+                return channel.unary_unary("/space.sandbox.manager.v1.SandboxManager/" + method)(
+                    payload, timeout=45,
+                )
+
+            def remove_local(sandbox: str) -> None:
+                if self.node_sandbox_state(node, sandbox) == "created":
+                    rpc("Delete", _string_field(1, sandbox) + number(3, 1))
+
+            for sandbox, generation in [(resident, int(last) + 1), (absent, 1)]:
+                if self.node_sandbox_state(node, sandbox) is not None:
+                    raise RuntimeError("split Create destination is occupied")
+                uid, route = new_id(), new_id()
+                if sandbox == absent:
+                    self._psql(
+                        f"""INSERT INTO sandboxes
+                            (id, user_id, org_id, managed_by, lifecycle, template_id,
+                             content_hash, network_policy_generation)
+                            SELECT '{absent}', user_id, org_id, managed_by, 'created',
+                                   template_id, content_hash, network_policy_generation
+                              FROM sandboxes WHERE id = '{resident}'""",
+                        action="give the transient sandbox access to its template",
+                    )
+                    delete = (f"DELETE FROM sandboxes WHERE id = '{absent}' AND user_id = '{user}' "
+                              "AND lifecycle = 'created' AND active_node_id IS NULL AND target_node_id IS NULL")
+                    cleanup.callback(self._psql, delete, action="release the transient sandbox")
+                identity = (number(1, generation) + _string_field(2, worker) + number(3, generation)
+                            + _string_field(4, uid) + _string_field(5, route) + number(6, 2)
+                            + _string_field(7, sandbox))
+                create = (_string_field(1, template) + _string_field(2, "user:" + user)
+                          + _string_field(3, "fc") + number(7, 1) + _string_field(9, sandbox)
+                          + _string_field(10, digest) + nested(26, identity))
+                cleanup.callback(remove_local, sandbox)
+                reply = dict(_fields(rpc("Create", create)))
+                if reply.get(1) != sandbox.encode() or reply.get(8) or self.node_sandbox_state(node, sandbox) != "created":
+                    raise RuntimeError("expected a new local Created row before the first Wake")
+                if sandbox == absent:
+                    if self._psql(delete, action="remove only the transient owner") != "DELETE 1":
+                        raise RuntimeError("the transient owner changed")
+                else:
+                    self._psql(
+                        f"""INSERT INTO sandbox_k8s_executions
+                            (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name,
+                             pod_uid, state, active, route_activation_id, terminated_at)
+                            VALUES ('{resident}', {generation}, 'split-{uid}', '{KIND_SANDBOX_NAMESPACE}',
+                                    '{node}', '{uid}', 'replaced', false, '{route}', now())""",
+                        action="retire only the interrupted attempt",
+                    )
+                    cleanup.callback(
+                        self._psql, f"DELETE FROM sandbox_k8s_executions WHERE sandbox_id = '{resident}' "
+                        f"AND generation = {generation} AND pod_uid = '{uid}' AND route_activation_id = '{route}' "
+                        "AND NOT active AND state = 'replaced'", action="remove the retired test attempt",
+                    )
+                expected[sandbox] = generation, uid, route
+
+            seal = drain()
+            self._renew_lease(ownership, "verify the sealed worker")
+            request = number(1, seal) + nested(2, number(1, 1) + _string_field(2, worker))
+            response = dict(_fields(rpc("DrainNode", request)))
+            empty = response.get(5)
+            if response.get(1) != seal or not isinstance(empty, bytes):
+                raise RuntimeError("no fresh sealed inventory under this drain")
+            fields = dict(_fields(empty))
+            if fields.get(1) != worker.encode() or not fields.get(2):
+                raise RuntimeError("unbound inventory")
+            proofs = [dict(_fields(pod)) for field, pod in _fields(empty) if field == 3 and isinstance(pod, bytes)]
+            for sandbox, (generation, uid, route) in expected.items():
+                if not any(p.get(1) == sandbox.encode() and p.get(2) == generation
+                           and p.get(3) == uid.encode() and p.get(4) == route.encode() for p in proofs):
+                    raise RuntimeError("missing exact completed disposal for " + sandbox)
+            return list(expected)
+
+    @contextlib.contextmanager
     def abandoned_download(
         self, node_name: str, sandbox_id: str, suspend: Callable[[], SnapshotRecord],
         isolate: Callable[[], None], *, retry_inputs: bool,

@@ -60,6 +60,11 @@ fixtures) fall under the rule above and are not listed here.
 
 Postgres rows:
 
+- Only the scenario's paused execution loses its route ID until Wake
+  adopts it (`legacy_resident_admission`); new pods always have a route.
+- A replaced attempt for the run's suspended sandbox and a temporary
+  logical sandbox removed after its split Create (`abandoned_initializations`).
+  Public create cannot stop after the worker writes Created but before Wake.
 - A paused VM behind a still-active started execution
   (`lag_paused_projection`), or a created row after exact activation rollback
   (`paused_capture_retention`): normal pause does not leave either mismatch.

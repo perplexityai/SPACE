@@ -1639,6 +1639,30 @@ class DrainV2Assertions:
         self._fixture.record("restarted_sandbox_manager", pod)
         return pod
 
+    def legacy_resident_admission(
+        self, sandbox_id: str, pause: Callable[[], None], wake: Callable[[], None],
+    ) -> AbstractContextManager[None]:
+        return self._control.legacy_resident_admission(self.node_name, self.bare_id(sandbox_id), pause, wake)
+
+    def drain_abandoned_initializations(self, resident: DurableLifecycleSandbox) -> None:
+        before = self.pins(resident)
+        captures = self.ready_snapshots(resident.sandbox_id)
+
+        def drain() -> int:
+            self.drain()
+            self.expect_drained(timeout=180)
+            return self.generation
+
+        completed = self._control.abandoned_initializations(
+            self.node_name, self.node_id, self.bare_id(resident.sandbox_id), drain,
+        )
+        self._fixture.record("sealed_empty_completed_initializations", list(completed))
+        self._fixture.verify(
+            len(completed) == 2 and all(self.node_state(sandbox) is None for sandbox in completed)
+            and self.pins(resident) == before and self.ready_snapshots(resident.sandbox_id) == captures,
+            "drain left an initialization or changed the original sandbox or its snapshots",
+        )
+
     @contextmanager
     def abandoned_download(self, resident: DurableLifecycleSandbox, *, retry_inputs: bool) -> Iterator[None]:
         """Stop before receive or publication, then cut the worker off from storage."""

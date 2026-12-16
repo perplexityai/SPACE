@@ -2411,6 +2411,14 @@ class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
 
     def restore_pod_document(self, pod_name: str) -> dict[str, Any] | None: ...
 
+    def legacy_resident_admission(
+        self, node_name: str, sandbox_id: str, pause: Callable[[], None], wake: Callable[[], None],
+    ) -> AbstractContextManager[None]: ...
+
+    def abandoned_initializations(
+        self, node_name: str, node_id: str, sandbox_id: str, drain: Callable[[], int],
+    ) -> Sequence[str]: ...
+
     def abandoned_download(
         self, node_name: str, sandbox_id: str, suspend: Callable[[], SnapshotRecord],
         isolate: Callable[[], None], *, retry_inputs: bool,
