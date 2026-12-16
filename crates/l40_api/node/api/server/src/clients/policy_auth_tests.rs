@@ -405,6 +405,48 @@ async fn requests_carrying_forward_rules_need_sandbox_manager_to_accept_them() {
     health_server.await.unwrap();
 }
 
+/// A Sandbox Manager that doesn't answer whether it accepts egress forward
+/// rules gets no request carrying them: node-api answers UNAVAILABLE and
+/// forwards nothing.
+#[tokio::test(start_paused = true)]
+async fn requests_carrying_forward_rules_wait_for_an_unanswered_sandbox_manager() {
+    let dir = tempfile::tempdir().unwrap();
+    let (clients, calls, shutdown, mut servers) = backend().await;
+    let clients = clients.with_sbx_health_socket(dir.path().join("absent.sock"));
+    let auth = auth_layer(
+        NodeRole::Worker,
+        false,
+        "space-api",
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let service = auth.layer(tonic::service::Routes::new(WorkerApiServer::new(
+        WorkerApiService::new(clients),
+    )));
+    let status = WorkerApiClient::new(service)
+        .set_sandbox_network_policy(bearer(
+            sbx::SetNetworkPolicyRequest {
+                sandbox_id: SandboxId::new().to_string(),
+                policy: Some(pplx_space_net_common::proto::NetworkPolicyV1 {
+                    egress_forward_rules: vec![
+                        pplx_space_net_common::proto::EgressForwardRuleV1::default(),
+                    ],
+                    ..Default::default()
+                }),
+                authority: PolicyAuthority::Cluster as i32,
+                ..Default::default()
+            },
+            STATIC_TOKEN,
+        ))
+        .await
+        .expect_err("not forwarded");
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "forwarded nothing");
+    shutdown.cancel();
+    while let Some(result) = servers.join_next().await {
+        result.unwrap();
+    }
+}
+
 pub(super) async fn backend() -> (
     BackendClients,
     Arc<AtomicUsize>,
