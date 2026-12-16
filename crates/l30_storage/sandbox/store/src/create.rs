@@ -711,20 +711,20 @@ where
 
 pub async fn fence_late_started_failed_create_for_cleanup<C>(
     tx: &mut C,
-    (sid, g): (SandboxId, i64),
-    (pod_uid, claim_expires_at): (&str, time::OffsetDateTime),
+    (sid, g, att_id): (SandboxId, i64, SandboxActivationAttemptId),
+    pod_uid: &str,
 ) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
     let q = sql!(
-        "WITH sbx AS (SELECT id FROM sandboxes WHERE id = $1 AND LOWER(TRIM(lifecycle)) = 'started' AND restore_lease_token IS NULL AND lifecycle_changed_at < $4 FOR UPDATE), ex AS (SELECT e.sandbox_id FROM sandbox_k8s_executions e JOIN sbx ON sbx.id = e.sandbox_id WHERE e.active AND e.generation = $2 AND e.activation_attempt_id IS NULL AND NULLIF(BTRIM($3::text), '') IS NOT NULL AND NULLIF(BTRIM(e.pod_uid), '') = NULLIF(BTRIM($3::text), '') AND e.updated_at < $4 FOR UPDATE OF e) UPDATE sandboxes s SET lifecycle = 'deleting', restore_lease_token = NULL, restore_lease_expires_at = NULL FROM ex WHERE s.id = ex.sandbox_id"
+        "WITH sbx AS (SELECT id FROM sandboxes WHERE id = $1 AND LOWER(TRIM(lifecycle)) = 'started' AND restore_lease_token IS NULL AND last_external_activated_at IS NULL AND last_external_stopped_at IS NULL FOR UPDATE), ex AS (SELECT e.sandbox_id FROM sandbox_k8s_executions e JOIN sbx ON sbx.id = e.sandbox_id WHERE e.active AND e.generation = $2 AND e.route_activation_id = $3 AND e.activation_attempt_id IS NULL AND e.activation_attempt_expires_at = TIMESTAMPTZ '0001-01-01 00:00:00+00' AND NULLIF(BTRIM($4::text), '') IS NOT NULL AND NULLIF(BTRIM(e.pod_uid), '') = NULLIF(BTRIM($4::text), '') FOR UPDATE OF e) UPDATE sandboxes s SET lifecycle = 'deleting', restore_lease_token = NULL, restore_lease_expires_at = NULL FROM ex WHERE s.id = ex.sandbox_id"
     );
     let b = sqlx::query(q)
         .bind(sid.as_uuid())
         .bind(g)
-        .bind(pod_uid)
-        .bind(claim_expires_at);
+        .bind(att_id.as_uuid())
+        .bind(pod_uid);
     let r = b.execute(tx.into_sqlx()).await?;
     Ok(r.rows_affected() > 0)
 }

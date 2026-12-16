@@ -91,7 +91,7 @@ pub async fn insert_creating_claim(
              ON CONFLICT DO NOTHING
              RETURNING generation, pod_name, NULL::TEXT AS pod_uid, FALSE AS pod_materialized,
                        state, FALSE AS create_age_expired, updated_at, activation_attempt_id,
-                       route_activation_id, activation_attempt_expires_at"
+                       route_activation_id"
     ))
     .bind(sandbox_id)
     .bind(generation)

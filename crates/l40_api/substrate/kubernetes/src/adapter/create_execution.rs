@@ -241,11 +241,7 @@ impl KubernetesSubstrate {
         // orphaned-sandbox reconciler, which acts once the execution has been
         // unmodified for `CREATE_AGE_THRESHOLD_SECS`, or for the
         // transient-lifecycle sweeper's age-out.
-        let ts = (
-            execution.updated_at,
-            execution.activation_attempt_expires_at,
-        );
-        cancel_guard.arm_claim(self.store.clone(), ts);
+        cancel_guard.arm_claim(self.store.clone(), execution.updated_at);
 
         // Resolve the per-sandbox setup once through the shared routine, then
         // encode it into the pod spec. Warm-pool adoption resolves the same
@@ -419,11 +415,7 @@ impl KubernetesSubstrate {
                 } else if lt.is_some() {
                     use crate::store::DisarmCreatedPodAttemptOutcome as DisOut;
                     let k = (sandbox_uuid, g, activation_attempt_id, tok);
-                    let w = (
-                        None,
-                        execution.updated_at,
-                        execution.activation_attempt_expires_at,
-                    );
+                    let w = (None, execution.updated_at);
                     let dl = TInst::now() + pcb;
                     let dr = timeout_at(dl, self.store.disarm_created_pod_attempt(k, w, dl)).await;
                     let rel = matches!(dr, Ok(Ok(DisOut::AlreadyReleasedSameExecution)));
@@ -632,10 +624,12 @@ impl KubernetesSubstrate {
                 // degrades to teardown (`Err(Elapsed)` / `Ok(None)` both fall
                 // through) rather than overrunning the margin and re-tripping
                 // the latency cliff.
-                let preserve_deadline = Instant::now() + self.budgets.preserve_decision;
+                let t0 = Instant::now();
+                let preserve_deadline = t0 + self.budgets.preserve_decision;
+                let node_preserve_deadline = t0 + self.budgets.preserve_decision / 2;
                 if create_wait_should_preserve_node_work(&err)
                     && let Ok(Some(node_id)) = tokio::time::timeout_at(
-                        preserve_deadline,
+                        node_preserve_deadline,
                         self.preservable_create_node(sandbox_uuid, &pod_name),
                     )
                     .await
@@ -749,8 +743,7 @@ impl KubernetesSubstrate {
                 let plan = match timeout(pcb, own_f).await {
                     Ok(Ok(Some(plan))) => plan,
                     pre_check => {
-                        let exp = execution.activation_attempt_expires_at;
-                        let w = (pod_uid.as_deref(), execution.updated_at, exp);
+                        let w = (pod_uid.as_deref(), execution.updated_at);
                         let (att, tok) = (activation_attempt_id, request.restore_lease_token);
                         let k = (sandbox_uuid, g, att, tok);
                         let mut rel = false;

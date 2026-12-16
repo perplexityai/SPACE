@@ -812,7 +812,7 @@ pub async fn release_completed_activations(
          ), released AS (
              UPDATE sandbox_k8s_executions execution
                 SET activation_attempt_id = NULL,
-                    activation_attempt_expires_at = NULL,
+                    activation_attempt_expires_at = CASE WHEN locked.transition_receipt_activation_attempt_id = execution.route_activation_id AND locked.transition_receipt_target_state = 'started' THEN TIMESTAMPTZ '0001-01-01 00:00:00+00' END,
                     activation_attempt_target_state = NULL,
                     updated_at = GREATEST(
                         NOW(),

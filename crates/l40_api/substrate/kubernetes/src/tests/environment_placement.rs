@@ -798,7 +798,6 @@ async fn every_pod_build_path_renders_the_environment() {
         create_age_expired: false,
         updated_at: time::OffsetDateTime::UNIX_EPOCH,
         activation_attempt_id: None,
-        activation_attempt_expires_at: None,
         route_activation_id: None,
     };
     let owner = SandboxOwner::platform_user(sandbox.user_id);
@@ -1409,7 +1408,6 @@ async fn restore_shortlist_drops_fallbacks_without_the_required_environment() {
         create_age_expired: false,
         updated_at: time::OffsetDateTime::UNIX_EPOCH,
         activation_attempt_id: None,
-        activation_attempt_expires_at: None,
         route_activation_id: None,
     };
     let owner = SandboxOwner::platform_user(sandbox.user_id);
