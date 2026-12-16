@@ -75,6 +75,11 @@ pub(super) fn restore_upgrade_failure_reason_code(
 /// retired, and the row's local artifact stays registered. Nothing on disk is
 /// touched.
 ///
+/// The result only says what happened to this row. It isn't the signal that
+/// an upgrade failed: the caller already holds `failure`, and must raise any
+/// wider response to it whatever this returns, including an error or
+/// `Superseded`.
+///
 /// An episode another failure already requested is quarantined only when its
 /// recorded reason has no automatic recovery policy. That one, or an episode
 /// that wouldn't keep the filesystem, is refused without changing any row.
