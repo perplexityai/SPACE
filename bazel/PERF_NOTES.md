@@ -257,6 +257,6 @@ Full-generation times above reuse a running Bazel server. The first full
 generation on a fresh runner took 63.7 s, 74.8 s, and 76.1 s in three runs, which
 is what a pull request pays in the gate job when it needs one.
 
-Known gap: `shim/**` opens no Kind group, because Kind bring-up builds the shim
-on the host from the checkout rather than taking `//shim:containerd-shim-space-v2`
-from Bazel.
+`shim/**` opens the Kind groups through `//shim:containerd-shim-space-v2`, which
+the Kind plugin hands to bring-up instead of letting it compile the shim on the
+host.

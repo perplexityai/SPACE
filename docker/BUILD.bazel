@@ -948,6 +948,7 @@ filegroup(
         "//bazel/seed:rootfs",
         "//crates/l50_app/spaced/guest/cli:spaced",
         "//crates/l50_app/spaced/guest/svc:spaced-svc",
+        "//shim:containerd-shim-space-v2",
     ],
     tags = ["manual"],
     target_compatible_with = _LINUX_AMD64_ONLY,
@@ -973,6 +974,7 @@ cat > $@ <<EOF
     "spaced": "$(rlocationpath //crates/l50_app/spaced/guest/cli:spaced)",
     "spaced_svc": "$(rlocationpath //crates/l50_app/spaced/guest/svc:spaced-svc)"
   }},
+  "shim": "$(rlocationpath //shim:containerd-shim-space-v2)",
   "seed_rootfs": {{
     "rootfs": "$${{rootfs_rloc}}",
     "debugfs": "$(rlocationpath //bazel/seed:debugfs)",
@@ -1009,6 +1011,7 @@ genrule(
         "//bazel/seed:rootfs.ext4.sha256",
         "//crates/l50_app/spaced/guest/cli:spaced",
         "//crates/l50_app/spaced/guest/svc:spaced-svc",
+        "//shim:containerd-shim-space-v2",
     ],
     outs = ["kind_service_images.manifest.json"],
     cmd = select({

@@ -89,8 +89,10 @@ type seedRootfsPaths struct {
 
 // imagesManifest mirrors `//docker:kind_service_images_manifest`.
 type imagesManifest struct {
-	RustBuild  string           `json:"rust_build"`
-	GuestBins  *guestBinsEntry  `json:"guest_bins,omitempty"`
+	RustBuild string          `json:"rust_build"`
+	GuestBins *guestBinsEntry `json:"guest_bins,omitempty"`
+	// Shim is the rlocation of `//shim:containerd-shim-space-v2`.
+	Shim       string           `json:"shim,omitempty"`
 	SeedRootfs *seedRootfsEntry `json:"seed_rootfs,omitempty"`
 	Images     []imageEntry     `json:"images"`
 }
@@ -135,6 +137,7 @@ type loadedImagesResult struct {
 	ServiceTarballs map[string]string
 	SpacedPath      string
 	SpacedSvcPath   string
+	ShimPath        string
 	SeedRootfs      *seedRootfsPaths
 }
 
@@ -146,7 +149,7 @@ type kindPlugin struct {
 	lockClusterFn   func(clusterName string) (func(), error)
 	clusterExistsFn func(ctx context.Context, clusterName string) (bool, error)
 	loadImagesFn    func(ctx context.Context, manifest *imagesManifest) (*loadedImagesResult, error)
-	provisionFn     func(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir string, seedRootfs *seedRootfsPaths, precreatedCluster bool) (bool, error)
+	provisionFn     func(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, shimBin string, seedRootfs *seedRootfsPaths, precreatedCluster bool) (bool, error)
 	teardownFn      func(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error
 }
 
@@ -171,11 +174,11 @@ func (p *kindPlugin) loadImages(ctx context.Context, manifest *imagesManifest) (
 	return loadOCIImages(ctx, manifest)
 }
 
-func (p *kindPlugin) provision(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir string, seedRootfs *seedRootfsPaths, precreatedCluster bool) (bool, error) {
+func (p *kindPlugin) provision(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, shimBin string, seedRootfs *seedRootfsPaths, precreatedCluster bool) (bool, error) {
 	if p.provisionFn != nil {
-		return p.provisionFn(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, seedRootfs, precreatedCluster)
+		return p.provisionFn(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, shimBin, seedRootfs, precreatedCluster)
 	}
-	return provisionKindCluster(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, seedRootfs, precreatedCluster, p.clusterExists)
+	return provisionKindCluster(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, shimBin, seedRootfs, precreatedCluster, p.clusterExists)
 }
 
 func (p *kindPlugin) teardown(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error {
@@ -365,6 +368,7 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 		var loadedRustImageID string
 		var tarballsManifestPath string
 		var seedGuestBinDir string
+		var shimBin string
 		var seedRootfs *seedRootfsPaths
 		if loaded != nil {
 			loadedRustImageID = loaded.RustImageID
@@ -384,11 +388,12 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 					return nil, status.Errorf(codes.Internal, "staging guest binaries: %v", err)
 				}
 			}
+			shimBin = loaded.ShimPath
 			seedRootfs = loaded.SeedRootfs
 		}
 
 		provisionStart := time.Now()
-		clusterTouched, err := p.provision(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, tarballsManifestPath, seedGuestBinDir, seedRootfs, precreatedCluster)
+		clusterTouched, err := p.provision(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, tarballsManifestPath, seedGuestBinDir, shimBin, seedRootfs, precreatedCluster)
 		log.Printf("provisioned Kind cluster %q (precreated=%t) in %s (err=%v)", clusterName, precreatedCluster, time.Since(provisionStart).Round(time.Millisecond), err)
 		if err != nil {
 			if clusterTouched {
@@ -859,6 +864,23 @@ func loadOCIImages(ctx context.Context, manifest *imagesManifest) (*loadedImages
 		res.SpacedPath = absSpaced
 		res.SpacedSvcPath = absSpacedSvc
 	}
+	if manifest.Shim != "" {
+		shimPath, err := rf.Rlocation(manifest.Shim)
+		if err != nil {
+			return nil, fmt.Errorf("resolving shim (%q): %w", manifest.Shim, err)
+		}
+		// install-shim.sh hands the path to `docker cp`, which copies a
+		// symlink as a symlink; a runfile is one, so pass the file behind it.
+		realShim, err := filepath.EvalSymlinks(shimPath)
+		if err != nil {
+			return nil, fmt.Errorf("resolving shim runfile %s: %w", shimPath, err)
+		}
+		absShim, err := filepath.Abs(realShim)
+		if err != nil {
+			return nil, fmt.Errorf("resolving absolute path for %s: %w", realShim, err)
+		}
+		res.ShimPath = absShim
+	}
 	if manifest.SeedRootfs != nil {
 		if manifest.SeedRootfs.Rootfs == "" {
 			return nil, errors.New("seed_rootfs must specify a rootfs rlocation")
@@ -955,6 +977,7 @@ type provisionConfig struct {
 	PrebuiltRustSHA          string
 	PrebuiltTarballsManifest string
 	SeedGuestBinDir          string
+	ShimBin                  string
 	SeedRootfs               *seedRootfsPaths
 	PrecreatedCluster        bool
 }
@@ -1005,6 +1028,11 @@ func buildProvisionPlan(cfg provisionConfig) ([][]string, map[string]string, err
 	}
 	if strings.TrimSpace(cfg.PrebuiltTarballsManifest) != "" {
 		env["SPACE_KIND_PREBUILT_TARBALLS_MANIFEST"] = cfg.PrebuiltTarballsManifest
+	}
+	// install-shim.sh installs this binary instead of building ./shim with the
+	// host Go toolchain, so the shim under test is the one Bazel built.
+	if shimBin := strings.TrimSpace(cfg.ShimBin); shimBin != "" {
+		env["SPACE_SHIM_BIN"] = shimBin
 	}
 	if cfg.PrecreatedCluster {
 		return [][]string{
@@ -1147,7 +1175,7 @@ func isClusterCreatingStep(argv []string) bool {
 
 func provisionKindCluster(
 	ctx context.Context,
-	repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir string,
+	repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, shimBin string,
 	seedRootfs *seedRootfsPaths,
 	precreatedCluster bool,
 	clusterExists func(ctx context.Context, clusterName string) (bool, error),
@@ -1174,6 +1202,7 @@ func provisionKindCluster(
 		PrebuiltRustSHA:          rustSHA,
 		PrebuiltTarballsManifest: prebuiltTarballsManifest,
 		SeedGuestBinDir:          seedGuestBinDir,
+		ShimBin:                  shimBin,
 		SeedRootfs:               seedRootfs,
 		PrecreatedCluster:        precreatedCluster,
 	})

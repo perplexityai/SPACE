@@ -163,10 +163,14 @@ find . -path ./.git -prune -o -type f -newerat '2001-01-01T00:00:00Z' -print
 
 Every tracked file in that list must be in `deps()` of the test, be a Bazel
 configuration file (`MODULE.bazel`, `.bazelrc`, lockfiles, patches), or be a
-workflow file. One known exception remains: bring-up compiles the containerd
-shim from `shim/` with the host Go toolchain
-(`infra/space/kind/scripts/install-shim.sh`), so `shim/**` is read from the
-checkout but not yet declared.
+workflow file.
+
+The containerd shim is not on that list because bring-up does not build it. The
+images manifest names `//shim:containerd-shim-space-v2`, the plugin resolves it
+from runfiles and passes it to `infra/space/kind/scripts/install-shim.sh` as
+`SPACE_SHIM_BIN`, and the script installs that binary as it is. A local Tilt run
+without the plugin still builds the shim from `shim/` with the host Go
+toolchain.
 
 ### Image loading (`kind-load-image.py`)
 
