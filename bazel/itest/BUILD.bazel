@@ -239,5 +239,6 @@ itest_service(
     visibility = [
         "//bazel:__pkg__",
         "//crates/l30_storage/db/migrate:__pkg__",
+        "//scripts/tests:__pkg__",
     ],
 )
