@@ -2467,7 +2467,7 @@ async fn templates_the_budget_cut_off_go_first_next_pass() {
     async fn pass(
         managers: &mut FakeManagers,
         names: &[String],
-        deferred_templates: BTreeSet<String>,
+        deferred_templates: Vec<String>,
     ) -> network_policy::PassRecord {
         let mut record = network_policy::PassRecord {
             deferred_templates,
@@ -2504,7 +2504,7 @@ async fn templates_the_budget_cut_off_go_first_next_pass() {
     };
 
     // Seven answers at 4 s; the eighth is cut off at 30 s and the ninth isn't sent.
-    let first = pass(&mut managers, &names, BTreeSet::new()).await;
+    let first = pass(&mut managers, &names, Vec::new()).await;
     assert_eq!(
         first.template_defaults.keys().collect::<Vec<_>>(),
         names[..7].iter().collect::<Vec<_>>()
@@ -2512,6 +2512,63 @@ async fn templates_the_budget_cut_off_go_first_next_pass() {
     let second = pass(&mut managers, &names, first.deferred_templates).await;
     assert!(second.template_defaults.contains_key("t-7"));
     assert!(second.template_defaults.contains_key("t-8"));
+}
+
+/// Templates deferred again wait behind the ones already waiting, so a
+/// backlog longer than two budgets still reaches every template, and a
+/// sandbox inheriting the last one is delivered.
+#[tokio::test(start_paused = true)]
+async fn a_deferred_backlog_is_served_oldest_first() {
+    use network_policy::ForwardRuleReaders;
+    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
+    let names = (0..15).map(|i| format!("t-{i}")).collect::<Vec<_>>();
+    let inheritor = SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Template as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: "t-14".to_owned(),
+    };
+    let mut managers = FakeManagers {
+        template_delay: Duration::from_secs(4),
+        ..Default::default()
+    };
+    let mut deferred_templates = Default::default();
+    for _ in 0..3 {
+        let mut record = network_policy::PassRecord {
+            deferred_templates,
+            ..Default::default()
+        };
+        network_policy::apply_network_policy_state(
+            GetNodeNetworkPolicyStateResponse {
+                templates: names
+                    .iter()
+                    .map(|name| TemplateNetworkPolicyState {
+                        template: name.clone(),
+                        policy: Some(ProtoNetworkPolicyV1::default()),
+                        generation: 2,
+                    })
+                    .collect(),
+                sandboxes: vec![inheritor.clone()],
+            },
+            &mut ReconcileStats::default(),
+            "node-1",
+            &mut managers,
+            &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+            &mut record,
+            &mut BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        deferred_templates = record.deferred_templates;
+    }
+    assert!(
+        managers
+            .applied_sandboxes
+            .iter()
+            .any(|(sandbox_id, _)| *sandbox_id == inheritor.sandbox_id),
+        "the inheritor of the last template is delivered by the third pass"
+    );
 }
 
 /// A template only an inheriting sandbox names is fetched with that
@@ -2572,7 +2629,7 @@ async fn an_inheritor_whose_template_was_deferred_goes_in_the_first_batch() {
         .await
         .unwrap();
     }
-    assert!(first.deferred_templates.contains("late"));
+    assert!(first.deferred_templates.contains(&"late".to_owned()));
     assert!(first.deferred_inheritors.contains(&inheritor_id));
 
     // Next pass: the inheritor is in the first batch, and its template is

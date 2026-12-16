@@ -46,9 +46,10 @@ pub(super) struct PassRecord {
     /// [`TEMPLATE_PASS_BUDGET`].
     pub(super) template_manager_spent: Duration,
     /// Templates a pass didn't get an answer for because Template Manager
-    /// had already used the budget or stopped answering. The next pass sends
-    /// them first, so the same leading templates can't use every budget.
-    pub(super) deferred_templates: BTreeSet<String>,
+    /// had already used the budget or stopped answering, oldest first. The
+    /// next pass sends them first in this order, and a template deferred
+    /// again keeps its place, so every template in the backlog is reached.
+    pub(super) deferred_templates: Vec<String>,
     /// Inheriting sandboxes that waited because their template was deferred.
     /// The next pass asks for them in its first batch.
     pub(super) deferred_inheritors: BTreeSet<SandboxId>,
@@ -65,9 +66,16 @@ const TEMPLATE_APPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const TEMPLATE_PASS_BUDGET: Duration = Duration::from_secs(30);
 
 /// [`PassRecord::deferred_templates`] from the last pass that finished.
-static DEFERRED_TEMPLATES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static DEFERRED_TEMPLATES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// [`PassRecord::deferred_inheritors`] from the last pass that finished.
 static DEFERRED_INHERITORS: Mutex<BTreeSet<SandboxId>> = Mutex::new(BTreeSet::new());
+
+/// Add `template` to the back of `deferred` unless it is already waiting.
+fn defer(deferred: &mut Vec<String>, template: &str) {
+    if !deferred.iter().any(|waiting| waiting == template) {
+        deferred.push(template.to_owned());
+    }
+}
 
 fn budget_spent() -> String {
     format!(
@@ -622,9 +630,12 @@ where
     P: FnMut(Manager) -> Fut,
     Fut: Future<Output = bool>,
 {
-    response
-        .templates
-        .sort_by_key(|template| !pass.deferred_templates.contains(&template.template));
+    response.templates.sort_by_key(|template| {
+        pass.deferred_templates
+            .iter()
+            .position(|deferred| *deferred == template.template)
+            .unwrap_or(usize::MAX)
+    });
     for template in response.templates {
         let Some(policy) = template.policy else {
             continue;
@@ -645,13 +656,12 @@ where
             continue;
         }
         let applied = if pass.template_manager_unanswered {
-            pass.deferred_templates.insert(template.template.clone());
+            defer(&mut pass.deferred_templates, &template.template);
             Err("template-manager didn't answer earlier in this pass".to_owned())
         } else if pass.template_manager_spent >= TEMPLATE_PASS_BUDGET {
-            pass.deferred_templates.insert(template.template.clone());
+            defer(&mut pass.deferred_templates, &template.template);
             Err(budget_spent())
         } else {
-            pass.deferred_templates.remove(&template.template);
             let wait =
                 TEMPLATE_APPLY_TIMEOUT.min(TEMPLATE_PASS_BUDGET - pass.template_manager_spent);
             let started = tokio::time::Instant::now();
@@ -661,17 +671,26 @@ where
             )
             .await;
             pass.template_manager_spent += started.elapsed();
-            applied.unwrap_or_else(|_| {
-                if wait < TEMPLATE_APPLY_TIMEOUT {
-                    pass.deferred_templates.insert(template.template.clone());
-                    return Err(budget_spent());
+            match applied {
+                Err(_) if wait < TEMPLATE_APPLY_TIMEOUT => {
+                    defer(&mut pass.deferred_templates, &template.template);
+                    Err(budget_spent())
                 }
-                pass.template_manager_unanswered = true;
-                Err(format!(
-                    "template-manager didn't answer within {}s",
-                    TEMPLATE_APPLY_TIMEOUT.as_secs()
-                ))
-            })
+                Err(_) => {
+                    pass.deferred_templates
+                        .retain(|waiting| *waiting != template.template);
+                    pass.template_manager_unanswered = true;
+                    Err(format!(
+                        "template-manager didn't answer within {}s",
+                        TEMPLATE_APPLY_TIMEOUT.as_secs()
+                    ))
+                }
+                Ok(answer) => {
+                    pass.deferred_templates
+                        .retain(|waiting| *waiting != template.template);
+                    answer
+                }
+            }
         };
         match applied {
             Ok(decision) => {
