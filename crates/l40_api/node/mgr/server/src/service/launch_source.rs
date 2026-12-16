@@ -119,16 +119,41 @@ pub(super) fn open_pending_clone(sandbox: &File, disk: &AttemptDisk) -> Result<F
 }
 
 /// Report the clone's state without changing anything.
+/// A commit can land between opening the two names, so both name the same
+/// subvolume. That torn read is retried rather than reported as unrelated.
 pub(super) fn inspect(sandbox: &File, disk: &AttemptDisk) -> Result<AttemptDiskState, Status> {
-    match open_pair(sandbox, &disk.snapshot_name())? {
-        None => Ok(AttemptDiskState::Absent),
-        Some((instance, clone)) => state_of(&instance, &clone),
+    for _ in 0..3 {
+        let Some((instance, clone)) = open_pair(sandbox, &disk.snapshot_name())? else {
+            return Ok(AttemptDiskState::Absent);
+        };
+        if !same_subvolume(&instance, &clone)? {
+            return state_of(&instance, &clone);
+        }
     }
+    Err(Status::unavailable(
+        "attempt disk is changing under inspection; retry",
+    ))
+}
+
+pub(super) fn same_subvolume(left: &File, right: &File) -> Result<bool, Status> {
+    let uuid = |directory: &File| {
+        artifact_fs::btrfs::info(directory)
+            .map(|(_, info)| info.uuid)
+            .map_err(|error| {
+                Status::failed_precondition(format!("attempt disk isn't a subvolume: {error}"))
+            })
+    };
+    Ok(uuid(left)?.is_some() && uuid(left)? == uuid(right)?)
 }
 
 /// `instance/` and the subvolume under the clone's name, or `None` when the
 /// name is absent. Both must be btrfs subvolume roots.
 pub(super) fn open_pair(sandbox: &File, name: &str) -> Result<Option<(File, File)>, Status> {
+    Ok(open_parts(sandbox, name)?.map(|(_, instance, clone)| (instance, clone)))
+}
+
+/// `open_pair` plus the pinned `snapshots/` directory that holds the clone.
+pub(super) fn open_parts(sandbox: &File, name: &str) -> Result<Option<(File, File, File)>, Status> {
     let snapshots = match artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()) {
         Ok(snapshots) => snapshots,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -142,7 +167,7 @@ pub(super) fn open_pair(sandbox: &File, name: &str) -> Result<Option<(File, File
     let instance = artifact_fs::directory(sandbox, INSTANCE.as_ref()).map_err(|error| {
         Status::failed_precondition(format!("attempt disk has no instance: {error}"))
     })?;
-    Ok(Some((instance, clone)))
+    Ok(Some((snapshots, instance, clone)))
 }
 
 /// Classify by lineage. Anything else, such as a clone of an older instance

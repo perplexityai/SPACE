@@ -48,7 +48,7 @@ pub(super) fn commit_in(
     booted: Option<FileIdentity>,
 ) -> Result<bool, Status> {
     let name = disk.snapshot_name();
-    let Some((instance, clone)) = launch_source::open_pair(sandbox, &name)? else {
+    let Some((snapshots, instance, clone)) = launch_source::open_parts(sandbox, &name)? else {
         return Err(Status::not_found(format!("attempt disk {name} is absent")));
     };
     // The displaced copy is sealed through a descriptor that lineage already
@@ -63,8 +63,6 @@ pub(super) fn commit_in(
                     "the running VM doesn't boot from attempt disk {name}"
                 )));
             }
-            let snapshots = artifact_fs::directory(sandbox, "snapshots".as_ref())
-                .map_err(artifact_fs::error)?;
             rustix::fs::renameat_with(
                 &snapshots,
                 OsStr::new(&name),
@@ -75,6 +73,15 @@ pub(super) fn commit_in(
             .map_err(|error| artifact_fs::error(std::io::Error::from(error)))?;
             sandbox.sync_all().map_err(artifact_fs::error)?;
             snapshots.sync_all().map_err(artifact_fs::error)?;
+            // Renames act on names, so confirm the exchange published the
+            // validated clone before sealing anything.
+            let published =
+                artifact_fs::directory(sandbox, "instance".as_ref()).map_err(artifact_fs::error)?;
+            if !launch_source::same_subvolume(&published, &clone)? {
+                return Err(Status::internal(format!(
+                    "instance/ isn't attempt disk {name} after the exchange"
+                )));
+            }
             // The pre-exchange `instance/` is now the displaced copy.
             (false, instance)
         }

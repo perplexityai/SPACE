@@ -186,6 +186,9 @@ fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanl
 
     // E0 is intact under the clone's name and sealed against writes.
     let displaced = trusted_paths::open_directory(&fx.clone_path()).unwrap();
+    // A torn read sees one subvolume under both names; inspect retries it.
+    assert!(launch_source::same_subvolume(&fx.instance(), &clone).unwrap());
+    assert!(!launch_source::same_subvolume(&fx.instance(), &displaced).unwrap());
     assert!(btrfs::is_readonly(&displaced).unwrap());
     assert!(
         std::fs::read(fx.clone_path().join(ROOTFS))
