@@ -545,11 +545,14 @@ fn vm_state_reads(node_manager: &ServedNodeManager) -> usize {
 }
 
 /// A failed `ResumeSandbox` settles the row from the runtime state. A first
-/// read that fails is read again until two reads agree only when node-manager
-/// refused the resume with `Unavailable`, before sending it to the runtime.
-/// Any other code keeps the single read: a `FailedPrecondition` fence refusal,
-/// since `GetVmState` does not check the execution the resume was fenced to,
-/// and a `DeadlineExceeded` resume, which can still land after later reads.
+/// read that fails is read again until two reads agree only when the resume
+/// failed `Unavailable` with no client transport failure in its source, as
+/// node-manager answers before issuing this request's runtime call; this
+/// request then started no change, though other work on the sandbox may.
+/// Any other failure keeps the single read: a `FailedPrecondition` fence
+/// refusal, since `GetVmState` does not check the execution the resume was
+/// fenced to, and a `DeadlineExceeded` resume, which can still land after
+/// later reads.
 #[tokio::test]
 async fn failed_resident_resume_settles_from_the_runtime_state() {
     use WireVmState::{Paused, Running};
@@ -570,6 +573,7 @@ async fn failed_resident_resume_settles_from_the_runtime_state() {
             Settled::Quarantined,
             4,
         ),
+        // No two consecutive equal resident reads.
         (
             unavailable,
             &[None, Some(Running), Some(Paused), Some(Running)][..],
@@ -616,31 +620,61 @@ async fn failed_resident_resume_settles_from_the_runtime_state() {
     }
 }
 
-/// Guest setup fails after the VM resumed and the rollback pause fails: a
-/// failed first read is read again, and two paused reads restore `paused`.
+/// Guest setup fails after the VM resumed and the rollback pause is refused
+/// `Unavailable`: a failed first read is read again, two paused reads restore
+/// `paused`, and two running reads quarantine the row.
 #[tokio::test]
 async fn failed_rollback_pause_settles_from_the_runtime_state() {
-    use WireVmState::Paused;
-    let node_manager = FakeNodeManager::default()
-        .unary("ResumeSandbox", |_: ResumeSandboxRequest| {
-            Ok(ResumeSandboxResponse {})
-        })
-        .unary("PauseSandbox", |_: PauseSandboxRequest| {
-            Err::<PauseSandboxResponse, _>(Status::unavailable("test pause failed"))
-        })
-        .unary(
-            "GetVmState",
-            scripted_vm_state(&[None, Some(Paused), Some(Paused)]),
-        )
-        .serve();
+    use WireVmState::{Paused, Running};
+    for (reads, expected) in [
+        (&[None, Some(Paused), Some(Paused)][..], Settled::Paused),
+        (
+            &[None, Some(Running), Some(Running)][..],
+            Settled::Quarantined,
+        ),
+    ] {
+        let node_manager = FakeNodeManager::default()
+            .unary("ResumeSandbox", |_: ResumeSandboxRequest| {
+                Ok(ResumeSandboxResponse {})
+            })
+            .unary("PauseSandbox", |_: PauseSandboxRequest| {
+                Err::<PauseSandboxResponse, _>(Status::unavailable("test pause failed"))
+            })
+            .unary("GetVmState", scripted_vm_state(reads))
+            .serve();
 
-    let (result, settled) = resume_and_settle(&node_manager).await;
+        let (result, settled) = resume_and_settle(&node_manager).await;
 
-    let error = result.expect_err("failed guest setup reaches the caller");
-    assert!(
-        error.message().contains("rollback pause failed: "),
-        "{error:?}"
-    );
-    assert_eq!(settled, Settled::Paused, "{error:?}");
-    assert_eq!(vm_state_reads(&node_manager), 3);
+        let case = format!("{reads:?}");
+        let error = result.expect_err(&case);
+        assert!(
+            error.message().contains("rollback pause failed: "),
+            "{case}: {error:?}"
+        );
+        assert_eq!(settled, expected, "{case}: {error:?}");
+        assert_eq!(vm_state_reads(&node_manager), 3, "{case}");
+    }
+}
+
+/// Only an `Unavailable` with no client transport failure in its source chain
+/// is read again. A wire-decoded status has no source; a status the client
+/// made from a lost connection keeps the I/O error as its source.
+#[test]
+fn only_an_unavailable_without_a_transport_failure_is_read_again() {
+    use super::super::is_unavailable_without_transport_failure;
+
+    assert!(is_unavailable_without_transport_failure(
+        &Status::unavailable("synthetic refusal")
+    ));
+    let mut transport = Status::unavailable("transport error");
+    transport.set_source(Arc::new(std::io::Error::from(
+        std::io::ErrorKind::ConnectionReset,
+    )));
+    assert!(!is_unavailable_without_transport_failure(&transport));
+    for code in [Code::DeadlineExceeded, Code::FailedPrecondition] {
+        assert!(
+            !is_unavailable_without_transport_failure(&Status::new(code, "synthetic failure")),
+            "{code:?}"
+        );
+    }
 }

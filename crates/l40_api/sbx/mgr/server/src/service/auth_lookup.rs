@@ -907,7 +907,7 @@ impl SandboxManagerService {
             let (vm_state, probe_error) = observe_after_failed_resident_mutation(
                 sandbox_id_typed,
                 "resident resume response reconciliation",
-                e.code(),
+                &e,
                 &self.node_manager,
             )
             .await;
@@ -967,7 +967,7 @@ impl SandboxManagerService {
                         let (vm_state, probe_error) = observe_after_failed_resident_mutation(
                             sandbox_id_typed,
                             "resident resume guest setup rollback",
-                            pause_error.code(),
+                            &pause_error,
                             &self.node_manager,
                         )
                         .await;
@@ -1359,36 +1359,39 @@ fn restore_resident_resume_prior_state(
 }
 
 /// The runtime state a resident resume reports after a node mutation (the
-/// resume, or the rollback pause) failed with `mutation_code`, and the probe
+/// resume, or the rollback pause) failed with `mutation_error`, and the probe
 /// detail for its failure reason when no state was established.
 ///
 /// The first read is the single read this path has always made, and any
-/// state it returns is used as before, whatever the code.
+/// state it returns is used as before, whatever the failure.
 ///
-/// Only an `Unavailable` mutation reads again through
-/// `observe_stable_resident_state` when that first read is unobservable.
-/// Node-manager answers `Unavailable` when it refuses the pause or resume
-/// before sending it to the runtime, for example while sandbox cleanup or
-/// reset holds the sandbox, so nothing can still be changing the VM and
-/// matching reads settle it.
+/// Only when that first read is unobservable, and the failure passes
+/// [`is_unavailable_without_transport_failure`], does
+/// `observe_stable_resident_state` read again. Node-manager's pause and resume
+/// handlers answer `Unavailable` only before issuing this request's runtime
+/// call, for example while sandbox cleanup or reset holds the sandbox, so this
+/// request did not start a change to the VM.
 ///
-/// Every other code keeps the single read and quarantines when it is
-/// unobservable. A `DeadlineExceeded` or `Cancelled` mutation can leave the
-/// change running on the node after the caller stopped waiting, and
-/// `GetVmState` does not wait for it, so later reads cannot show the VM will
-/// stay as they found it. No other code shows the node refused before the
-/// runtime call either. A `FailedPrecondition` refusal, such as an
-/// execution-fence refusal, keeps the single read as well: `GetVmState` checks
-/// only the sandbox ID.
+/// Every other failure keeps the single read and quarantines when it is
+/// unobservable. A `DeadlineExceeded` or `Cancelled` mutation can leave this
+/// request's change running on the node after the caller stopped waiting,
+/// and `GetVmState` does not wait for it. An `Unavailable` the client made
+/// itself because its transport failed may have reached the node. A
+/// `FailedPrecondition` refusal, such as an execution-fence refusal, keeps the
+/// single read because `GetVmState` checks only the sandbox ID, so an unfenced
+/// observation must not override the node's explicit refusal.
 ///
-/// Two residuals remain. A transport-level `Unavailable` after the request was
-/// sent cannot be told apart from a refusal by its code. A first read that
-/// answers is used as before, even though a detached mutation can still change
-/// the VM after it.
+/// Three residuals remain. The typed transport check cannot establish the
+/// origin of every `Unavailable`: it errs towards not counting a failure as
+/// transport-made, so a client-made status without a transport source is
+/// still read again. A refusal says nothing about other work on the sandbox,
+/// such as the cleanup or reset that caused it, which may still change the VM
+/// between or after the reads. A first read that answers is used as before,
+/// even though a detached mutation can still change the VM after it.
 async fn observe_after_failed_resident_mutation(
     sandbox_id: SandboxId,
     probe_context: &'static str,
-    mutation_code: tonic::Code,
+    mutation_error: &Status,
     node_manager: &crate::node_manager_transport::NodeManagerConnector,
 ) -> (Option<VmState>, Option<String>) {
     let first_error = match observe_vm_state(&sandbox_id, probe_context, node_manager).await {
@@ -1397,7 +1400,7 @@ async fn observe_after_failed_resident_mutation(
         }
         crate::runtime_reconciliation::VmStateObservation::Unobservable(reason) => reason,
     };
-    if mutation_code != tonic::Code::Unavailable {
+    if !is_unavailable_without_transport_failure(mutation_error) {
         return (None, Some(first_error));
     }
     match crate::runtime_reconciliation::observe_stable_resident_state(
@@ -1409,6 +1412,13 @@ async fn observe_after_failed_resident_mutation(
         Ok(state) => (Some(state), None),
         Err(error) => (None, Some(format!("{first_error}; {error}"))),
     }
+}
+
+/// Whether `status` is `Unavailable` and its source chain carries no evidence
+/// that the client made it because its transport to node-manager failed.
+fn is_unavailable_without_transport_failure(status: &Status) -> bool {
+    status.code() == tonic::Code::Unavailable
+        && !pplx_space_common_grpc::is_client_transport_failure(status)
 }
 
 pub(super) fn finish_resident_resume_after_guest_setup(
