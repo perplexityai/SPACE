@@ -1738,6 +1738,53 @@ async fn inventory_publish_preserves_existing_network_policy_projection() -> Tes
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_policy_reported_unapplied_retires_the_nodes_earlier_observation() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let node_id = NodeId::new();
+    let sandbox_id = SandboxId::new();
+    register_ready_worker_node(&db.pool, node_id).await?;
+    insert_active_sandbox(&db.pool, sandbox_id, node_id, "started").await?;
+    let publish = |state: PublishedSandboxState| {
+        let pool = db.pool.clone();
+        async move {
+            let mut tx = Db::from(pool).begin().await?;
+            publish_sandbox_states(&mut tx, node_id, &[state]).await?;
+            tx.commit().await?;
+            TestResult::Ok(())
+        }
+    };
+
+    publish(published_sandbox_state_with_network_policy(sandbox_id, 7)).await?;
+    // A sample without the policy leaves the observation as it is.
+    publish(published_sandbox_state(sandbox_id, "started")).await?;
+    assert_eq!(
+        network_policy_facet_count(&db.pool, node_id, sandbox_id).await?,
+        1
+    );
+
+    // The policy with nothing applied, as after a net-gateway replacement.
+    publish(published_sandbox_state_with_network_policy(sandbox_id, 0)).await?;
+    assert_eq!(
+        network_policy_facet_count(&db.pool, node_id, sandbox_id).await?,
+        0
+    );
+    let [observed] = observed_reads::observed_states(&db.pool, &[sandbox_id], FACET_NETWORK_POLICY)
+        .await?
+        .try_into()
+        .map_err(|rows: Vec<_>| format!("expected one observed state: {rows:?}"))?;
+    assert_eq!(observed.observed_network_policy_generation, None);
+
+    publish(published_sandbox_state_with_network_policy(sandbox_id, 7)).await?;
+    assert_eq!(
+        network_policy_facet_count(&db.pool, node_id, sandbox_id).await?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn absent_sandbox_publish_removes_network_policy_facet() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
