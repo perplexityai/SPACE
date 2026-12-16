@@ -69,9 +69,9 @@ jobs:
     # the push run after a merge finds the result its queue run already
     # produced. A queue for any other base branch gets neither the `ci`
     # environment nor the writer key, matching `tools/ci/bazel.sh`; so does a
-    # queue run whose gate job did not report an exact `main` base. Only the
+    # queue run whose gate job failed or did not report an exact `main` base. Only the
     # `bazel test` step receives the key, so host setup never holds it.
-    environment: ${{ github.repository == 'perplexityai/SPACE' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && needs.diff-gate.outputs.main_queue == 'true')) && 'ci' || '' }}
+    environment: ${{ github.repository == 'perplexityai/SPACE' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && needs.diff-gate.result == 'success' && needs.diff-gate.outputs.main_queue == 'true')) && 'ci' || '' }}
     env:
       BAZEL_REMOTE_EXEC: "1"
     steps:
@@ -173,7 +173,7 @@ jobs:
 
       - name: Run Bazel-native Kind Direct systemtest
         env:
-          BB_RW_KEY: ${{ github.repository == 'perplexityai/SPACE' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && needs.diff-gate.outputs.main_queue == 'true')) && secrets.BB_RW_KEY || '' }}
+          BB_RW_KEY: ${{ github.repository == 'perplexityai/SPACE' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && needs.diff-gate.result == 'success' && needs.diff-gate.outputs.main_queue == 'true')) && secrets.BB_RW_KEY || '' }}
           SPACE_REPO_ROOT: ${{ github.workspace }}
           SPACE_KIND_SKIP_TEARDOWN: "1"
           SPACE_SMOKE_SHARD: "${{ matrix.shard }}/5"
