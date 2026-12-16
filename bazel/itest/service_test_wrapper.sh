@@ -64,6 +64,15 @@ if [[ -n "${SPACE_ITEST_BARE_POSTGRES_LABEL:-}" ]]; then
   export SPACE_TEST_BARE_POSTGRES_ADMIN_URL="postgres://postgres@127.0.0.1:${bare_pg_port}/postgres?sslmode=disable"
 fi
 
+if [[ -n "${SPACE_ITEST_POSTGRES_LAUNCHER:-}" ]]; then
+  pg_launcher="$(resolve_runfile "${SPACE_ITEST_POSTGRES_LAUNCHER}")"
+  pg_initdb="$(resolve_runfile "${SPACE_ITEST_POSTGRES_INITDB}")"
+  pg_bin="$(resolve_runfile "${SPACE_ITEST_POSTGRES_BIN}")"
+  export SPACE_TEST_POSTGRES_LAUNCHER="${pg_launcher}"
+  export SPACE_TEST_POSTGRES_INITDB="${pg_initdb}"
+  export SPACE_TEST_POSTGRES_BIN="${pg_bin}"
+fi
+
 export SPACE_CI_REQUIRE_TEST_DEPS=1
 export NEXTEST=1
 export AWS_EC2_METADATA_DISABLED=true

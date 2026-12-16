@@ -28,6 +28,7 @@ resolve_runfile() {
 port=""
 initdb=""
 postgres=""
+cluster_name=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -43,6 +44,10 @@ while [[ $# -gt 0 ]]; do
       postgres="$2"
       shift 2
       ;;
+    --cluster-name)
+      cluster_name="$2"
+      shift 2
+      ;;
     *)
       echo "postgres_launcher.sh: unknown argument: $1" >&2
       exit 2
@@ -51,7 +56,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "${port}" || -z "${initdb}" || -z "${postgres}" ]]; then
-  echo "usage: postgres_launcher.sh --port PORT --initdb PATH --postgres PATH" >&2
+  echo "usage: postgres_launcher.sh --port PORT --initdb PATH --postgres PATH [--cluster-name NAME]" >&2
   exit 2
 fi
 
@@ -78,6 +83,11 @@ pg_args=(
   -c full_page_writes=off
   -c max_connections=200
 )
+# A caller that picked the port itself names the server, to tell it from
+# another already listening there.
+if [[ -n "${cluster_name}" ]]; then
+  pg_args+=(-c "cluster_name=${cluster_name}")
+fi
 
 # Stage a physical copy of only the filtered PostgreSQL runfiles tree (which
 # excludes `GLIBC_2.36` host-incompatible libs via `postgres.BUILD.bazel`) into
@@ -101,10 +111,38 @@ export LC_ALL=C
 pg_stage=""
 pg_data=""
 child_pid=""
+# Stops the server and waits for it to exit. `child_pid` is not always the
+# server: as root it is the subshell that dropped privileges, and signalling
+# that leaves the server running. So this signals the postmaster by the PID it
+# recorded. SIGINT is a fast shutdown, which ends client sessions; SIGTERM
+# would wait for every session to close, and a test can still hold one when it
+# stops its server. A server that has not exited after 10 seconds is killed.
+stop_postgres() {
+  local postmaster_pid=""
+  if [[ -n "${pg_data}" && -r "${pg_data}/postmaster.pid" ]]; then
+    postmaster_pid="$(head -n 1 "${pg_data}/postmaster.pid" 2>/dev/null || true)"
+  fi
+  if [[ ! "${postmaster_pid}" =~ ^[0-9]+$ ]]; then
+    return 0
+  fi
+  kill -INT "${postmaster_pid}" 2>/dev/null || return 0
+  local waited=0
+  while kill -0 "${postmaster_pid}" 2>/dev/null; do
+    if [[ "${waited}" -ge 100 ]]; then
+      kill -KILL "${postmaster_pid}" 2>/dev/null || true
+      break
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+}
+
 cleanup() {
   if [[ -n "${child_pid}" ]]; then
+    stop_postgres
     kill -TERM "${child_pid}" 2>/dev/null || true
     wait "${child_pid}" 2>/dev/null || true
+    child_pid=""
   fi
   if [[ -n "${pg_data}" ]]; then
     rm -rf "${pg_data}"

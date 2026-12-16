@@ -520,12 +520,22 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
     itest_env = _privileged_rbe_env(kwargs.get("env")) if is_priv_rbe else dict(kwargs.get("env") or {})
     if is_priv_btrfs and "AWS_EC2_METADATA_DISABLED" not in itest_env:
         itest_env["AWS_EC2_METADATA_DISABLED"] = "true"
+    extra_service_data = []
     if needs_pg:
         services.append("//bazel/itest:postgres_setup")
         itest_env["SPACE_ITEST_POSTGRES_LABEL"] = "//bazel/itest:postgres"
         if native.package_name() == "crates/l30_storage/db/migrate":
             services.append("//bazel/itest:bare_postgres")
             itest_env["SPACE_ITEST_BARE_POSTGRES_LABEL"] = "//bazel/itest:bare_postgres"
+            itest_env["SPACE_ITEST_POSTGRES_LAUNCHER"] = "$(rlocationpath //bazel/itest:postgres_launcher)"
+            itest_env["SPACE_ITEST_POSTGRES_INITDB"] = "$(rlocationpath //bazel/itest:postgres_initdb)"
+            itest_env["SPACE_ITEST_POSTGRES_BIN"] = "$(rlocationpath //bazel/itest:postgres_bin)"
+            extra_service_data.extend([
+                "//bazel/itest:postgres_all_files",
+                "//bazel/itest:postgres_bin",
+                "//bazel/itest:postgres_initdb",
+                "//bazel/itest:postgres_launcher",
+            ])
     if needs_redis:
         services.append("//bazel/itest:redis")
         itest_env["SPACE_ITEST_REDIS_LABEL"] = "//bazel/itest:redis"
@@ -535,7 +545,7 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
 
     user_args = list(kwargs.get("args") or [])
     user_data = kwargs.get("data")
-    service_data = [":" + raw_name] + (list(user_data) if type(user_data) == "list" else [])
+    service_data = [":" + raw_name] + extra_service_data + (list(user_data) if type(user_data) == "list" else [])
 
     service_kwargs = {
         "size": kwargs.get("size") or "medium",
