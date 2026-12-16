@@ -8,12 +8,17 @@
 //! why), so a reader never sees a default from one
 //! policy and states from another. The write verbs ([`set_default`],
 //! [`set_environment_state`], [`set_environment_memory_retired`],
-//! [`set_legacy_unbound_allowed`]) take the
-//! caller's open transaction, lock the policy row first, and increment the
+//! [`set_legacy_unbound_allowed`], [`set_upgrade_on_restore_enabled`]) take
+//! the caller's open transaction, lock the policy row first, and increment the
 //! generation in the same transaction as the change. They don't tell nodes
 //! about the change: the admin API's write handlers queue the node
 //! reconciles in that same transaction. [`set_legacy_unbound_allowed`] has no
 //! handler yet; the one that calls it has to queue them too.
+//! [`set_upgrade_on_restore_enabled`] has no handler yet either, and nothing
+//! on the restore path calls [`get_upgrade_on_restore_enabled`] yet. It's also
+//! the one verb that takes the caller's expected generation and refuses a
+//! stale one before writing. It sets one key of the policy row's `config`
+//! object, which [`get_config`] reads as a [`ClusterRuntimeEnvironmentConfig`].
 //!
 //! # Rules the store enforces
 //!
@@ -31,6 +36,15 @@
 //! * **Memory retirement applies only while `deprecated`, and unretiring is
 //!   allowed until `blocked`.** Promoting a memory-retired environment back to
 //!   `allowed` or default requires unretiring its memory first.
+//! * **Upgrade on restore is off unless this cluster enabled it.** It's
+//!   permission for a suspended sandbox to restore onto a newer runtime
+//!   environment. A config without the key and a schema without the `config`
+//!   column (before its migration or after its rollback) read as off. A
+//!   stored value that isn't a boolean, a config that isn't a JSON object and
+//!   a missing row are errors, never `true` or `false`, and a caller deciding
+//!   whether to upgrade treats any error as off. The schema takes any JSON in
+//!   `config`, so the store checks the shape: a read refuses a non-object
+//!   config, and a set refuses to write into one.
 //! * **The singleton row must exist.** Nothing in the schema protects it from
 //!   a `DELETE`, so a missing row is an error for readers and writers alike,
 //!   never the bootstrap policy.
@@ -56,12 +70,19 @@ use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
 
+mod config;
 mod write;
+
+pub use config::{
+    ClusterRuntimeEnvironmentConfig, GetRuntimeEnvironmentConfigError, get_config,
+    get_upgrade_on_restore_enabled,
+};
 
 pub use write::{
     PolicyChange, PolicyChangeReason, PolicyChangeReasonError, SetDefaultError,
-    SetEnvironmentMemoryError, SetEnvironmentStateError, SetLegacyUnboundAllowedError, set_default,
-    set_environment_memory_retired, set_environment_state, set_legacy_unbound_allowed,
+    SetEnvironmentMemoryError, SetEnvironmentStateError, SetLegacyUnboundAllowedError,
+    SetUpgradeOnRestoreError, set_default, set_environment_memory_retired, set_environment_state,
+    set_legacy_unbound_allowed, set_upgrade_on_restore_enabled,
 };
 
 /// The cluster's state for one execution environment.

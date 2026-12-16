@@ -666,6 +666,463 @@ async fn memory_retirement_transitions_pre_migration_and_locks() -> TestResult {
     Ok(())
 }
 
+async fn set_upgrade_on_restore_committed(
+    pool: &PgPool,
+    enabled: bool,
+    expected_generation: Option<u64>,
+    reason: &str,
+) -> Result<u64, SetUpgradeOnRestoreError> {
+    let mut tx = pool.begin().await.map_err(DbError::from)?;
+    let generation =
+        set_upgrade_on_restore_enabled(&mut *tx, enabled, expected_generation, &change(reason))
+            .await?;
+    tx.commit().await.map_err(DbError::from)?;
+    Ok(generation)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn upgrade_on_restore_is_off_until_enabled_and_records_each_change() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
+    assert_eq!(get_generation(p).await?, 0);
+
+    assert_eq!(
+        set_upgrade_on_restore_committed(p, true, Some(0), "enable").await?,
+        1
+    );
+    assert!(get_upgrade_on_restore_enabled(p).await?);
+    let record = get_record(p).await?;
+    assert_eq!(record.policy.generation, 1);
+    let last = record.last_change.expect("the enable is recorded");
+    assert_eq!(last.updated_by, Some(UserId::from_uuid(SEED_USER)));
+    assert_eq!(last.reason, "enable");
+
+    // Disabling twice succeeds both times, and each records its own reason.
+    assert_eq!(
+        set_upgrade_on_restore_committed(p, false, Some(1), "disable").await?,
+        2
+    );
+    assert_eq!(
+        set_upgrade_on_restore_committed(p, false, None, "disable again").await?,
+        3
+    );
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
+    let last = get_record(p)
+        .await?
+        .last_change
+        .expect("the disable is recorded");
+    assert_eq!(last.reason, "disable again");
+
+    // Other policy writes leave the flag as it is.
+    set_upgrade_on_restore_committed(p, true, None, "enable").await?;
+    set_default_committed(p, environment(0)).await?;
+    let mut tx = p.begin().await?;
+    set_legacy_unbound_allowed(&mut *tx, false, &change("disable legacy")).await?;
+    tx.commit().await?;
+    assert!(get_upgrade_on_restore_enabled(p).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stale_generation_writes_nothing() -> TestResult {
+    use SetUpgradeOnRestoreError as E;
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    assert!(matches!(
+        set_upgrade_on_restore_committed(p, true, Some(1), "ahead").await,
+        Err(E::StaleGeneration {
+            expected: 1,
+            current: 0
+        })
+    ));
+    set_default_committed(p, environment(0)).await?;
+    assert!(matches!(
+        set_upgrade_on_restore_committed(p, true, Some(0), "behind").await,
+        Err(E::StaleGeneration {
+            expected: 0,
+            current: 1
+        })
+    ));
+    let record = get_record(p).await?;
+    assert_eq!(record.policy.generation, 1);
+    assert_eq!(
+        record.last_change.map(|c| c.reason).as_deref(),
+        Some("set default")
+    );
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_concurrent_writer_at_the_same_generation_is_refused() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(3).await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    let mut first = p.begin().await?;
+    set_upgrade_on_restore_enabled(&mut *first, true, Some(0), &change("enable")).await?;
+    let p2 = p.clone();
+    let second = tokio::spawn(async move {
+        set_upgrade_on_restore_committed(&p2, false, Some(0), "disable").await
+    });
+    wait_for_locked_query(p, "%SELECT p.generation%FOR UPDATE%", &second).await?;
+    first.commit().await?;
+    assert!(matches!(
+        second.await?,
+        Err(SetUpgradeOnRestoreError::StaleGeneration {
+            expected: 0,
+            current: 1
+        })
+    ));
+    assert!(get_upgrade_on_restore_enabled(p).await?);
+    assert_eq!(get_generation(p).await?, 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn upgrade_on_restore_reads_off_without_its_column_and_fails_without_its_row() -> TestResult {
+    use SetUpgradeOnRestoreError as E;
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    // The schema before the column's migration, or after its rollback.
+    sqlx::query(sql!(
+        "ALTER TABLE runtime_environment_policy DROP COLUMN config"
+    ))
+    .execute(p)
+    .await?;
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
+    assert!(matches!(
+        set_upgrade_on_restore_committed(p, true, Some(0), "early").await,
+        Err(E::SchemaNotMigrated)
+    ));
+    assert_eq!(get_generation(p).await?, 0);
+    set_default_committed(p, environment(0)).await?;
+    assert_eq!(get(p).await?.generation, 1);
+
+    sqlx::query(sql!("DELETE FROM runtime_environment_policy"))
+        .execute(p)
+        .await?;
+    assert!(matches!(
+        get_upgrade_on_restore_enabled(p).await,
+        Err(GetRuntimeEnvironmentConfigError::PolicyRowMissing)
+    ));
+    assert!(matches!(
+        set_upgrade_on_restore_committed(p, false, None, "gone").await,
+        Err(E::PolicyRowMissing)
+    ));
+    Ok(())
+}
+
+async fn store_raw_config(p: &PgPool, config: &str) -> TestResult {
+    sqlx::query(sql!(
+        "UPDATE runtime_environment_policy SET config = $1::jsonb WHERE singleton"
+    ))
+    .bind(config)
+    .execute(p)
+    .await?;
+    Ok(())
+}
+
+async fn raw_config(p: &PgPool) -> TestResult<serde_json::Value> {
+    let config = sqlx::query_scalar::<_, String>(sql!(
+        "SELECT config::text FROM runtime_environment_policy WHERE singleton"
+    ))
+    .fetch_one(p)
+    .await?;
+    Ok(serde_json::from_str(&config)?)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn setting_the_flag_keeps_every_other_config_key() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    assert_eq!(raw_config(p).await?, serde_json::json!({}));
+    assert_eq!(
+        get_config(p).await?,
+        ClusterRuntimeEnvironmentConfig::default()
+    );
+
+    // A key a later binary added, which this one doesn't know.
+    store_raw_config(p, r#"{"future_setting": {"limit": 3}}"#).await?;
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
+    set_upgrade_on_restore_committed(p, true, Some(0), "enable").await?;
+    set_upgrade_on_restore_committed(p, false, Some(1), "disable").await?;
+    assert_eq!(
+        raw_config(p).await?,
+        serde_json::json!({
+            "future_setting": {"limit": 3},
+            "upgrade_on_restore_enabled": false,
+        })
+    );
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_malformed_flag_fails_the_read_instead_of_reading_as_off() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    for malformed in [
+        r#"{"upgrade_on_restore_enabled": "true"}"#,
+        r#"{"upgrade_on_restore_enabled": 1}"#,
+        r#"{"upgrade_on_restore_enabled": null}"#,
+        r#"{"upgrade_on_restore_enabled": {"enabled": true}}"#,
+    ] {
+        store_raw_config(p, malformed).await?;
+        assert!(
+            matches!(
+                get_upgrade_on_restore_enabled(p).await,
+                Err(GetRuntimeEnvironmentConfigError::InvalidConfig(_))
+            ),
+            "{malformed} must fail the read"
+        );
+    }
+
+    // A set replaces the malformed value and keeps the generation semantics.
+    assert_eq!(
+        set_upgrade_on_restore_committed(p, true, Some(0), "repair").await?,
+        1
+    );
+    assert!(get_upgrade_on_restore_enabled(p).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_config_that_isnt_an_object_fails_the_read_and_the_set() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    // The schema takes any JSON, so the store is what refuses these. Arrays
+    // matter most: a derived struct would read `[true]` by position.
+    for (root, json_type) in [
+        ("[]", "array"),
+        ("[true]", "array"),
+        ("[false]", "array"),
+        ("null", "null"),
+        (r#""true""#, "string"),
+        ("1", "number"),
+        ("true", "boolean"),
+    ] {
+        store_raw_config(p, root).await?;
+        assert!(
+            matches!(
+                get_config(p).await,
+                Err(GetRuntimeEnvironmentConfigError::InvalidConfig(_))
+            ),
+            "{root} must fail the read"
+        );
+        assert!(
+            matches!(
+                get_upgrade_on_restore_enabled(p).await,
+                Err(GetRuntimeEnvironmentConfigError::InvalidConfig(_))
+            ),
+            "{root} must fail the flag read"
+        );
+        let generation = get_generation(p).await?;
+        match set_upgrade_on_restore_committed(p, true, Some(generation), "refused").await {
+            Err(SetUpgradeOnRestoreError::ConfigNotObject(found)) => {
+                assert_eq!(found, json_type, "{root}");
+            }
+            other => panic!("{root} must refuse the set, got {other:?}"),
+        }
+        assert_eq!(get_generation(p).await?, generation, "{root} wrote");
+        assert_eq!(
+            raw_config(p).await?,
+            serde_json::from_str::<serde_json::Value>(root)?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn concurrent_unconditional_sets_serialize() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(3).await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    let mut first = p.begin().await?;
+    assert_eq!(
+        set_upgrade_on_restore_enabled(&mut *first, true, None, &change("enable")).await?,
+        1
+    );
+    let p2 = p.clone();
+    let second =
+        tokio::spawn(
+            async move { set_upgrade_on_restore_committed(&p2, false, None, "disable").await },
+        );
+    wait_for_locked_query(p, "%SELECT p.generation%FOR UPDATE%", &second).await?;
+    first.commit().await?;
+    assert_eq!(second.await??, 2);
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
+    let record = get_record(p).await?;
+    assert_eq!(record.policy.generation, 2);
+    assert_eq!(
+        record.last_change.map(|c| c.reason).as_deref(),
+        Some("disable")
+    );
+    Ok(())
+}
+
+/// A newer binary's typed reader: this binary's key plus one it doesn't know
+/// yet, with a nested shape.
+#[derive(Debug, Default, PartialEq, serde::Deserialize)]
+struct NewerConfig {
+    #[serde(default)]
+    upgrade_on_restore_enabled: Option<bool>,
+    #[serde(default)]
+    future_setting: Option<FutureSetting>,
+}
+
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct FutureSetting {
+    limit: u32,
+    nested: serde_json::Value,
+}
+
+async fn read_as_newer(p: &PgPool) -> TestResult<NewerConfig> {
+    Ok(serde_json::from_value(raw_config(p).await?)?)
+}
+
+/// A newer binary's narrow write of its own key, as this binary writes its
+/// key: one `jsonb_set` and a generation bump under the row lock.
+async fn newer_writer_sets_future_setting(p: &PgPool, value: &str) -> TestResult<u64> {
+    let mut tx = p.begin().await?;
+    lock_generation(&mut *tx).await?;
+    let generation = sqlx::query_scalar::<_, i64>(sql!(
+        "UPDATE runtime_environment_policy
+         SET config = jsonb_set(config, '{future_setting}', $1::jsonb),
+             generation = generation + 1,
+             reason = 'newer writer'
+         WHERE singleton
+         RETURNING generation"
+    ))
+    .bind(value)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(u64::try_from(generation)?)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn binaries_of_both_versions_share_the_config_through_a_rollout() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    // The object as the migration leaves it reads as every default, for both.
+    assert_eq!(raw_config(p).await?, serde_json::json!({}));
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
+    assert_eq!(read_as_newer(p).await?, NewerConfig::default());
+
+    // A newer binary writes a key this one doesn't know, nested.
+    let future = r#"{"limit": 3, "nested": {"deeper": [1, {"k": "v"}]}}"#;
+    assert_eq!(newer_writer_sets_future_setting(p, future).await?, 1);
+    assert_eq!(
+        get_config(p).await?,
+        ClusterRuntimeEnvironmentConfig::default()
+    );
+
+    // This binary enables and disables its flag. The newer reader sees each
+    // change and its own key unchanged.
+    assert_eq!(
+        set_upgrade_on_restore_committed(p, true, Some(1), "enable").await?,
+        2
+    );
+    let newer = read_as_newer(p).await?;
+    assert_eq!(newer.upgrade_on_restore_enabled, Some(true));
+    let expected_future = FutureSetting {
+        limit: 3,
+        nested: serde_json::json!({"deeper": [1, {"k": "v"}]}),
+    };
+    assert_eq!(newer.future_setting.as_ref(), Some(&expected_future));
+    assert_eq!(
+        set_upgrade_on_restore_committed(p, false, Some(2), "disable").await?,
+        3
+    );
+    assert_eq!(
+        read_as_newer(p).await?.upgrade_on_restore_enabled,
+        Some(false)
+    );
+    // The newer key's stored value is the one written, not a reserialization.
+    assert_eq!(
+        raw_config(p).await?["future_setting"],
+        serde_json::from_str::<serde_json::Value>(future)?
+    );
+    set_upgrade_on_restore_committed(p, true, Some(3), "enable again").await?;
+
+    // The newer binary rewrites its key and leaves this binary's flag alone.
+    assert_eq!(
+        newer_writer_sets_future_setting(p, r#"{"limit": 4, "nested": null}"#).await?,
+        5
+    );
+    assert!(get_upgrade_on_restore_enabled(p).await?);
+    assert_eq!(
+        raw_config(p).await?,
+        serde_json::json!({
+            "future_setting": {"limit": 4, "nested": null},
+            "upgrade_on_restore_enabled": true,
+        })
+    );
+
+    // A write decided before the newer binary's write is refused.
+    assert!(matches!(
+        set_upgrade_on_restore_committed(p, false, Some(4), "stale").await,
+        Err(SetUpgradeOnRestoreError::StaleGeneration {
+            expected: 4,
+            current: 5
+        })
+    ));
+    assert!(get_upgrade_on_restore_enabled(p).await?);
+
+    // A wrong type never enables, for either reader, even beside newer keys.
+    for malformed in [r#""true""#, "null", "1", r#"{"enabled": true}"#] {
+        sqlx::query(sql!(
+            "UPDATE runtime_environment_policy
+             SET config = jsonb_set(config, '{upgrade_on_restore_enabled}', $1::jsonb)
+             WHERE singleton"
+        ))
+        .bind(malformed)
+        .execute(p)
+        .await?;
+        assert!(
+            matches!(
+                get_upgrade_on_restore_enabled(p).await,
+                Err(GetRuntimeEnvironmentConfigError::InvalidConfig(_))
+            ),
+            "{malformed} must fail the read"
+        );
+        assert_ne!(
+            read_as_newer(p)
+                .await
+                .ok()
+                .and_then(|c| c.upgrade_on_restore_enabled),
+            Some(true),
+            "{malformed} must not enable for the newer reader"
+        );
+    }
+
+    // Rolling the schema back drops the column: the flag reads off again.
+    sqlx::query(sql!(
+        "ALTER TABLE runtime_environment_policy DROP COLUMN config"
+    ))
+    .execute(p)
+    .await?;
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
+    Ok(())
+}
+
 async fn wait_for_locked_query<T>(
     p: &PgPool,
     pat: &str,
