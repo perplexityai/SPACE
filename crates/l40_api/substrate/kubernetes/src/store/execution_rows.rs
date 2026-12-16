@@ -780,11 +780,13 @@ impl K8sStore {
             .await?;
         }
         if (activation_attempt.is_some() || stopped_upgrade.is_some())
-            && let Some(tracked) = self
-                .lock_tracked_pod_in(tx, sandbox_id, claim.row.generation)
-                .await?
+            && let Some(fresh) =
+                pplx_space_sandbox_store::k8s_executions::active_execution(&mut *tx, sandbox_id, 0)
+                    .await
+                    .db_context("active execution")?
         {
-            claim.row.updated_at = tracked.updated_at;
+            claim.row.updated_at = fresh.updated_at;
+            claim.row.activation_attempt_expires_at = fresh.activation_attempt_expires_at;
         }
 
         Ok(claim)

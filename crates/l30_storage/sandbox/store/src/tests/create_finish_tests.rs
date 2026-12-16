@@ -660,25 +660,35 @@ async fn cleanup_deleting_fallback_fences_successor_and_blocks_late_receipt() ->
     let fork_row = crate::get(pool, fork_sid).await?.expect("fork row");
     assert_eq!(fork_row.lifecycle, "deleting");
     assert!(fork_row.restore_lease_token.is_none());
+    use crate::k8s_executions::{activation_fence as af, claim};
     use pplx_space_sandbox_model::SandboxActivationAttemptId as Att;
     let lid = SandboxId::from_uuid(insert_sandbox(pool, None, "started").await?);
-    crate::k8s_executions::claim::insert_creating_claim(pool, lid, 1, "sbx-late", "space").await?;
+    claim::insert_creating_claim(pool, lid, 1, "sbx-late", "space").await?;
+    let (a1, a2, mut tx) = (Att::new(), Att::new(), pool.begin().await?);
+    let r1 = af::claim_attempt_initializing_route(&mut *tx, lid, 1, a1, "started", 0).await?;
+    let t_exp = r1.unwrap().1;
     let uq = sql!(
-        "UPDATE sandbox_k8s_executions SET state='running', pod_uid='pod-b', route_activation_id=$2, activation_attempt_id=NULL WHERE sandbox_id=$1 AND active"
+        "UPDATE sandbox_k8s_executions SET state='running', pod_uid='pod-b', route_activation_id=$2 WHERE sandbox_id=$1 AND active"
     );
     sqlx::query(uq)
         .bind(lid.as_uuid())
-        .bind(Att::new().as_uuid())
-        .execute(pool)
+        .bind(a1.as_uuid())
+        .execute(&mut *tx)
         .await?;
-    let mut tx = pool.begin().await?;
-    for (u, exp) in [("pod-a", false), (" ", false), ("pod-b", true)] {
-        assert_eq!(
-            create::fence_late_started_failed_create_for_cleanup(&mut *tx, lid, 1, u).await?,
-            exp
-        );
-    }
     tx.commit().await?;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let mut tx = pool.begin().await?;
+    let b = af::claim_attempt_with_published_route(&mut *tx, lid, 1, a2, "started", 60).await?;
+    assert!(b.is_some() && af::complete_attempt(&mut *tx, lid, 1, a2).await? == 1);
+    use create::fence_late_started_failed_create_for_cleanup as fc;
+    assert!(!fc(&mut *tx, (lid, 1), ("pod-b", t_exp)).await?);
+    tx.commit().await?;
+    assert_eq!(crate::get(pool, lid).await?.unwrap().lifecycle, "started");
+    let t_fut = time::OffsetDateTime::now_utc() + time::Duration::seconds(60);
+    let mut c = pool.acquire().await?;
+    for (u, exp) in [("pod-a", false), (" ", false), ("pod-b", true)] {
+        assert_eq!(fc(&mut *c, (lid, 1), (u, t_fut)).await?, exp);
+    }
     assert_eq!(crate::get(pool, lid).await?.unwrap().lifecycle, "deleting");
     Ok(())
 }

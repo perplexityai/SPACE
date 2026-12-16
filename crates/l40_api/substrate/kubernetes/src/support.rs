@@ -1067,6 +1067,7 @@ pub(super) struct CancelGuard {
     activation_attempt_id: SandboxActivationAttemptId,
     pod_uid: Option<PodUid>,
     claim_updated_at: Option<time::OffsetDateTime>,
+    claim_expires_at: Option<time::OffsetDateTime>,
     restore_lease_token: Option<uuid::Uuid>,
     k8s: Option<KubernetesState>,
     store: Option<K8sStore>,
@@ -1098,6 +1099,7 @@ impl CancelGuard {
             activation_attempt_id,
             pod_uid: None,
             claim_updated_at: None,
+            claim_expires_at: None,
             restore_lease_token: None,
             k8s: None,
             store: None,
@@ -1113,11 +1115,14 @@ impl CancelGuard {
     /// Arm the guard for the execution claim alone. Called right after the
     /// claim, so that every exit before the pod exists gives the claim back
     /// without touching Kubernetes.
-    pub(super) fn arm_claim(&mut self, store: K8sStore, claim_updated_at: time::OffsetDateTime) {
-        self.store = Some(store);
-        self.claim_updated_at = Some(claim_updated_at);
+    pub(super) fn arm_claim(
+        &mut self,
+        store: K8sStore,
+        ts: (time::OffsetDateTime, Option<time::OffsetDateTime>),
+    ) {
+        (self.store, self.claim_updated_at, self.claim_expires_at) =
+            (Some(store), Some(ts.0), ts.1);
     }
-
     pub(super) fn set_cleanup_ctx(
         &mut self,
         t: Option<uuid::Uuid>,
@@ -1153,8 +1158,18 @@ impl CancelGuard {
         self.pod_create_in_flight = false;
     }
 
-    /// Release the claim on failure before pod create is sent (awaited; falls
-    /// back to `Drop` if cancelled). Only valid before `begin_pod_create()`/`arm()`.
+    /// Give back the claim on a failure exit before the pod create is sent.
+    /// Awaited, so the caller's error is returned only after the claim is
+    /// released. The caller deletes its fresh sandbox row on that error; if the
+    /// delete fails or the request is cancelled, the row survives, and a later
+    /// data-plane access, start or wake must find it unclaimed rather than
+    /// join an activation that will never produce a pod. The guard keeps
+    /// ownership until the release has finished: if this await is cancelled,
+    /// its transaction rolls back and `Drop` runs the same fenced release in
+    /// the background instead.
+    ///
+    /// Only valid before `begin_pod_create()` and `arm()`: past them the
+    /// early return below drops the guard into the full `Drop` path.
     pub(super) async fn release_claim(mut self) {
         debug_assert!(
             self.k8s.is_none() && !self.pod_create_in_flight,
@@ -1209,21 +1224,17 @@ impl Drop for CancelGuard {
                 && let Some(ts) = self.claim_updated_at
             {
                 tracing::warn!(sandbox_id = %self.sandbox_id, pod_name = %self.pod_name, "create_execution cancelled or unconfirmed while pod create was in flight — fencing late receipts");
-                let (sid, g, att, tok) = (
+                let k = (
                     self.sandbox_id,
                     self.generation,
                     self.activation_attempt_id,
                     self.restore_lease_token,
                 );
-                let sh = self.shutdown.clone();
+                let (sh, exp) = (self.shutdown.clone(), self.claim_expires_at.take());
                 self.task_tracker.spawn(async move {
-                    store
-                        .retry_revoke_failed_create_until_shutdown(
-                            (sid, g, att, tok),
-                            (None, ts),
-                            &sh,
-                        )
-                        .await;
+                    let f =
+                        store.retry_revoke_failed_create_until_shutdown(k, (None, ts, exp), &sh);
+                    f.await;
                 });
                 return;
             }
@@ -1260,6 +1271,7 @@ impl Drop for CancelGuard {
         let activation_attempt_id = self.activation_attempt_id;
         let pod_uid = self.pod_uid.take();
         let claim_updated_at = self.claim_updated_at.take();
+        let claim_expires_at = self.claim_expires_at.take();
         let restore_lease_token = self.restore_lease_token;
         let marked_deleting = self.marked_deleting;
         let shutdown = self.shutdown.clone();
@@ -1298,13 +1310,13 @@ impl Drop for CancelGuard {
                 let overall_dl = tokio::time::Instant::now() + del_to;
                 let Some(pod_uid) = pod_uid else {
                     tracing::warn!(%sandbox_id, %pod_name, "cancel cleanup: pod has no UID; fencing late receipts");
-                    store.retry_revoke_failed_create_until_shutdown((sandbox_id, generation, activation_attempt_id, restore_lease_token), (None, claim_updated_at), &shutdown).await;
+                    store.retry_revoke_failed_create_until_shutdown((sandbox_id, generation, activation_attempt_id, restore_lease_token), (None, claim_updated_at, claim_expires_at), &shutdown).await;
                     return;
                 };
                 let mut backoff = Duration::from_millis(250);
                 let (should_retire, lease_dl) = loop {
                     let rem = overall_dl.saturating_duration_since(tokio::time::Instant::now());
-                    if rem.is_zero() { store.retry_revoke_failed_create_until_shutdown((sandbox_id, generation, activation_attempt_id, restore_lease_token), (Some(pod_uid.as_str()), claim_updated_at), &shutdown).await; return; }
+                    if rem.is_zero() { store.retry_revoke_failed_create_until_shutdown((sandbox_id, generation, activation_attempt_id, restore_lease_token), (Some(pod_uid.as_str()), claim_updated_at, claim_expires_at), &shutdown).await; return; }
                     let lb = lk_b.min(rem);
                     let ll = lk_lck.min(lb);
                     let lookup = tokio::time::timeout(lb, async {
@@ -1323,7 +1335,7 @@ impl Drop for CancelGuard {
                         l @ (Ok(Ok(None)) | Ok(Err(())) | Err(_)) => {
                             if marked_deleting { break (false, Some(overall_dl)); }
                             let k = (sandbox_id, generation, activation_attempt_id, restore_lease_token);
-                            let w = (Some(pod_uid.as_str()), claim_updated_at);
+                            let w = (Some(pod_uid.as_str()), claim_updated_at, claim_expires_at);
                             let mut rel = false;
                             if !matches!(l, Ok(Ok(None))) {
                                 let d_dl = (tokio::time::Instant::now() + ret_b).min(overall_dl);
@@ -1335,7 +1347,7 @@ impl Drop for CancelGuard {
                                 Some(Dmo::AttemptNoLongerEligible | Dmo::SandboxMissing) => return,
                                 None => {
                                     let sleep_for = backoff.min(overall_dl.saturating_duration_since(tokio::time::Instant::now()));
-                                    if sleep_for.is_zero() { store.retry_revoke_failed_create_until_shutdown((sandbox_id, generation, activation_attempt_id, restore_lease_token), (Some(pod_uid.as_str()), claim_updated_at), &shutdown).await; return; }
+                                    if sleep_for.is_zero() { store.retry_revoke_failed_create_until_shutdown((sandbox_id, generation, activation_attempt_id, restore_lease_token), (Some(pod_uid.as_str()), claim_updated_at, claim_expires_at), &shutdown).await; return; }
                                     tokio::time::sleep(sleep_for).await;
                                     backoff = (backoff * 2).min(Duration::from_secs(1));
                                 }
@@ -1350,7 +1362,7 @@ impl Drop for CancelGuard {
                     Some(dl) => Some(dl.min(del_cap)),
                     None => Some(del_cap),
                 };
-                let (ck, cw) = ((sandbox_id, generation, activation_attempt_id, restore_lease_token), (Some(pod_uid.as_str()), claim_updated_at));
+                let (ck, cw) = ((sandbox_id, generation, activation_attempt_id, restore_lease_token), (Some(pod_uid.as_str()), claim_updated_at, claim_expires_at));
                 let del_fut = async { match del_dl { Some(dl) => crate::store::delete_pod_if_uid_confirmed(&k8s, (&pod_name, &pod_uid), dl, false).await.is_some(), None => false } };
                 let delete_confirmed = if should_retire {
                     del_fut.await

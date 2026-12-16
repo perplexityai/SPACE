@@ -241,7 +241,11 @@ impl KubernetesSubstrate {
         // orphaned-sandbox reconciler, which acts once the execution has been
         // unmodified for `CREATE_AGE_THRESHOLD_SECS`, or for the
         // transient-lifecycle sweeper's age-out.
-        cancel_guard.arm_claim(self.store.clone(), execution.updated_at);
+        let ts = (
+            execution.updated_at,
+            execution.activation_attempt_expires_at,
+        );
+        cancel_guard.arm_claim(self.store.clone(), ts);
 
         // Resolve the per-sandbox setup once through the shared routine, then
         // encode it into the pod spec. Warm-pool adoption resolves the same
@@ -414,20 +418,20 @@ impl KubernetesSubstrate {
                     }
                 } else if lt.is_some() {
                     use crate::store::DisarmCreatedPodAttemptOutcome as DisOut;
-                    let (dl, k, w) = (
-                        TInst::now() + pcb,
-                        (sandbox_uuid, g, activation_attempt_id, tok),
-                        (None, execution.updated_at),
+                    let k = (sandbox_uuid, g, activation_attempt_id, tok);
+                    let w = (
+                        None,
+                        execution.updated_at,
+                        execution.activation_attempt_expires_at,
                     );
+                    let dl = TInst::now() + pcb;
                     let dr = timeout_at(dl, self.store.disarm_created_pod_attempt(k, w, dl)).await;
                     let rel = matches!(dr, Ok(Ok(DisOut::AlreadyReleasedSameExecution)));
-                    if matches!(dr, Ok(Ok(DisOut::Disarmed | DisOut::UnmatchedOrSuperseded)))
-                        || self
-                            .store
-                            .mark_or_fence_failed_create(k, w, TInst::now() + pcb, rel)
-                            .await
-                            .is_some()
-                    {
+                    let ok = matches!(dr, Ok(Ok(DisOut::Disarmed | DisOut::UnmatchedOrSuperseded)));
+                    let mf = self
+                        .store
+                        .mark_or_fence_failed_create(k, w, TInst::now() + pcb, rel);
+                    if ok || mf.await.is_some() {
                         cancel_guard.defuse();
                     } else {
                         tracing::warn!(%sandbox_id, generation = g, "ambiguous pod create fallback unconfirmed — handing off to cancel guard");
@@ -622,8 +626,12 @@ impl KubernetesSubstrate {
                 // `create_pending` and skip the binding it never got. If the
                 // pod isn't preservable (no IP/state still `creating`, terminal,
                 // or unscheduled), fall through to teardown.
-                // Share one `preserve_decision` deadline across `preservable_create_node` and
-                // `read_sandbox_pod` so pre-cleanup + store write + DELETE stay inside margin.
+                // Bound the preserve decision itself: it runs inside the
+                // post-budget response margin and can fall through to an
+                // unbounded apiserver GET on a cache miss. A slow decision
+                // degrades to teardown (`Err(Elapsed)` / `Ok(None)` both fall
+                // through) rather than overrunning the margin and re-tripping
+                // the latency cliff.
                 let preserve_deadline = Instant::now() + self.budgets.preserve_decision;
                 if create_wait_should_preserve_node_work(&err)
                     && let Ok(Some(node_id)) = tokio::time::timeout_at(
@@ -741,7 +749,8 @@ impl KubernetesSubstrate {
                 let plan = match timeout(pcb, own_f).await {
                     Ok(Ok(Some(plan))) => plan,
                     pre_check => {
-                        let w = (pod_uid.as_deref(), execution.updated_at);
+                        let exp = execution.activation_attempt_expires_at;
+                        let w = (pod_uid.as_deref(), execution.updated_at, exp);
                         let (att, tok) = (activation_attempt_id, request.restore_lease_token);
                         let k = (sandbox_uuid, g, att, tok);
                         let mut rel = false;
@@ -758,11 +767,10 @@ impl KubernetesSubstrate {
                                 _ => {}
                             }
                         }
-                        let m_dl = TInst::now() + pcb;
-                        let mark = self
-                            .store
-                            .mark_or_fence_failed_create(k, w, m_dl, rel)
-                            .await;
+                        let mf =
+                            self.store
+                                .mark_or_fence_failed_create(k, w, TInst::now() + pcb, rel);
+                        let mark = mf.await;
                         let done_mark = matches!(
                             mark,
                             Some(Dmo::AttemptNoLongerEligible | Dmo::SandboxMissing)
@@ -815,26 +823,26 @@ impl KubernetesSubstrate {
                         };
                         use crate::store::PodTrackingCleanup as C;
                         let rf = async {
+                            let (att, ts) = (activation_attempt_id, execution.updated_at);
                             let out = self
                                 .store
                                 .forget_created_pod_tracking(
                                     sandbox_uuid,
                                     g,
-                                    activation_attempt_id,
+                                    att,
                                     uid,
-                                    execution.updated_at,
+                                    ts,
                                     Some(rlt),
                                 )
                                 .await?;
-                            Ok::<_, SubstrateError>(match out {
-                                C::Retired => true,
-                                C::ExecutionChanged | C::Deferred(_) => false,
-                                C::Unmatched => self
-                                    .store
-                                    .execution_generation_retired(sandbox_uuid, g, &pod_name)
-                                    .await
-                                    .unwrap_or(false),
-                            })
+                            let r = matches!(out, C::Retired)
+                                || (matches!(out, C::Unmatched)
+                                    && self
+                                        .store
+                                        .execution_generation_retired(sandbox_uuid, g, &pod_name)
+                                        .await
+                                        .unwrap_or(false));
+                            Ok::<_, SubstrateError>(r)
                         };
                         let ret = timeout(rb, rf).await;
                         if matches!(ret, Ok(Ok(true))) && preserve_retryable_err {
