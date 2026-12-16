@@ -2791,7 +2791,10 @@ async fn stale_no_copy_holds(
 
 /// A digest of every row, execution and snapshot of `ids`: what a repair
 /// that holds them must leave byte for byte.
-async fn holds_fingerprint(pool: &PgPool, ids: &[SandboxId]) -> TestResult<String> {
+async fn holds_fingerprint(
+    pool: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
+    ids: &[SandboxId],
+) -> TestResult<String> {
     Ok(sqlx::query_scalar(sql!(
         "SELECT md5(string_agg(row_text, '|' ORDER BY row_text)) FROM (
              SELECT s::TEXT AS row_text FROM sandboxes s WHERE s.id = ANY($1)
@@ -2808,6 +2811,16 @@ async fn holds_fingerprint(pool: &PgPool, ids: &[SandboxId]) -> TestResult<Strin
 
 /// The target keyset's first batch.
 const TARGET_START: RepairWork = RepairWork::Target { after: None };
+
+async fn fence_v2_node(
+    pool: &PgPool,
+    node: &V2Node,
+    generation: i64,
+    reported_at: i64,
+    held: &[(SandboxId, String)],
+) -> Result<Fence, sqlx::Error> {
+    fence_with_disposals(pool, node, generation, reported_at, held, None).await
+}
 
 /// One whole repair pass of `node`, both phases, as the loop runs them:
 /// every target batch until the keyset's last, then every active-only batch
@@ -2873,6 +2886,266 @@ async fn repair_pass(
 ) -> TestResult<(Vec<SandboxId>, Vec<(SandboxId, String)>, usize)> {
     let outcome = repair_pass_listing(pool, node, generation, &HashMap::new()).await?;
     Ok((outcome.released, outcome.held, outcome.target_batches))
+}
+
+/// A rollback left a Created row pointing at the worker. Its only route
+/// was retired and the worker has since completed that exact disposal.
+#[tokio::test(flavor = "current_thread")]
+async fn a_completed_rollback_can_release_the_machine_not_the_sandbox() -> TestResult {
+    use crate::lifecycle_writer_test_support::{KUBERNETES_NAMESPACE, kubernetes_substrate};
+    use pplx_space_sbx_mgr_client::proto::drain_node_response::{RetiredPod, SealedEmpty};
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let pool = &db.pool;
+    let (worker, generation) = done(pool, Reached::Terminating, &[]).await?;
+    let name = identity(pool, worker, Some(INSTANCE)).await?;
+    let id = SandboxId::new();
+    create(pool, id, false).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'created', target_node_id = $2 WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(worker)
+    .execute(pool)
+    .await?;
+    let pod = format!("sandbox-{id}");
+    first_generation(pool, id, &pod, KUBERNETES_NAMESPACE, &name).await?;
+    let uid = Uuid::now_v7().to_string();
+    let route: Uuid = sqlx::query_scalar(sql!(
+        "UPDATE sandbox_k8s_executions SET active = FALSE, state = 'replaced',
+             pod_uid = $2, terminated_at = NOW() WHERE sandbox_id = $1 RETURNING route_activation_id"
+    ))
+    .bind(id)
+    .bind(&uid)
+    .fetch_one(pool)
+    .await?;
+    let node = listed(pool, worker).await?;
+    let empty = SealedEmpty {
+        worker_id: worker.to_string(),
+        boot_id: Uuid::now_v7().to_string(),
+        completed_disposals: vec![RetiredPod {
+            sandbox_id: id.to_string(),
+            execution_generation: 1,
+            pod_uid: uid,
+            route_activation_id: route.to_string(),
+        }],
+    };
+    let before = holds_fingerprint(pool, &[id]).await?;
+    let (released, held, _) = repair_pass(pool, &node, generation).await?;
+    assert!(released.is_empty() && held.is_empty());
+    let mut live = Node::default();
+    live.metadata.name = Some(name);
+    live.metadata.uid = node.k8s_node_uid.clone();
+    let spec = live.spec.get_or_insert_default();
+    spec.unschedulable = Some(true);
+    spec.provider_id = Some(format!("aws:///zone/{INSTANCE}"));
+    live.status
+        .get_or_insert_default()
+        .node_info
+        .get_or_insert_default()
+        .boot_id = empty.boot_id.clone();
+    let bind = |live| CallIdentity::bind(&node, live, "10.0.0.1:1234".into(), "api-uid".into());
+    let mut legacy = node.clone();
+    legacy.terminate_requested_at = None;
+    assert!(CallIdentity::bind(&legacy, &live, "10.0.0.1:1234".into(), "api-uid".into()).is_none());
+    legacy.terminate_attempt = None;
+    assert!(CallIdentity::bind(&legacy, &live, "10.0.0.1:1234".into(), "api-uid".into()).is_none());
+    let reply = DrainNodeResponse {
+        generation: node.generation.ok_or("generation")?,
+        result: Some(Reply::Drain(Default::default())),
+        retired_pods: empty.completed_disposals.clone(),
+        sealed_empty: Some(empty),
+    };
+    let fresh = || bind(&live).ok_or("live worker");
+    let mut hint_only = reply.clone();
+    hint_only.sealed_empty = None;
+    assert!(fresh()?.completed(&hint_only).is_none());
+    let mut pruned = reply.clone();
+    pruned
+        .sealed_empty
+        .as_mut()
+        .ok_or("empty")?
+        .completed_disposals
+        .clear();
+    assert!(fresh()?.completed(&pruned).is_none());
+    let mut duplicate = reply.clone();
+    let proofs = &mut duplicate
+        .sealed_empty
+        .as_mut()
+        .ok_or("empty")?
+        .completed_disposals;
+    proofs.push(proofs[0].clone());
+    assert!(fresh()?.completed(&duplicate).is_none());
+    let mut wrong = reply.clone();
+    wrong.sealed_empty.as_mut().ok_or("empty")?.worker_id = NodeId::new().to_string();
+    assert!(fresh()?.completed(&wrong).is_none());
+    wrong = reply.clone();
+    wrong.generation += 1;
+    assert!(fresh()?.completed(&wrong).is_none());
+    let mut blocked = reply.clone();
+    blocked.result = Some(Reply::Drain(
+        pplx_space_sbx_mgr_client::proto::DrainReport {
+            blocked: vec![Default::default()],
+            ..Default::default()
+        },
+    ));
+    assert!(fresh()?.completed(&blocked).is_none());
+    let mut changed = live.clone();
+    changed.metadata.uid = Some("replacement".to_owned());
+    assert!(bind(&changed).is_none());
+    let mut changed = live.clone();
+    changed.spec.as_mut().ok_or("spec")?.provider_id = None;
+    assert!(bind(&changed).is_none());
+    let mut reboot = live.clone();
+    reboot
+        .status
+        .as_mut()
+        .ok_or("status")?
+        .node_info
+        .as_mut()
+        .ok_or("info")?
+        .boot_id = Uuid::now_v7().to_string();
+    assert!(bind(&reboot).ok_or("reboot")?.completed(&reply).is_none());
+    let pass = fresh()?.completed(&reply).ok_or("completed")?;
+    let sink = V2Sink::new(pool.clone(), Arc::new(kubernetes_substrate(pool)?));
+    let target = sink
+        .disposed_target(worker, id, pass.completed.get(&id))
+        .await
+        .ok_or("retired target")?;
+    let mut checked = CheckedDisposals {
+        identity: pass.identity,
+        targets: vec![target],
+    };
+    assert!(matches!(
+        fence_v2_node(pool, &node, generation, finished().reported_at, &held).await?,
+        Fence::Held(_)
+    ));
+    let check = async |checked: &CheckedDisposals| {
+        fence_with_disposals(
+            pool,
+            &node,
+            generation,
+            finished().reported_at,
+            &held,
+            Some(checked),
+        )
+        .await
+    };
+    checked.identity.attempt += 1;
+    assert!(matches!(check(&checked).await?, Fence::Held(_)));
+    checked.identity.attempt -= 1;
+    checked.targets[0].route = Uuid::now_v7();
+    assert!(matches!(check(&checked).await?, Fence::Held(_)));
+    checked.targets[0].route = route;
+    // The old call cannot cover even one additional target, or a claim
+    // that has not yet bound an execution and appears in no reference arm.
+    let late = SandboxId::new();
+    create(pool, late, false).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
+    ))
+    .bind(late)
+    .bind(worker)
+    .execute(pool)
+    .await?;
+    assert!(matches!(check(&checked).await?, Fence::Held(_)));
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET target_node_id = NULL WHERE id = $1"
+    ))
+    .bind(late)
+    .execute(pool)
+    .await?;
+    let reserved = SandboxId::new();
+    pplx_space_db_test_fixtures::insert_pool_slot_receipt(pool, reserved, "claimed").await?;
+    sqlx::query(sql!(
+        "UPDATE kubernetes_pool_slots SET k8s_node_name = $2 WHERE reserved_sandbox_id = $1"
+    ))
+    .bind(reserved)
+    .bind(&checked.identity.name)
+    .execute(pool)
+    .await?;
+    assert!(matches!(check(&checked).await?, Fence::Held(_)));
+    sqlx::query(sql!(
+        "DELETE FROM kubernetes_pool_slots WHERE reserved_sandbox_id = $1"
+    ))
+    .bind(reserved)
+    .execute(pool)
+    .await?;
+    let operation = Uuid::now_v7();
+    sqlx::query(sql!(
+        "INSERT INTO public_operations (operation_id, org_id, kind, target_type, target_id, state)
+         VALUES ($1, $2, 'wake_sandbox', 'sandbox', $3, 'queued')"
+    ))
+    .bind(operation)
+    .bind(org()?)
+    .bind(format!("sbx_{id}"))
+    .execute(pool)
+    .await?;
+    assert!(matches!(check(&checked).await?, Fence::Held(_)));
+    sqlx::query(sql!(
+        "UPDATE public_operations SET state = 'canceled' WHERE operation_id = $1"
+    ))
+    .bind(operation)
+    .execute(pool)
+    .await?;
+    // A writer can commit a new generation while the fence is waiting
+    // for the sandbox lock. Force a transaction-wide session default so
+    // relying on the server's usual READ COMMITTED fails this control.
+    let waiter = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await?;
+    sqlx::query(sql!(
+        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+    ))
+    .execute(&waiter)
+    .await?;
+    let mut owner = pool.begin().await?;
+    assert_eq!(
+        sandbox_store::row_locks::lock_id(&mut *owner, id).await?,
+        Some(id)
+    );
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions
+             (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
+         VALUES ($1, 2, $2, $3, $4, 'creating', TRUE)"
+    ))
+    .bind(id)
+    .bind(format!("{pod}-g2"))
+    .bind(KUBERNETES_NAMESPACE)
+    .bind(&checked.identity.name)
+    .execute(&mut *owner)
+    .await?;
+    let claimed = holds_fingerprint(&mut *owner, &[id]).await?;
+    let (outcome, committed) = tokio::join!(
+        fence_with_disposals(
+            &waiter,
+            &node,
+            generation,
+            finished().reported_at,
+            &held,
+            Some(&checked)
+        ),
+        async {
+            assert!(super::super::termination_gate_tests::wait_until_blocked(&mut owner).await?);
+            owner.commit().await?;
+            TestResult::Ok(())
+        }
+    );
+    committed?;
+    assert!(matches!(outcome?, Fence::Held(_)));
+    assert!(listed(pool, worker).await?.fence.is_none());
+    assert_eq!(holds_fingerprint(pool, &[id]).await?, claimed);
+    sqlx::query(sql!(
+        "DELETE FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 2"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    let fence = check(&checked).await?;
+    assert_eq!(fence, Fence::Fenced(INSTANCE.to_owned()));
+    assert_eq!(holds_fingerprint(pool, &[id]).await?, before);
+    assert_eq!(homes(pool, id).await?, (None, Some(worker)));
+    Ok(())
 }
 
 /// More than a batch of the lowest-id rows naming the node are stale holds:

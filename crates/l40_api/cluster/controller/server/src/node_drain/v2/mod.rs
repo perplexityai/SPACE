@@ -156,9 +156,17 @@
 //!    and their executions retired. Once the pass
 //!    reaches the last row, the terminate transaction, under the node's row
 //!    lock, re-checks the drain, the Kubernetes UID and recorded instance the
-//!    tick listed and the clean report it stored, requires that nothing names
-//!    the node (whose blockers go to `drain_last_error`, with the rows the
-//!    repair held and why), and records the instance to terminate,
+//!    tick listed and the clean report it stored for that attempt. The
+//!    only exception to an empty reference set is an unplaced Created
+//!    target whose sole execution was rolled back. A fresh sealed-empty
+//!    reply from the same worker incarnation must prove that exact disposal
+//!    in this drain generation. The old pod must be gone and no competing
+//!    owner, including a queued operation, may remain. The target is not
+//!    rewritten and still vetoes node-row deletion. Completed jobs normally
+//!    prune after four days; seven-day delete receipts cannot replace them
+//!    or carry proof into a new drain. Other references hold termination
+//!    and go to `drain_last_error`, with the rows the
+//!    repair held and why. On success it records the instance to terminate,
 //!    `node_k8s.instance_id`, as the fence (`drain_status.terminate_instance`).
 //!    It releases nothing itself, and nothing is repaired once a node is
 //!    fenced: a node an older controller fenced already ran that
@@ -891,6 +899,9 @@ pub enum NodeMachine {
 
 /// What the v2 loop reads and writes.
 pub trait DrainV2Sink: Send + Sync + 'static {
+    /// Direct, call-local evidence. Never reconstructed from drain_status.
+    type Sealed: Send + Sync;
+
     fn list_v2_nodes(
         &self,
     ) -> impl std::future::Future<Output = Result<Vec<V2Node>, String>> + Send;
@@ -913,7 +924,9 @@ pub trait DrainV2Sink: Send + Sync + 'static {
         &self,
         node: &V2Node,
         request: DrainNodeRequest,
-    ) -> impl std::future::Future<Output = Result<DrainNodeResponse, DrainCallError>> + Send;
+    ) -> impl std::future::Future<
+        Output = Result<(DrainNodeResponse, Option<Self::Sealed>), DrainCallError>,
+    > + Send;
     /// Record `evacuated`, the sandboxes `node_id`'s `DrainNode` answer
     /// lists finished, in one read driven by the reported ids
     /// (`pplx_space_sandbox_store::drain_terminate::evacuation_verdict::evacuation_verdicts`):
@@ -1005,7 +1018,7 @@ pub trait DrainV2Sink: Send + Sync + 'static {
     /// The terminate transaction, under the node's row lock: re-check the
     /// generation's unfenced `terminating` node, on the Kubernetes UID and
     /// recorded instance `node` was listed with, holding the clean report
-    /// the tick stored (`reported_at`), require that nothing names the node,
+    /// the tick stored (`reported_at`), require that nothing still needs the node,
     /// and write the fence. It releases nothing: the pin repair ran before
     /// it. A refusal names what holds the node, and `held`, the rows the
     /// repair held, with why.
@@ -1015,6 +1028,7 @@ pub trait DrainV2Sink: Send + Sync + 'static {
         generation: u64,
         reported_at: i64,
         held: &[(SandboxId, String)],
+        sealed: Option<Self::Sealed>,
     ) -> impl std::future::Future<Output = Result<Fence, String>> + Send;
     /// Record the dispatch for the fenced `instance_id`: Auto Scaling
     /// accepted its termination, or already reports it terminating or

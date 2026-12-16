@@ -690,7 +690,8 @@ async fn the_row_reads_as_listed_only_on_its_generation_and_machine() -> TestDbR
                 listed,
                 generation,
                 Some("uid-1"),
-                Some("i-0000000a")
+                Some("i-0000000a"),
+                None
             )
             .await?,
             holds,
@@ -702,7 +703,7 @@ async fn the_row_reads_as_listed_only_on_its_generation_and_machine() -> TestDbR
     start(pool, unregistered, 600).await?;
     let generation = generation_of(pool, unregistered).await?;
     let draining = Some("draining");
-    assert!(v2_node_as_listed(pool, unregistered, draining, generation, None, None).await?);
+    assert!(v2_node_as_listed(pool, unregistered, draining, generation, None, None, None).await?);
     assert!(
         !v2_node_as_listed(
             pool,
@@ -710,6 +711,7 @@ async fn the_row_reads_as_listed_only_on_its_generation_and_machine() -> TestDbR
             draining,
             generation,
             Some("uid-1"),
+            None,
             None
         )
         .await?

@@ -10,6 +10,7 @@ use pplx_space_node_model::{NodeManagedBy, NodeRole, SubstrateKind};
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// A v2 drain's `drain_status`, as the admin API starts it and the cluster
 /// controller writes it, and as every reader reads it. Its keys are frozen:
@@ -574,6 +575,16 @@ pub async fn evacuated_still_suspended(
     .await?)
 }
 
+/// First command in the copy handoff and final machine fence transactions.
+/// Their post-lock checks must see owners committed while acquiring locks,
+/// even if the session defaults to a transaction-wide snapshot.
+pub async fn set_cleanup_isolation(executor: impl Executor<'_>) -> Result<(), DbError> {
+    sqlx::query(sql!("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+        .execute(executor.into_sqlx())
+        .await?;
+    Ok(())
+}
+
 /// Begin a worker handoff only for the exact accepted, evacuating drain.
 /// A cancellation cannot commit between this check and the proof. Lock
 /// the worker before the sandbox; READ COMMITTED lets the subsequent
@@ -584,9 +595,7 @@ pub async fn begin_copy_cleanup(
     generation: i64,
 ) -> Result<Option<pplx_space_postgres_pool::Tx<'static>>, DbError> {
     let mut tx = db.begin().await?;
-    sqlx::query(sql!("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
-        .execute((&mut tx).into_sqlx())
-        .await?;
+    set_cleanup_isolation(&mut tx).await?;
     let eligible = sqlx::query_scalar::<_, i32>(sql!(
         "SELECT 1 FROM nodes n JOIN node_k8s k ON k.node_id = n.id
           WHERE n.id = $1 AND n.managed_by = $2 AND n.role = 'worker'
@@ -696,6 +705,7 @@ pub async fn v2_node_as_listed(
     generation: i64,
     k8s_node_uid: Option<&str>,
     instance_id: Option<&str>,
+    terminate_attempt: Option<i64>,
 ) -> Result<bool, DbError> {
     Ok(sqlx::query_scalar(sql!(
         "SELECT EXISTS (
@@ -708,6 +718,7 @@ pub async fn v2_node_as_listed(
                 AND k.k8s_node_uid IS NOT DISTINCT FROM $3::TEXT
                 AND k.instance_id IS NOT DISTINCT FROM $4::TEXT
                 AND n.drain_phase IS NOT DISTINCT FROM $5::TEXT
+                AND (n.drain_status->>'terminate_attempt')::BIGINT IS NOT DISTINCT FROM $6
          )"
     ))
     .bind(node_id)
@@ -715,6 +726,7 @@ pub async fn v2_node_as_listed(
     .bind(k8s_node_uid)
     .bind(instance_id)
     .bind(phase)
+    .bind(terminate_attempt)
     .fetch_one(executor.into_sqlx())
     .await?)
 }
@@ -761,6 +773,120 @@ where
     .execute(tx.into_sqlx())
     .await?;
     Ok(())
+}
+
+/// A completed worker disposal whose old pod the caller confirmed gone.
+/// Only the final node fence uses this evidence, never node-row deletion.
+#[derive(Serialize)]
+pub struct DisposedTarget {
+    pub sandbox: Uuid,
+    pub generation: i64,
+    pub route: Uuid,
+    pub uid: String,
+    pub pod: String,
+    pub namespace: String,
+}
+
+/// The caller holds the node and its registration. Lock targets in the
+/// same order as pin repair, before the check's statement snapshot. This
+/// also waits out execution and capture inserts holding FK key shares.
+pub async fn lock_disposed_targets<C>(
+    tx: &mut C,
+    targets: &[DisposedTarget],
+) -> Result<Vec<(Uuid, pplx_space_accounts::OrgId)>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    Ok(sqlx::query_as(sql!(
+        "SELECT id, org_id FROM sandboxes WHERE id = ANY($1) ORDER BY id FOR UPDATE"
+    ))
+    .bind(targets.iter().map(|t| t.sandbox).collect::<Vec<_>>())
+    .fetch_all(tx.into_sqlx())
+    .await?)
+}
+
+/// Fence the worker, not the logical sandbox. A rolled-back execution is
+/// irrevocably inactive. The target left on Created is not an activation
+/// route. No other reference may use this exception, including a target
+/// beyond the diagnostic sample. Caller holds the node, registration,
+/// target and operation queue locks until commit.
+pub async fn fence_disposed_targets<C>(
+    tx: &mut C,
+    worker: NodeId,
+    name: &str,
+    instance: &str,
+    targets: &[DisposedTarget],
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    use pplx_space_sandbox_residency::{
+        active_node_reference, k8s_execution_reference, target_node_reference,
+    };
+    static FENCE_DISPOSED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let active = active_node_reference("s", "$1");
+        let target = target_node_reference("s", "$1");
+        let execution = k8s_execution_reference("e", "$2");
+        sql!(format!(
+            "WITH receipts AS (
+                 SELECT sandbox, generation, route, uid, pod, namespace
+                 FROM jsonb_to_recordset($4) AS r(
+                     sandbox UUID, generation BIGINT, route UUID, uid TEXT, pod TEXT, namespace TEXT)
+             ), covered AS MATERIALIZED (
+                 SELECT s.id FROM receipts r
+                 JOIN sandboxes s ON s.id = r.sandbox
+                 JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.generation = r.generation
+                 WHERE s.managed_by = $5 AND s.lifecycle = 'created' AND s.placement = 'unplaced'
+                   AND s.active_node_id IS NULL AND s.target_node_id = $1
+                   AND s.current_local_artifact_id IS NULL AND s.restore_lease_token IS NULL
+                   AND s.next_restore_attempt_at IS NULL AND s.restore_attempt_count = 0
+                   AND s.evacuation_restore_target IS NULL AND NOT s.command_ready_pending
+                   AND e.k8s_node_name = $2 AND NOT e.active AND e.state = 'replaced'
+                   AND e.terminated_at IS NOT NULL AND e.pod_ip IS NULL
+                   AND e.pod_name = r.pod AND e.pod_namespace = r.namespace
+                   AND e.pod_uid = r.uid AND e.route_activation_id = r.route
+                   AND e.runtime_upgrade_operation_id IS NULL
+                   AND NOT EXISTS (SELECT FROM sandbox_k8s_executions x
+                                    WHERE x.sandbox_id = s.id AND x.generation <> e.generation)
+                   AND NOT EXISTS (SELECT FROM snapshots sn WHERE sn.sandbox_id = s.id)
+                   AND NOT EXISTS (SELECT FROM kubernetes_pool_slots p WHERE p.reserved_sandbox_id = s.id)
+                   AND NOT EXISTS (SELECT FROM sandbox_runtime_upgrade_dispatches u WHERE u.sandbox_id = s.id)
+                   AND NOT EXISTS (SELECT FROM public_operations o WHERE o.org_id = s.org_id
+                                    AND o.target_type = 'sandbox' AND o.state IN ('queued','running')
+                                    AND o.target_id IN (s.id::text, 'sbx_' || s.id::text))
+                 FOR SHARE OF e
+             )
+             UPDATE nodes n
+                SET drain_status = drain_status || jsonb_build_object('terminate_instance', $3::TEXT),
+                    drain_last_error = NULL
+              WHERE n.id = $1 AND n.role = 'worker' AND n.managed_by = $5
+                AND n.state IS DISTINCT FROM 'deleted'
+                AND n.drain_status->'report'->'evacuated' = '[]'::jsonb
+                AND EXISTS (SELECT FROM node_k8s k WHERE k.node_id = $1
+                              AND k.k8s_node_name = $2 AND k.instance_id = $3)
+                AND (SELECT count(*) FROM covered) = jsonb_array_length($4)
+                AND NOT EXISTS (SELECT FROM sandboxes s WHERE {active})
+                AND NOT EXISTS (SELECT FROM sandboxes s WHERE {target}
+                                 AND NOT EXISTS (SELECT FROM covered c WHERE c.id = s.id))
+                AND NOT EXISTS (SELECT FROM sandbox_k8s_executions e WHERE {execution})
+                AND NOT EXISTS (SELECT FROM kubernetes_pool_slots p WHERE p.k8s_node_name = $2)
+                AND NOT EXISTS (SELECT FROM sandbox_runtime_upgrade_dispatches u
+                                 WHERE u.node_id = $1 AND u.settled_at IS NULL)"
+        ))
+    });
+    if targets.is_empty() {
+        return Ok(false);
+    }
+    Ok(sqlx::query(sqlx::AssertSqlSafe(FENCE_DISPOSED.as_str()))
+        .bind(worker)
+        .bind(name)
+        .bind(instance)
+        .bind(sqlx::types::Json(targets))
+        .bind(SubstrateKind::Kubernetes)
+        .execute(tx.into_sqlx())
+        .await?
+        .rows_affected()
+        == 1)
 }
 
 /// Record that Auto Scaling accepted the termination of the fenced

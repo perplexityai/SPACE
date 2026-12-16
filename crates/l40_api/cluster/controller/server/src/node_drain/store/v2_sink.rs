@@ -4,15 +4,17 @@
 
 use std::str::FromStr;
 
-use k8s_openapi::api::core::v1::Node;
+use k8s_openapi::api::core::v1::{Node, Pod};
 use kube::api::{Patch, PatchParams};
 
-use pplx_space_api::controllers::substrate::connect_internal_node_api_client_for_target;
+use pplx_space_node_api_client::connected::{connect_worker_internal, node_api_endpoint};
+use pplx_space_node_registration_store::drain_v2::{self, DisposedTarget};
 use pplx_space_postgres_pool::TxSettings as _;
 use pplx_space_sandbox_store::drain_terminate::evacuation_verdict::ReportedEvacuation;
 use pplx_space_sandbox_store::drain_terminate::pin_repair::{
     MAX_REPAIR_BATCH, active_only_candidates, pin_repair_candidates, repair_pins,
 };
+use pplx_space_sbx_mgr_client::proto::drain_node_response::{Result as Reply, RetiredPod};
 use pplx_space_sbx_mgr_client::proto::{DrainEvacuated, DrainNodeRequest, DrainNodeResponse};
 use uuid::Uuid;
 
@@ -37,6 +39,115 @@ const DRAIN_NODE_TIMEOUT: Duration = Duration::from_secs(60);
 /// lift's patch.
 const NODE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A server-authenticated call is not an incarnation: a ready endpoint,
+/// a Node name and even a boot ID can each be shared or reused.
+#[derive(Debug, PartialEq, Eq)]
+struct CallIdentity {
+    worker: NodeId,
+    generation: u64,
+    attempt: i64,
+    name: String,
+    uid: String,
+    instance: String,
+    boot: Uuid,
+    endpoint: String,
+    api_uid: String,
+}
+
+impl CallIdentity {
+    fn matches(&self, node: &V2Node) -> bool {
+        self.worker == node.id
+            && node.phase.as_deref() == Some("terminating")
+            && node.evacuate
+            && node.fence.is_none()
+            && Some(self.generation) == node.generation
+            && self.attempt > 0
+            && Some(self.attempt) == node.terminate_attempt
+            && node.terminate_requested_at.is_some()
+            && node.k8s_node_name.as_ref() == Some(&self.name)
+            && node.k8s_node_uid.as_ref() == Some(&self.uid)
+            && node.instance_id.as_ref() == Some(&self.instance)
+    }
+
+    fn bind(node: &V2Node, live: &Node, endpoint: String, api_uid: String) -> Option<Self> {
+        let spec = live.spec.as_ref()?;
+        let boot: Uuid = live
+            .status
+            .as_ref()?
+            .node_info
+            .as_ref()?
+            .boot_id
+            .parse()
+            .ok()?;
+        let bound = Self {
+            worker: node.id,
+            generation: node.generation?,
+            attempt: node.terminate_attempt?,
+            name: live.metadata.name.clone()?,
+            uid: live.metadata.uid.clone()?,
+            instance: pplx_space_k8s_node_id::Ec2InstanceId::from_provider_id(
+                spec.provider_id.as_deref()?,
+            )?
+            .as_str()
+            .to_owned(),
+            boot,
+            endpoint,
+            api_uid,
+        };
+        (bound.matches(node)
+            && !bound.uid.trim().is_empty()
+            && !bound.api_uid.trim().is_empty()
+            && !boot.is_nil()
+            && spec.unschedulable == Some(true)
+            && live.metadata.deletion_timestamp.is_none())
+        .then_some(bound)
+    }
+
+    fn completed(self, reply: &DrainNodeResponse) -> Option<Box<SealedPass>> {
+        let Reply::Drain(report) = reply.result.as_ref()? else {
+            return None;
+        };
+        let empty = reply.sealed_empty.as_ref()?;
+        if reply.generation != self.generation
+            || empty.worker_id != self.worker.to_string()
+            || empty.boot_id != self.boot.to_string()
+            || !report.pending.is_empty()
+            || !report.blocked.is_empty()
+            || !report.evacuated.is_empty()
+            || empty.completed_disposals.is_empty()
+        {
+            return None;
+        }
+        let mut completed = HashMap::new();
+        for receipt in &empty.completed_disposals {
+            let id = receipt.sandbox_id.parse().ok()?;
+            ExecutionGeneration::new(receipt.execution_generation).ok()?;
+            pplx_space_k8s_ids::PodUid::parse(&receipt.pod_uid).ok()?;
+            let route = receipt.route_activation_id.parse::<Uuid>().ok()?;
+            if route.is_nil() || completed.insert(id, receipt.clone()).is_some() {
+                return None;
+            }
+        }
+        Some(Box::new(SealedPass {
+            identity: self,
+            completed,
+        }))
+    }
+}
+
+/// Lives only between the terminating RPC and its final transaction. A
+/// repair pause, cancellation or retry drops it along with the tick.
+#[derive(Debug)]
+pub struct SealedPass {
+    identity: CallIdentity,
+    completed: HashMap<SandboxId, RetiredPod>,
+}
+
+struct CheckedDisposals {
+    identity: CallIdentity,
+    targets: Vec<DisposedTarget>,
+}
+
 /// The v2 loop's production sink ([`DrainV2Sink`]): its statements over
 /// `nodes` on `pool`, and its Kubernetes and node-api calls through
 /// `substrate`. It carries none of v1's drain configuration.
@@ -47,6 +158,120 @@ pub struct V2Sink {
 }
 
 impl V2Sink {
+    /// Verify the actual dial address, not just the role's current name.
+    /// Require a live GET of the same ready API pod the resolver selected.
+    /// Any uncertainty only disables the extra proof, never the old checks.
+    async fn call_identity(&self, node: &V2Node, endpoint: &str) -> Option<CallIdentity> {
+        let name = node.k8s_node_name.as_deref()?;
+        let target = node_api_row(&self.pool, node.id).await.ok()??;
+        if target.role != pplx_space_node_model::NodeRole::Worker
+            || target.managed_by != pplx_space_node_model::NodeManagedBy::Kubernetes
+            || target.substrate_node_id.as_deref() != Some(name)
+            || self
+                .substrate
+                .try_resolve_node_api_endpoint(&target.as_target())
+                .ok()?
+                != endpoint
+        {
+            return None;
+        }
+        let k8s = &self.substrate.k8s;
+        let cached = k8s
+            .caches
+            .ready_node_api_pod_on(name, target.role.as_str())?;
+        let pods =
+            kube::Api::<Pod>::namespaced(k8s.client.clone(), cached.metadata.namespace.as_deref()?);
+        let nodes = self.nodes();
+        let (live, api) =
+            tokio::try_join!(nodes.get(name), pods.get(cached.metadata.name.as_deref()?)).ok()?;
+        let socket: std::net::SocketAddr = endpoint.parse().ok()?;
+        if api.metadata.deletion_timestamp.is_some()
+            || api.metadata.uid != cached.metadata.uid
+            || api.metadata.resource_version.as_ref()?
+                != cached.metadata.resource_version.as_ref()?
+            || api.spec.as_ref()?.node_name.as_deref() != Some(name)
+            || api
+                .status
+                .as_ref()?
+                .pod_ip
+                .as_deref()?
+                .parse::<std::net::IpAddr>()
+                .ok()?
+                != socket.ip()
+            || !still_listed(&self.pool, node).await.ok()?
+        {
+            return None;
+        }
+        CallIdentity::bind(node, &live, endpoint.to_owned(), api.metadata.uid?)
+    }
+
+    /// Only ask about references remaining after the normal repair pass.
+    /// The final locked write proves coverage again without a sample limit.
+    async fn disposed_targets(&self, node: &V2Node, pass: SealedPass) -> Option<CheckedDisposals> {
+        use futures_util::{StreamExt, stream};
+        let refs = sandbox_store::drain_terminate::node_references(
+            &self.pool,
+            node.id,
+            node.k8s_node_name.as_deref(),
+            MAX_REPAIR_BATCH + 1,
+        )
+        .await
+        .ok()?;
+        if refs.target.is_empty()
+            || !refs.active.is_empty()
+            || !refs.executions.is_empty()
+            || refs.target.len() > MAX_REPAIR_BATCH as usize
+        {
+            return None;
+        }
+        let targets: Option<Vec<_>> = stream::iter(refs.target)
+            .map(|id| self.disposed_target(node.id, id, pass.completed.get(&id)))
+            .buffered(8)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect();
+        let targets = targets?;
+        let current = self.call_identity(node, &pass.identity.endpoint).await?;
+        (current == pass.identity).then_some(CheckedDisposals {
+            identity: current,
+            targets,
+        })
+    }
+
+    async fn disposed_target(
+        &self,
+        worker: NodeId,
+        id: SandboxId,
+        receipt: Option<&RetiredPod>,
+    ) -> Option<DisposedTarget> {
+        use pplx_space_k8s_ids::PodUid;
+        let receipt = receipt?;
+        let generation = ExecutionGeneration::new(receipt.execution_generation).ok()?;
+        let uid = PodUid::parse(&receipt.pod_uid).ok()?;
+        let route: SandboxActivationAttemptId = receipt.route_activation_id.parse().ok()?;
+        let namespace = &self.substrate.k8s.sandbox_namespace;
+        let pod = sandbox_store::k8s_executions::retired_copy_pod(
+            &self.pool, id, generation, worker, &uid, route, namespace,
+        )
+        .await
+        .ok()??;
+        let pods = kube::Api::<Pod>::namespaced(self.substrate.k8s.client.clone(), namespace);
+        // A deletion request, terminating pod or same-name replacement
+        // proves nothing. The execution must still be retired under lock.
+        if pods.get_opt(&pod).await.ok()?.is_some() {
+            return None;
+        }
+        Some(DisposedTarget {
+            sandbox: id.as_uuid(),
+            generation: generation.get(),
+            route: route.as_uuid(),
+            uid: uid.as_str().to_owned(),
+            pod,
+            namespace: namespace.clone(),
+        })
+    }
+
     pub fn new(pool: PgPool, substrate: Arc<KubernetesSubstrate>) -> Self {
         Self {
             pool,
@@ -168,6 +393,7 @@ async fn still_listed(pool: &PgPool, node: &V2Node) -> Result<bool, String> {
         generation_i64(generation)?,
         node.k8s_node_uid.as_deref(),
         node.instance_id.as_deref(),
+        node.terminate_attempt,
     )
     .await
     .map_err(|error| format!("re-reading the node's row failed: {error}"))
@@ -460,8 +686,8 @@ const HELD_SAMPLE: usize = 3;
 /// or blocked and its pin repair pass reached the last row: the row must
 /// still be that generation's `terminating` node, unfenced, holding the
 /// clean report the tick stored at `reported_at`, on the machine it listed
-/// ([`locked_as_listed`]). Then nothing may name the node (the require-empty
-/// predicate, [`pplx_space_sandbox_store::drain_terminate::node_references`]),
+/// ([`locked_as_listed`]). Then nothing may name the node except the
+/// exact Created targets covered by [`drain_v2::fence_disposed_targets`],
 /// and `drain_status.terminate_instance` records `node_k8s.instance_id`,
 /// the instance to terminate. It writes no sandbox row: the pin repair,
 /// which ran before it, is the drain's only release. A refusal of the
@@ -480,14 +706,19 @@ const HELD_SAMPLE: usize = 3;
 /// moved; the next listing decides. An instance recorded since a listing
 /// that had none, under the same UID, is the same Kubernetes Node's, and is
 /// the instance fenced.
-pub(crate) async fn fence_v2_node(
+async fn fence_with_disposals(
     pool: &PgPool,
     node: &V2Node,
     generation: i64,
     reported_at: i64,
     held: &[(SandboxId, String)],
+    checked: Option<&CheckedDisposals>,
 ) -> Result<Fence, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    drain_v2::set_cleanup_isolation(&mut *tx).await?;
+    if checked.is_some() {
+        tx.set_local_lock_timeout(REPAIR_LOCK_TIMEOUT).await?;
+    }
     let Some(locked) = lock_v2_node(&mut tx, node.id).await? else {
         return Ok(Fence::Moved);
     };
@@ -505,6 +736,42 @@ pub(crate) async fn fence_v2_node(
     )
     .await?;
     if !references.is_empty() {
+        if let Some(CheckedDisposals { identity, targets }) = checked
+            && identity.matches(node)
+            && i64::try_from(identity.generation) == Ok(generation)
+            && held.is_empty()
+            && references.active.is_empty()
+            && references.executions.is_empty()
+            && locked.k8s_node_name.as_ref() == Some(&identity.name)
+            && locks::share_lock_k8s_registration_with_uid(&mut *tx, node.id, Some(&identity.uid))
+                .await?
+        {
+            // Serialize with ordinary execution changes and enqueue, then
+            // take a new statement snapshot. No network call under locks.
+            let owners = drain_v2::lock_disposed_targets(&mut *tx, targets).await?;
+            if owners.len() == targets.len() {
+                for (id, org) in owners {
+                    pplx_space_public_operation_engine::public_operations::lock_sandbox_queue(
+                        &mut *tx,
+                        org,
+                        &format!("sbx_{id}"),
+                    )
+                    .await?;
+                }
+                if drain_v2::fence_disposed_targets(
+                    &mut *tx,
+                    node.id,
+                    &identity.name,
+                    &instance_id,
+                    targets,
+                )
+                .await?
+                {
+                    tx.commit().await?;
+                    return Ok(Fence::Fenced(instance_id));
+                }
+            }
+        }
         let held_text = if held.is_empty() {
             format!("terminate held: {references}")
         } else {
@@ -805,6 +1072,8 @@ fn generation_i64(generation: u64) -> Result<i64, String> {
 }
 
 impl DrainV2Sink for V2Sink {
+    type Sealed = Box<SealedPass>;
+
     async fn list_v2_nodes(&self) -> Result<Vec<V2Node>, String> {
         list_v2_nodes(&self.pool)
             .await
@@ -837,7 +1106,7 @@ impl DrainV2Sink for V2Sink {
         &self,
         node: &V2Node,
         mut request: DrainNodeRequest,
-    ) -> Result<DrainNodeResponse, DrainCallError> {
+    ) -> Result<(DrainNodeResponse, Option<Self::Sealed>), DrainCallError> {
         if !self
             .still_listed(node)
             .await
@@ -852,28 +1121,45 @@ impl DrainV2Sink for V2Sink {
                 DrainCallError::other(format!("node endpoint lookup failed: {error}"))
             })?
             .ok_or_else(|| DrainCallError::other(format!("node {node_id} not found")))?;
-        let mut client = connect_internal_node_api_client_for_target(
-            self.substrate.as_ref(),
-            &target.as_target(),
-            DRAIN_NODE_TIMEOUT,
-        )
-        .await
-        .map_err(|error| DrainCallError::other(error.to_string()))?;
-        // Again once connected: an undrain or a registration can land during
-        // the endpoint lookup and the connect.
+        let address = self
+            .substrate
+            .resolve_node_api_endpoint(&target.as_target())
+            .await
+            .map_err(|error| DrainCallError::other(error.to_string()))?;
+        let endpoint = node_api_endpoint(&address, Duration::from_secs(3), DRAIN_NODE_TIMEOUT)
+            .map_err(|error| DrainCallError::other(error.to_string()))?;
+        let authenticated = endpoint.uri().scheme_str() == Some("https");
+        // The accepted drain, not the switch for starting new drains,
+        // owns this worker until cancellation.
+        let mut binding = None;
+        if let Some(pplx_space_sbx_mgr_client::proto::drain_node_request::Op::Drain(drain)) =
+            &mut request.op
+        {
+            drain.worker_id = drain.evacuate.then(|| node.id.to_string());
+            if authenticated
+                && drain.evacuate
+                && node.phase.as_deref() == Some("terminating")
+                && node.generation == Some(request.generation)
+                && node.terminate_attempt.is_some()
+            {
+                binding =
+                    tokio::time::timeout(NODE_LOOKUP_TIMEOUT, self.call_identity(node, &address))
+                        .await
+                        .ok()
+                        .flatten();
+            }
+        }
+        let mut client = connect_worker_internal(endpoint)
+            .await
+            .map_err(|error| DrainCallError::other(error.to_string()))?;
+        // An undrain, a retry or registration can land while resolving,
+        // connecting or checking the endpoint.
         if !self
             .still_listed(node)
             .await
             .map_err(DrainCallError::other)?
         {
             return Err(DrainCallError::moved());
-        }
-        // The accepted drain, not the switch for starting new drains,
-        // owns this worker until cancellation.
-        if let Some(pplx_space_sbx_mgr_client::proto::drain_node_request::Op::Drain(drain)) =
-            &mut request.op
-        {
-            drain.worker_id = drain.evacuate.then(|| node.id.to_string());
         }
         let generation = request.generation;
         let mut reply = client
@@ -884,7 +1170,8 @@ impl DrainV2Sink for V2Sink {
         if reply.generation == generation {
             self.release_retired_pods(node_id, &mut reply);
         }
-        Ok(reply)
+        let sealed = binding.and_then(|identity| identity.completed(&reply));
+        Ok((reply, sealed))
     }
 
     async fn record_evacuations(
@@ -1007,13 +1294,24 @@ impl DrainV2Sink for V2Sink {
         generation: u64,
         reported_at: i64,
         held: &[(SandboxId, String)],
+        sealed: Option<Self::Sealed>,
     ) -> Result<Fence, String> {
-        fence_v2_node(
+        let targets = match sealed {
+            Some(pass) => {
+                tokio::time::timeout(NODE_LOOKUP_TIMEOUT, self.disposed_targets(node, *pass))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            None => None,
+        };
+        fence_with_disposals(
             &self.pool,
             node,
             generation_i64(generation)?,
             reported_at,
             held,
+            targets.as_ref(),
         )
         .await
         .map_err(|error| error.to_string())

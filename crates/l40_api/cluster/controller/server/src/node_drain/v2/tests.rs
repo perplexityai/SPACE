@@ -156,6 +156,8 @@ impl FakeSink {
 }
 
 impl DrainV2Sink for FakeSink {
+    type Sealed = ();
+
     async fn list_v2_nodes(&self) -> Result<Vec<V2Node>, String> {
         if let Some(uid) = &self.replaced_after_listing {
             self.registered_uid
@@ -190,7 +192,7 @@ impl DrainV2Sink for FakeSink {
         &self,
         node: &V2Node,
         request: DrainNodeRequest,
-    ) -> Result<DrainNodeResponse, DrainCallError> {
+    ) -> Result<(DrainNodeResponse, Option<()>), DrainCallError> {
         if !self.still_listed(node) {
             return Err(DrainCallError::moved());
         }
@@ -226,6 +228,7 @@ impl DrainV2Sink for FakeSink {
             .get(&(node_id, cancel))
             .cloned()
             .unwrap_or_else(|| Err("unscripted".into()))
+            .map(|response| (response, None))
             .map_err(DrainCallError::other)
     }
 
@@ -342,6 +345,7 @@ impl DrainV2Sink for FakeSink {
         generation: u64,
         _reported_at: i64,
         held: &[(SandboxId, String)],
+        _sealed: Option<()>,
     ) -> Result<Fence, String> {
         self.fence_held.lock().unwrap().push(held.to_vec());
         self.log(format!("fence {} {generation}", node.id));

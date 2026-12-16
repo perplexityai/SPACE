@@ -2398,7 +2398,11 @@ fn sandbox_queue_target<'a>(input: &CreatePublicOperation<'a>) -> Option<&'a str
 /// sandbox's active creates to cancel them. Claims, renewals, releases and
 /// completions take row locks and never this lock, so no transaction waits
 /// for it while holding a row an insert waits for.
-async fn lock_sandbox_queue<C>(tx: &mut C, org_id: OrgId, target_id: &str) -> Result<(), DbError>
+pub async fn lock_sandbox_queue<C>(
+    tx: &mut C,
+    org_id: OrgId,
+    target_id: &str,
+) -> Result<(), DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {

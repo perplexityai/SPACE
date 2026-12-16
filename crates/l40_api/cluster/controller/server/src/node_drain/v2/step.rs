@@ -427,9 +427,9 @@ async fn let_go_unfenced<S: DrainV2Sink>(
 }
 
 /// The node's answer to one drain call, as a step reads it.
-enum DrainAnswer {
+enum DrainAnswer<T> {
     /// A drain report under the drain's generation.
-    Report(DrainReport),
+    Report(DrainReport, Option<T>),
     /// Another `DrainNode` call was in progress on the node.
     Aborted,
     /// No call was made: the row moved on since the tick listed it.
@@ -440,13 +440,17 @@ enum DrainAnswer {
 
 /// Call `DrainNode` under `generation`, evacuating once the deadline has
 /// passed.
-async fn call_drain<S: DrainV2Sink>(sink: &S, node: &V2Node, generation: u64) -> DrainAnswer {
+async fn call_drain<S: DrainV2Sink>(
+    sink: &S,
+    node: &V2Node,
+    generation: u64,
+) -> DrainAnswer<S::Sealed> {
     match sink
         .drain_node(node, drain_request(generation, node.evacuate))
         .await
     {
-        Ok(response) => match drain_report(&response, generation) {
-            Ok(report) => DrainAnswer::Report(report.clone()),
+        Ok((response, sealed)) => match drain_report(&response, generation) {
+            Ok(report) => DrainAnswer::Report(report.clone(), sealed),
             Err(why) => DrainAnswer::Failed(format!("{why}; it records nothing from the answer")),
         },
         Err(error) if error.aborted() => DrainAnswer::Aborted,
@@ -587,7 +591,7 @@ async fn drain<S: DrainV2Sink>(
         Err(NoCall::AnotherNode(error)) => return NodeOutcome::says(error),
     };
     let report = match call_drain(sink, node, generation).await {
-        DrainAnswer::Report(report) => report,
+        DrainAnswer::Report(report, _) => report,
         DrainAnswer::Aborted => {
             tracing::debug!(
                 node_id = %node.id,
@@ -699,15 +703,17 @@ async fn terminate<S: DrainV2Sink, A: V2InstanceAuthority>(
         Err(NoCall::Moved) => return NodeOutcome::kept(),
         Err(NoCall::AnotherNode(error)) => format!("{TERMINATE_REFUSED}: {error}"),
         Ok(_) => match call_drain(sink, node, generation).await {
-            DrainAnswer::Report(report) => {
+            DrainAnswer::Report(report, sealed) => {
                 let stored = match store(sink, node, generation, &report, config).await {
                     Ok(Some(stored)) => stored,
                     Ok(None) => return NodeOutcome::kept(),
                     Err(error) => return NodeOutcome::says(error),
                 };
                 let refused = if stored.report.finished() {
-                    return repair_then_fence(sink, node, generation, &stored, repairs, shutdown)
-                        .await;
+                    return repair_then_fence(
+                        sink, node, generation, &stored, repairs, shutdown, sealed,
+                    )
+                    .await;
                 } else if !report.pending.is_empty() || !report.blocked.is_empty() {
                     format!(
                         "{TERMINATE_REFUSED}: the node reports {} pending, {} blocked: {}",
@@ -774,6 +780,7 @@ async fn repair_then_fence<S: DrainV2Sink>(
     stored: &Stored,
     repairs: &PinRepairs,
     shutdown: &CancellationToken,
+    sealed: Option<S::Sealed>,
 ) -> NodeOutcome {
     match repair_pins(sink, node, generation, &stored.report, repairs, shutdown).await {
         Repaired::Done(held) => {
@@ -784,6 +791,7 @@ async fn repair_then_fence<S: DrainV2Sink>(
                 stored.report.reported_at,
                 &held,
                 stored.gauges,
+                sealed,
             )
             .await
         }
@@ -839,10 +847,13 @@ async fn cancel<S: DrainV2Sink>(sink: &S, node: &V2Node, generation: u64) -> Nod
         Err(NoCall::AnotherNode(error)) => return NodeOutcome::says(error),
     }
     let unanswered = match sink.drain_node(node, cancel_request(generation)).await {
-        Ok(DrainNodeResponse {
-            result: Some(drain_node_response::Result::Cancel(_)),
-            ..
-        }) => None,
+        Ok((
+            DrainNodeResponse {
+                result: Some(drain_node_response::Result::Cancel(_)),
+                ..
+            },
+            _,
+        )) => None,
         Err(error) if error.is_moved() => return NodeOutcome::kept(),
         Ok(_) => Some(format!(
             "the node answered the cancel of generation {generation} without a cancel's result"
