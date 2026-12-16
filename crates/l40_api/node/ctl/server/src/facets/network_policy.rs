@@ -45,6 +45,10 @@ pub(super) struct PassRecord {
     /// Time the pass has spent waiting on Template Manager, against
     /// [`TEMPLATE_PASS_BUDGET`].
     pub(super) template_manager_spent: Duration,
+    /// Templates a pass didn't get an answer for because Template Manager
+    /// had already used the budget or stopped answering. The next pass sends
+    /// them first, so the same leading templates can't use every budget.
+    pub(super) deferred_templates: BTreeSet<String>,
 }
 
 /// How long Template Manager may take to store one template's default. The
@@ -56,6 +60,9 @@ const TEMPLATE_APPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Slow answers that each beat [`TEMPLATE_APPLY_TIMEOUT`] must still leave
 /// most of the facet watchdog's time for sandboxes that don't depend on them.
 const TEMPLATE_PASS_BUDGET: Duration = Duration::from_secs(30);
+
+/// [`PassRecord::deferred_templates`] from the last pass that finished.
+static DEFERRED_TEMPLATES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 fn budget_spent() -> String {
     format!(
@@ -148,6 +155,10 @@ pub(super) async fn refresh_network_policy(
         finish_forward_rules_pass(full_pass.then_some(&pass.seen));
         return Ok(InboundFacetResult::from_stats(stats));
     }
+    pass.deferred_templates = DEFERRED_TEMPLATES
+        .lock()
+        .map(|deferred| deferred.clone())
+        .unwrap_or_default();
     let mut readers = ForwardRuleReaders::new(manager_accepts_forward_rules);
     let mut asked: BTreeSet<String> = templates.iter().cloned().collect();
     let mut element_errors = BTreeMap::new();
@@ -213,6 +224,9 @@ pub(super) async fn refresh_network_policy(
     // Published after a failed pass too, but only a complete full pass knows
     // which held items are gone.
     finish_forward_rules_pass((full_pass && passed.is_ok()).then_some(&pass.seen));
+    if let Ok(mut deferred) = DEFERRED_TEMPLATES.lock() {
+        *deferred = pass.deferred_templates;
+    }
     passed.map(|()| InboundFacetResult {
         stats,
         element_errors,
@@ -557,7 +571,7 @@ where
 }
 
 pub(super) async fn apply_network_policy_state<P, Fut>(
-    response: GetNodeNetworkPolicyStateResponse,
+    mut response: GetNodeNetworkPolicyStateResponse,
     stats: &mut ReconcileStats,
     node_id: &str,
     managers: &mut impl PolicyManagers,
@@ -569,6 +583,9 @@ where
     P: FnMut(Manager) -> Fut,
     Fut: Future<Output = bool>,
 {
+    response
+        .templates
+        .sort_by_key(|template| !pass.deferred_templates.contains(&template.template));
     for template in response.templates {
         let Some(policy) = template.policy else {
             continue;
@@ -589,10 +606,13 @@ where
             continue;
         }
         let applied = if pass.template_manager_unanswered {
+            pass.deferred_templates.insert(template.template.clone());
             Err("template-manager didn't answer earlier in this pass".to_owned())
         } else if pass.template_manager_spent >= TEMPLATE_PASS_BUDGET {
+            pass.deferred_templates.insert(template.template.clone());
             Err(budget_spent())
         } else {
+            pass.deferred_templates.remove(&template.template);
             let wait =
                 TEMPLATE_APPLY_TIMEOUT.min(TEMPLATE_PASS_BUDGET - pass.template_manager_spent);
             let started = tokio::time::Instant::now();
@@ -604,6 +624,7 @@ where
             pass.template_manager_spent += started.elapsed();
             applied.unwrap_or_else(|_| {
                 if wait < TEMPLATE_APPLY_TIMEOUT {
+                    pass.deferred_templates.insert(template.template.clone());
                     return Err(budget_spent());
                 }
                 pass.template_manager_unanswered = true;

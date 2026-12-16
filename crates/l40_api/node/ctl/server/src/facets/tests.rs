@@ -2457,6 +2457,63 @@ async fn slow_template_answers_leave_the_pass_time_for_sandboxes() {
     assert!(element_errors["template:slow-19"].contains("30s budget"));
 }
 
+/// The templates one pass's budget didn't reach are sent first in the next
+/// pass, so a Template Manager that answers every template slowly still
+/// gets to each of them.
+#[tokio::test(start_paused = true)]
+async fn templates_the_budget_cut_off_go_first_next_pass() {
+    use network_policy::ForwardRuleReaders;
+    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
+    async fn pass(
+        managers: &mut FakeManagers,
+        names: &[String],
+        deferred_templates: BTreeSet<String>,
+    ) -> network_policy::PassRecord {
+        let mut record = network_policy::PassRecord {
+            deferred_templates,
+            ..Default::default()
+        };
+        let response = GetNodeNetworkPolicyStateResponse {
+            templates: names
+                .iter()
+                .map(|name| TemplateNetworkPolicyState {
+                    template: name.clone(),
+                    policy: Some(ProtoNetworkPolicyV1::default()),
+                    generation: 2,
+                })
+                .collect(),
+            sandboxes: Vec::new(),
+        };
+        network_policy::apply_network_policy_state(
+            response,
+            &mut ReconcileStats::default(),
+            "node-1",
+            managers,
+            &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+            &mut record,
+            &mut BTreeMap::new(),
+        )
+        .await
+        .expect("slow templates don't fail the pass");
+        record
+    }
+    let names = (0..9).map(|i| format!("t-{i}")).collect::<Vec<_>>();
+    let mut managers = FakeManagers {
+        template_delay: Duration::from_secs(4),
+        ..Default::default()
+    };
+
+    // Seven answers at 4 s; the eighth is cut off at 30 s and the ninth isn't sent.
+    let first = pass(&mut managers, &names, BTreeSet::new()).await;
+    assert_eq!(
+        first.template_defaults.keys().collect::<Vec<_>>(),
+        names[..7].iter().collect::<Vec<_>>()
+    );
+    let second = pass(&mut managers, &names, first.deferred_templates).await;
+    assert!(second.template_defaults.contains_key("t-7"));
+    assert!(second.template_defaults.contains_key("t-8"));
+}
+
 /// A template whose default fails to apply doesn't stop the pass: the next
 /// template is still sent, and only the failed one is an item error.
 #[tokio::test]
