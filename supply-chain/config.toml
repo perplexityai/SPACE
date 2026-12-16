@@ -502,14 +502,6 @@ criteria = "safe-to-deploy"
 version = "4.4.2"
 criteria = "safe-to-deploy"
 
-[[exemptions.eppo]]
-version = "5.2.1"
-criteria = "safe-to-deploy"
-
-[[exemptions.eppo_core]]
-version = "10.0.0"
-criteria = "safe-to-deploy"
-
 [[exemptions.erased-serde]]
 version = "0.4.10"
 criteria = "safe-to-deploy"

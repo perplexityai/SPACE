@@ -867,10 +867,6 @@ fn the_flagd_opt_in_accepts_the_shared_truthy_vocabulary() {
 /// `absent` for both makes a broken flag source indistinguishable from a
 /// decision, in `provider_state` and in the `outcome` tag alike.
 ///
-/// `EPPO_SDK_KEY` is cleared because the fall-through is real: with Eppo
-/// compiled in and configured, it takes the slot and this assertion would be
-/// about whatever the host exported rather than about flagd.
-///
 /// The failure is provoked with the file resolver pointed at a path that does
 /// not exist, so the test needs no daemon and no network: flagd's file
 /// connector reports the read failure into its store, and the store's initial
@@ -885,7 +881,6 @@ fn a_flagd_that_was_asked_for_and_failed_reports_unready_rather_than_absent() {
 
     if !pplx_space_test_env::enter_test_process(&[
         (SPACE_FLAGD_ENABLED_ENV, Some(std::ffi::OsStr::new("true"))),
-        ("EPPO_SDK_KEY", None),
         ("FLAGD_RESOLVER", Some(std::ffi::OsStr::new("file"))),
         ("FLAGD_OFFLINE_FLAG_SOURCE_PATH", Some(missing.as_os_str())),
     ]) {

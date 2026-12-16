@@ -1,5 +1,5 @@
 //! The vendor-neutral evaluation contract. Nothing here names a flag vendor or
-//! depends on a vendor SDK; [`crate::eppo`] is one implementation of it.
+//! depends on a vendor SDK; [`crate::openfeature`] is one implementation of it.
 
 use std::collections::HashMap;
 
@@ -13,11 +13,10 @@ pub type Attributes = HashMap<String, AttributeValue>;
 /// optional attribute can pass it unconditionally instead of branching on
 /// whether to insert the key at all.
 ///
-/// It does **not** buy a distinction from omitting the key. Eppo's `IS_NULL`
-/// computes "null" as *absent or present-and-null* (`eppo_core`
-/// `eval/eval_rules.rs:71-75`), so a rule cannot tell the two apart; and a
-/// backend with no null representation may only be able to drop the key. Treat
-/// `Null` as a convenience for expressing absence, not as a third state.
+/// It does **not** buy a distinction from omitting the key: a backend with no
+/// null representation may only be able to drop the key, and backends that
+/// treat null as absent cannot tell the two apart. Treat `Null` as a
+/// convenience for expressing absence, not as a third state.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AttributeValue {
     Bool(bool),
@@ -119,9 +118,9 @@ impl Unresolved {
     /// The metric tag value and log field for this outcome.
     ///
     /// [`Self::NoAssignment`] and [`Self::EvaluationFailed`] render as
-    /// `unassigned` and `error` rather than as their variant names: those are
-    /// the tag values the Eppo provider already emitted, so no existing tag
-    /// value disappears. The two new reasons get new values.
+    /// `unassigned` and `error` rather than as their variant names to keep
+    /// existing metric tag series continuous. The two new reasons get new
+    /// values.
     ///
     /// The tag values carry over; one population does not. Before this split,
     /// *every* unassigned read counted `unassigned`, including the reads a
@@ -136,7 +135,7 @@ impl Unresolved {
     /// `provider_unready` briefly after a configuration has landed.
     /// `provider_unready` is therefore not a startup-only population, and a
     /// monitor that pages on any steady-state occurrence of it will fire on a
-    /// healthy process. See `crate::eppo`'s probe interval.
+    /// healthy process.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -169,13 +168,9 @@ impl std::fmt::Display for Unresolved {
 /// cause is a construction that failed or a first fetch that has not landed,
 /// and the three-state model is deliberately that coarse.
 ///
-/// Motivated by the backends rather than by Eppo, where this is rare:
-/// `eppo::Client::start_poller_thread` fails only if the background thread
-/// cannot be spawned, and a bad key or base URL instead surfaces inside the
-/// poller loop (`eppo_core-10.0.0/src/configuration_poller.rs:156`) as a
-/// provider that simply never becomes ready. OpenFeature's flagd is the other
-/// shape: `InProcessResolver::new` returns a `Result` and an unreachable
-/// daemon fails right there.
+/// Motivated by backends whose constructor can fail before serving: OpenFeature's
+/// flagd `InProcessResolver::new` returns a `Result`, so an unreachable daemon
+/// fails right at construction.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UnavailableProvider;
 
@@ -218,8 +213,8 @@ impl FeatureFlagProvider for UnavailableProvider {
 /// a coerced value: a JSON assignment that happens to be a JSON boolean is not
 /// a boolean flag. Which [`Unresolved`] a mismatch is belongs to the backend,
 /// because only it knows whether its store treats one as an absence or as an
-/// error — Eppo answers [`Unresolved::EvaluationFailed`], since its SDK raises;
-/// a backend holding one map per type answers
+/// error — an SDK that raises on type mismatch answers
+/// [`Unresolved::EvaluationFailed`]; a backend holding one map per type answers
 /// [`Unresolved::NoAssignment`].
 ///
 /// Evaluate from local state without blocking on network I/O. Return the
@@ -229,8 +224,8 @@ impl FeatureFlagProvider for UnavailableProvider {
 /// attributes when forwarding to a targeting SDK. Providers own their
 /// background work and stop it when dropped; client clones share one provider.
 ///
-/// A provider still owns its *backend-specific* diagnostics — the Eppo provider
-/// warns once per flag with the SDK's own evaluation code. What it no longer
+/// A provider still owns its *backend-specific* diagnostics (for example
+/// warning once per flag with the SDK's own evaluation code). What it no longer
 /// owns is the shared tally: the client counts every read, so a provider-free
 /// deployment is counted too.
 ///

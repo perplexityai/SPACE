@@ -7,14 +7,14 @@ flag, the caller's own local configuration. So a deployment with no flag
 backend at all is a supported configuration; it just cannot change a flag
 without a redeploy.
 
-Four deployment shapes are supported:
+Three deployment shapes are supported out of the box (plus any custom
+`FeatureFlagProvider` injected via `FeatureFlagClient::from_provider`):
 
 | Shape | Cargo features | Runtime configuration | Who it is for |
 | -- | -- | -- | -- |
 | No provider | `--no-default-features` | none | a deployment whose flags are fixed at build time |
 | OpenFeature (injected provider) | `openfeature` (default) | injected in `main` via `OpenFeatureProvider::new` | deployments supplying their own OpenFeature provider |
 | flagd, via OpenFeature | `flagd` | `SPACE_FLAGD_ENABLED=true`, plus `FLAGD_*` | an OSS SPACE cluster using flagd |
-| Eppo | `eppo` | `EPPO_SDK_KEY` | deployments using Eppo |
 
 The crate builds and passes its tests in each. Nothing in the evaluation path
 names a vendor: `FeatureFlagProvider` carries plain scalars and one typed read
@@ -25,30 +25,24 @@ per flag type, and each backend converts to its own SDK inside its own module.
 Provider choice is made twice, and both have to agree.
 
 **At build time**, by Cargo feature. A backend that is not compiled in cannot
-be configured at runtime, which is the point: an OSS build need not link the
-Eppo SDK, and a build that links neither is a legitimate configuration rather
-than a broken one.
+be configured at runtime, which is the point: a build that links no provider
+SDK is a legitimate configuration rather than a broken one.
 
-**At run time**, by environment. `FeatureFlagClient::from_env` checks flagd
-first, then Eppo:
+**At run time**, by environment. `FeatureFlagClient::from_env` checks flagd:
 
 1. If `SPACE_FLAGD_ENABLED=true`, build the flagd provider. Failing to build it
-   logs an error and falls through — flagd was asked for by name, so this is a
-   misconfiguration rather than an absent optional backend. It does not fall
-   through to *nothing*: with no other provider configured the slot gets a
-   provider that reports `unready`, so a flag source that is broken stays
-   distinguishable from a deployment that named no backend.
-2. Otherwise, if `EPPO_SDK_KEY` is set, build the Eppo provider.
-3. Otherwise the client is disabled and every flag resolves to its declared
+   logs an error and installs an `UnavailableProvider` that reports `unready`,
+   so a flag source that is broken stays distinguishable from a deployment that
+   named no backend.
+2. Otherwise the client is disabled and every flag resolves to its declared
    fallback. That case logs a warning naming the providers this binary was
    built with, so "rebuild with a provider feature" is distinguishable from
    "set the variable the provider you already have is waiting for".
 
-flagd is checked first because it is the only one that has to be asked for.
-flagd's own defaults point at `localhost:8015`, so "is it configured?" cannot
-be inferred from the `FLAGD_*` variables the way it can from Eppo's SDK key —
-without the explicit opt-in, every build with the feature would look configured
-and quietly try to reach a daemon that is not there.
+flagd requires an explicit opt-in because its own defaults point at
+`localhost:8015`, so "is it configured?" cannot be inferred from the `FLAGD_*`
+variables — without `SPACE_FLAGD_ENABLED=true`, every build with the feature
+would look configured and quietly try to reach a daemon that is not there.
 
 `FeatureFlagClient::provider_state` reports whether a provider is installed
 and whether it can serve assignments — `absent`, `unready`, or `ready`. It

@@ -291,12 +291,6 @@ requestRateLimits:
   valkeyUrl: ""
   configMap: space-api-rate-limits
 
-eppo:
-  secretName: ""
-  secretKey: EPPO_SDK_KEY
-  sdkKey: ""
-  baseUrl: ""
-
 serviceAccount:
   name: space-api
 

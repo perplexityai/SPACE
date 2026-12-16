@@ -814,17 +814,6 @@
       "proc_macro": true
     },
     {
-      "name": "eppo",
-      "label": "@crates//:eppo-5.2.1",
-      "aliases": [
-        "@crates//:eppo"
-      ]
-    },
-    {
-      "name": "eppo_core",
-      "label": "@crates//:eppo_core-10.0.0"
-    },
-    {
       "name": "equivalent",
       "label": "@crates//:equivalent-1.0.2"
     },

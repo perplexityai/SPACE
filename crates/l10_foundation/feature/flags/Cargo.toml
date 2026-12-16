@@ -18,7 +18,6 @@ workspace = true
 # a provider-free deployment emits no provider telemetry by construction.
 [features]
 default = ["openfeature"]
-eppo = ["dep:eppo"]
 # The OpenFeature adapter is vendor-neutral: it takes any OpenFeature provider
 # and is enabled by default so custom service entrypoints can inject one without
 # linking a vendor SDK. `flagd` adds the reference backend on top; enabling it
@@ -35,7 +34,6 @@ flagd = [
 ]
 
 [dependencies]
-eppo = { workspace = true, optional = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 

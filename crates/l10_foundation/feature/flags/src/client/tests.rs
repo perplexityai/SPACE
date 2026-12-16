@@ -587,9 +587,9 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StartupLogCapture 
 /// other gate in this repository green.
 ///
 /// Deliberately ungated, because the state it describes is a runtime one and
-/// reachable in *every* feature configuration: with nothing compiled in, with
-/// `eppo` compiled in and no `EPPO_SDK_KEY`, and with `flagd` compiled in but
-/// `SPACE_FLAGD_ENABLED` unset. A `cfg`-gated warning sees only the first.
+/// reachable in *every* feature configuration: with nothing compiled in, and
+/// with `flagd` compiled in but `SPACE_FLAGD_ENABLED` unset. A `cfg`-gated
+/// warning sees only the first.
 ///
 /// The environment is cleared for both providers so the assertion is about the
 /// no-provider-installed path rather than about whatever the host happens to
@@ -607,10 +607,8 @@ fn an_uninstalled_provider_warns_that_flags_are_inert() {
     let subscriber = tracing_subscriber::registry().with(capture.clone());
 
     {
-        let vars: Vec<(&str, Option<&std::ffi::OsStr>)> = ["EPPO_SDK_KEY", "SPACE_FLAGD_ENABLED"]
-            .iter()
-            .map(|key| (*key, None))
-            .collect();
+        let vars: Vec<(&str, Option<&std::ffi::OsStr>)> =
+            [("SPACE_FLAGD_ENABLED", None)].into_iter().collect();
 
         if !pplx_space_test_env::enter_test_process(&vars) {
             return;
@@ -646,7 +644,7 @@ fn an_uninstalled_provider_warns_that_flags_are_inert() {
 /// variable, and whether the host happens to have exported one would then
 /// decide the outcome. The test above covers the runtime no-provider path in
 /// those builds, with the environment cleared.
-#[cfg(not(any(feature = "eppo", feature = "flagd")))]
+#[cfg(not(feature = "flagd"))]
 #[test]
 fn sdk_free_startup_keeps_the_existing_constructor_and_declared_fallbacks() {
     let client = FeatureFlagClient::from_env();

@@ -547,8 +547,8 @@ async fn resolve_one<P: FeatureProvider>(provider: &P, request: &Request) -> Out
 
     match resolved {
         Ok(value) => Outcome::Assigned(value),
-        // `FlagNotFound` is OpenFeature's "nothing here for you", which is the
-        // same thing Eppo reports as `Ok(None)`. Everything else is a failure
+        // `FlagNotFound` is OpenFeature's "nothing here for you", which maps
+        // to `Unassigned`. Everything else is a failure
         // the provider wants attributed to it. Note that flagd folds a disabled
         // flag into `FlagNotFound` as well, so a flag turned off at the source
         // counts as unassigned rather than as an error.

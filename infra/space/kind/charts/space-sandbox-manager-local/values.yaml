@@ -40,10 +40,6 @@ networkCredentials:
 # is the only control over the one flag this binary reads. That flag is
 # JSON-typed and so declares no fallback — nothing resolves, and local
 # configuration is the whole answer.
-eppo:
-  secretName: ""
-  secretKey: EPPO_SDK_KEY
-  baseUrl: ""
 
 # Diagnostic logging for failed egress from the sandbox network gateway. These
 # domains decide which failed DNS or TCP connections net-gateway reports; they

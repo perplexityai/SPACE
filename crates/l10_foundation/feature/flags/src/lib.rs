@@ -7,20 +7,19 @@
 //! plain scalars, each flag type has its own typed read, and each backend
 //! converts to and from its own SDK inside its own module.
 //!
-//! Two backend families ship with the crate, each behind its own Cargo feature,
-//! and neither is required:
+//! One backend family ships with the crate behind its own Cargo features, and
+//! it is not required:
 //!
 //! * `openfeature` (default), resolves through any
 //!   [OpenFeature](https://openfeature.dev/) provider; its `flagd` submodule,
 //!   behind the opt-in `flagd` feature, adds flagd as the reference backend for
 //!   an OSS deployment.
-//! * `eppo`, behind the opt-in `eppo` feature, uses the Eppo SDK.
 //!
-//! They are named without doc links on purpose: each module only exists when
-//! its feature is on, and a link would dangle in the builds where it is not.
+//! It is named without a doc link on purpose: the module only exists when
+//! its feature is on, and a link would dangle in builds where it is not.
 //!
-//! `README.md` covers choosing between them, deploying flagd, and the flag
-//! definitions SPACE reads.
+//! `README.md` covers deploying flagd, plugging in a custom provider, and the
+//! flag definitions SPACE reads.
 //!
 //! To use some other backend, implement [`FeatureFlagProvider`] and install it
 //! with [`FeatureFlagClient::from_provider`]. Typed reads do not change:
@@ -111,8 +110,8 @@
 //!
 //! Depend on this crate with `default-features = false` and the client, the
 //! provider trait, attributes, the flag declarations, the policy, and the
-//! fixed-assignment test doubles all still compile — `open-feature` and `eppo`
-//! are both absent from everything your build links. CI asserts that on the
+//! fixed-assignment test doubles all still compile — `open-feature` is
+//! absent from everything your build links. CI asserts that on the
 //! normal dependency graph, which is every path that reaches a binary; a
 //! build- or dev-dependency reaching a provider crate is neither guarded nor
 //! linked into a consumer's binary. [`FeatureFlagClient::from_env`] keeps its
@@ -137,8 +136,8 @@
 //! needs the provider-free build has to set `default-features = false` on the
 //! root entry *and* add an explicit `features = ["openfeature"]` to every other
 //! member, in the same change. That keeps the vendor-neutral OpenFeature
-//! adapter available by default across workspace members while ensuring vendor
-//! SDKs (`eppo`, `open-feature-flagd`) stay opt-in.
+//! adapter available by default across workspace members while ensuring optional
+//! backends (`open-feature-flagd`) stay opt-in.
 //!
 //! CI compiles, lints, and runs this crate's tests in both configurations; to
 //! reproduce locally, `cargo test -p pplx-space-feature-flags` and
@@ -149,9 +148,6 @@ pub mod flag;
 pub mod metrics;
 pub mod policy;
 mod provider;
-
-#[cfg(feature = "eppo")]
-pub mod eppo;
 
 #[cfg(feature = "openfeature")]
 pub mod openfeature;

@@ -114,7 +114,7 @@ run_feature_isolation_checks() {
         '^test crates/l10_foundation/feature/flags/src/lib\.rs - \(line [0-9]+\) \.\.\. ok$' \
         "${doctest_log}"; then
         echo "no crate-level doctest in crates/l10_foundation/feature/flags/src/lib.rs ran to" \
-            "completion without the eppo feature; one is missing, ignored, or" \
+            "completion without default features; one is missing, ignored, or" \
             "fenced no_run" >&2
         return 1
     fi

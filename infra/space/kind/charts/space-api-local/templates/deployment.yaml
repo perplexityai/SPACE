@@ -268,25 +268,6 @@ spec:
               value: {{ .Values.requestRateLimits.configMap | quote }}
             - name: SPACE_API_RATE_LIMITS_DEPLOYMENTS
               value: space-api
-            {{- if .Values.eppo.secretName }}
-            - name: EPPO_SDK_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.eppo.secretName }}
-                  key: {{ .Values.eppo.secretKey }}
-                  optional: true
-            {{- else }}
-            - name: EPPO_SDK_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.internal.secretName }}
-                  key: EPPO_SDK_KEY
-                  optional: true
-            {{- end }}
-            {{- if .Values.eppo.baseUrl }}
-            - name: EPPO_BASE_URL
-              value: {{ .Values.eppo.baseUrl | quote }}
-            {{- end }}
             # KubernetesSubstrate: sandbox placement flows through the Pod
             # reflector and node watcher; node inventory is synthesized from
             # the labelled node-api Pods.
