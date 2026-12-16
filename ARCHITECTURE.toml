@@ -43,14 +43,14 @@ mode = "required"
 # Shared code reaches Kubernetes-only state through `Substrate::as_kubernetes()`,
 # binding and using the payload. A presence test on it, in any form, only asks
 # which substrate is running, which belongs in a `SubstrateCapabilities` field
-# (crates/l40_api/api/src/controllers/substrate/AGENTS.md). A line matcher cannot
+# (crates/l40_api/control/plane/src/controllers/substrate/AGENTS.md). A line matcher cannot
 # tell the two apart, so every call outside the substrate module counts; the
 # baseline lists today's callers, and a new one fails.
 [rules.pattern_ratchet.kubernetes_access]
 patterns = ['\bas_kubernetes\s*\(']
 allow = [
-  "crates/l40_api/api/src/controllers/substrate.rs",
-  "crates/l40_api/api/src/controllers/substrate/**",
+  "crates/l40_api/control/plane/src/controllers/substrate.rs",
+  "crates/l40_api/control/plane/src/controllers/substrate/**",
   "crates/l40_api/sandbox/lifecycle/src/substrate.rs",
   "crates/l40_api/sandbox/lifecycle/src/substrate/**",
 ]
@@ -451,6 +451,7 @@ mode = "advisory"
 pplx-space-accounts-store = [
   "pplx-space-accounts-auth",
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-credmgr",
   "pplx-space-db-migrate",
   "pplx-space-federated-identity-resolver",
@@ -459,10 +460,12 @@ pplx-space-accounts-store = [
 ]
 pplx-space-admin-audit-store = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
 ]
 pplx-space-cluster-pool = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
   "pplx-space-internal-api-server",
   "pplx-space-sandbox-store",
@@ -471,13 +474,15 @@ pplx-space-cluster-pool = [
 ]
 pplx-space-cluster-trigger-queue = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
   "pplx-space-cluster-reconciler",
   "pplx-space-internal-api-server",
   "pplx-space-sandbox-lifecycle",
 ]
 pplx-space-build-mgr-store = ["pplx-space-build-mgr-server"]
-pplx-space-byok-store = ["pplx-space-api", "pplx-space-credmgr"]
+pplx-space-byok-store = ["pplx-space-api",
+  "pplx-space-control-plane", "pplx-space-credmgr"]
 pplx-space-credential-injection-store = ["pplx-space-credential-references", "pplx-space-credmgr"]
 pplx-space-data-plane-session-store = [
   "pplx-space-cluster-controller-server",
@@ -494,21 +499,25 @@ pplx-space-federated-grant-store = [
 ]
 pplx-space-firewall-rules-store = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
   "pplx-space-internal-api-server",
 ]
 pplx-space-node-ctl-store = ["pplx-space-node-ctl-server"]
 pplx-space-node-execution-inventory-store = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-internal-api-server",
 ]
 pplx-space-node-group-store = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
   "pplx-space-substrate-placement",
 ]
 pplx-space-node-registration-store = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
   "pplx-space-credmgr",
   "pplx-space-direct-coordinator",
@@ -525,6 +534,7 @@ pplx-space-node-runtime-manager-store = [
 ]
 pplx-space-node-status-store = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
   "pplx-space-internal-api-server",
   "pplx-space-node-registration-store",
@@ -535,12 +545,14 @@ pplx-space-node-status-store = [
 ]
 pplx-space-node-template-inventory-store = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-internal-api-server",
   "pplx-space-substrate-placement",
 ]
 pplx-space-postgres-pool = [
   "pplx-space-accounts-auth",
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
   "pplx-space-cluster-reconciler",
   "pplx-space-credential-references",
@@ -559,12 +571,14 @@ pplx-space-postgres-pool = [
 ]
 pplx-space-public-operation-store = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-credential-references",
   "pplx-space-data-plane-sessions",
   "pplx-space-public-operation-engine",
 ]
 pplx-space-runtime-environment-catalog-store = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
   "pplx-space-internal-api-server",
   "pplx-space-substrate",
@@ -572,6 +586,7 @@ pplx-space-runtime-environment-catalog-store = [
 ]
 pplx-space-runtime-environment-policy-store = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
   "pplx-space-internal-api-server",
   "pplx-space-substrate",
@@ -580,10 +595,11 @@ pplx-space-runtime-environment-policy-store = [
 ]
 pplx-space-runtime-upgrade-campaign-store = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
 ]
 pplx-space-sandbox-admission-store = [
-  "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-sandbox-admission",
 ]
 pplx-space-sandbox-portability = [
@@ -596,11 +612,13 @@ pplx-space-sandbox-portability = [
 ]
 pplx-space-sandbox-quarantine-store = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
   "pplx-space-internal-api-server",
 ]
 pplx-space-sandbox-residency = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
   "pplx-space-node-registration-store",
   "pplx-space-node-status-store",
@@ -611,6 +629,7 @@ pplx-space-sandbox-routability = [
 ]
 pplx-space-sandbox-store = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
   "pplx-space-credmgr",
   "pplx-space-internal-api-server",
@@ -623,6 +642,7 @@ pplx-space-sandbox-store = [
 ]
 pplx-space-sandbox-teardown = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
   "pplx-space-internal-api-server",
   "pplx-space-runtime-upgrade-campaign-store",
@@ -637,6 +657,7 @@ pplx-space-snapshot-storage = [
 ]
 pplx-space-snapshot-store = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
   "pplx-space-credmgr",
   "pplx-space-internal-api-server",
@@ -667,6 +688,7 @@ pplx-space-template-release-original = [
 # before it vends write credentials for its storage.
 pplx-space-template-release-store = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
   "pplx-space-cluster-pool",
   "pplx-space-credmgr",
@@ -678,6 +700,7 @@ pplx-space-template-release-store = [
 ]
 pplx-space-template-store = [
   "pplx-space-api",
+  "pplx-space-control-plane",
   "pplx-space-cluster-controller-server",
   "pplx-space-credmgr",
   "pplx-space-internal-api-server",
@@ -692,7 +715,7 @@ pplx-space-volmgr-store = ["pplx-space-volmgr"]
 # SQL.
 [rules.layers.coordinator_users]
 # The admin node registry registers, reactivates and updates Direct nodes.
-pplx-space-direct-coordinator = ["pplx-space-api"]
+pplx-space-direct-coordinator = ["pplx-space-api", "pplx-space-control-plane"]
 
 # Edges the dependency matrix forbids, allowed by name.
 [rules.layers.allowed_edges]

@@ -100,7 +100,7 @@ use std::collections::HashSet;
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
-use pplx_space_api::controllers::substrate::{
+use pplx_space_control_plane::controllers::substrate::{
     CommandReadyProbe, ObservedPodIdentity, PodIdentityFence,
 };
 use pplx_space_durations::PositiveDuration;
@@ -108,7 +108,7 @@ use pplx_space_k8s_ids::{PodName, PodResourceVersion, PodUid};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use uuid::Uuid;
 
-use pplx_space_api::controllers::substrate::TeardownProgress;
+use pplx_space_control_plane::controllers::substrate::TeardownProgress;
 
 use super::store::candidate_pod_fence_with_observation;
 use super::*;

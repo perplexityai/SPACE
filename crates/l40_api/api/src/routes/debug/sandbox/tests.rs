@@ -83,7 +83,7 @@ async fn the_debug_handler_answers_a_contended_read_with_a_503()
                 .options([("lock_timeout", "250ms")]),
         )
         .await?;
-    let state = crate::routes::AppState::from_pool(bounded)
+    let state = crate::routes::test_app_state_from_pool(bounded)
         .await
         .expect("app state from the test pool");
 
@@ -154,7 +154,7 @@ async fn the_debug_read_reports_quarantine_and_snapshot_storage()
     use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-    let state = crate::routes::AppState::from_pool(db.pool.clone())
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone())
         .await
         .expect("app state from the test pool");
     let actor = User {
@@ -330,7 +330,7 @@ async fn the_debug_response_lists_env_names_without_values()
     use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID};
 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-    let state = crate::routes::AppState::from_pool(db.pool.clone())
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone())
         .await
         .expect("app state from the test pool");
     let sandbox_id = SandboxId::new();

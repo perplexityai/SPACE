@@ -497,7 +497,7 @@ async fn confirmed_gone_kubernetes_workers_dont_hold_plan_or_commit_while_unveri
     use std::pin::Pin;
     use std::sync::Mutex;
 
-    use pplx_space_api::controllers::substrate::KubernetesNodePresence;
+    use pplx_space_control_plane::controllers::substrate::KubernetesNodePresence;
     use pplx_space_node_model::NodeRole;
     use pplx_space_node_registration_store::{
         K8sNodeRegistration, orphaned_nodes::delete_if_orphan, register_k8s_node,
@@ -734,7 +734,7 @@ async fn twin_worker_reader_coalesces_concurrent_prepare_waves_and_respects_cach
     use std::pin::Pin;
     use std::sync::Mutex;
 
-    use pplx_space_api::controllers::substrate::KubernetesNodePresence;
+    use pplx_space_control_plane::controllers::substrate::KubernetesNodePresence;
     use pplx_space_node_model::NodeRole;
     use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
     use tokio::sync::watch;

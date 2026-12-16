@@ -48,16 +48,15 @@ mod drain_readiness;
 mod drain_v2;
 mod holds;
 mod read_state;
-pub use drain_preview::DrainPreviewError;
+#[cfg(test)]
+pub(super) use crate::drain_probe::{
+    DrainPreviewError, V2DrainPreview, V2DrainProbe, drain_v2_max_evacuating_nodes,
+};
 pub(super) use drain_preview::preview_node_drain;
 use drain_v2::{
     DRAIN_V2_CANCEL_PENDING_CODE, DrainV2Refusal, DrainV2Write, StoppedCheck,
     drain_v2_node_refusals, drain_v2_write, start_needs_recheck, v1_drain_refusal,
     v2_start_refusal, v2_start_stopped_refusal, v2_undrain_transition,
-};
-pub use drain_v2::{
-    DRAIN_V2_ENABLED_ENV, DRAIN_V2_MAX_EVACUATING_NODES_ENV, NodeApiV2DrainProbe, V2DrainPreview,
-    V2DrainProbe, drain_v2_max_evacuating_nodes,
 };
 pub(super) use holds::list_node_holds;
 use read_state::attach_node_read_state;

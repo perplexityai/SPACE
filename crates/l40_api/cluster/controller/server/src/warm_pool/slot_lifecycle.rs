@@ -17,10 +17,10 @@ use kube::{
     api::{DeleteParams, PostParams, Preconditions},
     runtime::reflector::Store,
 };
-use pplx_space_api::controllers::substrate::kubernetes::{SandboxPodKey, SandboxPodView};
 use pplx_space_cluster_pool::{
     NewPoolSlot, PoolConfig, PoolError, PoolSlot, PoolSlotCounts, PoolSlotState, WarmPoolStore,
 };
+use pplx_space_control_plane::controllers::substrate::kubernetes::{SandboxPodKey, SandboxPodView};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_pod::{
     NodeGroupPlacement, PodEnvironment, SANDBOX_POOL_ROLE_WARM, SandboxPodConfigValues,

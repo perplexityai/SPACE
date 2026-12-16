@@ -46,7 +46,7 @@ use std::time::Duration;
 
 use crate::metrics::node_service_readiness::LabelWriteOutcome;
 use futures_util::StreamExt;
-use pplx_space_api::controllers::substrate::kubernetes::KubernetesSubstrate;
+use pplx_space_control_plane::controllers::substrate::kubernetes::KubernetesSubstrate;
 use tokio_util::sync::CancellationToken;
 
 use crate::env_config;

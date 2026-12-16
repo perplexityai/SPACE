@@ -48,7 +48,7 @@ impl PublicOperationExecutor for KeyedRecordingExecutor {
         }
         let result = if key.starts_with(STUCK_PREFIX) {
             self.stuck_attempts.fetch_add(1, Ordering::SeqCst);
-            if !pplx_space_api::retry_deferral::defer_retry_wait("test") {
+            if !pplx_space_control_plane::retry_deferral::defer_retry_wait("test") {
                 self.undeferred_stuck_attempts
                     .fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_secs(30)).await;

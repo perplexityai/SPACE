@@ -334,7 +334,7 @@ mod postgres_backed {
         ExecutionSeed, SandboxSeed, bounded, insert_execution, insert_node, insert_sandbox,
         kubernetes_substrate, pod_uid, single_backend_pool, wait_until_blocked,
     };
-    use pplx_space_api::controllers::substrate::Substrate;
+    use pplx_space_control_plane::controllers::substrate::Substrate;
     use pplx_space_sandbox_store::delete::mark_deleting;
     use pplx_space_sandbox_store::row_locks;
     use pplx_space_sandbox_store::sweeper::repair_failed_active_execution;

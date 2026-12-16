@@ -13,7 +13,7 @@
 //! campaign (`nodes_dont_read_twins`), and a twin's commit releases its item,
 //! until every live worker of the substrate reports, through node-ctl's
 //! `reads_twin_metadata`, that its template-manager does
-//! (`pplx_space_api::controllers::substrate::TwinWorkerReader`).
+//! (`pplx_space_control_plane::controllers::substrate::TwinWorkerReader`).
 //! node-ctl reports what template-manager's `GetCapabilities` answers.
 //!
 //! A campaign scans only while its target is the cluster default, so creates
@@ -32,7 +32,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pplx_space_api::controllers::substrate::TwinWorkerReader;
+use pplx_space_control_plane::controllers::substrate::TwinWorkerReader;
 use pplx_space_cpu_arch::Arch;
 use pplx_space_execution_catalog::catalog::{CompiledEnvironment, template_cache_partition};
 use pplx_space_execution_spec::{EnvironmentReference, ExecutionMetadata};
@@ -345,7 +345,7 @@ impl CampaignDriver for TemplateDriver {
         let workers = prepared
             .and_then(|prepared| {
                 prepared
-                    .downcast::<pplx_space_api::controllers::substrate::PreparedTwinReaders>()
+                    .downcast::<pplx_space_control_plane::controllers::substrate::PreparedTwinReaders>()
                     .ok()
             })
             .ok_or_else(|| {

@@ -1,14 +1,17 @@
+#![expect(
+    dead_code,
+    reason = "shared test-support helpers mirrored from pplx-space-control-plane; not every helper is used by pplx-space-api's own unit tests"
+)]
+
 use sqlx::PgPool;
 
 use crate::controllers::substrate::{Substrate, direct::DirectSubstrate};
 
 // The sim worker's process credentials, which Direct's tests also use.
+#[cfg(feature = "kubernetes")]
+pub(crate) use pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files_and;
 pub(crate) use pplx_space_node_api_sim::{
     enter_sim_worker_process, enter_sim_worker_process_with_owned_token_files,
-};
-#[cfg(feature = "kubernetes")]
-pub(crate) use pplx_space_node_api_sim::{
-    enter_sim_worker_process_with, enter_sim_worker_process_with_owned_token_files_and,
 };
 
 #[cfg(feature = "kubernetes")]

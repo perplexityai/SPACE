@@ -132,7 +132,7 @@ use pplx_space_snapshot_model::LocalArtifactId;
 use super::store::PodLessHold;
 use super::*;
 use crate::drained_node_terminator::InstanceLookupError;
-use pplx_space_api::controllers::substrate::WaitReadyTimeoutPhase;
+use pplx_space_control_plane::controllers::substrate::WaitReadyTimeoutPhase;
 use pplx_space_sandbox_pod::EvacuationPlacement;
 
 use std::collections::VecDeque;

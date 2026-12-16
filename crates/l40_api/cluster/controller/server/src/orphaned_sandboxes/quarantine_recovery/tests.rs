@@ -644,7 +644,7 @@ async fn publication_quarantine_repair_requires_positive_absence_from_both_owner
     }
     let unavailable = || {
         RecoveryError::Worker(
-            pplx_space_api::controllers::substrate::SubstrateError::Unavailable {
+            pplx_space_control_plane::controllers::substrate::SubstrateError::Unavailable {
                 message: "synthetic unavailable probe".into(),
             },
         )

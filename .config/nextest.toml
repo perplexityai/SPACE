@@ -67,7 +67,7 @@ setup = "bare-postgres"
 # starting their own per-test container (see try_redis_url in
 # pplx-space-db-test-fixtures, the one helper they all call).
 # Scoped to the packages whose tests read that env var.
-filter = "package(pplx-space-api) or package(pplx-space-redis-limiter) or package(pplx-space-sandbox-admission) or package(pplx-space-sandbox-admission-store)"
+filter = "package(pplx-space-api) or package(pplx-space-control-plane) or package(pplx-space-redis-limiter) or package(pplx-space-sandbox-admission) or package(pplx-space-sandbox-admission-store)"
 setup = "redis"
 
 [[profile.default.overrides]]
@@ -121,7 +121,7 @@ max-threads = 8
 max-threads = 2
 
 [[profile.default.overrides]]
-filter = 'package(pplx-space-api) and test(/^routes::e2b::state_render_tests::each_surface_renders_stored_lifecycle_and_observed_status::/)'
+filter = 'package(pplx-space-control-plane) and test(/^routes::e2b::state_render_tests::each_surface_renders_stored_lifecycle_and_observed_status::/)'
 test-group = "state-render"
 
 [[profile.default.overrides]]

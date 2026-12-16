@@ -19,7 +19,7 @@ use pplx_space_sandbox_model::SandboxId;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use pplx_space_api::controllers::substrate::{RetireFence, SubstrateError};
+use pplx_space_control_plane::controllers::substrate::{RetireFence, SubstrateError};
 use pplx_space_sandbox_model::SandboxLifecycle;
 use tokio_util::sync::CancellationToken;
 

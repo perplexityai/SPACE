@@ -142,6 +142,7 @@ members = [
     "crates/l40_api/public/operation/engine",
     "crates/l40_api/accounts/auth",
     "crates/l40_api/api",
+    "crates/l40_api/control/plane",
     "crates/l40_api/federated/identity/resolver",
     "crates/l40_api/substrate/core",
     "crates/l40_api/substrate/direct",
@@ -483,6 +484,7 @@ zstd = { version = "0.14.3", features = ["zstdmt"] }
 # internal
 pplx-space-accounts-auth = { path = "crates/l40_api/accounts/auth" }
 pplx-space-api = { path = "crates/l40_api/api" }
+pplx-space-control-plane = { path = "crates/l40_api/control/plane" }
 pplx-space-api-route = { path = "crates/l20_domain/api/route" }
 pplx-space-aws-client = { path = "crates/l10_foundation/aws/client" }
 pplx-space-s3-http-client = { path = "crates/l10_foundation/s3/http/client" }
@@ -757,6 +759,9 @@ strip = true
 # without optimization. Keep debug information and unwind support while
 # reducing the generated code and unwind tables.
 [profile.test.package.pplx-space-api]
+opt-level = 1
+
+[profile.test.package.pplx-space-control-plane]
 opt-level = 1
 
 [profile.test.package.pplx-space-sbx-mgr]

@@ -78,7 +78,7 @@ async fn node_registry_writes_only_direct_nodes() -> TestResult {
     };
     let pool = &db.pool;
     let actor = managing_org_admin(pool).await?;
-    let state = AppState::from_pool(pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(pool.clone()).await?;
     let create = |request: serde_json::Value| {
         let state = state.clone();
         let actor = actor.clone();

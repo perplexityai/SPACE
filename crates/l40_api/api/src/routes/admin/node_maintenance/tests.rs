@@ -38,14 +38,14 @@ async fn node_registry_delete_follows_the_running_substrate() -> TestResult {
         return Ok(());
     };
     let actor = managing_org_admin(&db.pool).await?;
-    let direct = AppState::from_pool(db.pool.clone()).await?;
+    let direct = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     assert_eq!(direct.sandbox_controller.managed_by(), "space");
 
     #[cfg_attr(not(feature = "kubernetes"), allow(unused_mut))]
     let mut cases = vec![(direct, StatusCode::NOT_FOUND, "Node not found")];
     #[cfg(feature = "kubernetes")]
     {
-        let mut kubernetes = AppState::from_pool(db.pool.clone()).await?;
+        let mut kubernetes = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
         kubernetes.sandbox_controller = crate::controllers::sandbox::SandboxController::new(
             crate::controllers::substrate::Substrate::from_kubernetes(
                 crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(

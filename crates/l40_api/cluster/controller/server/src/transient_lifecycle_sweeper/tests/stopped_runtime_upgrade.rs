@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use pplx_space_api::controllers::substrate::Substrate;
+use pplx_space_control_plane::controllers::substrate::Substrate;
 use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_sandbox_model::SandboxLifecycle;
 use pplx_space_test_env::TestResult;

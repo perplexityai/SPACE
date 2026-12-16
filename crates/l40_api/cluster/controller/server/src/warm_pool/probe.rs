@@ -4,10 +4,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use pplx_space_api::controllers::substrate::connect_worker;
-use pplx_space_api::controllers::substrate::kubernetes::SandboxPodView;
 use pplx_space_api_route::wait_ready_lifecycle_request;
 use pplx_space_cluster_pool::PoolSlot;
+use pplx_space_control_plane::controllers::substrate::connect_worker;
+use pplx_space_control_plane::controllers::substrate::kubernetes::SandboxPodView;
 use pplx_space_sbx_mgr_client::proto::SpacedWaitReadyRequest;
 use tokio_util::sync::CancellationToken;
 use tonic::{Code, transport::Endpoint};
@@ -51,7 +51,7 @@ pub(super) enum WarmSlotProbeError {
     #[error(transparent)]
     InvalidEndpoint(#[from] WarmSlotRuntimeEndpointError),
     #[error("warm slot runtime is not reachable: {0}")]
-    RuntimeNotReachable(#[source] pplx_space_api::controllers::ControllerError),
+    RuntimeNotReachable(#[source] pplx_space_control_plane::controllers::ControllerError),
     #[error("warm slot sandbox readiness check returned status: {0}")]
     WaitReadyStatus(#[source] tonic::Status),
 }

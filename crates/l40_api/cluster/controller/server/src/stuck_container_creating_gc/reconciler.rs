@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::metrics::cluster_reconciler as metrics;
-use pplx_space_api::controllers::substrate::kubernetes::KubernetesSubstrate;
+use pplx_space_control_plane::controllers::substrate::kubernetes::KubernetesSubstrate;
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_sandbox_model::SandboxId;
 use tokio_util::sync::CancellationToken;

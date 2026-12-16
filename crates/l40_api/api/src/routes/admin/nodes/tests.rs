@@ -1685,7 +1685,7 @@ async fn fleet_http_inventory_preserves_legacy_counts_and_explicit_opt_out() -> 
     let app = axum::Router::new()
         .route("/admin/api/v1/nodes", axum::routing::get(list_admin_nodes))
         .layer(Extension(AuthUser(actor)))
-        .with_state(AppState::from_pool(db.pool.clone()).await?);
+        .with_state(crate::routes::test_app_state_from_pool(db.pool.clone()).await?);
     for (suffix, counts, ranked) in [
         ("", true, false),
         ("?include_occupancy=true", true, false),
@@ -1746,7 +1746,7 @@ async fn inventory_reads_skip_locked_sandbox_accounting_but_diagnostics_do_not()
                 .options([("lock_timeout", "20ms")]),
         )
         .await?;
-    let state = AppState::from_pool(pool).await?;
+    let state = crate::routes::test_app_state_from_pool(pool).await?;
     let actor = inventory_test_actor(
         pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
     );
@@ -1895,8 +1895,8 @@ async fn a_cancelled_occupancy_read_serves_nodes_marked_unavailable() -> TestRes
             .layer(Extension(AuthUser(actor.clone())))
             .with_state(state)
     };
-    let timed_out = router(AppState::from_pool(pool).await?);
-    let unbounded = router(AppState::from_pool(db.pool.clone()).await?);
+    let timed_out = router(crate::routes::test_app_state_from_pool(pool).await?);
+    let unbounded = router(crate::routes::test_app_state_from_pool(db.pool.clone()).await?);
     let get = |app: &axum::Router, uri: String| {
         let app = app.clone();
         async move {
@@ -2002,7 +2002,7 @@ async fn node_sandbox_pages_are_scoped_deduplicated_and_complete() -> TestResult
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = inventory_test_actor(
         pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
     );
@@ -2127,7 +2127,7 @@ async fn node_sandbox_history_filters_orders_and_pages_by_change() -> TestResult
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = inventory_test_actor(
         pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
     );
@@ -2878,7 +2878,7 @@ async fn direct_refuses_node_drain_and_cordon_before_writing() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = inventory_test_actor(
         pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
     );
@@ -2945,7 +2945,7 @@ async fn direct_undrain_clears_a_phase_an_earlier_drain_left() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = inventory_test_actor(
         pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
     );
@@ -3010,7 +3010,7 @@ async fn kubernetes_node_drain_and_cordon_converge_the_node() -> TestResult {
         "space",
     )
     .build();
-    let mut state = AppState::from_pool(db.pool.clone()).await?;
+    let mut state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     state.sandbox_controller = crate::controllers::sandbox::SandboxController::new(
         crate::controllers::substrate::Substrate::from_kubernetes(
             crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_and_client(
@@ -3135,7 +3135,7 @@ async fn node_reads_report_the_recorded_instance_id_or_null() -> TestResult {
             axum::routing::get(get_admin_node),
         )
         .layer(Extension(AuthUser(actor)))
-        .with_state(AppState::from_pool(db.pool.clone()).await?);
+        .with_state(crate::routes::test_app_state_from_pool(db.pool.clone()).await?);
     let read = |uri: String| {
         let app = app.clone();
         async move {
@@ -3185,7 +3185,7 @@ async fn node_inspection_reports_execution_receipt_independently_of_heartbeat() 
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = inventory_test_actor(
         pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
     );
@@ -3419,7 +3419,7 @@ async fn node_reads_report_cordon_group_trigger_and_runtimes() -> TestResult {
     )
     .await?;
 
-    let direct = AppState::from_pool(db.pool.clone()).await?;
+    let direct = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let empty_cache = |listed| {
         let mut state = direct.clone();
         state.sandbox_controller =
@@ -3570,7 +3570,7 @@ async fn node_reads_survive_a_failed_read_state_read() -> TestResult {
                 .options([("lock_timeout", "20ms")]),
         )
         .await?;
-    let state = AppState::from_pool(pool).await?;
+    let state = crate::routes::test_app_state_from_pool(pool).await?;
     let actor = inventory_test_actor(
         pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
     );
@@ -3655,7 +3655,7 @@ async fn node_holds_reports_each_row_with_its_gates_and_refuses_as_its_siblings(
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = inventory_test_actor(
         pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
     );

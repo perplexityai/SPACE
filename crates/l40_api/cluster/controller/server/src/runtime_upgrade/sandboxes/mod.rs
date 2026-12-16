@@ -2,7 +2,7 @@
 //! cluster default, through a [`SandboxUpgradeDispatcher`].
 //!
 //! * **Plan.** The start-time decision
-//!   ([`pplx_space_api::controllers::substrate::runtime_upgrade::decide`])
+//!   ([`pplx_space_control_plane::controllers::substrate::runtime_upgrade::decide`])
 //!   for a sandbox on the campaign's source says whether the campaign moves
 //!   anything. It's held while its target isn't the cluster default
 //!   (`target_not_default`; the node-side upgrade only boots under the
@@ -58,7 +58,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pplx_space_api::controllers::substrate::runtime_upgrade::{
+use pplx_space_control_plane::controllers::substrate::runtime_upgrade::{
     CatalogEnvironment, EnvironmentMove, RecordedExecution, RuntimePlan, UpgradeActivation,
     attribute, decide,
 };

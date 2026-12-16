@@ -13,41 +13,11 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
+pub use pplx_space_control_plane::routes::rate_limit::RateLimitSettings;
+
 use crate::middleware::auth::AuthUser;
 use crate::routes::AppState;
 use crate::routes::admin::support::require_managing_org_admin;
-
-/// The admin API's handle on the stored limits: none unless the process names
-/// a ConfigMap, which takes a build with the `kubernetes` feature.
-#[derive(Clone, Default)]
-pub struct RateLimitSettings {
-    #[cfg(feature = "kubernetes")]
-    store: Option<pplx_space_request_rate_limits_configmap::LimitsStore>,
-}
-
-impl RateLimitSettings {
-    #[cfg(feature = "kubernetes")]
-    pub async fn from_env() -> Result<Self, String> {
-        use pplx_space_request_rate_limits_configmap::{LimitsStore, LimitsStoreConfig};
-        let Some(config) = LimitsStoreConfig::from_env().map_err(|error| error.to_string())? else {
-            return Ok(Self::default());
-        };
-        Ok(Self {
-            store: Some(LimitsStore::connect(config).await?),
-        })
-    }
-
-    #[cfg(not(feature = "kubernetes"))]
-    pub async fn from_env() -> Result<Self, String> {
-        const CONFIGMAP_ENV: &str = "SPACE_API_RATE_LIMITS_CONFIGMAP";
-        match std::env::var(CONFIGMAP_ENV) {
-            Ok(name) if !name.trim().is_empty() => Err(format!(
-                "{CONFIGMAP_ENV} needs a build with the kubernetes feature"
-            )),
-            _ => Ok(Self::default()),
-        }
-    }
-}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,7 +39,7 @@ pub(super) async fn get_rate_limits(
         return err.into_response();
     }
     #[cfg(feature = "kubernetes")]
-    if let Some(store) = &state.rate_limit_settings.store {
+    if let Some(store) = state.rate_limit_settings.store() {
         return match store.get().await {
             Ok(stored) => kube::response(stored),
             Err(error) => kube::store_error(&error),
@@ -87,7 +57,7 @@ pub(super) async fn replace_rate_limits(
         return err.into_response();
     }
     #[cfg(feature = "kubernetes")]
-    if let Some(store) = &state.rate_limit_settings.store {
+    if let Some(store) = state.rate_limit_settings.store() {
         return match store
             .replace(&request.limits, request.version.as_deref(), &actor.email)
             .await

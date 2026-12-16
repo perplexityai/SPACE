@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex};
 
 use k8s_openapi::api::core::v1::Node;
 use kube::runtime::reflector::Store;
-use pplx_space_api::controllers::substrate::kubernetes::{SandboxPodView, quantity_as_u64};
+use pplx_space_control_plane::controllers::substrate::kubernetes::{
+    SandboxPodView, quantity_as_u64,
+};
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_sandbox_pod::{
     NODE_SERVICES_NOT_READY_VALUE, NODE_SERVICES_READY_LABEL, NodeGroupPlacement,
@@ -26,7 +28,7 @@ use pplx_space_sandbox_pod::{
     SandboxPodConfigValues, node_group_label, node_publishes_environment,
 };
 
-/// Maximum `NotReady` share (`0.5`, matching `pplx_space_api`) before warm-pool
+/// Maximum `NotReady` share (`0.5`, matching `pplx_space_control_plane`) before warm-pool
 /// readiness eviction and required `node-services-ready` affinity fail open.
 const MAX_NOT_READY_NODE_SERVICES_FRACTION: f64 = 0.5;
 
