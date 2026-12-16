@@ -82,6 +82,7 @@ pub(super) enum RestoreUpgradeResolution {
     /// An earlier failure already requested the cleanup episode, and whoever
     /// requested it runs it. The row keeps that request's reason and message,
     /// not this failure's evidence, and the caller mustn't schedule it again.
+    /// This doesn't vouch for that earlier request: it never ran these checks.
     AlreadyCompensating,
     /// The row is quarantined for an operator with its checkpoint.
     Quarantined,
@@ -141,6 +142,15 @@ pub(super) fn restore_upgrade_failure_reason_code(
 ///   isn't followed by an ordinary request with the stage's own code;
 /// - owns `job_id` on every result but `Quarantined`, the only one that
 ///   finishes it.
+///
+/// Wiring has two preconditions this helper can't enforce. Startup recovery
+/// must tell an interrupted upgrade from an ordinary restore: today it
+/// requests an interrupted activation's armed episode as ordinary cleanup,
+/// and completion returns the row to `suspended` on its registered artifact
+/// alone. And nothing may request the episode before this call, since a
+/// request the cleanup executor already admitted can complete to `suspended`
+/// first, leaving this call `Superseded`, and quarantining doesn't recall
+/// work it already dispatched.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is an independent input the activation's failure path already holds"
