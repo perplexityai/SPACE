@@ -1,10 +1,13 @@
 //! One-time drain pin tool: a committed operator example, not part of any
 //! service. An operator runs it once per v2 node in `drained` or
-//! `terminating`, under the deployment's change approval: preferably after
-//! the drain reaches `drained` and before `:terminate`, and in any case
-//! before the controller lets the node go. Once it has, the tool refuses the
-//! node, and its unpinned rows keep refusing wakes. See "Pin captures after
-//! a v2 drain" in `docs/troubleshooting.md`.
+//! `terminating`, under the deployment's change approval. Its window is
+//! guaranteed only while nothing has requested `:terminate` for the node, so
+//! a node that may have candidates is pinned at `drained` and `:terminate`
+//! is requested by hand afterwards; a node already `terminating` can still be
+//! pinned, promptly, while the tool accepts it. Once the controller lets the
+//! node go, the tool refuses it, and its rows that are still unordered and
+//! unpinned keep refusing wakes. See "Pin captures after a v2 drain" in
+//! `docs/troubleshooting.md`.
 //!
 //! Pins a `suspended`, unpinned sandbox whose restore refuses as unordered
 //! to the full suspend capture its own v2 node took during the drain,
@@ -1039,7 +1042,14 @@ async fn pin_row(
     if drifted {
         v.refusals.push("drain_started_at_changed".to_owned());
     }
-    let node_ok = !drifted && nf.as_ref().is_some_and(|n| n.refusals().is_empty());
+    // What the node itself fails, for the stop's message.
+    let mut node_refusals = nf
+        .as_ref()
+        .map_or_else(|| vec!["node_missing".to_owned()], NodeFacts::refusals);
+    if drifted {
+        node_refusals.push("drain_started_at_changed".to_owned());
+    }
+    let node_ok = node_refusals.is_empty();
     if v.evidence.as_deref() != Some(a.evidence.as_str()) {
         v.refusals.push("allowlist_evidence_changed".to_owned());
     }
@@ -1047,7 +1057,10 @@ async fn pin_row(
     if !node_ok {
         t1.rollback().await?;
         return Ok(RowEnd::Stop(
-            "node neither drained nor terminating as recorded; stopping".to_owned(),
+            format!(
+                "node no longer passes its checks ({}); stopping",
+                node_refusals.join(",")
+            ),
             v.refusals,
         ));
     }
@@ -2080,7 +2093,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn pin_stops_when_node_not_drained_and_refuses_drift() -> TestResult {
+    async fn pin_stops_when_the_node_is_let_go_and_refuses_drift() -> TestResult {
         let db = pg_test_db().await?;
         let p = &db.pool;
         let dir = private_dir()?;
@@ -2090,10 +2103,21 @@ mod tests {
         let mut j = Journal::create(&dir.join("a.jsonl"))?;
         let e = pin(p, s.node, &al, &mut j, 8)
             .await
-            .expect_err("node not drained");
+            .expect_err("a let-go node stops the run");
         assert!(
-            e.to_string().contains("neither drained nor terminating"),
+            e.to_string().contains(
+                "node no longer passes its checks (node_not_v2_drain,node_not_drained_or_terminating(none),"
+            ),
             "{e}"
+        );
+        let recs = journal(&dir.join("a.jsonl"))?;
+        let last = recs.last().ok_or("no records")?;
+        assert_eq!(last["phase"], "stopped");
+        assert_eq!(last["pinned"], false);
+        let reasons = last["reasons"].as_array().ok_or("no reasons")?;
+        assert!(
+            reasons.contains(&json!("node_not_drained_or_terminating(none)")),
+            "{reasons:?}"
         );
         assert_eq!(current(p, s.sb).await?, None);
 
@@ -2279,7 +2303,8 @@ mod tests {
             .await
             .expect_err("a moved drain start stops the run");
         assert!(
-            e.to_string().contains("neither drained nor terminating"),
+            e.to_string()
+                .contains("node no longer passes its checks (drain_started_at_changed); stopping"),
             "{e}"
         );
         let recs = journal(&dir.join("j.jsonl"))?;
