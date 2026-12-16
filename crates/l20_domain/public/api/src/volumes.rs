@@ -23,8 +23,8 @@
 
 use std::fmt;
 
-use pplx_space_guest_process::{RelativeGuestPath, validate_guest_path_input};
-use pplx_space_volume_model::{VolumeAccess, VolumeFailureReason, VolumeId};
+use pplx_space_guest_process::validate_guest_path_input;
+use pplx_space_volume_model::{VolumeAccess, VolumeFailureReason, VolumeId, VolumeSubpath};
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -165,8 +165,10 @@ impl SandboxCreateMounts {
     pub fn validate(&self, protected_paths: &[String]) -> Result<(), VolumeApiError> {
         for (index, mount) in self.mounts.iter().enumerate() {
             mount.validate(protected_paths)?;
-            if self.mounts[..index]
+            if self
+                .mounts
                 .iter()
+                .take(index)
                 .any(|other| mount_paths_overlap(&mount.path, &other.path))
             {
                 return Err(VolumeApiError::PathOverlap);
@@ -218,9 +220,8 @@ impl MountVolumeRequest {
         {
             return Err(VolumeApiError::PathReserved);
         }
-        if let Some(subpath) = &self.subpath {
-            RelativeGuestPath::parse(subpath.as_str())
-                .map_err(|_| VolumeApiError::SubpathInvalid)?;
+        if let Some(subpath) = self.subpath.as_deref() {
+            VolumeSubpath::parse(subpath).map_err(|_| VolumeApiError::SubpathInvalid)?;
         }
         Ok(volume_id)
     }

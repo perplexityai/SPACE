@@ -134,6 +134,9 @@ impl InMemoryVolumeApi {
         tenant_id: &str,
         request: &SandboxCreateMounts,
     ) -> Result<(), VolumeApiError> {
+        if request.mounts.is_empty() {
+            return Ok(());
+        }
         request.validate(&self.protected_paths)?;
         let state = self.lock();
         state.available()?;
@@ -156,7 +159,7 @@ impl InMemoryVolumeApi {
         self.lock().now = now;
     }
 
-    /// While set, every call answers [`VolumeApiError::StorageUnavailable`].
+    /// While set, calls requiring volume storage fail with [`VolumeApiError::StorageUnavailable`].
     pub fn set_storage_unavailable(&self, unavailable: bool) {
         self.lock().storage_unavailable = unavailable;
     }
@@ -214,7 +217,9 @@ impl InMemoryVolumeApi {
             Ok(()) => VolumeState::Attached,
             Err(_) if volume.attachments.len() > 1 => {
                 // Only the pending target is lost; earlier mounts still work.
-                volume.attachments.retain(|a| a.operation_id != operation_id);
+                volume
+                    .attachments
+                    .retain(|a| a.operation_id != operation_id);
                 VolumeState::Attached
             }
             Err(VolumeFailureReason::PathNotEmpty) => {

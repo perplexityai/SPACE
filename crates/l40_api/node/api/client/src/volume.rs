@@ -47,9 +47,20 @@ impl AttachVolumeRequest {
 }
 
 impl AttachVolumeResponse {
-    /// Preflight refusals are distinct from terminal operation failures.
-    pub fn failure_reason(&self) -> Option<VolumeFailureReason> {
+    // A nonempty target stops this attempt before connection. It needs no
+    // cleanup, but contradictory evidence invalidates the preflight report.
+    fn checked_outcome(&self) -> AttachOutcome {
         match self.outcome() {
+            AttachOutcome::PathNotEmpty if self.cleanup.is_some() && !self.safe_to_reuse() => {
+                AttachOutcome::AttachOutcomeUnknown
+            }
+            outcome => outcome,
+        }
+    }
+
+    /// A failed target check ends the operation without changing earlier mounts.
+    pub fn failure_reason(&self) -> Option<VolumeFailureReason> {
+        match self.checked_outcome() {
             AttachOutcome::DeviceAttachFailed => Some(VolumeFailureReason::DeviceAttachFailed),
             AttachOutcome::MountFailed => Some(VolumeFailureReason::MountFailed),
             AttachOutcome::PathNotEmpty => Some(VolumeFailureReason::PathNotEmpty),
@@ -98,7 +109,9 @@ impl RuntimeClient {
     ) -> AttachVolumeResponse {
         match self.worker.attach_volume(request).await {
             Ok(reply) if reply.get_ref().outcome() != AttachOutcome::Unspecified => {
-                reply.into_inner()
+                let mut response = reply.into_inner();
+                response.outcome = response.checked_outcome().into();
+                response
             }
             Err(status) if status.code() == tonic::Code::Unimplemented => AttachVolumeResponse {
                 outcome: AttachOutcome::LiveAttachUnsupported.into(),

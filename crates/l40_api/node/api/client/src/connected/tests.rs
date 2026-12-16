@@ -51,16 +51,26 @@ fn volume_rpc_maps_only_terminal_failures_to_operation_reasons() {
         }
         .safe_to_reuse()
     );
-    assert!(
-        !AttachVolumeResponse {
+    for evidence in [
+        VolumeCleanupEvidence {
+            disconnected: false,
+            ..proof
+        },
+        VolumeCleanupEvidence {
+            never_exposed_to_workload: false,
+            ..proof
+        },
+    ] {
+        let reply = AttachVolumeResponse {
             outcome: Outcome::PathNotEmpty.into(),
-            cleanup: Some(VolumeCleanupEvidence {
-                never_exposed_to_workload: false,
-                ..proof
-            }),
-        }
-        .safe_to_reuse()
-    );
+            cleanup: Some(evidence),
+        };
+        assert!(!reply.safe_to_reuse());
+        assert_eq!(
+            reply.failure_reason().map(|reason| reason.as_str()),
+            Some("attach_outcome_unknown")
+        );
+    }
 }
 
 #[test]

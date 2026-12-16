@@ -352,7 +352,9 @@ mod wire {
             volume
         );
         // Whole-volume responses before the new fields are still readable.
-        json.as_object_mut().expect("volume").remove("latest_operation_id");
+        json.as_object_mut()
+            .expect("volume")
+            .remove("latest_operation_id");
         json["attachments"][0]
             .as_object_mut()
             .expect("attachment")
@@ -470,15 +472,26 @@ mod wire {
 
 #[cfg(feature = "schema")]
 #[test]
-fn volume_id_schema_pattern_accepts_only_volume_ids() {
-    let mut generator = schemars::generate::SchemaSettings::draft2020_12().into_generator();
-    let schema =
-        serde_json::to_value(crate::schema::public_volume_id(&mut generator)).expect("serializes");
-    let pattern = regex::Regex::new(schema["pattern"].as_str().expect("has a pattern"))
+fn volume_schema_distinguishes_volume_ids_from_nullable_operation_ids() {
+    let schema = schemars::schema_for!(PublicVolume);
+    let fields = &schema.as_value()["properties"];
+    let pattern = regex::Regex::new(fields["id"]["pattern"].as_str().expect("has a pattern"))
         .expect("pattern compiles");
     assert!(pattern.is_match(&PublicVolumeId::new().to_string()));
     assert!(!pattern.is_match(&PublicSandboxId::new().to_string()));
     assert!(!pattern.is_match(VOLUME_UUID));
+
+    let options = fields["latest_operation_id"]["anyOf"]
+        .as_array()
+        .expect("nullable ID");
+    assert!(options.iter().any(|schema| schema["type"] == "null"));
+    let operation = options
+        .iter()
+        .find_map(|schema| schema["pattern"].as_str())
+        .expect("operation ID pattern");
+    let operation = regex::Regex::new(operation).expect("pattern compiles");
+    assert!(operation.is_match(&operation_id().to_string()));
+    assert!(!operation.is_match(&volume_id().to_string()));
 }
 
 #[cfg(feature = "serde")]
@@ -739,7 +752,16 @@ mod in_memory {
         for path in ["/", "/system", "/system/agent", "/system/./agent//bin"] {
             check(mount(Some(volume.id), path), VolumeApiError::PathReserved);
         }
-        for subpath in ["", "/root", "dir/../other", "../dir", "bad\0path"] {
+        for subpath in [
+            "",
+            ".",
+            "././",
+            "/root",
+            "dir/../other",
+            "../dir",
+            "bad\0path",
+            "bad\npath",
+        ] {
             let mut request = mount(Some(volume.id), "/data");
             request.subpath = Some(subpath.to_string());
             check(request, VolumeApiError::SubpathInvalid);
@@ -749,7 +771,10 @@ mod in_memory {
         ready(api.mount_volume(TENANT, &key("m"), sandbox_id, request))
             .expect("component boundaries, not string prefixes");
         let reserved = ready(api.get_volume(TENANT, volume.id)).expect("reserved");
-        assert_eq!(reserved.attachments[0].subpath.as_deref(), Some("dir/..name"));
+        assert_eq!(
+            reserved.attachments[0].subpath.as_deref(),
+            Some("dir/..name")
+        );
     }
 
     #[test]
@@ -968,10 +993,18 @@ mod in_memory {
     }
 
     #[test]
-    fn storage_outages_refuse_every_call_until_they_end() {
+    fn storage_outages_refuse_volume_calls_but_not_creates_without_mounts() {
         let (api, sandbox_id, volume) = setup();
         api.set_storage_unavailable(true);
         let unavailable = Err(VolumeApiError::StorageUnavailable);
+        assert_eq!(
+            api.validate_create_mounts(TENANT, &SandboxCreateMounts::default()),
+            Ok(())
+        );
+        let request = SandboxCreateMounts {
+            mounts: vec![mount(Some(volume.id), "/data")],
+        };
+        assert_eq!(api.validate_create_mounts(TENANT, &request), unavailable);
         assert_eq!(
             ready(api.create_volume(TENANT, &key("c"), CreateVolumeRequest { limit_mib: 1 }))
                 .map(|_| ()),
@@ -1073,7 +1106,10 @@ mod in_memory {
             .expect("a different target");
             assert!(api.finish_mount(next.operation_id, Err(*reason)));
             attached.latest_operation_id = Some(next.operation_id);
-            assert_eq!(ready(api.get_volume(TENANT, volume.id)), Ok(attached.clone()));
+            assert_eq!(
+                ready(api.get_volume(TENANT, volume.id)),
+                Ok(attached.clone())
+            );
             let record = api.operation(TENANT, next.operation_id).expect("pollable");
             assert_eq!(record.state, OperationState::Failed);
             assert_eq!(

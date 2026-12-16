@@ -78,6 +78,14 @@ async fn volume_replay_preserves_the_original_binding_and_cleanup_outcome() {
         }),
     };
     state.script_volume_detach(Ok(detached)).await;
+    assert_eq!(
+        worker
+            .detach_volume(Request::new(volume_detach("")))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
     for _ in 0..2 {
         let response = worker
             .detach_volume(Request::new(volume_detach("unbind")))
@@ -112,7 +120,7 @@ async fn volume_replay_supports_multiple_operations_for_paths_on_same_volume() {
     };
     let path_not_empty = AttachVolumeResponse {
         outcome: Attach::PathNotEmpty.into(),
-        cleanup: Some(proof),
+        cleanup: None,
     };
     state.script_volume_attach(Ok(attached)).await;
     state.script_volume_attach(Ok(path_not_empty)).await;
@@ -157,7 +165,7 @@ async fn volume_replay_supports_multiple_operations_for_paths_on_same_volume() {
         b_reply.failure_reason().map(|reason| reason.as_str()),
         Some("path_not_empty")
     );
-    assert!(b_reply.safe_to_reuse());
+    assert!(!b_reply.safe_to_reuse(), "the first path is still mounted");
     assert_eq!(
         worker
             .attach_volume(Request::new(op_whole.clone()))
@@ -343,14 +351,6 @@ async fn volume_client_requires_proof_and_never_retries_a_lost_reply() {
         ),
         (Attach::MountFailed, Some(proof), true),
         (Attach::PathNotEmpty, None, false),
-        (
-            Attach::PathNotEmpty,
-            Some(VolumeCleanupEvidence {
-                never_exposed_to_workload: false,
-                ..proof
-            }),
-            false,
-        ),
         (Attach::PathNotEmpty, Some(proof), true),
         (Attach::AttachOutcomeUnknown, Some(proof), false),
         (Attach::SandboxNotRunning, None, false),
@@ -371,6 +371,20 @@ async fn volume_client_requires_proof_and_never_retries_a_lost_reply() {
         assert_eq!(reply.outcome(), outcome);
         assert_eq!(reply.safe_to_reuse(), reusable);
     }
+    state
+        .script_volume_attach(Ok(AttachVolumeResponse {
+            outcome: Attach::PathNotEmpty.into(),
+            cleanup: Some(VolumeCleanupEvidence {
+                never_exposed_to_workload: false,
+                ..proof
+            }),
+        }))
+        .await;
+    let reply = client
+        .attach_volume_once(volume_attach("contradiction"))
+        .await;
+    assert_eq!(reply.outcome(), Attach::AttachOutcomeUnknown);
+    assert!(!reply.safe_to_reuse());
     state
         .script_volume_detach(Ok(DetachVolumeResponse {
             outcome: Detach::Detached.into(),
