@@ -617,6 +617,14 @@ message StartRequest {
   // `RestoreArtifactAsNewContext.artifact_snapshot_id`, which the fork
   // transport already checks against its URI locally.
   optional string expected_local_artifact_id = 20;
+  // Internal-only. Required with `checkpoint = "suspend-cold-boot"` and refused
+  // on any other checkpoint: the exact target execution environment reference
+  // (`sha256:...`) to cold-boot the suspended sandbox's disk under, without
+  // restoring VM memory or mutating the source checkpoint. The attempt it
+  // belongs to is `route_identity.activation_attempt_id`, which is required
+  // with it. A sandbox-manager that predates this field only resumes memory
+  // for a `suspend` checkpoint, so it refuses `suspend-cold-boot`.
+  optional string cold_boot_target_environment = 21;
 }
 
 message StartResponse {

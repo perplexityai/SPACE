@@ -80,6 +80,7 @@ const (
 	sandboxTeardownProtocolDurableSuspend        = "generation-suspend-v1"
 	sandboxSuspendRestoreStorageURIAnnotation    = "space.pplx.net/suspend-restore-storage-uri"
 	sandboxSuspendRestoreSourceNodeAnnotation    = "space.pplx.net/suspend-restore-source-node"
+	sandboxRestoreTargetEnvironmentAnnotation    = "space.pplx.net/restore-target-environment"
 	sandboxArtifactRestoreAsNewAnnotation        = "space.pplx.net/fork-disk-restore"
 	sandboxStoppedMaterializationArtifactID      = "space.pplx.net/stopped-materialization-artifact-id"
 	sandboxDiskMibAnnotation                     = "space.pplx.net/disk-mib"
@@ -515,6 +516,14 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 	if parseErr != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid sandbox runtime upgrade annotations: %v", parseErr)
 	}
+	// A restore target only means something on a cold-boot checkpoint start.
+	// Without a checkpoint the pod would take the ordinary create path below,
+	// so refuse it here rather than silently creating a fresh sandbox.
+	if !useStartRPC && spec.sandboxRestoreTargetEnvironment() != nil {
+		err := coldBootTargetWithoutCheckpoint()
+		emitShimStepError("create", "cold_boot_restore", "cold_boot_restore", err)
+		return nil, err
+	}
 	if artifactRestore != nil {
 		artifactRestore.DiskIoMaxOperationsPerSec = sandboxDiskIOMaxOperationsPerSec
 		artifactRestore.DiskIoMaxBandwidthMibPerSec = sandboxDiskIOMaxBandwidthMiBPerSec
@@ -556,6 +565,15 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 				sandboxPodUID,
 				sandboxActivationAttemptID,
 			),
+		}
+		if err = applyColdBootRestoreRequest(startRequest, spec.sandboxRestoreTargetEnvironment()); err != nil {
+			startSpanSbxmgr.End(err)
+			emitShimStepError("create", "cold_boot_restore", "cold_boot_restore", err)
+			redirect := <-redirectCh
+			if redirect.podIP != "" {
+				removeDataPlaneRedirect(netnsPath, sbxID)
+			}
+			return nil, err
 		}
 		materializeStopped := sandboxCheckpoint != nil && *sandboxCheckpoint == stoppedMaterializationCheckpoint
 		if materializeStopped {
@@ -2608,6 +2626,62 @@ func (s *ociSpec) sandboxStoppedMaterializationArtifactID() string {
 // value to sbx-manager unchanged, and sbx-manager neither restores from nor
 // boots on a checkpoint it doesn't know, so an old shim fails closed.
 const stoppedMaterializationCheckpoint = "stopped-materialization"
+
+// suspendColdBootCheckpoint is the checkpoint annotation of an ordinary
+// suspended restore that cold-boots the checkpoint's disk under an explicit
+// target environment without restoring VM memory. An older shim forwards it
+// unchanged, and an older sbx-manager only resumes memory for "suspend", so it
+// refuses this checkpoint instead of silently resuming memory.
+const suspendColdBootCheckpoint = "suspend-cold-boot"
+
+func (s *ociSpec) sandboxRestoreTargetEnvironment() *string {
+	value := strings.TrimSpace(s.Annotations[sandboxRestoreTargetEnvironmentAnnotation])
+	if value == "" {
+		return nil
+	}
+	return ptr(value)
+}
+
+func coldBootTargetWithoutCheckpoint() error {
+	return status.Errorf(
+		codes.InvalidArgument,
+		"%s requires %s=%s",
+		sandboxRestoreTargetEnvironmentAnnotation,
+		sandboxCheckpointAnnotation,
+		suspendColdBootCheckpoint,
+	)
+}
+
+func applyColdBootRestoreRequest(request *pb.StartRequest, targetEnv *string) error {
+	isColdBoot := request.Checkpoint != nil && *request.Checkpoint == suspendColdBootCheckpoint
+	if !isColdBoot {
+		if targetEnv != nil {
+			return coldBootTargetWithoutCheckpoint()
+		}
+		return nil
+	}
+	if targetEnv == nil {
+		return status.Errorf(
+			codes.InvalidArgument,
+			"%s requires %s",
+			suspendColdBootCheckpoint,
+			sandboxRestoreTargetEnvironmentAnnotation,
+		)
+	}
+	// The cold boot belongs to exactly one activation attempt, the one the
+	// pod's route identity names. sbx-manager checks it, and parses the target
+	// reference, too; refusing here keeps a malformed pod from reaching it.
+	if request.GetRouteIdentity().GetActivationAttemptId() == "" {
+		return status.Errorf(
+			codes.InvalidArgument,
+			"%s requires %s",
+			suspendColdBootCheckpoint,
+			sandboxActivationAttemptIDAnnotation,
+		)
+	}
+	request.ColdBootTargetEnvironment = targetEnv
+	return nil
+}
 
 // markMaterializedStopped makes t the task of a pod whose sandbox was
 // materialized stopped, or upgraded to a stopped target: no VM, so the task

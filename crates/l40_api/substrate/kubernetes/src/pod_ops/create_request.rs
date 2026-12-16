@@ -488,6 +488,9 @@ impl KubernetesSubstrate {
                     extra_tolerations: &[],
                     extra_required_affinity: None,
                     runtime_upgrade: runtime_upgrade.map(|upgrade| Box::new(upgrade.rendered())),
+                    // Set only by the restore-upgrade admission path, which
+                    // doesn't exist yet.
+                    cold_boot_target_environment: None,
                 }
             }
             PodCreateContext::Restore(RestoreContext::Evacuation {
@@ -519,6 +522,7 @@ impl KubernetesSubstrate {
                 extra_tolerations,
                 extra_required_affinity,
                 runtime_upgrade: None,
+                cold_boot_target_environment: None,
             },
         }
     }

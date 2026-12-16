@@ -809,6 +809,18 @@ fn reject_public_operation_activation_attempt(operation: &Option<String>) -> Res
     Ok(())
 }
 
+fn reject_public_cold_boot_restore(
+    checkpoint: &Option<String>,
+    target_environment: &Option<String>,
+) -> Result<(), Status> {
+    if target_environment.is_some() || checkpoint.as_deref() == Some("suspend-cold-boot") {
+        return Err(Status::invalid_argument(
+            "StartSandbox.cold_boot_target_environment is internal-only; use WorkerApiInternal",
+        ));
+    }
+    Ok(())
+}
+
 #[tonic::async_trait]
 impl WorkerApi for WorkerApiService {
     type SpacedListStream = PinnedResponseStream<pplx_space_sbx_mgr_client::proto::SpacedFileInfo>;
@@ -872,6 +884,10 @@ impl WorkerApi for WorkerApiService {
             "StartSandbox",
             &r.get_ref().suspend_restore_storage_uri,
             &r.get_ref().suspend_restore_source_node,
+        )?;
+        reject_public_cold_boot_restore(
+            &r.get_ref().checkpoint,
+            &r.get_ref().cold_boot_target_environment,
         )?;
         if r.get_ref().activation_auto_lifecycle.is_some() {
             require_policy_mutation_authority(&r)?;

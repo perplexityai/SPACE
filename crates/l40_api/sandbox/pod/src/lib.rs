@@ -87,6 +87,17 @@ pub const SANDBOX_STOPPED_MATERIALIZATION_ARTIFACT_ID_ANNOTATION: &str =
 /// `stopped` pod would instead have that shim cold-start whatever stopped row
 /// the node holds for the sandbox.
 pub const STOPPED_MATERIALIZATION_CHECKPOINT: &str = "stopped-materialization";
+/// The [`SANDBOX_CHECKPOINT_ANNOTATION`] value of an ordinary suspended restore
+/// that cold-boots the checkpoint's disk under
+/// [`SANDBOX_RESTORE_TARGET_ENVIRONMENT_ANNOTATION`] without restoring VM
+/// memory. A distinct checkpoint value guarantees an older shim or
+/// sandbox-manager fails closed instead of silently resuming memory under the
+/// checkpoint's original environment.
+pub const SUSPEND_COLD_BOOT_CHECKPOINT: &str = "suspend-cold-boot";
+/// Target execution environment reference (`sha256:...`) for a
+/// [`SUSPEND_COLD_BOOT_CHECKPOINT`] pod.
+pub const SANDBOX_RESTORE_TARGET_ENVIRONMENT_ANNOTATION: &str =
+    "space.pplx.net/restore-target-environment";
 pub const SANDBOX_DISK_MIB_ANNOTATION: &str = "space.pplx.net/disk-mib";
 pub const SANDBOX_DISK_IO_MAX_OPERATIONS_PER_SEC_ANNOTATION: &str =
     "space.pplx.net/disk-io-max-operations-per-sec";
@@ -722,9 +733,15 @@ pub enum SandboxPodRequest<'a> {
         stopped_materialization: Option<StoppedMaterialization<'a>>,
         /// Set only on a pod that boots the sandbox under another execution
         /// environment; see [`PodRuntimeUpgrade`]. It excludes
-        /// `stopped_materialization` and `fork_disk_restore`, which name other
-        /// intents for the same checkpoint annotation.
+        /// `stopped_materialization`, `fork_disk_restore`, and
+        /// `cold_boot_target_environment`, which name other intents for the
+        /// same checkpoint annotation.
         runtime_upgrade: Option<Box<PodRuntimeUpgrade<'a>>>,
+        /// Set only on an ordinary suspended restore that cold-boots the
+        /// checkpoint's disk under an explicit target execution environment
+        /// without restoring VM memory; renders [`SUSPEND_COLD_BOOT_CHECKPOINT`]
+        /// and [`SANDBOX_RESTORE_TARGET_ENVIRONMENT_ANNOTATION`].
+        cold_boot_target_environment: Option<Box<pplx_space_execution_spec::EnvironmentReference>>,
         /// Direct source-node assignment while no portable fallback exists.
         direct_node_name: Option<&'a str>,
         /// Source-node affinity preference once S3 fallback is available.
@@ -900,11 +917,16 @@ pub struct StoppedMaterialization<'a> {
 pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodRequest<'_>) -> Pod {
     let cold_create = matches!(&request, SandboxPodRequest::OnDemand { .. });
     let is_pooled = matches!(&request, SandboxPodRequest::Pooled { .. });
-    let runtime_upgrade = match &request {
+    let (runtime_upgrade, cold_boot_target_environment) = match &request {
         SandboxPodRequest::Restore {
-            runtime_upgrade, ..
-        } => runtime_upgrade.as_deref().copied(),
-        SandboxPodRequest::OnDemand { .. } | SandboxPodRequest::Pooled { .. } => None,
+            runtime_upgrade,
+            cold_boot_target_environment,
+            ..
+        } => (
+            runtime_upgrade.as_deref().copied(),
+            cold_boot_target_environment.as_deref().copied(),
+        ),
+        SandboxPodRequest::OnDemand { .. } | SandboxPodRequest::Pooled { .. } => (None, None),
     };
     let empty_tolerations: &[PodToleration] = &[];
     let (
@@ -960,6 +982,7 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
             fork_disk_restore,
             stopped_materialization,
             runtime_upgrade,
+            cold_boot_target_environment,
             direct_node_name,
             preferred_node_name,
             restore_node_shortlist,
@@ -968,11 +991,22 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
         } => {
             debug_assert!(
                 runtime_upgrade.is_none()
-                    || (stopped_materialization.is_none() && fork_disk_restore.is_none()),
+                    || (stopped_materialization.is_none()
+                        && fork_disk_restore.is_none()
+                        && cold_boot_target_environment.is_none()),
                 "a runtime upgrade pod names no other restore intent"
+            );
+            debug_assert!(
+                cold_boot_target_environment.is_none()
+                    || (stopped_materialization.is_none()
+                        && fork_disk_restore.is_none()
+                        && artifact_kind == pplx_space_snapshot_model::ArtifactKind::Full),
+                "cold-boot restore applies only to full suspend checkpoints"
             );
             let checkpoint = if runtime_upgrade.is_some() {
                 Some(RUNTIME_UPGRADE_CHECKPOINT)
+            } else if cold_boot_target_environment.is_some() {
+                Some(SUSPEND_COLD_BOOT_CHECKPOINT)
             } else {
                 fork_disk_restore
                     .is_none()
@@ -1163,6 +1197,12 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
         annotations.insert(
             SANDBOX_STOPPED_MATERIALIZATION_ARTIFACT_ID_ANNOTATION.to_string(),
             materialization.artifact_id.to_string(),
+        );
+    }
+    if let Some(target_env) = cold_boot_target_environment {
+        annotations.insert(
+            SANDBOX_RESTORE_TARGET_ENVIRONMENT_ANNOTATION.to_string(),
+            target_env.to_string(),
         );
     }
     if let Some(upgrade) = runtime_upgrade {

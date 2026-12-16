@@ -273,6 +273,7 @@ pub fn direct_restore_start_request(
         operation_activation_attempt_id: None,
         restore_artifact_as_new: None,
         expected_local_artifact_id: None,
+        cold_boot_target_environment: None,
         sandbox_id,
         vcpu: None,
         memory_mib: None,

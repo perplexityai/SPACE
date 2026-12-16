@@ -653,6 +653,21 @@ impl SandboxManagerService {
                 ALLOW_SANDBOX_START_CONTEXT,
             )?;
         }
+        if req.cold_boot_target_environment.is_some()
+            || req.checkpoint.as_deref()
+                == Some(cold_boot_restore_intent::SUSPEND_COLD_BOOT_CHECKPOINT)
+        {
+            self.authorize_peer(
+                &request,
+                "Start.cold_boot_target_environment",
+                ALLOW_SANDBOX_START_CONTEXT,
+            )?;
+        }
+        // Nothing here can run a cold-boot restore yet, so a well-formed one
+        // is refused before any lookup, staging or launch.
+        if let Some(intent) = cold_boot_restore_intent::decode_cold_boot_restore_intent(&req)? {
+            return Err(cold_boot_restore_intent::refuse_unsupported(&intent));
+        }
         // Restores may target a sandbox that does not have a local row yet;
         // start_sandbox stages the durable artifact and inserts it.
         let checkpoint = req.checkpoint.as_deref().unwrap_or("");

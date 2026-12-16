@@ -341,6 +341,7 @@ impl KubernetesSubstrate {
                     // carries no source-node pin (`direct_node_name: None`),
                     // so kube-scheduler places it inside the set.
                     node_group_placement: node_group_placement.placement(),
+                    cold_boot_target_environment: None,
                     runtime_upgrade: None,
                 }
             }

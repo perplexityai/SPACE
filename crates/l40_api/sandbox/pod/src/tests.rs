@@ -624,6 +624,7 @@ fn build_sandbox_pod_direct_restore_keeps_artifact_kind_and_node_assignment() {
                 extra_required_affinity: None,
                 node_group_placement: None,
                 runtime_upgrade: None,
+                cold_boot_target_environment: None,
             },
         );
 
@@ -902,6 +903,7 @@ fn build_sandbox_pod_source_pinned_restore_skips_node_services_bias() {
             fork_disk_restore: None,
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
 
@@ -1013,6 +1015,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             extra_required_affinity: None,
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
     let restore_portable = build_sandbox_pod(
@@ -1038,6 +1041,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             extra_required_affinity: None,
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
     // Source-aware hard pin on: the same portable restore renders a required
@@ -1070,6 +1074,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             extra_required_affinity: None,
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
     // Shortlist mode: ORed required terms for source + fallbacks, the
@@ -1104,6 +1109,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             extra_required_affinity: None,
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
     let restore_storage_only = build_sandbox_pod(
@@ -1129,6 +1135,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             extra_required_affinity: None,
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
     // Runtime upgrade pods: the shim calls `UpgradeRuntime` instead of
@@ -1170,6 +1177,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
                     extra_required_affinity: None,
                     node_group_placement: None,
                     runtime_upgrade: Some(Box::new(upgrade)),
+                    cold_boot_target_environment: None,
                 },
             )
         };
@@ -1237,6 +1245,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             extra_required_affinity: Some(("space.pplx.net/rollout-cohort", "test-2")),
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
     let restore_fork_disk = build_sandbox_pod(
@@ -1266,6 +1275,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             extra_required_affinity: None,
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
     // BYOK: an encrypted cold create renders the volume-encryption
@@ -1431,6 +1441,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             extra_tolerations: &[],
             extra_required_affinity: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
     let pooled_placed = build_sandbox_pod(
@@ -1476,6 +1487,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             extra_tolerations: &[],
             extra_required_affinity: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
     let mismatched_placement = NodeGroupPlacement::for_caller(
@@ -1657,6 +1669,7 @@ fn every_sandbox_pod_shape_requests_one_network_slot() {
                 extra_required_affinity: None,
                 node_group_placement: None,
                 runtime_upgrade: None,
+                cold_boot_target_environment: None,
             },
         ),
         build_sandbox_pod(
@@ -1790,6 +1803,7 @@ fn portable_restore_prefers_source_node_and_carries_remote_fallback() {
             extra_required_affinity: None,
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
 
@@ -1933,6 +1947,7 @@ fn build_sandbox_pod_hard_pins_portable_restore_to_source_node() {
             extra_required_affinity: None,
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
 
@@ -2008,6 +2023,7 @@ fn build_sandbox_pod_source_annotation_without_pin_renders_no_source_affinity() 
             extra_required_affinity: None,
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
 
@@ -2074,6 +2090,7 @@ fn build_sandbox_pod_shortlist_renders_or_terms_with_preferred_source() {
             extra_required_affinity: None,
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
 
@@ -2156,6 +2173,7 @@ fn build_sandbox_pod_hard_pin_without_ssd_affinity_omits_placement_block() {
             extra_required_affinity: None,
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
 
@@ -2213,6 +2231,7 @@ fn restore_with_extra_tolerations_renders_pod_tolerations() {
             extra_required_affinity: None,
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
 
@@ -2330,6 +2349,7 @@ fn extra_required_affinity_renders_into_required_node_selector_term() {
             extra_required_affinity: Some(("space.pplx.net/rollout-cohort", "test-2")),
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
     let spec = pod.spec.as_ref().unwrap();
@@ -2636,6 +2656,7 @@ fn node_group_placement_and_drain_cohort_are_anded_in_one_term() {
             fork_disk_restore: None,
             restore_node_shortlist: Vec::new(),
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
 
@@ -2776,6 +2797,7 @@ fn local_only_restore_keeps_direct_node_assignment_under_placement() {
             extra_tolerations: &[],
             extra_required_affinity: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
 
@@ -2963,6 +2985,7 @@ fn soft_pinned_restore_suppresses_the_dedicated_preference() {
             extra_tolerations: &[],
             extra_required_affinity: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
 
@@ -3169,6 +3192,7 @@ fn restore_shortlist_suppresses_dedicated_preference_but_keeps_toleration() {
             extra_required_affinity: None,
             fork_disk_restore: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
 
@@ -3559,6 +3583,7 @@ fn an_empty_preferred_node_name_does_not_drop_the_required_shortlist() {
             extra_tolerations: &[],
             extra_required_affinity: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
 
@@ -3794,6 +3819,7 @@ fn render_stopped_re_placement(stopped_materialization: Option<StoppedMaterializ
             extra_required_affinity: None,
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     )
 }
@@ -3928,6 +3954,7 @@ fn a_direct_assigned_restore_still_requires_its_environment() {
                 extra_required_affinity: None,
                 node_group_placement: None,
                 runtime_upgrade: None,
+                cold_boot_target_environment: None,
             },
         )
     };
@@ -3983,6 +4010,7 @@ fn every_shortlist_term_repeats_the_environment_requirement() {
             fork_disk_restore: None,
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
 
@@ -4440,4 +4468,84 @@ fn gpu_pod_spec_node_selector_does_not_overwrite_base_placement_constraints() {
         Some("prod-only"),
         "GPU node selector must preserve extra base node selector labels"
     );
+}
+
+fn render_suspended_restore(
+    cold_boot_target_environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+) -> Pod {
+    let env = BTreeMap::new();
+    let config = test_pod_config();
+    let auto_lifecycle_json = test_auto_lifecycle_json();
+    let network_policy_json = test_network_policy_json();
+    let sandbox_owner = test_sandbox_owner();
+    let runtime = test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json);
+    build_sandbox_pod(
+        &config,
+        SandboxPodRequest::Restore {
+            stopped_materialization: None,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
+            common: test_common(
+                "space-sbx-019de67463d77ef0a5888e106a878093-g5",
+                TEST_SANDBOX_ID,
+                5,
+                &env,
+            ),
+            runtime,
+            suspend_restore_storage_uri: Some(STOPPED_RE_PLACEMENT_STORAGE_URI),
+            suspend_restore_source_node: None,
+            fork_disk_restore: None,
+            direct_node_name: None,
+            preferred_node_name: None,
+            restore_node_shortlist: Vec::new(),
+            extra_tolerations: &[],
+            extra_required_affinity: None,
+            node_group_placement: None,
+            runtime_upgrade: None,
+            cold_boot_target_environment: cold_boot_target_environment.map(Box::new),
+        },
+    )
+}
+
+#[test]
+fn a_cold_boot_restore_renders_its_own_checkpoint_and_exact_target() {
+    let target = bound_environment();
+    let pod = render_suspended_restore(Some(target));
+    let annotations = pod.metadata.annotations.as_ref().unwrap();
+    // A distinct checkpoint value, not "suspend": a sandbox-manager that
+    // predates it only resumes memory for "suspend", so it refuses this one
+    // instead of resuming the checkpoint's memory under its original
+    // environment.
+    assert_eq!(
+        annotations
+            .get(SANDBOX_CHECKPOINT_ANNOTATION)
+            .map(String::as_str),
+        Some(SUSPEND_COLD_BOOT_CHECKPOINT)
+    );
+    assert_eq!(
+        annotations
+            .get(SANDBOX_RESTORE_TARGET_ENVIRONMENT_ANNOTATION)
+            .map(String::as_str),
+        Some(target.to_string().as_str())
+    );
+    // The checkpoint's storage URI still rides along: cold boot uses the
+    // ordinary restore's staged disk.
+    assert_eq!(
+        annotations
+            .get(SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION)
+            .map(String::as_str),
+        Some(STOPPED_RE_PLACEMENT_STORAGE_URI)
+    );
+}
+
+#[test]
+fn an_ordinary_suspended_restore_renders_no_cold_boot_intent() {
+    let pod = render_suspended_restore(None);
+    let annotations = pod.metadata.annotations.as_ref().unwrap();
+    assert_eq!(
+        annotations
+            .get(SANDBOX_CHECKPOINT_ANNOTATION)
+            .map(String::as_str),
+        Some("suspend")
+    );
+    assert!(!annotations.contains_key(SANDBOX_RESTORE_TARGET_ENVIRONMENT_ANNOTATION));
 }

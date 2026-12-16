@@ -10121,6 +10121,7 @@ pub(crate) mod service_tests {
             route_identity,
             restore_artifact_as_new: None,
             expected_local_artifact_id: None,
+            cold_boot_target_environment: None,
         }
     }
 
@@ -20131,6 +20132,155 @@ pub(crate) mod service_tests {
         }
     }
 
+    /// A cold-boot restore start as the shim forwards it: the pod's
+    /// `suspend-cold-boot` checkpoint, the exact target environment, the
+    /// checkpoint's URI and the route's activation attempt. This
+    /// sandbox-manager can't run one yet, so it must refuse whether or not
+    /// the node holds the suspended row, with nothing staged, launched or
+    /// resumed from memory. A sandbox-manager that predates the field
+    /// refuses the same request too; see
+    /// `an_old_reader_refuses_a_cold_boot_checkpoint_without_resuming_memory`.
+    #[tokio::test]
+    async fn a_cold_boot_restore_start_is_refused_without_booting() {
+        for local_row in [false, true] {
+            let conn = crate::db::test_conn();
+            let sandbox_id = SandboxId::new().to_string();
+            if local_row {
+                insert_test_sandbox(&conn, &sandbox_id, SandboxState::Suspended);
+            }
+            let mut service = service_with_runtime_probe(conn, false);
+            shut_the_launch_gate(&mut service);
+
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                service.start(internal_request(StartRequest {
+                    sandbox_id: sandbox_id.clone(),
+                    checkpoint: Some("suspend-cold-boot".to_string()),
+                    cold_boot_target_environment: Some(format!("sha256:{}", "e".repeat(64))),
+                    netns_path: Some("/var/run/netns/test".to_string()),
+                    suspend_restore_storage_uri: Some(format!(
+                        "s3://snapshots/suspend/{sandbox_id}/{}?region=us-east-1",
+                        Uuid::now_v7()
+                    )),
+                    route_identity: Some(pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity {
+                        execution_generation: Some(7),
+                        activation_attempt_id: Some(Uuid::now_v7().to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            )
+            .await
+            .expect("the refusal must not wait behind the Firecracker launch gate")
+            .expect_err("a cold-boot restore must not start the sandbox here");
+
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+            let lookup = service.lookup_sandbox(&sandbox_id);
+            if local_row {
+                let row = lookup.expect("the suspended row must survive the refusal");
+                assert_eq!(row.state, SandboxStatus::from(SandboxState::Suspended));
+                assert_eq!(row.pid, None, "nothing may have launched");
+            } else {
+                assert!(
+                    lookup.is_err(),
+                    "a refused request must not have materialized a row"
+                );
+            }
+        }
+    }
+
+    /// The start path a sandbox-manager without the cold-boot decode runs,
+    /// which this crate's `start_sandbox` still is below the gRPC handler.
+    /// Field 21 is unknown there, so only the `suspend-cold-boot` checkpoint
+    /// arrives. It isn't `suspend`, so nothing materializes a missing row
+    /// (`NOT_FOUND`) and a suspended row isn't resumed from memory
+    /// (`FAILED_PRECONDITION`). Either way the row and its pid are untouched.
+    #[tokio::test]
+    async fn an_old_reader_refuses_a_cold_boot_checkpoint_without_resuming_memory() {
+        for local_row in [false, true] {
+            let conn = crate::db::test_conn();
+            let sandbox_id = SandboxId::new().to_string();
+            if local_row {
+                insert_test_sandbox(&conn, &sandbox_id, SandboxState::Suspended);
+            }
+            let mut service = service_with_runtime_probe(conn, false);
+            shut_the_launch_gate(&mut service);
+
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                service.start_sandbox(
+                    StartRequest {
+                        sandbox_id: sandbox_id.clone(),
+                        checkpoint: Some("suspend-cold-boot".to_string()),
+                        netns_path: Some("/var/run/netns/test".to_string()),
+                        suspend_restore_storage_uri: Some(format!(
+                            "s3://snapshots/suspend/{sandbox_id}/{}?region=us-east-1",
+                            Uuid::now_v7()
+                        )),
+                        route_identity: Some(
+                            pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity {
+                                execution_generation: Some(7),
+                                activation_attempt_id: Some(Uuid::now_v7().to_string()),
+                                ..Default::default()
+                            },
+                        ),
+                        ..Default::default()
+                    },
+                    false,
+                ),
+            )
+            .await
+            .expect("the refusal must not wait behind the Firecracker launch gate")
+            .expect_err("an old reader must not start a cold-boot checkpoint");
+
+            let lookup = service.lookup_sandbox(&sandbox_id);
+            if local_row {
+                assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+                let row = lookup.expect("the suspended row must survive the refusal");
+                assert_eq!(row.state, SandboxStatus::from(SandboxState::Suspended));
+                assert_eq!(row.pid, None, "nothing may have launched");
+            } else {
+                assert_eq!(error.code(), tonic::Code::NotFound, "{error}");
+                assert!(
+                    lookup.is_err(),
+                    "a refused request must not have materialized a row"
+                );
+            }
+        }
+    }
+
+    /// A cold-boot target on an ordinary `suspend` restore is malformed, so
+    /// it's refused before the memory restore it would otherwise ride on.
+    #[tokio::test]
+    async fn a_stray_cold_boot_target_on_an_ordinary_restore_is_refused() {
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &sandbox_id, SandboxState::Suspended);
+        let mut service = service_with_runtime_probe(conn, false);
+        shut_the_launch_gate(&mut service);
+
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            service.start(internal_request(StartRequest {
+                sandbox_id: sandbox_id.clone(),
+                checkpoint: Some("suspend".to_string()),
+                cold_boot_target_environment: Some(format!("sha256:{}", "e".repeat(64))),
+                netns_path: Some("/var/run/netns/test".to_string()),
+                ..Default::default()
+            })),
+        )
+        .await
+        .expect("the refusal must not wait behind the Firecracker launch gate")
+        .expect_err("a stray cold-boot target must not start the sandbox");
+
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+        let row = service
+            .lookup_sandbox(&sandbox_id)
+            .expect("the suspended row must survive the refusal");
+        assert_eq!(row.state, SandboxStatus::from(SandboxState::Suspended));
+        assert_eq!(row.pid, None, "nothing may have launched");
+    }
+
     /// A `Wake` asking for the stopped target with no start context carries
     /// neither the artifact URI nor the expected artifact id, so delegating it
     /// to `Start` now refuses it at the wire boundary instead of letting it
@@ -23338,6 +23488,7 @@ pub(crate) mod service_tests {
             operation_activation_attempt_id: None,
             restore_artifact_as_new: None,
             expected_local_artifact_id: None,
+            cold_boot_target_environment: None,
             sandbox_id: "sbx".to_string(),
             vcpu: None,
             memory_mib: None,
