@@ -15,7 +15,7 @@ import {
 import { isNodeSortKey, sortNodes, type NodeSortFacts, type NodeSortKey, type NodeSortOrder } from '@/lib/node-sort';
 import { listedNodes, listedWorkers, shownName, type HeartbeatFilter } from '@/lib/node-filter';
 import { TypedConfirmModal } from '@/components/typed-confirm-modal';
-import { DrainPreviewAll, ReadinessBadge } from '@/components/drain-preview';
+import { DrainPreviewAll, DrainPreviewPanel, ReadinessBadge } from '@/components/drain-preview';
 import {
   DRAIN_CHANGED,
   compactDrainCell,
@@ -72,6 +72,7 @@ import {
   Checkbox,
   Form,
   Input,
+  Modal,
   Popconfirm,
   Select,
   Space,
@@ -480,6 +481,7 @@ export default function NodesPage() {
   // The last readiness check: its rows in the order of the
   // nodes it previewed, filled in as each answers.
   const [previewAll, setPreviewAll] = useState<{ total: number; rows: (PreviewRow | undefined)[]; running: boolean } | null>(null);
+  const [previewDetails, setPreviewDetails] = useState<{ name: string; row: PreviewRow } | null>(null);
   const previewAllAbort = useRef<AbortController | null>(null);
   // Opens the fills before the targets effect below starts the first one, and
   // closes them on unmount, so a Refresh or node action that finishes later
@@ -951,7 +953,23 @@ export default function NodesPage() {
       render: (_, node) => {
         if (node.role !== 'worker') return null;
         const row = readinessByNode.get(node.id);
-        return <div data-readiness-node={node.id}><ReadinessBadge result={row?.readiness} failure={row?.failure} /></div>;
+        return (
+          <div data-readiness-node={node.id} style={{ minWidth: 144 }}>
+            <ReadinessBadge result={row?.readiness} failure={row?.failure} />
+            {row?.readiness.verdict === 'unknown' && (
+              row.failure || row.readiness.reasons.length || row.readiness.pending?.length || row.readiness.blocked?.length
+            ) ? (
+              <Button
+                size="small"
+                type="link"
+                aria-label={`View details: drain readiness for ${shownName(node)}`}
+                onClick={() => setPreviewDetails({ name: shownName(node), row })}
+              >
+                View details
+              </Button>
+            ) : null}
+          </div>
+        );
       },
     },
     {
@@ -1363,6 +1381,22 @@ export default function NodesPage() {
         }}
         style={{ marginBottom: 24 }}
       />
+      <Modal
+        open={previewDetails !== null}
+        title={previewDetails?.name}
+        width={900}
+        footer={null}
+        onCancel={() => setPreviewDetails(null)}
+      >
+        {previewDetails ? (
+          <DrainPreviewPanel
+            preview={null}
+            failure={previewDetails.row.failure}
+            failureReadiness={previewDetails.row.readiness}
+            loading={false}
+          />
+        ) : null}
+      </Modal>
       <TypedConfirmModal
         open={typedAction !== null}
         title={typedAction ? `${typedAction.item.label} ${typedAction.node.name ?? typedAction.node.id}?` : ''}
