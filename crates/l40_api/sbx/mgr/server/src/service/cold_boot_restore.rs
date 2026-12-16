@@ -66,6 +66,32 @@ fn probe_snapshot_dir_identity(path: &Path) -> std::io::Result<SnapshotDirIdenti
     }
 }
 
+fn probe_snapshot_vmstate_sha256(snapshot_dir: &Path) -> std::io::Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let vmstate_path = snapshot_dir.join("vmstate");
+    let mut file = match std::fs::File::open(&vmstate_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        let Some(chunk) = buf.get(..read) else {
+            break;
+        };
+        hasher.update(chunk);
+    }
+    let digest = hasher.finalize();
+    Ok(Some(digest.iter().map(|b| format!("{b:02x}")).collect()))
+}
+
 /// Armed rollback sidecar written before mutating `instance/` or SQLite
 /// `execution_metadata`, and removed as soon as the attempt reaches `Started`.
 /// Binding it to `checkpoint_local_artifact_id` ensures a stale backup left
@@ -84,6 +110,17 @@ struct ArmedColdBootRollback {
     checkpoint_storage_uri: Option<String>,
     #[serde(default)]
     snapshot_dir_identity: Option<SnapshotDirIdentity>,
+    /// Content fingerprint of `snapshot/vmstate` at arming time, paired with
+    /// `snapshot_dir_identity` so a URI-only retry without a request URI can
+    /// prove the exact staged checkpoint is still on disk without relying
+    /// solely on directory `(dev, ino)` (which Btrfs subvolume roots can share).
+    #[serde(default)]
+    snapshot_vmstate_sha256: Option<String>,
+    /// Whether sandbox-root `metadata.json` existed before this attempt mutated
+    /// local state; `Some(false)` removes any partial E1 `metadata.json` on
+    /// rollback so a failed fresh cross-node cold boot restores clean absence.
+    #[serde(default)]
+    metadata_existed: Option<bool>,
     /// Durable proof that this cold-boot attempt reached a committed state
     /// (`Started` or `Paused`). Once set, rollback never undoes disk state, and
     /// startup/periodic settlement can finish retiring the backup even if
@@ -331,7 +368,8 @@ pub(super) async fn preserve_before_cold_boot(
     }
 
     let metadata_path = sandbox_dir.join("metadata.json");
-    if metadata_path.exists() {
+    let metadata_existed = metadata_path.exists();
+    if metadata_existed {
         let bytes = std::fs::read(&metadata_path).map_err(|error| {
             Status::failed_precondition(format!("read {}: {error}", metadata_path.display()))
         })?;
@@ -366,6 +404,12 @@ pub(super) async fn preserve_before_cold_boot(
             )));
         }
     };
+    let snapshot_vmstate_sha256 =
+        probe_snapshot_vmstate_sha256(&snapshot_dir).map_err(|error| {
+            Status::internal(format!(
+                "fingerprint snapshot vmstate before cold-boot: {error}"
+            ))
+        })?;
     let attempt_id = Uuid::now_v7();
     let armed = ArmedColdBootRollback {
         attempt_id: Some(attempt_id),
@@ -374,6 +418,8 @@ pub(super) async fn preserve_before_cold_boot(
         checkpoint_local_artifact_id: effective_artifact_id,
         checkpoint_storage_uri: effective_storage_uri.map(str::to_string),
         snapshot_dir_identity,
+        snapshot_vmstate_sha256,
+        metadata_existed: Some(metadata_existed),
         committed: false,
         previous_execution: sandbox.execution_metadata.clone(),
     };
@@ -415,6 +461,8 @@ fn classify_cold_boot_rollback(
     armed: Option<&ArmedColdBootRollback>,
     current_local_artifact_id: Option<LocalArtifactId>,
     current_storage_uri: Option<RollbackStorageUri<'_>>,
+    current_snapshot_dir_identity: Option<SnapshotDirIdentity>,
+    current_vmstate_sha256: Option<&str>,
 ) -> ColdBootRollbackDecision {
     let Some(record) = armed else {
         return ColdBootRollbackDecision::DiscardStale;
@@ -437,7 +485,10 @@ fn classify_cold_boot_rollback(
     // URI-only armed record: only a verified staged storage URI mismatch proves
     // a replacement checkpoint is installed and allows discarding the backup.
     // An unstaged request URI mismatch keeps the backup armed until staging
-    // completes; a local pin alone also fails closed as KeepArmed.
+    // completes; a local pin alone also fails closed as KeepArmed. When a
+    // local-only retry carries neither a local pin nor a request URI, allow
+    // rollback only when BOTH the staged `snapshot/` directory identity AND the
+    // `snapshot/vmstate` SHA-256 content fingerprint match the armed attempt.
     match current_storage_uri {
         Some(RollbackStorageUri::Staged(uri)) if uri != armed_uri => {
             ColdBootRollbackDecision::DiscardStale
@@ -452,7 +503,18 @@ fn classify_cold_boot_rollback(
                 ColdBootRollbackDecision::KeepArmed
             }
         }
-        None => ColdBootRollbackDecision::KeepArmed,
+        None => {
+            if current_local_artifact_id.is_none()
+                && record.snapshot_dir_identity.is_some()
+                && record.snapshot_dir_identity == current_snapshot_dir_identity
+                && record.snapshot_vmstate_sha256.is_some()
+                && record.snapshot_vmstate_sha256.as_deref() == current_vmstate_sha256
+            {
+                ColdBootRollbackDecision::Rollback
+            } else {
+                ColdBootRollbackDecision::KeepArmed
+            }
+        }
     }
 }
 
@@ -485,10 +547,41 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
         None
     };
 
+    let (current_snapshot_dir_identity, current_vmstate_sha256) = if current_storage_uri.is_none()
+        && sandbox.current_local_artifact_id.is_none()
+        && armed.as_ref().is_some_and(|record| {
+            !record.committed
+                && record.checkpoint_local_artifact_id.is_none()
+                && record.checkpoint_storage_uri.is_some()
+        }) {
+        let snapshot_dir = super::suspend_snapshot_publication::canonical_suspend_snapshot_dir(
+            &cache_root.join(sandbox_id),
+        );
+        let dir_id = match probe_snapshot_dir_identity(&snapshot_dir) {
+            Ok(SnapshotDirIdentityProbe::Present(identity)) => Some(identity),
+            Ok(SnapshotDirIdentityProbe::NotFound | SnapshotDirIdentityProbe::NonDir) => None,
+            Err(error) => {
+                return Err(Status::internal(format!(
+                    "inspect snapshot directory during cold-boot rollback: {error}"
+                )));
+            }
+        };
+        let vmstate_sha = probe_snapshot_vmstate_sha256(&snapshot_dir).map_err(|error| {
+            Status::internal(format!(
+                "fingerprint snapshot vmstate during cold-boot rollback: {error}"
+            ))
+        })?;
+        (dir_id, vmstate_sha)
+    } else {
+        (None, None)
+    };
+
     match classify_cold_boot_rollback(
         armed.as_ref(),
         sandbox.current_local_artifact_id,
         current_storage_uri,
+        current_snapshot_dir_identity,
+        current_vmstate_sha256.as_deref(),
     ) {
         ColdBootRollbackDecision::Rollback => {}
         ColdBootRollbackDecision::DiscardStale => {
@@ -525,12 +618,23 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
         }
     }
 
+    let live_metadata_path = cache_root.join(sandbox_id).join("metadata.json");
     if meta_path.exists() {
         let bytes = std::fs::read(&meta_path)
             .map_err(|error| Status::internal(format!("read preserved metadata.json: {error}")))?;
-        write_metadata_file_atomic(&cache_root.join(sandbox_id).join("metadata.json"), &bytes)
+        write_metadata_file_atomic(&live_metadata_path, &bytes)
             .map_err(|error| Status::internal(format!("restore metadata.json: {error}")))?;
         remove_sidecar_file(sandbox_id, &meta_path);
+    } else if armed.as_ref().and_then(|record| record.metadata_existed) == Some(false) {
+        match std::fs::remove_file(&live_metadata_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Status::internal(format!(
+                    "remove partial cold-boot metadata.json: {error}"
+                )));
+            }
+        }
     }
 
     let db = service.db_conn()?;
@@ -563,9 +667,9 @@ fn mark_cold_boot_committed_locked(
     cache_root: &Path,
     sandbox_id: &str,
     record: &mut ArmedColdBootRollback,
-) {
+) -> bool {
     if record.committed {
-        return;
+        return true;
     }
     let mut updated = record.clone();
     updated.committed = true;
@@ -576,15 +680,65 @@ fn mark_cold_boot_committed_locked(
         )
         .map_err(serde_json::Error::io)
     }) {
-        Ok(()) => record.committed = true,
+        Ok(()) => {
+            record.committed = true;
+            true
+        }
         Err(error) => {
             tracing::warn!(
                 sandbox_id,
                 %error,
                 "failed to persist committed flag on armed cold-boot marker"
             );
+            false
         }
     }
+}
+
+/// Persist durable commit proof before `MarkStopped` cleanup transitions a
+/// `Started`/`Paused` row to `Stopping`/`Stopped`, closing the race where Stop
+/// or periodic exit recovery lands between `complete_restore_and_mark_final`
+/// and `discard_preserved_cold_boot`. Fails closed (`Unavailable`) if the armed
+/// marker cannot be inspected or updated so `MarkStopped` never erases the sole
+/// `Started`/`Paused` evidence while `committed: true` isn't durably persisted.
+/// Must be called while the caller holds the sandbox cleanup fence.
+pub(super) async fn record_committed_before_stop(
+    service: &SandboxManagerService,
+    sandbox_id: &str,
+) -> Result<(), Status> {
+    let cache_root = service.cache_root();
+    let armed_path = preserved_armed_path(cache_root, sandbox_id);
+    match std::fs::symlink_metadata(&armed_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(Status::unavailable(format!(
+                "inspect armed cold-boot marker before stop: {error}"
+            )));
+        }
+    }
+    let lock = cold_boot_backup_lock(sandbox_id);
+    let _backup_guard = lock.lock().await;
+    if let Ok(live_row) = service.lookup_sandbox(sandbox_id)
+        && is_committed_cold_boot_state(live_row.state)
+        && let Some(live_gen) = live_row.space_api_route_identity.execution_generation
+        && let Ok(bytes) = std::fs::read(&armed_path)
+        && let Ok(mut record) = serde_json::from_slice::<ArmedColdBootRollback>(&bytes)
+        && record.execution_generation == Some(live_gen)
+        && record.target_environment.is_none_or(|armed_target| {
+            live_row
+                .execution_metadata
+                .as_ref()
+                .and_then(pplx_space_execution_spec::ExecutionMetadata::environment)
+                == Some(armed_target)
+        })
+        && !mark_cold_boot_committed_locked(cache_root, sandbox_id, &mut record)
+    {
+        return Err(Status::unavailable(
+            "failed to persist cold-boot commit proof before stopping; retry",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn has_armed_cold_boot_backup(cache_root: &Path, sandbox_id: &str) -> bool {
@@ -702,8 +856,9 @@ pub(super) async fn discard_preserved_cold_boot(
         if let Ok(bytes) = std::fs::read(&armed_path)
             && let Ok(mut record) = serde_json::from_slice::<ArmedColdBootRollback>(&bytes)
             && record.attempt_id == Some(expected_attempt_id)
+            && !mark_cold_boot_committed_locked(cache_root, sandbox_id, &mut record)
         {
-            mark_cold_boot_committed_locked(cache_root, sandbox_id, &mut record);
+            return;
         }
     }
     let CleanupLockTryResult::Acquired(_cleanup_fence) = service.try_cleanup_fence(sandbox_id)
@@ -715,10 +870,13 @@ pub(super) async fn discard_preserved_cold_boot(
     let Ok(bytes) = std::fs::read(&armed_path) else {
         return;
     };
-    let Ok(record) = serde_json::from_slice::<ArmedColdBootRollback>(&bytes) else {
+    let Ok(mut record) = serde_json::from_slice::<ArmedColdBootRollback>(&bytes) else {
         return;
     };
     if record.attempt_id != Some(expected_attempt_id) {
+        return;
+    }
+    if !mark_cold_boot_committed_locked(cache_root, sandbox_id, &mut record) {
         return;
     }
     if retire_snapshot_dir
@@ -777,7 +935,7 @@ pub(super) async fn discard_committed_cold_boot_on_reattach(
     let Ok(bytes) = std::fs::read(&armed_path) else {
         return;
     };
-    let Ok(record) = serde_json::from_slice::<ArmedColdBootRollback>(&bytes) else {
+    let Ok(mut record) = serde_json::from_slice::<ArmedColdBootRollback>(&bytes) else {
         return;
     };
     if record.execution_generation != Some(expected_gen) {
@@ -786,6 +944,9 @@ pub(super) async fn discard_committed_cold_boot_on_reattach(
     if let Some(armed_target) = record.target_environment
         && armed_target != expected_target_env
     {
+        return;
+    }
+    if !mark_cold_boot_committed_locked(cache_root, sandbox_id, &mut record) {
         return;
     }
     if live_row.pool_template.is_none()
@@ -883,8 +1044,8 @@ pub(super) async fn settle_committed_cold_boot_on_startup(
     {
         return;
     }
-    if row_proves_commit {
-        mark_cold_boot_committed_locked(cache_root, sandbox_id, &mut record);
+    if row_proves_commit && !mark_cold_boot_committed_locked(cache_root, sandbox_id, &mut record) {
+        return;
     }
     if live_row.pool_template.is_none()
         && !retire_cold_boot_snapshot_dir_locked(
@@ -904,12 +1065,18 @@ async fn discard_preserved_cold_boot_locked(
     node_manager: &crate::node_manager_transport::NodeManagerConnector,
     sandbox_id: &str,
 ) {
-    remove_sidecar_file(sandbox_id, &preserved_armed_path(cache_root, sandbox_id));
-    remove_sidecar_file(sandbox_id, &preserved_metadata_path(cache_root, sandbox_id));
-    if !preserved_snapshot_path(cache_root, sandbox_id).exists() {
-        return;
-    }
-    if let Ok(mut node_client) = connect_node(node_manager).await {
+    if preserved_snapshot_path(cache_root, sandbox_id).exists() {
+        let mut node_client = match connect_node(node_manager).await {
+            Ok(client) => client,
+            Err(status) => {
+                tracing::warn!(
+                    sandbox_id,
+                    %status,
+                    "failed to connect to node-manager to discard temporary cold-boot-restore btrfs snapshot; keeping armed marker for retry"
+                );
+                return;
+            }
+        };
         match node_client
             .delete_btrfs_snapshot(DeleteBtrfsSnapshotRequest {
                 sandbox_id: sandbox_id.to_string(),
@@ -923,11 +1090,14 @@ async fn discard_preserved_cold_boot_locked(
                 tracing::warn!(
                     sandbox_id,
                     %status,
-                    "failed to discard temporary cold-boot-restore btrfs snapshot"
+                    "failed to discard temporary cold-boot-restore btrfs snapshot; keeping armed marker for retry"
                 );
+                return;
             }
         }
     }
+    remove_sidecar_file(sandbox_id, &preserved_metadata_path(cache_root, sandbox_id));
+    remove_sidecar_file(sandbox_id, &preserved_armed_path(cache_root, sandbox_id));
 }
 
 #[cfg(test)]

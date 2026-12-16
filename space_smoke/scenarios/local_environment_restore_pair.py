@@ -33,18 +33,7 @@ def environment_restore_pair(test: smoke.KindEcw) -> None:
         selector = seed.build()
     with test.phase("authorize only the E0 to E1 restore pair"):
         gate.turn_on(restore_pair=(seed.reference, admission.reference))
-    with test.phase("suspend E0 with distinct disk and memory markers"):
-        original = test.sandboxes.create(template=selector)
-        marker = f"restore-{original.sandbox_id}"
-        test.expect_running_environment(original.sandbox_id, E0, step="before suspend")
-        original.files.write(DISK, marker)
-        original.files.write(RAM, marker)
-        test.verify(original.files.read(RAM) == marker, "missing RAM marker before suspend")
-        before = original.run(f"sync && {BOOT}")
-        test.verify(before.exit_code == 0 and bool(before.stdout.strip()), "missing source boot ID")
-        local_source = placement.current_placement(original)
-        original.pause()
-    with test.phase("stage a second E0 sandbox for forced object-storage restore"):
+    with test.phase("stage an E0 sandbox for forced object-storage restore"):
         portable = test.sandboxes.create(template=selector)
         test.expect_running_environment(portable.sandbox_id, E0, step="before portable suspend")
         remote_source = placement.current_placement(portable)
@@ -59,10 +48,40 @@ def environment_restore_pair(test: smoke.KindEcw) -> None:
         policy = gate.upgrade_default_and_deprecate_source(
             source_ref=seed.reference, target_ref=admission.reference
         )
-    with test.phase("restore and check runtime, disk and memory"):
-        restored = original.connect(timeout=300)
-        local_landed = placement.current_placement(restored)
-        placement.expect_cold_restore_source(source=local_source, landed=local_landed, remote=False)
+    with test.phase("suspend a fresh E0 sandbox and restore locally before it becomes portable"):
+        # Stage the local-only leg AFTER policy flip and portable upload so there
+        # is no policy-flip or S3-wait delay between pause() and connect(). Retry
+        # once if background upload still beat connect(); never count a remote
+        # leg as local proof.
+        restored = None
+        original = None
+        marker = ""
+        before = None
+        for attempt in range(2):
+            candidate = test.sandboxes.create(template=selector)
+            cand_marker = f"restore-{candidate.sandbox_id}"
+            test.expect_running_environment(candidate.sandbox_id, E0, step="before local suspend")
+            candidate.files.write(DISK, cand_marker)
+            candidate.files.write(RAM, cand_marker)
+            test.verify(candidate.files.read(RAM) == cand_marker, "missing RAM marker before suspend")
+            cand_before = candidate.run(f"sync && {BOOT}")
+            test.verify(
+                cand_before.exit_code == 0 and bool(cand_before.stdout.strip()),
+                "missing source boot ID",
+            )
+            local_source = placement.current_placement(candidate)
+            candidate.pause()
+            cand_restored = candidate.connect(timeout=300)
+            local_landed = placement.current_placement(cand_restored)
+            if local_landed.node_name != local_source.node_name and attempt == 0:
+                continue
+            placement.expect_cold_restore_source(source=local_source, landed=local_landed, remote=False)
+            original = candidate
+            restored = cand_restored
+            marker = cand_marker
+            before = cand_before
+            break
+        assert original is not None and restored is not None and before is not None
         gate.expect_ordinary_restore(original.sandbox_id, admission.reference)
         admission.expect_running(original.sandbox_id, step="after cold restore")
         after = restored.run(BOOT)

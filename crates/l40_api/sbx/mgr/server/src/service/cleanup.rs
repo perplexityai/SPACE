@@ -1176,6 +1176,9 @@ impl SandboxManagerService {
         )
         .lock_owned()
         .await;
+        if spec.completion == CleanupCompletion::MarkStopped {
+            super::cold_boot_restore::record_committed_before_stop(self, &id).await?;
+        }
         // A backup being admitted (`enqueue_artifact_backup`) holds the
         // artifact lock from reading the row until its upload job is
         // persisted, and the discard's upload check sees only a persisted job.

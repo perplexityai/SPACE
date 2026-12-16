@@ -2409,7 +2409,14 @@ impl KubernetesSubstrate {
                                     )
                                     .await;
                             }
-                            (Err(refusal), None) => return Err(refusal),
+                            (Err(refusal), None) => {
+                                if takes_over_restoring
+                                    && self.active_execution_pod_may_run_node_work(sandbox_id).await
+                                {
+                                    node_work_may_run.store(true, Ordering::Release);
+                                }
+                                return Err(refusal);
+                            }
                         }
                     }
                     _ => (None, None, false, None),

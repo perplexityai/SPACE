@@ -213,7 +213,7 @@ fn materialization_ownership_lost(
     Ok(())
 }
 
-pub(super) fn pod_runs_node_work_on_create(pod: &SandboxPodView) -> bool {
+pub(crate) fn pod_runs_node_work_on_create(pod: &SandboxPodView) -> bool {
     pod.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId)
         || pod.annotation(SandboxPodKey::Checkpoint)
             == Some(pplx_space_sandbox_pod::SUSPEND_COLD_BOOT_CHECKPOINT)
@@ -2399,13 +2399,14 @@ impl KubernetesSubstrate {
                     // the API server refused can't land, so it fails clean
                     // below, as one without an upgrade does.
                     Ok(None)
-                        if runtime_upgrade.is_some()
+                        if (runtime_upgrade.is_some()
+                            || cold_boot_target_environment.is_some())
                             && !super::super::create_rejected_by_api_server(&err) =>
                     {
                         return Err(SubstrateError::Unavailable {
                             message: format!(
                                 "{create_error}; pod {} isn't there yet, but a create carrying \
-                                 a runtime upgrade may still land; retry",
+                                 a runtime upgrade or cold-boot restore may still land; retry",
                                 claim.row.pod_name
                             ),
                         });

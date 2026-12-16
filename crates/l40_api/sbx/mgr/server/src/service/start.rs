@@ -2047,9 +2047,12 @@ impl SandboxManagerService {
                 &memory_path,
             )
             .map_err(|e| Status::internal(format!("reflink snapshot.base: {e}")))?;
-        } else if let Ok(producer) =
-            super::create_support::read_base_snapshot_execution_metadata(&snapshot_dir)
-        {
+        } else {
+            let producer =
+                super::tail_support::checkpoint_execution_metadata(&snapshot_dir.to_string_lossy())
+                    .map_err(|error| {
+                        Status::internal(format!("read local checkpoint runtime metadata: {error}"))
+                    })?;
             let legacy;
             let execution = match sandbox.execution_metadata.as_ref() {
                 Some(execution) => execution,

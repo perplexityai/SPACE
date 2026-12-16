@@ -984,6 +984,41 @@ impl KubernetesSubstrate {
             .await
     }
 
+    /// Whether `sandbox_id`'s active execution has a pod whose shim runs node
+    /// work on create (runtime upgrade or cold-boot restore), confirmed via an
+    /// uncached API read. Fails closed (`true`) if active execution or pod
+    /// inspection fails so takeover planning errors don't release the restore
+    /// lease while an earlier cold-boot pod may still run.
+    pub(super) async fn active_execution_pod_may_run_node_work(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> bool {
+        let execution = match self.store.active_execution_status(sandbox_id).await {
+            Ok(Some(execution)) => execution,
+            Ok(None) => return false,
+            Err(_) => return true,
+        };
+        let pod_name = execution.pod_name.as_str();
+        let matches_execution = |pod: &SandboxPodView| match execution.pod_uid.as_ref() {
+            Some(uid) => pod.uid() == Some(uid.as_str()),
+            None => pod_matches_execution_generation(pod, sandbox_id, execution.generation),
+        };
+        match self.read_sandbox_pod_uncached_bounded(pod_name).await {
+            Ok(Some(pod)) => {
+                matches_execution(&pod) && super::pod_ops::pod_runs_node_work_on_create(&pod)
+            }
+            Ok(None) => {
+                execution.pod_uid.is_none()
+                    && execution_pod_create_in_flight(execution.state)
+                    && self
+                        .lookup_sandbox_pod(pod_name)
+                        .filter(|pod| matches_execution(pod))
+                        .is_some_and(|pod| super::pod_ops::pod_runs_node_work_on_create(&pod))
+            }
+            Err(_) => true,
+        }
+    }
+
     /// Wait until `upgrade`, rendered on the pod `pod_name`, has settled on
     /// the pod's node, or until `deadline`. A deadline, or a pod at that name
     /// that carries another operation, is an error: the upgrade may still

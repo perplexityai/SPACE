@@ -36,6 +36,7 @@ mod create_request;
 pub(super) use create_request::pinned_node_lacks_environment;
 mod delete;
 mod ensure_pod;
+pub(super) use ensure_pod::pod_runs_node_work_on_create;
 mod read;
 mod redrive;
 mod restore;

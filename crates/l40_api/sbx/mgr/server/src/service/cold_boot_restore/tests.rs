@@ -100,43 +100,50 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         checkpoint_local_artifact_id: Some(first),
         checkpoint_storage_uri: Some("s3://bucket/snap-1".to_string()),
         snapshot_dir_identity: None,
+        snapshot_vmstate_sha256: None,
+        metadata_existed: None,
         committed: false,
         previous_execution: None,
     };
     assert_eq!(
-        classify_cold_boot_rollback(Some(&armed), Some(first), None),
+        classify_cold_boot_rollback(Some(&armed), Some(first), None, None, None),
         ColdBootRollbackDecision::Rollback
     );
     assert_eq!(
-        classify_cold_boot_rollback(Some(&armed), Some(second), None),
+        classify_cold_boot_rollback(Some(&armed), Some(second), None, None, None),
         ColdBootRollbackDecision::DiscardStale
     );
     // Missing local pin is ambiguous even when a storage URI is present: keep armed.
     assert_eq!(
-        classify_cold_boot_rollback(Some(&armed), None, None),
+        classify_cold_boot_rollback(Some(&armed), None, None, None, None),
         ColdBootRollbackDecision::KeepArmed
     );
     assert_eq!(
         classify_cold_boot_rollback(
             Some(&armed),
             None,
-            Some(RollbackStorageUri::Staged("s3://bucket/snap-1"))
+            Some(RollbackStorageUri::Staged("s3://bucket/snap-1")),
+            None,
+            None,
         ),
         ColdBootRollbackDecision::KeepArmed
     );
     assert_eq!(
-        classify_cold_boot_rollback(None, Some(first), None),
+        classify_cold_boot_rollback(None, Some(first), None, None, None),
         ColdBootRollbackDecision::DiscardStale
     );
 
     // Remote-only checkpoint identity matches by storage_uri when local artifact ID is absent.
+    let dir_id = SnapshotDirIdentity { dev: 7, ino: 256 };
     let remote = ArmedColdBootRollback {
         attempt_id: None,
         execution_generation: None,
         target_environment: None,
         checkpoint_local_artifact_id: None,
         checkpoint_storage_uri: Some("s3://bucket/snap-1".to_string()),
-        snapshot_dir_identity: None,
+        snapshot_dir_identity: Some(dir_id),
+        snapshot_vmstate_sha256: Some("abc123".to_string()),
+        metadata_existed: Some(false),
         committed: false,
         previous_execution: None,
     };
@@ -144,7 +151,9 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         classify_cold_boot_rollback(
             Some(&remote),
             None,
-            Some(RollbackStorageUri::Staged("s3://bucket/snap-1"))
+            Some(RollbackStorageUri::Staged("s3://bucket/snap-1")),
+            None,
+            None,
         ),
         ColdBootRollbackDecision::Rollback
     );
@@ -152,7 +161,9 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         classify_cold_boot_rollback(
             Some(&remote),
             None,
-            Some(RollbackStorageUri::UnstagedRequest("s3://bucket/snap-1"))
+            Some(RollbackStorageUri::UnstagedRequest("s3://bucket/snap-1")),
+            None,
+            None,
         ),
         ColdBootRollbackDecision::Rollback
     );
@@ -161,7 +172,9 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         classify_cold_boot_rollback(
             Some(&remote),
             None,
-            Some(RollbackStorageUri::UnstagedRequest("s3://bucket/snap-2"))
+            Some(RollbackStorageUri::UnstagedRequest("s3://bucket/snap-2")),
+            None,
+            None,
         ),
         ColdBootRollbackDecision::KeepArmed
     );
@@ -170,13 +183,26 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         classify_cold_boot_rollback(
             Some(&remote),
             None,
-            Some(RollbackStorageUri::Staged("s3://bucket/snap-2"))
+            Some(RollbackStorageUri::Staged("s3://bucket/snap-2")),
+            None,
+            None,
         ),
         ColdBootRollbackDecision::DiscardStale
     );
+    // URI-only retry without a request URI: rolls back ONLY when both directory
+    // identity AND vmstate SHA-256 match (reused Btrfs subvolume root inode with
+    // different vmstate stays KeepArmed).
     assert_eq!(
-        classify_cold_boot_rollback(Some(&remote), None, None),
+        classify_cold_boot_rollback(Some(&remote), None, None, None, None),
         ColdBootRollbackDecision::KeepArmed
+    );
+    assert_eq!(
+        classify_cold_boot_rollback(Some(&remote), None, None, Some(dir_id), Some("different")),
+        ColdBootRollbackDecision::KeepArmed
+    );
+    assert_eq!(
+        classify_cold_boot_rollback(Some(&remote), None, None, Some(dir_id), Some("abc123")),
+        ColdBootRollbackDecision::Rollback
     );
     // A local pin alone does not prove a newer checkpoint (adoption assigns a
     // fresh ID to pre-existing vmstate): fail closed unless a staged URI
@@ -185,19 +211,29 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         classify_cold_boot_rollback(
             Some(&remote),
             Some(first),
-            Some(RollbackStorageUri::Staged("s3://bucket/snap-1"))
+            Some(RollbackStorageUri::Staged("s3://bucket/snap-1")),
+            None,
+            None,
         ),
-        ColdBootRollbackDecision::KeepArmed
-    );
-    assert_eq!(
-        classify_cold_boot_rollback(Some(&remote), Some(first), None),
         ColdBootRollbackDecision::KeepArmed
     );
     assert_eq!(
         classify_cold_boot_rollback(
             Some(&remote),
             Some(first),
-            Some(RollbackStorageUri::Staged("s3://bucket/snap-2"))
+            None,
+            Some(dir_id),
+            Some("abc123")
+        ),
+        ColdBootRollbackDecision::KeepArmed
+    );
+    assert_eq!(
+        classify_cold_boot_rollback(
+            Some(&remote),
+            Some(first),
+            Some(RollbackStorageUri::Staged("s3://bucket/snap-2")),
+            None,
+            None,
         ),
         ColdBootRollbackDecision::DiscardStale
     );
@@ -209,11 +245,13 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         checkpoint_local_artifact_id: None,
         checkpoint_storage_uri: None,
         snapshot_dir_identity: None,
+        snapshot_vmstate_sha256: None,
+        metadata_existed: None,
         committed: false,
         previous_execution: None,
     };
     assert_eq!(
-        classify_cold_boot_rollback(Some(&empty), None, None),
+        classify_cold_boot_rollback(Some(&empty), None, None, None, None),
         ColdBootRollbackDecision::DiscardStale
     );
 }
@@ -514,9 +552,14 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
         checkpoint_local_artifact_id: Some(artifact_id),
         checkpoint_storage_uri: None,
         snapshot_dir_identity: None,
+        snapshot_vmstate_sha256: None,
+        metadata_existed: Some(false),
         committed: false,
         previous_execution: None,
     };
+    // Simulate a partial E1 metadata.json written before the cold boot failed:
+    // rollback must remove it because metadata_existed was recorded as false.
+    std::fs::write(sandbox_dir.join("metadata.json"), br#"{"partial":true}"#).unwrap();
     std::fs::write(
         preserved_armed_path(&cache, &id.to_string()),
         serde_json::to_vec(&armed).unwrap(),
@@ -547,6 +590,10 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
         "rollback must clear execution_metadata when previous_execution was None"
     );
     assert!(!preserved_armed_path(&cache, &id.to_string()).exists());
+    assert!(
+        !sandbox_dir.join("metadata.json").exists(),
+        "rollback must remove partial metadata.json when metadata_existed was false"
+    );
 
     // URI-only retry: calling rollback without any identity yet leaves the
     // armed sidecar intact; retrying with the matching pre-stage URI rolls back
@@ -564,6 +611,8 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
         checkpoint_local_artifact_id: None,
         checkpoint_storage_uri: Some("s3://bucket/snap-uri".to_string()),
         snapshot_dir_identity: None,
+        snapshot_vmstate_sha256: None,
+        metadata_existed: None,
         committed: false,
         previous_execution: None,
     };
@@ -861,6 +910,8 @@ async fn reattach_cleanup_only_discards_matching_committed_generation_and_preser
             checkpoint_local_artifact_id: Some(LocalArtifactId::new()),
             checkpoint_storage_uri: None,
             snapshot_dir_identity: None,
+            snapshot_vmstate_sha256: None,
+            metadata_existed: None,
             committed: false,
             previous_execution: None,
         };
@@ -1027,6 +1078,111 @@ async fn reattach_cleanup_only_discards_matching_committed_generation_and_preser
     assert!(
         probe_snapshot_dir_identity(&file_parent.join("snapshot")).is_err(),
         "non-NotFound metadata error must not be conflated with absence"
+    );
+
+    service.shutdown_token.cancel();
+    service.task_tracker.close();
+    service.task_tracker.wait().await;
+}
+
+#[tokio::test]
+async fn discard_retains_marker_on_snapshot_delete_or_proof_failure_and_stop_records_commit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let db_path = dir.path().join("sandbox.sqlite");
+    crate::db::create_test_schema_on_disk(&db_path);
+    let conn = crate::db::Connection::open_at(&db_path).unwrap();
+    let id = SandboxId::new();
+    let envs = CompiledEnvironment::for_architecture(Arch::X86_64).expect("compiled envs");
+    let e1_exec = envs[1].definition().execution_requirements().unwrap();
+    let e1_env = e1_exec.environment().unwrap();
+    insert_suspended_test_sandbox(&conn, id, Some(&e1_exec));
+    conn.execute(
+        "UPDATE sandboxes SET state = 'started', space_api_route_execution_generation = 4 WHERE id = ?1",
+        [&id.to_string()],
+    )
+    .unwrap();
+
+    let sandbox_dir = cache.join(id.to_string());
+    let snap_dir = sandbox_dir.join("snapshot");
+    std::fs::create_dir_all(&snap_dir).unwrap();
+    std::fs::write(snap_dir.join("vmstate"), b"fake-vmstate").unwrap();
+    let snap_id = match probe_snapshot_dir_identity(&snap_dir).unwrap() {
+        SnapshotDirIdentityProbe::Present(identity) => identity,
+        other => panic!("expected present snapshot dir, got {other:?}"),
+    };
+    let attempt_id = Uuid::now_v7();
+    let armed = ArmedColdBootRollback {
+        attempt_id: Some(attempt_id),
+        execution_generation: Some(pplx_space_sandbox_model::ExecutionGeneration::new(4).unwrap()),
+        target_environment: Some(e1_env),
+        checkpoint_local_artifact_id: Some(LocalArtifactId::new()),
+        checkpoint_storage_uri: None,
+        snapshot_dir_identity: Some(snap_id),
+        snapshot_vmstate_sha256: probe_snapshot_vmstate_sha256(&snap_dir).unwrap(),
+        metadata_existed: Some(false),
+        committed: false,
+        previous_execution: None,
+    };
+    let armed_path = preserved_armed_path(&cache, &id.to_string());
+    std::fs::write(&armed_path, serde_json::to_vec(&armed).unwrap()).unwrap();
+
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        crate::service::SandboxManagerServiceOptions {
+            create_cache_dir: Some(cache.clone()),
+            ..crate::service::SandboxManagerServiceOptions::for_test()
+        },
+    );
+
+    // 1) Failed commit-proof persistence (unwritable sandbox dir) must NOT retire
+    //    snapshot/ or remove the armed marker, AND must refuse Stop/exit-recovery
+    //    admission so the sole Started/Paused evidence cannot be erased.
+    std::fs::set_permissions(&sandbox_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    discard_preserved_cold_boot(&service, &id.to_string(), attempt_id, true).await;
+    let stop_err = record_committed_before_stop(&service, &id.to_string())
+        .await
+        .expect_err("MarkStopped admission must refuse when commit-proof persistence fails");
+    assert_eq!(stop_err.code(), tonic::Code::Unavailable);
+    std::fs::set_permissions(&sandbox_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        armed_path.exists(),
+        "failed proof persistence must keep armed marker"
+    );
+    assert!(
+        snap_dir.exists(),
+        "failed proof persistence must not retire snapshot/"
+    );
+
+    // 2) Once writable again, retry of record_committed_before_stop succeeds and
+    //    persists committed=true while row is Started so MarkStopped preserves proof.
+    record_committed_before_stop(&service, &id.to_string())
+        .await
+        .expect("retry of commit-proof persistence must succeed once writable");
+    let persisted: ArmedColdBootRollback =
+        serde_json::from_slice(&std::fs::read(&armed_path).unwrap()).unwrap();
+    assert!(
+        persisted.committed,
+        "record_committed_before_stop must persist committed=true before Stop transitions row"
+    );
+
+    // 3) When preserved btrfs snapshot directory exists and node-manager
+    //    connection fails, discard_preserved_cold_boot_locked must keep the
+    //    armed marker for retry rather than orphaning the snapshot.
+    let preserved_snap = preserved_snapshot_path(&cache, &id.to_string());
+    std::fs::create_dir_all(&preserved_snap).unwrap();
+    discard_preserved_cold_boot_locked(&cache, &service.node_manager, &id.to_string()).await;
+    assert!(
+        armed_path.exists(),
+        "interrupted btrfs snapshot delete must keep armed marker for retry"
+    );
+    std::fs::remove_dir_all(&preserved_snap).unwrap();
+    discard_preserved_cold_boot_locked(&cache, &service.node_manager, &id.to_string()).await;
+    assert!(
+        !armed_path.exists(),
+        "armed marker must be removed once preserved snapshot is gone"
     );
 
     service.shutdown_token.cancel();
