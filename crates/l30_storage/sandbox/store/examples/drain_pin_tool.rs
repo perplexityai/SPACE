@@ -17,11 +17,18 @@
 //!   share locks on the node and the sandbox's executions, snapshots and
 //!   locations, re-proves under them, refuses any drift from the allowlist's
 //!   evidence, pins through the store while the locks are held, then verifies
-//!   the restore selector picks the pinned capture.
+//!   that nothing the proof rests on moved and the restore selector picks the
+//!   pinned capture. Every row's end is journaled; a stop doesn't undo a pin
+//!   that committed.
+//!
+//! Exit status: 0 when every candidate is pinned or needs no pin, 2 when a
+//! run finished with a candidate refused or left unpinned, 1 on an error or
+//! a stop.
 //!
 //! The connection string comes from `DRAIN_PIN_DATABASE_URL` and is never
 //! printed.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -80,9 +87,43 @@ struct NodeFacts {
     has_report: bool,
     report_open: i32,
     k8s_node_name: Option<String>,
+    /// `drain_status.report.evacuated` as stored: SQL NULL when the key is
+    /// absent, JSON `null` when it is null.
+    evacuated: Option<Value>,
+}
+
+/// One `drain_status.report.evacuated` entry (`StoredV2Evacuated`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Evacuated {
+    sandbox_id: Uuid,
+    artifact_kind: String,
+    artifact_id: Uuid,
 }
 
 impl NodeFacts {
+    /// The report's evacuated entries. An absent list is empty, as
+    /// `StoredV2Report` defaults it; a list that isn't an array, or an entry
+    /// missing a field the report requires (or holding a null or a non-UUID
+    /// id), is malformed.
+    fn evacuated(&self) -> Result<Vec<Evacuated>, ()> {
+        let entries = match &self.evacuated {
+            None => return Ok(Vec::new()),
+            Some(Value::Array(entries)) => entries,
+            Some(_) => return Err(()),
+        };
+        entries
+            .iter()
+            .map(|e| {
+                let field = |k: &str| e.get(k).and_then(Value::as_str).ok_or(());
+                Ok(Evacuated {
+                    sandbox_id: Uuid::parse_str(field("sandbox_id")?).map_err(|_| ())?,
+                    artifact_kind: field("artifact_kind")?.to_owned(),
+                    artifact_id: Uuid::parse_str(field("artifact_id")?).map_err(|_| ())?,
+                })
+            })
+            .collect()
+    }
+
     fn refusals(&self) -> Vec<String> {
         let mut r = Vec::new();
         if self.drain_engine.as_deref() != Some("v2") {
@@ -102,6 +143,9 @@ impl NodeFacts {
         } else if self.report_open != 0 {
             r.push("node_report_not_finished".to_owned());
         }
+        if self.has_report && self.evacuated().is_err() {
+            r.push("node_report_malformed".to_owned());
+        }
         if self.k8s_node_name.is_none() {
             r.push("node_k8s_name_missing".to_owned());
         }
@@ -111,7 +155,8 @@ impl NodeFacts {
 
 /// A present report is an object with the two stamps `StoredV2Report`
 /// requires; finished means `pending`, `blocked` and `unrecorded` are empty
-/// (`StoredV2Report::finished`).
+/// (`StoredV2Report::finished`). The pin run reads it under its share lock
+/// on the node row.
 async fn node_facts(conn: &mut PgConnection, node: NodeId) -> R<Option<NodeFacts>> {
     Ok(sqlx::query_as::<_, NodeFacts>(sql!(
         "SELECT n.drain_engine, n.drain_phase, n.drain_started_at,
@@ -122,7 +167,8 @@ async fn node_facts(conn: &mut PgConnection, node: NodeId) -> R<Option<NodeFacts
                   + jsonb_array_length(COALESCE(n.drain_status -> 'report' -> 'blocked', '[]'::jsonb))
                   + jsonb_array_length(COALESCE(n.drain_status -> 'report' -> 'unrecorded', '[]'::jsonb))
                   AS report_open,
-                nk.k8s_node_name
+                nk.k8s_node_name,
+                n.drain_status -> 'report' -> 'evacuated' AS evacuated
            FROM nodes n
            LEFT JOIN node_k8s nk ON nk.node_id = n.id
           WHERE n.id = $1"
@@ -222,6 +268,10 @@ struct Verdict {
     capture: Option<Uuid>,
     token: Option<OffsetDateTime>,
     row: Option<RowFacts>,
+    /// The drain capture's snapshot row and the newest execution's
+    /// generation, which the post-write check measures against.
+    snapshot: Option<SnapFacts>,
+    generation: Option<i64>,
 }
 
 impl Verdict {
@@ -263,6 +313,8 @@ async fn prove(
         capture: None,
         token: None,
         row: None,
+        snapshot: None,
+        generation: None,
     };
     let refuse = |v: &mut Verdict, r: &str| v.refusals.push(r.to_owned());
     let Some(nf) = nf else {
@@ -345,19 +397,12 @@ async fn prove(
             None
         }
     };
-    if snaps.iter().any(|s| s.state == "creating") {
-        refuse(&mut v, "creating_snapshot");
-    }
-    if let Some(gv) = g
-        && snaps
-            .iter()
-            .any(|s| s.state != "failed" && s.generation.is_some_and(|sg| sg > gv))
-    {
-        refuse(&mut v, "generation_above_max");
-    }
+    v.refusals.extend(snapshots_in_flight(&snaps, g));
+    v.generation = g;
     if let Some(s) = s {
         let a = s.local_artifact_id;
         v.capture = a;
+        v.snapshot = Some(s.clone());
         match d {
             Some(d) => {
                 if s.registered_at < d {
@@ -369,14 +414,19 @@ async fn prove(
             }
             None => refuse(&mut v, "capture_times_unprovable"),
         }
-        // Nothing newer: any other non-failed full snapshot, of another
-        // artifact or another kind.
-        for o in snaps.iter().filter(|o| {
-            o.state != "failed"
-                && !(o.local_artifact_id == a && o.artifact_kind.as_deref() == Some("full"))
-        }) {
-            if o.timestamp > s.timestamp || o.registered_at > s.registered_at {
-                v.refusals.push(format!("newer_snapshot({})", o.id));
+        v.refusals.extend(newer_snapshots(&snaps, s));
+        // The node's own report: a node that still holds the sandbox restores
+        // its own copy whatever the pin names, so the pin must name that
+        // copy. The stored report is the node's latest, rebuilt from its
+        // rows on every call and stored whole, so an entry can leave it:
+        // absence proves nothing and isn't checked.
+        if let (Some(a), Ok(entries)) = (a, nf.evacuated()) {
+            let sbu = sb.as_uuid();
+            if entries
+                .iter()
+                .any(|e| e.sandbox_id == sbu && (e.artifact_kind != "full" || e.artifact_id != a))
+            {
+                refuse(&mut v, "report_names_another_capture");
             }
         }
     }
@@ -441,6 +491,40 @@ async fn prove(
     Ok(v)
 }
 
+/// Snapshot work that must not exist from the proof through the write: a
+/// snapshot being created, or one at a generation above the newest
+/// execution's (`g`).
+fn snapshots_in_flight(snaps: &[SnapFacts], g: Option<i64>) -> Vec<String> {
+    let mut r = Vec::new();
+    if snaps.iter().any(|s| s.state == "creating") {
+        r.push("creating_snapshot".to_owned());
+    }
+    if let Some(gv) = g
+        && snaps
+            .iter()
+            .any(|s| s.state != "failed" && s.generation.is_some_and(|sg| sg > gv))
+    {
+        r.push("generation_above_max".to_owned());
+    }
+    r
+}
+
+/// Nothing newer than the drain capture `s`: any other non-failed full
+/// snapshot, of another artifact or another kind, captured or first
+/// registered later.
+fn newer_snapshots(snaps: &[SnapFacts], s: &SnapFacts) -> Vec<String> {
+    let a = s.local_artifact_id;
+    snaps
+        .iter()
+        .filter(|o| {
+            o.state != "failed"
+                && !(o.local_artifact_id == a && o.artifact_kind.as_deref() == Some("full"))
+                && (o.timestamp > s.timestamp || o.registered_at > s.registered_at)
+        })
+        .map(|o| format!("newer_snapshot({})", o.id))
+        .collect()
+}
+
 async fn begin_snapshot(pool: &PgPool) -> R<sqlx::Transaction<'static, sqlx::Postgres>> {
     Ok(pool
         .begin_with(sql!("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"))
@@ -457,7 +541,9 @@ struct DryRun {
 
 /// One read-only snapshot per candidate, so no transaction pins the
 /// primary's xmin across the batch. A `drain_started_at` that moves
-/// mid-run stops it.
+/// mid-run stops it. The candidates are the node's suspended, unpinned rows
+/// naming it as target or active node with a ready full suspend capture
+/// from it since the drain started; `ids` replaces them (tests only).
 async fn dry_run(
     pool: &PgPool,
     node: NodeId,
@@ -472,7 +558,7 @@ async fn dry_run(
             sqlx::query_scalar::<_, SandboxId>(sql!(
                 "SELECT s.id
                    FROM sandboxes s
-                  WHERE s.target_node_id = $1
+                  WHERE (s.target_node_id = $1 OR s.active_node_id = $1)
                     AND s.lifecycle = 'suspended'
                     AND s.current_local_artifact_id IS NULL
                     AND EXISTS (
@@ -495,7 +581,7 @@ async fn dry_run(
     };
     if ids.len() > max_candidates {
         return Err(err(format!(
-            "more than {max_candidates} candidates; refusing (pass reviewed --ids or raise --max-candidates)"
+            "more than {max_candidates} candidates; refusing (raise --max-candidates)"
         )));
     }
     let mut verdicts = Vec::with_capacity(ids.len());
@@ -577,10 +663,11 @@ fn parse_allowlist(text: &str, node: NodeId) -> R<Allowlist> {
 
 // ---------------------------------------------------------------- outputs
 
-/// A fresh private output file: its parent must canonicalize outside any
-/// git checkout, the file must not exist (no truncation, no following a
-/// link: `O_EXCL`), and it's created `0600`.
-fn create_private(path: &Path) -> R<File> {
+/// Where a fresh private output file goes: its parent must canonicalize
+/// outside any git checkout, and the file must not exist yet. A run checks
+/// this before any database work and creates the file only once it is about
+/// to write it, so a refused run leaves no file behind to block a retry.
+fn private_path(path: &Path) -> R<PathBuf> {
     let name = path
         .file_name()
         .ok_or_else(|| err("output path has no file name"))?;
@@ -594,11 +681,28 @@ fn create_private(path: &Path) -> R<File> {
             return Err(err("output path is inside a git checkout; refusing"));
         }
     }
+    let target = parent.join(name);
+    if target.symlink_metadata().is_ok() {
+        return Err(err("output file already exists; refusing"));
+    }
+    Ok(target)
+}
+
+/// A fresh private output file at a [`private_path`]: no truncation, no
+/// following a link (`O_EXCL`), created `0600`.
+fn create_private(path: &Path) -> R<File> {
     Ok(OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(parent.join(name))?)
+        .open(private_path(path)?)?)
+}
+
+/// Sets a field on a journal record (always a JSON object).
+fn set(rec: &mut Value, key: &str, value: Value) {
+    if let Some(obj) = rec.as_object_mut() {
+        obj.insert(key.to_owned(), value);
+    }
 }
 
 struct Journal {
@@ -629,6 +733,49 @@ struct Summary {
     pinned: usize,
     pinned_then_woke: usize,
     refused: usize,
+    /// Refused rows the re-proof found already pinned.
+    already_pinned: usize,
+    /// Refused rows by reason, without a reason's parenthesized detail.
+    refused_by_reason: BTreeMap<String, usize>,
+}
+
+impl Summary {
+    fn refuse(&mut self, reasons: &[String]) {
+        self.refused += 1;
+        if reasons.iter().any(|r| r == "already_pinned") {
+            self.already_pinned += 1;
+        }
+        count_reasons(&mut self.refused_by_reason, reasons);
+    }
+
+    fn line(&self, done: usize, of: usize) -> String {
+        format!(
+            "# rows={done} of {of} pinned={} pinned_then_woke={} already_pinned={} refused={} refused_by_reason={}",
+            self.pinned,
+            self.pinned_then_woke,
+            self.already_pinned,
+            self.refused,
+            reasons_text(&self.refused_by_reason)
+        )
+    }
+}
+
+fn count_reasons(counts: &mut BTreeMap<String, usize>, reasons: &[String]) {
+    for r in reasons {
+        let key = r.split('(').next().unwrap_or(r).to_owned();
+        *counts.entry(key).or_default() += 1;
+    }
+}
+
+fn reasons_text(counts: &BTreeMap<String, usize>) -> String {
+    if counts.is_empty() {
+        return "-".to_owned();
+    }
+    counts
+        .iter()
+        .map(|(r, n)| format!("{r}={n}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Share-locks the node row and the sandbox's executions, full snapshots
@@ -664,13 +811,32 @@ async fn fence(conn: &mut PgConnection, node: NodeId, sb: SandboxId) -> R {
     Ok(())
 }
 
-async fn pin(
-    pool: &PgPool,
-    node: NodeId,
-    al: &Allowlist,
-    journal: &mut Journal,
-    batch: usize,
-) -> R<Summary> {
+type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>;
+
+/// The guarded write `pin` makes. It is always the store's
+/// `pin_restore_source` ([`store_write`]); tests substitute it to drive
+/// outcomes the store can't be made to return on demand.
+type PinWrite = for<'a> fn(
+    &'a Db,
+    SandboxId,
+    LocalArtifactId,
+    OffsetDateTime,
+    Option<NodeId>,
+) -> BoxFuture<'a, R<bool>>;
+
+fn store_write(
+    db: &Db,
+    sb: SandboxId,
+    artifact: LocalArtifactId,
+    token: OffsetDateTime,
+    node: Option<NodeId>,
+) -> BoxFuture<'_, R<bool>> {
+    Box::pin(
+        async move { Ok(restore_pin::pin_restore_source(db, sb, artifact, token, node).await?) },
+    )
+}
+
+fn check_batch(al: &Allowlist, batch: usize) -> R {
     if al.rows.len() > batch || batch > max_batch() {
         return Err(err(format!(
             "allowlist has {} rows; batch limit is {batch} (max {})",
@@ -678,9 +844,56 @@ async fn pin(
             max_batch()
         )));
     }
+    Ok(())
+}
+
+/// How one allowlist row ended.
+enum RowEnd {
+    Pinned,
+    Woke,
+    Refused(Vec<String>),
+    /// The run must stop: the error it ends with and the reasons.
+    Stop(String, Vec<String>),
+}
+
+/// How far one row's write got, for the journal record of a stop. `pinned`
+/// is `None` while unknown: while the write runs, or when it failed and may
+/// or may not have committed.
+#[derive(Default)]
+struct Progress {
+    pinned: Option<bool>,
+    verified: Option<bool>,
+    before: Option<Value>,
+    after: Option<Value>,
+}
+
+const STOP_NOTE: &str = "the run stopped here; stopping does not undo a pin that committed";
+
+async fn pin(
+    pool: &PgPool,
+    node: NodeId,
+    al: &Allowlist,
+    journal: &mut Journal,
+    batch: usize,
+) -> R<Summary> {
+    pin_with(pool, node, al, journal, batch, store_write).await
+}
+
+/// Every exit from a row after its `intent` record is journaled: `after`,
+/// `refused`, or `stopped` with whether the pin committed. A stop prints the
+/// progress so far and ends the run.
+async fn pin_with(
+    pool: &PgPool,
+    node: NodeId,
+    al: &Allowlist,
+    journal: &mut Journal,
+    batch: usize,
+    write: PinWrite,
+) -> R<Summary> {
+    check_batch(al, batch)?;
     let db = Db::from(pool.clone());
     let mut sum = Summary::default();
-    for a in &al.rows {
+    for (done, a) in al.rows.iter().enumerate() {
         let base = json!({
             "op": "pin", "node_id": node, "sandbox_id": a.sandbox_id,
             "evidence": a.evidence, "drain_started_at": ts(al.drain_started_at),
@@ -689,118 +902,246 @@ async fn pin(
         set(&mut rec, "phase", json!("intent"));
         journal.append(rec)?;
 
-        let mut t1 = pool.begin().await?;
-        sqlx::query(sql!("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
-            .execute(&mut *t1)
-            .await?;
-        fence(&mut t1, node, a.sandbox_id).await?;
-        let nf = node_facts(&mut t1, node).await?;
-        let mut v = prove(&mut t1, node, nf.as_ref(), a.sandbox_id).await?;
-        let node_ok = nf.as_ref().is_some_and(|n| {
-            n.refusals().is_empty() && n.drain_started_at == Some(al.drain_started_at)
-        });
-        if v.evidence.as_deref() != Some(a.evidence.as_str()) {
-            v.refusals.push("allowlist_evidence_changed".to_owned());
-        }
-        let before = v.row.as_ref().map(RowFacts::image);
-        let (Some(capture), Some(token), true) = (v.capture, v.token, v.eligible() && node_ok)
-        else {
-            t1.rollback().await?;
-            let mut rec = base;
-            set(&mut rec, "phase", json!("refused"));
-            set(&mut rec, "reasons", json!(v.refusals));
-            set(&mut rec, "before", json!(before));
-            journal.append(rec)?;
-            println!("{}", v.line(node, Some(al.drain_started_at)));
-            if !node_ok {
-                return Err(err("node no longer drained as recorded; stopping"));
+        let mut progress = Progress::default();
+        let ended = pin_row(pool, &db, write, node, al, a, &base, journal, &mut progress).await;
+        let (stop, reasons, error) = match ended {
+            Ok(RowEnd::Pinned) => {
+                sum.pinned += 1;
+                continue;
             }
-            sum.refused += 1;
-            continue;
-        };
-
-        // The write, while the fence holds.
-        let res = restore_pin::pin_restore_source(
-            &db,
-            a.sandbox_id,
-            LocalArtifactId::from_uuid(capture),
-            token,
-            Some(node),
-        )
-        .await;
-        let pinned = match res {
-            Ok(p) => p,
-            Err(e) => {
-                t1.rollback().await?;
-                let mut rec = base;
-                set(&mut rec, "phase", json!("error"));
-                set(&mut rec, "error", json!(e.to_string()));
-                journal.append(rec)?;
-                return Err(err(format!(
-                    "pin of {} failed; stopping: {e}",
-                    a.sandbox_id
-                )));
+            Ok(RowEnd::Woke) => {
+                sum.pinned_then_woke += 1;
+                continue;
             }
+            Ok(RowEnd::Refused(reasons)) => {
+                sum.refuse(&reasons);
+                continue;
+            }
+            Ok(RowEnd::Stop(stop, reasons)) => (stop, reasons, None),
+            Err(e) => (
+                format!("row {} failed; stopping: {e}", a.sandbox_id),
+                Vec::new(),
+                Some(e.to_string()),
+            ),
         };
-
-        // Verify under the same fence: the row holds the pin and the
-        // selector a wake uses picks the pinned capture.
-        let after = row_facts(&mut t1, a.sandbox_id).await?;
-        let woke = after
-            .as_ref()
-            .is_some_and(|r| r.lifecycle_changed_at != token);
-        let selected = match select_restore_source(
-            &mut *t1,
-            a.sandbox_id,
-            RestoreSourceMode::PlacementFresh,
-            RestoreSourcePlacement::Any,
-        )
-        .await?
-        {
-            RestoreSourceSelection::Selected(s) => sqlx::query_scalar::<_, Option<Uuid>>(sql!(
-                "SELECT local_artifact_id FROM snapshots WHERE id = $1"
-            ))
-            .bind(s.snapshot_id.as_uuid())
-            .fetch_optional(&mut *t1)
-            .await?
-            .flatten(),
-            _ => None,
-        };
-        t1.commit().await?;
-        let verified = after.as_ref().is_some_and(|r| {
-            r.current_local_artifact_id == Some(capture)
-                && r.current_local_artifact_kind.as_deref() == Some("full")
-                && r.current_local_artifact_origin.as_deref() == Some("suspend")
-        }) && selected == Some(capture);
         let mut rec = base;
-        set(&mut rec, "phase", json!("after"));
-        set(&mut rec, "pinned", json!(pinned));
-        set(&mut rec, "woke_after_pin", json!(pinned && woke));
-        set(&mut rec, "verified", json!(verified));
-        set(&mut rec, "before", json!(before));
-        set(
-            &mut rec,
-            "after",
-            json!(after.as_ref().map(RowFacts::image)),
-        );
+        set(&mut rec, "phase", json!("stopped"));
+        set(&mut rec, "pinned", json!(progress.pinned));
+        set(&mut rec, "verified", json!(progress.verified));
+        set(&mut rec, "reasons", json!(reasons));
+        set(&mut rec, "error", json!(error));
+        set(&mut rec, "before", json!(progress.before));
+        set(&mut rec, "after", json!(progress.after));
+        set(&mut rec, "note", json!(STOP_NOTE));
         journal.append(rec)?;
-        if pinned && woke {
-            // A wake took the row right after the pin committed: not an
-            // error; the wake restores the pinned capture.
-            println!("sandbox={} pinned, then woke", a.sandbox_id);
-            sum.pinned_then_woke += 1;
-            continue;
-        }
-        if !pinned || !verified {
-            return Err(err(format!(
-                "pin of {} returned {pinned}, verified {verified}; stopping for manual review",
-                a.sandbox_id
-            )));
-        }
-        println!("sandbox={} pinned capture={capture}", a.sandbox_id);
-        sum.pinned += 1;
+        println!(
+            "sandbox={} stopped pinned={} verified={} reasons={}",
+            a.sandbox_id,
+            progress
+                .pinned
+                .map_or("unknown", |p| if p { "true" } else { "false" }),
+            progress
+                .verified
+                .map_or("unknown", |p| if p { "true" } else { "false" }),
+            if reasons.is_empty() {
+                "-".to_owned()
+            } else {
+                reasons.join(",")
+            }
+        );
+        println!("{}", sum.line(done, al.rows.len()));
+        return Err(err(format!("{stop}; {STOP_NOTE}")));
     }
     Ok(sum)
+}
+
+/// One row: fence, re-prove, write, verify. Returns how it ended; an error
+/// leaves `progress` at how far it got.
+#[allow(clippy::too_many_arguments)]
+async fn pin_row(
+    pool: &PgPool,
+    db: &Db,
+    write: PinWrite,
+    node: NodeId,
+    al: &Allowlist,
+    a: &AllowRow,
+    base: &Value,
+    journal: &mut Journal,
+    progress: &mut Progress,
+) -> R<RowEnd> {
+    let sb = a.sandbox_id;
+    progress.pinned = Some(false);
+    let mut t1 = pool.begin().await?;
+    sqlx::query(sql!("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+        .execute(&mut *t1)
+        .await?;
+    fence(&mut t1, node, sb).await?;
+    let nf = node_facts(&mut t1, node).await?;
+    let mut v = prove(&mut t1, node, nf.as_ref(), sb).await?;
+    let drifted = nf
+        .as_ref()
+        .is_some_and(|n| n.drain_started_at != Some(al.drain_started_at));
+    if drifted {
+        v.refusals.push("drain_started_at_changed".to_owned());
+    }
+    let node_ok = !drifted && nf.as_ref().is_some_and(|n| n.refusals().is_empty());
+    if v.evidence.as_deref() != Some(a.evidence.as_str()) {
+        v.refusals.push("allowlist_evidence_changed".to_owned());
+    }
+    progress.before = v.row.as_ref().map(RowFacts::image);
+    if !node_ok {
+        t1.rollback().await?;
+        return Ok(RowEnd::Stop(
+            "node no longer drained as recorded; stopping".to_owned(),
+            v.refusals,
+        ));
+    }
+    let (Some(capture), Some(token), Some(row), Some(snap), true) = (
+        v.capture,
+        v.token,
+        v.row.clone(),
+        v.snapshot.clone(),
+        v.eligible(),
+    ) else {
+        t1.rollback().await?;
+        let mut rec = base.clone();
+        set(&mut rec, "phase", json!("refused"));
+        set(&mut rec, "reasons", json!(v.refusals));
+        set(&mut rec, "before", json!(progress.before));
+        journal.append(rec)?;
+        println!("{}", v.line(node, Some(al.drain_started_at)));
+        return Ok(RowEnd::Refused(v.refusals));
+    };
+
+    // The write, while the fence holds. An error here may or may not have
+    // committed: `pinned` is unknown until it returns.
+    progress.pinned = None;
+    let pinned = write(
+        db,
+        sb,
+        LocalArtifactId::from_uuid(capture),
+        token,
+        Some(node),
+    )
+    .await
+    .map_err(|e| err(format!("pin of {sb} failed: {e}")))?;
+    progress.pinned = Some(pinned);
+    if !pinned {
+        t1.rollback().await?;
+        return Ok(RowEnd::Stop(
+            format!("pin of {sb} returned false; stopping for manual review"),
+            vec!["pin_returned_false".to_owned()],
+        ));
+    }
+
+    // Verify under the same fence: nothing the proof rests on moved, the row
+    // holds the pin, and the selector a wake uses picks the pinned capture.
+    let after = row_facts(&mut t1, sb).await?;
+    progress.after = after.as_ref().map(RowFacts::image);
+    let active_execution: bool = sqlx::query_scalar(sql!(
+        "SELECT EXISTS (SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active)"
+    ))
+    .bind(sb)
+    .fetch_one(&mut *t1)
+    .await?;
+    let snaps = sqlx::query_as::<_, SnapFacts>(sqlx::AssertSqlSafe(SNAPS.as_str()))
+        .bind(sb)
+        .fetch_all(&mut *t1)
+        .await?;
+    let selected = match select_restore_source(
+        &mut *t1,
+        sb,
+        RestoreSourceMode::PlacementFresh,
+        RestoreSourcePlacement::Any,
+    )
+    .await?
+    {
+        RestoreSourceSelection::Selected(s) => sqlx::query_scalar::<_, Option<Uuid>>(sql!(
+            "SELECT local_artifact_id FROM snapshots WHERE id = $1"
+        ))
+        .bind(s.snapshot_id.as_uuid())
+        .fetch_optional(&mut *t1)
+        .await?
+        .flatten(),
+        _ => None,
+    };
+    t1.commit().await?;
+
+    let Some(after) = after else {
+        progress.verified = Some(false);
+        return Ok(RowEnd::Stop(
+            format!("{sb} is gone after its pin; stopping for manual review"),
+            vec!["row_gone".to_owned()],
+        ));
+    };
+    if after.lifecycle_changed_at != token {
+        // A wake took the row right after the pin committed: not an error;
+        // the wake restores the pinned capture. Any other move stops.
+        if matches!(after.lifecycle.as_str(), "restoring" | "started") {
+            let mut rec = base.clone();
+            set(&mut rec, "phase", json!("after"));
+            set(&mut rec, "pinned", json!(true));
+            set(&mut rec, "woke_after_pin", json!(true));
+            set(&mut rec, "verified", json!(null));
+            set(&mut rec, "before", json!(progress.before));
+            set(&mut rec, "after", json!(progress.after));
+            journal.append(rec)?;
+            println!("sandbox={sb} pinned, then woke");
+            return Ok(RowEnd::Woke);
+        }
+        progress.verified = Some(false);
+        return Ok(RowEnd::Stop(
+            format!(
+                "{sb} moved to {} after its pin; stopping for manual review",
+                after.lifecycle
+            ),
+            vec![format!("lifecycle_moved({})", after.lifecycle)],
+        ));
+    }
+    let mut differs = Vec::new();
+    if after.lifecycle != row.lifecycle {
+        differs.push(format!("lifecycle({})", after.lifecycle));
+    }
+    if after.active_node_id != row.active_node_id {
+        differs.push("active_node_id".to_owned());
+    }
+    if after.target_node_id != row.target_node_id {
+        differs.push("target_node_id".to_owned());
+    }
+    if after.evacuation_restore_target != row.evacuation_restore_target {
+        differs.push("evacuation_restore_target".to_owned());
+    }
+    if active_execution {
+        differs.push("active_execution".to_owned());
+    }
+    differs.extend(snapshots_in_flight(&snaps, v.generation));
+    differs.extend(newer_snapshots(&snaps, &snap));
+    if !(after.current_local_artifact_id == Some(capture)
+        && after.current_local_artifact_kind.as_deref() == Some("full")
+        && after.current_local_artifact_origin.as_deref() == Some("suspend"))
+    {
+        differs.push("pin_not_recorded".to_owned());
+    }
+    if selected != Some(capture) {
+        differs.push("selector_not_pinned_capture".to_owned());
+    }
+    progress.verified = Some(differs.is_empty());
+    if !differs.is_empty() {
+        return Ok(RowEnd::Stop(
+            format!("pin of {sb} committed but did not verify; stopping for manual review"),
+            differs,
+        ));
+    }
+    let mut rec = base.clone();
+    set(&mut rec, "phase", json!("after"));
+    set(&mut rec, "pinned", json!(true));
+    set(&mut rec, "woke_after_pin", json!(false));
+    set(&mut rec, "verified", json!(true));
+    set(&mut rec, "before", json!(progress.before));
+    set(&mut rec, "after", json!(progress.after));
+    journal.append(rec)?;
+    println!("sandbox={sb} pinned capture={capture}");
+    Ok(RowEnd::Pinned)
 }
 
 // ---------------------------------------------------------------- cli
@@ -809,7 +1150,6 @@ async fn pin(
 struct Args {
     mode: String,
     node: NodeId,
-    ids: Option<PathBuf>,
     allowlist: Option<PathBuf>,
     allowlist_out: Option<PathBuf>,
     journal: Option<PathBuf>,
@@ -818,7 +1158,7 @@ struct Args {
 }
 
 const USAGE: &str = "usage:
-  drain_pin_tool [dry-run] --node-id N [--ids FILE] [--allowlist-out FILE] [--max-candidates K]
+  drain_pin_tool [dry-run] --node-id N [--allowlist-out FILE] [--max-candidates K]
   drain_pin_tool pin --apply --node-id N --allowlist FILE --journal FILE [--batch-size B]
   the DB URL is read from DRAIN_PIN_DATABASE_URL";
 
@@ -831,7 +1171,7 @@ fn parse_args(argv: &[String]) -> R<Args> {
         "dry-run".to_owned()
     };
     let allowed: &[&str] = match mode.as_str() {
-        "dry-run" => &["--node-id", "--ids", "--allowlist-out", "--max-candidates"],
+        "dry-run" => &["--node-id", "--allowlist-out", "--max-candidates"],
         "pin" => &[
             "--apply",
             "--node-id",
@@ -845,7 +1185,6 @@ fn parse_args(argv: &[String]) -> R<Args> {
     let mut a = Args {
         mode,
         node: NodeId::from_uuid(Uuid::nil()),
-        ids: None,
         allowlist: None,
         allowlist_out: None,
         journal: None,
@@ -865,7 +1204,6 @@ fn parse_args(argv: &[String]) -> R<Args> {
             .ok_or_else(|| err(format!("{flag} needs a value")))?;
         match flag.as_str() {
             "--node-id" => node = Some(NodeId::from_uuid(Uuid::parse_str(val)?)),
-            "--ids" => a.ids = Some(PathBuf::from(val)),
             "--allowlist" => a.allowlist = Some(PathBuf::from(val)),
             "--allowlist-out" => a.allowlist_out = Some(PathBuf::from(val)),
             "--journal" => a.journal = Some(PathBuf::from(val)),
@@ -887,17 +1225,6 @@ fn parse_args(argv: &[String]) -> R<Args> {
         )));
     }
     Ok(a)
-}
-
-fn read_ids(path: &Path) -> R<Vec<SandboxId>> {
-    let mut out = Vec::new();
-    for line in std::fs::read_to_string(path)?.lines().map(str::trim) {
-        if !line.is_empty() && !line.starts_with('#') {
-            let first = line.split(',').next().unwrap_or(line);
-            out.push(SandboxId::from_uuid(Uuid::parse_str(first)?));
-        }
-    }
-    Ok(out)
 }
 
 async fn connect(read_only: bool) -> R<PgPool> {
@@ -937,7 +1264,14 @@ fn connect_kind(e: &sqlx::Error) -> &'static str {
     }
 }
 
-async fn run(argv: &[String]) -> R {
+/// Exit status of a run that finished but left a candidate refused or
+/// unpinned: a dry run that lists any candidate, or a pin run that refused
+/// a row. Exit 0 means every candidate is pinned or needs no pin; 1 is an
+/// error or a stop.
+const EXIT_INCOMPLETE: i32 = 2;
+
+/// Returns whether the run left nothing refused or unpinned.
+async fn run(argv: &[String]) -> R<bool> {
     let a = parse_args(argv)?;
     let node = a.node;
     if a.mode == "pin" {
@@ -945,22 +1279,17 @@ async fn run(argv: &[String]) -> R {
             return Err(err(USAGE));
         };
         let al = parse_allowlist(&std::fs::read_to_string(al)?, node)?;
-        let mut journal = Journal::create(jp)?;
+        check_batch(&al, a.batch)?;
+        let jp = private_path(jp)?;
         let pool = connect(false).await?;
+        let mut journal = Journal::create(&jp)?;
         let s = pin(&pool, node, &al, &mut journal, a.batch).await?;
-        println!(
-            "# pinned={} pinned_then_woke={} refused={} of {}",
-            s.pinned,
-            s.pinned_then_woke,
-            s.refused,
-            al.rows.len()
-        );
-        return Ok(());
+        println!("{}", s.line(al.rows.len(), al.rows.len()));
+        return Ok(s.refused == 0);
     }
-    let mut out_file = a.allowlist_out.as_deref().map(create_private).transpose()?;
+    let out_path = a.allowlist_out.as_deref().map(private_path).transpose()?;
     let pool = connect(true).await?;
-    let ids = a.ids.as_deref().map(read_ids).transpose()?;
-    let out = dry_run(&pool, node, ids, a.max_candidates).await?;
+    let out = dry_run(&pool, node, None, a.max_candidates).await?;
     let d = out.drain_started_at;
     println!(
         "# node={node} drain_started_at={} node_refusals={}",
@@ -971,41 +1300,47 @@ async fn run(argv: &[String]) -> R {
         println!("{}", v.line(node, d));
     }
     let eligible = out.verdicts.iter().filter(|v| v.eligible()).count();
+    let mut by_reason = BTreeMap::new();
+    for v in out.verdicts.iter().filter(|v| !v.eligible()) {
+        count_reasons(&mut by_reason, &v.refusals);
+    }
     println!(
-        "# candidates={} eligible={eligible} refused={}",
+        "# candidates={} eligible={eligible} refused={} refused_by_reason={}",
         out.verdicts.len(),
-        out.verdicts.len() - eligible
+        out.verdicts.len() - eligible,
+        reasons_text(&by_reason)
     );
-    if let Some(f) = &mut out_file {
+    if let Some(p) = &out_path {
+        let mut f = create_private(p)?;
         f.write_all(allow_text(node, &out).as_bytes())?;
         f.sync_data()?;
     }
-    Ok(())
+    Ok(out.verdicts.is_empty())
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(e) = run(&argv).await {
-        eprintln!("drain_pin_tool: {e}");
-        std::process::exit(1);
+    match run(&argv).await {
+        Ok(true) => {}
+        Ok(false) => std::process::exit(EXIT_INCOMPLETE),
+        Err(e) => {
+            eprintln!("drain_pin_tool: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
 // ---------------------------------------------------------------- tests
 
-/// Sets a field on a journal record (always a JSON object).
-fn set(rec: &mut Value, key: &str, value: Value) {
-    if let Some(obj) = rec.as_object_mut() {
-        obj.insert(key.to_owned(), value);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
+    use pplx_space_db_test_fixtures::{
+        SEED_ORG_ID, SEED_USER_ID, pg_test_db, pg_test_db_with_max_connections,
+    };
     use pplx_space_node_model::SubstrateKind;
+    use pplx_space_postgres_pool::Executor as _;
     use pplx_space_test_env::TestResult;
 
     struct Scene {
@@ -1106,12 +1441,33 @@ mod tests {
         Ok((sb, capture))
     }
 
+    /// Makes the node's report list `sb` evacuated with `kind` `art`, as
+    /// the node reports a suspended sandbox whose pinned full snapshot is
+    /// durable.
+    async fn report_evacuated(
+        pool: &PgPool,
+        n: NodeId,
+        sb: SandboxId,
+        kind: &str,
+        art: Uuid,
+    ) -> TestResult {
+        sqlx::query(sql!("UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,evacuated}', jsonb_build_array(jsonb_build_object('sandbox_id', $2::TEXT, 'artifact_kind', $3::TEXT, 'artifact_id', $4::TEXT))) WHERE id = $1"))
+            .bind(n)
+            .bind(sb)
+            .bind(kind)
+            .bind(art)
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
     async fn scene_with(pool: &PgPool, unstamped: bool) -> TestResult<Scene> {
         let host = host();
         let n = node(pool, &host).await?;
         let other = node(pool, &self::host()).await?;
         drain(pool, n).await?;
         let (sb, capture) = paused(pool, n, &host, unstamped).await?;
+        report_evacuated(pool, n, sb, "full", capture).await?;
         Ok(Scene {
             node: n,
             other,
@@ -1149,6 +1505,19 @@ mod tests {
         .await?)
     }
 
+    /// (pinned, pinned then woke, refused).
+    fn counts(s: &Summary) -> (usize, usize, usize) {
+        (s.pinned, s.pinned_then_woke, s.refused)
+    }
+
+    /// The journal's records.
+    fn journal(path: &Path) -> TestResult<Vec<Value>> {
+        Ok(std::fs::read_to_string(path)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?)
+    }
+
     fn private_dir() -> TestResult<PathBuf> {
         let d = std::env::temp_dir().join(format!("drain-pin-tool-test-{}", Uuid::now_v7()));
         std::fs::create_dir(&d)?;
@@ -1169,13 +1538,7 @@ mod tests {
         let dir = private_dir()?;
         let mut j = Journal::create(&dir.join("j.jsonl"))?;
         let sum = pin(p, s.node, &al, &mut j, 8).await?;
-        assert_eq!(
-            sum,
-            Summary {
-                pinned: 1,
-                ..Summary::default()
-            }
-        );
+        assert_eq!(counts(&sum), (1, 0, 0));
         assert_eq!(current(p, s.sb).await?, Some(s.capture));
         let RestoreSourceSelection::Selected(sel) = selection(p, s.sb).await? else {
             return Err("selector did not select after the pin".into());
@@ -1199,13 +1562,8 @@ mod tests {
         // A second run refuses: already pinned (and the evidence moved).
         let mut j2 = Journal::create(&dir.join("j2.jsonl"))?;
         let again = pin(p, s.node, &al, &mut j2, 8).await?;
-        assert_eq!(
-            again,
-            Summary {
-                refused: 1,
-                ..Summary::default()
-            }
-        );
+        assert_eq!(counts(&again), (0, 0, 1));
+        assert_eq!(again.already_pinned, 1);
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -1369,6 +1727,66 @@ mod tests {
                 ),
                 "node_report_not_finished",
             ),
+            // The node's report names another capture of the sandbox.
+            (
+                sql!(
+                    "UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,evacuated}', jsonb_build_array(jsonb_build_object('sandbox_id', $1::TEXT, 'artifact_kind', 'full', 'artifact_id', gen_random_uuid()::TEXT))) WHERE id = $2 AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
+                ),
+                "report_names_another_capture",
+            ),
+            (
+                sql!(
+                    "UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,evacuated}', jsonb_build_array(jsonb_build_object('sandbox_id', $1::TEXT, 'artifact_kind', 'disk', 'artifact_id', $4::TEXT))) WHERE id = $2 AND $3::UUID IS NOT NULL"
+                ),
+                "report_names_another_capture",
+            ),
+            // Malformed report entries refuse.
+            (
+                sql!(
+                    "UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,evacuated}', jsonb_build_array(jsonb_build_object('sandbox_id', $1::TEXT, 'artifact_kind', 'full'))) WHERE id = $2 AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
+                ),
+                "node_report_malformed",
+            ),
+            (
+                sql!(
+                    "UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,evacuated}', jsonb_build_array(jsonb_build_object('sandbox_id', $1::TEXT, 'artifact_kind', 'full', 'artifact_id', NULL))) WHERE id = $2 AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
+                ),
+                "node_report_malformed",
+            ),
+            (
+                sql!(
+                    "UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,evacuated}', 'null'::jsonb) WHERE id = $2 AND $1::UUID IS NOT NULL AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
+                ),
+                "node_report_malformed",
+            ),
+            // The capture's own time before the drain started. Its first
+            // registration is the earliest timestamp of the artifact's rows,
+            // so it moves with it: both reasons are given.
+            (
+                sql!(
+                    "UPDATE snapshots SET timestamp = NOW() - INTERVAL '30 minutes' WHERE sandbox_id = $1 AND local_artifact_id = $4 AND $2::UUID IS NOT NULL AND $3::UUID IS NOT NULL"
+                ),
+                "capture_timestamp_before_drain",
+            ),
+            (
+                sql!(
+                    "UPDATE nodes SET drain_started_at = NULL WHERE id = $2 AND $1::UUID IS NOT NULL AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
+                ),
+                "node_drain_started_at_missing",
+            ),
+            (
+                sql!(
+                    "DELETE FROM node_k8s WHERE node_id = $2 AND $1::UUID IS NOT NULL AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
+                ),
+                "node_k8s_name_missing",
+            ),
+            // The store no longer resolves the restore node to this one.
+            (
+                sql!(
+                    "UPDATE nodes SET state = 'deleted' WHERE id = $2 AND $1::UUID IS NOT NULL AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
+                ),
+                "store_restore_node_mismatch",
+            ),
         ];
         let mut failures = Vec::new();
         for (q, reason) in cases {
@@ -1394,6 +1812,17 @@ mod tests {
             if !v.refusals.iter().any(|r| r.starts_with(reason)) || v.eligible() {
                 failures.push(format!("{reason}: got {:?}", v.refusals));
             }
+        }
+        // No report entry for the sandbox: the stored report is the node's
+        // latest, which an entry can leave, so absence isn't checked.
+        let s = scene(p).await?;
+        sqlx::query(sql!("UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,evacuated}', '[]'::jsonb) WHERE id = $1"))
+            .bind(s.node)
+            .execute(p)
+            .await?;
+        let v = verdict(p, &s).await?;
+        if !v.eligible() {
+            failures.push(format!("absent report entry: got {:?}", v.refusals));
         }
         // An ordered history: the selector restores it unpinned.
         let s = scene_with(p, false).await?;
@@ -1456,12 +1885,10 @@ mod tests {
         }
         let mut j2 = Journal::create(&dir.join("b.jsonl"))?;
         let sum = pin(p, s2.node, &al2, &mut j2, 8).await?;
+        assert_eq!(counts(&sum), (0, 0, 1));
         assert_eq!(
-            sum,
-            Summary {
-                refused: 1,
-                ..Summary::default()
-            }
+            sum.refused_by_reason.get("allowlist_evidence_changed"),
+            Some(&1)
         );
         assert_eq!(current(p, s2.sb).await?, None);
         let text = std::fs::read_to_string(dir.join("b.jsonl"))?;
@@ -1577,5 +2004,349 @@ mod tests {
         ])
         .expect_err("ceiling");
         assert!(e.to_string().contains("batch-size"), "{e}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dry_run_lists_a_row_naming_the_node_only_as_its_active_node() -> TestResult {
+        let db = pg_test_db().await?;
+        let p = &db.pool;
+        let s = scene(p).await?;
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET target_node_id = NULL, active_node_id = $2 WHERE id = $1"
+        ))
+        .bind(s.sb)
+        .bind(s.node)
+        .execute(p)
+        .await?;
+        let run = dry_run(p, s.node, None, 16).await?;
+        let v = run
+            .verdicts
+            .iter()
+            .find(|v| v.sandbox_id == s.sb)
+            .ok_or("an active-only row must be a candidate")?;
+        assert!(!v.eligible());
+        assert!(
+            v.refusals.iter().any(|r| r == "active_node_set"),
+            "{:?}",
+            v.refusals
+        );
+        assert!(
+            v.refusals.iter().any(|r| r == "target_not_this_node"),
+            "{:?}",
+            v.refusals
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pin_stop_on_drain_start_drift_journals_the_reason() -> TestResult {
+        let db = pg_test_db().await?;
+        let p = &db.pool;
+        let dir = private_dir()?;
+        let s = scene(p).await?;
+        let al = allow(p, &s).await?;
+        sqlx::query(sql!(
+            "UPDATE nodes SET drain_started_at = drain_started_at - INTERVAL '1 minute' WHERE id = $1"
+        ))
+        .bind(s.node)
+        .execute(p)
+        .await?;
+        let mut j = Journal::create(&dir.join("j.jsonl"))?;
+        let e = pin(p, s.node, &al, &mut j, 8)
+            .await
+            .expect_err("a moved drain start stops the run");
+        assert!(e.to_string().contains("no longer drained"), "{e}");
+        let recs = journal(&dir.join("j.jsonl"))?;
+        let last = recs.last().ok_or("no records")?;
+        assert_eq!(last["phase"], "stopped");
+        assert_eq!(last["pinned"], false);
+        assert_eq!(last["reasons"], json!(["drain_started_at_changed"]));
+        assert_eq!(current(p, s.sb).await?, None);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    fn write_false(
+        _: &Db,
+        _: SandboxId,
+        _: LocalArtifactId,
+        _: OffsetDateTime,
+        _: Option<NodeId>,
+    ) -> BoxFuture<'_, R<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn write_error(
+        _: &Db,
+        _: SandboxId,
+        _: LocalArtifactId,
+        _: OffsetDateTime,
+        _: Option<NodeId>,
+    ) -> BoxFuture<'_, R<bool>> {
+        Box::pin(async { Err(err("synthetic write failure")) })
+    }
+
+    /// The store's write, then `then` on another connection, binding the
+    /// sandbox id as `$1`.
+    async fn pin_then(
+        db: &Db,
+        sb: SandboxId,
+        a: LocalArtifactId,
+        t: OffsetDateTime,
+        n: Option<NodeId>,
+        then: &'static str,
+    ) -> R<bool> {
+        let pinned = restore_pin::pin_restore_source(db, sb, a, t, n).await?;
+        sqlx::query(then).bind(sb).execute(db.into_sqlx()).await?;
+        Ok(pinned)
+    }
+
+    fn pin_then_wake(
+        db: &Db,
+        sb: SandboxId,
+        a: LocalArtifactId,
+        t: OffsetDateTime,
+        n: Option<NodeId>,
+    ) -> BoxFuture<'_, R<bool>> {
+        Box::pin(pin_then(
+            db,
+            sb,
+            a,
+            t,
+            n,
+            sql!("UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1"),
+        ))
+    }
+
+    fn pin_then_delete(
+        db: &Db,
+        sb: SandboxId,
+        a: LocalArtifactId,
+        t: OffsetDateTime,
+        n: Option<NodeId>,
+    ) -> BoxFuture<'_, R<bool>> {
+        Box::pin(pin_then(
+            db,
+            sb,
+            a,
+            t,
+            n,
+            sql!("UPDATE sandboxes SET lifecycle = 'deleting' WHERE id = $1"),
+        ))
+    }
+
+    fn pin_then_retarget(
+        db: &Db,
+        sb: SandboxId,
+        a: LocalArtifactId,
+        t: OffsetDateTime,
+        n: Option<NodeId>,
+    ) -> BoxFuture<'_, R<bool>> {
+        Box::pin(pin_then(
+            db,
+            sb,
+            a,
+            t,
+            n,
+            sql!("UPDATE sandboxes SET evacuation_restore_target = 'paused' WHERE id = $1"),
+        ))
+    }
+
+    /// Ends the pin run's fenced transaction after the write, so its next
+    /// statement fails with the pin committed.
+    fn pin_then_lose_the_fence(
+        db: &Db,
+        sb: SandboxId,
+        a: LocalArtifactId,
+        t: OffsetDateTime,
+        n: Option<NodeId>,
+    ) -> BoxFuture<'_, R<bool>> {
+        Box::pin(pin_then(
+            db,
+            sb,
+            a,
+            t,
+            n,
+            sql!(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle in transaction' AND pid <> pg_backend_pid() AND $1::UUID IS NOT NULL"
+            ),
+        ))
+    }
+
+    /// Every way a row ends after the write: what the run returns, the
+    /// last journal record, and whether the row holds the pin.
+    #[tokio::test(flavor = "current_thread")]
+    async fn every_end_after_the_write_is_journaled() -> TestResult {
+        let db = pg_test_db_with_max_connections(4).await?;
+        let p = &db.pool;
+        let dir = private_dir()?;
+        // (name, write, run succeeds, last phase, pinned, verified, a
+        // reason the last record must list, the row holds the pin)
+        type Case = (
+            &'static str,
+            PinWrite,
+            bool,
+            &'static str,
+            Value,
+            Value,
+            Option<&'static str>,
+            bool,
+        );
+        let cases: [Case; 6] = [
+            (
+                "returned_false",
+                write_false,
+                false,
+                "stopped",
+                json!(false),
+                json!(null),
+                Some("pin_returned_false"),
+                false,
+            ),
+            (
+                "write_error",
+                write_error,
+                false,
+                "stopped",
+                json!(null),
+                json!(null),
+                None,
+                false,
+            ),
+            (
+                "woke",
+                pin_then_wake,
+                true,
+                "after",
+                json!(true),
+                json!(null),
+                None,
+                true,
+            ),
+            (
+                "moved_not_woke",
+                pin_then_delete,
+                false,
+                "stopped",
+                json!(true),
+                json!(false),
+                Some("lifecycle_moved(deleting)"),
+                true,
+            ),
+            (
+                "not_verified",
+                pin_then_retarget,
+                false,
+                "stopped",
+                json!(true),
+                json!(false),
+                Some("evacuation_restore_target"),
+                true,
+            ),
+            (
+                "error_after_pin",
+                pin_then_lose_the_fence,
+                false,
+                "stopped",
+                json!(true),
+                json!(null),
+                None,
+                true,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, write, ok, phase, pinned, verified, reason, holds) in cases {
+            let s = scene(p).await?;
+            let al = allow(p, &s).await?;
+            let path = dir.join(format!("{name}.jsonl"));
+            let mut j = Journal::create(&path)?;
+            let res = pin_with(p, s.node, &al, &mut j, 8, write).await;
+            if res.is_ok() != ok {
+                failures.push(format!("{name}: returned {res:?}"));
+            }
+            if name == "woke" && res.as_ref().map(|s| s.pinned_then_woke).ok() != Some(1) {
+                failures.push(format!("{name}: not counted woken: {res:?}"));
+            }
+            let recs = journal(&path)?;
+            let last = recs.last().cloned().unwrap_or_default();
+            if last["phase"] != phase || last["pinned"] != pinned || last["verified"] != verified {
+                failures.push(format!("{name}: last record {last}"));
+            }
+            if let Some(r) = reason
+                && !last["reasons"]
+                    .as_array()
+                    .is_some_and(|rs| rs.iter().any(|x| x == r))
+            {
+                failures.push(format!("{name}: reasons lack {r}: {last}"));
+            }
+            if phase == "stopped" && last["note"] != STOP_NOTE {
+                failures.push(format!("{name}: stop record lacks the note: {last}"));
+            }
+            if (current(p, s.sb).await? == Some(s.capture)) != holds {
+                failures.push(format!("{name}: pin held is not {holds}"));
+            }
+        }
+        std::fs::remove_dir_all(&dir)?;
+        assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    }
+
+    /// A run that can't start leaves no output file behind to block its
+    /// retry: the files are created only after the checks and the connect.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_start_creates_no_output_file() -> TestResult {
+        assert!(
+            std::env::var(URL_ENV).is_err(),
+            "this test needs {URL_ENV} unset"
+        );
+        let argv = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let dir = private_dir()?;
+        let node = "00000000-0000-0000-0000-000000000001";
+        let out = dir.join("allow.csv");
+        let e = run(&argv(&[
+            "dry-run",
+            "--node-id",
+            node,
+            "--allowlist-out",
+            &out.to_string_lossy(),
+        ]))
+        .await
+        .expect_err("no database");
+        assert!(e.to_string().contains("is not set"), "{e}");
+        assert!(!out.exists(), "dry run left {out:?}");
+
+        let allow = dir.join("in.csv");
+        std::fs::write(
+            &allow,
+            format!(
+                "{HEADER} node={node} drain_started_at={}\n{},a\n{},b\n",
+                ts(OffsetDateTime::now_utc()),
+                Uuid::now_v7(),
+                Uuid::now_v7()
+            ),
+        )?;
+        let jp = dir.join("j.jsonl");
+        let pin_argv = |batch: &str| {
+            argv(&[
+                "pin",
+                "--apply",
+                "--node-id",
+                node,
+                "--allowlist",
+                &allow.to_string_lossy(),
+                "--journal",
+                &jp.to_string_lossy(),
+                "--batch-size",
+                batch,
+            ])
+        };
+        let e = run(&pin_argv("1")).await.expect_err("over the batch");
+        assert!(e.to_string().contains("batch limit"), "{e}");
+        assert!(!jp.exists(), "batch refusal left {jp:?}");
+        let e = run(&pin_argv("8")).await.expect_err("no database");
+        assert!(e.to_string().contains("is not set"), "{e}");
+        assert!(!jp.exists(), "connect refusal left {jp:?}");
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }
