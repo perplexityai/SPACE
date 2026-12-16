@@ -1030,12 +1030,18 @@ pub(crate) mod service_tests {
         request.template_network_policy_generation = 3;
         let (response, result) = adopt_through_restart_admission(&service, request);
         // The adoption joins the policy fetch, then its caller disconnects.
+        // It must end while the fetch is still blocked: one that waited for
+        // the fetch would be stopped only by the later post-claim check.
         tokio::task::yield_now().await;
         drop(response);
+        let error = tokio::time::timeout(Duration::from_secs(5), result)
+            .await
+            .expect("the adoption ends while its hint is still being checked")
+            .unwrap()
+            .unwrap_err();
         answer.send(()).unwrap();
         fetch.await.unwrap().unwrap();
 
-        let error = result.await.unwrap().unwrap_err();
         assert_eq!(error.code(), tonic::Code::Cancelled);
         let donor = crate::db::get_sandbox(&service.db.lock().unwrap(), &id.to_string())
             .unwrap()
