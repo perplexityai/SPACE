@@ -26,7 +26,7 @@ use crate::metrics::sandbox::worker::{
 };
 use pplx_space_linux_ids::LinuxPid;
 use pplx_space_node_runtime_core::vm_state::VmState;
-use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_model::{SandboxId, SandboxQuarantineReasonCode};
 use pplx_space_semver::SemVer;
 
 use crate::db::guest_health_scan::SandboxGuestHealthRow;
@@ -575,6 +575,22 @@ pub struct SandboxHealth {
     /// episode lasted.
     guest_unresponsive: Option<diagnostics::GuestUnresponsiveEpisode>,
     node_lease_backoff: Option<NodeLeaseBackoff>,
+    /// The quarantine episode and answer of the last time node-manager did
+    /// not read a `resident_resume_failed` row's VM as paused, so a repeated
+    /// answer logs at debug. A paused read and a lifecycle edge clear it.
+    resident_resume_unconfirmed: Option<(String, String)>,
+}
+
+impl SandboxHealth {
+    /// Record node-manager's answer that did not read the VM as paused for
+    /// `quarantine_id`. Returns whether it repeats the answer last recorded
+    /// for that episode with nothing clearing it in between.
+    fn record_resident_resume_unconfirmed(&mut self, quarantine_id: &str, answer: &str) -> bool {
+        let seen = (quarantine_id.to_owned(), answer.to_owned());
+        let repeated = self.resident_resume_unconfirmed.as_ref() == Some(&seen);
+        self.resident_resume_unconfirmed = Some(seen);
+        repeated
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -840,6 +856,7 @@ impl HealthLifecycleEpochs {
         };
         health.lifecycle_epoch = health.lifecycle_epoch.wrapping_add(1);
         health.consecutive_guest_probe_failures = 0;
+        health.resident_resume_unconfirmed = None;
         for component in HealthComponent::ALL {
             health
                 .health_components
@@ -1028,6 +1045,7 @@ impl SandboxWatchdog {
             last_console_tail_at: None,
             guest_unresponsive: None,
             node_lease_backoff: None,
+            resident_resume_unconfirmed: None,
         });
     }
 
@@ -2621,6 +2639,7 @@ async fn composed_health_loop(
                     snapshot_scheduler.as_ref(),
                     &write_gate,
                     &lifecycle_epochs,
+                    &node_manager,
                     pending.join_next().await,
                 )
                 .await
@@ -2648,6 +2667,7 @@ async fn composed_health_loop(
                 snapshot_scheduler.as_ref(),
                 &write_gate,
                 &lifecycle_epochs,
+                &node_manager,
                 pending.join_next().await,
             )
             .await
@@ -3040,6 +3060,7 @@ async fn apply_and_reconcile_composed_health_result(
     snapshot_scheduler: &SnapshotScheduler,
     write_gate: &NodeWriteGate,
     lifecycle_epochs: &HealthLifecycleEpochs,
+    node_manager: &NodeManagerConnector,
     result: Option<CompletedHealthProbe>,
 ) -> Option<diagnostics::HealthTransition> {
     let pause_failed_recovery = match result.as_ref() {
@@ -3061,11 +3082,12 @@ async fn apply_and_reconcile_composed_health_result(
         crate::metrics::sandbox::worker::guest_memory_used(&accepted.template, memory_used_bytes);
     }
     if let Some((sandbox_id, lifecycle_epoch)) = pause_failed_recovery {
-        reconcile_pause_failed_quarantine(
+        reconcile_sbx_manager_quarantine(
             db,
             snapshot_scheduler,
             write_gate,
             lifecycle_epochs,
+            node_manager,
             &sandbox_id,
             lifecycle_epoch,
         )
@@ -3208,11 +3230,43 @@ async fn apply_composed_health_result(
     })
 }
 
-async fn reconcile_pause_failed_quarantine(
+/// How long, at least, a `resident_resume_failed` episode must have been
+/// quarantined before the watchdog may recover it: twice node-manager's
+/// request timeout, so at least 240 s.
+///
+/// The age guard bounds requests the failed attempt still had in flight;
+/// `GetVmStateExclusive` covers work node-manager runs under a claim.
+/// Node-manager lets a request wait at most `SANDBOX_CLAIM_WAIT_TIMEOUT`
+/// (30 s) for its sandbox claim and ends it at `REQUEST_TIMEOUT` (120 s).
+/// The episode's age exceeds their sum, so by then a responsive
+/// node-manager has either finished such a request or handed it to owned
+/// work, which holds a claim the exclusive read refuses behind. This bounds
+/// a responsive node-manager; it is not an ordering fence.
+pub(crate) const RESIDENT_RESUME_FAILED_RECOVERY_MIN_AGE: Duration =
+    pplx_space_node_mgr_client::REQUEST_TIMEOUT.saturating_mul(2);
+
+const _: () = assert!(
+    RESIDENT_RESUME_FAILED_RECOVERY_MIN_AGE.as_nanos()
+        > pplx_space_node_mgr_client::SANDBOX_CLAIM_WAIT_TIMEOUT
+            .saturating_add(pplx_space_node_mgr_client::REQUEST_TIMEOUT)
+            .as_nanos(),
+    "the minimum age must exceed node-manager's claim wait plus its request timeout"
+);
+
+/// Recover an sbx-manager quarantine from repeated Firecracker evidence.
+///
+/// The write gate is held from the first store read through the
+/// episode-specific CAS, so no other sandbox-manager writer for this row
+/// runs in between. The only remote call, `GetVmStateExclusive`, refuses at
+/// once when node-manager is busy, and the client gives it the 500 ms
+/// state-read deadline (`VM_STATE_RPC_TIMEOUT`). This step also waits for
+/// the write gate and the database.
+async fn reconcile_sbx_manager_quarantine(
     db: &crate::db::SharedConnection,
     snapshot_scheduler: &SnapshotScheduler,
     write_gate: &NodeWriteGate,
     lifecycle_epochs: &HealthLifecycleEpochs,
+    node_manager: &NodeManagerConnector,
     sandbox_id: &SandboxId,
     lifecycle_epoch: u64,
 ) {
@@ -3233,30 +3287,162 @@ async fn reconcile_pause_failed_quarantine(
     let Some(target) = target else {
         return;
     };
+    let reason = SandboxQuarantineReasonCode::PauseFailed;
     let recovered = match db.lock() {
         Ok(db) => match crate::db::recover_pause_failed_quarantine(&db, sandbox_id, target) {
             Ok(recovered) => recovered,
             Err(error) => {
-                tracing::warn!(sandbox_id = %sandbox_id, %error, "failed to recover pause-failed quarantine");
+                tracing::warn!(sandbox_id = %sandbox_id, reason = %reason, %error, "failed to recover sbx-manager quarantine");
                 false
             }
         },
         Err(error) => {
-            tracing::warn!(sandbox_id = %sandbox_id, %error, "sandbox database mutex poisoned during pause-failed recovery");
+            tracing::warn!(sandbox_id = %sandbox_id, reason = %reason, %error, "sandbox database mutex poisoned during sbx-manager quarantine recovery");
             false
         }
     };
-    if recovered {
-        lifecycle_epochs.record_edge(&sandbox_id_string).await;
-        if target == crate::db::PauseFailedRecoveryTarget::Paused {
-            snapshot_scheduler.remove_sandbox(&sandbox_id_string).await;
+    let reason = if recovered {
+        reason
+    } else if target == crate::db::PauseFailedRecoveryTarget::Paused
+        && recover_resident_resume_failed_to_paused(
+            db,
+            lifecycle_epochs,
+            node_manager,
+            sandbox_id,
+            lifecycle_epoch,
+        )
+        .await
+    {
+        SandboxQuarantineReasonCode::ResidentResumeFailed
+    } else {
+        return;
+    };
+    lifecycle_epochs.record_edge(&sandbox_id_string).await;
+    if target == crate::db::PauseFailedRecoveryTarget::Paused {
+        snapshot_scheduler.remove_sandbox(&sandbox_id_string).await;
+    }
+    mark_sandbox_dirty(db, &sandbox_id_string);
+    tracing::info!(
+        sandbox_id = %sandbox_id,
+        reason = %reason,
+        recovered_state = %target.sandbox_state(),
+        "recovered sbx-manager quarantine from repeated Firecracker evidence"
+    );
+}
+
+/// Log that node-manager did not read the fenced execution as paused. Only
+/// the first answer of an episode, and an answer that differs from the
+/// previous one, log at info; a repeat logs at debug, so a node-manager
+/// that keeps answering the same way (an older one answers `UNIMPLEMENTED`
+/// on every pass) does not log at info every pass.
+async fn note_unconfirmed_pause(
+    lifecycle_epochs: &HealthLifecycleEpochs,
+    sandbox_id: &SandboxId,
+    quarantine_id: &str,
+    answer: String,
+) {
+    let reason = SandboxQuarantineReasonCode::ResidentResumeFailed;
+    let repeated = {
+        let mut map = lifecycle_epochs.state.lock().await;
+        map.get_mut(&sandbox_id.to_string())
+            .is_some_and(|health| health.record_resident_resume_unconfirmed(quarantine_id, &answer))
+    };
+    if repeated {
+        tracing::debug!(sandbox_id = %sandbox_id, reason = %reason, %answer, "node-manager did not confirm a paused VM; sbx-manager quarantine kept");
+    } else {
+        tracing::info!(sandbox_id = %sandbox_id, reason = %reason, %answer, "node-manager did not confirm a paused VM; sbx-manager quarantine kept");
+    }
+}
+
+/// Return a `resident_resume_failed` row to `Paused` after two equal
+/// `Paused` probes, once its store guards hold and node-manager, holding
+/// the sandbox's exclusive claim, reads the fenced execution as paused. A
+/// busy node-manager, any error or timeout, an older node-manager that
+/// answers `UNIMPLEMENTED`, or any state other than `Paused` leaves the row
+/// quarantined for a later pass; nothing here changes the VM.
+///
+/// The read establishes the current paused state of the fenced execution,
+/// not that the guest never ran. If the failed attempt ran the guest, it
+/// was frozen without snapshot preparation, as a failed guest setup's
+/// rollback pause leaves it, and a later suspend from `Paused` does not
+/// prepare it again.
+async fn recover_resident_resume_failed_to_paused(
+    db: &crate::db::SharedConnection,
+    lifecycle_epochs: &HealthLifecycleEpochs,
+    node_manager: &NodeManagerConnector,
+    sandbox_id: &SandboxId,
+    lifecycle_epoch: u64,
+) -> bool {
+    let reason = SandboxQuarantineReasonCode::ResidentResumeFailed;
+    let candidate = match db.lock() {
+        Ok(db) => crate::db::resident_resume_failed_recovery_candidate(
+            &db,
+            sandbox_id,
+            RESIDENT_RESUME_FAILED_RECOVERY_MIN_AGE,
+        ),
+        Err(error) => {
+            tracing::warn!(sandbox_id = %sandbox_id, reason = %reason, %error, "sandbox database mutex poisoned during sbx-manager quarantine recovery");
+            return false;
         }
-        mark_sandbox_dirty(db, &sandbox_id_string);
-        tracing::info!(
-            sandbox_id = %sandbox_id,
-            recovered_state = %target.sandbox_state(),
-            "recovered pause-failed quarantine from repeated Firecracker evidence"
-        );
+    };
+    let candidate = match candidate {
+        Ok(Some(candidate)) => candidate,
+        Ok(None) => return false,
+        Err(error) => {
+            tracing::warn!(sandbox_id = %sandbox_id, reason = %reason, %error, "failed to read sbx-manager quarantine recovery candidate");
+            return false;
+        }
+    };
+    let unconfirmed = match crate::runtime_via_nodemgr::get_vm_state_exclusive(
+        *sandbox_id,
+        candidate.execution_fence(),
+        node_manager,
+    )
+    .await
+    {
+        Ok(pplx_space_node_runtime_core::vm_state::VmState::Paused) => None,
+        Ok(state) => Some(format!("state {state:?}")),
+        Err(error) => Some(error.to_string()),
+    };
+    if let Some(answer) = unconfirmed {
+        note_unconfirmed_pause(
+            lifecycle_epochs,
+            sandbox_id,
+            candidate.quarantine_id(),
+            answer,
+        )
+        .await;
+        return false;
+    }
+    // A lifecycle edge during the confirmation invalidates the probes. The
+    // paused answer ends any run of unconfirmed answers.
+    let epoch_current = lifecycle_epochs
+        .state
+        .lock()
+        .await
+        .get_mut(&sandbox_id.to_string())
+        .is_some_and(|health| {
+            health.resident_resume_unconfirmed = None;
+            health.lifecycle_epoch == lifecycle_epoch
+        });
+    if !epoch_current {
+        return false;
+    }
+    match db.lock() {
+        Ok(db) => crate::db::recover_resident_resume_failed_quarantine_to_paused(
+            &db,
+            sandbox_id,
+            &candidate,
+            RESIDENT_RESUME_FAILED_RECOVERY_MIN_AGE,
+        )
+        .unwrap_or_else(|error| {
+            tracing::warn!(sandbox_id = %sandbox_id, reason = %reason, %error, "failed to recover sbx-manager quarantine");
+            false
+        }),
+        Err(error) => {
+            tracing::warn!(sandbox_id = %sandbox_id, reason = %reason, %error, "sandbox database mutex poisoned during sbx-manager quarantine recovery");
+            false
+        }
     }
 }
 

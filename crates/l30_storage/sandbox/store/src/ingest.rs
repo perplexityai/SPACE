@@ -1162,6 +1162,152 @@ where
     Ok(recovered == Some(sandbox_id.as_uuid()))
 }
 
+/// The quarantine source of an sbx-manager resident resume failure.
+pub const RESIDENT_RESUME_FAILED_QUARANTINE_SOURCE: SandboxQuarantineSource =
+    SandboxQuarantineSource::SbxManager;
+
+/// The quarantine reason code of an sbx-manager resident resume failure.
+pub const RESIDENT_RESUME_FAILED_QUARANTINE_REASON: SandboxQuarantineReasonCode =
+    SandboxQuarantineReasonCode::ResidentResumeFailed;
+
+/// Recover a `quarantined` row from an sbx-manager resident resume failure
+/// to the lifecycle of `target` its node published, clearing the observed
+/// failure and retiring the quarantine with a history entry. An active
+/// execution at `recovery_failed` returns to `running`, so later resumes and
+/// suspends find a live execution; a `running` one is left as it is.
+/// Returns `true` when the quarantine was retired. `false` may follow a
+/// partial write, so the caller must roll back its transaction on `false`.
+/// **Observed projection**: the node reported the recovered state of the
+/// exact active execution.
+///
+/// The write re-checks that the row is on `node_id`, still `quarantined`,
+/// still held by `quarantine_id` from an sbx-manager resident resume
+/// failure, and that its active execution is still `execution_generation`
+/// and `pod_uid`, `running` or `recovery_failed` with a pod address; the
+/// caller holds the sandbox, quarantine and execution rows `FOR UPDATE`
+/// from [`crate::quarantine_publication::lock_resident_resume_failed_paused_recovery_candidates`].
+/// The lifecycle check is exact (`lifecycle = 'quarantined'`), so a selected
+/// row whose stored text is not canonical returns `false`. The caller must
+/// pass its open transaction.
+pub async fn recover_published_resident_resume_failed_to_paused<C>(
+    tx: &mut C,
+    node_id: NodeId,
+    sandbox_id: SandboxId,
+    quarantine_id: Uuid,
+    execution_generation: i64,
+    pod_uid: &str,
+    target: crate::quarantine_publication::ResidentResumeFailedRecoveryTarget,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let recovered = sqlx::query_scalar::<_, Uuid>(sql!(
+        "WITH execution AS (
+                 SELECT execution.sandbox_id, execution.state
+                   FROM sandbox_k8s_executions execution
+                  WHERE execution.sandbox_id = $2
+                    AND execution.active
+                    AND execution.generation = $7
+                    AND execution.pod_uid = $8
+                    AND (
+                        execution.state = 'running'
+                        OR (execution.state = 'recovery_failed' AND execution.pod_ip IS NOT NULL)
+                    )
+             ),
+             recovered AS (
+                 UPDATE sandboxes
+                    SET lifecycle = $1
+                   FROM execution
+                  WHERE id = $2
+                    AND execution.sandbox_id = sandboxes.id
+                    AND active_node_id = $3
+                    AND lifecycle = 'quarantined'
+                    AND evacuation_restore_target IS NULL
+                    AND EXISTS (
+                        SELECT 1
+                          FROM sandbox_quarantine_state
+                         WHERE sandbox_id = $2
+                           AND quarantine_id = $4
+                           AND source = $5
+                           AND reason_code = $6
+                    )
+                 RETURNING id
+             ),
+             revived AS (
+                 UPDATE sandbox_k8s_executions execution
+                    SET state = 'running',
+                        updated_at = GREATEST(
+                            NOW(),
+                            clock_timestamp(),
+                            execution.updated_at + INTERVAL '1 microsecond'
+                        )
+                   FROM recovered
+                  WHERE execution.sandbox_id = recovered.id
+                    AND execution.active
+                    AND execution.generation = $7
+                    AND execution.state = 'recovery_failed'
+                 RETURNING execution.sandbox_id
+             ),
+             observed AS (
+                 UPDATE sandbox_observed_states observed
+                    SET failure_reason = NULL
+                   FROM recovered
+                  WHERE observed.sandbox_id = recovered.id
+                    AND observed.node_id = $3
+                 RETURNING observed.sandbox_id
+             ),
+             recorded AS (
+                 INSERT INTO sandbox_quarantine_history (
+                     id, quarantine_id, sandbox_id, occurred_at, source, action,
+                     reason_code, message, next_action, attempt_count, evidence
+                 )
+                 SELECT $9, quarantine.quarantine_id, quarantine.sandbox_id,
+                        NOW(), $10, $11, quarantine.reason_code,
+                        'node reported the resident resume failure recovered',
+                        NULL, quarantine.attempt_count,
+                        quarantine.evidence
+                            || jsonb_build_object(
+                                'recovered_by_node_id', $12::TEXT,
+                                'execution_generation', $7::BIGINT,
+                                'pod_uid', $8::TEXT,
+                                'execution_revived', EXISTS (SELECT 1 FROM revived)
+                            )
+                   FROM sandbox_quarantine_state quarantine
+                   JOIN observed ON observed.sandbox_id = quarantine.sandbox_id
+                  WHERE quarantine.sandbox_id = $2
+                    AND quarantine.quarantine_id = $4
+                    AND quarantine.source = $5
+                    AND quarantine.reason_code = $6
+                 RETURNING sandbox_id, quarantine_id
+             ),
+             retired AS (
+                 DELETE FROM sandbox_quarantine_state quarantine
+                  USING recorded
+                  WHERE quarantine.sandbox_id = recorded.sandbox_id
+                    AND quarantine.quarantine_id = recorded.quarantine_id
+                    AND quarantine.source = $5
+                    AND quarantine.reason_code = $6
+                 RETURNING quarantine.sandbox_id
+             )
+             SELECT sandbox_id FROM retired"
+    ))
+    .bind(target.lifecycle().as_str())
+    .bind(sandbox_id)
+    .bind(node_id)
+    .bind(quarantine_id)
+    .bind(RESIDENT_RESUME_FAILED_QUARANTINE_SOURCE.as_str())
+    .bind(RESIDENT_RESUME_FAILED_QUARANTINE_REASON.as_str())
+    .bind(execution_generation)
+    .bind(pod_uid)
+    .bind(Uuid::now_v7())
+    .bind(SandboxQuarantineSource::NodeStatePublish.as_str())
+    .bind(target.history_action().as_str())
+    .bind(node_id.to_string())
+    .fetch_optional(tx.into_sqlx())
+    .await?;
+    Ok(recovered == Some(sandbox_id.as_uuid()))
+}
+
 /// List the omitted IDs a complete census can mutate. Include active Direct
 /// sandboxes without an observation: the census can still tombstone them.
 /// The caller locks these IDs along with its explicit reports before writing.

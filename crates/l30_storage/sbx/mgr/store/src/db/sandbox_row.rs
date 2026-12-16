@@ -221,7 +221,7 @@ pub(super) fn row_to_sandbox(row: &rusqlite::Row) -> rusqlite::Result<SandboxRow
     let process_env = serde_json::from_str(&process_env_json)
         .map_err(|error| column_error(row, "process_env_json", Type::Text, Box::new(error)))?;
     let auto_lifecycle_json: String = row.get("auto_lifecycle_json")?;
-    let auto_lifecycle = serde_json::from_str(&auto_lifecycle_json)
+    let auto_lifecycle = decode_auto_lifecycle_policy(&auto_lifecycle_json)
         .map_err(|error| column_error(row, "auto_lifecycle_json", Type::Text, Box::new(error)))?;
     let auto_lifecycle_state_json: String = row.get("auto_lifecycle_state_json")?;
     let auto_lifecycle_state = match serde_json::from_str(&auto_lifecycle_state_json) {
@@ -484,6 +484,13 @@ pub(super) fn row_to_sandbox(row: &rusqlite::Row) -> rusqlite::Result<SandboxRow
         },
         spaced_endpoint_proof,
     })
+}
+
+/// Decode the `auto_lifecycle_json` column as the row reader does.
+pub(super) fn decode_auto_lifecycle_policy(
+    raw: &str,
+) -> serde_json::Result<pplx_space_auto_lifecycle::AutoLifecyclePolicy> {
+    serde_json::from_str(raw)
 }
 
 fn optional_text<T>(row: &rusqlite::Row<'_>, column: &str) -> rusqlite::Result<Option<T>>

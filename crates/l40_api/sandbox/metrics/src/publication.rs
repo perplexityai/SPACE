@@ -85,6 +85,7 @@ pub enum StatePublicationDisposition {
     FallbackTransitionReason,
     FallbackQuarantined,
     SkipPauseFailedRecovery,
+    SkipResidentResumeFailedRecovery,
 }
 
 impl StatePublicationDisposition {
@@ -97,6 +98,7 @@ impl StatePublicationDisposition {
             Self::FallbackTransitionReason => "fallback_transition_reason",
             Self::FallbackQuarantined => "fallback_quarantined",
             Self::SkipPauseFailedRecovery => "skip_pause_failed_recovery",
+            Self::SkipResidentResumeFailedRecovery => "skip_resident_resume_failed_recovery",
         }
     }
 }

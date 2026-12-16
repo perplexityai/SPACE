@@ -1077,7 +1077,7 @@ pub async fn run(
                     if path == CAPTURE_VM_STATE_PATH {
                         CAPTURE_VM_STATE_RPC_BUDGET
                     } else {
-                        pplx_space_grpc_server::GRPC_REQUEST_TIMEOUT
+                        pplx_space_node_mgr_client::REQUEST_TIMEOUT
                     }
                 }))
                 .http2_max_pending_accept_reset_streams(Some(MAX_PENDING_ACCEPT_RESET_STREAMS))

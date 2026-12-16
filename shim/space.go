@@ -950,6 +950,9 @@ func (identity taskTeardownIdentity) logContext() string {
 // Generation one requires the pod annotation because it predates the durable
 // teardown contract. Every later generation must use generation-fenced
 // teardown even when an older controller omitted the annotation.
+// sandbox-manager recovers a resident_resume_failed quarantine only past
+// generation one for this reason (resident_resume_failed_recovery_candidate
+// in the sandbox-manager store); keep the two rules in step.
 func requiresGenerationTeardown(executionGeneration int64, teardownProtocol string) bool {
 	return executionGeneration > 1 || strings.TrimSpace(teardownProtocol) == sandboxTeardownProtocolDurableSuspend
 }

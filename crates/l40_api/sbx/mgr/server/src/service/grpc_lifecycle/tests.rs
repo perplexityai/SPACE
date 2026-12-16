@@ -1603,6 +1603,162 @@ async fn teardown_suspend_terminal_driver_failures_stop_polling_without_release_
     }
 }
 
+/// A resident resume failure the watchdog recovered to `Paused` is a
+/// teardown suspend candidate again: BEGIN_OR_JOIN for the row's generation,
+/// refused as quarantined before the recovery, begins a teardown suspend
+/// after it, although the refused job is already failed as quarantined.
+#[tokio::test]
+async fn recovered_resident_resume_failure_admits_teardown_suspend() {
+    use crate::service::tests::service_tests::{
+        insert_test_sandbox, prepare_teardown_suspend_request,
+    };
+    use pplx_space_sandbox_model::{
+        ExecutionGeneration, SandboxQuarantineNextAction, SandboxQuarantineReasonCode,
+        SandboxQuarantineSource,
+    };
+    let conn = crate::db::test_conn();
+    let sandbox_id = SandboxId::new();
+    let id = sandbox_id.to_string();
+    let generation = ExecutionGeneration::new(7).unwrap();
+    insert_test_sandbox(&conn, &id, SandboxState::Paused);
+    crate::db::update_space_api_route_identity(
+        &conn,
+        sandbox_id,
+        &pplx_space_sandbox_model::SpaceApiRouteIdentity {
+            execution_generation: Some(generation),
+            ..Default::default()
+        },
+        crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
+    )
+    .unwrap();
+    // A teardown suspend for the generation is already open, then the row
+    // moves to a resident resume that fails ambiguously.
+    crate::db::begin_teardown_suspend_operation(&conn, &id, generation).unwrap();
+    crate::db::test_fixtures::other_release::lifecycle_under_running_teardown(
+        &conn,
+        &id,
+        SandboxState::Resuming,
+    );
+    assert!(
+        crate::db::mark_quarantined_from_state(
+            &conn,
+            &id,
+            SandboxState::Resuming,
+            SandboxQuarantineSource::SbxManager,
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            "resume failed; runtime state unobservable",
+            SandboxQuarantineNextAction::RequiresOperatorAttention,
+        )
+        .unwrap()
+    );
+    let service = SandboxManagerService::for_test(conn);
+    let begin = || {
+        service.prepare_teardown_suspend(crate::service::activation_support::internal_request(
+            prepare_teardown_suspend_request(
+                id.clone(),
+                generation.get(),
+                crate::proto::TeardownSuspendAction::BeginOrJoin,
+            ),
+        ))
+    };
+
+    // Quarantined: refused, and the job is closed as quarantined.
+    let error = begin().await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        error.message(),
+        crate::db::TeardownSuspendFailure::Quarantined.as_str()
+    );
+    {
+        let db = service.db.lock().unwrap();
+        let operation = crate::db::latest_teardown_suspend_operation(&db, &id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(operation.execution_generation, generation);
+        assert_eq!(
+            operation.status,
+            crate::db::TeardownSuspendOperationStatus::Failed
+        );
+        assert!(
+            !crate::db::read::sandbox_view(&db, &id)
+                .teardown()
+                .retry_admissible(generation)
+                .unwrap()
+        );
+    }
+
+    // The watchdog's recovery, once the guard has passed.
+    {
+        let db = service.db.lock().unwrap();
+        db.execute(
+            "UPDATE sandbox_quarantine_state SET entered_at = '0' WHERE sandbox_id = ?1",
+            [&id],
+        )
+        .unwrap();
+        // In scope: a Kubernetes route with a pod identity and a node
+        // execution to fence the confirmation on.
+        db.execute(
+            "UPDATE sandboxes
+                SET space_api_route_pod_uid = 'pod-uid-synthetic',
+                    space_api_route_substrate_kind = 'k8s',
+                    node_execution_id = ?2
+              WHERE id = ?1",
+            [
+                id.clone(),
+                pplx_space_sandbox_model::SandboxActivationAttemptId::new().to_string(),
+            ],
+        )
+        .unwrap();
+        let candidate = crate::db::resident_resume_failed_recovery_candidate(
+            &db,
+            &sandbox_id,
+            crate::watchdog::RESIDENT_RESUME_FAILED_RECOVERY_MIN_AGE,
+        )
+        .unwrap()
+        .expect("an in-scope row past the guard is a candidate");
+        // node-manager confirmed the fenced execution paused.
+        assert!(
+            crate::db::recover_resident_resume_failed_quarantine_to_paused(
+                &db,
+                &sandbox_id,
+                &candidate,
+                crate::watchdog::RESIDENT_RESUME_FAILED_RECOVERY_MIN_AGE,
+            )
+            .unwrap()
+        );
+        assert!(
+            crate::db::read::sandbox_view(&db, &id)
+                .teardown()
+                .retry_admissible(generation)
+                .unwrap(),
+            "a recovered row must satisfy teardown retry admission"
+        );
+    }
+
+    // The retry begins a new teardown suspend, which has not yet produced a
+    // durable artifact, so the task must wait.
+    let response = begin().await.unwrap().into_inner();
+    assert_eq!(
+        crate::proto::TeardownSuspendOutcome::try_from(response.outcome).unwrap(),
+        crate::proto::TeardownSuspendOutcome::Pending
+    );
+    {
+        let db = service.db.lock().unwrap();
+        let operation = crate::db::latest_teardown_suspend_operation(&db, &id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(operation.execution_generation, generation);
+        assert_eq!(
+            operation.status,
+            crate::db::TeardownSuspendOperationStatus::Running,
+            "the retry must begin a new teardown suspend"
+        );
+    }
+    service.shutdown_token.cancel();
+    service.task_tracker.close();
+    service.task_tracker.wait().await;
+}
+
 /// A started sandbox whose generation-7 suspend job is running, moved to
 /// Deleting by the production transition, which closes that job.
 fn deleting_sandbox_with_closed_teardown_suspend(

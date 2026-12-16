@@ -111,6 +111,30 @@ pub(super) struct PublishedLifecycleRow {
     published_lifecycle: Option<StoredSandboxLifecycle>,
 }
 
+/// The published lifecycle with the node's state-change time and execution
+/// identity, which a resident-resume-failed recovery fences on.
+#[derive(serde::Serialize)]
+pub(super) struct PublishedRecoveryRow<'a> {
+    sandbox_id: SandboxId,
+    #[serde(serialize_with = "serialize_published_lifecycle")]
+    published_lifecycle: Option<StoredSandboxLifecycle>,
+    state_changed_at: Option<&'a str>,
+    execution_generation: Option<i64>,
+    pod_uid: Option<&'a str>,
+}
+
+impl PublishedSandboxRow {
+    pub(super) fn recovery_projection(&self) -> PublishedRecoveryRow<'_> {
+        PublishedRecoveryRow {
+            sandbox_id: self.sandbox_id,
+            published_lifecycle: self.published_lifecycle,
+            state_changed_at: self.state_changed_at.as_deref(),
+            execution_generation: self.execution_generation,
+            pod_uid: self.pod_uid.as_deref(),
+        }
+    }
+}
+
 impl PublishedSandboxRow {
     pub(super) fn reports_lifecycle(&self, expected: SandboxLifecycle) -> bool {
         self.published_lifecycle == Some(StoredSandboxLifecycle::Live(expected))

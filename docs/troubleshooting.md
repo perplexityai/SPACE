@@ -224,6 +224,247 @@ holds it; the node reports the sandbox missing; and a ready suspend snapshot
 taken before the quarantine covers all of the sandbox's recorded activity. That
 snapshot doesn't include the writes the discarded filesystem held.
 
+## A sandbox quarantined after a failed resume or pause
+
+When sandbox-manager can't tell whether a pause or a resident resume left the
+VM running or paused, it quarantines the sandbox with reason `pause_failed` or
+`resident_resume_failed`. While it's quarantined, sandbox-manager refuses its
+teardown suspend, so on Kubernetes the pod stays `Terminating`, and a v2 drain
+reports the sandbox as quarantined. Both recoveries below end that.
+
+The watchdog recovers a `pause_failed` sandbox on its own once two
+consecutive Firecracker probes in the same lifecycle read the same definitive
+state: `Running` recovers it to started and `Paused` to paused.
+
+The watchdog also recovers a `resident_resume_failed` sandbox to paused, but
+only when all of these hold. They are the node watchdog's rules for when the
+sandbox may leave quarantine. The control plane doesn't repeat them: it
+follows a node that has already left quarantine, checking only that the
+report names the episode's execution and comes after the episode began (see
+below).
+
+- Two consecutive probes read `Paused`.
+- The quarantine is at least twice node-manager's gRPC request timeout old.
+  That bounds a request the failed attempt still had in flight.
+- The sandbox's execution generation is greater than 1.
+- Its idle policy has no stop stage.
+- It runs on Kubernetes, and its route records a pod identity and its node
+  execution.
+- It is not a warm-pool member.
+- No cleanup episode or restore transfer scope exists for it.
+- node-manager then reads the VM as paused through `GetVmStateExclusive`.
+  node-manager answers only while it holds the sandbox's exclusive claim, so
+  no other node-manager work that takes a claim runs during the read.
+
+A busy node-manager, an error, a timeout, or a node-manager too old to answer
+leaves the sandbox quarantined for a later pass. So does a VM that reads
+`Running`, not started, shut down, or can't be read, and so does a missing or
+unreadable value for any of the conditions above. The watchdog never changes
+the VM.
+
+Every generation-1 sandbox stays quarantined. sandbox-manager can't see the
+pod's teardown-protocol annotation, and deleting an unannotated generation-1
+pod stops the sandbox rather than suspending it. That would destroy the VM
+and its filesystem after a recovery. Left quarantined, the pod stays
+`Terminating` with the VM intact, annotated or not: the teardown suspend is
+refused while the sandbox is quarantined.
+
+A sandbox whose idle policy contains a stop stage also stays quarantined,
+whether or not that stage has fired. An idle stop of a recovered sandbox would
+discard its memory, and a control plane that still holds the sandbox
+quarantined can't follow a stop. The rule is checked only at recovery: it
+doesn't cover a stop stage a policy update adds while the node and the
+control plane still differ (see below). Idle delete stages are not affected by
+this rule.
+
+### How the recovery completes
+
+The recovery completes on its own, in two steps:
+
+1. The node returns the sandbox to paused. Look for sandbox-manager's log line
+   `recovered sbx-manager quarantine from repeated Firecracker evidence` with
+   `reason=resident_resume_failed`, and its state event with operation
+   `recover_resident_resume_failed_quarantine_to_paused`.
+2. The control plane moves the sandbox from quarantined to paused from the
+   first `paused` report of the node holding it that passes the checks below,
+   normally the next one. It records `recovered_to_paused` in the quarantine
+   history and retires the episode.
+
+The next connect is then an ordinary resume. Deleting the pod or draining the
+node isn't needed to finish a recovery.
+
+The control plane takes that report only when all of these hold:
+
+- The sandbox is quarantined on the reporting node, under an sbx-manager
+  `resident_resume_failed` episode.
+- The report names the sandbox's active Kubernetes execution exactly, by
+  generation and pod UID. That execution is `running`, or `recovery_failed`
+  with a pod address. A `recovery_failed` execution returns to `running`, so
+  later resumes and suspends find a live execution.
+- The report's state-change time is later than the time the control plane
+  opened the episode.
+- The sandbox has no evacuation restore target.
+
+Any other report leaves the sandbox quarantined. That includes `started` and
+`stopped`, a report without a state-change time, one from before the episode
+began, and one for another execution or node.
+
+A `paused` report refused by the time check isn't accepted on a later try.
+(Other refusals can clear: a report refused only because of an evacuation
+restore target is taken once the target clears.) The report's state-change
+time is when the node returned the sandbox to paused, and it doesn't change
+while the sandbox stays paused, so every repeat carries the same time. The node
+stores that time in whole seconds, so the time check refuses it when the node's
+recovery falls in the same second as, or before, the time the control plane
+first recorded the quarantine. That happens when the control plane first
+ingested the quarantine late, which with synchronized clocks needs the node's
+quarantine report to have been delayed by about the minimum age, or when the
+node's clock is behind the control plane's by more than the time between the
+two. What ends it is a later pause whose state-change time passes the check
+(a node clock behind by more than the time since the episode began fails that
+too), or a suspend that meets the `suspended` branch's own conditions,
+described below.
+
+### Between the node and the control plane
+
+After the node returns the sandbox to paused, it queues the sandbox for
+republication. It queues the sandbox, not the transition: the node controller
+builds each report from the state it reads for the sandbox when it publishes.
+The control plane follows from the first report that passes its checks,
+normally the next one. While the two differ, the control plane still refuses
+lifecycle requests, ECW connect and new command sessions. It doesn't refuse
+policy updates, an unconditional sandbox delete, or a guest data-plane call
+(files, processes, the spaced bridge). The data-plane call gets a route token,
+and when the sandbox's idle policy wakes it on access (or on command, for a
+command), the node wakes the paused sandbox for that call. Without such a wake
+policy, the node answers that the sandbox is paused.
+
+What can happen in that interval, and what brings the two back together:
+
+- The node suspends the sandbox. A pod already `Terminating` retries its
+  teardown suspend and can win at once, and a v2 drain or an idle suspend can
+  also suspend it. If the control plane sees `paused` first, it recovers the
+  sandbox to paused and then takes the suspend as for any paused sandbox. If it
+  sees only `suspending` and `suspended`, it finalizes the sandbox from the
+  `suspended` report. That report must name the active execution exactly, by
+  generation and pod UID, and a full suspend capture the node first registered
+  at or after the episode began. The capture must be ready and have at least
+  one storage location that isn't orphaned. Until all of that holds, the
+  sandbox stays quarantined in the control plane. Finalizing retires the
+  execution and records `recovered_to_suspended`. Two orderings keep it
+  quarantined there after the node has suspended it.
+
+  The capture isn't ready centrally yet. An idle suspend or a v2 drain can
+  release the VM once it has persisted the upload intent, before the upload
+  finishes. The sandbox stays quarantined in the control plane until the
+  capture is ready with a storage location that isn't orphaned. The node
+  republishes the sandbox in every full census, and the control plane then
+  finalizes it from the first census report that passes these checks. With
+  no snapshot upload destination configured, an idle suspend keeps the
+  capture only on the node and never registers it with the control plane, so
+  these checks never pass. In such a deployment, a suspend that wins before
+  the `paused` report leaves the sandbox quarantined in the control plane,
+  with its state in the node's local capture.
+
+  The capture was first registered before the control plane opened the
+  episode. The control plane refuses it, and the refusal is permanent: a
+  later census or re-upload of the same capture doesn't change when it was
+  first registered. The control plane opens the episode when it takes the
+  node's first `quarantined` report, and the node registers a capture when
+  its upload begins. The node controller builds a report from the state it
+  reads when it publishes, sends it once, and builds a fresh one for its
+  next publication if that send fails. A report built while the sandbox was
+  still quarantined on the node can therefore arrive only within that
+  publication, at most 90 seconds after the node controller started
+  building it. So this ordering needs the control plane to take no
+  `quarantined` report during the whole quarantine on the node (at least the
+  minimum age, with a full census every poll interval), and then to take
+  one built just before the node recovered the sandbox, after the node has
+  recovered it, suspended it and begun the capture's upload. That is
+  possible only when the node's publications fail throughout the quarantine,
+  for example while the control plane is unreachable. No supported operator
+  action retires such an episode against the ready capture. The
+  orphaned-sandbox reconciler's recovery to `suspended` doesn't apply,
+  since it needs the node to report the sandbox missing. The only supported
+  way out is to delete the sandbox.
+- A data-plane call wakes the sandbox before the node controller reads its
+  state for a report. No qualifying `paused` report is built, and every later
+  report is `started`, which the control plane doesn't take, so the sandbox
+  stays quarantined in the control plane for as long as the node runs it. The
+  two come back together from the node's next pause, once a `paused` report
+  passes the checks above, or its next suspend, as above. A wake after the
+  node controller has already built a `paused` report doesn't invalidate that
+  report: the control plane retires the episode and shows the sandbox paused
+  while the node already runs it, the ordinary lag between a node and the
+  control plane, and the next report brings it to started.
+- A policy update adds a stop stage, and the stop fires while the two differ,
+  including at any time while a woken sandbox runs. The node reports the
+  sandbox `stopped`, which the control plane doesn't take, and the sandbox's
+  memory is gone. Nothing then brings the two together: none of the
+  recoveries takes a `stopped` report, and the only supported way out is to
+  delete the sandbox (`DELETE /v1/sandboxes/{sandbox_id}` or the admin API's
+  force-delete). Avoid adding a stop stage to a sandbox the node has recovered
+  until the control plane shows it paused or suspended.
+- The resume fails again. The node quarantines the sandbox again, and the
+  control plane keeps the episode it already has. The node's next recovery,
+  no sooner than the minimum age, retires that episode.
+
+A sandbox whose resume keeps failing is quarantined again and recovered again
+each time, each recovery no sooner than the minimum age after the quarantine
+began.
+
+### Mixed versions and rollback
+
+- A node with this recovery and an older control plane: the older control
+  plane ignores the `paused` report, so the sandbox stays paused on the node
+  and quarantined in the control plane. The two come back together once the
+  control plane is upgraded, from the first report of the sandbox that passes
+  its checks, normally the next one. An older control plane doesn't finalize a
+  later suspend of such a sandbox either. The node republishes the sandbox in
+  every full census, so the upgraded control plane finalizes it from the first
+  census whose report passes the `suspended` branch's checks, normally the
+  next one.
+- A node that never had this recovery never returns such a sandbox to paused,
+  so a newer control plane changes nothing for it. A node rolled back after
+  it recovered a sandbox keeps the sandbox paused and reports it `paused`,
+  and a newer control plane takes that report. That is intended: the
+  recovery was already made on the node.
+- Roll out the control plane first and the nodes second. Roll back the nodes
+  first. Rolling back the control plane doesn't undo a recovery it has already
+  made. A sandbox the node recovered that the rolled-back control plane hasn't
+  retired yet stays quarantined until the control plane is upgraded again.
+
+To find sandboxes the node holding them has taken out of quarantine while the
+control plane still holds them quarantined, list the quarantined sandboxes
+under a `resident_resume_failed` episode whose active node last reported them
+in any state other than `quarantined`, or with no state recorded, with that
+state. This is the node's last
+recorded observation, not proof of its current state:
+
+```sql
+SELECT s.id, qs.entered_at, o.status, o.observed_at
+  FROM sandboxes s
+  JOIN sandbox_quarantine_state qs ON qs.sandbox_id = s.id
+  JOIN sandbox_observed_states o
+    ON o.sandbox_id = s.id
+   AND o.node_id = s.active_node_id
+ WHERE LOWER(TRIM(s.lifecycle)) = 'quarantined'
+   AND qs.source = 'sbx_manager'
+   AND qs.reason_code = 'resident_resume_failed'
+   AND o.status IS DISTINCT FROM 'quarantined';
+```
+
+### After a recovery
+
+The idle policy applies again from where it stood, as after a resume that
+rolled back to paused. Only idle stages already processed while the sandbox
+was quarantined are used up. A stage that comes due after the recovery fires
+as it would for any paused sandbox.
+
+A sandbox that was never quarantined is unaffected. Deleting a generation-1
+pod stops it unless the pod carries the durable-suspend teardown-protocol
+annotation, and deleting a later generation's pod suspends it.
+
 ## A sandbox whose pod is gone while its node still holds it
 
 When a Kubernetes sandbox's pod disappears, the cluster controller's

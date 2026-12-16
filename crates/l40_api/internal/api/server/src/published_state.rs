@@ -1950,6 +1950,10 @@ pub(super) async fn publish_sandbox_states_with_census(
 
     post_commit_events
         .extend(recover_pause_failed_sandboxes(conn, node_id, &accepted_row_refs).await?);
+    post_commit_events.extend(
+        recover_resident_resume_failed_to_paused_sandboxes(conn, node_id, &accepted_row_refs)
+            .await?,
+    );
 
     queue_policy_reconcile_refs_for_new_inventory(
         conn,
@@ -2488,6 +2492,43 @@ async fn recover_pause_failed_sandboxes(
             prior_lifecycle: SandboxLifecycle::Quarantined,
             target_lifecycle: recovery.target_state,
             reason_code: SandboxQuarantineReasonCode::PauseFailed,
+            error: None,
+        })
+        .collect())
+}
+
+/// Retire node-recovered resident resume failures from the node's exact,
+/// post-episode `paused` report.
+async fn recover_resident_resume_failed_to_paused_sandboxes(
+    conn: &mut Tx<'_>,
+    node_id: NodeId,
+    rows: &[&PublishedSandboxRow],
+) -> Result<Vec<PostCommitSandboxEvent>, Status> {
+    let paused_rows = rows
+        .iter()
+        .filter(|row| row.reports_lifecycle(SandboxLifecycle::Paused))
+        .map(|row| row.recovery_projection())
+        .collect::<Vec<_>>();
+    if paused_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paused_rows = serde_json::to_value(paused_rows)
+        .map_err(|error| Status::internal(format!("serialize paused publication rows: {error}")))?;
+    let recovered =
+        crate::sandbox_quarantine_store::recover_resident_resume_failed_to_paused_from_inventory(
+            conn,
+            node_id,
+            paused_rows,
+        )
+        .await?;
+    Ok(recovered
+        .into_iter()
+        .map(|sandbox_id| PostCommitSandboxEvent {
+            sandbox_id,
+            event_type: SandboxEventType::QuarantineRecovered,
+            prior_lifecycle: SandboxLifecycle::Quarantined,
+            target_lifecycle: SandboxTransitionTargetState::Paused,
+            reason_code: SandboxQuarantineReasonCode::ResidentResumeFailed,
             error: None,
         })
         .collect())

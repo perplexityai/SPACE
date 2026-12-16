@@ -10,8 +10,8 @@ use pplx_space_db_test_fixtures::{
     SEED_ORG_ID, SEED_USER_ID, insert_ready_worker_node, try_pg_test_db,
 };
 use pplx_space_sandbox_model::{
-    SandboxId, SandboxQuarantineRecoveryPolicy, SandboxQuarantineSource,
-    SandboxTransitionReceiptKind,
+    SandboxId, SandboxQuarantineReasonCode, SandboxQuarantineRecoveryPolicy,
+    SandboxQuarantineSource, SandboxTransitionReceiptKind,
 };
 use pplx_space_snapshot_model::SnapshotId;
 use pplx_space_sql_locator::sql;
@@ -120,25 +120,28 @@ async fn measure(pool: &PgPool, count: i32) -> TestResult<Vec<(PlanNode, PlanNod
     let ready_sql = format!("PREPARE ready(uuid) AS {ready_query}");
     let ready_args = format!("EXECUTE ready('{}')", snapshot.as_uuid());
     let publish_prelock_sql = format!(
-        "PREPARE publish_prelock(uuid, jsonb, text, text, text, text) AS {publish_prelock_query}"
+        "PREPARE publish_prelock(uuid, jsonb, text, text, text, text, text) AS {publish_prelock_query}"
     );
     let publish_prelock_args = format!(
-        "EXECUTE publish_prelock('{}', '{input}', '{}', '{}', '{}', '{}')",
+        "EXECUTE publish_prelock('{}', '{input}', '{}', '{}', '{}', '{}', '{}')",
         node.as_uuid(),
         BINDS.recovery_receipt_kind.as_str(),
         BINDS.quarantine_source.as_str(),
         BINDS.exact_policy.as_str(),
         BINDS.exact_or_pre_quarantine_policy.as_str(),
+        SandboxQuarantineReasonCode::ResidentResumeFailed.as_str(),
     );
-    let publish_sql =
-        format!("PREPARE publish(uuid, jsonb, text, text, text, text, uuid[]) AS {publish_query}");
+    let publish_sql = format!(
+        "PREPARE publish(uuid, jsonb, text, text, text, text, text, uuid[]) AS {publish_query}"
+    );
     let publish_args = format!(
-        "EXECUTE publish('{}', '{input}', '{}', '{}', '{}', '{}', ARRAY['{}', '{}']::uuid[])",
+        "EXECUTE publish('{}', '{input}', '{}', '{}', '{}', '{}', '{}', ARRAY['{}', '{}']::uuid[])",
         node.as_uuid(),
         BINDS.recovery_receipt_kind.as_str(),
         BINDS.quarantine_source.as_str(),
         BINDS.exact_policy.as_str(),
         BINDS.exact_or_pre_quarantine_policy.as_str(),
+        SandboxQuarantineReasonCode::ResidentResumeFailed.as_str(),
         first.as_uuid(),
         second.as_uuid(),
     );

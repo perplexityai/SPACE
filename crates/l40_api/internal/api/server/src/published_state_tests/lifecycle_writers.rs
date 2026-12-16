@@ -47,7 +47,7 @@ use uuid::Uuid;
 
 use super::support::{
     insert_active_sandbox_with_managed_by, insert_k8s_execution, insert_ready_suspend_snapshot,
-    published_sandbox_state, register_snapshot,
+    published_sandbox_state, register_snapshot, timestamp,
 };
 use super::{
     claim_activation_attempt, finalize_cold_create_started, insert_cold_create_placed,
@@ -1354,6 +1354,764 @@ async fn healthy_report_recovers_only_a_pause_failed_quarantine(
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
+    Ok(())
+}
+
+/// The execution identity [`insert_running`] gives its row.
+const RRF_GENERATION: i64 = 7;
+const RRF_POD_UID: &str = "pod-uid-7";
+
+/// A `paused` row on `node_id` whose node quarantined it with `reason`,
+/// with its active execution set to `execution_state`, plus a ready full
+/// suspend capture registered on the node after the episode began. Returns
+/// the sandbox, the capture and its local artifact.
+async fn quarantined_resident_resume_fixture(
+    pool: &PgPool,
+    node_id: NodeId,
+    reason: SandboxQuarantineReasonCode,
+    execution_state: &str,
+) -> TestResult<(SandboxId, SnapshotId, Uuid)> {
+    let (sandbox_id, _) = insert_running(pool, node_id, "paused").await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET state = $2 WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(sandbox_id)
+    .bind(execution_state)
+    .execute(pool)
+    .await?;
+    let mut quarantined = published_sandbox_state(sandbox_id, "quarantined");
+    quarantined.quarantine_reason_code = Some(reason.to_string());
+    quarantined.execution_generation = Some(RRF_GENERATION);
+    quarantined.pod_uid = Some(RRF_POD_UID.to_owned());
+    publish(pool, node_id, quarantined).await?;
+    let quarantine = active_quarantine(pool, sandbox_id)
+        .await?
+        .ok_or("no quarantine state row")?;
+    assert_eq!(quarantine.reason_code, reason.as_str());
+    assert_eq!(row(pool, sandbox_id).await?.lifecycle, "quarantined");
+    let snapshot_id = insert_ready_suspend_snapshot(pool, sandbox_id, node_id).await?;
+    // Register the capture strictly after the episode began.
+    sqlx::query(sql!(
+        "UPDATE snapshots s SET timestamp = qs.entered_at + INTERVAL '1 second'
+           FROM sandbox_quarantine_state qs
+          WHERE s.id = $1 AND qs.sandbox_id = s.sandbox_id"
+    ))
+    .bind(snapshot_id)
+    .execute(pool)
+    .await?;
+    let local_artifact_id = super::support::snapshot_local_artifact_id(pool, snapshot_id).await?;
+    Ok((sandbox_id, snapshot_id, local_artifact_id))
+}
+
+/// The node's `suspended` publication of a teardown suspend that retired
+/// `generation`/`pod_uid` and captured `local_artifact_id`.
+fn exact_suspended_report(
+    sandbox_id: SandboxId,
+    local_artifact_id: Uuid,
+    generation: i64,
+    pod_uid: &str,
+) -> PublishedSandboxState {
+    let mut report = published_sandbox_state(sandbox_id, "suspended");
+    report.execution_generation = Some(generation);
+    report.pod_uid = Some(pod_uid.to_owned());
+    report.current_local_artifact_id = Some(local_artifact_id.to_string());
+    report.current_local_artifact_kind =
+        Some(pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32);
+    report.current_local_artifact_origin =
+        Some(pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32);
+    report
+}
+
+/// The row an accepted recovery leaves: suspended, unplaced, its execution
+/// retired as `suspended`, its quarantine state gone and the recovery in its
+/// history, with the published capture pinned.
+async fn assert_resident_resume_recovered(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    before: &Row,
+    local_artifact_id: Uuid,
+) -> TestResult {
+    let mut expected = before.clone();
+    expected.lifecycle = "suspended".to_owned();
+    expected.placement = "unplaced".to_owned();
+    expected.active_node_id = None;
+    expected.execution_active = Some(false);
+    expected.execution_state = Some("suspended".to_owned());
+    expected.quarantined_from = None;
+    expected
+        .quarantine_history
+        .push("recovered_to_suspended".to_owned());
+    assert_eq!(row(pool, sandbox_id).await?, expected);
+    assert!(active_quarantine(pool, sandbox_id).await?.is_none());
+    let stored = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("no sandbox row")?;
+    assert_eq!(
+        stored.current_local_artifact_id.map(|id| id.as_uuid()),
+        Some(local_artifact_id)
+    );
+    let active_executions: i64 = sqlx::query_scalar(sql!(
+        "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(active_executions, 0);
+    Ok(())
+}
+
+/// A row sbx-manager quarantined for a resident resume failure becomes
+/// `suspended` when the node publishes the suspend of exactly its active
+/// execution, `running` or `recovery_failed`, with a fresh full suspend
+/// capture: the execution is retired, the episode retired and the recovery
+/// recorded.
+#[rstest::rstest]
+#[case::recovery_failed("recovery_failed")]
+#[case::running("running")]
+#[tokio::test(flavor = "current_thread")]
+async fn exact_suspend_recovers_a_resident_resume_failed_quarantine(
+    #[case] execution_state: &str,
+) -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = ready_node(pool).await?;
+    let (sandbox_id, _, local_artifact_id) = quarantined_resident_resume_fixture(
+        pool,
+        node_id,
+        SandboxQuarantineReasonCode::ResidentResumeFailed,
+        execution_state,
+    )
+    .await?;
+    let before = row(pool, sandbox_id).await?;
+    assert_eq!(before.execution_state.as_deref(), Some(execution_state));
+
+    publish(
+        pool,
+        node_id,
+        exact_suspended_report(sandbox_id, local_artifact_id, RRF_GENERATION, RRF_POD_UID),
+    )
+    .await?;
+
+    assert_resident_resume_recovered(pool, sandbox_id, &before, local_artifact_id).await
+}
+
+/// A suspend that names another execution, by generation or by pod UID,
+/// leaves the quarantine untouched; the same fixture's exact report then
+/// recovers it.
+#[rstest::rstest]
+#[case::generation(RRF_GENERATION + 1, RRF_POD_UID)]
+#[case::pod_uid(RRF_GENERATION, "pod-uid-other")]
+#[tokio::test(flavor = "current_thread")]
+async fn mismatched_execution_suspend_keeps_a_resident_resume_failed_quarantine(
+    #[case] generation: i64,
+    #[case] pod_uid: &str,
+) -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = ready_node(pool).await?;
+    let (sandbox_id, _, local_artifact_id) = quarantined_resident_resume_fixture(
+        pool,
+        node_id,
+        SandboxQuarantineReasonCode::ResidentResumeFailed,
+        "recovery_failed",
+    )
+    .await?;
+    let before = row(pool, sandbox_id).await?;
+
+    publish(
+        pool,
+        node_id,
+        exact_suspended_report(sandbox_id, local_artifact_id, generation, pod_uid),
+    )
+    .await?;
+    assert_eq!(row(pool, sandbox_id).await?, before);
+    assert!(active_quarantine(pool, sandbox_id).await?.is_some());
+
+    // Non-vacuity: only the execution identity differed.
+    publish(
+        pool,
+        node_id,
+        exact_suspended_report(sandbox_id, local_artifact_id, RRF_GENERATION, RRF_POD_UID),
+    )
+    .await?;
+    assert_resident_resume_recovered(pool, sandbox_id, &before, local_artifact_id).await
+}
+
+/// A capture registered before the episode began is not evidence of the
+/// suspend that followed it; the same capture re-registered after it is.
+#[tokio::test(flavor = "current_thread")]
+async fn pre_quarantine_capture_keeps_a_resident_resume_failed_quarantine() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = ready_node(pool).await?;
+    let (sandbox_id, snapshot_id, local_artifact_id) = quarantined_resident_resume_fixture(
+        pool,
+        node_id,
+        SandboxQuarantineReasonCode::ResidentResumeFailed,
+        "recovery_failed",
+    )
+    .await?;
+    let shift_capture = |offset: &'static str| {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE snapshots s SET timestamp = qs.entered_at + INTERVAL '{offset}'
+               FROM sandbox_quarantine_state qs
+              WHERE s.id = $1 AND qs.sandbox_id = s.sandbox_id"
+        )))
+        .bind(snapshot_id)
+    };
+    shift_capture("-1 second").execute(pool).await?;
+    let before = row(pool, sandbox_id).await?;
+    let report = exact_suspended_report(sandbox_id, local_artifact_id, RRF_GENERATION, RRF_POD_UID);
+
+    publish(pool, node_id, report.clone()).await?;
+    assert_eq!(row(pool, sandbox_id).await?, before);
+    assert!(active_quarantine(pool, sandbox_id).await?.is_some());
+
+    // Non-vacuity: only the capture's registration time differed.
+    shift_capture("0 seconds").execute(pool).await?;
+    publish(pool, node_id, report).await?;
+    assert_resident_resume_recovered(pool, sandbox_id, &before, local_artifact_id).await
+}
+
+/// A re-upload registers late but captures early: an artifact whose first
+/// backup row registered before the episode began is not evidence of the
+/// suspend that followed it, even when its ready backup row registered
+/// after. The same artifact first registered after the episode is.
+#[tokio::test(flavor = "current_thread")]
+async fn reuploaded_pre_quarantine_capture_keeps_a_resident_resume_failed_quarantine() -> TestResult
+{
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = ready_node(pool).await?;
+    let (sandbox_id, snapshot_id, local_artifact_id) = quarantined_resident_resume_fixture(
+        pool,
+        node_id,
+        SandboxQuarantineReasonCode::ResidentResumeFailed,
+        "recovery_failed",
+    )
+    .await?;
+    // An earlier, failed backup row of the same artifact, registered just
+    // before the episode began.
+    let first_backup: Uuid = sqlx::query_scalar(sql!(
+        "INSERT INTO snapshots
+         SELECT (jsonb_populate_record(
+                    NULL::snapshots,
+                    to_jsonb(s) || jsonb_build_object(
+                        'id', gen_random_uuid(),
+                        'state', 'failed',
+                        'timestamp', qs.entered_at - INTERVAL '1 second'
+                    )
+                )).*
+           FROM snapshots s
+           JOIN sandbox_quarantine_state qs ON qs.sandbox_id = s.sandbox_id
+          WHERE s.id = $1
+         RETURNING id"
+    ))
+    .bind(snapshot_id)
+    .fetch_one(pool)
+    .await?;
+    let before = row(pool, sandbox_id).await?;
+    let report = exact_suspended_report(sandbox_id, local_artifact_id, RRF_GENERATION, RRF_POD_UID);
+
+    publish(pool, node_id, report.clone()).await?;
+    assert_eq!(row(pool, sandbox_id).await?, before);
+    assert!(active_quarantine(pool, sandbox_id).await?.is_some());
+
+    // Non-vacuity: only the first registration of the artifact differed.
+    sqlx::query(sql!(
+        "UPDATE snapshots s SET timestamp = qs.entered_at
+           FROM sandbox_quarantine_state qs
+          WHERE s.id = $1 AND qs.sandbox_id = s.sandbox_id"
+    ))
+    .bind(first_backup)
+    .execute(pool)
+    .await?;
+    publish(pool, node_id, report).await?;
+    assert_resident_resume_recovered(pool, sandbox_id, &before, local_artifact_id).await
+}
+
+/// Declare `ALL_QUARANTINE_REASONS` from one list, with an exhaustive match
+/// over the same list, so a reason missing from it fails to compile.
+macro_rules! all_quarantine_reasons {
+    ($($reason:ident),+ $(,)?) => {
+        /// Every quarantine reason.
+        const ALL_QUARANTINE_REASONS: &[SandboxQuarantineReasonCode] =
+            &[$(SandboxQuarantineReasonCode::$reason),+];
+        const _: fn(SandboxQuarantineReasonCode) = |reason| match reason {
+            $(SandboxQuarantineReasonCode::$reason)|+ => {}
+        };
+    };
+}
+
+all_quarantine_reasons!(
+    Unspecified,
+    RuntimeProbeInconsistent,
+    SuspendSnapshotPublicationFailed,
+    OrphanedSandboxRowMissing,
+    CreateInterrupted,
+    ColdActivationInterrupted,
+    RestoreActivationInterrupted,
+    ColdActivationPrepareFailed,
+    ColdActivationMetadataFailed,
+    ColdActivationEncryptedRootfsPrepareFailed,
+    ColdActivationFirecrackerLaunchFailed,
+    ColdActivationSidecarLaunchFailed,
+    RestorePrepareFailed,
+    RestoreMetadataFailed,
+    RestoreEncryptedDevicesPrepareFailed,
+    RestoreFirecrackerLaunchFailed,
+    RestoreNetGatewayLaunchFailed,
+    RestoreSnapshotLoadFailed,
+    RestoreSpacedHostLaunchFailed,
+    RestoreResumeFailed,
+    PauseFailed,
+    CheckpointResumeFailed,
+    ResidentResumeFailed,
+    SnapshotRollbackCleanupFailed,
+    NodePublishedQuarantined,
+    OrphanedExecutionMissingArtifact,
+    OrphanedExecutionLegacyDeletingState,
+);
+
+/// Whether the exact `suspended` publication recovers a quarantine for
+/// `reason` without a receipt. Exhaustive, so a new reason must decide.
+fn exact_suspend_recovers(reason: SandboxQuarantineReasonCode) -> bool {
+    match reason {
+        SandboxQuarantineReasonCode::ResidentResumeFailed => true,
+        SandboxQuarantineReasonCode::Unspecified
+        | SandboxQuarantineReasonCode::RuntimeProbeInconsistent
+        | SandboxQuarantineReasonCode::SuspendSnapshotPublicationFailed
+        | SandboxQuarantineReasonCode::OrphanedSandboxRowMissing
+        | SandboxQuarantineReasonCode::CreateInterrupted
+        | SandboxQuarantineReasonCode::ColdActivationInterrupted
+        | SandboxQuarantineReasonCode::RestoreActivationInterrupted
+        | SandboxQuarantineReasonCode::ColdActivationPrepareFailed
+        | SandboxQuarantineReasonCode::ColdActivationMetadataFailed
+        | SandboxQuarantineReasonCode::ColdActivationEncryptedRootfsPrepareFailed
+        | SandboxQuarantineReasonCode::ColdActivationFirecrackerLaunchFailed
+        | SandboxQuarantineReasonCode::ColdActivationSidecarLaunchFailed
+        | SandboxQuarantineReasonCode::RestorePrepareFailed
+        | SandboxQuarantineReasonCode::RestoreMetadataFailed
+        | SandboxQuarantineReasonCode::RestoreEncryptedDevicesPrepareFailed
+        | SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed
+        | SandboxQuarantineReasonCode::RestoreNetGatewayLaunchFailed
+        | SandboxQuarantineReasonCode::RestoreSnapshotLoadFailed
+        | SandboxQuarantineReasonCode::RestoreSpacedHostLaunchFailed
+        | SandboxQuarantineReasonCode::RestoreResumeFailed
+        | SandboxQuarantineReasonCode::PauseFailed
+        | SandboxQuarantineReasonCode::CheckpointResumeFailed
+        | SandboxQuarantineReasonCode::SnapshotRollbackCleanupFailed
+        | SandboxQuarantineReasonCode::NodePublishedQuarantined
+        | SandboxQuarantineReasonCode::OrphanedExecutionMissingArtifact
+        | SandboxQuarantineReasonCode::OrphanedExecutionLegacyDeletingState => false,
+    }
+}
+
+/// Only a resident resume failure takes this recovery: every other reason
+/// with the same exact suspend publication stays quarantined, while the
+/// same fixture quarantined for a resident resume failure recovers.
+#[tokio::test(flavor = "current_thread")]
+async fn exact_suspend_recovers_only_a_resident_resume_failed_reason() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = ready_node(pool).await?;
+    for &reason in ALL_QUARANTINE_REASONS {
+        let recovers = exact_suspend_recovers(reason);
+        let (sandbox_id, _, local_artifact_id) =
+            quarantined_resident_resume_fixture(pool, node_id, reason, "recovery_failed").await?;
+        let before = row(pool, sandbox_id).await?;
+        publish(
+            pool,
+            node_id,
+            exact_suspended_report(sandbox_id, local_artifact_id, RRF_GENERATION, RRF_POD_UID),
+        )
+        .await?;
+        if recovers {
+            assert_resident_resume_recovered(pool, sandbox_id, &before, local_artifact_id).await?;
+        } else {
+            assert_eq!(row(pool, sandbox_id).await?, before, "{reason}");
+            assert!(active_quarantine(pool, sandbox_id).await?.is_some());
+        }
+    }
+    Ok(())
+}
+
+/// When the episode of `sandbox_id`'s quarantine began, in whole seconds
+/// rounded down: one second later is strictly after it.
+async fn episode_entered_at_secs(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<i64> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT FLOOR(EXTRACT(EPOCH FROM entered_at))::BIGINT
+           FROM sandbox_quarantine_state
+          WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Move the episode of `sandbox_id` to have begun `secs` seconds earlier.
+async fn age_episode(pool: &PgPool, sandbox_id: SandboxId, secs: i64) -> TestResult {
+    sqlx::query(sql!(
+        "UPDATE sandbox_quarantine_state
+            SET entered_at = entered_at - make_interval(secs => $2)
+          WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind(secs as f64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The node's report of `sandbox_id` as `status` for `generation`/`pod_uid`,
+/// changed at `changed_at` seconds since the epoch.
+fn rrf_report(
+    sandbox_id: SandboxId,
+    status: &str,
+    generation: Option<i64>,
+    pod_uid: Option<&str>,
+    changed_at: Option<i64>,
+) -> PublishedSandboxState {
+    let mut report = published_sandbox_state(sandbox_id, status);
+    report.execution_generation = generation;
+    report.pod_uid = pod_uid.map(str::to_owned);
+    report.state_changed_at = changed_at.map(timestamp);
+    report
+}
+
+/// The node's exact `paused` report for the fixture's execution, changed
+/// `after_secs` after the episode began.
+async fn fresh_paused_report(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    after_secs: i64,
+) -> TestResult<PublishedSandboxState> {
+    let entered = episode_entered_at_secs(pool, sandbox_id).await?;
+    Ok(rrf_report(
+        sandbox_id,
+        "paused",
+        Some(RRF_GENERATION),
+        Some(RRF_POD_UID),
+        Some(entered + after_secs),
+    ))
+}
+
+/// The row a recovery to paused leaves: `paused` on its node, its execution
+/// active and `running`, its quarantine state gone and the recovery in its
+/// history.
+async fn assert_recovered_to_paused(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    before: &Row,
+) -> TestResult {
+    let mut expected = before.clone();
+    expected.lifecycle = "paused".to_owned();
+    expected.execution_active = Some(true);
+    expected.execution_state = Some("running".to_owned());
+    expected.quarantined_from = None;
+    expected
+        .quarantine_history
+        .push("recovered_to_paused".to_owned());
+    assert_eq!(row(pool, sandbox_id).await?, expected);
+    assert!(active_quarantine(pool, sandbox_id).await?.is_none());
+    Ok(())
+}
+
+/// A resident-resume-failed quarantine retires to `paused` from the node's
+/// exact `paused` report, changed after the episode began, of the active
+/// execution, `running` or `recovery_failed`; a `recovery_failed` execution
+/// returns to `running`.
+#[rstest::rstest]
+#[case::running("running")]
+#[case::recovery_failed("recovery_failed")]
+#[tokio::test(flavor = "current_thread")]
+async fn fresh_exact_paused_report_recovers_a_resident_resume_failed_quarantine(
+    #[case] execution_state: &str,
+) -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = ready_node(pool).await?;
+    let (sandbox_id, _, _) = quarantined_resident_resume_fixture(
+        pool,
+        node_id,
+        SandboxQuarantineReasonCode::ResidentResumeFailed,
+        execution_state,
+    )
+    .await?;
+    let before = row(pool, sandbox_id).await?;
+    publish(
+        pool,
+        node_id,
+        fresh_paused_report(pool, sandbox_id, 1).await?,
+    )
+    .await?;
+    assert_recovered_to_paused(pool, sandbox_id, &before).await
+}
+
+/// How a refusal case departs from the exact, fresh `paused` report.
+#[derive(Clone, Copy, Debug)]
+enum PausedRefusal {
+    ChangedAtEpisodeStart,
+    ChangedBeforeEpisode,
+    NoChangeTime,
+    OtherGeneration,
+    OtherPodUid,
+    NoPodUid,
+    NoGeneration,
+    InactiveExecution,
+    SuspendedExecution,
+    RecoveryFailedWithoutPodAddress,
+    OtherNode,
+    OtherReason,
+    OtherSource,
+    EvacuationRestoreTarget,
+    StartedReport,
+}
+
+/// Every departure from the exact, fresh `paused` report of the active
+/// execution, or from the episode it must name, leaves the row and its
+/// quarantine unchanged.
+#[tokio::test(flavor = "current_thread")]
+async fn inexact_or_stale_reports_keep_a_resident_resume_failed_quarantine() -> TestResult {
+    use PausedRefusal as R;
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = ready_node(pool).await?;
+    let other_node = ready_node(pool).await?;
+    let mut mismatches = Vec::new();
+    for case in [
+        R::ChangedAtEpisodeStart,
+        R::ChangedBeforeEpisode,
+        R::NoChangeTime,
+        R::OtherGeneration,
+        R::OtherPodUid,
+        R::NoPodUid,
+        R::NoGeneration,
+        R::InactiveExecution,
+        R::SuspendedExecution,
+        R::RecoveryFailedWithoutPodAddress,
+        R::OtherNode,
+        R::OtherReason,
+        R::OtherSource,
+        R::EvacuationRestoreTarget,
+        R::StartedReport,
+    ] {
+        let reason = match case {
+            R::OtherReason => SandboxQuarantineReasonCode::CheckpointResumeFailed,
+            _ => SandboxQuarantineReasonCode::ResidentResumeFailed,
+        };
+        let execution_state = match case {
+            R::RecoveryFailedWithoutPodAddress => "recovery_failed",
+            _ => "running",
+        };
+        let (sandbox_id, _, _) =
+            quarantined_resident_resume_fixture(pool, node_id, reason, execution_state).await?;
+        let fixture_update = match case {
+            R::InactiveExecution => {
+                Some("UPDATE sandbox_k8s_executions SET active = FALSE WHERE sandbox_id = $1")
+            }
+            R::SuspendedExecution => {
+                Some("UPDATE sandbox_k8s_executions SET state = 'suspended' WHERE sandbox_id = $1")
+            }
+            R::RecoveryFailedWithoutPodAddress => {
+                Some("UPDATE sandbox_k8s_executions SET pod_ip = NULL WHERE sandbox_id = $1")
+            }
+            R::OtherSource => Some(
+                "UPDATE sandbox_quarantine_state SET source = 'node_state_publish'
+                  WHERE sandbox_id = $1",
+            ),
+            R::EvacuationRestoreTarget => {
+                Some("UPDATE sandboxes SET evacuation_restore_target = 'paused' WHERE id = $1")
+            }
+            // A whole second, so the report below carries exactly `entered_at`
+            // and only the strict fence refuses it.
+            R::ChangedAtEpisodeStart => Some(
+                "UPDATE sandbox_quarantine_state
+                    SET entered_at = date_trunc('second', entered_at)
+                  WHERE sandbox_id = $1",
+            ),
+            _ => None,
+        };
+        if let Some(update) = fixture_update {
+            sqlx::query(sqlx::AssertSqlSafe(update))
+                .bind(sandbox_id)
+                .execute(pool)
+                .await?;
+        }
+        let entered = episode_entered_at_secs(pool, sandbox_id).await?;
+        let (status, generation, pod_uid, changed_at) = match case {
+            R::ChangedAtEpisodeStart => (
+                "paused",
+                Some(RRF_GENERATION),
+                Some(RRF_POD_UID),
+                Some(entered),
+            ),
+            R::ChangedBeforeEpisode => (
+                "paused",
+                Some(RRF_GENERATION),
+                Some(RRF_POD_UID),
+                Some(entered - 60),
+            ),
+            R::NoChangeTime => ("paused", Some(RRF_GENERATION), Some(RRF_POD_UID), None),
+            R::OtherGeneration => (
+                "paused",
+                Some(RRF_GENERATION + 1),
+                Some(RRF_POD_UID),
+                Some(entered + 1),
+            ),
+            R::OtherPodUid => (
+                "paused",
+                Some(RRF_GENERATION),
+                Some("pod-uid-other"),
+                Some(entered + 1),
+            ),
+            R::NoPodUid => ("paused", Some(RRF_GENERATION), None, Some(entered + 1)),
+            R::NoGeneration => ("paused", None, Some(RRF_POD_UID), Some(entered + 1)),
+            R::StartedReport => (
+                "started",
+                Some(RRF_GENERATION),
+                Some(RRF_POD_UID),
+                Some(entered + 1),
+            ),
+            _ => (
+                "paused",
+                Some(RRF_GENERATION),
+                Some(RRF_POD_UID),
+                Some(entered + 1),
+            ),
+        };
+        let publisher = match case {
+            R::OtherNode => other_node,
+            _ => node_id,
+        };
+        let before = row(pool, sandbox_id).await?;
+        let published = publish(
+            pool,
+            publisher,
+            rrf_report(sandbox_id, status, generation, pod_uid, changed_at),
+        )
+        .await;
+        let after = row(pool, sandbox_id).await?;
+        let still_quarantined = active_quarantine(pool, sandbox_id).await?.is_some();
+        if published.is_err() || after != before || !still_quarantined {
+            mismatches.push(format!(
+                "{case:?}: published {:?}, quarantined {still_quarantined}, {after:?}",
+                published.as_ref().map(|_| ())
+            ));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+    Ok(())
+}
+
+/// A row recovered once and quarantined again refuses a `paused` report made
+/// between the two episodes that arrives late, and recovers from a report
+/// made after the second episode began.
+#[tokio::test(flavor = "current_thread")]
+async fn late_report_from_an_earlier_episode_keeps_the_later_quarantine() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = ready_node(pool).await?;
+    let (sandbox_id, _, _) = quarantined_resident_resume_fixture(
+        pool,
+        node_id,
+        SandboxQuarantineReasonCode::ResidentResumeFailed,
+        "running",
+    )
+    .await?;
+    // The first episode began ten minutes ago; the node recovered it a
+    // second later.
+    age_episode(pool, sandbox_id, 600).await?;
+    let between = fresh_paused_report(pool, sandbox_id, 1).await?;
+    publish(pool, node_id, between.clone()).await?;
+    assert_eq!(row(pool, sandbox_id).await?.lifecycle, "paused");
+
+    let mut quarantined = rrf_report(
+        sandbox_id,
+        "quarantined",
+        Some(RRF_GENERATION),
+        Some(RRF_POD_UID),
+        None,
+    );
+    quarantined.quarantine_reason_code =
+        Some(SandboxQuarantineReasonCode::ResidentResumeFailed.to_string());
+    publish(pool, node_id, quarantined).await?;
+    assert_eq!(row(pool, sandbox_id).await?.lifecycle, "quarantined");
+    let before = row(pool, sandbox_id).await?;
+
+    publish(pool, node_id, between).await?;
+    assert_eq!(
+        row(pool, sandbox_id).await?,
+        before,
+        "the late report is refused"
+    );
+    assert!(active_quarantine(pool, sandbox_id).await?.is_some());
+
+    publish(
+        pool,
+        node_id,
+        fresh_paused_report(pool, sandbox_id, 1).await?,
+    )
+    .await?;
+    assert_recovered_to_paused(pool, sandbox_id, &before).await
+}
+
+/// The control plane sees the node's `paused` report, then the node's
+/// teardown suspend: the paused recovery retires the episode, and the
+/// ordinary suspend projection, not the resident-resume suspended branch,
+/// finalizes the row.
+#[tokio::test(flavor = "current_thread")]
+async fn paused_then_suspended_reports_recover_then_suspend_once() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = ready_node(pool).await?;
+    let (sandbox_id, _, local_artifact_id) = quarantined_resident_resume_fixture(
+        pool,
+        node_id,
+        SandboxQuarantineReasonCode::ResidentResumeFailed,
+        "running",
+    )
+    .await?;
+    let before = row(pool, sandbox_id).await?;
+    publish(
+        pool,
+        node_id,
+        fresh_paused_report(pool, sandbox_id, 1).await?,
+    )
+    .await?;
+    assert_recovered_to_paused(pool, sandbox_id, &before).await?;
+    let entered = episode_entered_at_secs(pool, sandbox_id).await.ok();
+    assert_eq!(entered, None, "the episode is gone");
+
+    publish(
+        pool,
+        node_id,
+        rrf_report(
+            sandbox_id,
+            "suspending",
+            Some(RRF_GENERATION),
+            Some(RRF_POD_UID),
+            None,
+        ),
+    )
+    .await?;
+    publish(
+        pool,
+        node_id,
+        exact_suspended_report(sandbox_id, local_artifact_id, RRF_GENERATION, RRF_POD_UID),
+    )
+    .await?;
+    let after = row(pool, sandbox_id).await?;
+    assert_eq!(after.lifecycle, "suspended", "{after:?}");
+    assert_eq!(
+        after.quarantine_history,
+        [
+            before.quarantine_history.as_slice(),
+            &["recovered_to_paused".to_owned()]
+        ]
+        .concat(),
+        "only the paused recovery retired the episode"
+    );
     Ok(())
 }
 

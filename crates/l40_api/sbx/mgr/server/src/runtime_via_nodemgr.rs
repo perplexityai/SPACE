@@ -1,4 +1,6 @@
-use pplx_space_node_mgr_client::proto::{GetVmStateRequest, VmState as WireVmState};
+use pplx_space_node_mgr_client::proto::{
+    ExecutionFence, GetVmStateExclusiveRequest, GetVmStateRequest, VmState as WireVmState,
+};
 use pplx_space_sandbox_model::SandboxId;
 
 use pplx_space_node_runtime_core::vm_state::VmState;
@@ -46,13 +48,32 @@ async fn get_vm_state_inner(
     });
     pplx_space_common_grpc::ExpectedConnectFailure.mark(&mut request);
     let response = client.get_vm_state(request).await?.into_inner();
-    match response.state() {
+    domain_vm_state(response.state(), response.state)
+}
+
+fn domain_vm_state(state: WireVmState, raw: i32) -> Result<VmState, RuntimeStateReadError> {
+    match state {
         WireVmState::NotStarted => Ok(VmState::NotStarted),
         WireVmState::Running => Ok(VmState::Running),
         WireVmState::Paused => Ok(VmState::Paused),
         WireVmState::Shutdown => Ok(VmState::Shutdown),
-        WireVmState::Unspecified => Err(RuntimeStateReadError::UnsupportedState(response.state)),
+        WireVmState::Unspecified => Err(RuntimeStateReadError::UnsupportedState(raw)),
     }
+}
+
+async fn get_vm_state_exclusive_inner(
+    sandbox_id: SandboxId,
+    execution_fence: ExecutionFence,
+    node_manager: &NodeManagerConnector,
+) -> Result<VmState, RuntimeStateReadError> {
+    let mut client = node_manager.lazy();
+    let mut request = tonic::Request::new(GetVmStateExclusiveRequest {
+        sandbox_id: sandbox_id.to_string(),
+        execution_fence: Some(execution_fence),
+    });
+    pplx_space_common_grpc::ExpectedConnectFailure.mark(&mut request);
+    let response = client.get_vm_state_exclusive(request).await?.into_inner();
+    domain_vm_state(response.state(), response.state)
 }
 
 async fn bounded_vm_state_read<F>(
@@ -75,6 +96,23 @@ pub(crate) async fn get_vm_state(
 ) -> Result<VmState, RuntimeStateReadError> {
     bounded_vm_state_read(
         get_vm_state_inner(sandbox_id, node_manager),
+        VM_STATE_RPC_TIMEOUT,
+    )
+    .await
+}
+
+/// The VM state node-manager reads for `execution_fence` while node-manager
+/// holds the sandbox's exclusive claim. A busy sandbox, a fence
+/// mismatch and a node-manager without the RPC are errors. Node-manager
+/// refuses a busy sandbox without waiting and bounds its read as it bounds
+/// `GetVmState`, so this shares that read's deadline.
+pub(crate) async fn get_vm_state_exclusive(
+    sandbox_id: SandboxId,
+    execution_fence: ExecutionFence,
+    node_manager: &NodeManagerConnector,
+) -> Result<VmState, RuntimeStateReadError> {
+    bounded_vm_state_read(
+        get_vm_state_exclusive_inner(sandbox_id, execution_fence, node_manager),
         VM_STATE_RPC_TIMEOUT,
     )
     .await

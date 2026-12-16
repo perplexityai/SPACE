@@ -16,7 +16,8 @@ use pplx_space_sandbox_model::{
 use pplx_space_sandbox_quarantine_store::node_recovery_receipt::{self, NodeRecovery};
 use pplx_space_sandbox_store::k8s_executions::quarantine_rollback;
 use pplx_space_sandbox_store::quarantine_publication::{
-    self, PauseFailedRecoveryCandidate, SuspendedProjectionBinds,
+    self, PauseFailedRecoveryCandidate, ResidentResumeFailedPausedRecoveryCandidate,
+    ResidentResumeFailedRecoveryTarget, SuspendedProjectionBinds,
 };
 use pplx_space_sandbox_store::quarantine_recovery_authority;
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
@@ -539,6 +540,81 @@ pub(super) async fn recover_pause_failed_from_inventory(
         });
     }
     Ok(recoveries)
+}
+
+/// Retire an sbx-manager resident-resume-failed quarantine after the node
+/// holding the sandbox publishes it `paused`, for exactly its active
+/// Kubernetes execution and after the episode began. The caller's
+/// publication transaction keeps the selected sandbox, quarantine and
+/// execution rows locked through retirement. Returns the recovered ids.
+///
+/// As in [`recover_pause_failed_from_inventory`], a selected row stored as a
+/// non-canonical spelling of `quarantined` is skipped and left as stored,
+/// and any other miss of the write fails the publication.
+pub(super) async fn recover_resident_resume_failed_to_paused_from_inventory(
+    conn: &mut Tx<'_>,
+    node_id: NodeId,
+    rows_json: serde_json::Value,
+) -> Result<Vec<SandboxId>, Status> {
+    let target = ResidentResumeFailedRecoveryTarget::Paused;
+    let candidates =
+        quarantine_publication::lock_resident_resume_failed_paused_recovery_candidates(
+            &mut *conn,
+            node_id,
+            rows_json,
+            pplx_space_sandbox_store::ingest::RESIDENT_RESUME_FAILED_QUARANTINE_SOURCE,
+            pplx_space_sandbox_store::ingest::RESIDENT_RESUME_FAILED_QUARANTINE_REASON,
+            target,
+        )
+        .await
+        .map_err(|error| {
+            Status::internal(format!(
+                "select resident-resume-failed quarantine recoveries: {error}"
+            ))
+        })?;
+
+    let mut recovered_ids = Vec::with_capacity(candidates.len());
+    for ResidentResumeFailedPausedRecoveryCandidate {
+        id: sandbox_id,
+        quarantine_id,
+        lifecycle: stored_lifecycle,
+        execution_generation,
+        pod_uid,
+    } in candidates
+    {
+        if !matches!(
+            stored_lifecycle.parse::<SandboxLifecycle>(),
+            Ok(SandboxLifecycle::Quarantined)
+        ) {
+            skip_non_canonical_stored_lifecycle(
+                node_id,
+                sandbox_id,
+                StatePublicationDisposition::SkipResidentResumeFailedRecovery,
+            );
+            continue;
+        }
+        let recovered =
+            pplx_space_sandbox_store::ingest::recover_published_resident_resume_failed_to_paused(
+                &mut *conn,
+                node_id,
+                sandbox_id,
+                quarantine_id,
+                execution_generation,
+                &pod_uid,
+                target,
+            )
+            .await
+            .map_err(|error| {
+                Status::internal(format!("record node quarantine recovery: {error}"))
+            })?;
+        if !recovered {
+            return Err(Status::aborted(format!(
+                "resident-resume-failed recovery CAS failed for {sandbox_id}"
+            )));
+        }
+        recovered_ids.push(sandbox_id);
+    }
+    Ok(recovered_ids)
 }
 
 /// Select node-published suspended projections and generation-fenced

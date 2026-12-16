@@ -1,6 +1,7 @@
 //! `sandbox_quarantine_state` episodes: entering quarantine and publishing its reason.
 
 use super::*;
+use pplx_space_auto_lifecycle::AutoLifecycleIdleAction;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PublishedQuarantineReasonCode {
@@ -544,15 +545,17 @@ impl PauseFailedRecoveryTarget {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum PauseFailedRecoveryError {
-    #[error("pause-failed recovery database operation failed: {0}")]
+pub enum SbxManagerQuarantineRecoveryError {
+    #[error("sbx-manager quarantine recovery database operation failed: {0}")]
     Database(#[from] Error),
-    #[error("pause-failed sandbox state CAS affected {changed} rows for {sandbox_id}")]
+    #[error(
+        "sbx-manager quarantine recovery sandbox state CAS affected {changed} rows for {sandbox_id}"
+    )]
     SandboxStateInvariant {
         sandbox_id: SandboxId,
         changed: usize,
     },
-    #[error("pause-failed quarantine retirement CAS affected {changed} rows for {sandbox_id}")]
+    #[error("sbx-manager quarantine retirement CAS affected {changed} rows for {sandbox_id}")]
     RetirementInvariant {
         sandbox_id: SandboxId,
         changed: usize,
@@ -565,7 +568,7 @@ pub fn recover_pause_failed_quarantine(
     conn: &Connection,
     id: &SandboxId,
     target: PauseFailedRecoveryTarget,
-) -> std::result::Result<bool, PauseFailedRecoveryError> {
+) -> std::result::Result<bool, SbxManagerQuarantineRecoveryError> {
     let sandbox_id = id.to_string();
     let source = SandboxQuarantineSource::SbxManager.as_str();
     let reason = SandboxQuarantineReasonCode::PauseFailed.as_str();
@@ -587,6 +590,200 @@ pub fn recover_pause_failed_quarantine(
         tx.commit()?;
         return Ok(false);
     };
+    retire_sbx_manager_quarantine(
+        tx,
+        id,
+        &quarantine_id,
+        SandboxQuarantineReasonCode::PauseFailed,
+        target,
+        "recover_pause_failed_quarantine",
+    )
+}
+
+/// A `resident_resume_failed` episode that may return to `Paused` once
+/// node-manager reads the fenced execution as paused, and that execution.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResidentResumeFailedRecovery {
+    quarantine_id: String,
+    node_execution_id: SandboxActivationAttemptId,
+    execution_generation: i64,
+    pod_uid: PodUid,
+}
+
+impl ResidentResumeFailedRecovery {
+    /// The fence node-manager checks before it reads the VM's state.
+    pub fn execution_fence(&self) -> pplx_space_node_mgr_protocol::proto::ExecutionFence {
+        pplx_space_node_mgr_protocol::execution_fence::ExecutionFence::new(
+            self.node_execution_id,
+            None,
+        )
+        .into()
+    }
+
+    pub fn execution_generation(&self) -> i64 {
+        self.execution_generation
+    }
+
+    /// The quarantine episode this recovery would retire.
+    pub fn quarantine_id(&self) -> &str {
+        &self.quarantine_id
+    }
+}
+
+/// The `resident_resume_failed` episode on `id` that may return to `Paused`,
+/// if any. Reading it changes nothing; the caller has node-manager read the
+/// VM's state exclusively, requires `Paused`, and then calls [`recover_resident_resume_failed_quarantine_to_paused`].
+///
+/// Only a Kubernetes row with a pod identity is in scope, the path whose
+/// teardown suspends a paused row. Each guard below leaves the row
+/// quarantined when it fails or its value is missing or unreadable:
+///
+/// - The episode entered quarantine at least `min_age` ago, so a request
+///   the failed attempt still had in a caller's hands has ended.
+/// - The execution generation is greater than 1. The shim tears down a
+///   generation-1 pod by stopping the sandbox, not by a teardown suspend,
+///   unless the pod carries the durable-suspend teardown-protocol
+///   annotation (`requiresGenerationTeardown` in shim/space.go), which
+///   sandbox-manager cannot see. Recovering such a row could let a pod
+///   deletion destroy a VM that staying quarantined keeps intact.
+/// - The auto-lifecycle policy has no stop stage. An idle stop of the
+///   recovered paused row would discard the VM's memory, and a control
+///   plane that still holds the row quarantined cannot follow a stop. A
+///   current control plane retires the quarantine from the node's next
+///   `paused` report, so this covers only the interval until that report
+///   is ingested and a node running against an older control plane, which
+///   never retires it. Which stages have already fired does not matter. An
+///   idle delete stage is not affected by this rule.
+/// - The route names the Kubernetes substrate and a pod UID that decodes as
+///   the row reader decodes it, the row has a node execution to fence on,
+///   and it is not a warm-pool member.
+/// - No cleanup episode or restore transfer scope exists for the row.
+pub fn resident_resume_failed_recovery_candidate(
+    conn: &Connection,
+    id: &SandboxId,
+    min_age: std::time::Duration,
+) -> Result<Option<ResidentResumeFailedRecovery>> {
+    let sandbox_id = id.to_string();
+    let candidate = conn
+        .query_row(
+            "SELECT qs.quarantine_id, qs.entered_at, s.space_api_route_execution_generation,
+                    s.node_execution_id, s.space_api_route_pod_uid, s.auto_lifecycle_json
+               FROM sandboxes s
+               JOIN sandbox_quarantine_state qs ON qs.sandbox_id = s.id
+              WHERE s.id = ?1
+                AND s.state = 'quarantined'
+                AND qs.source = ?2
+                AND qs.reason_code = ?3
+                AND s.space_api_route_substrate_kind = ?4
+                AND s.pool_template IS NULL
+                AND NOT EXISTS (
+                    SELECT 1 FROM sandbox_cleanup_episodes cleanup
+                     WHERE cleanup.sandbox_id = s.id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM sandbox_restore_transfer_scopes scope
+                     WHERE scope.sandbox_id = s.id
+                )",
+            params![
+                &sandbox_id,
+                SandboxQuarantineSource::SbxManager.as_str(),
+                SandboxQuarantineReasonCode::ResidentResumeFailed.as_str(),
+                NodeManagedBy::Kubernetes.as_str(),
+            ],
+            // An unreadable entry time is not an age, an unreadable
+            // generation is not a generation, an unreadable execution id is
+            // not a fence, an unreadable pod UID is not a pod identity, and
+            // an unreadable policy is not known to lack a stop stage: none
+            // passes its guard.
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, timestamps::EpochSeconds>(1).ok(),
+                    row.get::<_, Option<i64>>(2).ok().flatten(),
+                    row.get::<_, Option<String>>(3)
+                        .ok()
+                        .flatten()
+                        .and_then(|raw| raw.parse::<SandboxActivationAttemptId>().ok()),
+                    row.get::<_, Option<String>>(4)
+                        .ok()
+                        .flatten()
+                        .and_then(|raw| raw.parse::<PodUid>().ok()),
+                    row.get::<_, String>(5).ok().and_then(|raw| {
+                        super::sandbox_row::decode_auto_lifecycle_policy(&raw).ok()
+                    }),
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        quarantine_id,
+        Some(entered_at),
+        Some(execution_generation),
+        Some(node_execution_id),
+        Some(pod_uid),
+        Some(policy),
+    )) = candidate
+    else {
+        return Ok(None);
+    };
+    if policy.contains_action(AutoLifecycleIdleAction::Stop) {
+        return Ok(None);
+    }
+    if execution_generation <= 1 {
+        return Ok(None);
+    }
+    let min_age = i64::try_from(min_age.as_secs()).unwrap_or(i64::MAX);
+    let Ok(now) = now()?.parse::<i64>() else {
+        return Ok(None);
+    };
+    if now.saturating_sub(entered_at.get()) < min_age {
+        return Ok(None);
+    }
+    Ok(Some(ResidentResumeFailedRecovery {
+        quarantine_id,
+        node_execution_id,
+        execution_generation,
+        pod_uid,
+    }))
+}
+
+/// Return the `resident_resume_failed` episode `candidate` names to
+/// `Paused`, after node-manager read the fenced execution as paused. Every guard of
+/// [`resident_resume_failed_recovery_candidate`] is read again in the same
+/// transaction, and the episode, execution, generation and pod UID must
+/// still be the ones `candidate` names, or nothing changes.
+pub fn recover_resident_resume_failed_quarantine_to_paused(
+    conn: &Connection,
+    id: &SandboxId,
+    candidate: &ResidentResumeFailedRecovery,
+    min_age: std::time::Duration,
+) -> std::result::Result<bool, SbxManagerQuarantineRecoveryError> {
+    let tx = immediate_transaction(conn)?;
+    if resident_resume_failed_recovery_candidate(&tx, id, min_age)?.as_ref() != Some(candidate) {
+        tx.commit()?;
+        return Ok(false);
+    }
+    retire_sbx_manager_quarantine(
+        tx,
+        id,
+        &candidate.quarantine_id,
+        SandboxQuarantineReasonCode::ResidentResumeFailed,
+        PauseFailedRecoveryTarget::Paused,
+        "recover_resident_resume_failed_quarantine_to_paused",
+    )
+}
+
+fn retire_sbx_manager_quarantine(
+    tx: super::handle::Transaction<'_>,
+    id: &SandboxId,
+    quarantine_id: &str,
+    reason_code: SandboxQuarantineReasonCode,
+    target: PauseFailedRecoveryTarget,
+    operation: &'static str,
+) -> std::result::Result<bool, SbxManagerQuarantineRecoveryError> {
+    let sandbox_id = id.to_string();
+    let source = SandboxQuarantineSource::SbxManager.as_str();
+    let reason = reason_code.as_str();
     let target_state = target.sandbox_state();
     let changed = tx.execute(
         "UPDATE sandboxes
@@ -608,13 +805,13 @@ pub fn recover_pause_failed_quarantine(
             target_state.as_str(),
             now()?,
             &sandbox_id,
-            &quarantine_id,
+            quarantine_id,
             source,
             reason
         ],
     )?;
     if changed != 1 {
-        return Err(PauseFailedRecoveryError::SandboxStateInvariant {
+        return Err(SbxManagerQuarantineRecoveryError::SandboxStateInvariant {
             sandbox_id: *id,
             changed,
         });
@@ -625,10 +822,10 @@ pub fn recover_pause_failed_quarantine(
             AND quarantine_id = ?2
             AND source = ?3
             AND reason_code = ?4",
-        params![&sandbox_id, &quarantine_id, source, reason],
+        params![&sandbox_id, quarantine_id, source, reason],
     )?;
     if cleared != 1 {
-        return Err(PauseFailedRecoveryError::RetirementInvariant {
+        return Err(SbxManagerQuarantineRecoveryError::RetirementInvariant {
             sandbox_id: *id,
             changed: cleared,
         });
@@ -639,7 +836,7 @@ pub fn recover_pause_failed_quarantine(
         SandboxEventType::QuarantineRecovered,
         Some(Ok(SandboxState::Quarantined.into())),
         reason,
-        "recover_pause_failed_quarantine",
+        operation,
         target_state,
         None,
     );

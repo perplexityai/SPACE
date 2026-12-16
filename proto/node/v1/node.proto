@@ -128,6 +128,17 @@ service NodeManager {
   // Read VM state through the node's runtime adapter without granting the
   // caller access to the runtime's control socket.
   rpc GetVmState(GetVmStateRequest) returns (GetVmStateResponse);
+  // Read the VM state of the fenced execution while holding the sandbox's
+  // exclusive claim. Node-manager takes the claim without waiting and
+  // answers UNAVAILABLE at once if any claim is held, so no other claim
+  // holder runs during the read. It then reads the state under the VM lock,
+  // after the same execution fence check pause and resume use, and changes
+  // nothing. Work without a claim is not excluded: GetVmState may overlap,
+  // and a cgroup writer holding the VM lock can delay the read within its
+  // bound. A pause or resume that timed out has released its claim though
+  // its request may still reach the runtime; callers need their own
+  // evidence for that case.
+  rpc GetVmStateExclusive(GetVmStateExclusiveRequest) returns (GetVmStateExclusiveResponse);
   rpc CaptureVmState(CaptureVmStateRequest) returns (CaptureVmStateResponse);
   rpc RestoreVmState(RestoreVmStateRequest) returns (RestoreVmStateResponse);
 
@@ -1908,6 +1919,13 @@ enum VmState {
 }
 message GetVmStateRequest { string sandbox_id = 1; }
 message GetVmStateResponse { VmState state = 1; }
+message GetVmStateExclusiveRequest {
+  string sandbox_id = 1;
+  ExecutionFence execution_fence = 2;
+}
+// The state read while node-manager held the sandbox's exclusive claim. Any
+// state is a successful answer; the caller decides what it requires.
+message GetVmStateExclusiveResponse { VmState state = 1; }
 
 // Names belong to the runtime's qualified state profile, not to this protocol.
 // A profile may require one file or several. Adapters reject missing, duplicate
