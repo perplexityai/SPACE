@@ -2063,6 +2063,8 @@ struct FakeManagers {
     sandbox_decision: Option<NetworkPolicyApplyDecision>,
     /// Sandboxes Sandbox Manager refuses, and how.
     sandbox_refusals: BTreeMap<String, tonic::Status>,
+    /// How long Sandbox Manager takes to refuse a sandbox.
+    refusal_delay: Duration,
     applied_templates: Vec<String>,
     applied_sandboxes: Vec<(String, bool)>,
     /// The generation of the template default each sandbox was sent with.
@@ -2116,6 +2118,7 @@ impl network_policy::PolicyManagers for FakeManagers {
             expected_template_default.map(|default| default.generation),
         ));
         if let Some(status) = self.sandbox_refusals.get(sandbox_id) {
+            tokio::time::sleep(self.refusal_delay).await;
             return Err(status.clone());
         }
         Ok(self
@@ -2771,6 +2774,87 @@ async fn an_inheritor_whose_template_was_deferred_goes_in_the_first_batch() {
             .any(|(sandbox_id, _)| *sandbox_id == inheritor.sandbox_id)
     );
     assert!(second.deferred_inheritors.is_empty());
+}
+
+/// Sandbox Manager checks an inheriting sandbox against Template Manager's
+/// stored default, and a slow lookup refuses it after its wait. Those waits
+/// share one pass budget, so inheritors of many distinct templates can't keep
+/// an unrelated override from Sandbox Manager.
+#[tokio::test(start_paused = true)]
+async fn slow_inheritance_checks_share_a_pass_budget() {
+    use network_policy::ForwardRuleReaders;
+    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
+    let names = (0..20).map(|i| format!("slow-{i}")).collect::<Vec<_>>();
+    let inheritors = names
+        .iter()
+        .map(|name| SandboxNetworkPolicyState {
+            sandbox_id: SandboxId::new().to_string(),
+            source: NetworkPolicySource::Template as i32,
+            policy: Some(ProtoNetworkPolicyV1::default()),
+            generation: 2,
+            template: name.clone(),
+        })
+        .collect::<Vec<_>>();
+    let override_ = SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Override as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: names[0].clone(),
+    };
+    let mut managers = FakeManagers {
+        refusal_delay: Duration::from_secs(5),
+        ..Default::default()
+    };
+    for inheritor in &inheritors {
+        managers.sandbox_refusals.insert(
+            inheritor.sandbox_id.clone(),
+            pplx_space_sbx_mgr_client::template_policy_dependency_status(
+                tonic::Status::deadline_exceeded("template policy wait timed out"),
+            ),
+        );
+    }
+    let mut sandboxes = inheritors.clone();
+    sandboxes.push(override_.clone());
+    let mut pass = network_policy::PassRecord::default();
+    let mut element_errors = BTreeMap::new();
+    let started = tokio::time::Instant::now();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: names
+                .iter()
+                .map(|name| TemplateNetworkPolicyState {
+                    template: name.clone(),
+                    policy: Some(ProtoNetworkPolicyV1::default()),
+                    generation: 2,
+                })
+                .collect(),
+            sandboxes,
+        },
+        &mut ReconcileStats::default(),
+        "node-1",
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut pass,
+        &mut element_errors,
+    )
+    .await
+    .expect("slow inheritance checks don't fail the pass");
+
+    // Four refusals at 5 s use the 20 s budget; the rest wait for the next
+    // pass's first batch, and the override still goes out.
+    assert_eq!(started.elapsed(), Duration::from_secs(20));
+    assert!(
+        managers
+            .applied_sandboxes
+            .iter()
+            .any(|(sandbox_id, _)| *sandbox_id == override_.sandbox_id)
+    );
+    let last = inheritors[19].sandbox_id.parse::<SandboxId>().unwrap();
+    assert!(pass.deferred_inheritors.contains(&last));
+    assert!(
+        element_errors[&format!("sandbox:{}", inheritors[19].sandbox_id)].contains("20s budget")
+    );
 }
 
 /// A template whose default fails to apply doesn't stop the pass: the next

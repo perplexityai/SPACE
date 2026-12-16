@@ -45,6 +45,9 @@ pub(super) struct PassRecord {
     /// Time the pass has spent waiting on Template Manager, against
     /// [`TEMPLATE_PASS_BUDGET`].
     pub(super) template_manager_spent: Duration,
+    /// Time the pass has spent sending inheriting sandboxes, against
+    /// [`INHERITANCE_PASS_BUDGET`].
+    pub(super) inheritance_spent: Duration,
     /// Templates a pass didn't get an answer for because Template Manager
     /// had already used the budget or stopped answering, oldest first. The
     /// next pass sends them first in this order, and a template deferred
@@ -89,6 +92,13 @@ const TEMPLATE_APPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// most of the facet watchdog's time for sandboxes that don't depend on them.
 const TEMPLATE_PASS_BUDGET: Duration = Duration::from_secs(30);
 
+/// How long a pass may spend sending inheriting sandboxes. Sandbox Manager
+/// checks each against Template Manager's stored default, which can be as slow
+/// as a template write. Templates keep their own budget, so a template backlog
+/// can't starve inheritors, and the two together stay well inside the facet
+/// watchdog.
+const INHERITANCE_PASS_BUDGET: Duration = Duration::from_secs(20);
+
 /// [`PassRecord::deferred_templates`] from the last pass that finished.
 static DEFERRED_TEMPLATES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// [`PassRecord::deferred_inheritors`] from the last pass that finished.
@@ -105,6 +115,13 @@ fn budget_spent() -> String {
     format!(
         "template-manager used this pass's {}s budget",
         TEMPLATE_PASS_BUDGET.as_secs()
+    )
+}
+
+fn inheritance_budget_spent() -> String {
+    format!(
+        "inheriting sandboxes used this pass's {}s budget",
+        INHERITANCE_PASS_BUDGET.as_secs()
     )
 }
 
@@ -835,10 +852,18 @@ where
             );
             continue;
         }
+        // A deferred inheritor goes in the next pass's first batch.
+        if inherit_template && pass.inheritance_spent >= INHERITANCE_PASS_BUDGET {
+            pass.deferred_inheritors.insert(sandbox_id);
+            note_forward_rules(&item, false, node_id, sandbox.generation, "");
+            record_element_error(element_errors, &item, &inheritance_budget_spent());
+            continue;
+        }
         let expected_template_default = inherit_template
             .then(|| pass.template_defaults.get(&sandbox.template))
             .flatten();
-        match managers
+        let started = tokio::time::Instant::now();
+        let applied = managers
             .apply_sandbox(
                 &sandbox.sandbox_id,
                 policy,
@@ -846,8 +871,11 @@ where
                 expected_template_default,
                 sandbox.generation,
             )
-            .await
-        {
+            .await;
+        if inherit_template {
+            pass.inheritance_spent += started.elapsed();
+        }
+        match applied {
             Ok(decision) => {
                 let unsupported = decision == NetworkPolicyApplyDecision::Unsupported;
                 let reason = "sandbox-manager answered unsupported: the node's net-gateway can't enforce them";
