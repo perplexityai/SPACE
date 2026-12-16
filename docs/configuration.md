@@ -603,7 +603,9 @@ Unmarked input-only files require local replica evidence for the exact source.
 Before starting a Kubernetes worker with `SPACE_SBXMGR_EXECUTION_ADMISSION_ENABLED`
 on, upgrade every serving internal API to support `CheckExecutionAdmission`,
 including resident adoption. An unavailable or older API blocks activation
-on that worker. The switch defaults off and is independent of cleanup.
+on that worker. With admission enabled, a legacy resident without a recorded
+route may need an explicit Wake before implicit wake works. The switch
+defaults off and is independent of cleanup.
 Before cleanup, verify the serving stack's exact-copy authorization, backup
 registration fence, recovery-pin retention and readers, node-manager checks
 and volume-manager scoped cancellation. An unsupported authorization or
