@@ -660,29 +660,37 @@ async fn cleanup_deleting_fallback_fences_successor_and_blocks_late_receipt() ->
     let fork_row = crate::get(pool, fork_sid).await?.expect("fork row");
     assert_eq!(fork_row.lifecycle, "deleting");
     assert!(fork_row.restore_lease_token.is_none());
+    use crate::ingest::release_completed_activations as rel;
     use crate::k8s_executions::{activation_fence as af, claim};
     use create::fence_late_started_failed_create_for_cleanup as fc;
     use pplx_space_sandbox_model::SandboxActivationAttemptId as Att;
-    for (suc, pn) in [(true, "sbx-l0"), (false, "sbx-l1")] {
+    let mk_r = |lid: SandboxId, a: Att| serde_json::json!([{"sandbox_id": lid.as_uuid(), "published_lifecycle": "started", "transition_receipt_kind": "activation_completed", "transition_receipt_execution_generation": 1i64, "transition_receipt_activation_attempt_id": a.as_uuid(), "transition_receipt_target_state": "started"}]);
+    let uq = sql!(
+        "WITH u AS (UPDATE sandboxes SET active_node_id=$2 WHERE id=$1) UPDATE sandbox_k8s_executions SET state='running', pod_uid='pod-b', pod_ip='10.0.0.44'::INET, activation_attempt_expires_at=NOW()-INTERVAL '1 minute' WHERE sandbox_id=$1 AND active"
+    );
+    for (mode, pn) in [(0, "sbx-l0"), (1, "sbx-l1"), (2, "sbx-l2"), (3, "sbx-l3")] {
         let lid = SandboxId::from_uuid(insert_sandbox(pool, None, "creating").await?);
         claim::insert_creating_claim(pool, lid, 1, pn, "space").await?;
-        let (a1, a2, mut tx) = (Att::new(), Att::new(), pool.begin().await?);
-        af::claim_attempt_initializing_route(&mut *tx, lid, 1, a1, "started", 0).await?;
-        let uq = sql!(
-            "WITH u AS (UPDATE sandboxes SET active_node_id=$2 WHERE id=$1) UPDATE sandbox_k8s_executions SET state='running', pod_uid='pod-b', pod_ip='10.0.0.44'::INET, activation_attempt_expires_at=NOW()-INTERVAL '1 minute' WHERE sandbox_id=$1 AND active"
-        );
+        let (a0, a1, a2, mut tx) = (Att::new(), Att::new(), Att::new(), pool.begin().await?);
+        let init = [a1, a0][usize::from(mode == 3)];
+        af::claim_attempt_initializing_route(&mut *tx, lid, 1, init, "started", 0).await?;
+        if mode == 3 {
+            let b = af::claim_attempt_with_published_route(&mut *tx, lid, 1, a1, "started", 60);
+            assert!(b.await?.is_some());
+        }
         let q = sqlx::query(uq).bind(lid.as_uuid()).bind(node_id.as_uuid());
         q.execute(&mut *tx).await?;
         tx.commit().await?;
-        let r = serde_json::json!([{"sandbox_id": lid.as_uuid(), "published_lifecycle": "started", "transition_receipt_kind": "activation_completed", "transition_receipt_execution_generation": 1i64, "transition_receipt_activation_attempt_id": a1.as_uuid(), "transition_receipt_target_state": "started"}]);
-        let rel = crate::ingest::release_completed_activations(pool, node_id, r).await?;
-        assert_eq!(rel.len(), 1);
+        assert_eq!(rel(pool, node_id, mk_r(lid, a1)).await?.len(), 1);
         let mut tx = pool.begin().await?;
-        if suc {
-            let b =
-                af::claim_attempt_with_published_route(&mut *tx, lid, 1, a2, "started", 60).await?;
-            assert!(b.is_some() && af::complete_attempt(&mut *tx, lid, 1, a2).await? == 1);
-            assert!(!fc(&mut *tx, (lid, 1, a1), "pod-b").await?);
+        if mode < 2 {
+            let b = af::claim_attempt_with_published_route(&mut *tx, lid, 1, a2, "started", 60);
+            assert!(b.await?.is_some());
+            let r2 = match mode {
+                0 => af::complete_attempt(&mut *tx, lid, 1, a2).await? as usize,
+                _ => rel(&mut *tx, node_id, mk_r(lid, a2)).await?.len(),
+            };
+            assert!(r2 == 1 && !fc(&mut *tx, (lid, 1, a1), "pod-b").await?);
         } else {
             let cs = [
                 (a2, "pod-b", false),
@@ -690,12 +698,12 @@ async fn cleanup_deleting_fallback_fences_successor_and_blocks_late_receipt() ->
                 (a1, " ", false),
                 (a1, "pod-b", true),
             ];
-            for (a, u, exp) in cs {
-                assert_eq!(fc(&mut *tx, (lid, 1, a), u).await?, exp);
+            for (a, u, e) in cs {
+                assert_eq!(fc(&mut *tx, (lid, 1, a), u).await?, e);
             }
         }
         tx.commit().await?;
-        let want = if suc { "started" } else { "deleting" };
+        let want = ["deleting", "started"][usize::from(mode < 2)];
         assert_eq!(crate::get(pool, lid).await?.unwrap().lifecycle, want);
     }
     Ok(())

@@ -6609,6 +6609,7 @@ mod kubernetes_tests {
             create_age_expired: false,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
             activation_attempt_id: None,
+            activation_attempt_expires_at: None,
             route_activation_id: None,
         };
         let override_sandbox = Sandbox {
@@ -6687,6 +6688,7 @@ mod kubernetes_tests {
             create_age_expired: false,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
             activation_attempt_id: Some(operation),
+            activation_attempt_expires_at: None,
             route_activation_id: Some(route),
         };
         // Resolved for the sandbox's own org and template, which is what the
@@ -13890,6 +13892,7 @@ mod kubernetes_tests {
             create_age_expired: false,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
             activation_attempt_id: None,
+            activation_attempt_expires_at: None,
             route_activation_id: route_initialized.then(SandboxActivationAttemptId::new),
         };
 

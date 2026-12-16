@@ -241,7 +241,11 @@ impl KubernetesSubstrate {
         // orphaned-sandbox reconciler, which acts once the execution has been
         // unmodified for `CREATE_AGE_THRESHOLD_SECS`, or for the
         // transient-lifecycle sweeper's age-out.
-        cancel_guard.arm_claim(self.store.clone(), execution.updated_at);
+        let exec_ts = (
+            execution.updated_at,
+            execution.activation_attempt_expires_at,
+        );
+        cancel_guard.arm_claim(self.store.clone(), exec_ts);
 
         // Resolve the per-sandbox setup once through the shared routine, then
         // encode it into the pod spec. Warm-pool adoption resolves the same
@@ -415,7 +419,7 @@ impl KubernetesSubstrate {
                 } else if lt.is_some() {
                     use crate::store::DisarmCreatedPodAttemptOutcome as DisOut;
                     let k = (sandbox_uuid, g, activation_attempt_id, tok);
-                    let w = (None, execution.updated_at);
+                    let w = (None, exec_ts.0, exec_ts.1);
                     let dl = TInst::now() + pcb;
                     let dr = timeout_at(dl, self.store.disarm_created_pod_attempt(k, w, dl)).await;
                     let rel = matches!(dr, Ok(Ok(DisOut::AlreadyReleasedSameExecution)));
@@ -743,7 +747,7 @@ impl KubernetesSubstrate {
                 let plan = match timeout(pcb, own_f).await {
                     Ok(Ok(Some(plan))) => plan,
                     pre_check => {
-                        let w = (pod_uid.as_deref(), execution.updated_at);
+                        let w = (pod_uid.as_deref(), exec_ts.0, exec_ts.1);
                         let (att, tok) = (activation_attempt_id, request.restore_lease_token);
                         let k = (sandbox_uuid, g, att, tok);
                         let mut rel = false;

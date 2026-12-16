@@ -786,6 +786,7 @@ impl K8sStore {
                     .db_context("active execution")?
         {
             claim.row.updated_at = fresh.updated_at;
+            claim.row.activation_attempt_expires_at = fresh.activation_attempt_expires_at;
         }
 
         Ok(claim)
