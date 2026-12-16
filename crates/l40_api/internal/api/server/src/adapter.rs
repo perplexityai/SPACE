@@ -1754,6 +1754,7 @@ impl ClusterApi for ClusterApiService {
                 .map(str::parse)
                 .transpose()
                 .map_err(|_| Status::invalid_argument("invalid operation_activation_attempt_id"))?,
+            req.resident_wake,
         )
         .await
         .map_err(|e| Status::internal(format!("check execution placement: {e}")))?;

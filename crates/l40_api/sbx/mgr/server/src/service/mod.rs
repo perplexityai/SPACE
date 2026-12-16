@@ -338,6 +338,7 @@ pub struct SandboxManagerService {
     staged_checkpoint_disk: bool,
     /// Retain unresolved execution-fenced suspend captures across drain passes.
     drain_retain_paused_capture: bool,
+    execution_admission_enabled: bool,
     /// Whether runtime upgrade attempts are final
     /// ([`runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV`], off by default).
     runtime_upgrade_attempt_finality: bool,
@@ -1840,6 +1841,10 @@ impl SandboxManagerService {
             ),
             drain_retain_paused_capture: pplx_space_env_vars::env_flag_var(
                 "SPACE_DRAIN_RETAIN_PAUSED_CAPTURE",
+                false,
+            ),
+            execution_admission_enabled: pplx_space_env_vars::env_flag_var(
+                "SPACE_SBXMGR_EXECUTION_ADMISSION_ENABLED",
                 false,
             ),
             runtime_upgrade_attempt_finality: pplx_space_env_vars::env_flag_var(

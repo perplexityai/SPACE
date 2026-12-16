@@ -1426,7 +1426,9 @@ message AuthorizeLocalCopyCleanupRequest {
 }
 
 message AuthorizeLocalCopyCleanupResponse {
-  // Only true authorizes this request's exact copy. Not a deletion receipt.
+  // Only true authorizes cleanup. For a download the cluster verifies route
+  // retirement; the worker must bind the exact transfer scope and contents.
+  // Authorization is not a deletion receipt.
   bool authorized = 1;
   string refusal = 2;
 }
@@ -1438,6 +1440,8 @@ message CheckExecutionAdmissionRequest {
   string pod_uid = 4;
   string route_activation_id = 5;
   optional string operation_activation_attempt_id = 6;
+  // Only Wake of an existing resident may adopt an unpublished route.
+  bool resident_wake = 7;
 }
 
 message CheckExecutionAdmissionResponse {

@@ -82,7 +82,87 @@ fn admission(
         pod_uid: copy.pod_uid.clone(),
         route_activation_id: copy.route_activation_id.clone(),
         operation_activation_attempt_id: None,
+        resident_wake: false,
     }
+}
+
+#[tokio::test]
+async fn legacy_wake_admits_only_the_live_adoption_before_acknowledgement() -> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let pool = &fixture.db.pool;
+    let (id, ip, _, _) = seed_sandbox_on_source_of_two_nodes(pool).await?;
+    let home = node_at(pool, ip).await?;
+    let pod = pod_uid(id, 1);
+    claim_execution(pool, id, 1).await?;
+    assert!(materialize::record_pod_metadata(pool, id, 1, Some(&pod), Some("10.80.0.40")).await?);
+    assert!(materialize::record_node_name(pool, id, &home.to_string()).await?);
+    let admit = |req| {
+        fixture
+            .service
+            .check_execution_admission(request_from_node(req, ip))
+    };
+    for ttl in [-1, 300] {
+        let attempt = SandboxActivationAttemptId::new();
+        let mut tx = pool.begin().await?;
+        assert!(row_locks::lock_exists(&mut *tx, id).await?);
+        activation_fence::lock_attempt_owner(&mut *tx, id, 1)
+            .await?
+            .ok_or("missing execution")?;
+        activation_fence::claim_attempt_adopting_legacy_route(
+            &mut *tx, id, 1, attempt, "started", ttl,
+        )
+        .await?
+        .ok_or("legacy claim refused")?;
+        tx.commit().await?;
+        let request = proto::CheckExecutionAdmissionRequest {
+            sandbox_id: id.to_string(),
+            node_id: home.to_string(),
+            execution_generation: 1,
+            pod_uid: pod.clone(),
+            route_activation_id: attempt.to_string(),
+            operation_activation_attempt_id: Some(attempt.to_string()),
+            resident_wake: true,
+        };
+        assert!(
+            !admit(proto::CheckExecutionAdmissionRequest {
+                resident_wake: false,
+                ..request.clone()
+            })
+            .await?
+            .into_inner()
+            .current
+        );
+        let mut wrong = [
+            request.clone(),
+            request.clone(),
+            request.clone(),
+            request.clone(),
+        ];
+        wrong[0].pod_uid = "different".into();
+        wrong[1].operation_activation_attempt_id = None;
+        wrong[2].operation_activation_attempt_id =
+            Some(SandboxActivationAttemptId::new().to_string());
+        wrong[3].route_activation_id = SandboxActivationAttemptId::new().to_string();
+        for other in wrong {
+            assert!(!admit(other).await?.into_inner().current);
+        }
+        assert_eq!(admit(request.clone()).await?.into_inner().current, ttl > 0);
+        if ttl > 0 {
+            // Only the acknowledgement publishes the route. A successful
+            // admission has not spent the null-route CAS.
+            assert_eq!(
+                activation_fence::publish_acknowledged_legacy_route(pool, id, 1, attempt, &pod,)
+                    .await?,
+                Some(attempt.as_uuid())
+            );
+            assert!(admit(request.clone()).await?.into_inner().current);
+            assert!(retire::finish_generation_attempt(pool, id, 1, attempt, "replaced").await?);
+            assert!(!admit(request).await?.into_inner().current);
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

@@ -13,8 +13,9 @@
 //! repair ([`pin_repair`]) releases the `suspended` rows that still name the
 //! sealed node once a user wake would
 //! restore each of them elsewhere, from the catalog, exactly as it would on
-//! the node, and retires their executions on it: the only sandbox-row writes
-//! a v2 drain's controller makes. Rows suspended before the drain, which the
+//! the node, and retires their executions on it. Evacuation may already have
+//! pinned a source and retired its execution to authorize local disposal.
+//! Rows suspended before the drain, which the
 //! node never evacuates, are among them. A released suspended row keeps its
 //! lifecycle, is placed nowhere, and its next wake restores it on any node.
 //! A v2 drain never moves a stopped sandbox: nothing here writes a stopped

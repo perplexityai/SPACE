@@ -162,7 +162,8 @@ impl SandboxManagerService {
         sandbox: &crate::db::SandboxRow,
         start: &WakeStartConfig,
     ) -> Result<(), Status> {
-        if sandbox.user.is_platform_user()
+        if self.fresh_admission_required()
+            && sandbox.user.is_platform_user()
             && matches!(
                 sandbox.state.unowned(),
                 Some(SandboxState::Started | SandboxState::Paused)
@@ -181,8 +182,7 @@ impl SandboxManagerService {
             // still verify the live worker, generation, pod and route.
             let mut operation = start.operation_activation_attempt_id;
             let resident = &sandbox.space_api_route_identity;
-            if self.cluster_activation()
-                && start.target_state == SandboxState::Started
+            if start.target_state == SandboxState::Started
                 && sandbox.state.is_unowned(SandboxState::Started)
                 && let (Some(generation), Some(attempt)) = (route.execution_generation, operation)
                 && resident.current_node_id == self.local_node_id
@@ -196,7 +196,7 @@ impl SandboxManagerService {
             {
                 operation = None;
             }
-            self.require_execution_admission(&sandbox.id, Some(route), operation)
+            self.check_placement(&sandbox.id, Some(route), operation, true)
                 .await?;
         }
         Ok(())

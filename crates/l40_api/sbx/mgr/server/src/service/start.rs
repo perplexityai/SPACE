@@ -2371,7 +2371,7 @@ impl SandboxManagerService {
         // Under the activation lock, so a rollback cleanup of this claim has
         // either finished, leaving its receipt for the check to see, or can't
         // finish before this start claims the row.
-        let placement = if self.cluster_activation() && sandbox.user.is_platform_user() {
+        let placement = if self.fresh_admission_required() && sandbox.user.is_platform_user() {
             self.require_execution_admission(
                 id,
                 start_ctx

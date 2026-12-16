@@ -111,9 +111,10 @@
 //!    hold shortened into the past thus doesn't stall at once. Once the
 //!    stored report is finished (nothing pending, nothing blocked, every
 //!    evacuation recorded: `StoredV2Report::finished`, the one rule), the
-//!    node moves to `drained`. The drain writes no sandbox row and retires
-//!    no execution: the suspended rows that still name the node keep naming
-//!    it until `:terminate` (5.).
+//!    node moves to `drained`. During evacuation the internal API can pin
+//!    a recovery source and finalize a lagging suspension, retiring its
+//!    execution, before the worker accepts local disposal. Cancellation
+//!    stops new selection; it reverses none of these commitments.
 //! 4. **Drained**: the cordon is converged, nothing else: no sandbox-row
 //!    or `drain_status` write, and the node isn't called. What the node
 //!    still holds is the terminate's fresh call to say. A tick whose cordon
@@ -137,8 +138,8 @@
 //!    releases the `suspended` rows that still name the node once a user
 //!    wake would restore each of them elsewhere exactly as on the node,
 //!    retiring their executions on it
-//!    (`pplx_space_sandbox_store::drain_terminate::pin_repair`): the only
-//!    sandbox-row writes the loop makes. A released row's wake loads that
+//!    (`pplx_space_sandbox_store::drain_terminate::pin_repair`). This is
+//!    separate from disposal authorization. A released row's wake loads that
 //!    pick only when no active execution of the sandbox is left: the retire
 //!    takes those on the node's name only, and a wake reuses the restore
 //!    storage URI annotation of a remaining one's pod when the pod has one.

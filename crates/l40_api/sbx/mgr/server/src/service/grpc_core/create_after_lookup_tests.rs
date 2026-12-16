@@ -263,7 +263,7 @@ impl SandboxManagerService {
             .unwrap_err();
         assert_eq!(error.code(), expected, "{error}");
         assert!(error.message().contains("execution"), "{error}");
-        let mut incomplete = create;
+        let mut incomplete = create.clone();
         incomplete.route_identity.as_mut().unwrap().pod_uid = None;
         let error = self.create(internal_request(incomplete)).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
@@ -292,6 +292,16 @@ impl SandboxManagerService {
                 .is_none()
         );
         assert!(!self.cache_root().join(&row.id).exists());
+        // Without fresh admission, an unsealed worker with no receipt
+        // cannot distinguish this replay from an ordinary split Create.
+        self.execution_admission_enabled = false;
+        self.create(internal_request(create)).await.unwrap();
+        assert!(
+            self.lookup_sandbox(&row.id)
+                .unwrap()
+                .state
+                .is_unowned(SandboxState::Created)
+        );
     }
 }
 

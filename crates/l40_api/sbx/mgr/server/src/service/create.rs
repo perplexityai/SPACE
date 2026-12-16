@@ -858,7 +858,7 @@ impl SandboxManagerService {
         // only here. It asks under the activation lock, so a rollback cleanup
         // of this claim has either finished, leaving its receipt for the check
         // to see, or can't finish before this restore claims the row.
-        if self.cluster_activation() && sandbox.user.is_platform_user() {
+        if self.fresh_admission_required() && sandbox.user.is_platform_user() {
             self.require_execution_admission(
                 id,
                 open_activation_claim_eligible.then_some(&space_api_route_identity),

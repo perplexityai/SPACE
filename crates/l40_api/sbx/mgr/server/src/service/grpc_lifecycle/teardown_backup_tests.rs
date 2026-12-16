@@ -1209,6 +1209,7 @@ async fn retired_drain_rechecks_the_original_paused_capture(
             let mut reopened = open_capture_service(scratch.path(), &volume, &node);
             reopened.node_managed_by = Some(pplx_space_node_model::NodeManagedBy::Kubernetes);
             reopened.drain_retain_paused_capture = false;
+            reopened.execution_admission_enabled = true;
             assert!(
                 reopened
                     .activation_seal

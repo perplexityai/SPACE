@@ -125,7 +125,8 @@ because disabling it by mistake would leave every create queued forever.
 | --- | --- | --- |
 | `SPACE_NODE_ROLE` | `worker` | |
 | `SPACE_NODE_ID` | file, then generated | |
-| `SPACE_NODE_MANAGED_BY` | unset | |
+| `SPACE_NODE_MANAGED_BY` | unset | Set explicitly on workers: `k8s` for Kubernetes, `space` for Direct. An unset worker authority cannot satisfy fresh admission. Requests cannot select the substrate. |
+| `SPACE_SBXMGR_EXECUTION_ADMISSION_ENABLED` | off | On startup, require fresh cluster authorization for first and retried Kubernetes activations. Does not enable or disable drain cleanup. |
 | `SPACE_K8S_NODE_NAME`, `SPACE_K8S_CONTROL_PLANE` | unset / off | |
 | `SPACE_ALLOW_SANDBOX_PLACEMENT` | off | |
 | `SPACE_SANDBOX_NODE_GROUP_PLACEMENT` | off | |
@@ -590,8 +591,14 @@ a temporary scope witness that is removed before exchange or publication.
 An unmarked instance could be an exchanged runtime disk and is held.
 Unmarked input-only files require local replica evidence for the exact source.
 
-Upgrade the internal API before workers. Verify exact Kubernetes placement
-admission, the backup registration fence, recovery-pin retention and readers,
+Before starting a Kubernetes worker with `SPACE_SBXMGR_EXECUTION_ADMISSION_ENABLED`
+on, upgrade every serving and rollback internal API to support
+`CheckExecutionAdmission`, including resident adoption. Keep that support
+while any such worker serves: an unavailable or older API blocks activation.
+With the switch off, existing retry checks remain but a delayed request can
+recreate a discarded copy after unseal or restart once local evidence is
+gone. The switch is independent of cleanup. Before cleanup, verify the backup registration
+fence, recovery-pin retention and readers,
 node-manager's marked-instance checks and volume-manager's scoped cancellation
 on all serving and rollback versions before using the new drain behavior.
 Keep new drains off during the transition and settle existing ones before

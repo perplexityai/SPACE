@@ -122,6 +122,13 @@ pub async fn generation_active_on_nodes(
 
 /// Only the scheduled worker can admit the route. Unassigned placement,
 /// withdrawn rows and a different pod with the same name all fail closed.
+/// A resident's first Wake publishes its route only after acknowledgement.
+/// Until then the live adoption must own both identities; this never
+/// permits Create or Start to materialize a missing execution.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "independent placement and operation witnesses"
+)]
 pub async fn admits_route(
     executor: impl Executor<'_>,
     sandbox: SandboxId,
@@ -130,6 +137,7 @@ pub async fn admits_route(
     pod: &PodUid,
     route: SandboxActivationAttemptId,
     operation: Option<SandboxActivationAttemptId>,
+    resident_wake: bool,
 ) -> Result<bool, DbError> {
     Ok(sqlx::query_scalar(sql!(
         "SELECT EXISTS (
@@ -137,7 +145,11 @@ pub async fn admits_route(
            JOIN node_k8s n ON n.k8s_node_name = e.k8s_node_name
            JOIN sandboxes s ON s.id = e.sandbox_id
           WHERE e.sandbox_id = $1 AND e.generation = $2 AND n.node_id = $3
-            AND e.pod_uid = $4 AND e.route_activation_id = $5
+            AND e.pod_uid = $4
+            AND (e.route_activation_id = $5 OR (
+                 $8 AND e.route_activation_id IS NULL AND e.state = 'running'
+                 AND e.activation_attempt_id = $5 AND $7::uuid = $5
+                 AND e.activation_attempt_expires_at > clock_timestamp()))
             AND e.active AND e.terminated_at IS NULL
             AND e.state IN ('creating', 'created', 'running', 'recovering')
             AND ($7::uuid IS NULL OR e.activation_attempt_id = $7)
@@ -151,6 +163,7 @@ pub async fn admits_route(
     .bind(route)
     .bind(SubstrateKind::Kubernetes)
     .bind(operation)
+    .bind(resident_wake)
     .fetch_one(executor.into_sqlx())
     .await?)
 }

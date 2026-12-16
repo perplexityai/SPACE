@@ -40,9 +40,9 @@
 //! "nothing names the node": only that check does.
 //!
 //! Only `:terminate` runs it: a terminating node's fresh clean report runs
-//! the repair before the fence. A drain alone releases nothing, so on a node
-//! `:terminate` has not run on, `draining` or `drained`, an undrain leaves
-//! every row and execution as the drain found them. A released row keeps its
+//! the repair before the fence. Evacuation can separately commit recovery
+//! pins and execution retirement before local disposal. An undrain stops
+//! new selection without undoing those effects. A released row keeps its
 //! lifecycle and is placed nowhere. An undrain doesn't undo a release: once a
 //! batch has committed, an undrain after `:terminate` and before the fence
 //! leaves its rows released and their executions retired, and nothing rolls

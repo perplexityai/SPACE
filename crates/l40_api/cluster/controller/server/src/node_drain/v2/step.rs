@@ -556,9 +556,8 @@ async fn converge_cordon<S: DrainV2Sink>(
 
 /// Ask the node, record what it reports, and advance a node that has
 /// finished. The status is the stall, else a cordon that failed, else none.
-/// A drain alone releases no pin: it writes no sandbox row and retires no
-/// execution, so on a node `:terminate` has not run on an undrain leaves every
-/// row as the drain found it; the pin repair waits for `:terminate`
+/// Undrain stops selection, not committed recovery pins, execution retirement
+/// or accepted local disposal. The separate pin repair waits for `:terminate`
 /// ([`repair_then_fence`]). A `:terminate` refused after a repair batch
 /// committed returns the node to `drained` with that batch's rows still
 /// released and their executions retired, and nothing rolls them back.

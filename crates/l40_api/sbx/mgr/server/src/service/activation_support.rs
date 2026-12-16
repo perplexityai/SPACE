@@ -346,6 +346,10 @@ impl SandboxManagerService {
             || (self.node_managed_by.is_none() && self.node_role == Some(SpaceNodeRole::Worker))
     }
 
+    pub(super) fn fresh_admission_required(&self) -> bool {
+        self.execution_admission_enabled && self.cluster_activation()
+    }
+
     /// A claim, receipt or higher generation in SQLite can disprove admission
     /// but their absence cannot grant it. Ask even for the first placement.
     /// Call under the lock also taken by disposal, before the first effect;
@@ -357,8 +361,19 @@ impl SandboxManagerService {
         identity: Option<&SpaceApiRouteIdentity>,
         operation: Option<SandboxActivationAttemptId>,
     ) -> Result<(), Status> {
+        self.check_placement(sandbox_id, identity, operation, false)
+            .await
+    }
+
+    pub(super) async fn check_placement(
+        &self,
+        sandbox_id: &str,
+        identity: Option<&SpaceApiRouteIdentity>,
+        operation: Option<SandboxActivationAttemptId>,
+        resident_wake: bool,
+    ) -> Result<(), Status> {
         use pplx_space_node_api_client::proto::CheckExecutionAdmissionRequest;
-        if !self.cluster_activation() {
+        if !self.fresh_admission_required() {
             return Ok(());
         }
         if self.node_managed_by.is_none() {
@@ -397,6 +412,7 @@ impl SandboxManagerService {
                 .ok_or_else(incomplete)?
                 .to_string(),
             operation_activation_attempt_id: operation.map(|op| op.to_string()),
+            resident_wake,
         };
         let ask = async {
             let mut api = pplx_space_node_api_client::cluster::connect_from_env()
