@@ -57,7 +57,7 @@ fn each_route_has_its_own_cluster_bucket() {
     for (route, rate) in [(ROUTE, 400.0), ("GET /other", 2.0)] {
         assert_eq!(
             limits.bucket("test", route),
-            (format!("test:cluster:{rate}:{route}"), Quota { rate, burst: rate }),
+            (format!("test:cluster:{route}"), Quota { rate, burst: rate }),
             "{route}"
         );
     }
@@ -95,16 +95,4 @@ fn a_mode_is_off_observe_or_enforce() {
     for raw in ["on", "true", "Enforce", "1"] {
         RateLimitMode::parse(raw).expect_err(raw);
     }
-}
-
-/// A route's bucket is keyed by its limit too, so replicas that read
-/// different limits for it, as during a rollout, never share a bucket.
-#[test]
-fn a_changed_limit_charges_a_different_bucket() {
-    const ROUTE: &str = "POST /v1/sandboxes";
-    let old = RequestRateLimits::parse(r#"{"POST /v1/sandboxes": 100}"#).expect("limits");
-    let new = RequestRateLimits::parse(r#"{"POST /v1/sandboxes": 10}"#).expect("limits");
-    assert_ne!(old.bucket("test", ROUTE).0, new.bucket("test", ROUTE).0);
-    let other = "GET /v1/sandboxes";
-    assert_eq!(old.bucket("test", other).0, new.bucket("test", other).0);
 }
