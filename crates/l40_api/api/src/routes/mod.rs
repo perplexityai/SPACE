@@ -634,13 +634,19 @@ fn sandbox_path_segment(raw_path: &str) -> Option<&str> {
 /// on the suffix. Left alone, stop, start, suspend, wake and pause would share
 /// one span name and `http.route`. A request whose method or action the
 /// manifest does not declare keeps the mounted route, so the set of names
-/// stays bounded and never names a route that does not exist.
+/// stays bounded and never names a route that does not exist. The suffix is
+/// read from the segment decoded as the handler's path extractor decodes it,
+/// so `sbx_1%3Awake` names the wake route the handler dispatches it to.
 fn native_action_route(
     method: &axum::http::Method,
     matched_route: &str,
     raw_path: &str,
 ) -> Option<String> {
-    let (_, action) = raw_path.rsplit_once('/')?.1.rsplit_once(':')?;
+    let segment = raw_path.rsplit_once('/')?.1;
+    let segment = percent_encoding::percent_decode_str(segment)
+        .decode_utf8()
+        .ok()?;
+    let (_, action) = segment.rsplit_once(':')?;
     pplx_space_public_api::routes::NATIVE_V1_OPERATIONS
         .iter()
         .find_map(|operation| {

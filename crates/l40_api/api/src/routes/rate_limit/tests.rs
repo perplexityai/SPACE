@@ -39,6 +39,20 @@ fn requests_are_keyed_by_their_span_http_route() {
             "/api/v1/sandboxes/{sandbox_id}",
             "POST /api/v1/sandboxes/{sandbox_id}:restore",
         ),
+        // An encoded `:` reaches the same action handler, so it is charged
+        // to the same action bucket.
+        (
+            Method::POST,
+            "/v1/sandboxes/sbx_1%3Awake",
+            "/v1/sandboxes/{sandbox_id}",
+            "POST /v1/sandboxes/{sandbox_id}:wake",
+        ),
+        (
+            Method::POST,
+            "/api/v1/sandboxes/sbx_1%3arestore",
+            "/api/v1/sandboxes/{sandbox_id}",
+            "POST /api/v1/sandboxes/{sandbox_id}:restore",
+        ),
         (
             Method::HEAD,
             "/v1/sandboxes",
