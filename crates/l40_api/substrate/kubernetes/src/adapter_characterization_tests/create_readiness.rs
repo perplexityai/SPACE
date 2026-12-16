@@ -322,6 +322,8 @@ enum PodAfterFailure {
     Terminating,
     /// Gone.
     Absent,
+    /// Present on preserve's GET while DB placement is briefly locked, then 404 on the absence check.
+    AbsentDuringPreserve,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -351,6 +353,8 @@ enum ExpectedEnd {
     PreservedOnNode,
     /// The pod is deleted, its execution retired, and the error returned.
     TornDown(ExpectedError),
+    /// Same teardown contract with `bounded_failed_create_cleanup = false`.
+    TornDownFlagOff(ExpectedError),
     /// Nothing is deleted or retired: cleanup is left to reconciliation, and
     /// the error returned.
     Deferred(ExpectedError),
@@ -454,6 +458,12 @@ impl ApiserverState {
     CleanupDelete::Accepted,
     ExpectedEnd::Deferred(ExpectedError::TimeoutWithoutPhase)
 )]
+#[case::outer_budget_suppresses_preserve_when_absence_check_confirms_404(
+    ReadinessFailure::OuterBudget,
+    PodAfterFailure::AbsentDuringPreserve,
+    CleanupDelete::Accepted,
+    ExpectedEnd::Deferred(ExpectedError::TimeoutWithoutPhase)
+)]
 #[case::a_create_waits_for_its_guest_only_as_long_as_it_asked(
     ReadinessFailure::GuestPastItsRequestedWait,
     PodAfterFailure::ScheduledReachable,
@@ -471,6 +481,12 @@ impl ApiserverState {
     PodAfterFailure::ScheduledReachable,
     CleanupDelete::Accepted,
     ExpectedEnd::TornDown(ExpectedError::LockContention)
+)]
+#[case::contention_with_accepted_cleanup_flag_off_stays_retryable(
+    ReadinessFailure::LockContention,
+    PodAfterFailure::ScheduledReachable,
+    CleanupDelete::Accepted,
+    ExpectedEnd::TornDownFlagOff(ExpectedError::LockContention)
 )]
 #[case::contention_after_metadata_with_accepted_cleanup_stays_retryable(
     ReadinessFailure::LockContentionAfterMetadata,
@@ -618,6 +634,28 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                         (true, PodAfterFailure::Absent) => {
                             kube_status(StatusCode::NOT_FOUND, "NotFound")
                         }
+                        (true, PodAfterFailure::AbsentDuringPreserve) => {
+                            if state
+                                .delete_during_table_lock
+                                .fetch_add(1, Ordering::SeqCst)
+                                == 0
+                            {
+                                let lp = lock_pool.clone();
+                                let mut tx = lp.begin().await.expect("lock tx");
+                                sqlx::query(sql!("SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active FOR UPDATE"))
+                                    .bind(sandbox_id.as_uuid())
+                                    .execute(&mut *tx)
+                                    .await
+                                    .expect("lock exec");
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(TEST_PRESERVE_DECISION * 3 / 5).await;
+                                    let _ = tx.rollback().await;
+                                });
+                                pod_reply(&running_pod(&pod_name, sandbox_id, Some(WORKER_NODE)))
+                            } else {
+                                kube_status(StatusCode::NOT_FOUND, "NotFound")
+                            }
+                        }
                         (true, PodAfterFailure::Terminating) => {
                             let mut pod = running_pod(&pod_name, sandbox_id, Some(WORKER_NODE));
                             pod.metadata.deletion_timestamp =
@@ -738,8 +776,10 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
         | ReadinessFailure::GuestPastItsRequestedWait => db.pool.clone(),
     };
     let mut substrate = substrate_on(pool, client, &worker);
-    substrate.budgets.bounded_failed_create_cleanup =
-        !matches!(expected, ExpectedEnd::ContendedCleanup(_, false));
+    substrate.budgets.bounded_failed_create_cleanup = !matches!(
+        expected,
+        ExpectedEnd::ContendedCleanup(_, false) | ExpectedEnd::TornDownFlagOff(_)
+    );
     substrate.store.revoked_cleanup_max_delay = Some(Duration::from_millis(250));
     match failure {
         // A data-plane timeout far past the budget, so only the outer budget
@@ -842,7 +882,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
             );
             assert_eq!(substrate.cancel_tracker.recorded_cancels(), 0);
         }
-        ExpectedEnd::TornDown(error) => {
+        ExpectedEnd::TornDown(error) | ExpectedEnd::TornDownFlagOff(error) => {
             let outcome = outcome.err().ok_or("expected the create to fail")?;
             assert!(
                 error.matches(&outcome),
@@ -1101,6 +1141,11 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
         PostCreatePod::TakenOverBySuspend | PostCreatePod::StaleSameUidDegradedWatch
     );
     let res = sub.create_execution(req).await;
+    let fg = (
+        st.dels.load(Ordering::SeqCst),
+        st.gets.load(Ordering::SeqCst),
+        st.sup_gets.load(Ordering::SeqCst),
+    );
     sub.task_tracker.close();
     tokio::time::timeout(Duration::from_secs(10), sub.task_tracker.wait())
         .await
@@ -1119,6 +1164,7 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
     );
     assert_eq!(sub.cancel_tracker.recorded_cancels(), u64::from(bg));
     if bg {
+        assert!(fg.0 == 1 && fg.1 >= 3 && fg.2 >= 2);
         let d = st.dels.load(Ordering::SeqCst);
         let g = st.gets.load(Ordering::SeqCst);
         let s = st.sup_gets.load(Ordering::SeqCst);

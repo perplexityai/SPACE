@@ -843,17 +843,7 @@ impl K8sStore {
             out = q.map_or(ts, |q| q.updated_at);
         }
         let now = std::time::Instant::now();
-        let prev = {
-            let mut m = self.rev_map();
-            m.retain(|_, v| v.2.elapsed() < REVOKED_POD_TTL);
-            if m.len() >= REVOKED_POD_MAX_ENTRIES
-                && !m.contains_key(&key)
-                && let Some(oldest) = m.iter().min_by_key(|(_, v)| v.2).map(|(k, _)| k.clone())
-            {
-                m.remove(&oldest);
-            }
-            m.insert(key.clone(), (ts, out, now))
-        };
+        let prev = self.insert_revoked_pod_bounded(key.clone(), (ts, out, now));
         let st_c = self.clone();
         let fut = async move {
             let res = tx
@@ -959,9 +949,25 @@ impl K8sStore {
         Ok(allow)
     }
 
+    pub(in super::super) fn insert_revoked_pod_bounded(
+        &self,
+        key: (SandboxId, i64, String),
+        val: (Ts, Ts, std::time::Instant),
+    ) -> Option<(Ts, Ts, std::time::Instant)> {
+        let mut m = self.rev_map();
+        m.retain(|_, v| v.2.elapsed() < REVOKED_POD_TTL);
+        if m.len() >= REVOKED_POD_MAX_ENTRIES
+            && !m.contains_key(&key)
+            && let Some(oldest) = m.iter().min_by_key(|(_, v)| v.2).map(|(k, _)| k.clone())
+        {
+            m.remove(&oldest);
+        }
+        m.insert(key, val)
+    }
+
     pub(crate) async fn check_created_pod_cleanup_ownership(
         &self,
-        (id, g, att): (SandboxId, i64, AttId),
+        (id, g, att, tok): crate::store::CreateKey,
         (uid, ft): (&PodUid, Ts),
         (lt, ml): (std::time::Duration, std::time::Duration),
     ) -> SubRes<CreatedPodCleanupOwnership> {
@@ -974,6 +980,18 @@ impl K8sStore {
             let _ = tx.rollback().await;
             return Ok(Own::Unmatched);
         };
+        if let Some(exp) = tok {
+            lower_rem_lt(&mut tx, dl).await?;
+            if !Self::locked_lease_owner_matches(&mut tx, id, Some(exp)).await? {
+                let _ = tx.rollback().await;
+                let st = !is_lease_fenced_lc(&lc) && lc.trim().eq_ignore_ascii_case("started");
+                return Ok(if st {
+                    Own::Unmatched
+                } else {
+                    Own::ExecutionChanged
+                });
+            }
+        }
         let mut own = self
             .evaluate_created_pod_guard_in(&mut tx, (id, g, &lc), (uid, ft, dl))
             .await?;

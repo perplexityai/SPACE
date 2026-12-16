@@ -650,7 +650,7 @@ impl KubernetesSubstrate {
                 } else {
                     None
                 };
-                if let Some(node_id) = preserved {
+                if let Some(node_id) = preserved.filter(|_| !miss) {
                     tracing::warn!(
                         sandbox_id = %sandbox_id,
                         pod_name = %pod_name,
@@ -720,10 +720,10 @@ impl KubernetesSubstrate {
                     });
                 }
                 use crate::store::{
-                    CreatedPodCleanupOwnership as Own, DisarmCreatedPodAttemptOutcome as DisOut,
-                    PodTrackingCleanup as C, delete_pod_if_uid_confirmed as dc,
+                    CreatedPodCleanupOwnership as Own, PodTrackingCleanup as C,
+                    delete_pod_if_uid_confirmed as dc,
                 };
-                use tokio::time::{Instant as TInst, timeout, timeout_at};
+                use tokio::time::{Instant as TInst, timeout};
                 let (pre_t0, pcb) = (Instant::now(), self.budgets.post_cleanup_store_write);
                 let Some(pclt) = bounded_store_lock_timeout(pcb) else {
                     return bail(cancel_guard, err);
@@ -733,41 +733,24 @@ impl KubernetesSubstrate {
                     Changed,
                     Retired,
                 }
+                let k = (sandbox_uuid, g, att, request.restore_lease_token);
                 let own_f = async {
-                    let (a, b, c) = ((sandbox_uuid, g, att), (uid, ts), (pclt, pcb));
-                    match st.check_created_pod_cleanup_ownership(a, b, c).await {
+                    match st
+                        .check_created_pod_cleanup_ownership(k, (uid, ts), (pclt, pcb))
+                        .await
+                    {
                         Ok(Own::Owned(dl)) => Ok(Some(Plan::Retire(dl))),
                         Ok(Own::ExecutionChanged) => Ok(Some(Plan::Changed)),
                         Ok(Own::Unmatched) => Ok(is_ret().await.then_some(Plan::Retired)),
                         Err(e) => Err(e),
                     }
                 };
-                let k = (sandbox_uuid, g, att, request.restore_lease_token);
                 let plan = match timeout(pcb, own_f).await {
                     Ok(Ok(Some(plan))) => plan,
-                    Ok(Ok(None)) => {
-                        let f = st.fence_late_started(k, pod_uid.as_deref(), TInst::now() + pcb);
-                        if f.await == Some(false) {
-                            return bail(cancel_guard, err);
-                        }
-                        return Err(demote_unconfirmed_failed_create_error(err));
-                    }
                     _ => {
-                        let (w, dl) = (
-                            (pod_uid.as_deref(), exec_ts.0, exec_ts.1),
-                            TInst::now() + pcb,
-                        );
-                        match timeout_at(dl, st.disarm_created_pod_attempt(k, w, dl)).await {
-                            Ok(Ok(DisOut::UnmatchedOrSuperseded)) => {
-                                return bail(cancel_guard, err);
-                            }
-                            Ok(Ok(DisOut::AlreadyReleasedSameExecution))
-                                if st.fence_late_started(k, w.0, TInst::now() + pcb).await
-                                    == Some(false) =>
-                            {
-                                return bail(cancel_guard, err);
-                            }
-                            _ => {}
+                        let w = (pod_uid.as_deref(), exec_ts.0, exec_ts.1);
+                        if st.revoke_once_state(k, w, TInst::now() + pcb).await == Some(false) {
+                            return bail(cancel_guard, err);
                         }
                         tracing::warn!(%sandbox_id, generation = g, "failed-create cleanup handing off to cancel guard");
                         return Err(demote_unconfirmed_failed_create_error(err));
@@ -816,17 +799,28 @@ impl KubernetesSubstrate {
                         }
                         if !matches!(ret, Some(Ok(Ok(_)))) {
                             tracing::warn!(%sandbox_id, generation = g, ?ret, "failed/timed out retiring pod tracking after cleanup delete");
-                            let (st2, k8s2, sh2) =
-                                (st.clone(), self.k8s.clone(), self.shutdown_token.clone());
-                            let (pn2, u2) = (pod_name.clone(), uid.clone());
-                            self.task_tracker.spawn(async move {
-                                let (p3, kw) = (
-                                    (&pn2 as &str, &u2, pcb),
-                                    (k, (Some(u2.as_str()), exec_ts.0, exec_ts.1)),
-                                );
-                                st2.retry_cancel_cleanup(&k8s2, p3, kw, (true, true, true), &sh2)
+                            if let Some(permit) = st.try_acquire_cleanup_worker() {
+                                let (st2, k8s2, sh2) =
+                                    (st.clone(), self.k8s.clone(), self.shutdown_token.clone());
+                                let (pn2, u2) = (pod_name.clone(), uid.clone());
+                                self.task_tracker.spawn(async move {
+                                    let _permit = permit;
+                                    let (p3, kw) = (
+                                        (&pn2 as &str, &u2, pcb),
+                                        (k, (Some(u2.as_str()), exec_ts.0, exec_ts.1)),
+                                    );
+                                    st2.retry_cancel_cleanup(
+                                        &k8s2,
+                                        p3,
+                                        kw,
+                                        (true, true, true),
+                                        &sh2,
+                                    )
                                     .await;
-                            });
+                                });
+                            } else {
+                                tracing::warn!(%sandbox_id, generation = g, "cleanup worker queue full; leaving tracking for reconciliation");
+                            }
                         }
                         return bail(cancel_guard, err);
                     }
