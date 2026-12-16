@@ -389,6 +389,44 @@ impl<'a> WorkerApiClient<'a> {
         Self { client }
     }
 
+    pub async fn set_sandbox_network_policy(
+        &mut self,
+        request: pplx_space_sbx_mgr_client::proto::SetNetworkPolicyRequest,
+        timeout: Duration,
+    ) -> Result<
+        tonic::Response<pplx_space_sbx_mgr_client::proto::SetNetworkPolicyResponse>,
+        tonic::Status,
+    > {
+        // The manager reserves time for a synchronous refresh. Connection setup
+        // and earlier attempts have already spent part of the caller's budget.
+        let budget = GrpcRetryContext::with_timeout(timeout);
+        GrpcClient::call(
+            &mut self.client.inner,
+            "set_sandbox_network_policy",
+            budget.clone(),
+            move |channel| {
+                let message = request.clone();
+                let budget = budget.clone();
+                async move {
+                    let mut request = node_request_with_metadata(
+                        message,
+                        tonic::metadata::MetadataMap::new(),
+                        SpaceBearerToken::NodeApi,
+                    )?;
+                    if let Some(remaining) = budget.remaining() {
+                        request.set_timeout(remaining);
+                    }
+                    proto::worker_api_client::WorkerApiClient::new(wrap_grpc_client_channel(
+                        channel,
+                    ))
+                    .set_sandbox_network_policy(request)
+                    .await
+                }
+            },
+        )
+        .await
+    }
+
     pub async fn spaced_open_loopback_bridge_with_metadata(
         &mut self,
         request: tonic::Request<pplx_space_sbx_mgr_client::proto::SpacedOpenLoopbackBridgeRequest>,
@@ -476,7 +514,6 @@ impl<'a> WorkerApiClient<'a> {
         update_sandbox, proto::worker_api_client::WorkerApiClient::new, pplx_space_sbx_mgr_client::proto::UpdateRequest, pplx_space_sbx_mgr_client::proto::UpdateResponse;
         set_sandbox_auto_lifecycle_policy, proto::worker_api_client::WorkerApiClient::new, pplx_space_sbx_mgr_client::proto::SetAutoLifecyclePolicyRequest, pplx_space_sbx_mgr_client::proto::SetAutoLifecyclePolicyResponse;
         touch_sandbox_auto_lifecycle, proto::worker_api_client::WorkerApiClient::new, pplx_space_sbx_mgr_client::proto::TouchAutoLifecycleRequest, pplx_space_sbx_mgr_client::proto::TouchAutoLifecycleResponse;
-        set_sandbox_network_policy, proto::worker_api_client::WorkerApiClient::new, pplx_space_sbx_mgr_client::proto::SetNetworkPolicyRequest, pplx_space_sbx_mgr_client::proto::SetNetworkPolicyResponse;
         spaced_get_status, proto::worker_api_client::WorkerApiClient::new, pplx_space_sbx_mgr_client::proto::SpacedGetStatusRequest, pplx_space_sbx_mgr_client::proto::SpacedGetStatusResponse;
         spaced_wait_ready, proto::worker_api_client::WorkerApiClient::new, pplx_space_sbx_mgr_client::proto::SpacedWaitReadyRequest, pplx_space_sbx_mgr_client::proto::SpacedWaitReadyResponse;
         spaced_stat, proto::worker_api_client::WorkerApiClient::new, pplx_space_sbx_mgr_client::proto::SpacedStatRequest, pplx_space_sbx_mgr_client::operations::StatResponse;

@@ -66,3 +66,8 @@ fn near_misses_of_the_firewall_rules_reason_parse_as_nothing() {
         assert_eq!(ReconcileReason::parse(near_miss), None, "{near_miss:?}");
     }
 }
+
+#[test]
+fn unsupported_apply_decision_has_a_stable_label() {
+    assert_eq!(ApplyDecisionKind::Unsupported.as_str(), "unsupported");
+}

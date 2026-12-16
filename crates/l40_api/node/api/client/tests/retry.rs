@@ -10,7 +10,7 @@ use std::{
 
 use bytes::Bytes;
 use http_body_util::Full;
-use pplx_space_common_grpc::GrpcRetryPolicy;
+use pplx_space_common_grpc::{GrpcRetryContext, GrpcRetryPolicy};
 use pplx_space_node_api_client::{NodeApiClient, WorkerApiClient, WorkerApiInternalClient};
 use tokio::{net::TcpListener, sync::oneshot};
 use tokio_stream::wrappers::TcpListenerStream;
@@ -103,12 +103,14 @@ impl Drop for TestNodeApi {
 }
 
 struct FaultState {
+    policy_timeouts: Vec<Duration>,
     routes: BTreeMap<&'static str, RouteState>,
 }
 
 impl FaultState {
     fn new(routes: impl IntoIterator<Item = (&'static str, Vec<Fault>)>) -> Self {
         Self {
+            policy_timeouts: Vec::new(),
             routes: routes
                 .into_iter()
                 .map(|(path, faults)| (path, RouteState::new(faults)))
@@ -165,6 +167,16 @@ impl Service<Request<Body>> for FaultyGrpcService {
         let path = request.uri().path().to_string();
         let response = {
             let mut state = self.state.lock().expect("fault state mutex poisoned");
+            if path == SET_NETWORK_POLICY {
+                let metadata =
+                    tonic::metadata::MetadataMap::from_headers(request.headers().clone());
+                if let Some(timeout) = GrpcRetryContext::none()
+                    .with_grpc_timeout_metadata(&metadata)
+                    .remaining()
+                {
+                    state.policy_timeouts.push(timeout);
+                }
+            }
             let route = state
                 .routes
                 .get_mut(path.as_str())
@@ -274,6 +286,12 @@ async fn worker_rpcs_retry_transient_status_then_succeed() {
     assert_eq!(server.calls(SET_AUTO_LIFECYCLE), 2);
     assert_eq!(server.calls(SET_NETWORK_POLICY), 2);
     assert_eq!(server.calls(SPACED_WAIT_READY), 2);
+    let state = server.state.lock().unwrap();
+    let [first, retry] = state.policy_timeouts.as_slice() else {
+        panic!("expected a grpc-timeout on both policy attempts");
+    };
+    assert!(*first <= Duration::from_secs(1));
+    assert!(!retry.is_zero() && retry < first);
 }
 
 #[tokio::test]

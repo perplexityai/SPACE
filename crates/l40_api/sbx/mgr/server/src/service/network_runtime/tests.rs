@@ -804,3 +804,13 @@ async fn interception_recheck_answers_for_the_registered_gateway_only() {
         assert_eq!(recheck, expected, "{state:?}, {during:?}, {answer:?}");
     }
 }
+
+#[test]
+fn unsupported_apply_decision_maps_to_its_wire_value() {
+    assert_eq!(
+        super::apply_decision_to_proto(
+            pplx_space_state_reconciliation::ApplyDecisionKind::Unsupported
+        ),
+        pplx_space_net_common::proto::NetworkPolicyApplyDecision::Unsupported as i32
+    );
+}

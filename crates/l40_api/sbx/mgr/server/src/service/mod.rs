@@ -338,6 +338,11 @@ pub struct SandboxManagerService {
     staged_checkpoint_disk: bool,
     /// Retain unresolved execution-fenced suspend captures across drain passes.
     drain_retain_paused_capture: bool,
+    /// Whether a gateway that can't enforce a policy's forward rules is
+    /// replaced automatically
+    /// ([`crate::gateway_capabilities::REPLACEMENT_ENABLED_ENV`], off by
+    /// default), read once at startup.
+    forward_rules_gateway_replacement: bool,
     /// Whether runtime upgrade attempts are final
     /// ([`runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV`], off by default).
     runtime_upgrade_attempt_finality: bool,
@@ -1841,6 +1846,10 @@ impl SandboxManagerService {
             ),
             drain_retain_paused_capture: pplx_space_env_vars::env_flag_var(
                 "SPACE_DRAIN_RETAIN_PAUSED_CAPTURE",
+                false,
+            ),
+            forward_rules_gateway_replacement: pplx_space_env_vars::env_flag_var(
+                crate::gateway_capabilities::REPLACEMENT_ENABLED_ENV,
                 false,
             ),
             runtime_upgrade_attempt_finality: pplx_space_env_vars::env_flag_var(

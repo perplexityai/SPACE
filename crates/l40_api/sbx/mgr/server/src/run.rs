@@ -1100,6 +1100,18 @@ pub async fn run_with(
             tonic_health::ServingStatus::Serving,
         )
         .await;
+    // Advertise what the installed net-gateway binary supports, rechecking
+    // whenever it changes; NOT_SERVING until the first probe answers.
+    health_reporter
+        .set_service_status(
+            pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_HEALTH_SERVICE,
+            tonic_health::ServingStatus::NotServing,
+        )
+        .await;
+    tokio::spawn(crate::gateway_capabilities::run_advertiser(
+        health_reporter.clone(),
+        production_shutdown_token.clone(),
+    ));
     let sandbox_shutdown = {
         let token = production_shutdown_token.clone();
         async move { token.cancelled().await }

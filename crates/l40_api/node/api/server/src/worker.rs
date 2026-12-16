@@ -999,7 +999,22 @@ impl WorkerApi for WorkerApiService {
         r: Request<pplx_space_sbx_mgr_client::proto::SetNetworkPolicyRequest>,
     ) -> Result<Response<pplx_space_sbx_mgr_client::proto::SetNetworkPolicyResponse>, Status> {
         require_policy_mutation_authority(&r)?;
-        fwd_sbx!(self, "SetSandboxNetworkPolicy", set_network_policy, r)
+        // Include the sandbox permit wait and any restart handoff in the
+        // deadline that Sandbox Manager sees on each attempt.
+        let budget = GrpcRetryContext::none().with_grpc_timeout_metadata(r.metadata());
+        self.limited_sbx_unary(
+            SandboxBudget::Shared,
+            RpcReplaySafety::RequiresProof,
+            "SetSandboxNetworkPolicy",
+            r,
+            move |mut client, mut request| {
+                if let Some(remaining) = budget.remaining() {
+                    request.set_timeout(remaining);
+                }
+                async move { client.set_network_policy(request).await }
+            },
+        )
+        .await
     }
 
     async fn spaced_get_status(

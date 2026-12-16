@@ -206,21 +206,29 @@ impl Fixture {
 
     /// Create looked the template up once, by name.
     fn assert_one_lookup(&self, context: &str) {
+        self.assert_lookups(1, context);
+    }
+
+    /// The template was looked up `count` times, each by name.
+    fn assert_lookups(&self, count: usize, context: &str) {
         assert_eq!(
             self.templates.requests(),
-            vec![GetTemplateRequest {
-                caller_org_id: None,
-                cached_only: false,
-                template: Some(TemplateRef {
-                    name: TEMPLATE.into(),
-                    content_hash: None,
-                    tag: None,
-                    environment: None,
-                }),
-                vcpu: None,
-                memory_mib: None,
-                environment_required: false,
-            }],
+            vec![
+                GetTemplateRequest {
+                    caller_org_id: None,
+                    cached_only: false,
+                    template: Some(TemplateRef {
+                        name: TEMPLATE.into(),
+                        content_hash: None,
+                        tag: None,
+                        environment: None,
+                    }),
+                    vcpu: None,
+                    memory_mib: None,
+                    environment_required: false,
+                };
+                count
+            ],
             "{context}"
         );
     }
@@ -509,7 +517,9 @@ async fn pool_create_adopts_a_donor_of_the_resolved_build_with_the_templates_def
         adopted.auto_lifecycle_authority,
         crate::db::PolicyAuthority::Local
     );
-    fixture.assert_one_lookup("pool adoption");
+    // Create looks the template up, and adoption resolves the inherited
+    // network policy the request sent no hint for, as checking a hint would.
+    fixture.assert_lookups(2, "pool adoption");
     assert!(fixture.node_manager.calls().is_empty());
     assert_eq!(fixture.row_count(), 1);
 }
