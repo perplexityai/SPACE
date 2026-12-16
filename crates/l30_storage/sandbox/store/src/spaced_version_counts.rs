@@ -34,6 +34,18 @@ pub struct SpacedVersionCountRecord {
 /// slot. With `org_id`, only that organization's rows; without it, the
 /// observed states with no sandbox row too. `pool_reserved` lists the
 /// rowless sandboxes the caller found a warm-pool slot reserving.
+///
+/// Most `sandboxes` rows are `deleted` tombstones, and one no node reports
+/// can only count as `deleted`, so the join reads the rows that are not
+/// `deleted` off a `lifecycle` index (as the two ranges either side of it,
+/// since a B-tree cannot answer `<>`) plus the `deleted` rows a node still
+/// reports, each looked up by `sandboxes_pkey` from its observed state. The
+/// `LIMIT 1` (the key is unique, so it drops nothing) keeps Postgres from
+/// flattening that lookup into a hash join, which seq scans the tombstones it
+/// exists to skip. Joining every row read the whole table, which outgrew the
+/// statement timeout. The literal `'deleted'` rather than `$2` keeps the
+/// index plan once the prepared statement goes generic, where a parameter's
+/// range has no statistics.
 pub async fn count_by_spaced_version(
     executor: impl Executor<'_>,
     org_id: Option<OrgId>,
@@ -55,7 +67,21 @@ pub async fn count_by_spaced_version(
                     s.id IS NULL
                         AND (sos.pool_template IS NOT NULL
                              OR sos.sandbox_id IN (SELECT unnest($3::UUID[]))) AS pool_slot
-             FROM sandboxes s
+             FROM (
+                 SELECT id, org_id, template_id, lifecycle
+                 FROM sandboxes
+                 WHERE lifecycle < 'deleted' OR lifecycle > 'deleted'
+                 UNION ALL
+                 SELECT deleted.id, deleted.org_id, deleted.template_id, deleted.lifecycle
+                 FROM sandbox_observed_states reported
+                 CROSS JOIN LATERAL (
+                     SELECT id, org_id, template_id, lifecycle
+                     FROM sandboxes
+                     WHERE id = reported.sandbox_id
+                       AND lifecycle = 'deleted'
+                     LIMIT 1
+                 ) deleted
+             ) s
              FULL JOIN sandbox_observed_states sos ON sos.sandbox_id = s.id
              LEFT JOIN LATERAL (
                  SELECT nti.template_name
