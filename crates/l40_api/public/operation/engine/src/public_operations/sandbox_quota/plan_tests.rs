@@ -121,6 +121,26 @@ async fn the_count_reads_only_the_orgs_rows_and_in_flight_operations() -> TestRe
     else {
         return Ok(());
     };
+    let version: String = sqlx::query_scalar(sql!("SELECT version()"))
+        .fetch_one(&small_db.pool)
+        .await?;
+    let (datname, datcollate, datctype, datlocprovider, daticulocale): (
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) = sqlx::query_as(sql!(
+        "SELECT datname::text, datcollate::text, datctype::text, datlocprovider::text,
+                COALESCE(daticulocale, '')::text
+           FROM pg_database
+          WHERE datname = current_database()"
+    ))
+    .fetch_one(&small_db.pool)
+    .await?;
+    eprintln!(
+        "PLAN_PARITY | sandbox_quota | server | version={version} | datname={datname} | datcollate={datcollate} | datctype={datctype} | datlocprovider={datlocprovider} | daticulocale={daticulocale}"
+    );
     let (small, large) = tokio::try_join!(
         measure(&small_db.pool, 0),
         measure(&large_db.pool, SMALL_ORGS * (SCALE - 1)),
@@ -131,6 +151,17 @@ async fn the_count_reads_only_the_orgs_rows_and_in_flight_operations() -> TestRe
         "fixture too small: `sandboxes_id_org_id_key` gains {key_growth} pages with {SCALE} \
          times the small orgs, within the bound of {MAX_GROWTH} more buffers"
     );
+    for ((plan_cache_mode, small_blocks, small_outline), (_, large_blocks, outline)) in
+        small.plans.iter().zip(&large.plans)
+    {
+        let growth = large_blocks - small_blocks;
+        let pass = growth <= MAX_GROWTH;
+        let small_one_line = small_outline.replace('\n', " ; ");
+        let large_one_line = outline.replace('\n', " ; ");
+        eprintln!(
+            "PLAN_PARITY | sandbox_quota | mode={plan_cache_mode} | small_blocks={small_blocks:.1} | large_blocks={large_blocks:.1} | growth={growth:.1} | max_growth={MAX_GROWTH:.1} | pass={pass} | small_outline={small_one_line} | large_outline={large_one_line}"
+        );
+    }
     for ((plan_cache_mode, small_blocks, _), (_, large_blocks, outline)) in
         small.plans.iter().zip(&large.plans)
     {
