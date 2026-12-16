@@ -448,7 +448,7 @@ where
     }
     let update = sqlx::query(sql!(
         "UPDATE runtime_environment_policy
-         SET config = jsonb_set(config, '{upgrade_on_restore_enabled}', to_jsonb($1::boolean))
+         SET config = jsonb_set(config, ARRAY['upgrade_on_restore_enabled'], to_jsonb($1::boolean))
          WHERE singleton"
     ))
     .bind(enabled)
