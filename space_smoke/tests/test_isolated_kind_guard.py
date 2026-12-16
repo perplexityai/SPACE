@@ -15,6 +15,7 @@ from unittest import mock
 from urllib.error import URLError
 
 from space_smoke.adapters import KindConfig, KindHarness
+from space_smoke.capabilities import RuntimeEnvironmentSnapshot
 from space_smoke.runtime import CommandResult, SmokeConfigurationError
 
 
@@ -95,6 +96,25 @@ class TheGuardRefusesAnythingButAnIsolatedKind(unittest.TestCase):
                 "require a token file",
             ),
             "admin_nodes": (lambda h: h.admin_nodes(), "admin API calls", "kind admin login failed"),
+            "upgrade_stopped_runtime": (
+                lambda h: h.upgrade_stopped_runtime("00000000-0000-4000-8000-000000000002"),
+                "stopped runtime upgrade trigger",
+                "kind admin login failed",
+            ),
+            "set_runtime_environment_policy": (
+                lambda h: h.set_runtime_environment_policy(
+                    default="sha256:" + "0" * 64, states={}
+                ),
+                "runtime environment policy write",
+                "without the caller's live mutation Lease",
+            ),
+            "await_restored_runtime_environment_workers": (
+                lambda h: h.await_restored_runtime_environment_workers(
+                    RuntimeEnvironmentSnapshot((), None, True, ())
+                ),
+                "runtime environment worker convergence",
+                "without the caller's live mutation Lease",
+            ),
         }
         with mock.patch(
             "space_smoke.adapters._open_with_deadline",

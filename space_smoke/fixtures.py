@@ -89,6 +89,7 @@ from space_smoke.capabilities import (
     ProcessSandbox,
     ResidentLifecycleSandbox,
     StoppableLifecycleSandbox,
+    RuntimeUpgradeControl,
     StoppedReplacementControl,
     RetentionSweeperConfig,
     SandboxInfo,
@@ -152,6 +153,7 @@ from space_smoke.rate_limiters import RateLimiterAssertions
 from space_smoke.unscheduled_pod_backlog import UnscheduledPodBacklogAssertions
 from space_smoke.sandbox_network_isolation import SandboxNetworkIsolationAssertions
 from space_smoke.storage_exchange import StorageExchangeScopingAssertions
+from space_smoke.runtime_upgrade import RuntimeUpgradeAssertions
 from space_smoke.stopped_replacement import StoppedReplacementAssertions
 from space_smoke.telemetry_delivery import TelemetryDeliveryAssertions
 from space_smoke.leader_election import LeaderElectionAssertions
@@ -1082,6 +1084,7 @@ class CommandSandboxFixture(ScenarioFixture):
     _stopped_replacement_control: StoppedReplacementControl | None = None
     _drain_v2_control: DrainV2Control | None = None
     _create_sandbox: Callable[..., DurableLifecycleSandbox] | None = None
+    _runtime_upgrade_control: RuntimeUpgradeControl | None = None
     _processes: ProcessSandbox | None = None
     _create_ecw_pool_claim: Callable[[str, Mapping[str, str]], tuple[str, Compensation]] | None = None
 
@@ -1160,6 +1163,21 @@ class CommandSandboxFixture(ScenarioFixture):
             yield sandbox_id
         finally:
             cleanup.release()
+
+    @property
+    def runtime_upgrade(self) -> RuntimeUpgradeAssertions:
+        """Scope the runtime-upgrade settings, catalog and policy; judge pod runtime upgrades.
+
+        Each access builds fresh assertions that own the scenario's
+        compensations, so a scenario takes it once.
+        """
+
+        if self._runtime_upgrade_control is None or self._stoppable_lifecycle is None:
+            raise SmokeConfigurationError(
+                "runtime upgrade control is only available on the kind backend with a "
+                "stop/start lifecycle"
+            )
+        return RuntimeUpgradeAssertions(self, self._runtime_upgrade_control, self._context.scope)
 
     def delete_sandbox(self, sandbox: CommandSandbox | None = None) -> int:
         """Delete a run-owned sandbox through the selected API adapter."""

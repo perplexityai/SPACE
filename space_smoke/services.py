@@ -51,6 +51,7 @@ from space_smoke.capabilities import (
     SandboxInfo,
     SandboxPages,
     StoppableLifecycleSandbox,
+    RuntimeUpgradeControl,
     StoppedReplacementControl,
     WarmPoolCandidate,
 )
@@ -712,6 +713,9 @@ class SmokeServices:
             _stopped_replacement_control=(
                 cast(StoppedReplacementControl, kind) if kind is not None else None
             ),
+            _runtime_upgrade_control=(
+                cast(RuntimeUpgradeControl, kind) if kind is not None else None
+            ),
             _drain_v2_control=(cast(DrainV2Control, kind) if kind is not None else None),
             _create_sandbox=create_owned_sandbox,
             _processes=cast(ProcessSandbox, sandboxes[0]),
@@ -1009,11 +1013,17 @@ def repair_orphaned_kind_faults(environment: Mapping[str, str]) -> bool:
     values = dict(environment)
     if values.get("SPACE_SMOKE_BACKEND", KIND_BACKEND) != KIND_BACKEND:
         return False
+    api_surface = values.get("SPACE_SMOKE_API_SURFACE", ECW_API_SURFACE)
+    api_url = (
+        values.get("SPACE_API_URL", "http://127.0.0.1:8080")
+        if api_surface == NATIVE_API_SURFACE
+        else values.get("API_URL", "http://127.0.0.1:8080")
+    )
     harness = KindHarness(
         SubprocessExecutor(base_env=values),
         KindConfig(
             cluster=values.get("KIND_CLUSTER", "space-local"),
-            api_url=values.get("API_URL", "http://127.0.0.1:8080"),
+            api_url=api_url,
         ),
         environment=values,
     )

@@ -22,6 +22,8 @@ from space_smoke.adapters import (
     PAUSED_SCHEDULER_ANNOTATION,
     REDIS_RECORD_CLEAR_SECONDS,
     REDIS_REPLICAS_ANNOTATION,
+    RUNTIME_UPGRADE_ENV_ANNOTATION,
+    RUNTIME_UPGRADE_POLICY_ANNOTATION,
     AdminReapIncomplete,
     KindConfig,
     KindHarness,
@@ -47,6 +49,7 @@ from space_smoke.runtime import (
     _scenario_deadline,
     pause,
 )
+from space_smoke.services import repair_orphaned_kind_faults
 
 
 class _Fixture:
@@ -2071,6 +2074,124 @@ class KindSchedulerAndPortForwardCleanup(unittest.TestCase):
             harness.open_public_api_pod_forward("space-api-abc-123")
         self.assertEqual(closed, ["terminate", "wait"])
         self.assertTrue(fake_proc.stdout.closed)
+
+    def test_orphaned_runtime_upgrade_env_still_repairs_when_policy_sql_fails(self) -> None:
+        from space_smoke.runtime_upgrade import API_ENV_KEYS, CONTROLLER_ENV_KEYS
+
+        harness = KindHarness(cast(Any, _RecordingExecutor()), KindConfig())
+        ownership = _LeaseOwnership(
+            name="space-smoke-limiter",
+            uid="uid-1",
+            holder="test-holder",
+            subject="limiter",
+        )
+        standing_api: dict[str, str | None] = {key: None for key in API_ENV_KEYS}
+        standing_ctrl: dict[str, str | None] = {key: None for key in CONTROLLER_ENV_KEYS}
+        recorded_policy = json.dumps(
+            {
+                "snapshot": {
+                    "catalog": [],
+                    "default_environment_ref": None,
+                    "legacy_unbound_allowed": True,
+                    "states": [],
+                    "policy_reason": None,
+                },
+                "seeded_refs": [],
+            }
+        )
+        recorded_env = json.dumps({"api": standing_api, "controller": standing_ctrl})
+        previous = {
+            "metadata": {
+                "annotations": {
+                    RUNTIME_UPGRADE_POLICY_ANNOTATION: recorded_policy,
+                    RUNTIME_UPGRADE_ENV_ANNOTATION: recorded_env,
+                }
+            }
+        }
+        released: list[str] = []
+        cleared_annotations: list[dict[str, str | None]] = []
+
+        def _fake_renew(_ownership, _reason, annotations=None):
+            if annotations:
+                cleared_annotations.append(dict(annotations))
+
+        with (
+            mock.patch.object(harness, "_require_isolated_kind"),
+            mock.patch.object(
+                harness,
+                "acquire_runtime_upgrade_controller_mutation",
+                return_value=lambda: released.append("ctrl"),
+            ),
+            mock.patch.object(harness, "_renew_lease", side_effect=_fake_renew),
+            mock.patch.object(
+                harness,
+                "_restore_runtime_environments_sql",
+                side_effect=SmokeConfigurationError("postgres exec failed"),
+            ),
+            mock.patch.object(harness, "_write_runtime_upgrade_env") as mock_write_env,
+            mock.patch.object(
+                harness,
+                "runtime_upgrade_env",
+                return_value=(standing_api, standing_ctrl),
+            ),
+            mock.patch.object(harness, "wait_public_api_ready") as mock_wait_api,
+            mock.patch.object(
+                harness, "_await_restored_runtime_policy_workers"
+            ) as mock_wait_workers,
+            self.assertRaisesRegex(SmokeConfigurationError, "postgres exec failed"),
+        ):
+            harness._repair_recorded_limiter_faults(previous, ownership)
+
+        mock_write_env.assert_called_once_with(
+            standing_api, standing_ctrl, api_lease=ownership
+        )
+        self.assertEqual(cleared_annotations, [{RUNTIME_UPGRADE_ENV_ANNOTATION: None}])
+        mock_wait_api.assert_not_called()
+        mock_wait_workers.assert_not_called()
+        self.assertEqual(released, ["ctrl"])
+
+    def test_repair_orphaned_kind_faults_uses_space_api_url_for_native_surface(self) -> None:
+        captured: list[KindConfig] = []
+
+        class _FakeHarness:
+            def __init__(self, _executor, config: KindConfig, **_kwargs) -> None:
+                captured.append(config)
+
+            def repair_orphaned_limiter_faults(self) -> bool:
+                return False
+
+            def repair_orphaned_rollout_pace(self) -> bool:
+                return False
+
+            def repair_orphaned_warm_pool_readiness_faults(self) -> bool:
+                return False
+
+        with mock.patch("space_smoke.services.KindHarness", _FakeHarness):
+            repair_orphaned_kind_faults(
+                {
+                    "SPACE_SMOKE_BACKEND": "kind",
+                    "SPACE_SMOKE_API_SURFACE": "native",
+                    "SPACE_API_URL": "http://127.0.0.1:18080",
+                }
+            )
+            repair_orphaned_kind_faults(
+                {
+                    "SPACE_SMOKE_BACKEND": "kind",
+                    "SPACE_SMOKE_API_SURFACE": "ecw",
+                    "API_URL": "http://127.0.0.1:19080",
+                    "SPACE_API_URL": "http://127.0.0.1:18080",
+                }
+            )
+            repair_orphaned_kind_faults({"SPACE_SMOKE_BACKEND": "kind"})
+
+        self.assertEqual(
+            [cfg.api_url for cfg in captured],
+            [
+                "http://127.0.0.1:18080",
+                "http://127.0.0.1:19080",
+                "http://127.0.0.1:8080",
+            ],
+        )
 
 
 if __name__ == "__main__":
