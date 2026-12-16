@@ -1,7 +1,7 @@
 use super::{
     NetGatewayLaunchConfig, NetGatewayRouteIdentityPushError, NetGatewayRouteIdentityPushOutcome,
     NetGatewayRouteVerificationKeyPushError, NetGatewayRouteVerificationKeyPushOutcome, Operation,
-    Outcome, RefreshAbandonReason, classify_route_identity_push,
+    Outcome, RefreshAbandonReason, bounded_network_policy_read, classify_route_identity_push,
     classify_route_verification_key_response, finish_route_identity_push,
     finish_route_verification_key_push, net_gateway_client_span, netgtw_launch_args,
     network_policy_refresh_error_to_status, push_route_identity, record_route_security_push_span,
@@ -813,4 +813,15 @@ fn unsupported_apply_decision_maps_to_its_wire_value() {
         ),
         pplx_space_net_common::proto::NetworkPolicyApplyDecision::Unsupported as i32
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gateway_that_never_answers_the_policy_read_times_out() {
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        bounded_network_policy_read(std::future::pending()),
+    )
+    .await
+    .expect("the read is bounded");
+    assert!(matches!(read, Err(status) if status.code() == tonic::Code::DeadlineExceeded));
 }

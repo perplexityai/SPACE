@@ -254,6 +254,7 @@ pub(super) async fn refresh_network_policy(
 /// Dependencies still not ready after this long are worth a warning.
 const INTERCEPTION_NOT_READY_WARN_AFTER: Duration = Duration::from_secs(5);
 const INTERCEPTION_READINESS_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+const NETWORK_POLICY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What the delayed re-check of a gateway's TLS-interception readiness found.
 #[derive(Debug, PartialEq)]
@@ -1224,6 +1225,25 @@ pub(super) struct FetchedNetworkPolicy {
 }
 
 pub(super) async fn fetch_network_policy(sandbox_id: &str) -> Result<FetchedNetworkPolicy, Status> {
+    bounded_network_policy_read(read_network_policy(sandbox_id)).await
+}
+
+/// Bound a gateway policy read, connection included, so a gateway that holds
+/// the connection open without answering can't keep a reconcile attempt, and
+/// its queue slot, from reaching the refresh's own budget.
+async fn bounded_network_policy_read(
+    read: impl std::future::Future<Output = Result<FetchedNetworkPolicy, Status>>,
+) -> Result<FetchedNetworkPolicy, Status> {
+    tokio::time::timeout(NETWORK_POLICY_READ_TIMEOUT, read)
+        .await
+        .unwrap_or_else(|_| {
+            Err(Status::deadline_exceeded(
+                "netgtw GetNetworkPolicy did not answer in time",
+            ))
+        })
+}
+
+async fn read_network_policy(sandbox_id: &str) -> Result<FetchedNetworkPolicy, Status> {
     let mut client = pplx_space_net_gateway_client::connect(sandbox_id)
         .await
         .map_err(|error| Status::internal(format!("netgtw connect failed: {error}")))?;
