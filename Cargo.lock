@@ -8573,6 +8573,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-request-rate-limits"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-env-vars",
+ "pplx-space-rate-limit",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "pplx-space-request-spans"
 version = "0.8.2"
 dependencies = [
