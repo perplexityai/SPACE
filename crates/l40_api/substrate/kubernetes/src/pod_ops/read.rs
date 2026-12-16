@@ -1474,6 +1474,7 @@ impl KubernetesSubstrate {
                         if has_ip
                             || terminal_pod_phase(&pod).is_some()
                             || (target.pod_uid.is_some()
+                                && self.pod_reflector_watch_healthy()
                                 && unbound_unschedulable_message(&pod).is_some())
                         {
                             awaited_pod = false;
