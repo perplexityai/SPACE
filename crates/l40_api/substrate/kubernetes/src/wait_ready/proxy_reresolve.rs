@@ -359,12 +359,7 @@ impl KubernetesSubstrate {
         let ip_changed = settled
             && pub_ip.is_some_and(|ip| state.candidate != Some((ip, PodIpSource::Published)));
         let mut unpersisted_updated_at = None;
-        if need_place
-            || ip_changed
-            || state
-                .candidate
-                .is_some_and(|(_, s)| s == PodIpSource::NodeReported)
-        {
+        if need_place || ip_changed || state.candidate.is_some() {
             let mut place_fence = None;
             match timeout_at(deadline, self.store.active_execution_status(sandbox_id)).await {
                 Ok(Ok(Some(row)))
@@ -719,7 +714,10 @@ impl KubernetesSubstrate {
                     }
                 } else {
                     state.next_ownership_recheck_at = None;
-                    if !degraded && target.pod_uid.is_some() {
+                    if !degraded
+                        && target.pod_uid.is_some()
+                        && state.unconfirmed_cached_uid.is_none()
+                    {
                         drop(held_permit.take());
                     }
                     let needs_reconfirm = self
@@ -764,29 +762,29 @@ impl KubernetesSubstrate {
             && !state.healthy_unseen_get_done
             && now >= started_at + self.budgets.readiness_unseen_pod_fallback;
         let deg_due = degraded && state.next_degraded_check_at.is_none_or(|due| now >= due);
+        if target.pod_uid.is_some()
+            && state
+                .next_ownership_recheck_at
+                .is_some_and(|due| now >= due)
+        {
+            if let Ok(Ok(snap)) = timeout_at(
+                deadline,
+                self.live_execution_snapshot(sandbox_id, target.generation),
+            )
+            .await
+                && snapshot_matches_target(target, &snap).is_none()
+            {
+                drop(held_permit.take());
+                state.mark_execution_retired();
+                state.next_ownership_recheck_at = None;
+                return Ok(None);
+            }
+            state.next_ownership_recheck_at =
+                Some(deadline.min(Instant::now() + start_wait_poll_interval(started_at)));
+        }
         if !term_due
             && (state.verified_terminal_or_absent || !if degraded { deg_due } else { unseen_due })
         {
-            if target.pod_uid.is_some()
-                && state
-                    .next_ownership_recheck_at
-                    .is_some_and(|due| now >= due)
-            {
-                drop(held_permit.take());
-                if let Ok(Ok(snap)) = timeout_at(
-                    deadline,
-                    self.live_execution_snapshot(sandbox_id, target.generation),
-                )
-                .await
-                    && snapshot_matches_target(target, &snap).is_none()
-                {
-                    state.mark_execution_retired();
-                    state.next_ownership_recheck_at = None;
-                } else {
-                    state.next_ownership_recheck_at =
-                        Some(deadline.min(Instant::now() + start_wait_poll_interval(started_at)));
-                }
-            }
             return Ok(None);
         }
         Ok(Some((degraded, unverified_term, held_permit)))

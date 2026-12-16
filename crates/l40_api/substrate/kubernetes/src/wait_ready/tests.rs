@@ -914,7 +914,7 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     };
     let p20 = running_pod(new_uid, "10.0.8.9", Some("20"));
     apply_pod(&writer, &events_tx, pod_name, p20);
-    let s9 = step_post!();
+    let s9 = step_post!(Some(exp_row(new_uid, Some("10.0.8.8"))));
     assert_eq!(s9.0, pub_ip("10.0.8.9"));
     assert_eq!(s9.2, exp_row(new_uid, Some("10.0.8.9")));
     let r9 = store.active_execution_status(sbx).await?.unwrap();

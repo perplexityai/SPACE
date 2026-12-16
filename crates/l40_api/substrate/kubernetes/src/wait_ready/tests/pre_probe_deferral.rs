@@ -178,35 +178,37 @@ async fn record_confirmed_published_rechecks_active_ownership(
 
 #[tokio::test(flavor = "current_thread")]
 async fn wake_readiness_pins_recorded_pod_uid_against_same_name_mismatch() -> Result<(), BoxError> {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
+        return Ok(());
+    }
     let db = pg_test_db().await?;
     let sbx = SandboxId::new();
     let pod_name = "space-sbx-wake-pin-g1";
     seed_exec(&db.pool, sbx, "started", pod_name, "tracked-uid", None).await?;
-
+    let (worker, probes) =
+        start_counting_worker(sbx, Some("foreign-uid"), "127.0.0.1", false, None).await?;
     let foreign = sandbox_pod(
         pod_name,
         "foreign-uid",
         sbx,
         1,
         "Running",
-        Some("10.0.11.7"),
+        Some("127.0.0.1"),
     );
     let client = static_pod_client(foreign.clone());
     let (mut sub, writer, events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    sub.k8s.sandbox_proxy_port = worker.port;
     sub.budgets.readiness_unseen_pod_fallback = Duration::from_millis(20);
     sub.budgets.readiness_pod_get = Duration::from_millis(40);
     apply_pod(&writer, &events_tx, pod_name, foreign);
-
+    let dl = Instant::now() + Duration::from_millis(120);
+    let ecw = SandboxApiMetricIdentity::ecw("resume");
     let err = sub
-        .ensure_active_execution_pod_proxy_reachable(
-            SandboxApiMetricIdentity::ecw("resume"),
-            sbx,
-            Instant::now() + Duration::from_millis(120),
-        )
+        .ensure_active_execution_pod_proxy_reachable(ecw, sbx, dl)
         .await
         .unwrap_err();
     assert_timeout_phase(&err, WaitReadyTimeoutPhase::PodNeverReady);
-
+    assert_eq!(probes.load(Ordering::SeqCst), 0);
     assert_active_pod(&sub, sbx, Some("tracked-uid"), None).await?;
     Ok(())
 }
@@ -308,7 +310,7 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
 #[tokio::test(flavor = "current_thread")]
 async fn deferred_confirmation_rejects_stale_fence_after_concurrent_ip_update()
 -> Result<(), BoxError> {
-    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let db = pg_test_db().await?;
     let sbx = SandboxId::new();
     let (pod_name, uid) = ("space-sbx-stale-fence-g1", "uid-stale-fence");
     seed_exec(&db.pool, sbx, "creating", pod_name, uid, None).await?;
@@ -327,29 +329,14 @@ async fn deferred_confirmation_rejects_stale_fence_after_concurrent_ip_update()
         Some("10.0.12.1"),
     )));
     let target = wait_target(pod_name, None);
-    let handoff = super::proxy_reresolve::PreIpHandoff::default();
-    handoff.set_deferred_metadata(Some(super::DeferredPodMetadata {
-        pod,
-        pod_ip: stale_ip,
-        observed_row_uid: initial.pod_uid.map(|u| u.to_string()),
-        observed_row_updated_at: initial.updated_at,
-        observed_row_recovering: false,
-    }));
-    let mut state = super::proxy_reresolve::PostIpProxyState::new(
-        &sub,
-        &target,
-        (stale_ip, PodIpSource::Published),
-        &handoff,
-    );
+    let handoff = deferred_handoff(pod, stale_ip, &initial);
+    let mut state =
+        PostIpProxyState::new(&sub, &target, (stale_ip, PodIpSource::Published), &handoff);
 
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions \
-         SET pod_ip = '10.0.12.2', updated_at = updated_at + INTERVAL '1 second' \
-         WHERE sandbox_id = $1 AND generation = 1"
-    ))
-    .bind(sbx)
-    .execute(&db.pool)
-    .await?;
+    let uq = sql!(
+        "UPDATE sandbox_k8s_executions SET pod_ip = '10.0.12.2', updated_at = updated_at + INTERVAL '1 second' WHERE sandbox_id = $1 AND generation = 1"
+    );
+    sqlx::query(uq).bind(sbx).execute(&db.pool).await?;
 
     let confirmed = sub
         .record_confirmed(sbx, stale_ip, PodIpSource::Published, &target, &mut state)
@@ -363,7 +350,7 @@ async fn deferred_confirmation_rejects_stale_fence_after_concurrent_ip_update()
 #[tokio::test(flavor = "current_thread")]
 async fn deferred_confirmation_fast_path_repairs_lagging_runtime_attribution()
 -> Result<(), BoxError> {
-    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let db = pg_test_db().await?;
     let sbx = SandboxId::new();
     let (pod_name, uid) = ("space-sbx-attr-repair-g1", "uid-attr-repair");
     seed_exec(&db.pool, sbx, "started", pod_name, uid, Some("10.0.12.9")).await?;
@@ -382,20 +369,8 @@ async fn deferred_confirmation_fast_path_repairs_lagging_runtime_attribution()
     let pod = Arc::new(SandboxPodView::from(raw_pod));
     let ip = PodIp::parse("10.0.12.9")?;
     let target = wait_target(pod_name, None);
-    let handoff = super::proxy_reresolve::PreIpHandoff::default();
-    handoff.set_deferred_metadata(Some(super::DeferredPodMetadata {
-        pod,
-        pod_ip: ip,
-        observed_row_uid: initial.pod_uid.map(|u| u.to_string()),
-        observed_row_updated_at: initial.updated_at,
-        observed_row_recovering: false,
-    }));
-    let mut state = super::proxy_reresolve::PostIpProxyState::new(
-        &sub,
-        &target,
-        (ip, PodIpSource::Published),
-        &handoff,
-    );
+    let handoff = deferred_handoff(pod, ip, &initial);
+    let mut state = PostIpProxyState::new(&sub, &target, (ip, PodIpSource::Published), &handoff);
 
     let confirmed = sub
         .record_confirmed(sbx, ip, PodIpSource::Published, &target, &mut state)
@@ -413,7 +388,7 @@ async fn deferred_confirmation_fast_path_repairs_lagging_runtime_attribution()
 #[tokio::test(flavor = "current_thread")]
 async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
 -> Result<(), BoxError> {
-    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let db = pg_test_db().await?;
     let sbx = SandboxId::new();
     let pod_name = "space-sbx-sealed-moved-g1";
     let old_uid = "sealed-old-uid";
@@ -452,51 +427,32 @@ async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
     // Move ownership to replacement on undrained node.
     pplx_space_sandbox_store::create::record_created_placement(&db.pool, sbx, replacement_node_id)
         .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions \
-         SET pod_uid = $2, pod_ip = '10.0.12.99' \
-         WHERE sandbox_id = $1"
-    ))
-    .bind(sbx)
-    .bind(new_uid)
-    .execute(&db.pool)
-    .await?;
+    let uq = sql!(
+        "UPDATE sandbox_k8s_executions SET pod_uid = $2, pod_ip = '10.0.12.99' WHERE sandbox_id = $1"
+    );
+    sqlx::query(uq)
+        .bind(sbx)
+        .bind(new_uid)
+        .execute(&db.pool)
+        .await?;
 
-    let event: k8s_openapi::api::core::v1::Event = serde_json::from_value(serde_json::json!({
-        "apiVersion": "v1",
-        "kind": "Event",
-        "metadata": { "name": "sealed-old-uid.refusal", "namespace": "space" },
-        "involvedObject": { "kind": "Pod", "name": pod_name, "uid": old_uid },
-        "reason": "FailedCreatePodSandBox",
-        "message": "Failed to create pod sandbox: sbx-manager Start \
-            [space-err=FailedPrecondition]: node activations are sealed (generation 3); \
-            refusing the restore activation of sandbox sandbox-a",
-        "type": "Warning",
-    }))?;
+    let event = sealed_event("sealed-old-uid.refusal", pod_name, old_uid, 3)?;
     sub.pod_sandbox_rejections
         .observe(&event, jiff::Timestamp::now(), Instant::now());
 
     let err = fut.await.expect_err("stale sealed refusal");
     assert!(matches!(err, SubstrateError::Timeout { phase: None, .. }));
-    let seal_msg = "node activations are sealed";
-    assert_eq!(
-        sub.store
-            .note_sealed_refusal_for_execution(sbx, 1, Some(new_uid), seal_msg)
-            .await,
-        Some(true)
-    );
-    assert_eq!(
-        sub.store
-            .note_sealed_refusal_for_execution(sbx, 1, Some(old_uid), seal_msg)
-            .await,
-        None
-    );
-    assert_eq!(
-        sub.store
-            .note_sealed_refusal_for_execution(sbx, 2, Some(new_uid), seal_msg)
-            .await,
-        None
-    );
+    for (g, uid, exp) in [
+        (1, new_uid, Some(true)),
+        (1, old_uid, None),
+        (2, new_uid, None),
+    ] {
+        let got = sub
+            .store
+            .note_sealed_refusal_for_execution(sbx, g, Some(uid), "node activations are sealed")
+            .await?;
+        assert_eq!(got, exp);
+    }
     Ok(())
 }
 
@@ -721,22 +677,19 @@ async fn proxy_reresolve_retry_defers_metadata_when_row_enters_recovering(
     let (sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
     apply_pod(&writer, &tx, pod_name, pod);
     let initial = sub.store.active_execution_status(sbx).await?.unwrap();
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions \
-         SET state = 'recovering', updated_at = updated_at + INTERVAL '1 second' \
-         WHERE sandbox_id = $1"
-    ))
-    .bind(sbx)
-    .execute(&db.pool)
-    .await?;
-    let row_ts = if stale_fence {
-        initial.updated_at
-    } else {
-        sub.store
-            .active_execution_status(sbx)
-            .await?
-            .unwrap()
-            .updated_at
+    let rq = sql!(
+        "UPDATE sandbox_k8s_executions SET state = 'recovering', updated_at = updated_at + INTERVAL '1 second' WHERE sandbox_id = $1"
+    );
+    sqlx::query(rq).bind(sbx).execute(&db.pool).await?;
+    let row_ts = match stale_fence {
+        true => initial.updated_at,
+        false => {
+            sub.store
+                .active_execution_status(sbx)
+                .await?
+                .unwrap()
+                .updated_at
+        }
     };
 
     let ip = PodIp::parse(ip_s)?;
@@ -839,19 +792,11 @@ async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable(
         sqlx::query(q).bind(sbx).execute(&db.pool).await?;
     }
     let pod = sandbox_pod(pod_name, uid, sbx, 1, "Running", Some(ip_s));
-    let client = static_pod_client(pod.clone());
+    let (client, log) = scripted_kube_client(move |_| pod_reply(&pod));
     let (mut sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
     sub.k8s.sandbox_proxy_port = 1;
     // Retained seal refusal must not preempt probing populated `execution.pod_ip`.
-    let seal_event: k8s_openapi::api::core::v1::Event = serde_json::from_value(
-        serde_json::json!({
-            "apiVersion": "v1", "kind": "Event", "type": "Warning",
-            "metadata": { "name": "wake-pop.seal", "namespace": "space" },
-            "involvedObject": { "kind": "Pod", "name": pod_name, "uid": uid },
-            "reason": "FailedCreatePodSandBox",
-            "message": "Failed to create pod sandbox: sbx-manager Start [space-err=FailedPrecondition]: node activations are sealed (generation 1); refusing the restore activation of sandbox wake-pop",
-        }),
-    )?;
+    let seal_event = sealed_event("wake-pop.seal", pod_name, uid, 1)?;
     sub.pod_sandbox_rejections
         .observe(&seal_event, jiff::Timestamp::now(), Instant::now());
     let ecw = SandboxApiMetricIdentity::ecw("resume");
@@ -862,23 +807,20 @@ async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable(
         .unwrap_err();
     assert_proxy_unreachable(&err);
     // Cache miss -> pod enters reflector without status.podIP on first failed probe -> retry succeeds.
-    let (w2, tx2) = (Arc::clone(&writer), tx.clone());
-    let no_ip_pod = sandbox_pod(pod_name, uid, sbx, 1, "Running", None);
-    let (worker, probes) = start_counting_worker(
-        sbx,
-        None,
-        ip_s,
-        true,
-        Some(Arc::new(move || {
-            apply_pod(&w2, &tx2, pod_name, no_ip_pod.clone())
-        })),
-    )
-    .await?;
+    let (w2, tx2, no_ip) = (
+        Arc::clone(&writer),
+        tx.clone(),
+        sandbox_pod(pod_name, uid, sbx, 1, "Running", None),
+    );
+    let on_first: Arc<dyn Fn() + Send + Sync> =
+        Arc::new(move || apply_pod(&w2, &tx2, pod_name, no_ip.clone()));
+    let (worker, probes) = start_counting_worker(sbx, None, ip_s, true, Some(on_first)).await?;
     sub.k8s.sandbox_proxy_port = worker.port;
     let dl2 = Instant::now() + Duration::from_secs(2);
     sub.ensure_active_execution_pod_proxy_reachable(ecw, sbx, dl2)
         .await?;
     assert!(probes.load(Ordering::SeqCst) >= 2);
+    assert!(requests_matching(&log, &Method::GET).is_empty());
     Ok(())
 }
 
@@ -960,6 +902,39 @@ async fn assert_active_pod(
     assert_eq!(row.pod_uid.as_ref().map(PodUid::as_str), uid);
     assert_eq!(row.pod_ip.as_deref(), ip);
     Ok(())
+}
+
+fn sealed_event(
+    name: &str,
+    pod: &str,
+    uid: &str,
+    gen_n: i64,
+) -> Result<k8s_openapi::api::core::v1::Event, BoxError> {
+    let msg = format!(
+        "Failed to create pod sandbox: sbx-manager Start [space-err=FailedPrecondition]: node activations are sealed (generation {gen_n}); refusing the restore activation of sandbox s"
+    );
+    Ok(serde_json::from_value(serde_json::json!({
+        "apiVersion": "v1", "kind": "Event", "type": "Warning",
+        "metadata": { "name": name, "namespace": "space" },
+        "involvedObject": { "kind": "Pod", "name": pod, "uid": uid },
+        "reason": "FailedCreatePodSandBox", "message": msg,
+    }))?)
+}
+
+fn deferred_handoff(
+    pod: Arc<SandboxPodView>,
+    pod_ip: PodIp,
+    row: &crate::store::ActiveExecutionStatusRow,
+) -> PreIpHandoff {
+    let h = PreIpHandoff::default();
+    h.set_deferred_metadata(Some(super::DeferredPodMetadata {
+        pod,
+        pod_ip,
+        observed_row_uid: row.pod_uid.as_ref().map(|u| u.to_string()),
+        observed_row_updated_at: row.updated_at,
+        observed_row_recovering: false,
+    }));
+    h
 }
 
 fn static_pod_client(pod: Pod) -> kube::Client {

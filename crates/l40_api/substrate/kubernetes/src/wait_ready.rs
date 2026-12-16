@@ -874,7 +874,8 @@ impl KubernetesSubstrate {
         let cur_ip = assigned_pod_ip(&pod)?.map(|ip| ip.to_string());
         let same_uid = cur_snap.0.as_deref() == pod.uid();
         let stale_ip = same_uid && cur_snap.3.is_some() && cur_ip.is_some() && cur_snap.3 != cur_ip;
-        let unpinned_unsched = target.pod_uid.is_none() && check_pod_schedulable(&pod).is_err();
+        let unpinned_unsched = (target.pod_uid.is_none() || !self.pod_reflector_watch_healthy())
+            && check_pod_schedulable(&pod).is_err();
         let unpinned_live = cur_ip.is_some() || assigned_pod_node_name(&pod).is_some();
         let uid_reval =
             !same_uid && (cur_snap.0.is_some() || (target.pod_uid.is_none() && unpinned_live));
@@ -1794,7 +1795,7 @@ impl KubernetesSubstrate {
                 execution.pod_uid.as_ref().map(PodUid::as_str),
                 &node_said,
             )
-            .await
+            .await?
         {
             Some(orphaned) => Err(sealed_wake_refusal(orphaned, &node_said)),
             None => Err(SubstrateError::Timeout {
