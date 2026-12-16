@@ -1398,6 +1398,40 @@ async fn a_replaced_gateway_reports_the_policy_unapplied_until_it_confirms() {
     );
 }
 
+/// A gateway replaced between its confirmation and the record hasn't confirmed
+/// for its replacement: a synchronous caller gets a retryable error instead of
+/// success. A repeated confirmation from the same gateway still succeeds.
+#[tokio::test]
+async fn a_confirmation_from_a_replaced_gateway_is_retried() {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Started);
+    crate::db::set_network_policy_fields(
+        &conn,
+        &id,
+        Some(&NetworkPolicyV1::deny_all()),
+        3,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
+    crate::db::update_netgtw_pid(&conn, &id, 10_042, 4_242).unwrap();
+    let service = service_with_template_policy(conn, Egress::Allow, 5).await;
+
+    service
+        .mark_network_policy_applied(&id, false, 3, Some(4_242))
+        .unwrap();
+    service
+        .mark_network_policy_applied(&id, false, 3, Some(4_242))
+        .expect("a repeated confirmation from the same gateway succeeds");
+
+    crate::db::replace_netgtw_pid(&service.db_conn().unwrap(), &id, 10_042, Some(4_242), 4_243)
+        .unwrap();
+    let refused = service
+        .mark_network_policy_applied(&id, false, 4, Some(4_242))
+        .expect_err("the gateway that confirmed was replaced before the record");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+}
+
 /// A refusal returns promptly. A blocking kill that passes its barrier
 /// dispatches to node-manager and then waits on lifecycle cleanup, which has no
 /// test-scale deadline; the bound turns that regression into a failure naming

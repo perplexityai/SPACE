@@ -1282,7 +1282,11 @@ impl SandboxManagerService {
     }
 
     /// Record a policy the net-gateway confirmed. `netgtw_pid` is the gateway
-    /// registered before the caller asked it to confirm.
+    /// registered before the caller asked it to confirm. If a different
+    /// gateway has registered since, nothing is recorded and the caller gets
+    /// `UNAVAILABLE`: the new gateway hasn't confirmed, and it queues its own
+    /// confirmation when it pulls its policy. A confirmation the same gateway
+    /// already recorded succeeds.
     pub(super) fn mark_network_policy_applied(
         &self,
         sandbox_id: &str,
@@ -1291,7 +1295,7 @@ impl SandboxManagerService {
         netgtw_pid: Option<u32>,
     ) -> Result<(), Status> {
         let db = self.db_conn()?;
-        crate::db::mark_network_policy_applied(
+        let recorded = crate::db::mark_network_policy_applied(
             &db,
             sandbox_id,
             Self::network_policy_applied_source(inherited),
@@ -1299,6 +1303,15 @@ impl SandboxManagerService {
             netgtw_pid,
         )
         .map_err(|e| Status::internal(format!("db network_policy applied failed: {e}")))?;
+        if !recorded
+            && crate::db::read::sandbox(&db, sandbox_id)
+                .map_err(|e| Status::internal(format!("db error: {e}")))?
+                .is_some_and(|sandbox| sandbox.netgtw_pid != netgtw_pid)
+        {
+            return Err(Status::unavailable(
+                "the net-gateway was replaced while confirming the network policy; retry",
+            ));
+        }
         Ok(())
     }
 
