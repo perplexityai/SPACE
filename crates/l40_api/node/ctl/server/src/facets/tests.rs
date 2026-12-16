@@ -2052,6 +2052,7 @@ async fn rule_bearing_templates_are_held_without_failing_the_pass() {
     let mut stats = ReconcileStats::default();
     let mut seen = BTreeSet::new();
     let mut element_errors = BTreeMap::new();
+    let mut managers = FakeManagers::default();
     network_policy::apply_network_policy_state(
         GetNodeNetworkPolicyStateResponse {
             templates: vec![template("held-template-a"), template("held-template-b")],
@@ -2059,7 +2060,7 @@ async fn rule_bearing_templates_are_held_without_failing_the_pass() {
         },
         &mut stats,
         "node-1",
-        &mut FakeManagers::default(),
+        &mut managers,
         &mut readers,
         &mut seen,
         &mut element_errors,
@@ -2079,6 +2080,7 @@ async fn rule_bearing_templates_are_held_without_failing_the_pass() {
         "template:held-template-b"
     ));
     assert_eq!(stats.templates_applied, 0);
+    assert!(managers.applied_templates.is_empty(), "nothing was sent");
 }
 
 /// A template default that doesn't reach Template Manager this pass holds
@@ -2270,6 +2272,7 @@ async fn a_rule_bearing_template_needs_both_managers_to_accept() {
     });
     let mut stats = ReconcileStats::default();
     let mut seen = BTreeSet::new();
+    let mut managers = FakeManagers::default();
     network_policy::apply_network_policy_state(
         GetNodeNetworkPolicyStateResponse {
             templates: vec![
@@ -2288,7 +2291,7 @@ async fn a_rule_bearing_template_needs_both_managers_to_accept() {
         },
         &mut stats,
         "node-1",
-        &mut FakeManagers::default(),
+        &mut managers,
         &mut readers,
         &mut seen,
         &mut BTreeMap::new(),
@@ -2303,6 +2306,7 @@ async fn a_rule_bearing_template_needs_both_managers_to_accept() {
     assert!(network_policy::forward_rules_held(
         "template:held-template-c"
     ));
+    assert!(managers.applied_templates.is_empty(), "nothing was sent");
 }
 
 /// An inheriting sandbox waits while its template's policy is held or failed
