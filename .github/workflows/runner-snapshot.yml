@@ -6,11 +6,13 @@ name: Build Custom Runner Snapshot
 # stamps `/etc/space-runner-fingerprint` for Bazel `no-remote-exec` cache keys.
 #
 # Org setup prerequisite (GitHub Docs -> Actions -> Larger runners -> Custom images):
-# 1. Create a dedicated Linux x64 larger runner with "Enable this runner to
-#    generate custom images" checked (default label: `space-bazel-image-gen`)
-#    in a restricted runner group scoped to `perplexityai/SPACE`.
+# 1. Create a dedicated 4-core Linux x64 Ubuntu 26.04 larger runner with
+#    "Enable this runner to generate custom images" checked (default label:
+#    `oss-ubuntu-26-04-image-gen`) in a restricted runner group. Using 4-core
+#    for image generation keeps the disk image small enough to deploy on 4-core,
+#    8-core, and 16-core larger runners.
 # 2. Dispatch this workflow from `main`.
-# 3. Point the larger runner to the generated `space-bazel-runner-ubuntu-24-04`
+# 3. Point the consumer larger runner(s) to the generated `oss-ubuntu-26-04`
 #    image version and open a 1-line PR updating `bazel/systemtest/kind_host_salt.txt`
 #    with the stamped SHA-256 printed in the job summary.
 
@@ -18,9 +20,9 @@ on:
   workflow_dispatch:
     inputs:
       runner_label:
-        description: Image-generation larger runner label
+        description: Image-generation larger runner label (4-core Ubuntu 26.04)
         required: true
-        default: space-bazel-image-gen
+        default: oss-ubuntu-26-04-image-gen
         type: string
       prepull_kind_node_image:
         description: Pre-pull the Kind node container image into the snapshot
@@ -37,13 +39,13 @@ concurrency:
 
 jobs:
   snapshot:
-    name: Build SPACE Bazel runner snapshot
+    name: Build OSS Ubuntu 26.04 runner snapshot
     if: ${{ github.repository == 'perplexityai/SPACE' && github.ref == 'refs/heads/main' }}
     runs-on: ${{ inputs.runner_label }}
     timeout-minutes: 60
     snapshot:
       if: ${{ github.repository == 'perplexityai/SPACE' && github.ref == 'refs/heads/main' }}
-      image-name: space-bazel-runner-ubuntu-24-04
+      image-name: oss-ubuntu-26-04
       version: "1.*"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -93,9 +95,9 @@ jobs:
           fp="$(sudo bash ci/scripts/runner-fingerprint.sh stamp --output /etc/space-runner-fingerprint)"
           echo "Stamped /etc/space-runner-fingerprint=${fp}"
           {
-            echo "## SPACE Bazel Runner Snapshot"
+            echo "## OSS Ubuntu 26.04 Runner Snapshot"
             echo ""
-            echo "- Image: \`space-bazel-runner-ubuntu-24-04\` (\`1.*\`)"
+            echo "- Image: \`oss-ubuntu-26-04\` (\`1.*\`)"
             echo "- Fingerprint (\`/etc/space-runner-fingerprint\`): \`${fp}\`"
             echo ""
             echo "### Rollout"
