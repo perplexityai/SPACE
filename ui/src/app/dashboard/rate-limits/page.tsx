@@ -3,7 +3,7 @@ import { Alert, App, Button, Descriptions, Input, Space, Typography } from 'antd
 import { ReloadOutlined } from '@ant-design/icons';
 
 import { ApiError, adminApi } from '@/lib/api';
-import { rateLimitsProblem } from '@/lib/rate-limits';
+import { rateLimitsProblem, requestGenerations } from '@/lib/rate-limits';
 
 const { Title, Text, Paragraph } = Typography;
 
@@ -24,25 +24,25 @@ export default function RateLimitsPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const request = useRef(0);
+  const generations = useRef(requestGenerations());
 
   const load = () => {
-    const current = ++request.current;
+    const isCurrent = generations.current.start();
     setLoading(true);
     adminApi
       .get<StoredLimits>('/v1/rate-limits')
       .then((body) => {
-        if (current !== request.current) return;
+        if (!isCurrent()) return;
         setStored(body);
         setDraft(body.limits ?? '{}');
         setError(null);
       })
       .catch((err: unknown) => {
-        if (current !== request.current) return;
+        if (!isCurrent()) return;
         setError(err instanceof Error ? err.message : 'Failed to load rate limits');
       })
       .finally(() => {
-        if (current === request.current) setLoading(false);
+        if (isCurrent()) setLoading(false);
       });
   };
 
@@ -60,7 +60,7 @@ export default function RateLimitsPage() {
       okText: 'Save and rotate',
       onOk: async () => {
         // A load still in flight must not overwrite what this save returns.
-        request.current += 1;
+        generations.current.supersede();
         setLoading(false);
         setSaving(true);
         try {
