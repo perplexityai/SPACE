@@ -1,6 +1,7 @@
 //! Pod create path: `ensure_pod_exists` and its create-claim and stale-pod
 //! helpers.
 
+use super::delete::delete_sandbox_pod_fenced_with_throttle_retry;
 use super::*;
 use pplx_space_substrate::CapPolicy;
 
@@ -413,6 +414,32 @@ impl KubernetesSubstrate {
         ))
     }
 
+    async fn delete_cold_boot_mismatched_pod_fenced(
+        &self,
+        sandbox_id: SandboxId,
+        pod_name: &str,
+        existing: &SandboxPodView,
+        operation: &'static str,
+        error_context: &'static str,
+    ) -> Result<(), SubstrateError> {
+        let Some(uid) = existing.uid().and_then(|u| PodUid::parse(u).ok()) else {
+            return Err(SubstrateError::restore_in_flight(format!(
+                "sandbox {sandbox_id} pod {pod_name} lacks a valid UID for cold-boot replacement; retry"
+            )));
+        };
+        match delete_sandbox_pod_fenced_with_throttle_retry(&self.k8s, pod_name, &uid, operation)
+            .await
+        {
+            Ok(FencedPodDeleteOutcome::Deleted | FencedPodDeleteOutcome::NotFound) => Ok(()),
+            Ok(FencedPodDeleteOutcome::PreconditionFailed) => {
+                Err(SubstrateError::restore_in_flight(format!(
+                    "sandbox {sandbox_id} pod {pod_name} (uid {uid}) was replaced before cold-boot delete; retry"
+                )))
+            }
+            Err(err) => Err(kube_error_for_substrate(error_context, err)),
+        }
+    }
+
     pub(super) async fn del_revoked_if_match(
         &self,
         (id, r, op): (SandboxId, &SandboxExecutionRow, &'static str),
@@ -542,6 +569,17 @@ impl KubernetesSubstrate {
                 return Err(SubstrateError::restore_in_flight(m));
             }
             return Ok(true);
+        } else if reason == StalePodReason::RuntimeUpgradeNotCarried
+            && cold_boot_target_environment.is_some()
+        {
+            self.delete_cold_boot_mismatched_pod_fenced(
+                sandbox.id,
+                &claim.row.pod_name,
+                existing,
+                "delete_stale_sandbox_pod_after_create_error",
+                "failed to delete stale sandbox pod",
+            )
+            .await?;
         } else if let Err(err) = delete_sandbox_pod_with_throttle_retry(
             &self.k8s,
             &claim.row.pod_name,
@@ -1611,6 +1649,17 @@ impl KubernetesSubstrate {
                             return Ok(());
                         }
                         rev_f = Some(((existing.uid(), claim.row.updated_at), own));
+                    } else if reason == StalePodReason::RuntimeUpgradeNotCarried
+                        && cold_boot_target_environment.is_some()
+                    {
+                        self.delete_cold_boot_mismatched_pod_fenced(
+                            sandbox.id,
+                            &pod_name,
+                            existing,
+                            "delete_stale_create_pod",
+                            "failed to delete stale create pod",
+                        )
+                        .await?;
                     } else if let Err(err) = delete_sandbox_pod_with_throttle_retry(
                         &self.k8s,
                         &pod_name,
@@ -1790,6 +1839,17 @@ impl KubernetesSubstrate {
                             return Ok(());
                         }
                         rev_f = Some(((existing.uid(), claim.row.updated_at), own));
+                    } else if reason == StalePodReason::RuntimeUpgradeNotCarried
+                        && cold_boot_target_environment.is_some()
+                    {
+                        self.delete_cold_boot_mismatched_pod_fenced(
+                            sandbox.id,
+                            &pod_name,
+                            &existing,
+                            "delete_stale_sandbox_pod",
+                            "failed to delete stale sandbox pod",
+                        )
+                        .await?;
                     } else if let Err(err) = delete_sandbox_pod_with_throttle_retry(
                         &self.k8s,
                         &pod_name,

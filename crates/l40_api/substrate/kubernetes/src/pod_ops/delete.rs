@@ -59,6 +59,24 @@ pub(super) async fn delete_sandbox_pod_with_throttle_retry(
     retry_kube_throttling(operation, || delete_sandbox_pod(k8s, pod_name)).await
 }
 
+pub(super) async fn delete_sandbox_pod_fenced_with_throttle_retry(
+    k8s: &KubernetesState,
+    pod_name: &str,
+    pod_uid: &PodUid,
+    operation: &'static str,
+) -> Result<FencedPodDeleteOutcome, KubeError> {
+    retry_kube_throttling(operation, || async {
+        match delete_sandbox_pod_if_uid(k8s, pod_name, pod_uid).await {
+            Ok(()) => Ok(FencedPodDeleteOutcome::Deleted),
+            Err(err) => match classify_fenced_pod_delete_error(&err) {
+                Some(outcome) => Ok(outcome),
+                None => Err(err),
+            },
+        }
+    })
+    .await
+}
+
 /// Names of this sandbox's live pods from generations **strictly older** than
 /// `claim_generation` — the pods a restore create must sweep before POSTing
 /// its own. Matched by the sandbox-id + execution-generation annotations

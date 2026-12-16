@@ -99,6 +99,7 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         target_environment: None,
         checkpoint_local_artifact_id: Some(first),
         checkpoint_storage_uri: Some("s3://bucket/snap-1".to_string()),
+        snapshot_dir_identity: None,
         previous_execution: None,
     };
     assert_eq!(
@@ -134,6 +135,7 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         target_environment: None,
         checkpoint_local_artifact_id: None,
         checkpoint_storage_uri: Some("s3://bucket/snap-1".to_string()),
+        snapshot_dir_identity: None,
         previous_execution: None,
     };
     assert_eq!(
@@ -204,6 +206,7 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         target_environment: None,
         checkpoint_local_artifact_id: None,
         checkpoint_storage_uri: None,
+        snapshot_dir_identity: None,
         previous_execution: None,
     };
     assert_eq!(
@@ -507,6 +510,7 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
         target_environment: None,
         checkpoint_local_artifact_id: Some(artifact_id),
         checkpoint_storage_uri: None,
+        snapshot_dir_identity: None,
         previous_execution: None,
     };
     std::fs::write(
@@ -555,6 +559,7 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
         target_environment: None,
         checkpoint_local_artifact_id: None,
         checkpoint_storage_uri: Some("s3://bucket/snap-uri".to_string()),
+        snapshot_dir_identity: None,
         previous_execution: None,
     };
     std::fs::write(
@@ -727,6 +732,14 @@ async fn late_discard_does_not_delete_newer_attempts_backup() {
     let row = service.lookup_sandbox(&id.to_string()).unwrap();
     let mut client = connect_node(&service.node_manager).await.unwrap();
 
+    // Create the local pre-boot snapshot/vmstate dir BEFORE arming so both
+    // attempts capture its directory identity.
+    let snap_dir = super::super::suspend_snapshot_publication::canonical_suspend_snapshot_dir(
+        &cache.join(id.to_string()),
+    );
+    std::fs::create_dir_all(&snap_dir).unwrap();
+    std::fs::write(snap_dir.join("vmstate"), b"e0-vmstate").unwrap();
+
     // Arm attempt 1, then a later attempt 2 overwrites the backup.
     let attempt_1 = preserve_before_cold_boot(&service, &mut client, &row, None, None, None)
         .await
@@ -737,8 +750,8 @@ async fn late_discard_does_not_delete_newer_attempts_backup() {
     assert_ne!(attempt_1, attempt_2);
     let deletes_before_late_discard = deletes.load(Ordering::SeqCst);
 
-    // A delayed finalizer for attempt 1 must leave attempt 2's backup untouched.
-    discard_preserved_cold_boot(&cache, &service.node_manager, &id.to_string(), attempt_1).await;
+    // A delayed finalizer for attempt 1 must leave attempt 2's backup and snapshot untouched.
+    discard_preserved_cold_boot(&service, &id.to_string(), attempt_1, true).await;
     assert_eq!(
         deletes.load(Ordering::SeqCst),
         deletes_before_late_discard,
@@ -746,15 +759,66 @@ async fn late_discard_does_not_delete_newer_attempts_backup() {
     );
     assert!(preserved_armed_path(&cache, &id.to_string()).exists());
     assert!(preserved_metadata_path(&cache, &id.to_string()).exists());
+    assert!(snap_dir.join("vmstate").exists());
 
-    // Discarding attempt 2 itself cleans up both sidecars and the snapshot.
-    discard_preserved_cold_boot(&cache, &service.node_manager, &id.to_string(), attempt_2).await;
+    // When the cleanup fence is held (e.g. concurrent suspend publication),
+    // discard defers without retiring snapshot/ or clearing the armed marker.
+    {
+        let super::super::cleanup_support::CleanupLockTryResult::Acquired(_fence) =
+            service.try_cleanup_fence(&id.to_string())
+        else {
+            panic!("expected cleanup fence to be available");
+        };
+        discard_preserved_cold_boot(&service, &id.to_string(), attempt_2, true).await;
+        assert!(preserved_armed_path(&cache, &id.to_string()).exists());
+        assert!(snap_dir.join("vmstate").exists());
+    }
+
+    // If snapshot retirement fails (lane blocked by a file), armed marker stays intact for retry.
+    let lane = super::super::suspend_snapshot_publication::suspend_snapshot_staging_parent_dir(
+        &cache.join(id.to_string()),
+    );
+    let _ = std::fs::remove_dir_all(&lane);
+    std::fs::write(&lane, b"block-lane").unwrap();
+    discard_preserved_cold_boot(&service, &id.to_string(), attempt_2, true).await;
+    assert!(
+        preserved_armed_path(&cache, &id.to_string()).exists(),
+        "armed marker must stay intact when snapshot retirement fails"
+    );
+    assert!(snap_dir.join("vmstate").exists());
+    std::fs::remove_file(&lane).unwrap();
+    std::fs::create_dir_all(preserved_snapshot_path(&cache, &id.to_string())).unwrap();
+
+    // Discarding attempt 2 once unblocked retires the matching snapshot/ and removes both sidecars.
+    discard_preserved_cold_boot(&service, &id.to_string(), attempt_2, true).await;
     assert_eq!(
         deletes.load(Ordering::SeqCst),
         deletes_before_late_discard + 1
     );
+    assert!(!snap_dir.exists());
     assert!(!preserved_armed_path(&cache, &id.to_string()).exists());
     assert!(!preserved_metadata_path(&cache, &id.to_string()).exists());
+
+    // If a concurrent suspend replaced snapshot/ with a brand-new checkpoint
+    // directory (new inode) before a delayed finalizer runs, settlement leaves
+    // the newer snapshot/ untouched while disarming the obsolete backup.
+    std::fs::create_dir_all(&snap_dir).unwrap();
+    std::fs::write(snap_dir.join("vmstate"), b"e0-vmstate-old").unwrap();
+    let attempt_3 = preserve_before_cold_boot(&service, &mut client, &row, None, None, None)
+        .await
+        .expect("arm attempt 3");
+    let replaced_staging = cache.join(id.to_string()).join("new-suspend-staging");
+    std::fs::create_dir_all(&replaced_staging).unwrap();
+    std::fs::write(replaced_staging.join("vmstate"), b"e1-vmstate-new").unwrap();
+    std::fs::remove_dir_all(&snap_dir).unwrap();
+    std::fs::rename(&replaced_staging, &snap_dir).unwrap();
+    discard_preserved_cold_boot(&service, &id.to_string(), attempt_3, true).await;
+    assert_eq!(
+        std::fs::read(snap_dir.join("vmstate")).unwrap(),
+        b"e1-vmstate-new",
+        "settlement must never retire a newer suspend checkpoint at snapshot/"
+    );
+    assert!(!preserved_armed_path(&cache, &id.to_string()).exists());
 
     service.shutdown_token.cancel();
     service.task_tracker.close();
@@ -791,6 +855,7 @@ async fn reattach_cleanup_only_discards_matching_committed_generation_and_preser
             target_environment: target_opt,
             checkpoint_local_artifact_id: Some(LocalArtifactId::new()),
             checkpoint_storage_uri: None,
+            snapshot_dir_identity: None,
             previous_execution: None,
         };
         std::fs::write(
@@ -844,8 +909,48 @@ async fn reattach_cleanup_only_discards_matching_committed_generation_and_preser
     assert!(preserved_armed_path(&cache, &id.to_string()).exists());
 
     write_armed(Some(gen1), Some(target_env));
+    // 5) When the cleanup fence is held (concurrent suspend publication), both
+    //    reattach and startup/periodic settlement defer and keep armed evidence
+    //    plus snapshot/ intact; once released, retry settles cleanly.
+    let snap_dir = super::super::suspend_snapshot_publication::canonical_suspend_snapshot_dir(
+        &cache.join(id.to_string()),
+    );
+    std::fs::create_dir_all(&snap_dir).unwrap();
+    std::fs::write(snap_dir.join("vmstate"), b"e1-new-checkpoint").unwrap();
+    {
+        let super::super::cleanup_support::CleanupLockTryResult::Acquired(_fence) =
+            service.try_cleanup_fence(&id.to_string())
+        else {
+            panic!("expected cleanup fence to be available");
+        };
+        discard_committed_cold_boot_on_reattach(&service, &id.to_string(), Some(gen1), target_env)
+            .await;
+        settle_committed_cold_boot_on_startup(&service, &id.to_string()).await;
+        assert!(preserved_armed_path(&cache, &id.to_string()).exists());
+        assert!(snap_dir.join("vmstate").exists());
+    }
+    // Retry after fence release disarms the obsolete backup while leaving the
+    // newer snapshot/ (whose inode does not match armed snapshot_dir_identity)
+    // completely untouched.
     settle_committed_cold_boot_on_startup(&service, &id.to_string()).await;
     assert!(!preserved_armed_path(&cache, &id.to_string()).exists());
+    assert_eq!(
+        std::fs::read(snap_dir.join("vmstate")).unwrap(),
+        b"e1-new-checkpoint"
+    );
+
+    // 6) probe_snapshot_dir_identity distinguishes NotFound from I/O errors
+    //    (e.g. ENOTDIR when a parent path component is a regular file).
+    let file_parent = dir.path().join("not-a-dir");
+    std::fs::write(&file_parent, b"x").unwrap();
+    assert!(matches!(
+        probe_snapshot_dir_identity(&dir.path().join("missing-snap")),
+        Ok(SnapshotDirIdentityProbe::NotFound)
+    ));
+    assert!(
+        probe_snapshot_dir_identity(&file_parent.join("snapshot")).is_err(),
+        "non-NotFound metadata error must not be conflated with absence"
+    );
 
     service.shutdown_token.cancel();
     service.task_tracker.close();

@@ -1716,14 +1716,13 @@ impl SandboxManagerService {
             }
             if let Some(attempt_id) = cold_boot_attempt_id {
                 super::cold_boot_restore::discard_preserved_cold_boot(
-                    cache_root,
-                    &self.node_manager,
+                    self,
                     id,
                     attempt_id,
+                    sandbox.pool_template.is_none(),
                 )
                 .await;
-            }
-            if sandbox.pool_template.is_none() {
+            } else if sandbox.pool_template.is_none() {
                 cleanup_restored_snapshot_dir_async(id, &snapshot_dir, &self.node_manager);
             }
             activation_cleanup.complete_success();
@@ -1731,7 +1730,7 @@ impl SandboxManagerService {
             let post_commit_cleanup = if let Some(attempt_id) = cold_boot_attempt_id {
                 super::activation_support::RestoreFinalizerCleanup::DiscardColdBootBackup {
                     attempt_id,
-                    snapshot_dir: sandbox.pool_template.is_none().then_some(snapshot_dir),
+                    retire_snapshot_dir: sandbox.pool_template.is_none(),
                 }
             } else if sandbox.pool_template.is_none() {
                 super::activation_support::RestoreFinalizerCleanup::RemoveSnapshotDir(snapshot_dir)

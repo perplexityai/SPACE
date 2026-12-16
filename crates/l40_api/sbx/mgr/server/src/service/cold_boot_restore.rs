@@ -3,6 +3,7 @@
 //! mutating the source checkpoint.
 
 use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -16,8 +17,11 @@ use tonic::Status;
 use uuid::Uuid;
 
 use super::{
-    SandboxManagerService, cleanup_support::read_node_execution_fence,
-    create_support::SUSPEND_CHECKPOINT, environment_selection, tail_support::connect_node,
+    SandboxManagerService,
+    cleanup_support::{CleanupLockTryResult, read_node_execution_fence},
+    create_support::SUSPEND_CHECKPOINT,
+    environment_selection,
+    tail_support::connect_node,
 };
 use crate::node_manager_transport::NodeManagerGrpcClient;
 use crate::state::SandboxState;
@@ -35,6 +39,33 @@ const PRESERVED_SNAPSHOT_NAME: &str = "d-operation-cold-boot-restore";
 const PRESERVED_METADATA_FILE: &str = ".cold-boot-restore-metadata.json";
 const PRESERVED_ARMED_FILE: &str = ".cold-boot-restore-armed.json";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct SnapshotDirIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotDirIdentityProbe {
+    Present(SnapshotDirIdentity),
+    NotFound,
+    NonDir,
+}
+
+fn probe_snapshot_dir_identity(path: &Path) -> std::io::Result<SnapshotDirIdentityProbe> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(SnapshotDirIdentityProbe::Present(SnapshotDirIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })),
+        Ok(_) => Ok(SnapshotDirIdentityProbe::NonDir),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(SnapshotDirIdentityProbe::NotFound)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Armed rollback sidecar written before mutating `instance/` or SQLite
 /// `execution_metadata`, and removed as soon as the attempt reaches `Started`.
 /// Binding it to `checkpoint_local_artifact_id` ensures a stale backup left
@@ -51,6 +82,8 @@ struct ArmedColdBootRollback {
     checkpoint_local_artifact_id: Option<LocalArtifactId>,
     #[serde(default)]
     checkpoint_storage_uri: Option<String>,
+    #[serde(default)]
+    snapshot_dir_identity: Option<SnapshotDirIdentity>,
     previous_execution: Option<ExecutionMetadata>,
 }
 
@@ -315,6 +348,17 @@ pub(super) async fn preserve_before_cold_boot(
             .await?;
     }
 
+    let snapshot_dir =
+        super::suspend_snapshot_publication::canonical_suspend_snapshot_dir(&sandbox_dir);
+    let snapshot_dir_identity = match probe_snapshot_dir_identity(&snapshot_dir) {
+        Ok(SnapshotDirIdentityProbe::Present(identity)) => Some(identity),
+        Ok(SnapshotDirIdentityProbe::NotFound | SnapshotDirIdentityProbe::NonDir) => None,
+        Err(error) => {
+            return Err(Status::internal(format!(
+                "inspect snapshot directory before cold-boot: {error}"
+            )));
+        }
+    };
     let attempt_id = Uuid::now_v7();
     let armed = ArmedColdBootRollback {
         attempt_id: Some(attempt_id),
@@ -322,6 +366,7 @@ pub(super) async fn preserve_before_cold_boot(
         target_environment,
         checkpoint_local_artifact_id: effective_artifact_id,
         checkpoint_storage_uri: effective_storage_uri.map(str::to_string),
+        snapshot_dir_identity,
         previous_execution: sandbox.execution_metadata.clone(),
     };
     let armed_bytes = serde_json::to_vec(&armed)
@@ -495,20 +540,116 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
     Ok(ColdBootRollbackOutcome::Settled)
 }
 
+pub(super) fn has_armed_cold_boot_backup(cache_root: &Path, sandbox_id: &str) -> bool {
+    match std::fs::symlink_metadata(preserved_armed_path(cache_root, sandbox_id)) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        // Fail closed on ambiguous I/O errors so warm-start never uses
+        // potentially unsettled E0 state when the marker cannot be read.
+        Err(_) => true,
+    }
+}
+
+/// Move the consumed local pre-boot `snapshot/` directory into the staging
+/// garbage lane and kick off best-effort reclamation, ONLY if the directory
+/// currently occupying `snapshot/` still matches the armed checkpoint identity.
+///
+/// Caller MUST hold both the per-sandbox cleanup fence (fencing concurrent
+/// suspend publication) and `cold_boot_backup_lock`. Returns `true` when
+/// `snapshot/` was moved aside, was provably absent (`NotFound`), or was already
+/// replaced by a newer checkpoint; returns `false` on any ambiguous metadata
+/// read or rename/staging error so the caller keeps
+/// `.cold-boot-restore-armed.json` intact for retry.
+fn retire_cold_boot_snapshot_dir_locked(
+    cache_root: &Path,
+    sandbox_id: &str,
+    node_manager: &crate::node_manager_transport::NodeManagerConnector,
+    record: &ArmedColdBootRollback,
+) -> bool {
+    let sandbox_dir = cache_root.join(sandbox_id);
+    let snapshot_dir =
+        super::suspend_snapshot_publication::canonical_suspend_snapshot_dir(&sandbox_dir);
+    let current_identity = match probe_snapshot_dir_identity(&snapshot_dir) {
+        Ok(SnapshotDirIdentityProbe::Present(identity)) => identity,
+        Ok(SnapshotDirIdentityProbe::NotFound | SnapshotDirIdentityProbe::NonDir) => return true,
+        Err(error) => {
+            tracing::warn!(
+                sandbox_id,
+                path = %snapshot_dir.display(),
+                %error,
+                "failed to inspect cold-booted snapshot directory; keeping armed marker for retry"
+            );
+            return false;
+        }
+    };
+    if record.snapshot_dir_identity != Some(current_identity) {
+        tracing::info!(
+            sandbox_id,
+            path = %snapshot_dir.display(),
+            "leaving newer canonical snapshot directory untouched during cold-boot settlement"
+        );
+        return true;
+    }
+    if let Some(target_env) = record.target_environment
+        && let Ok(producer) =
+            super::create_support::read_base_snapshot_execution_metadata(&snapshot_dir)
+        && producer.execution().environment() == Some(target_env)
+    {
+        tracing::info!(
+            sandbox_id,
+            path = %snapshot_dir.display(),
+            target_environment = %target_env,
+            "leaving target-environment snapshot directory untouched during cold-boot settlement"
+        );
+        return true;
+    }
+    let lane =
+        super::suspend_snapshot_publication::suspend_snapshot_staging_parent_dir(&sandbox_dir);
+    let garbage = super::suspend_snapshot_publication::garbage_suspend_snapshot_dir(&sandbox_dir);
+    match std::fs::create_dir_all(&lane).and_then(|()| std::fs::rename(&snapshot_dir, &garbage)) {
+        Ok(()) => {
+            drop(super::recovery::staging_cleanup::reclaim_garbage_now(
+                sandbox_id.to_string(),
+                garbage,
+                node_manager.clone(),
+            ));
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            tracing::warn!(
+                sandbox_id,
+                path = %snapshot_dir.display(),
+                %error,
+                "failed to move cold-booted snapshot directory aside; keeping armed marker for retry"
+            );
+            false
+        }
+    }
+}
+
 /// Disarm rollback and discard the temporary pre-boot snapshot and metadata
 /// sidecars once a `ColdBootRestore` attempt has reached `Started`. Serialized
-/// per sandbox and bound to `expected_attempt_id` so a delayed finalizer can
-/// never delete a subsequent attempt's backup. Removes the armed marker first
-/// so even a failed snapshot delete cannot trigger a later rollback. Leaves
-/// `snapshot/` and S3 completely untouched.
+/// under both the per-sandbox cleanup fence (fencing concurrent suspend
+/// publication) and `cold_boot_backup_lock`, and bound to `expected_attempt_id`
+/// and the recorded `snapshot/` identity so a delayed finalizer can never delete
+/// a subsequent attempt's backup or a newer suspend checkpoint. When
+/// `retire_snapshot_dir` is set, retires the matching pre-boot `snapshot/`
+/// directory BEFORE removing the armed marker so a rename error or crash keeps
+/// retry evidence intact. Leaves remote storage completely untouched.
 pub(super) async fn discard_preserved_cold_boot(
-    cache_root: &Path,
-    node_manager: &crate::node_manager_transport::NodeManagerConnector,
+    service: &SandboxManagerService,
     sandbox_id: &str,
     expected_attempt_id: Uuid,
+    retire_snapshot_dir: bool,
 ) {
+    let CleanupLockTryResult::Acquired(_cleanup_fence) = service.try_cleanup_fence(sandbox_id)
+    else {
+        return;
+    };
     let lock = cold_boot_backup_lock(sandbox_id);
     let _backup_guard = lock.lock().await;
+    let cache_root = service.cache_root();
     let armed_path = preserved_armed_path(cache_root, sandbox_id);
     let Ok(bytes) = std::fs::read(&armed_path) else {
         return;
@@ -519,18 +660,29 @@ pub(super) async fn discard_preserved_cold_boot(
     if record.attempt_id != Some(expected_attempt_id) {
         return;
     }
-    discard_preserved_cold_boot_locked(cache_root, node_manager, sandbox_id).await;
+    if retire_snapshot_dir
+        && !retire_cold_boot_snapshot_dir_locked(
+            cache_root,
+            sandbox_id,
+            &service.node_manager,
+            &record,
+        )
+    {
+        return;
+    }
+    discard_preserved_cold_boot_locked(cache_root, &service.node_manager, sandbox_id).await;
 }
 
 /// Settle any leftover armed cold-boot marker and backup when a retry
 /// reattaches to a live `Started` runtime (for example after a manager restart
 /// between committing `Started` and running the post-commit finalizer).
 ///
-/// Serialized under `cold_boot_backup_lock` and fenced by both the live SQLite
-/// row (still `Started` at `expected_execution_generation` on
-/// `expected_target_env`) and the armed sidecar's recorded
-/// `execution_generation`, so a suspend + newer `ColdBootRestore` arm can never
-/// have its backup deleted by a stale reattach cleanup.
+/// Serialized under the per-sandbox cleanup fence and `cold_boot_backup_lock`
+/// and fenced by both the live SQLite row (still `Started` at
+/// `expected_execution_generation` on `expected_target_env`) and the armed
+/// sidecar's recorded `execution_generation` and `snapshot/` identity, so a
+/// concurrent suspend or newer `ColdBootRestore` arm can never have its
+/// checkpoint or backup deleted by a stale reattach cleanup.
 pub(super) async fn discard_committed_cold_boot_on_reattach(
     service: &SandboxManagerService,
     sandbox_id: &str,
@@ -538,6 +690,10 @@ pub(super) async fn discard_committed_cold_boot_on_reattach(
     expected_target_env: pplx_space_execution_spec::EnvironmentReference,
 ) {
     let Some(expected_gen) = expected_execution_generation else {
+        return;
+    };
+    let CleanupLockTryResult::Acquired(_cleanup_fence) = service.try_cleanup_fence(sandbox_id)
+    else {
         return;
     };
     let lock = cold_boot_backup_lock(sandbox_id);
@@ -571,35 +727,45 @@ pub(super) async fn discard_committed_cold_boot_on_reattach(
     {
         return;
     }
-    discard_preserved_cold_boot_locked(cache_root, &service.node_manager, sandbox_id).await;
-    if live_row.pool_template.is_none() {
-        let snapshot_dir = super::suspend_snapshot_publication::canonical_suspend_snapshot_dir(
-            &cache_root.join(sandbox_id),
-        );
-        super::spaced_bridge::cleanup_restored_snapshot_dir_async(
+    if live_row.pool_template.is_none()
+        && !retire_cold_boot_snapshot_dir_locked(
+            cache_root,
             sandbox_id,
-            &snapshot_dir.to_string_lossy(),
             &service.node_manager,
-        );
+            &record,
+        )
+    {
+        return;
     }
+    discard_preserved_cold_boot_locked(cache_root, &service.node_manager, sandbox_id).await;
 }
 
 /// Settle a leftover armed cold-boot backup for a sandbox whose SQLite row
 /// already committed `Started` before an interruption (including when the VM
 /// runtime is no longer live on startup or periodic exit recovery).
 ///
-/// Fenced under `cold_boot_backup_lock` by the live SQLite row's `Started`
-/// state, `execution_generation`, and target environment so it never rolls back
-/// committed disk state and never deletes a newer attempt's backup.
+/// Acquires the per-sandbox cleanup fence before reading the live row and holds
+/// it through snapshot retirement and disarming so a concurrent suspend cannot
+/// publish a checkpoint while settlement can rename `snapshot/`. Also fenced
+/// under `cold_boot_backup_lock` by the live SQLite row's `Started` state,
+/// `execution_generation`, target environment, and recorded `snapshot/`
+/// identity.
 pub(super) async fn settle_committed_cold_boot_on_startup(
     service: &SandboxManagerService,
     sandbox_id: &str,
 ) {
     let cache_root = service.cache_root();
     let armed_path = preserved_armed_path(cache_root, sandbox_id);
-    if !armed_path.exists() {
+    if matches!(
+        std::fs::symlink_metadata(&armed_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
         return;
     }
+    let CleanupLockTryResult::Acquired(_cleanup_fence) = service.try_cleanup_fence(sandbox_id)
+    else {
+        return;
+    };
     let lock = cold_boot_backup_lock(sandbox_id);
     let _backup_guard = lock.lock().await;
     let Ok(live_row) = service.lookup_sandbox(sandbox_id) else {
@@ -629,17 +795,17 @@ pub(super) async fn settle_committed_cold_boot_on_startup(
     {
         return;
     }
-    discard_preserved_cold_boot_locked(cache_root, &service.node_manager, sandbox_id).await;
-    if live_row.pool_template.is_none() {
-        let snapshot_dir = super::suspend_snapshot_publication::canonical_suspend_snapshot_dir(
-            &cache_root.join(sandbox_id),
-        );
-        super::spaced_bridge::cleanup_restored_snapshot_dir_async(
+    if live_row.pool_template.is_none()
+        && !retire_cold_boot_snapshot_dir_locked(
+            cache_root,
             sandbox_id,
-            &snapshot_dir.to_string_lossy(),
             &service.node_manager,
-        );
+            &record,
+        )
+    {
+        return;
     }
+    discard_preserved_cold_boot_locked(cache_root, &service.node_manager, sandbox_id).await;
 }
 
 async fn discard_preserved_cold_boot_locked(

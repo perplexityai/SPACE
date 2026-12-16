@@ -1983,7 +1983,7 @@ pub(super) enum RestoreFinalizerCleanup {
     RemoveSnapshotDir(String),
     DiscardColdBootBackup {
         attempt_id: uuid::Uuid,
-        snapshot_dir: Option<String>,
+        retire_snapshot_dir: bool,
     },
 }
 
@@ -1996,9 +1996,9 @@ pub(super) fn spawn_restore_state_transition(
     mut cleanup_guard: ActivationCleanupGuard,
     cleanup_id: SandboxCleanupEpisodeId,
 ) -> Result<(), Status> {
+    let service_for_finalizer = service.clone();
     let db = service.db.clone();
     let node_manager = service.node_manager.clone();
-    let cache_root = service.cache_root().to_path_buf();
     let span_sandbox_id = sandbox_id.clone();
     service.spawn_detached_state_writer("RestoreFinalizer", &span_sandbox_id, async move {
         match complete_restore_and_mark_final(
@@ -2014,22 +2014,15 @@ pub(super) fn spawn_restore_state_transition(
                 match post_commit_cleanup {
                     RestoreFinalizerCleanup::DiscardColdBootBackup {
                         attempt_id,
-                        snapshot_dir,
+                        retire_snapshot_dir,
                     } => {
                         super::cold_boot_restore::discard_preserved_cold_boot(
-                            &cache_root,
-                            &node_manager,
+                            &service_for_finalizer,
                             &sandbox_id,
                             attempt_id,
+                            retire_snapshot_dir,
                         )
                         .await;
-                        if let Some(snapshot_dir) = snapshot_dir {
-                            cleanup_restored_snapshot_dir_async(
-                                &sandbox_id,
-                                &snapshot_dir,
-                                &node_manager,
-                            );
-                        }
                     }
                     RestoreFinalizerCleanup::RemoveSnapshotDir(snapshot_dir) => {
                         cleanup_restored_snapshot_dir_async(&sandbox_id, &snapshot_dir, &node_manager);

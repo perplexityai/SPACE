@@ -630,7 +630,6 @@ impl KubernetesSubstrate {
             .cloned()
         else {
             let carries_upgrade = ug.is_some()
-                || cold_boot_target_environment.is_some()
                 || now.as_deref().is_some_and(|p| {
                     !ug_ok(p) || p.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId)
                 });

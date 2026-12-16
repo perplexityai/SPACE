@@ -2029,6 +2029,34 @@ impl SandboxManagerService {
                 &memory_path,
             )
             .map_err(|e| Status::internal(format!("reflink snapshot.base: {e}")))?;
+        } else {
+            if super::cold_boot_restore::has_armed_cold_boot_backup(self.cache_root(), &sandbox.id)
+            {
+                return Err(Status::failed_precondition(
+                    "cannot warm-start while a cold-boot backup is still armed; start cold instead",
+                ));
+            }
+            if let Ok(producer) =
+                super::create_support::read_base_snapshot_execution_metadata(&snapshot_dir)
+            {
+                let legacy;
+                let execution = match sandbox.execution_metadata.as_ref() {
+                    Some(execution) => execution,
+                    None => {
+                        legacy = pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+                            super::tail_support::host_architecture()
+                                .map_err(|error| Status::failed_precondition(error.to_string()))?,
+                            vec![],
+                        );
+                        &legacy
+                    }
+                };
+                if producer.execution().environment() != execution.environment() {
+                    return Err(Status::failed_precondition(
+                        "local snapshot was captured under another execution environment; start cold instead",
+                    ));
+                }
+            }
         }
 
         if !sandbox.state.is_unowned(SandboxState::Suspended) {
