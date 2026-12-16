@@ -1607,13 +1607,13 @@ async fn one_token_limiter(
     let Some((redis, url)) = pplx_space_db_test_fixtures::try_redis_url().await? else {
         return Ok(None);
     };
-    let limits = RequestRateLimits {
-        default: 1_000_000.0,
-        routes: routes
+    let limits = RequestRateLimits::new(
+        1_000_000.0,
+        routes
             .iter()
             .map(|route| ((*route).to_string(), 0.001))
             .collect(),
-    };
+    )?;
     Ok(Some((
         redis,
         ApiRateLimiter::new(mode, RequestRateBucket::from_url(&url)?, limits)

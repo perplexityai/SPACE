@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use k8s_openapi::api::{apps::v1::Deployment, core::v1::ConfigMap};
 use kube::api::{Api, ObjectMeta, Patch, PatchParams, PostParams};
-use pplx_space_request_rate_limits::{LimitsStoreConfig, RequestRateLimits};
+use pplx_space_request_rate_limits::{LimitsStoreConfig, ParseLimitsError, RequestRateLimits};
 use serde::Serialize;
 use serde_json::json;
 
@@ -25,7 +25,9 @@ pub struct StoredLimits {
 #[derive(Debug, thiserror::Error)]
 pub enum LimitsStoreError {
     #[error("invalid limits: {0}")]
-    Invalid(String),
+    Invalid(#[from] ParseLimitsError),
+    #[error("version must be the one the limits were loaded at")]
+    InvalidVersion,
     #[error("the limits changed since they were loaded; reload and try again")]
     Conflict,
     #[error(
@@ -58,16 +60,17 @@ impl LimitsStore {
 
     pub fn new(client: kube::Client, config: LimitsStoreConfig) -> Self {
         tracing::info!(
-            configmap = config.configmap,
+            configmap = config.configmap(),
             namespace = client.default_namespace(),
-            deployments = ?config.deployments,
+            deployments = ?config.deployments(),
             "request rate limits kept in a ConfigMap"
         );
+        let (configmap, rotated) = config.into_parts();
         Self {
             configmaps: Api::default_namespaced(client.clone()),
             deployments: Api::default_namespaced(client),
-            configmap: config.configmap,
-            rotated: config.deployments,
+            configmap,
+            rotated,
         }
     }
 
@@ -89,14 +92,12 @@ impl LimitsStore {
         version: Option<&str>,
         actor: &str,
     ) -> Result<StoredLimits, LimitsStoreError> {
-        RequestRateLimits::parse(limits).map_err(LimitsStoreError::Invalid)?;
+        RequestRateLimits::parse(limits)?;
         // The apiserver parses resourceVersion as an integer and reads blank
         // or zero (`0`, `00`, ...) as no precondition, which would make this
         // an unconditional overwrite.
         if version.is_some_and(|version| version.trim().trim_start_matches('0').is_empty()) {
-            return Err(LimitsStoreError::Invalid(
-                "version must be the one the limits were loaded at".to_owned(),
-            ));
+            return Err(LimitsStoreError::InvalidVersion);
         }
         let now = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)

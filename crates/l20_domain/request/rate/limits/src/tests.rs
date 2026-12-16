@@ -10,13 +10,14 @@ fn a_document_lists_limits_by_route_with_a_default() {
     .expect("valid document");
     assert_eq!(
         parsed,
-        RequestRateLimits {
-            default: 50.0,
-            routes: HashMap::from([
+        RequestRateLimits::new(
+            50.0,
+            HashMap::from([
                 (ROUTE.to_owned(), 400.0),
                 ("POST /v2/sandboxes".to_owned(), 0.5),
             ]),
-        }
+        )
+        .expect("valid limits")
     );
     assert_eq!(
         RequestRateLimits::parse("{}").expect("empty object"),
@@ -41,37 +42,43 @@ fn a_document_that_is_not_an_object_of_limits_fails() {
         assert!(RequestRateLimits::parse(document).is_err(), "{document:?}");
     }
     assert_eq!(
-        RequestRateLimits::parse(r#"{"POST /v1/sandboxes": 0}"#),
-        Err("POST /v1/sandboxes: every limit must be at least 0.001".to_owned())
+        RequestRateLimits::parse(r#"{"POST /v1/sandboxes": 0}"#)
+            .expect_err("below the floor")
+            .to_string(),
+        "POST /v1/sandboxes: every limit must be at least 0.001, not 0"
     );
+    assert!(matches!(
+        RequestRateLimits::parse("[]"),
+        Err(ParseLimitsError::Json { .. })
+    ));
 }
 
 #[test]
 fn a_blank_document_is_the_default_and_an_oversized_one_fails() {
     for document in ["", " ", " \n"] {
         assert_eq!(
-            RequestRateLimits::parse(document),
-            Ok(RequestRateLimits::default()),
+            RequestRateLimits::parse(document).expect("blank"),
+            RequestRateLimits::default(),
             "{document:?}"
         );
     }
     let at_cap = format!("{{}}{}", " ".repeat(MAX_DOCUMENT_BYTES - 2));
     assert_eq!(
-        RequestRateLimits::parse(&at_cap),
-        Ok(RequestRateLimits::default())
+        RequestRateLimits::parse(&at_cap).expect("at the cap"),
+        RequestRateLimits::default()
     );
-    assert_eq!(
-        RequestRateLimits::parse(&format!("{at_cap} ")),
-        Err("the document is over 65536 bytes".to_owned())
+    let error = RequestRateLimits::parse(&format!("{at_cap} ")).expect_err("over the cap");
+    assert!(
+        matches!(error, ParseLimitsError::TooLarge { bytes } if bytes == MAX_DOCUMENT_BYTES + 1),
+        "{error}"
     );
+    assert_eq!(error.to_string(), "the document is over 65536 bytes");
 }
 
 #[test]
 fn each_route_has_its_own_cluster_bucket() {
-    let limits = RequestRateLimits {
-        default: 2.0,
-        routes: HashMap::from([(ROUTE.to_owned(), 400.0)]),
-    };
+    let limits = RequestRateLimits::new(2.0, HashMap::from([(ROUTE.to_owned(), 400.0)]))
+        .expect("valid limits");
     for (route, rate) in [(ROUTE, 400.0), ("GET /other", 2.0)] {
         assert_eq!(
             limits.bucket("test", route),
@@ -83,10 +90,7 @@ fn each_route_has_its_own_cluster_bucket() {
 
 #[test]
 fn a_bucket_holds_at_least_one_token() {
-    let limits = RequestRateLimits {
-        default: 0.5,
-        routes: HashMap::new(),
-    };
+    let limits = RequestRateLimits::new(0.5, HashMap::new()).expect("valid limits");
     assert_eq!(
         limits.bucket("test", ROUTE).1,
         Quota {
@@ -105,12 +109,17 @@ fn a_mode_is_off_observe_or_enforce() {
         ("observe", RateLimitMode::Observe),
         (" enforce ", RateLimitMode::Enforce),
     ] {
-        assert_eq!(RateLimitMode::parse(raw), Ok(mode), "{raw:?}");
+        assert_eq!(raw.parse(), Ok(mode), "{raw:?}");
         if !raw.trim().is_empty() {
-            assert_eq!(mode.as_str(), raw.trim());
+            assert_eq!(mode.to_string(), raw.trim());
         }
     }
     for raw in ["on", "true", "Enforce", "1"] {
-        RateLimitMode::parse(raw).expect_err(raw);
+        assert_eq!(
+            raw.parse::<RateLimitMode>(),
+            Err(ParseRateLimitModeError {
+                raw: raw.to_owned()
+            }),
+        );
     }
 }

@@ -69,8 +69,8 @@ impl ApiRateLimiter {
     pub fn new(mode: RateLimitMode, bucket: RequestRateBucket, limits: RequestRateLimits) -> Self {
         tracing::info!(
             mode = mode.as_str(),
-            default_rps = limits.default,
-            routes = limits.routes.len(),
+            default_rps = limits.default_rps(),
+            routes = limits.route_count(),
             "request rate limits configured"
         );
         if mode == RateLimitMode::Off {

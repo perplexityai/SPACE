@@ -40,10 +40,11 @@ fn store(
                 .map_err(Box::<dyn std::error::Error + Send + Sync>::from)
         }
     });
-    let config = LimitsStoreConfig {
-        configmap: "space-api-rate-limits".to_owned(),
-        deployments: vec!["space-api".to_owned(), "space-api-canary".to_owned()],
-    };
+    let config = LimitsStoreConfig::new(
+        "space-api-rate-limits",
+        vec!["space-api".to_owned(), "space-api-canary".to_owned()],
+    )
+    .expect("names a Deployment");
     (
         LimitsStore::new(kube::Client::new(service, "space"), config),
         log,
@@ -174,7 +175,10 @@ async fn an_out_of_date_view_conflicts_and_bad_documents_are_refused() {
             .await
             .expect_err("refused");
         assert!(
-            matches!(error, LimitsStoreError::Invalid(_)),
+            matches!(
+                error,
+                LimitsStoreError::Invalid(_) | LimitsStoreError::InvalidVersion
+            ),
             "{version:?}: {error}"
         );
         assert!(log.lock().expect("log").is_empty());

@@ -109,7 +109,9 @@ mod kube {
 
     pub(super) fn store_error(error: &LimitsStoreError) -> Response {
         let status = match error {
-            LimitsStoreError::Invalid(_) => StatusCode::BAD_REQUEST,
+            LimitsStoreError::Invalid(_) | LimitsStoreError::InvalidVersion => {
+                StatusCode::BAD_REQUEST
+            }
             LimitsStoreError::Conflict => StatusCode::CONFLICT,
             LimitsStoreError::RotationFailed { .. } | LimitsStoreError::Kubernetes(_) => {
                 tracing::warn!(%error, "rate limit settings request failed");

@@ -83,7 +83,7 @@ fn the_settings_resolve_per_variable() {
             },
         ),
     ] {
-        assert_eq!(config(&vars), Ok(expected), "{vars:?}");
+        assert_eq!(config(&vars).expect("valid"), expected, "{vars:?}");
     }
 }
 
@@ -101,7 +101,7 @@ fn a_setting_that_does_not_parse_names_its_variable() {
         ),
     ] {
         let error = config(&vars).expect_err("invalid");
-        assert_eq!(error.var, var, "{vars:?}");
+        assert_eq!(error.var(), var, "{vars:?}");
         assert!(
             error.to_string().starts_with(&format!("{var}: ")),
             "{error}"
@@ -117,9 +117,13 @@ fn a_value_that_is_not_unicode_is_an_error() {
         (MODE_ENV, OsString::from("enforce")),
         (LIMITS_ENV, OsString::from_vec(vec![0xff])),
     ]));
-    assert_eq!(
-        RequestRateLimitConfig::from_environment(&env).map_err(|error| error.var),
-        Err(LIMITS_ENV)
+    let error = RequestRateLimitConfig::from_environment(&env).expect_err("not Unicode");
+    assert!(
+        matches!(
+            error,
+            RequestRateLimitConfigError::NotUnicode { var: LIMITS_ENV }
+        ),
+        "{error}"
     );
 }
 
@@ -134,10 +138,13 @@ fn store_config(
 }
 
 fn store(deployments: &[&str]) -> Option<LimitsStoreConfig> {
-    Some(LimitsStoreConfig {
-        configmap: "space-api-rate-limits".to_owned(),
-        deployments: deployments.iter().map(|name| (*name).to_owned()).collect(),
-    })
+    Some(
+        LimitsStoreConfig::new(
+            "space-api-rate-limits",
+            deployments.iter().map(|name| (*name).to_owned()).collect(),
+        )
+        .expect("names a Deployment"),
+    )
 }
 
 #[test]
@@ -166,7 +173,7 @@ fn the_editor_settings_resolve_per_variable() {
             store(&["space-api", "space-api-canary"]),
         ),
     ] {
-        assert_eq!(store_config(&vars), Ok(expected), "{vars:?}");
+        assert_eq!(store_config(&vars).expect("valid"), expected, "{vars:?}");
     }
 }
 
@@ -177,6 +184,7 @@ fn a_deployment_list_naming_none_is_an_error() {
         (DEPLOYMENTS_ENV, " , "),
     ])
     .expect_err("no Deployment");
+    assert!(matches!(error, RequestRateLimitConfigError::NoDeployments));
     assert_eq!(
         error.to_string(),
         "SPACE_API_RATE_LIMITS_DEPLOYMENTS: names no Deployment"
