@@ -118,12 +118,16 @@ pub(crate) const TEMPLATES_ROLLING_AFTER: &str = sql!(
 
 pub(crate) const TEMPLATES_CANARY_UNPINNED_FIRST: &str = sql!(
     "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4),
-     ranked AS MATERIALIZED (
+     has_legacy AS MATERIALIZED (
+         SELECT EXISTS (
+             SELECT 1 FROM runtime_upgrade_items i
+             WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2
+               AND i.last_error IS NOT NULL AND NOT starts_with(i.last_error, 'before fresh run started: ')
+               AND (i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: '))
+         ) AS yes
+     ),
+     ranked AS (
          SELECT i.subject_id,
-                CASE WHEN i.last_error IS NOT NULL
-                      AND NOT starts_with(i.last_error, 'before fresh run started: ')
-                      AND (i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: '))
-                     THEN 0 ELSE 1 END AS legacy_prio,
                 COALESCE(
                     (SELECT MIN(o.created_at) FROM template_releases o
                      WHERE o.template_name = r.template_name
@@ -135,17 +139,26 @@ pub(crate) const TEMPLATES_CANARY_UNPINNED_FIRST: &str = sql!(
          FROM runtime_upgrade_items i
          LEFT JOIN template_releases r ON r.id = i.subject_id
          WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2
+           AND (NOT (SELECT yes FROM has_legacy)
+                OR (i.last_error IS NOT NULL AND NOT starts_with(i.last_error, 'before fresh run started: ')
+                    AND (i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: '))))
      )
      SELECT (SELECT total FROM in_flight), ARRAY(
-         SELECT c.subject_id
-         FROM ranked c
-         WHERE c.legacy_prio = 0 OR NOT EXISTS (SELECT 1 FROM ranked l WHERE l.legacy_prio = 0)
+         SELECT c.subject_id FROM ranked c
          ORDER BY c.vca DESC, c.ca DESC, c.subject_id DESC
          LIMIT $3)"
 );
 
 pub(crate) const TEMPLATES_CANARY_UNPINNED_AFTER: &str = sql!(
     "WITH in_flight AS (SELECT count(*) AS total FROM runtime_upgrade_items WHERE campaign_id = $1 AND phase = $4),
+     has_legacy AS MATERIALIZED (
+         SELECT EXISTS (
+             SELECT 1 FROM runtime_upgrade_items i
+             WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2
+               AND i.last_error IS NOT NULL AND NOT starts_with(i.last_error, 'before fresh run started: ')
+               AND (i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: '))
+         ) AS yes
+     ),
      cursor_key AS MATERIALIZED (
          SELECT COALESCE(
                     (SELECT MIN(o.created_at) FROM template_releases o
@@ -158,12 +171,8 @@ pub(crate) const TEMPLATES_CANARY_UNPINNED_AFTER: &str = sql!(
          FROM template_releases r
          WHERE r.id = $6
      ),
-     ranked AS MATERIALIZED (
+     ranked AS (
          SELECT i.subject_id,
-                CASE WHEN i.last_error IS NOT NULL
-                      AND NOT starts_with(i.last_error, 'before fresh run started: ')
-                      AND (i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: '))
-                     THEN 0 ELSE 1 END AS legacy_prio,
                 COALESCE(
                     (SELECT MIN(o.created_at) FROM template_releases o
                      WHERE o.template_name = r.template_name
@@ -175,11 +184,12 @@ pub(crate) const TEMPLATES_CANARY_UNPINNED_AFTER: &str = sql!(
          FROM runtime_upgrade_items i
          LEFT JOIN template_releases r ON r.id = i.subject_id
          WHERE (SELECT total FROM in_flight) < $5 AND i.campaign_id = $1 AND i.phase = $2
+           AND (NOT (SELECT yes FROM has_legacy)
+                OR (i.last_error IS NOT NULL AND NOT starts_with(i.last_error, 'before fresh run started: ')
+                    AND (i.attempts > 0 OR i.last_error = 'run started' OR starts_with(i.last_error, 'after partial move: '))))
      )
      SELECT (SELECT total FROM in_flight), ARRAY(
-         SELECT r.subject_id
-         FROM ranked r
-         WHERE r.legacy_prio = 0 OR NOT EXISTS (SELECT 1 FROM ranked l WHERE l.legacy_prio = 0)
+         SELECT r.subject_id FROM ranked r
          ORDER BY ((r.vca, r.ca, r.subject_id) >= (
                       COALESCE((SELECT vca FROM cursor_key), '-infinity'::timestamptz),
                       COALESCE((SELECT ca FROM cursor_key), '-infinity'::timestamptz),
