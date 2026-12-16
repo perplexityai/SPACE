@@ -351,6 +351,8 @@ pub fn replace_retryable_remote_restore_source(
     expected_source: &str,
     selected_source: &str,
 ) -> Result<bool> {
+    // The accepted cleanup's replay key includes the original source.
+    // A retry chooses its source before claiming the transfer scope.
     let changed = conn.execute(
         "UPDATE sandboxes
          SET restore_storage_uri = ?1,
@@ -360,6 +362,8 @@ pub fn replace_retryable_remote_restore_source(
            AND restore_origin = 'remote'
            AND restore_phase IN ('metadata_staging', 'artifact_staging')
            AND restore_storage_uri = ?4
+           AND NOT EXISTS (SELECT 1 FROM jobs WHERE subject_id = ?3
+                           AND kind = ?5 AND status = 'pending')
            AND uid IS NULL
            AND slot IS NULL
            AND guest_cid IS NULL
@@ -371,7 +375,13 @@ pub fn replace_retryable_remote_restore_source(
            AND current_local_artifact_id IS NULL
            AND cleanup_completion IS NULL
            AND cleanup_keep_filesystem IS NULL",
-        params![selected_source, now()?, sandbox_id, expected_source],
+        params![
+            selected_source,
+            now()?,
+            sandbox_id,
+            expected_source,
+            DOWNLOAD_CLEANUP
+        ],
     )?;
     Ok(changed == 1)
 }

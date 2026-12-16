@@ -243,6 +243,11 @@ async fn retired_restore_releases_downloads_without_a_remote_source() {
     service.cancel_drain(1).unwrap();
     drop(service);
     let service = open(crate::db::Connection::open_at(&db_path).unwrap());
+    crate::service::recovery_cross_node::tests::retry_with_changed_source(
+        &service.db_conn().unwrap(),
+        id,
+        source,
+    );
     let (row, current) = read(&service);
     assert_eq!(
         crate::db::scan::restore_cleanup_obligations(
@@ -253,6 +258,24 @@ async fn retired_restore_releases_downloads_without_a_remote_source() {
         [(key.clone(), current.clone())]
     );
     assert_eq!(current, claim);
+    {
+        let db = service.db_conn().unwrap();
+        let later = ExecutionGeneration::new(9).unwrap();
+        let owner = SandboxActivationAttemptId::new();
+        assert!(
+            !crate::db::claim_retryable_restore_transfer_scope_if_current_or_newer(
+                &db, &key, scope, later, owner,
+            )
+            .unwrap()
+        );
+        assert!(
+            !crate::db::advance_exchanged_restore_cleanup_owner_if_newer(
+                &db, &key, scope, later, owner,
+            )
+            .unwrap()
+        );
+        assert!(!crate::db::retire_restore_transfer_scope_if_matches(&db, &key, scope).unwrap());
+    }
     assert!(snapshot.join("rootfs.btrfs-send").exists());
     service
         .retire_restore_download(
@@ -275,6 +298,22 @@ async fn retired_restore_releases_downloads_without_a_remote_source() {
         crate::db::restore_transfer_scope(&db, &key)
             .unwrap()
             .is_none()
+    );
+    crate::service::recovery_cross_node::tests::insert_remote_restoring_row(
+        &db,
+        &key,
+        &crate::restore_operation::RemoteRestoreOperation::metadata_staging(
+            source.parse().unwrap(),
+        ),
+    );
+    assert!(
+        crate::db::replace_retryable_remote_restore_source(
+            &db,
+            &key,
+            source,
+            "s3://snapshots/other?region=us-east-1",
+        )
+        .unwrap()
     );
 }
 
@@ -748,6 +787,25 @@ fn a_suspended_sandbox_is_evacuated_once_its_snapshot_is_durable() {
         matches!(disposing.actions.as_slice(), [PlannedAction::Dispose { artifact_id, .. }] if artifact_id == FULL_ARTIFACT)
     );
     assert!(disposing.evacuated.is_empty() && !disposing.pending.is_empty());
+    let declined = plan(
+        std::slice::from_ref(&suspended),
+        &PlanInputs {
+            dispose_suspended: true,
+            failures: BTreeMap::from([(
+                ("a".into(), DrainAction::Dispose),
+                DrainFailure {
+                    artifact: Some(FULL_ARTIFACT.into()),
+                    ..failed("superseded")
+                },
+            )]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        declined.evacuated,
+        [("a".into(), ArtifactKind::Full, FULL_ARTIFACT.into())]
+    );
+    assert!(declined.actions.is_empty() && declined.pending.is_empty());
     for action in [DrainAction::Upload, DrainAction::Dispose] {
         let in_flight = plan(
             std::slice::from_ref(&suspended),

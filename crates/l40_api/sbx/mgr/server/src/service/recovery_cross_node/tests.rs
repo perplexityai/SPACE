@@ -85,6 +85,25 @@ fn interrupted_restore_uses_the_incoming_authoritative_source() {
     assert_eq!(selected.as_wire(), incoming);
 }
 
+pub(in crate::service) fn retry_with_changed_source(
+    db: &crate::db::Connection,
+    id: SandboxId,
+    source: &str,
+) {
+    let original = ExactStorageUri::parse(source).unwrap();
+    let next = select_interrupted_restore_source(
+        Some("s3://snapshots/other?region=us-east-1"),
+        Some(original.clone()),
+    )
+    .unwrap()
+    .unwrap();
+    persist_selected_interrupted_restore_source(db, id, &original, &original).unwrap();
+    assert!(matches!(
+        persist_selected_interrupted_restore_source(db, id, &original, &next),
+        Err(crate::snapshot_restore::RestoreError::RestorePhaseTransitionLost { .. })
+    ));
+}
+
 #[test]
 fn interrupted_restore_persists_new_source_for_uri_less_retry() {
     let conn = crate::db::test_conn();

@@ -118,7 +118,7 @@ impl RunningAction {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct DrainFailure {
     pub(super) reason: String,
-    /// The artifact a failed upload was uploading.
+    /// The artifact of a failed upload or a declined suspend disposal.
     pub(super) artifact: Option<String>,
     /// How many times in a row this kind of work on the sandbox has failed
     /// under the generation.
@@ -1302,7 +1302,14 @@ pub(super) fn plan_with_findings(
             continue;
         }
         if let Step::Evacuated(artifact) = &stage.step {
-            if !inputs.dispose_suspended {
+            // A superseded durable capture can still be evacuated. This
+            // neither authorizes deletion nor certifies an empty worker.
+            let declined = stage.running.is_none()
+                && inputs
+                    .failures
+                    .get(&(id.clone(), DrainAction::Dispose))
+                    .is_some_and(|last| last.artifact.as_ref() == Some(artifact));
+            if !inputs.dispose_suspended || declined {
                 plan.evacuated
                     .push((id.clone(), ArtifactKind::Full, artifact.clone()));
             } else if stage.other_artifacts(inputs, row).next().is_none() {

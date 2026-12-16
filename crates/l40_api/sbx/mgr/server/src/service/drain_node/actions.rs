@@ -281,10 +281,21 @@ impl DrainActions {
     /// doesn't call this, so a job that completes leaves the count until the
     /// drain no longer works on the sandbox ([`Self::keep_failures_of`]).
     pub(super) fn finish(&self, generation: u64, sandbox_id: &str, failure: Option<String>) {
+        self.finish_with_declined_capture(generation, sandbox_id, failure, None);
+    }
+
+    fn finish_with_declined_capture(
+        &self,
+        generation: u64,
+        sandbox_id: &str,
+        failure: Option<String>,
+        declined: Option<String>,
+    ) {
         let target = lock(&self.running)
             .get(sandbox_id)
             .map(|action| (action.kind(), action.artifact().map(str::to_owned)));
         if let Some((kind, artifact)) = target {
+            let artifact = artifact.or(declined);
             let mut failures = lock(&self.failures);
             if failures.0 == Some(generation) {
                 let key = (sandbox_id.to_owned(), kind);
@@ -416,6 +427,10 @@ impl SandboxManagerService {
             // A state writer, so a restart handoff waits for it rather than
             // letting the next process start the same work beside it.
             let spawned = self.spawn_detached_state_writer("NodeDrain", &sandbox_id, async move {
+                let disposal = match &action {
+                    PlannedAction::Dispose { artifact_id, .. } => Some(artifact_id.clone()),
+                    _ => None,
+                };
                 let result = service.run_drain_action(generation, action).await;
                 if let Err(status) = &result {
                     tracing::warn!(
@@ -425,10 +440,17 @@ impl SandboxManagerService {
                         "node drain action failed; planned again once its retry backoff has passed"
                     );
                 }
-                service.drain_actions.finish(
+                // A refused handoff leaves the durable capture in place.
+                // A busy owner or failed transport instead retries the check.
+                let declined = disposal.filter(|_| {
+                    matches!(&result, Err(status)
+                    if status.code() == tonic::Code::FailedPrecondition)
+                });
+                service.drain_actions.finish_with_declined_capture(
                     generation,
                     &task_sandbox_id,
                     result.err().map(|status| status.message().to_owned()),
+                    declined,
                 );
             });
             if spawned.is_err() {

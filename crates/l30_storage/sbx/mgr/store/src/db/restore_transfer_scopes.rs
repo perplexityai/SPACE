@@ -230,6 +230,8 @@ pub fn advance_exchanged_restore_cleanup_owner_if_newer(
                 created_at = ?5
           WHERE sandbox_id = ?3
             AND transfer_scope_id = ?4
+            AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = ?6
+                            AND dedup_key = ?4 AND status = 'pending')
             AND execution_generation IS NOT NULL
             AND activation_attempt_id IS NOT NULL
             AND (
@@ -263,6 +265,7 @@ pub fn advance_exchanged_restore_cleanup_owner_if_newer(
             sandbox_id,
             transfer_scope_id.to_string(),
             now()?,
+            sandboxes::DOWNLOAD_CLEANUP,
         ],
     )?;
     Ok(changed == 1)
@@ -309,8 +312,14 @@ pub fn retire_restore_transfer_scope_if_matches(
 ) -> Result<bool> {
     let changed = conn.execute(
         "DELETE FROM sandbox_restore_transfer_scopes
-          WHERE sandbox_id = ?1 AND transfer_scope_id = ?2",
-        params![sandbox_id, transfer_scope_id.to_string()],
+          WHERE sandbox_id = ?1 AND transfer_scope_id = ?2
+            AND NOT EXISTS (SELECT 1 FROM jobs WHERE kind = ?3
+                            AND dedup_key = ?2 AND status = 'pending')",
+        params![
+            sandbox_id,
+            transfer_scope_id.to_string(),
+            sandboxes::DOWNLOAD_CLEANUP
+        ],
     )?;
     Ok(changed == 1)
 }

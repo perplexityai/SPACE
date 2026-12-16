@@ -89,17 +89,20 @@ def v2_drain_releases_a_superseded_capture(test: smoke.CommandSandboxFixture) ->
                 now=row.__dict__,
             )
 
-        with test.phase("drain the first worker with engine v2: its report lists X, and it reaches drained"):
-            drain.uncordon()
-            drain.drain()
-            drain.expect_listed_evacuated(resident.sandbox_id, x.artifact_id)
-            report = drain.expect_drained()
-            drain.expect_evacuated(report, [resident.sandbox_id])
-            expect_home_unmoved("drained")
+        # Enable the worker's disposal path. Refusing to repin X over Y
+        # must still leave X eligible for ordinary durable evacuation.
+        with drain.paused_capture_retention():
+            with test.phase("drain the first worker with engine v2: its report lists X, and it reaches drained"):
+                drain.uncordon()
+                drain.drain()
+                drain.expect_listed_evacuated(resident.sandbox_id, x.artifact_id)
+                report = drain.expect_drained()
+                drain.expect_evacuated(report, [resident.sandbox_id])
+                expect_home_unmoved("drained")
 
-        with test.phase(":terminate: the drain deletes the first worker's row; the sandbox's row is unmoved"):
-            drain.terminate()
-            expect_home_unmoved("terminated")
+            with test.phase(":terminate: the drain deletes the first worker's row; the sandbox's row is unmoved"):
+                drain.terminate()
+                expect_home_unmoved("terminated")
 
         with test.phase("a wake restores Y's memory, not X's"):
             test.record(
