@@ -136,8 +136,9 @@ async fn node_status_pages_hold_at_most_one_hundred_nodes() -> TestResult {
     let extra = NodeId::from_uuid(Uuid::parse_str(
         second_nodes[0]["node_id"].as_str().unwrap(),
     )?);
+    let mut tx = h.db.pool.begin().await?;
     if !pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan(
-        &h.db.pool,
+        &mut *tx,
         extra,
         uids.get(&extra).map(String::as_str),
     )
@@ -145,6 +146,7 @@ async fn node_status_pages_hold_at_most_one_hundred_nodes() -> TestResult {
     {
         return Err("the extra node was not deleted".into());
     }
+    tx.commit().await?;
     let (status, only) = h.get("/admin/api/v1/runtime-environments/nodes").await;
     assert_eq!(status, StatusCode::OK, "{only}");
     assert_eq!(only["nodes"].as_array().unwrap().len(), NODE_PAGE_SIZE);

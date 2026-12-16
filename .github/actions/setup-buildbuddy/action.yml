@@ -1,0 +1,106 @@
+name: Setup BuildBuddy
+description: Install Bazel client and organization-key wrapper
+inputs:
+  repo-cache:
+    description: Restore (and optionally save) Bazel repo_contents_cache
+    required: false
+    default: "true"
+  save-repo-cache:
+    description: Save Bazel repo_contents_cache on main push misses
+    required: false
+    default: "false"
+  save-download-cache:
+    description: Save full content-addressed Bazel --repository_cache on main push misses
+    required: false
+    default: "false"
+  repo-cache-prefix:
+    description: Cache key prefix for Bazel repo_contents_cache
+    required: false
+    default: "bazel-repo-contents-v2"
+runs:
+  using: composite
+  steps:
+    - uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
+      with:
+        bazelisk-cache: true
+        # Manage --repository_cache and --repo_contents_cache explicitly below
+        # so lockfile bumps start fresh on the saving main job instead of
+        # accumulating stale archives across lockfile versions.
+        repository-cache: false
+    # Content-addressed --repository_cache (~126 MB): holds both Bzlmod
+    # registry metadata and fetched source/.deb archives by sha256 so jobs do
+    # not hit upstream hosts at build time (including non-reproducible rules
+    # like rules_distroless deb_filemap that --repo_contents_cache cannot hold).
+    # Omit restore-keys on the saving job so lockfile bumps do not bloat.
+    - id: download-cache-save
+      if: ${{ inputs.save-download-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' }}
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ runner.temp }}/bazel-repository-cache
+        key: bazel-repo-download-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
+    - id: bcr-cache-populate
+      if: ${{ steps.download-cache-save.outputs.cache-hit != 'true' && inputs.save-download-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' }}
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        timeout 30 python3 "${{ github.action_path }}/populate_bcr_cache.py" \
+          "${{ github.workspace }}/MODULE.bazel.lock" \
+          "${{ runner.temp }}/bazel-repository-cache"
+    - id: download-cache-restore
+      if: ${{ !(inputs.save-download-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE') }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/bazel-repository-cache
+        key: bazel-repo-download-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
+        restore-keys: |
+          bazel-repo-download-cache-v1-${{ runner.os }}-${{ runner.arch }}-
+    # Fallback to the legacy BCR-only cache until the first main push populates
+    # bazel-repo-download-cache-v1. Restore at its original path because
+    # actions/cache hashes the path into the cache version, then copy into
+    # bazel-repository-cache.
+    - id: bcr-cache-fallback-restore
+      if: ${{ !(inputs.save-download-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE') && steps.download-cache-restore.outputs.cache-matched-key == '' }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/bazel-bcr-cache
+        key: bazel-bcr-cache-v1-${{ hashFiles('MODULE.bazel.lock') }}
+        restore-keys: |
+          bazel-bcr-cache-v1-
+    - if: ${{ steps.bcr-cache-fallback-restore.outputs.cache-matched-key != '' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "${RUNNER_TEMP}/bazel-repository-cache"
+        cp -a "${RUNNER_TEMP}/bazel-bcr-cache/." "${RUNNER_TEMP}/bazel-repository-cache/"
+    # Omit restore-keys on the saving step: Bazel's --repo_contents_cache GC
+    # (5m idle delay, 14d max age) never triggers on ephemeral CI runners, so
+    # restoring an older lockfile's cache before saving causes unbounded
+    # multi-GB growth across lockfile bumps.
+    - if: ${{ inputs.repo-cache == 'true' && inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' }}
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ runner.temp }}/bazel-repo-contents-cache
+        key: ${{ inputs.repo-cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
+    - if: ${{ inputs.repo-cache == 'true' && !(inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE') }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/bazel-repo-contents-cache
+        key: ${{ inputs.repo-cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
+        restore-keys: |
+          ${{ inputs.repo-cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-
+    - shell: bash
+      env:
+        REPO_CACHE: ${{ inputs.repo-cache }}
+      run: |
+        set -euo pipefail
+        echo "BAZEL_REAL=$(command -v bazel)" >> "$GITHUB_ENV"
+        mkdir -p "$RUNNER_TEMP/space-ci-bin"
+        echo "BAZEL_REPOSITORY_CACHE=$RUNNER_TEMP/bazel-repository-cache" >> "$GITHUB_ENV"
+        mkdir -p "$RUNNER_TEMP/bazel-repository-cache"
+        if [[ "$REPO_CACHE" == "true" ]]; then
+          echo "BAZEL_REPO_CONTENTS_CACHE=$RUNNER_TEMP/bazel-repo-contents-cache" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/bazel-repo-contents-cache"
+        fi
+        ln -s "$GITHUB_WORKSPACE/tools/ci/bazel.sh" "$RUNNER_TEMP/space-ci-bin/bazel"
+        echo "$RUNNER_TEMP/space-ci-bin" >> "$GITHUB_PATH"

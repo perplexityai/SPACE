@@ -749,11 +749,50 @@ where
     }
 }
 
+/// Optional integrations a private `main` installs at startup. Each is off by
+/// default, so [`run`] — which uses [`SbxMgrExtensions::default`] — behaves
+/// exactly as a process with none installed.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct SbxMgrExtensions {
+    feature_flags: Option<pplx_space_feature_flags::FeatureFlagClient>,
+}
+
+impl SbxMgrExtensions {
+    /// Use `feature_flags` instead of constructing the default client from the
+    /// environment via [`pplx_space_feature_flags::FeatureFlagClient::from_env`].
+    pub fn with_feature_flags(
+        mut self,
+        feature_flags: pplx_space_feature_flags::FeatureFlagClient,
+    ) -> Self {
+        self.feature_flags = Some(feature_flags);
+        self
+    }
+}
+
+impl std::fmt::Debug for SbxMgrExtensions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SbxMgrExtensions")
+            .field("feature_flags", &self.feature_flags.is_some())
+            .finish()
+    }
+}
+
 /// Run the sandbox manager until `shutdown_token` fires and the restart
 /// handoff completes, or a fatal startup condition ends it. Telemetry must
 /// already be initialized by the caller.
 pub async fn run(
     config: SbxMgrRunConfig,
+    shutdown_token: CancellationToken,
+) -> Result<(), RunSbxMgrError> {
+    run_with(config, SbxMgrExtensions::default(), shutdown_token).await
+}
+
+/// [`run`] with optional integrations installed.
+pub async fn run_with(
+    config: SbxMgrRunConfig,
+    extensions: SbxMgrExtensions,
     shutdown_token: CancellationToken,
 ) -> Result<(), RunSbxMgrError> {
     let service_config = crate::config::load().map_err(RunSbxMgrError::Config)?;
@@ -832,6 +871,7 @@ pub async fn run(
             node_managed_by,
             route_ed25519_verification_bundle,
             node_manager: node_manager.clone(),
+            feature_flags: extensions.feature_flags,
             ..Default::default()
         },
         service_config,

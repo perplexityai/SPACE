@@ -48,16 +48,18 @@ use pplx_space_node_api_client::cluster::{
     connect_from_env as connect_cluster_api_from_env,
 };
 use pplx_space_node_api_client::proto::{
-    FindTemplateReleaseRequest, RegisterTemplateReleaseRequest, RegisterTemplateRequest,
+    FindTemplateReleaseRequest, FindTemplateReleaseResponse, RegisterTemplateReleaseRequest,
+    RegisterTemplateReleaseResponse, RegisterTemplateRequest, RegisterTemplateResponse,
 };
 use pplx_space_object_store::{
     ObjectCredentials, ObjectCredentialsError, ObjectStore, ObjectStoreError, ObjectTarget,
     S3ObjectStore,
 };
 use pplx_space_template_manifest::TemplateManifest;
+pub use pplx_space_template_model::TemplateTag;
 use pplx_space_template_model::{
-    DEFAULT_TEMPLATE_TAG, TemplateName, TemplateReference, TemplateReferenceParseError,
-    TemplateSelector,
+    DEFAULT_TEMPLATE_TAG, TemplateName, TemplateParseError, TemplateReference,
+    TemplateReferenceParseError, TemplateSelector, TemplateTagParseError,
 };
 use tokio::sync::OnceCell;
 use tonic::Code;
@@ -123,6 +125,110 @@ impl std::fmt::Display for TemplatePin {
     }
 }
 
+/// One `--tag` argument: either a bare `<tag>` applied to every pinned
+/// template or a scoped `<template>=<tag>` applied only to `<template>`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublishTag {
+    template: Option<TemplateName>,
+    tag: TemplateTag,
+}
+
+impl PublishTag {
+    pub fn bare(tag: TemplateTag) -> Self {
+        Self {
+            template: None,
+            tag,
+        }
+    }
+
+    pub fn scoped(template: TemplateName, tag: TemplateTag) -> Self {
+        Self {
+            template: Some(template),
+            tag,
+        }
+    }
+
+    pub fn template(&self) -> Option<&TemplateName> {
+        self.template.as_ref()
+    }
+
+    pub fn tag(&self) -> &TemplateTag {
+        &self.tag
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PublishTagParseError {
+    #[error("invalid scoped tag '{value}': extra '=' in tag name")]
+    ExtraEquals { value: String },
+    #[error("invalid template name in '--tag {value}': {source}")]
+    InvalidTemplate {
+        value: String,
+        #[source]
+        source: TemplateParseError,
+    },
+    #[error("invalid tag in '--tag {value}': {source}")]
+    InvalidTag {
+        value: String,
+        #[source]
+        source: TemplateTagParseError,
+    },
+    #[error("'--tag {value}' cannot target mutable 'latest'")]
+    LatestForbidden { value: String },
+}
+
+impl FromStr for PublishTag {
+    type Err = PublishTagParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if let Some((template_raw, tag_raw)) = value.split_once('=') {
+            if tag_raw.contains('=') {
+                return Err(PublishTagParseError::ExtraEquals {
+                    value: value.to_string(),
+                });
+            }
+            let template = TemplateName::parse(template_raw).map_err(|source| {
+                PublishTagParseError::InvalidTemplate {
+                    value: value.to_string(),
+                    source,
+                }
+            })?;
+            let tag =
+                TemplateTag::parse(tag_raw).map_err(|source| PublishTagParseError::InvalidTag {
+                    value: value.to_string(),
+                    source,
+                })?;
+            if tag.as_str().eq_ignore_ascii_case(DEFAULT_TEMPLATE_TAG) {
+                return Err(PublishTagParseError::LatestForbidden {
+                    value: value.to_string(),
+                });
+            }
+            Ok(Self::scoped(template, tag))
+        } else {
+            let tag =
+                TemplateTag::parse(value).map_err(|source| PublishTagParseError::InvalidTag {
+                    value: value.to_string(),
+                    source,
+                })?;
+            if tag.as_str().eq_ignore_ascii_case(DEFAULT_TEMPLATE_TAG) {
+                return Err(PublishTagParseError::LatestForbidden {
+                    value: value.to_string(),
+                });
+            }
+            Ok(Self::bare(tag))
+        }
+    }
+}
+
+impl std::fmt::Display for PublishTag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.template {
+            Some(template) => write!(f, "{}={}", template.as_str(), self.tag.as_str()),
+            None => f.write_str(self.tag.as_str()),
+        }
+    }
+}
+
 /// What one pin did, so the run's log reads as a per-template ledger.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PinOutcome {
@@ -155,15 +261,38 @@ impl std::fmt::Display for PinOutcome {
 /// identifies the pin and the artifact an operator has to look at.
 #[derive(Debug, thiserror::Error)]
 pub enum RunTemplatePublishError {
+    #[error("--no-latest requires at least one --tag")]
+    NoTagsConfigured,
+    #[error("--tag cannot target mutable 'latest'")]
+    LatestTagForbidden,
+    #[error("scoped tag '{template}={tag}' does not match any pinned --template")]
+    UnknownTagTemplate {
+        template: TemplateName,
+        tag: TemplateTag,
+    },
+    #[error(
+        "{template}: --no-latest requires at least one matching --tag for every pinned template"
+    )]
+    TemplateMissingTags { template: TemplateName },
     #[error("cluster api connect failed: {0}")]
     ClusterApiConnect(#[from] ConnectClusterApiError),
     #[error(transparent)]
     Credentials(#[from] ObjectCredentialsError),
-    #[error("{template}: looking up the latest release failed: {source}")]
+    #[error("{template}: looking up release tag '{tag}' failed: {source}")]
     FindRelease {
         template: TemplateName,
+        tag: TemplateTag,
         #[source]
         source: tonic::Status,
+    },
+    #[error(
+        "{template}: immutable tag '{tag}' already resolves to '{resolved}', not pinned {pinned}"
+    )]
+    TagConflict {
+        template: TemplateName,
+        tag: TemplateTag,
+        resolved: String,
+        pinned: ContentHash,
     },
     #[error("{template}: object store operation on '{key}' failed: {source}")]
     ObjectStore {
@@ -272,6 +401,17 @@ pub struct TemplatePublishRunConfig {
 
     /// Source bucket region. `None` means `region`.
     pub source_region: Option<String>,
+
+    /// Extra tags to attach to published releases. A bare `<tag>` applies to
+    /// every pinned template; a scoped `<template>=<tag>` applies only to that
+    /// template. When `no_latest` is false, `latest` is attached alongside
+    /// these tags; when `no_latest` is true, only matching tags (plus each
+    /// release's own digest) are attached.
+    pub tags: Vec<PublishTag>,
+
+    /// Do not attach or move the mutable `latest` tag. Requires at least one
+    /// matching tag in `tags` for every pinned template and rejects `latest`.
+    pub no_latest: bool,
 }
 
 impl TemplatePublishRunConfig {
@@ -294,11 +434,63 @@ impl TemplatePublishRunConfig {
                 .unwrap_or_else(|| self.region.clone()),
         }
     }
+
+    fn resolved_tags_by_pin(&self) -> Result<Vec<Vec<TemplateTag>>, RunTemplatePublishError> {
+        if self.no_latest && self.tags.is_empty() {
+            return Err(RunTemplatePublishError::NoTagsConfigured);
+        }
+
+        for entry in &self.tags {
+            if entry
+                .tag()
+                .as_str()
+                .eq_ignore_ascii_case(DEFAULT_TEMPLATE_TAG)
+            {
+                return Err(RunTemplatePublishError::LatestTagForbidden);
+            }
+            if let Some(target_template) = entry.template()
+                && !self
+                    .templates
+                    .iter()
+                    .any(|pin| &pin.template == target_template)
+            {
+                return Err(RunTemplatePublishError::UnknownTagTemplate {
+                    template: target_template.clone(),
+                    tag: entry.tag().clone(),
+                });
+            }
+        }
+
+        let mut per_pin = Vec::with_capacity(self.templates.len());
+        for pin in &self.templates {
+            let mut resolved = Vec::new();
+            if !self.no_latest {
+                resolved.push(TemplateTag::latest());
+            }
+            for entry in &self.tags {
+                if entry
+                    .template()
+                    .is_none_or(|target_template| target_template == &pin.template)
+                    && !resolved.contains(entry.tag())
+                {
+                    resolved.push(entry.tag().clone());
+                }
+            }
+            if self.no_latest && resolved.is_empty() {
+                return Err(RunTemplatePublishError::TemplateMissingTags {
+                    template: pin.template.clone(),
+                });
+            }
+            per_pin.push(resolved);
+        }
+        Ok(per_pin)
+    }
 }
 
 /// Settles every pin in `config`, in order: publishing what is missing and
 /// leaving alone what already resolves.
 pub async fn run(config: TemplatePublishRunConfig) -> Result<(), RunTemplatePublishError> {
+    let per_pin_tags = config.resolved_tags_by_pin()?;
     let destination = config.destination();
     let source = config.source();
     let mut cluster_api = connect_cluster_api_from_env().await?;
@@ -313,10 +505,12 @@ pub async fn run(config: TemplatePublishRunConfig) -> Result<(), RunTemplatePubl
         pins = config.templates.len(),
         destination_bucket = destination.bucket,
         source_bucket = source.bucket,
+        no_latest = config.no_latest,
         "publishing pinned template releases"
     );
 
-    for pin in &config.templates {
+    let use_conditional_tags = !config.tags.is_empty();
+    for (pin, target_tags) in config.templates.iter().zip(&per_pin_tags) {
         let outcome = publish_pin(
             &mut cluster_api,
             &store,
@@ -324,6 +518,10 @@ pub async fn run(config: TemplatePublishRunConfig) -> Result<(), RunTemplatePubl
             &destination,
             &source,
             pin,
+            PinTagPlan {
+                target_tags,
+                use_conditional_tags,
+            },
         )
         .await?;
         info!(
@@ -351,24 +549,77 @@ impl Credentials {
     }
 }
 
+trait TemplateReleaseRegistry {
+    async fn find_template_release(
+        &mut self,
+        request: FindTemplateReleaseRequest,
+    ) -> Result<FindTemplateReleaseResponse, tonic::Status>;
+
+    async fn register_template(
+        &mut self,
+        request: RegisterTemplateRequest,
+    ) -> Result<RegisterTemplateResponse, tonic::Status>;
+
+    async fn register_template_release(
+        &mut self,
+        request: RegisterTemplateReleaseRequest,
+    ) -> Result<RegisterTemplateReleaseResponse, tonic::Status>;
+}
+
+impl TemplateReleaseRegistry for AuthenticatedClusterApiClient {
+    async fn find_template_release(
+        &mut self,
+        request: FindTemplateReleaseRequest,
+    ) -> Result<FindTemplateReleaseResponse, tonic::Status> {
+        AuthenticatedClusterApiClient::find_template_release(self, request)
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
+    async fn register_template(
+        &mut self,
+        request: RegisterTemplateRequest,
+    ) -> Result<RegisterTemplateResponse, tonic::Status> {
+        AuthenticatedClusterApiClient::register_template(self, request)
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
+    async fn register_template_release(
+        &mut self,
+        request: RegisterTemplateReleaseRequest,
+    ) -> Result<RegisterTemplateReleaseResponse, tonic::Status> {
+        AuthenticatedClusterApiClient::register_template_release(self, request)
+            .await
+            .map(tonic::Response::into_inner)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PinTagPlan<'a> {
+    target_tags: &'a [TemplateTag],
+    use_conditional_tags: bool,
+}
+
 async fn publish_pin(
-    cluster_api: &mut AuthenticatedClusterApiClient,
+    cluster_api: &mut impl TemplateReleaseRegistry,
     store: &impl ObjectStore,
     credentials: &Credentials,
     destination: &BucketLocation,
     source: &BucketLocation,
     pin: &TemplatePin,
+    tag_plan: PinTagPlan<'_>,
 ) -> Result<PinOutcome, RunTemplatePublishError> {
-    if let Some(resolved) = resolved_latest_hash(cluster_api, &pin.template).await? {
-        // Deliberately indifferent to whether the resolved hash matches the
-        // pin: this is a bootstrap, and re-pointing `latest` at an older build
-        // is a rollback an operator asks for through the builder, never a side
-        // effect of a routine deploy.
+    let missing = missing_target_tags(cluster_api, pin, tag_plan.target_tags).await?;
+    if missing.is_empty() {
+        // Mutable `latest` is deliberately skipped regardless of hash so a
+        // routine publish never drags `latest` backwards; every explicit tag
+        // has already been verified by `missing_target_tags` to resolve to
+        // `pin.content_hash`.
         info!(
             template = pin.template.as_str(),
             pinned = %pin.content_hash,
-            resolved,
-            "latest already resolves; leaving this template alone"
+            "all target tags already resolve; leaving this template alone"
         );
         return Ok(PinOutcome::AlreadyPublished);
     }
@@ -376,26 +627,33 @@ async fn publish_pin(
     let copied = ensure_artifacts(store, credentials, destination, source, pin).await?;
     let execution = verify_manifest(store, credentials, destination, pin).await?;
 
-    // Re-checked immediately before writing the tag. Copying an artifact set can
-    // take minutes, and `RegisterTemplateRelease` tag writes are
-    // last-writer-wins, so a builder that published this template's first
-    // `latest` during the copy would otherwise be overwritten by the pin — the
-    // exact rollback the floor rule exists to prevent.
-    //
-    // This narrows the window to one RPC round-trip rather than closing it.
-    // Closing it needs the tag write to be conditional server-side (a
-    // tag-if-absent mode on `RegisterTemplateRelease`), which would also make
-    // the guarantee hold for every publisher instead of just this one.
-    if let Some(resolved) = resolved_latest_hash(cluster_api, &pin.template).await? {
+    // Re-checked immediately before writing the tags. Copying an artifact set
+    // can take minutes, so re-checking skips already-published tags and fails
+    // fast before registration; explicit tags are also sent via
+    // `RegisterTemplateReleaseRequest.immutable_tags` so the server enforces
+    // non-overwrite atomically inside the registration transaction.
+    let missing = missing_target_tags(cluster_api, pin, tag_plan.target_tags).await?;
+    if missing.is_empty() {
         info!(
             template = pin.template.as_str(),
             pinned = %pin.content_hash,
-            resolved,
-            "latest was published while artifacts were being copied; leaving the tag alone"
+            "all target tags were published while artifacts were being copied; leaving tags alone"
         );
         return Ok(PinOutcome::AlreadyPublished);
     }
-    register(cluster_api, destination, pin, execution).await?;
+    let register_latest = missing
+        .iter()
+        .any(|tag| tag.as_str() == DEFAULT_TEMPLATE_TAG);
+    register(
+        cluster_api,
+        destination,
+        pin,
+        execution,
+        tag_plan.target_tags,
+        register_latest,
+        tag_plan.use_conditional_tags,
+    )
+    .await?;
 
     Ok(if copied {
         PinOutcome::CopiedAndRegistered
@@ -404,11 +662,68 @@ async fn publish_pin(
     })
 }
 
-/// Content hash `latest` currently resolves to, or `None` when the template has
-/// no `latest` release yet.
-async fn resolved_latest_hash(
-    cluster_api: &mut AuthenticatedClusterApiClient,
+/// Evaluates an existing tag lookup for `pin`.
+///
+/// Returns `Ok(true)` when the tag is missing and should be registered,
+/// `Ok(false)` when it should be skipped, or `Err(TagConflict)` when any
+/// explicit tag (`tag != "latest"`) already resolves to a content hash other
+/// than `pin.content_hash`. The floor-rule skip for mismatched hashes applies
+/// only to mutable `latest`.
+fn should_register_tag(
+    pin: &TemplatePin,
+    tag: &TemplateTag,
+    resolved: Option<&str>,
+) -> Result<bool, RunTemplatePublishError> {
+    let Some(resolved) = resolved else {
+        return Ok(true);
+    };
+    if tag.as_str() != DEFAULT_TEMPLATE_TAG
+        && !resolved
+            .parse::<ContentHash>()
+            .is_ok_and(|hash| hash == pin.content_hash)
+    {
+        return Err(RunTemplatePublishError::TagConflict {
+            template: pin.template.clone(),
+            tag: tag.clone(),
+            resolved: resolved.to_string(),
+            pinned: pin.content_hash,
+        });
+    }
+    info!(
+        template = pin.template.as_str(),
+        tag = tag.as_str(),
+        resolved,
+        "target tag already resolves; skipping tag"
+    );
+    Ok(false)
+}
+
+/// Returns the subset of `target_tags` that do not currently resolve for `pin`.
+///
+/// Any explicit tag (`tag != "latest"`) that already resolves to a content hash
+/// other than `pin.content_hash` returns [`RunTemplatePublishError::TagConflict`],
+/// in both default mode and `--no-latest` mode.
+async fn missing_target_tags(
+    cluster_api: &mut impl TemplateReleaseRegistry,
+    pin: &TemplatePin,
+    target_tags: &[TemplateTag],
+) -> Result<Vec<TemplateTag>, RunTemplatePublishError> {
+    let mut missing = Vec::new();
+    for tag in target_tags {
+        let resolved = resolved_tag_hash(cluster_api, &pin.template, tag).await?;
+        if should_register_tag(pin, tag, resolved.as_deref())? {
+            missing.push(tag.clone());
+        }
+    }
+    Ok(missing)
+}
+
+/// Content hash `tag` currently resolves to, or `None` when the template has
+/// no release for `tag` yet.
+async fn resolved_tag_hash(
+    cluster_api: &mut impl TemplateReleaseRegistry,
     template: &TemplateName,
+    tag: &TemplateTag,
 ) -> Result<Option<String>, RunTemplatePublishError> {
     let request = FindTemplateReleaseRequest {
         environment: None,
@@ -416,18 +731,27 @@ async fn resolved_latest_hash(
         caller_org_id: None,
         template_name: template.as_str().to_string(),
         runtime: RUNTIME_FIRECRACKER_ALIAS.to_string(),
-        tag: DEFAULT_TEMPLATE_TAG.to_string(),
+        tag: tag.as_str().to_string(),
     };
     match cluster_api.find_template_release(request).await {
-        // An OK response carrying no release is a protocol the server does not
-        // document (it answers NOT_FOUND instead), so treat it as absent rather
-        // than as a skip. Registration is an upsert, so publishing something
-        // already published costs nothing; skipping something that is not
-        // published leaves the cluster unable to create a sandbox.
-        Ok(response) => Ok(response.into_inner().release.map(|release| release.hash)),
+        Ok(response) => match response.release {
+            Some(release) => Ok(Some(release.hash)),
+            // An OK response carrying no release is undocumented (the server
+            // answers NOT_FOUND). Treat it as absent only for mutable `latest`;
+            // fail closed for explicit tags so we never overwrite an existing tag.
+            None if tag.as_str() == DEFAULT_TEMPLATE_TAG => Ok(None),
+            None => Err(RunTemplatePublishError::FindRelease {
+                template: template.clone(),
+                tag: tag.clone(),
+                source: tonic::Status::internal(
+                    "FindTemplateRelease returned OK without a release",
+                ),
+            }),
+        },
         Err(status) if status.code() == Code::NotFound => Ok(None),
         Err(source) => Err(RunTemplatePublishError::FindRelease {
             template: template.clone(),
+            tag: tag.clone(),
             source,
         }),
     }
@@ -656,11 +980,67 @@ fn manifest_verdict(manifest: &TemplateManifest, pin: &TemplatePin) -> ManifestV
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct RegistrationTags {
+    tags: Vec<String>,
+    immutable_tags: Vec<String>,
+    bind_latest_if_absent: bool,
+}
+
+fn split_release_tags(
+    pin: &TemplatePin,
+    target_tags: &[TemplateTag],
+    register_latest: bool,
+    use_conditional_tags: bool,
+) -> RegistrationTags {
+    let explicit: Vec<String> = target_tags
+        .iter()
+        .filter(|tag| tag.as_str() != DEFAULT_TEMPLATE_TAG)
+        .map(|tag| tag.as_str().to_string())
+        .collect();
+    if !use_conditional_tags && explicit.is_empty() {
+        // Default `latest`-only publish: keep the legacy `tags` wire format so
+        // callers without `--tag` remain compatible with older servers.
+        let mut tags = Vec::with_capacity(2);
+        tags.push(pin.content_hash.to_string());
+        if register_latest {
+            tags.push(DEFAULT_TEMPLATE_TAG.to_string());
+        }
+        RegistrationTags {
+            tags,
+            immutable_tags: Vec::new(),
+            bind_latest_if_absent: false,
+        }
+    } else {
+        // Tagged invocation (`--tag` supplied): pass the digest tag and any
+        // explicit tags in `immutable_tags` with `tags` empty, and carry
+        // `latest` via `bind_latest_if_absent`. Servers built before fields
+        // 11-12 reject empty `tags` with INVALID_ARGUMENT before opening a
+        // transaction, so an old server can never move `latest` while ignoring
+        // `immutable_tags`.
+        let mut immutable_tags = Vec::with_capacity(explicit.len() + 1);
+        immutable_tags.push(pin.content_hash.to_string());
+        for tag in explicit {
+            if !immutable_tags.contains(&tag) {
+                immutable_tags.push(tag);
+            }
+        }
+        RegistrationTags {
+            tags: Vec::new(),
+            immutable_tags,
+            bind_latest_if_absent: register_latest,
+        }
+    }
+}
+
 async fn register(
-    cluster_api: &mut AuthenticatedClusterApiClient,
+    cluster_api: &mut impl TemplateReleaseRegistry,
     destination: &BucketLocation,
     pin: &TemplatePin,
     execution: Option<ExecutionMetadata>,
+    target_tags: &[TemplateTag],
+    register_latest: bool,
+    use_conditional_tags: bool,
 ) -> Result<(), RunTemplatePublishError> {
     match cluster_api
         .register_template(RegisterTemplateRequest {
@@ -683,26 +1063,35 @@ async fn register(
     }
 
     let storage_uri = destination.storage_uri(pin);
+    let RegistrationTags {
+        tags,
+        immutable_tags,
+        bind_latest_if_absent,
+    } = split_release_tags(pin, target_tags, register_latest, use_conditional_tags);
     info!(
         template = pin.template.as_str(),
         content_hash = %pin.content_hash,
         storage_uri,
+        ?tags,
+        ?immutable_tags,
+        bind_latest_if_absent,
         "registering release"
     );
-    cluster_api
+    let response = cluster_api
         .register_template_release(RegisterTemplateReleaseRequest {
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: pin.template.as_str().to_string(),
             runtime: RUNTIME_FIRECRACKER_ALIAS.to_string(),
             hash: pin.content_hash.to_string(),
-            // Its own digest alongside `latest`, matching what the builder
-            // attaches, so the release is addressable by hash without relying
-            // on a mutable tag.
-            tags: vec![
-                pin.content_hash.to_string(),
-                DEFAULT_TEMPLATE_TAG.to_string(),
-            ],
+            // Default publishes send `[content_hash, "latest"]`; explicit
+            // `--tag` publishes leave `tags` empty and use `immutable_tags` +
+            // `bind_latest_if_absent` so older servers fail closed before write.
+            tags,
+            // Every requested explicit `--tag` (plus the digest tag) is
+            // confirmed atomically inside the registration transaction.
+            immutable_tags: immutable_tags.clone(),
+            bind_latest_if_absent,
             storage_connection_strings: vec![storage_uri],
             org_id: None,
             // Carried so a bootstrapped release is indistinguishable from a
@@ -711,11 +1100,48 @@ async fn register(
             execution,
         })
         .await
-        .map(|_| ())
         .map_err(|source| RunTemplatePublishError::RegisterTemplateRelease {
             template: pin.template.clone(),
             source,
-        })
+        })?;
+
+    // Fail closed if an older server ignored unknown proto field `immutable_tags`.
+    for expected in &immutable_tags {
+        if !response.tags.iter().any(|t| t.tag == *expected) {
+            return Err(RunTemplatePublishError::RegisterTemplateRelease {
+                template: pin.template.clone(),
+                source: tonic::Status::unimplemented(format!(
+                    "server did not register immutable tag '{expected}'; upgrade cluster-api"
+                )),
+            });
+        }
+    }
+    if register_latest {
+        let latest_in_response = response.tags.iter().any(|t| t.tag == DEFAULT_TEMPLATE_TAG);
+        let looked_up_latest = if latest_in_response {
+            None
+        } else {
+            resolved_tag_hash(cluster_api, &pin.template, &TemplateTag::latest()).await?
+        };
+        verify_latest_bound(pin, latest_in_response, looked_up_latest.as_deref())?;
+    }
+    Ok(())
+}
+
+fn verify_latest_bound(
+    pin: &TemplatePin,
+    latest_in_response: bool,
+    looked_up_latest: Option<&str>,
+) -> Result<(), RunTemplatePublishError> {
+    if latest_in_response || looked_up_latest.is_some() {
+        return Ok(());
+    }
+    Err(RunTemplatePublishError::RegisterTemplateRelease {
+        template: pin.template.clone(),
+        source: tonic::Status::failed_precondition(
+            "template release was registered, but mutable tag 'latest' remains unbound (e.g. twin registration without 'latest' on the original release)",
+        ),
+    })
 }
 
 #[cfg(test)]

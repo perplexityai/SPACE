@@ -57,6 +57,11 @@ use pplx_space_auto_lifecycle::{
 };
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
 
+use crate::lifecycle_writer_test_support::{
+    UnsettledUpgradePod, assert_left_for_retry, insert_unsettled_stopped_runtime_upgrade,
+    kubernetes_substrate, seed_stopped_upgrade_row, unsettled_upgrade_row,
+};
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -1218,6 +1223,54 @@ async fn split_operation_expired_stopped_row_has_no_orphan_owner_proof() -> Test
         .await?;
         assert!(candidates.iter().all(|row| row.sandbox_id != sandbox_id));
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stopped_runtime_upgrade_execution_is_never_an_orphan_candidate() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let cursor = SandboxId::from_uuid(Uuid::max());
+    for lease_secs in [300_i64, -3600] {
+        let sandbox_id = seed_stopped_upgrade_row(&db.pool, lease_secs, false).await?;
+        let rows = list_candidates_after(&Db::from(db.pool.clone()), None, cursor, 100).await?;
+        assert!(
+            rows.iter().all(|row| row.sandbox_id != sandbox_id),
+            "lease {lease_secs}s"
+        );
+    }
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::with_its_pod(UnsettledUpgradePod::Running)]
+#[case::before_its_pod(UnsettledUpgradePod::NeverCreated)]
+#[tokio::test(flavor = "current_thread")]
+async fn an_unsettled_stopped_runtime_upgrade_row_is_left_for_its_retry(
+    #[case] pod: UnsettledUpgradePod,
+) -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let sandbox_id = insert_unsettled_stopped_runtime_upgrade(pool, pod).await?;
+    let before = unsettled_upgrade_row(pool, sandbox_id)
+        .await?
+        .ok_or("seeded row missing")?;
+    let sink = SubstrateActionSink::new(
+        pool.clone(),
+        Arc::new(kubernetes_substrate(pool)?),
+        DEFAULT_LOST_IDLE,
+    );
+    let mut reconciler = Reconciler::new(config(0, 1000, false), FakePresence::default(), sink);
+
+    assert_eq!(reconciler.tick(Instant::now()).await, TickReport::default());
+    assert_left_for_retry(
+        &before,
+        unsettled_upgrade_row(pool, sandbox_id).await?.as_ref(),
+        "orphaned-sandbox tick",
+    );
     Ok(())
 }
 

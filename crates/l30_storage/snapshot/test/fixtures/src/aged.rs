@@ -18,6 +18,40 @@ use sqlx::types::{Json, JsonValue, Uuid};
 
 use crate::{DbError, DbTime, Executor};
 
+/// Ready full captures taken a minute ago on `source_node_id`, each backing
+/// its sandbox's current suspend artifact in that sandbox's organization.
+///
+/// Stands in for `pplx_space_snapshot_store::insert` followed by
+/// `upload::finalize_attempt`. Registration dates a new suspend upload at
+/// `NOW()` and finalization leaves that clock alone. The bulk insert returns
+/// each generated capture key directly to its storage location write.
+pub async fn insert_ready_full_captures_a_minute_ago(
+    executor: impl Executor<'_>,
+    source_node_id: NodeId,
+    sandbox_ids: &[SandboxId],
+) -> Result<(), DbError> {
+    sqlx::query(sql!(
+        "WITH captures AS (
+             INSERT INTO snapshots
+                 (id, sandbox_id, source_node_id, type, state, timestamp,
+                  local_artifact_id, artifact_kind, artifact_origin, org_id)
+             SELECT space_uuid_v7(), id, $1, 'full', 'ready', NOW() - INTERVAL '1 minute',
+                    current_local_artifact_id, 'full', 'suspend', org_id
+               FROM sandboxes
+              WHERE id = ANY($2)
+             RETURNING id, sandbox_id, org_id
+         )
+         INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+         SELECT id, 's3://test-bucket/readiness/' || sandbox_id || '?region=us-east-1', org_id
+           FROM captures"
+    ))
+    .bind(source_node_id)
+    .bind(sandbox_ids)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(())
+}
+
 /// The snapshot [`insert_snapshot_minutes_after_lifecycle_change`] writes,
 /// in the migrations' seed org.
 #[derive(Clone, Copy, Debug)]

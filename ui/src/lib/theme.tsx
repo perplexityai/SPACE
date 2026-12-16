@@ -1,5 +1,3 @@
-'use client';
-
 import { createContext, useContext, useEffect, useMemo, useState, ReactNode } from 'react';
 import { ConfigProvider } from 'antd';
 import { createCuriosityTheme } from './curiosity-theme';

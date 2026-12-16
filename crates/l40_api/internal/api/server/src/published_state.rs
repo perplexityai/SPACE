@@ -43,7 +43,7 @@ use pplx_space_state_reconciliation::{
 use pplx_space_template_mgr_client::proto::SnapshotInfo;
 
 use crate::proto::{PublishedSandboxState, PublishedTemplateState};
-use pplx_space_sandbox_store::ingest::SuspendedFinalizationCandidate;
+use pplx_space_sandbox_store::ingest::SuspendedCaptureFinalizationCandidate;
 use pplx_space_sandbox_store::published_quarantine_candidates::{
     self, PublishedQuarantineCandidate,
 };
@@ -264,6 +264,8 @@ struct QuarantineProjectionInput {
     reason_code: SandboxQuarantineReasonCode,
     quarantine_id: Uuid,
     history_id: Uuid,
+    execution_generation: Option<i64>,
+    pod_uid: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -274,6 +276,8 @@ struct QuarantineProjectionSqlInput<'a> {
     reason_code: &'static str,
     quarantine_id: Uuid,
     history_id: Uuid,
+    execution_generation: Option<i64>,
+    pod_uid: &'a Option<String>,
 }
 
 impl QuarantineProjectionInput {
@@ -285,6 +289,8 @@ impl QuarantineProjectionInput {
             reason_code: self.reason_code.as_str(),
             quarantine_id: self.quarantine_id,
             history_id: self.history_id,
+            execution_generation: self.execution_generation,
+            pod_uid: &self.pod_uid,
         }
     }
 }
@@ -298,6 +304,8 @@ struct ClaimedQuarantineProjection {
     reason_code: SandboxQuarantineReasonCode,
     quarantine_id: Uuid,
     history_id: Uuid,
+    execution_generation: Option<i64>,
+    pod_uid: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -309,6 +317,8 @@ struct ClaimedQuarantineSqlProjection<'a> {
     reason_code: &'a str,
     quarantine_id: Uuid,
     history_id: Uuid,
+    execution_generation: Option<i64>,
+    pod_uid: &'a Option<String>,
 }
 
 impl ClaimedQuarantineProjection {
@@ -321,6 +331,8 @@ impl ClaimedQuarantineProjection {
             reason_code: self.reason_code.as_str(),
             quarantine_id: self.quarantine_id,
             history_id: self.history_id,
+            execution_generation: self.execution_generation,
+            pod_uid: &self.pod_uid,
         }
     }
 }
@@ -576,6 +588,17 @@ fn network_policy_source_str(source: i32) -> Option<&'static str> {
     }
 }
 
+/// Whether a template report's policy carries forward rules, which no node
+/// can enforce yet. Its policy and generation are then not recorded, and a
+/// complete publication's prune treats the template as reported without a
+/// generation.
+pub(crate) fn template_policy_has_forward_rules(state: &PublishedTemplateState) -> bool {
+    state
+        .network_policy
+        .as_ref()
+        .is_some_and(|policy| !policy.egress_forward_rules.is_empty())
+}
+
 fn template_state_row(
     state: &PublishedTemplateState,
     include_template_metadata: bool,
@@ -608,11 +631,26 @@ fn template_state_row(
             }
         }
     }
-    let policy = state
-        .network_policy
-        .as_ref()
-        .map(proto_network_policy_to_common)
-        .transpose()?;
+    // No node can enforce a forward rule yet, so a policy that carries any is
+    // dropped before it is decoded: a malformed rule must not fail the rest of
+    // the report. Without a generation the row records no observed policy and
+    // clears no apply failure; the rest of the template still publishes.
+    let (policy, network_policy_generation) = if template_policy_has_forward_rules(state) {
+        tracing::warn!(
+            template = %state.template,
+            "ignoring a published template network policy that carries forward rules"
+        );
+        (None, None)
+    } else {
+        (
+            state
+                .network_policy
+                .as_ref()
+                .map(proto_network_policy_to_common)
+                .transpose()?,
+            non_zero_u64_to_i64(state.network_policy_generation, "network_policy_generation")?,
+        )
+    };
     let default_auto_lifecycle = if include_template_metadata {
         state
             .default_auto_lifecycle
@@ -665,10 +703,7 @@ fn template_state_row(
             .map(|authority| authority.map(|authority| authority.as_str()))
             .map_err(|error| Status::invalid_argument(error.to_string()))?,
         "network_policy_json": policy,
-        "network_policy_generation": non_zero_u64_to_i64(
-            state.network_policy_generation,
-            "network_policy_generation",
-        )?,
+        "network_policy_generation": network_policy_generation,
         "network_policy_authority": PolicyAuthority::from_optional_proto(state.network_policy_authority)
             .map(|authority| authority.map(|authority| authority.as_str()))
             .map_err(|error| Status::invalid_argument(error.to_string()))?,
@@ -1241,6 +1276,8 @@ pub(super) async fn publish_sandbox_states_with_census(
                     reason_code,
                     quarantine_id: Uuid::now_v7(),
                     history_id: Uuid::now_v7(),
+                    execution_generation: state.execution_generation,
+                    pod_uid: optional_trimmed(state.pod_uid.as_deref()),
                 });
             }
 
@@ -1249,6 +1286,16 @@ pub(super) async fn publish_sandbox_states_with_census(
                 .as_ref()
                 .map(proto_network_policy_to_common)
                 .transpose()?;
+            // No node can enforce a forward rule yet, so a report of one is
+            // malformed: it degrades this sandbox instead of being stored.
+            if observed_network_policy
+                .as_ref()
+                .is_some_and(pplx_space_net_common::NetworkPolicyV1::has_egress_forward_rules)
+            {
+                return Err(Status::invalid_argument(
+                    pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED,
+                ));
+            }
             let observed_network_policy_generation = non_zero_u64_to_i64(
                 state.observed_network_policy_generation,
                 "observed_network_policy_generation",
@@ -1632,6 +1679,11 @@ pub(super) async fn publish_sandbox_states_with_census(
         .iter()
         .map(|row| row.sandbox_id)
         .collect::<Vec<_>>();
+    let accepted_id_set = accepted_ids.iter().copied().collect::<BTreeSet<_>>();
+    let accepted_row_refs = rows
+        .iter()
+        .filter(|row| accepted_id_set.contains(&row.sandbox_id))
+        .collect::<Vec<_>>();
     // Preserve the node's exact local handoff before its backup is durable.
     // This observation authorizes only a bounded wait; the ready-snapshot
     // finalizer below remains the sole publisher of the committed artifact.
@@ -1655,15 +1707,15 @@ pub(super) async fn publish_sandbox_states_with_census(
         })
     }));
     reconcile_recovery_observations(conn, node_id, &rows).await?;
-    update_activity_timestamps(conn, node_id, &rows).await?;
-    record_idle_deadlines(conn, node_id, &rows).await?;
+    update_activity_timestamps(conn, node_id, &accepted_row_refs).await?;
+    record_idle_deadlines(conn, node_id, &accepted_row_refs).await?;
 
     let first_seen_sandbox_ids = accepted_rows
         .iter()
         .filter(|row| row.assigned_to_node && row.first_seen)
         .map(|row| row.sandbox_id)
         .collect::<Vec<_>>();
-    let restored_ids = converge_restored_sandboxes(conn, node_id, &rows).await?;
+    let restored_ids = converge_restored_sandboxes(conn, node_id, &accepted_row_refs).await?;
     emit_lifecycle_convergence_events(
         node_id,
         &restored_ids,
@@ -1705,7 +1757,7 @@ pub(super) async fn publish_sandbox_states_with_census(
         },
     ));
 
-    let stopped_ids = converge_stopped_sandboxes(conn, node_id, &rows).await?;
+    let stopped_ids = converge_stopped_sandboxes(conn, node_id, &accepted_row_refs).await?;
     emit_lifecycle_convergence_events(
         node_id,
         &stopped_ids,
@@ -1714,7 +1766,7 @@ pub(super) async fn publish_sandbox_states_with_census(
         "stopped",
     );
 
-    let failed_sandboxes = converge_failed_sandboxes(conn, node_id, &rows).await?;
+    let failed_sandboxes = converge_failed_sandboxes(conn, node_id, &accepted_row_refs).await?;
     emit_node_published_state_events(
         node_id,
         &failed_sandboxes,
@@ -1762,6 +1814,8 @@ pub(super) async fn publish_sandbox_states_with_census(
                      reason_code,
                      quarantine_id,
                      history_id,
+                     execution_generation,
+                     pod_uid,
                  }|
                  -> Result<_, Status> {
                     Ok(ClaimedQuarantineProjection {
@@ -1778,6 +1832,8 @@ pub(super) async fn publish_sandbox_states_with_census(
                         })?,
                         quarantine_id,
                         history_id,
+                        execution_generation,
+                        pod_uid,
                     })
                 },
             )
@@ -1851,7 +1907,8 @@ pub(super) async fn publish_sandbox_states_with_census(
         );
     }
 
-    post_commit_events.extend(recover_pause_failed_sandboxes(conn, node_id, &rows).await?);
+    post_commit_events
+        .extend(recover_pause_failed_sandboxes(conn, node_id, &accepted_row_refs).await?);
 
     queue_policy_reconcile_refs_for_new_inventory(
         conn,
@@ -1862,33 +1919,51 @@ pub(super) async fn publish_sandbox_states_with_census(
     .await?;
 
     if publishes_network_policy {
-        pplx_space_sandbox_teardown::observed_states::record_network_policy_authority(
-            &mut *conn, node_id, &rows_json,
-        )
-        .await
-        .map_err(|err| {
-            Status::internal(format!(
-                "update sandbox observed network policy authority: {err}"
-            ))
-        })?;
+        let accepted_id_set = accepted_ids.iter().copied().collect::<BTreeSet<_>>();
+        let accepted_row_refs = rows
+            .iter()
+            .filter(|row| accepted_id_set.contains(&row.sandbox_id))
+            .collect::<Vec<_>>();
+        if !accepted_row_refs.is_empty() {
+            let accepted_rows_json = serde_json::to_value(&accepted_row_refs).map_err(|error| {
+                Status::internal(format!(
+                    "serialize accepted published sandbox state: {error}"
+                ))
+            })?;
+            pplx_space_sandbox_teardown::observed_states::record_network_policy_authority(
+                &mut *conn,
+                node_id,
+                &accepted_rows_json,
+            )
+            .await
+            .map_err(|err| {
+                Status::internal(format!(
+                    "update sandbox observed network policy authority: {err}"
+                ))
+            })?;
 
-        observed_status::upsert_sandbox_network_policies(
-            &mut *conn,
-            node_id,
-            &rows_json,
-            FACET_NETWORK_POLICY,
-        )
-        .await
-        .map_err(|err| Status::internal(format!("upsert network policy facet status: {err}")))?;
+            observed_status::upsert_sandbox_network_policies(
+                &mut *conn,
+                node_id,
+                &accepted_rows_json,
+                FACET_NETWORK_POLICY,
+            )
+            .await
+            .map_err(|err| {
+                Status::internal(format!("upsert network policy facet status: {err}"))
+            })?;
 
-        conditions::clear_sandbox_apply_failed(
-            &mut *conn,
-            node_id,
-            &rows_json,
-            FACET_NETWORK_POLICY,
-        )
-        .await
-        .map_err(|err| Status::internal(format!("clear network policy apply condition: {err}")))?;
+            conditions::clear_sandbox_apply_failed(
+                &mut *conn,
+                node_id,
+                &accepted_rows_json,
+                FACET_NETWORK_POLICY,
+            )
+            .await
+            .map_err(|err| {
+                Status::internal(format!("clear network policy apply condition: {err}"))
+            })?;
+        }
     }
 
     publish_sandbox_snapshots_batch(conn, &accepted_ids, snapshot_rows).await?;
@@ -1958,11 +2033,12 @@ async fn project_node_published_suspended_sandboxes(
     }
     let finalization_candidates = candidates
         .iter()
-        .map(|candidate| SuspendedFinalizationCandidate {
+        .map(|candidate| SuspendedCaptureFinalizationCandidate {
             sandbox_id: candidate.sandbox_id,
             clear_marker: candidate.clear_marker,
             published_artifact: candidate.published_artifact.clone(),
             published_execution_identity: candidate.published_execution_identity.clone(),
+            captured_artifact: None,
         })
         .collect::<Vec<_>>();
     let rows = apply_suspended_k8s_finalization(conn, &finalization_candidates).await?;
@@ -2012,11 +2088,12 @@ pub(crate) async fn project_ready_suspend_snapshot(
 
     let projected = apply_suspended_k8s_finalization(
         conn,
-        &[SuspendedFinalizationCandidate {
+        &[SuspendedCaptureFinalizationCandidate {
             sandbox_id,
             clear_marker,
             published_artifact: None,
             published_execution_identity: None,
+            captured_artifact: candidate.captured_artifact,
         }],
     )
     .await?;
@@ -2032,14 +2109,17 @@ pub(crate) async fn project_ready_suspend_snapshot(
 
 async fn apply_suspended_k8s_finalization(
     conn: &mut Tx<'_>,
-    candidates: &[SuspendedFinalizationCandidate],
+    candidates: &[SuspendedCaptureFinalizationCandidate],
 ) -> Result<Vec<(SandboxId, bool)>, Status> {
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let projected = pplx_space_sandbox_store::ingest::finalize_suspended(&mut *conn, candidates)
-        .await
-        .map_err(|err| Status::internal(format!("finalize suspended sandbox lifecycle: {err}")))?;
+    let projected =
+        pplx_space_sandbox_store::ingest::finalize_suspended_with_captures(&mut *conn, candidates)
+            .await
+            .map_err(|err| {
+                Status::internal(format!("finalize suspended sandbox lifecycle: {err}"))
+            })?;
 
     // A committed suspend finalization means the claimed pod was already torn
     // down, so the finalized sandbox's warm-pool slot row (if any) is only a
@@ -2276,7 +2356,7 @@ async fn apply_activation_receipts(
 async fn recover_pause_failed_sandboxes(
     conn: &mut Tx<'_>,
     node_id: NodeId,
-    rows: &[PublishedSandboxRow],
+    rows: &[&PublishedSandboxRow],
 ) -> Result<Vec<PostCommitSandboxEvent>, Status> {
     let healthy_rows = rows
         .iter()
@@ -2284,7 +2364,7 @@ async fn recover_pause_failed_sandboxes(
             row.reports_lifecycle(SandboxLifecycle::Started)
                 || row.reports_lifecycle(SandboxLifecycle::Paused)
         })
-        .map(PublishedSandboxRow::lifecycle_projection)
+        .map(|row| row.lifecycle_projection())
         .collect::<Vec<_>>();
     let pause_failed_recoveries = if healthy_rows.is_empty() {
         Vec::new()
@@ -2316,11 +2396,11 @@ async fn recover_pause_failed_sandboxes(
 async fn update_activity_timestamps(
     conn: &mut Tx<'_>,
     node_id: NodeId,
-    rows: &[PublishedSandboxRow],
+    rows: &[&PublishedSandboxRow],
 ) -> Result<(), Status> {
     let activity_rows = rows
         .iter()
-        .map(PublishedSandboxRow::activity_projection)
+        .map(|row| row.activity_projection())
         .collect::<Vec<_>>();
     let activity_rows = serde_json::to_value(activity_rows).map_err(|error| {
         Status::internal(format!("serialize published activity timestamps: {error}"))
@@ -2340,11 +2420,11 @@ async fn update_activity_timestamps(
 async fn record_idle_deadlines(
     conn: &mut Tx<'_>,
     node_id: NodeId,
-    rows: &[PublishedSandboxRow],
+    rows: &[&PublishedSandboxRow],
 ) -> Result<(), Status> {
     let deadline_rows = rows
         .iter()
-        .map(PublishedSandboxRow::idle_deadline_projection)
+        .map(|row| row.idle_deadline_projection())
         .collect::<Vec<_>>();
     let deadline_rows = serde_json::to_value(deadline_rows).map_err(|error| {
         Status::internal(format!("serialize published idle deadlines: {error}"))
@@ -2362,7 +2442,7 @@ async fn record_idle_deadlines(
 async fn converge_restored_sandboxes(
     conn: &mut Tx<'_>,
     node_id: NodeId,
-    rows: &[PublishedSandboxRow],
+    rows: &[&PublishedSandboxRow],
 ) -> Result<Vec<SandboxId>, Status> {
     let restored_rows = rows
         .iter()
@@ -2371,7 +2451,7 @@ async fn converge_restored_sandboxes(
                 && row.transition_receipt_kind
                     != Some(SandboxTransitionReceiptKind::ActivationCompleted.as_str())
         })
-        .map(PublishedSandboxRow::restore_projection)
+        .map(|row| row.restore_projection())
         .collect::<Vec<_>>();
     let restored_ids = if restored_rows.is_empty() {
         Vec::new()
@@ -2393,12 +2473,12 @@ async fn converge_restored_sandboxes(
 async fn converge_stopped_sandboxes(
     conn: &mut Tx<'_>,
     node_id: NodeId,
-    rows: &[PublishedSandboxRow],
+    rows: &[&PublishedSandboxRow],
 ) -> Result<Vec<SandboxId>, Status> {
     let stopped_rows = rows
         .iter()
         .filter(|row| row.reports_lifecycle(SandboxLifecycle::Stopped))
-        .map(PublishedSandboxRow::lifecycle_projection)
+        .map(|row| row.lifecycle_projection())
         .collect::<Vec<_>>();
     let stopped_ids = if stopped_rows.is_empty() {
         Vec::new()
@@ -2420,12 +2500,12 @@ async fn converge_stopped_sandboxes(
 async fn converge_failed_sandboxes(
     conn: &mut Tx<'_>,
     node_id: NodeId,
-    rows: &[PublishedSandboxRow],
+    rows: &[&PublishedSandboxRow],
 ) -> Result<Vec<(SandboxId, String)>, Status> {
     let failed_rows = rows
         .iter()
         .filter(|row| row.reports_lifecycle(SandboxLifecycle::Failed))
-        .map(PublishedSandboxRow::lifecycle_projection)
+        .map(|row| row.lifecycle_projection())
         .collect::<Vec<_>>();
     if failed_rows.is_empty() {
         return Ok(Vec::new());

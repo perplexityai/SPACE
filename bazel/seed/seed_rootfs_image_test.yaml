@@ -1,0 +1,40 @@
+schemaVersion: "2.0.0"
+
+metadataTest:
+  labels:
+    - key: "org.opencontainers.image.title"
+      value: "space-seed-rootfs"
+    - key: "org.opencontainers.image.description"
+      value: ".+"
+      isRegex: true
+    - key: "org.opencontainers.image.revision"
+      value: ".+"
+      isRegex: true
+
+fileExistenceTests:
+  - name: "rootfs.ext4"
+    path: "/rootfs.ext4"
+    shouldExist: true
+    permissions: "-rw-r--r--"
+  - name: "rootfs.ext4.sha256"
+    path: "/rootfs.ext4.sha256"
+    shouldExist: true
+    permissions: "-rw-r--r--"
+  - name: "seed-manifest.json"
+    path: "/seed-manifest.json"
+    shouldExist: true
+    permissions: "-rw-r--r--"
+
+fileContentTests:
+  - name: "rootfs.ext4.sha256 format"
+    path: "/rootfs.ext4.sha256"
+    expectedContents:
+      - '^[0-9a-f]{64}  rootfs\.ext4$'
+  - name: "seed-manifest.json schema"
+    path: "/seed-manifest.json"
+    expectedContents:
+      - '"schema_version":\s*1'
+      - '"immutable":\s*true'
+      - '"arch":\s*"amd64"'
+      - '"rootfs_file":\s*"rootfs\.ext4"'
+      - '"rootfs_sha256":\s*"[0-9a-f]{64}"'

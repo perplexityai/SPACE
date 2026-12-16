@@ -1,0 +1,66 @@
+load("@aspect_rules_js//js:defs.bzl", "js_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+load("//bazel:pytest.bzl", "space_py_test")
+
+# gazelle:python_generation_mode package
+# gazelle:python_root
+
+filegroup(
+    name = "srcs",
+    srcs = [
+        "build.py",
+        "entry.js",
+        "index.html",
+        "test_build.py",
+        "test_theme.cjs",
+        "theme/InterVariable.woff2",
+        "theme/InterVariable-Italic.woff2",
+        "theme/LICENSE-Inter.txt",
+        "theme/README.md",
+        "theme/assets.json",
+        "theme/curiosity.css",
+        "theme/mobile-menu.js",
+        "theme/system-theme.js",
+        "theme_assets.py",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "site",
+    srcs = [
+        "build.py",
+        "theme_assets.py",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+space_py_test(
+    name = "site_test",
+    srcs = ["test_build.py"],
+    deps = [":site"],
+)
+
+js_test(
+    name = "theme_test",
+    timeout = "short",
+    data = ["theme/system-theme.js"],
+    entry_point = "test_theme.cjs",
+    node_options = ["--test"],
+)
+
+py_binary(
+    name = "build",
+    srcs = ["build.py"],
+    main = "build.py",
+    visibility = ["//visibility:public"],
+    deps = [":site"],
+)
+
+py_binary(
+    name = "theme_assets",
+    srcs = ["theme_assets.py"],
+    main = "theme_assets.py",
+    visibility = ["//visibility:public"],
+    deps = [":site"],
+)

@@ -5,6 +5,30 @@ use super::*;
 use crate::service::cleanup_support::{StateWriteRejected, require_state_write_from};
 use crate::service::write_gate::{ArtifactWriteGuard, DrainCompatible};
 
+/// Why an automated suspend cannot replace a resident's current full capture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::service) enum CaptureHold {
+    UnknownOwner,
+    Unconfirmed,
+    Superseded,
+}
+
+impl CaptureHold {
+    pub(in crate::service) fn reason(self) -> &'static str {
+        match self {
+            Self::UnknownOwner => {
+                "suspend capture ownership unknown; operator must verify the pin and its provenance"
+            }
+            Self::Unconfirmed => {
+                "unconfirmed suspend capture retained; operator must verify its source and backup"
+            }
+            Self::Superseded => {
+                "superseded execution capture retained; operator must resolve recovery and local ownership"
+            }
+        }
+    }
+}
+
 fn completed_suspend_retry_response(
     sandbox: &crate::db::SandboxRow,
     blocking: bool,
@@ -122,6 +146,73 @@ pub(super) fn emit_suspend_failed_event(
 }
 
 impl SandboxManagerService {
+    /// Automated writers re-read the resident under the wake and artifact
+    /// locks. A publication ahead of either can roll back to the same state
+    /// with a new pin. An explicit Suspend remains a separate recovery choice.
+    pub(in crate::service) fn automatic_suspend_hold(
+        &self,
+        row: &crate::db::SandboxRow,
+    ) -> Result<Option<CaptureHold>, Status> {
+        if !self.drain_retain_paused_capture {
+            return Ok(None);
+        }
+        let Some(pin) = row.current_local_artifact_id else {
+            return Ok(None);
+        };
+        let owned = crate::db::read::sandbox_view(&*self.db_conn()?, &row.id)
+            .pinned_artifact()
+            .owned_evidence(&pin.to_string())
+            .map_err(|e| Status::internal(format!("read suspend pin: {e}")))?;
+        Ok(self.suspend_capture_hold(row, !matches!(owned, Some((_, _, true)))))
+    }
+
+    /// A wake need not clear the pin. Never infer the capture's owner from
+    /// the current route, or infer disposal from a backup or a missing row.
+    pub(in crate::service) fn suspend_capture_hold(
+        &self,
+        row: &crate::db::SandboxRow,
+        pending: bool,
+    ) -> Option<CaptureHold> {
+        if !self.drain_retain_paused_capture
+            || !matches!(
+                row.state.unowned(),
+                Some(SandboxState::Paused | SandboxState::Started)
+            )
+            || row.current_local_artifact_kind != Some(ArtifactKind::Full)
+            || row.current_local_artifact_origin != Some(ArtifactOrigin::Suspend)
+        {
+            return None;
+        }
+        let id = row.current_local_artifact_id?;
+        let artifact = match self.local_artifacts.get(id) {
+            Ok(Some(artifact))
+                if artifact.sandbox_id == row.id
+                    && artifact.artifact_kind == ArtifactKind::Full
+                    && artifact.artifact_origin == ArtifactOrigin::Suspend =>
+            {
+                artifact
+            }
+            _ => return Some(CaptureHold::UnknownOwner),
+        };
+        match crate::capture_record::superseded_generation(
+            std::path::Path::new(&artifact.local_path),
+            id,
+        ) {
+            // The refusal is historical evidence, not a permanent verdict.
+            // Keep it across an admitted retry. Only the exact pin's backup
+            // completion, never the probe alone, permits a fresh suspend.
+            Ok(Some(_)) => pending.then_some(CaptureHold::Superseded),
+            Err(_) => Some(CaptureHold::UnknownOwner),
+            // An unstamped restore and a legacy rollback can be indistinguishable.
+            // Do not take a missing route or generation as proof of Direct ownership.
+            Ok(None) => (pending
+                && !row.volume_encryption
+                && row.space_api_route_identity.effective_substrate_kind()
+                    != Some(pplx_space_node_model::NodeManagedBy::Space))
+            .then_some(CaptureHold::Unconfirmed),
+        }
+    }
+
     pub(in crate::service) async fn suspend(
         &self,
         request: Request<SuspendRequest>,
@@ -579,6 +670,7 @@ impl SandboxManagerService {
             started_at: create_started_at,
             publish_node_state: context.publish_node_state,
             durability: context.durability,
+            push_priority: context.push_priority(),
         };
         Ok((blocking_local_artifact_id, publication))
     }

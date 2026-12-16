@@ -139,12 +139,36 @@ pub struct CacheDiskAdmissionDecision {
     pub stale_measurement: bool,
 }
 
+/// What an allocation does to the node, which decides whether the `Warning`
+/// band still admits it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheDiskAllocationClass {
+    /// Clones a fresh rootfs for a sandbox that has no disk on this node: a
+    /// new placement. Refused from `Warning` on. Node-ctl already marks a
+    /// `Warning` node placement-blocked, so this only bites while that label
+    /// lags or on a path that does not consult it, and refusing it keeps a
+    /// filling node from accepting work that could have run anywhere.
+    NewSandbox,
+    /// Every other allocation, refused only at `Full` or `Unavailable`. This
+    /// includes preparing a sandbox whose rootfs is already on this node:
+    /// that restore or restart may have no other copy, so refusing it in
+    /// `Warning` would strand the sandbox rather than move it.
+    Standard,
+}
+
 impl CacheDiskAdmissionDecision {
+    /// Whether this decision admits an allocation of `class`.
+    pub fn admits(&self, class: CacheDiskAllocationClass) -> bool {
+        match self.scheduling_effect() {
+            CacheDiskSchedulingEffect::Open => true,
+            CacheDiskSchedulingEffect::WarnOnly => class == CacheDiskAllocationClass::Standard,
+            CacheDiskSchedulingEffect::Full | CacheDiskSchedulingEffect::Unavailable => false,
+        }
+    }
+
+    /// [`Self::admits`] for a [`CacheDiskAllocationClass::Standard`] allocation.
     pub fn allows_new_allocation(&self) -> bool {
-        matches!(
-            self.scheduling_effect(),
-            CacheDiskSchedulingEffect::Open | CacheDiskSchedulingEffect::WarnOnly
-        )
+        self.admits(CacheDiskAllocationClass::Standard)
     }
 
     pub fn scheduling_effect(&self) -> CacheDiskSchedulingEffect {

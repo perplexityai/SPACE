@@ -1,0 +1,1045 @@
+load("@bazel_lib//lib:expand_template.bzl", "expand_template")
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
+load("@rules_pkg//pkg:mappings.bzl", "pkg_mkdirs")
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("@rules_python//python:defs.bzl", "py_binary")
+load("@rules_python//python:py_test.bzl", _py_test = "py_test")
+load("//bazel:main_ci_artifacts.bzl", "MAIN_CI_BUNDLE_IMAGES")
+load("//bazel:oci.bzl", "guest_update_catalog_dir", "oci_py_binary", "space_oci_image_test")
+
+exports_files(
+    [
+        "Dockerfile.api",
+        "Dockerfile.builder-bundle",
+        "Dockerfile.cluster-controller",
+        "Dockerfile.data-plane",
+        "Dockerfile.kind-fake-ec2",
+        "Dockerfile.kind-key-broker",
+        "Dockerfile.kind-sts-bridge",
+        "Dockerfile.rust-artifacts-host",
+        "Dockerfile.rust-build-common",
+        "Dockerfile.rust-build-common.dockerignore",
+        "Dockerfile.rust-build-kind",
+        "Dockerfile.rust-build-kind.dockerignore",
+        "Dockerfile.seed-publish",
+        "Dockerfile.space-rollout-mng",
+        "Dockerfile.ui",
+        "Dockerfile.worker",
+        "run-cargo-with-sccache.sh",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+_LINUX_AMD64_ONLY = [
+    "@platforms//os:linux",
+    "@platforms//cpu:x86_64",
+]
+
+config_setting(
+    name = "stamped",
+    values = {"stamp": "true"},
+)
+
+expand_template(
+    name = "build_git_sha",
+    out = "build-git-sha",
+    stamp = -1,
+    stamp_substitutions = {
+        "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+    },
+    substitutions = {
+        "{STABLE_GIT_SHA}": "unknown",
+    },
+    template = [
+        "{STABLE_GIT_SHA}",
+        "",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+[
+    expand_template(
+        name = name + "_labels",
+        out = name + ".labels",
+        stamp = -1,
+        stamp_substitutions = {
+            "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+        },
+        substitutions = {
+            "{STABLE_GIT_SHA}": "unknown",
+        },
+        template = [
+            "org.opencontainers.image.title={}".format(title),
+            "org.opencontainers.image.description={}".format(description),
+            "org.opencontainers.image.revision={STABLE_GIT_SHA}",
+            "",
+        ],
+    )
+    for name, title, description in [
+        ("api_image", "space-api", "Deployable SPACE API image."),
+        ("data_plane_image", "space-data-plane", "Deployable SPACE public data-plane stream gateway."),
+        ("cluster_controller_image", "space-cluster-controller", "Deployable SPACE cluster-controller image hosting cluster-singleton reconciler loops."),
+        ("builder_bundle_image", "space-buildmgr-bundle", "Deployable SPACE build manager artifact bundle for packer and CI validation."),
+        ("worker_image", "space-worker", "SPACE worker node services (node-manager + sandbox-manager)"),
+    ]
+]
+
+pkg_tar(
+    name = "etc_build_git_sha_layer",
+    srcs = [":build_git_sha"],
+    mode = "0644",
+    package_dir = "/etc/space",
+)
+
+pkg_tar(
+    name = "ca_certificates_layer",
+    srcs = ["@ca_certificates_bundle//file"],
+    mode = "0644",
+    package_dir = "/etc/ssl/certs",
+)
+
+# ---------------------------------------------------------------------------
+# 1. space-api
+# ---------------------------------------------------------------------------
+
+pkg_tar(
+    name = "api_bins_layer",
+    srcs = [
+        "//crates/l50_app/api/svc:space-api-svc",
+        "//crates/l50_app/db/migrator:space-db-migrator",
+        "//crates/l50_app/template/publish:space-template-publish",
+    ],
+    mode = "0755",
+    package_dir = "/space/bin",
+)
+
+pkg_tar(
+    name = "api_scripts_layer",
+    srcs = [
+        "//scripts:space-db-bootstrap-roles.sh",
+        "//scripts:space-db-migrate.sh",
+        "//scripts:space-db-provision.sh",
+    ],
+    mode = "0755",
+    package_dir = "/space/bin",
+)
+
+pkg_tar(
+    name = "api_smoke_suites_layer",
+    srcs = [
+        "//:pyproject.toml",
+        "//scripts:space-cluster-smoke.py",
+        "//scripts/tests:test-sandbox-egress-isolation.py",
+        "//space_smoke",
+    ],
+    package_dir = "/space/smoke/suites",
+    strip_prefix = "/",
+)
+
+oci_py_binary(
+    name = "space_cluster_smoke",
+    srcs = ["//scripts:space-cluster-smoke.py"],
+    data = ["//scripts/tests:test-sandbox-egress-isolation.py"],
+    main = "//scripts:space-cluster-smoke.py",
+    deps = [
+        "//space_smoke",
+        "@pip//boto3",
+        "@pip//e2b",
+        "@pip//e2b_code_interpreter",
+        "@pip//opentelemetry_exporter_otlp_proto_grpc",
+        "@pip//opentelemetry_sdk",
+        "@pip//pydantic",
+        "@pip//python_dateutil",
+        "@pip//pyyaml",
+        "@pip//requests",
+        "@pip//typing_extensions",
+        "@pip//urllib3",
+        "@pip//websockets",
+    ],
+)
+
+pkg_tar(
+    name = "api_smoke_runner_layer",
+    srcs = [":space_cluster_smoke"],
+    include_runfiles = True,
+    package_dir = "/space/smoke/bin",
+)
+
+oci_image(
+    name = "api_image",
+    base = "@oci_debian_bookworm_slim",
+    env = {
+        "PATH": "/space/smoke/bin:/space/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    },
+    exposed_ports = ["8080/tcp"],
+    labels = ":api_image_labels",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":api_bins_layer",
+        ":api_scripts_layer",
+        ":api_smoke_runner_layer",
+        ":api_smoke_suites_layer",
+        ":ca_certificates_layer",
+        ":etc_build_git_sha_layer",
+    ],
+    user = "952:952",
+    visibility = ["//visibility:public"],
+    workdir = "/space",
+)
+
+# ---------------------------------------------------------------------------
+# 2. space-data-plane
+# ---------------------------------------------------------------------------
+
+pkg_tar(
+    name = "data_plane_bins_layer",
+    srcs = ["//crates/l50_app/data/plane/svc:space-data-plane-svc"],
+    mode = "0755",
+    package_dir = "/space/bin",
+)
+
+oci_image(
+    name = "data_plane_image",
+    base = "@oci_debian_bookworm_slim",
+    exposed_ports = ["8090/tcp"],
+    labels = ":data_plane_image_labels",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":ca_certificates_layer",
+        ":data_plane_bins_layer",
+        ":etc_build_git_sha_layer",
+    ],
+    user = "954:954",
+    visibility = ["//visibility:public"],
+    workdir = "/space",
+)
+
+# ---------------------------------------------------------------------------
+# 3. space-cluster-controller
+# ---------------------------------------------------------------------------
+
+pkg_tar(
+    name = "cluster_controller_bins_layer",
+    srcs = ["//crates/l50_app/cluster/controller/svc:space-cluster-controller"],
+    mode = "0755",
+    package_dir = "/space/bin",
+)
+
+oci_image(
+    name = "cluster_controller_image",
+    base = "@oci_debian_bookworm_slim",
+    labels = ":cluster_controller_image_labels",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":ca_certificates_layer",
+        ":cluster_controller_bins_layer",
+        ":etc_build_git_sha_layer",
+    ],
+    user = "953:953",
+    visibility = ["//visibility:public"],
+    workdir = "/space",
+)
+
+# ---------------------------------------------------------------------------
+# 4. space-buildmgr-bundle (FROM scratch)
+# ---------------------------------------------------------------------------
+
+pkg_tar(
+    name = "builder_bundle_bins_layer",
+    srcs = [
+        "//crates/l50_app/build/mgr/cli:space-buildmgr",
+        "//crates/l50_app/db/migrator:space-db-migrator",
+        "//crates/l50_app/template/mgr/cli:space-tmplmgr",
+    ],
+    mode = "0755",
+    package_dir = "/bundle/space/bin",
+)
+
+pkg_tar(
+    name = "builder_bundle_recipes_layer",
+    srcs = ["//:firecracker_recipes"],
+    package_dir = "/bundle/space/templates/firecracker/recipes",
+    strip_prefix = "/templates/firecracker/recipes",
+)
+
+pkg_tar(
+    name = "builder_bundle_sha_layer",
+    srcs = [":build_git_sha"],
+    mode = "0644",
+    package_dir = "/bundle/space/etc",
+)
+
+oci_image(
+    name = "builder_bundle_image",
+    architecture = select({
+        "@platforms//cpu:aarch64": "arm64",
+        "//conditions:default": "amd64",
+    }),
+    labels = ":builder_bundle_image_labels",
+    os = "linux",
+    target_compatible_with = ["@platforms//os:linux"],
+    tars = [
+        ":builder_bundle_bins_layer",
+        ":builder_bundle_recipes_layer",
+        ":builder_bundle_sha_layer",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# ---------------------------------------------------------------------------
+# 5. space-worker
+# ---------------------------------------------------------------------------
+
+pkg_tar(
+    name = "worker_bins_layer",
+    srcs = [
+        "//crates/l50_app/build/mgr/cli:space-buildmgr",
+        "//crates/l50_app/build/mgr/svc:space-buildmgr-svc",
+        "//crates/l50_app/credmgr/svc:space-credmgr-svc",
+        "//crates/l50_app/db/migrator:space-db-migrator",
+        "//crates/l50_app/internal/api/svc:space-internal-api-svc",
+        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
+        "//crates/l50_app/node/api/svc:space-node-api-svc",
+        "//crates/l50_app/node/ctl/cli:space-nodectl",
+        "//crates/l50_app/node/ctl/svc:space-nodectl-svc",
+        "//crates/l50_app/node/mgr/svc:space-nodemgr-svc",
+        "//crates/l50_app/node/runtime/manager/cli:space-rtmgr",
+        "//crates/l50_app/node/runtime/manager/svc:space-rtmgr-svc",
+        "//crates/l50_app/node/runtime/supervisor/svc:space-runtime-supervisor-svc",
+        "//crates/l50_app/sbx/mgr/cli:space-sbxmgr",
+        "//crates/l50_app/sbx/mgr/svc:space-sbxmgr-svc",
+        "//crates/l50_app/spaced/host/svc:space-spaced-host-svc",
+        "//crates/l50_app/template/mgr/cli:space-tmplmgr",
+        "//crates/l50_app/template/mgr/svc:space-tmplmgr-svc",
+        "//crates/l50_app/volmgr/cli:space-volmgr",
+        "//crates/l50_app/volmgr/svc:space-volmgr-svc",
+        "@grpc_health_probe_linux_amd64//file",
+    ],
+    mode = "0755",
+    package_dir = "/opt/space/bin",
+)
+
+py_binary(
+    name = "agent_bundle_tool",
+    srcs = ["//scripts:build/agent-bundle.py"],
+    main = "//scripts:build/agent-bundle.py",
+)
+
+py_binary(
+    name = "install_agent_bundle_tool",
+    srcs = ["//scripts:build/install-agent-bundle.py"],
+    main = "//scripts:build/install-agent-bundle.py",
+)
+
+# Package guest spaced binaries into /opt/space/data/spaced and, for stamped
+# release builds (--config=release), mint the guest-update bundle descriptor
+# and install the catalog + payload matching docker/Dockerfile.worker:129-149.
+# Unstamped builds keep empty guest-update directories via pkg_mkdirs.
+pkg_tar(
+    name = "worker_guest_bins_layer",
+    srcs = [
+        "//crates/l50_app/spaced/guest/cli:spaced",
+        "//crates/l50_app/spaced/guest/svc:spaced-svc",
+    ],
+    mode = "0755",
+    package_dir = "/opt/space/data/spaced",
+)
+
+pkg_mkdirs(
+    name = "worker_guest_update_empty_dirs",
+    dirs = [
+        "/opt/space/guest-update",
+        "/etc/space/guest-update",
+    ],
+)
+
+guest_update_catalog_dir(
+    name = "worker_guest_update_catalog",
+    agent_bundle_tool = ":agent_bundle_tool",
+    arch = select({
+        "@platforms//cpu:aarch64": "aarch64",
+        "//conditions:default": "x86_64",
+    }),
+    install_agent_bundle_tool = ":install_agent_bundle_tool",
+    required_since = "//ci:guest-update-required-since",
+    spaced = "//crates/l50_app/spaced/guest/cli:spaced",
+    spaced_svc = "//crates/l50_app/spaced/guest/svc:spaced-svc",
+    version = "0.8.2",
+)
+
+pkg_tar(
+    name = "worker_guest_update_layer",
+    srcs = select({
+        ":stamped": [":worker_guest_update_catalog"],
+        "//conditions:default": [":worker_guest_update_empty_dirs"],
+    }),
+    strip_prefix = select({
+        ":stamped": "/docker/worker_guest_update_catalog",
+        "//conditions:default": ".",
+    }),
+)
+
+pkg_tar(
+    name = "worker_scripts_layer",
+    srcs = [
+        "//scripts:k8s/node-manager-init.sh",
+        "//scripts:k8s/node-manager-runtime-supervisor.sh",
+        "//scripts:k8s/sandbox-manager-start.sh",
+        "//scripts:k8s/stage-guest-kernel.sh",
+        "//scripts:space-sbx-db-migrate.sh",
+    ],
+    mode = "0755",
+    package_dir = "/opt/space/bin",
+)
+
+pkg_tar(
+    name = "worker_nftables_layer",
+    srcs = ["//:nftables_inputs"],
+    package_dir = "/etc/space/nftables",
+    strip_prefix = "/docker/space/nftables",
+)
+
+genrule(
+    name = "runtime_supervisor_compatibility",
+    srcs = ["//crates/l50_app/node/runtime/supervisor/svc:space-runtime-supervisor-svc"],
+    outs = ["space-runtime-supervisor-compatibility"],
+    cmd = "$(COREUTILS_BIN) sha256sum $< | $(COREUTILS_BIN) cut -d ' ' -f1 > $@",
+    toolchains = ["@coreutils_toolchains//:resolved_toolchain"],
+)
+
+pkg_tar(
+    name = "worker_etc_layer",
+    srcs = [":runtime_supervisor_compatibility"],
+    mode = "0644",
+    package_dir = "/opt/space/etc",
+)
+
+pkg_tar(
+    name = "worker_recipes_layer",
+    srcs = ["//:firecracker_recipes"],
+    package_dir = "/opt/space/templates/firecracker/recipes",
+    strip_prefix = "/templates/firecracker/recipes",
+)
+
+# Full production worker image built hermetically on //bazel/worker:worker_runtime_base
+# (pinned Ubuntu 24.04 apt runtime tools via rules_distroless, SPACE unix identities
+# from node-identities.sh, e2fsprogs v1.47.4, btrfs-progs v7.3, and aws-cli 2.27.41).
+oci_image(
+    name = "worker_image",
+    base = "//bazel/worker:worker_runtime_base",
+    env = {
+        "PATH": "/opt/space/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    },
+    labels = ":worker_image_labels",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":worker_bins_layer",
+        ":worker_guest_bins_layer",
+        ":worker_guest_update_layer",
+        ":worker_scripts_layer",
+        ":worker_etc_layer",
+        ":worker_nftables_layer",
+        ":worker_recipes_layer",
+        ":etc_build_git_sha_layer",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# ---------------------------------------------------------------------------
+# 6. space-rollout-mng
+# ---------------------------------------------------------------------------
+
+oci_py_binary(
+    name = "space_rollout_mng",
+    srcs = ["//scripts:space-rollout-mng.py"],
+    main = "//scripts:space-rollout-mng.py",
+    deps = [
+        "@pip//boto3",
+        "@pip//requests",
+    ],
+)
+
+pkg_tar(
+    name = "rollout_mng_py_layer",
+    srcs = [":space_rollout_mng"],
+    include_runfiles = True,
+    package_dir = "/opt/space/bin",
+)
+
+pkg_tar(
+    name = "rollout_mng_kubectl_layer",
+    srcs = ["@kubectl_linux_x86_64//file"],
+    mode = "0755",
+    package_dir = "/usr/local/bin",
+)
+
+oci_image(
+    name = "rollout_mng_image",
+    base = "@oci_python_3_14_slim",
+    entrypoint = ["/opt/space/bin/space_rollout_mng"],
+    labels = {
+        "org.opencontainers.image.description": "Two-MNG node rollout orchestrator for SPACE EKS clusters.",
+        "org.opencontainers.image.title": "space-rollout-mng",
+    },
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":ca_certificates_layer",
+        ":rollout_mng_py_layer",
+        ":rollout_mng_kubectl_layer",
+    ],
+    user = "955:955",
+    visibility = ["//visibility:public"],
+    workdir = "/space",
+)
+
+# ---------------------------------------------------------------------------
+# Aggregate bundle target + OCI layout structure tests
+# ---------------------------------------------------------------------------
+
+filegroup(
+    name = "bundle_images",
+    srcs = [":" + name for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())],
+    visibility = ["//visibility:public"],
+)
+
+[
+    (
+        oci_load(
+            name = name + "_load",
+            image = ":" + name,
+            repo_tags = ["space/{}:test".format(name)],
+            tags = ["manual"],
+        ),
+        space_oci_image_test(
+            name = name + "_test",
+            args = select({
+                "@platforms//cpu:aarch64": [
+                    "--platform",
+                    "linux/arm64",
+                ],
+                "//conditions:default": [
+                    "--platform",
+                    "linux/amd64",
+                ],
+            }) if name == "builder_bundle_image" else None,
+            configs = [name + "_test.yaml"] + (select({
+                ":stamped": ["worker_image_release_test.yaml"],
+                "//conditions:default": [],
+            }) if name == "worker_image" else []),
+            image = ":" + name,
+            platform = None if name == "builder_bundle_image" else "linux/amd64",
+        ),
+    )
+    for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())
+]
+
+space_oci_image_test(
+    name = "worker_runtime_base_test",
+    configs = ["worker_runtime_base_test.yaml"],
+    image = "//bazel/worker:worker_runtime_base",
+    platform = "linux/amd64",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+)
+
+# ---------------------------------------------------------------------------
+# Kind shared Rust artifacts producer (`docker/Dockerfile.rust-build-kind`)
+# ---------------------------------------------------------------------------
+
+pkg_tar(
+    name = "kind_rust_artifacts_layer",
+    srcs = [
+        "//crates/l50_app/api/svc:space-api-svc",
+        "//crates/l50_app/build/mgr/cli:space-buildmgr",
+        "//crates/l50_app/build/mgr/svc:space-buildmgr-svc",
+        "//crates/l50_app/cluster/controller/svc:space-cluster-controller",
+        "//crates/l50_app/credmgr/svc:space-credmgr-svc",
+        "//crates/l50_app/data/plane/svc:space-data-plane-svc",
+        "//crates/l50_app/db/migrator:space-db-migrator",
+        "//crates/l50_app/internal/api/svc:space-internal-api-svc",
+        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
+        "//crates/l50_app/node/api/svc:space-node-api-svc",
+        "//crates/l50_app/node/ctl/cli:space-nodectl",
+        "//crates/l50_app/node/ctl/svc:space-nodectl-svc",
+        "//crates/l50_app/node/mgr/svc:space-nodemgr-svc",
+        "//crates/l50_app/node/runtime/manager/cli:space-rtmgr",
+        "//crates/l50_app/node/runtime/manager/svc:space-rtmgr-svc",
+        "//crates/l50_app/node/runtime/supervisor/svc:space-runtime-supervisor-svc",
+        "//crates/l50_app/sbx/mgr/cli:space-sbxmgr",
+        "//crates/l50_app/sbx/mgr/svc:space-sbxmgr-svc",
+        "//crates/l50_app/spaced/guest/cli:spaced",
+        "//crates/l50_app/spaced/guest/svc:spaced-svc",
+        "//crates/l50_app/spaced/host/svc:space-spaced-host-svc",
+        "//crates/l50_app/template/mgr/cli:space-tmplmgr",
+        "//crates/l50_app/template/mgr/svc:space-tmplmgr-svc",
+        "//crates/l50_app/template/publish:space-template-publish",
+        "//crates/l50_app/volmgr/cli:space-volmgr",
+        "//crates/l50_app/volmgr/svc:space-volmgr-svc",
+        "//crates/test_support/mock/branching/key/provider/svc:space-mock-branching-key-provider-svc",
+    ] + select({
+        "@platforms//cpu:aarch64": ["@grpc_health_probe_linux_arm64//file"],
+        "@platforms//cpu:x86_64": ["@grpc_health_probe_linux_amd64//file"],
+    }),
+    mode = "0755",
+    package_dir = "/artifacts/bin",
+)
+
+pkg_tar(
+    name = "kind_rust_artifacts_etc_layer",
+    srcs = [":runtime_supervisor_compatibility"],
+    mode = "0644",
+    package_dir = "/artifacts/etc",
+)
+
+expand_template(
+    name = "kind_rust_artifacts_image_labels",
+    out = "kind_rust_artifacts_image.labels",
+    substitutions = select({
+        "//bazel/core:kind_test_hooks_enabled": {
+            "{KIND_RUST_BUILD}": "test-hooks",
+        },
+        "//conditions:default": {
+            "{KIND_RUST_BUILD}": "release",
+        },
+    }),
+    template = [
+        "org.opencontainers.image.title=space-rust-build-kind",
+        "org.opencontainers.image.description=SPACE Rust build artifacts for the local kind stack: the union of every production artifact set from one build.",
+        "space.pplx.net/kind-rust-build={KIND_RUST_BUILD}",
+        "",
+    ],
+)
+
+oci_image(
+    name = "kind_rust_artifacts_image",
+    architecture = select({
+        "@platforms//cpu:aarch64": "arm64",
+        "@platforms//cpu:x86_64": "amd64",
+    }),
+    labels = ":kind_rust_artifacts_image_labels",
+    os = "linux",
+    target_compatible_with = ["@platforms//os:linux"],
+    tars = [
+        ":kind_rust_artifacts_layer",
+        ":kind_rust_artifacts_etc_layer",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+oci_load(
+    name = "kind_rust_artifacts_load",
+    image = ":kind_rust_artifacts_image",
+    repo_tags = ["space-rust-build-kind:local"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+filegroup(
+    name = "kind_rust_artifacts_tarball",
+    srcs = [":kind_rust_artifacts_load"],
+    output_group = "tarball",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:private"],
+)
+
+# ---------------------------------------------------------------------------
+# Kind-ready OCI service images (`:local` tags with `kind-rust-build`)
+# ---------------------------------------------------------------------------
+
+pkg_tar(
+    name = "kind_key_broker_bins_layer",
+    srcs = ["//crates/test_support/mock/branching/key/provider/svc:space-mock-branching-key-provider-svc"],
+    mode = "0755",
+    package_dir = "/usr/local/bin",
+)
+
+expand_template(
+    name = "kind_key_broker_image_labels",
+    out = "kind_key_broker_image.labels",
+    stamp = -1,
+    stamp_substitutions = select({
+        "//bazel/core:kind_test_hooks_enabled": {
+            "{KIND_RUST_BUILD}": "test-hooks",
+            "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+        },
+        "//conditions:default": {
+            "{KIND_RUST_BUILD}": "release",
+            "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+        },
+    }),
+    substitutions = select({
+        "//bazel/core:kind_test_hooks_enabled": {
+            "{KIND_RUST_BUILD}": "test-hooks",
+            "{STABLE_GIT_SHA}": "unknown",
+        },
+        "//conditions:default": {
+            "{KIND_RUST_BUILD}": "release",
+            "{STABLE_GIT_SHA}": "unknown",
+        },
+    }),
+    template = [
+        "org.opencontainers.image.title=space-kind-key-broker",
+        "org.opencontainers.image.description=Local-only SPACE intermediate-key broker fixture for the kind stack.",
+        "org.opencontainers.image.revision={STABLE_GIT_SHA}",
+        "space.pplx.net/kind-rust-build={KIND_RUST_BUILD}",
+        "",
+    ],
+)
+
+oci_image(
+    name = "kind_key_broker_image",
+    base = "@oci_debian_bookworm_slim",
+    entrypoint = ["/usr/local/bin/space-mock-branching-key-provider-svc"],
+    exposed_ports = ["50051/tcp"],
+    labels = ":kind_key_broker_image_labels",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":etc_build_git_sha_layer",
+        ":kind_key_broker_bins_layer",
+    ],
+    user = "65532:65532",
+    visibility = ["//visibility:public"],
+)
+
+pkg_tar(
+    name = "kind_sts_bridge_bins_layer",
+    srcs = ["//infra/space/kind/sts-bridge:space-kind-sts-bridge"],
+    mode = "0755",
+    package_dir = "/usr/local/bin",
+)
+
+expand_template(
+    name = "kind_sts_bridge_image_labels",
+    out = "kind_sts_bridge_image.labels",
+    stamp = -1,
+    stamp_substitutions = {
+        "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+    },
+    substitutions = {
+        "{STABLE_GIT_SHA}": "unknown",
+    },
+    template = [
+        "org.opencontainers.image.title=space-kind-sts-bridge",
+        "org.opencontainers.image.description=Local-only SPACE STS bridge fixture for the kind stack.",
+        "org.opencontainers.image.revision={STABLE_GIT_SHA}",
+        "",
+    ],
+)
+
+oci_image(
+    name = "kind_sts_bridge_image",
+    base = "@oci_debian_bookworm_slim",
+    entrypoint = ["/usr/local/bin/space-kind-sts-bridge"],
+    exposed_ports = [
+        "8080/tcp",
+        "8443/tcp",
+    ],
+    labels = ":kind_sts_bridge_image_labels",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":etc_build_git_sha_layer",
+        ":kind_sts_bridge_bins_layer",
+    ],
+    user = "65532:65532",
+    visibility = ["//visibility:public"],
+)
+
+pkg_tar(
+    name = "kind_fake_ec2_bins_layer",
+    srcs = ["//infra/space/kind/fake-ec2:space-kind-fake-ec2"],
+    mode = "0755",
+    package_dir = "/usr/local/bin",
+)
+
+expand_template(
+    name = "kind_fake_ec2_image_labels",
+    out = "kind_fake_ec2_image.labels",
+    stamp = -1,
+    stamp_substitutions = {
+        "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+    },
+    substitutions = {
+        "{STABLE_GIT_SHA}": "unknown",
+    },
+    template = [
+        "org.opencontainers.image.title=space-kind-fake-ec2",
+        "org.opencontainers.image.description=Local-only SPACE fake EC2 endpoint for the kind stack.",
+        "org.opencontainers.image.revision={STABLE_GIT_SHA}",
+        "",
+    ],
+)
+
+oci_image(
+    name = "kind_fake_ec2_image",
+    base = "@oci_debian_bookworm_slim",
+    entrypoint = ["/usr/local/bin/space-kind-fake-ec2"],
+    exposed_ports = ["8443/tcp"],
+    labels = ":kind_fake_ec2_image_labels",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":etc_build_git_sha_layer",
+        ":kind_fake_ec2_bins_layer",
+    ],
+    user = "65532:65532",
+    visibility = ["//visibility:public"],
+)
+
+pkg_tar(
+    name = "kind_seed_publish_grpcurl_layer",
+    srcs = ["//bazel:grpcurl_bin"],
+    mode = "0755",
+    package_dir = "/usr/local/bin",
+)
+
+pkg_tar(
+    name = "kind_seed_publish_proto_layer",
+    srcs = ["//:proto_inputs"],
+    package_dir = "/opt/space/proto",
+    strip_prefix = "/proto",
+)
+
+pkg_tar(
+    name = "kind_seed_publish_scripts_layer",
+    srcs = [
+        "//:infra/space/kind/scripts/seed-publish-entry.sh",
+        "//scripts:lib/manifest_execution_to_proto.py",
+    ],
+    mode = "0755",
+    package_dir = "/opt/space/bin",
+)
+
+expand_template(
+    name = "kind_seed_publish_image_labels",
+    out = "kind_seed_publish_image.labels",
+    stamp = -1,
+    stamp_substitutions = {
+        "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+    },
+    substitutions = {
+        "{STABLE_GIT_SHA}": "unknown",
+    },
+    template = [
+        "org.opencontainers.image.title=space-seed-publish",
+        "org.opencontainers.image.description=SPACE local kind seed template publisher (S3 upload + ClusterApi release registration).",
+        "org.opencontainers.image.revision={STABLE_GIT_SHA}",
+        "",
+    ],
+)
+
+oci_image(
+    name = "kind_seed_publish_image",
+    base = "@oci_python_3_14_slim",
+    entrypoint = ["/opt/space/bin/seed-publish-entry.sh"],
+    labels = ":kind_seed_publish_image_labels",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":ca_certificates_layer",
+        ":etc_build_git_sha_layer",
+        "//bazel/worker:aws_cli_layer",
+        ":kind_seed_publish_grpcurl_layer",
+        ":kind_seed_publish_proto_layer",
+        ":kind_seed_publish_scripts_layer",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+expand_template(
+    name = "kind_service_image_rust_build_label",
+    out = "kind_service_image_rust_build.labels",
+    substitutions = select({
+        "//bazel/core:kind_test_hooks_enabled": {
+            "{KIND_RUST_BUILD}": "test-hooks",
+        },
+        "//conditions:default": {
+            "{KIND_RUST_BUILD}": "release",
+        },
+    }),
+    template = [
+        "space.pplx.net/kind-rust-build={KIND_RUST_BUILD}",
+        "",
+    ],
+)
+
+[
+    oci_image(
+        name = "kind_" + svc + "_image",
+        base = ":" + svc + "_image",
+        labels = ":kind_service_image_rust_build_label",
+        target_compatible_with = _LINUX_AMD64_ONLY,
+        visibility = ["//visibility:public"],
+    )
+    for svc in [
+        "api",
+        "cluster_controller",
+        "data_plane",
+        "worker",
+    ]
+]
+
+[
+    (
+        oci_load(
+            name = "kind_" + svc + "_load",
+            image = ":kind_" + svc + "_image",
+            repo_tags = [repo_tag],
+            tags = ["manual"],
+            target_compatible_with = _LINUX_AMD64_ONLY,
+        ),
+        filegroup(
+            name = "kind_" + svc + "_tarball",
+            srcs = [":kind_" + svc + "_load"],
+            output_group = "tarball",
+            tags = ["manual"],
+            target_compatible_with = _LINUX_AMD64_ONLY,
+            visibility = ["//visibility:private"],
+        ),
+        # Hash each uncompressed Docker-save tarball locally alongside
+        # `OCITarball` (`+no-remote-cache` in `.bazelrc`) so multi-GB tarballs
+        # are never uploaded to remote CAS or aggregated into a single remote
+        # genrule.
+        genrule(
+            name = "kind_" + svc + "_tarball_sha256",
+            srcs = [":kind_" + svc + "_tarball"],
+            outs = ["kind_" + svc + "_tarball.sha256"],
+            cmd = "digest=$$($(COREUTILS_BIN) sha256sum $(execpath :kind_" + svc + "_tarball) | $(COREUTILS_BIN) cut -d ' ' -f1) && $(COREUTILS_BIN) printf '%s %s\\n' \"$$digest\" \"$(rlocationpath :kind_" + svc + "_tarball)\" > $@",
+            tags = [
+                "manual",
+                "no-remote-cache",
+                "no-remote-exec",
+            ],
+            target_compatible_with = _LINUX_AMD64_ONLY,
+            toolchains = ["@coreutils_toolchains//:resolved_toolchain"],
+            visibility = ["//visibility:private"],
+        ),
+    )
+    for svc, repo_tag in [
+        ("api", "space-api:local"),
+        ("cluster_controller", "space-cluster-controller:local"),
+        ("data_plane", "space-data-plane:local"),
+        ("worker", "space-worker:local"),
+        ("key_broker", "space-kind-key-broker:local"),
+        ("sts_bridge", "space-kind-sts-bridge:local"),
+        ("fake_ec2", "space-kind-fake-ec2:local"),
+        ("seed_publish", "space-seed-publish:local"),
+    ]
+]
+
+space_oci_image_test(
+    name = "kind_seed_publish_image_test",
+    configs = ["kind_seed_publish_image_test.yaml"],
+    image = ":kind_seed_publish_image",
+    platform = "linux/amd64",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+)
+
+filegroup(
+    name = "kind_service_image_tarballs",
+    srcs = [
+        ":kind_api_tarball",
+        ":kind_cluster_controller_tarball",
+        ":kind_data_plane_tarball",
+        ":kind_fake_ec2_tarball",
+        ":kind_key_broker_tarball",
+        ":kind_seed_publish_tarball",
+        ":kind_sts_bridge_tarball",
+        ":kind_worker_tarball",
+        "//bazel/seed:debugfs",
+        "//bazel/seed:e2fsck",
+        "//bazel/seed:rootfs",
+        "//crates/l50_app/spaced/guest/cli:spaced",
+        "//crates/l50_app/spaced/guest/svc:spaced-svc",
+    ],
+    tags = ["manual"],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    visibility = ["//bazel/systemtest:__subpackages__"],
+)
+
+_KIND_SERVICE_IMAGES_MANIFEST_CMD_TEMPLATE = """
+set -euo pipefail
+rootfs_sha="$$($(COREUTILS_BIN) cut -d ' ' -f1 < $(execpath //bazel/seed:rootfs.ext4.sha256))"
+rootfs_rloc="$(rlocationpath //bazel/seed:rootfs.ext4.sha256)"
+rootfs_rloc="$${{rootfs_rloc%.sha256}}"
+img_entry() {{
+  local tag="$$1"
+  local sha_file="$$2"
+  local sha rloc
+  read -r sha rloc < "$$sha_file"
+  $(COREUTILS_BIN) printf '{{"tag": "%s", "rlocation": "%s", "sha256": "%s"}}' "$$tag" "$$rloc" "$$sha"
+}}
+cat > $@ <<EOF
+{{
+  "rust_build": "{rust_build}",
+  "guest_bins": {{
+    "spaced": "$(rlocationpath //crates/l50_app/spaced/guest/cli:spaced)",
+    "spaced_svc": "$(rlocationpath //crates/l50_app/spaced/guest/svc:spaced-svc)"
+  }},
+  "seed_rootfs": {{
+    "rootfs": "$${{rootfs_rloc}}",
+    "debugfs": "$(rlocationpath //bazel/seed:debugfs)",
+    "e2fsck": "$(rlocationpath //bazel/seed:e2fsck)",
+    "sha256": "$${{rootfs_sha}}"
+  }},
+  "images": [
+    $$(img_entry "space-api:local" $(execpath :kind_api_tarball_sha256)),
+    $$(img_entry "space-data-plane:local" $(execpath :kind_data_plane_tarball_sha256)),
+    $$(img_entry "space-cluster-controller:local" $(execpath :kind_cluster_controller_tarball_sha256)),
+    $$(img_entry "space-worker:local" $(execpath :kind_worker_tarball_sha256)),
+    $$(img_entry "space-kind-key-broker:local" $(execpath :kind_key_broker_tarball_sha256)),
+    $$(img_entry "space-kind-sts-bridge:local" $(execpath :kind_sts_bridge_tarball_sha256)),
+    $$(img_entry "space-kind-fake-ec2:local" $(execpath :kind_fake_ec2_tarball_sha256)),
+    $$(img_entry "space-seed-publish:local" $(execpath :kind_seed_publish_tarball_sha256))
+  ]
+}}
+EOF
+"""
+
+genrule(
+    name = "kind_service_images_manifest",
+    srcs = [
+        ":kind_api_tarball_sha256",
+        ":kind_data_plane_tarball_sha256",
+        ":kind_cluster_controller_tarball_sha256",
+        ":kind_worker_tarball_sha256",
+        ":kind_key_broker_tarball_sha256",
+        ":kind_sts_bridge_tarball_sha256",
+        ":kind_fake_ec2_tarball_sha256",
+        ":kind_seed_publish_tarball_sha256",
+        "//bazel/seed:debugfs",
+        "//bazel/seed:e2fsck",
+        "//bazel/seed:rootfs.ext4.sha256",
+        "//crates/l50_app/spaced/guest/cli:spaced",
+        "//crates/l50_app/spaced/guest/svc:spaced-svc",
+    ],
+    outs = ["kind_service_images.manifest.json"],
+    cmd = select({
+        "//bazel/core:kind_test_hooks_enabled": _KIND_SERVICE_IMAGES_MANIFEST_CMD_TEMPLATE.format(rust_build = "test-hooks"),
+        "//conditions:default": _KIND_SERVICE_IMAGES_MANIFEST_CMD_TEMPLATE.format(rust_build = "release"),
+    }),
+    tags = ["manual"],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    toolchains = ["@coreutils_toolchains//:resolved_toolchain"],
+    visibility = ["//bazel/systemtest:__subpackages__"],
+)
+
+_py_test(
+    name = "kind_artifacts_test",
+    size = "small",
+    srcs = ["//bazel:verify_kind_artifacts.py"],
+    args = [
+        "--image",
+        "$(rlocationpath :kind_rust_artifacts_image)",
+        "--arch",
+    ] + select({
+        "@platforms//cpu:aarch64": ["arm64"],
+        "@platforms//cpu:x86_64": ["amd64"],
+    }) + [
+        "--rust-build",
+    ] + select({
+        "//bazel/core:kind_test_hooks_enabled": ["test-hooks"],
+        "//conditions:default": ["release"],
+    }),
+    data = [":kind_rust_artifacts_image"],
+    main = "//bazel:verify_kind_artifacts.py",
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = ["@rules_python//python/runfiles"],
+)

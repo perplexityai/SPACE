@@ -2053,9 +2053,10 @@ class NodeFaultControl(Protocol):
 
         Two concurrent smokes each cordoning a different worker on a small
         bench would starve restore placement; a competing smoke fails closed.
-        Taking over an *expired* lease first uncordons whatever node its
-        previous holder recorded, so a smoke killed mid-cordon cannot leave a
-        worker unschedulable for the next run. Returns a release callback.
+        Takeover repairs ordinary orphaned cordons. Pending capture cleanup
+        blocks takeover even after expiry: only the original holder can
+        confirm the drain, execution and worker state. Returns a release
+        callback that requires the same live Lease and completed cleanup.
         """
         ...
 
@@ -2071,7 +2072,8 @@ class NodeFaultControl(Protocol):
         """Mark the kube node schedulable again and clear the Lease record.
 
         Idempotent: compensation may run this for a cordon that never reached
-        the apiserver.
+        the apiserver. Renew the held Lease before uncordoning and check its
+        ownership again before clearing the recorded node.
         """
         ...
 
@@ -2360,9 +2362,33 @@ class DrainV2Status:
     status: dict[str, Any] | None
 
 
+@dataclass(frozen=True)
+class PausedCaptureRetention:
+    """One worker override and its temporary registration fault, under the original Lease."""
+
+    enable: Callable[[], None]
+    arm_refusal: Callable[[str], None]
+    arm_recovery: Callable[[], None]
+    clear_fault: Callable[[], None]
+    restore: Callable[[], None]
+
+
+@dataclass(frozen=True)
+class PublishedSuspend:
+    artifact_id: str
+    execution_generation: int
+    registration_superseded: bool
+
+
 class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
     """Kind-only operations for the drain v2 scenarios, with the controller's
     drain env and the Kind worker's instance, stop and replacement."""
+
+    def paused_capture_retention(
+        self, cancel_and_confirm: Callable[[], None]
+    ) -> PausedCaptureRetention: ...
+
+    def published_suspend(self, node_name: str, sandbox_id: str) -> PublishedSuspend: ...
 
     def drain_node_v2(self, node_id: str, *, hold_seconds: int) -> None:
         """`POST :drain` with `engine: v2` and the hold, in seconds (0: due

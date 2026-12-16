@@ -32,10 +32,11 @@ sha2 = { workspace = true }
 tar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["fs", "process", "rt", "time"] }
+tokio = { workspace = true, features = ["fs", "process", "rt", "sync", "time"] }
 toml = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }
+x509-parser = { workspace = true }
 
 # internal
 pplx-space-accounts = { workspace = true, features = ["serde"] }
@@ -66,6 +67,7 @@ pplx-space-root-command = { workspace = true }
 pplx-space-rpc-auth = { workspace = true }
 pplx-space-sbx-mgr-client = { workspace = true }
 pplx-space-spaced-guest-protocol = { workspace = true }
+pplx-space-spaced-host-client = { workspace = true }
 pplx-space-tar-extract = { workspace = true }
 pplx-space-template-manifest = { workspace = true }
 pplx-space-template-mgr-client = { workspace = true }

@@ -5,11 +5,13 @@
 //! Progress is out of the rollout's targets, its items as frozen at the
 //! start, whatever nodes are registered now. Done stays done: an item's
 //! evidence age and a later assignment are reported beside it, never
-//! folded into it. A completed rollout's pending items are the unissued ones
-//! its completion skipped, their nodes' rows deleted, each saying so in
-//! `last_error`.
+//! folded into it. A completed rollout's pending items are the ones its
+//! completion skipped, issued or not, their nodes removed (deregistered, or
+//! fenced for termination by a v2 drain), or unissued on nodes offline past
+//! the controller's cutoff, each saying so in `last_error`.
 
 use std::num::NonZeroU32;
+use std::sync::LazyLock;
 
 use jiff::Timestamp;
 use pplx_space_accounts::{NodeId, UserId};
@@ -19,6 +21,7 @@ use time::OffsetDateTime;
 
 use crate::fetch::{non_negative, timestamp};
 use crate::read::StoredStateError;
+use crate::removed::removed;
 use crate::{HeaderPhase, ItemPhase, REPORT_MAX_AGE, RevisionId, RolloutId, header_phase};
 
 #[cfg(test)]
@@ -77,13 +80,13 @@ impl RolloutStatus {
         self.phase == HeaderPhase::Canary && self.items.done > 0
     }
 
-    /// The targets completion skipped: a completed rollout's unissued
-    /// items, which still hold whatever their nodes last accepted. Zero for
-    /// any other phase, whose unissued items are still to issue or were
+    /// The targets completion skipped: a completed rollout's pending items,
+    /// unissued or awaiting proof, none of which proved its revision. Zero
+    /// for any other phase, whose pending items are still to prove or were
     /// abandoned by an abort.
     pub fn skipped(&self) -> u64 {
         if self.phase == HeaderPhase::Completed {
-            self.items.unissued
+            self.items.unissued + self.items.awaiting_proof
         } else {
             0
         }
@@ -117,7 +120,9 @@ pub struct RolloutItem {
     pub evidence: Option<Evidence>,
     /// Why an unfinished rollout's pending item isn't leased, where that's
     /// its node. `None` doesn't mean it will be: a pause, slots, the failure
-    /// hold, the canary pin and its check's schedule aren't named.
+    /// hold, the canary pin, a node with a drain phase passed over as a new
+    /// canary and
+    /// its check's schedule aren't named.
     pub blocker: Option<Blocker>,
 }
 
@@ -127,12 +132,21 @@ pub enum Blocker {
     /// Its node isn't online as leasing judges it: unreachable, its status
     /// stale, or no status at all.
     NodeOffline,
+    /// Its node is removed: deregistered, or its instance fenced for
+    /// termination by a v2 drain, which only the `aws` terminator does. A
+    /// drained or terminating node that isn't fenced can return, so it isn't
+    /// removed, and its item holds the rollout. A removed one is never
+    /// leased, holds no slot, and completion skips it; an issued canary on it
+    /// still holds the rollout in canary until the node is no longer removed
+    /// and its check proves it, or an operator aborts.
+    NodeRemoved,
 }
 
 impl Blocker {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NodeOffline => "node_offline",
+            Self::NodeRemoved => "node_removed",
         }
     }
 }
@@ -390,6 +404,7 @@ struct ItemRow {
     accepted_round: Option<i64>,
     accepted_round_issued_at: Option<OffsetDateTime>,
     age_seconds: Option<i64>,
+    removed: Option<bool>,
     offline: Option<bool>,
 }
 
@@ -444,7 +459,11 @@ impl ItemRow {
             updated_at: timestamp(updated_at)?,
             current_assignment,
             evidence,
-            blocker: (self.offline == Some(true)).then_some(Blocker::NodeOffline),
+            blocker: match (self.removed, self.offline) {
+                (Some(true), _) => Some(Blocker::NodeRemoved),
+                (_, Some(true)) => Some(Blocker::NodeOffline),
+                _ => None,
+            },
         })
     }
 }
@@ -461,12 +480,14 @@ pub async fn list_rollout_items(
 ) -> Result<Option<ItemPage>, StoredStateError> {
     // Anchored on the header: no row means no rollout, and one row with no
     // node means none of its items is on this page.
-    let rows = sqlx::query_as::<_, ItemRow>(sql!(
-        "SELECT page.node_id, page.phase, page.attempts, page.last_error,
+    static STATEMENT: LazyLock<String> = LazyLock::new(|| {
+        let removed = removed("i.node_id");
+        sql!(format!(
+            "SELECT page.node_id, page.phase, page.attempts, page.last_error,
                 page.issued_assignment_generation, page.issued_at, page.next_check_at,
                 page.lease_expires_at, page.updated_at, page.assignment_generation,
                 page.revision_id, page.accepted_round, page.accepted_round_issued_at,
-                page.age_seconds, page.offline
+                page.age_seconds, page.removed, page.offline
          FROM firewall_rules_rollouts r
          LEFT JOIN LATERAL (
              SELECT i.node_id, i.phase, i.attempts, i.last_error,
@@ -476,7 +497,9 @@ pub async fn list_rollout_items(
                     o.accepted_round, o.accepted_round_issued_at,
                     floor(extract(epoch FROM statement_timestamp() - o.accepted_round_issued_at))
                         ::bigint AS age_seconds,
-                    -- Leasing's online test, for an unfinished rollout's pending item.
+                    -- Leasing's drain and online tests, for an unfinished rollout's
+                    -- pending item.
+                    r.finished_at IS NULL AND i.phase = $5 AND {removed} AS removed,
                     r.finished_at IS NULL AND i.phase = $5
                         AND NOT coalesce(nss.reachable AND nss.stale_after > statement_timestamp(),
                                          false) AS offline
@@ -492,15 +515,17 @@ pub async fn list_rollout_items(
          ) page ON true
          WHERE r.id = $1
          ORDER BY page.node_id"
-    ))
-    .bind(id)
-    .bind(phase.map(ItemPhase::as_str))
-    .bind(after)
-    .bind(i64::from(limit.get()) + 1)
-    .bind(ItemPhase::Pending.as_str())
-    .fetch_all(executor.into_sqlx())
-    .await
-    .map_err(DbError::from)?;
+        ))
+    });
+    let rows = sqlx::query_as::<_, ItemRow>(STATEMENT.as_str())
+        .bind(id)
+        .bind(phase.map(ItemPhase::as_str))
+        .bind(after)
+        .bind(i64::from(limit.get()) + 1)
+        .bind(ItemPhase::Pending.as_str())
+        .fetch_all(executor.into_sqlx())
+        .await
+        .map_err(DbError::from)?;
     if rows.is_empty() {
         return Ok(None);
     }

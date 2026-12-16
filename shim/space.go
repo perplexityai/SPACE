@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
@@ -297,6 +298,7 @@ func annotateStatus(op string, originalError error) error {
 }
 
 type task struct {
+	podCgroup           *joinedPodCgroup
 	teardownMu          sync.Mutex // serializes manager teardown decisions with local task mutation
 	id                  string
 	sandboxID           string // sbx-manager sandbox ID (only set for pod sandbox tasks)
@@ -498,6 +500,8 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 	defer func() {
 		if !createSucceeded {
 			joinedCgroup.cleanupAfterFailedCreate()
+		} else {
+			t.podCgroup = joinedCgroup
 		}
 	}()
 
@@ -690,6 +694,13 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 	sandboxNetworkPolicy, err := spec.sandboxNetworkPolicy()
 	if err != nil {
 		emitShimStepError("create", "parse_network_policy", "parse_network_policy", err)
+		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox network policy: %v", err)
+	}
+	// Forward rules travel only through guarded create, which keeps traffic
+	// closed until the gateway enforces them. Until then, refuse them here.
+	if len(sandboxNetworkPolicy.Policy.GetEgressForwardRules()) > 0 {
+		err := errors.New(egressForwardRulesNotSupported)
+		emitShimStepError("create", "unsupported_network_policy", "unsupported_network_policy", err)
 		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox network policy: %v", err)
 	}
 	createReq := &pb.CreateRequest{
@@ -1304,9 +1315,9 @@ func startStoppedCheckpoint(ctx context.Context, client pb.SandboxManagerClient,
 	}
 }
 
-// sandbox-manager refuses every VM activation with this marker, as
-// Unavailable, while it can't read its activation seal, and reads the seal
-// again within seconds.
+// While sandbox-manager can't read its activation seal, it refuses cold
+// Create before inserting a row and VM activations before launching, with
+// this marker and Unavailable.
 const activationSealUnreadableMarker = "activation seal unreadable; retrying"
 
 const (
@@ -1319,7 +1330,7 @@ const (
 )
 
 // callPastUnreadableSeal makes call, and makes it again, with the same
-// request, while sandbox-manager refuses the activation because it can't
+// request, while sandbox-manager refuses the work because it can't
 // read its activation seal: after 100 ms, then twice as long each time up to
 // 2 s, for at most activationSealUnreadableWait and never past ctx's
 // deadline. Each call keeps ctx's own deadline. Any other answer, a sealed
@@ -1414,6 +1425,11 @@ func (s *spaceTaskService) waitForTaskTeardownRelease(
 	return detach, err
 }
 
+// The refusal for a policy that carries egress forward rules, the same text as
+// EGRESS_FORWARD_RULES_NOT_SUPPORTED in crates/l20_domain/net/common/src/lib.rs.
+// Guarded create replaces the refusal once a node can enforce the rules.
+const egressForwardRulesNotSupported = "egress.forward_rules is not supported yet"
+
 // The health services naming sandbox-manager capabilities the shim probes
 // for. They mirror ACTIVATION_POLICY_HEALTH_SERVICE and
 // CREATE_REQUIRED_ENVIRONMENT_HEALTH_SERVICE in
@@ -1436,9 +1452,34 @@ func requireCreateRequiredEnvironmentSupport(ctx context.Context, connection io.
 	return requireSandboxManagerCapability(ctx, connection, createRequiredEnvironmentCapability, "a create's required environment")
 }
 
+const (
+	// The trailer sandbox-manager's rate limiter puts its retry hint in, the
+	// same name as RETRY_AFTER_MS_METADATA in
+	// crates/l10_foundation/common/grpc/transport/src/status.rs.
+	retryAfterMsTrailer = "x-space-retry-after-ms"
+	// The bounds on one wait between rate-limited capability probes, before
+	// jitter. The probe's own 5 s timeout bounds the total.
+	capabilityProbeRetryInitial = 20 * time.Millisecond
+	capabilityProbeRetryMax     = time.Second
+)
+
+// retryAfterHint reads a rate-limit refusal's retry hint.
+func retryAfterHint(trailer metadata.MD) (time.Duration, bool) {
+	values := trailer.Get(retryAfterMsTrailer)
+	if len(values) == 0 {
+		return 0, false
+	}
+	ms, err := strconv.ParseUint(values[0], 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return time.Duration(ms) * time.Millisecond, true
+}
+
 // requireSandboxManagerCapability fails with Unavailable unless the
 // sandbox-manager on connection serves the health service that names a
-// capability. what names the capability in the error.
+// capability, probing again while sandbox-manager's rate limiter refuses the
+// probe. what names the capability in the error.
 func requireSandboxManagerCapability(ctx context.Context, connection io.Closer, service, what string) error {
 	channel, ok := connection.(grpc.ClientConnInterface)
 	if !ok {
@@ -1446,9 +1487,32 @@ func requireSandboxManagerCapability(ctx context.Context, connection io.Closer, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	response, err := healthpb.NewHealthClient(channel).Check(ctx, &healthpb.HealthCheckRequest{
-		Service: service,
-	})
+	client := healthpb.NewHealthClient(channel)
+	request := &healthpb.HealthCheckRequest{Service: service}
+	delay := capabilityProbeRetryInitial
+	var response *healthpb.HealthCheckResponse
+	var err error
+	for {
+		var trailer metadata.MD
+		response, err = client.Check(ctx, request, grpc.Trailer(&trailer))
+		// Every shim on a node shares one peer bucket for health checks, so
+		// a burst of creates can outrun it. That refusal admitted nothing;
+		// wait out its hint and probe again rather than fail the create.
+		if status.Code(err) != codes.ResourceExhausted {
+			break
+		}
+		wait := delay
+		if hinted, ok := retryAfterHint(trailer); ok {
+			wait = hinted
+		}
+		wait = min(max(wait, capabilityProbeRetryInitial), capabilityProbeRetryMax)
+		// Shims refused together would otherwise return together.
+		wait += time.Duration(rand.Int64N(int64(wait)))
+		if sleepContext(ctx, wait) != nil {
+			break
+		}
+		delay = min(2*delay, capabilityProbeRetryMax)
+	}
 	if err != nil {
 		return status.Errorf(codes.Unavailable, "sandbox-manager support for %s: %v", what, err)
 	}
@@ -1544,6 +1608,16 @@ func (s *spaceTaskService) mutateTaskAfterTeardownRelease(
 		current.sandboxDetached = true
 	}
 	mutate(current)
+	// The shim can outlive TaskExit. Once teardown is authorized, don't
+	// keep the pod populated until containerd eventually calls Shutdown.
+	// Leave directory removal to kubelet; Delete can retry a failed move.
+	if c := current.podCgroup; c != nil && c.previousCgroupDir != "" {
+		if err := moveSelfToCgroup(c.previousCgroupDir); err != nil {
+			logShim("%s: leave pod cgroup %s failed: %v", operation, c.childPath, err)
+		} else {
+			current.podCgroup = nil
+		}
+	}
 	return true, nil
 }
 
@@ -2480,6 +2554,7 @@ type egressPolicyJSON struct {
 	DefaultAction string                  `json:"default_action"`
 	Allow         []egressDestinationJSON `json:"allow"`
 	Deny          []egressDestinationJSON `json:"deny"`
+	ForwardRules  json.RawMessage         `json:"forward_rules"`
 }
 
 type egressDestinationJSON struct {
@@ -2992,6 +3067,10 @@ func parseNetworkPolicyJSON(raw string) (*netpb.NetworkPolicyV1, error) {
 	if err != nil {
 		return nil, fmt.Errorf("network policy network_credential_rules: %w", err)
 	}
+	forwardRules, err := parseEgressForwardRules(decoded.Egress.ForwardRules)
+	if err != nil {
+		return nil, fmt.Errorf("network policy egress.forward_rules: %w", err)
+	}
 	return &netpb.NetworkPolicyV1{
 		Version:                   netpb.NetworkPolicyVersion_NETWORK_POLICY_VERSION_V1,
 		EgressDefaultAction:       action,
@@ -3000,7 +3079,52 @@ func parseNetworkPolicyJSON(raw string) (*netpb.NetworkPolicyV1, error) {
 		TlsInterception:           tlsInterception,
 		TlsInterceptionExemptions: exemptions,
 		NetworkCredentialRules:    credentialRules,
+		EgressForwardRules:        forwardRules,
 	}, nil
+}
+
+// Like credential rules, the manager owns semantic validation of forward
+// rules. Preserve every rule here, rejecting fields or shapes the shim cannot
+// represent instead of dropping them.
+func parseEgressForwardRules(raw json.RawMessage) ([]*netpb.EgressForwardRuleV1, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var decoded []*struct {
+		RuleID                   string                                `json:"rule_id"`
+		Destination              *netpb.NetworkCredentialDestinationV1 `json:"destination"`
+		Target                   *netpb.EgressForwardTargetV1          `json:"target"`
+		CredentialHeaderBindings []*netpb.CredentialHeaderBindingV1    `json:"credential_header_bindings"`
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return nil, err
+	}
+	if decoded == nil {
+		return nil, errors.New("expected an array")
+	}
+	rules := make([]*netpb.EgressForwardRuleV1, 0, len(decoded))
+	for index, rule := range decoded {
+		if rule == nil || rule.Destination == nil || rule.Target == nil {
+			return nil, fmt.Errorf("rule %d requires a destination and a target", index)
+		}
+		for _, binding := range rule.CredentialHeaderBindings {
+			if binding == nil {
+				return nil, fmt.Errorf("rule %d has a null binding", index)
+			}
+			if _, err := uuid.Parse(binding.CredentialReferenceId); err != nil {
+				return nil, fmt.Errorf("rule %d has an invalid credential reference", index)
+			}
+		}
+		rules = append(rules, &netpb.EgressForwardRuleV1{
+			RuleId:                   rule.RuleID,
+			Destination:              rule.Destination,
+			Target:                   rule.Target,
+			CredentialHeaderBindings: rule.CredentialHeaderBindings,
+		})
+	}
+	return rules, nil
 }
 
 // The manager owns semantic policy validation. Preserve all credential intent
@@ -3124,7 +3248,9 @@ func (s *ociSpec) createSandbox(ctx context.Context, client pb.SandboxManagerCli
 		return nil, status.Error(codes.InvalidArgument, "invalid cold-create environment metadata")
 	}
 	request.Env = env
-	return client.Create(ctx, request)
+	return callPastUnreadableSeal(ctx, func(ctx context.Context) (*pb.CreateResponse, error) {
+		return client.Create(ctx, request)
+	})
 }
 
 // Only initial Create consumes this annotation. Restore retains the manager's

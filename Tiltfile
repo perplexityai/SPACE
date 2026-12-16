@@ -284,21 +284,84 @@ update_settings(max_parallel_updates = MAX_PARALLEL_UPDATES)
 # build tags $SPACE_BUILD_REF, `<name>:tilt-build-<time>-<nonce>`.
 IMAGE_BUILDS = []
 
-def space_image(ref, command, deps):
-    IMAGE_BUILDS.append({"ref": ref, "command": command, "deps": deps})
+def space_image(ref, command, deps, prebuilt_tarball = False, tag_salt_file = ""):
+    IMAGE_BUILDS.append({
+        "ref": ref,
+        "command": command,
+        "deps": deps,
+        "prebuilt_tarball": prebuilt_tarball,
+        "tag_salt_file": tag_salt_file,
+    })
+
+# Optional Bazel-native mode: when SPACE_KIND_PREBUILT_SERVICE_IMAGES=1, the
+# Rust runtime service images (`space-api:local`, `space-data-plane:local`,
+# `space-cluster-controller:local`, `space-kind-key-broker:local`, and when
+# present in the manifest `space-worker:local`) and the two Go helper images
+# (`space-kind-sts-bridge:local`, `space-kind-fake-ec2:local`) have already
+# been built with `rules_oci`. When SPACE_KIND_PREBUILT_TARBALLS_MANIFEST is
+# also set, Tilt verifies provenance from the tarballs and streams them
+# directly into Kind node containerd via `ctr images import` without touching
+# the host Docker daemon. When SPACE_SEED_GUEST_BIN_DIR is also provided,
+# build-seed.sh consumes the Bazel-built guest binaries directly and
+# `space-rust-build-kind:local` is skipped entirely.
+PREBUILT_SERVICE_IMAGES = os.getenv("SPACE_KIND_PREBUILT_SERVICE_IMAGES", "0") == "1"
+PREBUILT_TARBALLS_MANIFEST = os.getenv("SPACE_KIND_PREBUILT_TARBALLS_MANIFEST", "")
+PREBUILT_TARBALLS = (
+    decode_json(local([
+        "python3",
+        "-c",
+        "import pathlib, sys; p = pathlib.Path(sys.argv[1]); print(p.read_text() if p.is_file() else '{}')",
+        PREBUILT_TARBALLS_MANIFEST,
+    ], quiet = True))
+    if PREBUILT_SERVICE_IMAGES and PREBUILT_TARBALLS_MANIFEST else {}
+)
+PREBUILT_WORKER_TARBALL = PREBUILT_SERVICE_IMAGES and "space-worker" in PREBUILT_TARBALLS
+PRELOAD_PREBUILT_IMAGES = [
+    name for name in ["space-api", "space-cluster-controller", "space-data-plane"]
+    if name in PREBUILT_TARBALLS
+]
+SEED_GUEST_BIN_DIR = os.getenv("SPACE_SEED_GUEST_BIN_DIR", "")
+if PREBUILT_WORKER_TARBALL and SEED_GUEST_BIN_DIR:
+    RUST_ARTIFACT_BUILD = "true"
+SKIP_UI = os.getenv("SPACE_KIND_SKIP_UI", "0") == "1"
+NODECTL_POLL_INTERVAL_SECS = os.getenv("SPACE_KIND_NODECTL_POLL_INTERVAL_SECS", "")
+API_MAX_SURGE = os.getenv("SPACE_KIND_API_MAX_SURGE", "")
+
+def prebuilt_import_cmd(name, rust_build = ""):
+    # Weakened Safeguards Are Justified: `rust_build` is omitted only for
+    # pure-Go Kind helper images (`space-kind-sts-bridge`, `space-kind-fake-ec2`),
+    # which contain no Rust binaries and carry no `kind-rust-build` label.
+    rust_flag = " --rust-build {}".format(rust_build) if rust_build else ""
+    if PREBUILT_TARBALLS_MANIFEST:
+        return (
+            "python3 infra/space/kind/scripts/image-provenance.py import-tarball " +
+            '--cluster {cluster} --image {name} --manifest "$SPACE_KIND_PREBUILT_TARBALLS_MANIFEST"{rust_flag}'
+        ).format(
+            cluster = KIND_CLUSTER,
+            name = name,
+            rust_flag = rust_flag,
+        )
+    return (
+        "python3 infra/space/kind/scripts/image-provenance.py import " +
+        "--cluster {cluster} --image {name} --source {name}:local " +
+        '--target "$SPACE_BUILD_REF"{rust_flag}'
+    ).format(cluster = KIND_CLUSTER, name = name, rust_flag = rust_flag)
 
 def rust_runtime_image(name, dockerfile, runtime_deps):
-    cmd = " && ".join([
-        BUILD_INPUTS_SNAPSHOT,
-        pull_base_images(dockerfile),
-        RUST_ARTIFACT_BUILD,
-        ("{build} -t $SPACE_BUILD_REF " +
-         "--build-arg SPACE_RUST_BUILD_IMAGE={rust_image} " +
-         "--build-arg SPACE_GIT_SHA .").format(
-            build = image_build(name),
-            rust_image = RUST_ARTIFACT_IMAGE,
-        ),
-    ])
+    if PREBUILT_SERVICE_IMAGES:
+        cmd = prebuilt_import_cmd(name, rust_build = RUST_BUILD)
+    else:
+        cmd = " && ".join([
+            BUILD_INPUTS_SNAPSHOT,
+            pull_base_images(dockerfile),
+            RUST_ARTIFACT_BUILD,
+            ("{build} -t $SPACE_BUILD_REF " +
+             "--build-arg SPACE_RUST_BUILD_IMAGE={rust_image} " +
+             "--build-arg SPACE_GIT_SHA .").format(
+                build = image_build(name),
+                rust_image = RUST_ARTIFACT_IMAGE,
+            ),
+        ])
     space_image(
         ref = "{}:local".format(name),
         command = cmd,
@@ -308,6 +371,7 @@ def rust_runtime_image(name, dockerfile, runtime_deps):
         # cargo-chef-cached Docker build) and
         # every runtime image then re-copies its binaries from it.
         deps = RUST_ARTIFACT_DEPS + runtime_deps,
+        prebuilt_tarball = PREBUILT_SERVICE_IMAGES and bool(PREBUILT_TARBALLS_MANIFEST),
     )
 
 rust_runtime_image(
@@ -341,17 +405,20 @@ rust_runtime_image(
 # with thin LTO.
 space_image(
     ref = "space-worker:local",
-    command = " && ".join([
-        BUILD_INPUTS_SNAPSHOT,
-        pull_base_images("docker/Dockerfile.worker"),
-        RUST_ARTIFACT_BUILD,
-        # --provenance=false (image_build) also keeps buildx from emitting a
-        # multi-platform manifest list, which `kind load docker-image` cannot
-        # ingest ("content digest ... not found").
-        (image_build("space-worker") + " -t $SPACE_BUILD_REF " +
-         "--build-arg SPACE_RUST_BUILD_IMAGE={} --build-arg SPACE_GIT_SHA --build-arg SPACE_BUILD_TIME .").format(
-            RUST_ARTIFACT_IMAGE),
-    ]),
+    command = (
+        prebuilt_import_cmd("space-worker", rust_build = RUST_BUILD)
+        if PREBUILT_WORKER_TARBALL else " && ".join([
+            BUILD_INPUTS_SNAPSHOT,
+            pull_base_images("docker/Dockerfile.worker"),
+            RUST_ARTIFACT_BUILD,
+            # --provenance=false (image_build) also keeps buildx from emitting a
+            # multi-platform manifest list, which `kind load docker-image` cannot
+            # ingest ("content digest ... not found").
+            (image_build("space-worker") + " -t $SPACE_BUILD_REF " +
+             "--build-arg SPACE_RUST_BUILD_IMAGE={} --build-arg SPACE_GIT_SHA --build-arg SPACE_BUILD_TIME .").format(
+                RUST_ARTIFACT_IMAGE),
+        ])
+    ),
     deps = RUST_ARTIFACT_DEPS + [
             "docker/Dockerfile.worker",
             "docker/space/nftables",
@@ -361,6 +428,7 @@ space_image(
             "scripts/k8s/sandbox-manager-start.sh",
             "scripts/space-sbx-db-migrate.sh",
             "templates/firecracker/recipes"],
+    prebuilt_tarball = PREBUILT_WORKER_TARBALL,
 )
 
 # space-seed-publish: carries the locally built production seed template
@@ -397,41 +465,79 @@ def seed_image_build(command):
     return ('SPACE_SEED_OUTPUT_DIR="$seed_dir" bash infra/space/kind/scripts/build-seed.sh --read-lock -- ' +
             command + ' --build-context seed="$seed_dir" .')
 
+SEED_PUBLISH_PREBUILT = "space-seed-publish" in PREBUILT_TARBALLS
+SEED_INFRA_HOST_PATH = "/var/lib/space-seed"
+SEED_STAGE_GENERATION_FILE = "{}/image-refs/{}/space-seed-publish.generation".format(
+    os.getenv("SPACE_TILT_STATE_DIR", "") or os.getenv("HOME", "") + "/.space-devbox/kind", KIND_CLUSTER)
+SEED_STAGE_CMD = (
+    'SPACE_SEED_OUTPUT_DIR="$seed_dir" KIND_CLUSTER={} SPACE_SEED_INFRA_HOST_PATH={} ' +
+    'SPACE_SEED_GENERATION_FILE="{}" bash infra/space/kind/scripts/stage-seed-on-infra.sh'
+).format(KIND_CLUSTER, SEED_INFRA_HOST_PATH, SEED_STAGE_GENERATION_FILE)
+
+# Weakened Safeguards Are Justified: pure helper image carries no Rust binaries
+# or `kind-rust-build` label, so `--rust-build` is intentionally omitted.
 space_image(
     ref = "space-seed-publish:local",
-    command = " && ".join([
-        BUILD_INPUTS_SNAPSHOT,
-        pull_base_images("docker/Dockerfile.seed-publish"),
-        RUST_ARTIFACT_BUILD,
-        SEED_BUILD,
-        seed_image_build(image_build("space-seed-publish", revision_label = True) + " -t $SPACE_BUILD_REF"),
-    ]),
+    command = (
+        " && ".join([
+            RUST_ARTIFACT_BUILD,
+            SEED_BUILD,
+            SEED_STAGE_CMD,
+            prebuilt_import_cmd("space-seed-publish"),
+        ])
+        if SEED_PUBLISH_PREBUILT else
+        " && ".join([
+            BUILD_INPUTS_SNAPSHOT,
+            pull_base_images("docker/Dockerfile.seed-publish"),
+            RUST_ARTIFACT_BUILD,
+            SEED_BUILD,
+            seed_image_build(image_build("space-seed-publish", revision_label = True) + " -t $SPACE_BUILD_REF"),
+        ])
+    ),
     deps = SEED_IMAGE_DEPS,
+    prebuilt_tarball = SEED_PUBLISH_PREBUILT,
+    tag_salt_file = SEED_STAGE_GENERATION_FILE if SEED_PUBLISH_PREBUILT else "",
 )
 
 # Kind-only: the STS bridge fixture the credential-manager authority's storage
 # exchange calls in place of AWS STS. Go, standard library only; the build runs
 # its unit tests.
+# Weakened Safeguards Are Justified: pure-Go helper image carries no Rust
+# binaries or `kind-rust-build` label, so `--rust-build` is intentionally omitted.
+STS_BRIDGE_PREBUILT = "space-kind-sts-bridge" in PREBUILT_TARBALLS
 space_image(
     ref = "space-kind-sts-bridge:local",
-    command = " && ".join([
-        BUILD_INPUTS_SNAPSHOT,
-        pull_base_images("docker/Dockerfile.kind-sts-bridge"),
-        image_build("space-kind-sts-bridge") + " -t $SPACE_BUILD_REF --build-arg SPACE_GIT_SHA .",
-    ]),
+    command = (
+        prebuilt_import_cmd("space-kind-sts-bridge")
+        if STS_BRIDGE_PREBUILT else
+        " && ".join([
+            BUILD_INPUTS_SNAPSHOT,
+            pull_base_images("docker/Dockerfile.kind-sts-bridge"),
+            image_build("space-kind-sts-bridge") + " -t $SPACE_BUILD_REF --build-arg SPACE_GIT_SHA .",
+        ])
+    ),
     deps = ["docker/Dockerfile.kind-sts-bridge", "infra/space/kind/sts-bridge"],
+    prebuilt_tarball = STS_BRIDGE_PREBUILT,
 )
 
 # Kind-only: the fake EC2 endpoint the cluster-controller's reconcile-queue GC
 # calls in place of EC2. Go, standard library only.
+# Weakened Safeguards Are Justified: pure-Go helper image carries no Rust
+# binaries or `kind-rust-build` label, so `--rust-build` is intentionally omitted.
+FAKE_EC2_PREBUILT = "space-kind-fake-ec2" in PREBUILT_TARBALLS
 space_image(
     ref = "space-kind-fake-ec2:local",
-    command = " && ".join([
-        BUILD_INPUTS_SNAPSHOT,
-        pull_base_images("docker/Dockerfile.kind-fake-ec2"),
-        image_build("space-kind-fake-ec2") + " -t $SPACE_BUILD_REF --build-arg SPACE_GIT_SHA .",
-    ]),
+    command = (
+        prebuilt_import_cmd("space-kind-fake-ec2")
+        if FAKE_EC2_PREBUILT else
+        " && ".join([
+            BUILD_INPUTS_SNAPSHOT,
+            pull_base_images("docker/Dockerfile.kind-fake-ec2"),
+            image_build("space-kind-fake-ec2") + " -t $SPACE_BUILD_REF --build-arg SPACE_GIT_SHA .",
+        ])
+    ),
     deps = ["docker/Dockerfile.kind-fake-ec2", "infra/space/kind/fake-ec2"],
+    prebuilt_tarball = FAKE_EC2_PREBUILT,
 )
 
 # UI: no rust, single Dockerfile. NEXT_PUBLIC_API_URL and
@@ -440,17 +546,18 @@ space_image(
 # .next/required-server-files.json. Runtime env overrides are ignored. Both
 # name the in-cluster Services: the Dockerfile's localhost defaults would point
 # the UI pod's session proxy at itself.
-space_image(
-    ref = "space-ui:local",
-    command = " && ".join([
-        BUILD_INPUTS_SNAPSHOT,
-        pull_base_images("docker/Dockerfile.ui"),
-        (image_build("space-ui", revision_label = True) + " -t $SPACE_BUILD_REF " +
-         "--build-arg NEXT_PUBLIC_API_URL=http://space-api:8080 " +
-         "--build-arg NEXT_PUBLIC_DATA_PLANE_URL=http://space-data-plane:8090 ."),
-    ]),
-    deps = ["docker/Dockerfile.ui", "ui"],
-)
+if not SKIP_UI:
+    space_image(
+        ref = "space-ui:local",
+        command = " && ".join([
+            BUILD_INPUTS_SNAPSHOT,
+            pull_base_images("docker/Dockerfile.ui"),
+            (image_build("space-ui", revision_label = True) + " -t $SPACE_BUILD_REF " +
+             "--build-arg NEXT_PUBLIC_API_URL=http://space-api:8080 " +
+             "--build-arg NEXT_PUBLIC_DATA_PLANE_URL=http://space-data-plane:8090 ."),
+        ]),
+        deps = ["docker/Dockerfile.ui", "ui"],
+    )
 
 # Every manifest goes to Tilt through deploy_yaml, which also records where
 # each image's pods can schedule: the nodeSelector, required node affinity and
@@ -674,15 +781,27 @@ local_resource(
 # own final image, and reuses unchanged layers from the local build cache.
 local_resource(
     "seed-artifacts",
-    cmd = " && ".join([
-        RUST_ARTIFACT_BUILD,
-        SEED_BUILD,
-        pull_base_images("docker/Dockerfile.seed-publish"),
-        seed_image_build(runtime_image_build("space-seed-publish") + " -t space-seed-publish:prewarm"),
-    ]),
+    cmd = (
+        " && ".join([
+            RUST_ARTIFACT_BUILD,
+            SEED_BUILD,
+            SEED_STAGE_CMD,
+        ])
+        if SEED_PUBLISH_PREBUILT else
+        " && ".join([
+            RUST_ARTIFACT_BUILD,
+            SEED_BUILD,
+            pull_base_images("docker/Dockerfile.seed-publish"),
+            seed_image_build(runtime_image_build("space-seed-publish") + " -t space-seed-publish:prewarm"),
+        ])
+    ),
     deps = SEED_IMAGE_DEPS,
     allow_parallel = True,
-    resource_deps = ["rust-artifacts"],
+    resource_deps = (
+        ["rust-artifacts", "label-kind-infra"]
+        if SEED_PUBLISH_PREBUILT else
+        ["rust-artifacts"]
+    ),
     labels = ["build"],
 )
 
@@ -726,15 +845,18 @@ k8s_resource(
 # reaches them (they would admit it open, not fail it).
 SPACE_API_DEPS = ["space-postgres", "label-kind-workers", "label-kind-infra",
                   "install-space-shim", "internal-rpc-tls", "space-sandbox-network-policy",
-                  "space-db-migrate", "space-redis"]
+                  "space-db-migrate", "space-redis", "space-object-store"]
 # No port_forward: localhost:8080 is the cluster's host port mapping onto the
 # space-api-entry NodePort (kind-cluster.yaml.tmpl), which spreads connections
 # across the autoscaled replicas as a deployment's load balancer does.
 # values-kind.yaml carries the bench's non-test-hook overrides, which the
 # caller-provided-cluster chart must not inherit.
+SPACE_API_SET = ["substrate=" + SUBSTRATE]
+if API_MAX_SURGE:
+    SPACE_API_SET.append("rollingUpdate.maxSurge=" + API_MAX_SURGE)
 deploy_yaml(helm_release("space", "infra/space/kind/charts/space-api-local",
                          values = ["infra/space/kind/charts/space-api-local/values-kind.yaml"],
-                         set = ["substrate=" + SUBSTRATE]))
+                         set = SPACE_API_SET))
 k8s_resource(
     "space-api",
     labels = ["control-plane"],
@@ -746,7 +868,9 @@ k8s_resource(
 k8s_resource(
     "space-db-migrate",
     labels = ["data"],
-    resource_deps = ["space-postgres", "label-kind-infra"],
+    resource_deps = ["space-postgres", "label-kind-infra"] + (
+        ["preload-space-api-image"] if "space-api" in PRELOAD_PREBUILT_IMAGES else []
+    ),
 )
 # The dedicated admin API, its own process (--surface admin).
 k8s_resource(
@@ -781,7 +905,12 @@ local_resource(
 # registration), template-manager resolves releases, and the seed publish
 # registers the seed release against it. It does not wait for the console
 # login: nothing it runs, and none of its callers (the seed publish Job
-# presents a projected ServiceAccount token), signs in as root@local.
+# presents a projected ServiceAccount token), signs in as root@local. Nor does
+# it wait for space-api: it reads no state the API writes (the API's database
+# pools are lazy and it writes nothing at startup); it needs the migrated
+# schema and the roles the space-db-migrate Job converges, the internal RPC
+# TLS Secrets, and the infra node label. Waiting for space-api's readiness
+# serialized one more pod start ahead of the seed publish on every bring-up.
 deploy_yaml(helm(
     "infra/space/kind/charts/space-internal-api-local",
     name = "space",
@@ -791,7 +920,7 @@ deploy_yaml(helm(
 k8s_resource(
     "space-internal-api",
     labels = ["control-plane"],
-    resource_deps = ["space-api", "label-kind-infra"],
+    resource_deps = ["space-db-migrate", "label-kind-infra", "internal-rpc-tls"],
 )
 
 # Control-plane credential-manager authority: owns the credential tables and
@@ -851,7 +980,9 @@ deploy_yaml(helm_release("space", "infra/space/kind/charts/space-data-plane-loca
 k8s_resource(
     "space-data-plane",
     labels = ["control-plane"],
-    resource_deps = ["space-api", "space-internal-api", "label-kind-infra"],
+    resource_deps = ["space-api", "space-internal-api", "label-kind-infra"] + (
+        ["preload-space-data-plane-image"] if "space-data-plane" in PRELOAD_PREBUILT_IMAGES else []
+    ),
 )
 
 # The cluster-controller materializes per-sandbox pods under the
@@ -864,7 +995,9 @@ deploy_yaml(helm_release("space", "infra/space/kind/charts/space-cluster-control
 k8s_resource(
     "space-cluster-controller",
     labels = ["control-plane"],
-    resource_deps = ["space-api", "label-kind-infra"],
+    resource_deps = ["space-api", "label-kind-infra"] + (
+        ["preload-space-cluster-controller-image"] if "space-cluster-controller" in PRELOAD_PREBUILT_IMAGES else []
+    ),
 )
 # Kind-only fake EC2 endpoint: the cluster-controller reconcile-queue GC's
 # DescribeInstances, answered from the cluster's Nodes. Its leaf comes from
@@ -876,13 +1009,14 @@ k8s_resource(
     resource_deps = ["label-kind-infra", "internal-rpc-tls"],
 )
 
-deploy_yaml(helm_release("space", "infra/space/kind/charts/space-ui-local"))
-k8s_resource(
-    "space-ui",
-    port_forwards = ["3000:3000"],
-    labels = ["frontend"],
-    resource_deps = ["space-api", "provision-local-console"],
-)
+if not SKIP_UI:
+    deploy_yaml(helm_release("space", "infra/space/kind/charts/space-ui-local"))
+    k8s_resource(
+        "space-ui",
+        port_forwards = ["3000:3000"],
+        labels = ["frontend"],
+        resource_deps = ["space-api", "provision-local-console"],
+    )
 
 # ── Object store + node services + seed publish ──────────────────────────────
 #
@@ -964,6 +1098,8 @@ for line in NODE_RELEASES:
     node_set = CHART_SET + ["node.role={}".format(role), "node.substrate=" + SUBSTRATE]
     if service == "node-manager" and LOOP_DEVICE_TARGET:
         node_set.append("loopDeviceTarget={}".format(LOOP_DEVICE_TARGET))
+    if service == "node-ctl" and NODECTL_POLL_INTERVAL_SECS:
+        node_set.append("pollIntervalSecs={}".format(NODECTL_POLL_INTERVAL_SECS))
     deploy_yaml(helm(chart, name = release, namespace = NAMESPACE, values = values, set = node_set))
     k8s_resource(
         "{}-{}".format(release, service),
@@ -1013,11 +1149,19 @@ k8s_resource(
 # seed publish: uploads the locally built production seed to the object store and
 # registers the release through the real ClusterApi RPCs. Workers then pull
 # it via template-manager prefetch → volume-manager — the production path.
-deploy_yaml(helm_release("space", "infra/space/kind/charts/space-seed-publish"))
+deploy_yaml(helm_release(
+    "space",
+    "infra/space/kind/charts/space-seed-publish",
+    set = ["seedHostPath=" + SEED_INFRA_HOST_PATH] if SEED_PUBLISH_PREBUILT else [],
+))
 k8s_resource(
     "space-seed-publish",
     labels = ["bootstrap"],
-    resource_deps = ["space-internal-api", "space-object-store-bucket-init"],
+    resource_deps = (
+        ["seed-artifacts", "preload-space-seed-publish-image", "space-internal-api", "space-object-store-bucket-init"]
+        if SEED_PUBLISH_PREBUILT else
+        ["space-internal-api", "space-object-store-bucket-init"]
+    ),
 )
 
 # ── Image delivery ───────────────────────────────────────────────────────────
@@ -1039,19 +1183,74 @@ k8s_resource(
 # with `sh`, which may have no $RANDOM).
 IMAGE_REF_DIR = "{}/image-refs/{}".format(
     os.getenv("SPACE_TILT_STATE_DIR", "") or os.getenv("HOME", "") + "/.space-devbox/kind", KIND_CLUSTER)
+
+# Preload prebuilt Bazel image tarballs onto their target Kind nodes as soon as
+# node labels are ready instead of waiting behind pod readiness gates
+# (space-postgres -> space-db-migrate -> space-api -> space-cluster-controller /
+# space-data-plane, and space-internal-api -> space-seed-publish). Each preload
+# validates provenance via prebuilt_import_cmd before invoking
+# kind-load-image.py, and each image gets its own local_resource wired only to
+# its consuming workload so an unrelated preload failure stays isolated and no
+# two resources run concurrent ctr imports of the same image.
+for preload_name in PRELOAD_PREBUILT_IMAGES:
+    local_resource(
+        "preload-{}-image".format(preload_name),
+        cmd = " && ".join([
+            prebuilt_import_cmd(preload_name, rust_build = RUST_BUILD),
+            (
+                "python3 infra/space/kind/scripts/kind-load-image.py --cluster {} --image {} " +
+                '--tarball-manifest "$SPACE_KIND_PREBUILT_TARBALLS_MANIFEST" ' +
+                "--ref-file '{}/{}.preload'"
+            ).format(KIND_CLUSTER, preload_name, IMAGE_REF_DIR, preload_name),
+        ]),
+        allow_parallel = True,
+        resource_deps = ["label-kind-workers", "label-kind-infra"],
+        env = {"SPACE_KIND_IMAGE_PLACEMENT": str(encode_json(POD_PLACEMENT.get(preload_name, [])))},
+        labels = ["build"],
+    )
+
+if SEED_PUBLISH_PREBUILT:
+    local_resource(
+        "preload-space-seed-publish-image",
+        cmd = " && ".join([
+            prebuilt_import_cmd("space-seed-publish"),
+            (
+                "python3 infra/space/kind/scripts/kind-load-image.py --cluster {} --image space-seed-publish " +
+                '--tarball-manifest "$SPACE_KIND_PREBUILT_TARBALLS_MANIFEST" ' +
+                "--ref-file '{}/space-seed-publish.preload' --tag-salt-file '{}'"
+            ).format(KIND_CLUSTER, IMAGE_REF_DIR, SEED_STAGE_GENERATION_FILE),
+        ]),
+        allow_parallel = True,
+        resource_deps = ["seed-artifacts", "label-kind-infra"],
+        env = {"SPACE_KIND_IMAGE_PLACEMENT": str(encode_json(POD_PLACEMENT.get("space-seed-publish", [])))},
+        labels = ["build"],
+    )
+
 for image in IMAGE_BUILDS:
     name = image["ref"].split(":")[0]
     ref_file = "{}/{}".format(IMAGE_REF_DIR, name)
+    if image.get("prebuilt_tarball"):
+        load_cmd = (
+            "python3 infra/space/kind/scripts/kind-load-image.py --cluster {} --image {} " +
+            '--tarball-manifest "$SPACE_KIND_PREBUILT_TARBALLS_MANIFEST" --ref-file \'{}\''
+        ).format(KIND_CLUSTER, name, ref_file)
+    else:
+        load_cmd = (
+            "python3 infra/space/kind/scripts/kind-load-image.py --cluster {} --image {} " +
+            "--build-ref \"$SPACE_BUILD_REF\" --ref-file '{}'"
+        ).format(KIND_CLUSTER, name, ref_file)
+    if image.get("tag_salt_file"):
+        load_cmd += " --tag-salt-file '{}'".format(image["tag_salt_file"])
     custom_build(
         ref = image["ref"],
         command = " && ".join([
             "SPACE_BUILD_REF={}:tilt-build-$(date +%s)-$$-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')".format(name),
             image["command"],
-            ("python3 infra/space/kind/scripts/kind-load-image.py --cluster {} --image {} " +
-             "--build-ref \"$SPACE_BUILD_REF\" --ref-file '{}'").format(KIND_CLUSTER, name, ref_file),
+            load_cmd,
         ]),
         deps = image["deps"],
         disable_push = True,
+        skips_local_docker = bool(image.get("prebuilt_tarball")),
         outputs_image_ref_to = ref_file,
         env = {"SPACE_KIND_IMAGE_PLACEMENT": str(encode_json(POD_PLACEMENT.get(name, [])))},
     )

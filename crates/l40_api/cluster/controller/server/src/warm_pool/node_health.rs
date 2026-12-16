@@ -86,6 +86,10 @@ pub(super) struct UnboundWarmingSlot {
     pub(super) pod_name: String,
     pub(super) requested_slots: u64,
     pub(super) required_environment: Option<EnvironmentReference>,
+    /// Whether the rendered pod carries a required `node-services-ready`
+    /// affinity term, narrowing its candidate workers even if fail-open later
+    /// engages on a subsequent pass.
+    pub(super) requires_node_services_ready: bool,
     /// True when placement or required-environment scope couldn't be resolved
     /// for an unbound pod; conservatively reserves headroom across every worker
     /// instead of freezing peer configs via `budget_incomplete`.
@@ -120,6 +124,7 @@ pub(super) struct NodeHealthSnapshot {
     pod_store: Option<Store<SandboxPodView>>,
     budget_state: Mutex<SlotBudgetState>,
     budget_incomplete: AtomicBool,
+    pod_cache_cold: AtomicBool,
 }
 
 impl NodeHealthSnapshot {
@@ -218,6 +223,14 @@ impl NodeHealthSnapshot {
 
     pub(super) fn is_budget_incomplete(&self) -> bool {
         self.budget_incomplete.load(Ordering::Acquire)
+    }
+
+    pub(super) fn mark_pod_cache_cold(&self) {
+        self.pod_cache_cold.store(true, Ordering::Release);
+    }
+
+    pub(super) fn is_pod_cache_cold(&self) -> bool {
+        self.pod_cache_cold.load(Ordering::Acquire)
     }
 
     pub(super) fn has_not_ready_eviction_candidates(
@@ -382,7 +395,8 @@ impl NodeHealthSnapshot {
                 continue;
             }
             let req_env = pod.required_environment.as_ref();
-            let eff = self.effective_pool_pod_config(pod_config, placement, req_env);
+            let mut eff = pod_config.clone();
+            eff.node_services_ready_affinity = pod.requires_node_services_ready;
             let mut cand: Vec<&mut WorkerSlotHeadroom> = workers
                 .iter_mut()
                 .filter(|w| node_can_schedule_pool_config(&w.node, &eff, placement, req_env))
@@ -528,7 +542,8 @@ impl NodeHealthSnapshot {
             return 0;
         }
         let req = pod.required_environment.as_ref();
-        let eff = self.effective_pool_pod_config(pc, pl, req);
+        let mut eff = pc.clone();
+        eff.node_services_ready_affinity = pod.requires_node_services_ready;
         1 + state.workers.as_ref().map_or(0, |ws| {
             ws.iter()
                 .filter(|w| node_can_schedule_pool_config(&w.node, &eff, pl, req))

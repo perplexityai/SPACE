@@ -571,6 +571,7 @@ impl SandboxManagerService {
             started_at: create_started_at,
             publish_node_state,
             durability,
+            push_priority,
         } = publication;
         let mut cleanup_fence = Some(cleanup_fence);
         // Backstop: if this publication is abandoned before its intentional
@@ -636,7 +637,7 @@ impl SandboxManagerService {
             sync_started_at,
         );
 
-        let sandbox_dir = std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
+        let sandbox_dir = self.cache_root().join(&sandbox.id);
         let snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
         let staging_parent = suspend_snapshot_staging_parent_dir(&sandbox_dir);
         let staging_dir = suspend_snapshot_staging_dir(&sandbox_dir, local_artifact_id);
@@ -1098,7 +1099,7 @@ impl SandboxManagerService {
                     return Err(Status::internal(reason));
                 }
             }
-            // A teardown suspend's capture records the execution that took it,
+            // A fenced suspend's capture records the execution that took it,
             // so a backup requested again by artifact id stays fenced however
             // long the capture outlives its upload job and its teardown. A
             // capture that can't be recorded isn't published, as one whose
@@ -1108,7 +1109,7 @@ impl SandboxManagerService {
                 &staging_dir,
                 &snapshot_dir,
                 local_artifact_id,
-                durability.execution_generation(),
+                durability.execution_generation().or_else(|| self.node_local_capture_generation(&sandbox)),
                 &verdicts,
             );
             let publish_error = match published {
@@ -1236,6 +1237,7 @@ impl SandboxManagerService {
                     local_artifact_id,
                     &snapshot_dir_string,
                     published_format,
+                    push_priority,
                 )
                 .await?;
             }
@@ -1313,6 +1315,48 @@ impl SandboxManagerService {
         result
     }
 
+    /// Only the generation the original node-local registration actually
+    /// carries. A Direct route generation isn't a Kubernetes execution.
+    pub(in crate::service) fn node_local_capture_generation(
+        &self,
+        row: &crate::db::SandboxRow,
+    ) -> Option<pplx_space_sandbox_model::ExecutionGeneration> {
+        if self.drain_retain_paused_capture && !row.volume_encryption {
+            node_local_registration_generation(row)
+        } else {
+            None
+        }
+    }
+
+    /// The initial handoff and a retry of the same bytes must preserve the
+    /// same typed verdict. A crash before the record update leaves the pin
+    /// unconfirmed, never a license to submit without its generation.
+    pub(super) fn suspend_handoff_failure(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+        artifact: LocalArtifactId,
+        path: &str,
+        error: ArtifactBackupSubmissionError,
+    ) -> Status {
+        if let ArtifactBackupSubmissionError::Begin {
+            error: ref failure,
+            superseded_generation: Some(generation),
+        } = error
+            && failure.kind() == crate::db::jobs::JobFailureKind::Permanent
+            && self.node_local_capture_generation(sandbox) == Some(generation)
+        {
+            if let Err(cause) = crate::capture_record::mark_superseded(
+                std::path::Path::new(path),
+                artifact,
+                generation,
+            ) {
+                tracing::warn!(%artifact, %cause, "could not record the capture refusal");
+            }
+            return teardown_suspend::teardown_artifact_backup_status(error, artifact);
+        }
+        artifact_backup_fence_status(error.to_string())
+    }
+
     /// Publication is already validated under wake, artifact and cleanup fences.
     /// A live plaintext VM can roll back, but must keep the newly published
     /// artifact: publication retired its predecessor. Otherwise cleanup owns
@@ -1323,12 +1367,19 @@ impl SandboxManagerService {
         artifact: LocalArtifactId,
         path: &str,
         format: pplx_space_sbx_mgr_client::proto::SuspendSnapshotFormat,
+        push_priority: i32,
     ) -> Result<(), Status> {
         if !sandbox.volume_encryption
             && (self.sandbox_runtime_live)(&sandbox.id)
             && let Err(error) = tokio::time::timeout(
-                Duration::from_secs(30),
-                self.enqueue_node_local_suspend_backup(sandbox, artifact, path, Some(format)),
+                SUSPEND_BACKUP_HANDOFF_TIMEOUT,
+                self.enqueue_node_local_suspend_backup(
+                    sandbox,
+                    artifact,
+                    path,
+                    Some(format),
+                    push_priority,
+                ),
             )
             .await
             .unwrap_or_else(|_| {
@@ -1351,7 +1402,35 @@ impl SandboxManagerService {
                 return Err(Status::aborted("published suspend rollback superseded"));
             }
             mark_sandbox_dirty(&self.db, &sandbox.id);
-            return Err(artifact_backup_fence_status(error.to_string()));
+            return Err(self.suspend_handoff_failure(sandbox, artifact, path, error));
+        } else if sandbox.volume_encryption && push_priority > 0 {
+            // Encrypted node-local suspends don't roll back to paused on
+            // backup handoff failure (cleanup retries instead), so submit
+            // best-effort here to preserve foreground priority before cleanup
+            // runs.
+            if let Err(error) = tokio::time::timeout(
+                SUSPEND_BACKUP_HANDOFF_TIMEOUT,
+                self.enqueue_node_local_suspend_backup(
+                    sandbox,
+                    artifact,
+                    path,
+                    Some(format),
+                    push_priority,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(ArtifactBackupSubmissionError::Other(
+                    "backup handoff attempt timed out".to_owned(),
+                ))
+            }) {
+                tracing::warn!(
+                    sandbox_id = %sandbox.id,
+                    %artifact,
+                    %error,
+                    "foreground encrypted suspend backup handoff failed; cleanup will retry"
+                );
+            }
         }
         crate::db::pin_suspended_artifact_for_cleanup(
             &*self.db_conn()?,

@@ -469,6 +469,8 @@ async fn register_release(
 ) -> Result<RegisterTemplateReleaseResponse, tonic::Status> {
     Ok(service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            immutable_tags: Vec::new(),
+            bind_latest_if_absent: false,
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: "code-runtime".to_string(),
@@ -493,6 +495,8 @@ async fn register_release_with_execution(
 ) -> Result<RegisterTemplateReleaseResponse, tonic::Status> {
     Ok(service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            immutable_tags: Vec::new(),
+            bind_latest_if_absent: false,
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: "code-runtime".to_string(),
@@ -1014,6 +1018,8 @@ async fn build_release_keeps_the_submitting_org_and_rejects_another_owner() -> T
     let name = format!("owned-build-{}", Uuid::now_v7());
     register_template_with_org(&fixture.service, &name, Some(OrgId::from_uuid(owner))).await?;
     let request = RegisterTemplateReleaseRequest {
+        immutable_tags: Vec::new(),
+        bind_latest_if_absent: false,
         system_publication_grant_id: None,
         tenant_publication_grant_id: None,
         template_name: name.clone(),
@@ -1249,6 +1255,8 @@ async fn register_template_release_is_idempotent_by_hash() -> TestResult {
     let retagged = fixture
         .service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            immutable_tags: Vec::new(),
+            bind_latest_if_absent: false,
             system_publication_grant_id: None,
             tenant_publication_grant_id: None,
             template_name: "code-runtime".to_string(),
@@ -1460,6 +1468,8 @@ async fn register_template_release_persists_execution_metadata_write_once() -> T
         let error = fixture
             .service
             .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+                immutable_tags: Vec::new(),
+                bind_latest_if_absent: false,
                 system_publication_grant_id: None,
                 tenant_publication_grant_id: None,
                 template_name: "code-runtime".into(),
@@ -1564,6 +1574,244 @@ async fn tags_only_republication_leaves_locations_and_metadata_unchanged() -> Te
     }
     assert_eq!(stored(digest_a).await?, (Some("x86_64".to_string()), 1));
     assert_eq!(stored(digest_b).await?, (None, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn register_template_release_immutable_tags_reject_conflicting_digest_atomically()
+-> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    register_template(&fixture.service, "seed").await?;
+
+    let digest_a = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    let digest_b = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+    // First registration binds `immutable_tags` + `bind_latest_if_absent` (with
+    // empty `tags`) to digest_a.
+    let first = fixture
+        .service
+        .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            system_publication_grant_id: None,
+            tenant_publication_grant_id: None,
+            template_name: "seed".into(),
+            runtime: "fc".into(),
+            hash: digest_a.into(),
+            tags: vec![],
+            immutable_tags: vec![digest_a.into(), "r1".into()],
+            bind_latest_if_absent: true,
+            storage_connection_strings: vec![],
+            org_id: None,
+            execution: None,
+        }))
+        .await?
+        .into_inner();
+    assert!(first.tags.iter().any(|t| t.tag == "r1"));
+    assert!(first.tags.iter().any(|t| t.tag == "latest"));
+
+    // Repeating with the same digest is idempotent.
+    fixture
+        .service
+        .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            system_publication_grant_id: None,
+            tenant_publication_grant_id: None,
+            template_name: "seed".into(),
+            runtime: "fc".into(),
+            hash: digest_a.into(),
+            tags: vec![],
+            immutable_tags: vec![digest_a.into(), "r1".into()],
+            bind_latest_if_absent: false,
+            storage_connection_strings: vec![],
+            org_id: None,
+            execution: None,
+        }))
+        .await?;
+
+    // Different digest with a new immutable tag + `bind_latest_if_absent: true`
+    // binds the new tag but leaves existing `latest` pointing at digest_a.
+    let second = fixture
+        .service
+        .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            system_publication_grant_id: None,
+            tenant_publication_grant_id: None,
+            template_name: "seed".into(),
+            runtime: "fc".into(),
+            hash: digest_b.into(),
+            tags: vec![],
+            immutable_tags: vec![digest_b.into(), "r2".into()],
+            bind_latest_if_absent: true,
+            storage_connection_strings: vec![],
+            org_id: None,
+            execution: None,
+        }))
+        .await?
+        .into_inner();
+    assert!(second.tags.iter().any(|t| t.tag == "r2"));
+    assert!(
+        !second.tags.iter().any(|t| t.tag == "latest"),
+        "bind_latest_if_absent must not overwrite an existing latest tag"
+    );
+
+    // Original registration with both nonempty mutable `tags` and nonempty
+    // `immutable_tags` succeeds and returns both tags.
+    let mixed = fixture
+        .service
+        .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            system_publication_grant_id: None,
+            tenant_publication_grant_id: None,
+            template_name: "seed".into(),
+            runtime: "fc".into(),
+            hash: digest_b.into(),
+            tags: vec!["m1".into()],
+            immutable_tags: vec!["r3".into()],
+            bind_latest_if_absent: false,
+            storage_connection_strings: vec![],
+            org_id: None,
+            execution: None,
+        }))
+        .await?
+        .into_inner();
+    assert!(mixed.tags.iter().any(|t| t.tag == "m1"));
+    assert!(mixed.tags.iter().any(|t| t.tag == "r3"));
+
+    // Invalid ordinary tag in `immutable_tags` is rejected with INVALID_ARGUMENT.
+    let invalid_tag_err = fixture
+        .service
+        .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            system_publication_grant_id: None,
+            tenant_publication_grant_id: None,
+            template_name: "seed".into(),
+            runtime: "fc".into(),
+            hash: digest_b.into(),
+            tags: vec![],
+            immutable_tags: vec!["bad/tag".into()],
+            bind_latest_if_absent: false,
+            storage_connection_strings: vec![],
+            org_id: None,
+            execution: None,
+        }))
+        .await
+        .expect_err("invalid immutable_tag must fail with INVALID_ARGUMENT");
+    assert_eq!(invalid_tag_err.code(), tonic::Code::InvalidArgument);
+
+    let double_prefixed_err = fixture
+        .service
+        .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            system_publication_grant_id: None,
+            tenant_publication_grant_id: None,
+            template_name: "seed".into(),
+            runtime: "fc".into(),
+            hash: digest_b.into(),
+            tags: vec![],
+            immutable_tags: vec![format!("sha256:{digest_b}")],
+            bind_latest_if_absent: false,
+            storage_connection_strings: vec![],
+            org_id: None,
+            execution: None,
+        }))
+        .await
+        .expect_err("double-prefixed digest in immutable_tags must fail with INVALID_ARGUMENT");
+    assert_eq!(double_prefixed_err.code(), tonic::Code::InvalidArgument);
+
+    // Conflicting digest targeting `r1` + `latest` fails with ALREADY_EXISTS and
+    // rolls back the entire transaction so `latest` still points to digest_a.
+    let err = fixture
+        .service
+        .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            system_publication_grant_id: None,
+            tenant_publication_grant_id: None,
+            template_name: "seed".into(),
+            runtime: "fc".into(),
+            hash: digest_b.into(),
+            tags: vec![digest_b.into(), "latest".into()],
+            immutable_tags: vec!["r1".into()],
+            bind_latest_if_absent: false,
+            storage_connection_strings: vec![],
+            org_id: None,
+            execution: None,
+        }))
+        .await
+        .expect_err("conflicting immutable tag must be rejected");
+    assert_eq!(err.code(), tonic::Code::AlreadyExists);
+
+    let resolved_latest = fixture
+        .service
+        .find_template_release(Request::new(FindTemplateReleaseRequest {
+            environment: None,
+            generic_only: false,
+            caller_org_id: None,
+            template_name: "seed".into(),
+            runtime: "fc".into(),
+            tag: "latest".into(),
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(
+        resolved_latest.release.expect("latest").hash,
+        digest_a,
+        "rolled-back transaction and bind_latest_if_absent must not move `latest`"
+    );
+
+    // Validation rejects `latest` in immutable_tags, overlap with `tags`, and
+    // `bind_latest_if_absent` combined with `latest` in `tags`.
+    let latest_err = fixture
+        .service
+        .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            system_publication_grant_id: None,
+            tenant_publication_grant_id: None,
+            template_name: "seed".into(),
+            runtime: "fc".into(),
+            hash: digest_a.into(),
+            tags: vec![digest_a.into()],
+            immutable_tags: vec!["latest".into()],
+            bind_latest_if_absent: false,
+            storage_connection_strings: vec![],
+            org_id: None,
+            execution: None,
+        }))
+        .await
+        .expect_err("latest in immutable_tags must fail");
+    assert_eq!(latest_err.code(), tonic::Code::InvalidArgument);
+
+    let overlap_err = fixture
+        .service
+        .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            system_publication_grant_id: None,
+            tenant_publication_grant_id: None,
+            template_name: "seed".into(),
+            runtime: "fc".into(),
+            hash: digest_a.into(),
+            tags: vec![digest_a.into(), "r1".into()],
+            immutable_tags: vec!["r1".into()],
+            bind_latest_if_absent: false,
+            storage_connection_strings: vec![],
+            org_id: None,
+            execution: None,
+        }))
+        .await
+        .expect_err("overlapping tag must fail");
+    assert_eq!(overlap_err.code(), tonic::Code::InvalidArgument);
+
+    let bind_latest_overlap_err = fixture
+        .service
+        .register_template_release(publisher_request(RegisterTemplateReleaseRequest {
+            system_publication_grant_id: None,
+            tenant_publication_grant_id: None,
+            template_name: "seed".into(),
+            runtime: "fc".into(),
+            hash: digest_a.into(),
+            tags: vec![digest_a.into(), "latest".into()],
+            immutable_tags: vec![],
+            bind_latest_if_absent: true,
+            storage_connection_strings: vec![],
+            org_id: None,
+            execution: None,
+        }))
+        .await
+        .expect_err("bind_latest_if_absent + latest in tags must fail");
+    assert_eq!(bind_latest_overlap_err.code(), tonic::Code::InvalidArgument);
+
     Ok(())
 }
 
@@ -2465,7 +2713,7 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
             refill_per_tick: 1,
             max_warming_slots: 1,
             namespace: "sandboxes",
-            enabled: false,
+            enabled: true,
             encryptable: false,
         },
     )
@@ -2488,6 +2736,12 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
     warm_pool
         .mark_slot_ready(slot.id, "pool-pod-uid", "10.0.0.9", "pool-node")
         .await?;
+    pplx_space_cluster_pool::WarmPoolStore::disable_config(
+        &mut *fixture.db.pool.acquire().await?,
+        pool_config_id,
+    )
+    .await?
+    .ok_or("the pool config row is missing")?;
 
     // Suspended after it started on `node_id`, which stays its target.
     let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
@@ -6931,22 +7185,27 @@ async fn begin_artifact_backup_accepts_unnamed_fork_disk_artifacts() -> TestResu
     Ok(())
 }
 
+/// A node's suspend lookup returns the capture the control plane restores: both
+/// when unpinned (ignoring a newer stop-origin full artifact) and when pinned
+/// to the suspend artifact.
 #[tokio::test(flavor = "current_thread")]
-async fn legacy_suspend_lookup_ignores_newer_non_suspend_full_artifacts() -> TestResult {
+async fn suspend_lookup_returns_the_pinned_capture_over_newer_full_artifacts() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
     let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
-    let suspend_snapshot_id = SnapshotId::new();
-
-    seed_suspend_snapshot(&fixture.service, sandbox_id, suspend_snapshot_id).await?;
-    finalize(
+    let suspend_artifact = LocalArtifactId::new();
+    let suspend_attempt = Uuid::now_v7();
+    begin_artifact_backup(
         &fixture.service,
-        suspend_snapshot_id,
-        SuspendSnapshotTerminalState::Ready,
-        123,
+        sandbox_id,
+        suspend_artifact,
+        SnapshotId::from_uuid(suspend_attempt),
+        pplx_space_sbx_mgr_client::proto::ArtifactKind::Full,
+        pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend,
     )
     .await?;
+    finalize_artifact_backup(&fixture.service, SnapshotId::from_uuid(suspend_attempt)).await?;
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let stop_full_artifact = LocalArtifactId::new();
@@ -6962,12 +7221,99 @@ async fn legacy_suspend_lookup_ignores_newer_non_suspend_full_artifacts() -> Tes
     .await?;
     finalize_artifact_backup(&fixture.service, SnapshotId::from_uuid(stop_full_attempt)).await?;
 
-    let location = get_location(&fixture.service, sandbox_id).await?;
+    let unpinned_location = get_location(&fixture.service, sandbox_id).await?;
     assert_eq!(
-        location.snapshot_id,
-        suspend_snapshot_id.to_string(),
-        "legacy suspend lookup must not return stop/snapshot-origin full artifacts"
+        unpinned_location.snapshot_id,
+        suspend_attempt.to_string(),
+        "an unpinned lookup must ignore a newer stop-origin full artifact"
     );
+
+    sqlx::query(
+        "UPDATE sandboxes
+            SET current_local_artifact_id = $2,
+                current_local_artifact_kind = 'full',
+                current_local_artifact_origin = 'suspend'
+          WHERE id = $1",
+    )
+    .bind(sandbox_id)
+    .bind(suspend_artifact.as_uuid())
+    .execute(&fixture.db.pool)
+    .await?;
+
+    let pinned_location = get_location(&fixture.service, sandbox_id).await?;
+    assert_eq!(
+        pinned_location.snapshot_id,
+        suspend_attempt.to_string(),
+        "a pinned lookup must return the pinned capture"
+    );
+    Ok(())
+}
+
+/// A node's lookup for an unpinned sandbox whose history is unordered (a
+/// capture without a generation registered after one with a generation) is
+/// refused with `FAILED_PRECONDITION`, which sbx-mgr treats as terminal, never
+/// as a missing snapshot or a retryable failure. A pin restores its capture.
+#[tokio::test(flavor = "current_thread")]
+async fn get_location_refuses_an_unordered_history_unless_pinned() -> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let pool = &fixture.db.pool;
+    let sandbox_id = seed_sandbox(pool).await?;
+    let with_generation = SnapshotId::new();
+    seed_suspend_snapshot(&fixture.service, sandbox_id, with_generation).await?;
+    finalize(
+        &fixture.service,
+        with_generation,
+        SuspendSnapshotTerminalState::Ready,
+        1,
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE snapshots
+            SET generation = 5, local_artifact_id = $2, artifact_kind = 'full',
+                artifact_origin = 'suspend'
+          WHERE id = $1",
+    )
+    .bind(with_generation)
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let without_generation = SnapshotId::new();
+    seed_suspend_snapshot(&fixture.service, sandbox_id, without_generation).await?;
+    finalize(
+        &fixture.service,
+        without_generation,
+        SuspendSnapshotTerminalState::Ready,
+        1,
+    )
+    .await?;
+
+    let error = get_location(&fixture.service, sandbox_id)
+        .await
+        .expect_err("an unordered history has no restore source");
+    assert_eq!(error.code(), Code::FailedPrecondition, "{error:?}");
+    assert!(
+        error.message().contains("can't be ordered"),
+        "{}",
+        error.message()
+    );
+
+    sqlx::query(
+        "UPDATE sandboxes s
+            SET current_local_artifact_id = sn.local_artifact_id,
+                current_local_artifact_kind = 'full',
+                current_local_artifact_origin = 'suspend'
+           FROM snapshots sn
+          WHERE s.id = $1 AND sn.id = $2",
+    )
+    .bind(sandbox_id)
+    .bind(with_generation)
+    .execute(pool)
+    .await?;
+    let location = get_location(&fixture.service, sandbox_id).await?;
+    assert_eq!(location.snapshot_id, with_generation.to_string());
     Ok(())
 }
 

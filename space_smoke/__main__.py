@@ -496,10 +496,31 @@ def _run_all(
             if withheld.browser is not None:
                 print(f"SKIPPED {withheld.id}: withheld from this run ({BROWSER_SCENARIOS_ENV}=withhold)")
         scenarios = tuple(scenario for scenario in scenarios if scenario.browser is None)
+    # A misspelt substrate is refused before the bootstrap; on Kind the bench's
+    # own substrate is read once it has run (_apply_substrate).
+    substrate_requests = _substrate_requests(backend)
+    for variable, substrate in substrate_requests.items():
+        if substrate not in SUBSTRATES:
+            print(
+                f"ERROR: {variable} must be one of "
+                f"{', '.join(sorted(SUBSTRATES))}, not {substrate!r}",
+                file=sys.stderr,
+            )
+            return 2
+    requested_substrates = set(substrate_requests.values())
+    requested_substrate = (
+        next(iter(requested_substrates)) if len(requested_substrates) == 1 else None
+    )
     # A named run runs every occurrence it names: one withheld here, by its
-    # template, backend or browser, fails the pass before anything runs.
+    # template, backend, browser, or requested substrate, fails the pass before
+    # anything runs.
     withheld = named_withheld(
-        REGISTRY, named, template=template, backend=backend, browser_selection=browser_selection
+        REGISTRY,
+        named,
+        template=template,
+        backend=backend,
+        browser_selection=browser_selection,
+        substrate=requested_substrate,
     )
     if withheld:
         print(
@@ -508,18 +529,19 @@ def _run_all(
             file=sys.stderr,
         )
         return 2
-    # A misspelt substrate is refused before the bootstrap; on Kind the bench's
-    # own substrate is read once it has run (_apply_substrate).
-    for variable, substrate in _substrate_requests(backend).items():
-        if substrate not in SUBSTRATES:
-            print(
-                f"ERROR: {variable} must be one of "
-                f"{', '.join(sorted(SUBSTRATES))}, not {substrate!r}",
-                file=sys.stderr,
-            )
-            return 2
     if shard is not None:
         index, count = shard
+        # When the caller specifies a substrate ahead of sharding (e.g.
+        # SPACE_SMOKE_SUBSTRATE=direct), filter before LPT bin-packing so
+        # Kubernetes-only scenarios do not skew Direct shard loads. Keep the
+        # unfiltered list if filtering would empty it so `_apply_substrate`
+        # still runs and reports any bench substrate mismatch.
+        if requested_substrate is not None:
+            substrate_matching = tuple(
+                scenario for scenario in scenarios if requested_substrate in scenario.substrates
+            )
+            if substrate_matching:
+                scenarios = substrate_matching
         # Partition the eligible inventory, not execution: scenarios mutate
         # cluster-wide state and must remain serial within an isolated shard.
         # An `--all` pass balances its surface together with the others a
@@ -535,6 +557,7 @@ def _run_all(
                 backend=backend,
                 browser_selection=browser_selection,
                 run_scenarios=named,
+                substrate=requested_substrate,
             )
         inventory = scenarios
         scenarios = select_shard(
@@ -602,14 +625,22 @@ def _run_all(
             )
         )
         # The suite's own bootstrap always runs every check, whatever the
-        # caller's environment says; its scenarios rely on that.
+        # caller's environment says; its scenarios rely on that. The only
+        # exception is SPACE_SMOKE_FIXTURE_VERIFIED=1 with SKIP_BOOTSTRAP=1,
+        # set by the Bazel rules_systemtest Kind wrapper immediately after
+        # up.sh verified a freshly provisioned cluster and its image provenance.
         suite_environment = dict(os.environ)
         suite_environment.pop(SUITE_BOOTSTRAPPED_ENV, None)
         suite_environment.pop(SUITE_ECW_API_KEY_ENV, None)
+        fixture_verified = (
+            suite_environment.get("SPACE_SMOKE_BACKEND", "kind") == "kind"
+            and suite_environment.get("SKIP_BOOTSTRAP") == "1"
+            and suite_environment.get("SPACE_SMOKE_FIXTURE_VERIFIED") == "1"
+        )
         services = SmokeServices.from_environment(
             scenarios[0], suite_environment, required_tools=required_tools
         )
-        provenance_checked = services.bootstrap()
+        provenance_checked = True if fixture_verified else services.bootstrap()
     except MissingToolError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
@@ -1151,6 +1182,11 @@ def main() -> int:
     )
     describe = subparsers.add_parser("describe")
     describe.add_argument("scenario")
+    validate = subparsers.add_parser("validate")
+    validate.add_argument("scenario")
+    validate.add_argument("--backend", required=True)
+    validate.add_argument("--api-surface", required=True)
+    validate.add_argument("--substrate", default="")
     run = subparsers.add_parser("run")
     run.add_argument("scenario", nargs="?")
     run.add_argument("--all", action="store_true", dest="run_all")
@@ -1182,6 +1218,35 @@ def main() -> int:
         return 0
     if args.command == "describe":
         return _describe(args.scenario)
+    if args.command == "validate":
+        try:
+            scenario = REGISTRY.get(args.scenario)
+        except KeyError:
+            print(f"ERROR: unknown smoke scenario: {args.scenario}", file=sys.stderr)
+            return 2
+        if args.backend not in scenario.backends:
+            backends = ", ".join(sorted(scenario.backends))
+            print(
+                f"ERROR: {args.scenario} runs only on backend(s) {backends}, not {args.backend}",
+                file=sys.stderr,
+            )
+            return 2
+        if args.api_surface not in scenario.api_surfaces:
+            surfaces = ", ".join(sorted(scenario.api_surfaces))
+            print(
+                f"ERROR: {args.scenario} supports API surface(s) {surfaces}, not {args.api_surface}",
+                file=sys.stderr,
+            )
+            return 2
+        if args.substrate and args.substrate not in scenario.substrates:
+            substrates = ", ".join(sorted(scenario.substrates))
+            print(
+                f"ERROR: {args.scenario} runs only on substrate(s) {substrates}, "
+                f"not the deployed {args.substrate} Kind bench",
+                file=sys.stderr,
+            )
+            return 2
+        return 0
     selectors = sum(
         (
             args.scenario is not None,

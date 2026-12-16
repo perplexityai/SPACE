@@ -610,13 +610,14 @@ pub(crate) fn generation_teardown_evidence(
 pub(crate) fn suspend_pod_deletion_confirmation(
     outcome: K8sBlockingDeleteOutcome,
     pod_name: &str,
-    timeout_secs: u64,
+    elapsed: Duration,
 ) -> Result<(), SubstrateError> {
     match outcome {
         K8sBlockingDeleteOutcome::Deleted | K8sBlockingDeleteOutcome::NotFound => Ok(()),
         K8sBlockingDeleteOutcome::TimedOut => Err(SubstrateError::Timeout {
             message: format!(
-                "timed out after {timeout_secs}s waiting for Kubernetes sandbox pod {pod_name} to be absent after suspend"
+                "timed out after {}s waiting for Kubernetes sandbox pod {pod_name} to be absent after suspend",
+                elapsed.as_secs()
             ),
             phase: None,
         }),
@@ -670,6 +671,7 @@ impl KubernetesSubstrate {
             }
         };
 
+        let delete_started = Instant::now();
         match self
             .k8s_blocking_delete_sandbox_pod_if_uid(&pod_name, &expected_pod_uid)
             .await
@@ -689,12 +691,9 @@ impl KubernetesSubstrate {
                 );
             }
             Ok(outcome) => {
-                let error = suspend_pod_deletion_confirmation(
-                    outcome,
-                    &pod_name,
-                    self.k8s.k8s_blocking_delete_timeout.as_secs(),
-                )
-                .expect_err("unconfirmed pod deletion cannot finalize suspend");
+                let error =
+                    suspend_pod_deletion_confirmation(outcome, &pod_name, delete_started.elapsed())
+                        .expect_err("unconfirmed pod deletion cannot finalize suspend");
                 tracing::warn!(
                     sandbox_id = %sandbox_id,
                     pod_name = %pod_name,

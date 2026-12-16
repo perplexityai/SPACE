@@ -1,3 +1,4 @@
+import { parseSandboxRef } from './sandbox-id.ts';
 import type { AdminNodeResponse } from './types';
 
 // What the node page's Drain section and the nodes list derive from the admin
@@ -203,13 +204,20 @@ export function drainElapsedMs(node: Pick<AdminNodeResponse, 'drain_started_at'>
 
 // ------------------------------------------------------------- Kubernetes Node
 
-// `cordoned` is the only field that comes from the API's Kubernetes Node
-// cache. It is set when the cache holds the node's Node, so `present` is
-// certain; its absence also covers a cache that has not listed yet and the
-// Direct substrate, so absence is `unknown`, never "missing".
-export function kubeNodePresence(node: Pick<AdminNodeResponse, 'k8s_node_name' | 'cordoned'>): 'present' | 'unknown' | 'none' {
+type NodePresence = Pick<AdminNodeResponse, 'k8s_node_name' | 'k8s_node_present' | 'cordoned'>;
+
+// Older APIs report cordon only for Nodes they see. Its omission cannot
+// distinguish a missing Node from a cache with no inventory.
+export function kubeNodePresence(node: NodePresence): 'present' | 'absent' | 'unknown' | 'none' {
   if (!node.k8s_node_name) return 'none';
+  if (node.k8s_node_present === false) return 'absent';
+  if (node.k8s_node_present === true) return 'present';
   return typeof node.cordoned === 'boolean' ? 'present' : 'unknown';
+}
+
+// A live report wins over a cache miss when the Node watch lags.
+export function nodeGone(node: NodePresence, live: Liveness): boolean {
+  return live.state !== 'live' && kubeNodePresence(node) === 'absent';
 }
 
 // ------------------------------------------------------------- drain history
@@ -320,7 +328,7 @@ export interface NodeHoldsResponse {
   stuck_transient_after_secs: number;
   total: number;
   truncated: boolean;
-  reason_counts: Partial<Record<HoldReason, number>>;
+  reason_counts?: Partial<Record<HoldReason, number>>;
   // `active_resident` is the `:terminate` 409's `sandboxes_active` and
   // `drain_blocker` its `sandboxes_drain_blockers`.
   term_counts: { resident: number; drain_blocker: number; active_resident: number };
@@ -328,6 +336,26 @@ export interface NodeHoldsResponse {
 }
 
 // ------------------------------------------------------------- hold groups
+
+// Totals span the whole response. A reason can occur in several groups,
+// and an unlisted row has no lifecycle or gate data to group it by.
+export function unlistedReasons({ holds, reason_counts, truncated }: Pick<NodeHoldsResponse, 'holds' | 'reason_counts' | 'truncated'>) {
+  if (!truncated || !reason_counts) return [];
+  const listed = new Map<string, number>();
+  for (const { reason } of holds) listed.set(reason, (listed.get(reason) ?? 0) + 1);
+  return Object.entries(reason_counts).flatMap(([reason, total]) => {
+    const missing = total - (listed.get(reason) ?? 0);
+    return missing > 0 ? [{ reason, missing }] : [];
+  });
+}
+
+// Partial IDs can match anywhere in the UUID, including across a dash.
+export function holdSandboxFilter(input: string) {
+  const search = input.trim().toLowerCase();
+  const wanted = (parseSandboxRef(search)?.uuid ?? search.replace(/^sbx_/, '')).replaceAll('-', '');
+  if (!wanted) return null;
+  return (row: NodeHold) => row.sandbox_id.toLowerCase().replaceAll('-', '').includes(wanted);
+}
 
 export type HoldGroupKey = 'needs_you' | 'handled_automatically' | 'waiting_on_users' | 'blocks_terminate' | 'not_counted';
 
@@ -378,6 +406,9 @@ export function holdGroup(hold: Pick<NodeHold, 'reason' | 'lifecycle' | 'counted
       return stage === 'parked' ? 'needs_you' : 'waiting_on_users';
     case 'termination_blocking':
       return 'blocks_terminate';
+    default:
+      // A newer API's reason must not disappear from the groups.
+      return 'needs_you';
   }
 }
 
@@ -385,14 +416,75 @@ export interface HoldGroup {
   key: HoldGroupKey;
   title: string;
   rows: NodeHold[];
+  open: boolean;
+  kinds: HoldKind[];
+}
+
+export interface HoldKind {
+  reason: HoldReason;
+  explanation: string;
+  rows: NodeHold[];
+  age: string;
+  gates: string;
+}
+
+// The lifecycle, placement, restore target and even the gates can vary
+// within a kind. Reserve advice about a particular sandbox for its row.
+const HOLD_EXPLANATIONS: Record<HoldReason, string> = {
+  census_absent: 'The database places these sandboxes here, but the node did not report them.',
+  evacuating: "A drain's evacuation claimed these sandboxes and has not finished with them.",
+  upload_in_flight: 'Snapshot uploads from this node have not finished.',
+  stuck_transient: 'These sandboxes have been mid-transition longer than the stuck threshold.',
+  transient: 'These transitions usually settle on their own.',
+  local_only_snapshot: 'These suspended sandboxes have no durable snapshot; their only copy is on this node.',
+  resident: 'These sandboxes still occupy this node.',
+  termination_blocking: 'These sandboxes must clear before the node can terminate.',
+};
+
+function summarizeKinds(rows: NodeHold[], nowMs: number): HoldKind[] {
+  const byReason = new Map<HoldReason, NodeHold[]>();
+  for (const row of rows) {
+    const kind = byReason.get(row.reason);
+    if (kind) kind.push(row);
+    else byReason.set(row.reason, [row]);
+  }
+  return Array.from(byReason, ([reason, members]) => {
+    const counts = new Map<string, number>();
+    let youngest = Infinity;
+    let oldest = 0;
+    let missing = false;
+    for (const row of members) {
+      const label = holdGatesLabel(row);
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+      const changed = ms(row.lifecycle_changed_at);
+      if (changed === null) {
+        missing = true;
+        continue;
+      }
+      const age = Math.max(0, nowMs - changed);
+      youngest = Math.min(youngest, age);
+      oldest = Math.max(oldest, age);
+    }
+    const gates = Array.from(counts, ([label, n]) => counts.size === 1 ? label : `${n} ${label}`).join(' · ');
+    const ages = new Set<string>();
+    if (youngest !== Infinity) {
+      ages.add(formatDuration(youngest));
+      ages.add(formatDuration(oldest));
+    }
+    const age = ages.size ? [...ages].join(' – ') + (missing ? ' · some unknown' : '') : 'unknown';
+    const explanation = members.every(countedByNone) ? 'Neither gate counts these rows; they are listed for context.'
+      : Object.hasOwn(HOLD_EXPLANATIONS, reason) ? HOLD_EXPLANATIONS[reason] : 'Unrecognized reason. Inspect the rows before acting.';
+    return { reason, explanation, rows: members, age, gates };
+  });
 }
 
 // The non-empty groups in `HOLD_GROUPS` order, each keeping the API's row
 // order (rows a term counts first, then by reason, then the oldest change
 // first).
-export function groupHolds(holds: NodeHold[], stage: DrainStage): HoldGroup[] {
+export function groupHolds(holds: NodeHold[], stage: DrainStage, nowMs: number): HoldGroup[] {
   return HOLD_GROUPS.map(({ key, title }) => ({ key, title, rows: holds.filter((h) => holdGroup(h, stage) === key) }))
-    .filter((group) => group.rows.length > 0);
+    .filter((group) => group.rows.length > 0)
+    .map((group) => ({ ...group, open: group.key === 'needs_you', kinds: summarizeKinds(group.rows, nowMs) }));
 }
 
 // ------------------------------------------------------------- hold sentences
@@ -483,6 +575,8 @@ function heldSentence(hold: NodeHold, nowMs: number, stuckAfterSecs: number, sta
     }
     case 'termination_blocking':
       return terminationBlockingSentence(hold.lifecycle, changed, stage, phase);
+    default:
+      return `This console does not recognize the hold reason ${hold.reason}.`;
   }
 }
 

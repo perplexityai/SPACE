@@ -1,0 +1,70 @@
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
+
+space_rust_binary(
+    name = "space-nodemgr",
+    srcs = [
+        "src/guest_channel.rs",
+        "src/main.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l20_domain/execution/common:lib": "pplx_space_execution_common",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+        "//crates/l40_api/node/api/client:lib": "pplx_space_node_api_client",
+        "//crates/l40_api/node/mgr/client:lib": "pplx_space_node_mgr_client",
+    },
+    crate_name = "space_nodemgr",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/cli:lib",
+        "//crates/l20_domain/execution/common:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "//crates/l40_api/node/api/client:lib",
+        "//crates/l40_api/node/mgr/client:lib",
+        "@crates//:clap-4.6.7",
+        "@crates//:comfy-table-8.0.0",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-stream-0.1.19",
+        "@crates//:tonic-0.14.6",
+    ],
+)
+
+space_rust_test(
+    name = "space-nodemgr_test",
+    srcs = [
+        "src/guest_channel.rs",
+        "src/main.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l20_domain/execution/common:lib": "pplx_space_execution_common",
+        "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+        "//crates/l40_api/node/api/client:lib": "pplx_space_node_api_client",
+        "//crates/l40_api/node/mgr/client:lib": "pplx_space_node_mgr_client",
+    },
+    crate_name = "space_nodemgr",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/cli:lib",
+        "//crates/l20_domain/execution/common:lib",
+        "//crates/l20_domain/execution/spec:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "//crates/l40_api/node/api/client:lib",
+        "//crates/l40_api/node/mgr/client:lib",
+        "@crates//:clap-4.6.7",
+        "@crates//:comfy-table-8.0.0",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-stream-0.1.19",
+        "@crates//:tonic-0.14.6",
+    ],
+)

@@ -1,6 +1,4 @@
-'use client';
-
-import Link from 'next/link';
+import { Link } from 'wouter';
 import { Alert, Button, Card, Descriptions, Progress, Space, Table, Tag, Typography } from 'antd';
 
 import {
@@ -17,6 +15,7 @@ import {
 import { publicSandboxIdFromAny } from '@/lib/sandbox-id';
 
 const { Text, Title } = Typography;
+const evidenceTableStyles = { body: { cell: { overflowWrap: 'anywhere' } } } as const;
 
 // A sandbox the node names, linked to its page.
 function SandboxRef({ id }: { id: string }) {
@@ -33,14 +32,19 @@ export function ReadinessBadge({ result, failure }: { result?: Readiness; failur
     not_clean: ['NOT CLEAN', 'red'],
     unknown: ['UNKNOWN', 'gold'],
   }[result.verdict];
-  const summary = readinessSummary(result);
+  const summary = readinessSummary(result, failure);
+  const refusals = refusalsText(failure?.refusals ?? result.refusals ?? []);
   return (
     <Space orientation="vertical" size={0}>
       <Tag color={color} data-testid="drain-preview-verdict-tag">{label}</Tag>
-      {summary ? <Text type="secondary">{summary}</Text> : null}
-      {failure ? <Text type="secondary" data-testid="drain-preview-failure">{failure.message}</Text> : null}
-      {failure && refusalsText(failure.refusals) ? (
-        <Text type="secondary" data-testid="drain-preview-failure-refusals">{refusalsText(failure.refusals)}</Text>
+      {summary ? <Text type={result.activityOnly ? undefined : 'secondary'}>{summary}</Text> : null}
+      {failure ? (
+        <Typography.Paragraph ellipsis={{ rows: 3 }} style={{ margin: 0 }} data-testid="drain-preview-failure">
+          {failure.message}
+        </Typography.Paragraph>
+      ) : null}
+      {refusals ? (
+        <Text type="danger" data-testid="drain-preview-failure-refusals">{refusals}</Text>
       ) : null}
       {result.checkedAt ? (
         <Text type="secondary">
@@ -77,9 +81,9 @@ export function DrainPreviewPanel({
   loading: boolean;
   failureReadiness: Readiness | null;
 }) {
-  const pending = Array.isArray(preview?.pending) ? preview.pending : [];
-  const counts = pendingCounts(pending);
   const { readiness: result, errorBox } = previewPanel(preview, failure, failureReadiness, loading);
+  const pending = result?.pending ?? [];
+  const counts = pendingCounts(pending);
   return (
     <Card
       size="small"
@@ -113,10 +117,11 @@ export function DrainPreviewPanel({
         />
       ) : null}
       {result?.reasons.length ? (
-        <div data-testid="drain-preview-reasons">
+        <div data-testid="drain-preview-reasons" style={{ marginBottom: 12 }}>
           <Title level={5}>Reasons</Title>
           <Table
             size="small"
+            styles={evidenceTableStyles}
             dataSource={byPosition(result.reasons)}
             pagination={result.reasons.length > 20 ? { pageSize: 20 } : false}
             columns={[
@@ -128,6 +133,15 @@ export function DrainPreviewPanel({
           />
         </div>
       ) : null}
+      {result?.blocked?.length ? (
+        <Table
+          size="small"
+          styles={evidenceTableStyles}
+          dataSource={byPosition(result.blocked)}
+          pagination={result.blocked.length > 20 ? { pageSize: 20 } : false}
+          columns={[{ title: 'Reported blockers', dataIndex: 'reason' }]}
+        />
+      ) : null}
       {result?.orphanInventoryCoverage ? (
         <Descriptions size="small" column={1} title="Orphan inventory coverage">
           <Descriptions.Item label="Gateway run directories">
@@ -138,12 +152,14 @@ export function DrainPreviewPanel({
           </Descriptions.Item>
         </Descriptions>
       ) : null}
-      {preview ? (
+      {preview || pending.length ? (
         <>
           <Descriptions size="small" column={2}>
-            <Descriptions.Item label="Already evacuated">{Array.isArray(preview.evacuated) ? preview.evacuated.length : 0}</Descriptions.Item>
+            {preview ? (
+              <Descriptions.Item label="Already evacuated">{Array.isArray(preview.evacuated) ? preview.evacuated.length : 0}</Descriptions.Item>
+            ) : null}
             <Descriptions.Item label="Running">{pending.filter((p) => p.running).length}</Descriptions.Item>
-            {preview.warm_pool_evictions !== undefined ? (
+            {preview?.warm_pool_evictions !== undefined ? (
               <Descriptions.Item label="Unclaimed warm-pool VMs" span="filled">
                 {preview.warm_pool_evictions}; evicted after cordon
               </Descriptions.Item>
@@ -160,18 +176,19 @@ export function DrainPreviewPanel({
           <Title level={5} style={{ marginTop: 12 }}>Planned evacuation and waits ({pending.length})</Title>
           <Table
             size="small"
+            styles={evidenceTableStyles}
             dataSource={byPosition(pending)}
             pagination={pending.length > 20 ? { pageSize: 20 } : false}
             locale={{ emptyText: 'Nothing to do or wait for' }}
             columns={[
-              { title: 'Sandbox', dataIndex: 'sandbox_id', width: 340, render: (v: string) => <SandboxRef id={v} /> },
-              { title: 'Wait', dataIndex: 'wait', width: 120, render: (v: string) => waitTag(v) },
-              { title: 'Running', dataIndex: 'running', width: 90, render: (v: boolean) => (v ? 'yes' : 'no') },
+              { title: 'Sandbox', dataIndex: 'sandbox_id', render: (v: string) => <SandboxRef id={v} /> },
+              { title: 'Wait', dataIndex: 'wait', render: (v: string) => waitTag(v) },
+              { title: 'Running', dataIndex: 'running', render: (v: boolean) => (v ? 'yes' : 'no') },
               { title: 'Reason', dataIndex: 'reason', render: (v: string | undefined) => v ?? <Text type="secondary">—</Text> },
             ]}
           />
         </>
-      ) : !failure && !loading ? (
+      ) : !result && !loading ? (
         <Text type="secondary">Not checked.</Text>
       ) : null}
     </Card>

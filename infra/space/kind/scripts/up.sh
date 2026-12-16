@@ -53,6 +53,12 @@
 #   SPACE_VENDOR_ROOT, SPACE_KIND_DATA_ROOT
 #                            host paths the cluster bind-mounts; see
 #                            infra/space/kind/scripts/lib/kind-host-paths.sh
+#   SPACE_KIND_HOST_UDEV_CHECKED
+#                            1 inside a container, with a remote Docker
+#                            daemon, or without passwordless sudo to read
+#                            root-only rules, once the host whose kernel runs
+#                            the cluster passes a root host-udev-mask.sh
+#                            --check; see docs/installation.md
 set -euo pipefail
 set +x
 
@@ -113,6 +119,7 @@ source "$REPO_ROOT/scripts/tests/lib/bootstrap-kind-stack.sh"
 # As the Tiltfile refuses it, but before a running Tilt is stopped or a
 # cluster created for it.
 kind_stack_assert_substrate_request
+kind_stack_assert_host_udev
 SKIP_BOOTSTRAP=0
 KIND_STACK_DETACH=0
 
@@ -127,12 +134,19 @@ TILT_SETTINGS=(
   SPACE_KIND_STORAGE_CREDENTIALS=exchange
   SPACE_KIND_RUST_BUILD=test-hooks
   SPACE_KIND_SUBSTRATE=kubernetes
+  SPACE_KIND_SKIP_UI=0
+  SPACE_KIND_NODECTL_POLL_INTERVAL_SECS=
+  SPACE_KIND_API_MAX_SURGE=
   SPACE_KIND_OBSERVABILITY_CONFIG=
   SPACE_TILT_MAX_PARALLEL_UPDATES=8
   SPACE_LOOP_DEVICE_TARGET=
   SPACE_KIND_PRUNE_SUPERSEDED_IMAGES=1
   SPACE_TILT_PRUNE_HOST_IMAGES=1
   SPACE_SEED_OUTPUT_DIR="$HOME/.space-devbox/kind/seed/build"
+  SPACE_KIND_PREBUILT_SEED_ROOTFS=
+  SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256=
+  SPACE_KIND_PREBUILT_SEED_DEBUGFS=
+  SPACE_KIND_PREBUILT_SEED_E2FSCK=
   SPACE_KIND_RUST_ARTIFACTS=auto
   SPACE_KIND_RUST_PROFILE=release
   SPACE_KIND_RUST_INCREMENTAL_CODEGEN=0

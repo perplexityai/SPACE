@@ -5344,6 +5344,7 @@ dependencies = [
  "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
  "pplx-space-spaced-guest-protocol",
+ "pplx-space-spaced-host-client",
  "pplx-space-sql-locator",
  "pplx-space-tar-extract",
  "pplx-space-template-manifest",
@@ -5371,6 +5372,7 @@ dependencies = [
  "tonic",
  "tracing",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]
@@ -8415,12 +8417,16 @@ version = "0.8.2"
 dependencies = [
  "axum",
  "http-body-util",
+ "pplx-space-guest-process",
  "pplx-space-metrics-emit",
  "pplx-space-public-api",
  "pplx-space-request-id",
+ "regex",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "time",
  "tokio",
  "tower",
  "tracing",
@@ -8518,6 +8524,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-rate-limit"
+version = "0.8.2"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "pplx-space-reconcile-metrics"
 version = "0.8.2"
 dependencies = [
@@ -8557,6 +8570,16 @@ name = "pplx-space-request-id"
 version = "0.8.2"
 dependencies = [
  "http 1.5.0",
+]
+
+[[package]]
+name = "pplx-space-request-rate-limits"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-env-vars",
+ "pplx-space-rate-limit",
+ "serde_json",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -8679,14 +8702,18 @@ dependencies = [
  "pplx-space-content-digest",
  "pplx-space-db-test-fixtures",
  "pplx-space-execution-spec",
+ "pplx-space-k8s-ids",
  "pplx-space-node-model",
  "pplx-space-node-registration-store",
  "pplx-space-node-status-store",
  "pplx-space-node-test-fixtures",
  "pplx-space-postgres-pool",
+ "pplx-space-public-api",
  "pplx-space-rollout-queue",
  "pplx-space-sandbox-model",
+ "pplx-space-sandbox-store",
  "pplx-space-sandbox-teardown",
+ "pplx-space-snapshot-model",
  "pplx-space-sql-locator",
  "pplx-space-test-env",
  "serde_json",
@@ -8770,6 +8797,7 @@ dependencies = [
  "futures-util",
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
+ "pplx-space-rate-limit",
  "pplx-space-redis-limiter",
  "pplx-space-sandbox-admission-model",
  "pplx-space-sandbox-model",
@@ -10222,6 +10250,7 @@ dependencies = [
  "pplx-space-sandbox-model",
  "pplx-space-sandbox-pod",
  "pplx-space-sandbox-portability",
+ "pplx-space-sandbox-residency",
  "pplx-space-sandbox-store",
  "pplx-space-sandbox-teardown",
  "pplx-space-sandbox-test-fixtures",
@@ -10321,7 +10350,9 @@ dependencies = [
  "pplx-space-build-mgr-client",
  "pplx-space-common-grpc",
  "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
  "pplx-space-db-test-fixtures",
+ "pplx-space-execution-catalog",
  "pplx-space-execution-spec",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
@@ -10329,6 +10360,7 @@ dependencies = [
  "pplx-space-node-model",
  "pplx-space-node-registration-store",
  "pplx-space-postgres-pool",
+ "pplx-space-runtime-environment-policy-store",
  "pplx-space-sql-locator",
  "pplx-space-substrate",
  "pplx-space-substrate-direct",
@@ -10337,6 +10369,7 @@ dependencies = [
  "pplx-space-template-store",
  "pplx-space-template-test-fixtures",
  "rstest",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.20",
  "time",

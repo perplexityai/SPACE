@@ -1,5 +1,3 @@
-'use client';
-
 import { Space, Tag, Tooltip, Typography } from 'antd';
 import { InfoCircleOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';

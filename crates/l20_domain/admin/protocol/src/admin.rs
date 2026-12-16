@@ -228,6 +228,12 @@ pub struct AdminNodeResponse {
     /// publication, but worker/builder rows should normally carry it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<AdminNodeStatusSnapshot>,
+    /// On node reads, whether the API's Node cache contains `k8s_node_name`.
+    /// Omitted on the Direct substrate, before the cache's first list, when
+    /// the cache holds no Node at all, for a node without a Kubernetes name,
+    /// and on action responses. False means the name was not found in the cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k8s_node_present: Option<bool>,
     /// The Kubernetes Node's `spec.unschedulable`, from this API server's
     /// Node reflector cache. Set only on `GET /nodes` and `GET /nodes/{id}`.
     /// Absent there on the Direct substrate, before the cache's first list,

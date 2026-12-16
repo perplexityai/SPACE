@@ -274,6 +274,9 @@ async fn answered_unavailable_is_not_sent_again() {
         pplx_space_public_api_http::metrics::ResponseKind::RouteNotReady
     );
     // A session attach reads the marked answer as a route on its way.
-    assert!(matches!(native, Err(RouteResolutionError::SessionNotReady)));
+    assert!(matches!(
+        native,
+        Err(RouteResolutionError::SessionNotReady(_))
+    ));
     assert_eq!(cluster_api.resolves.load(Ordering::SeqCst), 2);
 }

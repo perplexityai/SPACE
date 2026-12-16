@@ -1313,6 +1313,49 @@ async fn an_artifactless_other_spelling_original_neither_blocks_nor_wins() -> Te
         .await?,
         InsertTwin::SlotTaken(bare_e3)
     );
+
+    // untwinned_source_releases_page skips builds that already have a usable
+    // release in target (under either hash spelling, or unbound when target
+    // includes unbound), while keeping builds whose target slot only has a
+    // storage-less occupant.
+    assert!(
+        untwinned_source_releases_page(&db.pool, bound(e0), bound(e2), None, 10)
+            .await?
+            .is_empty(),
+        "canonical_e0 already has usable twin_e2 in e2"
+    );
+    assert_eq!(
+        untwinned_source_releases_page(&db.pool, bound(e0), bound(e3), None, 10).await?,
+        vec![canonical_e0],
+        "storage-less bare_e3 must not suppress canonical_e0"
+    );
+    let unbound_hash = format!("sha256:{}", "cd".repeat(32));
+    let unbound_e0 = insert_release(&db.pool, TEMPLATE, &unbound_hash, None).await?;
+    insert_location(&db.pool, unbound_e0, "s3://bucket/unbound").await?;
+    let bound_e2 = insert_release(&db.pool, TEMPLATE, &unbound_hash, Some(metadata(e2))).await?;
+    insert_location(&db.pool, bound_e2, "s3://bucket/unbound").await?;
+    let legacy_e0 = PartitionSelector {
+        environment: e0,
+        includes_unbound: true,
+    };
+    assert!(
+        untwinned_source_releases_page(&db.pool, bound(e2), legacy_e0, None, 10)
+            .await?
+            .into_iter()
+            .all(|id| id != bound_e2),
+        "unbound_e0 satisfies legacy_e0 target partition"
+    );
+    // Pagination walks descending by id so multi-page campaigns enroll newest
+    // releases first.
+    let newer_hash = format!("sha256:{}", "ef".repeat(32));
+    let newer_e0 = insert_release(&db.pool, TEMPLATE, &newer_hash, Some(metadata(e0))).await?;
+    insert_location(&db.pool, newer_e0, "s3://bucket/newer").await?;
+    assert!(canonical_e0 < newer_e0);
+    let page1 = untwinned_source_releases_page(&db.pool, bound(e0), bound(e3), None, 1).await?;
+    assert_eq!(page1, vec![newer_e0]);
+    let page2 =
+        untwinned_source_releases_page(&db.pool, bound(e0), bound(e3), Some(newer_e0), 1).await?;
+    assert_eq!(page2, vec![canonical_e0]);
     Ok(())
 }
 

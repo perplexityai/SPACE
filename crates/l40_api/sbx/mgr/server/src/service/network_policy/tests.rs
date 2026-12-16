@@ -642,3 +642,43 @@ fn reconcile_queue_selects_only_unclaimed_work_up_to_capacity() {
         ["active", "second"]
     );
 }
+
+/// A valid policy with one forward rule, which this Manager refuses until
+/// forwarding ships.
+fn policy_with_egress_forward_rule() -> pplx_space_net_common::NetworkPolicyV1 {
+    use pplx_space_net_common::{
+        EgressDestinationV1, EgressForwardRuleV1, EgressForwardTargetV1,
+        NetworkCredentialDestinationV1, NetworkPolicyV1, TlsInterception,
+    };
+    let mut policy = NetworkPolicyV1::deny_all();
+    policy.tls_interception = TlsInterception::On;
+    policy.egress.allow = vec![EgressDestinationV1::Domain(
+        "api.example.test".parse().unwrap(),
+    )];
+    policy.egress.forward_rules = vec![EgressForwardRuleV1 {
+        rule_id: "r1".into(),
+        destination: NetworkCredentialDestinationV1::new(
+            "api.example.test".parse().unwrap(),
+            None,
+            None,
+        )
+        .unwrap(),
+        target: EgressForwardTargetV1::new("proxy.example.net".parse().unwrap(), None, None)
+            .unwrap(),
+        credential_header_bindings: Vec::new(),
+    }];
+    policy
+}
+
+#[test]
+fn network_policy_proto_rejects_egress_forward_rules() {
+    let err =
+        network_policy_from_proto(&NetworkPolicyProto::from(&policy_with_egress_forward_rule()))
+            .expect_err("forward rules must be refused");
+
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        err.message(),
+        pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED
+    );
+}

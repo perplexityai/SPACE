@@ -22,15 +22,21 @@
 //!
 //! `active_limit` bounds the live leases, on the database clock, and the
 //! targets holding a slot: a target holds one from its first lease until its
-//! check passes, issued and not done, reachable or not. A first assignment is
-//! leased only into a free slot, so no more than `active_limit` targets are
-//! ever unproven; a due check uses its own. Only a claim, under the header
-//! lock, takes a slot; rolling issuance shares that lock, so no claim sees a
-//! lease lapse that a committing stamp found live.
+//! check passes, issued and not done, reachable or not, unless it's pending on
+//! a removed node ([`crate::removed`]): one deregistered, or fenced for
+//! termination by a v2 drain, which never returns as the same machine. A first assignment is leased only into a free slot, so no more
+//! than `active_limit` targets on nodes that aren't removed are unproven,
+//! except that a node that returns, registered again or let go with its row
+//! kept,
+//! gives its issued target its slot back even past the limit, and first
+//! assignments then wait until enough prove; a due check uses its own. Only a
+//! claim, under the header lock, takes a slot; rolling issuance shares that
+//! lock, so no claim sees a lease lapse that a committing stamp found live.
 //!
 //! A check lease spends an attempt, so repeated lapses can redrive an issued
-//! canary to failed, as [`fail_target`] can fail it. The pin then holds the
-//! rollout in canary, and with no failure budget it never pauses on its own.
+//! canary to failed, unless its node is removed, as [`fail_target`] can fail
+//! it. The pin then holds the rollout in canary, and with no failure budget it
+//! never pauses on its own.
 //!
 //! Rolling has no failure budget. The rolling driver's gate is a failure hold:
 //! while [`rollout_has_failed`], it leases with [`lease_checks`], so no new
@@ -38,6 +44,7 @@
 //! phase; an operator decides what follows.
 
 use std::collections::HashSet;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -51,6 +58,7 @@ use pplx_space_sql_locator::sql;
 use sqlx::{Connection, PgConnection};
 use time::OffsetDateTime;
 
+use crate::removed::{NEW_CANARY_NODE, removed};
 use crate::{ItemPhase, RolloutId, Scope, end_transaction, leased_item, rollout_phase};
 
 /// Firewall rollouts don't pause on failures, and the shared claim refuses
@@ -97,9 +105,12 @@ pub enum Work {
 /// returns.
 ///
 /// A target is eligible while its node is online (reachable, with a status
-/// snapshot that isn't stale) and, once issued, while its check is due. In
-/// canary, once any target is issued, only issued targets are leased: the
-/// first committed assignment chose the canary.
+/// snapshot that isn't stale), not removed (deregistered or fenced), and, once
+/// issued, while its check is due. A draining, drained or unfenced
+/// terminating node can still return to service, so it's leased, except as a
+/// new canary. In canary, once any target is issued,
+/// only issued targets are leased: the first committed assignment chose the
+/// canary.
 pub async fn lease_targets(
     conn: &mut PgConnection,
     rollout_id: RolloutId,
@@ -359,9 +370,13 @@ impl ClaimStore for Claiming<'_> {
         Ok(self.held.iter().copied().map(NodeId::from_uuid).collect())
     }
 
-    /// Where eligibility is decided; `claim` mirrors the online and due
-    /// filters. Membership is the saved items; the node inventory only says
+    /// Where eligibility is decided; `claim` mirrors the online, removal and
+    /// due filters. Membership is the saved items; the node inventory only says
     /// whether a saved node may be leased now.
+    ///
+    /// A removed node is never leased, and one with any drain phase isn't
+    /// chosen as a new canary: it would pin the rollout to a node on its way
+    /// out.
     ///
     /// Online is the node's status snapshot: reachable, and not past the
     /// `stale_after` its writer derives from node-ctl's poll interval. A
@@ -384,8 +399,9 @@ impl ClaimStore for Claiming<'_> {
         // fill the scan; under the exclusive handoff lock it can only shrink.
         // A bound flag gates off the array a scope doesn't use, checked once
         // before its scan.
-        let (in_flight, slots, due, first) =
-            sqlx::query_as::<_, (i64, i64, Vec<uuid::Uuid>, Vec<uuid::Uuid>)>(sql!(
+        static STATEMENT: LazyLock<String> = LazyLock::new(|| {
+            let removed = removed("i.node_id");
+            sql!(format!(
                 "WITH clock AS (SELECT clock_timestamp() AS reading)
                  SELECT
                      (SELECT count(*)
@@ -396,12 +412,15 @@ impl ClaimStore for Claiming<'_> {
                      (SELECT count(*)
                       FROM firewall_rules_rollout_items i
                       WHERE i.rollout_id = $1
-                        AND ((i.issued_at IS NOT NULL AND i.phase <> $9)
+                        AND ((i.issued_at IS NOT NULL
+                              AND i.phase <> $9
+                              AND (i.phase <> $3 OR NOT {removed}))
                              OR (i.phase = $2 AND i.lease_expires_at > clock.reading))),
                      ARRAY(SELECT node_id
                            FROM (SELECT i.node_id
                                  FROM firewall_rules_rollout_items i
                                  JOIN node_status_snapshots nss ON nss.node_id = i.node_id
+                                 JOIN nodes n ON n.id = i.node_id
                                  WHERE $7
                                    AND i.rollout_id = $1
                                    AND i.phase = $3
@@ -409,6 +428,7 @@ impl ClaimStore for Claiming<'_> {
                                    AND i.next_check_at <= clock_timestamp()
                                    AND nss.reachable
                                    AND nss.stale_after > clock_timestamp()
+                                   AND NOT {removed}
                                    AND i.node_id <> ALL ($6)
                                  OFFSET 0) due
                            ORDER BY node_id
@@ -416,6 +436,7 @@ impl ClaimStore for Claiming<'_> {
                      ARRAY(SELECT i.node_id
                            FROM firewall_rules_rollout_items i
                            JOIN node_status_snapshots nss ON nss.node_id = i.node_id
+                           JOIN nodes n ON n.id = i.node_id
                            WHERE $8
                              AND i.rollout_id = $1
                              AND i.phase = $3
@@ -427,24 +448,29 @@ impl ClaimStore for Claiming<'_> {
                                         AND issued.issued_at IS NOT NULL) = 0)
                              AND nss.reachable
                              AND nss.stale_after > clock_timestamp()
+                             AND NOT {removed}
+                             AND (NOT $4 OR {NEW_CANARY_NODE})
                              AND i.node_id <> ALL ($6)
                            ORDER BY i.node_id
                            LIMIT $5)
                  FROM clock"
             ))
-            .bind(self.rollout_id)
-            .bind(ItemPhase::InFlight.as_str())
-            .bind(ItemPhase::Pending.as_str())
-            .bind(canary)
-            .bind(i64::from(scan_limit))
-            .bind(&self.held)
-            // In canary a due check means one is issued, so there are no
-            // first assignments for it to crowd out.
-            .bind(self.scope != Scope::FirstCanary)
-            .bind(self.scope != Scope::Checks)
-            .bind(ItemPhase::Done.as_str())
-            .fetch_one(&mut *self.tx)
-            .await?;
+        });
+        let (in_flight, slots, due, first) =
+            sqlx::query_as::<_, (i64, i64, Vec<uuid::Uuid>, Vec<uuid::Uuid>)>(STATEMENT.as_str())
+                .bind(self.rollout_id)
+                .bind(ItemPhase::InFlight.as_str())
+                .bind(ItemPhase::Pending.as_str())
+                .bind(canary)
+                .bind(i64::from(scan_limit))
+                .bind(&self.held)
+                // In canary a due check means one is issued, so there are no
+                // first assignments for it to crowd out.
+                .bind(self.scope != Scope::FirstCanary)
+                .bind(self.scope != Scope::Checks)
+                .bind(ItemPhase::Done.as_str())
+                .fetch_one(&mut *self.tx)
+                .await?;
         // Checks aren't capped by it: each one's item holds its slot already.
         let free = self
             .active_limit
@@ -466,14 +492,16 @@ impl ClaimStore for Claiming<'_> {
 
     async fn claim(
         &mut self,
-        _canary: &bool,
+        &canary: &bool,
         node_id: NodeId,
         _placement: &(),
         lease_token: uuid::Uuid,
         lease: Duration,
     ) -> Result<Option<LeasedTarget>, sqlx::Error> {
-        // The online and due filters of `candidates` again, since either can
-        // change after the scan; a miss spends no attempt. The canary pin
+        // The online, removal, new-canary and due filters of `candidates`
+        // again, since any can change after the scan; a miss spends no
+        // attempt. Issuance still refuses a node removed, or a new canary
+        // whose node entered a drain phase, after this commits. The canary pin
         // needs no recheck: under the header lock nothing of this rollout is
         // in flight to issue. The item is locked first, as renewal does: an
         // update that waited on its row would recheck on its old snapshot.
@@ -490,8 +518,10 @@ impl ClaimStore for Claiming<'_> {
         .bind(ItemPhase::Pending.as_str())
         .fetch_optional(&mut *self.tx)
         .await?;
-        let claimed = sqlx::query_as::<_, (i64, Option<i64>, Option<OffsetDateTime>)>(sql!(
-            "UPDATE firewall_rules_rollout_items
+        static STATEMENT: LazyLock<String> = LazyLock::new(|| {
+            let removed = removed("$2");
+            sql!(format!(
+                "UPDATE firewall_rules_rollout_items
              SET phase = $3,
                  lease_token = $4,
                  lease_expires_at = clock_timestamp() + make_interval(secs => $5),
@@ -505,19 +535,26 @@ impl ClaimStore for Claiming<'_> {
                AND EXISTS (
                    SELECT 1
                    FROM node_status_snapshots nss
+                   JOIN nodes n ON n.id = nss.node_id
                    WHERE nss.node_id = $2
                      AND nss.reachable
-                     AND nss.stale_after > clock_timestamp())
+                     AND nss.stale_after > clock_timestamp()
+                     AND NOT {removed}
+                     AND (NOT $7 OR issued_at IS NOT NULL OR {NEW_CANARY_NODE}))
              RETURNING attempts, issued_assignment_generation, issued_at"
-        ))
-        .bind(self.rollout_id)
-        .bind(node_id)
-        .bind(ItemPhase::InFlight.as_str())
-        .bind(lease_token)
-        .bind(lease.as_secs_f64())
-        .bind(ItemPhase::Pending.as_str())
-        .fetch_optional(&mut *self.tx)
-        .await?;
+            ))
+        });
+        let claimed =
+            sqlx::query_as::<_, (i64, Option<i64>, Option<OffsetDateTime>)>(STATEMENT.as_str())
+                .bind(self.rollout_id)
+                .bind(node_id)
+                .bind(ItemPhase::InFlight.as_str())
+                .bind(lease_token)
+                .bind(lease.as_secs_f64())
+                .bind(ItemPhase::Pending.as_str())
+                .bind(canary)
+                .fetch_optional(&mut *self.tx)
+                .await?;
         let Some((attempts, generation, issued_at)) = claimed else {
             return Ok(None);
         };
@@ -777,7 +814,10 @@ pub async fn fail_target(
 }
 
 /// Return `rollout_id`'s items whose leases lapsed on the database clock to
-/// pending, or fail issued ones leased `max_attempts` times. An unissued one
+/// pending, or fail issued ones leased `max_attempts` times, unless their
+/// node is removed: failed, it would hold completion for a node that will
+/// never answer, while pending on a removed node it's skipped. One whose node
+/// returns is leased again with its attempts spent. An unissued one
 /// gets its attempt back, as a release does: its claimant may never have
 /// started, as when a tick stops partway through its claim, and no node was
 /// assigned. Their old tokens no longer hold them. Issuance and scheduling
@@ -797,9 +837,17 @@ async fn redrive(
     max_attempts: u64,
     scope: Scope,
 ) -> Result<RedriveReport, sqlx::Error> {
-    let phases = sqlx::query_scalar::<_, String>(sql!(
-        "UPDATE firewall_rules_rollout_items
-         SET phase = CASE WHEN issued_at IS NOT NULL AND attempts >= $2 THEN $3 ELSE $4 END,
+    static STATEMENT: LazyLock<String> = LazyLock::new(|| {
+        let removed = removed("firewall_rules_rollout_items.node_id");
+        sql!(format!(
+            "UPDATE firewall_rules_rollout_items
+         SET phase = CASE
+                 WHEN issued_at IS NOT NULL
+                      AND attempts >= $2
+                      AND NOT {removed}
+                     THEN $3
+                 ELSE $4
+             END,
              attempts = CASE WHEN issued_at IS NULL THEN GREATEST(attempts - 1, 0)
                              ELSE attempts END,
              last_error = $5,
@@ -810,16 +858,18 @@ async fn redrive(
            AND lease_expires_at <= clock_timestamp()
            AND (NOT $7 OR issued_at IS NULL)
          RETURNING phase"
-    ))
-    .bind(rollout_id)
-    .bind(i64::try_from(max_attempts).unwrap_or(i64::MAX))
-    .bind(ItemPhase::Failed.as_str())
-    .bind(ItemPhase::Pending.as_str())
-    .bind(LEASE_EXPIRED)
-    .bind(ItemPhase::InFlight.as_str())
-    .bind(scope == Scope::FirstCanary)
-    .fetch_all(executor)
-    .await?;
+        ))
+    });
+    let phases = sqlx::query_scalar::<_, String>(STATEMENT.as_str())
+        .bind(rollout_id)
+        .bind(i64::try_from(max_attempts).unwrap_or(i64::MAX))
+        .bind(ItemPhase::Failed.as_str())
+        .bind(ItemPhase::Pending.as_str())
+        .bind(LEASE_EXPIRED)
+        .bind(ItemPhase::InFlight.as_str())
+        .bind(scope == Scope::FirstCanary)
+        .fetch_all(executor)
+        .await?;
     let failed = phases
         .iter()
         .filter(|phase| phase.as_str() == ItemPhase::Failed.as_str())

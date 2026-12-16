@@ -45,6 +45,8 @@ pub enum NetworkPolicyFromHostControlError {
     InvalidV1Policy(#[from] pplx_space_net_common::NetworkPolicyProtoError),
     #[error("host-control returned invalid network-credential material: {0}")]
     InvalidNetworkCredentials(#[from] InvalidNetworkCredentialSnapshot),
+    #[error("host-control returned egress forward rules this gateway cannot enforce")]
+    ForwardRulesUnsupported,
 }
 
 /// Why the gateway could not hydrate its policy from host-control. Reported
@@ -78,7 +80,13 @@ fn network_policy_from_host_control_proto(
     policy: Option<&NetworkPolicyProto>,
 ) -> Result<NetworkPolicyV1, NetworkPolicyFromHostControlError> {
     let policy = policy.ok_or(NetworkPolicyFromHostControlError::MissingV1Policy)?;
-    Ok(NetworkPolicyV1::try_from(policy)?)
+    let policy = NetworkPolicyV1::try_from(policy)?;
+    // This gateway cannot forward, so installing the rest of the policy would
+    // send forwarded hosts to their origin. Refusing keeps traffic closed.
+    if policy.has_egress_forward_rules() {
+        return Err(NetworkPolicyFromHostControlError::ForwardRulesUnsupported);
+    }
+    Ok(policy)
 }
 
 struct InitialNetworkState {

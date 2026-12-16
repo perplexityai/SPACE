@@ -1,0 +1,236 @@
+load("@bazel_skylib//rules:diff_test.bzl", "diff_test")
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+load("@rules_python//python:py_test.bzl", _py_test = "py_test")
+
+# gazelle:prefix github.com/perplexityai/SPACE/shim
+# gazelle:proto disable_global
+# gazelle:exclude env_contract_generated.go
+
+exports_files([
+    "go.mod",
+    "go.sum",
+    "otlp.go",
+])
+
+genrule(
+    name = "generated_env_contract",
+    outs = ["env_contract_bazel_generated.go"],
+    cmd = "$(execpath //scripts:env_contract_generator) > $@",
+    tools = ["//scripts:env_contract_generator"],
+)
+
+diff_test(
+    name = "env_contract_generated_test",
+    size = "small",
+    failure_message = "Environment contract is stale; run bash scripts/generate-env-contract.sh",
+    file1 = "env_contract_generated.go",
+    file2 = ":generated_env_contract",
+    tags = ["env-contract"],
+)
+
+alias(
+    name = "testdata",
+    actual = "//shim/testdata:srcs",
+    visibility = ["//visibility:public"],
+)
+
+exports_files(
+    ["identity.go"],
+    visibility = ["//scripts/tests:__pkg__"],
+)
+
+go_library(
+    name = "shim_lib",
+    srcs = [
+        "cgroup.go",
+        "data_plane_proxy.go",
+        "env_contract_bazel_generated.go",
+        "identity.go",
+        "lifecycle.go",
+        "main.go",
+        "netns_linux.go",
+        "netns_other.go",
+        "otlp.go",
+        "runtime_upgrade.go",
+        "space.go",
+        "telemetry.go",
+        "telemetry_datadog.go",
+        "telemetry_otlp.go",
+        "tracing.go",
+        "tracing_datadog.go",
+        "tracing_otlp.go",
+    ],
+    importpath = "github.com/perplexityai/SPACE/shim",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//shim/proto/net/gateway/v1:gateway",
+        "//shim/proto/net/policy/v1:policy",
+        "//shim/proto/sandbox/manager/v1:manager",
+        "//shim/proto/spaced/operations/v1:operations",
+        "@com_github_containerd_cgroups_v3//cgroup2/stats",
+        "@com_github_containerd_containerd_api//events",
+        "@com_github_containerd_containerd_api//runtime/task/v3:task",
+        "@com_github_containerd_containerd_api//types",
+        "@com_github_containerd_containerd_api//types/task",
+        "@com_github_containerd_containerd_v2//core/events",
+        "@com_github_containerd_containerd_v2//pkg/namespaces",
+        "@com_github_containerd_containerd_v2//pkg/protobuf/types",
+        "@com_github_containerd_containerd_v2//pkg/shim",
+        "@com_github_containerd_containerd_v2//pkg/shutdown",
+        "@com_github_containerd_containerd_v2//pkg/sys/reaper",
+        "@com_github_containerd_containerd_v2//plugins",
+        "@com_github_containerd_errdefs//:errdefs",
+        "@com_github_containerd_plugin//:plugin",
+        "@com_github_containerd_plugin//registry",
+        "@com_github_containerd_ttrpc//:ttrpc",
+        "@com_github_containerd_typeurl_v2//:typeurl",
+        "@com_github_datadog_datadog_go_v5//statsd",
+        "@com_github_datadog_dd_trace_go_v2//ddtrace/tracer",
+        "@com_github_google_uuid//:uuid",
+        "@io_opentelemetry_go_contrib_instrumentation_runtime//:runtime",
+        "@io_opentelemetry_go_otel//:otel",
+        "@io_opentelemetry_go_otel//attribute",
+        "@io_opentelemetry_go_otel//codes",
+        "@io_opentelemetry_go_otel//propagation",
+        "@io_opentelemetry_go_otel_exporters_otlp_otlpmetric_otlpmetricgrpc//:otlpmetricgrpc",
+        "@io_opentelemetry_go_otel_exporters_otlp_otlptrace_otlptracegrpc//:otlptracegrpc",
+        "@io_opentelemetry_go_otel_metric//:metric",
+        "@io_opentelemetry_go_otel_sdk//resource",
+        "@io_opentelemetry_go_otel_sdk//trace",
+        "@io_opentelemetry_go_otel_sdk_metric//:metric",
+        "@io_opentelemetry_go_otel_sdk_metric//metricdata",
+        "@io_opentelemetry_go_otel_trace//:trace",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//credentials/insecure",
+        "@org_golang_google_grpc//health/grpc_health_v1",
+        "@org_golang_google_grpc//metadata",
+        "@org_golang_google_grpc//status",
+        "@org_golang_google_protobuf//types/known/anypb",
+        "@org_golang_google_protobuf//types/known/durationpb",
+        "@org_golang_google_protobuf//types/known/timestamppb",
+    ] + select({
+        "@rules_go//go/platform:android": [
+            "@org_golang_x_sys//unix",
+        ],
+        "@rules_go//go/platform:linux": [
+            "@org_golang_x_sys//unix",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+go_binary(
+    name = "shim",
+    embed = [":shim_lib"],
+    pure = "on",
+    visibility = ["//visibility:public"],
+)
+
+# Deployable static Linux/amd64 containerd shim binary matching
+# `.github/workflows/artifact-ci.yml`.
+go_binary(
+    name = "containerd-shim-space-v2",
+    embed = [":shim_lib"],
+    gc_linkopts = [
+        "-s",
+        "-w",
+    ],
+    goarch = "amd64",
+    goos = "linux",
+    pure = "on",
+    static = "on",
+    visibility = ["//visibility:public"],
+    x_defs = {
+        "main.Version": "{STABLE_GIT_SHA}",
+    },
+)
+
+genrule(
+    name = "containerd-shim-space-v2_sha256",
+    srcs = [":containerd-shim-space-v2"],
+    outs = ["containerd-shim-space-v2.sha256"],
+    cmd = "digest=$$($(COREUTILS_BIN) sha256sum $< | $(COREUTILS_BIN) cut -d ' ' -f1) && $(COREUTILS_BIN) printf '%s  %s\\n' \"$$digest\" containerd-shim-space-v2 > $@",
+    toolchains = ["@coreutils_toolchains//:resolved_toolchain"],
+    visibility = ["//visibility:public"],
+)
+
+_py_test(
+    name = "shim_elf_test",
+    size = "small",
+    srcs = ["verify_shim_elf.py"],
+    args = [
+        "$(rlocationpath :containerd-shim-space-v2)",
+        "$(rlocationpath :containerd-shim-space-v2_sha256)",
+    ],
+    data = [
+        ":containerd-shim-space-v2",
+        ":containerd-shim-space-v2_sha256",
+    ],
+    main = "verify_shim_elf.py",
+    deps = ["@rules_python//python/runfiles"],
+)
+
+go_test(
+    name = "shim_test",
+    srcs = [
+        "activation_policy_test.go",
+        "bound_create_environment_test.go",
+        "cgroup_test.go",
+        "data_plane_proxy_test.go",
+        "identity_test.go",
+        "lifecycle_test.go",
+        "netns_linux_test.go",
+        "runtime_upgrade_test.go",
+        "space_test.go",
+        "stats_test.go",
+        "telemetry_otlp_test.go",
+        "telemetry_test.go",
+        "tracing_datadog_test.go",
+        "tracing_fixture_test.go",
+        "tracing_test.go",
+    ],
+    data = [
+        "//crates/l40_api/sandbox/pod/fixtures:runtime_upgrade_snapshots",  # keep
+        "//shim/testdata:srcs",  # keep
+    ],
+    embed = [":shim_lib"],
+    pure = "on",
+    deps = [
+        "//shim/proto/net/gateway/v1:gateway",
+        "//shim/proto/net/policy/v1:policy",
+        "//shim/proto/sandbox/manager/v1:manager",
+        "//shim/proto/spaced/operations/v1:operations",
+        "@com_github_containerd_cgroups_v3//cgroup2/stats",
+        "@com_github_containerd_containerd_api//events",
+        "@com_github_containerd_containerd_api//runtime/task/v2:task",
+        "@com_github_containerd_containerd_api//runtime/task/v3:task",
+        "@com_github_containerd_containerd_api//types/task",
+        "@com_github_containerd_containerd_v2//core/events",
+        "@com_github_containerd_containerd_v2//pkg/sys/reaper",
+        "@com_github_containerd_errdefs//:errdefs",
+        "@com_github_containerd_go_runc//:go-runc",
+        "@com_github_containerd_typeurl_v2//:typeurl",
+        "@com_github_datadog_datadog_go_v5//statsd",
+        "@com_github_datadog_dd_trace_go_v2//ddtrace/ext",
+        "@com_github_datadog_dd_trace_go_v2//ddtrace/tracer",
+        "@io_opentelemetry_go_otel//attribute",
+        "@io_opentelemetry_go_otel//codes",
+        "@io_opentelemetry_go_otel//propagation",
+        "@io_opentelemetry_go_otel_sdk//trace",
+        "@io_opentelemetry_go_otel_sdk//trace/tracetest",
+        "@io_opentelemetry_go_otel_trace//:trace",
+        "@io_opentelemetry_go_proto_otlp//collector/metrics/v1:metrics",
+        "@io_opentelemetry_go_proto_otlp//collector/trace/v1:trace",
+        "@io_opentelemetry_go_proto_otlp//common/v1:common",
+        "@io_opentelemetry_go_proto_otlp//metrics/v1:metrics",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//health/grpc_health_v1",
+        "@org_golang_google_grpc//metadata",
+        "@org_golang_google_grpc//status",
+        "@org_golang_google_protobuf//encoding/protojson",
+        "@org_golang_google_protobuf//proto",
+        "@org_golang_google_protobuf//types/known/anypb",
+    ],
+)

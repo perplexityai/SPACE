@@ -171,6 +171,7 @@ pub(super) struct FencedTeardown {
     /// The node the execution row places it on, which
     /// [`RetireStopRoute::Node`] stops through.
     node_name: Option<String>,
+    observed_updated_at: time::OffsetDateTime,
     /// The pod the check *proved* is there, if any — which is what the delete
     /// carries as its precondition.
     ///
@@ -571,6 +572,7 @@ impl KubernetesSubstrate {
                         .as_deref()
                         .and_then(SandboxPodView::client_id)
                         .as_ref(),
+                    Some(active.updated_at),
                 )
                 .await;
             }
@@ -587,6 +589,7 @@ impl KubernetesSubstrate {
             pod_uid: active.pod_uid.clone(),
             generation: active.generation,
             node_name: active.k8s_node_name,
+            observed_updated_at: active.updated_at,
         })))
     }
 
@@ -711,10 +714,17 @@ impl KubernetesSubstrate {
         identity: &ExecutionIdentity,
         observed_uid: &str,
         observed_client: Option<&pplx_space_accounts::ClientId>,
+        expected_updated_at: Option<time::OffsetDateTime>,
     ) {
         match self
             .store
-            .backfill_missing_pod_uid(sandbox_id, identity, observed_uid, observed_client)
+            .backfill_missing_pod_uid_at(
+                sandbox_id,
+                identity,
+                observed_uid,
+                observed_client,
+                expected_updated_at,
+            )
             .await
         {
             Ok(_) => tracing::info!(
@@ -818,6 +828,7 @@ impl KubernetesSubstrate {
         let already_admitted = pod_fence.is_some()
             && mode == ExecutionTeardown::Delete
             && claim_slot.is_some_and(|s| s.is_worker_delete_admitted());
+        let mut unfenced_resolved = None;
         let pod_ip = match &fenced {
             Some(_) if pods_deleted || already_admitted => None,
             Some(fenced) => self
@@ -825,7 +836,7 @@ impl KubernetesSubstrate {
                 .await
                 .map_err(|err| runtime_unconfirmed(mode, err))?,
             None => match self
-                .confirmed_unfenced_runtime(sandbox_uuid, mode, stop_route)
+                .confirmed_unfenced_runtime(sandbox_uuid, mode, stop_route, &mut unfenced_resolved)
                 .await
             {
                 Ok(pod_ip) => pod_ip,
@@ -875,11 +886,14 @@ impl KubernetesSubstrate {
                 // sandbox, reads the execution's node here.
                 let execution_node = match (&fenced, node_name) {
                     (Some(_), node) => node.map(str::to_owned),
-                    (None, _) => self
-                        .store
-                        .active_execution_status(sandbox_id)
+                    (None, _) => match self
+                        .check_unfenced_execution_node(sandbox_id, unfenced_resolved.as_ref())
                         .await?
-                        .and_then(|active| active.k8s_node_name),
+                    {
+                        unfenced::UnfencedNodeCheck::Consistent(node) => node,
+                        unfenced::UnfencedNodeCheck::Absent
+                        | unfenced::UnfencedNodeCheck::Conflicting => None,
+                    },
                 };
                 if let Some(node) = execution_node.as_deref() {
                     let unreachable = worker.as_ref().err().cloned().unwrap_or_default();
@@ -1053,6 +1067,7 @@ impl KubernetesSubstrate {
                         &fenced.identity,
                         observed_uid,
                         materialized.client_id().as_ref(),
+                        Some(fenced.observed_updated_at),
                     )
                     .await;
                 }

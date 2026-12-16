@@ -1,0 +1,31 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    crate_features = ["default"],
+    crate_name = "pplx_space_aws_imds",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["@crates//:async-trait-0.1.92"],
+    visibility = ["//visibility:public"],
+    deps = ["@crates//:reqwest-0.13.5"],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_aws_imds",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["@crates//:async-trait-0.1.92"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:reqwest-0.13.5",
+        "@crates//:tokio-1.53.3",
+    ],
+)

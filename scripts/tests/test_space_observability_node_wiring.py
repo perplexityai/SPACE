@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -96,13 +97,15 @@ def releases() -> dict[str, list[dict]]:
 
 
 @pytest.fixture(scope="module")
-def observability_docs() -> list[dict]:
+def observability_docs(tmp_path_factory: pytest.TempPathFactory) -> list[dict]:
+    staged = tmp_path_factory.mktemp("obs-charts") / "charts"
+    shutil.copytree(OBS_CHARTS, staged, symlinks=False)
     for chart in ("metrics", "logs", "traces", "grafana", "space-observability"):
-        helm("dependency", "build", str(OBS_CHARTS / chart))
+        helm("dependency", "build", str(staged / chart))
     out = helm(
         "template",
         "obs",
-        str(UMBRELLA),
+        str(staged / "space-observability"),
         "--namespace",
         "space-observability",
         "-f",

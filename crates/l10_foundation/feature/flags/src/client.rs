@@ -261,13 +261,15 @@ impl FeatureFlagClient {
     /// [`ProviderState::Unready`] rather than the [`ProviderState::Absent`]
     /// of a deployment that named no backend at all.
     ///
-    /// With the default `eppo` feature, `EPPO_SDK_KEY` decides between all
+    /// With the opt-in `eppo` feature, `EPPO_SDK_KEY` decides between all
     /// three [`ProviderState`]s (see [`crate::eppo::EppoProvider::from_env`]):
     /// unset is [`ProviderState::Absent`], set and started is
     /// [`ProviderState::Unready`] until the first configuration lands, and set
     /// but failed to start is [`ProviderState::Unready`] permanently, via
-    /// [`crate::UnavailableProvider`]. Built without the feature there is no
-    /// provider to install and this is always `Absent`.
+    /// [`crate::UnavailableProvider`]. Built without `eppo` or `flagd` there is
+    /// no environment-configured provider to install and this is always
+    /// `Absent` (inject an OpenFeature or custom provider via
+    /// [`Self::from_provider`] instead).
     #[must_use]
     pub fn from_env() -> Self {
         let client = Self::install_from_env();

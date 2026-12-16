@@ -203,7 +203,11 @@ async fn failed_teardown_defers_repeated_polls_without_holding_driver_capacity()
     }
     {
         let db = service.db.lock().unwrap();
-        crate::db::test_fixtures::aged::teardown_suspend_backoff_expired(&db, &sandbox.to_string());
+        crate::db::test_fixtures::aged::teardown_suspend_backoff_expired(
+            &db,
+            &sandbox.to_string(),
+            1,
+        );
     }
     service.spawn_teardown_suspend_driver(sandbox, generation, SandboxEventTrigger::System);
     assert_eq!(
@@ -336,6 +340,7 @@ async fn teardown_retry_seals_publishes_backs_up_and_completes_the_same_capture(
                 generation,
                 SandboxEventTrigger::System,
                 cache.path(),
+                None,
             )
         };
 
@@ -402,14 +407,54 @@ const LATE_REGISTERING_SANDBOX: uuid::Uuid =
 const TOUCH_RELEASED_SANDBOX: uuid::Uuid =
     uuid::Uuid::from_u128(0x019f_8000_0000_7000_8000_0000_0000_0b11);
 
+/// READY committed, but the node never sees a successful finalize. The
+/// destination is now unavailable and only readiness can confirm the copy.
+#[derive(Default)]
+struct LostReady {
+    admitted: std::sync::OnceLock<pplx_space_node_api_client::proto::BeginArtifactBackupRequest>,
+    committed: std::sync::atomic::AtomicBool,
+    probes: std::sync::atomic::AtomicUsize,
+}
+
+impl LostReady {
+    fn visible(&self, sandbox: &str) -> Result<Option<LocalArtifactId>, Status> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !self.committed.load(SeqCst) {
+            return Ok(None);
+        }
+        let admitted = self
+            .admitted
+            .get()
+            .ok_or_else(|| Status::internal("no registered attempt"))?;
+        assert_eq!(admitted.sandbox_id, sandbox);
+        match self.probes.fetch_add(1, SeqCst) {
+            0 => Err(Status::unavailable("readiness unavailable")),
+            1 => Ok(Some(LocalArtifactId::new())),
+            _ => admitted
+                .local_artifact_id
+                .parse()
+                .map(Some)
+                .map_err(|_| Status::internal("invalid registered artifact id")),
+        }
+    }
+}
+
 /// A control plane that admits every artifact backup but [`REFUSED_SANDBOX`]'s
 /// and the first ones of [`RECOVERING_SANDBOX`], [`UNAVAILABLE_SANDBOX`],
-/// [`LATE_REGISTERING_SANDBOX`] and [`TOUCH_RELEASED_SANDBOX`], finalizes
-/// every attempt it registered, answering a finalize of any other `NotFound`,
-/// as the control plane does, and has no ready backup of any artifact. It
-/// records every registration it is asked for and every finalize.
+/// [`LATE_REGISTERING_SANDBOX`] and [`TOUCH_RELEASED_SANDBOX`]. By default
+/// it finalizes registered attempts, answers `NotFound` for missing attempts
+/// and has no ready backup. Replay cases remember the worker's failed
+/// attempt. It records every registration it is asked for and every finalize.
 #[derive(Clone, Default)]
 struct BackupControlPlane {
+    /// The handoff and its worker can race to register the same attempt.
+    capture_fault: Option<(CaptureFault, Arc<std::sync::OnceLock<String>>)>,
+    ready_artifact: Option<LocalArtifactId>,
+    lost_ready: Option<Arc<LostReady>>,
+    replay: Option<Replay>,
+    /// The exhausted worker's registered FAILED attempt, not a later retry.
+    exhausted: Arc<std::sync::OnceLock<String>>,
+    storage_lookups: Arc<std::sync::atomic::AtomicUsize>,
     recovering_begins: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     unavailable_begins: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     late_registering_begins: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -423,6 +468,34 @@ struct BackupControlPlane {
 }
 
 impl BackupControlPlane {
+    fn storage_uri(&self) -> Result<Option<String>, Status> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some((fault, _)) = &self.capture_fault else {
+            return Ok(None);
+        };
+        if self
+            .lost_ready
+            .as_ref()
+            .is_some_and(|lost| lost.committed.load(SeqCst))
+        {
+            return Err(Status::unavailable("destination unavailable"));
+        }
+        // The initial publication resolves its override. On re-upload it
+        // can be removed, changed, or unreadable for one drain pass.
+        let bucket = match (fault, self.storage_lookups.fetch_add(1, SeqCst)) {
+            (CaptureFault::StorageLookup(code), 1) => {
+                return Err(Status::new(*code, "storage lookup failed"));
+            }
+            (CaptureFault::StorageChanged, 1..) => "new-bucket",
+            (CaptureFault::Unregistered, 0)
+            | (CaptureFault::StorageLookup(_) | CaptureFault::StorageChanged, _) => {
+                "original-bucket"
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(format!("s3://{bucket}/prefix?region=us-east-1")))
+    }
+
     async fn begin_artifact_backup(
         self,
         request: pplx_space_node_api_client::proto::BeginArtifactBackupRequest,
@@ -430,6 +503,31 @@ impl BackupControlPlane {
         use std::sync::atomic::Ordering::SeqCst;
         if !request.fence_verdict_only {
             super::retired_teardown_tests::record_begun_attempt(&request.backup_attempt_id);
+        }
+        if let Some((fault, first)) = &self.capture_fault {
+            assert_eq!(request.execution_generation, Some(GENERATION));
+            let original = first.get_or_init(|| request.backup_attempt_id.clone())
+                == &request.backup_attempt_id;
+            if original && !fault.initially_superseded() {
+                return Err(Status::not_found("source node is not registered"));
+            }
+            let lapse = original
+                && request.fence_verdict_only
+                && matches!(fault, CaptureFault::Lapsed | CaptureFault::SupersededAgain);
+            if !lapse
+                && (original
+                    || matches!(
+                        fault,
+                        CaptureFault::SupersededOnRetry | CaptureFault::SupersededAgain
+                    ))
+            {
+                return Err(
+                    pplx_space_node_api_client::cluster::backup_execution_superseded_status(
+                        "retired",
+                        pplx_space_sandbox_model::ExecutionGeneration::new(GENERATION).unwrap(),
+                    ),
+                );
+            }
         }
         let sandbox_id = request.sandbox_id.parse::<uuid::Uuid>().ok();
         if sandbox_id == Some(UNAVAILABLE_SANDBOX)
@@ -473,18 +571,31 @@ impl BackupControlPlane {
             .await
             .map_err(|_| Status::deadline_exceeded("the attempt was never released"))?;
         }
+        // Only the first registration of these bytes runs the fence. A
+        // verdict-only replay of a registered attempt is not a new admission.
+        let mut registered = self.registered.lock().unwrap();
+        let generation_fence_admitted = self.capture_fault.is_some() && registered.is_empty();
+        let replay = request.fence_verdict_only && registered.contains(&request.backup_attempt_id);
         if !request.fence_verdict_only {
-            self.registered
-                .lock()
-                .unwrap()
-                .insert(request.backup_attempt_id.clone());
+            registered.insert(request.backup_attempt_id.clone());
+            if let Some(lost) = &self.lost_ready {
+                lost.admitted.get_or_init(|| request.clone());
+            }
+            if self.replay == Some(Replay::LostReply) && registered.len() == 1 {
+                return Err(Status::unavailable("registration reply lost"));
+            }
         }
         Ok(
             pplx_space_node_api_client::proto::BeginArtifactBackupResponse {
                 local_artifact_id: request.local_artifact_id,
-                backup_attempt_id: request.backup_attempt_id,
-                fence_verdict_only: request.fence_verdict_only,
-                generation_fence_admitted: false,
+                backup_attempt_id: if replay && self.replay == Some(Replay::WrongAttempt) {
+                    uuid::Uuid::now_v7().to_string()
+                } else {
+                    request.backup_attempt_id
+                },
+                fence_verdict_only: request.fence_verdict_only
+                    && !(replay && self.replay == Some(Replay::Legacy)),
+                generation_fence_admitted,
             },
         )
     }
@@ -535,11 +646,15 @@ where
                     answer(
                         request,
                         move |request: api::FinalizeArtifactBackupRequest| {
+                            let replayed = plane.exhausted.get() == Some(&request.backup_attempt_id);
+                            // Begin can still report an unfenced replay after the
+                            // original attempt disappeared. No finalize can find it.
                             let known = plane
                                 .registered
                                 .lock()
                                 .unwrap()
-                                .contains(&request.backup_attempt_id);
+                                .contains(&request.backup_attempt_id)
+                                && !(replayed && plane.replay == Some(Replay::RowGone));
                             super::retired_teardown_tests::record_finalized_backup(&request, known);
                             // Last: a registration held until this finalize
                             // must not land before `known` is read.
@@ -553,6 +668,20 @@ where
                                     "snapshot {} not found",
                                     request.backup_attempt_id
                                 )));
+                            }
+                            if plane.replay.is_some() {
+                                if request.target_state == api::SuspendSnapshotTerminalState::Failed as i32 {
+                                    plane.exhausted.get_or_init(|| request.backup_attempt_id.clone());
+                                } else if replayed {
+                                    return Err(Status::failed_precondition("attempt already failed"));
+                                }
+                            }
+                            if let Some(lost) = &plane.lost_ready
+                                && request.target_state == api::SuspendSnapshotTerminalState::Ready as i32
+                            {
+                                assert_eq!(lost.admitted.get().unwrap().backup_attempt_id, request.backup_attempt_id);
+                                lost.committed.store(true, std::sync::atomic::Ordering::SeqCst);
+                                return Err(Status::unavailable("READY reply lost"));
                             }
                             Ok(api::FinalizeArtifactBackupResponse::default())
                         },
@@ -571,20 +700,34 @@ where
                     .await
                 }
                 "GetSandboxSnapshotStorageUri" => {
-                    answer(request, |_: api::GetSandboxSnapshotStorageUriRequest| {
-                        Ok(api::GetSandboxSnapshotStorageUriResponse { storage_uri: None })
-                    })
+                    answer(
+                        request,
+                        move |_: api::GetSandboxSnapshotStorageUriRequest| {
+                            Ok(api::GetSandboxSnapshotStorageUriResponse {
+                                storage_uri: plane.storage_uri()?,
+                            })
+                        },
+                    )
                     .await
                 }
                 "GetArtifactBackupLocation" => {
                     answer(
                         request,
-                        |request: api::GetArtifactBackupLocationRequest| match request.readiness {
+                        move |request: api::GetArtifactBackupLocationRequest| match request.readiness {
                             None => Err(Status::not_found("no ready backup of the artifact")),
-                            Some(_) => Ok(api::GetArtifactBackupLocationResponse {
-                                ready: Some(false),
-                                ..Default::default()
-                            }),
+                            Some(query) => {
+                                let ready = match &plane.lost_ready {
+                                    Some(lost) => lost.visible(&request.sandbox_id)?,
+                                    None => plane.ready_artifact,
+                                };
+                                Ok(api::GetArtifactBackupLocationResponse {
+                                    ready: Some(matches!(query.artifact,
+                                        Some(api::backup_readiness_query::Artifact::LocalArtifact(pin))
+                                        if pin.artifact_kind == crate::proto::ArtifactKind::Full as i32
+                                           && ready.is_some_and(|id| pin.local_artifact_id == id.to_string()))),
+                                    ..Default::default()
+                                })
+                            }
                         },
                     )
                     .await
@@ -817,6 +960,1215 @@ struct NodeLocalSuspended {
 
 const GENERATION: i64 = 7;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CaptureFault {
+    Superseded,
+    Lapsed,
+    SupersededAgain,
+    Unregistered,
+    StorageLookup(tonic::Code),
+    StorageChanged,
+    SupersededOnRetry,
+    MissingRecord,
+}
+
+impl CaptureFault {
+    fn initially_superseded(self) -> bool {
+        matches!(
+            self,
+            Self::Superseded | Self::Lapsed | Self::SupersededAgain
+        )
+    }
+}
+
+fn open_capture_service(
+    scratch: &std::path::Path,
+    volume: &FakeVolumeManager,
+    node: &crate::node_manager_transport::fake::ServedNodeManager,
+) -> SandboxManagerService {
+    let mut service = SandboxManagerService::new_with_options(
+        crate::db::Connection::open_at(scratch.join("sandbox.db")).unwrap(),
+        SandboxManagerServiceOptions {
+            node_manager: node.connector(),
+            volume_manager_socket_path: volume.socket.clone(),
+            sandbox_runtime_live: Arc::new(|_| true),
+            snapshot_upload_retry_backoff_secs: Some(vec![0]),
+            ..SandboxManagerServiceOptions::for_test_in(scratch)
+        },
+    );
+    service.drain_retain_paused_capture = true;
+    *service.cleanup_executor.dispatch.lock().unwrap() =
+        Some(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    service
+}
+
+fn due_capture_service(
+    scratch: &std::path::Path,
+    volume: &FakeVolumeManager,
+    state: SandboxState,
+) -> (
+    SandboxManagerService,
+    crate::node_manager_transport::fake::ServedNodeManager,
+    SandboxId,
+) {
+    use crate::node_manager_transport::fake::FakeNodeManager;
+    use crate::service::tests::service_tests::runtime_fields;
+    use pplx_space_node_mgr_client::proto as node;
+    use pplx_space_sandbox_model::ExecutionGeneration;
+
+    let node = FakeNodeManager::default()
+        .unary("PauseSandbox", |_: node::PauseSandboxRequest| {
+            Ok(node::PauseSandboxResponse {})
+        })
+        .unary("SyncGuest", |_: node::SyncGuestRequest| {
+            Ok(node::SyncGuestResponse {})
+        })
+        .unary(
+            "PrepareSandboxArtifactDir",
+            |_: node::PrepareSandboxArtifactDirRequest| {
+                Ok(node::PrepareSandboxArtifactDirResponse {})
+            },
+        )
+        .unary("CaptureVmState", |request: node::CaptureVmStateRequest| {
+            let dir = std::path::PathBuf::from(request.storage.unwrap().directory.unwrap());
+            for file in ["memory", "vmstate", "rootfs.ext4"] {
+                std::fs::write(dir.join(file), dir.file_name().unwrap().as_encoded_bytes())
+                    .unwrap();
+            }
+            Ok(node::CaptureVmStateResponse {})
+        })
+        .serve();
+    crate::db::create_test_schema_on_disk(&scratch.join("sandbox.db"));
+    let service = open_capture_service(scratch, volume, &node);
+    let sandbox_id = SandboxId::new();
+    let id = sandbox_id.to_string();
+    crate::service::reconcile::tests::insert_due_sandbox(
+        &service,
+        &id,
+        state,
+        AutoLifecycleIdleAction::Suspend,
+        10,
+    );
+    let execution = ExecutionGeneration::new(GENERATION).unwrap();
+    let mut fields = runtime_fields(execution, 7);
+    fields.space_api_route_identity.substrate_kind =
+        Some(pplx_space_node_model::NodeManagedBy::Kubernetes);
+    crate::db::update_runtime_fields(&service.db.lock().unwrap(), sandbox_id, fields).unwrap();
+    (service, node, sandbox_id)
+}
+
+/// Restore publishes an unstamped pin. A due idle suspend must be able to
+/// confirm that exact backup without a node drain or a local upload job.
+#[rstest::rstest]
+#[case::ready(true)]
+#[case::unconfirmed(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_rechecks_the_backup_of_a_restored_resident(#[case] ready: bool) {
+    use super::retired_teardown_tests::{begun_attempts, drain, with_cluster_api};
+    let pin: LocalArtifactId = "01939e3e-9001-7000-8000-000000000001".parse().unwrap();
+    let plane = BackupControlPlane {
+        ready_artifact: ready.then_some(pin),
+        ..Default::default()
+    };
+    with_cluster_api(plane, async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let (service, _node, sandbox) =
+            due_capture_service(scratch.path(), &volume, SandboxState::Restoring);
+        let id = sandbox.to_string();
+        let dir = canonical_suspend_snapshot_dir(&service.cache_root().join(&id));
+        crate::service::suspend_snapshot_publication::write_full_suspend_artifact(
+            &dir,
+            &id,
+            pin,
+            b"restored",
+        );
+        let due = service.lookup_sandbox(&id).unwrap().auto_lifecycle_state;
+        {
+            let db = service.db.lock().unwrap();
+            crate::db::publish_restored_suspended_artifact(&db, &id, pin, dir.to_str().unwrap())
+                .unwrap();
+            crate::service::cleanup_support::require_state_write_from(
+                crate::db::update_state_from(&db, &id, &crate::db::edges::RESTORE_BEGIN),
+                "activate restored sandbox",
+            )
+            .unwrap();
+            assert!(
+                crate::db::mark_restore_succeeded(&db, &id, SandboxState::Started, None).unwrap()
+            );
+            // Advance past the idle deadline armed by activation.
+            crate::db::update_auto_lifecycle_state(&db, &id, &due).unwrap();
+        }
+        let before = service.lookup_sandbox(&id).unwrap();
+        assert_eq!(before.current_local_artifact_id, Some(pin));
+        assert_eq!(
+            service.automatic_suspend_hold(&before).unwrap(),
+            Some(CaptureHold::Unconfirmed)
+        );
+        let prepared: GuestPreparation = Arc::new(|_| Box::pin(async { Ok(()) }));
+        GUEST_PREPARATION
+            .scope(prepared, service.run_due_auto_lifecycle(&id))
+            .await
+            .unwrap();
+        let row = service.lookup_sandbox(&id).unwrap();
+        assert_eq!(service.activation_seal.status().sealed_generation, None);
+        if ready {
+            assert!(
+                row.state.is_unowned(SandboxState::Suspended),
+                "{:?}",
+                row.state
+            );
+            assert_ne!(row.current_local_artifact_id, Some(pin));
+            assert!(!begun_attempts().is_empty());
+        } else {
+            assert!(row.state.is_unowned(SandboxState::Started));
+            assert_eq!(row.current_local_artifact_id, Some(pin));
+            assert_eq!(std::fs::read(dir.join("memory")).unwrap(), b"restored");
+            assert!(begun_attempts().is_empty());
+        }
+        drain(&service).await;
+    })
+    .await;
+}
+
+/// READY ends the upload without waiting for its local bookkeeping. The
+/// writer takes its lease before the executor returns, so after the job ends
+/// we can join it and check the exact marker the next writer must observe.
+async fn completed_capture(
+    service: &SandboxManagerService,
+    upload: &JobId,
+) -> crate::snapshot_upload::SnapshotUploadJobs {
+    use pplx_space_common_jobs::JobStatus;
+    let job = ended(service, upload, JobStatus::Completed).await;
+    let payload = job
+        .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        service.wait_for_state_transitions_drained(),
+    )
+    .await
+    .expect("backup bookkeeping must finish");
+    let pin = payload.meta.local_artifact_id.unwrap().to_string();
+    let db = service.db.lock().unwrap();
+    let evidence = crate::db::read::sandbox_view(&db, &payload.meta.sandbox_id)
+        .pinned_artifact()
+        .owned_evidence(&pin)
+        .unwrap();
+    assert_eq!(evidence, Some(("full".to_owned(), pin, true)));
+    payload
+}
+
+/// Stall both staging calls after registration. The caller and the worker
+/// it launches share a controlled clock, but not a cancellation scope.
+async fn expire_idle_handoff(
+    service: &SandboxManagerService,
+    id: &str,
+    volume: &FakeVolumeManager,
+) {
+    use crate::service::write_gate::DrainCompatible;
+    use tokio::time::{advance, pause, resume, timeout};
+
+    // Separate sockets distinguish the two submissions of the same attempt.
+    let mut caller = service.clone();
+    let staging = FakeVolumeManager::serve(Transfers::Completed);
+    caller.volume_manager_socket_path = staging.socket.clone();
+    let (pushing, release) = staging.hold_next_push();
+    let (working, finish) = volume.hold_next_push();
+    let admission = Arc::new(tokio::sync::Barrier::new(2));
+    let slot = &service.auto_lifecycle.backup_admission_barrier;
+    *slot.lock().unwrap() = Some(admission.clone());
+    let observer = service.clone();
+    let id = id.to_owned();
+    let exercise = async move {
+        let sandbox = id.clone();
+        let idle = tokio::spawn(async move { caller.run_due_auto_lifecycle(&sandbox).await });
+        let wait = Duration::from_secs(5);
+        timeout(wait, admission.wait()).await.unwrap();
+        // Neither phase alone consumes the whole attempt budget.
+        pause();
+        advance(Duration::from_secs(18)).await;
+        resume();
+        timeout(wait, admission.wait()).await.unwrap();
+        timeout(wait, pushing).await.unwrap().unwrap();
+        timeout(wait, working).await.unwrap().unwrap();
+        pause();
+        advance(Duration::from_secs(13)).await;
+        let result = timeout(Duration::from_secs(1), idle).await;
+        resume();
+        let _ = release.send(());
+        let error = result
+            .expect("idle still holds the locks during staging")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+        drop(observer.auto_lifecycle.wake_lock(&id).try_lock().unwrap());
+        drop(
+            observer
+                .write_gate
+                .try_lock(&id, DrainCompatible::IdleSuspend)
+                .unwrap(),
+        );
+        let job = uploads(&observer, &id)
+            .into_iter()
+            .find(|job| !job.is_terminal())
+            .unwrap();
+        let now = crate::auto_lifecycle::now_secs();
+        observer
+            .handle_auto_lifecycle_error(&id, id.parse().unwrap(), &error)
+            .await;
+        let state = observer.lookup_sandbox(&id).unwrap().auto_lifecycle_state;
+        assert_eq!(state.auto_error_streak, 2);
+        assert!(state.last_auto_error.unwrap().contains(error.message()));
+        // The second failure gets the second suspend backoff, not the
+        // ordinary hold deferral or a disarmed idle stage.
+        assert!(
+            (now + 20..=crate::auto_lifecycle::now_secs() + 20)
+                .contains(&state.next_auto_event_at.unwrap())
+        );
+        finish.send(()).unwrap();
+        // Join the writer before dropping its controlled runtime.
+        completed_capture(&observer, &job.job_id).await;
+    };
+    // The environment fixture needs a multi-thread runtime to serve RPCs.
+    // Only a current-thread runtime can advance Tokio time.
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(exercise)
+    })
+    .await
+    .unwrap();
+    *slot.lock().unwrap() = None;
+}
+
+#[derive(Clone, Copy)]
+enum IdleRetry {
+    Unsealed,
+    Sealed,
+    Unreadable,
+    LookupError,
+    Timeout,
+}
+
+#[rstest::rstest]
+#[case::unsealed(IdleRetry::Unsealed)]
+#[case::sealed(IdleRetry::Sealed)]
+#[case::unreadable(IdleRetry::Unreadable)]
+#[case::lookup_error(IdleRetry::LookupError)]
+#[case::timeout(IdleRetry::Timeout)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_retries_its_failed_handoff(#[case] retry: IdleRetry) {
+    use super::retired_teardown_tests::{drain, with_cluster_api};
+    use pplx_space_common_jobs::JobStatus;
+    let fault = match retry {
+        IdleRetry::LookupError => CaptureFault::StorageLookup(tonic::Code::Aborted),
+        IdleRetry::Timeout => CaptureFault::Lapsed,
+        _ => CaptureFault::Unregistered,
+    };
+    let plane = BackupControlPlane {
+        capture_fault: Some((fault, Arc::default())),
+        ..Default::default()
+    };
+    with_cluster_api(plane, async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let (service, node, sandbox) =
+            due_capture_service(scratch.path(), &volume, SandboxState::Paused);
+        let id = sandbox.to_string();
+        // Keep the scheduler's large future off the test harness's stack.
+        let error = Box::pin(service.run_due_auto_lifecycle(&id))
+            .await
+            .unwrap_err();
+        service
+            .handle_auto_lifecycle_error(&id, sandbox, &error)
+            .await;
+        let first = only_upload(&service, &id);
+        ended(&service, &first.job_id, JobStatus::Failed).await;
+        let before = service.lookup_sandbox(&id).unwrap();
+        let pin = before.current_local_artifact_id.unwrap();
+        let dir = canonical_suspend_snapshot_dir(&service.cache_root().join(&id));
+        let bytes = std::fs::read(dir.join("memory")).unwrap();
+        assert!(
+            before.auto_lifecycle_state.next_auto_event_at.is_some(),
+            "retry disarmed"
+        );
+        assert_eq!(before.auto_lifecycle_state.auto_error_streak, 1);
+        let service = if matches!(retry, IdleRetry::Unreadable) {
+            drain(&service).await;
+            service
+                .db
+                .lock()
+                .unwrap()
+                .execute_batch("ALTER TABLE activation_seal RENAME TO activation_seal_hidden")
+                .unwrap();
+            drop(service);
+            let service = open_capture_service(scratch.path(), &volume, &node);
+            assert!(service.activation_seal.read_error().is_some());
+            let now = crate::auto_lifecycle::now_secs();
+            Box::pin(service.run_due_auto_lifecycle(&id)).await.unwrap();
+            let held = service.lookup_sandbox(&id).unwrap();
+            assert_eq!(only_upload(&service, &id).job_id, first.job_id);
+            assert_eq!(held.current_local_artifact_id, Some(pin));
+            assert_eq!(held.auto_lifecycle_state, before.auto_lifecycle_state);
+            assert!(
+                (now + 60..=crate::auto_lifecycle::now_secs() + 60)
+                    .contains(&held.next_auto_event_at.unwrap())
+            );
+            service
+                .db
+                .lock()
+                .unwrap()
+                .execute_batch("ALTER TABLE activation_seal_hidden RENAME TO activation_seal")
+                .unwrap();
+            service.activation_seal.unseal(&service.db, 1).unwrap();
+            assert!(service.activation_seal.read_error().is_none());
+            service
+        } else {
+            service
+        };
+        let run_idle = || Box::pin(service.run_due_auto_lifecycle(&id));
+        if matches!(retry, IdleRetry::Sealed | IdleRetry::LookupError) {
+            let mut idle = run_idle();
+            assert!(futures_util::poll!(&mut idle).is_pending());
+            assert!(service.write_gate.artifact_lock_handles(&id) > 0);
+            service.activation_seal.seal(&service.db, 1).unwrap();
+            let outcome = idle.await;
+            if let Err(error) = &outcome {
+                service
+                    .handle_auto_lifecycle_error(&id, sandbox, error)
+                    .await;
+            }
+            let held = service.lookup_sandbox(&id).unwrap();
+            assert_eq!(only_upload(&service, &id).job_id, first.job_id);
+            assert_eq!(held.current_local_artifact_id, Some(pin));
+            if matches!(retry, IdleRetry::Sealed) {
+                assert_eq!(
+                    held.auto_lifecycle_state.auto_error_streak, 1,
+                    "{outcome:?}"
+                );
+                outcome.unwrap();
+                assert!(held.next_auto_event_at > before.next_auto_event_at);
+            } else {
+                assert_eq!(outcome.unwrap_err().code(), tonic::Code::Internal);
+                assert_eq!(held.auto_lifecycle_state.auto_error_streak, 2);
+            }
+            service.activation_seal.unseal(&service.db, 1).unwrap();
+        }
+        if matches!(retry, IdleRetry::Timeout) {
+            expire_idle_handoff(&service, &id, &volume).await;
+            assert_eq!(
+                crate::capture_record::superseded_generation(&dir, pin)
+                    .unwrap()
+                    .unwrap()
+                    .get(),
+                GENERATION
+            );
+        } else {
+            run_idle().await.unwrap();
+        }
+        let jobs = uploads(&service, &id);
+        assert_eq!(jobs.len(), 2);
+        let retry = jobs.iter().find(|j| j.job_id != first.job_id).unwrap();
+        let payload = completed_capture(&service, &retry.job_id).await;
+        assert_eq!(payload.meta.local_artifact_id, Some(pin));
+        assert_eq!(payload.execution_generation.unwrap().get(), GENERATION);
+        assert_eq!(std::fs::read(dir.join("memory")).unwrap(), bytes);
+        assert_eq!(
+            service
+                .lookup_sandbox(&id)
+                .unwrap()
+                .current_local_artifact_id,
+            Some(pin)
+        );
+        run_idle().await.unwrap();
+        let row = service.lookup_sandbox(&id).unwrap();
+        assert!(row.state.is_unowned(SandboxState::Suspended));
+        assert_eq!(row.auto_lifecycle_state.next_auto_event_at, None);
+        assert_eq!(service.activation_seal.status().sealed_generation, None);
+        drain(&service).await;
+    })
+    .await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Replay {
+    StagingFailed,
+    LostReply,
+    WrongAttempt,
+    Legacy,
+    RowGone,
+}
+
+/// A lapsed refusal admits a new registration. Its reply or staging can
+/// still fail before either writer persists a transfer handle.
+#[rstest::rstest]
+#[case::staging(Replay::StagingFailed)]
+#[case::lost_reply(Replay::LostReply)]
+#[case::wrong_attempt(Replay::WrongAttempt)]
+#[case::legacy(Replay::Legacy)]
+#[case::missing_attempt(Replay::RowGone)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registered_attempt_without_transfers_can_retry_after_a_lapsed_refusal(
+    #[case] replay: Replay,
+) {
+    use super::retired_teardown_tests::{drain, finalized_backups, with_cluster_api};
+    use pplx_space_common_jobs::JobStatus;
+    use pplx_space_node_api_client::proto::SuspendSnapshotTerminalState;
+    let plane = BackupControlPlane {
+        capture_fault: Some((CaptureFault::Lapsed, Arc::default())),
+        replay: Some(replay),
+        ..Default::default()
+    };
+    with_cluster_api(plane, async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Refused);
+        let (service, node, sandbox) =
+            due_capture_service(scratch.path(), &volume, SandboxState::Paused);
+        let id = sandbox.to_string();
+        service.refuse_first_drain_suspend(&id).await;
+        let first = only_upload(&service, &id);
+        ended(&service, &first.job_id, JobStatus::Failed).await;
+        let pin = service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .current_local_artifact_id
+            .unwrap();
+        let dir = canonical_suspend_snapshot_dir(&service.cache_root().join(&id));
+        let memory = std::fs::read(dir.join("memory")).unwrap();
+        let generation = pplx_space_sandbox_model::ExecutionGeneration::new(GENERATION).unwrap();
+        assert_eq!(
+            crate::capture_record::superseded_generation(&dir, pin).unwrap(),
+            Some(generation)
+        );
+        service.run_retained_upload_pass().await;
+        let second = uploads(&service, &id)
+            .into_iter()
+            .find(|j| j.job_id != first.job_id)
+            .unwrap();
+        let failed = ended(&service, &second.job_id, JobStatus::Failed).await;
+        assert_eq!(failed.attempts, failed.max_attempts);
+        assert_eq!(failed.failure, Some(crate::db::jobs::JobFailure::Retriable));
+        let payload = failed
+            .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
+            .unwrap();
+        assert!(payload.job_ids.is_empty());
+        // The failed row is visible before the executor finishes reporting
+        // the exhausted attempt. Let that owner finish before the restart.
+        assert!(
+            service
+                .snapshot_upload_worker
+                .yield_for_restart(Duration::from_secs(5))
+                .await
+        );
+        let initial = finalized_backups();
+        let failed_state = SuspendSnapshotTerminalState::Failed as i32;
+        assert!(
+            initial
+                .iter()
+                .any(|f| f.backup_attempt_id == payload.snapshot_id
+                    && f.registered
+                    && f.target_state == failed_state
+                    && f.failure_reason.is_some())
+        );
+        // Confirming the same attempt after restart must not overwrite
+        // the worker's diagnostic.
+        let assert_confirmation = || {
+            let calls = finalized_backups();
+            let confirmation = calls.get(initial.len()).expect("replayed finalization");
+            assert_eq!(confirmation.backup_attempt_id, payload.snapshot_id);
+            assert_eq!(confirmation.target_state, failed_state);
+            assert_eq!(confirmation.failure_reason, None);
+            assert_eq!(confirmation.registered, replay != Replay::RowGone);
+        };
+        assert_eq!(volume.accepted_pushes(), 0);
+        // Reopen the persisted job and seal without any process-local
+        // record of which Begin calls reached the control plane.
+        drain(&service).await;
+        drop(service);
+        let service = open_capture_service(scratch.path(), &volume, &node);
+        assert_eq!(service.activation_seal.status().sealed_generation, Some(1));
+        volume.report(Transfers::Completed);
+        service.run_retained_upload_pass().await;
+        let jobs = uploads(&service, &id);
+        if !matches!(replay, Replay::StagingFailed | Replay::LostReply) {
+            if replay == Replay::RowGone {
+                assert_confirmation();
+            }
+            assert_eq!(jobs.len(), 2);
+            assert_eq!(volume.accepted_pushes(), 0);
+            assert_eq!(
+                service
+                    .lookup_sandbox(&id)
+                    .unwrap()
+                    .current_local_artifact_id,
+                Some(pin)
+            );
+            assert_eq!(std::fs::read(dir.join("memory")).unwrap(), memory);
+            drain(&service).await;
+            return;
+        }
+        assert_eq!(
+            jobs.len(),
+            3,
+            "a registered attempt is not a new fence refusal"
+        );
+        let retry = jobs
+            .iter()
+            .find(|j| j.job_id != first.job_id && j.job_id != second.job_id)
+            .unwrap();
+        let payload = completed_capture(&service, &retry.job_id).await;
+        assert_confirmation();
+        assert_eq!(payload.meta.local_artifact_id, Some(pin));
+        assert_eq!(payload.execution_generation, Some(generation));
+        assert_eq!(std::fs::read(dir.join("memory")).unwrap(), memory);
+        assert_eq!(
+            crate::capture_record::superseded_generation(&dir, pin).unwrap(),
+            Some(generation)
+        );
+        service.assert_drain_would_suspend();
+        drain(&service).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn superseded_capture_recovers_a_lost_ready_reply_without_a_destination() {
+    use super::retired_teardown_tests::{
+        begun_attempts, drain, finalized_backups, with_cluster_api,
+    };
+    use pplx_space_common_jobs::JobStatus;
+    use pplx_space_node_api_client::proto::SuspendSnapshotTerminalState;
+    let plane = BackupControlPlane {
+        capture_fault: Some((CaptureFault::Lapsed, Arc::default())),
+        lost_ready: Some(Arc::default()),
+        ..Default::default()
+    };
+    with_cluster_api(plane, async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let (service, _node, sandbox) =
+            due_capture_service(scratch.path(), &volume, SandboxState::Paused);
+        let id = sandbox.to_string();
+        service.refuse_first_drain_suspend(&id).await;
+        let first = only_upload(&service, &id);
+        ended(&service, &first.job_id, JobStatus::Failed).await;
+        let row = service.lookup_sandbox(&id).unwrap();
+        let pin = row.current_local_artifact_id.unwrap();
+        let dir = canonical_suspend_snapshot_dir(&service.cache_root().join(&id));
+        let bytes = std::fs::read(dir.join("memory")).unwrap();
+        service.run_retained_upload_pass().await;
+        let retry = uploads(&service, &id)
+            .into_iter()
+            .find(|j| j.job_id != first.job_id)
+            .unwrap();
+        let failed = ended(&service, &retry.job_id, JobStatus::Failed).await;
+        let payload = failed
+            .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
+            .unwrap();
+        assert_eq!(payload.meta.local_artifact_id, Some(pin));
+        assert_eq!(payload.execution_generation.unwrap().get(), GENERATION);
+        assert!(finalized_backups().iter().any(|f| f.registered
+            && f.backup_attempt_id == payload.snapshot_id
+            && f.target_state == SuspendSnapshotTerminalState::Ready as i32
+            && f.suspend_uncommitted));
+        let attempts = begun_attempts();
+        let pushes = volume.accepted_pushes();
+        assert!(pushes > 0);
+        let held = || {
+            assert_eq!(
+                service.automatic_suspend_hold(&row).unwrap(),
+                Some(CaptureHold::Superseded)
+            )
+        };
+        held();
+        // Unreadable, then another artifact's READY: neither is proof.
+        service.run_retained_upload_pass().await;
+        held();
+        service.run_retained_upload_pass().await;
+        held();
+        service.run_retained_upload_pass().await;
+        service.assert_drain_would_suspend();
+        assert_eq!(begun_attempts(), attempts);
+        assert_eq!(volume.accepted_pushes(), pushes);
+        assert_eq!(uploads(&service, &id).len(), 2);
+        assert_eq!(
+            service
+                .lookup_sandbox(&id)
+                .unwrap()
+                .current_local_artifact_id,
+            Some(pin)
+        );
+        assert_eq!(std::fs::read(dir.join("memory")).unwrap(), bytes);
+        assert_eq!(
+            crate::capture_record::superseded_generation(&dir, pin).unwrap(),
+            payload.execution_generation
+        );
+        drain(&service).await;
+    })
+    .await;
+}
+
+async fn wait_for_teardown_driver(service: &SandboxManagerService, sandbox: SandboxId) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while service.teardown_suspend_drivers.contains_key(&sandbox) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the driver must settle");
+}
+
+/// A full set of blocked residents must not monopolize every resumer pass.
+/// The skipped teardown can be new, or already waiting out an older retry.
+#[rstest::rstest]
+#[case::suspending(false)]
+#[case::backed_resident(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn teardown_resumer_rotates_past_blocked_residents(#[case] backed_resident: bool) {
+    use super::retired_teardown_tests::{drain, with_cluster_api};
+    use crate::db::test_fixtures::aged::teardown_suspend_backoff_expired;
+    use crate::service::tests::service_tests::{insert_platform_owned_sandbox, runtime_fields};
+    use pplx_space_sandbox_model::ExecutionGeneration;
+
+    with_cluster_api(BackupControlPlane::default(), async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let (service, _node, later) =
+            due_capture_service(scratch.path(), &volume, SandboxState::Paused);
+        let generation = ExecutionGeneration::new(GENERATION).unwrap();
+        let id = later.to_string();
+        let mut blocked = Vec::new();
+        let mut held = Vec::new();
+        let (original, job) = {
+            let db = service.db.lock().unwrap();
+            let stage = |sandbox: SandboxId, resident: bool| {
+                let id = sandbox.to_string();
+                let dir = canonical_suspend_snapshot_dir(&service.cache_root().join(&id));
+                let pin = LocalArtifactId::new();
+                let path = dir.to_str().unwrap();
+                crate::service::suspend_snapshot_publication::write_full_suspend_artifact(
+                    &dir,
+                    &id,
+                    pin,
+                    b"original",
+                );
+                if resident {
+                    let row = crate::db::get_sandbox(&db, &id).unwrap().unwrap();
+                    assert!(crate::db::begin_suspend(&db, &id, pin).unwrap());
+                    assert!(
+                        crate::db::rollback_published_suspend_to_paused(&db, &row, pin, path)
+                            .unwrap()
+                    );
+                    crate::db::begin_teardown_suspend_operation(&db, &id, generation).unwrap();
+                } else {
+                    crate::db::begin_teardown_suspend(&db, &id, generation, pin).unwrap();
+                    crate::db::stage_teardown_suspend_artifact(&db, &id, generation, pin, path)
+                        .unwrap();
+                }
+                let operation = crate::db::latest_teardown_suspend_operation(&db, &id)
+                    .unwrap()
+                    .unwrap();
+                (pin, operation)
+            };
+            for slot in 1..=4 {
+                let early = format!("00000000-0000-7000-8000-{slot:012x}");
+                let sandbox = early.parse().unwrap();
+                insert_platform_owned_sandbox(&db, &early, SandboxState::Paused, None);
+                let mut fields = runtime_fields(generation, slot);
+                fields.space_api_route_identity.substrate_kind =
+                    Some(pplx_space_node_model::NodeManagedBy::Kubernetes);
+                crate::db::update_runtime_fields(&db, sandbox, fields).unwrap();
+                held.push(stage(sandbox, true));
+                blocked.push(sandbox);
+            }
+            let (pin, job) = stage(later, backed_resident);
+            if backed_resident {
+                crate::db::defer_teardown_suspend_retry(&db, &id, generation, "waiting for backup")
+                    .unwrap();
+                teardown_suspend_backoff_expired(&db, &id, 60);
+                crate::db::mark_local_artifact_backup_completed(&db, &pin.to_string()).unwrap();
+            }
+            (pin, job)
+        };
+
+        // Hold every wake lock through admission so no fast failure frees a
+        // permit while the same scan is still walking the rows.
+        let pass = async || {
+            let mut guards = Vec::new();
+            for sandbox in blocked.iter().chain([&later]) {
+                guards.push(
+                    service
+                        .auto_lifecycle
+                        .wake_lock(&sandbox.to_string())
+                        .lock_owned()
+                        .await,
+                );
+            }
+            let admitted = service.resume_teardown_suspend_drivers();
+            drop(guards);
+            for sandbox in &admitted {
+                wait_for_teardown_driver(&service, *sandbox).await;
+            }
+            admitted
+        };
+        assert_eq!(pass().await, blocked);
+        {
+            let db = service.db.lock().unwrap();
+            for sandbox in &blocked {
+                let early = sandbox.to_string();
+                assert!(!crate::db::teardown_suspend_retry_due(&db, &early, generation).unwrap());
+                teardown_suspend_backoff_expired(&db, &early, 1);
+                assert!(crate::db::teardown_suspend_retry_due(&db, &early, generation).unwrap());
+            }
+        }
+        let second = pass().await;
+        assert_eq!(second.first(), Some(&later), "second admission: {second:?}");
+        let upload = only_upload(&service, &id)
+            .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
+            .unwrap();
+        assert_eq!(upload.execution_generation, Some(generation));
+        {
+            let db = service.db.lock().unwrap();
+            let status = crate::db::teardown_suspend_status(&db, &id)
+                .unwrap()
+                .unwrap();
+            assert!(status.is_durable_for(generation), "{status:?}");
+            assert_eq!(status.operation.unwrap().job_id, job.job_id);
+            let published = status.artifact.unwrap().local_artifact_id;
+            assert_eq!(upload.meta.local_artifact_id, Some(published));
+            assert_eq!(published == original, !backed_resident);
+            for (sandbox, (pin, operation)) in blocked.iter().zip(held) {
+                let status = crate::db::teardown_suspend_status(&db, &sandbox.to_string())
+                    .unwrap()
+                    .unwrap();
+                assert!(status.state.is_unowned(SandboxState::Paused));
+                assert_eq!(status.artifact.unwrap().local_artifact_id, pin);
+                assert_eq!(status.operation, Some(operation));
+                assert!(!status.backup_completed);
+            }
+        }
+        drain(&service).await;
+    })
+    .await;
+}
+
+/// The shim's generation-owned driver waits on the same locks as the
+/// publisher. It must not capture again until the original pin is backed.
+/// After restart the shim is gone: only the resumer can finish the job.
+#[rstest::rstest]
+#[case::refused(CaptureFault::Superseded, false)]
+#[case::lapsed(CaptureFault::Lapsed, false)]
+#[case::resumed(CaptureFault::Superseded, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_teardown_keeps_a_refused_capture(
+    #[case] fault: CaptureFault,
+    #[case] resumed: bool,
+) {
+    use super::retired_teardown_tests::{begun_attempts, drain, with_cluster_api};
+    use crate::service::activation_support::internal_request;
+    use crate::service::tests::service_tests::prepare_teardown_suspend_request;
+    use pplx_space_common_jobs::JobStatus;
+    let plane = BackupControlPlane {
+        capture_fault: Some((fault, Arc::default())),
+        ..Default::default()
+    };
+    with_cluster_api(plane, async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let (service, node, sandbox) =
+            due_capture_service(scratch.path(), &volume, SandboxState::Paused);
+        let id = sandbox.to_string();
+        service.refuse_first_drain_suspend(&id).await;
+        let first = only_upload(&service, &id);
+        ended(&service, &first.job_id, JobStatus::Failed).await;
+        let pin = service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .current_local_artifact_id
+            .unwrap();
+        let generation = pplx_space_sandbox_model::ExecutionGeneration::new(GENERATION).unwrap();
+        let dir = canonical_suspend_snapshot_dir(&service.cache_root().join(&id));
+        let memory = std::fs::read(dir.join("memory")).unwrap();
+        let attempts = begun_attempts();
+        if resumed {
+            service.activation_seal.unseal(&service.db, 1).unwrap();
+            let policy = service.lookup_sandbox(&id).unwrap().auto_lifecycle;
+            let db = service.db.lock().unwrap();
+            assert!(
+                crate::db::begin_resident_resume_with_policy(&db, &id, Some(generation), &policy)
+                    .unwrap()
+            );
+            assert!(
+                crate::db::restore_resident_resume_state(&db, &id, SandboxState::Started).unwrap()
+            );
+        }
+        assert!(service.resume_teardown_suspend_drivers().is_empty());
+        crate::db::claim_teardown_suspend_operation(&service.db.lock().unwrap(), &id, generation)
+            .unwrap();
+        assert!(service.resume_teardown_suspend_drivers().is_empty());
+        let wake = service.auto_lifecycle.wake_lock(&id).lock_owned().await;
+        let response = service
+            .prepare_teardown_suspend(internal_request(prepare_teardown_suspend_request(
+                id.clone(),
+                GENERATION,
+                TeardownSuspendAction::BeginOrJoin,
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.outcome(), TeardownSuspendOutcome::Pending);
+        assert!(service.teardown_suspend_drivers.contains_key(&sandbox));
+        drop(wake);
+        wait_for_teardown_driver(&service, sandbox).await;
+        let operation =
+            crate::db::latest_teardown_suspend_operation(&service.db.lock().unwrap(), &id)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            operation.status,
+            crate::db::TeardownSuspendOperationStatus::Running
+        );
+        assert_eq!(operation.execution_generation, generation);
+        let held = service.lookup_sandbox(&id).unwrap();
+        assert_eq!(
+            held.current_local_artifact_id,
+            Some(pin),
+            "state: {:?}",
+            held.state
+        );
+        assert!(held.state.is_unowned(if resumed {
+            SandboxState::Started
+        } else {
+            SandboxState::Paused
+        }));
+        assert_eq!(std::fs::read(dir.join("memory")).unwrap(), memory);
+        assert_eq!(
+            crate::capture_record::superseded_generation(&dir, pin).unwrap(),
+            Some(generation)
+        );
+        if fault == CaptureFault::Lapsed {
+            let retry = uploads(&service, &id)
+                .into_iter()
+                .find(|j| j.job_id != first.job_id)
+                .unwrap();
+            let payload = completed_capture(&service, &retry.job_id).await;
+            assert_eq!(payload.meta.local_artifact_id, Some(pin));
+            assert_eq!(payload.execution_generation, Some(generation));
+        } else {
+            assert_eq!(begun_attempts(), attempts);
+        }
+        drain(&service).await;
+        drop(service);
+        let mut service = open_capture_service(scratch.path(), &volume, &node);
+        let resident = service.lookup_sandbox(&id).unwrap();
+        assert_eq!(resident.state, held.state);
+        assert_eq!(
+            service.automatic_suspend_hold(&resident).unwrap(),
+            (fault == CaptureFault::Superseded).then_some(CaptureHold::Superseded)
+        );
+        assert!(
+            service.resume_teardown_suspend_drivers().is_empty(),
+            "backoff"
+        );
+        crate::db::test_fixtures::aged::teardown_suspend_backoff_expired(
+            &service.db.lock().unwrap(),
+            &id,
+            1,
+        );
+        service.drain_retain_paused_capture = false;
+        assert!(service.resume_teardown_suspend_drivers().is_empty());
+        service.drain_retain_paused_capture = true;
+        // A dangling pointer to another sandbox's capture cannot make a
+        // different paused runtime eligible, even with its own running job.
+        {
+            use crate::service::tests::service_tests::{
+                insert_platform_owned_sandbox, runtime_fields,
+            };
+            let other = SandboxId::new();
+            let db = service.db.lock().unwrap();
+            insert_platform_owned_sandbox(&db, &other.to_string(), SandboxState::Paused, None);
+            crate::db::update_runtime_fields(&db, other, runtime_fields(generation, 9)).unwrap();
+            crate::db::begin_teardown_suspend_operation(&db, &other.to_string(), generation)
+                .unwrap();
+            crate::db::test_fixtures::corrupt::full_suspend_pin_without_artifact_row(
+                &db,
+                &other.to_string(),
+                &pin.to_string(),
+            );
+        }
+        assert_eq!(service.resume_teardown_suspend_drivers(), vec![sandbox]);
+        wait_for_teardown_driver(&service, sandbox).await;
+        if fault == CaptureFault::Lapsed {
+            let db = service.db.lock().unwrap();
+            let status = crate::db::teardown_suspend_status(&db, &id)
+                .unwrap()
+                .unwrap();
+            assert!(status.is_durable_for(generation));
+            assert_eq!(status.operation.unwrap().job_id, operation.job_id);
+            assert_ne!(status.artifact.unwrap().local_artifact_id, pin);
+        } else {
+            assert_eq!(begun_attempts(), attempts);
+            assert_eq!(std::fs::read(dir.join("memory")).unwrap(), memory);
+            // Replace the route after selection, while the driver is queued.
+            // The stale pass must not even defer its old job, and the next
+            // pass must not admit it for the replacement runtime.
+            let wake = service.auto_lifecycle.wake_lock(&id).lock_owned().await;
+            {
+                let db = service.db.lock().unwrap();
+                assert_eq!(
+                    crate::db::latest_teardown_suspend_operation(&db, &id).unwrap(),
+                    Some(operation)
+                );
+                crate::db::test_fixtures::aged::teardown_suspend_backoff_expired(&db, &id, 1);
+            }
+            assert_eq!(service.resume_teardown_suspend_drivers(), vec![sandbox]);
+            let next = pplx_space_sandbox_model::ExecutionGeneration::new(GENERATION + 1).unwrap();
+            let fields = crate::service::tests::service_tests::runtime_fields(next, 8);
+            crate::db::update_runtime_fields(&service.db.lock().unwrap(), sandbox, fields).unwrap();
+            drop(wake);
+            wait_for_teardown_driver(&service, sandbox).await;
+            assert!(
+                crate::db::teardown_suspend_retry_due(&service.db.lock().unwrap(), &id, generation)
+                    .unwrap()
+            );
+            assert!(
+                service.resume_teardown_suspend_drivers().is_empty(),
+                "new runtime"
+            );
+        }
+        drain(&service).await;
+    })
+    .await;
+}
+
+/// A drain can roll back to the same paused state without consuming a due
+/// idle stage. The idle writer already waiting on its locks must not replace
+/// those bytes, even if the next registration would now be accepted.
+#[rstest::rstest]
+#[case::superseded(CaptureFault::Superseded)]
+#[case::lapsed(CaptureFault::Lapsed)]
+#[case::superseded_again(CaptureFault::SupersededAgain)]
+#[case::unregistered(CaptureFault::Unregistered)]
+#[case::superseded_on_retry(CaptureFault::SupersededOnRetry)]
+#[case::missing_record(CaptureFault::MissingRecord)]
+#[case::storage_unavailable(CaptureFault::StorageLookup(tonic::Code::Unavailable))]
+#[case::storage_row_missing(CaptureFault::StorageLookup(tonic::Code::NotFound))]
+#[case::storage_changed(CaptureFault::StorageChanged)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_suspend_queued_behind_refused_drain_keeps_the_original_capture(
+    #[case] fault: CaptureFault,
+) {
+    use super::retired_teardown_tests::{begun_attempts, drain, with_cluster_api};
+    use pplx_space_sandbox_model::ExecutionGeneration;
+
+    let plane = BackupControlPlane {
+        capture_fault: Some((fault, Arc::default())),
+        ..Default::default()
+    };
+    with_cluster_api(plane, async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let (service, node, sandbox_id) =
+            due_capture_service(scratch.path(), &volume, SandboxState::Paused);
+        let id = sandbox_id.to_string();
+        let execution = ExecutionGeneration::new(GENERATION).unwrap();
+
+        // Queue both writers before the first capture, in wake-lock order.
+        let wake = service.auto_lifecycle.wake_lock(&id).lock_owned().await;
+        let mut first = Box::pin(service.refuse_first_drain_suspend(&id));
+        let mut idle = Box::pin(service.run_due_auto_lifecycle(&id));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut idle).is_pending());
+        drop(wake);
+        let error = first.await;
+        let superseded = fault.initially_superseded().then_some(execution);
+        assert_eq!(
+            super::teardown_suspend::teardown_backup_drive_verdict(&error),
+            superseded.map(crate::snapshot_upload_jobs::RegistrationProbe::Superseded),
+            "drain: {error:?}, node: {:?}",
+            node.calls()
+        );
+        let before = service.lookup_sandbox(&id).unwrap();
+        assert!(before.state.is_unowned(SandboxState::Paused), "{error:?}");
+        let pin = before
+            .current_local_artifact_id
+            .expect("drain published a capture");
+        let dir = canonical_suspend_snapshot_dir(&service.cache_root().join(&id));
+        let memory = std::fs::read(dir.join("memory")).unwrap();
+        let original = only_upload(&service, &id);
+        ended(
+            &service,
+            &original.job_id,
+            pplx_space_common_jobs::JobStatus::Failed,
+        )
+        .await;
+        if fault == CaptureFault::MissingRecord {
+            std::fs::remove_file(dir.join(crate::capture_record::CAPTURE_RECORD_FILENAME)).unwrap();
+        }
+        let attempts = begun_attempts();
+        assert!(!attempts.is_empty());
+        assert!(
+            attempts
+                .iter()
+                .all(|attempt| attempt == &backup_attempt(&original))
+        );
+        assert_eq!(
+            crate::capture_record::superseded_generation(&dir, pin).unwrap(),
+            superseded
+        );
+
+        let default_bucket = &service.snapshot_upload_config.as_ref().unwrap().bucket;
+        if matches!(
+            fault,
+            CaptureFault::Unregistered
+                | CaptureFault::StorageLookup(_)
+                | CaptureFault::StorageChanged
+        ) {
+            let payload = original
+                .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
+                .unwrap();
+            assert_eq!(payload.config.bucket, "original-bucket");
+            assert_ne!(&payload.config.bucket, default_bucket);
+        }
+        let result = idle.await;
+        if let CaptureFault::StorageLookup(_) = fault {
+            // Registration would now succeed. Neither the node default nor
+            // the previous override is authorized by a failed lookup.
+            service.run_retained_upload_pass().await;
+        }
+        let after = service.lookup_sandbox(&id).unwrap();
+        assert_eq!(
+            after.current_local_artifact_id,
+            Some(pin),
+            "idle: {result:?}; begins: {:?}",
+            begun_attempts()
+        );
+        result.unwrap();
+        assert!(after.state.is_unowned(SandboxState::Paused));
+        assert_eq!(after.auto_lifecycle_state, before.auto_lifecycle_state);
+        assert_eq!(std::fs::read(dir.join("memory")).unwrap(), memory);
+        assert_eq!(
+            crate::capture_record::superseded_generation(&dir, pin).unwrap(),
+            superseded
+        );
+        assert_eq!(begun_attempts(), attempts);
+        assert_eq!(only_upload(&service, &id).job_id, original.job_id);
+        assert_eq!(volume.accepted_pushes(), 0);
+
+        if !matches!(
+            fault,
+            CaptureFault::Superseded | CaptureFault::MissingRecord
+        ) {
+            service.run_retained_upload_pass().await;
+            let jobs = uploads(&service, &id);
+            assert_eq!(
+                jobs.len(),
+                2,
+                "the refused attempt needs a fresh, fenced upload"
+            );
+            let retry = jobs
+                .iter()
+                .find(|job| job.job_id != original.job_id)
+                .unwrap();
+            let payload = retry
+                .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
+                .unwrap();
+            assert_eq!(payload.meta.local_artifact_id, Some(pin));
+            assert_eq!(payload.execution_generation, Some(execution));
+            assert!(payload.execution_generation_names_capture);
+            assert_ne!(backup_attempt(&original), payload.snapshot_id);
+            use pplx_space_common_jobs::JobStatus;
+            let refused = matches!(
+                fault,
+                CaptureFault::SupersededAgain | CaptureFault::SupersededOnRetry
+            );
+            if refused {
+                ended(&service, &retry.job_id, JobStatus::Failed).await;
+            } else {
+                completed_capture(&service, &retry.job_id).await;
+            }
+            assert_eq!(
+                service
+                    .lookup_sandbox(&id)
+                    .unwrap()
+                    .current_local_artifact_id,
+                Some(pin)
+            );
+            assert_eq!(std::fs::read(dir.join("memory")).unwrap(), memory);
+            if !refused {
+                let expected = match fault {
+                    CaptureFault::StorageLookup(_) => "original-bucket",
+                    CaptureFault::StorageChanged => "new-bucket",
+                    _ => default_bucket,
+                };
+                assert_eq!(payload.config.bucket, expected);
+                assert!(
+                    payload
+                        .storage_uri
+                        .starts_with(&format!("s3://{expected}/"))
+                );
+                assert_eq!(
+                    crate::capture_record::superseded_generation(&dir, pin).unwrap(),
+                    superseded
+                );
+                assert!(volume.accepted_pushes() > 0);
+                assert!(
+                    super::retired_teardown_tests::finalized_backups()
+                        .iter()
+                        .any(|f| f.backup_attempt_id == payload.snapshot_id
+                            && f.registered
+                            && f.suspend_uncommitted)
+                );
+                service.assert_drain_would_suspend();
+                drain(&service).await;
+                return;
+            }
+            assert_eq!(
+                crate::capture_record::superseded_generation(&dir, pin).unwrap(),
+                Some(execution)
+            );
+        }
+        let settled = begun_attempts();
+        service.assert_drain_retains_capture(&id, pin, 1).await;
+        assert_eq!(begun_attempts(), settled);
+        if fault != CaptureFault::Superseded {
+            drain(&service).await;
+            return;
+        }
+        assert_eq!(service.activation_seal.status().sealed_generation, None);
+        let fresh = service
+            .suspend(crate::service::activation_support::internal_request(
+                SuspendRequest {
+                    sandbox_id: id.clone(),
+                    blocking: true,
+                    format: SuspendSnapshotFormat::Full as i32,
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .published_artifact
+            .unwrap();
+        assert_ne!(fresh.local_artifact_id, pin.to_string());
+        assert_ne!(std::fs::read(dir.join("memory")).unwrap(), memory);
+        assert_eq!(uploads(&service, &id).len(), 2);
+        assert!(begun_attempts().len() > attempts.len());
+        assert!(volume.accepted_pushes() > 0);
+        assert!(
+            service
+                .lookup_sandbox(&id)
+                .unwrap()
+                .state
+                .is_unowned(SandboxState::Suspended)
+        );
+        drain(&service).await;
+    })
+    .await;
+}
+
 /// A node-local suspend of a paused Kubernetes sandbox, up to the result of
 /// handing its published capture to an upload. The real worker runs that
 /// upload against `volume_manager`.
@@ -882,6 +2234,7 @@ async fn node_local_handoff(
             artifact_id,
             snapshot_dir.to_str().unwrap(),
             Some(SuspendSnapshotFormat::Full),
+            0,
         )
         .await
         .map_err(|error| super::artifact_backup_fence_status(error.to_string()));
@@ -1057,6 +2410,7 @@ async fn captured_upload_failing_twice() {
             generation,
             SandboxEventTrigger::System,
             cache.path(),
+            None,
         )
     };
     let ends = std::time::Duration::from_secs(10);
@@ -1129,6 +2483,7 @@ async fn teardown_after_node_local_upload(upload: NodeLocalUpload) {
             generation,
             SandboxEventTrigger::System,
             cache.path(),
+            None,
         )
     };
     let waiting = std::time::Duration::from_millis(250);

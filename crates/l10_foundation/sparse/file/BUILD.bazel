@@ -1,0 +1,62 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/extent.rs",
+        "src/lib.rs",
+        "src/reader.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/stopwatch:lib": "pplx_space_stopwatch",
+    },
+    crate_features = [
+        "default",
+        "extent",
+        "sparse-read",
+    ],
+    crate_name = "pplx_space_sparse_file",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/stopwatch:lib",
+        "@crates//:libc-0.2.189",
+        "@crates//:rustix-1.1.6",
+    ] + select({
+        "@platforms//os:macos": ["@crates//:tracing-0.1.44"],
+        "//conditions:default": [],
+    }),
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/extent.rs",
+        "src/lib.rs",
+        "src/reader.rs",
+        "src/reader/tests.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/stopwatch:lib": "pplx_space_stopwatch",
+    },
+    crate_features = [
+        "default",
+        "extent",
+        "sparse-read",
+    ],
+    crate_name = "pplx_space_sparse_file",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/stopwatch:lib",
+        "@crates//:libc-0.2.189",
+        "@crates//:rustix-1.1.6",
+        "@crates//:tempfile-3.27.0",
+    ] + select({
+        "@platforms//os:macos": ["@crates//:tracing-0.1.44"],
+        "//conditions:default": [],
+    }),
+)

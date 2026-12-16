@@ -1,7 +1,5 @@
-'use client';
-
 import { Suspense, useEffect, useState } from 'react';
-import { usePathname, useSearchParams } from 'next/navigation';
+import { useLocation, useSearchParams } from 'wouter';
 import { Button, Space, Tabs, Typography } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
 import { adminApi } from '@/lib/api';
@@ -66,8 +64,8 @@ export default function TemplatesPageRoute() {
 // search, filters, sort and page (`useUrlView`), so a view can be shared,
 // survives a reload, and follows links and Back.
 function TemplatesPage() {
-  const searchParams = useSearchParams();
-  const pathname = usePathname();
+  const [searchParams] = useSearchParams();
+  const [pathname] = useLocation();
   const data = useTemplatesData({ viewKey: TEMPLATES_VIEW_REFRESH_KEY });
   const actions = useTemplateActions(data);
   const [view, update] = useUrlView(searchParams, pathname, parseView, viewParams);

@@ -58,7 +58,7 @@ pub(crate) fn read_bounded(
     let file =
         trusted_paths::open_regular_file(&directory, name).map_err(BoundedReadError::Open)?;
     if sync_parent {
-        directory.sync_all().map_err(BoundedReadError::Sync)?;
+        sync_directory(&directory).map_err(BoundedReadError::Sync)?;
     }
     let mut bytes = Vec::new();
     file.take(max_bytes + 1)
@@ -68,6 +68,22 @@ pub(crate) fn read_bounded(
         return Err(BoundedReadError::TooLarge);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How [`read_bounded`] syncs a parent on this thread; a test swaps in a
+    /// failure.
+    pub(crate) static SYNC_DIRECTORY: std::cell::Cell<fn(&File) -> io::Result<()>> =
+        const { std::cell::Cell::new(File::sync_all) };
+}
+
+fn sync_directory(directory: &File) -> io::Result<()> {
+    #[cfg(test)]
+    let sync = SYNC_DIRECTORY.get();
+    #[cfg(not(test))]
+    let sync = File::sync_all;
+    sync(directory)
 }
 
 pub(super) fn directory(parent: &File, name: &OsStr) -> io::Result<File> {

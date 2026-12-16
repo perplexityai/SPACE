@@ -9,33 +9,17 @@
 //! names, and every other row holds the node, a row in a lifecycle this
 //! build doesn't know among them.
 //!
-//! A `suspended` row is released only when a user wake would restore exactly
-//! the artifact the node reported, from the catalog: the facts read carry
-//! what each suspend restore selector would load for the row, by the real
-//! selection ([`crate::restore_source::suspend_restore_candidate`], newest by
-//! snapshot timestamp), the placement-fresh one on the row as it is and the
-//! restore-retry one as a user wake's claim leaves it. Both must pick the
-//! reported artifact, with no other candidate tied at the same timestamp,
-//! at a location that parses as a storage URI. That is what the catalog's
-//! selection picks: a wake skips it only when the current pod, a
-//! still-active execution's, carries the restore storage URI annotation, a
-//! remote storage URI, which it reuses; a pod with only the source-node
-//! annotation still takes the URI from the catalog. The verdict doesn't ask
-//! that no active execution is left: one on another node's name, or with no
-//! node name, keeps its pod, whose restore storage URI annotation a wake
-//! reuses when the pod has one. The pick is compared
-//! with the report after it is made: a ready copy of another artifact never
-//! stands
-//! in for the reported one, since the node may hold
-//! a newer capture than the catalog's, with one exception: when both
-//! selectors agree on one other full capture, the row is released only if
-//! the catalog also proves the reported artifact itself durable, at a live
-//! location that parses as a storage URI, and the row is homed on a
-//! concrete other node, under another Kubernetes name, with nothing active
-//! anywhere ([`ReleaseReason::ReportedCopyDurable`]). No timestamp decides
-//! that release: the reported capture may be newer than the one a wake
-//! loads. Both stay in the catalog, and retention may later remove the
-//! reported one, never the one a wake loads. Any other row is released only
+//! For a suspended row, require the catalog selection a user wake would
+//! make both on its first attempt and on retry after claiming the row.
+//! [`crate::restore_source::select_restore_source`] and this read share the
+//! same capture order, pin, retry window and unordered refusal. A legacy
+//! reader that could miss the selected source also holds disposal. A pod with
+//! an existing restore storage URI annotation can reuse it instead.
+//! [`ReleaseReason::Durable`] requires the reported full artifact itself.
+//! The separate [`ReleaseReason::ReportedCopyDurable`] exception requires
+//! both copies, a concrete other home, no active execution, and a selected
+//! source that doesn't depend on a pin overriding another capture. These
+//! reads take no retention fence. Any other row is released only
 //! when it is gone or terminal, or when an active execution of it is bound
 //! to another node by name; a placement elsewhere alone doesn't prove the
 //! sandbox has left the node.
@@ -46,12 +30,14 @@ use pplx_space_accounts::NodeId;
 use pplx_space_artifact_model::StorageUri;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle, SandboxLifecycleParseError};
-use pplx_space_sandbox_portability::full_artifact_restorable;
+use pplx_space_sandbox_portability::{
+    capture_registered_at, fresh_restore_claim_blocked_by_clock, pinned_capture_is_restore_source,
+};
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
 use crate::StoredSandboxLifecycle;
-use crate::restore_source::{SuspendRestoreSnapshot, suspend_restore_candidate};
+use crate::restore_source::{SuspendRestoreSnapshot, restore_selection_join};
 
 /// One evacuation a sealed node's `DrainNode` answer lists: the sandbox and
 /// the full local artifact the node names for it.
@@ -92,9 +78,7 @@ pub enum ReleaseReason {
     ReportedCopyDurable,
 }
 
-/// What one suspend restore selector would load for the row, as the real
-/// selection picks it ([`crate::restore_source::suspend_restore_candidate`],
-/// newest by snapshot timestamp).
+/// The canonical selection's artifact identity, not its backup attempt id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct WakePick {
     /// The picked snapshot's local artifact, and its kind.
@@ -102,8 +86,7 @@ pub(super) struct WakePick {
     pub(super) artifact_kind: Option<String>,
     /// Its storage connection string, unvalidated.
     pub(super) storage_uri: String,
-    /// Another candidate shares its timestamp with another artifact, kind
-    /// or location: the selection's order can't say which a wake loads.
+    /// Another artifact shares the same capture rank and registration.
     pub(super) tied: bool,
 }
 
@@ -132,11 +115,14 @@ struct EvacuationFacts {
     /// doesn't count, and neither does any execution while the draining
     /// node has no recorded name.
     runs_on_named_other_node: bool,
-    /// The catalog holds the reported artifact as a ready full snapshot
-    /// with a live storage location ([`full_artifact_restorable`]).
-    reported_restorable: bool,
-    /// Such a snapshot was taken at or after the row's placement clock, or
-    /// the row has none.
+    /// A pin isn't the only reason a different capture wins over the report.
+    pin_agrees_with_history: bool,
+    claim_clock_blocked: bool,
+    unordered: bool,
+    newer_upload: bool,
+    legacy_disagrees: bool,
+    /// The reported capture first registered at or after placement, or
+    /// the row has no placement clock.
     reported_after_placement: bool,
     /// What the placement-fresh selector would load for the row as it is.
     fresh_pick: Option<WakePick>,
@@ -261,8 +247,32 @@ fn decide(node_id: NodeId, reported: Uuid, facts: Option<&EvacuationFacts>) -> E
 /// so.
 fn suspended(node_id: NodeId, reported: Uuid, facts: &EvacuationFacts) -> EvacuationVerdict {
     use EvacuationVerdict::{Holds, Released};
+    if facts.claim_clock_blocked {
+        return Holds(format!(
+            "a fresh restore claim must wait for the database clock (reported artifact {reported})"
+        ));
+    }
+    if facts.unordered {
+        return Holds(format!(
+            "a wake refuses unordered captures (reported artifact {reported})"
+        ));
+    }
+    if facts.newer_upload {
+        return Holds(format!(
+            "a newer suspend upload may still need this node (reported artifact {reported})"
+        ));
+    }
+    let release = |reason| {
+        if facts.legacy_disagrees {
+            Holds(format!(
+                "the legacy restore reader does not agree on the source (reported artifact {reported})"
+            ))
+        } else {
+            Released(reason)
+        }
+    };
     if facts.wake_restores(reported) {
-        return Released(ReleaseReason::Durable);
+        return release(ReleaseReason::Durable);
     }
     let picks = [&facts.fresh_pick, &facts.retry_pick];
     let tied = picks
@@ -282,14 +292,14 @@ fn suspended(node_id: NodeId, reported: Uuid, facts: &EvacuationFacts) -> Evacua
             ),
         };
         return match listed_copy_hold(node_id, reported, facts) {
-            None => Released(ReleaseReason::ReportedCopyDurable),
+            None => release(ReleaseReason::ReportedCopyDurable),
             Some(why) => Holds(format!("{held}, and {why}")),
         };
     }
     Holds(if tied {
         format!(
-            "a wake could load more than one capture taken at the same time, so it may not \
-             restore the reported artifact {reported}"
+            "different captures of the same rank registered at the same time; a wake's \
+             tiebreaker cannot prove the reported artifact {reported} safe to discard"
         )
     } else if picks.iter().any(|pick| pick.is_some()) && picks.iter().any(|pick| pick.is_none()) {
         format!("the wake's selectors disagree on what to restore (reported artifact {reported})")
@@ -298,7 +308,7 @@ fn suspended(node_id: NodeId, reported: Uuid, facts: &EvacuationFacts) -> Evacua
             "a wake would select the reported artifact {reported}, but its storage location \
              isn't a storage URI a wake accepts"
         )
-    } else if !facts.reported_restorable {
+    } else if facts.reported_uris.is_empty() {
         format!(
             "the catalog holds no ready full snapshot of the reported artifact {reported} with \
              a live storage location yet"
@@ -327,8 +337,8 @@ fn suspended(node_id: NodeId, reported: Uuid, facts: &EvacuationFacts) -> Evacua
 /// else its active node, must be mapped to a Kubernetes name, known and not
 /// the node's. Then nothing of the row may be active anywhere. Last, both
 /// selectors must pick the same other full capture, unambiguously, with an
-/// artifact identity, at the same location, which parses. No timestamp is
-/// compared.
+/// artifact identity, at the same location, which parses. An overriding
+/// pin isn't proof that the reported copy was superseded.
 fn listed_copy_hold(node_id: NodeId, reported: Uuid, facts: &EvacuationFacts) -> Option<String> {
     if facts.reported_uris.is_empty() {
         return Some(format!(
@@ -395,6 +405,9 @@ fn listed_copy_hold(node_id: NodeId, reported: Uuid, facts: &EvacuationFacts) ->
             "the location a wake would restore {artifact} from isn't a storage URI a wake accepts"
         ));
     }
+    if !facts.pin_agrees_with_history {
+        return Some("the pin alone does not prove the reported copy superseded".to_owned());
+    }
     None
 }
 
@@ -406,7 +419,11 @@ struct FactsRow {
     active_node_id: Option<NodeId>,
     target_node_id: Option<NodeId>,
     runs_on_named_other_node: bool,
-    reported_restorable: bool,
+    pin_agrees_with_history: bool,
+    claim_clock_blocked: bool,
+    unordered: bool,
+    newer_upload: bool,
+    legacy_disagrees: bool,
     reported_after_placement: bool,
     fresh_artifact_id: Option<Uuid>,
     fresh_artifact_kind: Option<String>,
@@ -437,39 +454,6 @@ pub(super) fn pick(
     })
 }
 
-/// A `LEFT JOIN LATERAL` named `name` that runs `selector`'s real selection
-/// for the `sandboxes`-shaped row aliased `sandbox`: its newest candidate by
-/// snapshot timestamp, and whether another candidate ties it with another
-/// artifact, kind or location.
-pub(super) fn selection(name: &str, sandbox: &str, selector: SuspendRestoreSnapshot) -> String {
-    let candidate = suspend_restore_candidate(selector, sandbox, "sn", "ssl");
-    format!(
-        "LEFT JOIN LATERAL (
-             SELECT top.local_artifact_id, top.artifact_kind, top.uri,
-                    EXISTS (
-                      SELECT 1
-                        FROM snapshots sn
-                        JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
-                       WHERE sn.sandbox_id = {sandbox}.id
-                         AND {candidate}
-                         AND sn.timestamp = top.timestamp
-                         AND (sn.local_artifact_id, sn.artifact_kind, ssl.storage_connection_string)
-                             IS DISTINCT FROM (top.local_artifact_id, top.artifact_kind, top.uri)
-                    ) AS tied
-               FROM (
-                 SELECT sn.timestamp, sn.local_artifact_id, sn.artifact_kind,
-                        ssl.storage_connection_string AS uri
-                   FROM snapshots sn
-                   JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
-                  WHERE sn.sandbox_id = {sandbox}.id
-                    AND {candidate}
-                  ORDER BY sn.timestamp DESC
-                  LIMIT 1
-               ) top
-         ) {name} ON TRUE"
-    )
-}
-
 /// The facts [`decide`] needs of each of `reported`, which `node_id`
 /// reported, in `reported`'s order; `None` where the row is gone. One
 /// statement driven by the reported ids: each row is read by its id and its
@@ -481,25 +465,15 @@ async fn read_facts(
     reported: &[ReportedEvacuation],
 ) -> Result<Vec<Option<EvacuationFacts>>, DbError> {
     /// `$1` = the sandbox ids, `$2` = the artifact ids, pairwise, `$3` = the
-    /// node id.
+    /// node id. This read projects a claim at statement start. Pin repair
+    /// instead samples its clock after acquiring the batch's row locks.
     static FACTS: LazyLock<String> = LazyLock::new(|| {
-        let restorable = full_artifact_restorable("s.id", "r.artifact_id");
-        let after_placement = "EXISTS (
-                 SELECT 1
-                   FROM snapshots placed
-                   JOIN snapshot_storage_locations placed_storage
-                     ON placed_storage.snapshot_id = placed.id
-                  WHERE placed.sandbox_id = s.id
-                    AND placed.type = 'full'
-                    AND placed.local_artifact_id = r.artifact_id
-                    AND placed.artifact_kind = 'full'
-                    AND placed.state = 'ready'
-                    AND placed_storage.orphaned_at IS NULL
-                    AND (s.placement_changed_at IS NULL
-                         OR placed.timestamp >= s.placement_changed_at)
-             )";
-        let fresh = selection("fresh", "s", SuspendRestoreSnapshot::PlacementFresh);
-        let retry = selection(
+        let pin_agrees = pinned_capture_is_restore_source("s");
+        let captured = capture_registered_at("listed");
+        let blocked =
+            fresh_restore_claim_blocked_by_clock("claimed", "claimed.lifecycle_changed_at");
+        let fresh = restore_selection_join("fresh", "s", SuspendRestoreSnapshot::PlacementFresh);
+        let retry = restore_selection_join(
             "retry",
             "claimed",
             SuspendRestoreSnapshot::RestoreRetrySource,
@@ -514,8 +488,13 @@ async fn read_facts(
                          AND e.k8s_node_name <>
                              (SELECT k8s_node_name FROM node_k8s WHERE node_id = $3)
                     ), FALSE) AS runs_on_named_other_node,
-                    COALESCE({restorable}, FALSE) AS reported_restorable,
-                    COALESCE({after_placement}, FALSE) AS reported_after_placement,
+                    (s.current_local_artifact_id IS NOT DISTINCT FROM r.artifact_id
+                     OR {pin_agrees}) AS pin_agrees_with_history,
+                    {blocked} AS claim_clock_blocked,
+                    COALESCE(fresh.unordered OR retry.unordered, FALSE) AS unordered,
+                    fresh.newer_upload OR retry.newer_upload AS newer_upload,
+                    fresh.legacy_disagrees OR retry.legacy_disagrees AS legacy_disagrees,
+                    COALESCE(copies.after_placement, FALSE) AS reported_after_placement,
                     fresh.local_artifact_id AS fresh_artifact_id,
                     fresh.artifact_kind AS fresh_artifact_kind,
                     fresh.uri AS fresh_uri,
@@ -524,19 +503,7 @@ async fn read_facts(
                     retry.artifact_kind AS retry_artifact_kind,
                     retry.uri AS retry_uri,
                     retry.tied AS retry_tied,
-                    ARRAY(
-                      SELECT listed_storage.storage_connection_string
-                        FROM snapshots listed
-                        JOIN snapshot_storage_locations listed_storage
-                          ON listed_storage.snapshot_id = listed.id
-                       WHERE listed.sandbox_id = s.id
-                         AND listed.local_artifact_id = r.artifact_id
-                         AND listed.type = 'full'
-                         AND listed.artifact_kind = 'full'
-                         AND listed.state = 'ready'
-                         AND listed_storage.orphaned_at IS NULL
-                       ORDER BY listed_storage.storage_connection_string
-                    ) AS reported_uris,
+                    COALESCE(copies.uris, ARRAY[]::TEXT[]) AS reported_uris,
                     (SELECT k8s_node_name FROM node_k8s
                       WHERE node_id = COALESCE(s.target_node_id, s.active_node_id)
                     ) AS home_k8s_name,
@@ -549,10 +516,21 @@ async fn read_facts(
                     AS r(sandbox_id, artifact_id, n)
                LEFT JOIN sandboxes s ON s.id = r.sandbox_id
                LEFT JOIN LATERAL (
-                 SELECT s.id, 'restoring'::TEXT AS lifecycle, NOW() AS lifecycle_changed_at,
+                 SELECT array_agg(loc.storage_connection_string) AS uris,
+                        bool_or(s.placement_changed_at IS NULL
+                                OR {captured} >= s.placement_changed_at) AS after_placement
+                   FROM snapshots listed
+                   JOIN snapshot_storage_locations loc ON loc.snapshot_id = listed.id
+                  WHERE listed.sandbox_id = s.id
+                    AND listed.local_artifact_id = r.artifact_id
+                    AND listed.type = 'full' AND listed.artifact_kind = 'full'
+                    AND listed.state = 'ready' AND loc.orphaned_at IS NULL
+               ) copies ON TRUE
+               LEFT JOIN LATERAL (
+                 SELECT s.id, 'restoring'::TEXT AS lifecycle, statement_timestamp() AS lifecycle_changed_at,
                         s.placement_changed_at, s.current_local_artifact_id,
                         s.current_local_artifact_kind
-                  WHERE s.id IS NOT NULL
+                  WHERE s.lifecycle = 'suspended'
                ) claimed ON TRUE
                {fresh}
                {retry}
@@ -581,7 +559,11 @@ async fn read_facts(
                 active_node_id: row.active_node_id,
                 target_node_id: row.target_node_id,
                 runs_on_named_other_node: row.runs_on_named_other_node,
-                reported_restorable: row.reported_restorable,
+                pin_agrees_with_history: row.pin_agrees_with_history,
+                claim_clock_blocked: row.claim_clock_blocked,
+                unordered: row.unordered,
+                newer_upload: row.newer_upload,
+                legacy_disagrees: row.legacy_disagrees,
                 reported_after_placement: row.reported_after_placement,
                 fresh_pick: pick(
                     row.fresh_artifact_id,

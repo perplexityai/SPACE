@@ -1,0 +1,734 @@
+module(
+    name = "space",
+    version = "0.8.2",
+    bazel_compatibility = [">=9.2.0"],
+)
+
+bazel_dep(name = "aws-lc", version = "5.1.0.bcr.2")
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
+bazel_dep(name = "gazelle", version = "0.53.0")
+bazel_dep(name = "jemalloc", version = "5.3.0-bcr.4")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_cc", version = "0.2.26")
+bazel_dep(name = "rules_go", version = "0.63.0")
+bazel_dep(name = "rules_rs", version = "0.1.0")
+bazel_dep(name = "with_cfg.bzl", version = "0.14.6")
+bazel_dep(name = "zstd", version = "1.5.7.bcr.1")
+
+bazel_dep(name = "aspect_rules_js", version = "3.6.1", dev_dependency = True)
+bazel_dep(name = "aspect_rules_ts", version = "3.10.1", dev_dependency = True)
+bazel_dep(name = "bazel_lib", version = "3.7.0", dev_dependency = True)
+bazel_dep(name = "buildifier_prebuilt", version = "8.2.1", dev_dependency = True)
+bazel_dep(name = "container_structure_test", version = "1.22.1", dev_dependency = True)
+bazel_dep(name = "e2fsprogs", version = "1.47.4.bcr.1", dev_dependency = True)
+bazel_dep(name = "gazelle_py", version = "0.8.16", dev_dependency = True)
+archive_override(
+    module_name = "gazelle_py",
+    integrity = "sha256-MhzpprTalXGB9KuMqmbSKJLxAb10l5TWjjwF4ig7sxI=",
+    strip_prefix = "gazelle_py-0.8.16",
+    urls = ["https://github.com/perplexityai/gazelle_py/releases/download/v0.8.16/gazelle_py-v0.8.16.tar.gz"],
+)
+
+bazel_dep(name = "gazelle_rs", version = "1.5.0", dev_dependency = True)
+bazel_dep(name = "gazelle_ts", version = "0.6.5", dev_dependency = True)
+bazel_dep(name = "jq.bzl", version = "0.8.0", dev_dependency = True)
+bazel_dep(name = "llvm", version = "0.8.26", dev_dependency = True)
+bazel_dep(name = "lzo", version = "2.10", dev_dependency = True)
+bazel_dep(name = "zlib", version = "1.4", dev_dependency = True)
+
+bazel_dep(name = "protobuf", version = "35.1")
+
+bazel_dep(name = "redis", version = "7.2.4.bcr.2", dev_dependency = True)
+bazel_dep(name = "rules_distroless", version = "0.11.2", dev_dependency = True)
+bazel_dep(name = "rules_helm", version = "0.39.0", dev_dependency = True)
+bazel_dep(name = "rules_itest", version = "0.0.61", dev_dependency = True)
+bazel_dep(name = "rules_nodejs", version = "6.7.7", dev_dependency = True)
+bazel_dep(name = "rules_oci", version = "2.3.5", dev_dependency = True)
+bazel_dep(name = "rules_pkg", version = "1.2.0", dev_dependency = True)
+bazel_dep(name = "rules_python", version = "2.5.2", dev_dependency = True)
+bazel_dep(name = "rules_shell", version = "0.8.0", dev_dependency = True)
+
+archive_override(
+    module_name = "gazelle_rs",
+    integrity = "sha256-sQ/NvYOy5W2StdPkePj+F9bFwPzqZ7hVvcv9JK3f2ss=",
+    strip_prefix = "gazelle_rs-1.5.0",
+    urls = ["https://github.com/perplexityai/gazelle_rs/releases/download/v1.5.0/gazelle_rs-v1.5.0.tar.gz"],
+)
+
+bazel_dep(name = "rules_python_gazelle_plugin", version = "2.4.2", dev_dependency = True)
+
+single_version_override(
+    module_name = "aws-lc",
+    patch_strip = 1,
+    patches = ["//bazel/patches:aws-lc-windows-clang-cl.patch"],
+)
+
+# Pin rules_distroless to official release v0.11.2 (not yet on BCR) so
+# `deb_import` includes bazel-contrib/rules_distroless#279
+# (`rctx.repo_metadata(reproducible = True)`), and patch `deb_filemap` with the
+# same `repo_metadata(reproducible = True)` return so all `rules_distroless++apt+*`
+# repos enter Bazel 9's `--repo_contents_cache` instead of re-downloading
+# `.deb` packages on every CI run. Drop once a BCR release includes both fixes.
+archive_override(
+    module_name = "rules_distroless",
+    integrity = "sha256-QsyUvqBqhx3/6Fftqz+m38V9SR/8xO2gjqG1me9jFDA=",
+    patch_strip = 1,
+    patches = ["//bazel/patches:rules-distroless-deb-filemap-reproducible.patch"],
+    strip_prefix = "rules_distroless-0.11.2",
+    urls = ["https://github.com/bazel-contrib/rules_distroless/releases/download/v0.11.2/rules_distroless-v0.11.2.tar.gz"],
+)
+
+single_version_override(
+    module_name = "rules_rs",
+    patch_strip = 1,
+    patches = ["//bazel/patches:rules-rs-cfg-and-optional-deps.patch"],
+)
+
+rust = use_extension("@rules_rs//rs/toolchains:module_extension.bzl", "toolchains", dev_dependency = True)
+
+# Use a short repo name ("rs") so Windows MSVC link.exe sysroot .rlib paths stay
+# well below the 260-character MAX_PATH limit.
+rust.toolchain(
+    name = "rs",
+    edition = "2024",
+    version = "1.100.0",
+)
+use_repo(rust, "default_rust_toolchains", "rs")
+
+register_toolchains(
+    "@rs//...",
+    "@llvm//toolchain:all",
+    dev_dependency = True,
+)
+
+rules_rust = use_extension("@rules_rs//rs:rules_rust.bzl", "rules_rust")
+use_repo(rules_rust, "rules_rust")
+
+rules_rust_bindgen = use_extension("@rules_rs//rs:rules_rust_bindgen.bzl", "rules_rust_bindgen")
+use_repo(rules_rust_bindgen, "rules_rust_bindgen")
+
+register_toolchains("@rules_rust_bindgen//:all")
+
+rules_rust_prost = use_extension("@rules_rs//rs:rules_rust_prost.bzl", "rules_rust_prost")
+use_repo(rules_rust_prost, "rules_rust_prost")
+
+register_toolchains("@rules_rust_prost//:default_prost_toolchain")
+
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+http_file(
+    name = "kubectl_linux_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "kubectl",
+    executable = True,
+    sha256 = "a2e984a18a0c063279d692533031c1eff93a262afcc0afdc517375432d060989",
+    urls = ["https://dl.k8s.io/release/v1.35.0/bin/linux/amd64/kubectl"],
+)
+
+http_file(
+    name = "ca_certificates_bundle",
+    dev_dependency = True,
+    downloaded_file_path = "ca-certificates.crt",
+    sha256 = "f1407d974c5ed87d544bd931a278232e13925177e239fca370619aba63c757b4",
+    urls = ["https://curl.se/ca/cacert-2025-12-02.pem"],
+)
+
+http_file(
+    name = "grpc_health_probe_linux_amd64",
+    dev_dependency = True,
+    downloaded_file_path = "grpc_health_probe",
+    executable = True,
+    sha256 = "ceeacfc858929b223f90a823e7da46ab34605ec7c2a9ee1dd272fa9e4fedf5e6",
+    urls = ["https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/v0.4.48/grpc_health_probe-linux-amd64"],
+)
+
+http_file(
+    name = "grpc_health_probe_linux_arm64",
+    dev_dependency = True,
+    downloaded_file_path = "grpc_health_probe",
+    executable = True,
+    sha256 = "98792fd8c3356991735df46c8d1fe415d7825ff7a988ac2ba18159ed801097a4",
+    urls = ["https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/v0.4.48/grpc_health_probe-linux-arm64"],
+)
+
+http_file(
+    name = "lefthook_linux_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "lefthook",
+    executable = True,
+    sha256 = "1e3fa8e82f7088a3a80811d32c2aeab3867b010c0fc184ef29cea8973a2caab4",
+    urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_Linux_x86_64"],
+)
+
+http_file(
+    name = "lefthook_linux_aarch64",
+    dev_dependency = True,
+    downloaded_file_path = "lefthook",
+    executable = True,
+    sha256 = "260f8579a3e616a748b480dc2af7730d0436a835fe657fb9e42c9bc34b252395",
+    urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_Linux_aarch64"],
+)
+
+http_file(
+    name = "lefthook_darwin_arm64",
+    dev_dependency = True,
+    downloaded_file_path = "lefthook",
+    executable = True,
+    sha256 = "f76e07a5794decab594d5aa7f3b64b80228c2d5ff29e90dd341ab10a263c6ad0",
+    urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_MacOS_arm64"],
+)
+
+http_file(
+    name = "lefthook_darwin_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "lefthook",
+    executable = True,
+    sha256 = "c219124f3f00cb8fb522b2557166d9297850006636558c95efbeb3776ac1e3c7",
+    urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_MacOS_x86_64"],
+)
+
+bazel_lib_toolchains = use_extension("@bazel_lib//lib:extensions.bzl", "toolchains", dev_dependency = True)
+use_repo(bazel_lib_toolchains, "coreutils_toolchains")
+
+oci = use_extension("@rules_oci//oci:extensions.bzl", "oci", dev_dependency = True)
+oci.pull(
+    name = "oci_debian_bookworm_slim",
+    digest = "sha256:f3034a6ec3c1205360777c4aae76234998866ad18806ae62b63a3f84ccad782b",
+    image = "docker.io/library/debian",
+)
+oci.pull(
+    name = "oci_node_22_bookworm_slim",
+    digest = "sha256:25330af3531fb5e23318554a0aa911125b6e91b1b777edf7655501d207c067a2",
+    image = "docker.io/library/node",
+)
+oci.pull(
+    name = "oci_python_3_14_slim",
+    digest = "sha256:7bf6c3111fe094f8ee1a1cbcdc63c4cfb345b0e3df42d5aa9a90b3b4b022ab6d",
+    image = "docker.io/library/python",
+)
+oci.pull(
+    name = "oci_ubuntu_24_04",
+    digest = "sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
+    image = "public.ecr.aws/ubuntu/ubuntu",
+)
+use_repo(
+    oci,
+    "oci_debian_bookworm_slim",
+    "oci_node_22_bookworm_slim",
+    "oci_python_3_14_slim",
+    "oci_ubuntu_24_04",
+)
+
+http_archive(
+    name = "cargo_deny_linux_x86_64",
+    build_file_content = """
+exports_files(["cargo-deny"])
+""",
+    dev_dependency = True,
+    sha256 = "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f",
+    strip_prefix = "cargo-deny-0.20.2-x86_64-unknown-linux-musl",
+    urls = ["https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz"],
+)
+
+http_archive(
+    name = "cargo_deny_linux_aarch64",
+    build_file_content = """
+exports_files(["cargo-deny"])
+""",
+    dev_dependency = True,
+    sha256 = "995c82be0defc7a025cae49a2aa2644ce8245c9a3318fc4103907c6a285e8c7d",
+    strip_prefix = "cargo-deny-0.20.2-aarch64-unknown-linux-musl",
+    urls = ["https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-aarch64-unknown-linux-musl.tar.gz"],
+)
+
+http_archive(
+    name = "cargo_deny_darwin_arm64",
+    build_file_content = """
+exports_files(["cargo-deny"])
+""",
+    dev_dependency = True,
+    sha256 = "fe67d82a10d8597a3549364cb733a3f9cc1bfff9031b7ae46384a9f2a72090c3",
+    strip_prefix = "cargo-deny-0.20.2-aarch64-apple-darwin",
+    urls = ["https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-aarch64-apple-darwin.tar.gz"],
+)
+
+http_archive(
+    name = "cargo_deny_darwin_x86_64",
+    build_file_content = """
+exports_files(["cargo-deny"])
+""",
+    dev_dependency = True,
+    sha256 = "248da7f581724e470071990c088ffc55c811981715f4cbdb258621fb79f8b7a6",
+    strip_prefix = "cargo-deny-0.20.2-x86_64-apple-darwin",
+    urls = ["https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-apple-darwin.tar.gz"],
+)
+
+http_archive(
+    name = "cargo_vet_linux_x86_64",
+    build_file_content = """
+exports_files(["cargo-vet"])
+""",
+    dev_dependency = True,
+    sha256 = "b4f365ae6acf5f4600e3d4f39102e1ea01228e8b91690ca928324a0aadc267ae",
+    strip_prefix = "cargo-vet-x86_64-unknown-linux-gnu",
+    urls = ["https://github.com/mozilla/cargo-vet/releases/download/v0.10.5/cargo-vet-x86_64-unknown-linux-gnu.tar.xz"],
+)
+
+http_archive(
+    name = "cargo_vet_darwin_arm64",
+    build_file_content = """
+exports_files(["cargo-vet"])
+""",
+    dev_dependency = True,
+    sha256 = "fdbd9cdff575bb3f326482d9e899c13236c90714291fce623c2afee0832d81da",
+    strip_prefix = "cargo-vet-aarch64-apple-darwin",
+    urls = ["https://github.com/mozilla/cargo-vet/releases/download/v0.10.5/cargo-vet-aarch64-apple-darwin.tar.xz"],
+)
+
+http_archive(
+    name = "cargo_vet_darwin_x86_64",
+    build_file_content = """
+exports_files(["cargo-vet"])
+""",
+    dev_dependency = True,
+    sha256 = "0ce829e233d8b72dff82cadfa635c3cdb87cd361a624811c8566199994a04fc9",
+    strip_prefix = "cargo-vet-x86_64-apple-darwin",
+    urls = ["https://github.com/mozilla/cargo-vet/releases/download/v0.10.5/cargo-vet-x86_64-apple-darwin.tar.xz"],
+)
+
+http_archive(
+    name = "mdbook_linux_x86_64",
+    build_file_content = """
+exports_files(["mdbook"])
+""",
+    dev_dependency = True,
+    sha256 = "c96bdabf3754d9e016fb803c1565a41050434479b2dc1e02a87c8d0da7524c6c",
+    urls = ["https://github.com/rust-lang/mdBook/releases/download/v0.4.52/mdbook-v0.4.52-x86_64-unknown-linux-musl.tar.gz"],
+)
+
+http_archive(
+    name = "mdbook_linux_aarch64",
+    build_file_content = """
+exports_files(["mdbook"])
+""",
+    dev_dependency = True,
+    sha256 = "7273dda980915a1e2f114d63d432aa6284551e37f0358e3ce7653d1e49e6fa3f",
+    urls = ["https://github.com/rust-lang/mdBook/releases/download/v0.4.52/mdbook-v0.4.52-aarch64-unknown-linux-musl.tar.gz"],
+)
+
+http_archive(
+    name = "mdbook_darwin_arm64",
+    build_file_content = """
+exports_files(["mdbook"])
+""",
+    dev_dependency = True,
+    sha256 = "4aee6a8ff54dc59fbe9bcf1c38b8f58583fba63535dff7a5ec8205f0cffc3fd4",
+    urls = ["https://github.com/rust-lang/mdBook/releases/download/v0.4.52/mdbook-v0.4.52-aarch64-apple-darwin.tar.gz"],
+)
+
+http_archive(
+    name = "mdbook_darwin_x86_64",
+    build_file_content = """
+exports_files(["mdbook"])
+""",
+    dev_dependency = True,
+    sha256 = "4768a2a3cd6bff139feffd855dd8fb82ee356ecf822ae12ed9abcbde0633205b",
+    urls = ["https://github.com/rust-lang/mdBook/releases/download/v0.4.52/mdbook-v0.4.52-x86_64-apple-darwin.tar.gz"],
+)
+
+node = use_extension("@rules_nodejs//nodejs:extensions.bzl", "node", dev_dependency = True)
+node.toolchain(node_version = "22.23.3")
+use_repo(node, "nodejs_toolchains")
+
+pnpm = use_extension("@aspect_rules_js//npm:extensions.bzl", "pnpm", dev_dependency = True)
+use_repo(pnpm, "pnpm")
+
+npm = use_extension("@aspect_rules_js//npm:extensions.bzl", "npm", dev_dependency = True)
+npm.npm_exclude_package_contents(
+    package = "*",
+    presets = [],
+)
+npm.npm_translate_lock(
+    name = "npm",
+    pnpm_lock = "//:pnpm-lock.yaml",
+    verify_node_modules_ignored = "//:.bazelignore",
+)
+use_repo(npm, "npm")
+
+typescript = use_extension("@aspect_rules_ts//ts:extensions.bzl", "typescript", dev_dependency = True)
+typescript.deps(
+    version_from = "//:package.json",
+)
+use_repo(typescript, "npm_typescript")
+
+rules_python_config = use_extension("@rules_python//python/extensions:config.bzl", "config", dev_dependency = True)
+rules_python_config.explicit_init_py(default = True)
+
+python = use_extension("@rules_python//python/extensions:python.bzl", "python", dev_dependency = True)
+python.toolchain(
+    is_default = True,
+    python_version = "3.11",
+)
+
+pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip", dev_dependency = True)
+pip.parse(
+    hub_name = "pip",
+    python_version = "3.11",
+    requirements_lock = "//bazel:requirements_test.txt",
+)
+use_repo(pip, "pip")
+
+crate = use_extension("@rules_rs//rs:extensions.bzl", "crate")
+crate.from_cargo(
+    name = "space_crates",
+    cargo_lock = "//:Cargo.lock",
+    cargo_toml = "//:Cargo.toml",
+    generate_lint_config = True,
+    platform_triples = [
+        "aarch64-unknown-linux-gnu",
+        "aarch64-unknown-linux-musl",
+        "x86_64-pc-windows-msvc",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+    ],
+)
+
+# Use the rules_rs well-known hermetic aws-lc BCR build instead of the
+# aws-lc-sys Cargo build script.
+crate.annotation(
+    crate = "aws-lc-rs",
+    gen_build_script = "off",
+    repositories = ["space_crates"],
+)
+crate.annotation(
+    additive_build_file = "@rules_rs//3rd_party/aws-lc-sys:additive.BUILD.bazel",
+    crate = "aws-lc-sys",
+    extra_aliased_targets = {"aws_lc_sys_build_info": "aws_lc_sys_build_info"},
+    gen_build_script = "off",
+    repositories = ["space_crates"],
+    rustc_flags = ["--cfg=use_bindgen_pregenerated"],
+    deps = ["@crates//:aws_lc_sys_build_info"],
+)
+
+# Avoid embedding a sandbox-specific CARGO_MANIFEST_DIR path in the compiled build script.
+crate.annotation(
+    crate = "libsqlite3-sys",
+    patch_args = ["-p1"],
+    patches = ["//bazel/patches:sqlite-build-script.patch"],
+    repositories = ["space_crates"],
+)
+crate.annotation(
+    build_script_data = ["//bazel/core:protoc_include_dir"],
+    build_script_env = {
+        "PROTOC": "$${pwd}/$(PROTOC)",
+        "PROTOC_INCLUDE": "$${pwd}/$(PROTOC_INCLUDE)",
+    },
+    build_script_toolchains = ["//bazel/core:protoc_vars"],
+    build_script_tools = ["//bazel/core:protoc"],
+    crate = "open-feature-flagd",
+    repositories = ["space_crates"],
+)
+
+# Link pre-built BCR jemalloc and zstd instead of invoking host autoconf/make
+# or vendored C build scripts inside the sandbox.
+crate.annotation(
+    crate = "tikv-jemalloc-sys",
+    gen_build_script = "off",
+    repositories = ["space_crates"],
+    deps = ["@jemalloc"],
+)
+crate.annotation(
+    crate = "zstd-sys",
+    gen_build_script = "off",
+    repositories = ["space_crates"],
+    deps = ["@zstd"],
+)
+use_repo(crate, crates = "space_crates")
+
+inject_repo(crate, "aws-lc")
+
+include("//bazel:crates.MODULE.bazel")
+
+dev_test_rules = use_extension("//bazel:dev_test_rules.bzl", "dev_test_rules")
+use_repo(dev_test_rules, "space_dev_test_rules")
+
+go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk", dev_dependency = True)
+go_sdk.download(version = "1.26.0")
+go_sdk.nogo(
+    includes = ["//shim:__subpackages__"],
+    nogo = "@rules_go//:tools_nogo",
+)
+
+go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps", dev_dependency = True)
+go_deps.from_file(go_mod = "//shim:go.mod")
+go_deps.gazelle_default_attributes(directives = ["gazelle:proto disable_global"])
+use_repo(
+    go_deps,
+    "com_github_containerd_cgroups_v3",
+    "com_github_containerd_containerd_api",
+    "com_github_containerd_containerd_v2",
+    "com_github_containerd_errdefs",
+    "com_github_containerd_go_runc",
+    "com_github_containerd_plugin",
+    "com_github_containerd_ttrpc",
+    "com_github_containerd_typeurl_v2",
+    "com_github_datadog_datadog_go_v5",
+    "com_github_datadog_dd_trace_go_v2",
+    "com_github_google_uuid",
+    "io_opentelemetry_go_contrib_instrumentation_runtime",
+    "io_opentelemetry_go_otel",
+    "io_opentelemetry_go_otel_exporters_otlp_otlpmetric_otlpmetricgrpc",
+    "io_opentelemetry_go_otel_exporters_otlp_otlptrace_otlptracegrpc",
+    "io_opentelemetry_go_otel_metric",
+    "io_opentelemetry_go_otel_sdk",
+    "io_opentelemetry_go_otel_sdk_metric",
+    "io_opentelemetry_go_otel_trace",
+    "io_opentelemetry_go_proto_otlp",
+    "org_golang_google_grpc",
+    "org_golang_google_protobuf",
+    "org_golang_x_sys",
+)
+
+# Register windows_x86_64 after @platforms//host so cross-compiling Windows test
+# targets resolves @bazel_tools//tools/test:default_test_toolchain_type without
+# overriding Linux RBE (--extra_execution_platforms) or local host execution.
+register_execution_platforms(
+    "@platforms//host",
+    "//platforms:windows_x86_64",
+    dev_dependency = True,
+)
+
+bazel_dep(name = "rules_systemtest", version = "0.0.0", dev_dependency = True)
+archive_override(
+    module_name = "rules_systemtest",
+    integrity = "sha256-ngfTWbpMDyio/TRy5VgVYjZ0m9LzDQchByiAt8fXIX0=",
+    patch_strip = 1,
+    patches = ["//bazel/patches:rules-systemtest-env-inherit.patch"],
+    strip_prefix = "rules_systemtest-81bf6124d5cb1a463b698d978567b93cc2303d9f",
+    urls = ["https://github.com/hermeticbuild/rules_systemtest/archive/81bf6124d5cb1a463b698d978567b93cc2303d9f.tar.gz"],
+)
+
+bazel_dep(name = "rules_systemtest_src", version = "0.0.0", dev_dependency = True)
+archive_override(
+    module_name = "rules_systemtest_src",
+    integrity = "sha256-ngfTWbpMDyio/TRy5VgVYjZ0m9LzDQchByiAt8fXIX0=",
+    patch_strip = 1,
+    patches = ["//bazel/patches:rules-systemtest-src-runner.patch"],
+    strip_prefix = "rules_systemtest-81bf6124d5cb1a463b698d978567b93cc2303d9f/src",
+    urls = ["https://github.com/hermeticbuild/rules_systemtest/archive/81bf6124d5cb1a463b698d978567b93cc2303d9f.tar.gz"],
+)
+
+# Register SPACE's custom Kind runner toolchain ahead of the stock runner so
+# `systemtest` targets receive KUBECONFIG and Kind cluster outputs in addition
+# to `systemtest.ports`.
+register_toolchains(
+    "//bazel/systemtest/runner:kind_runner_toolchain",
+    "@rules_systemtest_src//toolchains:all",
+    dev_dependency = True,
+)
+
+http_archive(
+    name = "postgresql_linux_x86_64",
+    build_file = "//bazel/itest:postgres.BUILD.bazel",
+    dev_dependency = True,
+    sha256 = "f668fbc685cdcb71d6a82f57035bed7d97b059e2d8a1d3adf317ec36c5e861d2",
+    strip_prefix = "postgresql-16.16.0-x86_64-unknown-linux-gnu",
+    urls = ["https://github.com/theseus-rs/postgresql-binaries/releases/download/16.16.0/postgresql-16.16.0-x86_64-unknown-linux-gnu.tar.gz"],
+)
+
+http_archive(
+    name = "postgresql_linux_aarch64",
+    build_file = "//bazel/itest:postgres.BUILD.bazel",
+    dev_dependency = True,
+    sha256 = "05f13472e1da9df11e801fc7b1ad92408ba02fb6af7f7cbaffd346934a5e5b0a",
+    strip_prefix = "postgresql-16.16.0-aarch64-unknown-linux-gnu",
+    urls = ["https://github.com/theseus-rs/postgresql-binaries/releases/download/16.16.0/postgresql-16.16.0-aarch64-unknown-linux-gnu.tar.gz"],
+)
+
+http_archive(
+    name = "postgresql_darwin_arm64",
+    build_file = "//bazel/itest:postgres.BUILD.bazel",
+    dev_dependency = True,
+    sha256 = "b7f002d554cd8a916d189e24b8f885d088b7909bb6d2de092f82c10274cb8251",
+    strip_prefix = "postgresql-16.16.0-aarch64-apple-darwin",
+    urls = ["https://github.com/theseus-rs/postgresql-binaries/releases/download/16.16.0/postgresql-16.16.0-aarch64-apple-darwin.tar.gz"],
+)
+
+# Worker runtime image dependencies (matches docker/Dockerfile.worker):
+# pinned Ubuntu 24.04 apt packages via rules_distroless, e2fsprogs v1.47.4 from
+# BCR, native rules_cc source archives for btrfs-progs v7.3 and util-linux
+# (libblkid/libuuid), and the pinned AWS CLI v2.27.41 binary bundle.
+apt = use_extension("@rules_distroless//apt:extensions.bzl", "apt", dev_dependency = True)
+apt.sources_list(
+    # rules_distroless >= 0.10 requires either gpg_keys or explicit allow_unsigned;
+    # snapshot.ubuntu.com indices and .deb packages remain SHA-256 pinned in MODULE.bazel.lock.
+    allow_unsigned = True,
+    architectures = ["amd64"],
+    components = [
+        "main",
+        "universe",
+    ],
+    suites = [
+        "noble",
+        "noble-updates",
+        "noble-security",
+    ],
+    types = ["deb"],
+    uris = ["https://snapshot.ubuntu.com/ubuntu/20260401T000000Z"],
+)
+apt.install(
+    dependency_set = "worker_noble_apt",
+    packages = [
+        "btrfs-progs",
+        "ca-certificates",
+        "containerd",
+        "cryptsetup-bin",
+        "dmsetup",
+        "e2fsprogs",
+        "iproute2",
+        "kmod",
+        "nftables",
+        "openssh-client",
+        "procps",
+        "sudo",
+        "util-linux",
+    ],
+    suites = [
+        "noble",
+        "noble-updates",
+        "noble-security",
+    ],
+)
+use_repo(apt, "worker_noble_apt")
+
+# Hermetic Firecracker seed rootfs packages (Ubuntu 24.04 noble) via rules_distroless.
+apt.install(
+    dependency_set = "seed_noble_apt",
+    packages = [
+        "apt",
+        "base-files",
+        "base-passwd",
+        "bash",
+        "ca-certificates",
+        "coreutils",
+        "curl",
+        "dash",
+        "diffutils",
+        "dpkg",
+        "findutils",
+        "grep",
+        "gzip",
+        "hostname",
+        "iproute2",
+        "iputils-ping",
+        "kmod",
+        "libc-bin",
+        "libpam-modules",
+        "libpam-modules-bin",
+        "libpam-runtime",
+        "login",
+        "mawk",
+        "mount",
+        "ncurses-base",
+        "netbase",
+        "openssh-client",
+        "openssh-server",
+        "passwd",
+        "procps",
+        "python3",
+        "sed",
+        "sudo",
+        "systemd",
+        "systemd-sysv",
+        "tar",
+        "tzdata",
+        "util-linux",
+    ],
+    suites = [
+        "noble",
+        "noble-updates",
+        "noble-security",
+    ],
+)
+use_repo(apt, "seed_noble_apt")
+
+http_archive(
+    name = "aws_cli_linux_x86_64",
+    build_file_content = """
+filegroup(
+    name = "dist",
+    srcs = glob(
+        ["aws/dist/**"],
+        exclude = [
+            "aws/dist/awscli/examples/**",
+            "aws/dist/awscli/topics/**",
+            "aws/dist/aws_completer",
+        ],
+    ),
+    visibility = ["//visibility:public"],
+)
+""",
+    dev_dependency = True,
+    sha256 = "15daae6cc803984064e3d4be9cfd07c4ae8ea703633c0a0b67acc6e321f706a3",
+    urls = ["https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.27.41.zip"],
+)
+
+http_archive(
+    name = "grpcurl_linux_x86_64",
+    build_file_content = """
+exports_files(["grpcurl"], visibility = ["//visibility:public"])
+""",
+    dev_dependency = True,
+    sha256 = "a926b62a85787ccf73ef8736b3ae554f1242e39d92bb8767a79d6dd23b11d1d5",
+    urls = ["https://github.com/fullstorydev/grpcurl/releases/download/v1.9.3/grpcurl_1.9.3_linux_x86_64.tar.gz"],
+)
+
+http_archive(
+    name = "grpcurl_linux_arm64",
+    build_file_content = """
+exports_files(["grpcurl"], visibility = ["//visibility:public"])
+""",
+    dev_dependency = True,
+    sha256 = "b20a00c1cb82ab81ec32696766d4076e99b4cb5ca0823a71767ba64dbea0f263",
+    urls = ["https://github.com/fullstorydev/grpcurl/releases/download/v1.9.3/grpcurl_1.9.3_linux_arm64.tar.gz"],
+)
+
+http_archive(
+    name = "grpcurl_osx_x86_64",
+    build_file_content = """
+exports_files(["grpcurl"], visibility = ["//visibility:public"])
+""",
+    dev_dependency = True,
+    sha256 = "246a6669e58c282dcaf0e9dcb06dd1c8681833d59df24eb83d3123ec64c2d2e5",
+    urls = ["https://github.com/fullstorydev/grpcurl/releases/download/v1.9.3/grpcurl_1.9.3_osx_x86_64.tar.gz"],
+)
+
+http_archive(
+    name = "grpcurl_osx_arm64",
+    build_file_content = """
+exports_files(["grpcurl"], visibility = ["//visibility:public"])
+""",
+    dev_dependency = True,
+    sha256 = "d8391485e99a728a3a4e82af3fd621f9fdea0c417a74e5122803ad20b207b623",
+    urls = ["https://github.com/fullstorydev/grpcurl/releases/download/v1.9.3/grpcurl_1.9.3_osx_arm64.tar.gz"],
+)
+
+http_archive(
+    name = "btrfs_progs_src",
+    build_file = "//bazel/worker:btrfs_progs.BUILD.bazel",
+    dev_dependency = True,
+    sha256 = "d37b63403d25fe025704c758e6a3da0979ae50c30c5f02aa78e4410e7b346e3a",
+    strip_prefix = "btrfs-progs-v7.3",
+    urls = ["https://www.kernel.org/pub/linux/kernel/people/kdave/btrfs-progs/btrfs-progs-v7.3.tar.xz"],
+)
+
+http_archive(
+    name = "util_linux_src",
+    build_file = "//bazel/worker:util_linux.BUILD.bazel",
+    dev_dependency = True,
+    sha256 = "5c1daf733b04e9859afdc3bd87cc481180ee0f88b5c0946b16fdec931975fb79",
+    strip_prefix = "util-linux-2.40.4",
+    urls = ["https://www.kernel.org/pub/linux/utils/util-linux/v2.40/util-linux-2.40.4.tar.xz"],
+)

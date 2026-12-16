@@ -39,7 +39,22 @@ if [[ ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
   echo "       Run it on a Linux KVM devbox, not a laptop-only Kind cluster." >&2
   exit 2
 fi
-if ! command -v uv >/dev/null 2>&1; then
+if [[ -n "${SPACE_SMOKE_BIN:-}" ]]; then
+  if [[ "${SPACE_SMOKE_BIN}" != /* ]]; then
+    if [[ "${SPACE_SMOKE_BIN}" == */* ]]; then
+      SPACE_SMOKE_BIN="${PWD}/${SPACE_SMOKE_BIN}"
+    elif resolved_smoke_bin="$(command -v "${SPACE_SMOKE_BIN}" 2>/dev/null)"; then
+      if [[ "${resolved_smoke_bin}" != /* ]]; then
+        resolved_smoke_bin="${PWD}/${resolved_smoke_bin}"
+      fi
+      SPACE_SMOKE_BIN="${resolved_smoke_bin}"
+    fi
+  fi
+  if [[ ! -x "${SPACE_SMOKE_BIN}" ]]; then
+    echo "ERROR: SPACE_SMOKE_BIN is not executable: ${SPACE_SMOKE_BIN}" >&2
+    exit 2
+  fi
+elif ! command -v uv >/dev/null 2>&1; then
   echo "ERROR: uv is required; run infra/space/kind/scripts/install-prereqs.sh" >&2
   exit 2
 fi
@@ -192,10 +207,18 @@ ensure_build_foreign_org() {
   echo "--- build test organization ${BUILD_FOREIGN_ORG_SLUG}: ${org_id}"
 }
 
+run_space_smoke() {
+  if [[ -n "${SPACE_SMOKE_BIN:-}" ]]; then
+    "$SPACE_SMOKE_BIN" "$@"
+  else
+    uv run "$UV_LOCK_MODE" --python 3.11 -m space_smoke "$@"
+  fi
+}
+
 run_surface() {
   local surface="$1"; shift
   echo "--- typed smoke on the ${surface} API surface"
-  SPACE_SMOKE_API_SURFACE="$surface" uv run "$UV_LOCK_MODE" --python 3.11 -m space_smoke run "$@" "${SHARD_ARGS[@]}"
+  SPACE_SMOKE_API_SURFACE="$surface" run_space_smoke run "$@" "${SHARD_ARGS[@]}"
 }
 
 cd "$REPO_ROOT"
@@ -236,7 +259,7 @@ case "$TARGET" in
     prepare_native_kind
     # Not `exec`: that replaces the shell before its EXIT trap runs, and the
     # trap is what removes a minted token file.
-    env SPACE_SMOKE_API_SURFACE=native uv run "$UV_LOCK_MODE" --python 3.11 -m space_smoke run --all "${SHARD_ARGS[@]}"
+    SPACE_SMOKE_API_SURFACE=native run_space_smoke run --all "${SHARD_ARGS[@]}"
     exit $?
     ;;
   ecw|network_policy|local)
@@ -244,7 +267,7 @@ case "$TARGET" in
     if [[ "$TARGET" == local ]]; then
       ensure_build_foreign_org
     fi
-    env SPACE_SMOKE_API_SURFACE=ecw uv run "$UV_LOCK_MODE" --python 3.11 -m space_smoke run --category "$TARGET" "${SHARD_ARGS[@]}"
+    SPACE_SMOKE_API_SURFACE=ecw run_space_smoke run --category "$TARGET" "${SHARD_ARGS[@]}"
     exit $?
     ;;
   *.*)
@@ -272,33 +295,7 @@ case "$TARGET" in
     # shellcheck source=../../infra/space/kind/lib/substrate.sh
     source "$REPO_ROOT/infra/space/kind/lib/substrate.sh"
     deployed_substrate="$(space_kind_deployed_substrate "$SPACE_KIND_CLUSTER")" || exit 2
-    uv run "$UV_LOCK_MODE" --python 3.11 python -c '
-import sys
-from space_smoke.scenarios import REGISTRY
-
-target, surface, deployed_substrate = sys.argv[1], sys.argv[2], sys.argv[3]
-try:
-    scenario = REGISTRY.get(target)
-except KeyError:
-    print(f"ERROR: unknown smoke scenario: {target}", file=sys.stderr)
-    raise SystemExit(2) from None
-if "kind" not in scenario.backends:
-    backends = ", ".join(sorted(scenario.backends))
-    print(f"ERROR: {target} runs only on backend(s) {backends}, not kind", file=sys.stderr)
-    raise SystemExit(2)
-if surface not in scenario.api_surfaces:
-    surfaces = ", ".join(sorted(scenario.api_surfaces))
-    print(f"ERROR: {target} supports API surface(s) {surfaces}, not {surface}", file=sys.stderr)
-    raise SystemExit(2)
-if deployed_substrate and deployed_substrate not in scenario.substrates:
-    substrates = ", ".join(sorted(scenario.substrates))
-    print(
-        f"ERROR: {target} runs only on substrate(s) {substrates}, "
-        f"not the deployed {deployed_substrate} Kind bench",
-        file=sys.stderr,
-    )
-    raise SystemExit(2)
-' "$TARGET" "$surface" "$deployed_substrate"
+    run_space_smoke validate "$TARGET" --backend kind --api-surface "$surface" --substrate "$deployed_substrate"
     case "$TARGET" in
       native.*|native_*.*)
         prepare_native_kind
@@ -318,7 +315,7 @@ if deployed_substrate and deployed_substrate not in scenario.substrates:
     echo "--- typed smoke on the ${surface} API surface"
     echo "=== RUN ${TARGET} ==="
     rc=0
-    env SPACE_SMOKE_API_SURFACE="$surface" uv run "$UV_LOCK_MODE" --python 3.11 -m space_smoke run "$TARGET" || rc=$?
+    SPACE_SMOKE_API_SURFACE="$surface" run_space_smoke run "$TARGET" || rc=$?
     echo "=== END ${TARGET} (exit ${rc}) ==="
     exit "$rc"
     ;;

@@ -163,6 +163,7 @@ impl K8sStore {
         tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         restore_lease_token: Uuid,
+        rotated_token: Option<Uuid>,
     ) -> Result<(), SubstrateError> {
         if !self.restore_dispatch_fence.is_enabled() {
             return Ok(());
@@ -171,6 +172,7 @@ impl K8sStore {
             &mut *tx,
             sandbox_id,
             restore_lease_token,
+            rotated_token,
         )
         .await
         .db_context("failed to release a reverted restore's dispatch fence")?;

@@ -1,0 +1,39 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/cache.rs",
+        "src/lib.rs",
+        "src/rate_limit.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_token_review",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:sha2-0.11.0",
+        "@crates//:tokio-1.53.3",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/cache.rs",
+        "src/cache/tests.rs",
+        "src/lib.rs",
+        "src/rate_limit.rs",
+        "src/rate_limit/tests.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_token_review",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:sha2-0.11.0",
+        "@crates//:tokio-1.53.3",
+    ],
+)

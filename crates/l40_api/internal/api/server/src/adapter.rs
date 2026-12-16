@@ -164,7 +164,36 @@ impl ClusterApiService {
         let template_name = template_publication::parse_template_name(&request.template_name)?;
         let runtime = validated_template_runtime(&request.runtime)?;
         let hash = validated_release_hash(&request.hash)?;
-        let tags = dedupe_required_strings(request.tags, "tag")?;
+        let tags = dedupe_nonempty_strings(request.tags, "tag")?;
+        let immutable_tags = dedupe_nonempty_strings(request.immutable_tags, "immutable_tag")?;
+        let bind_latest_if_absent = request.bind_latest_if_absent;
+        if tags.is_empty() && immutable_tags.is_empty() {
+            return Err(Status::invalid_argument("at least one tag is required"));
+        }
+        if bind_latest_if_absent && tags.iter().any(|t| t == "latest") {
+            return Err(Status::invalid_argument(
+                "bind_latest_if_absent cannot be combined with 'latest' in tags",
+            ));
+        }
+        for tag in &immutable_tags {
+            if tag == "latest" {
+                return Err(Status::invalid_argument(
+                    "immutable_tags cannot include mutable tag 'latest'",
+                ));
+            }
+            if tags.contains(tag) {
+                return Err(Status::invalid_argument(format!(
+                    "tag '{tag}' cannot appear in both tags and immutable_tags"
+                )));
+            }
+            let is_own_digest =
+                tag == &hash || hash.strip_prefix("sha256:").is_some_and(|bare| tag == bare);
+            if !is_own_digest {
+                pplx_space_template_model::TemplateTag::parse(tag).map_err(|err| {
+                    Status::invalid_argument(format!("invalid immutable_tag '{tag}': {err}"))
+                })?;
+            }
+        }
         let storage_locations = validated_storage_connection_strings(
             request.storage_connection_strings,
             &self.trusted_template_storage,
@@ -242,15 +271,26 @@ impl ClusterApiService {
         )
         .await?;
 
-        let mut tag_rows = Vec::with_capacity(tags.len());
-        if !tags.is_empty() {
+        let mut tag_rows = Vec::with_capacity(
+            tags.len() + immutable_tags.len() + usize::from(bind_latest_if_absent),
+        );
+        if !tags.is_empty() || !immutable_tags.is_empty() || bind_latest_if_absent {
             let tagged = tag_release(&mut tx, &release).await?;
+            for tag in &immutable_tags {
+                tag_rows.push(ensure_template_release_immutable_tag(&mut tx, &tagged, tag).await?);
+            }
             if tagged.id == release.id {
                 for tag in &tags {
                     tag_rows.push(ensure_template_release_tag(&mut tx, &tagged, tag).await?);
                 }
-            } else {
-                tag_rows = twin_tags(&mut tx, &tagged, &tags).await?;
+                if bind_latest_if_absent
+                    && let Some(row) =
+                        ensure_template_release_tag_if_absent(&mut tx, &tagged, "latest").await?
+                {
+                    tag_rows.push(row);
+                }
+            } else if !tags.is_empty() {
+                tag_rows.extend(twin_tags(&mut tx, &tagged, &tags).await?);
             }
         }
 

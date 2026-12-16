@@ -34,8 +34,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use pplx_space_accounts::NodeId;
+use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_portability::{capture_registered_at, no_newer_full_capture};
 use pplx_space_sandbox_residency::{
     active_node_reference, k8s_execution_reference, target_node_reference,
 };
@@ -166,6 +168,9 @@ pub struct PreviewNodeReference {
     pub executions_without_node: i64,
     pub restore_in_flight: bool,
     pub activation_in_flight: bool,
+    /// A current full suspend capture from the running generation on this
+    /// node is still uploading. Not evidence that the node can be released.
+    pub suspend_upload_pending: bool,
     /// The pin repair would release this row ([`pin_repair`]), clearing its
     /// active and target placement: the proof its batch releases by holds on
     /// this read. False for execution-only holders, even if their snapshot
@@ -176,12 +181,12 @@ pub struct PreviewNodeReference {
     pub source_execution_id: Option<Uuid>,
 }
 
-/// A bounded prefix by sandbox ID. Overflow means this is incomplete evidence,
-/// never a readiness verdict. A zero limit still probes for overflow.
+/// One page by sandbox ID. Only `next == None` completes the read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewNodeReferences {
     pub rows: Vec<PreviewNodeReference>,
-    pub overflow: bool,
+    /// The first ID not yet checked, inclusive.
+    pub next: Option<SandboxId>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -198,10 +203,12 @@ struct PreviewRow {
     executions_without_node: i64,
     restore_in_flight: bool,
     activation_in_flight: bool,
+    suspend_upload_pending: bool,
     source_execution_id: Option<Uuid>,
 }
 
-/// Read at most `limit` distinct holders and probe one more for overflow.
+/// Read one pin-repair batch of distinct holders starting at `from` (inclusive,
+/// `None` for the first page). Follow `next` in the same read-only snapshot.
 /// Uses the exact three guards of [`node_references`]; differential PG tests
 /// pin their equivalence. Then answers, for the holders read, whether the
 /// pin repair would release each: one read of their facts and the repair's
@@ -220,7 +227,7 @@ pub async fn preview_node_references<C>(
     k8s_node_name: Option<&str>,
     listed: &HashMap<SandboxId, Uuid>,
     execution_ownership_ttl_secs: i64,
-    limit: u32,
+    from: Option<SandboxId>,
 ) -> Result<PreviewNodeReferences, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
@@ -232,8 +239,11 @@ where
         let target = target_node_reference("s", "$1");
         let execution = k8s_execution_reference("e", "$2");
         let source_execution = source_execution_query("refs.id", "$2");
-        // Bound the union before joining evidence; execution-only IDs must
-        // not disappear through an inner join to sandboxes.
+        let captured = capture_registered_at("sn");
+        let current = no_newer_full_capture("s", "sn");
+        // Each ordered index range need only contribute a page of distinct
+        // IDs. Deduplicate across guards before paging the union, and keep
+        // execution-only IDs even without a matching sandbox row.
         sql!(format!(
             "SELECT refs.id AS sandbox_id, s.lifecycle, s.active_node_id, s.target_node_id,
                     COALESCE({active}, FALSE) AS holds_active,
@@ -244,13 +254,31 @@ where
                     executions.unnamed AS executions_without_node,
                     executions.restoring AS restore_in_flight,
                     executions.activating AS activation_in_flight,
+                    CASE WHEN executions.running_generation IS NOT NULL
+                              AND s.managed_by = $6 AND s.placement = 'on_node'
+                              AND (s.restore_lease_expires_at IS NULL OR s.restore_lease_expires_at <= NOW())
+                         THEN EXISTS (
+                             SELECT 1 FROM snapshots sn
+                              WHERE sn.sandbox_id = s.id AND sn.source_node_id = $1
+                                AND sn.generation = executions.running_generation
+                                AND sn.state = 'creating' AND sn.type = 'full'
+                                AND sn.artifact_kind = 'full' AND sn.artifact_origin = 'suspend'
+                                AND sn.local_artifact_id IS NOT NULL
+                                AND {captured} >= GREATEST(s.lifecycle_changed_at, s.placement_changed_at,
+                                                          s.last_command_at, s.last_access_at)
+                                AND {current}
+                         ) ELSE FALSE END AS suspend_upload_pending,
                     ({source_execution}) AS source_execution_id
                FROM (
-                   SELECT id FROM sandboxes s WHERE {active}
+                   (SELECT id FROM sandboxes s WHERE {active} AND id >= $5
+                    ORDER BY id LIMIT $4)
                    UNION
-                   SELECT id FROM sandboxes s WHERE {target}
+                   (SELECT id FROM sandboxes s WHERE {target} AND id >= $5
+                    ORDER BY id LIMIT $4)
                    UNION
-                   SELECT sandbox_id FROM sandbox_k8s_executions e WHERE {execution}
+                   (SELECT DISTINCT sandbox_id FROM sandbox_k8s_executions e
+                     WHERE {execution} AND sandbox_id >= $5
+                     ORDER BY sandbox_id LIMIT $4)
                    ORDER BY id LIMIT $4
                ) refs
                LEFT JOIN sandboxes s ON s.id = refs.id
@@ -259,6 +287,7 @@ where
                           COUNT(*) FILTER (WHERE {execution}) AS here,
                           COUNT(*) FILTER (WHERE e.k8s_node_name <> $2) AS elsewhere,
                           COUNT(*) FILTER (WHERE e.k8s_node_name IS NULL) AS unnamed,
+                          MAX(e.generation) FILTER (WHERE {execution} AND e.state = 'running') AS running_generation,
                           COALESCE(BOOL_OR({restore_owner}), FALSE) AS restoring,
                           COALESCE(BOOL_OR({activation_owner}), FALSE) AS activating
                      FROM sandbox_k8s_executions e
@@ -271,11 +300,16 @@ where
         .bind(node_id)
         .bind(k8s_node_name)
         .bind(execution_ownership_ttl_secs)
-        .bind(i64::from(limit) + 1)
+        .bind(i64::from(pin_repair::MAX_REPAIR_BATCH) + 1)
+        .bind(from.map_or(Uuid::nil(), |id| id.as_uuid()))
+        .bind(SubstrateKind::Kubernetes)
         .fetch_all((&mut *tx).into_sqlx())
         .await?;
-    let overflow = rows.len() > limit as usize;
-    rows.truncate(limit as usize);
+    let next = if rows.len() > pin_repair::MAX_REPAIR_BATCH as usize {
+        rows.pop().map(|row| row.sandbox_id)
+    } else {
+        None
+    };
     let ids: Vec<Uuid> = rows.iter().map(|row| row.sandbox_id.as_uuid()).collect();
     let released: HashSet<SandboxId> = pin_repair::read_and_decide(
         &mut *tx,
@@ -291,7 +325,7 @@ where
     })
     .collect();
     Ok(PreviewNodeReferences {
-        overflow,
+        next,
         rows: rows
             .into_iter()
             .map(|row| PreviewNodeReference {
@@ -307,6 +341,7 @@ where
                 executions_without_node: row.executions_without_node,
                 restore_in_flight: row.restore_in_flight,
                 activation_in_flight: row.activation_in_flight,
+                suspend_upload_pending: row.suspend_upload_pending,
                 releases_placement: released.contains(&row.sandbox_id),
                 source_execution_id: row.source_execution_id,
             })

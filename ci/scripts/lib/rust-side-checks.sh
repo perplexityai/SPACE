@@ -13,9 +13,9 @@
 # Non-default feature configurations, each pinned to the one package whose
 # dependency boundary it proves. Additional to the workspace suite in
 # run_test_checks, never a narrowing of it: that suite stays workspace-wide and
-# selector-free. Concretely, this re-runs the crate's own tests under a second
-# feature set, picks up the ones gated on `cfg(not(feature = "eppo"))` that exist
-# only there, and then asserts dependency-graph properties that no amount of
+# selector-free. Concretely, this re-runs the crate's own tests under additional
+# feature sets, picks up the feature-gated tests that exist only under those
+# configurations, and then asserts dependency-graph properties that no amount of
 # compiling or testing can establish. Deliberately uncounted: the exact split
 # has already drifted twice as tests were added on either side, and a number
 # here has nothing enforcing it.
@@ -182,40 +182,18 @@ run_feature_isolation_checks() {
             return 1
         fi
     done
-    if grep -qxE 'eppo|eppo_core' <<<"${sdk_free_packages}"; then
-        echo "pplx-space-feature-flags still depends on eppo with --no-default-features" >&2
+    if grep -qxE 'eppo|eppo_core|open-feature|open-feature-flagd' <<<"${sdk_free_packages}"; then
+        echo "pplx-space-feature-flags still depends on a provider crate with --no-default-features" >&2
         return 1
     fi
 
-    # And the direction that actually ships. The assertion above proves the SDK
-    # *can* leave the graph; nothing else in CI proves it is *there* by default,
-    # and default features are what a release image resolves —
-    # `docker/Dockerfile.rust-build-common` builds with `--bin` and never
-    # `--all-features`. `default = []` in the crate manifest is valid TOML that
-    # every other gate passes: clippy both ways, both nextest runs, and the
-    # assertion above (which sees no eppo and is satisfied). It would put every
-    # SPACE flag at its compiled-in default in every shipped binary, with the
-    # `from_env` warn as the only signal anywhere. Verified by mutation.
+    # And the direction that actually ships by default: the vendor-neutral
+    # `open-feature` adapter IS present in the default normal dependency graph,
+    # while vendor SDKs (`eppo`, `eppo_core`) are NOT pulled in by default.
     #
     # Both blocks resolve `-e normal`, the normal plus proc-macro graph, so
-    # build- and dev-dependency channels are out of scope. That is the right
-    # scope for what a consumer links, and the crate docs make the same bounded
-    # claim — both stop at what a consumer links. A build- or dev-dependency on
-    # the SDK would not be caught here; it also would not reach a shipped
-    # binary. (It happens to be absent from `-e dev` today too.)
-    #
-    # This one needs no separate positive control: `grep -qxF eppo` IS the
-    # positive assertion, so an unreadable graph or a broken PATH fails it
-    # closed. That asymmetry is the whole reason the block above needs one and
-    # this block doesn't — an assertion of *absence* is satisfied vacuously by a
-    # degraded graph, an assertion of *presence* is not.
-    #
-    # Do not delete either block as redundant: they are mutually protective. The
-    # absence check matches the literal names `eppo`/`eppo_core`, so an SDK
-    # vendored or re-published under some other name would evade it — but such a
-    # crate would also stop the default graph containing a package named `eppo`,
-    # so this block fires instead. Neither is sufficient alone.
-    echo "--- :rust: Asserting eppo IS present in the default normal dep graph"
+    # build- and dev-dependency channels are out of scope.
+    echo "--- :rust: Asserting open-feature IS present and eppo IS absent in the default normal dep graph"
     local default_graph default_packages
     default_graph="$(
         CARGO_TARGET_DIR="${target_dir}" cargo tree \
@@ -225,9 +203,12 @@ run_feature_isolation_checks() {
             --prefix none
     )"
     default_packages="$(awk '{print $1}' <<<"${default_graph}")"
-    if ! grep -qxF 'eppo' <<<"${default_packages}"; then
-        echo "pplx-space-feature-flags no longer pulls eppo with default features;" \
-            "every shipped binary would resolve flags to their compiled-in defaults" >&2
+    if ! grep -qxF 'open-feature' <<<"${default_packages}"; then
+        echo "pplx-space-feature-flags no longer pulls open-feature with default features" >&2
+        return 1
+    fi
+    if grep -qxE 'eppo|eppo_core' <<<"${default_packages}"; then
+        echo "pplx-space-feature-flags still pulls eppo with default features" >&2
         return 1
     fi
 }

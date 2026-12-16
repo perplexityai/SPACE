@@ -24,8 +24,9 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from functools import partial
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
@@ -38,6 +39,8 @@ from space_smoke.capabilities import (
     CallAnswer,
     DrainPreviewRefused,
     DrainV2Status,
+    PausedCaptureRetention,
+    PublishedSuspend,
     NodeCliOutcome,
     ControllerLease,
     ControllerPod,
@@ -1155,10 +1158,12 @@ KIND_BUILDER_SERVICE = "space-builder-node-api"
 BUILDER_ROUTING_LABEL = "space.pplx.net/routing-smoke"
 OCI_BUILD_CACHE_DIR = "/space/cache/firecracker/builds/oci"
 CONTAINERD_BUILDS_NAMESPACE = "space-builds"
-# The worker-cordon Lease records which nodes its holder cordoned, comma-separated,
-# so the next holder can uncordon them if that holder never did. Nothing in SPACE itself ever
-# uncordons.
+# Comma-separated node names, optionally prefixed by capture-cleanup:v1:<run>.
+# Keep the token FIRST: DNS-only readers reject it before any orphan uncordon
+# and release the holder without clearing either annotation.
 CORDONED_NODE_ANNOTATION = "space.pplx.net/smoke-cordoned-node"
+CAPTURE_CLEANUP_ANNOTATION = "space.pplx.net/smoke-capture-cleanup"
+CAPTURE_RETENTION_KEY = "SPACE_DRAIN_RETAIN_PAUSED_CAPTURE"
 # The public-API mutation Lease records what the rate-limiter scenario is about
 # to change before it changes it: the limiter env the public API Deployment
 # held (JSON, null for unset) and the Redis replica count it scales down from.
@@ -1248,6 +1253,7 @@ FIREWALL_RULES_ENV_KEYS: Mapping[str, Callable[[str], bool]] = {
     "node-manager:SPACE_NODEMGR_NETWORK_POOL_TARGET": {"0", "1"}.__contains__,
     "node-manager:SPACE_NODEMGR_NETWORK_POOL_RETAIN_READY": {"0", "1"}.__contains__,
     "node-ctl:SPACE_NODECTL_FIREWALL_RULES_ENABLED": _FIREWALL_RULES_FLAG.__contains__,
+    "node-ctl:SPACE_NODECTL_FIREWALL_RULES_REFETCH_SECS": {"", "0"}.__contains__,
     # A test hook naming the one worker whose reports node-ctl drops.
     "node-ctl:SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_REPORT": lambda v: bool(
         re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?", v)
@@ -1974,6 +1980,7 @@ class KindHarness:
         # was written to, so its restore needs no lookup.
         self._liveness_budget_target: tuple[str, str] | None = None
         self._cordon_lease_ownership: _LeaseOwnership | None = None
+        self._paused_capture_cleanup: _PausedCaptureCleanup | None = None
         self._public_api_lease_ownership: _LeaseOwnership | None = None
         self._redis_fault_clear_ready: bool = False
         self._node_ctl_lease_ownership: _LeaseOwnership | None = None
@@ -1997,6 +2004,7 @@ class KindHarness:
         input_text: str | None = None,
         timeout: float | None = None,
         namespace: str = KIND_NAMESPACE,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> CommandResult:
         if namespace not in (KIND_NAMESPACE, KIND_SANDBOX_NAMESPACE):
             raise ValueError(f"refusing kubectl in namespace {namespace!r}")
@@ -2006,6 +2014,8 @@ class KindHarness:
             if remaining <= 0:
                 raise RuntimeError(f"timed out before kubectl {' '.join(args[:2])}")
             timeout = remaining if timeout is None else min(timeout, remaining)
+        if on_dispatch is not None:
+            on_dispatch()
         return self.executor.run(
             [
                 "kubectl",
@@ -2394,6 +2404,7 @@ class KindHarness:
         name: str,
         subject: str,
         *,
+        check_existing: Callable[[Mapping[str, object]], None] | None = None,
         repair: Callable[[Mapping[str, object], _LeaseOwnership], None] | None = None,
         reclaim_dead_holder: Callable[[Mapping[str, object]], bool] | None = None,
         annotations: Mapping[str, str | None] | None = None,
@@ -2403,6 +2414,8 @@ class KindHarness:
     ) -> _LeaseOwnership:
         """Create or take over `name`; refuse while another live holder exists.
 
+        `check_existing` may veto takeover from the observed metadata before
+        any write. The patch tests that same resourceVersion.
         `repair` runs with the previous document and the new ownership on every
         acquisition of an existing Lease, released or expired, and only AFTER
         the resourceVersion-guarded patch has succeeded. A holder whose cleanup
@@ -2469,6 +2482,8 @@ class KindHarness:
         else:
             lease = _lease_document(observed.stdout)
             metadata, current_spec = _lease_parts(lease)
+            if check_existing is not None:
+                check_existing(metadata)
             current_holder = current_spec.get("holderIdentity")
             if current_holder:
                 duration = current_spec.get("leaseDurationSeconds")
@@ -2597,13 +2612,17 @@ class KindHarness:
                 f"refusing {action} without the caller's live mutation Lease "
                 f"({ownership.subject})"
             )
+        if ownership is self._cordon_lease_ownership:
+            _check_capture_marker(metadata, self._paused_capture_cleanup)
         return metadata, spec
 
     def _renew_lease(
         self,
         ownership: _LeaseOwnership,
         action: str,
-        annotations: Mapping[str, str | None] | None = None,
+        annotations: (
+            Mapping[str, str | None] | Callable[[Mapping[str, object]], Mapping[str, str | None]] | None
+        ) = None,
         *,
         deadline: float | None = None,
     ) -> None:
@@ -2627,6 +2646,9 @@ class KindHarness:
             return min(15.0, remaining)
 
         metadata, _ = self._assert_lease_owned(ownership, action, timeout=request_timeout())
+        if annotations is not None and not isinstance(annotations, Mapping):
+            # Derive read-modify-write updates from the very version we fence.
+            annotations = annotations(metadata)
         patch: list[dict[str, object]] = [
             {"op": "test", "path": "/metadata/uid", "value": metadata["uid"]},
             {
@@ -2657,10 +2679,11 @@ class KindHarness:
                 f"{result.detail() or '<no output>'}"
             )
 
-    def _annotate_lease(self, name: str, key: str, value: str | None) -> None:
+    def _annotate_lease(self, name: str, key: str, value: str | None, metadata: Mapping[str, object]) -> None:
         assignment = f"{key}-" if value is None else f"{key}={value}"
+        version = f"--resource-version={metadata['resourceVersion']}"
         _require_ok(
-            self.kubectl("annotate", "lease", name, assignment, "--overwrite"),
+            self.kubectl("annotate", "lease", name, assignment, "--overwrite", version),
             f"annotate Lease {name}",
         )
 
@@ -3167,25 +3190,36 @@ class KindHarness:
             # undo it. This runs only after we own the Lease, and re-checks
             # that ownership right before the write, so a contender that lost
             # the takeover can never uncordon the winner's fault.
-            recorded = _cordoned_nodes(previous.get("metadata"))
+            recorded = _cordon_entries(previous.get("metadata"))
             for node in recorded:
-                self._assert_lease_owned(ownership, "an orphaned-cordon repair")
+                metadata, _ = self._assert_lease_owned(ownership, "an orphaned-cordon repair")
+                _check_capture_marker(metadata)
                 _require_ok(
                     self.kubectl("uncordon", _kube_node_name(node), timeout=30),
                     f"uncordon kube node {node} orphaned by an expired smoke Lease",
                 )
             if recorded:
-                self._annotate_lease(name, CORDONED_NODE_ANNOTATION, None)
+                metadata, _ = self._assert_lease_owned(ownership, "clearing repaired cordons")
+                _check_capture_marker(metadata)
+                self._annotate_lease(name, CORDONED_NODE_ANNOTATION, None, metadata)
 
         ownership = self._acquire_named_mutation_lease(
-            name, "worker cordon mutation", repair=repair_orphaned_cordon
+            name, "worker cordon mutation", check_existing=_check_capture_marker, repair=repair_orphaned_cordon
         )
         self._cordon_lease_ownership = ownership
 
         def release() -> None:
+            # ResourceScope runs this even when an earlier compensation failed.
+            capture = self._paused_capture_cleanup
+            if capture is not None:
+                if capture.owner is not ownership:
+                    raise SmokeConfigurationError("the capture drain holds another worker-cordon Lease")
+                raise RuntimeError(f"worker cordon Lease release withheld: {capture.remaining}")
+            self._assert_lease_owned(ownership, "releasing the worker-cordon Lease", timeout=CLEANUP_REQUEST_SECONDS)
             self._release_lease(ownership)
             if self._cordon_lease_ownership is ownership:
                 self._cordon_lease_ownership = None
+                self._paused_capture_cleanup = None
 
         return release
 
@@ -3199,22 +3233,34 @@ class KindHarness:
         metadata, _ = self._assert_lease_owned(ownership, f"cordoning {node}")
         # Record first: if we die between here and the patch, the next holder
         # over-cleans (uncordon is idempotent) rather than leaving a node stuck.
-        recorded = _cordoned_nodes(metadata)
-        self._annotate_lease(ownership.name, CORDONED_NODE_ANNOTATION, ",".join(dict.fromkeys([*recorded, node])))
+        recorded = _cordon_entries(metadata)
+        self._annotate_lease(
+            ownership.name, CORDONED_NODE_ANNOTATION, ",".join(dict.fromkeys([*recorded, node])), metadata
+        )
         _require_ok(self.kubectl("cordon", node, timeout=30), f"cordon kube node {node}")
 
     def uncordon_kube_node(self, node_name: str) -> None:
         node = _kube_node_name(node_name)
+        ownership = self._cordon_lease_ownership
+        # Placement cleanup is armed before the capture override reads its standing value.
+        if self._paused_capture_cleanup is not None and self._paused_capture_cleanup.owner is not ownership:
+            raise SmokeConfigurationError("the capture drain lost its worker-cordon Lease")
+        if ownership is not None:
+            self._renew_lease(ownership, f"uncordoning {node}")
         _require_ok(
             self.kubectl("uncordon", node, timeout=30), f"uncordon kube node {node}"
         )
-        ownership = self._cordon_lease_ownership
         if ownership is not None:
-            lease = _require_ok(
-                self.kubectl("get", "lease", ownership.name, "-o", "json", timeout=15), f"read Lease {ownership.name}"
+            # Never clear a successor's record if ownership changed during the uncordon.
+            metadata, spec = self._assert_lease_owned(ownership, f"clearing the cordon of {node}", timeout=15)
+            recorded = _cordon_entries(metadata)
+            if node not in recorded:
+                return
+            left = [n for n in recorded if n != node]
+            self._replace_lease_spec(
+                ownership.name, metadata, spec, subject=ownership.subject,
+                annotations={CORDONED_NODE_ANNOTATION: ",".join(left) or None}, timeout=15,
             )
-            left = [n for n in _cordoned_nodes(_lease_parts(_lease_document(lease))[0]) if n != node]
-            self._annotate_lease(ownership.name, CORDONED_NODE_ANNOTATION, ",".join(left) or None)
 
     def sandbox_pod_placement(self, sandbox_id: str) -> SandboxPodPlacement | None:
         """Read the sandbox pod's bound kube node and execution generation."""
@@ -3475,9 +3521,7 @@ class KindHarness:
         logs = self.kubectl(*args, timeout=60)
         return _require_ok(logs, f"read {component} logs on {node_name}")
 
-    def _node_service_env(
-        self, node_name: str, component: str
-    ) -> dict[str, str | None]:
+    def _node_service_env(self, node_name: str, component: str, *literal_keys: str) -> dict[str, str | None]:
         """Literal env of a node service's container on one running pod.
 
         The pod, not the DaemonSet spec: daemons read their knobs once at
@@ -3491,13 +3535,23 @@ class KindHarness:
         containers = json.loads(result.stdout or "{}").get("spec", {}).get(
             "containers", []
         )
-        return {
-            entry["name"]: entry.get("value")
+        entries = [
+            entry
             for container in containers
             if container.get("name") == component
             for entry in container.get("env", [])
             if isinstance(entry, dict) and isinstance(entry.get("name"), str)
-        }
+        ]
+        if not literal_keys:
+            return {entry["name"]: entry.get("value") for entry in entries}
+        # Kubernetes omits the value of an empty literal. Match the DaemonSet
+        # for explicit readbacks without rejecting unrelated valueFrom entries.
+        return _env_literals(
+            entries,
+            literal_keys,
+            owner=f"{component} pod {pod}",
+            value_from_refusal="; expected a literal worker setting",
+        )
 
     def metric_export_interval_seconds(self, node_name: str, component: str) -> float:
         """The OTLP metric export interval a node service's pod on `node_name` runs with.
@@ -8681,6 +8735,187 @@ class KindHarness:
         )
         _require_ok(result, "delete the pod-count quota")
 
+    def paused_capture_retention(
+        self, cancel_and_confirm: Callable[[], None]
+    ) -> PausedCaptureRetention:
+        """Capture the Lease and standing value before arming the run's cleanup."""
+        self._require_isolated_kind("paused capture retention")
+        if self._paused_capture_cleanup is not None:
+            raise SmokeConfigurationError("a capture drain already holds the worker-cordon Lease")
+        ownership = self._cordon_lease_ownership
+        if ownership is None:
+            raise SmokeConfigurationError("paused capture retention needs the worker-cordon Lease")
+        daemonset = f"space-{NODE_SANDBOX_MANAGER}"
+        key = CAPTURE_RETENTION_KEY
+        standing = self._daemonset_env_literal(daemonset, NODE_SANDBOX_MANAGER, key)
+        restore_setting = f"restore {key} to {standing!r} on {daemonset}"
+        cleanup = _PausedCaptureCleanup(ownership, restore_setting, standing, secrets.token_hex(16))
+        write_dispatched = False
+        enabled = False
+        successor: tuple[str, str] | None = None
+        insert_confirmed = False
+        needs_unseal = False
+
+        def note_dispatch() -> None:
+            nonlocal write_dispatched
+            write_dispatched = True
+
+        def verify_workers(value: str | None) -> None:
+            if any(
+                self._node_service_env(node, NODE_SANDBOX_MANAGER, key).get(key) != value
+                for node in self.sandbox_pool_nodes()
+            ):
+                raise RuntimeError("worker sandbox-manager did not take the capture setting")
+
+        def apply(value: str | None) -> None:
+            self._set_daemonset_env(
+                {daemonset: value},
+                NODE_SANDBOX_MANAGER,
+                key,
+                ownership=ownership,
+                what="worker sandbox-manager",
+                on_dispatch=note_dispatch,
+            )
+            verify_workers(value)
+
+        def enable() -> None:
+            nonlocal enabled
+            if self._paused_capture_cleanup is not None:
+                raise SmokeConfigurationError("capture cleanup is already armed")
+            # No worker write, including a compensating one, on a lost arm reply.
+            self._renew_lease(ownership, "recording pending capture cleanup", cleanup.arm)
+            self._paused_capture_cleanup = cleanup
+            apply("true")
+            enabled = True
+
+        def require_ready() -> None:
+            if self._paused_capture_cleanup is not cleanup or not enabled:
+                raise SmokeConfigurationError("capture retention is not enabled by this run")
+            if successor is not None or needs_unseal:
+                raise RuntimeError("the previous capture drain has not cleared")
+
+        def arm_recovery() -> None:
+            nonlocal needs_unseal
+            require_ready()
+            self._renew_lease(ownership, "starting the recovery drain")
+            needs_unseal = True
+            cleanup.remaining = f"confirm undrain and unseal; then {restore_setting}"
+
+        def arm_refusal(sandbox_id: str) -> None:
+            nonlocal successor, needs_unseal, insert_confirmed
+            require_ready()
+            sandbox = _sql_uuid(sandbox_id)
+            pod = f"smoke-inactive-{secrets.token_hex(12)}"
+            self._renew_lease(ownership, "seeding an inactive successor")
+            # Even if the INSERT reply is lost, remove only this run's row.
+            successor = sandbox, pod
+            insert_confirmed = False
+            remove = f"remove synthetic successor {pod} for {sandbox}; then {restore_setting}"
+            cleanup.remaining = remove
+            result = self._psql(
+                f"""INSERT INTO sandbox_k8s_executions
+                    (sandbox_id, generation, pod_name, pod_namespace, state, active,
+                     pod_materialized_at, terminated_at)
+                    SELECT sandbox_id, generation + 1, '{pod}', pod_namespace, 'replaced', false,
+                           now(), now()
+                    FROM sandbox_k8s_executions
+                    WHERE sandbox_id = '{sandbox}' AND active AND pod_uid IS NOT NULL
+                    RETURNING pod_name;""",
+                action="seed an inactive successor to refuse the resident's capture",
+            )
+            insert_confirmed = True
+            if pod not in result.splitlines():
+                raise RuntimeError("no materialized active resident to supersede")
+            self._renew_lease(ownership, "starting the capture drain")
+            needs_unseal = True
+            cleanup.remaining = f"confirm undrain and unseal before attempting to {remove}"
+
+        def clear_fault() -> None:
+            nonlocal needs_unseal, successor
+            try:
+                if needs_unseal:
+                    self._renew_lease(ownership, "cancelling the capture drain")
+                    cancel_and_confirm()
+                    needs_unseal = False
+                    cleanup.remaining = restore_setting
+                if successor is None:
+                    return
+                sandbox, pod = successor
+                # Removing the successor lets the original registration through.
+                remove = f"remove synthetic successor {pod} for {sandbox}"
+                cleanup.remaining = f"{remove}; then {restore_setting}"
+                self._renew_lease(ownership, remove)
+                identity = f"sandbox_id = '{sandbox}' AND pod_name = '{pod}'"
+                removed = self._psql(
+                    f"""DELETE FROM sandbox_k8s_executions
+                        WHERE {identity} AND NOT active AND state = 'replaced' AND pod_uid IS NULL
+                        RETURNING pod_name;""",
+                    action="remove only the synthetic inactive successor",
+                )
+                # An unanswered INSERT can still commit after an empty read.
+                # After a lost DELETE reply check even rows outside its guard.
+                if pod not in removed.splitlines() and (
+                    not insert_confirmed
+                    or self._psql(
+                        f"SELECT count(*) FROM sandbox_k8s_executions WHERE {identity};",
+                        action="verify the synthetic successor is absent",
+                    ).strip()
+                    != "0"
+                ):
+                    raise RuntimeError(f"could not confirm cleanup: {remove}")
+                successor = None
+                cleanup.remaining = restore_setting
+            except Exception as error:
+                raise RuntimeError(
+                    f"{error}; retention left enabled; cleanup outstanding: {cleanup.remaining}"
+                ) from error
+
+        def restore() -> None:
+            nonlocal enabled
+            if self._paused_capture_cleanup is None:
+                return  # enable never got past the Lease patch
+            if self._paused_capture_cleanup is not cleanup or self._cordon_lease_ownership is not ownership:
+                raise SmokeConfigurationError("the capture run lost its worker-cordon Lease")
+            clear_fault()
+            try:
+                if not enabled and not write_dispatched:
+                    # A failed pre-write Lease renewal needs verification, not a compensating write.
+                    verify_workers(standing)
+                else:
+                    # A timed-out enable can still arrive after a no-op restore.
+                    if not enabled and self._daemonset_env_literal(daemonset, NODE_SANDBOX_MANAGER, key) != "true":
+                        raise RuntimeError("capture setting write has an unknown outcome")
+                    enabled = True
+                    apply(standing)
+                if self._daemonset_env_literal(daemonset, NODE_SANDBOX_MANAGER, key) != standing:
+                    raise RuntimeError(f"{daemonset} did not restore {key}")
+                self._renew_lease(ownership, "clearing confirmed capture cleanup", cleanup.disarm)
+            except Exception as error:
+                raise RuntimeError(f"{error}; cleanup outstanding: {restore_setting}") from error
+            self._paused_capture_cleanup = None
+
+        return PausedCaptureRetention(enable, arm_refusal, arm_recovery, clear_fault, restore)
+
+    def published_suspend(self, node_name: str, sandbox_id: str) -> PublishedSuspend:
+        path = f"{SANDBOX_CACHE_ROOT}/{_sql_uuid(sandbox_id)}/snapshot/snapshot.json"
+        result = self._node_shell_exec(node_name, f"cat {path}", timeout=30)
+        if result.returncode:
+            raise RuntimeError("could not read the resident's published snapshot")
+        metadata = json.loads(result.stdout)
+        if metadata["sandbox_id"] != sandbox_id:
+            raise RuntimeError("the published snapshot belongs to another resident")
+        record = self._node_shell_exec(node_name, f"cat {SANDBOX_CACHE_ROOT}/{_sql_uuid(sandbox_id)}/snapshot/capture.json", timeout=30)
+        refusal = json.loads(_require_ok(record, "read the resident's capture record"))
+        if refusal["local_artifact_id"] != metadata["local_artifact_id"] or refusal.get("written_at_capture") is not True:
+            raise RuntimeError("the published suspend lacks matching capture-time provenance")
+        generation = refusal["execution_generation"]
+        active = [row.generation for row in self.sandbox_executions(sandbox_id) if row.active]
+        if type(generation) is not int or active != [generation]:
+            raise RuntimeError("the capture does not belong to the active resident")
+        return PublishedSuspend(
+            _sql_uuid(metadata["local_artifact_id"]), generation, refusal.get("registration_superseded") is True
+        )
+
     def sandbox_executions(self, sandbox_id: str) -> list[ExecutionRow]:
         rows = self._psql(
             SANDBOX_EXECUTIONS_SQL.format(sandbox_id=_sql_uuid(sandbox_id)),
@@ -10137,6 +10372,7 @@ class KindHarness:
         what: str,
         rollout_timeout: float = 300,
         shared_deadline: bool = False,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> None:
         """Set `key` (None unsets) on each DaemonSet under the caller's Lease, then await every rollout."""
 
@@ -10155,8 +10391,14 @@ class KindHarness:
             )
             _require_ok(
                 self.kubectl(
-                    "set", "env", f"daemonset/{daemonset}", "-c", container,
-                    f"{key}-" if value is None else f"{key}={value}", timeout=set_timeout,
+                    "set",
+                    "env",
+                    f"daemonset/{daemonset}",
+                    "-c",
+                    container,
+                    f"{key}-" if value is None else f"{key}={value}",
+                    timeout=set_timeout,
+                    on_dispatch=on_dispatch,
                 ),
                 f"set env on {daemonset}",
             )
@@ -13424,12 +13666,73 @@ class _LeaseOwnership:
     clear_annotations: tuple[str, ...] = ()
 
 
-def _cordoned_nodes(metadata: object) -> list[str]:
-    """The nodes a cordon Lease records, comma-separated under CORDONED_NODE_ANNOTATION."""
+@dataclass
+class _PausedCaptureCleanup:
+    """The same barrier covers every phase; a successor must never replay cleanup."""
 
-    annotations = metadata.get("annotations") if isinstance(metadata, dict) else None
-    recorded = annotations.get(CORDONED_NODE_ANNOTATION) if isinstance(annotations, dict) else None
-    return [node for node in recorded.split(",") if node] if isinstance(recorded, str) else []
+    owner: _LeaseOwnership
+    remaining: str
+    standing: str | None
+    run: str
+
+    @property
+    def token(self) -> str:
+        return f"capture-cleanup:v1:{self.run}"
+
+    @property
+    def record(self) -> str:
+        return json.dumps(
+            {
+                "version": 1,
+                "run": self.run,
+                "lease_uid": self.owner.uid,
+                "holder": self.owner.holder,
+                "daemonset": f"space-{NODE_SANDBOX_MANAGER}",
+                "container": NODE_SANDBOX_MANAGER,
+                "key": CAPTURE_RETENTION_KEY,
+                "standing": self.standing,
+            }
+        )
+
+    def arm(self, metadata: Mapping[str, object]) -> Mapping[str, str | None]:
+        return {
+            CAPTURE_CLEANUP_ANNOTATION: self.record,
+            CORDONED_NODE_ANNOTATION: ",".join([self.token, *_cordon_entries(metadata)]),
+        }
+
+    def disarm(self, metadata: Mapping[str, object]) -> Mapping[str, str | None]:
+        # _assert_lease_owned checked the exact record and first entry on this version.
+        return {
+            CAPTURE_CLEANUP_ANNOTATION: None,
+            CORDONED_NODE_ANNOTATION: ",".join(_cordon_entries(metadata)[1:]) or None,
+        }
+
+
+def _cordon_entries(metadata: object) -> list[str]:
+    """Keep the leading version barrier across ordinary cordon edits."""
+
+    annotations = metadata.get("annotations", {}) if isinstance(metadata, dict) else None
+    recorded = annotations.get(CORDONED_NODE_ANNOTATION, "") if isinstance(annotations, dict) else None
+    if not isinstance(recorded, str):
+        raise SmokeConfigurationError("malformed cordon record; recreate the entire disposable Kind bench")
+    return recorded.split(",") if recorded else []
+
+
+def _check_capture_marker(metadata: Mapping[str, object], expected: _PausedCaptureCleanup | None = None) -> None:
+    entries = _cordon_entries(metadata)
+    annotations = metadata.get("annotations", {})
+    assert isinstance(annotations, dict)  # _cordon_entries validated the annotation map
+    if expected is None:
+        matches = CAPTURE_CLEANUP_ANNOTATION not in annotations
+    else:
+        matches = annotations.get(CAPTURE_CLEANUP_ANNOTATION) == expected.record and entries[:1] == [expected.token]
+        entries = entries[1:]
+    if not matches or any(":" in entry for entry in entries):
+        raise SmokeConfigurationError(
+            "pending or inconsistent paused capture cleanup; recreate the entire disposable Kind bench"
+        )
+    for node in entries:
+        _kube_node_name(node)
 
 
 def _kube_node_name(value: str) -> str:
@@ -13439,6 +13742,26 @@ def _kube_node_name(value: str) -> str:
         raise ValueError(f"refusing kube node name {value!r}")
     return value
 
+
+DEFAULT_ECW_CLIENT_ID = "space-smoke"
+ECW_CLIENT_ID_ENV = "SPACE_SMOKE_CLIENT_ID"
+
+
+class _UnsetClientId:
+    pass
+
+
+_UNSET_CLIENT_ID = _UnsetClientId()
+
+
+def _default_ecw_client_id() -> str | None:
+    raw = os.environ.get(ECW_CLIENT_ID_ENV)
+    if raw is None:
+        return DEFAULT_ECW_CLIENT_ID
+    stripped = raw.strip()
+    return stripped or None
+
+
 @dataclass(frozen=True)
 class EcwConfig:
     api_key: str
@@ -13447,23 +13770,43 @@ class EcwConfig:
     api_host: str | None = None
     data_plane_url: str | None = None
     data_plane_domain: str | None = None
+    client_id: str | None = field(default_factory=_default_ecw_client_id)
 
-    def sdk_options(self) -> dict[str, Any]:
+    def _resolved_client_id(
+        self, client_id: str | None | _UnsetClientId = _UNSET_CLIENT_ID
+    ) -> str | None:
+        raw = self.client_id if isinstance(client_id, _UnsetClientId) else client_id
+        if raw is None:
+            return None
+        stripped = raw.strip()
+        return stripped or None
+
+    def sdk_options(
+        self, *, client_id: str | None | _UnsetClientId = _UNSET_CLIENT_ID
+    ) -> dict[str, Any]:
         options: dict[str, Any] = {
             "api_key": self.api_key,
             "domain": self.domain,
         }
         if self.api_url is not None:
             options["api_url"] = self.api_url.rstrip("/")
+        headers: dict[str, str] = {}
         if self.api_host is not None:
-            options["headers"] = {"Host": self.api_host}
+            headers["Host"] = self.api_host
+        resolved_client_id = self._resolved_client_id(client_id)
+        if resolved_client_id is not None:
+            headers["X-Client-ID"] = resolved_client_id
+        if headers:
+            options["headers"] = headers
         return options
 
     def api_endpoint(self, path: str) -> str:
         base_url = self.api_url or f"https://api.{self.domain}"
         return f"{base_url.rstrip('/')}/{path.lstrip('/')}"
 
-    def api_headers(self) -> dict[str, str]:
+    def api_headers(
+        self, *, client_id: str | None | _UnsetClientId = _UNSET_CLIENT_ID
+    ) -> dict[str, str]:
         headers = {
             "Content-Type": "application/json",
             "User-Agent": "space-smoke/0.1",
@@ -13471,6 +13814,9 @@ class EcwConfig:
         }
         if self.api_host is not None:
             headers["Host"] = self.api_host
+        resolved_client_id = self._resolved_client_id(client_id)
+        if resolved_client_id is not None:
+            headers["X-Client-ID"] = resolved_client_id
         return headers
 
 
@@ -14324,15 +14670,14 @@ class EcwSdk:
         path: str,
         body: Mapping[str, object] | None,
         *,
-        client_id: str,
+        client_id: str | None,
         timeout: float,
         gate: Callable[[], None] | None = None,
         api_url: str | None = None,
     ) -> LimiterProbeOutcome:
         """One raw request for `client_id`, classified with its Retry-After and body."""
 
-        headers = dict(self.config.api_headers())
-        headers["x-client-id"] = client_id
+        headers = self.config.api_headers(client_id=client_id)
         data = None
         if body is None:
             headers.pop("Content-Type", None)
@@ -14671,10 +15016,19 @@ def _kill_with_sdk(
 class EcwControlPlaneHttpError(RuntimeError):
     """A public ECW route answered with a status the caller did not expect."""
 
-    def __init__(self, method: str, path: str, status: int, detail: str = "") -> None:
+    def __init__(
+        self,
+        method: str,
+        path: str,
+        status: int,
+        detail: str = "",
+        *,
+        retry_after: str | None = None,
+    ) -> None:
         suffix = f": {detail}" if detail else ""
         super().__init__(f"ECW {method} {path} returned HTTP {status}{suffix}")
         self.status = status
+        self.retry_after = retry_after
 
 
 class EcwControlPlaneTransportError(RuntimeError):
@@ -14718,7 +15072,14 @@ def _ecw_control_plane_json(
             raw = response.read() if status != 204 else b""
     except HTTPError as error:
         detail = error.read(4_000).decode(errors="replace").strip()
-        raise EcwControlPlaneHttpError(method, path, error.code, detail) from error
+        retry_after = error.headers.get("Retry-After") if error.headers else None
+        raise EcwControlPlaneHttpError(
+            method,
+            path,
+            error.code,
+            detail,
+            retry_after=retry_after,
+        ) from error
     except (URLError, OSError) as error:
         reason = getattr(error, "reason", error)
         raise EcwControlPlaneTransportError(f"ECW {method} {path} failed: {reason}") from error
@@ -14750,6 +15111,78 @@ def _sdk_http_status(error: Exception) -> int | None:
         return int(prefix)
     except ValueError:
         return None
+
+
+def ecw_error_http_status(error: Exception) -> int | None:
+    """Return the HTTP status carried by an ECW SDK or control-plane error, if any."""
+
+    if isinstance(error, EcwControlPlaneHttpError):
+        return error.status
+    if isinstance(error, HTTPError):
+        return error.code
+    for attr in ("status", "status_code"):
+        value = getattr(error, attr, None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    response = getattr(error, "response", None)
+    response_status = getattr(response, "status_code", None)
+    if isinstance(response_status, int) and not isinstance(response_status, bool):
+        return response_status
+    e2b = sys.modules.get("e2b")
+    if e2b is not None:
+        if isinstance(error, getattr(e2b, "RateLimitException", ())):
+            return 429
+        if isinstance(error, getattr(e2b, "AuthenticationException", ())):
+            return 401
+        if isinstance(error, getattr(e2b, "NotFoundException", ())):
+            return 404
+        if isinstance(error, getattr(e2b, "InvalidArgumentException", ())):
+            return 400
+        if isinstance(error, getattr(e2b, "TimeoutException", ())):
+            return None
+        if isinstance(error, getattr(e2b, "SandboxException", ())):
+            return _sdk_http_status(error)
+    return None
+
+
+def parse_retry_after_seconds(value: object) -> float | None:
+    """Parse an HTTP Retry-After value (delta-seconds or HTTP-date) into non-negative seconds."""
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        seconds = float(value)
+        return max(0.0, seconds) if math.isfinite(seconds) else None
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=UTC)
+        return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+    return max(0.0, seconds) if math.isfinite(seconds) else None
+
+
+def ecw_error_retry_after(error: Exception) -> float | None:
+    """Return Retry-After delay in seconds from an ECW error, if present and valid."""
+
+    raw: object = getattr(error, "retry_after", None)
+    if raw is None:
+        headers = getattr(error, "headers", None)
+        if headers is None:
+            response = getattr(error, "response", None)
+            headers = getattr(response, "headers", None)
+        if headers is not None and hasattr(headers, "get"):
+            raw = headers.get("Retry-After")
+            if raw is None:
+                raw = headers.get("retry-after")
+    return parse_retry_after_seconds(raw)
 
 
 def _sdk_data_plane_call(operation: Callable[[], Any]) -> Any:

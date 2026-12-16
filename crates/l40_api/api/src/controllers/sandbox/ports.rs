@@ -1,7 +1,7 @@
 use super::DEFAULT_BLOCKING_WAIT_TIMEOUT;
 use super::guest_access::GuestAccess;
 use crate::controllers::substrate::{ExecutionActivityKind, SubstrateAdapter};
-use crate::controllers::{ControllerError, db_contention_error};
+use crate::controllers::{ControllerError, db_contention_error, db_lock_wait_error};
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use crate::models::{Sandbox, SandboxPortExposure, SandboxPortProtocol, SandboxPortVisibility};
 use crate::reconcile_queue::{
@@ -87,7 +87,7 @@ impl GuestAccess<'_> {
             pplx_space_sandbox_store::row_locks::lock_id_no_key_update(&mut tx, sandbox.id)
                 .await
                 .map_err(|err| {
-                    db_contention_error("failed to lock sandbox for port admission", &err)
+                    db_lock_wait_error("failed to lock sandbox for port admission", &err)
                 })?;
         if locked_sandbox.is_none() {
             return Err(ControllerError::not_found("Sandbox"));
@@ -136,7 +136,7 @@ impl GuestAccess<'_> {
             // sandbox row lock this transaction took. A lost race is not a
             // failed open: the caller retries and it succeeds, so it must not
             // leave a permanent-looking failure on the sandbox's timeline.
-            let mapped = db_contention_error(error, &err);
+            let mapped = db_lock_wait_error(error, &err);
             if !mapped.is_lock_contention() {
                 SandboxEvent::new(
                     sandbox.id,
@@ -161,7 +161,7 @@ impl GuestAccess<'_> {
                 %error,
                 "failed to enqueue sandbox port exposure reconciliation"
             );
-            let mapped = db_contention_error(
+            let mapped = db_lock_wait_error(
                 "failed to enqueue sandbox port exposure reconciliation",
                 &error,
             );
@@ -169,7 +169,7 @@ impl GuestAccess<'_> {
             // lock race is not one — nothing was written and the caller
             // retries — so it is skipped. Branching on the mapped error
             // rather than re-running the predicate keeps this decision
-            // from drifting if `db_contention_error` ever widens.
+            // from drifting if the mapper ever widens.
             if !mapped.is_lock_contention() {
                 SandboxEvent::new(
                     sandbox.id,
@@ -733,9 +733,7 @@ impl GuestAccess<'_> {
         let locked_sandbox =
             pplx_space_sandbox_store::row_locks::lock_id_no_key_update(&mut tx, sandbox.id)
                 .await
-                .map_err(|err| {
-                    db_contention_error("failed to lock sandbox for port close", &err)
-                })?;
+                .map_err(|err| db_lock_wait_error("failed to lock sandbox for port close", &err))?;
         if locked_sandbox.is_none() {
             return Err(ControllerError::not_found("Sandbox"));
         }
@@ -754,7 +752,7 @@ impl GuestAccess<'_> {
             // sandbox row lock this transaction took. A lost race is not a
             // failed close: the caller retries and it succeeds, so it must not
             // leave a permanent-looking failure on the sandbox's timeline.
-            let mapped = db_contention_error(error, &err);
+            let mapped = db_lock_wait_error(error, &err);
             if !mapped.is_lock_contention() {
                 SandboxEvent::new(
                     sandbox.id,
@@ -779,7 +777,7 @@ impl GuestAccess<'_> {
                 %error,
                 "failed to enqueue sandbox port exposure reconciliation"
             );
-            let mapped = db_contention_error(
+            let mapped = db_lock_wait_error(
                 "failed to enqueue sandbox port exposure reconciliation",
                 &error,
             );
@@ -787,7 +785,7 @@ impl GuestAccess<'_> {
             // lock race is not one — nothing was written and the caller
             // retries — so it is skipped. Branching on the mapped error
             // rather than re-running the predicate keeps this decision
-            // from drifting if `db_contention_error` ever widens.
+            // from drifting if the mapper ever widens.
             if !mapped.is_lock_contention() {
                 SandboxEvent::new(
                     sandbox.id,

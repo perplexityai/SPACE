@@ -1,6 +1,4 @@
-'use client';
-
-import Link from 'next/link';
+import { Link } from 'wouter';
 import { Alert, Card, Descriptions, Input, Progress, Radio, Space, Table, Tag, Tooltip, Typography } from 'antd';
 
 import {

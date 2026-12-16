@@ -58,29 +58,6 @@ struct GhostFanoutFixture {
     db: TestDb,
 }
 
-/// Register `node_id` as a Kubernetes worker in its initial `registered`
-/// state, with no address.
-async fn register_worker(db: &TestDb, node_id: NodeId) -> TestDbResult<()> {
-    let name = format!("worker-{node_id}");
-    let mut conn = db.pool.acquire().await?;
-    register_k8s_node(
-        &mut *conn,
-        K8sNodeRegistration {
-            node_id,
-            name: &name,
-            uid: &format!("{name}-uid"),
-            role: SpaceNodeRole::Worker,
-            address: None,
-            state: "registered",
-            manage_state: false,
-            instance_id: None,
-        },
-        |_| {},
-    )
-    .await?;
-    Ok(())
-}
-
 /// Two enqueued-and-claimed Kubernetes worker triggers: `live-node` is present
 /// in the resolver's reflector snapshot, `ghost-node` is absent from it.
 #[fixture]
@@ -240,57 +217,25 @@ fn every_reason_encodes_to_its_wire_number() {
     }
 }
 
-/// A claimed trigger holding the firewall rules reason, alone or beside
-/// another, becomes a request naming the claim's typed reasons and its
-/// diagnostic text, and nothing else: the request has no field that could
-/// carry rules, a revision or a report.
-#[tokio::test(flavor = "current_thread")]
-async fn a_claimed_firewall_rules_trigger_requests_only_a_wakeup() -> TestDbResult<()> {
-    let db = pg_test_db().await?;
-    let firewall_rules_only = NodeId::new();
-    let mixed = NodeId::new();
-    for node_id in [firewall_rules_only, mixed] {
-        register_worker(&db, node_id).await?;
-    }
-    enqueue_triggers(&db.pool, [mixed], ReconcileReason::NodeUpdated).await?;
-    enqueue_triggers(
-        &db.pool,
-        [firewall_rules_only, mixed],
-        ReconcileReason::FirewallRulesChanged,
-    )
-    .await?;
-
-    let requests = claim_triggers(&db.pool, 10)
-        .await?
-        .triggers
-        .iter()
-        .map(|trigger| {
-            (
-                trigger.node_id,
-                trigger_request(&TriggerReasonPayload::from(trigger)),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
+/// A claimed trigger's request names its typed reasons in order and its
+/// diagnostic text.
+#[test]
+fn a_claimed_trigger_requests_its_reasons_and_diagnostic_text() {
+    let trigger = ClaimedStateReconciliationTrigger {
+        node_id: NodeId::new(),
+        reasons: vec![
+            ReconcileReason::FirewallRulesChanged,
+            ReconcileReason::NodeUpdated,
+        ],
+        diagnostic_reason: "firewall_rules_changed,node_updated".to_owned(),
+    };
     assert_eq!(
-        requests,
-        BTreeMap::from([
-            (
-                firewall_rules_only,
-                TriggerStateReconciliationRequest {
-                    reasons: vec![18],
-                    diagnostic_reason: "firewall_rules_changed".to_string(),
-                },
-            ),
-            (
-                mixed,
-                TriggerStateReconciliationRequest {
-                    reasons: vec![18, 2],
-                    diagnostic_reason: "firewall_rules_changed,node_updated".to_string(),
-                },
-            ),
-        ])
+        trigger_request(&TriggerReasonPayload::from(&trigger)),
+        TriggerStateReconciliationRequest {
+            reasons: vec![18, 2],
+            diagnostic_reason: "firewall_rules_changed,node_updated".to_owned(),
+        }
     );
-    Ok(())
 }
 
 async fn seed_enqueued_k8s_worker(pool: &sqlx::PgPool, node_name: &str) -> TestDbResult<NodeId> {

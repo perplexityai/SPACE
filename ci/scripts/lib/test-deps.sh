@@ -42,6 +42,12 @@ space_test_dependency_redis_image() {
     printf '%s\n' "${TESTCONTAINERS_REDIS_IMAGE:-public.ecr.aws/docker/library/redis:5.0}"
 }
 
+# Redis 7: the cluster tests' fixture sets the announced port at runtime,
+# which 5.0 does not support (pplx_space_db_test_fixtures::try_redis_cluster_url).
+space_test_dependency_redis_cluster_image() {
+    printf '%s\n' "${TESTCONTAINERS_REDIS_CLUSTER_IMAGE:-public.ecr.aws/docker/library/redis:7.4}"
+}
+
 # Run a command, ending it after the given number of seconds, so a registry
 # transfer that stalls fails over instead of holding the job until its own
 # deadline. In the foreground, so Ctrl-C at a terminal still reaches the
@@ -107,7 +113,10 @@ space_pull_docker_image() {
 # and deleted a file at a time, and that is cheaper in memory than on the
 # runner's disk. CI runs NEXTEST_TEST_THREADS tests at once (see
 # .github/workflows/common-ci.yml). Most hold two or three connections,
-# but a few hold eight or ten, so the default limit of 100 is raised.
+# but a few hold eight or ten, so the default limit of 100 is raised. JIT is
+# off, as the service pools set it for their sessions: the restore-source and
+# retention predicates plan above jit_above_cost, and compiling them on every
+# statement of every concurrent test saturates the runner.
 space_start_test_postgres() {
     local docker_options=()
     while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
@@ -126,6 +135,7 @@ space_start_test_postgres() {
         -c synchronous_commit=off \
         -c full_page_writes=off \
         -c max_connections=200 \
+        -c jit=off \
         "$@"
 }
 

@@ -48,6 +48,7 @@ async fn poll_suspend_responses(
     let generation = ExecutionGeneration::new(1).unwrap();
     let mut responses = std::collections::VecDeque::from(responses);
     let capture = SuspendDiagnosticCapture::default();
+    pplx_space_observability::test_capture::ensure_scoped_capture_safe();
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
     let result = poll_generation_suspend(
@@ -350,6 +351,7 @@ async fn generation_suspend_polling_preserves_success_and_terminal_failure() {
 async fn generation_suspend_reason_change_logs_are_rate_limited_and_capped() {
     for reasoned in [false, true] {
         let capture = SuspendDiagnosticCapture::default();
+        pplx_space_observability::test_capture::ensure_scoped_capture_safe();
         let _subscriber =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
         let mut attempts = 0;
@@ -600,14 +602,23 @@ fn unconfirmed_suspend_delete_never_authorizes_retirement() {
         K8sBlockingDeleteOutcome::PreconditionFailed,
     ] {
         assert!(
-            suspend_pod_deletion_confirmation(outcome, "sandbox-pod", 30).is_err(),
+            suspend_pod_deletion_confirmation(outcome, "sandbox-pod", Duration::from_secs(30))
+                .is_err(),
             "{outcome:?} must keep the active execution"
         );
     }
-    suspend_pod_deletion_confirmation(K8sBlockingDeleteOutcome::Deleted, "sandbox-pod", 30)
-        .unwrap();
-    suspend_pod_deletion_confirmation(K8sBlockingDeleteOutcome::NotFound, "sandbox-pod", 30)
-        .unwrap();
+    suspend_pod_deletion_confirmation(
+        K8sBlockingDeleteOutcome::Deleted,
+        "sandbox-pod",
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    suspend_pod_deletion_confirmation(
+        K8sBlockingDeleteOutcome::NotFound,
+        "sandbox-pod",
+        Duration::from_secs(30),
+    )
+    .unwrap();
 }
 
 async fn seed_suspended_wake_on_access_sandbox(

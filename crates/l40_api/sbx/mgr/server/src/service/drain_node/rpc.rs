@@ -22,6 +22,9 @@ pub(super) const ORPHAN_INVENTORY_DEADLINE: Duration = Duration::from_secs(20);
 /// How long a call waits before asking a busy orphan inventory again.
 const ORPHAN_INVENTORY_BUSY_RETRY: Duration = Duration::from_millis(200);
 
+const UNRECORDED_SNAPSHOTS: &str =
+    "its cache holds user snapshots missing from the artifact registry";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InventoryMode {
     Live,
@@ -292,21 +295,23 @@ impl SandboxManagerService {
     /// orphan inventory walk in place of `work`'s reading: a failed reading
     /// fails the preview. The rows are read again after it, under the locks,
     /// so the confirmed reads keep the drain's order: work, then disk, then
-    /// rows. The orphan inventory remains a bounded live walk, never an
-    /// atomic host snapshot.
+    /// rows. Full previews check every row's on-disk snapshots, including
+    /// those of sandboxes still moving. The orphan inventory remains a
+    /// bounded live walk, never an atomic host snapshot.
     ///
     /// The locks, the second read and its comparisons run together on a
     /// blocking thread, in the caller's span, since no await interrupts the
     /// read's SQLite scans and file reads: the call's timeout answers without
     /// waiting for them. Cancellation is cooperative: the confirm asks
-    /// before each lock and inside the read ([`Self::read_plan_reads_while`]),
-    /// and once given up it drops its locks and stops. A confirm whose caller
-    /// has gone before it starts takes no lock and starts no read; one under
-    /// way keeps its locks past the call by at most the one step in progress:
-    /// the wait for the database connection and the scans, one upload job's
-    /// lookup, one row's files, the in-memory work up to the next check, or,
-    /// after the read's last check, the comparisons and the final reads of
-    /// the seal, which wait while a concurrent seal is persisted.
+    /// before each lock and snapshot listing, and inside the read
+    /// ([`Self::read_plan_reads_while`]). Once given up it drops its locks
+    /// and stops. A confirm abandoned before it starts takes no lock and
+    /// starts no read. One already running keeps its locks past the call
+    /// for at most the step in progress: the wait for the database connection
+    /// and the scans, one upload job's lookup, one row's files or snapshot
+    /// listing, in-memory work up to the next check, or, after the read's
+    /// last check, the comparisons and final reads of the seal, which wait
+    /// while a concurrent seal is persisted.
     pub(super) async fn finish_full_preview(
         &self,
         first: PlanReads,
@@ -326,7 +331,7 @@ impl SandboxManagerService {
         let _abandon_on_drop = abandoned.clone().drop_guard();
         let span = tracing::Span::current();
         let service = self.clone();
-        let (first, seal, work) = tokio::task::spawn_blocking(move || {
+        let (first, seal, work, unrecorded) = tokio::task::spawn_blocking(move || {
             let _span = span.entered();
             let wanted = || !abandoned.is_cancelled();
             let gone = || Status::cancelled("the drain preview's caller has gone");
@@ -349,6 +354,20 @@ impl SandboxManagerService {
                         })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            // The orphan walk accounts for a tracked cache directory by its
+            // sandbox id, not for snapshots written before publication failed.
+            let mut unrecorded = Vec::new();
+            for row in &first.rows {
+                if !wanted() {
+                    return Err(gone());
+                }
+                let names = service
+                    .unrecorded_snapshot_names(&row.sandbox_id)
+                    .map_err(|status| EvidenceError::NodeReadFailed.mark(status))?;
+                if !names.is_empty() {
+                    unrecorded.push(row.sandbox_id.clone());
+                }
+            }
             let again = service
                 .read_plan_reads_while(wanted)
                 .map_err(|error| EvidenceError::NodeReadFailed.mark(Status::internal(error)))?;
@@ -368,7 +387,7 @@ impl SandboxManagerService {
             }
             service.refuse_preview_while_sealed()?;
             drop(guards);
-            Ok((first, seal, work))
+            Ok((first, seal, work, unrecorded))
         })
         .await
         .map_err(|error| {
@@ -393,6 +412,9 @@ impl SandboxManagerService {
             .collect();
         let reads = first.with_work(work);
         let mut plan = plan_with_findings(&reads.rows, &reads.inputs, Some(&mut findings));
+        for id in unrecorded {
+            plan.recheck(&id, UNRECORDED_SNAPSHOTS);
+        }
         let evidence = DrainPreviewEvidence {
             rows: reads.rows.iter().map(DrainRow::evidence).collect(),
             findings,
@@ -606,9 +628,9 @@ impl SandboxManagerService {
     /// call never waits on a writer while holding what it waits for. A busy
     /// lock leaves its row pending. With the locks held the rows are read
     /// again, and a row whose own record, artifacts without a durable copy or
-    /// pending backups changed since the plan's read is left pending too; the
-    /// next call plans both again. The locks are dropped before the plan's
-    /// work starts.
+    /// pending backups changed since the plan's read is left pending too.
+    /// Even unchanged rows must account for their user snapshots on disk.
+    /// The locks are dropped before the plan's work starts.
     ///
     /// The locks, the second read and its comparisons run together on a
     /// blocking thread, in the caller's span, since no await interrupts the
@@ -621,7 +643,8 @@ impl SandboxManagerService {
     /// read; one under way keeps its locks past the call by at most the one
     /// step in progress: the wait for the database connection and the scans,
     /// one upload job's lookup, one row's files, or the in-memory work up to
-    /// the next check.
+    /// the next check. A row's snapshot listing is one synchronous step:
+    /// cancellation doesn't interrupt it between directory entries.
     pub(super) async fn confirm_finished_rows(
         &self,
         plan: &mut DrainPlan,
@@ -737,6 +760,12 @@ impl SandboxManagerService {
                 && again.inputs.pending_backups.get(id) == pending_backups.get(id);
             if !unchanged {
                 rechecks.push(recheck(row, "its row changed while the drain read it"));
+                continue;
+            }
+            match self.unrecorded_snapshot_names(id) {
+                Ok(names) if names.is_empty() => {}
+                Ok(_) => rechecks.push(recheck(row, UNRECORDED_SNAPSHOTS)),
+                Err(status) => rechecks.push(recheck(row, status.message())),
             }
         }
         drop(guards);
@@ -754,13 +783,15 @@ impl SandboxManagerService {
             })
     }
 
-    /// A diagnostic walk fails at its first refusal, except that it asks
-    /// again, within the same deadline, after node-manager's two retryable
-    /// refusals; one that times out still refused names the refusal.
+    /// Both walks share one deadline across the dial, pages and retries.
+    /// A failed live walk keeps its findings and blocks the drain; a
+    /// diagnostic returns the error instead of a partial receipt.
     async fn read_orphan_inventory_mode(
         &self,
         mode: InventoryMode,
     ) -> Result<OrphanFindings, Status> {
+        use pplx_space_node_mgr_client::proto::DIAGNOSTIC_ORPHAN_START;
+
         let mut findings = OrphanFindings {
             evidence: (mode == InventoryMode::Diagnostic).then(Vec::new),
             ..OrphanFindings::default()
@@ -778,11 +809,10 @@ impl SandboxManagerService {
             })?;
             let mut page_token = match mode {
                 InventoryMode::Live => String::new(),
-                InventoryMode::Diagnostic => {
-                    pplx_space_node_mgr_client::proto::DIAGNOSTIC_ORPHAN_START.to_owned()
-                }
+                InventoryMode::Diagnostic => DIAGNOSTIC_ORPHAN_START.to_owned(),
             };
             let mut seen = BTreeSet::new();
+            let mut saw_warning = false;
             loop {
                 let page = match client
                     .list_orphan_candidates(
@@ -796,19 +826,11 @@ impl SandboxManagerService {
                         last_refusal = None;
                         page.into_inner()
                     }
-                    // Node-manager serves one inventory page at a time and
-                    // answers a page asked while another caller's (an
-                    // overlapping `:terminate` probe, or node-ctl) is served
-                    // busy: ask again within the deadline, with the same
-                    // token. A diagnostic asks again only after the two
-                    // refusals node-manager makes before it touches any
-                    // cursor, so the token still names the same page; any
-                    // other exhaustion, such as a full scan table, fails at
-                    // once.
+                    // Only refusals before cursor access leave the same
+                    // single-use token safe to ask for again.
                     Err(status)
                         if status.code() == tonic::Code::ResourceExhausted
-                            && (mode == InventoryMode::Live
-                                || is_retryable_diagnostic_refusal(status.message())) =>
+                            && is_retryable_inventory_refusal(status.message()) =>
                     {
                         last_refusal = Some(status.message().to_owned());
                         tokio::time::sleep(ORPHAN_INVENTORY_BUSY_RETRY).await;
@@ -822,32 +844,42 @@ impl SandboxManagerService {
                         ));
                     }
                 };
-                if mode == InventoryMode::Diagnostic {
-                    if !page.warnings.is_empty()
-                        || (page.next_page_token.is_empty() && !page.complete)
-                    {
+                saw_warning |= !page.warnings.is_empty();
+                classify_orphan_page(&page, gateway_run_root, &mut findings);
+                if saw_warning && mode == InventoryMode::Diagnostic {
+                    return Err(Status::unavailable(
+                        "orphan inventory incomplete or warning-bearing",
+                    ));
+                }
+                if saw_warning && page.complete {
+                    return Err(Status::unavailable(
+                        "contradictory orphan inventory: marked complete despite a scanner warning",
+                    ));
+                }
+                if page.next_page_token.is_empty() {
+                    // A scanner failure clears `complete` for the entire walk.
+                    // Warnings are capped per page; we rely on node-manager
+                    // emitting the first warning of a failed scan.
+                    // The classifier decides which warnings block a live drain.
+                    if !page.complete && !saw_warning {
                         return Err(Status::unavailable(
-                            "orphan inventory incomplete or warning-bearing",
+                            "orphan inventory incomplete without a warning",
                         ));
                     }
-                    if (!page.next_page_token.is_empty() && page.complete)
-                        || (!page.next_page_token.is_empty()
-                            && !seen.insert(page.next_page_token.clone()))
-                        || page.next_page_token
-                            == pplx_space_node_mgr_client::proto::DIAGNOSTIC_ORPHAN_START
-                    {
-                        return Err(Status::data_loss("malformed orphan inventory page"));
-                    }
-                    if page.next_page_token.is_empty() {
+                    if mode == InventoryMode::Diagnostic {
                         findings.coverage =
                             Some(map_orphan_coverage(page.orphan_inventory_coverage)?);
-                    } else if page.orphan_inventory_coverage.is_some() {
-                        return Err(Status::data_loss("orphan coverage on nonterminal page"));
                     }
-                }
-                classify_orphan_page(&page, gateway_run_root, &mut findings);
-                if page.next_page_token.is_empty() {
                     return Ok(());
+                }
+                if page.complete
+                    || page.next_page_token == DIAGNOSTIC_ORPHAN_START
+                    || !seen.insert(page.next_page_token.clone())
+                {
+                    return Err(Status::data_loss("malformed orphan inventory page"));
+                }
+                if page.orphan_inventory_coverage.is_some() {
+                    return Err(Status::data_loss("orphan coverage on nonterminal page"));
                 }
                 page_token = page.next_page_token;
             }
@@ -951,6 +983,7 @@ impl SandboxManagerService {
             .map(|row| DrainRow {
                 sandbox_id: row.id.clone(),
                 lifecycle: row.state,
+                erase_safety: row.erase_safety(),
                 pool_member: row.pool_template.is_some(),
                 pin: row
                     .current_local_artifact_id
@@ -962,6 +995,7 @@ impl SandboxManagerService {
                 )
                 .then(|| self.drain_suspend_refusal(row))
                 .flatten(),
+                capture_hold: self.suspend_capture_hold(row, pending_backups.contains_key(&row.id)),
                 snapshot_bytes: if matches!(
                     row.state,
                     SandboxStatus::Unowned(SandboxState::Started | SandboxState::Paused)
@@ -1174,7 +1208,7 @@ pub(super) fn report(
 /// Whether a `ResourceExhausted` message is one of node-manager's two
 /// refusals that run no page. The wire carries no other signal, so the
 /// whole message must match: old node-managers send these texts too.
-fn is_retryable_diagnostic_refusal(message: &str) -> bool {
+fn is_retryable_inventory_refusal(message: &str) -> bool {
     use pplx_space_node_mgr_client::proto::{
         NODE_DIAGNOSTIC_CAPACITY_REFUSAL, ORPHAN_INVENTORY_BUSY_REFUSAL,
     };

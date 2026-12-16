@@ -661,8 +661,9 @@ async fn delete_org_answers_conflict_naming_what_still_references_it()
         body.get("retained_until").is_none(),
         "a cached template's retention has no known end"
     );
+    let mut tx = db.pool.begin().await?;
     if !pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan(
-        &db.pool,
+        &mut *tx,
         node_id,
         Some(&node_uid),
     )
@@ -670,6 +671,7 @@ async fn delete_org_answers_conflict_naming_what_still_references_it()
     {
         return Err("the caching node was not deleted".into());
     }
+    tx.commit().await?;
     // No longer cached, it is removed by a prune with zero retention.
     pplx_space_template_store::templates::prune_deleted(&db.pool, 0, i64::MAX).await?;
 

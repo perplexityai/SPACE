@@ -344,9 +344,9 @@ impl TerminatorBackend {
 
     /// The v2 loop's authority: EC2 and Auto Scaling under the `aws`
     /// backend, which terminate a node `:terminate` moved to `terminating`
-    /// and say when a v2 node's instance is gone. Under any other it never
-    /// fences, and the node waits for an operator, who may still undrain
-    /// it.
+    /// and say when a v2 node's instance is gone. Other backends cannot
+    /// fence or dispatch. An existing fence still blocks undrain and can
+    /// finish cleanup on a termination recorded for that fence by name.
     fn v2_terminator(&self) -> node_drain::v2::V2Terminator {
         match self {
             Self::Aws(aws_config) => node_drain::v2::V2Terminator::Ec2 {
@@ -403,6 +403,10 @@ fn build_if_enabled<T, E>(
     if enabled { build().map(Some) } else { Ok(None) }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "startup entrypoint passes each controller dependency flat; adding optional feature_flags keeps existing callers aligned without a one-off wrapper struct"
+)]
 pub async fn run_reconcilers(
     pool: PgPool,
     credentials_pool: pplx_space_postgres_pool::CredentialsPool,
@@ -410,17 +414,22 @@ pub async fn run_reconcilers(
     tls_interception_exemptions: Option<TlsInterceptionExemptions>,
     egress_profiles: EgressProfiles,
     firewall_rules: Option<crate::firewall_rules_rollout::Config>,
+    feature_flags: Option<pplx_space_feature_flags::FeatureFlagClient>,
     shutdown_token: CancellationToken,
 ) -> Result<ShutdownOutcome, ReconcilerRuntimeError> {
     // Share substrate clients/caches across all reconcilers in this binary so
-    // they don't each open their own watchers or reconnect hot paths.
-    let substrate = Arc::new(substrate);
+    // they don't each open their own watchers or reconnect hot paths, while
+    // scoping detached substrate tasks to this leadership/reconciler run.
+    let substrate_tasks = tokio_util::task::TaskTracker::new();
+    let substrate =
+        Arc::new(substrate.with_lifecycle(shutdown_token.child_token(), substrate_tasks.clone()));
     let trigger_substrate = Arc::new(TriggerSubstrate::new(substrate.clone()));
     let public_operation_dispatcher_config =
         public_operation_dispatcher::ReconcilerConfig::from_env();
     let retention_config = snapshot_retention_sweeper::ReconcilerConfig::from_env();
     // One SDK cache/poller shared by every flag consumer in this binary.
-    let feature_flags = pplx_space_feature_flags::FeatureFlagClient::from_env();
+    let feature_flags =
+        feature_flags.unwrap_or_else(pplx_space_feature_flags::FeatureFlagClient::from_env);
     let native_public_operation_executor =
         build_if_enabled(public_operation_dispatcher_config.enabled, || {
             public_operation_dispatcher::NativePublicOperationExecutor::new(
@@ -515,6 +524,10 @@ pub async fn run_reconcilers(
         tokio::spawn(crate::firewall_rules_rollout::run(
             firewall_rules,
             pool.clone(),
+            {
+                let substrate = substrate.clone();
+                move || substrate.live_node_names()
+            },
             shutdown_token.child_token(),
         )),
     ];
@@ -1088,28 +1101,28 @@ pub async fn run_reconcilers(
             // disabled so a broken IMDS / missing AWS_REGION can't slow
             // startup or surface confusing errors in environments that
             // don't intend to use this path.
-            let orphaned_nodes_config = orphaned_nodes::ReconcilerConfig::from_env();
+            let mut orphaned_nodes_config = orphaned_nodes::ReconcilerConfig::from_env();
             if orphaned_nodes_config.enabled {
-                let aws_config =
-                    aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-                let ec2_client = pplx_space_aws_client::ec2::Client::from_config(&aws_config);
-                let lookup = orphaned_nodes::Ec2InstanceLookup::new(Arc::new(ec2_client));
-                let sink = orphaned_nodes::NodeDbStore::new(pool.clone());
-                let drain_handoff_presence = drained_terminator_kind
-                    .filter(|&kind| {
+                orphaned_nodes_config.forced_drain_enabled =
+                    drained_terminator_kind.is_some_and(|kind| {
                         orphaned_nodes_drains_gone_workers(
                             drain_writers,
                             orphaned_nodes_config.forced_drain_enabled,
                             drained_terminator_config.enabled,
                             kind,
                         )
-                    })
-                    .map(|_| reconcile_queue_gc::SubstrateKubeNodePresence::new(kube.clone()));
+                    });
+                let aws_config =
+                    aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+                let ec2_client = pplx_space_aws_client::ec2::Client::from_config(&aws_config);
+                let lookup = orphaned_nodes::Ec2InstanceLookup::new(Arc::new(ec2_client));
+                let sink = orphaned_nodes::NodeDbStore::new(pool.clone());
+                let presence = reconcile_queue_gc::SubstrateKubeNodePresence::new(kube.clone());
                 handles.push(tokio::spawn(orphaned_nodes::run(
                     orphaned_nodes_config,
                     sink,
                     lookup,
-                    drain_handoff_presence,
+                    presence,
                     shutdown_token.child_token(),
                 )));
             } else {
@@ -1292,7 +1305,11 @@ pub async fn run_reconcilers(
     // grace budget (awaiting the wrappers, not aborting, so an in-flight tick
     // finishes before the process exits).
     shutdown_token.cancel();
-    let drain = async { while supervised.join_next().await.is_some() {} };
+    let drain = async {
+        while supervised.join_next().await.is_some() {}
+        substrate_tasks.close();
+        substrate_tasks.wait().await;
+    };
     let drained_cleanly = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain)
         .await
         .is_ok();

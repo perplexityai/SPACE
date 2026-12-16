@@ -23,6 +23,14 @@ impl MemoryDrop {
                 .with_endpoint_policy(Self::endpoint_policy_from_env())
         })
     }
+
+    /// Construct a [`RestoreMemoryDrop`] handle when `SPACE_MEMORY_DROP_ENABLED=true`.
+    pub fn restore_from_env()
+    -> Option<Arc<dyn pplx_space_substrate::runtime_upgrade::RestoreMemoryDrop>> {
+        Self::from_env().map(|drop| {
+            Arc::new(drop) as Arc<dyn pplx_space_substrate::runtime_upgrade::RestoreMemoryDrop>
+        })
+    }
 }
 
 /// Local newtype around [`SnapshotObjects`] so [`MemoryDropObjects`] can be

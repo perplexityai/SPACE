@@ -49,7 +49,7 @@ use super::validation::{
     TemplateRuntimeDefaults, optional_positive_or_default,
     reject_incompatible_template_spaced_compatibility,
 };
-use super::write_gate::{DrainCompatible, UnlockedWriter};
+use super::write_gate::{DrainCompatible, UnlockedWriter, WriteAdmission};
 use super::{
     CACHE_DIR, DEFAULT_BLOCKING_READY_TIMEOUT_SECS, RUN_DIR, RouteStreamEpochIdentity,
     SandboxManagerService,
@@ -797,6 +797,11 @@ where
                 )));
             }
             Err(RestoreError::AdmissionRejected(status)) => return Err(status),
+            Err(error @ RestoreError::RestoreSourceUnordered(..)) => {
+                return Err(pplx_space_sbx_mgr_client::restore_source_unordered_status(
+                    error.to_string(),
+                ));
+            }
             Err(error @ RestoreError::RootfsPolicy(..)) => {
                 return Err(Status::failed_precondition(error.to_string()));
             }
@@ -1077,14 +1082,15 @@ impl SandboxManagerService {
         }))
     }
 
+    /// Without a first-materialization admission an artifact retry can only
+    /// resume the row it finds under the staging lock.
     async fn materialize_missing_checkpoint_restore(
         &self,
         sandbox_id: &str,
         ctx: &mut StartSandboxContext,
+        first_materialization: Option<&WriteAdmission>,
     ) -> Result<StartSandboxLookup, Status> {
-        // The local sandbox row is gone on this node (cold-evicted, or the
-        // restore landed on a different node). Even without a URI threaded into
-        // the request, resolve the sandbox's latest ready backup from
+        // Even without a URI in the request, resolve the latest ready backup from
         // cluster-api: run_cross_node_restore with a None URI performs the
         // GetSuspendSnapshotLocation lookup. A sandbox with no registered ready
         // snapshot fails downstream as SnapshotNotRegistered.
@@ -1105,10 +1111,9 @@ impl SandboxManagerService {
         let original_not_found = Status::not_found(format!("sandbox not found: {sandbox_id}"));
         let cross_node_started_at = std::time::Instant::now();
         let cross_node_codec_at_start = crate::metrics::snapshot::CODEC_FULL;
-        // The `started` sample is deferred rather than emitted here. This
-        // function runs precisely when the local row is absent, so the
-        // encryption stamp is unknown until the restore repopulates it —
-        // and emitting a provisional `encrypted:false` start against a
+        // Defer the `started` sample: a missing row leaves the encryption
+        // stamp unknown until restore repopulates it. Emitting a provisional
+        // `encrypted:false` start against a
         // terminal `encrypted:true` would unpair the two, making
         // `started - completed` and any encrypted rate or latency panel
         // wrong for exactly the BYOK flows they are meant to measure.
@@ -1123,6 +1128,7 @@ impl SandboxManagerService {
                 storage_uri: ctx.suspend_restore_storage_uri.as_deref(),
                 execution_generation: ctx.execution_generation,
                 activation_attempt_id: ctx.space_api_route_identity.activation_attempt_id,
+                first_materialization,
                 recovery: None,
                 restore_artifact_as_new: ctx.restore_artifact_as_new.as_ref(),
                 target: ctx.restore_target,
@@ -1253,6 +1259,23 @@ impl SandboxManagerService {
                 );
                 Err(Status::failed_precondition(error.to_string()))
             }
+            Err(error @ crate::snapshot_restore::RestoreError::RestoreSourceUnordered(..)) => {
+                tracing::warn!(sandbox_id, %error, "cross-node restore refused");
+                let observed_encrypted =
+                    super::recovery_cross_node::encrypted_from_staged_sidecar(sandbox_id);
+                cross_node_start.emit(observed_encrypted);
+                crate::metrics::snapshot::restore_failed(
+                    "cross_node",
+                    cross_node_codec_at_start,
+                    observed_encrypted,
+                    "cluster_lookup",
+                    error.kind_label(),
+                    cross_node_started_at,
+                );
+                Err(pplx_space_sbx_mgr_client::restore_source_unordered_status(
+                    error.to_string(),
+                ))
+            }
             Err(error) => {
                 tracing::warn!(
                     sandbox_id,
@@ -1327,7 +1350,7 @@ impl SandboxManagerService {
     ///
     /// A new stage is the upgrade's admission, so a node known sealed refuses
     /// it before it stages anything
-    /// ([`super::write_gate::NodeWriter::UpgradeStage`]); one admitted before
+    /// ([`super::write_gate::NodeWriter::FirstMaterialization`]); one admitted before
     /// the seal counts in flight until it returns, and the upgrade's fence
     /// decides again under the artifact lock. The resume of an interrupted
     /// stage is admitted sealed too, since a drain already waits on its row.
@@ -1384,16 +1407,20 @@ impl SandboxManagerService {
                 // Counted until the stage returns: it adopts the row only
                 // once it has pulled the metadata, so until then a drain has
                 // no row to find.
-                let _stage = self
+                let stage = self
                     .write_gate
-                    .admit(&sandbox_id, UnlockedWriter::UpgradeStage)?;
-                self.materialize_missing_checkpoint_restore(&sandbox_id, &mut start_ctx)
-                    .instrument(tracing::info_span!(
-                        "sbxmgr.start.runtime_upgrade_stage",
-                        sandbox_id = %sandbox_id
-                    ))
-                    .await
-                    .map(drop)
+                    .admit(&sandbox_id, UnlockedWriter::FirstMaterialization)?;
+                self.materialize_missing_checkpoint_restore(
+                    &sandbox_id,
+                    &mut start_ctx,
+                    Some(&stage),
+                )
+                .instrument(tracing::info_span!(
+                    "sbxmgr.start.runtime_upgrade_stage",
+                    sandbox_id = %sandbox_id
+                ))
+                .await
+                .map(drop)
             }
         }
     }
@@ -1416,6 +1443,7 @@ impl SandboxManagerService {
                 storage_uri: ctx.suspend_restore_storage_uri.as_deref(),
                 execution_generation: ctx.execution_generation,
                 activation_attempt_id: ctx.space_api_route_identity.activation_attempt_id,
+                first_materialization: None,
                 recovery: None,
                 restore_artifact_as_new: ctx.restore_artifact_as_new.as_ref(),
                 target: ctx.restore_target,
@@ -1431,6 +1459,9 @@ impl SandboxManagerService {
         .await
         .map_err(|error| match error {
             crate::snapshot_restore::RestoreError::AdmissionRejected(status) => status,
+            error @ crate::snapshot_restore::RestoreError::RestoreSourceUnordered(..) => {
+                pplx_space_sbx_mgr_client::restore_source_unordered_status(error.to_string())
+            }
             error @ crate::snapshot_restore::RestoreError::RootfsPolicy(..) => {
                 Status::failed_precondition(error.to_string())
             }
@@ -2053,22 +2084,29 @@ impl SandboxManagerService {
                 restrict_to_template_manager_owned,
             )?
         };
-        let mut start_lookup = match start_target {
-            StartSandboxTarget::Local(start_lookup) => *start_lookup,
+        // Count a first pull through the request, even for a stopped target
+        // that never launches. A retry of an adopted Restoring row below
+        // already keeps drain pending and must be able to settle under seal.
+        let (mut start_lookup, materialization) = match start_target {
+            StartSandboxTarget::Local(start_lookup) => (*start_lookup, None),
             StartSandboxTarget::MissingCheckpointRestore {
                 sandbox_id: restore_sandbox_id,
             } => {
-                match self
-                    .materialize_missing_checkpoint_restore(&restore_sandbox_id, &mut start_ctx)
+                let stage = self
+                    .write_gate
+                    .admit(&restore_sandbox_id, UnlockedWriter::FirstMaterialization)?;
+                let lookup = self
+                    .materialize_missing_checkpoint_restore(
+                        &restore_sandbox_id,
+                        &mut start_ctx,
+                        Some(&stage),
+                    )
                     .instrument(tracing::info_span!(
                         "sbxmgr.start.cross_node_restore",
                         sandbox_id = %restore_sandbox_id
                     ))
-                    .await
-                {
-                    Ok(start_lookup) => start_lookup,
-                    Err(status) => return Err(status),
-                }
+                    .await?;
+                (lookup, Some(stage))
             }
         };
         let interrupted_restore_action = interrupted_restore_action(
@@ -2080,7 +2118,11 @@ impl SandboxManagerService {
         if interrupted_restore_action == InterruptedRestoreAction::RematerializeArtifact {
             let restore_sandbox_id = start_lookup.sandbox.id.clone();
             start_lookup = self
-                .materialize_missing_checkpoint_restore(&restore_sandbox_id, &mut start_ctx)
+                .materialize_missing_checkpoint_restore(
+                    &restore_sandbox_id,
+                    &mut start_ctx,
+                    materialization.as_ref(),
+                )
                 .instrument(tracing::info_span!(
                     "sbxmgr.start.cross_node_restore_retry",
                     sandbox_id = %restore_sandbox_id

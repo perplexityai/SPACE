@@ -416,8 +416,11 @@ type GetStatsResponse struct {
 	// Live readiness of the TLS-interception dependencies. Unspecified on old
 	// binaries.
 	InterceptionReadiness InterceptionReadiness `protobuf:"varint,25,opt,name=interception_readiness,json=interceptionReadiness,proto3,enum=space.net.gateway.v1.InterceptionReadiness" json:"interception_readiness,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// Whether this gateway enforces egress forward rules. Unset on older
+	// binaries, which don't.
+	SupportsEgressForwardRules bool `protobuf:"varint,26,opt,name=supports_egress_forward_rules,json=supportsEgressForwardRules,proto3" json:"supports_egress_forward_rules,omitempty"`
+	unknownFields              protoimpl.UnknownFields
+	sizeCache                  protoimpl.SizeCache
 }
 
 func (x *GetStatsResponse) Reset() {
@@ -616,6 +619,13 @@ func (x *GetStatsResponse) GetInterceptionReadiness() InterceptionReadiness {
 		return x.InterceptionReadiness
 	}
 	return InterceptionReadiness_INTERCEPTION_READINESS_UNSPECIFIED
+}
+
+func (x *GetStatsResponse) GetSupportsEgressForwardRules() bool {
+	if x != nil {
+		return x.SupportsEgressForwardRules
+	}
+	return false
 }
 
 type GetNetworkStateRequest struct {
@@ -1786,7 +1796,7 @@ const file_net_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x12GatewayPingRequest\"/\n" +
 	"\x13GatewayPingResponse\x12\x18\n" +
 	"\amessage\x18\x01 \x01(\tR\amessage\"\x11\n" +
-	"\x0fGetStatsRequest\"\x9e\v\n" +
+	"\x0fGetStatsRequest\"\xe1\v\n" +
 	"\x10GetStatsResponse\x124\n" +
 	"\x16tcp_active_connections\x18\x01 \x01(\x04R\x14tcpActiveConnections\x122\n" +
 	"\x15tcp_total_connections\x18\x02 \x01(\x04R\x13tcpTotalConnections\x12.\n" +
@@ -1812,7 +1822,8 @@ const file_net_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x18identity_profile_version\x18\x16 \x01(\rR\x16identityProfileVersion\x12I\n" +
 	"!route_verification_key_generation\x18\x17 \x01(\x04R\x1erouteVerificationKeyGeneration\x12X\n" +
 	"\x15tls_interception_mode\x18\x18 \x01(\x0e2$.space.net.policy.v1.TlsInterceptionR\x13tlsInterceptionMode\x12b\n" +
-	"\x16interception_readiness\x18\x19 \x01(\x0e2+.space.net.gateway.v1.InterceptionReadinessR\x15interceptionReadinessJ\x04\b\x13\x10\x14R\x14sni_sniffing_enabled\"\x18\n" +
+	"\x16interception_readiness\x18\x19 \x01(\x0e2+.space.net.gateway.v1.InterceptionReadinessR\x15interceptionReadiness\x12A\n" +
+	"\x1dsupports_egress_forward_rules\x18\x1a \x01(\bR\x1asupportsEgressForwardRulesJ\x04\b\x13\x10\x14R\x14sni_sniffing_enabled\"\x18\n" +
 	"\x16GetNetworkStateRequest\"\xac\a\n" +
 	"\x17GetNetworkStateResponse\x128\n" +
 	"\x05state\x18\x01 \x01(\x0e2\".space.net.gateway.v1.NetworkStateR\x05state\x120\n" +

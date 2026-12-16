@@ -1,0 +1,26 @@
+schemaVersion: "2.0.0"
+
+metadataTest:
+  workdir: "/space"
+  user: "954:954"
+  exposedPorts: ["8090"]
+  labels:
+    - key: "org.opencontainers.image.title"
+      value: "space-data-plane"
+    - key: "org.opencontainers.image.description"
+      value: ".+"
+      isRegex: true
+    - key: "org.opencontainers.image.revision"
+      value: ".+"
+      isRegex: true
+
+fileExistenceTests:
+  - name: "space-data-plane-svc"
+    path: "/space/bin/space-data-plane-svc"
+    shouldExist: true
+  - name: "ca-certificates"
+    path: "/etc/ssl/certs/ca-certificates.crt"
+    shouldExist: true
+  - name: "build-git-sha"
+    path: "/etc/space/build-git-sha"
+    shouldExist: true

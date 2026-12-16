@@ -676,6 +676,71 @@ async fn requested_id_create_reuses_only_a_compatible_settled_row() {
     }
 }
 
+/// A Create that would reuse a compatible row still refuses a forward rule,
+/// before it touches the row's auto-lifecycle policy.
+#[tokio::test]
+async fn requested_id_create_refuses_forward_rules_before_reuse() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
+        insert_created_row(
+            conn,
+            &id,
+            SandboxState::Created,
+            BUILD,
+            &SandboxOwner::parse(OWNER.to_owned()).unwrap(),
+            None,
+        );
+        crate::db::test_fixtures::state_write_fixtures::write_status(
+            conn,
+            &id,
+            SandboxStatus::from(SandboxState::Started),
+        );
+    });
+    let build = TemplateBuild::new();
+    let fixture = Fixture::new(conn, build.resolver(BUILD), FakeNodeManager::default());
+    let before = fixture.row(&id).unwrap();
+    let policy: pplx_space_net_common::NetworkPolicyV1 =
+        serde_json::from_value(serde_json::json!({
+            "version": "v1",
+            "tls_interception": "on",
+            "egress": {
+                "default_action": "deny",
+                "allow": [{"domain": "api.example.test"}],
+                "forward_rules": [{
+                    "rule_id": "r1",
+                    "destination": {"exact_host": "api.example.test"},
+                    "target": {"host": "proxy.example.net"}
+                }]
+            }
+        }))
+        .unwrap();
+
+    let error = fixture
+        .create(CreateRequest {
+            sandbox_id: Some(id.clone()),
+            auto_lifecycle: Some((&access_idle_suspend_policy()).into()),
+            auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
+            network_policy: Some(pplx_space_net_common::proto::NetworkPolicyV1::from(&policy)),
+            network_policy_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
+            ..create_request()
+        })
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert_eq!(
+        error.message(),
+        pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED
+    );
+    let after = fixture.row(&id).unwrap();
+    assert_eq!(after.auto_lifecycle, before.auto_lifecycle);
+    assert_eq!(after.state, before.state);
+}
+
 /// E0 as compiled, on every test host: the node-manager is a fake, so the
 /// host's architecture doesn't matter. A copy rebuilt for another
 /// architecture would get a new reference no compiled catalog qualifies.

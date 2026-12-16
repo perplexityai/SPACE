@@ -1264,16 +1264,31 @@ class TerminateState:
     retry_after: dict[str, float] = dataclasses.field(default_factory=dict)
     # Node id -> the event its refusal was last reported under, and when.
     reported: dict[str, tuple[Event, float]] = dataclasses.field(default_factory=dict)
+    # Latest unresolved POST refusals, independent of retry and log throttling.
+    refusals: dict[str, tuple[str, int | None]] = dataclasses.field(default_factory=dict)
 
 
 def observe_terminations(
-    source: list[NodeStatus], state: TerminateState, *, cohort: str, now: float
-) -> None:
+    source: list[NodeStatus], state: TerminateState, *, cohort: str, now: float, **identity: str
+) -> set[str]:
+    blocked: set[str] = set()
     for ns in source:
         node = ns.admin
         if node is None or node.drain_engine != "v2":
             continue
         node_id = node.id
+        # The tick precedes this pass's POSTs. Carry the last refusal across
+        # retry backoff and incomplete listings, but never across drain attempts.
+        if node_id in state.refusals:
+            if (
+                ns.rollout_phase == DrainPhase.DRAINED
+                and node.drain_fenced is False
+                and ns.lifecycle_state not in ASG_TERMINATING_STATES
+                and state.refusals[node_id] == (ns.instance_id, node.drain_generation)
+            ):
+                blocked.add(node_id)
+            else:
+                del state.refusals[node_id]
         error = node.drain_last_error or ""
         refused = ns.rollout_phase == DrainPhase.DRAINED and error.startswith("terminate refused:")
         if ns.rollout_phase == DrainPhase.DRAINED and (
@@ -1285,11 +1300,14 @@ def observe_terminations(
         if not error:
             state.controller_error.pop(node_id, None)
             continue
+        if ns.lifecycle_state not in ASG_TERMINATING_STATES:
+            blocked.add(node_id)
         if state.controller_error.get(node_id) != error:
             state.controller_error[node_id] = error
             emit_event(
                 Event.TERMINATE_CONTROLLER_BLOCKED, cohort=cohort, node_id=node_id,
                 instance_id=ns.instance_id, drain_phase=node.drain_phase, error=error,
+                blocker_reason="controller", **identity,
             )
         if not refused or node.drain_fenced is not False:
             continue
@@ -1307,6 +1325,7 @@ def observe_terminations(
             state.retry_after[node_id] = now + TERMINATE_BLOCKED_RETRY_SEC
         elif node_id not in state.redriven:
             state.issued.add(node_id)
+    return blocked
 
 
 def run_terminate_pass(
@@ -1316,6 +1335,7 @@ def run_terminate_pass(
     cohort: str,
     state: TerminateState,
     now: float,
+    **identity: str,
 ) -> None:
     """POST `:terminate` for each candidate, and act on what the guard answers.
 
@@ -1357,6 +1377,7 @@ def run_terminate_pass(
             state.retry_after[node_id] = now + TERMINATE_BLOCKED_RETRY_SEC
         refusal = api.terminate(node_id)
         if refusal is None:
+            state.refusals.pop(node_id, None)
             state.issued.add(node_id)
             state.accepted[node_id] = (
                 ns.instance_id, ns.admin.drain_generation, ns.admin.drain_last_error,
@@ -1364,6 +1385,7 @@ def run_terminate_pass(
             state.retry_after.pop(node_id, None)
             emit_event(
                 Event.TERMINATE_STARTED,
+                **identity,
                 cohort=cohort,
                 node_id=node_id,
                 k8s_node_name=ns.admin.k8s_node_name,
@@ -1371,9 +1393,13 @@ def run_terminate_pass(
                 stage="request_accepted",
             )
             continue
+        state.refusals[node_id] = (ns.instance_id, ns.admin.drain_generation)
         if "current_drain_phase" in refusal:
             emit_event(
                 Event.TERMINATE_BLOCKED_PHASE_DRIFT,
+                blocker_reason="phase_drift",
+                drain_phase=refusal.get("current_drain_phase"),
+                **identity,
                 cohort=cohort,
                 node_id=node_id,
                 k8s_node_name=ns.admin.k8s_node_name,
@@ -1384,6 +1410,7 @@ def run_terminate_pass(
         if "sandboxes_active" not in refusal:
             emit_event(
                 Event.TERMINATE_REFUSED_UNKNOWN,
+                blocker_reason="unknown", drain_phase=ns.admin.drain_phase, **identity,
                 cohort=cohort,
                 node_id=node_id,
                 k8s_node_name=ns.admin.k8s_node_name,
@@ -1429,6 +1456,9 @@ def run_terminate_pass(
             node_id=node_id,
             k8s_node_name=ns.admin.k8s_node_name,
             instance_id=ns.instance_id,
+            drain_phase=ns.admin.drain_phase,
+            blocker_reason="active_sandboxes" if refusal.get("sandboxes_active") else "drain_gate",
+            **identity,
             **fields,
         )
 
@@ -1484,6 +1514,7 @@ def report_local_snapshot_hints(
     cohort: str,
     logged: set[str],
     terminated: set[str],
+    **identity: str,
 ) -> None:
     """Name local-disk snapshots as the likely blocker, once per node.
 
@@ -1501,6 +1532,7 @@ def report_local_snapshot_hints(
         logged.add(ns.admin.id)
         emit_event(
             Event.TERMINATE_BLOCKED_LOCAL_SNAPSHOTS,
+            blocker_reason="local_snapshots_hint", drain_phase=ns.admin.drain_phase, **identity,
             cohort=cohort,
             node_id=ns.admin.id,
             k8s_node_name=ns.admin.k8s_node_name,
@@ -1777,6 +1809,12 @@ def validate_target_taint_key(
 
 
 def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
+    identity = {
+        "cluster": cfg.cluster,
+        "cohort_from": cfg.source_mng,
+        "cohort_to": cfg.cohort,
+        "rollout_kind": cfg.rollout_kind,
+    }
     last_phase: dict[str, str] = {}
     stuck_logged: set[str] = set()
     drain_issued: set[str] = set()
@@ -1839,13 +1877,10 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
 
     emit_event(
         Event.ROLLOUT_STARTED,
-        cluster=cfg.cluster,
+        **identity,
         source_mng=cfg.source_mng,
         target_mng=cfg.target_mng,
         cohort=cfg.cohort,
-        cohort_from=cfg.source_mng,
-        cohort_to=cfg.cohort,
-        rollout_kind=cfg.rollout_kind,
         max_concurrent_node_drains=cfg.max_concurrent_node_drains,
         headroom_count=cfg.headroom_count,
         initial_source_desired_size=cfg.initial_source_desired_size,
@@ -1878,7 +1913,14 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
             source = correlate_nodes(source_asg_inst, ec2_by_id, admin_nodes, ready)
             target = correlate_nodes(target_asg_inst, ec2_by_id, admin_nodes, ready)
 
-            observe_terminations(source, terminate_state, cohort=cfg.cohort, now=now)
+            blocked = observe_terminations(
+                source, terminate_state, cohort=cfg.cohort, now=now, **identity
+            )
+            replace_blocked = pick_terminate_blocked_by_replace_semantics(source)
+            blocked.update(
+                n.admin.id for n in replace_blocked
+                if n.admin and n.lifecycle_state not in ASG_TERMINATING_STATES
+            )
             remaining = [
                 {
                     "instance_id": n.instance_id,
@@ -1895,7 +1937,19 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
                 lowest_source_desired = source_mng.desired_size
                 last_decrement = now
             emit_phase_transitions(source, last_phase, mng="source", cohort=cfg.cohort)
-            detect_stuck(source, cfg.stuck_threshold_sec, stuck_logged, cohort=cfg.cohort)
+            health = detect_stuck(
+                source, cfg.stuck_threshold_sec, stuck_logged, cohort=cfg.cohort, **identity
+            )
+            # No row is expected once ASG termination starts. For a live
+            # instance, missing or unrecognized phase data isn't a healthy zero.
+            if any(
+                n.lifecycle_state in ASG_LIVE_STATES
+                and (n.admin is None or n.admin.drain_phase not in (None, *PHASES_IN_FLIGHT))
+                for n in source
+            ):
+                health = {}
+            else:
+                health["source_termination_blocked"] = len(blocked)
 
             # x/x/x reconcile: pull both MNGs back toward `min == desired ==
             # max`. Source `min` is held at `desired - pending_decrements`
@@ -1970,15 +2024,14 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
             # more than one numeric path.
             emit_event(
                 Event.TICK,
-                cluster=cfg.cluster,
+                **identity,
+                **health,
                 cohort=cfg.cohort,
-                cohort_from=cfg.source_mng,
-                cohort_to=cfg.cohort,
-                rollout_kind=cfg.rollout_kind,
                 source_desired=source_mng.desired_size,
                 source_live=src_remaining,
                 target_desired=target_mng.desired_size,
                 target_ready=tgt_ready,
+                target_ready_gap=max(0, target_mng.desired_size - tgt_ready),
                 total_capacity=source_mng.desired_size + target_mng.desired_size,
                 source_draining=sum(1 for n in source if n.rollout_phase == DrainPhase.DRAINING),
                 source_drained=sum(1 for n in source if n.rollout_phase == DrainPhase.DRAINED),
@@ -2000,11 +2053,8 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
                 )
                 emit_event(
                     Event.EVACUATION_POD_PENDING,
-                    cluster=cfg.cluster,
+                    **identity,
                     cohort=cfg.cohort,
-                    cohort_from=cfg.source_mng,
-                    cohort_to=cfg.cohort,
-                    rollout_kind=cfg.rollout_kind,
                     count=evacuation_pods_pending,
                 )
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
@@ -2015,11 +2065,8 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
                 # its underlying failure cause without a manual log scan.
                 emit_event(
                     Event.TICK_ERROR,
-                    cluster=cfg.cluster,
+                    **identity,
                     cohort=cfg.cohort,
-                    cohort_from=cfg.source_mng,
-                    cohort_to=cfg.cohort,
-                    rollout_kind=cfg.rollout_kind,
                     where="evacuation_pod_pending_query",
                     error=str(e),
                 )
@@ -2284,6 +2331,7 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
             if tgt_ready < needed_target:
                 emit_event(
                     Event.WAITING_TARGET_READY,
+                    **identity,
                     cohort=cfg.cohort,
                     target_ready=tgt_ready,
                     needed=needed_target,
@@ -2368,6 +2416,7 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
                 cohort=cfg.cohort,
                 state=terminate_state,
                 now=time.monotonic(),
+                **identity,
             )
 
             report_local_snapshot_hints(
@@ -2375,6 +2424,7 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
                 cohort=cfg.cohort,
                 logged=snapshot_blocked_logged,
                 terminated=terminate_state.issued,
+                **identity,
             )
 
             # Surface drained nodes whose drain was started without
@@ -2382,13 +2432,14 @@ def run_loop(cfg: Config, aws: AwsClients, api: AdminApi) -> int:
             # the source ASG auto-replace, breaking the rollout's
             # monotonic-shrink invariant. The operator should re-drain
             # them with the correct flag (admin CLI / direct API).
-            for ns in pick_terminate_blocked_by_replace_semantics(source):
+            for ns in replace_blocked:
                 assert ns.admin is not None
                 if ns.admin.id in replace_blocked_logged:
                     continue
                 replace_blocked_logged.add(ns.admin.id)
                 emit_event(
                     Event.TERMINATE_BLOCKED_REPLACE_SEMANTICS,
+                    blocker_reason="replace_semantics", drain_phase=ns.admin.drain_phase, **identity,
                     cohort=cfg.cohort,
                     node_id=ns.admin.id,
                     k8s_node_name=ns.admin.k8s_node_name,
@@ -2613,20 +2664,29 @@ def detect_stuck(
     threshold_sec: int,
     logged: set[str],
     cohort: str,
-) -> None:
+    **identity: str,
+) -> dict[str, int]:
     now = dt.datetime.now(tz=dt.timezone.utc)
+    stalled: dict[str, int] = {}
+    missing_start = False
     for n in nodes:
         if n.admin is None or n.rollout_phase != DrainPhase.DRAINING:
             continue
         started = n.admin.drain_started_at
-        if started is None:
+        if started is None or started.tzinfo is None:
+            missing_start = True
             continue
         elapsed = (now - started).total_seconds()
-        if elapsed < threshold_sec or n.admin.id in logged:
+        if elapsed < threshold_sec:
+            continue
+        if n.lifecycle_state not in ASG_TERMINATING_STATES:
+            stalled[n.admin.id] = int(elapsed)
+        if n.admin.id in logged:
             continue
         logged.add(n.admin.id)
         emit_event(
             Event.NODE_STUCK,
+            drain_phase=n.admin.drain_phase, **identity,
             cohort=cohort,
             node_id=n.admin.id,
             k8s_node_name=n.admin.k8s_node_name,
@@ -2634,6 +2694,9 @@ def detect_stuck(
             elapsed_sec=int(elapsed),
             sandboxes_active=n.admin.sandboxes_active,
         )
+    if missing_start:
+        return {}
+    return {"source_stalled": len(stalled), "oldest_stalled_sec": max(stalled.values(), default=0)}
 
 
 # --- CLI --------------------------------------------------------------------

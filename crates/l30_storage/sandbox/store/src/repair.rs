@@ -24,7 +24,8 @@ use std::sync::LazyLock;
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_portability::{
-    failed_repair_revert_eligibility, newest_suspend_snapshot_current,
+    capture_registered_at, failed_repair_revert_eligibility, newest_suspend_snapshot_current,
+    snapshot_has_durable_copy, snapshot_is_current_local_artifact,
 };
 use pplx_space_sql_locator::sql;
 
@@ -257,37 +258,57 @@ where
 /// **Inference.** Unplace a `suspended` sandbox whose stale active execution
 /// the caller just retired: `target_node_id` is backfilled from
 /// `active_node_id` when unset (so the wake-affinity pin is unchanged),
-/// `placement_changed_at` is deliberately not bumped, and the current local
-/// artifact marker is cleared. Returns whether the row was projected.
+/// `placement_changed_at` is deliberately not bumped, and the recovery
+/// artifact, if pinned, is unchanged. Returns whether the row was projected.
 ///
-/// Guarded only by [`newest_suspend_snapshot_current`], the proof that
-/// markerless restore would select a ready durable full suspend snapshot for
-/// this lifecycle cycle. There is no lifecycle predicate of its own: it
-/// relies on the caller's sandbox row lock and its `lifecycle = 'suspended'`
-/// re-check under that lock, in the same transaction.
+/// Keep the scan's [`newest_suspend_snapshot_current`] guard. A different
+/// current backup cannot vouch for a pin: require a durable full suspend
+/// backup of the exact artifact restore and retention match. Its recorded
+/// generation must match the retired execution, and the artifact's first
+/// registration must be at or after the latest lifecycle change, command
+/// or access. Registration can lag capture and a wake can reuse an active
+/// generation, so this does not prove which suspend produced the bytes.
 ///
-/// The caller must pass its open transaction.
+/// The caller must pass its open transaction holding the sandbox row lock
+/// after rechecking `lifecycle = 'suspended'`, and the generation matched by
+/// the execution retirement CAS.
 pub async fn unplace_suspended_after_execution_retired<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
+    retired_generation: i64,
 ) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    let markerless_snapshot_current = newest_suspend_snapshot_current("s");
-    let query = format!(
-        "UPDATE sandboxes s
+    static QUERY: LazyLock<String> = LazyLock::new(|| {
+        let current = newest_suspend_snapshot_current("s");
+        let pinned = snapshot_is_current_local_artifact("s", "pin");
+        let durable = snapshot_has_durable_copy("pin");
+        let captured = capture_registered_at("pin");
+        sql!(format!(
+            "UPDATE sandboxes s
                 SET placement = 'unplaced',
                     target_node_id = COALESCE(target_node_id, active_node_id),
-                    active_node_id = NULL,
-                    current_local_artifact_id = NULL,
-                    current_local_artifact_kind = NULL,
-                    current_local_artifact_origin = NULL
+                    active_node_id = NULL
               WHERE s.id = $1
-                AND ({markerless_snapshot_current})"
-    );
-    let projected = sqlx::query(sqlx::AssertSqlSafe(sql!(query.as_str())))
+                AND ({current})
+                AND (s.current_local_artifact_id IS NULL OR EXISTS (
+                    SELECT 1 FROM snapshots pin
+                     WHERE pin.sandbox_id = s.id
+                       AND pin.generation = $2
+                       AND {pinned}
+                       AND pin.type = 'full' AND pin.artifact_kind = 'full'
+                       AND pin.artifact_origin = 'suspend'
+                       AND s.current_local_artifact_origin = 'suspend'
+                       AND {durable}
+                       AND {captured} >= GREATEST(
+                           s.lifecycle_changed_at, s.last_command_at, s.last_access_at)
+                ))"
+        ))
+    });
+    let projected = sqlx::query(sqlx::AssertSqlSafe(QUERY.as_str()))
         .bind(sandbox_id)
+        .bind(retired_generation)
         .execute(tx.into_sqlx())
         .await?
         .rows_affected()

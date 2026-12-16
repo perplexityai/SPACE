@@ -28,6 +28,7 @@ export interface AdminNode {
   drain_mode: string | null;
   drain_started_at: string | null;
   k8s_node_name: string | null;
+  k8s_node_present?: boolean;
   cordoned: boolean | null;
   sandboxes_active: number | null;
   sandboxes_local_snapshots: number | null;
@@ -156,13 +157,9 @@ export function resultVerdictIn(text: string): ResultVerdict | null {
 // (`ReadinessBadge` in `ui/src/components/drain-preview.tsx`).
 export const NOT_CHECKED_TEXT = 'Not checked';
 
-// A non-200 the admin API answers a readiness check of one worker with on
-// purpose (`preview_within` in
-// `crates/l40_api/api/src/routes/admin/nodes/drain_preview.rs`), and the
-// label the node page's panel names it by: "Could not check this node
-// (<label>)" (`failureLabel` in `ui/src/lib/drain-preview.ts`). `holds` is
-// what the admin node read before the check must show for the step to
-// accept it.
+// The step accepts a non-200 only when its status, reason and the node's
+// state before the check (`holds`) match. The panel uses `label` for the
+// failure box unless a validated activity-only 409 calls for a recheck.
 export interface PreviewRefusal {
   status: number;
   reason: string;
@@ -190,7 +187,8 @@ export const ACCEPTED_PREVIEW_REFUSALS: readonly PreviewRefusal[] = [
   // states, such as a just-stopped one whose execution row still counts as
   // a restore in flight until the ownership TTL (300 s) ages it out. The step
   // meets it right after seeding. It can't read execution rows, so it accepts
-  // this on any worker; the console shows it as a plain error.
+  // this on any worker. The error label applies only when other evidence
+  // prevents an activity-only presentation.
   { status: 409, reason: 'lifecycle_settling', label: 'error', holds: () => true },
 ];
 

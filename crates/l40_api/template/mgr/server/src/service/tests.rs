@@ -2074,6 +2074,116 @@ fn prune_base_snapshots_except_keeps_old_build_snapshots() {
     assert_eq!(new_snapshots[0].memory_mib, 2048);
 }
 
+enum CaptureReply {
+    Done,
+    Unavailable,
+    ResourceExhausted,
+    NotFound,
+    Refused,
+    NoReply,
+}
+
+use CaptureReply::{Done, NoReply, NotFound, Refused, ResourceExhausted, Unavailable};
+
+impl CaptureReply {
+    async fn respond<T: Default>(&self) -> Result<Response<T>, Status> {
+        match self {
+            Done => Ok(Response::new(T::default())),
+            Unavailable => Err(Status::unavailable("connection refused")),
+            ResourceExhausted => Err(Status::resource_exhausted("capacity exhausted")),
+            NotFound => Err(Status::not_found("gone")),
+            Refused => {
+                Err(pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status("retained"))
+            }
+            NoReply => std::future::pending().await,
+        }
+    }
+}
+
+#[rstest::rstest]
+#[case::delete_unavailable(&[Done], &[Unavailable, Unavailable, Done], false)]
+#[case::delete_capacity_without_hint(&[Done], &[ResourceExhausted, Done], false)]
+#[case::both_unavailable(&[Unavailable, Done], &[Unavailable, Done], false)]
+#[case::lost_reply(&[Done], &[NoReply, Done], false)]
+#[case::already_gone(&[Done], &[NotFound], false)]
+#[case::refused(&[Done], &[Refused], true)]
+#[case::exhausted(&[NoReply, NoReply], &[NoReply, NoReply], true)]
+#[tokio::test(start_paused = true)]
+async fn temporary_sandbox_cleanup_preserves_capture_result(
+    #[case] stop: &[CaptureReply],
+    #[case] delete: &[CaptureReply],
+    #[case] row_remains: bool,
+) {
+    use std::cell::{Cell, RefCell};
+    use std::time::Duration;
+
+    let id = Uuid::now_v7().to_string();
+    let present = Cell::new(false);
+    let calls = RefCell::new(Vec::new());
+    let interrupted = matches!(stop[0], Unavailable);
+    let (mut stops, mut deletes) = (stop.iter(), delete.iter());
+    let started = tokio::time::Instant::now();
+    let result = TemplateManagerService::capture_in_temporary_sandbox(
+        async {
+            assert!(!present.replace(true));
+            Ok(Response::new(sbx_proto::CreateResponse {
+                sandbox_id: id.clone(),
+                ..Default::default()
+            }))
+        },
+        60,
+        async |sandbox_id| {
+            assert_eq!(sandbox_id, id);
+            if interrupted {
+                Err(Status::internal("capture interrupted"))
+            } else {
+                Ok(snapshots::BuiltBaseSnapshot { memory_mib: 768 })
+            }
+        },
+        |request| {
+            assert_eq!(request.sandbox_id, id);
+            calls.borrow_mut().push("stop");
+            stops.next().expect("unexpected Stop retry").respond()
+        },
+        |request| {
+            assert_eq!(request.sandbox_id, id);
+            assert!(!request.blocking);
+            calls.borrow_mut().push("delete");
+            let reply = deletes.next().expect("unexpected Delete retry");
+            if matches!(reply, Done | NotFound) {
+                present.set(false);
+            }
+            reply.respond()
+        },
+    )
+    .await;
+
+    if interrupted {
+        let Err(error) = result else {
+            panic!("capture failure was lost")
+        };
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert_eq!(error.message(), "capture interrupted");
+    } else {
+        assert_eq!(result.unwrap().memory_mib, 768);
+    }
+    assert_eq!(
+        present.get(),
+        row_remains,
+        "unexpected sandbox presence after capture"
+    );
+    assert_eq!(
+        calls.into_inner(),
+        [vec!["stop"; stop.len()], vec!["delete"; delete.len()]].concat(),
+        "unexpected cleanup call order or count"
+    );
+    if matches!(stop[0], NoReply) {
+        assert_eq!(started.elapsed(), Duration::from_secs(120));
+    } else if delete.len() > 1 {
+        assert!(!started.elapsed().is_zero(), "retries must back off");
+    }
+}
+
 #[test]
 fn reconcile_desired_base_snapshot_prunes_idle_template_locks() {
     let conn = crate::db::test_conn();
@@ -3075,5 +3185,46 @@ async fn legacy_guest_policy_does_not_require_a_retired_execution_environment() 
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+/// A valid policy with one forward rule, which this Manager refuses until
+/// forwarding ships.
+fn policy_with_egress_forward_rule() -> pplx_space_net_common::NetworkPolicyV1 {
+    use pplx_space_net_common::{
+        EgressDestinationV1, EgressForwardRuleV1, EgressForwardTargetV1,
+        NetworkCredentialDestinationV1, NetworkPolicyV1, TlsInterception,
+    };
+    let mut policy = NetworkPolicyV1::deny_all();
+    policy.tls_interception = TlsInterception::On;
+    policy.egress.allow = vec![EgressDestinationV1::Domain(
+        "api.example.test".parse().unwrap(),
+    )];
+    policy.egress.forward_rules = vec![EgressForwardRuleV1 {
+        rule_id: "r1".into(),
+        destination: NetworkCredentialDestinationV1::new(
+            "api.example.test".parse().unwrap(),
+            None,
+            None,
+        )
+        .unwrap(),
+        target: EgressForwardTargetV1::new("proxy.example.net".parse().unwrap(), None, None)
+            .unwrap(),
+        credential_header_bindings: Vec::new(),
+    }];
+    policy
+}
+
+#[test]
+fn template_network_policy_proto_rejects_egress_forward_rules() {
+    let err = proto_network_policy_to_common(&NetworkPolicyProto::from(
+        &policy_with_egress_forward_rule(),
+    ))
+    .expect_err("forward rules must be refused");
+
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        err.message(),
+        pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED
     );
 }

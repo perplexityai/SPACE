@@ -685,6 +685,47 @@ async fn a_delete_reaches_the_node_api_when_its_pod_worker_is_gone() -> TestResu
             0,
             "published={published}: the admitted delete releases the execution"
         );
+        let (m_sbx, m_name) = (SandboxId::new(), "space-sbx-teardown-mismatch-g1");
+        insert_unplaced_k8s_sandbox(&db.pool, m_sbx, "deleting").await?;
+        let mut m_seed = ExecutionSeed::running(m_name, pod_uid);
+        if !published {
+            m_seed.k8s_node_name = Some("worker-other");
+        }
+        insert_execution(&db.pool, m_sbx, m_seed).await?;
+        let mut m_pod = sandbox_pod(
+            m_name,
+            pod_uid,
+            m_sbx,
+            1,
+            "Running",
+            published.then_some(UNDIALED_POD_IP),
+        );
+        if published {
+            m_pod.spec.get_or_insert_with(Default::default).node_name = Some("worker-other".into());
+        }
+        let m_json = serde_json::to_value(&m_pod)?;
+        let (f_client, _) = scripted_kube_client(move |req| match req.method {
+            Method::GET => KubeReply::Json(StatusCode::OK, m_json.clone()),
+            _ => kube_status(StatusCode::NOT_FOUND, "NotFound"),
+        });
+        let pods = vec![
+            m_pod,
+            super::hydration_and_suspend::node_api_pod(worker.port),
+        ];
+        let mut f_sub = substrate_with_store_client_proxy_port_and_pods(
+            db.pool.clone(),
+            f_client,
+            DEFAULT_SANDBOX_PROXY_PORT,
+            pods,
+        );
+        (
+            f_sub.k8s.node_api_port,
+            f_sub.budgets.teardown_worker_connect,
+        ) = (1, Duration::from_millis(50));
+        let err = f_sub.delete_execution(m_sbx).await.unwrap_err();
+        assert!(matches!(err, SubstrateError::NodeDeleteNotAdmitted { .. }));
+        assert_eq!(worker.received("WorkerApi/DeleteSandbox").len(), 1);
+        assert_eq!(active_execution_count(&db.pool, m_sbx).await?, 1);
     }
     Ok(())
 }

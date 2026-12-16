@@ -299,9 +299,16 @@ async fn each_view_answers_the_stored_progress() -> TestResult {
             "next_after": null,
         })
     );
-    // No node of the canary's other targets is registered.
+    // No node of the canary's other targets is registered, so each is
+    // removed, until one registers with no status yet, so it's offline.
     let pending = get(&h, format!("{path}/items?phase=pending")).await;
-    assert_eq!(pending["items"][0]["blocker"], "node_offline");
+    assert_eq!(pending["items"][0]["blocker"], "node_removed");
+    let registered: Uuid = serde_json::from_value(pending["items"][1]["node_id"].clone())?;
+    pplx_space_node_test_fixtures::insert_ready_worker_node(pool, NodeId::from_uuid(registered))
+        .await?;
+    let pending = get(&h, format!("{path}/items?phase=pending")).await;
+    let blockers = [0, 1].map(|i| &pending["items"][i]["blocker"]);
+    assert_eq!(blockers, [&json!("node_removed"), &json!("node_offline")]);
 
     // A page past PAGE_SIZE, and the cursor taken back.
     sqlx::query(sql!(

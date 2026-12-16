@@ -719,3 +719,144 @@ async fn hold_certified_edges_shared_defers_concurrent_edge_recomputation() -> T
     ));
     Ok(())
 }
+
+async fn wait_for_pg_blocker(pool: &PgPool, blocked: i32, blocker: i32, label: &str) -> TestResult {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let blockers: Vec<i32> = sqlx::query_scalar(sql!("SELECT unnest(pg_blocking_pids($1))"))
+            .bind(blocked)
+            .fetch_all(pool)
+            .await?;
+        if blockers.contains(&blocker) {
+            return Ok(());
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "waiting on {label}; saw {blockers:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+async fn begin_with_pid(
+    pool: &PgPool,
+) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, i32), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(sql!("SET LOCAL lock_timeout = '10s'"))
+        .execute(&mut *tx)
+        .await?;
+    let pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *tx)
+        .await?;
+    Ok((tx, pid))
+}
+
+async fn join_contending_task<T>(
+    mut task: tokio::task::JoinHandle<Result<T, pplx_space_postgres_pool::DbError>>,
+    label: &'static str,
+) -> Result<T, Box<dyn std::error::Error + Send + Sync>> {
+    match tokio::time::timeout(std::time::Duration::from_secs(5), &mut task).await {
+        Ok(joined) => Ok(joined??),
+        Err(_) => {
+            task.abort();
+            let _ = task.await;
+            Err(format!("timed out joining {label} after blocker released").into())
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unretired_environments_locked_defers_writers_waits_for_commits_and_blocks_retirement()
+-> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(8).await? else {
+        return Ok(());
+    };
+    let (env_a, env_b, env_c) = (environment(1), environment(2), environment(3));
+    let (node_keep, node_veto, node_new) = (
+        node(&db.pool).await?,
+        node(&db.pool).await?,
+        node(&db.pool).await?,
+    );
+    let keep_report = [certified(env_a, &[env_b], &[]), certified(env_b, &[], &[])];
+    let veto_report = [certified(env_a, &[], &[]), certified(env_b, &[], &[])];
+    assert_eq!(
+        record(&db.pool, node_keep, &keep_report).await?,
+        CertificationOutcome::Recorded
+    );
+    assert_eq!(
+        record(&db.pool, node_veto, &veto_report).await?,
+        CertificationOutcome::Recorded
+    );
+
+    // 1. Open locked reader shares with a second reader, keeps unchanged
+    //    reports wait-free (`Unchanged`), defers changed publications (edge
+    //    changes and new-row inserts) and `recompute_all_edges` immediately
+    //    without blocking `PublishNodeState`, and blocks direct `retired_at`
+    //    writes via `FOR SHARE`.
+    let (mut reader_a, reader_a_pid) = begin_with_pid(&db.pool).await?;
+    let rows_a = unretired_environments_locked(&mut *reader_a).await?;
+    assert_eq!(rows_a.len(), 2);
+
+    let (mut reader_b, _) = begin_with_pid(&db.pool).await?;
+    assert_eq!(unretired_environments_locked(&mut *reader_b).await?, rows_a);
+    reader_b.commit().await?;
+
+    assert_eq!(
+        record(&db.pool, node_keep, &keep_report).await?,
+        CertificationOutcome::Unchanged
+    );
+    assert_eq!(
+        record(&db.pool, node_veto, &[certified(env_b, &[], &[])]).await?,
+        CertificationOutcome::Deferred
+    );
+    assert_eq!(
+        record(&db.pool, node_new, &[certified(env_c, &[], &[])]).await?,
+        CertificationOutcome::Deferred
+    );
+    assert_eq!(
+        recompute_all_edges(&pplx_space_postgres_pool::Db::from(db.pool.clone())).await?,
+        RecomputeOutcome::Deferred
+    );
+
+    let (mut retire_tx, retire_pid) = begin_with_pid(&db.pool).await?;
+    let env_b_str = env_b.to_string();
+    let retire_task = tokio::spawn(async move {
+        sqlx::query(sql!(
+            "UPDATE runtime_environments SET retired_at = now() WHERE environment_ref = $1"
+        ))
+        .bind(&env_b_str)
+        .execute(&mut *retire_tx)
+        .await
+        .map_err(pplx_space_postgres_pool::DbError::from)?;
+        retire_tx
+            .commit()
+            .await
+            .map_err(pplx_space_postgres_pool::DbError::from)
+    });
+    wait_for_pg_blocker(&db.pool, retire_pid, reader_a_pid, "retire on FOR SHARE").await?;
+    reader_a.commit().await?;
+    join_contending_task(retire_task, "retire on FOR SHARE").await?;
+
+    // 2. Uncommitted publication (new row `env_c` + edge unblock on `env_a`)
+    //    holds the exclusive aggregate lock, forcing `unretired_environments_locked`
+    //    to wait and then observe the committed catalog snapshot.
+    let (mut pub_tx, pub_pid) = begin_with_pid(&db.pool).await?;
+    assert_eq!(
+        record_node_certifications(&mut *pub_tx, node_veto, &[certified(env_c, &[], &[])]).await?,
+        CertificationOutcome::Recorded
+    );
+
+    let (mut reader_c, reader_c_pid) = begin_with_pid(&db.pool).await?;
+    let reader_task = tokio::spawn(async move {
+        let rows = unretired_environments_locked(&mut *reader_c).await?;
+        reader_c.commit().await?;
+        Ok::<_, pplx_space_postgres_pool::DbError>(rows)
+    });
+    wait_for_pg_blocker(&db.pool, reader_c_pid, pub_pid, "reader on aggregate lock").await?;
+    pub_tx.commit().await?;
+    let after = join_contending_task(reader_task, "reader on aggregate lock").await?;
+    let refs: Vec<String> = after.iter().map(|r| r.environment_ref.clone()).collect();
+    assert_eq!(refs, vec![env_a.to_string(), env_c.to_string()]);
+    assert_eq!(after[0].upgrade_edges, vec![env_b.to_string()]);
+    Ok(())
+}

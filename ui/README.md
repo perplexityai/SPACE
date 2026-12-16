@@ -22,17 +22,16 @@ an explicit pair.
 
 ## API proxy routing
 
-The console proxies API calls through its own origin. `next build` evaluates
-the rewrites in `next.config.js` once and bakes them into the build, so these
-variables must be set when the image is built (`docker/Dockerfile.ui` takes
-each as a build argument); setting them on the running container has no
-effect.
+The console proxies API calls through its own origin (`vite.config.ts` in
+development and `server.js` in production). Proxy targets are read at runtime
+from the environment, and `docker/Dockerfile.ui` also accepts each variable as a
+build argument to set the image's default `ENV` values.
 
 | Variable | Routes | Default |
 |---|---|---|
 | `NEXT_PUBLIC_API_URL` | `/api/*`, `/auth/*` | `http://localhost:8080` |
 | `NEXT_PUBLIC_ADMIN_API_URL` | `/admin/*` | unset: `NEXT_PUBLIC_API_URL` |
-| `NEXT_PUBLIC_DATA_PLANE_URL` | `/v1/sessions/*` (command and terminal streams) | `http://localhost:8090` (the Dockerfile's default; a `next build` outside it without the variable uses `http://space-data-plane:8090`) |
+| `NEXT_PUBLIC_DATA_PLANE_URL` | `/v1/sessions/*` (command and terminal streams) | `http://localhost:8090` (in `Dockerfile.ui` and development; `server.js` outside it defaults to `http://space-data-plane:8090`) |
 
 An unset or empty `NEXT_PUBLIC_ADMIN_API_URL` keeps the admin routes on the
 main API origin. Set it to the origin of a dedicated admin API

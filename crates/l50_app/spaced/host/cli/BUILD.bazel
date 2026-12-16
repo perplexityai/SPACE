@@ -1,0 +1,86 @@
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
+
+space_rust_binary(
+    name = "spaced-host",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/l40_api/spaced/host/client:lib": "pplx_space_spaced_host_client",
+    },
+    crate_name = "spaced_host",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/cli:lib",
+        "//crates/l20_domain/guest/process:lib",
+        "//crates/l20_domain/host/layout:lib",
+        "//crates/l40_api/spaced/host/client:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:prost-types-0.14.4",
+        "@crates//:tokio-1.53.3",
+    ],
+)
+
+space_rust_test(
+    name = "spaced-host_test",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/l40_api/spaced/guest/server:lib": "pplx_space_spaced_guest_server",
+        "//crates/l40_api/spaced/host/client:lib": "pplx_space_spaced_host_client",
+        "//crates/l40_api/spaced/host/server:lib": "pplx_space_spaced_host_server",
+    },
+    crate_name = "spaced_host",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/cli:lib",
+        "//crates/l20_domain/guest/process:lib",
+        "//crates/l20_domain/host/layout:lib",
+        "//crates/l40_api/spaced/host/client:lib",
+        "@crates//:anyhow-1.0.104",
+        "@crates//:clap-4.6.7",
+        "@crates//:prost-types-0.14.4",
+        "@crates//:tokio-1.53.3",
+    ],
+)
+
+space_rust_test(
+    name = "integration_output",
+    srcs = ["tests/output.rs"],
+    aliases = {
+        "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
+        "//crates/l20_domain/host/layout:lib": "pplx_space_host_layout",
+        "//crates/l40_api/spaced/guest/server:lib": "pplx_space_spaced_guest_server",
+        "//crates/l40_api/spaced/host/client:lib": "pplx_space_spaced_host_client",
+        "//crates/l40_api/spaced/host/server:lib": "pplx_space_spaced_host_server",
+    },
+    compile_data = [":spaced-host"],
+    crate_name = "output",
+    crate_root = "tests/output.rs",
+    data = [":spaced-host"],
+    edition = "2024",
+    rustc_env = {
+        "CARGO_BIN_EXE_spaced-host": "$(rootpath :spaced-host)",
+    },
+    tags = ["external"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l20_domain/guest/process:lib",
+        "//crates/l40_api/spaced/guest/server:lib",
+        "//crates/l40_api/spaced/host/client:lib",
+        "//crates/l40_api/spaced/host/server:lib",
+        "@crates//:nix-0.31.3",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tokio-util-0.7.19",
+    ],
+)

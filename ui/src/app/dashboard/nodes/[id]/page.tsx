@@ -1,9 +1,6 @@
-'use client';
-
 import { useEffect, useRef, useState } from 'react';
-import Link from 'next/link';
-import { useParams } from 'next/navigation';
-import { Alert, App, Button, Card, Collapse, Descriptions, Result, Select, Space, Switch, Table, Tag, Tooltip, Typography, type TableColumnsType } from 'antd';
+import { Link, useParams } from 'wouter';
+import { Alert, App, Button, Card, Collapse, Descriptions, Input, Result, Select, Space, Switch, Table, Tag, Tooltip, Typography, type TableColumnsType } from 'antd';
 import { ArrowLeftOutlined, EyeOutlined, ReloadOutlined } from '@ant-design/icons';
 
 import { adminApi } from '@/lib/api';
@@ -25,15 +22,19 @@ import {
   formatDuration,
   drainStage,
   groupHolds,
-  heartbeat,
   historyMayBeTruncated,
   holdGatesLabel,
+  holdSandboxFilter,
   holdSentence,
   kubeNodePresence,
+  liveness,
+  nodeGone as isNodeGone,
   residencyLabel,
   terminateRefusal,
+  unlistedReasons,
   type ActionRefusal,
   type AuditEventRow,
+  type HoldKind,
   type NodeHold,
   type NodeHoldsResponse,
 } from '@/lib/node-drain';
@@ -47,7 +48,7 @@ import {
   closesOnDrainChange,
   drainSeen,
   holdDeadlineMs,
-  holdWhy,
+  holdNotice,
   isV2Drain,
   isV2DrainBody,
   parseHoldSeconds,
@@ -112,20 +113,50 @@ const NODE_POLL_MS = 5_000;
 const HISTORY_POLL_MS = 15_000;
 const COUNTS_POLL_MS = 30_000;
 const READ_TIMEOUT_MS = 30_000;
+const HOLDS_PAGE_SIZE = 10;
 
 type ReadMode = 'poll' | 'next';
 
-function drainPhaseColor(phase: string | null) {
-  switch (phase) {
-    case 'draining':
-      return 'orange';
-    case 'drained':
-      return 'blue';
-    case 'terminating':
-      return 'red';
-    default:
-      return 'default';
-  }
+// Filtering temporarily controls disclosure. Keep the operator's own choice
+// across searches and polls, and mount a fresh first page for each query.
+function HoldKindRows({ kind, initiallyOpen, columns, search, truncated }: {
+  kind: HoldKind;
+  initiallyOpen: boolean;
+  columns: TableColumnsType<NodeHold>;
+  search: string;
+  truncated: boolean;
+}) {
+  const [expanded, setExpanded] = useState(initiallyOpen);
+  const matches = holdSandboxFilter(search);
+  const rows = matches ? kind.rows.filter(matches) : kind.rows;
+  const open = matches ? rows.length > 0 : expanded;
+  const count = matches ? `${rows.length} of ${kind.rows.length}${truncated ? ' listed' : ''}` : kind.rows.length;
+  return (
+    <details data-hold-kind={kind.reason} open={open}>
+      <summary aria-disabled={!!matches} onClick={(event) => {
+        event.preventDefault();
+        if (!matches) setExpanded(!expanded);
+      }}>
+        <span className="hold-kind">
+          <Text strong>{kind.reason.replaceAll('_', ' ')} · {count}</Text>
+          <span>{kind.explanation}</span>
+          <Text type="secondary">Age {kind.age}</Text>
+          <Text type="secondary">Counted by {kind.gates}</Text>
+        </span>
+      </summary>
+      {open ? (
+        <Table
+          key={search}
+          size="small"
+          rowKey="sandbox_id"
+          dataSource={rows}
+          columns={columns}
+          scroll={{ x: 860 }}
+          pagination={{ pageSize: HOLDS_PAGE_SIZE, showSizeChanger: false, hideOnSinglePage: true }}
+        />
+      ) : null}
+    </details>
+  );
 }
 
 export default function NodeDetailPage() {
@@ -180,6 +211,7 @@ export default function NodeDetailPage() {
   const [events, setEvents] = useState<AuditEventRow[] | null>(null);
   const [eventsError, setEventsError] = useState<string | null>(null);
   const [holds, setHolds] = useState<NodeHoldsResponse | null>(null);
+  const [holdSearch, setHoldSearch] = useState('');
   const [holdsError, setHoldsError] = useState<{ status: number | null; message: string } | null>(null);
   // The history's filters: lifecycles, and failed since the drain started.
   const [historyLifecycles, setHistoryLifecycles] = useState<string[]>([]);
@@ -366,6 +398,7 @@ export default function NodeDetailPage() {
     setEvents(null);
     setEventsError(null);
     setHolds(null);
+    setHoldSearch('');
     setHoldsError(null);
     setRefusal(null);
     previewRequest.current += 1;
@@ -568,26 +601,62 @@ export default function NodeDetailPage() {
     : null;
   const cordoned = cordonedText(node.cordoned);
   const runtimeLines = runtimeInstallationLines(node.runtime_installations);
-  const beat = heartbeat(node, nowMs);
+  const live = liveness(node, nowMs);
+  const heartbeatHint = {
+    live: 'The latest status observation was reachable and is still fresh.',
+    stale: 'There is no fresh status. The age is time since the last observation or heartbeat.',
+    unreachable: 'The last attempt to reach the node failed. It may have stopped answering earlier.',
+    never: 'No status or heartbeat has been received from this node.',
+  }[live.state];
+  const summaryCount = (value: number | null | undefined, label: string) => value == null
+    ? `${label}: ${countsFailed ? 'unavailable' : '—'}`
+    : `${value} ${label}${countsFailed ? ' (stale)' : ''}`;
+  const unhealthySlots = slots?.degraded != null && slots.quarantined != null ? slots.degraded + slots.quarantined : null;
   const elapsed = drainElapsedMs(node, nowMs);
   const kubeNode = kubeNodePresence(node);
+  const gone = isNodeGone(node, live);
+  const presence = (
+    <Tooltip title={kubeNode === 'unknown' ? 'The API has not reported whether this Kubernetes Node exists.'
+      : kubeNode === 'absent' && !gone ? "This node's last status is still fresh, so it is not treated as gone. The Kubernetes Node may have just been removed, or the API's Node cache may be behind."
+        : node.k8s_node_name}>
+      <Text type={gone ? 'warning' : kubeNode === 'absent' ? 'secondary' : undefined}>
+        Kubernetes Node: {kubeNode === 'absent' ? 'not found' : kubeNode === 'present' ? 'present' : kubeNode === 'unknown' ? 'not reported' : '—'}
+      </Text>
+    </Tooltip>
+  );
   const history = events ? drainHistory(events, node.id) : [];
   const actions = nodeActions(node, substrate);
   const uploadAction = actions.find((item) => item.action === 'force-upload-local-snapshots');
   const stage = drainStage(node);
-  const holdGroups = holds ? groupHolds(holds.holds, stage) : [];
+  const holdGroups = holds ? groupHolds(holds.holds, stage, nowMs) : [];
+  const needsYou = holdGroups.find((g) => g.key === 'needs_you')?.rows.length ?? 0;
+  const countedHolds = holdGroups.reduce((total, g) => total + (g.key === 'not_counted' ? 0 : g.rows.length), 0);
   const residency = holds ? residencyLabel(holds.residency_evidence) : null;
   const terminateCounted = holds?.holds.filter((h) => h.counted_by.terminate).length ?? 0;
   // Whether any term counts a row: the rows listed but not counted do not
   // hold the node.
   const heldByTerms = holds ? holds.term_counts.resident + holds.term_counts.drain_blocker + holds.term_counts.active_resident > 0 : false;
   const nothingHolds = 'Nothing holds this node: no sandbox the drain or terminate counts.';
-  const age = (at: string) => formatDuration(nowMs - new Date(at).getTime());
+  const age = (at: string) => Number.isFinite(Date.parse(at)) ? formatDuration(nowMs - Date.parse(at)) : 'unknown';
+  // Keep upload beside local snapshots when available, and in the action
+  // bar when the API doesn't list them. Never offer two identical buttons.
+  const uploadGroup = uploadAction && holdGroups.find((g) => g.rows.some((h) => h.reason === 'local_only_snapshot'));
+  const failing = health?.node_ctl?.reconciliations?.filter((r) => r.last_error) ?? [];
+  const emptyHolds = holds && !holdsError && !heldByTerms && !holds.total && !holds.truncated;
+  const gatesHelp = 'The sandboxes the drain and terminate gates count against this node, as the API reads them now. The drain also waits for the evacuations it has in flight, which only the cluster-controller knows; a sandbox an evacuation is moving still shows here, as evacuating. Whether the drain also waits on a row only terminate counts depends on the cluster-controller’s termination-blocking gate, which the API does not report.';
   // An API without the History's parameters answers no `next_cursor`.
   const historyIgnored = page !== null && !('next_cursor' in page);
-  const holdColumns: TableColumnsType<NodeHold> = [
+  const notice = holdNotice(node);
+  const whyColumn = (urgent: boolean): TableColumnsType<NodeHold> => notice ? [] : [{
+    title: 'Why',
+    render: (_, h) => {
+      const why = <span data-hold-why>{holdSentence(h, nowMs, holds?.stuck_transient_after_secs ?? 600, stage, node.drain_phase)}</span>;
+      return urgent ? why : <details><summary>Why</summary>{why}</details>;
+    },
+  }];
+  const holdColumns = (urgent: boolean): TableColumnsType<NodeHold> => [
     {
-      title: 'Sandbox', dataIndex: 'sandbox_id', width: 300,
+      title: 'Sandbox', dataIndex: 'sandbox_id', width: 380,
       render: (sid: string) => <Link href={`/dashboard/sandboxes/${publicSandboxIdFromAny(sid)}`}><code>{publicSandboxIdFromAny(sid)}</code></Link>,
     },
     {
@@ -599,12 +668,7 @@ export default function NodeDetailPage() {
         </Space>
       ),
     },
-    {
-      title: 'Why',
-      // A v2 drain's holds aren't the v1 drain's to act on: its progress
-      // panel says what it waits on.
-      render: (_, h) => holdWhy(node, () => holdSentence(h, nowMs, holds?.stuck_transient_after_secs ?? 600, stage, node.drain_phase)),
-    },
+    ...whyColumn(urgent),
     {
       title: 'Counted by', width: 250,
       render: (_, h) => {
@@ -615,22 +679,30 @@ export default function NodeDetailPage() {
   ];
 
   return (
-    <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+    <Space orientation="vertical" size={12} style={{ width: '100%' }} className="node-page">
+      <style>{`
+        .node-page summary { cursor: pointer; }
+        .node-page summary:not([aria-disabled="true"]):hover { text-decoration: underline; }
+        .node-page summary[aria-disabled="true"] { cursor: default; }
+        .node-stats { display: grid; gap: 12px; grid-template-columns: repeat(3, minmax(0, 1fr)); overflow-wrap: anywhere; }
+        @media (max-width: 840px) { .node-stats { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); } }
+        @media (min-width: 1370px) { .node-stats { grid-template-columns: 0.75fr 1.25fr 1fr 1fr 1.1fr 1fr; } }
+        .node-stats > div { display: flex; flex-direction: column; align-items: start; gap: 4px; }
+        .node-stats strong { font-size: 17px; font-variant-numeric: tabular-nums; }
+        .node-page [data-hold-kind] > summary { padding-block: 6px; }
+        .hold-kind { display: inline-grid; vertical-align: top; width: calc(100% - 24px); gap: 12px;
+          grid-template-columns: minmax(165px, 1fr) 2fr 1fr 1.2fr; overflow-wrap: anywhere; }
+        @media (max-width: 1060px) { .hold-kind { grid-template-columns: 1fr 1fr; gap: 4px; } }
+        @media (max-width: 700px) { .hold-kind { grid-template-columns: 1fr; } }
+      `}</style>
       <Space align="center" style={{ width: '100%', justifyContent: 'space-between' }} wrap>
-        <Space align="center">
+        <Space align="center" wrap>
           <Link href="/dashboard/nodes"><ArrowLeftOutlined /> Nodes</Link>
-          <Title level={3} style={{ margin: 0 }}>{node.name || node.address || node.id}</Title>
+          <Title level={3} style={{ margin: 0, overflowWrap: 'anywhere' }}>{node.name || node.address || node.id}</Title>
           <Tag>{node.role}</Tag>
-          {node.drain_phase ? <Tag color="orange">{node.drain_phase} · {v2Drain ? 'v2' : otherEngine ?? node.drain_mode ?? 'gentle'}</Tag> : null}
-          {node.cordoned ? <Tag color="orange">cordoned</Tag> : null}
-          <Tag color={node.scheduling_status === 'ready' ? 'green' : 'default'}>{node.scheduling_status ?? 'unknown'}</Tag>
+          <Tag color={node.scheduling_status === 'ready' && live.state === 'live' ? 'green' : 'default'}>{node.scheduling_status ?? 'unknown'}</Tag>
         </Space>
         <Space wrap>
-          {actions.map((item) => (
-            <Button key={item.label} danger={item.dangerous} loading={busy === item.label} disabled={!!busy} onClick={() => runAction(item)}>
-              {item.label}
-            </Button>
-          ))}
           {previewable ? (
             <Tooltip title={PREVIEW_TOOLTIP}>
               <Button icon={<EyeOutlined />} loading={previewing} onClick={runPreview}>Check v2 drain readiness</Button>
@@ -638,6 +710,22 @@ export default function NodeDetailPage() {
           ) : null}
           <Button icon={<ReloadOutlined />} onClick={refreshAll} disabled={!!busy}>Refresh</Button>
         </Space>
+      </Space>
+
+      <Space wrap size={18}>
+        {node.address ? <Text>{node.address}</Text> : null}
+        {!hasHealth && kubeNode !== 'none' ? presence : null}
+        {!hasHealth ? (
+          <>
+            <Text type={node.drain_phase ? 'warning' : undefined}>Phase {node.drain_phase ?? 'not draining'}</Text>
+            {v2Drain || otherEngine ? <Text>Engine {otherEngine ?? 'v2'}</Text>
+              : node.drain_phase ? <Text>Mode {node.drain_mode ?? 'gentle'}</Text> : null}
+            {cordoned !== null ? <Text type={node.cordoned ? 'warning' : 'secondary'}>{node.cordoned ? 'cordoned' : 'not cordoned'}</Text> : null}
+          </>
+        ) : null}
+        {node.instance_id ? <Text copyable>{node.instance_id}</Text> : null}
+        {node.node_group_id ? <Text type="secondary">Group {node.node_group_id}</Text> : null}
+        {loadedAtMs ? <Text type="secondary">updated {new Date(loadedAtMs).toLocaleTimeString()}, every {NODE_POLL_MS / 1000} s</Text> : null}
       </Space>
 
       {refreshError ? (
@@ -651,12 +739,65 @@ export default function NodeDetailPage() {
       ) : null}
 
       {hasHealth ? (
-        <Card
-          size="small"
-          title="Drain"
-          id="drain"
-          extra={loadedAtMs ? <Text type="secondary">updated {new Date(loadedAtMs).toLocaleTimeString()}, every {NODE_POLL_MS / 1000} s</Text> : null}
-        >
+        <section id="drain" aria-label="Node summary">
+          <Card size="small">
+            <div className="node-stats">
+              <div>
+                <Text type="secondary">Heartbeat</Text>
+                <Tooltip title={heartbeatHint}>
+                  <Text strong type={live.state === 'live' ? 'success' : 'danger'}>
+                    {live.state === 'never' ? 'never reported' : live.state}
+                  </Text>
+                </Tooltip>
+                <Text>{live.state === 'unreachable' ? `failed ≥ ${formatDuration(live.atLeastMs)} ago`
+                  : live.state === 'stale' ? `${formatDuration(live.silentMs)} ago`
+                    : live.state === 'live' ? `${formatDuration(Math.max(0, nowMs - live.observedAtMs))} ago` : 'never'}</Text>
+              </div>
+              <div>
+                <Text type="secondary">Health</Text>
+                <Text strong type={health && (!health.reachable || !health.healthy) ? 'danger' : undefined}>
+                  {!health ? 'not reported' : !health.reachable ? 'unreachable' : !health.healthy ? 'unhealthy' : live.state === 'live' ? 'healthy' : 'last healthy'}
+                </Text>
+                {presence}
+                {cordoned !== null ? <Text type={node.cordoned ? 'warning' : 'secondary'}>{node.cordoned ? 'cordoned' : 'not cordoned'}</Text> : null}
+              </div>
+              <div>
+                <Text type="secondary">Sandboxes</Text>
+                <Text strong>{summaryCount(counts?.sandboxes_active, 'active')}</Text>
+                <Text>{summaryCount(counts?.sandboxes_local_snapshots, 'local snapshots')}</Text>
+              </div>
+              <div>
+                <Text type="secondary">Network slots</Text>
+                <Text strong>{slots?.leased ?? '—'} / {slots?.total ?? '—'} leased</Text>
+                <Tooltip title={`Ready ${slots?.ready ?? '—'} (min ${slots?.min_ready ?? '—'}, max ${slots?.max_slots ?? '—'}), degraded ${slots?.degraded ?? '—'}, quarantined ${slots?.quarantined ?? '—'}`}>
+                  <Text type={unhealthySlots ? 'danger' : undefined}>{unhealthySlots ?? '—'} unhealthy</Text>
+                </Tooltip>
+              </div>
+              <div>
+                <Text type="secondary">Drain</Text>
+                <div>Phase <Text strong type={node.drain_phase ? 'warning' : undefined}>{node.drain_phase ?? 'not draining'}</Text></div>
+                {v2Drain && !node.drain_phase ? <Text type="warning">cancelling on the node</Text> : null}
+                {v2Drain || otherEngine ? <span>Engine {otherEngine ?? 'v2'}</span>
+                  : node.drain_phase ? <span>Mode {node.drain_mode ?? 'gentle'}</span> : null}
+                {node.drain_started_at ? (
+                  <Tooltip title={new Date(node.drain_started_at).toLocaleString()}>
+                    <span>Started {elapsed !== null ? `${formatDuration(elapsed)} ago` : node.drain_started_at}</span>
+                  </Tooltip>
+                ) : null}
+              </div>
+              <div>
+                <Text type="secondary">Holding the node</Text>
+                {!holds ? <Text>{holdsError ? 'not loaded' : 'loading'}</Text> : heldByTerms ? (
+                  <>
+                    <Text strong>{countedHolds} counted{holds.truncated ? ' in partial list' : ''}</Text>
+                    {needsYou ? <Text type="danger">Needs you · {needsYou}</Text> : null}
+                    <a href="#node-holds">what holds it</a>
+                  </>
+                ) : <Text>Nothing holds this node</Text>}
+                {holds && holdsError ? <Text type="warning">Last read failed</Text> : null}
+              </div>
+            </div>
+          </Card>
           {refusal ? (
             <Alert
               type="error"
@@ -696,109 +837,40 @@ export default function NodeDetailPage() {
               style={{ marginBottom: 12 }}
             />
           ) : null}
-          <Descriptions size="small" column={3}>
-            <Descriptions.Item label="Phase">
-              {node.drain_phase ? <Tag color={drainPhaseColor(node.drain_phase)}>{node.drain_phase}</Tag> : <Text type="secondary">not draining</Text>}
-            </Descriptions.Item>
-            {/* A missing mode on a drain is gentle, as the API resolves it. A v2
-                drain takes no mode. */}
-            {v2Drain || otherEngine ? (
-              <Descriptions.Item label="Engine">{otherEngine ?? 'v2'}</Descriptions.Item>
-            ) : (
-              <Descriptions.Item label="Mode">{node.drain_phase ? node.drain_mode ?? 'gentle' : '—'}</Descriptions.Item>
-            )}
-            <Descriptions.Item label="Started">
-              {node.drain_started_at
-                ? `${new Date(node.drain_started_at).toLocaleString()}${elapsed !== null ? ` (${formatDuration(elapsed)} ago)` : ''}`
-                : '—'}
-            </Descriptions.Item>
-            <Descriptions.Item label="Last error">
-              {node.drain_last_error ? <Text type="danger">{node.drain_last_error}</Text> : '—'}
-            </Descriptions.Item>
-            <Descriptions.Item label="Heartbeat">
-              <Space size={4} wrap>
-                <span>{beat.ageMs !== null ? `${formatDuration(beat.ageMs)} ago` : 'never'}</span>
-                {beat.state === 'stale' ? (
-                  <Tooltip title={`No status publication within the node's window${beat.windowMs !== null ? ` of ${formatDuration(beat.windowMs)}` : ''}; the API reports this node's status as stale.`}>
-                    <Tag color="red">stale</Tag>
-                  </Tooltip>
-                ) : null}
-                {beat.state === 'no-status' && hasHealth ? <Tag>no status received</Tag> : null}
-              </Space>
-            </Descriptions.Item>
-            <Descriptions.Item label="Kubernetes Node">
-              {kubeNode === 'present' ? (
-                <span>present{node.cordoned ? ', cordoned' : ''}</span>
-              ) : kubeNode === 'unknown' ? (
-                <Tooltip title="The API reports a Kubernetes Node only while its node cache holds it, so a missing Node and a cache that has not listed yet look the same.">
-                  <Text type="secondary">not reported</Text>
-                </Tooltip>
-              ) : (
-                <Text type="secondary">—</Text>
-              )}
-            </Descriptions.Item>
-            <Descriptions.Item label="Holding the node" span="filled">
-              {!holds ? (
-                <Text type="secondary">{holdsError ? 'not loaded' : 'loading'}</Text>
-              ) : heldByTerms ? (
-                <Space size={4} wrap>
-                  {holdGroups.filter((group) => group.key !== 'not_counted').map((group) => <Tag key={group.key}>{group.title} {group.rows.length}</Tag>)}
-                  <a href="#node-holds">what holds it</a>
-                </Space>
-              ) : (
-                <Text type="secondary">{nothingHolds}</Text>
-              )}
-            </Descriptions.Item>
-          </Descriptions>
-
-          <Title level={5} style={{ marginTop: 12 }}>History</Title>
-          {eventsError ? (
+          {terminateRefused ? (
             <Alert
               type="warning"
               showIcon
-              title={`Could not load the audit log: ${eventsError}`}
-              description={events ? 'Showing the history as last loaded.' : undefined}
-              action={<Button size="small" onClick={() => void loadEvents()}>Retry</Button>}
-              style={{ marginBottom: 8 }}
+              title={terminateRefused.title}
+              description={terminateRefused.reasons.map((reason) => <div key={reason}>{reason}</div>)}
+              style={{ marginBottom: 16 }}
             />
           ) : null}
-          <Table
-            size="small"
-            rowKey="id"
-            loading={events === null && !eventsError}
-            dataSource={history}
-            pagination={false}
-            locale={{ emptyText: events === null ? 'Not loaded' : 'No actions on this node among the audit events read' }}
-            columns={[
-              { title: 'When', dataIndex: 'at', width: 200, render: (v: string) => <Tooltip title={v}>{new Date(v).toLocaleString()}</Tooltip> },
-              { title: 'Action', dataIndex: 'action', width: 220, render: (v: string) => <Tag>{v}</Tag> },
-              {
-                title: 'Operator', dataIndex: 'actor',
-                render: (v: string, e) => (e.actorUserId ? <Link href={`/dashboard/users/${e.actorUserId}`}>{v}</Link> : v),
-              },
-              {
-                title: 'Result', dataIndex: 'statusCode', width: 110,
-                render: (v: number, e) => <Tag color={e.success ? 'green' : 'red'}>{v}</Tag>,
-              },
-            ]}
-          />
-          <Space orientation="vertical" size={0} style={{ marginTop: 8 }}>
-            {events && historyMayBeTruncated(events.length, AUDIT_EVENT_MAX_LIMIT) ? (
-              <Text type="warning">
-                Only the newest {AUDIT_EVENT_MAX_LIMIT} recorded admin API requests, from every client (the console, the CLI and scripts), were searched; older actions on this node may be missing. The Audit log page reads the same log.
-              </Text>
-            ) : null}
-            <Text type="secondary">
-              From the admin audit log, which records admin API writes and their HTTP result, but not their body (a gentle and a forced drain look the same), and keeps them for a limited time. Phase changes the drain reconciler and the drained-node terminator make on their own are not recorded there.
-            </Text>
+          {node.drain_last_error && !terminateRefused ? <div><Text type="danger">Last error: {node.drain_last_error}</Text></div> : null}
+          {status?.error || health?.error ? <div><Text type="danger">Node status: {status?.error || health?.error}</Text></div> : null}
+          {health?.node_ctl && !health.node_ctl.reachable ? <Text type="danger">node-ctl unreachable{health.node_ctl.error ? `: ${health.node_ctl.error}` : ''}</Text> : null}
+          {failing.length ? <div><Text type="danger">Reconciler errors: {failing.map((r) => r.name).join(', ')}</Text></div> : null}
+          <Space wrap style={{ marginTop: 12 }}>
+            {actions.filter((item) => item !== uploadAction || !uploadGroup).map((item) => (
+              <Button key={item.label} danger={item.dangerous} loading={busy === item.label} disabled={!!busy} onClick={() => runAction(item)}>
+                {item.label}
+              </Button>
+            ))}
           </Space>
-        </Card>
+        </section>
+      ) : null}
+
+      {v2Drain ? (drain ? <DrainProgressPanel drain={drain} nowMs={nowMs} /> : <DrainProgressUnreadable />) : null}
+
+      {previewable && (preview || previewError || previewing) ? (
+        <DrainPreviewPanel preview={preview} failure={previewError} loading={previewing} failureReadiness={failedResult} />
       ) : null}
 
       {hasHealth ? (
         <Card
           size="small"
-          title="What holds this node"
+          title={emptyHolds ? <Tooltip title={`${nothingHolds} ${gatesHelp}`}><span>Nothing holds this node</span></Tooltip> : 'What holds this node'}
+          styles={emptyHolds ? { body: { display: 'none' } } : undefined}
           id="node-holds"
           extra={holds && residency ? (
             <Space size={8} wrap>
@@ -819,92 +891,150 @@ export default function NodeDetailPage() {
             />
           ) : null}
           {!holds && !holdsError ? <Text type="secondary">Loading</Text> : null}
-          {holds && !heldByTerms ? <Text type="secondary">{nothingHolds}</Text> : null}
+          {holds && !heldByTerms && !emptyHolds ? <Text type="secondary">{nothingHolds}</Text> : null}
+          {notice && holds?.total ? <div data-hold-why>{notice}</div> : null}
           {holds?.truncated ? (
-            <Text type="warning">Listing the first {holds.holds.length} of {holds.total}; the group counts in the Drain section cover only those.</Text>
+            <div>
+              <Text type="warning">
+                Listing the first {holds.holds.length} of {holds.total}. Group and reason counts, age ranges, the filter and the summary’s counted and Needs you numbers cover only the listed rows.
+              </Text>
+              {unlistedReasons(holds).map(({ reason, missing }) => (
+                <div key={reason}>{reason.replaceAll('_', ' ')}: {missing} not listed</div>
+              ))}
+            </div>
+          ) : null}
+          {holdGroups.length ? (
+            <Input
+              allowClear
+              aria-label="Filter holds by sandbox ID"
+              placeholder="Filter by sandbox ID"
+              value={holdSearch}
+              onChange={(event) => setHoldSearch(event.target.value)}
+              style={{ width: '100%', maxWidth: 440, marginTop: 8 }}
+            />
           ) : null}
           {holdGroups.map((group) => (
             <div key={group.key} data-hold-group={group.key} style={{ marginTop: 12 }}>
               <Space align="center" style={{ marginBottom: 4 }} wrap>
                 <Title level={5} style={{ margin: 0 }}>{group.title}</Title>
                 <Tag>{group.rows.length}</Tag>
-                {uploadAction && group.rows.some((h) => h.reason === 'local_only_snapshot') ? (
+                {uploadAction && group === uploadGroup ? (
                   <Button size="small" danger loading={busy === uploadAction.label} disabled={!!busy} onClick={() => runAction(uploadAction)}>
                     {uploadAction.label}
                   </Button>
                 ) : null}
               </Space>
-              <Table size="small" rowKey="sandbox_id" pagination={false} dataSource={group.rows} columns={holdColumns} />
+              {group.kinds.map((kind) => (
+                <HoldKindRows key={kind.reason} kind={kind} initiallyOpen={group.open} columns={holdColumns(group.key === 'needs_you')}
+                  search={holdSearch} truncated={!!holds?.truncated} />
+              ))}
             </div>
           ))}
-          <Text type="secondary" style={{ display: 'block', marginTop: 12 }}>
-            The sandboxes the drain and terminate gates count against this node, as the API reads them now. The drain also waits for the evacuations it has in flight, which only the cluster-controller knows; a sandbox an evacuation is moving still shows here, as evacuating. Whether the drain also waits on a row only terminate counts depends on the cluster-controller&apos;s termination-blocking gate, which the API does not report.
-          </Text>
+          <details style={{ marginTop: 8 }}>
+            <summary>How the gates count sandboxes</summary>
+            <Text type="secondary">{gatesHelp}</Text>
+          </details>
         </Card>
       ) : null}
 
-      {terminateRefused ? (
-        <Alert
-          type="warning"
-          showIcon
-          title={terminateRefused.title}
-          description={terminateRefused.reasons.map((reason) => <div key={reason}>{reason}</div>)}
-          style={{ marginBottom: 16 }}
-        />
-      ) : null}
-      {v2Drain ? (drain ? <DrainProgressPanel drain={drain} nowMs={nowMs} /> : <DrainProgressUnreadable />) : null}
-
-      {previewable && (preview || previewError || previewing) ? (
-        <DrainPreviewPanel preview={preview} failure={previewError} loading={previewing} failureReadiness={failedResult} />
-      ) : null}
-
-      <Card size="small" title="Node">
-        <Descriptions size="small" column={3}>
-          <Descriptions.Item label="ID"><Text code copyable>{node.id}</Text></Descriptions.Item>
-          <Descriptions.Item label="Address">{node.address || '—'}</Descriptions.Item>
-          <Descriptions.Item label="Kubernetes node">{node.k8s_node_name || '—'}</Descriptions.Item>
-          <Descriptions.Item label="Instance">
-            {/* An API that predates the field sends none. */}
-            {node.instance_id ? <Text code copyable>{node.instance_id}</Text> : '—'}
-          </Descriptions.Item>
-          <Descriptions.Item label="Managed by">{node.managed_by}</Descriptions.Item>
-          <Descriptions.Item label="State">{node.state || 'registered'}</Descriptions.Item>
-          <Descriptions.Item label="Scheduling">{node.scheduling_reason || node.scheduling_status || '—'}</Descriptions.Item>
-          <Descriptions.Item label="Last heartbeat">{node.last_heartbeat ? new Date(node.last_heartbeat).toLocaleString() : '—'}</Descriptions.Item>
-          <Descriptions.Item label="Status observed">
-            {status ? `${new Date(status.observed_at).toLocaleString()}${status.stale ? ' (stale)' : ''}` : '—'}
-          </Descriptions.Item>
-          {cordoned !== null ? <Descriptions.Item label="Cordoned">{cordoned}</Descriptions.Item> : null}
-          {node.node_group_id ? (
-            <Descriptions.Item label="Node group"><Text code copyable>{node.node_group_id}</Text></Descriptions.Item>
+      {hasHealth ? (
+        <div id="node-audit">
+          {eventsError ? (
+            <Alert
+              type="warning"
+              showIcon
+              title={`Could not load the audit log: ${eventsError}`}
+              description={events ? 'Showing the history as last loaded.' : undefined}
+              action={<Button size="small" onClick={() => void loadEvents()}>Retry</Button>}
+              style={{ marginBottom: 8 }}
+            />
           ) : null}
-          {runtimeLines !== null ? (
-            <Descriptions.Item label="Runtime installations" span="filled">
-              {runtimeLines.length ? (
-                <Space orientation="vertical" size={0}>
-                  {runtimeLines.map((line) => <Text key={line}>{line}</Text>)}
-                </Space>
-              ) : <Text type="secondary">none reported</Text>}
+          <details>
+            <summary>Drain history · {events ? history.length ? `${history.length} recent action${history.length === 1 ? '' : 's'}` : 'No actions in recent audit events' : 'Not loaded'}</summary>
+            {history.length ? (
+              <Table
+                size="small"
+                rowKey="id"
+                dataSource={history}
+                pagination={{ pageSize: 10, hideOnSinglePage: true, showSizeChanger: false }}
+                columns={[
+                  { title: 'When', dataIndex: 'at', width: 200, render: (v: string) => <Tooltip title={v}>{new Date(v).toLocaleString()}</Tooltip> },
+                  { title: 'Action', dataIndex: 'action', width: 220, render: (v: string) => <Tag>{v}</Tag> },
+                  {
+                    title: 'Operator', dataIndex: 'actor',
+                    render: (v: string, e) => (e.actorUserId ? <Link href={`/dashboard/users/${e.actorUserId}`}>{v}</Link> : v),
+                  },
+                  {
+                    title: 'Result', dataIndex: 'statusCode', width: 110,
+                    render: (v: number, e) => <Tag color={e.success ? 'green' : 'red'}>{v}</Tag>,
+                  },
+                ]}
+              />
+            ) : null}
+            <Space orientation="vertical" size={0} style={{ marginTop: 8 }}>
+              {events && historyMayBeTruncated(events.length, AUDIT_EVENT_MAX_LIMIT) ? (
+                <Text type="warning">
+                  Only the newest {AUDIT_EVENT_MAX_LIMIT} recorded admin API requests, from every client (the console, the CLI and scripts), were searched; older actions on this node may be missing. The Audit log page reads the same log.
+                </Text>
+              ) : null}
+              <Text type="secondary">
+                From the admin audit log, which records admin API writes and their HTTP result, but not their body (a gentle and a forced drain look the same), and keeps them for a limited time. Phase changes the drain reconciler and the drained-node terminator make on their own are not recorded there.
+              </Text>
+            </Space>
+          </details>
+        </div>
+      ) : null}
+
+      <details open={!hasHealth}>
+        <summary>Node details, occupancy and runtimes</summary>
+        <Card size="small" title="Node">
+          <Descriptions size="small" column={3}>
+            <Descriptions.Item label="ID"><Text code copyable>{node.id}</Text></Descriptions.Item>
+            <Descriptions.Item label="Address">{node.address || '—'}</Descriptions.Item>
+            <Descriptions.Item label="Kubernetes node">{node.k8s_node_name || '—'}</Descriptions.Item>
+            <Descriptions.Item label="Instance">
+              {/* An API that predates the field sends none. */}
+              {node.instance_id ? <Text code copyable>{node.instance_id}</Text> : '—'}
             </Descriptions.Item>
-          ) : null}
-        </Descriptions>
-      </Card>
-
-      <Card size="small" title="Occupancy">
-        <Descriptions size="small" column={3}>
-          <Descriptions.Item label="Active sandboxes">{countLabel(counts?.sandboxes_active, countsFailed)}</Descriptions.Item>
-          <Descriptions.Item label="Node-local snapshots">{countLabel(counts?.sandboxes_local_snapshots, countsFailed)}</Descriptions.Item>
-          <Descriptions.Item label="Network slots leased">
-            {slots ? `${slots.leased ?? '—'} of ${slots.total ?? '—'} (max ${slots.max_slots ?? '—'})` : '—'}
-          </Descriptions.Item>
-          <Descriptions.Item label="Slots ready / min">{slots ? `${slots.ready ?? '—'} / ${slots.min_ready ?? '—'}` : '—'}</Descriptions.Item>
-          <Descriptions.Item label="Slots degraded">{slots?.degraded ?? '—'}</Descriptions.Item>
-          <Descriptions.Item label="Slots quarantined">{slots?.quarantined ?? '—'}</Descriptions.Item>
-        </Descriptions>
-      </Card>
+            <Descriptions.Item label="Managed by">{node.managed_by}</Descriptions.Item>
+            <Descriptions.Item label="State">{node.state || 'registered'}</Descriptions.Item>
+            <Descriptions.Item label="Scheduling">{node.scheduling_reason || node.scheduling_status || '—'}</Descriptions.Item>
+            <Descriptions.Item label="Last heartbeat">{node.last_heartbeat ? new Date(node.last_heartbeat).toLocaleString() : '—'}</Descriptions.Item>
+            <Descriptions.Item label="Status observed">
+              {status ? `${new Date(status.observed_at).toLocaleString()}${status.stale ? ' (stale)' : ''}` : '—'}
+            </Descriptions.Item>
+            {cordoned !== null ? <Descriptions.Item label="Cordoned">{cordoned}</Descriptions.Item> : null}
+            {node.node_group_id ? (
+              <Descriptions.Item label="Node group"><Text code copyable>{node.node_group_id}</Text></Descriptions.Item>
+            ) : null}
+            {runtimeLines !== null ? (
+              <Descriptions.Item label="Runtime installations" span="filled">
+                {runtimeLines.length ? (
+                  <Space orientation="vertical" size={0}>
+                    {runtimeLines.map((line) => <Text key={line}>{line}</Text>)}
+                  </Space>
+                ) : <Text type="secondary">none reported</Text>}
+              </Descriptions.Item>
+            ) : null}
+          </Descriptions>
+        </Card>
+        <Card size="small" title="Occupancy">
+          <Descriptions size="small" column={3}>
+            <Descriptions.Item label="Active sandboxes">{countLabel(counts?.sandboxes_active, countsFailed)}</Descriptions.Item>
+            <Descriptions.Item label="Node-local snapshots">{countLabel(counts?.sandboxes_local_snapshots, countsFailed)}</Descriptions.Item>
+            <Descriptions.Item label="Network slots leased">
+              {slots ? `${slots.leased ?? '—'} of ${slots.total ?? '—'} (max ${slots.max_slots ?? '—'})` : '—'}
+            </Descriptions.Item>
+            <Descriptions.Item label="Slots ready / min">{slots ? `${slots.ready ?? '—'} / ${slots.min_ready ?? '—'}` : '—'}</Descriptions.Item>
+            <Descriptions.Item label="Slots degraded">{slots?.degraded ?? '—'}</Descriptions.Item>
+            <Descriptions.Item label="Slots quarantined">{slots?.quarantined ?? '—'}</Descriptions.Item>
+          </Descriptions>
+        </Card>
+      </details>
 
       {hasHealth ? (
-        <Card size="small" title="Health">
+        <details>
+          <summary>Services and reconcilers</summary>
           {!health ? <Text type="secondary">No status snapshot has been received from this node.</Text> : null}
           {health ? (
             <>
@@ -924,7 +1054,7 @@ export default function NodeDetailPage() {
                   <Text type="danger">node-ctl unreachable{health.node_ctl.error ? `: ${health.node_ctl.error}` : ''}</Text>
                 ) : null}
               </Space>
-              {health.services.length ? (
+              {health.services?.length ? (
                 <Space wrap style={{ marginBottom: 8 }}>
                   {health.services.map((service) => (
                     <Tooltip key={service.name} title={service.error || 'reachable'}>
@@ -949,7 +1079,7 @@ export default function NodeDetailPage() {
               />
             </>
           ) : null}
-        </Card>
+        </details>
       ) : null}
 
       <div id="node-sandboxes">

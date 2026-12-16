@@ -540,6 +540,16 @@ pub struct SnapshotUploadJobs {
     /// way, reads as `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub superseded: bool,
+    /// Upload priority forwarded to volume-manager (`PushFileRequest.priority`
+    /// / `PushBtrfsSendRequest.priority`). Zero is the default background band;
+    /// foreground pause/fork uploads use `FOREGROUND_PUSH_PRIORITY`. Payloads
+    /// persisted before this field existed deserialize as `0`.
+    #[serde(default, skip_serializing_if = "is_zero_priority")]
+    pub push_priority: i32,
+}
+
+fn is_zero_priority(value: &i32) -> bool {
+    *value == 0
 }
 
 /// What a permanently failed upload failed: the attempt, or the artifact.
@@ -1102,6 +1112,7 @@ pub(crate) fn prepare_suspend_snapshot(
         execution_generation_names_capture: false,
         failure_scope: UploadFailureScope::Attempt,
         superseded: false,
+        push_priority: 0,
     })
 }
 
@@ -1295,6 +1306,7 @@ pub(crate) async fn submit_prepared_snapshot(
                             .ok_or("deferred send requires source identity")?
                             .to_string(),
                         s3_uri,
+                        priority: prepared.push_priority,
                     })
                     .await
             } else {
@@ -1303,6 +1315,7 @@ pub(crate) async fn submit_prepared_snapshot(
                         subject_id: format!("sandbox:{}", prepared.meta.sandbox_id),
                         local_path,
                         s3_uri,
+                        priority: prepared.push_priority,
                     })
                     .await
             };
@@ -1506,6 +1519,7 @@ pub(crate) async fn submit_streamed_metadata(
             subject_id: format!("sandbox:{}", payload.meta.sandbox_id),
             local_path: path.to_string_lossy().into_owned(),
             s3_uri: build_artifact_uri(&key, &payload.config),
+            priority: payload.push_priority,
         })
         .await
         .map_err(|error| error.to_string())?;

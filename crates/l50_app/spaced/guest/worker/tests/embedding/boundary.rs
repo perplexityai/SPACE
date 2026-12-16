@@ -150,14 +150,13 @@ impl Boundary {
     }
 
     fn service(&self) -> ExecutionService {
+        let worker_path = std::fs::canonicalize(env!("CARGO_BIN_EXE_spaced-filesystem-worker"))
+            .expect("worker path");
         ExecutionService::with_cgroups(
             CancellationToken::new(),
             ExecutionServiceConfig {
                 default_operation_user: GuestUserName::parse("nobody").expect("account"),
-                worker_executable: Some(
-                    WorkerExecutable::open(env!("CARGO_BIN_EXE_spaced-filesystem-worker"))
-                        .expect("worker"),
-                ),
+                worker_executable: Some(WorkerExecutable::open(&worker_path).expect("worker")),
                 ..Default::default()
             },
             Some(self.placement()),

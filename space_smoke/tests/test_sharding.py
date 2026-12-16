@@ -169,3 +169,133 @@ def test_the_joint_partition_is_lighter_than_balancing_each_surface_alone(monkey
 
     assert loads(joint=False) == [200, 20]
     assert loads(joint=True) == [110, 110]
+
+
+def test_substrate_filtered_sharding_balances_direct_shards():
+    from space_smoke.sharding import _DURATION_SECONDS, joint_inventories, select_shard
+
+    inventories = joint_inventories(
+        REGISTRY,
+        template=None,
+        tiers=("routine",),
+        include_scenarios=(),
+        backend="kind",
+        browser_selection="run",
+        substrate="direct",
+    )
+    assert all(
+        "direct" in scenario.substrates
+        for scenarios in inventories.values()
+        for scenario in scenarios
+    )
+    expected = {
+        (surface, scenario.id)
+        for surface in ("ecw", "native")
+        for scenario in REGISTRY
+        if surface in scenario.api_surfaces
+        and "kind" in scenario.backends
+        and "direct" in scenario.substrates
+        and scenario.quarantined is None
+        and scenario.tier == "routine"
+        and scenario.applies_to(None)
+    }
+    seen = []
+    shard_loads = []
+    for index in range(1, 6):
+        load = 0
+        for surface in ("ecw", "native"):
+            share = select_shard(
+                inventories[surface],
+                index=index,
+                count=5,
+                api_surface=surface,
+                inventories=inventories,
+            )
+            for scenario in share:
+                seen.append((surface, scenario.id))
+                load += _DURATION_SECONDS.get(surface, {}).get(scenario.id, 30)
+        shard_loads.append(load)
+
+    assert len(seen) == len(expected)
+    assert set(seen) == expected
+    assert max(shard_loads) - min(shard_loads) <= 15
+
+
+def test_named_withheld_rejects_substrate_incompatible_scenarios():
+    from space_smoke.sharding import named_withheld
+
+    k8s_only = next(
+        scenario
+        for scenario in REGISTRY
+        if "kubernetes" in scenario.substrates
+        and "direct" not in scenario.substrates
+        and "kind" in scenario.backends
+        and scenario.browser is None
+    )
+    withheld = named_withheld(
+        REGISTRY,
+        (k8s_only.id,),
+        template=None,
+        backend="kind",
+        browser_selection="run",
+        substrate="direct",
+    )
+    assert len(withheld) == 1
+    assert withheld[0][0] == k8s_only.id
+    assert "substrate" in withheld[0][1]
+
+    allowed = named_withheld(
+        REGISTRY,
+        (k8s_only.id,),
+        template=None,
+        backend="kind",
+        browser_selection="run",
+        substrate="kubernetes",
+    )
+    assert allowed == []
+
+
+def test_kind_kubernetes_shards_balance_active_scenarios_without_drain_v1_skew():
+    from space_smoke.sharding import _DURATION_SECONDS, joint_inventories, select_shard
+
+    inventories = joint_inventories(
+        REGISTRY,
+        template=None,
+        tiers=("routine",),
+        include_scenarios=(),
+        backend="kind",
+        browser_selection="withhold",
+        substrate="kubernetes",
+    )
+    expected = {
+        (surface, scenario.id)
+        for surface in ("ecw", "native")
+        for scenario in inventories[surface]
+    }
+    seen = []
+    active_loads = []
+    drain_v1_counts = []
+    for index in range(1, 15):
+        active_load = 0
+        drain_v1_count = 0
+        for surface in ("ecw", "native"):
+            share = select_shard(
+                inventories[surface],
+                index=index,
+                count=14,
+                api_surface=surface,
+                inventories=inventories,
+            )
+            for scenario in share:
+                seen.append((surface, scenario.id))
+                if scenario.drain_v1:
+                    drain_v1_count += 1
+                else:
+                    active_load += _DURATION_SECONDS.get(surface, {}).get(scenario.id, 30)
+        active_loads.append(active_load)
+        drain_v1_counts.append(drain_v1_count)
+
+    assert len(seen) == len(expected)
+    assert set(seen) == expected
+    assert max(active_loads) - min(active_loads) <= 10
+    assert max(drain_v1_counts) <= 1

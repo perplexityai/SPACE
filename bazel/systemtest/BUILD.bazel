@@ -1,0 +1,305 @@
+# gazelle:prefix github.com/perplexityai/SPACE/bazel/systemtest
+# gazelle:resolve go github.com/hermeticbuild/rules_systemtest/src/proto/systemtestpb @rules_systemtest_src//proto:systemtest_go_proto
+# gazelle:resolve go github.com/hermeticbuild/rules_systemtest/src/runner/pkg/runner @rules_systemtest_src//runner/pkg/runner
+
+load("@bazel_lib//lib:expand_template.bzl", "expand_template")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_systemtest//systemtest:defs.bzl", "systemtest", "systemtest_plugin")
+load(":kind_fixture.bzl", "kind_cluster", "with_kind_rust_build_env")
+
+_KIND_RUST_BUILD = select({
+    "//bazel/core:kind_test_hooks_enabled": "test-hooks",
+    "//conditions:default": "release",
+})
+
+systemtest_plugin(
+    name = "kind_plugin",
+    binary = "//bazel/systemtest/plugin",
+    impl_ids = ["//bazel/systemtest:kind_cluster"],
+    tags = ["manual"],
+    visibility = ["//visibility:private"],
+)
+
+kind_cluster(
+    name = "kind_direct_cluster",
+    cluster_name = "space-local",
+    images_manifest = "//docker:kind_service_images_manifest",
+    observability_layout = "ci",
+    plugin = ":kind_plugin",
+    rust_build = _KIND_RUST_BUILD,
+    startup_timeout_s = 1800,
+    storage_credentials = "static",
+    substrate = "direct",
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    # Disable the local OTel observability stack (Prometheus/Tempo/Loki) on the
+    # direct-substrate Kind lane to avoid pulling and deploying unused telemetry
+    # pods. All three telemetry_mode="otel" scenarios
+    # (local.btrfs_send_restore_pulls_parent_template,
+    # local.leader_election_brownout_keeps_one_leader, and
+    # local.telemetry_reaches_local_backends) are kubernetes-only and do not run
+    # on substrate="direct"; they remain covered in
+    # .github/workflows/kind-ci.yml with SPACE_KIND_TELEMETRY_MODE=otel.
+    telemetry_mode = "off",
+    visibility = ["//visibility:private"],
+)
+
+expand_template(
+    name = "kind_direct_smoke_script",
+    out = "kind_direct_smoke_test.expanded.sh",
+    data = [
+        "//docker:kind_service_images_manifest",
+        "//space_smoke:space_smoke_bin",
+    ],
+    is_executable = True,
+    substitutions = {
+        "@@IMAGES_MANIFEST_RLOCATION@@": "$(rlocationpath //docker:kind_service_images_manifest)",
+        "@@SPACE_SMOKE_BIN_RLOCATION@@": "$(rlocationpath //space_smoke:space_smoke_bin)",
+    },
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    template = "kind_direct_smoke_test.sh",
+)
+
+sh_binary(
+    name = "kind_direct_smoke_inner",
+    srcs = [":kind_direct_smoke_script"],
+    data = [
+        "//docker:kind_service_images_manifest",
+        "//space_smoke:space_smoke_bin",
+    ],
+    env = {
+        "IMAGES_MANIFEST_RLOCATION": "$(rlocationpath //docker:kind_service_images_manifest)",
+        "SPACE_SMOKE_BIN_RLOCATION": "$(rlocationpath //space_smoke:space_smoke_bin)",
+    },
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+systemtest(
+    name = "kind_direct_smoke_test",
+    timeout = "eternal",
+    env = with_kind_rust_build_env({
+        "SKIP_BOOTSTRAP": "1",
+        "SPACE_CI_IMAGE_MIRROR": "ghcr",
+        "SPACE_KIND_API_MAX_SURGE": "100%",
+        "SPACE_KIND_BUILD_CACHE_REPOSITORY": "ghcr.io/perplexityai/space-kind-build-cache",
+        "SPACE_KIND_NODECTL_POLL_INTERVAL_SECS": "5",
+        "SPACE_KIND_SKIP_UI": "1",
+        "SPACE_KIND_STORAGE_CREDENTIALS": "static",
+        "SPACE_KIND_SUBSTRATE": "direct",
+        "SPACE_KIND_TELEMETRY_MODE": "off",
+        "SPACE_M1_GENERATOR_MIRROR": "ghcr.io/perplexityai/space-ci-mirror",
+        "SPACE_SMOKE_KNOWN_FAILURES": "ci/kind-direct-known-failures.txt",
+        "SPACE_SMOKE_SUBSTRATE": "direct",
+        "SPACE_SMOKE_TIERS": "routine",
+    }),
+    env_inherit = [
+        "DOCKER_HOST",
+        "HOME",
+        "PATH",
+        "SPACE_KIND_PRECREATED_CLUSTER",
+        "SPACE_KIND_PRECREATE_DONE_FILE",
+        "SPACE_KIND_SKIP_TEARDOWN",
+        "SPACE_REPO_ROOT",
+        "SPACE_SMOKE_SHARD",
+    ],
+    fixtures = [":kind_direct_cluster"],
+    tags = [
+        "kind-direct",
+        "local",
+        "no-remote-exec",
+    ],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    test = ":kind_direct_smoke_inner",
+)
+
+kind_cluster(
+    name = "kind_kubernetes_cluster",
+    cluster_name = "space-local",
+    images_manifest = "//docker:kind_service_images_manifest",
+    observability_layout = "ci",
+    plugin = ":kind_plugin",
+    rust_build = _KIND_RUST_BUILD,
+    startup_timeout_s = 1800,
+    storage_credentials = "exchange",
+    substrate = "kubernetes",
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    telemetry_mode = "otel",
+    visibility = ["//visibility:private"],
+)
+
+kind_cluster(
+    name = "kind_kubernetes_no_telemetry_cluster",
+    cluster_name = "space-local",
+    images_manifest = "//docker:kind_service_images_manifest",
+    observability_layout = "ci",
+    plugin = ":kind_plugin",
+    rust_build = _KIND_RUST_BUILD,
+    startup_timeout_s = 1800,
+    storage_credentials = "exchange",
+    substrate = "kubernetes",
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    # Disable the local OTel observability stack (Prometheus/Tempo/Loki) on the
+    # firewall-rules Kind lane to avoid pulling and deploying unused telemetry
+    # pods. Zero firewall-rules scenarios require telemetry_mode="otel"; all
+    # otel scenarios remain covered by the 14-shard kind_smoke_shard_*_test
+    # matrix (which uses :kind_kubernetes_cluster with telemetry_mode="otel")
+    # and .github/workflows/kind-ci.yml.
+    telemetry_mode = "off",
+    visibility = ["//visibility:private"],
+)
+
+expand_template(
+    name = "kind_kubernetes_smoke_script",
+    out = "kind_kubernetes_smoke_test.expanded.sh",
+    data = [
+        "//docker:kind_service_images_manifest",
+        "//space_smoke:space_smoke_bin",
+    ],
+    is_executable = True,
+    substitutions = {
+        "@@IMAGES_MANIFEST_RLOCATION@@": "$(rlocationpath //docker:kind_service_images_manifest)",
+        "@@SPACE_SMOKE_BIN_RLOCATION@@": "$(rlocationpath //space_smoke:space_smoke_bin)",
+    },
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    template = "kind_kubernetes_smoke_test.sh",
+)
+
+sh_binary(
+    name = "kind_kubernetes_smoke_inner",
+    srcs = [":kind_kubernetes_smoke_script"],
+    data = [
+        "//docker:kind_service_images_manifest",
+        "//space_smoke:space_smoke_bin",
+    ],
+    env = {
+        "IMAGES_MANIFEST_RLOCATION": "$(rlocationpath //docker:kind_service_images_manifest)",
+        "SPACE_SMOKE_BIN_RLOCATION": "$(rlocationpath //space_smoke:space_smoke_bin)",
+    },
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+_KIND_KUBERNETES_SMOKE_BASE_ENV = {
+    "SKIP_BOOTSTRAP": "1",
+    "SPACE_CI_IMAGE_MIRROR": "ghcr",
+    "SPACE_KIND_API_MAX_SURGE": "100%",
+    "SPACE_KIND_BUILD_CACHE_REPOSITORY": "ghcr.io/perplexityai/space-kind-build-cache",
+    "SPACE_KIND_NODECTL_POLL_INTERVAL_SECS": "5",
+    "SPACE_KIND_OBSERVABILITY_LAYOUT": "ci",
+    "SPACE_KIND_SKIP_UI": "1",
+    "SPACE_KIND_STORAGE_CREDENTIALS": "exchange",
+    "SPACE_KIND_SUBSTRATE": "kubernetes",
+    "SPACE_KIND_TELEMETRY_MODE": "otel",
+    "SPACE_M1_GENERATOR_MIRROR": "ghcr.io/perplexityai/space-ci-mirror",
+    "SPACE_SMOKE_BROWSER_SCENARIOS": "withhold",
+    "SPACE_SMOKE_TIERS": "routine",
+}
+
+_KIND_KUBERNETES_SMOKE_ENV_INHERIT = [
+    "DOCKER_HOST",
+    "HOME",
+    "PATH",
+    "SPACE_KIND_PRECREATED_CLUSTER",
+    "SPACE_KIND_PRECREATE_DONE_FILE",
+    "SPACE_KIND_SKIP_TEARDOWN",
+    "SPACE_REPO_ROOT",
+]
+
+_KIND_SMOKE_SHARD_COUNT = 14
+
+[
+    systemtest(
+        name = "kind_smoke_shard_{}_test".format(shard),
+        timeout = "eternal",
+        env = with_kind_rust_build_env(dict(
+            _KIND_KUBERNETES_SMOKE_BASE_ENV,
+            SMOKE_SHARD = "{}/{}".format(shard, _KIND_SMOKE_SHARD_COUNT),
+            # Same tiers as Main CI (`smoke_tiers: routine,main` in main-ci.yml),
+            # which this matrix shadows on the same events. Set here rather than
+            # with `--test_env` so the label selects the same scenarios everywhere.
+            SPACE_SMOKE_TIERS = "routine,main",
+        )),
+        env_inherit = _KIND_KUBERNETES_SMOKE_ENV_INHERIT,
+        fixtures = [":kind_kubernetes_cluster"],
+        tags = [
+            "kind-smoke",
+            "local",
+            "no-remote-exec",
+        ],
+        target_compatible_with = [
+            "@platforms//os:linux",
+            "@platforms//cpu:x86_64",
+        ],
+        test = ":kind_kubernetes_smoke_inner",
+    )
+    for shard in range(
+        1,
+        _KIND_SMOKE_SHARD_COUNT + 1,
+    )
+]
+
+# Full 4-scenario firewall-rules Kind matrix matching `kind-firewall-rules-ci.yml`.
+# `local.firewall_rules_rollout_proves_and_adopts` requires `--config=kind-test-hooks`
+# (`SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_REPORT`).
+_KIND_FIREWALL_RULES_SCENARIOS = {
+    "controller_and_wakeup_faults_are_safe": "local.firewall_rules_controller_and_wakeup_faults_are_safe",
+    "node_manager_crashes_are_safe": "local.firewall_rules_node_manager_crashes_are_safe",
+    "refused_install_stops_rollout": "local.firewall_rules_refused_install_stops_rollout",
+    "rollout_proves_and_adopts": "local.firewall_rules_rollout_proves_and_adopts",
+}
+
+[
+    systemtest(
+        name = "kind_firewall_rules_{}_test".format(short_name),
+        timeout = "eternal",
+        env = with_kind_rust_build_env(dict(
+            _KIND_KUBERNETES_SMOKE_BASE_ENV,
+            SMOKE_SCENARIO = scenario,
+            SPACE_KIND_TELEMETRY_MODE = "off",
+        )),
+        env_inherit = _KIND_KUBERNETES_SMOKE_ENV_INHERIT,
+        fixtures = [":kind_kubernetes_no_telemetry_cluster"],
+        tags = [
+            "kind-firewall-rules",
+            "local",
+            "no-remote-exec",
+        ],
+        target_compatible_with = [
+            "@platforms//os:linux",
+            "@platforms//cpu:x86_64",
+        ],
+        test = ":kind_kubernetes_smoke_inner",
+    )
+    for short_name, scenario in _KIND_FIREWALL_RULES_SCENARIOS.items()
+]

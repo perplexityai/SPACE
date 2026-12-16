@@ -1,8 +1,16 @@
-//! Cluster-singleton reaper that retires stale `active = TRUE`
-//! `sandbox_k8s_executions` rows on `lifecycle = 'suspended'` sandboxes —
-//! and clears the stale placement bookkeeping (`placement`,
-//! `active_node_id`) those rows pin — once the backing kube pod is
-//! confirmed gone.
+//! Cluster-singleton reaper for stale `active = TRUE` execution rows on
+//! `lifecycle = 'suspended'` sandboxes. In live mode it can retire the
+//! execution and clear stale placement once the pod is confirmed gone.
+//!
+//! Controller startup uses [`ReconcilerConfig::from_env`]. The reaper is
+//! disabled by default and stays in dry-run when enabled with
+//! `SPACE_SUSPENDED_EXECUTION_REAPER_ENABLED=true`. No environment setting
+//! enables live retirement. Internal callers can supply a config with
+//! `dry_run: false` directly, as the tests do.
+//!
+//! Dry-run reports candidates that pass the scan and pod checks, not
+//! guaranteed retirements. It skips the transaction, so even without a
+//! race a pin can block live retirement.
 //!
 //! ## Why this exists
 //!
@@ -23,7 +31,7 @@
 //! stale pod IP, and makes forensics/operator queries keyed on
 //! `active_node_id` see "active" sandboxes pinned to long-gone nodes.
 //!
-//! A *present* pod on such a row is out of scope. A same-generation restore
+//! A running pod on such a row is out of scope. A same-generation restore
 //! pod there may be an abandoned restore's leftover or a live sandbox a racing
 //! suspend write put back to `suspended`, and only the latter's pod holds the
 //! sandbox's state. With abandoned-restore retirement enabled, the restore
@@ -39,12 +47,9 @@
 //! (`ensure_active_execution_claim`) lock the sandbox row `FOR UPDATE`.
 //! The retire transaction takes that same `FOR UPDATE` lock and re-checks
 //! `lifecycle = 'suspended'` under it, so it is serialized against both:
-//! if a wake won the race, the in-transaction recheck (or the
-//! generation/pod-name/pod-uid guard on the execution UPDATE) fails and
-//! the candidate is skipped; if the reaper wins, the wake proceeds against
-//! a cleanly retired execution — it inserts a fresh claim at the next
-//! generation and restores from the snapshot, exactly like a wake after a
-//! normal API-driven suspend.
+//! the reaper skips a row no longer suspended or whose execution identity
+//! (generation, pod name or UID) changed. If retirement commits first, the
+//! next wake can claim a fresh generation as after a normal suspend.
 //!
 //! What the retire transaction deliberately does **not** touch:
 //!
@@ -58,25 +63,22 @@
 //!   the entire swept population into drain-blocking "local-only"
 //!   sandboxes. The API-driven `finish_suspended_execution` does not bump
 //!   it either.
-//! - Artifact identity columns (`current_local_artifact_*`) are
-//!   **cleared**, not preserved: preserving them would require node-local
-//!   evidence that the marker names this exact suspend cycle's artifact.
-//!   This reaper only has Postgres/S3 evidence, so it first proves that
-//!   markerless restore will select a current durable full suspend snapshot
-//!   and then clears any unproven marker. The cleared id is recorded on the
-//!   `execution_retired` event for forensics.
+//! - Artifact identity columns (`current_local_artifact_*`) are preserved.
+//!   A pin needs a durable full suspend backup of that exact artifact
+//!   with the retiring generation and a first registration at or after
+//!   the lifecycle and activity cutoff. A wake can adopt a leaked active
+//!   execution without changing its generation, and registration can lag
+//!   capture. These checks cannot identify a unique suspend cycle. The
+//!   reaper does not resolve pins that fail the checks, so they can block
+//!   retirement indefinitely. A markerless row stays markerless.
 //!
-//! Pods confirmed **missing** (the reflector cache misses and a direct
-//! apiserver read returns NotFound) are acted on. A terminal `Succeeded`
+//! In live mode, a cache miss followed by an apiserver NotFound allows
+//! the reaper to attempt retirement. A terminal `Succeeded`
 //! carrier pod is also safe to clean up only after an uncached apiserver
 //! read verifies the same pod identity and all containers terminated; the
 //! reaper then deletes the pod, requires a second uncached NotFound, and
 //! only then runs the existing retire transaction. Other still-present pods
 //! — `Failed`, terminating, `Pending`, or `Running` — are skipped.
-//!
-//! Ships default-disabled (`SPACE_SUSPENDED_EXECUTION_REAPER_ENABLED`)
-//! and, when enabled, runs in dry-run so each environment gets
-//! observability (events, metrics, logs) before any writes happen.
 
 use pplx_space_accounts::NodeId;
 use pplx_space_snapshot_model::LocalArtifactId;
@@ -111,9 +113,8 @@ pub use store::ExecutionDbStore;
 pub(crate) const DEFAULT_TICK: Duration = Duration::from_secs(60);
 /// Default minimum age (anchored on both `sandboxes.lifecycle_changed_at`
 /// and the execution row's `created_at`) before a candidate is eligible.
-/// One hour is comfortably past any in-flight suspend completion,
-/// published-state convergence lag, or pod teardown, while still converging
-/// the steady-state leak within the same day.
+/// The hour allows for suspend completion, state publication and pod
+/// teardown. It is not a retirement deadline.
 pub(crate) const DEFAULT_MIN_AGE_SECS: u64 = 3_600;
 pub(crate) const DEFAULT_BATCH_SIZE: u32 = 500;
 
@@ -130,8 +131,8 @@ pub struct ReconcilerConfig {
     /// Upper bound on candidates scanned (and therefore pods checked and
     /// rows retired) per tick.
     pub batch_size: u32,
-    /// When true (the default), candidates are classified and reported via
-    /// logs/metrics/events but nothing is written.
+    /// When true (the default), report candidates through logs and metrics
+    /// without writes or sandbox events.
     pub dry_run: bool,
 }
 
@@ -148,8 +149,7 @@ impl Default for ReconcilerConfig {
 }
 
 impl ReconcilerConfig {
-    /// Read config from env vars. Helm renders these under
-    /// `clusterController.reconcilers.suspendedExecutionReaper.*`.
+    /// Read only the enable gate. Enabling the loop leaves it in dry-run.
     pub fn from_env() -> Self {
         let default = Self::default();
         Self {
@@ -183,10 +183,8 @@ pub struct StaleExecutionCandidate {
     /// `None` for the rare candidate whose node pointer was already cleared
     /// while the execution row stayed active.
     pub active_node_id: Option<NodeId>,
-    /// Prior-cycle `current_local_artifact_id` the retire transaction
-    /// clears (see the module docs); recorded on the event for forensics.
-    /// `None` for the common node-side auto-suspend candidate that never
-    /// had one.
+    /// Artifact observed by the scan, for the event only. The transaction
+    /// checks the pin on the locked row, which may have changed since.
     pub current_local_artifact_id: Option<LocalArtifactId>,
 }
 
@@ -195,8 +193,8 @@ pub struct StaleExecutionCandidate {
 pub enum RetireOutcome {
     /// Execution retired and sandbox placement bookkeeping cleared.
     Retired,
-    /// The durable artifact proof that made the row eligible at scan time no
-    /// longer held under the row lock. Leave projection untouched.
+    /// The scan's freshness guard or the exact pin's backup check failed
+    /// under the row lock. Leave execution and placement untouched.
     SkippedSnapshotNotCurrent,
     /// The in-transaction guard lost: the lifecycle moved off `suspended`
     /// or the active execution changed identity under us. Another writer
@@ -488,10 +486,15 @@ pub struct TickReport {
     pub pod_lingering: u32,
     pub pod_terminal_failed: u32,
     pub pod_unknown: u32,
+    /// Confirmed pod deletions, independent of the later retire transaction.
     pub terminal_deleted: u32,
     pub terminal_cleanup_skipped: u32,
     pub terminal_cleanup_skip_reasons: TerminalPodCleanupSkipCounts,
+    /// Live transactions refused by the freshness or exact-pin check.
     pub snapshot_not_current: u32,
+    /// Dry-run rows that passed the scan and pod checks, not the locked checks.
+    pub dry_run_candidates: u32,
+    /// Live retirements that committed.
     pub retired: u32,
     pub raced: u32,
 }
@@ -591,7 +594,6 @@ impl<P: TerminalSucceededPodCleaner, S: RetireSink> Reconciler<P, S> {
             Mode::Live
         };
         for candidate in candidates {
-            let mut terminal_pod_deleted_by_reaper = false;
             match self.presence.check_pod(&candidate.pod_name).await {
                 PodPresenceStatus::Present => {
                     // A Running pod under a suspended lifecycle is either
@@ -618,7 +620,14 @@ impl<P: TerminalSucceededPodCleaner, S: RetireSink> Reconciler<P, S> {
                     {
                         TerminalPodCleanupOutcome::ReadyToRetire => {}
                         TerminalPodCleanupOutcome::DeletedAndReadyToRetire => {
-                            terminal_pod_deleted_by_reaper = true;
+                            report.terminal_deleted += 1;
+                            OutcomeEvent::suspended_execution_reap(
+                                ReapOutcome::DeletedTerminalPod,
+                                mode,
+                            )
+                            .sandbox_id(candidate.sandbox_id)
+                            .pod_name(&candidate.pod_name)
+                            .info();
                         }
                         TerminalPodCleanupOutcome::Skipped(reason) => {
                             OutcomeEvent::suspended_execution_reap(ReapOutcome::Skipped, mode)
@@ -632,7 +641,7 @@ impl<P: TerminalSucceededPodCleaner, S: RetireSink> Reconciler<P, S> {
                         }
                     }
                 }
-                PodPresenceStatus::TerminalFailed => {
+                PodPresenceStatus::TerminalFailed | PodPresenceStatus::Preempted { .. } => {
                     report.pod_terminal_failed += 1;
                     OutcomeEvent::suspended_execution_reap(ReapOutcome::Skipped, mode)
                         .reason("pod_terminal_failed")
@@ -667,14 +676,13 @@ impl<P: TerminalSucceededPodCleaner, S: RetireSink> Reconciler<P, S> {
             }
 
             if self.config.dry_run {
-                OutcomeEvent::suspended_execution_reap(ReapOutcome::RetiredStaleExecution, mode)
+                report.dry_run_candidates += 1;
+                OutcomeEvent::suspended_execution_reap(ReapOutcome::DryRunCandidate, mode)
                     .sandbox_id(candidate.sandbox_id)
                     .pod_name(&candidate.pod_name)
                     .generation(candidate.generation)
                     .detail(format!("execution_state={}", candidate.execution_state))
                     .info();
-                emit_retire_event(&candidate, Some("dry_run"));
-                report.retired += 1;
                 continue;
             }
 
@@ -689,17 +697,7 @@ impl<P: TerminalSucceededPodCleaner, S: RetireSink> Reconciler<P, S> {
                     .generation(candidate.generation)
                     .detail(format!("execution_state={}", candidate.execution_state))
                     .info();
-                    emit_retire_event(&candidate, None);
-                    if terminal_pod_deleted_by_reaper {
-                        report.terminal_deleted += 1;
-                        OutcomeEvent::suspended_execution_reap(
-                            ReapOutcome::DeletedTerminalPod,
-                            mode,
-                        )
-                        .sandbox_id(candidate.sandbox_id)
-                        .pod_name(&candidate.pod_name)
-                        .info();
-                    }
+                    emit_retire_event(&candidate);
                     report.retired += 1;
                 }
                 Ok(RetireOutcome::SkippedSnapshotNotCurrent) => {
@@ -735,10 +733,7 @@ impl<P: TerminalSucceededPodCleaner, S: RetireSink> Reconciler<P, S> {
     }
 }
 
-/// Emit the `execution_retired` sandbox event for one candidate. `result`
-/// is `Some("dry_run")` for observation-only sweeps, `None` for live
-/// retirements.
-fn emit_retire_event(candidate: &StaleExecutionCandidate, result: Option<&'static str>) {
+fn emit_retire_event(candidate: &StaleExecutionCandidate) {
     let mut details = SandboxEventDetails::default()
         .reason("stale_suspended_execution")
         .operation("suspended_execution_reap")
@@ -755,9 +750,6 @@ fn emit_retire_event(candidate: &StaleExecutionCandidate, result: Option<&'stati
     }
     if let Some(artifact_id) = candidate.current_local_artifact_id {
         details = details.local_artifact_id(artifact_id.to_string());
-    }
-    if let Some(result) = result {
-        details = details.result(result);
     }
     SandboxEvent::new(
         candidate.sandbox_id,

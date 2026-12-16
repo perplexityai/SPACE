@@ -2,7 +2,9 @@
 //! [`pplx_space_template_publisher`]; this binary only parses flags.
 
 use clap::Parser;
-use pplx_space_template_publisher::{SERVICE_NAME, TemplatePin, TemplatePublishRunConfig};
+use pplx_space_template_publisher::{
+    PublishTag, SERVICE_NAME, TemplatePin, TemplatePublishRunConfig,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -34,6 +36,18 @@ struct Cli {
     /// Source bucket region. Defaults to `--region`.
     #[arg(long)]
     source_region: Option<String>,
+
+    /// Extra tag to attach to published releases, repeatable. Pass `<tag>` to
+    /// apply to every pinned template, or `<template>=<tag>` to scope a tag to
+    /// one pinned template. When `--no-latest` is also passed, only matching
+    /// tags (plus each release's own digest) are attached.
+    #[arg(long = "tag", value_name = "TAG|TEMPLATE=TAG")]
+    tags: Vec<PublishTag>,
+
+    /// Do not attach or move the mutable `latest` tag. Requires at least one
+    /// `--tag`.
+    #[arg(long, requires = "tags")]
+    no_latest: bool,
 }
 
 impl From<Cli> for TemplatePublishRunConfig {
@@ -44,6 +58,8 @@ impl From<Cli> for TemplatePublishRunConfig {
             region: cli.region,
             source_bucket: cli.source_bucket,
             source_region: cli.source_region,
+            tags: cli.tags,
+            no_latest: cli.no_latest,
         }
     }
 }
@@ -57,4 +73,95 @@ async fn main() -> anyhow::Result<()> {
     // operator reads out of `kubectl logs`, and anyhow prints the whole source
     // chain while the default filter keeps library `info` traces quiet.
     Ok(pplx_space_template_publisher::run(cli.into()).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use pplx_space_template_publisher::TemplatePublishRunConfig;
+
+    use super::Cli;
+
+    fn seed_pin() -> String {
+        format!("seed@sha256:{}", "ab".repeat(32))
+    }
+
+    #[test]
+    fn cli_defaults_and_repeatable_tags() {
+        let default_cli = Cli::try_parse_from([
+            "space-template-publish",
+            "--template",
+            &seed_pin(),
+            "--bucket",
+            "dest-bucket",
+            "--region",
+            "us-east-1",
+        ])
+        .expect("default flags should parse");
+        let default_cfg: TemplatePublishRunConfig = default_cli.into();
+        assert!(default_cfg.tags.is_empty());
+        assert!(!default_cfg.no_latest);
+
+        let tagged_cli = Cli::try_parse_from([
+            "space-template-publish",
+            "--template",
+            &seed_pin(),
+            "--bucket",
+            "dest-bucket",
+            "--region",
+            "us-east-1",
+            "--tag",
+            "release-1",
+            "--tag",
+            "seed=sha-abc1234",
+            "--no-latest",
+        ])
+        .expect("repeatable --tag with --no-latest should parse");
+        let tagged_cfg: TemplatePublishRunConfig = tagged_cli.into();
+        assert_eq!(
+            tagged_cfg
+                .tags
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["release-1", "seed=sha-abc1234"],
+        );
+        assert!(tagged_cfg.no_latest);
+    }
+
+    #[test]
+    fn cli_rejects_invalid_tags_and_bare_no_latest() {
+        for bad in [
+            "latest",
+            "LATEST",
+            "seed=latest",
+            "=tag",
+            "seed=",
+            "seed=a=b",
+        ] {
+            Cli::try_parse_from([
+                "space-template-publish",
+                "--template",
+                &seed_pin(),
+                "--bucket",
+                "dest-bucket",
+                "--region",
+                "us-east-1",
+                "--tag",
+                bad,
+            ])
+            .expect_err(&format!("--tag {bad} must fail parsing"));
+        }
+        Cli::try_parse_from([
+            "space-template-publish",
+            "--template",
+            &seed_pin(),
+            "--bucket",
+            "dest-bucket",
+            "--region",
+            "us-east-1",
+            "--no-latest",
+        ])
+        .expect_err("--no-latest without --tag must fail closed");
+    }
 }

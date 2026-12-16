@@ -344,5 +344,86 @@ async fn no_restore_context_is_retryable_only_under_a_v2_drain() -> TestResult {
             assert!(creates.lock().unwrap().is_empty(), "{case}");
         }
     }
+
+    use crate::store::K8sStore as Ks;
+    use crate::{test_fixtures as sd, test_substrate::substrate_with_pod_cache_feed as feed_sub};
+    use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering::SeqCst};
+    use {axum::http::Method, axum::http::StatusCode, k8s_openapi::api::core::v1::Pod};
+
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sid = SandboxId::new();
+    insert_suspended(&db.pool, sid).await?;
+    pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle(&db.pool, sid, "restoring").await?;
+    let nf = || sd::kube_status(StatusCode::NOT_FOUND, "NotFound");
+    let (client, log) = sd::scripted_kube_client(move |_| nf());
+    let pn = Ks::execution_pod_name(sid, 2);
+    let pn3 = Ks::execution_pod_name(sid, 3);
+    let k_id = SandboxPodKey::SandboxId.as_str();
+    let k_gen = SandboxPodKey::ExecutionGeneration.as_str();
+    let k_uri = SandboxPodKey::SuspendRestoreStorageUri.as_str();
+    let ann = serde_json::json!({ k_id: sid.to_string(), k_gen: "2", k_uri: REMOTE_URI });
+    let cached_pod: Pod = serde_json::from_value(serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": { "name": pn, "namespace": "space", "uid": "stale-uid", "annotations": ann },
+        "status": { "phase": "Running", "podIP": "10.0.0.77" }
+    }))?;
+    let (cp2, pl) = (cached_pod.clone(), db.pool.clone());
+    let (sub, _f) = feed_sub(pl.clone(), client, 9090, vec![cached_pod.clone()], true);
+    let claim = sub.store.ensure_active_execution_claim(sid).await?;
+    let (sbx, r_uri) = (fetch_sandbox(&pl, sid).await?.unwrap(), Some(REMOTE_URI));
+    sub.ensure_pod_exists(&sbx, None, None, r_uri, Default::default())
+        .await
+        .map_err(|e| e.into_error())?;
+    let row = sub.store.active_execution_status(sid).await?.unwrap();
+    {
+        let reqs = log.lock().unwrap();
+        let exp = format!("/api/v1/namespaces/space/pods/{pn}");
+        assert!(claim.created && row.pod_uid.is_none() && row.pod_ip.is_none() && reqs.len() == 1);
+        assert!(reqs[0].method == Method::GET && reqs[0].path == exp);
+    }
+    let ann3 = serde_json::json!({ k_id: sid.to_string(), k_gen: "3", k_uri: REMOTE_URI });
+    let g3_pod: Pod = serde_json::from_value(serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": { "name": pn3, "namespace": "space", "uid": "g3-uid", "annotations": ann3 },
+        "status": { "phase": "Pending" }
+    }))?;
+    let g3_c = g3_pod.clone();
+    let conflict = Arc::new(AtomicBool::new(true));
+    let cf = Arc::clone(&conflict);
+    let (c2, log2) = sd::scripted_kube_client(move |req| match req.method {
+        Method::GET if req.path.ends_with(&pn3) => sd::pod_reply(&g3_c),
+        Method::GET if req.path.contains("/pods/") => sd::pod_reply(&cp2),
+        Method::POST => sd::pod_reply(&g3_c),
+        Method::DELETE if cf.load(SeqCst) => sd::kube_status(StatusCode::CONFLICT, "Conflict"),
+        _ => sd::kube_status(StatusCode::NOT_FOUND, "NotFound"),
+    });
+    let (sub2, _f2) = feed_sub(pl, c2, 9090, vec![cached_pod, g3_pod], true);
+    let (st2, u_st) = (&sub2.store, Some("stale-uid"));
+    let ens = || sub2.ensure_pod_exists(&sbx, None, None, r_uri, Default::default());
+    let (tx_r, _rx_r) = tokio::sync::oneshot::channel();
+    let rp = ((sid, 2), (u_st, row.updated_at), (None, None));
+    assert!(st2.revoked_pre(rp, tx_r).await?.is_some());
+    ens().await.map_err(|e| e.into_error())?;
+    let row2 = st2.active_execution_status(sid).await?.unwrap();
+    {
+        let lg = log2.lock().unwrap();
+        let del = lg.iter().find(|r| r.method == Method::DELETE);
+        let del_uid = del.and_then(|r| r.body.as_ref()?.pointer("/preconditions/uid")?.as_str());
+        assert_eq!((row2.generation, del_uid), (2, u_st));
+    }
+    conflict.store(false, SeqCst);
+    ens().await.map_err(|e| e.into_error())?;
+    let row3 = st2.active_execution_status(sid).await?.unwrap();
+    assert!(row3.generation == 3 && row3.pod_uid.as_ref().map(|u| u.as_str()) == Some("g3-uid"));
+    log2.lock().unwrap().clear();
+    let rev3 = (row3.updated_at, row3.updated_at, std::time::Instant::now());
+    let rk3 = (sid, 3, "g3-uid".into());
+    st2.revoked_pods.lock().unwrap().insert(rk3, rev3);
+    ens().await.map_err(|e| e.into_error())?;
+    let lg3 = log2.lock().unwrap();
+    assert!(!lg3.iter().any(|r| r.method == Method::DELETE));
+    assert!(!st2.is_revoked_pod(sid, 3, Some("g3-uid")));
     Ok(())
 }

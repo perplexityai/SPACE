@@ -4636,14 +4636,52 @@ async fn an_unavailable_stream_counts_a_node_status_apart_from_a_transport_failu
     }
 }
 
+/// The resolver's reason and sandbox reach the client's 503, and an attach
+/// that gives up at its deadline answers with the last reason it was given.
+#[tokio::test(start_paused = true)]
+async fn a_route_that_is_not_ready_says_why_and_for_which_sandbox() {
+    use http_body_util::BodyExt;
+    let sandbox_id = SandboxId::new();
+    let refusal = pplx_space_sandbox_grpc::mark_session_route_not_ready(
+        tonic::Status::failed_precondition("data-plane session sandbox is about to be activated"),
+        sandbox_id,
+        pplx_space_sandbox_grpc::SessionRouteNotReadyReason::ActivationPending,
+    );
+    let error = retry_not_ready_until(tokio::time::Instant::now() + Duration::from_secs(2), || {
+        std::future::ready(Err::<(), _>(route_resolution_error(&refusal)))
+    })
+    .await
+    .expect_err("the route never becomes ready");
+    let response = route_resolution_http_error(error);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["retryable"], true, "{body}");
+    assert_eq!(
+        body["error"]["details"],
+        serde_json::json!([
+            {"key": "route_not_ready_reason", "value": "activation_pending"},
+            {
+                "key": "sandbox_id",
+                "value": pplx_space_public_api::PublicSandboxId::from(sandbox_id).to_string(),
+            },
+        ]),
+        "{body}"
+    );
+}
+
 #[tokio::test]
 async fn a_route_that_is_not_ready_names_when_to_attach_again() {
-    let response = route_resolution_http_error(RouteResolutionError::SessionNotReady);
+    let response =
+        route_resolution_http_error(RouteResolutionError::SessionNotReady(Default::default()));
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "2");
 
     for (error, retryable) in [
-        (RouteResolutionError::SessionNotReady, true),
+        (
+            RouteResolutionError::SessionNotReady(Default::default()),
+            true,
+        ),
         (RouteResolutionError::SessionNotFound, false),
         (RouteResolutionError::Forbidden, false),
     ] {
@@ -4685,6 +4723,7 @@ async fn an_at_rest_route_answers_as_the_node_refusal_does() {
             RouteResolutionError::SessionAtRest(pplx_space_sandbox_grpc::SessionRouteAtRest {
                 sandbox_id: Some(sandbox_id),
                 state: Some(lifecycle),
+                unrestorable: false,
             });
         let refused = StreamBridgeError::BackendStatus(
             pplx_space_rpc_status_protocol::mark_sandbox_not_running(
@@ -4723,11 +4762,39 @@ async fn an_at_rest_route_answers_as_the_node_refusal_does() {
         assert_eq!(frame["retryable"], false, "{frame}");
     }
 
+    // A restore no source can restore is final, and offers no wake: a wake
+    // would only start another restore with nothing to restore.
+    let unrestorable =
+        RouteResolutionError::SessionAtRest(pplx_space_sandbox_grpc::SessionRouteAtRest {
+            sandbox_id: Some(sandbox_id),
+            state: Some(pplx_space_sandbox_model::SandboxLifecycle::Restoring),
+            unrestorable: true,
+        });
+    let (status, retry_after, answer) = body(route_resolution_http_error(unrestorable)).await;
+    assert_eq!(
+        (status, retry_after),
+        (StatusCode::CONFLICT, None),
+        "{answer}"
+    );
+    assert_eq!(
+        answer,
+        serde_json::json!({"error": {
+            "code": "conflict",
+            "message": "sandbox is restoring, and no restore source can restore it",
+            "retryable": false,
+            "details": [
+                {"key": "reason", "value": "sandbox_not_running"},
+                {"key": "state", "value": "restoring"},
+            ],
+        }})
+    );
+
     // A mark that lost its sandbox or state is still final, with no details.
     let unnamed =
         RouteResolutionError::SessionAtRest(pplx_space_sandbox_grpc::SessionRouteAtRest {
             sandbox_id: None,
             state: None,
+            unrestorable: false,
         });
     let (status, _, answer) = body(route_resolution_http_error(unnamed)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{answer}");
@@ -4744,7 +4811,7 @@ async fn an_attach_waits_for_a_route_within_its_deadline() {
         tokio::time::Instant::now() + Duration::from_secs(5),
         || async {
             if calls.fetch_add(1, Ordering::Relaxed) < 2 {
-                Err(RouteResolutionError::SessionNotReady)
+                Err(RouteResolutionError::SessionNotReady(Default::default()))
             } else {
                 Ok(())
             }
@@ -4757,10 +4824,13 @@ async fn an_attach_waits_for_a_route_within_its_deadline() {
     let started = tokio::time::Instant::now();
     let never_placed: Result<(), _> =
         retry_not_ready_until(started + Duration::from_secs(5), || async {
-            Err(RouteResolutionError::SessionNotReady)
+            Err(RouteResolutionError::SessionNotReady(Default::default()))
         })
         .await;
-    assert_eq!(never_placed, Err(RouteResolutionError::SessionNotReady));
+    assert_eq!(
+        never_placed,
+        Err(RouteResolutionError::SessionNotReady(Default::default()))
+    );
     assert!(started.elapsed() <= Duration::from_secs(5));
     assert!(started.elapsed() >= Duration::from_secs(4));
 
@@ -4779,6 +4849,7 @@ async fn an_attach_waits_for_a_route_within_its_deadline() {
         RouteResolutionError::SessionAtRest(pplx_space_sandbox_grpc::SessionRouteAtRest {
             sandbox_id: None,
             state: None,
+            unrestorable: false,
         });
     let waited: Result<(), _> =
         retry_not_ready_until(tokio::time::Instant::now() + Duration::from_secs(5), || {
@@ -4920,7 +4991,7 @@ async fn an_attach_answers_by_its_deadline_whatever_resolve_is_running() {
             let first = calls.fetch_add(1, Ordering::Relaxed) == 0;
             async move {
                 if first {
-                    Err(RouteResolutionError::SessionNotReady)
+                    Err(RouteResolutionError::SessionNotReady(Default::default()))
                 } else {
                     std::future::pending().await
                 }
@@ -4929,7 +5000,10 @@ async fn an_attach_answers_by_its_deadline_whatever_resolve_is_running() {
     )
     .await
     .expect("answered by the deadline");
-    assert_eq!(answer, Err(RouteResolutionError::SessionNotReady));
+    assert_eq!(
+        answer,
+        Err(RouteResolutionError::SessionNotReady(Default::default()))
+    );
     assert_eq!(started.elapsed(), Duration::from_secs(5));
 }
 
@@ -4941,7 +5015,7 @@ fn only_a_marked_unavailable_route_refusal_is_a_route_that_is_coming() {
     );
     assert_eq!(
         route_resolution_error(&restoring),
-        RouteResolutionError::SessionNotReady
+        RouteResolutionError::SessionNotReady(Default::default())
     );
     assert_eq!(
         route_resolution_error(&tonic::Status::unavailable("connection refused")),
@@ -4963,7 +5037,9 @@ async fn a_websocket_attach_has_one_deadline_for_its_token_and_route() {
     .unwrap();
     let not_ready = |resolved: &AtomicUsize| {
         resolved.fetch_add(1, Ordering::Relaxed);
-        std::future::ready(Err::<(), _>(RouteResolutionError::SessionNotReady))
+        std::future::ready(Err::<(), _>(RouteResolutionError::SessionNotReady(
+            Default::default(),
+        )))
     };
 
     // The token arrives four seconds into a five-second deadline: the route
@@ -4982,7 +5058,9 @@ async fn a_websocket_attach_has_one_deadline_for_its_token_and_route() {
     .await;
     assert_eq!(
         answer,
-        Err(AttachRefused::Route(RouteResolutionError::SessionNotReady))
+        Err(AttachRefused::Route(RouteResolutionError::SessionNotReady(
+            Default::default()
+        )))
     );
     assert!(
         accepted.elapsed() <= Duration::from_secs(5),
@@ -5003,7 +5081,9 @@ async fn a_websocket_attach_has_one_deadline_for_its_token_and_route() {
     .await;
     assert_eq!(
         answer,
-        Err(AttachRefused::Route(RouteResolutionError::SessionNotReady))
+        Err(AttachRefused::Route(RouteResolutionError::SessionNotReady(
+            Default::default()
+        )))
     );
     assert!(accepted.elapsed() >= Duration::from_secs(4));
     assert!(accepted.elapsed() <= Duration::from_secs(5));
@@ -5031,7 +5111,7 @@ fn a_route_refusal_marked_at_rest_is_not_a_route_that_is_coming() {
     let plain = tonic::Status::failed_precondition("no node");
     assert_eq!(
         route_resolution_error(&plain),
-        RouteResolutionError::SessionNotReady
+        RouteResolutionError::SessionNotReady(Default::default())
     );
     let sandbox_id = SandboxId::new();
     let suspended = pplx_space_sandbox_model::SandboxLifecycle::Suspended;
@@ -5041,6 +5121,7 @@ fn a_route_refusal_marked_at_rest_is_not_a_route_that_is_coming() {
         RouteResolutionError::SessionAtRest(pplx_space_sandbox_grpc::SessionRouteAtRest {
             sandbox_id: Some(sandbox_id),
             state: Some(suspended),
+            unrestorable: false,
         })
     );
     let other = pplx_space_sandbox_grpc::mark_session_route_at_rest(
@@ -5052,4 +5133,29 @@ fn a_route_refusal_marked_at_rest_is_not_a_route_that_is_coming() {
         route_resolution_error(&other),
         RouteResolutionError::ResolutionFailed
     );
+}
+
+#[test]
+fn an_attach_waits_as_long_as_it_prefers_within_the_attach_wait() {
+    let wait = |values: &[&str]| {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append("prefer", HeaderValue::from_str(value).unwrap());
+        }
+        attach_route_wait(&headers)
+    };
+    for (values, expected) in [
+        (&[][..], ATTACH_ROUTE_WAIT),
+        (&["wait=2"][..], Duration::from_secs(2)),
+        (&["respond-async, Wait=\"3\""][..], Duration::from_secs(3)),
+        (
+            &["return=minimal", "wait=4; x=y"][..],
+            Duration::from_secs(4),
+        ),
+        (&["wait=0"][..], MIN_ATTACH_ROUTE_WAIT),
+        (&["wait=3600"][..], ATTACH_ROUTE_WAIT),
+        (&["wait=soon"][..], ATTACH_ROUTE_WAIT),
+    ] {
+        assert_eq!(wait(values), expected, "{values:?}");
+    }
 }

@@ -74,6 +74,7 @@ fn row(id: &str) -> AdminNodeResponse {
         residency_evidence: None,
         network_slots: AdminNodeNetworkSlots::default(),
         status: None,
+        k8s_node_present: None,
         cordoned: None,
         node_group_id: None,
         reconcile_trigger: None,

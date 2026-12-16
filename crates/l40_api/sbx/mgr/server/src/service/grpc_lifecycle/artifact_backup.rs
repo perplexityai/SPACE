@@ -950,6 +950,14 @@ impl SandboxManagerService {
                 artifact.artifact_kind
             )));
         }
+        // An upload queued before a rollback must not bypass the retained
+        // capture's admission check after it acquires the artifact lock.
+        if caller == BackupCaller::NodeDrain
+            && sandbox.current_local_artifact_id == Some(artifact.local_artifact_id)
+            && let Some(hold) = self.suspend_capture_hold(&sandbox, true)
+        {
+            return Err(Status::failed_precondition(hold.reason()));
+        }
         let existing_ready_backup = if skip_ready_lookup {
             None
         } else {
@@ -991,6 +999,22 @@ impl SandboxManagerService {
                     artifact.local_artifact_id
                 ))
             })? {
+                if caller == BackupCaller::Rpc
+                    && let Err(error) = self.snapshot_upload_worker.promote_pending_job(
+                        crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
+                        &job.job_id,
+                        crate::db::jobs::JobPriority::new(
+                            pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
+                        ),
+                    )
+                {
+                    tracing::warn!(
+                        sandbox_id = %artifact.sandbox_id,
+                        job_id = %job.job_id,
+                        %error,
+                        "failed to promote joined RPC artifact backup job"
+                    );
+                }
                 self.establish_restore_visible_artifact_backup(&job.job_id)
                     .await
                     .map_err(|error| {
@@ -1062,6 +1086,10 @@ impl SandboxManagerService {
                         previous_job.as_ref(),
                         execution_generation,
                     ),
+                    push_priority: match caller {
+                        BackupCaller::Rpc => pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
+                        BackupCaller::NodeDrain => 0,
+                    },
                 },
             )
             .await
@@ -1110,7 +1138,7 @@ impl SandboxManagerService {
 
     /// `selector`'s sandbox, read again under its artifact lock, which
     /// `writer` holds.
-    pub(super) async fn lock_artifact_for_sandbox(
+    pub(in crate::service) async fn lock_artifact_for_sandbox(
         &self,
         selector: &str,
         writer: DrainCompatible,
@@ -1301,6 +1329,7 @@ impl SandboxManagerService {
                         previous_job.as_ref(),
                         execution_generation,
                     ),
+                    push_priority: 0,
                 },
             )
             .await
@@ -1329,10 +1358,9 @@ impl SandboxManagerService {
 
 impl SandboxManagerService {
     /// The execution generation a fresh backup attempt of `artifact`
-    /// registers under: the one whose teardown suspend captured it, so a
-    /// capture the control plane refused as superseded stays refused when the
-    /// backup is requested again by artifact id or a suspended row's artifact
-    /// is re-uploaded for eviction. The control plane fences only
+    /// registers under: the original capturing execution, not the current
+    /// route. The same fence applies to a request by artifact id and an
+    /// eviction re-upload. The control plane fences only
     /// an artifact's first registration, so a capture it admitted once
     /// registers again.
     ///
@@ -1373,6 +1401,13 @@ impl SandboxManagerService {
                 return Ok(Some(generation));
             }
         }
+        if sandbox.current_local_artifact_id == Some(artifact.local_artifact_id)
+            && self.suspend_capture_hold(sandbox, true).is_some()
+        {
+            return Err(Status::failed_precondition(
+                "retained suspend capture has no execution evidence; cannot register unfenced",
+            ));
+        }
         let pinned_by_teardown = (sandbox.state.is_unowned(SandboxState::Suspending)
             || sandbox.state.is_cleanup_owned())
             && sandbox.current_local_artifact_id == Some(artifact.local_artifact_id);
@@ -1388,6 +1423,198 @@ impl SandboxManagerService {
                 operation.status == crate::db::TeardownSuspendOperationStatus::Running
             })
             .map(|operation| operation.execution_generation))
+    }
+}
+
+impl SandboxManagerService {
+    /// Under the artifact lock, resolve the resident's pin for an automatic
+    /// suspend. Only confirmed completion permits replacement on this pass.
+    /// A new upload leaves the pin pending, even if the handoff succeeded.
+    pub(in crate::service) async fn resolve_retained_capture(
+        &self,
+        row: &crate::db::SandboxRow,
+        hold: CaptureHold,
+        recheck_owner: impl Fn() -> Result<(), Status>,
+    ) -> Result<bool, Status> {
+        // Bound the whole wait, not each RPC. The worker owns a durable job
+        // before the actual upload handoff calls Begin or stages transfers.
+        // An older server may register the prior attempt on a verdict-only
+        // probe. In that case, probe_prepared_begin tries to mark it failed;
+        // the stuck-attempt reaper is the backstop.
+        tokio::time::timeout(
+            SUSPEND_BACKUP_HANDOFF_TIMEOUT,
+            self.resolve_retained_capture_inner(row, hold, recheck_owner),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("retained capture resolution timed out"))?
+    }
+
+    async fn resolve_retained_capture_inner(
+        &self,
+        row: &crate::db::SandboxRow,
+        hold: CaptureHold,
+        recheck_owner: impl Fn() -> Result<(), Status>,
+    ) -> Result<bool, Status> {
+        use crate::snapshot_upload_jobs::{
+            RegistrationProbe, confirm_exhausted_registration, probe_prepared_begin,
+        };
+        let held =
+            || Status::failed_precondition("retained capture lacks matching upload evidence");
+        let id = row.current_local_artifact_id.ok_or_else(held)?;
+        match hold {
+            CaptureHold::UnknownOwner => return Err(Status::failed_precondition(hold.reason())),
+            CaptureHold::Unconfirmed | CaptureHold::Superseded => {
+                // The refusal survives a later admission. If READY committed
+                // but its reply was lost, even a failed local job can have
+                // an exact backup. Prove it before asking for a destination.
+                let pin = crate::sandbox_eviction::PinnedArtifact {
+                    artifact_id: id,
+                    artifact_kind: ArtifactKind::Full,
+                    backup_marker: false,
+                };
+                if crate::sandbox_eviction::prove_pinned_backup(self, &row.id, &pin)
+                    .await
+                    .map_err(|_| Status::unavailable("exact suspend backup readiness unknown"))?
+                {
+                    // The proof's local completion stamp is best effort.
+                    return Ok(self.automatic_suspend_hold(row)?.is_none());
+                }
+            }
+        }
+        // A current route or a recovery-written record alone cannot vouch
+        // for when these bytes were taken.
+        let artifact = self
+            .local_artifacts
+            .get(id)
+            .map_err(|e| Status::internal(format!("read retained suspend: {e}")))?
+            .ok_or_else(held)?;
+        let path = std::path::Path::new(&artifact.local_path);
+        let generation = crate::capture_record::read_capture_order(path, id)
+            .map_err(|e| Status::failed_precondition(format!("read original capture: {e}")))?
+            .filter(|g| Some(*g) == self.node_local_capture_generation(row))
+            .ok_or_else(held)?;
+        let job = self
+            .snapshot_upload_worker
+            .find_job_by_dedup_key(
+                crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
+                &crate::snapshot_upload_jobs::artifact_backup_dedup_key(id),
+            )?
+            .filter(|job| job.is_terminal() && job.failure.is_some())
+            .ok_or_else(held)?;
+        let payload = job
+            .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
+            .map_err(|_| held())?;
+        if job.subject_id.as_deref() != Some(row.id.as_str())
+            || payload.meta.local_artifact_id != Some(id)
+            || payload.meta.sandbox_id != row.id
+            || payload.meta.artifact_origin != Some(ArtifactOrigin::Suspend)
+            || payload.meta.artifact_kind != Some(ArtifactKind::Full)
+            || payload.execution_generation != Some(generation)
+            || !payload.execution_generation_names_capture
+            || payload.snapshot_dir != path
+        {
+            return Err(held());
+        }
+        let retry =
+            self.keyed_upload_use(id, &job)? == teardown_suspend::KeyedUploadUse::NewAttempt;
+        if !retry && payload.failure_scope.is_attempt() {
+            return Err(Status::failed_precondition(
+                "retained upload cannot start a fresh attempt",
+            ));
+        }
+        // A verdict-only replay can check identity without registering a
+        // missing attempt. The new Begin still uses the original generation.
+        if !payload.failure_scope.is_attempt()
+            || (hold == CaptureHold::Superseded && payload.job_ids.is_empty())
+        {
+            if !payload.job_ids.is_empty() {
+                return Err(held());
+            }
+            match probe_prepared_begin(&payload).await {
+                Ok(reply)
+                    if reply.local_artifact_id == id.to_string()
+                        && reply.backup_attempt_id == payload.snapshot_id =>
+                {
+                    // A real Begin can commit before its reply or any transfer
+                    // IDs reach the worker. An unfenced echo alone could also
+                    // mean another attempt registered the bytes. Only for an
+                    // exhausted attempt, finish the worker's own idempotent
+                    // failure again: success proves this exact attempt exists.
+                    if !reply.generation_fence_admitted {
+                        recheck_owner()?;
+                        if !retry || !confirm_exhausted_registration(&job, &payload).await {
+                            return Err(held());
+                        }
+                    }
+                }
+                Err(RegistrationProbe::Superseded(g)) if g == generation => {
+                    if hold != CaptureHold::Superseded {
+                        crate::capture_record::mark_superseded(path, id, g).map_err(|e| {
+                            Status::internal(format!("record capture refusal: {e}"))
+                        })?;
+                    }
+                    return Err(Status::failed_precondition(
+                        CaptureHold::Superseded.reason(),
+                    ));
+                }
+                _ => return Err(Status::failed_precondition(hold.reason())),
+            }
+        }
+        let metadata =
+            super::super::suspend_snapshot_publication::validate_suspend_snapshot_metadata(
+                path,
+                Some(row.id.parse().map_err(|_| held())?),
+            )
+            .map_err(|e| Status::failed_precondition(format!("validate retained capture: {e}")))?;
+        if metadata.local_artifact_id != id {
+            return Err(held());
+        }
+        let format = artifact_backup_format(&artifact)?;
+        require_artifact_backup_files(
+            self.retained_source_inspector.as_ref(),
+            &row.id,
+            &artifact.local_path,
+            ArtifactKind::Full,
+            format,
+            BackupFilesPolicy::Backup {
+                full_current_instance: false,
+            },
+        )
+        .await?;
+        // This is a re-upload, not an initial suspend. Resolve the current
+        // destination before creating an attempt; only a confirmed absence
+        // of an override permits the node default.
+        let request_override = reupload_resolution_to_config(
+            self.resolve_org_snapshot_upload_config(&row.id).await,
+            self.snapshot_upload_config.is_some(),
+        )?;
+        recheck_owner()?;
+        let submission = self
+            .submit_artifact_backup(
+                row,
+                ArtifactBackupSubmission {
+                    local_artifact_id: id,
+                    artifact_kind: ArtifactKind::Full,
+                    artifact_origin: ArtifactOrigin::Suspend,
+                    snapshot_name: None,
+                    backup_attempt_id: pplx_space_snapshot_model::BackupAttemptId::new(),
+                    snapshot_dir: &artifact.local_path,
+                    request_override: request_override.as_ref(),
+                    format,
+                    handoff: ArtifactBackupHandoff::TeardownFence,
+                    execution_generation: Some(generation),
+                    capture_vouched: true,
+                    push_priority: 0,
+                },
+            )
+            .await
+            .map_err(|error| self.suspend_handoff_failure(row, id, &artifact.local_path, error))?;
+        match submission {
+            SubmitSuspendSnapshotOutcome::Enqueued { .. } => Ok(false),
+            SubmitSuspendSnapshotOutcome::NoUploadConfig => Err(Status::failed_precondition(
+                "retained capture needs a snapshot upload destination",
+            )),
+        }
     }
 }
 
@@ -1409,7 +1636,7 @@ pub(super) fn earlier_upload_vouches(
             })
 }
 
-/// The execution generation the capture's record holds for the teardown
+/// The execution generation the capture's record holds for the
 /// suspend that captured `artifact`, if the record in its directory names it.
 /// A record that can't
 /// be read or parsed can't vouch for the generation, so the re-request fails

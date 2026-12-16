@@ -9,7 +9,7 @@ use pplx_space_state_reconciliation::ReconcileReason;
 use pplx_space_substrate::fetch_sandbox;
 
 use crate::controllers::sandbox::lifecycle_controller::LifecycleController;
-use crate::controllers::{ControllerError, db_contention_error};
+use crate::controllers::{ControllerError, db_lock_wait_error};
 use crate::models::{Sandbox, SandboxPortExposure};
 use crate::reconcile_queue::{ReconcileRef, enqueue_sandbox_reconcile_and_trigger};
 
@@ -33,7 +33,7 @@ impl LifecycleController {
                 %error,
                 "failed to enqueue sandbox port exposure reconciliation"
             );
-            db_contention_error(
+            db_lock_wait_error(
                 "failed to enqueue sandbox port exposure reconciliation",
                 &error,
             )

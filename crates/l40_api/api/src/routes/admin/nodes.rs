@@ -558,6 +558,7 @@ fn admin_node_response(
             max_slots: row.network_pool_max_slots,
         },
         status,
+        k8s_node_present: None,
         cordoned: None,
         reconcile_trigger: None,
         runtime_installations: None,

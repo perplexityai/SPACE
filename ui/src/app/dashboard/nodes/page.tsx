@@ -1,7 +1,5 @@
-'use client';
-
 import { type ReactNode, useEffect, useRef, useState } from 'react';
-import Link from 'next/link';
+import { Link } from 'wouter';
 import { adminApi } from '@/lib/api';
 import { nodeActions, type NodeAction } from '@/lib/node-actions';
 import {
@@ -14,9 +12,10 @@ import {
   terminateRefusal,
   type StaleLevel,
 } from '@/lib/node-drain';
-import { isNodeSortKey, sortNodes, type NodeSortFacts, type NodeSortKey, type NodeSortOrder } from '@/lib/node-sort';
+import { isNodeSortKey, NODE_SORT_KEYS, sortNodes, type NodeSortFacts, type NodeSortKey, type NodeSortOrder } from '@/lib/node-sort';
+import { listedNodes, listedWorkers, shownName, type HeartbeatFilter } from '@/lib/node-filter';
 import { TypedConfirmModal } from '@/components/typed-confirm-modal';
-import { DrainPreviewAll, ReadinessBadge } from '@/components/drain-preview';
+import { DrainPreviewAll, DrainPreviewPanel, ReadinessBadge } from '@/components/drain-preview';
 import {
   DRAIN_CHANGED,
   compactDrainCell,
@@ -73,6 +72,7 @@ import {
   Checkbox,
   Form,
   Input,
+  Modal,
   Popconfirm,
   Select,
   Space,
@@ -83,13 +83,23 @@ import {
   Tooltip,
 } from 'antd';
 import {
-  DeleteOutlined, EyeOutlined, LoadingOutlined, PauseCircleOutlined, PlayCircleOutlined, PlusOutlined, PoweroffOutlined, ReloadOutlined, SyncOutlined, ThunderboltOutlined,
+  ArrowDownOutlined, ArrowUpOutlined,
+  DeleteOutlined, EyeOutlined, LoadingOutlined, PauseCircleOutlined, PlayCircleOutlined, PlusOutlined, PoweroffOutlined, ReloadOutlined, SearchOutlined, SyncOutlined, ThunderboltOutlined,
 } from '@ant-design/icons';
-import { runtimeInstallationLines } from '@/lib/node-state';
+import { differingNodeFacts, runtimeInstallationLines } from '@/lib/node-state';
 import type { ColumnsType } from 'antd/es/table';
 import type { SorterResult } from 'antd/es/table/interface';
 
 const { Title, Text } = Typography;
+
+const sortLabels: Record<NodeSortKey, string> = {
+  name: 'Name', role: 'Role', substrate: 'Substrate', state: 'State',
+  liveness: 'Liveness', drain: 'Drain', instance_id: 'Instance ID',
+};
+const sortOptions = [
+  { label: 'API order', value: 'api' },
+  ...NODE_SORT_KEYS.map((key) => ({ label: sortLabels[key], value: key })),
+];
 
 const roleOptions = [
   { label: 'Worker', value: 'worker' },
@@ -107,30 +117,10 @@ const OCCUPANCY_REFRESH_MS = 30_000;
 const NODES_PAGE_SIZE = 25;
 const RECONCILER_STALE_GRACE_SECS = 30;
 const REFRESH_CLICK_COOLDOWN_MS = 3000;
+const TEXT_FILTER_PAUSE_MS = 250;
 
-function roleColor(role: NodeRole) {
-  switch (role) {
-    case 'worker':
-      return 'blue';
-    case 'builder':
-      return 'green';
-    case 'cluster':
-      return 'gold';
-    default:
-      return 'default';
-  }
-}
-
-function managedByColor(managedBy: string) {
-  switch (managedBy) {
-    case 'k8s':
-      return 'purple';
-    case 'space':
-      return 'cyan';
-    default:
-      return 'default';
-  }
-}
+const GONE_REASON = 'Kubernetes Node not found';
+const GONE_HINT = "The API's Kubernetes Node cache has no Node by this name and the node is not reporting. It stays hidden unless a drain is recorded, but sandboxes can still name it.";
 
 function drainPhaseColor(phase: string) {
   switch (phase) {
@@ -196,12 +186,6 @@ function formatReasonLabel(reason: string) {
 
 function triggerReasons(node: NodeView) {
   return node.reconcile_trigger?.reasons ?? [];
-}
-
-// Not live, as the Liveness column reads it: stale, unreachable or never
-// reported (see `liveness` in `lib/node-drain.ts`).
-function isNodeHeartbeatStale(node: NodeView, nowMs: number) {
-  return nodeLiveness(node, nowMs).state !== 'live';
 }
 
 function reconcileUnavailableReason(node: NodeView) {
@@ -308,11 +292,6 @@ function renderNodeLiveness(node: NodeView, nowMs: number) {
   );
 }
 
-function renderInstanceId(instanceId: string | null | undefined) {
-  if (!instanceId) return <Text type="secondary">—</Text>;
-  return <Text code copyable style={{ fontSize: 12, whiteSpace: 'nowrap' }}>{instanceId}</Text>;
-}
-
 function renderReconciler(node: NodeView, nowMs: number) {
   if (node.role === 'cluster') {
     return <Text type="secondary">—</Text>;
@@ -380,7 +359,7 @@ function renderReconciler(node: NodeView, nowMs: number) {
     nodeCtl.reconciliations.find((entry) => entry.name === 'network-policies') ||
     nodeCtl.reconciliations[0];
   if (!status) {
-    return renderCell(<Tag color="green">never</Tag>);
+    return renderCell(<Text type="secondary">never</Text>);
   }
   const failed = !!status.last_error;
   const eventAt = failed
@@ -395,11 +374,11 @@ function renderReconciler(node: NodeView, nowMs: number) {
   ]
     .filter(Boolean)
     .join('\n');
-  const color = failed || stale ? 'red' : 'green';
+  const age = eventAt ? formatUnixAge(eventAt, nowMs) : 'never';
 
   return renderCell(
     <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tooltip}</span>}>
-      <Tag color={color}>{eventAt ? formatUnixAge(eventAt, nowMs) : 'never'}</Tag>
+      {failed || stale ? <Tag color="red">{failed ? 'failed' : 'stale'} · {age}</Tag> : <Text type="secondary">{age}</Text>}
     </Tooltip>,
   );
 }
@@ -462,15 +441,43 @@ export default function NodesPage() {
   const [roleFilter, setRoleFilter] = useState<NodeRole | 'all'>('all');
   // Applied to the loaded rows; cluster nodes have no heartbeat and are left
   // out of either filter.
-  const [heartbeatFilter, setHeartbeatFilter] = useState<'all' | 'stale' | 'fresh'>('all');
-  // The column sort; null keeps the API's order.
+  const [heartbeatFilter, setHeartbeatFilter] = useState<HeartbeatFilter>('all');
+  const [focus, setFocus] = useState<'all' | 'draining' | 'cordoned'>('all');
+  const [showGone, setShowGone] = useState(false);
+  const firstPage = () => setTablePage((prev) => ({ ...prev, current: 1 }));
+  const selectFleet = (choice: 'all' | 'stale' | 'draining' | 'cordoned') => {
+    setTextInput('');
+    setTextFilter('');
+    setShowGone(false);
+    setHeartbeatFilter(choice === 'stale' ? 'stale' : 'all');
+    setFocus(choice === 'stale' ? 'all' : choice);
+    firstPage();
+  };
+  // The filter box's text, and the text the loaded rows are filtered by: the
+  // box's, trimmed, once typing has paused for TEXT_FILTER_PAUSE_MS, so the
+  // page's sandbox counts restart at most once per pause rather than on
+  // every keystroke. A new text takes the table to its first page.
+  const [textInput, setTextInput] = useState('');
+  const [textFilter, setTextFilter] = useState('');
+  useEffect(() => {
+    const wanted = textInput.trim();
+    if (wanted === textFilter) return;
+    const timer = setTimeout(() => {
+      setTextFilter(wanted);
+      setTablePage((prev) => ({ ...prev, current: 1 }));
+    }, TEXT_FILTER_PAUSE_MS);
+    return () => clearTimeout(timer);
+  }, [textInput, textFilter]);
+  // The selector and the sortable headers share one order. Null keeps API order.
   const [sort, setSort] = useState<{ key: NodeSortKey; order: NodeSortOrder } | null>(null);
+  const descending = sort?.order === 'descend';
   // A forced drain or terminate waiting on its typed confirmation.
   const [typedAction, setTypedAction] = useState<{ node: NodeView; item: NodeAction } | null>(null);
   const [nodeAgeReferenceMs, setNodeAgeReferenceMs] = useState(() => Date.now());
   // The last readiness check: its rows in the order of the
   // nodes it previewed, filled in as each answers.
   const [previewAll, setPreviewAll] = useState<{ total: number; rows: (PreviewRow | undefined)[]; running: boolean } | null>(null);
+  const [previewDetails, setPreviewDetails] = useState<{ name: string; row: PreviewRow } | null>(null);
   const previewAllAbort = useRef<AbortController | null>(null);
   // Opens the fills before the targets effect below starts the first one, and
   // closes them on unmount, so a Refresh or node action that finishes later
@@ -544,6 +551,8 @@ export default function NodesPage() {
     status: admin.status,
     reconcile_trigger: admin.reconcile_trigger ?? null,
     read_state_error: admin.read_state_error ?? null,
+    k8s_node_name: admin.k8s_node_name,
+    k8s_node_present: admin.k8s_node_present,
     cordoned: admin.cordoned,
     node_group_id: admin.node_group_id,
     runtime_installations: admin.runtime_installations,
@@ -775,15 +784,20 @@ export default function NodesPage() {
     }
   };
 
-  const visibleNodes = heartbeatFilter === 'all'
-    ? nodes
-    : nodes.filter((node) => node.role !== 'cluster' && isNodeHeartbeatStale(node, nodeAgeReferenceMs) === (heartbeatFilter === 'stale'));
-  // Display order, and with it which rows are on the table's page and
-  // counted. The heartbeat filter above, and the preview's targets, read
-  // `visibleNodes`.
+  const livenessOf = (node: NodeView) => nodeLiveness(node, nodeAgeReferenceMs);
   const sortFacts = (node: NodeView): NodeSortFacts => ({
-    liveness: node.role === 'cluster' ? null : nodeLiveness(node, nodeAgeReferenceMs),
+    liveness: node.role === 'cluster' ? null : livenessOf(node),
   });
+  const { listed: visibleNodes, fleet, gone, hidden } = listedNodes(
+    nodes,
+    { heartbeat: heartbeatFilter, text: textFilter, showGone, focus },
+    livenessOf,
+  );
+  const filtersNarrow = heartbeatFilter !== 'all' || textFilter !== '' || focus !== 'all';
+  const onlyHidden = visibleNodes.length === 0 && hidden > 0;
+  const previewTargets = listedWorkers(visibleNodes);
+  // Display order, and with it which rows are on the table's page and
+  // counted.
   const sortedNodes = sortNodes(visibleNodes, sort?.key ?? null, sort?.order ?? null, sortFacts);
   // The table's page, clamped as the table clamps it when the rows shrink.
   const tableCurrent = Math.min(tablePage.current, Math.max(1, Math.ceil(visibleNodes.length / tablePage.pageSize)));
@@ -802,13 +816,14 @@ export default function NodesPage() {
     loadOccupancy();
   }, [pageTargetsKey]);
 
-  // Previews every listed worker node, at most PREVIEW_ALL_CONCURRENCY at
-  // once. Each is read-only on its node, so nothing asks for confirmation.
+  // Previews every listed worker node, on every page of the table, at most
+  // PREVIEW_ALL_CONCURRENCY at once. Each is read-only on its node, so
+  // nothing asks for confirmation.
   const startPreviewAll = () => {
     previewAllAbort.current?.abort();
     const abort = new AbortController();
     previewAllAbort.current = abort;
-    const targets = visibleNodes.filter((node) => node.role === 'worker');
+    const targets = previewTargets;
     setPreviewAll({ total: targets.length, rows: [], running: true });
     void runBounded(
       targets,
@@ -852,148 +867,160 @@ export default function NodesPage() {
 
   const readinessRows = previewAll?.rows.filter((row): row is PreviewRow => row !== undefined) ?? [];
   const readinessByNode = new Map(readinessRows.map((row) => [row.nodeId, row]));
+  const substrates = new Set(visibleNodes.map((node) => node.managed_by));
+  const mixed = differingNodeFacts(visibleNodes);
+  const showSubstrate = mixed.substrate || sort?.key === 'substrate';
+  const runtimes = mixed.runtimes ? ['runtimes differ']
+    : new Set(visibleNodes.flatMap((node) => runtimeInstallationLines(node.runtime_installations) ?? []));
+  const renderDrain = (record: NodeView) => {
+    // A v2 drain, its cancel included, which has no phase: the node's
+    // last report in one line, and its phase as v1 shows it.
+    const v2 = isV2Drain(record) ? readDrain(record.drain) ?? undefined : undefined;
+    if (!record.drain_phase) {
+      if (v2) return <Tag>{compactDrainCell(v2, nodeAgeReferenceMs)}</Tag>;
+      return record.drain_engine ? <Tag>{record.drain_engine} · no phase</Tag> : null;
+    }
+    const phase = record.drain_phase;
+    const otherEngine = unknownEngine(record);
+    if (otherEngine) return <Tag color={drainPhaseColor(phase)}>{`${phase} · ${otherEngine}`}</Tag>;
+    if (isV2Drain(record)) {
+      const elapsedV2 = record.drain_started_at ? formatIsoAge(record.drain_started_at, nodeAgeReferenceMs) : null;
+      const tooltipV2 = [
+        'v2: the node drains itself; running sandboxes keep running until the deadline',
+        v2?.deadline ? `deadline: ${new Date(v2.deadline).toLocaleString()}` : null,
+        record.drain_last_error ? `error: ${record.drain_last_error}` : null,
+        record.drain_started_at ? `started: ${new Date(record.drain_started_at).toLocaleString()}` : null,
+      ]
+        .filter(Boolean)
+        .join('\n');
+      return (
+        <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tooltipV2}</span>}>
+          <Space orientation="vertical" size={2}>
+            <Tag color={drainPhaseColor(phase)}>{elapsedV2 ? `${phase} · v2 · ${elapsedV2}` : `${phase} · v2`}</Tag>
+            {v2 ? <Text style={{ fontSize: 12 }}>{compactDrainCell(v2, nodeAgeReferenceMs)}</Text> : null}
+          </Space>
+        </Tooltip>
+      );
+    }
+    const elapsed = record.drain_started_at
+      ? formatIsoAge(record.drain_started_at, nodeAgeReferenceMs)
+      : null;
+    // An absent mode means the column is NULL — a drain that predates it, or
+    // a row nobody touched. Every reader resolves that to gentle, so the
+    // label has to say gentle rather than blank or forced.
+    const mode: DrainMode = record.drain_mode ?? 'gentle';
+    const label = elapsed ? `${phase} · ${mode} · ${elapsed}` : `${phase} · ${mode}`;
+    const tooltip = [
+      mode === 'gentle'
+        ? 'gentle: waiting for resident sandboxes to leave on their own'
+        : 'forced: evacuating resident sandboxes now',
+      record.drain_last_error ? `error: ${record.drain_last_error}` : null,
+      record.drain_started_at
+        ? `started: ${new Date(record.drain_started_at).toLocaleString()}`
+        : null,
+      `active sandboxes: ${occupancyText(record, 'sandboxes_active')}`,
+      `local snapshots: ${occupancyText(record, 'sandboxes_local_snapshots')}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    return (
+      <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tooltip}</span>}>
+        <Tag color={drainPhaseColor(phase)}>{label}</Tag>
+      </Tooltip>
+    );
+  };
+
   const nodeColumns: ColumnsType<NodeView> = [
     {
       title: 'Name',
       dataIndex: 'name',
-      width: 180,
       ...sortable('name'),
-      render: (name: string | null, record) => (
-        <Space orientation="vertical" size={0}>
-          <Link href={`/dashboard/nodes/${record.id}`}>{name || record.id.slice(0, 8)}</Link>
-          {record.node_group_id ? (
-            <Tooltip title={`Node group ${record.node_group_id}`}>
-              <Text type="secondary" style={{ fontSize: 12 }}>group {record.node_group_id.slice(0, 8)}</Text>
-            </Tooltip>
+      render: (_, record) => (
+        <div style={{ overflowWrap: 'anywhere' }}>
+          <Link href={`/dashboard/nodes/${record.id}`}>{shownName(record)}</Link>
+          {gone.has(record.id) ? (
+            <div><Tooltip title={GONE_HINT}><Tag style={{ whiteSpace: 'normal' }}>{GONE_REASON}</Tag></Tooltip></div>
           ) : null}
-        </Space>
+          <div style={{ fontSize: 12 }}>
+            <Text type="secondary" style={{ fontSize: 'inherit' }}>
+              {[record.address, record.node_api_endpoint].filter((value) => value && value !== record.name).join(' · ')}
+            </Text>
+            {record.instance_id ? (
+              <Text type="secondary" copyable style={{ fontSize: 'inherit', marginInlineStart: 8 }}>{record.instance_id}</Text>
+            ) : null}
+          </div>
+        </div>
       ),
     },
     {
       title: 'Role',
-      dataIndex: 'role',
-      width: 100,
+      width: mixed.runtimes ? 196 : mixed.group || showSubstrate ? 120 : 86,
       ...sortable('role'),
-      render: (role: NodeRole) => <Tag color={roleColor(role)}>{role}</Tag>,
+      render: (_, record) => {
+        const group = record.node_group_id ? `Group ${record.node_group_id}` : 'Group not reported';
+        const lines = runtimeInstallationLines(record.runtime_installations);
+        const installed = lines === null ? 'Runtimes not reported' : lines.join(' · ') || 'No runtimes';
+        return (
+          <div style={{ overflowWrap: 'anywhere' }}>
+            <Tooltip trigger={['hover', 'focus']} title={[record.managed_by, group, installed].join(' · ')}>
+              <span tabIndex={0}>{record.role}</span>
+            </Tooltip>
+            {showSubstrate ? <div><Text type="secondary">{record.managed_by}</Text></div> : null}
+            {mixed.group && record.node_group_id ? (
+              <div><Text type="secondary" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>group {record.node_group_id.slice(0, 8)}</Text></div>
+            ) : null}
+            {mixed.runtimes ? <div><Text type="secondary">{installed}</Text></div> : null}
+          </div>
+        );
+      },
     },
     {
-      title: 'Substrate',
-      dataIndex: 'managed_by',
-      width: 100,
-      ...sortable('substrate'),
-      render: (value: string) => <Tag color={managedByColor(value)}>{value}</Tag>,
-    },
-    {
-      title: 'Endpoint',
-      dataIndex: 'node_api_endpoint',
-      render: (value: string | null) => (value ? <code>{value}</code> : <Text type="secondary">—</Text>),
-    },
-    { title: 'Address', dataIndex: 'address', width: 140, render: (value: string | null) => value || '—' },
-    {
-      title: 'Instance',
-      dataIndex: 'instance_id',
-      width: 200,
-      ...sortable('instance_id'),
-      render: (value: string | null | undefined) => renderInstanceId(value),
+      title: 'Liveness',
+      width: 206,
+      ...sortable('liveness'),
+      render: (_, record) => renderNodeLiveness(record, nodeAgeReferenceMs),
     },
     {
       title: 'State',
-      dataIndex: 'state',
-      width: 130,
+      width: 172,
       ...sortable('state'),
-      render: (value: string | null, record) => (
-        <Space size={4} wrap>
-          <span>{value || 'registered'}</span>
+      render: (_, record) => (
+        <div>
+          {record.state || 'registered'}{' '}
           {record.cordoned ? (
             <Tooltip title="The Kubernetes node is unschedulable">
               <Tag color="orange">cordoned</Tag>
             </Tooltip>
           ) : null}
-        </Space>
+          <div>{renderDrain(record)}</div>
+          {record.drain_last_error ? <Tooltip title={record.drain_last_error}><Tag color="red">drain error</Tag></Tooltip> : null}
+        </div>
       ),
-    },
-    {
-      title: 'Runtimes',
-      width: 170,
-      render: (_, record) => {
-        const lines = runtimeInstallationLines(record.runtime_installations);
-        if (lines === null) return null;
-        if (lines.length === 0) return <Text type="secondary">none reported</Text>;
-        return (
-          <Space orientation="vertical" size={0}>
-            {lines.map((line) => <Text key={line} style={{ fontSize: 12 }}>{line}</Text>)}
-          </Space>
-        );
-      },
     },
     {
       title: 'V2 drain readiness',
       key: 'drain-readiness',
-      width: 160,
+      hidden: !previewAll,
+      width: 144,
       render: (_, node) => {
         if (node.role !== 'worker') return null;
         const row = readinessByNode.get(node.id);
-        return <div data-readiness-node={node.id}><ReadinessBadge result={row?.readiness} failure={row?.failure} /></div>;
-      },
-    },
-    {
-      title: 'Drain',
-      width: 170,
-      ...sortable('drain'),
-      render: (_, record) => {
-        // A v2 drain, its cancel included, which has no phase: the node's
-        // last report in one line, and its phase as v1 shows it.
-        const v2 = isV2Drain(record) ? readDrain(record.drain) ?? undefined : undefined;
-        if (!record.drain_phase) {
-          return v2 ? <Tag>{compactDrainCell(v2, nodeAgeReferenceMs)}</Tag> : <Text type="secondary">—</Text>;
-        }
-        const phase = record.drain_phase;
-        const otherEngine = unknownEngine(record);
-        if (otherEngine) return <Tag color={drainPhaseColor(phase)}>{`${phase} · ${otherEngine}`}</Tag>;
-        if (isV2Drain(record)) {
-          const elapsedV2 = record.drain_started_at ? formatIsoAge(record.drain_started_at, nodeAgeReferenceMs) : null;
-          const tooltipV2 = [
-            'v2: the node drains itself; running sandboxes keep running until the deadline',
-            v2?.deadline ? `deadline: ${new Date(v2.deadline).toLocaleString()}` : null,
-            record.drain_last_error ? `error: ${record.drain_last_error}` : null,
-            record.drain_started_at ? `started: ${new Date(record.drain_started_at).toLocaleString()}` : null,
-          ]
-            .filter(Boolean)
-            .join('\n');
-          return (
-            <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tooltipV2}</span>}>
-              <Space orientation="vertical" size={2}>
-                <Tag color={drainPhaseColor(phase)}>{elapsedV2 ? `${phase} · v2 · ${elapsedV2}` : `${phase} · v2`}</Tag>
-                {v2 ? <Text style={{ fontSize: 12 }}>{compactDrainCell(v2, nodeAgeReferenceMs)}</Text> : null}
-              </Space>
-            </Tooltip>
-          );
-        }
-        const elapsed = record.drain_started_at
-          ? formatIsoAge(record.drain_started_at, nodeAgeReferenceMs)
-          : null;
-        // An absent mode means the column is NULL — a drain that predates it, or
-        // a row nobody touched. Every reader resolves that to gentle, so the
-        // label has to say gentle rather than blank or forced.
-        const mode: DrainMode = record.drain_mode ?? 'gentle';
-        const label = elapsed ? `${phase} · ${mode} · ${elapsed}` : `${phase} · ${mode}`;
-        const tooltip = [
-          mode === 'gentle'
-            ? 'gentle: waiting for resident sandboxes to leave on their own'
-            : 'forced: evacuating resident sandboxes now',
-          record.drain_last_error ? `error: ${record.drain_last_error}` : null,
-          record.drain_started_at
-            ? `started: ${new Date(record.drain_started_at).toLocaleString()}`
-            : null,
-          `active sandboxes: ${occupancyText(record, 'sandboxes_active')}`,
-          `local snapshots: ${occupancyText(record, 'sandboxes_local_snapshots')}`,
-        ]
-          .filter(Boolean)
-          .join('\n');
         return (
-          <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tooltip}</span>}>
-            <Tag color={drainPhaseColor(phase)}>{label}</Tag>
-          </Tooltip>
+          <div data-readiness-node={node.id} style={{ minWidth: 144 }}>
+            <ReadinessBadge result={row?.readiness} failure={row?.failure} />
+            {row?.readiness.verdict === 'unknown' && (
+              row.failure || row.readiness.reasons.length || row.readiness.pending?.length || row.readiness.blocked?.length
+            ) ? (
+              <Button
+                size="small"
+                type="link"
+                aria-label={`View details: drain readiness for ${shownName(node)}`}
+                onClick={() => setPreviewDetails({ name: shownName(node), row })}
+              >
+                View details
+              </Button>
+            ) : null}
+          </div>
         );
       },
     },
@@ -1064,19 +1091,13 @@ export default function NodesPage() {
       },
     },
     {
-      title: 'Liveness',
-      width: 210,
-      ...sortable('liveness'),
-      render: (_, record) => renderNodeLiveness(record, nodeAgeReferenceMs),
-    },
-    {
       title: 'Reconciler',
-      width: 190,
+      width: 132,
       render: (_, record) => renderReconciler(record, nodeAgeReferenceMs),
     },
     {
       title: 'Actions',
-      width: 170,
+      width: 148,
       render: (_, record) => {
         // The node page's rules (`nodeActions`), so the Direct substrate's
         // 501 and the phases each action is accepted from live in one place.
@@ -1225,12 +1246,30 @@ export default function NodesPage() {
           <Button disabled={loadingSandboxes || !sandboxPage?.next_after} onClick={() => selectedNode && sandboxPage?.next_after && void loadNodeSandboxes(selectedNode, sandboxPage.next_after)}>Next 100</Button>
         </Space>
       </Drawer>
-      <style>{`.compact-table .ant-table-cell { padding: 4px 6px !important; } .compact-table .icon-action-btn { padding-left: 6px; padding-right: 6px; } .compact-table .icon-action-btn .anticon { font-size: 18px; }`}</style>
-      <Space align="center" style={{ width: '100%', justifyContent: 'space-between' }}>
-        <Title level={3}>Nodes</Title>
+      <style>{`
+        .compact-table .ant-table-cell { padding: 6px 8px !important; }
+        .compact-table .ant-table-cell .ant-tag { white-space: normal; overflow-wrap: anywhere; }
+        .compact-table .icon-action-btn { padding-inline: 6px; }
+        .compact-table .icon-action-btn .anticon { font-size: 17px; }
+        .fleet-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; margin: 16px 0; }
+        .fleet-stat { position: relative; display: flex; gap: 7px; align-items: baseline; }
+        .fleet-stat strong { font-size: 20px; font-variant-numeric: tabular-nums; }
+        .fleet-stat button { position: static; padding: 0; height: auto; }
+        .fleet-stat button::after { content: ''; position: absolute; inset: 0; }
+      `}</style>
+      <Space align="center" wrap style={{ width: '100%', justifyContent: 'space-between' }}>
+        <Title level={3} style={{ margin: 0 }}>Nodes</Title>
         <Space>
+          <Text type="secondary">
+            {previewTargets.length} listed {previewTargets.length === 1 ? 'worker' : 'workers'}
+          </Text>
           <Tooltip title={PREVIEW_TOOLTIP}>
-            <Button icon={<EyeOutlined />} loading={previewAll?.running} onClick={startPreviewAll}>
+            <Button
+              icon={<EyeOutlined />}
+              loading={previewAll?.running}
+              disabled={previewTargets.length === 0}
+              onClick={startPreviewAll}
+            >
               Check all listed workers
             </Button>
           </Tooltip>
@@ -1292,31 +1331,107 @@ export default function NodesPage() {
           onCancel={stopPreviewAll}
         />
       ) : null}
-      <Space style={{ marginBottom: 12 }}>
-        <Text strong>Registered nodes</Text>
+      <div className="fleet-summary">
+        {([
+          ['all', 'Current nodes', fleet.current],
+          ['stale', 'Not live', fleet.notLive],
+          ['draining', 'Draining', fleet.draining],
+          ['cordoned', 'Cordoned', fleet.cordoned],
+        ] as const).map(([key, label, count]) => (
+          <div key={key} className="fleet-stat">
+            <Text strong type={count && key === 'stale' ? 'danger' : undefined}>{count}</Text>
+            <Button type="link" onClick={() => selectFleet(key)}>{label}</Button>
+          </div>
+        ))}
+        <Tooltip title={GONE_HINT}>
+          <div className="fleet-stat"><Text strong>{nodes.length - fleet.current}</Text><Text type="secondary">Gone</Text></div>
+        </Tooltip>
+        <Space style={{ marginInlineStart: 'auto' }}>
+          <Checkbox
+            checked={showGone}
+            aria-labelledby="show-gone gone-reason"
+            aria-describedby="hidden-nodes"
+            onChange={(event) => { setShowGone(event.target.checked); firstPage(); }}
+          >
+            <span id="show-gone">Show gone nodes</span>
+          </Checkbox>
+          <Text type={onlyHidden ? 'warning' : 'secondary'}>
+            <span id="hidden-nodes" aria-live="polite">{hidden} hidden</span>
+            {' · '}<span id="gone-reason">{GONE_REASON}</span>
+          </Text>
+        </Space>
+      </div>
+      <Space style={{ marginBottom: 12 }} wrap>
         <Select
+          aria-label="Role"
           value={roleFilter}
-          onChange={setRoleFilter}
+          onChange={(role) => { setRoleFilter(role); firstPage(); }}
           style={{ width: 140 }}
           options={[{ label: 'All roles', value: 'all' }, ...roleOptions]}
         />
         <Select
           aria-label="Heartbeat"
           value={heartbeatFilter}
-          onChange={setHeartbeatFilter}
-          style={{ width: 170 }}
+          onChange={(heartbeat) => { setHeartbeatFilter(heartbeat); firstPage(); }}
+          style={{ width: 230 }}
           options={[
             { label: 'Any heartbeat', value: 'all' },
             { label: 'Stale or no heartbeat', value: 'stale' },
             { label: 'Fresh heartbeat', value: 'fresh' },
           ]}
         />
-        {heartbeatFilter !== 'all' ? (
-          <Text type="secondary">{visibleNodes.length} of {nodes.length} nodes</Text>
+        <Input
+          allowClear
+          aria-label="Filter nodes"
+          prefix={<SearchOutlined />}
+          placeholder="Name, address or instance ID"
+          value={textInput}
+          onChange={(event) => setTextInput(event.target.value)}
+          style={{ width: 330 }}
+        />
+        <Space.Compact>
+          <Select
+            aria-label="Sort by"
+            prefix={<Text type="secondary" style={{ marginInlineEnd: 6 }}>Sort by</Text>}
+            value={sort?.key ?? 'api'}
+            options={sortOptions}
+            style={{ width: 202 }}
+            onChange={(key) => {
+              setSort(isNodeSortKey(key) ? { key, order: 'ascend' } : null);
+              firstPage();
+            }}
+          />
+          <Button
+            disabled={!sort}
+            aria-label={descending ? 'Sort ascending' : 'Sort descending'}
+            title={!sort ? 'Choose a sort key first' : descending ? 'Descending. Switch to ascending' : 'Ascending. Switch to descending'}
+            icon={descending ? <ArrowDownOutlined /> : <ArrowUpOutlined />}
+            onClick={() => {
+              if (sort) setSort({ key: sort.key, order: descending ? 'ascend' : 'descend' });
+              firstPage();
+            }}
+          />
+        </Space.Compact>
+        {focus !== 'all' ? (
+          <Tag closable onClose={() => { setFocus('all'); firstPage(); }}>{focus} only</Tag>
         ) : null}
+        {filtersNarrow ? <Text type="secondary">{visibleNodes.length} of {nodes.length} nodes</Text> : (
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            {[...substrates, ...runtimes].join(' · ')}
+          </Text>
+        )}
       </Space>
       <Table
         columns={nodeColumns}
+        scroll={{ x: previewAll ? 1300 : 1140 }}
+        locale={onlyHidden ? {
+          emptyText: (
+            <Space>
+              <Text>Only hidden nodes match. Their Kubernetes Nodes were not found.</Text>
+              <Button onClick={() => { setShowGone(true); firstPage(); }}>Show matches</Button>
+            </Space>
+          ),
+        } : undefined}
         dataSource={sortedNodes}
         rowKey="id"
         loading={loadingNodes}
@@ -1328,6 +1443,22 @@ export default function NodesPage() {
         }}
         style={{ marginBottom: 24 }}
       />
+      <Modal
+        open={previewDetails !== null}
+        title={previewDetails?.name}
+        width={900}
+        footer={null}
+        onCancel={() => setPreviewDetails(null)}
+      >
+        {previewDetails ? (
+          <DrainPreviewPanel
+            preview={null}
+            failure={previewDetails.row.failure}
+            failureReadiness={previewDetails.row.readiness}
+            loading={false}
+          />
+        ) : null}
+      </Modal>
       <TypedConfirmModal
         open={typedAction !== null}
         title={typedAction ? `${typedAction.item.label} ${typedAction.node.name ?? typedAction.node.id}?` : ''}

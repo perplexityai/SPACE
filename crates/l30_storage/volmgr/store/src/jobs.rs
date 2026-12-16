@@ -128,6 +128,36 @@ impl<E: JobExecutor> JobWorker<E> {
             .submit_with_duplicate_policy(kind, payload, subject_id, dedup_key, duplicate_policy)
     }
 
+    /// [`Self::submit`] at `priority`, reusing an existing job as `duplicate_policy` says.
+    pub fn submit_with_priority_and_duplicate_policy(
+        &self,
+        kind: &str,
+        payload: &str,
+        subject_id: Option<&str>,
+        dedup_key: Option<&str>,
+        priority: JobPriority,
+        duplicate_policy: DuplicatePolicy,
+    ) -> Result<JobId, Status> {
+        self.0.submit_with_priority_and_duplicate_policy(
+            kind,
+            payload,
+            subject_id,
+            dedup_key,
+            priority,
+            duplicate_policy,
+        )
+    }
+
+    /// Raise a pending job's priority in SQLite and the in-memory scheduler.
+    pub fn promote_pending_job(
+        &self,
+        kind: &str,
+        job_id: &JobId,
+        priority: JobPriority,
+    ) -> Result<(), Status> {
+        self.0.promote_pending_job(kind, job_id, priority)
+    }
+
     /// Run `submission` and wait until the job it submitted is terminal or
     /// `timeout` elapses.
     pub fn submit_and_wait<F>(

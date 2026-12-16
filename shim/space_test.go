@@ -1286,6 +1286,132 @@ func TestParseNetworkPolicyJSONDecodesRustFixture(t *testing.T) {
 	}
 }
 
+// The Rust serializer renders this fixture and its protobuf encoding; the shim
+// must decode the JSON to exactly that protobuf.
+func TestParseNetworkPolicyJSONDecodesRustForwardRulesFixture(t *testing.T) {
+	raw, err := os.ReadFile("testdata/network-policy-v1-forward-rules.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := os.ReadFile("testdata/network-policy-v1-forward-rules.binpb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := &netpb.NetworkPolicyV1{}
+	if err := proto.Unmarshal(wire, want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := parseNetworkPolicyJSON(string(raw))
+	if err != nil {
+		t.Fatalf("parseNetworkPolicyJSON(fixture) error = %v", err)
+	}
+	if !proto.Equal(got, want) {
+		t.Fatalf("shim policy = %v, want Rust's %v", got, want)
+	}
+}
+
+func TestSandboxNetworkPolicyForwardRules(t *testing.T) {
+	const binding = `{"header_name":"authorization","credential_reference_id":"00000000-0000-4000-8000-000000000001"}`
+	const target = `{"host":"proxy.example.net","port":8443,"path_prefix":"/in"}`
+	const rule = `{"rule_id":"r1","destination":{"exact_host":"api.example.test"},"target":` + target + `,"credential_header_bindings":[` + binding + `]}`
+	full := &netpb.EgressForwardRuleV1{
+		RuleId:      "r1",
+		Destination: &netpb.NetworkCredentialDestinationV1{ExactHost: "api.example.test"},
+		Target:      &netpb.EgressForwardTargetV1{Host: "proxy.example.net", Port: 8443, PathPrefix: "/in"},
+		CredentialHeaderBindings: []*netpb.CredentialHeaderBindingV1{{
+			HeaderName:            "authorization",
+			CredentialReferenceId: "00000000-0000-4000-8000-000000000001",
+		}},
+	}
+	minimal := &netpb.EgressForwardRuleV1{
+		RuleId:      "r1",
+		Destination: &netpb.NetworkCredentialDestinationV1{ExactHost: "api.example.test"},
+		Target:      &netpb.EgressForwardTargetV1{Host: "proxy.example.net"},
+	}
+	for _, test := range []struct {
+		name  string
+		rules string
+		valid bool
+		want  []*netpb.EgressForwardRuleV1
+	}{
+		{"full rule", `[` + rule + `]`, true, []*netpb.EgressForwardRuleV1{full}},
+		{"minimal rule", `[{"rule_id":"r1","destination":{"exact_host":"api.example.test"},"target":{"host":"proxy.example.net"}}]`, true, []*netpb.EgressForwardRuleV1{minimal}},
+		{"empty list", `[]`, true, nil},
+		{"null list", `null`, false, nil},
+		{"null rule", `[null]`, false, nil},
+		{"missing destination", `[` + strings.Replace(rule, `{"exact_host":"api.example.test"}`, `null`, 1) + `]`, false, nil},
+		{"missing target", `[` + strings.Replace(rule, `,"target":`+target, ``, 1) + `]`, false, nil},
+		{"unknown rule field", `[` + strings.Replace(rule, `"rule_id":`, `"weight":1,"rule_id":`, 1) + `]`, false, nil},
+		{"unknown destination field", `[` + strings.Replace(rule, `"exact_host":`, `"wildcard_host":"*.example.test","exact_host":`, 1) + `]`, false, nil},
+		{"unknown target field", `[` + strings.Replace(rule, `"host":"proxy.example.net"`, `"host":"proxy.example.net","scheme":"https"`, 1) + `]`, false, nil},
+		{"unknown binding field", `[` + strings.Replace(rule, `"header_name":`, `"encoding":"raw","header_name":`, 1) + `]`, false, nil},
+		{"null binding", `[` + strings.Replace(rule, binding, `null`, 1) + `]`, false, nil},
+		{"invalid reference", `[` + strings.Replace(rule, `00000000-0000-4000-8000-000000000001`, `invalid`, 1) + `]`, false, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			spec := &ociSpec{Annotations: map[string]string{
+				sandboxNetworkPolicyAnnotation:           `{"version":"v1","egress":{"default_action":"deny","allow":[{"domain":"api.example.test"}],"forward_rules":` + test.rules + `},"tls_interception":"on"}`,
+				sandboxNetworkPolicyGenerationAnnotation: "42",
+			}}
+			config, err := spec.sandboxNetworkPolicy()
+			if !test.valid {
+				if err == nil {
+					t.Fatal("malformed forward rules were accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if config.Generation != 42 {
+				t.Fatalf("generation = %d, want 42", config.Generation)
+			}
+			rules := config.Policy.GetEgressForwardRules()
+			if len(rules) != len(test.want) {
+				t.Fatalf("forward rules = %v, want %v", rules, test.want)
+			}
+			for index := range rules {
+				if !proto.Equal(rules[index], test.want[index]) {
+					t.Fatalf("forward rule %d = %v, want %v", index, rules[index], test.want[index])
+				}
+			}
+		})
+	}
+}
+
+// Until guarded create lands, a cold create whose policy carries a forward
+// rule is refused before the shim asks Sandbox Manager anything.
+func TestCreateRefusesEgressForwardRules(t *testing.T) {
+	policy := func(rules string) map[string]string {
+		return map[string]string{
+			sandboxNetworkPolicyAnnotation:           `{"version":"v1","egress":{"default_action":"deny","allow":[{"domain":"api.example.test"}],"forward_rules":` + rules + `},"tls_interception":"on"}`,
+			sandboxNetworkPolicyGenerationAnnotation: "1",
+		}
+	}
+	// A required environment makes the create probe Sandbox Manager first, so
+	// the probe count shows the refusal comes before any call.
+	refused := policy(`[{"rule_id":"r1","destination":{"exact_host":"api.example.test"},"target":{"host":"proxy.example.net"}}]`)
+	refused[sandboxEnvironmentAnnotation] = "sha256:" + strings.Repeat("e", 64)
+	refused[sandboxEnvironmentRequiredAnnotation] = "true"
+	client := &requiredEnvironmentClient{supported: true}
+	err := createPod(t, client, refused)
+	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), egressForwardRulesNotSupported) {
+		t.Fatalf("Create error = %v, want InvalidArgument %q", err, egressForwardRulesNotSupported)
+	}
+	if len(client.creates) != 0 || client.probes != 0 {
+		t.Fatalf("sandbox-manager saw %d creates and %d probes, want none", len(client.creates), client.probes)
+	}
+
+	// An explicit empty list is no rules, and creates as before.
+	client = &requiredEnvironmentClient{}
+	if err := createPod(t, client, policy(`[]`)); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.creates) != 1 || len(client.creates[0].GetNetworkPolicy().GetEgressForwardRules()) != 0 {
+		t.Fatalf("creates = %v, want one without forward rules", client.creates)
+	}
+}
+
 func TestSandboxNetworkPolicyRequiresGeneration(t *testing.T) {
 	spec := &ociSpec{
 		Annotations: map[string]string{
@@ -1679,9 +1805,11 @@ func TestConcurrentKillAndDeleteWaitForOneDurableTeardown(t *testing.T) {
 }
 
 func TestFirecrackerExitDeleteFailsClosedWithoutDurablePublication(t *testing.T) {
+	previous := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	scenario := newTeardownScenario(t, func(scenario *teardownScenario) {
+		scenario.task.podCgroup = &joinedPodCgroup{previousCgroupDir: previous}
 		scenario.task.pid = 999_999_999
 		scenario.client.teardownResults = []teardownSuspendResult{
 			{outcome: pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_PENDING},
@@ -1703,6 +1831,9 @@ func TestFirecrackerExitDeleteFailsClosedWithoutDurablePublication(t *testing.T)
 	}
 	if scenario.service.tasks["task"] != scenario.task || scenario.task.sandboxDetached {
 		t.Fatal("Delete released the task without durable publication")
+	}
+	if _, err := os.Stat(previous + "/cgroup.procs"); !os.IsNotExist(err) {
+		t.Fatalf("shim must stay in the pod cgroup until release: %v", err)
 	}
 	if len(scenario.client.teardownRequests) != 1 || scenario.client.calls != 0 || scenario.client.stopCalls != 0 || scenario.client.deleteCalls != 0 {
 		t.Fatalf("teardown calls = prepare:%d state:%d stop:%d delete:%d", len(scenario.client.teardownRequests), scenario.client.calls, scenario.client.stopCalls, scenario.client.deleteCalls)
@@ -2133,6 +2264,8 @@ func TestKillAndDeleteReleaseRetiredExecution(t *testing.T) {
 				scenario := newTeardownScenario(t, func(scenario *teardownScenario) {
 					scenario.client.teardownResults = []teardownSuspendResult{{outcome: outcome}}
 				})
+				previous := t.TempDir()
+				scenario.task.podCgroup = &joinedPodCgroup{previousCgroupDir: previous}
 				var err error
 				if operation == "kill" {
 					_, err = scenario.service.Kill(context.Background(), &taskAPI.KillRequest{ID: "task"})
@@ -2147,6 +2280,9 @@ func TestKillAndDeleteReleaseRetiredExecution(t *testing.T) {
 				}
 				if err != nil {
 					t.Fatalf("%s() error = %v", operation, err)
+				}
+				if pid, err := os.ReadFile(previous + "/cgroup.procs"); err != nil || string(pid) != fmt.Sprint(os.Getpid()) {
+					t.Fatalf("shim didn't leave the retired pod cgroup: pid=%q err=%v", pid, err)
 				}
 				assertTeardownRequests(t, scenario.client.teardownRequests, "sbx", 2)
 				if scenario.client.stopCalls != 0 || scenario.client.deleteCalls != 0 {
@@ -3278,6 +3414,13 @@ type activationClient struct {
 	answer func() error
 }
 
+func (f activationClient) Create(_ context.Context, request *pb.CreateRequest, _ ...grpc.CallOption) (*pb.CreateResponse, error) {
+	if err := f.answer(); err != nil {
+		return nil, err
+	}
+	return &pb.CreateResponse{SandboxId: request.GetSandboxId()}, nil
+}
+
 func (f activationClient) Start(context.Context, *pb.StartRequest, ...grpc.CallOption) (*pb.StartResponse, error) {
 	if err := f.answer(); err != nil {
 		return nil, err
@@ -3292,13 +3435,14 @@ func (f activationClient) Wake(context.Context, *pb.WakeRequest, ...grpc.CallOpt
 	return &pb.WakeResponse{}, nil
 }
 
-// A Start or a Wake refused because sandbox-manager can't read its
+// A cold Create, Start or Wake refused because sandbox-manager can't read its
 // activation seal is made again with the same request, backing off, until
 // the seal reads; after 30 s, or at the caller's deadline if that comes
 // first, the refusal is answered. Any other refusal, a sealed node's or
 // another Unavailable, is answered after the first call.
 func TestCallPastUnreadableSeal(t *testing.T) {
 	unreadable := status.Error(codes.Unavailable, "activation seal unreadable; retrying; refusing the cold activation of sandbox sandbox")
+	sealed := status.Error(codes.FailedPrecondition, "node activations are sealed (generation 3); refusing the cold activation of sandbox sandbox")
 	for _, tc := range []struct {
 		name     string
 		deadline time.Duration
@@ -3315,14 +3459,18 @@ func TestCallPastUnreadableSeal(t *testing.T) {
 		}, codes.OK, 4, 700 * time.Millisecond},
 		{"unreadable throughout", 0, func(int) error { return unreadable }, codes.Unavailable, 19, activationSealUnreadableWait},
 		{"unreadable past the caller's deadline", 5 * time.Second, func(int) error { return unreadable }, codes.Unavailable, 6, 5 * time.Second},
-		{"sealed", 0, func(int) error {
-			return status.Error(codes.FailedPrecondition, "node activations are sealed (generation 3); refusing the cold activation of sandbox sandbox")
-		}, codes.FailedPrecondition, 1, 0},
+		{"sealed", 0, func(int) error { return sealed }, codes.FailedPrecondition, 1, 0},
+		{"unreadable then sealed", 0, func(call int) error {
+			if call == 1 {
+				return unreadable
+			}
+			return sealed
+		}, codes.FailedPrecondition, 2, 100 * time.Millisecond},
 		{"another unavailable", 0, func(int) error {
 			return status.Error(codes.Unavailable, "sandbox sandbox activation admission is busy; retry")
 		}, codes.Unavailable, 1, 0},
 	} {
-		for _, rpc := range []string{"Start", "Wake"} {
+		for _, rpc := range []string{"Create", "Start", "Wake"} {
 			t.Run(rpc+"/"+tc.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					ctx := context.Background()
@@ -3339,6 +3487,13 @@ func TestCallPastUnreadableSeal(t *testing.T) {
 					began := time.Now()
 					var err error
 					switch rpc {
+					case "Create":
+						request := &pb.CreateRequest{SandboxId: ptr("sandbox"), Template: "seed"}
+						var response *pb.CreateResponse
+						response, err = (&ociSpec{}).createSandbox(ctx, client, request)
+						if err == nil && response.GetSandboxId() != "sandbox" {
+							t.Fatal("lost created sandbox")
+						}
 					case "Start":
 						request := &pb.StartRequest{SandboxId: "sandbox"}
 						var response *pb.StartResponse

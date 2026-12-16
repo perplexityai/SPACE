@@ -830,11 +830,17 @@ async fn insert_full_snapshot(
 /// another artifact doesn't count, since the restore wouldn't select it. An
 /// unmarked sandbox needs a ready full snapshot at least as fresh as its last
 /// placement change, with no newer full row (a failed one, say); an
-/// evacuation-marked one a ready newest full snapshot, however old. A
+/// evacuation-marked one must also support a user takeover. A
 /// restoring row needs a source taken before the restore started. A missing
 /// sandbox isn't restorable.
 #[tokio::test(flavor = "current_thread")]
 async fn durably_restorable_follows_the_marker_and_placement() -> TestResult {
+    use crate::restore_source::{
+        RestoreSourceMode::{NewestFull, PlacementFresh, Retry},
+        RestoreSourcePlacement, RestoreSourceSelection, SuspendRestoreSnapshot,
+        select_restore_source, suspend_restore_storage_uri,
+    };
+
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -854,15 +860,8 @@ async fn durably_restorable_follows_the_marker_and_placement() -> TestResult {
     .execute(pool)
     .await?;
     let marked_id = SandboxId::from_uuid(marked);
-    insert_full_snapshot(
-        pool,
-        marked,
-        Uuid::now_v7(),
-        "ready",
-        "2026-01-01T00:00:00Z",
-        false,
-    )
-    .await?;
+    let older = Uuid::now_v7();
+    insert_full_snapshot(pool, marked, older, "ready", "2026-01-01T00:00:00Z", false).await?;
     assert!(
         !durably_restorable(pool, marked_id).await?,
         "another artifact's snapshot"
@@ -887,8 +886,114 @@ async fn durably_restorable_follows_the_marker_and_placement() -> TestResult {
     )
     .await?;
     assert!(
+        !durably_restorable(pool, marked_id).await?,
+        "the legacy retry refuses a newer failed row of another artifact"
+    );
+    // Both evacuation readers load the pin. A user can take over the
+    // suspended row, though, and the timestamp retry still refuses it.
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = $1"
+    ))
+    .bind(marked)
+    .execute(pool)
+    .await?;
+    let takeover = async |id, pinned| -> TestResult {
+        let evacuation = select_restore_source(pool, id, NewestFull, RestoreSourcePlacement::Any)
+            .await?
+            .selected()
+            .expect("evacuation source");
+        let old =
+            suspend_restore_storage_uri(pool, id, SuspendRestoreSnapshot::NewestRemote).await?;
+        assert_eq!(
+            evacuation.storage_connection_string,
+            old.expect("legacy evacuation source")
+        );
+        let mut tx = pool.begin().await?;
+        let claim =
+            crate::restore_lease::claim_user_restore(&mut *tx, id, 60, Uuid::now_v7(), 30, None)
+                .await?
+                .expect("user claims the marked row");
+        assert_eq!(claim.lifecycle, "suspended");
+        let claimed = get(&mut *tx, id).await?.expect("claimed sandbox");
+        assert_eq!(claimed.lifecycle, "restoring");
+        assert_eq!(claimed.evacuation_restore_target, None);
+        let expected = if pinned {
+            RestoreSourceSelection::Selected(evacuation)
+        } else {
+            RestoreSourceSelection::Unavailable
+        };
+        for mode in [PlacementFresh, Retry] {
+            let source =
+                select_restore_source(&mut *tx, id, mode, RestoreSourcePlacement::Any).await?;
+            assert_eq!(source, expected, "{mode:?}");
+        }
+        assert!(
+            suspend_restore_storage_uri(&mut *tx, id, SuspendRestoreSnapshot::RestoreRetrySource)
+                .await?
+                .is_none()
+        );
+        tx.rollback().await?;
+        Ok(())
+    };
+    takeover(marked_id, true).await?;
+    assert!(
+        !durably_restorable(pool, marked_id).await?,
+        "legacy retry veto"
+    );
+    // Direct has no timestamp reader. Keep the pin and isolate upload
+    // ordering from the Kubernetes retry veto.
+    sqlx::query(sql!("UPDATE sandboxes SET managed_by = $2 WHERE id = $1"))
+        .bind(marked_id)
+        .bind(SubstrateKind::Space)
+        .execute(pool)
+        .await?;
+    assert!(durably_restorable(pool, marked_id).await?);
+    insert_full_snapshot(
+        pool,
+        marked,
+        older,
+        "creating",
+        "2026-01-05T00:00:00Z",
+        false,
+    )
+    .await?;
+    assert!(
         durably_restorable(pool, marked_id).await?,
-        "a newer failed row of another artifact doesn't displace the marked one"
+        "a late retry of an older capture doesn't block release of the marked one"
+    );
+    let gen1_failed = Uuid::now_v7();
+    insert_full_snapshot(
+        pool,
+        marked,
+        gen1_failed,
+        "failed",
+        "2026-01-06T00:00:00Z",
+        false,
+    )
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE snapshots SET generation = 1 WHERE sandbox_id = $1 AND local_artifact_id = $2"
+    ))
+    .bind(marked)
+    .bind(gen1_failed)
+    .execute(pool)
+    .await?;
+    assert!(
+        durably_restorable(pool, marked_id).await?,
+        "inferred rank-zero tie still ignores a late retry of an older capture"
+    );
+    insert_full_snapshot(
+        pool,
+        marked,
+        Uuid::now_v7(),
+        "creating",
+        "2026-01-07T00:00:00Z",
+        false,
+    )
+    .await?;
+    assert!(
+        !durably_restorable(pool, marked_id).await?,
+        "inferred rank-zero tie still preserves first-registration order for newer in-flight capture"
     );
 
     let unmarked = insert_sandbox(pool, None, "suspended").await?;
@@ -939,8 +1044,8 @@ async fn durably_restorable_follows_the_marker_and_placement() -> TestResult {
         "a newer failed full row"
     );
 
-    // An evacuation-marked row needs only its newest full snapshot ready; its
-    // placement freshness doesn't apply.
+    // The newest full snapshot suffices for evacuation but predates
+    // placement, so neither user selector can restore it after takeover.
     let evacuating = insert_sandbox(pool, None, "suspended").await?;
     sqlx::query(sql!(
         "UPDATE sandboxes
@@ -960,10 +1065,19 @@ async fn durably_restorable_follows_the_marker_and_placement() -> TestResult {
         false,
     )
     .await?;
+    let evacuating_id = SandboxId::from_uuid(evacuating);
+    takeover(evacuating_id, false).await?;
     assert!(
-        durably_restorable(pool, SandboxId::from_uuid(evacuating)).await?,
-        "an evacuation's newest ready snapshot"
+        !durably_restorable(pool, evacuating_id).await?,
+        "stale takeover source"
     );
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET placement_changed_at = NULL WHERE id = $1"
+    ))
+    .bind(evacuating_id)
+    .execute(pool)
+    .await?;
+    assert!(durably_restorable(pool, evacuating_id).await?);
     insert_full_snapshot(
         pool,
         evacuating,
@@ -974,7 +1088,7 @@ async fn durably_restorable_follows_the_marker_and_placement() -> TestResult {
     )
     .await?;
     assert!(
-        !durably_restorable(pool, SandboxId::from_uuid(evacuating)).await?,
+        !durably_restorable(pool, evacuating_id).await?,
         "a newer unfinished full row is the evacuation's newest"
     );
 

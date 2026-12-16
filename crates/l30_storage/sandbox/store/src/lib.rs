@@ -157,7 +157,8 @@
 //!   crate declares, mostly inside a larger transaction, move into modules
 //!   named for the table: [`port_exposures`],
 //!   [`snapshot_inventory`], [`node_local_backup_pending`],
-//!   [`ecw_credential_epochs`] and [`k8s_executions`]. [`k8s_executions`]
+//!   [`ecw_credential_epochs`], [`runtime_upgrade_dispatches`] and
+//!   [`k8s_executions`]. [`k8s_executions`]
 //!   holds the table's unlocked reads; its submodules, named for the
 //!   transition or the path that issues them, hold the execution-ownership
 //!   transitions and lock verbs, such as [`k8s_executions::activation_fence`],
@@ -210,11 +211,12 @@
 //! speculatively — and so are transition modules, which arrive with their
 //! first moved statement.
 //!
-//! The placement and lifecycle timestamps, the evacuation restore target, the
-//! restore lease, the command-ready flag, the local artifact's kind, origin
-//! and preserve flag, and the next restore attempt and attempt count are the
-//! exception: they joined the record before any production caller read them,
-//! so that tests can read them through [`get`] instead of with raw SQL.
+//! The placement, lifecycle, and external lifecycle timestamps, the
+//! evacuation restore target, the restore lease, the command-ready flag, the
+//! local artifact's kind, origin and preserve flag, and the next restore
+//! attempt and attempt count are the exception: they joined the record before
+//! any production caller read them, so that tests can read them through [`get`]
+//! instead of with raw SQL.
 //!
 //! Keep the module declarations below sorted.
 
@@ -230,8 +232,7 @@ use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_portability::{
-    artifact_has_durable_copy, latest_full_snapshot_ready, restore_retry_source_snapshot_exists,
-    sandbox_attached_anywhere, sandbox_attached_to_node, snapshot_durable_for_source_release,
+    artifact_has_durable_copy, sandbox_attached_anywhere, sandbox_attached_to_node,
 };
 use pplx_space_sql_locator::sql;
 use serde::{Deserialize, Serialize};
@@ -257,6 +258,7 @@ pub mod drain_terminate;
 pub mod ecw_credential_epochs;
 pub mod evacuation_candidates;
 pub mod evacuation_restores;
+pub mod external_lifecycle_timestamps;
 pub mod fork_source_lifecycle;
 pub mod idle_delete;
 pub mod ingest;
@@ -294,6 +296,7 @@ pub mod row_locks;
 pub mod row_reads;
 pub mod runtime_access;
 pub mod runtime_population;
+pub mod runtime_upgrade_dispatches;
 pub mod sandbox_id_bounds;
 pub mod snapshot_capture_fields;
 pub mod snapshot_inventory;
@@ -403,6 +406,8 @@ pub struct SandboxRecord {
     pub preserve_local_artifact_on_restore_failure: bool,
     pub next_restore_attempt_at: Option<OffsetDateTime>,
     pub restore_attempt_count: i32,
+    pub last_external_stopped_at: Option<OffsetDateTime>,
+    pub last_external_activated_at: Option<OffsetDateTime>,
 }
 
 /// Fetch one sandbox row by id. `None` when no row exists.
@@ -423,7 +428,8 @@ pub async fn get(
                 restore_lease_expires_at, command_ready_pending,
                 current_local_artifact_kind, current_local_artifact_origin,
                 preserve_local_artifact_on_restore_failure,
-                next_restore_attempt_at, restore_attempt_count
+                next_restore_attempt_at, restore_attempt_count,
+                last_external_stopped_at, last_external_activated_at
          FROM sandboxes
          WHERE id = $1"
     ))
@@ -678,48 +684,15 @@ pub async fn any_undescribed_artifact_owner(
     Ok(holding.map(SandboxId::from_uuid))
 }
 
-/// Whether `sandbox_id` is durably restorable from a ready snapshot the
-/// restore would select. A `restoring` row needs a source in its retry window
-/// ([`restore_retry_source_snapshot_exists`]). Any other row must pass both
-/// the marker-aware test the node-drain source release uses
-/// ([`snapshot_durable_for_source_release`]) and the newest-snapshot test
-/// ([`latest_full_snapshot_ready`]): a sandbox marked to a local artifact
-/// needs that artifact's ready backup, an evacuation-marked one a ready newest
-/// full snapshot, and any other unmarked one a ready full snapshot fresher
-/// than its last placement change with no newer full row in any state. That
-/// last rule is stricter than the user restore selector, which would still
-/// pick the fresh ready snapshot under a newer failed row; erring that way
-/// only holds a release. An older ready snapshot the restore wouldn't select
-/// doesn't count. `false` for a missing sandbox.
+/// Whether the applicable suspend restore paths agree on one durable
+/// capture at usable locations. For a former host, evaluate a full pin on
+/// a started or paused row as if suspended. An in-flight newer suspend
+/// can still need the local copy. This is a point read, not a retention fence.
 pub async fn durably_restorable(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<bool, SandboxStoreError> {
-    /// Built once: every input is a literal or a bind placeholder.
-    static DURABLY_RESTORABLE: LazyLock<String> = LazyLock::new(|| {
-        let durable = snapshot_durable_for_source_release("s");
-        let newest_ready = latest_full_snapshot_ready("s");
-        let retry_source = restore_retry_source_snapshot_exists("s");
-        sql!(
-            format!(
-                "SELECT COALESCE((
-                     SELECT CASE
-                                WHEN s.lifecycle = 'restoring' THEN {retry_source}
-                                ELSE ({durable}) AND ({newest_ready})
-                            END
-                       FROM sandboxes s
-                      WHERE s.id = $1
-                 ), FALSE)"
-            )
-            .as_str()
-        )
-    });
-    Ok(
-        sqlx::query_scalar(sqlx::AssertSqlSafe(DURABLY_RESTORABLE.as_str()))
-            .bind(sandbox_id)
-            .fetch_one(executor.into_sqlx())
-            .await?,
-    )
+    Ok(restore_source::durable_restore_source(executor, sandbox_id).await?)
 }
 
 /// A three-state patch for one column.
@@ -847,13 +820,17 @@ pub struct SandboxActivationObservation {
     /// The sandbox's stored lifecycle policy, read with the lifecycle.
     #[sqlx(json)]
     pub auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy,
+    /// The sandbox's active Kubernetes execution carries an activation
+    /// attempt whose lease has not expired by the database clock.
+    pub activation_attempt_active: bool,
 }
 
 /// Observe the org's sandbox's lifecycle, policy and pending activation, the
-/// sandbox also named by its operation `target_id`. One statement, so an
-/// activation that finishes meanwhile is seen with the lifecycle it left
-/// behind, never as an old lifecycle with no activation coming. `None` when
-/// the org has no such sandbox. Observation only: it never claims the work.
+/// sandbox also named by its operation `target_id`, and whether its active
+/// execution holds an activation attempt. One statement, so an activation
+/// that finishes meanwhile is seen with the lifecycle it left behind, never
+/// as an old lifecycle with no activation coming. `None` when the org has no
+/// such sandbox. Observation only: it never claims the work.
 pub async fn activation_observation(
     executor: impl Executor<'_>,
     org_id: OrgId,
@@ -871,7 +848,14 @@ pub async fn activation_observation(
                        AND target_id = $3
                        AND kind IN ('start_sandbox', 'resume_sandbox', 'restore_sandbox', 'wake_sandbox')
                        AND state IN ('queued', 'running')
-                ) AS activation_pending
+                ) AS activation_pending,
+                EXISTS (
+                    SELECT 1
+                      FROM sandbox_k8s_executions e
+                     WHERE e.sandbox_id = s.id
+                       AND e.active
+                       AND e.activation_attempt_expires_at > NOW()
+                ) AS activation_attempt_active
            FROM sandboxes s
           WHERE s.id = $1
             AND s.org_id = $2"

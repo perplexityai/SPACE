@@ -237,6 +237,9 @@ pub(crate) enum RuntimeUpgradeCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Manage rollback guard tags, warm-pool snapshots, candidate pool fences
+    /// and drill release cleanup.
+    Guards(crate::runtime::upgrade::guards::RuntimeUpgradeGuardsArgs),
 }
 
 #[derive(Subcommand)]
@@ -335,7 +338,8 @@ pub(crate) struct PhaseChange {
 /// The kinds `POST /runtime-upgrade-campaigns` accepts. The server owns the
 /// vocabulary; this copy lists them in `--help` and refuses a misspelled one
 /// before anything is sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum RuntimeCampaignKindArg {
     Templates,
     Sandboxes,
@@ -350,6 +354,12 @@ impl RuntimeCampaignKindArg {
             Self::Sandboxes => "sandboxes",
             Self::SandboxMemoryDrops => "sandbox_memory_drops",
         }
+    }
+}
+
+impl std::fmt::Display for RuntimeCampaignKindArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 

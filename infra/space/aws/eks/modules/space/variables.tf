@@ -1,3 +1,13 @@
+variable "controller_chart_repositories" {
+  description = "Optional Helm repository overrides for clusters that pull controller charts from a mirror."
+  type = object({
+    cluster_autoscaler = optional(string, "https://kubernetes.github.io/autoscaler")
+    external_secrets   = optional(string, "https://charts.external-secrets.io")
+  })
+  default  = {}
+  nullable = false
+}
+
 variable "aws_region" {
   description = "AWS region for the cluster"
   type        = string
@@ -170,6 +180,24 @@ variable "cluster_addons" {
   validation {
     condition     = contains(keys(var.cluster_addons), "eks-pod-identity-agent")
     error_message = "cluster_addons must include eks-pod-identity-agent: this module's Pod Identity associations deliver no credentials without it."
+  }
+}
+
+variable "coredns_configuration_values" {
+  description = "Optional JSON object string passed unchanged to the EKS coredns addon as its configuration_values; it must satisfy the pinned addon version's configuration schema. Null stops managing EKS's stored optional/computed configuration; it does not clear it, so it plans no change on an existing cluster. \"{}\" replaces the stored configuration with an empty one, returning the addon to its EKS defaults. Requires coredns in cluster_addons when non-null."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.coredns_configuration_values == null || can(keys(jsondecode(var.coredns_configuration_values)))
+    error_message = "coredns_configuration_values must be null or a JSON object string such as \"{}\"."
+  }
+
+  # Without the addon nothing receives the value, and the plan would drop it
+  # without saying so.
+  validation {
+    condition     = var.coredns_configuration_values == null || contains(keys(var.cluster_addons), "coredns")
+    error_message = "coredns_configuration_values is set, but cluster_addons does not include coredns."
   }
 }
 

@@ -1,7 +1,5 @@
-'use client';
-
 import { useEffect } from 'react';
-import Link from 'next/link';
+import { Link } from 'wouter';
 import { Alert, Table, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { spacedCoverage } from '@/lib/spaced-counts';

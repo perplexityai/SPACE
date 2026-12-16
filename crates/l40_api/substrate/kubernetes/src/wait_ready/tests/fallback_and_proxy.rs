@@ -519,6 +519,8 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     for _ in 0..4 {
         held.push(gate.acquire_until(far).await.unwrap());
     }
+    let clr_ip = sql!("UPDATE sandbox_k8s_executions SET pod_ip = NULL WHERE sandbox_id = $1");
+    sqlx::query(clr_ip).bind(id).execute(&db.pool).await?;
     let mut queued = PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), &def_h);
     {
         let mut qfut =
@@ -646,6 +648,7 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
     assert!(matches!(term_b, Err(SubstrateError::Unavailable { .. })) && gets() >= g_before + 3);
 
     apply!(None, "215", false);
+    sqlx::query(clr_ip).bind(id).execute(&db.pool).await?;
     let mut state = PostIpProxyState::new(&sub, &target, (ip1, PodIpSource::NodeReported), &def_h);
     writer.lock().unwrap().mark_watch_error();
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -904,7 +907,7 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
     let delta_paced = acquires.load(Ordering::SeqCst) - q1;
     assert_eq!((timed_out, delta_paced), (None, 1));
 
-    // 4. Post-IP Creating row with pod_uid == None skips unfenced placement without retiring, backfills metadata, then records placement.
+    // 4. Post-IP Creating row with pod_uid == None backfills metadata and worker placement atomically.
     let far = Instant::now() + Duration::from_secs(30);
     let t3 = tgt(n3, u3);
     let mut post = PostIpProxyState::new(
@@ -928,12 +931,43 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
             row_after_first.pod_uid.as_ref().map(PodUid::as_str),
             row_after_first.pod_ip.as_deref(),
             row_after_first.k8s_node_name.as_deref(),
+            row_after_first.pod_node_placed,
         ),
-        (Some(u3), Some("10.0.4.9"), None)
+        (Some(u3), Some("10.0.4.9"), Some(WORKER_NODE), true)
     );
-    sub.reresolve_post_ip_proxy_candidate(id3, &t3, far, Instant::now(), &mut post)
+
+    // 5. Already-recorded UID/IP without worker placement converges via placement-only post-IP branch.
+    assert!(record_pod_metadata(&db.pool, id4, 1, Some(u4), Some("10.0.4.9")).await?);
+    let row4_before = sub.store.active_execution_status(id4).await?.unwrap();
+    assert_eq!(
+        (
+            row4_before.k8s_node_name.as_deref(),
+            row4_before.pod_node_placed
+        ),
+        (None, false)
+    );
+    let t4 = tgt(n4, u4);
+    let mut post4 = PostIpProxyState::new(
+        &sub,
+        &t4,
+        (ip9, PodIpSource::Published),
+        &PreIpHandoff::default(),
+    );
+    apply_pod(
+        &writer,
+        &tx,
+        n4,
+        sandbox_pod(n4, u4, id4, 1, "Running", Some("10.0.4.9")),
+    );
+    sub.reresolve_post_ip_proxy_candidate(id4, &t4, far, Instant::now(), &mut post4)
         .await?;
-    let row_after_second = sub.store.active_execution_status(id3).await?.unwrap();
-    assert_eq!(row_after_second.k8s_node_name.as_deref(), Some(WORKER_NODE));
+    let row4_after = sub.store.active_execution_status(id4).await?.unwrap();
+    assert_eq!(
+        (
+            row4_after.k8s_node_name.as_deref(),
+            row4_after.pod_node_placed
+        ),
+        (Some(WORKER_NODE), true)
+    );
     Ok(())
 }

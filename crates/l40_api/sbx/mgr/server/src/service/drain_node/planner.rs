@@ -6,6 +6,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use super::actions::DEFAULT_DRAIN_NODE_WINDOW;
+use crate::db::SandboxEraseSafety;
+use crate::service::grpc_lifecycle::CaptureHold;
 use crate::service::*;
 use pplx_space_snapshot_model::ArtifactKind;
 
@@ -130,12 +132,15 @@ pub(super) struct DrainRow {
     pub(super) sandbox_id: String,
     /// The lifecycle, and the cleanup that owns the row if one does.
     pub(super) lifecycle: SandboxStatus,
+    /// A failed suspend can leave the only filesystem behind without a VM or pin.
+    pub(super) erase_safety: SandboxEraseSafety,
     /// An unclaimed warm-pool member.
     pub(super) pool_member: bool,
     /// The pinned local artifact and its kind.
     pub(super) pin: Option<(String, ArtifactKind)>,
     /// Why a suspend would be refused, if it would.
     pub(super) suspend_refusal: Option<String>,
+    pub(super) capture_hold: Option<CaptureHold>,
     /// What a suspend's snapshot would take of the cache disk: the guest's
     /// memory, for a started or paused row.
     pub(super) snapshot_bytes: u64,
@@ -167,6 +172,11 @@ pub(super) enum PlannedAction {
     },
     PublishSnapshot {
         sandbox_id: String,
+    },
+    /// Recheck exact readiness or a lapsed fence before a same-artifact retry.
+    CheckCapture {
+        sandbox_id: String,
+        artifact_id: String,
     },
     Upload {
         sandbox_id: String,
@@ -222,9 +232,8 @@ pub(super) enum Wait {
     Refused,
     /// An activation admitted before the seal, still in flight.
     Activation,
-    /// A row the plan found finished whose artifacts a writer holds, or
-    /// that changed while the drain read it: planned again on the next
-    /// call.
+    /// A row whose artifacts couldn't be confirmed under lock: planned
+    /// again on the next call.
     Recheck,
     /// A node-local artifact producer (a snapshot or a publication)
     /// still in flight, whose artifact the drain makes durable once it is
@@ -581,15 +590,18 @@ pub(super) struct Stage {
 }
 
 impl Stage {
-    /// The stage of the sandbox `row` reads, from its row (its lifecycle,
-    /// pin and suspend refusal), the drain's action `running` for it, its
-    /// pin while that has no durable copy (`pending_pin`), whether that
-    /// pin's upload job is queued or running, and whether the drain holds.
+    /// The sandbox's stage depends on its row (lifecycle, erase safety, pin
+    /// and suspend refusal), the drain's `running` action, any pin without a
+    /// durable copy (`pending_pin`), whether its upload job is queued or
+    /// running, and whether the drain holds.
     ///
-    /// A warm-pool member and a stopped, quarantined or failed-cleanup row
-    /// are what the drain doesn't drive. For any other, a running suspend or
-    /// publication is the stage whatever else the row reads, then a refused
-    /// suspend, then the hold: a held sandbox is held
+    /// A failed cleanup or a retained filesystem that may be the only copy
+    /// takes precedence over running work. A pending suspend publication
+    /// waits for the drain's own suspend if it is running, otherwise for
+    /// recovery. The drain leaves pool members, stopped and quarantined
+    /// sandboxes to others. For remaining rows a running suspend or
+    /// publication takes precedence over a refused suspend, then the hold:
+    /// a held sandbox is held
     /// whatever its pin's upload does, and that upload is driven meanwhile,
     /// as it is for a VM whose suspend is refused, since no suspend of the
     /// drain's replaces the pin. A VM the drain suspends doesn't upload its
@@ -651,20 +663,31 @@ impl Stage {
         hold_running: bool,
     ) -> Step {
         use SandboxState as S;
-        use SandboxStatus::{Owned, Unowned};
-        let cleanup_failed = || {
-            Step::External(
-                Wait::Settle(row.lifecycle),
-                Some(CLEANUP_FAILED_REASON.to_owned()),
-            )
-        };
+        use SandboxStatus::Unowned;
+        let settle =
+            |reason: &str| Step::External(Wait::Settle(row.lifecycle), Some(reason.to_owned()));
+        if row.lifecycle.cleanup() == Some(CleanupState::Failed) {
+            return settle(CLEANUP_FAILED_REASON);
+        }
+        // Neither pool membership nor a durable older pin covers unpublished work.
+        match row.erase_safety {
+            SandboxEraseSafety::RetainedFilesystemOnlyCopy => {
+                return settle("its retained filesystem may be the only copy");
+            }
+            SandboxEraseSafety::SuspendPublicationPending => {
+                return if matches!(running, Some(RunningAction::Suspend { .. })) {
+                    Step::Suspending
+                } else {
+                    settle("suspend publication is pending")
+                };
+            }
+            SandboxEraseSafety::Safe => {}
+        }
         if row.pool_member {
             // Not a resident: the warm-pool reconciler evicts slots on a
             // cordoned node, and until it has, the VM keeps the drain
-            // pending. A failed cleanup waits as a resident's does.
-            return if row.lifecycle.cleanup() == Some(CleanupState::Failed) {
-                cleanup_failed()
-            } else if may_hold_vm(row.lifecycle) {
+            // pending.
+            return if may_hold_vm(row.lifecycle) {
                 Step::External(Wait::WarmPoolEviction, None)
             } else {
                 Step::Finished
@@ -674,16 +697,7 @@ impl Stage {
             // A v2 drain doesn't move a stopped sandbox, whatever it pins or
             // publishes, and starts nothing for it.
             Unowned(S::Stopped) => return Step::External(Wait::Stopped, None),
-            Unowned(S::Quarantined) => {
-                return Step::External(
-                    Wait::Settle(row.lifecycle),
-                    Some("nothing on the node moves it on".to_owned()),
-                );
-            }
-            Owned {
-                cleanup: CleanupState::Failed,
-                ..
-            } => return cleanup_failed(),
+            Unowned(S::Quarantined) => return settle("nothing on the node moves it on"),
             _ => {}
         }
         match running {
@@ -692,6 +706,9 @@ impl Stage {
             Some(RunningAction::Upload { .. }) | None => {}
         }
         let pin_pending = *pin != PinUpload::None;
+        if let Some(hold) = row.capture_hold {
+            return Step::Refused(hold.reason().to_owned());
+        }
         match row.lifecycle {
             Unowned(S::Started | S::Paused) => match &row.suspend_refusal {
                 Some(refusal) => Step::Refused(refusal.clone()),
@@ -758,6 +775,13 @@ impl Stage {
         }
         let id = &row.sandbox_id;
         let pin_upload = match &self.pin {
+            PinUpload::Idle(..) if row.capture_hold == Some(CaptureHold::UnknownOwner) => None,
+            PinUpload::Idle(artifact_id, _) if row.capture_hold.is_some() => {
+                Some(PlannedAction::CheckCapture {
+                    sandbox_id: id.clone(),
+                    artifact_id: artifact_id.clone(),
+                })
+            }
             PinUpload::Idle(artifact_id, kind) => Some(PlannedAction::Upload {
                 sandbox_id: id.clone(),
                 artifact_id: artifact_id.clone(),
@@ -998,8 +1022,8 @@ pub(super) enum WindowOrder {
 }
 
 impl DrainPlan {
-    /// Leave `sandbox_id`, a row this plan found finished, pending to be
-    /// planned again, with why: it is no longer reported evacuated.
+    /// Leave `sandbox_id` pending until its artifacts can be confirmed,
+    /// withdrawing any evacuation the planner reported for it.
     pub(super) fn recheck(&mut self, sandbox_id: &str, why: &str) {
         self.evacuated.retain(|(id, _, _)| id != sandbox_id);
         self.wait(sandbox_id, Wait::Recheck, Some(why.to_owned()));
@@ -1131,14 +1155,18 @@ impl PlannedAction {
         match self {
             Self::Suspend { sandbox_id, .. } => (sandbox_id, DrainAction::Suspend),
             Self::PublishSnapshot { sandbox_id } => (sandbox_id, DrainAction::PublishSnapshot),
-            Self::Upload { sandbox_id, .. } => (sandbox_id, DrainAction::Upload),
+            Self::Upload { sandbox_id, .. } | Self::CheckCapture { sandbox_id, .. } => {
+                (sandbox_id, DrainAction::Upload)
+            }
         }
     }
 
     /// The artifact an upload uploads.
     pub(super) fn artifact(&self) -> Option<&str> {
         match self {
-            Self::Upload { artifact_id, .. } => Some(artifact_id),
+            Self::Upload { artifact_id, .. } | Self::CheckCapture { artifact_id, .. } => {
+                Some(artifact_id)
+            }
             Self::Suspend { .. } | Self::PublishSnapshot { .. } => None,
         }
     }
@@ -1150,9 +1178,11 @@ impl PlannedAction {
                 reserved_bytes: *snapshot_bytes,
             },
             Self::PublishSnapshot { .. } => RunningAction::PublishSnapshot,
-            Self::Upload { artifact_id, .. } => RunningAction::Upload {
-                artifact_id: artifact_id.clone(),
-            },
+            Self::Upload { artifact_id, .. } | Self::CheckCapture { artifact_id, .. } => {
+                RunningAction::Upload {
+                    artifact_id: artifact_id.clone(),
+                }
+            }
         }
     }
 }

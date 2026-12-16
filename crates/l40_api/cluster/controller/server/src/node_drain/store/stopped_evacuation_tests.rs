@@ -311,7 +311,7 @@ pub(super) async fn marker_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResul
 
 /// [`pplx_space_sandbox_portability::current_disk_artifact_backup_ready`]
 /// for the row, as the stopped evacuation's state read reports it.
-async fn disk_backup_ready(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
+pub(super) async fn disk_backup_ready(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
     Ok(stopped_evacuations::state(pool, sandbox_id, NodeId::new())
         .await?
         .ok_or("the sandbox row must exist")?
@@ -329,7 +329,7 @@ async fn restore_pending(pool: &PgPool) -> TestResult<Vec<(SandboxId, String)>> 
 /// Claim with new evacuations enabled — what a cluster that has opted in does.
 /// The disabled case has its own test, since it is the one whose behaviour
 /// differs between opening and resuming.
-async fn claim(
+pub(super) async fn claim(
     pool: &PgPool,
     sandbox: SandboxId,
     node: NodeId,

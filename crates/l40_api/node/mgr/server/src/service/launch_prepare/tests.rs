@@ -3,7 +3,11 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_cpu_arch::Arch;
 use pplx_space_execution_spec::{ExecutionMetadata, RuntimeKind};
 
-use super::{parse_runtime_request, prepare_sandbox_cache_paths, prepare_sandbox_owned_paths};
+use super::{
+    parse_runtime_request, prepare_sandbox_allocation, prepare_sandbox_cache_paths,
+    prepare_sandbox_owned_paths,
+};
+use crate::disk_admission::DiskAllocationOperation;
 
 #[test]
 fn oversized_rootfs_resize_is_rejected_before_touching_disk() {
@@ -22,6 +26,60 @@ fn oversized_rootfs_resize_is_rejected_before_touching_disk() {
     }
 }
 
+// Where this user cannot attach a loop device, as in CI's unprivileged step,
+// which has no /dev/loop-control, the image grows only when the resize works
+// on the file itself and never presents the guest image to the host as a
+// block device.
+#[cfg(target_os = "linux")]
+#[test]
+fn ext4_rootfs_grows_without_a_block_device() {
+    if !pplx_space_test_env::unprivileged_or_skip("grow a rootfs without attaching a loop device") {
+        return;
+    }
+    const MIB: u64 = 1024 * 1024;
+    let timeout = std::time::Duration::from_secs(60);
+    let directory = tempfile::tempdir().unwrap();
+    let rootfs = directory.path().join("rootfs.ext4");
+    std::fs::File::create(&rootfs)
+        .unwrap()
+        .set_len(64 * MIB)
+        .unwrap();
+    let (_, mkfs) = pplx_space_test_env::run_command(
+        std::process::Command::new("mkfs.ext4")
+            .args(["-F", "-q"])
+            .arg(&rootfs),
+        timeout,
+    )
+    .unwrap();
+    assert!(mkfs.status.success(), "mkfs.ext4: {mkfs:?}");
+
+    super::resize_guest_disk(
+        rootfs.to_str().unwrap(),
+        128,
+        pplx_space_execution_spec::guest_image::GuestDiskLayout::Ext4Filesystem,
+    )
+    .unwrap();
+
+    assert_eq!(std::fs::metadata(&rootfs).unwrap().len(), 128 * MIB);
+    let (_, superblock) = pplx_space_test_env::run_command(
+        std::process::Command::new("dumpe2fs")
+            .arg("-h")
+            .arg(&rootfs),
+        timeout,
+    )
+    .unwrap();
+    assert!(superblock.status.success(), "dumpe2fs: {superblock:?}");
+    let superblock = String::from_utf8_lossy(&superblock.stdout);
+    let field = |name: &str| -> u64 {
+        superblock
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or_else(|| panic!("{name} missing from dumpe2fs output"))
+    };
+    assert_eq!(field("Block count:") * field("Block size:"), 128 * MIB);
+}
+
 #[test]
 fn materialized_rootfs_policy_counts_sparse_logical_size() {
     let directory = tempfile::tempdir().unwrap();
@@ -36,6 +94,29 @@ fn materialized_rootfs_policy_counts_sparse_logical_size() {
         assert_eq!(
             super::validate_materialized_rootfs(&rootfs).is_ok(),
             accepted
+        );
+    }
+}
+
+/// A retry of a template prepare whose first run already cloned the rootfs
+/// reuses it, so the `Warning` band must not refuse it as a new placement.
+#[test]
+fn template_prepare_over_an_existing_rootfs_is_not_a_new_placement() {
+    let directory = tempfile::tempdir().unwrap();
+    let rootfs = directory.path().join("rootfs.ext4");
+    assert_eq!(
+        prepare_sandbox_allocation(true, &rootfs),
+        DiskAllocationOperation::PrepareSandbox
+    );
+    assert_eq!(
+        prepare_sandbox_allocation(false, &rootfs),
+        DiskAllocationOperation::PrepareRetainedSandbox
+    );
+    std::fs::write(&rootfs, b"cloned").unwrap();
+    for has_template in [true, false] {
+        assert_eq!(
+            prepare_sandbox_allocation(has_template, &rootfs),
+            DiskAllocationOperation::PrepareRetainedSandbox
         );
     }
 }

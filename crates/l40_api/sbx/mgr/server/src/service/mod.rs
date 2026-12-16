@@ -336,6 +336,8 @@ pub struct SandboxManagerService {
     network_credentials_enabled: bool,
     /// [`STAGED_CHECKPOINT_DISK_ENV`], read once at startup.
     staged_checkpoint_disk: bool,
+    /// Retain unresolved execution-fenced suspend captures across drain passes.
+    drain_retain_paused_capture: bool,
     /// Whether runtime upgrade attempts are final
     /// ([`runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV`], off by default).
     runtime_upgrade_attempt_finality: bool,
@@ -997,6 +999,9 @@ pub struct SandboxManagerServiceOptions {
     pub volume_manager_socket_path: PathBuf,
     /// Every template-manager `GetTemplate` the service and its subsystems ask.
     pub template_resolver: Arc<dyn crate::template_resolver::TemplateResolver>,
+    /// Optional pre-constructed feature-flag client. `None` resolves one from
+    /// the environment via [`pplx_space_feature_flags::FeatureFlagClient::from_env`].
+    pub feature_flags: Option<pplx_space_feature_flags::FeatureFlagClient>,
     /// Run directory whose `fc.pid` links stop and delete target selection
     /// reads in test builds. `None` reads the fixed sandbox run directory.
     #[cfg(test)]
@@ -1040,6 +1045,7 @@ impl Default for SandboxManagerServiceOptions {
             node_manager: NodeManagerConnector::host(),
             volume_manager_socket_path: PathBuf::from(pplx_space_volmgr_client::VOLMGR_SOCKET),
             template_resolver: Arc::new(crate::template_resolver::HostTemplateManager),
+            feature_flags: None,
             #[cfg(test)]
             cleanup_run_dir: None,
             #[cfg(test)]
@@ -1693,7 +1699,9 @@ impl SandboxManagerService {
             auto_lifecycle.clone(),
         );
         let network_policy_reconcile_queue = NetworkPolicyReconcileQueue::default();
-        let feature_flags = pplx_space_feature_flags::FeatureFlagClient::from_env();
+        let feature_flags = options
+            .feature_flags
+            .unwrap_or_else(pplx_space_feature_flags::FeatureFlagClient::from_env);
         // Force the lazy known-egress env parse here rather than on the first
         // gateway launch, so a rejected local list is an error in the startup
         // log instead of one line buried in an unrelated sandbox create.
@@ -1829,6 +1837,10 @@ impl SandboxManagerService {
             ),
             staged_checkpoint_disk: pplx_space_env_vars::env_flag_var(
                 STAGED_CHECKPOINT_DISK_ENV,
+                false,
+            ),
+            drain_retain_paused_capture: pplx_space_env_vars::env_flag_var(
+                "SPACE_DRAIN_RETAIN_PAUSED_CAPTURE",
                 false,
             ),
             runtime_upgrade_attempt_finality: pplx_space_env_vars::env_flag_var(
@@ -2088,6 +2100,8 @@ mod grpc_lifecycle;
 /// `tower::Service`.
 #[cfg(test)]
 pub(crate) use grpc_lifecycle::answer;
+#[cfg(test)]
+pub(crate) use grpc_lifecycle::with_cluster_api;
 mod grpc_local_backup_inventory;
 mod grpc_memory_policy;
 mod grpc_net_gateway;

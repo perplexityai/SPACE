@@ -44,6 +44,8 @@ pub mod quarantine_rollback;
 pub mod retire;
 pub mod runtime_attribution;
 pub mod started_recovery;
+pub mod stopped_evacuation;
+pub mod stopped_runtime_upgrade;
 pub mod suspend;
 pub mod suspended_reaper;
 pub mod transient_sweeper;
@@ -683,6 +685,9 @@ pub struct ActiveExecutionStatus {
     pub route_activation_id: Option<SandboxActivationAttemptId>,
     pub activating_client_id: Option<ClientId>,
     pub updated_at: time::OffsetDateTime,
+    /// Whether the active execution records a stay-stopped runtime upgrade
+    /// (`runtime_upgrade_operation_id IS NOT NULL`).
+    pub records_stopped_runtime_upgrade: bool,
 }
 
 /// [`ActiveExecutionStatus`] of `sandbox_id`'s active execution; `None` when
@@ -700,7 +705,8 @@ pub async fn active_execution_status(
                     e.updated_at <= NOW() - make_interval(secs => $2) AS create_age_expired,
                     e.activation_attempt_id,
                     COALESCE(e.activation_attempt_id IS NOT NULL AND e.activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp()), FALSE) AS activation_attempt_live,
-                    e.route_activation_id, s.activating_client_id, e.updated_at
+                    e.route_activation_id, s.activating_client_id, e.updated_at,
+                    e.runtime_upgrade_operation_id IS NOT NULL AS records_stopped_runtime_upgrade
              FROM sandbox_k8s_executions e
              JOIN sandboxes s ON s.id = e.sandbox_id
              WHERE e.sandbox_id = $1 AND e.active"

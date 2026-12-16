@@ -14,13 +14,18 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
+use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 pub(crate) use pplx_space_rollout_queue::LEASE_EXPIRED;
 use pplx_space_rollout_queue::{Candidates, ClaimStore, FailedItems, Pacing, RenewStore};
+use pplx_space_sandbox_model::SandboxLifecycle;
+use pplx_space_sandbox_teardown::observed_states::publish_carries_execution;
 use pplx_space_sql_locator::sql;
 
 use receipts::{
-    RUN_STARTED, STARTED_HOLD_PREFIX, UNSTARTED_PREFIX, partial_move_error, sanitized_outcome_str,
+    NODELESS_RECEIPT_EXACT, NODELESS_RECEIPT_PREFIXES, RUN_STARTED, STARTED_HOLD_PREFIX,
+    STARTING_RECEIPT_EXACT, STARTING_RECEIPT_PREFIXES, TARGET_RECEIPT_EXACT,
+    TARGET_RECEIPT_PREFIXES, UNSTARTED_PREFIX, partial_move_error, sanitized_outcome_str,
     unstarted_release_error,
 };
 pub use receipts::{leased_partial_move_recorded, lock_leasing_campaign, mark_leased_partial_move};
@@ -226,7 +231,13 @@ pub async fn lease_items(
     Ok(leased)
 }
 
-/// [`lease_items`] rotating through `campaign_id`'s pending `subject_id` ring after `*after`.
+/// [`lease_items`] rotating through `campaign_id`'s pending ring after `*after`.
+///
+/// For [`CampaignKind::Templates`], the ring is newest-first by each release's
+/// `version_created_at` (matching `template_release_store::catalog::list_latest`
+/// with `created_at DESC, subject_id DESC` tie-breakers, and missing releases
+/// last), and rolling leases fast-complete already-twinned pending items before
+/// selecting candidates. Other kinds rotate by ascending `subject_id`.
 pub async fn lease_items_after(
     db: &Db,
     id: CampaignId,
@@ -234,12 +245,59 @@ pub async fn lease_items_after(
     lease: Duration,
     lim: u32,
 ) -> Result<Vec<LeasedItem>, LeaseError> {
-    let cur = (*after).unwrap_or_else(uuid::Uuid::nil);
-    let (leased, next) = lease_in(db, id, None, Some(cur), lease, lim).await?;
+    let (leased, next) = lease_in(db, id, None, *after, lease, lim).await?;
     if let Some(next) = next {
         *after = Some(next);
     }
     Ok(leased)
+}
+
+/// Fast-complete pending `template_release` items of a rolling `templates`
+/// campaign whose release is already in `to_environment_ref`'s partition
+/// (including unbound originals when `to_includes_unbound` is true) or already
+/// has a usable twin there.
+///
+/// Takes the campaign row lock (`FOR UPDATE`) and the `TemplateRelease` lease
+/// handoff lock in the canonical lock order, and does nothing unless the
+/// campaign is a rolling `templates` campaign targeting `to_environment_ref`.
+/// Returns how many items moved from `pending` to `done`.
+pub async fn fast_complete_twinned_template_items(
+    db: &Db,
+    campaign_id: CampaignId,
+    to_environment_ref: EnvironmentReference,
+    to_includes_unbound: bool,
+) -> Result<u64, DbError> {
+    let mut tx = db.begin().await?;
+    let to_env = to_environment_ref.to_string();
+    let res = async {
+        let Some(failure_budget) = sqlx::query_scalar::<_, i64>(sql!(
+            "SELECT failure_budget
+             FROM runtime_upgrade_campaigns
+             WHERE id = $1
+               AND kind = $2
+               AND phase = $3
+               AND to_environment_ref = $4
+             FOR UPDATE"
+        ))
+        .bind(campaign_id)
+        .bind(CampaignKind::Templates.as_str())
+        .bind(CampaignPhase::Rolling.as_str())
+        .bind(&to_env)
+        .fetch_optional((&mut tx).into_sqlx())
+        .await?
+        else {
+            return Ok(0);
+        };
+        let failure_budget = u64::try_from(failure_budget).unwrap_or(0);
+        if crate::phase::count_failed(&mut tx, campaign_id).await? >= failure_budget {
+            return Ok(0);
+        }
+        lock_lease_handoff(&mut tx, SubjectKind::TemplateRelease, Handoff::Lease).await?;
+        nodeless::fast_complete_twinned_in_tx(&mut tx, campaign_id, &to_env, to_includes_unbound)
+            .await
+    }
+    .await;
+    end_transaction(tx, res).await
 }
 
 /// Lease only `subject_ids` (in slice order) from `campaign_id`'s `pending` items.
@@ -322,6 +380,8 @@ pub(super) struct LeaseHeader {
     pub(super) canary: bool,
     pub(super) per_node: u64,
     pub(super) effective_per_cluster: i64,
+    pub(super) failure_budget: u64,
+    pub(super) to_environment_ref: Option<String>,
 }
 
 impl FailedItems for Claiming<'_, '_, '_> {
@@ -349,10 +409,10 @@ impl ClaimStore for Claiming<'_, '_, '_> {
             .filter(|phase| phase.leases())
             .map(|phase| phase.as_str())
             .collect();
-        let Some((kind, canary, per_node, per_cluster, failure_budget)) =
-            sqlx::query_as::<_, (String, bool, i64, i64, i64)>(sql!(
+        let Some((kind, canary, per_node, per_cluster, failure_budget, to_environment_ref)) =
+            sqlx::query_as::<_, (String, bool, i64, i64, i64, Option<String>)>(sql!(
                 "SELECT kind, phase = $2, max_in_flight_per_node, max_in_flight_per_cluster,
-                        failure_budget
+                        failure_budget, to_environment_ref
                  FROM runtime_upgrade_campaigns
                  WHERE id = $1
                    AND phase = ANY($3)
@@ -379,6 +439,8 @@ impl ClaimStore for Claiming<'_, '_, '_> {
                 canary,
                 per_node: u64::try_from(per_node).unwrap_or(0),
                 effective_per_cluster,
+                failure_budget,
+                to_environment_ref,
             },
             Pacing {
                 canary,
@@ -422,7 +484,7 @@ impl ClaimStore for Claiming<'_, '_, '_> {
     ) -> Result<Candidates<uuid::Uuid, Option<NodeId>>, LeaseError> {
         let (id, sel, cur) = (self.campaign_id, self.only_subjects, self.after);
         let ((in_flight, pending), last_scanned) = if header.kind.paces_per_node() {
-            node_bound_candidates(self.tx, id, header.subject_kind, sel, cur, scan_limit).await?
+            node_bound_candidates(self.tx, id, header, sel, cur, scan_limit).await?
         } else {
             nodeless::nodeless_candidates(self.tx, id, header, sel, cur, scan_limit).await?
         };
@@ -590,11 +652,12 @@ pub(super) type NodeCandidates = (
 async fn node_bound_candidates(
     tx: &mut Tx<'_>,
     campaign_id: CampaignId,
-    subject_kind: SubjectKind,
+    header: &LeaseHeader,
     only_subjects: Option<&[uuid::Uuid]>,
     after: Option<uuid::Uuid>,
     scan_limit: u32,
 ) -> Result<(NodeCandidates, Option<uuid::Uuid>), DbError> {
+    let subject_kind = header.subject_kind;
     debug_assert_eq!(subject_kind, SubjectKind::Sandbox);
     // One statement, so one snapshot: the in-flight counts and the pending
     // items see each sandbox on the same node. Read in two, a sandbox
@@ -603,65 +666,89 @@ async fn node_bound_candidates(
     // a node publishes after this read is seen by the next lease.
     //
     // A sandbox published on a node is leased only while that node is
-    // reachable and its status is evidence of its environments. One with no
-    // published node is leased, for the driver to skip.
-    /// Built once: the node evidence predicate is the only interpolation.
+    // reachable and its status is evidence of its environments, unless a
+    // target-start receipt makes remaining work control-plane-only (`nl.v`).
     static CANDIDATES: LazyLock<String> = LazyLock::new(|| {
+        let ev = pplx_space_node_status_store::environment_evidence("nss");
+        let pub_o = publish_carries_execution("o");
         sql!(format!(
             "WITH in_flight AS (
                  SELECT o.node_id, count(*) AS items
                  FROM runtime_upgrade_items i
                  LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id
-                 WHERE i.campaign_id = $1
-                   AND i.subject_kind = $2
-                   AND i.phase = $5
-                 GROUP BY o.node_id
+                   AND NOT (i.last_error IS NOT NULL AND (i.last_error = ANY($6) OR EXISTS (SELECT 1 FROM unnest($7::text[]) p WHERE starts_with(i.last_error, p))
+                       OR ((i.last_error = ANY($8) OR EXISTS (SELECT 1 FROM unnest($9::text[]) p WHERE starts_with(i.last_error, p)))
+                           AND NOT EXISTS (SELECT 1 FROM sandboxes s_nl WHERE s_nl.id = i.subject_id AND NOT (s_nl.lifecycle = ANY($10) OR (s_nl.lifecycle = ANY($11) AND {pub_o} AND o.execution_metadata ->> 'environment' IS NOT DISTINCT FROM $12))))))
+                 WHERE i.campaign_id = $1 AND i.subject_kind = $2 AND i.phase = $5 GROUP BY o.node_id
              ),
              pending AS (
-                 SELECT i.subject_id, o.node_id
+                 SELECT i.subject_id, CASE WHEN nl.v THEN NULL::uuid ELSE o.node_id END AS node_id
                  FROM runtime_upgrade_items i
                  LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id
                  LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
-                 WHERE i.campaign_id = $1
-                   AND i.subject_kind = $2
-                   AND i.phase = $3
-                   AND (o.node_id IS NULL OR (nss.reachable IS TRUE AND {}))
-                 ORDER BY i.subject_id
-                 LIMIT $4
+                 CROSS JOIN LATERAL (SELECT (i.last_error IS NOT NULL AND (i.last_error = ANY($6) OR EXISTS (SELECT 1 FROM unnest($7::text[]) p WHERE starts_with(i.last_error, p))
+                     OR ((i.last_error = ANY($8) OR EXISTS (SELECT 1 FROM unnest($9::text[]) p WHERE starts_with(i.last_error, p)))
+                         AND NOT EXISTS (SELECT 1 FROM sandboxes s_nl WHERE s_nl.id = i.subject_id AND NOT (s_nl.lifecycle = ANY($10) OR (s_nl.lifecycle = ANY($11) AND {pub_o} AND o.execution_metadata ->> 'environment' IS NOT DISTINCT FROM $12)))))) AS v) nl
+                 WHERE i.campaign_id = $1 AND i.subject_kind = $2 AND i.phase = $3 AND (nl.v OR o.node_id IS NULL OR (nss.reachable IS TRUE AND {ev}))
+                 ORDER BY i.subject_id LIMIT $4
              )
-             SELECT node_id, items, NULL::uuid AS subject_id FROM in_flight
-             UNION ALL
-             SELECT node_id, NULL::bigint, subject_id FROM pending",
-            pplx_space_node_status_store::environment_evidence("nss")
+             SELECT node_id, items, NULL::uuid AS subject_id FROM in_flight UNION ALL SELECT node_id, NULL::bigint, subject_id FROM pending"
         ))
     });
     static CANDIDATES_AFTER: LazyLock<String> = LazyLock::new(|| {
         let ev = pplx_space_node_status_store::environment_evidence("nss");
+        let pub_o = publish_carries_execution("o");
         sql!(format!(
             "WITH in_flight AS (SELECT o.node_id, count(*) AS items FROM runtime_upgrade_items i
-                 LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id WHERE i.campaign_id = $1 AND i.subject_kind = $2 AND i.phase = $5 GROUP BY o.node_id),
+                 LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id
+                   AND NOT (i.last_error IS NOT NULL AND (i.last_error = ANY($6) OR EXISTS (SELECT 1 FROM unnest($7::text[]) p WHERE starts_with(i.last_error, p))
+                       OR ((i.last_error = ANY($8) OR EXISTS (SELECT 1 FROM unnest($9::text[]) p WHERE starts_with(i.last_error, p)))
+                           AND NOT EXISTS (SELECT 1 FROM sandboxes s_nl WHERE s_nl.id = i.subject_id AND NOT (s_nl.lifecycle = ANY($10) OR (s_nl.lifecycle = ANY($11) AND {pub_o} AND o.execution_metadata ->> 'environment' IS NOT DISTINCT FROM $12))))))
+                 WHERE i.campaign_id = $1 AND i.subject_kind = $2 AND i.phase = $5 GROUP BY o.node_id),
              pending AS (SELECT w.subject_id, w.node_id FROM (
-                 (SELECT i.subject_id, o.node_id FROM runtime_upgrade_items i LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
-                  WHERE i.campaign_id = $1 AND i.subject_kind = $2 AND i.phase = $3 AND i.subject_id > $6 AND (o.node_id IS NULL OR (nss.reachable IS TRUE AND {ev})) ORDER BY i.subject_id LIMIT $4)
+                 (SELECT i.subject_id, CASE WHEN nl.v THEN NULL::uuid ELSE o.node_id END AS node_id FROM runtime_upgrade_items i LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
+                  CROSS JOIN LATERAL (SELECT (i.last_error IS NOT NULL AND (i.last_error = ANY($6) OR EXISTS (SELECT 1 FROM unnest($7::text[]) p WHERE starts_with(i.last_error, p))
+                      OR ((i.last_error = ANY($8) OR EXISTS (SELECT 1 FROM unnest($9::text[]) p WHERE starts_with(i.last_error, p)))
+                          AND NOT EXISTS (SELECT 1 FROM sandboxes s_nl WHERE s_nl.id = i.subject_id AND NOT (s_nl.lifecycle = ANY($10) OR (s_nl.lifecycle = ANY($11) AND {pub_o} AND o.execution_metadata ->> 'environment' IS NOT DISTINCT FROM $12)))))) AS v) nl
+                  WHERE i.campaign_id = $1 AND i.subject_kind = $2 AND i.phase = $3 AND i.subject_id > $13 AND (nl.v OR o.node_id IS NULL OR (nss.reachable IS TRUE AND {ev})) ORDER BY i.subject_id LIMIT $4)
                  UNION ALL
-                 (SELECT i.subject_id, o.node_id FROM runtime_upgrade_items i LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
-                  WHERE i.campaign_id = $1 AND i.subject_kind = $2 AND i.phase = $3 AND i.subject_id <= $6 AND (o.node_id IS NULL OR (nss.reachable IS TRUE AND {ev})) ORDER BY i.subject_id LIMIT $4)
+                 (SELECT i.subject_id, CASE WHEN nl.v THEN NULL::uuid ELSE o.node_id END AS node_id FROM runtime_upgrade_items i LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
+                  CROSS JOIN LATERAL (SELECT (i.last_error IS NOT NULL AND (i.last_error = ANY($6) OR EXISTS (SELECT 1 FROM unnest($7::text[]) p WHERE starts_with(i.last_error, p))
+                      OR ((i.last_error = ANY($8) OR EXISTS (SELECT 1 FROM unnest($9::text[]) p WHERE starts_with(i.last_error, p)))
+                          AND NOT EXISTS (SELECT 1 FROM sandboxes s_nl WHERE s_nl.id = i.subject_id AND NOT (s_nl.lifecycle = ANY($10) OR (s_nl.lifecycle = ANY($11) AND {pub_o} AND o.execution_metadata ->> 'environment' IS NOT DISTINCT FROM $12)))))) AS v) nl
+                  WHERE i.campaign_id = $1 AND i.subject_kind = $2 AND i.phase = $3 AND i.subject_id <= $13 AND (nl.v OR o.node_id IS NULL OR (nss.reachable IS TRUE AND {ev})) ORDER BY i.subject_id LIMIT $4)
              ) w LIMIT $4)
              SELECT node_id, items, NULL::uuid AS subject_id FROM in_flight UNION ALL SELECT node_id, NULL::bigint, subject_id FROM pending"
         ))
     });
     static CANDIDATES_SELECTED: LazyLock<String> = LazyLock::new(|| {
         let ev = pplx_space_node_status_store::environment_evidence("nss");
+        let pub_o = publish_carries_execution("o");
         sql!(format!(
             "WITH in_flight AS (SELECT o.node_id, count(*) AS items FROM runtime_upgrade_items i
-                 LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id WHERE i.campaign_id = $1 AND i.subject_kind = $2 AND i.phase = $5 GROUP BY o.node_id),
-             pending AS (SELECT i.subject_id, o.node_id FROM runtime_upgrade_items i LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
-                 WHERE i.campaign_id = $1 AND i.subject_kind = $2 AND i.phase = $3 AND i.subject_id = ANY($6) AND (o.node_id IS NULL OR (nss.reachable IS TRUE AND {ev})) ORDER BY array_position($6, i.subject_id), i.subject_id LIMIT $4)
+                 LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id
+                   AND NOT (i.last_error IS NOT NULL AND (i.last_error = ANY($6) OR EXISTS (SELECT 1 FROM unnest($7::text[]) p WHERE starts_with(i.last_error, p))
+                       OR ((i.last_error = ANY($8) OR EXISTS (SELECT 1 FROM unnest($9::text[]) p WHERE starts_with(i.last_error, p)))
+                           AND NOT EXISTS (SELECT 1 FROM sandboxes s_nl WHERE s_nl.id = i.subject_id AND NOT (s_nl.lifecycle = ANY($10) OR (s_nl.lifecycle = ANY($11) AND {pub_o} AND o.execution_metadata ->> 'environment' IS NOT DISTINCT FROM $12))))))
+                 WHERE i.campaign_id = $1 AND i.subject_kind = $2 AND i.phase = $5 GROUP BY o.node_id),
+             pending AS (SELECT i.subject_id, CASE WHEN nl.v THEN NULL::uuid ELSE o.node_id END AS node_id FROM runtime_upgrade_items i LEFT JOIN sandbox_observed_states o ON o.sandbox_id = i.subject_id LEFT JOIN node_status_snapshots nss ON nss.node_id = o.node_id
+                 CROSS JOIN LATERAL (SELECT (i.last_error IS NOT NULL AND (i.last_error = ANY($6) OR EXISTS (SELECT 1 FROM unnest($7::text[]) p WHERE starts_with(i.last_error, p))
+                     OR ((i.last_error = ANY($8) OR EXISTS (SELECT 1 FROM unnest($9::text[]) p WHERE starts_with(i.last_error, p)))
+                         AND NOT EXISTS (SELECT 1 FROM sandboxes s_nl WHERE s_nl.id = i.subject_id AND NOT (s_nl.lifecycle = ANY($10) OR (s_nl.lifecycle = ANY($11) AND {pub_o} AND o.execution_metadata ->> 'environment' IS NOT DISTINCT FROM $12)))))) AS v) nl
+                 WHERE i.campaign_id = $1 AND i.subject_kind = $2 AND i.phase = $3 AND i.subject_id = ANY($13) AND (nl.v OR o.node_id IS NULL OR (nss.reachable IS TRUE AND {ev})) ORDER BY array_position($13, i.subject_id), i.subject_id LIMIT $4)
              SELECT node_id, items, NULL::uuid AS subject_id FROM in_flight UNION ALL SELECT node_id, NULL::bigint, subject_id FROM pending"
         ))
     });
 
     type Row = (Option<NodeId>, Option<i64>, Option<uuid::Uuid>);
+    let term_lc = [
+        SandboxLifecycle::Failed.as_str(),
+        SandboxLifecycle::Quarantined.as_str(),
+    ];
+    let run_lc = [
+        SandboxLifecycle::Started.as_str(),
+        SandboxLifecycle::Paused.as_str(),
+    ];
     let base = |q: &'static str| {
         sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(q))
             .bind(campaign_id)
@@ -669,6 +756,13 @@ async fn node_bound_candidates(
             .bind(ItemPhase::Pending.as_str())
             .bind(i64::from(scan_limit))
             .bind(ItemPhase::InFlight.as_str())
+            .bind(NODELESS_RECEIPT_EXACT)
+            .bind(NODELESS_RECEIPT_PREFIXES)
+            .bind(STARTING_RECEIPT_EXACT)
+            .bind(STARTING_RECEIPT_PREFIXES)
+            .bind(&term_lc[..])
+            .bind(&run_lc[..])
+            .bind(header.to_environment_ref.as_deref())
     };
     let q = match (only_subjects, after) {
         (Some(sel), _) => base(&CANDIDATES_SELECTED).bind(sel),
@@ -874,6 +968,14 @@ pub async fn finish_item_phase(
     let pm = partial_move_error(outcome);
     let ur = unstarted_release_error(outcome);
     let sf = matches!(outcome, ItemOutcome::Skipped(_) | ItemOutcome::Failed(_));
+    let preserve_target_receipt = pm.as_ref().and_then(ItemError::as_deref).is_some_and(|s| {
+        !(TARGET_RECEIPT_EXACT.contains(&s)
+            || TARGET_RECEIPT_PREFIXES.iter().any(|p| s.starts_with(p)))
+    });
+    let downgrade_settled_receipt = pm.as_ref().and_then(ItemError::as_deref).is_some_and(|s| {
+        STARTING_RECEIPT_EXACT.contains(&s)
+            || STARTING_RECEIPT_PREFIXES.iter().any(|p| s.starts_with(p))
+    });
     let stored = sqlx::query_scalar::<_, String>(sql!(
         "UPDATE runtime_upgrade_items
          SET phase = CASE WHEN $16 AND (last_error = $9 OR starts_with(last_error, $10))
@@ -882,6 +984,8 @@ pub async fn finish_item_phase(
              last_error = CASE
                  WHEN $16 AND (last_error = $9 OR starts_with(last_error, $10))
                   AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $14) THEN NULL
+                 WHEN ($23 AND (last_error = ANY($21) OR EXISTS (SELECT 1 FROM unnest($22::text[]) p WHERE starts_with(last_error, p))))
+                   OR ($24 AND (last_error = ANY($25) OR EXISTS (SELECT 1 FROM unnest($26::text[]) p WHERE starts_with(last_error, p)))) THEN last_error
                  WHEN $11 IS NOT NULL AND (last_error = $9 OR starts_with(last_error, $10)) THEN $11
                  WHEN $8 > 0 AND attempts > $8 AND (last_error IS NULL OR starts_with(last_error, $12)) THEN $13
                  WHEN $8 > 0 AND $6 IS NULL AND attempts > $8 AND last_error IS NOT NULL AND NOT starts_with(last_error, $12) THEN last_error
@@ -915,6 +1019,12 @@ pub async fn finish_item_phase(
     .bind(matches!(outcome, ItemOutcome::Retry(_)))
     .bind(CampaignPhase::Canary.as_str())
     .bind(CampaignPhase::Paused.as_str())
+    .bind(TARGET_RECEIPT_EXACT)
+    .bind(TARGET_RECEIPT_PREFIXES)
+    .bind(preserve_target_receipt)
+    .bind(downgrade_settled_receipt)
+    .bind(NODELESS_RECEIPT_EXACT)
+    .bind(NODELESS_RECEIPT_PREFIXES)
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(stored.map(|p| p.parse::<ItemPhase>().unwrap_or_else(|_| outcome.phase())))
@@ -947,6 +1057,8 @@ pub async fn redrive_expired(
              last_error = CASE
                  WHEN attempts >= $2 AND (last_error = $7 OR starts_with(last_error, $8))
                   AND EXISTS (SELECT 1 FROM runtime_upgrade_campaigns WHERE id = $1 AND kind = $10) THEN NULL
+                 WHEN last_error = ANY($12)
+                   OR EXISTS (SELECT 1 FROM unnest($13::text[]) p WHERE starts_with(last_error, p)) THEN last_error
                  WHEN last_error = $7 OR starts_with(last_error, $8) THEN $9 ELSE $5 END,
              lease_token = NULL, lease_expires_at = NULL
          WHERE campaign_id = $1 AND phase = $6 AND lease_expires_at <= clock_timestamp()
@@ -963,6 +1075,8 @@ pub async fn redrive_expired(
     .bind(pme.as_deref())
     .bind(CampaignKind::SandboxMemoryDrops.as_str())
     .bind(ItemPhase::Done.as_str())
+    .bind(TARGET_RECEIPT_EXACT)
+    .bind(TARGET_RECEIPT_PREFIXES)
     .fetch_all(executor.into_sqlx())
     .await?;
     let count = |p: ItemPhase| phases.iter().filter(|s| s.as_str() == p.as_str()).count() as u64;
@@ -984,7 +1098,10 @@ pub async fn release_lapsed_in_finished(executor: impl Executor<'_>) -> Result<u
     Ok(sqlx::query(sql!(
         "UPDATE runtime_upgrade_items
          SET phase = $2,
-             last_error = CASE WHEN last_error = $5 OR starts_with(last_error, $6) THEN $7 ELSE $3 END,
+             last_error = CASE
+                 WHEN last_error = ANY($8)
+                   OR EXISTS (SELECT 1 FROM unnest($9::text[]) p WHERE starts_with(last_error, p)) THEN last_error
+                 WHEN last_error = $5 OR starts_with(last_error, $6) THEN $7 ELSE $3 END,
              lease_token = NULL,
              lease_expires_at = NULL
          WHERE phase = $1
@@ -1001,6 +1118,8 @@ pub async fn release_lapsed_in_finished(executor: impl Executor<'_>) -> Result<u
     .bind(RUN_STARTED)
     .bind(STARTED_HOLD_PREFIX)
     .bind(partial_move_expired.as_deref())
+    .bind(TARGET_RECEIPT_EXACT)
+    .bind(TARGET_RECEIPT_PREFIXES)
     .execute(executor.into_sqlx())
     .await?
     .rows_affected())

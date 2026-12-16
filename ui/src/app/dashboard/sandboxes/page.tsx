@@ -1,10 +1,7 @@
-'use client';
-
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import Link from 'next/link';
+import { Link, useLocation, useSearchParams } from 'wouter';
 import styles from './inventory.module.css';
 import { lookupScopeText, orgOptionLabels, parseOrgParam, scopedRefreshKey } from '@/lib/org-filter';
-import { usePathname, useSearchParams } from 'next/navigation';
 import {
   STORED_LIFECYCLE_FILTER_STATES,
   bringUpAction,
@@ -58,6 +55,7 @@ import {
   sandboxUserLabel,
   showsOlderFormat,
   templateFilterOptions,
+  templateTooltipRows,
   type AgeWindow,
   type CreatedAge,
   type ListMode,
@@ -319,30 +317,13 @@ function statusTag(status: string | null, failureReason?: string | null) {
   return tag;
 }
 
-function isDigestTag(tag: string) {
-  return tag.startsWith('sha256:') || /^[a-f0-9]{64}$/i.test(tag);
-}
-
-function normalizedDigest(value: string) {
-  return value.replace(/^sha256:/, '');
-}
-
-function visibleReleaseTags(tags: string[] | null | undefined, contentHash: string | null | undefined) {
-  const contentDigest = contentHash ? normalizedDigest(contentHash) : null;
-  return (tags || []).filter((tag) => {
-    if (isDigestTag(tag)) return false;
-    return !contentDigest || normalizedDigest(tag) !== contentDigest;
-  });
-}
-
-function templateTooltip(sandbox: Sandbox, contentHash: string | null | undefined) {
-  const releaseTags = visibleReleaseTags(sandbox.release_tags, contentHash);
-  if (releaseTags.length === 0) return `Content hash: ${contentHash}`;
-
+function templateTooltip(sandbox: Sandbox, templateName: string, contentHash: string | null | undefined) {
+  const rows = templateTooltipRows(templateName, contentHash, sandbox.release_tags);
   return (
     <div>
-      <div><strong>Content hash:</strong> {contentHash}</div>
-      <div><strong>Release tags:</strong> {releaseTags.join(', ')}</div>
+      {rows.map((row) => (
+        <div key={row.label}><strong>{row.label}:</strong> {row.value}</div>
+      ))}
     </div>
   );
 }
@@ -771,8 +752,8 @@ function SandboxesPage() {
   // navigation cycle (no refetch, no re-render of the route tree) and to keep
   // the browser history clean — filter twiddling shouldn't pile up entries
   // the user has to step through.
-  const searchParams = useSearchParams();
-  const pathname = usePathname();
+  const [searchParams] = useSearchParams();
+  const [pathname] = useLocation();
 
   // Only what the list can apply is taken from the link; the rest is listed
   // in a notice, and the rewritten URL drops it.
@@ -1632,7 +1613,12 @@ function SandboxesPage() {
         </Link>
       ),
     },
-    { title: 'Runtime', dataIndex: 'runtime', width: 76, render: (v: string) => v || 'fc' },
+    {
+      title: 'Runtime',
+      dataIndex: 'runtime',
+      width: 92,
+      render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{v || 'fc'}</span>,
+    },
     {
       title: 'State',
       dataIndex: 'status',
@@ -1653,15 +1639,30 @@ function SandboxesPage() {
     {
       title: 'Template',
       dataIndex: 'template',
-      width: 120,
+      width: 185,
       render: (v: string, record) => {
         if (!v) return '—';
         const contentHash = record.content_hash || record.image_hash;
-        return contentHash ? (
-          <Tooltip title={templateTooltip(record, contentHash)}>
-            <span style={{ cursor: 'help' }}>{v}</span>
+        const label = (
+          <span
+            style={{
+              cursor: contentHash ? 'help' : undefined,
+              display: '-webkit-box',
+              WebkitLineClamp: 2,
+              WebkitBoxOrient: 'vertical',
+              overflow: 'hidden',
+              overflowWrap: 'anywhere',
+              wordBreak: 'break-word',
+            }}
+          >
+            {v}
+          </span>
+        );
+        return (
+          <Tooltip title={contentHash ? templateTooltip(record, v, contentHash) : v}>
+            {label}
           </Tooltip>
-        ) : v;
+        );
       },
     },
     {
@@ -1730,9 +1731,27 @@ function SandboxesPage() {
     {
       title: 'Org',
       dataIndex: 'org_id',
-      width: 130,
-      ellipsis: true,
-      render: (orgId: string | null) => (orgId ? <Link href={`/dashboard/orgs/${orgId}`}>{orgNames.get(orgId) ?? orgId}</Link> : '—'),
+      width: 145,
+      ellipsis: { showTitle: false },
+      render: (orgId: string | null) => {
+        if (!orgId) return '—';
+        const name = orgNames.get(orgId) ?? orgId;
+        return (
+          <Tooltip title={name}>
+            <Link
+              href={`/dashboard/orgs/${orgId}`}
+              style={{
+                display: 'block',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {name}
+            </Link>
+          </Tooltip>
+        );
+      },
     },
     {
       title: 'User',

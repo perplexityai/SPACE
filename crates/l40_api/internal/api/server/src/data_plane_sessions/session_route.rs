@@ -4,6 +4,7 @@
 use super::*;
 
 pub(super) use pplx_space_data_plane_session_store::direct::SessionRoute;
+use pplx_space_sandbox_grpc::SessionRouteNotReadyReason;
 
 pub(crate) async fn resolve_session_route(
     budget: Duration,
@@ -50,28 +51,45 @@ pub(crate) async fn resolve_session_route(
             row.sandbox_active_node_id.is_none() || resolve_backend_endpoint(&row).is_none();
         let org_id = row.org_id;
         let activity = waiting_activity(&row.kind, row.backend_process_id.as_deref());
+        let not_ready = |reason: SessionRouteNotReadyReason| {
+            move |error: Status| {
+                pplx_space_sandbox_grpc::mark_session_route_not_ready(error, sandbox_id, reason)
+            }
+        };
         let result = async {
-            refuse_restoring_route(row.sandbox_lifecycle)?;
+            refuse_restoring_route(row.sandbox_lifecycle)
+                .map_err(not_ready(SessionRouteNotReadyReason::Restoring))?;
             if matches!(
                 row.kind.parse::<SessionKind>(),
                 Ok(SessionKind::Port | SessionKind::Protocol)
             ) {
                 require_started_ingress(row.sandbox_lifecycle)?;
             }
-            let current_node_id = row.sandbox_active_node_id.ok_or_else(|| {
-                Status::failed_precondition("data-plane session sandbox is not assigned to a node")
-            })?;
+            let current_node_id = row
+                .sandbox_active_node_id
+                .ok_or_else(|| {
+                    Status::failed_precondition(
+                        "data-plane session sandbox is not assigned to a node",
+                    )
+                })
+                .map_err(not_ready(SessionRouteNotReadyReason::Unplaced))?;
             if !ingress {
-                hold_route_for_activation(db, org_id, sandbox_id, row.sandbox_lifecycle).await?;
+                hold_route_for_activation(db, org_id, sandbox_id, row.sandbox_lifecycle)
+                    .await
+                    .map_err(not_ready(SessionRouteNotReadyReason::ActivationPending))?;
             }
-            let backend_endpoint = resolve_backend_endpoint(&row).ok_or_else(|| {
-                Status::failed_precondition(missing_backend_endpoint_message(
-                    "data-plane session",
-                    row.sandbox_active_node_id,
-                    row.node_managed_by.as_deref(),
-                    row.k8s_node_name.as_deref(),
-                ))
-            })?;
+            let backend_endpoint = resolve_backend_endpoint(&row)
+                .ok_or_else(|| {
+                    Status::failed_precondition(missing_backend_endpoint_message(
+                        "data-plane session",
+                        row.sandbox_active_node_id,
+                        row.node_managed_by.as_deref(),
+                        row.k8s_node_name.as_deref(),
+                    ))
+                })
+                .map_err(not_ready(
+                    SessionRouteNotReadyReason::BackendEndpointMissing,
+                ))?;
             let backend_transport = row
                 .backend_transport
                 .as_deref()
@@ -183,24 +201,45 @@ pub(crate) async fn resolve_session_route(
             Ok(response) => return Ok(response),
             Err(error) => error,
         };
-        let at_rest = if !ingress && error.code() == tonic::Code::FailedPrecondition && unplaced {
-            match route_at_rest(db, org_id, sandbox_id).await {
-                Some(lifecycle)
+        // A restoring row's refusal is retryable `Unavailable`, not
+        // FAILED_PRECONDITION, but its restore may have nothing to restore.
+        if !ingress && unplaced && (restoring || error.code() == tonic::Code::FailedPrecondition) {
+            match route_wait(db, org_id, sandbox_id).await {
+                RouteWait::AtRest(lifecycle)
                     if !implicit_wake_queued(activation, sandbox_id, activity, deadline).await =>
                 {
-                    Some(lifecycle)
+                    // The data plane reads the at-rest marker only on
+                    // FAILED_PRECONDITION; a restoring refusal read before
+                    // the row came to rest is `Unavailable`.
+                    let error = if error.code() == tonic::Code::FailedPrecondition {
+                        error
+                    } else {
+                        Status::failed_precondition(format!(
+                            "data-plane session sandbox is {}",
+                            lifecycle.as_str()
+                        ))
+                    };
+                    return Err(pplx_space_sandbox_grpc::mark_session_route_at_rest(
+                        error, sandbox_id, lifecycle,
+                    ));
                 }
-                _ => None,
+                RouteWait::Unrestorable => {
+                    tracing::info!(
+                        %sandbox_id,
+                        %session_id,
+                        refusal = %error.message(),
+                        "session route refused as at rest: no restore source can restore its sandbox"
+                    );
+                    return Err(pplx_space_sandbox_grpc::mark_session_route_unrestorable(
+                        Status::failed_precondition(
+                            "data-plane session sandbox is restoring: no restore source can restore it",
+                        ),
+                        sandbox_id,
+                    ));
+                }
+                RouteWait::AtRest(_) | RouteWait::Coming => {}
             }
-        } else {
-            None
-        };
-        let error = match at_rest {
-            Some(lifecycle) => {
-                pplx_space_sandbox_grpc::mark_session_route_at_rest(error, sandbox_id, lifecycle)
-            }
-            None => error,
-        };
+        }
         let Some(owner) = activation
             .filter(|_| !activated && (restoring || activation_may_repair(ingress, &error)))
         else {
@@ -223,31 +262,101 @@ pub(crate) async fn resolve_session_route(
     }
 }
 
-/// The sandbox's lifecycle when nothing is about to give the session's
-/// sandbox a node: it is not heading to running and no start, resume, restore
-/// or wake is queued or running for it. The lifecycle is read again with the
-/// operations, so one that just finished is not paired with the state it left.
-/// A failed read answers `None`, which keeps the attach retryable as it always
-/// was.
-pub(super) async fn route_at_rest(
-    db: &Db,
-    org_id: OrgId,
-    sandbox_id: SandboxId,
-) -> Option<SandboxLifecycle> {
+/// How long a `restoring` sandbox's placement must have stood still before
+/// a session route believes no restore can ever succeed for it. The
+/// unrestorable predicate is the guard; this only outlasts the seconds a
+/// suspend takes to enqueue its upload.
+pub(super) const ROUTE_UNRESTORABLE_AFTER: Duration = Duration::from_secs(60);
+
+/// What is about to give a session's sandbox, which has no node, a node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RouteWait {
+    /// Something is, or nothing can be said: the attach keeps waiting.
+    Coming,
+    /// Nothing: it is not heading to running and no start, resume, restore
+    /// or wake is queued or running for it. A wake for the session may still
+    /// be queued.
+    AtRest(SandboxLifecycle),
+    /// It is restoring, and no restore can ever succeed for it: no source
+    /// node, no eligible snapshot and no upload in flight, the same answer
+    /// the unrestorable-`restoring` sweep fails such a row on. Queueing a
+    /// wake would only start another restore with nothing to restore.
+    Unrestorable,
+}
+
+/// What is about to give the session's sandbox a node. A failed read
+/// answers [`RouteWait::Coming`], which keeps the attach retryable as it
+/// always was.
+///
+/// The lifecycle and the pending activations are read in one statement, so
+/// an activation that just finished is not paired with the state it left.
+/// A `restoring` row is unrestorable only when two reads of its restore
+/// sources, one before and one after that statement, find none, and the
+/// statement between them shows no start, resume, restore or wake queued or
+/// running and no activation attempt: work the dispatcher still owns, or an
+/// execution the first read did not see, keeps the route waiting. Like the
+/// unrestorable sweep, it ignores the restore lease, which a wedged row can
+/// hold with no source behind it.
+///
+/// Anything else heading to running keeps the route waiting, however long
+/// it has stood still: the owners that can still finish it (the lifecycle
+/// dispatcher, the activation owner, the lifecycle sweeper, the node drain,
+/// started recovery and the create) are many, and the periodic sweeper that
+/// eventually moves a row nothing finishes is what turns its route at rest.
+pub(super) async fn route_wait(db: &Db, org_id: OrgId, sandbox_id: SandboxId) -> RouteWait {
+    let restore_sources = || {
+        pplx_space_sandbox_store::sweeper::restoring_unrestorable(
+            db,
+            org_id,
+            sandbox_id,
+            pplx_space_durations::PositiveDuration::new_panic(ROUTE_UNRESTORABLE_AFTER),
+        )
+    };
+    let unrestorable = match restore_sources().await {
+        Ok(unrestorable) => unrestorable,
+        Err(error) => {
+            tracing::warn!(%sandbox_id, %error, "could not read a session route's restore sources");
+            return RouteWait::Coming;
+        }
+    };
     let target_id = pplx_space_public_api::PublicSandboxId::from(sandbox_id).to_string();
     let observed = match pplx_space_sandbox_store::activation_observation(
         db, org_id, sandbox_id, &target_id,
     )
     .await
     {
-        Ok(observed) => observed?,
+        Ok(Some(observed)) => observed,
+        Ok(None) => return RouteWait::Coming,
         Err(error) => {
             tracing::warn!(%sandbox_id, %error, "could not read pending wakes for a session route");
-            return None;
+            return RouteWait::Coming;
         }
     };
-    let lifecycle = observed.lifecycle.parse::<SandboxLifecycle>().ok()?;
-    (!heading_to_running(lifecycle) && !observed.activation_pending).then_some(lifecycle)
+    let Ok(lifecycle) = observed.lifecycle.parse::<SandboxLifecycle>() else {
+        return RouteWait::Coming;
+    };
+    if !heading_to_running(lifecycle) {
+        return if observed.activation_pending {
+            RouteWait::Coming
+        } else {
+            RouteWait::AtRest(lifecycle)
+        };
+    }
+    if lifecycle != SandboxLifecycle::Restoring
+        || !unrestorable
+        || observed.activation_pending
+        || observed.activation_attempt_active
+    {
+        return RouteWait::Coming;
+    }
+    match restore_sources().await {
+        Ok(true) => RouteWait::Unrestorable,
+        Ok(false) => RouteWait::Coming,
+        Err(error) => {
+            tracing::warn!(%sandbox_id, %error, "could not read a session route's restore sources");
+            RouteWait::Coming
+        }
+    }
 }
 
 /// Running, or on its way there with nothing more to ask for.

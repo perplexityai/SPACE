@@ -1,10 +1,13 @@
-//! `suspending` rows an active teardown-suspend job owns.
+//! Rows whose teardown-suspend driver can resume without a shim poll.
 
-use crate::db::{Connection, Result, TeardownOwnedSuspendingRow};
+use crate::db::{Connection, Result, ResumableTeardownSuspend};
 
-/// Every `suspending` row under exactly one active teardown-suspend job, with
-/// its generation, in id order. Startup leaves such a row to its job, so the
-/// service resumes the job's driver once startup recovery ends.
-pub fn teardown_owned_suspending(conn: &Connection) -> Result<Vec<TeardownOwnedSuspendingRow>> {
-    crate::db::teardown_owned_suspending_rows(conn)
+/// A running teardown owning its generation's suspending row or, when
+/// enabled, a resident with a pinned suspend capture. The pin may already
+/// be backed up by the time the resumer runs.
+pub fn resumable_teardown_suspends(
+    conn: &Connection,
+    include_resident_captures: bool,
+) -> Result<Vec<ResumableTeardownSuspend>> {
+    crate::db::resumable_teardown_suspend_rows(conn, include_resident_captures)
 }

@@ -5,7 +5,9 @@
 use super::*;
 use crate::SandboxPodKey;
 use pplx_space_execution_spec::EnvironmentReference;
-use pplx_space_substrate_placement::environment_placement::pool_pod_environment;
+use pplx_space_substrate_placement::environment_placement::{
+    BoundEnvironmentError, pool_pod_environment,
+};
 
 pub(crate) fn pooled_route_identity_adoption_request(
     claim: &PooledExecutionClaim,
@@ -101,17 +103,26 @@ pub(super) fn pooled_metadata_update_error_is_reclaimable(status: &tonic::Status
         || pplx_space_common_grpc::is_temporary_tcp_failure(status)
 }
 
+pub(super) enum AdmittedPoolPodPlacement {
+    Adopt,
+    Transient,
+    Invalidate,
+}
+
 impl KubernetesSubstrate {
     /// Whether an admitted warm pod's node is somewhere this sandbox may run,
     /// by the same rules `claim_pooled_execution` admits a claim under. Only
-    /// the outcomes that claim path *adopts* answer `true`; every outcome it
-    /// declines, refuses, or cannot decide answers `false`. Metrics stay with
-    /// the ordinary claim path, which owns the placement-admission series.
+    /// the outcomes that claim path *adopts* answer
+    /// [`AdmittedPoolPodPlacement::Adopt`]; a transient catalog failure
+    /// answers [`AdmittedPoolPodPlacement::Transient`] so the admitted claim
+    /// can be retried, and every other outcome answers
+    /// [`AdmittedPoolPodPlacement::Invalidate`]. Metrics stay with the
+    /// ordinary claim path, which owns the placement-admission series.
     pub(super) async fn admitted_pool_pod_placement_admits(
         &self,
         request: &PooledExecutionClaimRequest<'_>,
         pod: Option<&SandboxPodView>,
-    ) -> bool {
+    ) -> AdmittedPoolPodPlacement {
         let resolved = match self
             .node_group_placement
             .resolve(
@@ -122,16 +133,24 @@ impl KubernetesSubstrate {
             .await
         {
             Ok(resolved) => resolved,
+            Err(error @ NodeGroupPlacementResolveError::Catalog(_)) => {
+                tracing::warn!(
+                    template = request.template,
+                    %error,
+                    "failed transiently to resolve node-group placement for an admitted warm-pool slot; keeping claim for retry"
+                );
+                return AdmittedPoolPodPlacement::Transient;
+            }
             Err(error) => {
                 tracing::info!(
                     template = request.template,
                     %error,
                     "could not resolve node-group placement for an admitted warm-pool slot"
                 );
-                return false;
+                return AdmittedPoolPodPlacement::Invalidate;
             }
         };
-        match resolved.placement() {
+        let admits = match resolved.placement() {
             None => match resolved {
                 ResolvedPlacement::Unprovisioned => matches!(
                     pooled_pod_node_group(&self.k8s.caches, pod),
@@ -146,6 +165,11 @@ impl KubernetesSubstrate {
                         PooledPodAdmission::Admitted
                     )
             }
+        };
+        if admits {
+            AdmittedPoolPodPlacement::Adopt
+        } else {
+            AdmittedPoolPodPlacement::Invalidate
         }
     }
 }
@@ -174,7 +198,7 @@ impl KubernetesSubstrate {
             return Ok(PooledPodEnvironment::Admitted);
         }
         let environment = match claim.template_release_id {
-            Some(release_id) => pool_pod_environment(
+            Some(release_id) => match pool_pod_environment(
                 gate,
                 self.store.pool(),
                 release_id,
@@ -182,9 +206,17 @@ impl KubernetesSubstrate {
                 &claim.content_hash,
             )
             .await
-            .map_err(|error| SubstrateError::Failed {
-                message: error.to_string(),
-            })?,
+            {
+                Ok(env) => env,
+                Err(BoundEnvironmentError::Database(err)) => {
+                    return Err(err).db_context("failed to read warm-pool pod environment");
+                }
+                Err(error) => {
+                    return Err(SubstrateError::Failed {
+                        message: error.to_string(),
+                    });
+                }
+            },
             None => {
                 self.template_pod_environment(template, &claim.content_hash)
                     .await?

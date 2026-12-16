@@ -1440,6 +1440,12 @@ impl SandboxController {
             network_policy_override,
             Some(&template_network_policy),
         );
+        if let Some(policy) = network_policy_override.as_ref() {
+            crate::controllers::ensure_no_egress_forward_rules(
+                policy,
+                ControllerError::bad_request,
+            )?;
+        }
         let tls_interception =
             effective_tls_interception(network_policy_override.as_ref(), &template_network_policy);
         let tls_interception_on = !tls_interception.is_off();
@@ -2803,6 +2809,9 @@ impl SandboxController {
             AdmittedPoolClaimLookup::ReleasePending => {
                 return Err(admitted_pool_slot_release_pending());
             }
+            AdmittedPoolClaimLookup::Transient => {
+                return Err(admitted_pool_lookup_transient());
+            }
             AdmittedPoolClaimLookup::Adoptable { claim, pool_shape } => (*claim, pool_shape),
         };
 
@@ -3390,6 +3399,19 @@ fn adoption_label_transient() -> ControllerError {
 fn admitted_adoption_label_transient() -> ControllerError {
     ControllerError::service_unavailable(
         "the Kubernetes apiserver failed transiently; the retry adopts the same warm-pool slot",
+    )
+    .with_retry_after_header(ADOPTION_LABEL_TRANSIENT_RETRY)
+    .with_retry_after_cause(ControllerRetryAfterCause::PoolSlotRelease)
+}
+
+/// An admitted create whose warm-pool pod couldn't be verified yet (the
+/// reflector cache still shows the pod pre-`Running` or a transient apiserver
+/// or catalog read failed). Its claim is kept, so the retry adopts the same
+/// slot; like a pending release, that's workflow progress rather than a failed
+/// attempt.
+fn admitted_pool_lookup_transient() -> ControllerError {
+    ControllerError::service_unavailable(
+        "the admitted warm-pool pod could not be verified yet; the retry adopts the same warm-pool slot",
     )
     .with_retry_after_header(ADOPTION_LABEL_TRANSIENT_RETRY)
     .with_retry_after_cause(ControllerRetryAfterCause::PoolSlotRelease)

@@ -1,0 +1,186 @@
+name: Bazel Shadow CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: bazel-shadow-ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+
+jobs:
+  bazel:
+    name: Bazel shadow build and test
+    runs-on: ubuntu-24.04-16core
+    timeout-minutes: 60
+    outputs:
+      windows_guest_tests_uploaded: ${{ steps.upload-windows-guest-tests.outcome == 'success' }}
+      windows_guest_tests_artifact: windows-guest-tests-${{ github.run_id }}-${{ github.run_attempt }}
+    environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
+    env:
+      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-buildbuddy
+        with:
+          save-repo-cache: "true"
+      - name: Build and test
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bazel-profiles
+          PROFILE_FLAGS=(
+            --experimental_profile_additional_tasks=remote_queue
+            --experimental_profile_additional_tasks=remote_process_time
+            --experimental_profile_additional_tasks=remote_download
+            --experimental_profile_additional_tasks=remote_cache_check
+          )
+          bazel test "${PROFILE_FLAGS[@]}" --config=ci --build_tests_only=false \
+            --build_tag_filters=-kind-direct,-kind-smoke,-kind-firewall-rules \
+            --profile=bazel-profiles/test.profile.gz \
+            --experimental_remote_download_regex='^bazel-out/[^/]+/bin/bazel/windows-guest-tests/.*\.exe$' \
+            --build_event_json_file=bazel-profiles/windows-bep.json \
+            --test_output=errors //...
+          mapfile -t WINDOWS_GUEST_TESTS < <(
+            jq -rs '
+              (map(select(.namedSetOfFiles != null) | {(.id.namedSet.id): .namedSetOfFiles}) | add // {}) as $sets |
+              def expand:
+                . as $id | ($sets[$id] // {}) |
+                ((.files[]? | ((.pathPrefix // []) + [.name] | join("/"))), (.fileSets[]?.id | expand));
+              .[] | select(.completed != null and .id.targetCompleted.label? == "//bazel:windows_guest_tests" and .id.targetCompleted.aspect? == null) | .completed.outputGroup[]? | select(.name == "default") | .fileSets[]?.id | expand
+            ' bazel-profiles/windows-bep.json | sort -u
+          )
+          if (( ${#WINDOWS_GUEST_TESTS[@]} == 0 )); then
+            echo "::error::missing windows_guest_tests outputs"
+            exit 1
+          fi
+          mkdir -p windows-guest-tests
+          for exe in "${WINDOWS_GUEST_TESTS[@]}"; do
+            cp "$exe" "windows-guest-tests/$(basename "$exe")"
+          done
+      - name: Run main-only tests
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bazel test --config=ci --test_tag_filters=main-only --test_output=errors //...
+      - name: Upload Windows guest test binaries
+        id: upload-windows-guest-tests
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-guest-tests-${{ github.run_id }}-${{ github.run_attempt }}
+          path: windows-guest-tests/
+          retention-days: 1
+      - name: Upload Bazel profiles
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-profiles-${{ github.run_id }}-${{ github.run_attempt }}
+          path: bazel-profiles/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  lint:
+    name: Bazel shadow lint (Gazelle & Buildifier)
+    runs-on: ubuntu-24.04-16core
+    timeout-minutes: 30
+    environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
+    env:
+      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
+      - name: Check Gazelle diff and Lefthook lint (Buildifier & shell syntax)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bazel run --config=ci //bazel/gazelle:gazelle -- -mode=diff
+          bazel build --config=ci --remote_download_outputs=toplevel \
+            @buildifier_prebuilt//:buildifier \
+            //bazel:lefthook_bin
+          EXEC_ROOT="$(bazel info execution_root)"
+          BUILDIFIER="$EXEC_ROOT/$(bazel cquery --config=ci --output=files @buildifier_prebuilt//:buildifier | head -n 1)"
+          LEFTHOOK="$EXEC_ROOT/$(bazel cquery --config=ci --output=files //bazel:lefthook_bin | head -n 1)"
+          test -x "$BUILDIFIER"
+          test -x "$LEFTHOOK"
+          TOOL_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TOOL_DIR"' EXIT
+          ln -s "$BUILDIFIER" "$TOOL_DIR/buildifier"
+          "$LEFTHOOK" validate
+          PATH="$TOOL_DIR:$PATH" "$LEFTHOOK" run pre-commit \
+            --all-files --no-auto-install --no-stage-fixed --no-tty \
+            --fail-on-changes \
+            --command buildifier --command shell-syntax
+          git diff --exit-code -- \
+            '*.bazel' '*.bzl' '**/BUILD' 'BUILD' '**/WORKSPACE' 'WORKSPACE' '*.sh'
+          git ls-files -z -- '*.bazel' '*.bzl' '**/BUILD' 'BUILD' '**/WORKSPACE' 'WORKSPACE' |
+            xargs -0 -r "$BUILDIFIER" -mode=check -lint=warn
+
+  windows-guest:
+    name: Bazel shadow Windows guest tests
+    needs: bazel
+    # Runs whenever the binaries were uploaded, including when a later step of
+    # the build and test job failed.
+    if: ${{ !cancelled() && needs.bazel.outputs.windows_guest_tests_uploaded == 'true' }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    # Not a required check during the Bazel shadow CI rollout while verifying
+    # Windows guest parity; make it required once Bazel replaces the legacy CI
+    # job.
+    steps:
+      - name: Download cross-compiled Windows guest test binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.bazel.outputs.windows_guest_tests_artifact }}
+          path: windows-guest-tests
+      - name: Run Windows guest tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($exe in @(
+            'windows-guest-tests\spaced-guest-server-unit-test.exe',
+            'windows-guest-tests\windows-vsock-unit-test.exe',
+            'windows-guest-tests\spaced-guest-update-unit-test.exe',
+            'windows-guest-tests\spaced-cli-test.exe'
+          )) {
+            Write-Host "Running $exe"
+            & $exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+  bazel-diff-base-hashes:
+    name: Publish bazel-diff base hashes
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE'
+    runs-on: ubuntu-24.04-16core
+    timeout-minutes: 15
+    # Weakened Safeguards Are Justified: cache publication is an optimization; PR gates fail open on cache miss.
+    continue-on-error: true
+    env:
+      BB_READ_ONLY: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
+      - uses: ./.github/actions/bazel-diff-gate
+        with:
+          mode: publish

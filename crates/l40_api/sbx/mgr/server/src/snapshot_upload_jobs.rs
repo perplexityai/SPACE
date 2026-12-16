@@ -62,6 +62,7 @@ pub(crate) use crate::db::snapshot_upload_jobs::{
 };
 
 const DEFAULT_CONCURRENCY: usize = 4;
+const FOREGROUND_CONCURRENCY: usize = 4;
 const JOB_TIMEOUT: Duration = Duration::from_secs(7200);
 const MAX_ATTEMPTS: i32 = 5;
 const TRANSFER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -70,6 +71,16 @@ const TRANSFER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) fn worker_config() -> WorkerConfig {
     WorkerConfig::new(DEFAULT_CONCURRENCY, JOB_TIMEOUT, MAX_ATTEMPTS)
         .with_kind_concurrency(SNAPSHOT_UPLOAD_JOB_KIND, DEFAULT_CONCURRENCY)
+        .with_kind_priority_bands(
+            SNAPSHOT_UPLOAD_JOB_KIND,
+            [crate::db::jobs::PriorityBand::new(
+                crate::db::jobs::JobPriority::new(
+                    pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
+                ),
+                FOREGROUND_CONCURRENCY,
+                FOREGROUND_CONCURRENCY,
+            )],
+        )
         .with_recovery_job_kind(SNAPSHOT_UPLOAD_JOB_KIND)
 }
 
@@ -145,6 +156,7 @@ impl JobExecutor for SnapshotUploadExecutor {
         }
 
         let mut payload: SnapshotUploadJobs = job.payload_as()?;
+        payload.push_priority = payload.push_priority.max(job.priority.get());
         if !payload.includes_metadata_job {
             let error = JobError::permanent("snapshot upload requires staged metadata");
             converge_failed_upload(&payload, "unstaged_metadata", error.message()).await;
@@ -752,26 +764,37 @@ pub(crate) enum RegistrationProbe {
 pub(crate) async fn prepared_begin_refused_as_superseded(
     payload: &SnapshotUploadJobs,
 ) -> RegistrationProbe {
+    match probe_prepared_begin(payload).await {
+        Ok(reply) if reply.generation_fence_admitted => RegistrationProbe::Admitted,
+        Ok(_) => RegistrationProbe::NotSuperseded,
+        Err(verdict) => verdict,
+    }
+}
+
+/// Preserve the response for callers that must check the echoed identities.
+/// Only an acknowledged verdict-only request can return a response here.
+pub(crate) async fn probe_prepared_begin(
+    payload: &SnapshotUploadJobs,
+) -> Result<pplx_space_node_api_client::proto::BeginArtifactBackupResponse, RegistrationProbe> {
     match send_prepared_begin(payload, true).await {
         Ok(Err(BeginArtifactBackupError::BeginArtifactBackup {
             superseded_generation: Some(generation),
             ..
-        })) => RegistrationProbe::Superseded(generation),
+        })) => Err(RegistrationProbe::Superseded(generation)),
         Ok(Ok(reply)) if verdict_only_reply_registered(&reply) => {
             finalize_with_cluster_api_failed(
                 &payload.snapshot_id,
                 "teardown backup probe re-registered an upload that had already failed",
             )
             .await;
-            RegistrationProbe::NotSuperseded
+            Err(RegistrationProbe::NotSuperseded)
         }
-        Ok(Ok(reply)) if reply.generation_fence_admitted => RegistrationProbe::Admitted,
-        Ok(Ok(_)) => RegistrationProbe::NotSuperseded,
-        Ok(Err(refused)) => match classify_begin_error(refused).kind() {
+        Ok(Ok(reply)) => Ok(reply),
+        Ok(Err(refused)) => Err(match classify_begin_error(refused).kind() {
             crate::db::jobs::JobFailureKind::Permanent => RegistrationProbe::NotSuperseded,
             _ => RegistrationProbe::Unanswered,
-        },
-        Err(_) => RegistrationProbe::NotSuperseded,
+        }),
+        Err(_) => Err(RegistrationProbe::NotSuperseded),
     }
 }
 
@@ -1727,6 +1750,28 @@ async fn touch_with_cluster_api(snapshot_id: &str) {
 /// `NotFound` and writes nothing, so a caller that can't tell whether its
 /// attempt registered may still call this.
 pub(crate) async fn finalize_with_cluster_api_failed(snapshot_id: &str, reason: &str) {
+    finalize_failed_attempt(snapshot_id, Some(reason)).await;
+}
+
+/// Only repeat the exhausted worker's own finalization, never a live
+/// attempt's or an artifact refusal's. The caller has matched the original
+/// verdict-only response to this payload's artifact and attempt IDs.
+pub(crate) async fn confirm_exhausted_registration(
+    job: &Job,
+    payload: &SnapshotUploadJobs,
+) -> bool {
+    job.status == crate::db::jobs::JobStatus::Failed.as_str()
+        && job.failure == Some(crate::db::jobs::JobFailure::Retriable)
+        && job.attempts >= job.max_attempts
+        && payload.failure_scope.is_attempt()
+        && payload.job_ids.is_empty()
+        && finalize_failed_attempt(&payload.snapshot_id, None).await
+}
+
+/// Repeating the exhausted worker's FAILED finalization with no reason
+/// preserves any recorded reason. Only the registered source can succeed;
+/// a missing attempt or a different terminal state is not confirmation.
+async fn finalize_failed_attempt(snapshot_id: &str, reason: Option<&str>) -> bool {
     let client_result = pplx_space_node_api_client::cluster::connect_from_env().await;
     let mut client = match client_result {
         Ok(c) => c,
@@ -1736,7 +1781,7 @@ pub(crate) async fn finalize_with_cluster_api_failed(snapshot_id: &str, reason: 
                 error = %err,
                 "best-effort mark-failed could not reach cluster-api"
             );
-            return;
+            return false;
         }
     };
     let req = pplx_space_node_api_client::proto::FinalizeArtifactBackupRequest {
@@ -1744,7 +1789,7 @@ pub(crate) async fn finalize_with_cluster_api_failed(snapshot_id: &str, reason: 
         target_state: pplx_space_node_api_client::proto::SuspendSnapshotTerminalState::Failed
             as i32,
         bytes_uploaded: 0,
-        failure_reason: Some(reason.to_string()),
+        failure_reason: reason.map(str::to_owned),
         artifact_digests: Vec::new(),
         suspend_uncommitted: false,
     };
@@ -1755,7 +1800,9 @@ pub(crate) async fn finalize_with_cluster_api_failed(snapshot_id: &str, reason: 
             message = status.message(),
             "best-effort mark-failed rejected by cluster-api"
         );
+        return false;
     }
+    true
 }
 
 /// Progress of one startup or periodic repair batch. Missing identity and

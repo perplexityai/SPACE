@@ -7,14 +7,14 @@
 //! plain scalars, each flag type has its own typed read, and each backend
 //! converts to and from its own SDK inside its own module.
 //!
-//! Two backends ship with the crate, each behind its own Cargo feature, and
-//! neither is required:
+//! Two backend families ship with the crate, each behind its own Cargo feature,
+//! and neither is required:
 //!
-//! * `eppo`, behind the default `eppo` feature, uses the Eppo SDK.
-//! * `openfeature`, behind `openfeature`, resolves through any
+//! * `openfeature` (default), resolves through any
 //!   [OpenFeature](https://openfeature.dev/) provider; its `flagd` submodule,
-//!   behind `flagd`, adds flagd as the reference backend for an OSS
-//!   deployment.
+//!   behind the opt-in `flagd` feature, adds flagd as the reference backend for
+//!   an OSS deployment.
+//! * `eppo`, behind the opt-in `eppo` feature, uses the Eppo SDK.
 //!
 //! They are named without doc links on purpose: each module only exists when
 //! its feature is on, and a link would dangle in the builds where it is not.
@@ -107,17 +107,17 @@
 //! "somebody configured one and it did not come up" stay apart all the way to
 //! the policy.
 //!
-//! # Building without the Eppo SDK
+//! # Building without any provider crate
 //!
 //! Depend on this crate with `default-features = false` and the client, the
 //! provider trait, attributes, the flag declarations, the policy, and the
-//! fixed-assignment test doubles all still compile — the `eppo` crate is then
-//! absent from everything your build links. CI asserts that on the normal
-//! dependency graph, which is every path that reaches a binary; a build- or
-//! dev-dependency reaching the SDK is neither guarded nor linked into a
-//! consumer's binary. [`FeatureFlagClient::from_env`] keeps its signature and
-//! returns a disabled client in that build, because no provider is compiled in
-//! for an environment variable to configure.
+//! fixed-assignment test doubles all still compile — `open-feature` and `eppo`
+//! are both absent from everything your build links. CI asserts that on the
+//! normal dependency graph, which is every path that reaches a binary; a
+//! build- or dev-dependency reaching a provider crate is neither guarded nor
+//! linked into a consumer's binary. [`FeatureFlagClient::from_env`] keeps its
+//! signature and returns a disabled client in that build, because no
+//! environment-configured provider is compiled in.
 //!
 //! Metrics are *not* behind the feature. An SDK-free deployment is the one with
 //! no vendor console to look at, so it is the one that most needs
@@ -130,25 +130,15 @@
 //! dependency an operator may not want, and SPACE's own metrics plumbing is
 //! not.
 //!
-//! **Inside the SPACE workspace the SDK-free build takes an extra step,
-//! deliberately.** The root `workspace.dependencies` entry leaves `eppo`
+//! **Inside the SPACE workspace the provider-free build takes an extra step,
+//! deliberately.** The root `workspace.dependencies` entry leaves `openfeature`
 //! enabled, and Cargo does not let a member override an inherited dependency's
 //! defaults — so a member cannot opt out on its own edge. One that genuinely
-//! needs the SDK-free build has to set `default-features = false` on the root
-//! entry *and* add an explicit `features = ["eppo"]` to every other member, in
-//! the same change. That is more friction than a per-member opt-out, and it is
-//! the point: it keeps the safe default, so a new consumer written as
-//! `{ workspace = true }` gets a working flag client instead of one that
-//! silently resolves every flag to its declared fallback.
-//!
-//! That mistake would also be hard to see, which is the other half of the
-//! argument. This workspace is a virtual manifest with no `default-members`, so
-//! any invocation without `-p`/`--workspace` selects *every* member and
-//! resolver-2 unifies `eppo` back in from whichever sibling asks for it —
-//! including every release build, which selects targets with `--bin`
-//! (`docker/Dockerfile.rust-build-common`). Only a `-p`-scoped build of such a
-//! consumer would actually come up without a provider, so the failure would
-//! surface on a devbox or a one-off `cargo run -p` long before any image.
+//! needs the provider-free build has to set `default-features = false` on the
+//! root entry *and* add an explicit `features = ["openfeature"]` to every other
+//! member, in the same change. That keeps the vendor-neutral OpenFeature
+//! adapter available by default across workspace members while ensuring vendor
+//! SDKs (`eppo`, `open-feature-flagd`) stay opt-in.
 //!
 //! CI compiles, lints, and runs this crate's tests in both configurations; to
 //! reproduce locally, `cargo test -p pplx-space-feature-flags` and

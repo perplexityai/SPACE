@@ -1,0 +1,42 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l10_foundation/guest/status:lib": "pplx_space_guest_status",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_rpc_status_protocol",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/guest/status:lib",
+        "@crates//:tonic-0.14.6",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+        "src/tests/wire.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
+        "//crates/l10_foundation/guest/status:lib": "pplx_space_guest_status",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_rpc_status_protocol",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/common/grpc/transport:lib",
+        "//crates/l10_foundation/guest/status:lib",
+        "@crates//:http-1.5.0",
+        "@crates//:tonic-0.14.6",
+    ],
+)

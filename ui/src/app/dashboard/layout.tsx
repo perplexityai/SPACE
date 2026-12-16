@@ -1,8 +1,5 @@
-'use client';
-
 import { useEffect, useRef, useState } from 'react';
-import { useRouter, usePathname } from 'next/navigation';
-import Link from 'next/link';
+import { Link, useLocation } from 'wouter';
 import { useAuth } from '@/lib/auth';
 import { useTheme, useCuriosityTheme } from '@/lib/theme';
 import { consoleAccess } from '@/lib/console-access';
@@ -52,8 +49,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const [clusterRetryError, setClusterRetryError] = useState<string | null>(null);
   const { mode, setMode, isDark } = useTheme();
   const { config, buttonClassName, primaryColor, surfaces } = useCuriosityTheme(org?.theme_primary);
-  const router = useRouter();
-  const pathname = usePathname();
+  const [pathname, setLocation] = useLocation();
   const [logoutConfirmationOpen, setLogoutConfirmationOpen] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const logoutPending = useRef(false);
@@ -73,9 +69,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
   useEffect(() => {
     if (!loading && !user) {
-      router.push('/login');
+      setLocation('/login');
     }
-  }, [loading, user, router]);
+  }, [loading, user, setLocation]);
 
   if (loading || !user || !org) return null;
 

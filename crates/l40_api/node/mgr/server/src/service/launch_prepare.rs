@@ -254,6 +254,24 @@ fn prepare_sandbox_cache_paths(sandbox_id: &str) -> PrepareSandboxCachePaths {
     }
 }
 
+/// Only a template clone is a new placement. With no template, or when an
+/// earlier preparation already cloned the rootfs (a retry whose first waiter
+/// went away), the rootfs is already here: preparing over it, even with a
+/// resize, must not be refused in the `Warning` band.
+fn prepare_sandbox_allocation(
+    has_template: bool,
+    rootfs_path: &Path,
+) -> crate::disk_admission::DiskAllocationOperation {
+    use crate::disk_admission::DiskAllocationOperation;
+    let rootfs_present =
+        std::fs::symlink_metadata(rootfs_path).is_ok_and(|metadata| metadata.is_file());
+    if has_template && !rootfs_present {
+        DiskAllocationOperation::PrepareSandbox
+    } else {
+        DiskAllocationOperation::PrepareRetainedSandbox
+    }
+}
+
 fn log_resolved_execution(
     operation: &'static str,
     sandbox_id: &str,
@@ -922,9 +940,11 @@ impl NodeManagerService {
         let disk_reservation = if prepared_rootfs {
             None
         } else {
+            // Preparation ownership is held, so the rootfs cannot appear or
+            // vanish before the clone below decides whether to copy it.
             Some(
                 self.disk_admission.reserve(
-                    crate::disk_admission::DiskAllocationOperation::PrepareSandbox,
+                    prepare_sandbox_allocation(master_rootfs.is_some(), Path::new(&rootfs_path)),
                     req.rootfs_size_mb
                         .map(|mib| u64::from(mib).saturating_mul(1024 * 1024)),
                 )?,
@@ -1190,16 +1210,21 @@ fn resize_guest_disk(
         return Ok(());
     }
     // These tools must see the pinned inode too, not a cache pathname which
-    // could be replaced after set_len. The loop detaches when this scope ends.
-    let device = crate::device_backing::LoopDevice::attach(&backing, false)
-        .map_err(super::artifact_fs::error)?;
+    // could be replaced after set_len, so they open it through this process's
+    // descriptor. They work on the image file directly, which keeps guest
+    // images off host block devices and needs no loop device.
+    let pinned = std::path::PathBuf::from(format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        std::os::fd::AsRawFd::as_raw_fd(&backing.file)
+    ));
 
     let mut fsck = crate::host_command::Command::new("e2fsck");
-    fsck.arg("-fy").arg(device.path());
+    fsck.arg("-fy").arg(&pinned);
     run_rootfs_resize_command("e2fsck", &mut fsck, |code| code == Some(1))?;
 
     let mut resize = crate::host_command::Command::new("resize2fs");
-    resize.arg(device.path());
+    resize.arg(&pinned);
     run_rootfs_resize_command("resize2fs", &mut resize, |_| false)
 }
 

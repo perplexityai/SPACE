@@ -1,0 +1,79 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+        "src/node.rs",
+        "src/node_group/mod.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/k8s/ids:lib": "pplx_space_k8s_ids",
+        "//crates/l10_foundation/sql/codec:lib": "pplx_space_sql_codec",
+        "//crates/l10_foundation/uuid/id:lib": "pplx_space_uuid_id",
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/node/drain:lib": "pplx_space_node_drain",
+        "//crates/l20_domain/template/model:lib": "pplx_space_template_model",
+    },
+    crate_features = [
+        "default",
+        "pplx-space-sql-codec",
+        "serde",
+        "sqlx",
+    ],
+    crate_name = "pplx_space_node_model",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/k8s/ids:lib",
+        "//crates/l10_foundation/sql/codec:lib",
+        "//crates/l10_foundation/uuid/id:lib",
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/node/drain:lib",
+        "//crates/l20_domain/template/model:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:uuid-1.26.1",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/node.rs",
+        "src/node/tests.rs",
+        "src/node_group/mod.rs",
+        "src/node_group/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/k8s/ids:lib": "pplx_space_k8s_ids",
+        "//crates/l10_foundation/sql/codec:lib": "pplx_space_sql_codec",
+        "//crates/l10_foundation/uuid/id:lib": "pplx_space_uuid_id",
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/node/drain:lib": "pplx_space_node_drain",
+        "//crates/l20_domain/template/model:lib": "pplx_space_template_model",
+    },
+    crate_features = [
+        "default",
+        "pplx-space-sql-codec",
+        "serde",
+        "sqlx",
+    ],
+    crate_name = "pplx_space_node_model",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/k8s/ids:lib",
+        "//crates/l10_foundation/sql/codec:lib",
+        "//crates/l10_foundation/uuid/id:lib",
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/node/drain:lib",
+        "//crates/l20_domain/template/model:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:uuid-1.26.1",
+    ],
+)

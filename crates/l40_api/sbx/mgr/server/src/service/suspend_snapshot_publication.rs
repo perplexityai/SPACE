@@ -980,11 +980,11 @@ pub(super) enum RecordedPublicationError {
 }
 
 /// Publish a staged capture as [`publish_suspend_snapshot_dir`] does. A
-/// teardown suspend's capture, the one with an `execution_generation`, first
+/// fenced suspend's capture, the one with an `execution_generation`, first
 /// records the execution that took it ([`crate::capture_record`]) in its
 /// staging directory, so the record is published with the bytes and lasts as
 /// long as they do. A capture whose record can't be written isn't published.
-/// This is the capturing teardown's own publish, so the record orders
+/// This is the capturing suspend's own publish, so the record orders
 /// captures; recovery publishes through
 /// [`publish_recovered_suspend_snapshot_dir`].
 pub(super) fn publish_recorded_suspend_snapshot_dir(

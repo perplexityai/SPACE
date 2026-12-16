@@ -15,6 +15,20 @@ pub use twin_readers::{KubernetesNodePresence, PreparedTwinReaders, TwinWorkerRe
 const _: fn(pplx_space_substrate_kubernetes::KubernetesSubstrate) -> Substrate =
     Substrate::from_kubernetes;
 
+#[cfg(all(test, feature = "kubernetes"))]
+pub(crate) async fn cached_runtime_policy_for_test(
+    substrate: &Substrate,
+) -> Result<
+    Arc<pplx_space_runtime_environment_policy_store::RuntimeEnvironmentPolicyRecord>,
+    SubstrateError,
+> {
+    substrate
+        .as_kubernetes()
+        .expect("cached_runtime_policy_for_test requires kubernetes")
+        .cached_runtime_policy_for_test()
+        .await
+}
+
 /// Builds a [`Substrate`]'s [`TwinWorkerReader`]. The readers serve
 /// runtime-upgrade campaigns, so they stay in this crate, beside the campaign
 /// store's other users, rather than in the wrapper.

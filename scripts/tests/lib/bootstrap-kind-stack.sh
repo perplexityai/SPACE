@@ -132,7 +132,56 @@ kind_stack_assert_smoke_prereqs() {
         echo "       'bash infra/space/kind/scripts/install-prereqs.sh'." >&2
         exit 1
     fi
+    kind_stack_assert_host_udev
     return 0
+}
+
+# Kind nodes share the Docker host's kernel, so its udev rules also see the
+# loop and device-mapper devices SPACE creates for sandbox disks. Inside a
+# container, or with a Docker daemon reached other than through a local socket,
+# that host's rules cannot be read from here; SPACE_KIND_HOST_UDEV_CHECKED=1
+# records that they were checked there. This catches a forgotten mask; it reads
+# only the rules visible here, so it is not proof about the kernel host.
+kind_stack_assert_host_udev() {
+    [[ "$(uname -s)" == Linux ]] || return 0
+    local script="$REPO_ROOT/infra/space/kind/scripts/host-udev-mask.sh"
+    local rc=0 root_rc="" endpoint="${DOCKER_HOST:-}"
+    [[ -n "$endpoint" ]] \
+        || endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" \
+        || endpoint=""
+    if [[ -n "$endpoint" && "$endpoint" != unix://* ]]; then
+        echo "Docker is reached at $endpoint, so the cluster runs on that host's kernel." >&2
+        rc=3
+    else
+        bash "$script" --check || rc=$?
+        # Exit 4: a rule or rule directory only root can read, such as netplan's.
+        # Exit 3: no udev daemon visible, which on a /proc mounted with hidepid
+        # only root may see. With passwordless sudo, check again as root and take
+        # that result. The wrapper prints the check's own exit code, so a sudo
+        # that refuses the command, or a root that cannot run the check (126,
+        # 127), leaves rc as it was.
+        if (( (rc == 3 || rc == 4) && EUID != 0 )); then
+            root_rc="$(sudo -n bash -c 'bash "$1" --check >&2; echo "$?"' _ "$script")" || root_rc=""
+            [[ "$root_rc" =~ ^[0134]$ ]] && rc=$root_rc || root_rc=""
+        fi
+    fi
+    # SPACE_KIND_HOST_UDEV_CHECKED=1 vouches that the host passed a root --check:
+    # it covers a host this cannot see (3) and an unprivileged scan that could
+    # not be rerun as root (4), never a rule still active (1) or an incomplete
+    # root scan.
+    if [[ "${SPACE_KIND_HOST_UDEV_CHECKED:-}" == 1 ]]; then
+        if (( rc == 3 )) || { (( rc == 4 && EUID != 0 )) && [[ -z "$root_rc" ]]; }; then
+            return 0
+        fi
+    fi
+    if (( rc != 0 )); then
+        echo "ERROR: the kind bring-up needs the host's LVM and md RAID udev rules masked:" >&2
+        echo "       run 'sudo bash infra/space/kind/scripts/host-udev-mask.sh' on the host whose" >&2
+        echo "       kernel runs the cluster (docs/installation.md); inside a container or with a" >&2
+        echo "       remote Docker daemon, or without sudo to read root-only rules, set" >&2
+        echo "       SPACE_KIND_HOST_UDEV_CHECKED=1 once that host passes a root --check." >&2
+        exit 1
+    fi
 }
 
 bootstrap_kind_stack__api_reachable() {
@@ -519,7 +568,8 @@ bootstrap_kind_stack__report_failed_builds() {
 # is not mistaken for a settled error.
 bootstrap_kind_stack__wait_for_tilt_quiet() {
     local deadline=$(( $(date +%s) + BOOTSTRAP_TIMEOUT ))
-    local busy failed settled_failed="" now last_log_at=0
+    local busy failed settled_failed="" now last_log_at=0 phase_ms rollout_ms
+    phase_ms="$(bootstrap_kind_stack__now_ms)"
     echo "[bootstrap] waiting for Tilt to finish every pending build"
     while :; do
         busy="$(bootstrap_kind_stack__tilt_busy_resources)"
@@ -553,16 +603,21 @@ bootstrap_kind_stack__wait_for_tilt_quiet() {
         fi
         sleep 5
     done
+    bootstrap_kind_stack__timing tilt-quiet "$phase_ms"
     echo "[bootstrap] waiting for every workload rollout in namespace space"
     local workload
+    phase_ms="$(bootstrap_kind_stack__now_ms)"
     while IFS= read -r workload; do
         [[ -n "$workload" ]] || continue
+        rollout_ms="$(bootstrap_kind_stack__now_ms)"
         if ! kubectl --context "kind-${KIND_CLUSTER}" -n space rollout status "$workload" --timeout="${BOOTSTRAP_TIMEOUT}s" >/dev/null; then
             echo "ERROR: $workload did not finish rolling within ${BOOTSTRAP_TIMEOUT}s" >&2
             kubectl --context "kind-${KIND_CLUSTER}" -n space get "$workload" -o wide >&2 || true
             exit 1
         fi
+        bootstrap_kind_stack__timing "rollout $workload" "$rollout_ms"
     done < <(kubectl --context "kind-${KIND_CLUSTER}" -n space get deploy,statefulset,daemonset -o name 2>/dev/null)
+    bootstrap_kind_stack__timing workload-rollouts "$phase_ms"
 }
 
 # Settled is not the same as current: a Tilt stopped between a build and its
@@ -730,6 +785,58 @@ bootstrap_kind_stack__wait_for_console() {
 bootstrap_kind_stack__wait_node_publication() {
     SPACE_KIND_CLUSTER="$KIND_CLUSTER" SPACE_KIND_API_URL="$API_URL" \
         bash "$REPO_ROOT/infra/space/kind/scripts/wait-node-publication.sh" "$BOOTSTRAP_TIMEOUT" || exit 1
+}
+
+# Bring-up timing, output only: each wait in the bring-up ends with one
+# "[bootstrap-timing] <wait> <seconds>s (+<seconds>s)" line, its own duration
+# and the time since this bring-up began, so a slow bring-up shows which wait
+# it spent its time in.
+bootstrap_kind_stack__now_ms() {
+    local t="${EPOCHREALTIME:-}"
+    if [[ "$t" =~ ^([0-9]+)[.,]([0-9]{6})$ ]]; then
+        printf '%s\n' "$(( BASH_REMATCH[1] * 1000 + 10#${BASH_REMATCH[2]} / 1000 ))"
+    else
+        printf '%s\n' "$(( $(date +%s) * 1000 ))"
+    fi
+}
+
+bootstrap_kind_stack__timing() { # label start-ms
+    local now since
+    now="$(bootstrap_kind_stack__now_ms)"
+    since="${BOOTSTRAP_KIND_STACK__START_MS:-$2}"
+    printf '[bootstrap-timing] %s %d.%01ds (+%d.%01ds)\n' "$1" \
+        $(( (now - $2) / 1000 )) $(( (now - $2) % 1000 / 100 )) \
+        $(( (now - since) / 1000 )) $(( (now - since) % 1000 / 100 ))
+}
+
+# Each Tilt resource's last completed update, from Tilt's own build history: when it
+# began and how long it took, relative to the first, one
+# "[bootstrap-timing] tilt <resource> ..." line each, so the time the waits
+# above spent on Tilt shows which builds and deploys it went to. Output only:
+# an unreadable Tilt prints nothing.
+bootstrap_kind_stack__report_tilt_timeline() {
+    timeout 10s tilt get uiresources --port 10350 -o json 2>/dev/null | python3 -c '
+import json, sys
+from datetime import datetime
+def ts(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
+rows = []
+for item in json.load(sys.stdin).get("items") or []:
+    # Only the latest completed build: on a warm bring-up the older ones would
+    # pull the reference point back to an earlier update.
+    done = [(ts(build.get("startTime")), ts(build.get("finishTime")))
+            for build in (item.get("status") or {}).get("buildHistory") or []]
+    done = [(start, finish) for start, finish in done if start and finish]
+    if done:
+        start, finish = max(done, key=lambda build: build[1])
+        rows.append((start, finish, item["metadata"]["name"]))
+if rows:
+    first = min(start for start, _, _ in rows)
+    for start, finish, name in sorted(rows):
+        print("[bootstrap-timing] tilt %s %.1fs (start +%.1fs, end +%.1fs)" % (
+            name, (finish - start).total_seconds(), (start - first).total_seconds(),
+            (finish - first).total_seconds()))
+' 2>/dev/null || true
 }
 
 bootstrap_kind_stack__wait_for_api() {
@@ -1715,7 +1822,8 @@ bootstrap_kind_stack__bring_up() {
     # Before the SKIP_BOOTSTRAP return: suites pick scenarios and expectations
     # by the requested mode, so running them against a cluster in the other
     # one would test what was not asked for.
-    local deployed_mode gc_wiring deployed_build
+    local deployed_mode gc_wiring deployed_build phase_ms
+    BOOTSTRAP_KIND_STACK__START_MS="$(bootstrap_kind_stack__now_ms)"
     deployed_build="$(bootstrap_kind_stack__rust_build_mismatch)" || exit 1
     # Unlike the modes above, a cluster's substrate is never switched: its
     # database holds that substrate's node and sandbox rows. Before
@@ -1756,7 +1864,9 @@ bootstrap_kind_stack__bring_up() {
         fi
     done
 
+    phase_ms="$(bootstrap_kind_stack__now_ms)"
     bootstrap_kind_stack__prepare_cluster
+    bootstrap_kind_stack__timing prepare-cluster "$phase_ms"
 
     # The two-axis decision: api-server reachable? tilt running?
     #
@@ -1798,10 +1908,12 @@ bootstrap_kind_stack__bring_up() {
             echo "[bootstrap] tilt is running and api-server is reachable — stack live"
         else
             echo "[bootstrap] tilt is running but api-server not reachable yet; waiting"
+            phase_ms="$(bootstrap_kind_stack__now_ms)"
             if ! bootstrap_kind_stack__wait_for_api; then
                 echo "ERROR: api-server did not become reachable within ${BOOTSTRAP_TIMEOUT}s" >&2
                 exit 1
             fi
+            bootstrap_kind_stack__timing api-healthz "$phase_ms"
         fi
     else
         # The watcher just verified is the one serving :10350; stop that one,
@@ -1830,7 +1942,9 @@ bootstrap_kind_stack__bring_up() {
             bootstrap_kind_stack__kill_stale_tilt || exit 1
         fi
         kind_stack_reap_stale_port_forwards
+        phase_ms="$(bootstrap_kind_stack__now_ms)"
         bootstrap_kind_stack__start_tilt || exit 1
+        bootstrap_kind_stack__timing tilt-start "$phase_ms"
         if [[ "${KIND_STACK_DETACH:-0}" == "1" ]]; then
             echo "[bootstrap] tilt is up and building; KIND_STACK_DETACH=1, returning without waiting"
             echo "         (first-ever build cooks the full Rust workspace; expect 10-20 min)"
@@ -1839,10 +1953,12 @@ bootstrap_kind_stack__bring_up() {
         fi
         echo "[bootstrap] waiting up to ${BOOTSTRAP_TIMEOUT}s for $API_URL/healthz"
         echo "         (first-ever build cooks the full Rust workspace; expect 10-20 min)"
+        phase_ms="$(bootstrap_kind_stack__now_ms)"
         if ! bootstrap_kind_stack__wait_for_api; then
             echo "ERROR: api-server did not become reachable within ${BOOTSTRAP_TIMEOUT}s" >&2
             exit 1
         fi
+        bootstrap_kind_stack__timing api-healthz "$phase_ms"
     fi
 
     # The seed-publish Job uploads the locally built seed to the object store and
@@ -1864,6 +1980,7 @@ bootstrap_kind_stack__bring_up() {
     local seed_exists_timeout="${SEED_PUBLISH_EXISTS_TIMEOUT:-$BOOTSTRAP_TIMEOUT}"
     local seed_complete_timeout="${SEED_PUBLISH_COMPLETE_TIMEOUT:-$BOOTSTRAP_TIMEOUT}"
     echo "[bootstrap] waiting up to ${seed_exists_timeout}s for the space-seed-publish Job to be applied"
+    phase_ms="$(bootstrap_kind_stack__now_ms)"
     local seed_deadline=$(( $(date +%s) + seed_exists_timeout ))
     local seed_job_applied=0
     while [[ $(date +%s) -lt $seed_deadline ]]; do
@@ -1885,14 +2002,19 @@ bootstrap_kind_stack__bring_up() {
         kubectl --context "kind-${KIND_CLUSTER}" get jobs -n space >&2 || true
         exit 1
     fi
+    bootstrap_kind_stack__timing seed-publish-applied "$phase_ms"
     echo "[bootstrap] waiting up to ${seed_complete_timeout}s for the space-seed-publish Job to complete"
+    phase_ms="$(bootstrap_kind_stack__now_ms)"
     bootstrap_kind_stack__wait_for_job space-seed-publish "$seed_complete_timeout"
+    bootstrap_kind_stack__timing seed-publish-complete "$phase_ms"
 
     echo "[bootstrap] waiting for the worker and builder node-service DaemonSets to roll"
     # shellcheck source=../../../infra/space/kind/lib/node-services.sh
     . "$REPO_ROOT/infra/space/kind/lib/node-services.sh"
-    local node_daemonset
+    local node_daemonset node_ds_ms
+    phase_ms="$(bootstrap_kind_stack__now_ms)"
     while read -r node_daemonset; do
+        node_ds_ms="$(bootstrap_kind_stack__now_ms)"
         if ! kubectl --context "kind-${KIND_CLUSTER}" rollout status \
                 "daemonset/$node_daemonset" -n space --timeout="${BOOTSTRAP_TIMEOUT}s" >/dev/null; then
             echo "ERROR: $node_daemonset did not become Ready within ${BOOTSTRAP_TIMEOUT}s" >&2
@@ -1902,26 +2024,34 @@ bootstrap_kind_stack__bring_up() {
                 -l app.kubernetes.io/part-of=space-node >&2 || true
             exit 1
         fi
+        bootstrap_kind_stack__timing "rollout daemonset/$node_daemonset" "$node_ds_ms"
     done < <(space_kind_node_daemonsets)
+    bootstrap_kind_stack__timing node-daemonsets "$phase_ms"
 
     # Ready pods are not a registered node: each node's node-ctl publishes it
     # through ClusterApi, and only then does the API schedule onto it.
     echo "[bootstrap] waiting for provision-local-console, which the node wait signs in through"
+    phase_ms="$(bootstrap_kind_stack__now_ms)"
     bootstrap_kind_stack__wait_for_console
+    bootstrap_kind_stack__timing console "$phase_ms"
     echo "[bootstrap] waiting for every SPACE node to be published and ready"
+    phase_ms="$(bootstrap_kind_stack__now_ms)"
     bootstrap_kind_stack__wait_node_publication
+    bootstrap_kind_stack__timing node-publication "$phase_ms"
 
     # Cluster-controller rollout: any chart-value or image change Tilt
     # picked up needs to roll before the smoke tests touch reconciler-
     # driven state. The deployment uses Recreate strategy, so this is a
     # genuine "old pod gone, new pod available".
     echo "[bootstrap] waiting for cluster-controller deployment to roll"
+    phase_ms="$(bootstrap_kind_stack__now_ms)"
     if ! kubectl --context "kind-${KIND_CLUSTER}" rollout status \
             deploy/space-cluster-controller -n space --timeout="${BOOTSTRAP_TIMEOUT}s" >/dev/null; then
         echo "ERROR: space-cluster-controller did not become Available within ${BOOTSTRAP_TIMEOUT}s" >&2
         kubectl --context "kind-${KIND_CLUSTER}" get deploy/space-cluster-controller -n space >&2 || true
         exit 1
     fi
+    bootstrap_kind_stack__timing cluster-controller-rollout "$phase_ms"
 
     bootstrap_kind_stack__wait_for_tilt_quiet
 
@@ -1932,19 +2062,27 @@ bootstrap_kind_stack__bring_up() {
     # and the node publication that depends on them.
     echo "[bootstrap] verifying the Jobs Tilt settled on and node publication"
     local settled_job
+    phase_ms="$(bootstrap_kind_stack__now_ms)"
     for settled_job in space-object-store-bucket-init space-seed-publish; do
         bootstrap_kind_stack__wait_for_job "$settled_job" "${SEED_PUBLISH_COMPLETE_TIMEOUT:-$BOOTSTRAP_TIMEOUT}"
     done
+    bootstrap_kind_stack__timing settled-jobs "$phase_ms"
+    phase_ms="$(bootstrap_kind_stack__now_ms)"
     bootstrap_kind_stack__wait_node_publication
+    bootstrap_kind_stack__timing settled-node-publication "$phase_ms"
 
+    phase_ms="$(bootstrap_kind_stack__now_ms)"
     deployed_mode="$(bootstrap_kind_stack__storage_mode_mismatch)" || exit 1
+    bootstrap_kind_stack__timing storage-mode-check "$phase_ms"
     if [[ -n "$deployed_mode" ]]; then
         echo "ERROR: the bring-up finished with the cluster still in storage credentials mode $deployed_mode" >&2
         exit 1
     fi
     # Tilt replaces each Rust workload's pods when its image or its rendered
     # build changes; wait for every replacement before reading what runs.
+    phase_ms="$(bootstrap_kind_stack__now_ms)"
     deployed_build="$(bootstrap_kind_stack__rust_build_mismatch 600)" || exit 1
+    bootstrap_kind_stack__timing rust-build-rollouts "$phase_ms"
     if [[ -n "$deployed_build" ]]; then
         echo "ERROR: the bring-up finished with SPACE Rust containers on the $deployed_build Rust build," >&2
         echo "       not ${SPACE_KIND_RUST_BUILD:-test-hooks}; per pod:" >&2
@@ -1952,7 +2090,9 @@ bootstrap_kind_stack__bring_up() {
             --cluster "$KIND_CLUSTER" --pods >/dev/null || true
         exit 1
     fi
+    phase_ms="$(bootstrap_kind_stack__now_ms)"
     node_keys="$(bootstrap_kind_stack__node_storage_keys_mismatch)" || exit 1
+    bootstrap_kind_stack__timing node-storage-keys-check "$phase_ms"
     if [[ -n "$node_keys" ]]; then
         echo "ERROR: the bring-up finished in storage credentials mode ${SPACE_KIND_STORAGE_CREDENTIALS:-exchange}" >&2
         echo "       with node services that disagree:" >&2
@@ -1961,13 +2101,18 @@ bootstrap_kind_stack__bring_up() {
         exit 1
     fi
 
+    phase_ms="$(bootstrap_kind_stack__now_ms)"
     bootstrap_kind_stack__check_provenance
+    bootstrap_kind_stack__timing provenance "$phase_ms"
 
     if [[ -n "${DATA_PLANE_URL:-}" ]]; then
         echo "[bootstrap] waiting up to ${BOOTSTRAP_TIMEOUT}s for $DATA_PLANE_URL/healthz"
         local data_plane_deadline=$(( $(date +%s) + BOOTSTRAP_TIMEOUT ))
+        phase_ms="$(bootstrap_kind_stack__now_ms)"
         while [[ $(date +%s) -lt $data_plane_deadline ]]; do
             if curl -sf -m 2 "$DATA_PLANE_URL/healthz" >/dev/null 2>&1; then
+                bootstrap_kind_stack__timing data-plane-healthz "$phase_ms"
+                bootstrap_kind_stack__report_tilt_timeline
                 return 0
             fi
             sleep 1

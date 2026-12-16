@@ -117,10 +117,54 @@ pub enum RunClusterControllerError {
     FirewallRulesController(#[source] firewall_rules_rollout::settings::ConfigError),
 }
 
+/// Optional integrations a private `main` installs at startup. Each is off by
+/// default, so [`run`] — which uses [`ClusterControllerExtensions::default`] —
+/// behaves exactly as a process with none installed.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct ClusterControllerExtensions {
+    feature_flags: Option<pplx_space_feature_flags::FeatureFlagClient>,
+}
+
+impl ClusterControllerExtensions {
+    /// Use `feature_flags` instead of constructing the default client from the
+    /// environment via [`pplx_space_feature_flags::FeatureFlagClient::from_env`].
+    pub fn with_feature_flags(
+        mut self,
+        feature_flags: pplx_space_feature_flags::FeatureFlagClient,
+    ) -> Self {
+        self.feature_flags = Some(feature_flags);
+        self
+    }
+}
+
+impl std::fmt::Debug for ClusterControllerExtensions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClusterControllerExtensions")
+            .field("feature_flags", &self.feature_flags.is_some())
+            .finish()
+    }
+}
+
 /// Run the cluster controller until `shutdown_token` fires or a fatal
 /// condition ends it. Telemetry must already be initialized by the caller.
 pub async fn run(
     config: ClusterControllerConfig,
+    shutdown_token: CancellationToken,
+) -> Result<(), RunClusterControllerError> {
+    run_with(
+        config,
+        ClusterControllerExtensions::default(),
+        shutdown_token,
+    )
+    .await
+}
+
+/// [`run`] with optional integrations installed.
+pub async fn run_with(
+    config: ClusterControllerConfig,
+    extensions: ClusterControllerExtensions,
     shutdown_token: CancellationToken,
 ) -> Result<(), RunClusterControllerError> {
     // Validate on standbys too, before leader election can mark a replica Ready.
@@ -151,7 +195,10 @@ pub async fn run(
     tracing::info!("{SERVICE_NAME} initializing substrate");
     let substrate = Substrate::from_env(&pplx_space_postgres_pool::Db::from(pool.clone()))
         .await
-        .map_err(RunClusterControllerError::Substrate)?;
+        .map_err(RunClusterControllerError::Substrate)?
+        .with_memory_drop(
+            pplx_space_api::controllers::sandbox::memory_drop::MemoryDrop::restore_from_env(),
+        );
     // A drain v2 switch the node drain can't serve fails here too, in every
     // replica before leader election can mark it Ready, so a rollout that
     // sets it stalls with the working pods intact. Admission is the API's;
@@ -258,6 +305,7 @@ pub async fn run(
             tls_interception_exemptions,
             egress_profiles,
             firewall_rules,
+            extensions.feature_flags,
             reconciler_token,
         )
     })

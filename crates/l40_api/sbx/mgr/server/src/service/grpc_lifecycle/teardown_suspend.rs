@@ -108,7 +108,7 @@ pub(in crate::service) fn teardown_suspend_event_trigger(
     }
 }
 
-/// How often the resumer looks for a `suspending` row's teardown no poll
+/// How often the resumer looks for a teardown no poll
 /// drives (see [`SandboxManagerService::start_teardown_suspend_resumer`]).
 /// Each drive still keeps its own retry pacing.
 const TEARDOWN_SUSPEND_RESUME_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -538,8 +538,8 @@ impl SandboxManagerService {
         Err(Status::failed_precondition(reason.as_str()))
     }
 
-    /// Resume, every [`TEARDOWN_SUSPEND_RESUME_INTERVAL`], the teardown of a
-    /// `suspending` row no poll drives (see
+    /// Resume, every [`TEARDOWN_SUSPEND_RESUME_INTERVAL`], a teardown
+    /// no poll drives (see
     /// [`Self::resume_teardown_suspend_drivers`]). The first pass runs at once,
     /// so a restart's deferred rows resume as soon as startup recovery ends.
     pub fn start_teardown_suspend_resumer(
@@ -566,8 +566,10 @@ impl SandboxManagerService {
     }
 
     /// Resume the teardown-suspend driver of every `suspending` row an active
-    /// teardown job owns. Startup leaves such
-    /// a row, its runtime still live, to that job (see
+    /// teardown job owns. A retained pin can also leave the job waiting on a
+    /// resident before it enters `suspending`. Its backup may already have
+    /// completed by the time we look, so don't require an outstanding hold.
+    /// Startup leaves the live runtime to that job (see
     /// `crate::db::startup_cleanup_intent`), and nothing else starts a driver
     /// but the shim's `PrepareTeardownSuspend` poll. A pod force-deleted while
     /// sandbox-manager was down never polls again, and without this the row
@@ -579,37 +581,38 @@ impl SandboxManagerService {
     /// Returns the rows whose driver now runs, started here or already.
     pub(crate) fn resume_teardown_suspend_drivers(&self) -> Vec<SandboxId> {
         let rows = match self.db_conn().and_then(|db| {
-            crate::db::scan::teardown_owned_suspending(&db)
+            crate::db::scan::resumable_teardown_suspends(&db, self.drain_retain_paused_capture)
                 .map_err(|error| Status::internal(format!("db error: {error}")))
         }) {
             Ok(rows) => rows,
             Err(error) => {
                 tracing::warn!(error = %error.message(),
-                    "cannot list suspending rows to resume their teardowns; their next poll will");
+                    "cannot list resumable teardowns; will retry on the next pass");
                 return Vec::new();
             }
         };
         rows.into_iter()
             .filter_map(|row| match row.sandbox_id.parse::<SandboxId>() {
-                Ok(sandbox_id) => Some((sandbox_id, row.execution_generation)),
+                Ok(sandbox_id) => Some((sandbox_id, row.execution_generation, row.resident)),
                 Err(error) => {
                     tracing::warn!(sandbox_id = %row.sandbox_id, %error,
-                        "skipping a suspending row with an invalid id");
+                        "skipping a teardown with an invalid sandbox id");
                     None
                 }
             })
-            .filter_map(|(sandbox_id, execution_generation)| {
-                let admission = self.spawn_teardown_suspend_driver(
+            .filter_map(|(sandbox_id, execution_generation, resident)| {
+                let admission = self.spawn_teardown_suspend_driver_for(
                     sandbox_id,
                     execution_generation,
                     SandboxEventTrigger::System,
+                    resident,
                 );
                 if admission == TeardownSuspendDriverAdmission::Started {
                     tracing::info!(%sandbox_id, %execution_generation,
-                        "resumed the teardown of a suspending row no poll had driven");
+                        "resumed a teardown no poll had driven");
                 } else {
                     tracing::debug!(%sandbox_id, %execution_generation,
-                        admission = admission.as_str(), "suspending row's teardown not resumed");
+                        admission = admission.as_str(), "teardown not resumed");
                 }
                 matches!(
                     admission,
@@ -626,6 +629,21 @@ impl SandboxManagerService {
         sandbox_id: SandboxId,
         execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
         event_trigger: SandboxEventTrigger,
+    ) -> TeardownSuspendDriverAdmission {
+        self.spawn_teardown_suspend_driver_for(
+            sandbox_id,
+            execution_generation,
+            event_trigger,
+            None,
+        )
+    }
+
+    fn spawn_teardown_suspend_driver_for(
+        &self,
+        sandbox_id: SandboxId,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
+        event_trigger: SandboxEventTrigger,
+        resident: Option<crate::db::ResidentTeardownCapture>,
     ) -> TeardownSuspendDriverAdmission {
         let due = self.db_conn().and_then(|db| {
             crate::db::read::sandbox_view(&db, &sandbox_id.to_string())
@@ -679,10 +697,12 @@ impl SandboxManagerService {
                             "stopped generation suspend driver during service shutdown"
                         );
                     }
-                    result = service.drive_teardown_suspend(
+                    result = service.drive_teardown_suspend_in(
                         sandbox_id,
                         execution_generation,
                         event_trigger,
+                        std::path::Path::new(CACHE_DIR),
+                        resident.as_ref(),
                     ) => {
                         if let Err(error) = result {
                             tracing::warn!(
@@ -701,6 +721,7 @@ impl SandboxManagerService {
         TeardownSuspendDriverAdmission::Started
     }
 
+    #[cfg(test)]
     pub(super) async fn drive_teardown_suspend(
         &self,
         sandbox_id: SandboxId,
@@ -712,18 +733,19 @@ impl SandboxManagerService {
             execution_generation,
             event_trigger,
             std::path::Path::new(CACHE_DIR),
+            None,
         )
         .await
     }
 
-    /// [`Self::drive_teardown_suspend`] with the sandbox cache rooted at
-    /// `cache_dir`, which only tests change.
+    /// Drive one generation with the sandbox cache rooted at `cache_dir`.
     pub(super) async fn drive_teardown_suspend_in(
         &self,
         sandbox_id: SandboxId,
         execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
         event_trigger: SandboxEventTrigger,
         cache_dir: &std::path::Path,
+        resident: Option<&crate::db::ResidentTeardownCapture>,
     ) -> Result<(), Status> {
         let _state_writer = self.state_writer_lease("PrepareTeardownSuspendBackground")?;
         let result = self
@@ -732,6 +754,7 @@ impl SandboxManagerService {
                 execution_generation,
                 event_trigger,
                 cache_dir,
+                resident,
             )
             .await;
         self.settle_teardown_suspend_drive(sandbox_id, execution_generation, result)
@@ -973,6 +996,7 @@ impl SandboxManagerService {
         execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
         event_trigger: SandboxEventTrigger,
         cache_dir: &std::path::Path,
+        resident: Option<&crate::db::ResidentTeardownCapture>,
     ) -> Result<(), Status> {
         let sandbox_id_string = sandbox_id.to_string();
         let wake_lock = self.auto_lifecycle.wake_lock(&sandbox_id_string);
@@ -986,11 +1010,40 @@ impl SandboxManagerService {
             .await;
         let status = {
             let db = self.db_conn()?;
-            crate::db::read::sandbox_view(&db, &sandbox_id_string)
+            let view = crate::db::read::sandbox_view(&db, &sandbox_id_string);
+            let status = view
                 .teardown()
                 .status()
                 .map_err(|error| Status::internal(format!("db error: {error}")))?
-                .ok_or_else(|| Status::not_found("sandbox record no longer exists"))?
+                .ok_or_else(|| Status::not_found("sandbox record no longer exists"))?;
+            // A scan isn't authority over a replacement runtime, job or pin.
+            // Leave any new owner to its own admission, without deferring it.
+            if let Some(expected) = resident {
+                let same_resident = matches!(
+                    status.state.unowned(),
+                    Some(SandboxState::Started | SandboxState::Paused)
+                ) && status
+                    .artifact
+                    .as_ref()
+                    .is_some_and(|a| a.local_artifact_id == expected.artifact_id)
+                    && status
+                        .operation
+                        .as_ref()
+                        .is_some_and(|op| op.job_id == expected.job_id);
+                if !same_resident
+                    || view
+                        .runtime_execution_generation()
+                        .map_err(|error| Status::internal(format!("db error: {error}")))?
+                        != Some(execution_generation)
+                    || !view
+                        .teardown()
+                        .running_for(execution_generation)
+                        .map_err(|error| Status::internal(format!("db error: {error}")))?
+                {
+                    return Ok(());
+                }
+            }
+            status
         };
         if status.is_durable_for(execution_generation) {
             return Ok(());
@@ -1040,6 +1093,29 @@ impl SandboxManagerService {
         // suspending row does.
         let result: Result<(), Status> = match (status.state.unowned(), status.artifact) {
             (Some(SandboxState::Started | SandboxState::Paused), _) => {
+                if self.drain_retain_paused_capture {
+                    let row = self.lookup_sandbox(&sandbox_id_string)?;
+                    if let Some(hold) = self.automatic_suspend_hold(&row)? {
+                        // A refusal of the resident's earlier capture isn't
+                        // a teardown refusal. Never offer it to release.
+                        let owner = || {
+                            self.ensure_teardown_suspend_owner(
+                                &sandbox_id_string,
+                                execution_generation,
+                            )
+                        };
+                        if !self
+                            .resolve_retained_capture(&row, hold, owner)
+                            .await
+                            .map_err(|error| {
+                                Status::new(error.code(), error.message().to_owned())
+                            })?
+                        {
+                            return Err(Status::unavailable("resident capture backup pending"));
+                        }
+                        owner()?;
+                    }
+                }
                 let context = SuspendRequestContext::for_teardown(
                     sandbox_id_string.clone(),
                     execution_generation,
@@ -1290,7 +1366,9 @@ impl SandboxManagerService {
         // the generation, so the fence that refused it keeps refusing it,
         // whether the attempt follows a retriable failure, an admission, or
         // the refused upload's pruning. A capture an earlier execution took
-        // keeps registering unfenced (see `TeardownBackupOrigin`). A record or
+        // normally registers unfenced (see `TeardownBackupOrigin`). A marked
+        // refusal instead vetoes a mismatched or unfenced new submission,
+        // including a predecessor staged by legacy recovery. A record or
         // upload that can't be read can't vouch for its generation: the drive
         // still joins an upload already registered, which registers nothing
         // new, but refuses to start an unfenced attempt, as eviction's
@@ -1321,7 +1399,7 @@ impl SandboxManagerService {
             backup.registration_generation(),
         );
         let joined = match persisted_job {
-            Some(job) => match self.teardown_use_of_upload(&backup, &job)? {
+            Some(job) => match self.keyed_upload_use(backup.artifact.local_artifact_id, &job)? {
                 KeyedUploadUse::Join => {
                     use crate::snapshot_upload_jobs::RegistrationProbe;
                     match self.teardown_backup_refusal_verdict(&backup, &job).await {
@@ -1368,15 +1446,34 @@ impl SandboxManagerService {
         }
         let submission = async {
             match joined {
-                Some(job_id) => Ok(job_id),
+                Some(job_id) => {
+                    if let Err(error) = self.snapshot_upload_worker.promote_pending_job(
+                        crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
+                        &job_id,
+                        crate::db::jobs::JobPriority::new(
+                            pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
+                        ),
+                    ) {
+                        tracing::warn!(
+                            sandbox_id = %sandbox.id,
+                            job_id = %job_id,
+                            %error,
+                            "failed to promote joined teardown snapshot upload job"
+                        );
+                    }
+                    Ok(job_id)
+                }
                 None => match self
                     .enqueue_suspend_artifact_backup(
                         sandbox,
-                        backup.artifact.local_artifact_id,
-                        &backup.artifact.local_path,
-                        backup.format,
-                        backup.registration_generation(),
-                        earlier_upload_vouches,
+                        super::backup_submission::SuspendArtifactBackup {
+                            local_artifact_id: backup.artifact.local_artifact_id,
+                            snapshot_dir: &backup.artifact.local_path,
+                            format: backup.format,
+                            registration_generation: backup.registration_generation(),
+                            capture_vouched: earlier_upload_vouches,
+                            push_priority: pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
+                        },
                     )
                     .await
                     .map_err(|error| {
@@ -1403,7 +1500,7 @@ impl SandboxManagerService {
                 job.failure,
                 Some(crate::db::jobs::JobFailure::Permanent { .. })
             ) && self
-                .teardown_use_of_upload(&backup, &job)
+                .keyed_upload_use(backup.artifact.local_artifact_id, &job)
                 .is_ok_and(|then| then == KeyedUploadUse::Join)
             {
                 self.record_teardown_suspend_backup_permanent_failure(
@@ -1441,9 +1538,9 @@ impl SandboxManagerService {
 
     /// [`teardown_keyed_upload_use`] for `job`, the newest upload under the
     /// artifact's key.
-    pub(super) fn teardown_use_of_upload(
+    pub(super) fn keyed_upload_use(
         &self,
-        backup: &TeardownSuspendBackup<'_>,
+        artifact_id: LocalArtifactId,
         job: &crate::db::jobs::Job,
     ) -> Result<KeyedUploadUse, Status> {
         #[derive(serde::Deserialize)]
@@ -1457,7 +1554,7 @@ impl SandboxManagerService {
             .map_err(|error| {
                 Status::internal(format!(
                     "persisted artifact backup status is invalid for {}: {error}",
-                    backup.artifact.local_artifact_id
+                    artifact_id
                 ))
             })?;
         // Unreadable means unrecorded, and an unrecorded scope is the attempt's.
@@ -1468,9 +1565,7 @@ impl SandboxManagerService {
             let db = self.db_conn()?;
             crate::db::snapshot_upload_jobs::count_permanent_upload_failures_outside_scope(
                 &db,
-                &crate::snapshot_upload_jobs::artifact_backup_dedup_key(
-                    backup.artifact.local_artifact_id,
-                ),
+                &crate::snapshot_upload_jobs::artifact_backup_dedup_key(artifact_id),
                 crate::snapshot_upload::UploadFailureScope::Artifact.as_str(),
             )
             .map_err(|error| Status::internal(format!("db error: {error}")))?

@@ -68,8 +68,29 @@ fn the_defaults_are_the_documented_ones() -> TestResult {
                 proof_max_age: secs(PROOF_MAX_AGE_ENV),
             },
             manager_epoch: MILESTONE_ONE_MANAGER_EPOCH,
+            offline_skip_after: (documented(OFFLINE_SKIP_AFTER_ENV) > 0)
+                .then(|| secs(OFFLINE_SKIP_AFTER_ENV)),
         })
     );
+    Ok(())
+}
+
+/// Catches a zero that skips every offline target at once instead of turning
+/// skipping off, and a delay that doesn't turn it on.
+#[test]
+fn offline_skipping_is_on_only_with_a_delay() -> TestResult {
+    for (raw, expected) in [
+        ("0", None),
+        ("600", Some(Duration::from_secs(600))),
+        ("86400", Some(Duration::from_secs(86_400))),
+    ] {
+        let vars = env(&[
+            (ENABLED_ENV, OsStr::new("on")),
+            (OFFLINE_SKIP_AFTER_ENV, OsStr::new(raw)),
+        ]);
+        let config = Config::from_environment(&vars)?.expect("the switch is on");
+        assert_eq!(config.offline_skip_after, expected, "{raw}");
+    }
     Ok(())
 }
 
@@ -91,6 +112,14 @@ fn each_bad_value_fails_naming_its_setting() {
         (ATTEMPT_DEADLINE_ENV, &[(ATTEMPT_DEADLINE_ENV, not_unicode)]),
         (MAX_ATTEMPTS_ENV, &[(MAX_ATTEMPTS_ENV, OsStr::new("0"))]),
         (PROOF_MAX_AGE_ENV, &[(PROOF_MAX_AGE_ENV, OsStr::new("y"))]),
+        (
+            OFFLINE_SKIP_AFTER_ENV,
+            &[(OFFLINE_SKIP_AFTER_ENV, OsStr::new("-1"))],
+        ),
+        (
+            OFFLINE_SKIP_AFTER_ENV,
+            &[(OFFLINE_SKIP_AFTER_ENV, OsStr::new("86401"))],
+        ),
         // On the store's edge: 300 s plus `revisit_in`.
         (
             PROOF_MAX_AGE_ENV,

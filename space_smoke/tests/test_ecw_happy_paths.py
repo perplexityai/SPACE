@@ -29,6 +29,10 @@ from space_smoke.scenarios.ecw_pause_connect import (
     PATH as PAUSE_PATH,
     pause_connect,
 )
+from space_smoke.invariants.lifecycle import (
+    AUTO_LIFECYCLE_DEADLINE_MARGIN_SECONDS,
+    AUTO_LIFECYCLE_SCHEDULER_TICK_SECONDS,
+)
 from space_smoke.scenarios.ecw_refresh_keepalive import (
     REFRESH_AFTER_SECONDS,
     TIMEOUT_SECONDS as REFRESH_TIMEOUT_SECONDS,
@@ -227,15 +231,32 @@ class EcwHappyPathScenarioTests(unittest.TestCase):
             sandbox.trace[-1],
             "run:printf %s space-smoke-idle-deadline-reset-ok:60",
         )
-        self.assertGreater(
+        self.assertGreaterEqual(
             REFRESH_AFTER_SECONDS + VERIFY_AFTER_REFRESH_SECONDS,
-            REFRESH_TIMEOUT_SECONDS,
+            REFRESH_TIMEOUT_SECONDS
+            + AUTO_LIFECYCLE_SCHEDULER_TICK_SECONDS
+            + AUTO_LIFECYCLE_DEADLINE_MARGIN_SECONDS,
         )
         self.assertLess(VERIFY_AFTER_REFRESH_SECONDS, REFRESH_TIMEOUT_SECONDS)
         self.assertGreaterEqual(
             REFRESH_TIMEOUT_SECONDS - VERIFY_AFTER_REFRESH_SECONDS,
             10,
         )
+
+    def test_idle_deadline_proof_rejects_insufficient_deadline_margin(
+        self,
+    ) -> None:
+        sandbox = _Sandbox()
+
+        with self.assertRaisesRegex(
+            SmokeConfigurationError,
+            "wait at least 8 seconds past the original timeout",
+        ):
+            _fixture(sandbox, timeout=30).prove_idle_deadline_reset(
+                reset_after=20,
+                verify_after_reset=17,
+                reset=sandbox.refresh,
+            )
 
     def test_idle_deadline_proof_rejects_insufficient_completion_headroom(
         self,
@@ -247,7 +268,7 @@ class EcwHappyPathScenarioTests(unittest.TestCase):
             "reserve at least 10 seconds",
         ):
             _fixture(sandbox, timeout=20).prove_idle_deadline_reset(
-                reset_after=10,
+                reset_after=11,
                 verify_after_reset=17,
                 reset=sandbox.refresh,
             )

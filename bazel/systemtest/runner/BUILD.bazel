@@ -1,0 +1,47 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+load(
+    "@rules_systemtest//systemtest:defs.bzl",
+    "systemtest_runner",
+    "systemtest_runner_toolchain",
+)
+
+go_library(
+    name = "runner_lib",
+    srcs = ["main.go"],
+    importpath = "github.com/perplexityai/SPACE/bazel/systemtest/runner",
+    visibility = ["//visibility:private"],
+    deps = ["@rules_systemtest_src//runner/pkg/runner"],
+)
+
+go_binary(
+    name = "runner",
+    embed = [":runner_lib"],
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "runner_test",
+    srcs = ["runner_test.go"],
+    embed = [":runner_lib"],
+    deps = [
+        "@rules_systemtest_src//proto:systemtest_go_proto",
+        "@rules_systemtest_src//runner/pkg/runner",
+    ],
+)
+
+systemtest_runner(
+    name = "kind_runner",
+    binary = ":runner",
+)
+
+systemtest_runner_toolchain(
+    name = "kind_runner_impl",
+    runner = ":kind_runner",
+)
+
+toolchain(
+    name = "kind_runner_toolchain",
+    toolchain = ":kind_runner_impl",
+    toolchain_type = "@rules_systemtest//systemtest/toolchains:runner_toolchain_type",
+    visibility = ["//visibility:public"],
+)

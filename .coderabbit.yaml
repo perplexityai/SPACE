@@ -430,7 +430,7 @@ reviews:
     - path: "**/*_test.go"
       instructions: *test_instructions
 
-    - path: "ui/**/*.test.mjs"
+    - path: "ui/**/*.test.ts"
       instructions: *test_instructions
 
     - path: "space_smoke/**"

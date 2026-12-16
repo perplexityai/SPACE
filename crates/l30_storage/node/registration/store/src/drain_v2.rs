@@ -461,6 +461,9 @@ pub struct V2NodeRow {
     /// instance): `None` once `drain_status.terminated_observed_instance`
     /// names another one.
     pub terminated_observed_at: Option<i64>,
+    /// The name as stored, never inferred from the fence or registration:
+    /// a legacy timestamp alone does not identify a terminated machine.
+    pub terminated_observed_instance: Option<String>,
     pub decrement_capacity: bool,
     /// The database clock when the listing read the row, in Unix seconds:
     /// the clock the drain's deadline, and the loop's stall rules, are kept
@@ -503,6 +506,7 @@ static LIST_V2_NODES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| 
                          ) IS NOT DISTINCT FROM COALESCE({FENCE}, k.instance_id)
                     THEN (n.drain_status->>'terminated_observed_at')::BIGINT
                 END AS terminated_observed_at,
+                n.drain_status->>'terminated_observed_instance' AS terminated_observed_instance,
                 n.terminate_decrement_capacity AS decrement_capacity,
                 n.drain_last_error AS last_error,
                 FLOOR(EXTRACT(EPOCH FROM NOW()))::BIGINT AS db_now
@@ -744,15 +748,15 @@ pub async fn record_v2_dispatched(
 /// about. Records, by the database clock in Unix seconds, that EC2 listed it
 /// `terminated`, with the instance, on a row whose drain asks about that
 /// instance: its fence once written, else the instance its registration
-/// recorded. Keeps the first time of a stamp about that instance, or of one
-/// that names none; replaces a stamp about another instance.
+/// recorded. A fresh observation names the instance even on a legacy stamp,
+/// keeping the first time unless the stamp named another instance.
 static RECORD_TERMINATED_OBSERVED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     sql!(format!(
         "UPDATE nodes n
                 SET drain_status = n.drain_status || CASE
-                        WHEN n.drain_status ? 'terminated_observed_at'
+                        WHEN n.drain_status->>'terminated_observed_at' IS NOT NULL
                              AND COALESCE(n.drain_status->>'terminated_observed_instance', $3) = $3
-                        THEN '{{}}'::JSONB
+                        THEN jsonb_build_object('terminated_observed_instance', $3::TEXT)
                         ELSE jsonb_build_object(
                             'terminated_observed_at', EXTRACT(EPOCH FROM NOW())::BIGINT,
                             'terminated_observed_instance', $3::TEXT

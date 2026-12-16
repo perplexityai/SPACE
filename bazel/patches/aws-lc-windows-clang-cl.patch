@@ -1,0 +1,30 @@
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -27,6 +27,7 @@
+ })
+ 
+ BORINGSSL_CONLYOPTS = select({
++    ":is_windows_clang_cl": ["/std:c11"],
+     "@rules_cc//cc/compiler:msvc-cl": ["/std:c11"],
+     "//conditions:default": ["-std=c11"],
+ })
+@@ -192,6 +193,7 @@
+ })
+ 
+ TEST_COPTS = COMMON_COPTS + select({
++    ":is_windows_clang_cl": [],
+     "@rules_cc//cc/compiler:msvc-cl": [],
+     "//conditions:default": [
+         "-Wno-deprecated-declarations",
+@@ -212,6 +214,11 @@
+     hdrs = glob(["third_party/jitterentropy/jitterentropy-library/**/*.h"]),
+     conlyopts = BORINGSSL_CONLYOPTS,
+     copts = select({
++        ":is_windows_clang_cl": [
++            "/Od",
++            "/W4",
++            "/DAWSLC",
++        ],
+         "@rules_cc//cc/compiler:msvc-cl": [
+             "/Od",
+             "/W4",

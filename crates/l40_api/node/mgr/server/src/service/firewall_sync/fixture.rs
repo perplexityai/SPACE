@@ -21,6 +21,11 @@
 //! so launches go on. One that doesn't hold is never written: a refusal is
 //! answered, and so is a question about it, with nft's error and no census;
 //! a trial that couldn't tell is an error.
+//! Under a node-wide binding it is then proved the same way on one idle Ready
+//! slot (`prove`), under the order so no start reads that slot meanwhile.
+//! Gaps: with no idle slot it is accepted on the trial alone, only one slot
+//! is proved, and before the first acceptance a launch on a proved slot runs
+//! unchecked on what the proof left there, accepted or not.
 //!
 //! The record binds the node: without one, the first accepted assignment
 //! binds the delivery's node ID, durably before it is acknowledged, and an
@@ -29,6 +34,13 @@
 //! until a delivery rereads it. A reread replaces any armed pass with a fresh
 //! one of the record, or none without one, and keeps the slots' refusals when
 //! the record is still the armed node and generation.
+//!
+//! A replay of the accepted assignment, as decoded, is answered under the
+//! store's writer without the order, so it neither waits for a start nor
+//! holds one back, and still arms its pass as above. Every other delivery
+//! takes the order as before: the first acceptance, a new generation, an
+//! older one, another revision, another node's, one that doesn't decode, and
+//! any while the store is unavailable.
 //!
 //! An uncertain result, such as an inconclusive readback, a job that ended
 //! without a result or a store that can't confirm it, is only its slot's: the
@@ -42,20 +54,23 @@
 //! retried; a failed install is remembered, as a pass's is, and one whose job
 //! panics goes Ready unverified.
 //!
-//! It also gates each runtime launch (`start`). A start waits for the pass to
-//! settle, then applies the accepted assignment to its own slot and launches
-//! only on a conclusive match there. Before the first acceptance it launches
-//! unchecked, still under the order, so that acceptance waits for the launch
-//! and its pass then reaches the slot. A refused, dropped or failed start
-//! changes no other start's result, and each refusal is logged and counted by
-//! its reason.
+//! It also gates each runtime launch (`start`). A start applies the accepted
+//! assignment to its own slot and launches only on a conclusive match there.
+//! It doesn't wait for the rest of the pass: it claims its slot from the pass
+//! (`Handoff`), waiting only while the pass is applying that slot, and the
+//! pass leaves a slot a start holds until the end of its run, then applies it
+//! once the start's job ends, so neither finds the other holding the slot.
+//! Before the first acceptance it launches unchecked, still under the order,
+//! so that acceptance waits for the launch and its pass then reaches the slot.
+//! A refused, dropped or failed start changes no other start's result, and
+//! each refusal is logged and counted by its reason.
 //!
 //! A start waits at most `wait` (30 s in production) in all for an acceptance
-//! and the pass. Its own apply has no deadline: it reads the slot first, under
-//! up to two 5 s nft budgets, so a slot that already matches costs only that
-//! readback; otherwise the install runs under nft's 120 s budget and another
-//! readback, so a start can take about 170 s before its launch, plus untimed
-//! slot-store and scheduling waits.
+//! and the pass's apply of its slot. Its own apply has no deadline: it reads
+//! the slot first, under up to two 5 s nft budgets, so a slot that already
+//! matches costs only that readback; otherwise the install runs under nft's
+//! 120 s budget and another readback, so a start can take about 170 s before
+//! its launch, plus untimed slot-store and scheduling waits.
 //! That is longer than node-manager's 120 s request limit, which the launch's
 //! earlier preparation also spends, and a caller's shorter deadline wins. A
 //! request that hits its limit first fails with `DEADLINE_EXCEEDED`, but the
@@ -63,13 +78,18 @@
 //! after its caller has given up, and its refusal is still counted.
 //!
 //! Not covered:
-//! - An acceptance queued behind a slow start holds back every later start
-//!   until its delivery's deadline (node-ctl's 10 s, or up to 100 s with a
-//!   question), since the order queues readers behind a waiting writer. A
-//!   start still behind it after its wait is refused with "an acceptance is
-//!   still running". Held-back launches keep their lifecycle permits, so
-//!   launches beyond the lifecycle queue are rejected by lifecycle admission,
-//!   and a timed-out launch keeps its permit until it ends.
+//! - The handoff keeps a start and the pass apart, not a start and other slot
+//!   work: a start whose slot other work still holds, such as a revalidation
+//!   that raced its lease, reads it busy and is refused, as before. So is one
+//!   whose slot an apply of the pass still holds after shutdown dropped it.
+//! - Any delivery but a replay, refused ones included, queued behind a slow
+//!   start holds back every later start until its delivery's deadline
+//!   (node-ctl's 10 s, or up to 100 s with a question), since the order
+//!   queues readers behind a waiting writer. A start still behind it after
+//!   its wait is refused with "an acceptance is still running". Held-back
+//!   launches keep their lifecycle permits, so launches beyond the lifecycle
+//!   queue are rejected by lifecycle admission, and a timed-out launch keeps
+//!   its permit until it ends.
 //! - The gate proves the slot as the VM process starts. A restore then loads
 //!   its snapshot and resumes, and a standalone boot boots, after the order is
 //!   released, so an assignment accepted in between reaches that guest only
@@ -80,7 +100,7 @@
 //!   reset clears it. Sidecars aren't guest traffic: the rules match only
 //!   packets from the guest's tap.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -161,9 +181,44 @@ pub(crate) struct FirewallSync {
     rounds: std::sync::Mutex<rounds::Rounds>,
     /// Held by each round's sweep, so sweeps read one at a time.
     sweeps: tokio::sync::Mutex<()>,
-    /// A gated start reads and an acceptance writes, so none lands between a
-    /// start's readback and its launch's outcome.
+    /// A gated start reads and every delivery but a replay writes, so no
+    /// acceptance lands between a start's readback and its launch's outcome.
     order: Arc<RwLock<()>>,
+    /// Which slot the pass and which slots starts are applying.
+    handoff: watch::Sender<Handoff>,
+}
+
+/// Slot ownership never waits (`NotRun::Busy`), so the pass and a start mark a
+/// slot here, each only if the other hasn't, before they take it.
+#[derive(Default)]
+struct Handoff {
+    /// The slot the pass is applying.
+    pass: Option<u32>,
+    /// The slots whose starts' jobs haven't ended.
+    starts: HashSet<u32>,
+}
+
+/// A start's mark, held until its job ends, even if the start is dropped.
+struct StartClaim {
+    handoff: watch::Sender<Handoff>,
+    slot_id: u32,
+}
+
+impl Drop for StartClaim {
+    fn drop(&mut self) {
+        self.handoff.send_modify(|handoff| {
+            handoff.starts.remove(&self.slot_id);
+        });
+    }
+}
+
+/// The pass's mark, released once its apply returns.
+struct PassHold<'a>(&'a watch::Sender<Handoff>);
+
+impl Drop for PassHold<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|handoff| handoff.pass = None);
+    }
 }
 
 /// The latest generation armed, and how far its pass got.
@@ -219,6 +274,7 @@ impl NodeManagerService {
             rounds: std::sync::Mutex::default(),
             sweeps: tokio::sync::Mutex::new(()),
             order: Arc::default(),
+            handoff: watch::Sender::default(),
         });
         // Before the record's pass is armed, so a slot that goes Ready after
         // that pass lists has had the record installed.
@@ -326,6 +382,29 @@ impl FirewallSync {
     ) -> Result<SyncFirewallRulesResponse, Status> {
         let revision_id = canonical_uuid("revision_id", &assignment.revision_id)?;
         let generation = assignment.generation;
+        let assignment = Arc::new(assignment);
+        // A replay takes no order. Its arm is in the same job, so a cancelled
+        // caller can't skip the rerun it asks for.
+        let (sync, delivered) = (self.clone(), assignment.clone());
+        let replayed = service
+            .off_runtime("answer firewall replay", move || {
+                let incoming = IncomingAssignment {
+                    node_id,
+                    generation,
+                    revision_id,
+                    document: &delivered.revision,
+                };
+                let replayed = sync.assignments.replays(node_id, incoming);
+                if replayed {
+                    sync.wanted
+                        .send_if_modified(|wanted| arm(wanted, node_id, generation));
+                }
+                Ok(replayed)
+            })
+            .await?;
+        if replayed {
+            return Ok(self.accepted(generation, Acceptance::Replayed).await);
+        }
         let incoming = (node_id, generation, revision_id);
         if let Some(install_refused) = self.trial(service, incoming, &assignment.revision).await? {
             return Ok(SyncFirewallRulesResponse {
@@ -333,12 +412,17 @@ impl FirewallSync {
                 ..SyncFirewallRulesResponse::default()
             });
         }
-        let sync = self.clone();
+        let (sync, pool) = (self.clone(), service.pool.clone());
         let order = self.order.clone().write_owned().await;
         let acceptance = service
             .off_runtime("accept firewall assignment", move || {
                 let _order = order;
                 sync.reread()?;
+                if let Some(install_refused) =
+                    sync.prove(&pool, node_id, generation, &assignment)?
+                {
+                    return Ok(Err(install_refused));
+                }
                 let incoming = IncomingAssignment {
                     node_id,
                     generation,
@@ -352,14 +436,25 @@ impl FirewallSync {
                 // In the same job, so a cancelled caller can't strand a durable acceptance.
                 sync.wanted
                     .send_if_modified(|wanted| arm(wanted, node_id, generation));
-                Ok(acceptance)
+                Ok(Ok(acceptance))
             })
             .await?;
+        match acceptance {
+            Ok(acceptance) => Ok(self.accepted(generation, acceptance).await),
+            Err(install_refused) => Ok(SyncFirewallRulesResponse {
+                install_refused,
+                ..SyncFirewallRulesResponse::default()
+            }),
+        }
+    }
+
+    /// The reply to a delivery of `generation` that `acceptance` answered.
+    async fn accepted(&self, generation: u64, acceptance: Acceptance) -> SyncFirewallRulesResponse {
         let acceptance = match acceptance {
             Acceptance::Committed => FirewallAssignmentAcceptance::Committed,
             Acceptance::Replayed => FirewallAssignmentAcceptance::Replayed,
         };
-        Ok(SyncFirewallRulesResponse {
+        SyncFirewallRulesResponse {
             accepted_generation: Some(generation),
             acceptance: acceptance.into(),
             // A reply describes one slot at most, never the node.
@@ -369,7 +464,7 @@ impl FirewallSync {
                 BoundSlots::All => None,
             },
             ..SyncFirewallRulesResponse::default()
-        })
+        }
     }
 
     /// Tries a generation `accept` could commit in a namespace no sandbox
@@ -430,6 +525,52 @@ impl FirewallSync {
         }
     }
 
+    /// Proves a generation the record could take on one idle Ready slot, under
+    /// the order and off the runtime, so no start reads the slot meanwhile;
+    /// `Some` is nft's refusal there. Without an idle Ready slot, or a slot
+    /// store to list them, it goes unproved, on the trial alone.
+    fn prove(
+        &self,
+        pool: &Arc<NetworkPool>,
+        node_id: NodeId,
+        generation: u64,
+        assignment: &FirewallRulesAssignment,
+    ) -> Result<Option<String>, Status> {
+        if !matches!(self.fixture.slots, BoundSlots::All) {
+            return Ok(None);
+        }
+        // `accept` answers these without nft, as `trial` does.
+        let decided = match self.assignments.current() {
+            Ok(saved) => saved
+                .is_some_and(|saved| saved.generation >= generation || saved.node_id != node_id),
+            Err(_) => true,
+        };
+        let revision = pplx_space_firewall_rules_protocol::decode_revision(&assignment.revision);
+        let (false, Ok(revision)) = (decided, revision) else {
+            return Ok(None);
+        };
+        let (host, nft) = (&*self.fixture.host, &*self.fixture.nft);
+        // A store that can't list slots can't lease one either.
+        let Ok(Some(proof)) = pool.prove_on_idle_slot(&revision, host, nft) else {
+            return Ok(None);
+        };
+        crate::metrics::node_manager::firewall_assignment_trial(&proof);
+        let revision_id = &assignment.revision_id;
+        match proof {
+            Trial::Holds => Ok(None),
+            Trial::Refused(error) => {
+                tracing::warn!(generation, %revision_id, error, "firewall assignment refused on a slot");
+                Ok(Some(error))
+            }
+            Trial::Untested(why) => {
+                tracing::warn!(generation, %revision_id, why, "firewall assignment not proved on a slot");
+                Err(Status::unavailable(format!(
+                    "the firewall ruleset could not be proved on a slot: {why}"
+                )))
+            }
+        }
+    }
+
     /// Under a node-wide binding, runs `launch` only after the accepted
     /// assignment is applied to the lease's slot and read back in the
     /// namespace the launcher opens, or unchecked with none accepted; every
@@ -471,29 +612,25 @@ impl FirewallSync {
         if self.ended.is_cancelled() {
             return Err(refused(BindingEnded, "the binding ended"));
         }
-        // After startup only a delivery arms a pass, so once this one settles
-        // the worker stays off the slot until `_order` drops.
-        let mut wanted = self.wanted.subscribe();
-        let idle = wanted.wait_for(|wanted| {
-            wanted
-                .as_ref()
-                .is_none_or(|wanted| wanted.claimed && wanted.settled())
-        });
-        tokio::select! {
-            idle = tokio::time::timeout_at(deadline, idle) => {
-                if idle.is_err() {
-                    return Err(refused(PassRunning, "the node-wide pass is still running"));
-                }
-            }
-            () = self.ended.cancelled() => {
-                return Err(refused(BindingEnded, "the binding ended"));
-            }
-        }
         let accepted = match self.assignments.current() {
             Ok(Some(accepted)) => accepted,
             // Still under `_order`, so the first acceptance waits for this launch.
             Ok(None) => return launch.await,
             Err(error) => return Err(refused(StoreUnavailable, &error.to_string())),
+        };
+        // Under `_order` no newer pass arms, so a pass that reaches the slot
+        // after this start's job applies the generation it verified.
+        let claim = tokio::select! {
+            claim = tokio::time::timeout_at(deadline, self.claim_slot(lease.slot)) => match claim {
+                Ok(claim) => claim,
+                Err(_) => {
+                    let why = "the node-wide pass is still applying the launch's slot";
+                    return Err(refused(PassRunning, why));
+                }
+            },
+            () = self.ended.cancelled() => {
+                return Err(refused(BindingEnded, "the binding ended"));
+            }
         };
         let request = SlotFirewallRequest {
             node_id: accepted.node_id,
@@ -508,11 +645,12 @@ impl FirewallSync {
         };
         let (sync, applying) = (self.clone(), pool.clone());
         // In a tracked task around the nft job, so a dropped start's result is
-        // still remembered, though after `_order` drops. That job keeps the
-        // slot until it ends, so a pass meanwhile reads it busy.
+        // still remembered, though after `_order` drops, and its claim lasts
+        // as long as the job's hold on the slot.
         let report = pool
             .task_tracker
             .spawn(async move {
+                let _claim = claim;
                 let (host, nft) = (sync.fixture.host.clone(), sync.fixture.nft.clone());
                 let report = applying
                     .apply_firewall_rules_with(&sync.assignments, request, host, nft)
@@ -617,38 +755,151 @@ impl FirewallSync {
             };
             // Once superseded, the slot apply refuses the rest before nft, and their
             // results are dropped.
+            let mut deferred = Vec::new();
             for (index, slot_id, expected) in work {
-                let request = SlotFirewallRequest {
-                    node_id,
-                    generation,
-                    slot_id,
-                    expected,
-                    skip_matching: true,
+                let Some(hold) = self.hold(slot_id) else {
+                    tracing::debug!(
+                        generation,
+                        slot_id,
+                        "firewall slot deferred behind a launch"
+                    );
+                    deferred.push((index, slot_id, expected));
+                    continue;
                 };
-                let (host, nft) = (self.fixture.host.clone(), self.fixture.nft.clone());
-                let report = pool
-                    .apply_firewall_rules_with(&self.assignments, request, host, nft)
-                    .await;
-                let done = dispatch(&report);
-                tracing::info!(
-                    generation,
-                    slot_id,
-                    outcome = ?done.outcome(),
-                    detail = done.detail,
-                    "firewall slot dispatch finished"
-                );
-                // With the dispatch, so a census sees it pending or remembered.
-                self.update(generation, |wanted| {
-                    if let Ok(SlotFirewallReport::Attempted(attempt)) = &report {
-                        remember(&mut wanted.refused, attempt);
-                    }
-                    if let Some(Ok(items)) = &mut wanted.pass
-                        && let Some(item) = items.get_mut(index)
-                    {
-                        item.dispatch = Some(done);
-                    }
-                });
+                self.dispatch_slot(
+                    &pool,
+                    (node_id, generation),
+                    (index, slot_id, expected),
+                    hold,
+                )
+                .await;
             }
+            for (index, slot_id, expected) in deferred {
+                let Some(hold) = self.hold_when_free(&pool, generation, slot_id).await else {
+                    break;
+                };
+                tracing::debug!(generation, slot_id, "firewall slot resumed after a launch");
+                self.dispatch_slot(
+                    &pool,
+                    (node_id, generation),
+                    (index, slot_id, expected),
+                    hold,
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Applies one listed slot under the pass's mark, which drops once the
+    /// apply's job, and so its hold on the slot, has ended.
+    async fn dispatch_slot(
+        &self,
+        pool: &Arc<NetworkPool>,
+        (node_id, generation): (NodeId, u64),
+        (index, slot_id, expected): (usize, u32, Option<SlotTarget>),
+        hold: PassHold<'_>,
+    ) {
+        let request = SlotFirewallRequest {
+            node_id,
+            generation,
+            slot_id,
+            expected,
+            skip_matching: true,
+        };
+        let (host, nft) = (self.fixture.host.clone(), self.fixture.nft.clone());
+        let report = pool
+            .apply_firewall_rules_with(&self.assignments, request, host, nft)
+            .await;
+        drop(hold);
+        let done = dispatch(&report);
+        tracing::info!(
+            generation,
+            slot_id,
+            outcome = ?done.outcome(),
+            detail = done.detail,
+            "firewall slot dispatch finished"
+        );
+        // With the dispatch, so a census sees it pending or remembered.
+        self.update(generation, |wanted| {
+            if let Ok(SlotFirewallReport::Attempted(attempt)) = &report {
+                remember(&mut wanted.refused, attempt);
+            }
+            if let Some(Ok(items)) = &mut wanted.pass
+                && let Some(item) = items.get_mut(index)
+            {
+                item.dispatch = Some(done);
+            }
+        });
+    }
+
+    /// Marks `slot_id` as the pass's, unless a start holds it.
+    fn hold(&self, slot_id: u32) -> Option<PassHold<'_>> {
+        let mut held = false;
+        self.handoff.send_if_modified(|handoff| {
+            held = !handoff.starts.contains(&slot_id);
+            if held {
+                handoff.pass = Some(slot_id);
+            }
+            held
+        });
+        // Built only once held: a dropped hold frees the slot and notifies.
+        if held {
+            Some(PassHold(&self.handoff))
+        } else {
+            None
+        }
+    }
+
+    /// [`Self::hold`] once no start holds `slot_id`, unless this run of
+    /// `generation` is superseded or node-manager shuts down first.
+    async fn hold_when_free(
+        &self,
+        pool: &NetworkPool,
+        generation: u64,
+        slot_id: u32,
+    ) -> Option<PassHold<'_>> {
+        let (mut handoff, mut wanted) = (self.handoff.subscribe(), self.wanted.subscribe());
+        loop {
+            // Each read in its own borrow, never one lock inside the other.
+            handoff.borrow_and_update();
+            let ours = wanted
+                .borrow_and_update()
+                .as_ref()
+                .is_some_and(|wanted| wanted.generation == generation && wanted.claimed);
+            if !ours {
+                return None;
+            }
+            if let Some(hold) = self.hold(slot_id) {
+                return Some(hold);
+            }
+            // Both senders live in `self`, so neither change fails.
+            tokio::select! {
+                _ = handoff.changed() => {}
+                _ = wanted.changed() => {}
+                () = pool.shutdown_token.cancelled() => return None,
+            }
+        }
+    }
+
+    /// Marks `slot_id` as a start's once neither the pass nor another start
+    /// holds it.
+    async fn claim_slot(&self, slot_id: u32) -> StartClaim {
+        let mut handoff = self.handoff.subscribe();
+        loop {
+            handoff.borrow_and_update();
+            let mut claimed = false;
+            self.handoff.send_if_modified(|handoff| {
+                claimed = handoff.pass != Some(slot_id) && handoff.starts.insert(slot_id);
+                claimed
+            });
+            if claimed {
+                return StartClaim {
+                    handoff: self.handoff.clone(),
+                    slot_id,
+                };
+            }
+            // The sender lives in `self`, so this never fails.
+            let _ = handoff.changed().await;
         }
     }
 
