@@ -959,17 +959,11 @@ impl SandboxManagerService {
             },
         )?;
 
-        if is_cold_boot_restore {
-            super::cold_boot_restore::preserve_before_cold_boot(self, &mut node_client, sandbox)
-                .await
-                .map_err(|error| activation_cleanup.failure(error))?;
-        }
-
-        // Commit the consumer before Prepare can rewrite disk metadata. The
-        // checkpoint manifest remains producer evidence; a cancelled attempt
-        // retains the consumer for a later cold start. Another restore attempt
-        // selects again from the unchanged checkpoint producer.
-        {
+        // Ordinary restore commits the consumer before Allocate/Prepare.
+        // ColdBootRestore defers preservation and consumer persistence until
+        // after Allocate binds the new execution fence in node-manager (and
+        // before Prepare can mutate instance/ or metadata.json).
+        if !is_cold_boot_restore {
             let db = self.db_conn()?;
             crate::db::upsert_sandbox_execution_metadata(&db, id, &requested_execution)
                 .map_err(|error| Status::internal(format!("persist restore consumer: {error}")))?;
@@ -1044,6 +1038,26 @@ impl SandboxManagerService {
             alloc.slot_label.clone(),
         )
         .map_err(|error| activation_cleanup.failure(error))?;
+
+        if is_cold_boot_restore {
+            // Allocate has now bound this attempt's execution fence in
+            // node-manager, while Prepare has not yet touched instance/ or
+            // metadata.json. Preserve local pre-boot state first, then publish
+            // the target execution metadata in SQLite.
+            super::cold_boot_restore::preserve_before_cold_boot(self, &mut node_client, sandbox)
+                .await
+                .map_err(|error| activation_cleanup.failure(error))?;
+            let db = self
+                .db_conn()
+                .map_err(|error| activation_cleanup.failure(error))?;
+            crate::db::upsert_sandbox_execution_metadata(&db, id, &requested_execution).map_err(
+                |error| {
+                    activation_cleanup.failure(Status::internal(format!(
+                        "persist restore consumer: {error}"
+                    )))
+                },
+            )?;
+        }
 
         let guest_cid = alloc.slot + 3;
         let runtime = requested_execution.runtime().kind;

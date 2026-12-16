@@ -899,3 +899,259 @@ async fn a_successful_restore_touches_its_local_snapshot_artifact() {
         .await
         .expect("service tasks stop within 30 seconds of shutdown");
 }
+
+/// ColdBootRestore must call `Allocate` (which binds the attempt's execution
+/// fence in node-manager) before `preserve_before_cold_boot` calls
+/// `CreateBtrfsSnapshot` and before cold-boot `execution_metadata` is persisted
+/// in SQLite, while still completing both before `PrepareSandbox` can touch
+/// `instance/` or `metadata.json`.
+#[tokio::test]
+async fn cold_boot_restore_preserves_after_allocate_and_before_prepare() {
+    use crate::node_manager_transport::fake::FakeNodeManager;
+    use pplx_space_artifact_model::SandboxArtifactMetadata;
+    use pplx_space_content_digest::ContentHash;
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::{RuntimeKind, SnapshotExecutionMetadata};
+    use pplx_space_node_mgr_client::proto::{
+        AllocateResponse, CreateBtrfsSnapshotRequest, CreateBtrfsSnapshotResponse,
+        DeleteBtrfsSnapshotRequest, DeleteBtrfsSnapshotResponse, ExecutionEnvironmentSelection,
+        ExecutionFence, NetworkPoolStatusResponse, PrepareSandboxRequest, PrepareSandboxResponse,
+        ReleaseRequest, ReleaseResponse, ResolveExecutionEnvironmentRequest,
+        ResolveExecutionEnvironmentResponse,
+    };
+    use pplx_space_sandbox_model::SandboxRuntimeLabel;
+    use std::sync::Mutex;
+
+    if !crate::service::tests::enter_route_test_process(&[
+        ("EPPO_SDK_KEY", None),
+        ("SPACE_FLAGD_ENABLED", None),
+    ]) {
+        return;
+    }
+
+    let compiled =
+        pplx_space_node_runtime_core::catalog::CompiledEnvironment::for_architecture(Arch::X86_64)
+            .unwrap();
+    let producer_definition = compiled[0].definition().clone();
+    let producer = producer_definition.execution_requirements().unwrap();
+    let target_definition = compiled[1].definition().clone();
+    let target = target_definition.execution_requirements().unwrap();
+    let target_ref = target_definition.reference();
+
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let db_path = directory.path().join("sandbox.sqlite");
+    crate::db::create_test_schema_on_disk(&db_path);
+    let conn = crate::db::Connection::open_at(&db_path).unwrap();
+    let id = SandboxId::new();
+    let template_hash: ContentHash = format!("sha256:{}", "cd".repeat(32)).parse().unwrap();
+    crate::db::insert_sandbox(
+        &conn,
+        crate::db::InsertSandboxParams {
+            guest_image: Default::default(),
+            id: &id.to_string(),
+            uuid8: &SandboxRuntimeLabel::from_sandbox_id(id),
+            state: SandboxState::Suspended.into(),
+            template: "cold-boot-template",
+            template_hash: Some(&template_hash.to_string()),
+            user: &SandboxOwner::parse("user").unwrap(),
+            runtime: RuntimeKind::Firecracker.alias(),
+            snapshots_enabled: false,
+            rootfs_size_mb: Some(2048),
+            disk_io_limits: Default::default(),
+            pool_template: Some("pool-template"),
+            volume_encryption: false,
+            process_env: &Default::default(),
+            auto_lifecycle: &AutoLifecyclePolicy::disabled(),
+            network_policy_override: None,
+            network_policy_generation: 0,
+            network_policy_authority: crate::db::PolicyAuthority::Cluster,
+            auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+        },
+    )
+    .unwrap();
+    crate::db::upsert_sandbox_execution_metadata(&conn, &id.to_string(), &producer).unwrap();
+
+    let sandbox_dir = cache.join(id.to_string());
+    let instance = sandbox_dir.join("instance");
+    let snapshot = sandbox_dir.join("snapshot");
+    std::fs::create_dir_all(&instance).unwrap();
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::write(instance.join("rootfs.ext4"), []).unwrap();
+    let metadata = SandboxArtifactMetadata::new(
+        id,
+        producer.clone(),
+        "cold-boot-template".parse().unwrap(),
+        Some(template_hash),
+    );
+    std::fs::write(
+        sandbox_dir.join("metadata.json"),
+        serde_json::to_vec(&metadata).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        snapshot.join("runtime.json"),
+        serde_json::to_vec(&SnapshotExecutionMetadata::new(producer.clone()).unwrap()).unwrap(),
+    )
+    .unwrap();
+
+    let order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let bound_fence: Arc<Mutex<Option<ExecutionFence>>> = Arc::new(Mutex::new(None));
+    let db_exec_at_snapshot: Arc<Mutex<Option<pplx_space_execution_spec::ExecutionMetadata>>> =
+        Arc::new(Mutex::new(None));
+    let db_exec_at_prepare: Arc<Mutex<Option<pplx_space_execution_spec::ExecutionMetadata>>> =
+        Arc::new(Mutex::new(None));
+
+    let order_alloc = order.clone();
+    let fence_alloc = bound_fence.clone();
+    let order_snap = order.clone();
+    let fence_snap = bound_fence.clone();
+    let db_path_snap = db_path.clone();
+    let id_snap = id.to_string();
+    let exec_snap = db_exec_at_snapshot.clone();
+    let order_prep = order.clone();
+    let db_path_prep = db_path.clone();
+    let id_prep = id.to_string();
+    let exec_prep = db_exec_at_prepare.clone();
+    let target_for_resolve = target.clone();
+    let target_def_for_resolve = target_definition.clone();
+
+    let node = FakeNodeManager::default()
+        .unary("GetNetworkPoolStatus", |_: NetworkPoolStatusRequest| {
+            Ok(NetworkPoolStatusResponse {
+                sandbox_cgroup_memory_mib: 4096,
+                sandbox_guest_memory_max_mib: 3968,
+                sandbox_memory_headroom_mib: 128,
+                ..Default::default()
+            })
+        })
+        .unary(
+            "ResolveExecutionEnvironment",
+            move |_: ResolveExecutionEnvironmentRequest| {
+                Ok(ResolveExecutionEnvironmentResponse {
+                    accepted_selection: ExecutionEnvironmentSelection::ColdBoot as i32,
+                    definition: Some((&target_def_for_resolve).into()),
+                    execution: Some((&target_for_resolve).into()),
+                })
+            },
+        )
+        .unary("Allocate", move |req: AllocateRequest| {
+            order_alloc.lock().unwrap().push("Allocate");
+            *fence_alloc.lock().unwrap() = req.execution_fence;
+            Ok(AllocateResponse {
+                sandbox_uid: 10001,
+                slot: 1,
+                slot_label: "00000001".to_string(),
+                guest_mac: "02:00:00:00:00:01".to_string(),
+                tap_device: "tap0".to_string(),
+                ..Default::default()
+            })
+        })
+        .unary(
+            "DeleteBtrfsSnapshot",
+            |_: DeleteBtrfsSnapshotRequest| -> Result<DeleteBtrfsSnapshotResponse, tonic::Status> {
+                Err(tonic::Status::not_found("no prior preserved snapshot"))
+            },
+        )
+        .unary(
+            "CreateBtrfsSnapshot",
+            move |req: CreateBtrfsSnapshotRequest| {
+                // Mirror node-manager snapshots.rs:1053: reject if Allocate has
+                // not bound this attempt's execution fence yet.
+                let bound = fence_snap.lock().unwrap().clone();
+                if bound.is_none() || bound != req.execution_fence {
+                    return Err(tonic::Status::failed_precondition(
+                        "sandbox execution identity is missing or superseded",
+                    ));
+                }
+                order_snap.lock().unwrap().push("CreateBtrfsSnapshot");
+                let c = crate::db::Connection::open_at(&db_path_snap).unwrap();
+                *exec_snap.lock().unwrap() = crate::db::get_sandbox(&c, &id_snap)
+                    .unwrap()
+                    .and_then(|r| r.execution_metadata);
+                Ok(CreateBtrfsSnapshotResponse::default())
+            },
+        )
+        .unary(
+            "PrepareSandbox",
+            move |_: PrepareSandboxRequest| -> Result<PrepareSandboxResponse, tonic::Status> {
+                order_prep.lock().unwrap().push("PrepareSandbox");
+                let c = crate::db::Connection::open_at(&db_path_prep).unwrap();
+                *exec_prep.lock().unwrap() = crate::db::get_sandbox(&c, &id_prep)
+                    .unwrap()
+                    .and_then(|r| r.execution_metadata);
+                Err(tonic::Status::aborted("stop-after-prepare"))
+            },
+        )
+        .unary(
+            "Release",
+            |_: ReleaseRequest| Ok(ReleaseResponse::default()),
+        )
+        .serve();
+
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            node_manager: node.connector(),
+            create_cache_dir: Some(cache.clone()),
+            ..SandboxManagerServiceOptions::for_test()
+        },
+    );
+    let row = service.lookup_sandbox(&id.to_string()).unwrap();
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(20),
+        service.start_from_checkpoint(StartFromCheckpointLaunch {
+            vcpu: Some(2),
+            memory_mib: Some(512),
+            cold_boot_target_environment: Some(target_ref),
+            activation_auto_lifecycle: None,
+            operation_activation_attempt_id: None,
+            sandbox: &row,
+            blocking: false,
+            netns_path: None,
+            target_state: SandboxState::Started,
+            execution_generation: None,
+            space_api_route_identity: Default::default(),
+            route_identity_provenance:
+                crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
+            open_activation_claim_eligible: false,
+            restored_snapshot: RestoredSnapshotProvenance::default(),
+            expected_node_execution: None,
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+
+    assert!(
+        error.message().contains("stop-after-prepare"),
+        "expected prepare sentinel error, got {error}"
+    );
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["Allocate", "CreateBtrfsSnapshot", "PrepareSandbox"]
+    );
+    assert_eq!(
+        *db_exec_at_snapshot.lock().unwrap(),
+        Some(producer),
+        "SQLite execution_metadata must still hold producer during CreateBtrfsSnapshot"
+    );
+    assert_eq!(
+        *db_exec_at_prepare.lock().unwrap(),
+        Some(target),
+        "SQLite execution_metadata must hold target before PrepareSandbox"
+    );
+    assert!(sandbox_dir.join(".cold-boot-restore-armed.json").exists());
+    assert!(
+        sandbox_dir
+            .join(".cold-boot-restore-metadata.json")
+            .exists()
+    );
+
+    service.shutdown_token.cancel();
+    service.task_tracker.close();
+    tokio::time::timeout(Duration::from_secs(20), service.task_tracker.wait())
+        .await
+        .unwrap();
+}
