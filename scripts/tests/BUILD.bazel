@@ -867,9 +867,9 @@ space_py_test(
 )
 
 space_py_test(
-    name = "test_runtime_environment_policy_upgrade_on_restore_test",
+    name = "test_runtime_environment_policy_config_test",
     timeout = "moderate",
-    srcs = ["test_runtime_environment_policy_upgrade_on_restore.py"],
+    srcs = ["test_runtime_environment_policy_config.py"],
     data = ["//:db_inputs"],
     tags = [
         "external",
