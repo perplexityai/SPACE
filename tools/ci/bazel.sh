@@ -17,10 +17,15 @@ cache_flags=()
 if [[ "$(cat "${GITHUB_WORKSPACE:?}/.bazelversion")" == 9.* ]]; then
   cache_flags+=("--repo_contents_cache=${BAZEL_REPO_CONTENTS_CACHE:-}")
 fi
-# Pass the tiny BCR-only --repository_cache when configured so Bzlmod registry
-# files (MODULE.bazel, source.json, bazel_registry.json) hit locally.
+# Pass the content-addressed --repository_cache when configured so Bzlmod
+# registry files and fetched source/.deb archives hit locally. Disable
+# URL-list canonical IDs so a URL-only change (e.g. a mirror switch) still hits
+# the cached archive by sha256.
 if [[ -n "${BAZEL_REPOSITORY_CACHE:-}" ]]; then
-  cache_flags+=("--repository_cache=${BAZEL_REPOSITORY_CACHE}")
+  cache_flags+=(
+    "--repository_cache=${BAZEL_REPOSITORY_CACHE}"
+    "--repo_env=BAZEL_HTTP_RULES_URLS_AS_DEFAULT_CANONICAL_ID=0"
+  )
 fi
 
 case "$command" in

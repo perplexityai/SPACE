@@ -28,6 +28,7 @@ resolve_runfile() {
 port=""
 initdb=""
 postgres=""
+cluster_name=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -43,6 +44,10 @@ while [[ $# -gt 0 ]]; do
       postgres="$2"
       shift 2
       ;;
+    --cluster-name)
+      cluster_name="$2"
+      shift 2
+      ;;
     *)
       echo "postgres_launcher.sh: unknown argument: $1" >&2
       exit 2
@@ -51,7 +56,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "${port}" || -z "${initdb}" || -z "${postgres}" ]]; then
-  echo "usage: postgres_launcher.sh --port PORT --initdb PATH --postgres PATH" >&2
+  echo "usage: postgres_launcher.sh --port PORT --initdb PATH --postgres PATH [--cluster-name NAME]" >&2
   exit 2
 fi
 
@@ -78,6 +83,11 @@ pg_args=(
   -c full_page_writes=off
   -c max_connections=200
 )
+# A caller that picked the port itself names the server, to tell it from
+# another already listening there.
+if [[ -n "${cluster_name}" ]]; then
+  pg_args+=(-c "cluster_name=${cluster_name}")
+fi
 
 # Stage a physical copy of only the filtered PostgreSQL runfiles tree (which
 # excludes `GLIBC_2.36` host-incompatible libs via `postgres.BUILD.bazel`) into
@@ -101,10 +111,30 @@ export LC_ALL=C
 pg_stage=""
 pg_data=""
 child_pid=""
+# Stops the launched server process and waits for it to exit. SIGINT triggers
+# PostgreSQL fast shutdown (ending open client sessions); SIGTERM would wait
+# for every session to close, and a test can still hold one when dropping its
+# fixture. Bound teardown to the launched `child_pid` directly rather than
+# reading `postmaster.pid` from the `nobody`-owned data directory. A server
+# that has not exited after 10 seconds is killed.
+stop_postgres() {
+  kill -INT "${child_pid}" 2>/dev/null || return 0
+  local waited=0
+  while kill -0 "${child_pid}" 2>/dev/null; do
+    if [[ "${waited}" -ge 100 ]]; then
+      kill -KILL "${child_pid}" 2>/dev/null || true
+      break
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+}
+
 cleanup() {
   if [[ -n "${child_pid}" ]]; then
-    kill -TERM "${child_pid}" 2>/dev/null || true
+    stop_postgres
     wait "${child_pid}" 2>/dev/null || true
+    child_pid=""
   fi
   if [[ -n "${pg_data}" ]]; then
     rm -rf "${pg_data}"
@@ -149,7 +179,15 @@ if [[ "$(id -u)" -eq 0 ]]; then
     --encoding=UTF8 \
     --locale=C >/dev/null
 
-  run_as_nobody "${pg_stage}/bin/postgres" -D "${pg_data}" "${pg_args[@]}" &
+  # Launch postgres directly (not via the shell function) so `setpriv` execs
+  # the postmaster in place and `child_pid` is the postmaster PID itself.
+  if command -v setpriv >/dev/null 2>&1; then
+    setpriv --reuid=nobody --regid="${pg_group}" --clear-groups       "${pg_stage}/bin/postgres" -D "${pg_data}" "${pg_args[@]}" &
+  else
+    quoted=""
+    printf -v quoted '%q ' env "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}"       "${pg_stage}/bin/postgres" -D "${pg_data}" "${pg_args[@]}"
+    su -s /bin/sh nobody -c "exec ${quoted}" &
+  fi
   child_pid=$!
   wait "${child_pid}"
   exit $?

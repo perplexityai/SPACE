@@ -520,12 +520,22 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
     itest_env = _privileged_rbe_env(kwargs.get("env")) if is_priv_rbe else dict(kwargs.get("env") or {})
     if is_priv_btrfs and "AWS_EC2_METADATA_DISABLED" not in itest_env:
         itest_env["AWS_EC2_METADATA_DISABLED"] = "true"
+    extra_service_data = []
     if needs_pg:
         services.append("//bazel/itest:postgres_setup")
         itest_env["SPACE_ITEST_POSTGRES_LABEL"] = "//bazel/itest:postgres"
         if native.package_name() == "crates/l30_storage/db/migrate":
             services.append("//bazel/itest:bare_postgres")
             itest_env["SPACE_ITEST_BARE_POSTGRES_LABEL"] = "//bazel/itest:bare_postgres"
+            itest_env["SPACE_ITEST_POSTGRES_LAUNCHER"] = "$(rlocationpath //bazel/itest:postgres_launcher)"
+            itest_env["SPACE_ITEST_POSTGRES_INITDB"] = "$(rlocationpath //bazel/itest:postgres_initdb)"
+            itest_env["SPACE_ITEST_POSTGRES_BIN"] = "$(rlocationpath //bazel/itest:postgres_bin)"
+            extra_service_data.extend([
+                "//bazel/itest:postgres_all_files",
+                "//bazel/itest:postgres_bin",
+                "//bazel/itest:postgres_initdb",
+                "//bazel/itest:postgres_launcher",
+            ])
     if needs_redis:
         services.append("//bazel/itest:redis")
         itest_env["SPACE_ITEST_REDIS_LABEL"] = "//bazel/itest:redis"
@@ -535,7 +545,7 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
 
     user_args = list(kwargs.get("args") or [])
     user_data = kwargs.get("data")
-    service_data = [":" + raw_name] + (list(user_data) if type(user_data) == "list" else [])
+    service_data = [":" + raw_name] + extra_service_data + (list(user_data) if type(user_data) == "list" else [])
 
     service_kwargs = {
         "size": kwargs.get("size") or "medium",
@@ -566,6 +576,30 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
         tags = service_tags,
         **service_kwargs
     )
+
+    if native.package_name() == "crates/l40_api/snapshot/retention" and name == "unit_test":
+        main_only_env = dict(itest_env)
+        main_only_env["SPACE_CI_MAIN_ONLY_TESTS"] = "1"
+        main_only_kwargs = dict(service_kwargs)
+        main_only_kwargs.pop("shard_count", None)
+        main_only_kwargs["size"] = "large"
+        main_only_tags = list(service_tags)
+        if "main-only" not in main_only_tags:
+            main_only_tags.append("main-only")
+        _service_test(
+            name = "main_only_test",
+            test = ":" + wrapper_name,
+            services = services,
+            data = service_data,
+            args = [
+                "$(rlocationpath :" + raw_name + ")",
+                "--exact",
+                "tests::postgres::benchmark_postgres_reconciler_current_and_week_policy",
+            ],
+            env = _prefix_manifest_dir(main_only_env),
+            tags = main_only_tags,
+            **main_only_kwargs
+        )
 
 def _private_cgroup_ns_rust_test(name, **kwargs):
     if not _DEV_TEST_RULES_ENABLED:

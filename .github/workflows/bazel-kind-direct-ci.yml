@@ -63,10 +63,8 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4, 5]
-    # Shadow lane: non-blocking during migration while the Bazel-native
+    # Shadow lane: not a required check during migration while the Bazel-native
     # `rules_oci` + `rules_systemtest` Kind fixture proves parity with `kind-ci.yml`.
-    # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
-    continue-on-error: true
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
       BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}

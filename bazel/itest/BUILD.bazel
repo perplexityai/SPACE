@@ -37,6 +37,7 @@ alias(
         ":linux_aarch64": "@postgresql_linux_aarch64//:all_files",
         ":darwin_arm64": "@postgresql_darwin_arm64//:all_files",
     }),
+    visibility = ["//crates/l30_storage/db/migrate:__pkg__"],
 )
 
 alias(
@@ -46,6 +47,7 @@ alias(
         ":linux_aarch64": "@postgresql_linux_aarch64//:bin/initdb",
         ":darwin_arm64": "@postgresql_darwin_arm64//:bin/initdb",
     }),
+    visibility = ["//crates/l30_storage/db/migrate:__pkg__"],
 )
 
 alias(
@@ -55,6 +57,7 @@ alias(
         ":linux_aarch64": "@postgresql_linux_aarch64//:bin/postgres",
         ":darwin_arm64": "@postgresql_darwin_arm64//:bin/postgres",
     }),
+    visibility = ["//crates/l30_storage/db/migrate:__pkg__"],
 )
 
 alias(
@@ -70,6 +73,7 @@ sh_binary(
     name = "postgres_launcher",
     srcs = ["postgres_launcher.sh"],
     data = [":postgres_all_files"],
+    visibility = ["//crates/l30_storage/db/migrate:__pkg__"],
     deps = ["@rules_shell//shell/runfiles"],
 )
 

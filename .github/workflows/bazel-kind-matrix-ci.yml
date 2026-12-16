@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: '17 6 * * *'
   workflow_dispatch:
@@ -56,6 +58,7 @@ jobs:
         with:
           repo-cache: "true"
           save-repo-cache: "true"
+          save-download-cache: "true"
           repo-cache-prefix: "bazel-repo-contents-kind-v1"
 
       - name: Warm BuildBuddy cache for Kind smoke targets
@@ -87,18 +90,55 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  kind-smoke:
-    name: Kind / Firecracker Smoke (${{ format('{0}/14', matrix.shard) }}, Bazel systemtest shadow)
+  diff-gate:
+    name: Bazel diff gate (Kind smoke matrix)
     if: >-
       github.repository == 'perplexityai/SPACE' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: gate
+        uses: ./.github/actions/bazel-diff-gate
+        with:
+          mode: gate
+          groups: |
+            should_run=//bazel/systemtest:kind_smoke_shard_1_test,//bazel/systemtest:kind_smoke_shard_2_test,//bazel/systemtest:kind_smoke_shard_3_test,//bazel/systemtest:kind_smoke_shard_4_test,//bazel/systemtest:kind_smoke_shard_5_test,//bazel/systemtest:kind_smoke_shard_6_test,//bazel/systemtest:kind_smoke_shard_7_test,//bazel/systemtest:kind_smoke_shard_8_test,//bazel/systemtest:kind_smoke_shard_9_test,//bazel/systemtest:kind_smoke_shard_10_test,//bazel/systemtest:kind_smoke_shard_11_test,//bazel/systemtest:kind_smoke_shard_12_test,//bazel/systemtest:kind_smoke_shard_13_test,//bazel/systemtest:kind_smoke_shard_14_test
+          extra-fail-open-paths: |
+            Tiltfile
+            infra/space/kind/*
+            infra/space/observability/*
+            scripts/tests/smoke-kind-*.sh
+            scripts/tests/lib/bootstrap-kind-stack.sh
+            scripts/tests/lib/kind-typed-shard.sh
+            scripts/tests/lib/space-api-ops.sh
+            scripts/lib/space-smoke-prereqs.sh
+            examples/first_sandbox.py
+            ci/mirrored-images.txt
+            ci/scripts/mirror-images.sh
+
+  kind-smoke:
+    name: Kind / Firecracker Smoke (${{ format('{0}/14', matrix.shard) }}, Bazel systemtest shadow)
+    needs: [diff-gate]
+    if: >-
+      always() && !cancelled() &&
+      github.repository == 'perplexityai/SPACE' &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_dispatch' && inputs.run_kind_smoke == true))
+      (github.event_name == 'workflow_dispatch' && inputs.run_kind_smoke == true) ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.draft == false &&
+       (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.should_run != 'false')))
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 180
-    # Shadow lane: non-blocking during migration while the Bazel-native
+    # Shadow lane: not a required check during migration while the Bazel-native
     # `rules_oci` + `rules_systemtest` 14-shard Kind matrix proves parity with `kind-ci.yml`.
-    # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
-    continue-on-error: true
     env:
       BB_READ_ONLY: "1"
     strategy:
@@ -300,11 +340,10 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.run_kind_firewall_rules == true))
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 240
-    # Shadow lane: non-blocking parity for all 4 scenarios from
+    # Shadow lane: parity for all 4 scenarios from
     # `kind-firewall-rules-ci.yml` via the Bazel-native `rules_oci` +
-    # `rules_systemtest` Kind fixture using `--config=kind-test-hooks`.
-    # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
-    continue-on-error: true
+    # `rules_systemtest` Kind fixture using `--config=kind-test-hooks`. Not a
+    # required check.
     strategy:
       fail-fast: false
       matrix:
