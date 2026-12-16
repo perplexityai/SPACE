@@ -302,10 +302,12 @@ _MODERATE_SH_TESTS = {
     "test-kind-stale-tilt-recovery.sh": True,
 }
 
-# Shell tests requiring external host binaries (aws CLI, mksquashfs), network/uv cache,
-# or host-git-version-sensitive shallow-fetch fixtures.
+# Shell tests that cannot run in the sandbox yet, each for a stated reason:
+# - the two Postgres migration guard tests call ci/scripts/ensure-uv.sh, which
+#   downloads uv, and then `uv run --script`, which resolves from PyPI;
+# - the seed download test needs gpg and mksquashfs, which have no hermetic
+#   //bazel/system_tools target.
 _EXTERNAL_SH_TESTS = {
-    "test-check-migration-versions.sh": True,
     "test-check-postgres-migrations-isolated.sh": True,
     "test-check-postgres-migrations-squawk.sh": True,
     "test-seed-download-verification.sh": True,
@@ -580,13 +582,9 @@ space_py_test(
         "//:infra/space/kind/scripts/datadog_backend.py",
         "//:infra/space/kind/scripts/up.sh",
         "//:kind_charts",
+        "//:kind_datadog_subchart",
     ],
     system_tools = ["//bazel/system_tools:helm"],
-    tags = [
-        "external",
-        "local",
-        "no-remote",
-    ],
     deps = [
         ":kind_chart_render",
         "@pip//pytest",

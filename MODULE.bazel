@@ -189,6 +189,16 @@ http_file(
     urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_MacOS_x86_64"],
 )
 
+# Subchart of infra/space/kind/charts/datadog-agent-local, pinned to the
+# version and digest in that chart's Chart.lock and the upstream Helm index.
+http_file(
+    name = "datadog_helm_chart",
+    dev_dependency = True,
+    downloaded_file_path = "datadog-3.233.0.tgz",
+    sha256 = "4a2d2fa9b1e5f40ca077b4ceef2dc704affccbd0c4dff28bb0e889b15da7c2a6",
+    urls = ["https://github.com/DataDog/helm-charts/releases/download/datadog-3.233.0/datadog-3.233.0.tgz"],
+)
+
 bazel_lib_toolchains = use_extension("@bazel_lib//lib:extensions.bzl", "toolchains", dev_dependency = True)
 use_repo(bazel_lib_toolchains, "coreutils_toolchains")
 
