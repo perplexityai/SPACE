@@ -756,7 +756,8 @@ impl Reconciler {
                 return;
             }
         };
-        if campaign.phase == CampaignPhase::Canary
+        if plan.moves
+            && campaign.phase == CampaignPhase::Canary
             && campaign.kind.paces_per_node()
             && self.pause_if_canary_blocked(campaign, report).await
         {
