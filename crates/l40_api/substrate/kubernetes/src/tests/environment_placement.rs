@@ -226,6 +226,7 @@ fn restore() -> PodCreateContext<'static> {
         suspend_restore_source_node: None,
         direct_node_name: None,
         preferred_node_name: None,
+        cold_boot_target_environment: None,
         runtime_upgrade: None,
     })
 }
@@ -808,6 +809,7 @@ async fn every_pod_build_path_renders_the_environment() {
             suspend_restore_source_node: Some("source-node"),
             direct_node_name: Some("source-node"),
             preferred_node_name: None,
+            cold_boot_target_environment: None,
             runtime_upgrade: None,
         }),
         PodCreateContext::Restore(RestoreContext::Evacuation {
@@ -1282,6 +1284,7 @@ async fn a_pinned_restore_is_refused_before_its_pod_when_the_source_node_lacks_t
             suspend_restore_source_node: Some(node_name),
             direct_node_name: Some(node_name),
             preferred_node_name: None,
+            cold_boot_target_environment: None,
             runtime_upgrade: None,
         })
     };
@@ -1427,6 +1430,7 @@ async fn restore_shortlist_drops_fallbacks_without_the_required_environment() {
             suspend_restore_source_node: Some("source-node"),
             direct_node_name: None,
             preferred_node_name: Some("source-node"),
+            cold_boot_target_environment: None,
             runtime_upgrade: None,
         }),
     );

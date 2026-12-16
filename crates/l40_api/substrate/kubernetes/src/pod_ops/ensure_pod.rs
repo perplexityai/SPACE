@@ -724,6 +724,7 @@ impl KubernetesSubstrate {
             stopped_materialization_artifact_id,
             charge,
             runtime_upgrade,
+            cold_boot_target_environment,
             runtime_upgrade_kept,
             pod_materialization_entered: _,
         } = ownership;
@@ -1220,6 +1221,7 @@ impl KubernetesSubstrate {
                         restore_lease_token,
                         pod_client.as_ref(),
                         runtime_upgrade.as_ref(),
+                        cold_boot_target_environment,
                     );
                     let redriven = Box::pin(
                         self.redrive_unschedulable_restore_cross_node_with_predecessor(
@@ -1952,7 +1954,8 @@ impl KubernetesSubstrate {
                 suspend_restore_storage_uri,
             )
             .await?
-            .upgrading_runtime(runtime_upgrade.as_ref());
+            .upgrading_runtime(runtime_upgrade.as_ref())
+            .with_cold_boot_target_environment(cold_boot_target_environment);
         // Snapshot the placement decision before the context is consumed by
         // `sandbox_pod_request`; emitted once below on a confirmed fresh create,
         // after any in-request cross-node re-drive so it reflects the landing site.
@@ -2448,6 +2451,7 @@ impl KubernetesSubstrate {
                         restore_lease_token,
                         pod_client.as_ref(),
                         runtime_upgrade.as_ref(),
+                        cold_boot_target_environment,
                     );
                     match Box::pin(
                         self.redrive_unschedulable_restore_cross_node_with_predecessor(

@@ -177,6 +177,7 @@ go_test(
         "activation_policy_test.go",
         "bound_create_environment_test.go",
         "cgroup_test.go",
+        "cold_boot_restore_test.go",
         "data_plane_proxy_test.go",
         "identity_test.go",
         "lifecycle_test.go",

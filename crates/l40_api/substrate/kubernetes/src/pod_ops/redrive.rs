@@ -32,6 +32,7 @@ pub(crate) type RedriveCaller<'a> = (
     Option<Uuid>,
     Option<&'a ClientId>,
     Option<&'a super::super::pod_runtime_upgrade::PodUpgrade>,
+    Option<pplx_space_execution_spec::EnvironmentReference>,
 );
 
 /// The `outcome` tag a finished re-drive attempt reports on
@@ -505,7 +506,7 @@ impl KubernetesSubstrate {
             claim,
             claim_lifecycle,
             (caller_source_node, None, suspend_restore_storage_uri),
-            (restore_lease_token, client_id, runtime_upgrade),
+            (restore_lease_token, client_id, runtime_upgrade, None),
         )
         .await
     }
@@ -517,7 +518,7 @@ impl KubernetesSubstrate {
         claim: &SandboxExecutionClaim,
         claim_lifecycle: SandboxLifecycle,
         (caller_source_node, predecessor_uid, suspend_restore_storage_uri): RedriveSource<'_>,
-        (restore_lease_token, client_id, runtime_upgrade): RedriveCaller<'_>,
+        (restore_lease_token, client_id, runtime_upgrade, cold_boot_target_environment): RedriveCaller<'_>,
     ) -> Result<RedriveOutcome, SubstrateError> {
         let mut metric = RedriveMetricGuard {
             path,
@@ -533,6 +534,7 @@ impl KubernetesSubstrate {
                 restore_lease_token,
                 client_id,
                 runtime_upgrade,
+                cold_boot_target_environment,
             )
             .await;
         metric.outcome = Some(redrive_metric_outcome(&result));
@@ -778,6 +780,7 @@ impl KubernetesSubstrate {
         // drives this re-drive.
         client_id: Option<&ClientId>,
         runtime_upgrade: Option<&super::super::pod_runtime_upgrade::PodUpgrade>,
+        cold_boot_target_environment: Option<pplx_space_execution_spec::EnvironmentReference>,
     ) -> Result<RedriveOutcome, SubstrateError> {
         let pod_name = &claim.row.pod_name;
         let activation_attempt_id = claim.row.activation_attempt_id;
@@ -1119,6 +1122,7 @@ impl KubernetesSubstrate {
                 suspend_restore_source_node: source_node_annotation.as_deref(),
                 direct_node_name: None,
                 preferred_node_name: None,
+                cold_boot_target_environment,
                 // The successor renders this materialization's upgrade, if
                 // any. The predecessor it replaces was never bound to a node,
                 // so no shim ran whatever upgrade that pod carried.

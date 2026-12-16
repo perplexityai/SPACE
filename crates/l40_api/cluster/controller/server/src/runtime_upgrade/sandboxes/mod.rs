@@ -203,9 +203,9 @@ fn sandbox_plan(
             SandboxPlan::Hold("source_allowed")
         }
         // A deprecated source without an edge: its sandboxes still execute
-        // where they are, and nothing moves them. A start never restores, so
-        // `RestoreOnDefault` and `DropMemoryAndColdBoot` don't arise.
+        // where they are, and nothing moves them. A start never restores.
         RuntimePlan::AsRecorded
+        | RuntimePlan::ColdBootRestore(_)
         | RuntimePlan::RestoreOnDefault(_)
         | RuntimePlan::DropMemoryAndColdBoot(_) => SandboxPlan::Scan {
             moves: false,

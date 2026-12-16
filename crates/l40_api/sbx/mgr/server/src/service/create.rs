@@ -26,6 +26,9 @@ const MIB_BYTES: u64 = 1024 * 1024;
 
 pub(super) struct StartFromCheckpointLaunch<'a> {
     pub(super) vcpu: Option<u32>,
+    pub(super) memory_mib: Option<u32>,
+    pub(super) cold_boot_target_environment:
+        Option<pplx_space_execution_spec::EnvironmentReference>,
     pub(super) activation_auto_lifecycle: Option<&'a AutoLifecyclePolicy>,
     pub(super) operation_activation_attempt_id:
         Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
@@ -691,6 +694,8 @@ impl SandboxManagerService {
     ) -> Result<Response<StartResponse>, Status> {
         let StartFromCheckpointLaunch {
             vcpu,
+            memory_mib: req_memory_mib,
+            cold_boot_target_environment,
             activation_auto_lifecycle,
             operation_activation_attempt_id,
             sandbox,
@@ -704,6 +709,7 @@ impl SandboxManagerService {
             restored_snapshot,
             expected_node_execution,
         } = launch;
+        let is_cold_boot_restore = cold_boot_target_environment.is_some();
         // A stopped target is a data placement that must end before
         // Firecracker. The `Start` boundaries answer it before reaching here;
         // refusing it at the launch itself means a path that misses them fails
@@ -790,25 +796,70 @@ impl SandboxManagerService {
                 "checkpoint runtime or guest differs from the sandbox binding",
             ));
         }
-        let requested_execution = start_stage_timeout(
-            "restore.select_consumer",
-            START_NODE_METADATA_TIMEOUT,
-            id,
-            super::environment_selection::select_with_client(
-                &mut node_client,
-                &producer_execution,
-                pplx_space_node_mgr_client::proto::ExecutionEnvironmentSelection::Restore,
-            ),
-        )
-        .await?;
-        let snapshot_memory_mib = ensure_snapshot_memory_allowed(
-            restored_guest_memory_mib(captured_memory, snapshot_memory_file_mib(&snapshot_dir)?)?,
-            node_memory_policy.guest_memory_max_mib,
-        )?;
-        let metadata_json = activation_metadata_json(sandbox, cpu_budget, captured_memory)?;
-        let cgroup_memory_mib = snapshot_memory_mib
-            .map(|memory_mib| node_memory_policy.cgroup_memory_mib_for_guest(memory_mib))
-            .unwrap_or(node_memory_policy.cgroup_memory_mib);
+        let requested_execution = if let Some(target_env) = cold_boot_target_environment {
+            start_stage_timeout(
+                "restore.resolve_cold_boot_target",
+                START_NODE_METADATA_TIMEOUT,
+                id,
+                super::cold_boot_restore::resolve_cold_boot_target(
+                    &mut node_client,
+                    target_env,
+                    &producer_execution,
+                ),
+            )
+            .await?
+        } else {
+            start_stage_timeout(
+                "restore.select_consumer",
+                START_NODE_METADATA_TIMEOUT,
+                id,
+                super::environment_selection::select_with_client(
+                    &mut node_client,
+                    &producer_execution,
+                    pplx_space_node_mgr_client::proto::ExecutionEnvironmentSelection::Restore,
+                ),
+            )
+            .await?
+        };
+        let (snapshot_memory_mib, cold_boot_memory_mib, effective_guest_memory, cgroup_memory_mib) =
+            if is_cold_boot_restore {
+                let requested_mib = req_memory_mib
+                    .or_else(|| {
+                        captured_memory.and_then(|size| u32::try_from(size.as_mib_ceil()).ok())
+                    })
+                    .unwrap_or(node_memory_policy.guest_memory_max_mib);
+                let mem_mib = ensure_snapshot_memory_allowed(
+                    Some(u64::from(requested_mib)),
+                    node_memory_policy.guest_memory_max_mib,
+                )?
+                .unwrap_or(node_memory_policy.guest_memory_max_mib);
+                let guest_mem = pplx_space_byte_size::MemorySize::mib(u64::from(mem_mib))
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
+                (
+                    None,
+                    Some(mem_mib),
+                    Some(guest_mem),
+                    node_memory_policy.cgroup_memory_mib_for_guest(mem_mib),
+                )
+            } else {
+                let snapshot_memory_mib = ensure_snapshot_memory_allowed(
+                    restored_guest_memory_mib(
+                        captured_memory,
+                        snapshot_memory_file_mib(&snapshot_dir)?,
+                    )?,
+                    node_memory_policy.guest_memory_max_mib,
+                )?;
+                let cgroup_memory_mib = snapshot_memory_mib
+                    .map(|memory_mib| node_memory_policy.cgroup_memory_mib_for_guest(memory_mib))
+                    .unwrap_or(node_memory_policy.cgroup_memory_mib);
+                (
+                    snapshot_memory_mib,
+                    None,
+                    captured_memory,
+                    cgroup_memory_mib,
+                )
+            };
+        let metadata_json = activation_metadata_json(sandbox, cpu_budget, effective_guest_memory)?;
         sandbox
             .state
             .transition(SandboxState::Restoring)
@@ -907,6 +958,12 @@ impl SandboxManagerService {
                 interrupted_reason: "restore activation did not complete",
             },
         )?;
+
+        if is_cold_boot_restore {
+            super::cold_boot_restore::preserve_before_cold_boot(self, &mut node_client, sandbox)
+                .await
+                .map_err(|error| activation_cleanup.failure(error))?;
+        }
 
         // Commit the consumer before Prepare can rewrite disk metadata. The
         // checkpoint manifest remains producer evidence; a cancelled attempt
@@ -1023,19 +1080,41 @@ impl SandboxManagerService {
             alloc.guest_mac, alloc.tap_device, guest_cid
         );
 
-        let vm_config = if runtime == pplx_space_execution_spec::RuntimeKind::CloudHypervisor {
-            let memory_mib = snapshot_memory_mib
-                .and_then(|mib| std::num::NonZeroU64::new(u64::from(mib)))
-                .ok_or_else(|| {
-                    activation_cleanup.failure(Status::failed_precondition(
-                        "CH restore requires recorded guest memory or a nonempty plaintext memory artifact",
-                    ))
-                })?;
-            let cpus = cpu_budget.ok_or_else(|| {
-                activation_cleanup.failure(Status::failed_precondition(
-                    "CH restore requires persisted CPU shape",
-                ))
-            })?;
+        let vm_config = if is_cold_boot_restore
+            || runtime == pplx_space_execution_spec::RuntimeKind::CloudHypervisor
+        {
+            let memory_mib = if is_cold_boot_restore {
+                cold_boot_memory_mib
+                    .and_then(|mib| std::num::NonZeroU64::new(u64::from(mib)))
+                    .ok_or_else(|| {
+                        activation_cleanup.failure(Status::invalid_argument(
+                            "cold-boot restore guest memory must be positive",
+                        ))
+                    })?
+            } else {
+                snapshot_memory_mib
+                    .and_then(|mib| std::num::NonZeroU64::new(u64::from(mib)))
+                    .ok_or_else(|| {
+                        activation_cleanup.failure(Status::failed_precondition(
+                            "CH restore requires recorded guest memory or a nonempty plaintext memory artifact",
+                        ))
+                    })?
+            };
+            let cpus =
+                if is_cold_boot_restore {
+                    match cpu_budget {
+                        Some(cpus) => cpus,
+                        None => pplx_space_execution_spec::VcpuCount::try_from_u32(2).map_err(
+                            |error| activation_cleanup.failure(Status::internal(error.to_string())),
+                        )?,
+                    }
+                } else {
+                    cpu_budget.ok_or_else(|| {
+                        activation_cleanup.failure(Status::failed_precondition(
+                            "CH restore requires persisted CPU shape",
+                        ))
+                    })?
+                };
             let builder = sandbox.user.kind() == SandboxOwnerKind::Builder;
             pplx_space_node_runtime_core::boot::configuration(
                 runtime,
@@ -1067,6 +1146,12 @@ impl SandboxManagerService {
             vm_config
         };
 
+        let selection_mode = if is_cold_boot_restore {
+            pplx_space_execution_common::proto::ExecutionSelectionMode::NewColdBoot
+        } else {
+            pplx_space_execution_common::proto::ExecutionSelectionMode::PersistedStateRestore
+        };
+
         // Prepare sandbox after slot allocation so node-manager can derive and
         // enforce the slot UID. If this sandbox was only logically created,
         // this call also performs the first rootfs clone.
@@ -1084,8 +1169,7 @@ impl SandboxManagerService {
                 snapshot_dir: None,
                 rootfs_size_mb: prepare_rootfs_size_mb,
                 requested_execution: Some((&requested_execution).into()),
-                execution_selection_mode: pplx_space_execution_common::proto::ExecutionSelectionMode::PersistedStateRestore
-                    as i32,
+                execution_selection_mode: selection_mode as i32,
                 artifact_template: Some(sandbox.template.clone()),
                 content_hash: sandbox.template_hash.clone(),
             })
@@ -1150,31 +1234,66 @@ impl SandboxManagerService {
         // `encrypted` marker, which equals it by invariant); plaintext
         // sandboxes take the plaintext path with no service round-trip.
         let (rootfs_block_device_path, snapshot_volume_mount_dir) = if sandbox.volume_encryption {
-            match reconstruct_encrypted_restore_devices(
-                cache_root,
-                id,
-                crate::rootfs_encryption::PinnedCheckpoint::of(
-                    sandbox,
-                    self.staged_checkpoint_disk,
-                ),
-                execution_fence,
-                &snapshot_dir,
-                &self.node_manager,
-            )
-            .instrument(tracing::info_span!(
-                "sbxmgr.restore.encrypted_devices_prepare",
-                sandbox_id = %id
-            ))
-            .await
-            {
-                Ok((device_path, mount_dir)) => (Some(device_path), Some(mount_dir)),
-                Err(status) => {
-                    let reason = status.message().to_string();
-                    activation_cleanup.cleanup_after_failure(
-                        ActivationFailureStage::RestoreEncryptedDevicesPrepare.reason_code(),
-                        reason.clone(),
-                    );
-                    return Err(status);
+            if is_cold_boot_restore {
+                let cow_source_path = format!("{snapshot_dir}/cow.luks");
+                let cow_source = std::path::Path::new(&cow_source_path)
+                    .exists()
+                    .then_some(cow_source_path);
+                match crate::rootfs_encryption::prepare_encrypted_rootfs(
+                    cache_root,
+                    id,
+                    crate::rootfs_encryption::PinnedCheckpoint::of(
+                        sandbox,
+                        self.staged_checkpoint_disk,
+                    ),
+                    execution_fence,
+                    cow_source.as_deref(),
+                    &self.node_manager,
+                )
+                .instrument(tracing::info_span!(
+                    "sbxmgr.restore.encrypted_rootfs_prepare",
+                    sandbox_id = %id
+                ))
+                .await
+                {
+                    Ok(device_path) => (Some(device_path), None),
+                    Err(error) => {
+                        let status = encrypted_restore_rootfs_error_status(error);
+                        let reason = status.message().to_string();
+                        activation_cleanup.cleanup_after_failure(
+                            ActivationFailureStage::RestoreEncryptedDevicesPrepare.reason_code(),
+                            reason,
+                        );
+                        return Err(status);
+                    }
+                }
+            } else {
+                match reconstruct_encrypted_restore_devices(
+                    cache_root,
+                    id,
+                    crate::rootfs_encryption::PinnedCheckpoint::of(
+                        sandbox,
+                        self.staged_checkpoint_disk,
+                    ),
+                    execution_fence,
+                    &snapshot_dir,
+                    &self.node_manager,
+                )
+                .instrument(tracing::info_span!(
+                    "sbxmgr.restore.encrypted_devices_prepare",
+                    sandbox_id = %id
+                ))
+                .await
+                {
+                    Ok((device_path, mount_dir)) => (Some(device_path), Some(mount_dir)),
+                    Err(status) => {
+                        let reason = status.message().to_string();
+                        activation_cleanup.cleanup_after_failure(
+                            ActivationFailureStage::RestoreEncryptedDevicesPrepare.reason_code(),
+                            reason.clone(),
+                        );
+                        return Err(status);
+                    }
                 }
             }
         } else {
@@ -1218,16 +1337,15 @@ impl SandboxManagerService {
                         memory_mib: Some(cgroup_memory_mib),
                         pids_max: None,
                         runtime: sandbox.runtime.clone(),
-                        snapshot_restore: true,
+                        snapshot_restore: !is_cold_boot_restore,
                         requested_execution: Some(resolved_execution),
-                        execution_selection_mode: pplx_space_execution_common::proto::ExecutionSelectionMode::PersistedStateRestore
-                            as i32,
+                        execution_selection_mode: selection_mode as i32,
                         rootfs_block_device_path: rootfs_block_device_path.clone(),
                     })
                     .instrument(tracing::info_span!(
                         "sbxmgr.restore.node.launch_firecracker",
                         sandbox_id = %id,
-                        snapshot_restore = true
+                        snapshot_restore = !is_cold_boot_restore
                     ))
                     .await;
                 match &result {
@@ -1295,118 +1413,149 @@ impl SandboxManagerService {
             spawn_network_policy_refresh(self.db.clone(), id.to_string(), "snapshot-restore");
         }
 
-        // Load the snapshot and start spaced-host concurrently. spaced-host only
-        // binds its local socket at startup; guest bridge connections happen on
-        // demand and are no longer part of the default blocking restore gate.
-        let (load_snapshot_result, spaced_host_result) = {
-            let mut snapshot_client = node_client.clone();
+        let boot_type = if is_cold_boot_restore {
+            "cold_boot_restore"
+        } else {
+            "snapshot"
+        };
+        let spaced_host_resp = if is_cold_boot_restore {
             let mut spaced_host_client = node_client.clone();
-            let load_snapshot = async {
-                snapshot_client
-                    .restore_vm_state(RestoreVmStateRequest {
-                        execution_fence: Some(execution_fence.into()),
-                        sandbox_id: id.clone(),
-                        artifacts: super::snapshot_capture::artifacts(),
-                        storage: Some(pplx_space_node_mgr_client::proto::VmStateStorage {
-                            directory: Some(snapshot_dir.clone()),
-                            encrypted_volume_mount: snapshot_volume_mount_dir.clone(),
-                        }),
-                        rootfs_rate_limit: self
-                            .rootfs_rate_limiter(
-                                sandbox.user.kind() == SandboxOwnerKind::Builder,
-                                sandbox.disk_io_limits,
-                            )
-                            .map(super::start::drive_rate_limit_proto),
-                    })
-                    .instrument(tracing::info_span!(
-                        "sbxmgr.restore.node.load_snapshot",
-                        sandbox_id = %id
-                    ))
-                    .await
-            };
-            let launch_spaced_host = launch_spaced_host_via_node(
+            match launch_spaced_host_via_node(
                 &mut spaced_host_client,
                 execution_fence,
                 id,
                 sbx_uid,
                 &vsock_uds_path,
                 &self.host_control_socket_path,
-                "snapshot",
-            );
-            tokio::join!(load_snapshot, launch_spaced_host)
-        };
-
-        if let Err(e) = load_snapshot_result {
-            let reason = format!("load snapshot failed: {e}");
-            activation_cleanup.cleanup_after_failure(
-                ActivationFailureStage::RestoreSnapshotLoad.reason_code(),
-                reason.clone(),
-            );
-            return Err(ActivationFailureStage::RestoreSnapshotLoad.failure_status(&e, reason));
-        }
-
-        let spaced_host_resp = match spaced_host_result {
-            Ok(response) => response,
-            Err(e) => {
-                let reason = format!("launch spaced-host failed: {e}");
-                activation_cleanup.cleanup_after_failure(
-                    ActivationFailureStage::RestoreSpacedHostLaunch.reason_code(),
-                    reason,
-                );
-                return Err(e);
+                boot_type,
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(e) => {
+                    let reason = format!("launch spaced-host failed: {e}");
+                    activation_cleanup.cleanup_after_failure(
+                        ActivationFailureStage::RestoreSpacedHostLaunch.reason_code(),
+                        reason,
+                    );
+                    return Err(e);
+                }
             }
-        };
-        // Resume VM from snapshot (retry on transient h2/transport errors).
-        //
-        // Skipped entirely for `target_state = Paused` (drain lifecycle-
-        // preserving evacuation): the snapshot-load leaves the firecracker
-        // VM in the paused state, and the drain pipeline wants it to stay
-        // there so the user-visible lifecycle is preserved across the
-        // suspend → restore round-trip. The final state-transition step
-        // below routes to `SandboxState::Paused` instead of `Started` for
-        // this path. The proto-to-state mapping only emits Started or
-        // Paused, so any other variant on `target_state` is a programmer
-        // error caught at FSM transition time.
-        if target_state != SandboxState::Paused {
-            let mut resume_err = None;
-            for attempt in 0..3 {
-                match node_client
-                    .resume_sandbox(ResumeSandboxRequest {
-                        execution_fence: Some(execution_fence.into()),
-                        sandbox_id: id.clone(),
-                    })
-                    .instrument(tracing::info_span!(
-                        "sbxmgr.restore.node.resume",
-                        sandbox_id = %id,
-                        attempt
-                    ))
-                    .await
-                {
-                    Ok(_) => {
-                        resume_err = None;
-                        break;
-                    }
-                    Err(e) => {
-                        resume_err = Some(e);
-                        if attempt < 2 {
-                            // Reconnect to node-manager in case the connection was reset
-                            if let Ok(new_client) = connect_node(&self.node_manager).await {
-                                node_client = new_client;
+        } else {
+            // Load the snapshot and start spaced-host concurrently. spaced-host only
+            // binds its local socket at startup; guest bridge connections happen on
+            // demand and are no longer part of the default blocking restore gate.
+            let (load_snapshot_result, spaced_host_result) = {
+                let mut snapshot_client = node_client.clone();
+                let mut spaced_host_client = node_client.clone();
+                let load_snapshot = async {
+                    snapshot_client
+                        .restore_vm_state(RestoreVmStateRequest {
+                            execution_fence: Some(execution_fence.into()),
+                            sandbox_id: id.clone(),
+                            artifacts: super::snapshot_capture::artifacts(),
+                            storage: Some(pplx_space_node_mgr_client::proto::VmStateStorage {
+                                directory: Some(snapshot_dir.clone()),
+                                encrypted_volume_mount: snapshot_volume_mount_dir.clone(),
+                            }),
+                            rootfs_rate_limit: self
+                                .rootfs_rate_limiter(
+                                    sandbox.user.kind() == SandboxOwnerKind::Builder,
+                                    sandbox.disk_io_limits,
+                                )
+                                .map(super::start::drive_rate_limit_proto),
+                        })
+                        .instrument(tracing::info_span!(
+                            "sbxmgr.restore.node.load_snapshot",
+                            sandbox_id = %id
+                        ))
+                        .await
+                };
+                let launch_spaced_host = launch_spaced_host_via_node(
+                    &mut spaced_host_client,
+                    execution_fence,
+                    id,
+                    sbx_uid,
+                    &vsock_uds_path,
+                    &self.host_control_socket_path,
+                    boot_type,
+                );
+                tokio::join!(load_snapshot, launch_spaced_host)
+            };
+
+            if let Err(e) = load_snapshot_result {
+                let reason = format!("load snapshot failed: {e}");
+                activation_cleanup.cleanup_after_failure(
+                    ActivationFailureStage::RestoreSnapshotLoad.reason_code(),
+                    reason.clone(),
+                );
+                return Err(ActivationFailureStage::RestoreSnapshotLoad.failure_status(&e, reason));
+            }
+
+            let spaced_host_resp = match spaced_host_result {
+                Ok(response) => response,
+                Err(e) => {
+                    let reason = format!("launch spaced-host failed: {e}");
+                    activation_cleanup.cleanup_after_failure(
+                        ActivationFailureStage::RestoreSpacedHostLaunch.reason_code(),
+                        reason,
+                    );
+                    return Err(e);
+                }
+            };
+            // Resume VM from snapshot (retry on transient h2/transport errors).
+            //
+            // Skipped entirely for `target_state = Paused` (drain lifecycle-
+            // preserving evacuation): the snapshot-load leaves the firecracker
+            // VM in the paused state, and the drain pipeline wants it to stay
+            // there so the user-visible lifecycle is preserved across the
+            // suspend → restore round-trip. The final state-transition step
+            // below routes to `SandboxState::Paused` instead of `Started` for
+            // this path. The proto-to-state mapping only emits Started or
+            // Paused, so any other variant on `target_state` is a programmer
+            // error caught at FSM transition time.
+            if target_state != SandboxState::Paused {
+                let mut resume_err = None;
+                for attempt in 0..3 {
+                    match node_client
+                        .resume_sandbox(ResumeSandboxRequest {
+                            execution_fence: Some(execution_fence.into()),
+                            sandbox_id: id.clone(),
+                        })
+                        .instrument(tracing::info_span!(
+                            "sbxmgr.restore.node.resume",
+                            sandbox_id = %id,
+                            attempt
+                        ))
+                        .await
+                    {
+                        Ok(_) => {
+                            resume_err = None;
+                            break;
+                        }
+                        Err(e) => {
+                            resume_err = Some(e);
+                            if attempt < 2 {
+                                // Reconnect to node-manager in case the connection was reset
+                                if let Ok(new_client) = connect_node(&self.node_manager).await {
+                                    node_client = new_client;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                             }
-                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                         }
                     }
                 }
+                if let Some(e) = resume_err {
+                    let reason = format!("resume after restore failed: {e}");
+                    activation_cleanup.cleanup_after_failure(
+                        ActivationFailureStage::RestoreResume.reason_code(),
+                        reason.clone(),
+                    );
+                    return Err(ActivationFailureStage::RestoreResume.failure_status(&e, reason));
+                }
             }
-            if let Some(e) = resume_err {
-                let reason = format!("resume after restore failed: {e}");
-                activation_cleanup.cleanup_after_failure(
-                    ActivationFailureStage::RestoreResume.reason_code(),
-                    reason.clone(),
-                );
-                return Err(ActivationFailureStage::RestoreResume.failure_status(&e, reason));
-            }
-        }
+            spaced_host_resp
+        };
         let endpoint_proof = match activation_endpoint_proof_requirement(
             &route_identity,
             sandbox.pool_template.as_deref(),
@@ -1477,7 +1626,7 @@ impl SandboxManagerService {
         drop(activation_lock_owner);
         emit_runtime_activated_event(RuntimeActivatedEvent {
             sandbox_id: id,
-            boot_type: "snapshot",
+            boot_type,
             pid,
             spaced_host_pid: Some(spaced_host_resp.pid),
             net_gateway_pid: netgtw_resp.pid,
@@ -1533,17 +1682,31 @@ impl SandboxManagerService {
             {
                 return Err(activation_cleanup.failure(error));
             }
-            if sandbox.pool_template.is_none() {
+            if is_cold_boot_restore {
+                super::cold_boot_restore::discard_preserved_cold_boot(
+                    cache_root,
+                    &self.node_manager,
+                    id,
+                )
+                .await;
+            } else if sandbox.pool_template.is_none() {
                 cleanup_restored_snapshot_dir_async(id, &snapshot_dir, &self.node_manager);
             }
             activation_cleanup.complete_success();
         } else {
+            let post_commit_cleanup = if is_cold_boot_restore {
+                super::activation_support::RestoreFinalizerCleanup::DiscardColdBootBackup
+            } else if sandbox.pool_template.is_none() {
+                super::activation_support::RestoreFinalizerCleanup::RemoveSnapshotDir(snapshot_dir)
+            } else {
+                super::activation_support::RestoreFinalizerCleanup::None
+            };
             spawn_restore_state_transition(
                 self,
                 id.clone(),
                 sandbox.process_env.clone(),
                 final_state,
-                sandbox.pool_template.is_none().then_some(snapshot_dir),
+                post_commit_cleanup,
                 activation_cleanup,
                 cleanup_id,
             )?;

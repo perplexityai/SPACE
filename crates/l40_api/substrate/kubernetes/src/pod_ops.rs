@@ -127,6 +127,9 @@ pub(super) enum RestoreContext<'a> {
         suspend_restore_source_node: Option<&'a str>,
         direct_node_name: Option<&'a str>,
         preferred_node_name: Option<&'a str>,
+        /// Target environment for an ordinary cold-boot restore
+        /// (`RuntimePlan::ColdBootRestore`); `None` for normal restores.
+        cold_boot_target_environment: Option<pplx_space_execution_spec::EnvironmentReference>,
         /// The runtime upgrade the pod boots the sandbox through; only a
         /// user restore's pod, a start's or a resume's, carries one. See
         /// [`super::pod_runtime_upgrade`].
@@ -192,6 +195,20 @@ impl<'a> PodCreateContext<'a> {
         }) = &mut self
         {
             *runtime_upgrade = upgrade;
+        }
+        self
+    }
+
+    pub(super) fn with_cold_boot_target_environment(
+        mut self,
+        target: Option<pplx_space_execution_spec::EnvironmentReference>,
+    ) -> Self {
+        if let Self::Restore(RestoreContext::UserRestore {
+            cold_boot_target_environment,
+            ..
+        }) = &mut self
+        {
+            *cold_boot_target_environment = target;
         }
         self
     }
@@ -391,6 +408,9 @@ pub(super) struct PodMaterializationOwnership {
     /// (`adapter/stopped_runtime_upgrade.rs`); that needs an activation
     /// attempt.
     runtime_upgrade: Option<super::pod_runtime_upgrade::PodUpgrade>,
+    /// Target environment for an ordinary cold-boot restore
+    /// (`RuntimePlan::ColdBootRestore`); `None` for normal restores.
+    cold_boot_target_environment: Option<pplx_space_execution_spec::EnvironmentReference>,
     /// `runtime_upgrade` is the one a kept pod carries, not one this
     /// activation decided: a resume taking over a restore whose own decision
     /// refused goes on only to settle that pod. Such an upgrade never makes
@@ -416,6 +436,7 @@ impl PodMaterializationOwnership {
             stopped_materialization_artifact_id: None,
             charge: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
             runtime_upgrade_kept: false,
             pod_materialization_entered: None,
         }
@@ -427,6 +448,16 @@ impl PodMaterializationOwnership {
         upgrade: Option<super::pod_runtime_upgrade::PodUpgrade>,
     ) -> Self {
         self.runtime_upgrade = upgrade;
+        self
+    }
+
+    /// Make a user-restore pod this creates cold-boot its checkpoint disk under
+    /// `target` without loading VM memory or invoking `UpgradeRuntime`.
+    pub(super) fn with_cold_boot_target_environment(
+        mut self,
+        target: Option<pplx_space_execution_spec::EnvironmentReference>,
+    ) -> Self {
+        self.cold_boot_target_environment = target;
         self
     }
 
@@ -536,6 +567,7 @@ pub(super) fn parse_pod_create_context<'a>(
                 .is_some()
                 .then_some(source_node_name)
                 .flatten(),
+            cold_boot_target_environment: None,
             runtime_upgrade: None,
         }));
     }

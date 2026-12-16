@@ -2340,68 +2340,80 @@ impl KubernetesSubstrate {
             // checkpoint the resume read. It only settles that pod; nothing
             // renders it on a new one, and the ordinary stale-pod rules
             // don't replace the pod first.
-            let (runtime_upgrade, runtime_upgrade_kept, kept_carrier) = match &restore_plan {
-                Some(plan) if target_state != SandboxLifecycle::Stopped => {
-                    let decided = self
-                        .decide_activation_runtime(
-                            sandbox_id,
-                            UpgradeActivation::Restore,
-                            plan.storage_uri.as_deref(),
-                            plan.source_node_name.as_deref(),
-                            intent.allows_runtime_upgrade,
-                        )
-                        .await;
-                    // A kept upgrade that can't be read may still run, so
-                    // the read's failure isn't a clean one.
-                    let kept = if intent.allows_runtime_upgrade && takes_over_restoring {
-                        match self.kept_runtime_upgrade(sandbox_id).await {
-                            Ok(kept) => kept,
-                            Err(error) => {
-                                node_work_may_run.store(true, Ordering::Release);
-                                return Err(error);
+            let (runtime_upgrade, cold_boot_target_environment, runtime_upgrade_kept, kept_carrier) =
+                match &restore_plan {
+                    Some(plan) if target_state != SandboxLifecycle::Stopped => {
+                        let decided = self
+                            .decide_activation_runtime(
+                                sandbox_id,
+                                UpgradeActivation::Restore,
+                                plan.storage_uri.as_deref(),
+                                plan.source_node_name.as_deref(),
+                                intent.allows_runtime_upgrade,
+                            )
+                            .await;
+                        // A kept upgrade that can't be read may still run, so
+                        // the read's failure isn't a clean one.
+                        let kept = if intent.allows_runtime_upgrade && takes_over_restoring {
+                            match self.kept_runtime_upgrade(sandbox_id).await {
+                                Ok(kept) => kept,
+                                Err(error) => {
+                                    node_work_may_run.store(true, Ordering::Release);
+                                    return Err(error);
+                                }
                             }
-                        }
-                    } else {
-                        None
-                    };
-                    match (decided, kept) {
-                        (
-                            Ok(super::runtime_upgrade::ActivationRuntimePlan::PodUpgrade(decided)),
-                            Some(kept),
-                        ) if decided.operation_id == kept.upgrade.operation_id => {
-                            (Some(decided), false, Some(kept.carrier))
-                        }
-                        (_, Some(kept)) => (Some(kept.upgrade), true, Some(kept.carrier)),
-                        (Ok(super::runtime_upgrade::ActivationRuntimePlan::NoWakeUpgrade), None) => {
-                            (None, false, None)
-                        }
-                        (
-                            Ok(super::runtime_upgrade::ActivationRuntimePlan::PodUpgrade(decided)),
-                            None,
-                        ) => (Some(decided), false, None),
-                        (
-                            Ok(super::runtime_upgrade::ActivationRuntimePlan::DropMemoryAndColdBoot(
-                                to_default,
-                            )),
-                            None,
-                        ) => {
-                            memory_drop_entered.store(true, Ordering::Release);
-                            return self
-                                .execute_restore_memory_drop(
-                                    sandbox_id,
-                                    prepared.restore_claim,
-                                    &mut fence_renewal,
+                        } else {
+                            None
+                        };
+                        match (decided, kept) {
+                            (
+                                Ok(super::runtime_upgrade::ActivationRuntimePlan::PodUpgrade(
+                                    decided,
+                                )),
+                                Some(kept),
+                            ) if decided.operation_id == kept.upgrade.operation_id => {
+                                (Some(decided), None, false, Some(kept.carrier))
+                            }
+                            (_, Some(kept)) => (Some(kept.upgrade), None, true, Some(kept.carrier)),
+                            (
+                                Ok(super::runtime_upgrade::ActivationRuntimePlan::NoWakeUpgrade),
+                                None,
+                            ) => (None, None, false, None),
+                            (
+                                Ok(super::runtime_upgrade::ActivationRuntimePlan::ColdBootRestore(
+                                    cold_boot,
+                                )),
+                                None,
+                            ) => (None, Some(cold_boot.to), false, None),
+                            (
+                                Ok(super::runtime_upgrade::ActivationRuntimePlan::PodUpgrade(
+                                    decided,
+                                )),
+                                None,
+                            ) => (Some(decided), None, false, None),
+                            (
+                                Ok(super::runtime_upgrade::ActivationRuntimePlan::DropMemoryAndColdBoot(
                                     to_default,
-                                    &memory_drop_owned_by_task,
-                                    phase_deadline,
-                                )
-                                .await;
+                                )),
+                                None,
+                            ) => {
+                                memory_drop_entered.store(true, Ordering::Release);
+                                return self
+                                    .execute_restore_memory_drop(
+                                        sandbox_id,
+                                        prepared.restore_claim,
+                                        &mut fence_renewal,
+                                        to_default,
+                                        &memory_drop_owned_by_task,
+                                        phase_deadline,
+                                    )
+                                    .await;
+                            }
+                            (Err(refusal), None) => return Err(refusal),
                         }
-                        (Err(refusal), None) => return Err(refusal),
                     }
-                }
-                _ => (None, false, None),
-            };
+                    _ => (None, None, false, None),
+                };
             pod_step_entered.store(true, Ordering::Release);
             // Boxed: `ensure_pod_exists` is a large future; inlining it here
             // overflows the test thread's stack.
@@ -2433,6 +2445,7 @@ impl KubernetesSubstrate {
                     )
                     .with_charge(&intent.charge)
                     .upgrading_runtime(runtime_upgrade.clone())
+                    .with_cold_boot_target_environment(cold_boot_target_environment)
                     .keeping_runtime_upgrade(runtime_upgrade_kept)
                     .with_pod_materialization_entered(Arc::clone(&pod_materialization_entered)),
                 ),

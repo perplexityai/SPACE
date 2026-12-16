@@ -411,6 +411,103 @@ async fn restore_within(
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn restore_pair_cold_boots_a_deprecated_checkpoint_on_the_default() -> Result<(), BoxError> {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (mut substrate, cluster) = user_restore_subject(&db.pool, sandbox_id).await?;
+    block_e0_for_e1(&db.pool, &[E1]).await?;
+    deprecate_e0(&db.pool).await?;
+    substrate.k8s.runtime_upgrade_at_activation = RuntimeUpgradeAtActivation::RestoreOnly {
+        from: E0.parse()?,
+        to: E1.parse()?,
+    };
+    let result = restore(&substrate, sandbox_id).await;
+    let annotations = |key| cluster.pods.created_annotations(key);
+    let checkpoints = annotations(SANDBOX_CHECKPOINT_ANNOTATION);
+    assert!(!checkpoints.is_empty(), "no pod: {result:?}");
+    assert!(
+        checkpoints
+            .iter()
+            .all(|v| v.as_deref() == Some("suspend-cold-boot"))
+    );
+    for (key, value) in [
+        ("space.pplx.net/restore-target-environment", E1),
+        (SANDBOX_SUSPEND_RESTORE_SOURCE_NODE_ANNOTATION, "node-a"),
+    ] {
+        assert!(
+            annotations(key).iter().all(|v| v.as_deref() == Some(value)),
+            "{key}"
+        );
+    }
+    assert_no_upgrade(&cluster, &db.pool, sandbox_id).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restore_pair_leaves_a_deprecated_stopped_start_alone() -> Result<(), BoxError> {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let (db, sandbox_id, mut substrate, cluster) = start_subject("stopped", true).await?;
+    substrate.k8s.runtime_upgrade_at_activation = RuntimeUpgradeAtActivation::RestoreOnly {
+        from: E0.parse()?,
+        to: E1.parse()?,
+    };
+    let result = start(&substrate, sandbox_id).await;
+    let checkpoints = cluster
+        .pods
+        .created_annotations(SANDBOX_CHECKPOINT_ANNOTATION);
+    assert!(
+        !checkpoints.is_empty(),
+        "no start pod: {:?}",
+        result.as_ref().err()
+    );
+    assert!(checkpoints.iter().all(|v| !matches!(
+        v.as_deref(),
+        Some("suspend-cold-boot" | RUNTIME_UPGRADE_CHECKPOINT)
+    )));
+    assert!(
+        cluster
+            .pods
+            .created_annotations("space.pplx.net/restore-target-environment")
+            .iter()
+            .all(Option::is_none)
+    );
+    assert_no_upgrade(&cluster, &db.pool, sandbox_id).await
+}
+
+async fn assert_no_upgrade(
+    cluster: &Cluster,
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+) -> Result<(), BoxError> {
+    let received = wakes(cluster);
+    assert!(!received.is_empty(), "ordinary wake was never sent");
+    assert!(received.iter().all(|wake| wake.runtime_upgrade.is_none()));
+    assert!(
+        cluster
+            .worker
+            .first_call(super::runtime_upgrade_fixture::GET_RUNTIME_UPGRADE)
+            .is_none()
+    );
+    assert!(
+        cluster
+            .pods
+            .created_annotations(SANDBOX_RUNTIME_UPGRADE_OPERATION_ID_ANNOTATION)
+            .iter()
+            .all(Option::is_none)
+    );
+    assert!(
+        pplx_space_sandbox_store::runtime_upgrade_dispatches::get(pool, sandbox_id)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_user_restore_off_a_blocked_environment_boots_its_pod_by_the_upgrade()
 -> Result<(), BoxError> {
     if !pplx_space_node_api_sim::enter_sim_worker_process() {
@@ -673,6 +770,25 @@ async fn a_stranded_sandbox_is_refused_before_any_wake_and_its_restore_released(
     Ok(())
 }
 
+async fn deprecate_e0(pool: &sqlx::PgPool) -> Result<(), BoxError> {
+    use pplx_space_runtime_environment_policy_store::{
+        PolicyChange, PolicyChangeReason, RuntimeEnvironmentState, set_environment_state,
+    };
+    let mut tx = pool.begin().await?;
+    set_environment_state(
+        &mut *tx,
+        E0.parse()?,
+        RuntimeEnvironmentState::Deprecated,
+        &PolicyChange {
+            actor: None,
+            reason: PolicyChangeReason::new("test deprecation")?,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// A sandbox in `lifecycle` whose last execution E0 ran on `node-a`, with E0
 /// blocked (or, with `deprecated`, deprecated) in favor of E1, on a
 /// scripted node, with the decision at activation enabled.
@@ -693,21 +809,7 @@ async fn start_subject(
     // The stopped disk's node is the one its start is placed on.
     let (sandbox_id, node_id) = seed_sandbox_on_e0(&pool, lifecycle).await?;
     if deprecated {
-        use pplx_space_runtime_environment_policy_store::{
-            PolicyChange, PolicyChangeReason, RuntimeEnvironmentState, set_environment_state,
-        };
-        let mut tx = pool.begin().await?;
-        set_environment_state(
-            &mut *tx,
-            E0.parse()?,
-            RuntimeEnvironmentState::Deprecated,
-            &PolicyChange {
-                actor: None,
-                reason: PolicyChangeReason::new("test deprecation")?,
-            },
-        )
-        .await?;
-        tx.commit().await?;
+        deprecate_e0(&pool).await?;
     }
     let cluster = Cluster::start(&pool, node_id, backup_enqueued()).await?;
     // The start's upgrade boots the sandbox; nothing publishes it stopped.

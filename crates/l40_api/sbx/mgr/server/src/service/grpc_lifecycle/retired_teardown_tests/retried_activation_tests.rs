@@ -571,6 +571,8 @@ async fn a_retry_waiting_on_a_rollback_cleanup_sees_its_receipt() {
         let retry =
             service.start_from_checkpoint(crate::service::create::StartFromCheckpointLaunch {
                 vcpu: None,
+                memory_mib: None,
+                cold_boot_target_environment: None,
                 activation_auto_lifecycle: None,
                 operation_activation_attempt_id: None,
                 sandbox: &row,

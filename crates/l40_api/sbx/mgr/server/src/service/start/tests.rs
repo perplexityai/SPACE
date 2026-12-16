@@ -1682,6 +1682,8 @@ async fn a_checkpoint_launch_refuses_a_stopped_target() {
             std::time::Duration::from_secs(20),
             service.start_from_checkpoint(StartFromCheckpointLaunch {
                 vcpu: None,
+                memory_mib: None,
+                cold_boot_target_environment: None,
                 activation_auto_lifecycle: None,
                 operation_activation_attempt_id: None,
                 sandbox: &sandbox,

@@ -6720,6 +6720,7 @@ mod kubernetes_tests {
                 suspend_restore_source_node: Some("source-node"),
                 direct_node_name: Some("source-node"),
                 preferred_node_name: None,
+                cold_boot_target_environment: None,
                 runtime_upgrade: None,
             }),
             PodCreateContext::Restore(RestoreContext::Evacuation {
@@ -9145,6 +9146,7 @@ mod kubernetes_tests {
             suspend_restore_source_node: Some("source-node"),
             direct_node_name: Some("source-node"),
             preferred_node_name: None,
+            cold_boot_target_environment: None,
             runtime_upgrade: None,
         });
 
@@ -10130,6 +10132,7 @@ mod kubernetes_tests {
                     suspend_restore_source_node: Some("source-node"),
                     direct_node_name: None,
                     preferred_node_name: Some("source-node"),
+                    cold_boot_target_environment: None,
                     runtime_upgrade: None,
                 }))
             ),
@@ -10215,6 +10218,7 @@ mod kubernetes_tests {
                 suspend_restore_source_node: None,
                 direct_node_name: None,
                 preferred_node_name: None,
+                cold_boot_target_environment: None,
                 runtime_upgrade: None,
             }))
         ));

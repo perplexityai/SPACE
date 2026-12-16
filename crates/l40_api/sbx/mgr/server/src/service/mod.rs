@@ -2080,6 +2080,7 @@ mod cleanup;
 mod cleanup_executor;
 mod cleanup_support;
 mod cleanup_targets;
+mod cold_boot_restore;
 mod create;
 mod create_support;
 mod guest_image;

@@ -1978,17 +1978,24 @@ fn spawn_guarded_start_state_transition(
     Ok(())
 }
 
+pub(super) enum RestoreFinalizerCleanup {
+    None,
+    RemoveSnapshotDir(String),
+    DiscardColdBootBackup,
+}
+
 pub(super) fn spawn_restore_state_transition(
     service: &SandboxManagerService,
     sandbox_id: String,
     process_env: BTreeMap<String, String>,
     final_state: SandboxState,
-    snapshot_dir: Option<String>,
+    post_commit_cleanup: RestoreFinalizerCleanup,
     mut cleanup_guard: ActivationCleanupGuard,
     cleanup_id: SandboxCleanupEpisodeId,
 ) -> Result<(), Status> {
     let db = service.db.clone();
     let node_manager = service.node_manager.clone();
+    let cache_root = service.cache_root().to_path_buf();
     let span_sandbox_id = sandbox_id.clone();
     service.spawn_detached_state_writer("RestoreFinalizer", &span_sandbox_id, async move {
         match complete_restore_and_mark_final(
@@ -2001,8 +2008,19 @@ pub(super) fn spawn_restore_state_transition(
         .await
         {
             Ok(()) => {
-                if let Some(snapshot_dir) = snapshot_dir {
-                    cleanup_restored_snapshot_dir_async(&sandbox_id, &snapshot_dir, &node_manager);
+                match post_commit_cleanup {
+                    RestoreFinalizerCleanup::DiscardColdBootBackup => {
+                        super::cold_boot_restore::discard_preserved_cold_boot(
+                            &cache_root,
+                            &node_manager,
+                            &sandbox_id,
+                        )
+                        .await;
+                    }
+                    RestoreFinalizerCleanup::RemoveSnapshotDir(snapshot_dir) => {
+                        cleanup_restored_snapshot_dir_async(&sandbox_id, &snapshot_dir, &node_manager);
+                    }
+                    RestoreFinalizerCleanup::None => {}
                 }
                 cleanup_guard.complete_success();
             }

@@ -1599,6 +1599,8 @@ impl SandboxManagerService {
                 let sandbox = self.lookup_sandbox(&id)?;
                 self.start_from_checkpoint(StartFromCheckpointLaunch {
                     vcpu: None,
+                    memory_mib: None,
+                    cold_boot_target_environment: None,
                     activation_auto_lifecycle: None,
                     operation_activation_attempt_id: None,
                     sandbox: &sandbox,

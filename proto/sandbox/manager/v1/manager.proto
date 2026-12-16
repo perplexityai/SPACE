@@ -617,6 +617,11 @@ message StartRequest {
   // `RestoreArtifactAsNewContext.artifact_snapshot_id`, which the fork
   // transport already checks against its URI locally.
   optional string expected_local_artifact_id = 20;
+  // Required with `checkpoint = "suspend-cold-boot"` (and refused on any other
+  // checkpoint): the exact target execution environment reference (`sha256:...`)
+  // to cold-boot the suspended sandbox's disk under without restoring VM memory
+  // or mutating the source checkpoint.
+  optional string cold_boot_target_environment = 21;
 }
 
 message StartResponse {

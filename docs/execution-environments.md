@@ -2629,8 +2629,8 @@ refused create against a sandbox-manager that predates `refused_attempt_id`.
 
 On Kubernetes, the control plane can decide a runtime upgrade when a stopped
 sandbox starts or a suspended one resumes, before it dispatches the activation.
-`SPACE_RUNTIME_UPGRADE_AT_ACTIVATION_ENABLED` turns it on; it's off by default,
-and off, every start and restore proceeds as recorded. The decision lives in
+`SPACE_RUNTIME_UPGRADE_AT_ACTIVATION_ENABLED` turns on the broad policy.
+Both automatic upgrade modes are off by default. The decision lives in
 `crates/l40_api/substrate/core/src/runtime_upgrade.rs`, and the
 Kubernetes substrate runs it from its stopped-start path and from every
 restore into the started lifecycle: user resumes, connect-time wakes and
@@ -2640,6 +2640,32 @@ environment. Direct doesn't decide upgrades. Edges come only from
 environment observations"), so until nodes on a build that publishes
 observations have reported, every move off an environment that may not execute
 is stranded.
+
+For a restore-only transition, leave the broad flag off and set
+`SPACE_RUNTIME_UPGRADE_RESTORE_PAIR` to two comma-separated environment
+references (source digest first, then target digest, both including `sha256:`).
+Setting the pair explicitly authorizes losing RAM and process state, not disk
+contents. Only a deprecated source with a certified upgrade edge to the named,
+allowed cluster default qualifies. Changing the default doesn't extend consent.
+The worker cold-boots the checkpoint disk without an offline snapshot rewrite.
+Starts aren't opted in. A present pair takes precedence over the broad flag;
+malformed or identical references disable automatic upgrades. Mandatory memory
+retirement still applies independently.
+
+This is an ordinary restore, not an `UpgradeRuntime` operation. The selected
+artifact remains a full checkpoint. The pod carries `suspend-cold-boot` and
+the required target environment. The worker uses the local disk or the
+downloaded disk, skipping the saved memory and VM state. The next suspend
+captures the new environment; a subsequent compatible restore resumes normally.
+
+Keep the pair unset until every API and cluster controller understands it and
+eligible workers have the new shim and sandbox-manager. An older sender could
+resume the original environment, and an incompatible worker can refuse the
+new checkpoint mode. Verify target placement before enabling the pair on both
+services. To roll back, unset the pair everywhere, leave the broad flag off,
+and let in-flight restores finish or safely expire before downgrading. Keep
+support for already-booted target environments. Disabling cold restore can't
+recover RAM already discarded.
 
 1. **Evidence.** A resume reads the producer of the checkpoint it would load,
    which the restore plan already chose: the full `snapshots` row at the
@@ -2680,7 +2706,8 @@ is stranded.
    lock and re-reading under `FOR KEY SHARE` on `runtime_environment_policy`
    when a `deprecated` or `memory_retired` environment can apply. With no cluster default, or on the default or an `allowed`
    environment, nothing moves. A suspended sandbox on a `deprecated` environment
-   whose memory isn't retired restores where it is. When `memory_retired = true`
+   whose memory isn't retired restores where it is unless the explicit
+   restore pair above qualifies it for a cold boot. When `memory_retired = true`
    (`deprecated` or `blocked`), `Restore` always evaluates the plan (even with
    `SPACE_RUNTIME_UPGRADE_AT_ACTIVATION_ENABLED` off), picking
    `DropMemoryAndColdBoot` (`drop_memory_and_cold_boot`, `cause = "memory_retired"`)

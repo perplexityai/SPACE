@@ -722,7 +722,7 @@ async fn restore_finalizer_retains_cleanup_until_state_persistence_succeeds() {
             sandbox_id,
             BTreeMap::new(),
             final_state,
-            Some(snapshot_dir.to_string_lossy().into_owned()),
+            RestoreFinalizerCleanup::RemoveSnapshotDir(snapshot_dir.to_string_lossy().into_owned()),
             cleanup_guard,
             cleanup_id,
         )

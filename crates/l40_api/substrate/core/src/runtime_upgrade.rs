@@ -11,13 +11,13 @@
 //! * a memory edge reaches the cluster default, so a suspended sandbox
 //!   restores normally and the node's restore-consumer selection loads the
 //!   checkpoint under the default;
-//! * an upgrade edge reaches the default, so the node runs its runtime upgrade
+//! * the operator selected this exact deprecated source and allowed default,
+//!   and a certified disk edge permits an ordinary restore without memory;
+//! * under the broad policy an upgrade edge reaches the default, so the node runs its runtime upgrade
 //!   (`UpgradeRuntime`) instead: a fenced cold boot of the disk under the
 //!   default that keeps files, loses memory and records the default as the
 //!   sandbox's consumer without rewriting the checkpoint's producer. A
-//!   suspended sandbox's memory is discarded only when an operator blocked its
-//!   environment (or dropped to a disk artifact under the restore lease when
-//!   its checkpoint memory is retired);
+//!   suspended sandbox's memory is discarded by this operation only under a block;
 //! * nothing reaches the default, or only an upgrade edge reaches it from an
 //!   environment no operator blocked for a suspended sandbox, so the sandbox
 //!   is stranded and the activation is refused until an operator acts.
@@ -25,7 +25,7 @@
 //! A stopped sandbox on a `deprecated` environment is upgraded as well when an
 //! edge allows it: a cold start loses nothing a plain start would keep. A
 //! suspended one on a `deprecated` environment restores as recorded unless its
-//! memory is retired. With no
+//! memory is retired or the operator selected that exact restore pair. With no
 //! cluster default the policy narrows nothing, and every activation proceeds
 //! as recorded.
 //!
@@ -53,20 +53,29 @@ mod tests;
 
 /// Whether resume and start decide a runtime upgrade.
 ///
-/// Off, every activation proceeds as recorded, as before. The decision runs
-/// in each process that drives activations, the API and the cluster
-/// controller, so both read the same switch ([`Self::ENV`]).
+/// The API and cluster controller read the same settings. An explicit
+/// restore pair takes precedence over the broad switch. Neither setting
+/// overrides mandatory memory retirement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RuntimeUpgradeAtActivation {
     #[default]
     Disabled,
     Enabled,
+    /// Allow a cold restore from just this deprecated source to this default.
+    RestoreOnly {
+        from: EnvironmentReference,
+        to: EnvironmentReference,
+    },
 }
 
 impl RuntimeUpgradeAtActivation {
     /// `1`, `true`, `yes`, `on` or `enabled`, in any case, turns the decision
     /// on; unset or anything else keeps it off.
     pub const ENV: &'static str = "SPACE_RUNTIME_UPGRADE_AT_ACTIVATION_ENABLED";
+
+    /// Explicit consent to discard RAM for one certified source,target pair.
+    /// Leave the broad activation switch off during a restore-only rollout.
+    pub const RESTORE_PAIR_ENV: &'static str = "SPACE_RUNTIME_UPGRADE_RESTORE_PAIR";
 
     pub fn from_enabled(enabled: bool) -> Self {
         if enabled {
@@ -77,9 +86,41 @@ impl RuntimeUpgradeAtActivation {
     }
 
     pub fn from_env() -> Self {
-        Self::from_enabled(pplx_space_env_vars::env_flag_var(Self::ENV, false))
+        Self::from_settings(
+            std::env::var(Self::RESTORE_PAIR_ENV),
+            pplx_space_env_vars::env_flag_var(Self::ENV, false),
+        )
     }
 
+    fn from_settings(pair: Result<String, std::env::VarError>, broad: bool) -> Self {
+        match pair {
+            Ok(pair) => Self::restore_pair(&pair),
+            Err(std::env::VarError::NotPresent) => Self::from_enabled(broad),
+            Err(std::env::VarError::NotUnicode(_)) => Self::Disabled,
+        }
+    }
+
+    fn restore_pair(raw: &str) -> Self {
+        let Some((from, to)) = raw.split_once(',') else {
+            return Self::Disabled;
+        };
+        let (from, to) = (from.trim(), to.trim());
+        if !from.starts_with("sha256:") || !to.starts_with("sha256:") {
+            return Self::Disabled;
+        }
+        match (from.parse(), to.parse()) {
+            (Ok(from), Ok(to)) if from != to => Self::RestoreOnly { from, to },
+            _ => Self::Disabled,
+        }
+    }
+
+    pub fn enables(self, activation: UpgradeActivation) -> bool {
+        self == Self::Enabled
+            || (matches!(self, Self::RestoreOnly { .. })
+                && activation == UpgradeActivation::Restore)
+    }
+
+    /// Only the broad mode may initiate a separate runtime upgrade.
     pub fn is_enabled(self) -> bool {
         self == Self::Enabled
     }
@@ -399,6 +440,14 @@ pub struct EnvironmentMove {
     pub cause: UpgradeCause,
 }
 
+/// A disk boot during ordinary restore. Unlike an environment move, this
+/// doesn't authorize a worker upgrade or carry an upgrade operation ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ColdBootRestore {
+    pub from: EnvironmentReference,
+    pub to: EnvironmentReference,
+}
+
 /// What an activation does about its runtime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimePlan {
@@ -407,6 +456,8 @@ pub enum RuntimePlan {
     /// Restore as usual; a memory edge lets the node load the checkpoint
     /// under the default.
     RestoreOnDefault(EnvironmentMove),
+    /// Restore the selected checkpoint's disk without loading RAM or VM state.
+    ColdBootRestore(ColdBootRestore),
     /// Drop checkpoint memory under the restore lease and pin the disk artifact,
     /// parking `suspended` (`503`) until disk-only cold boot lands.
     DropMemoryAndColdBoot(EnvironmentMove),
@@ -422,10 +473,41 @@ impl RuntimePlan {
         match self {
             Self::AsRecorded => "as_recorded",
             Self::RestoreOnDefault(_) => "restore_on_default",
+            Self::ColdBootRestore(_) => "cold_boot_restore",
             Self::DropMemoryAndColdBoot(_) => "drop_memory_and_cold_boot",
             Self::ColdBootUpgrade(_) => "cold_boot_upgrade",
             Self::Stranded(_) => "stranded",
         }
+    }
+}
+
+impl RuntimeUpgradeAtActivation {
+    /// Plan an automatic activation. Retirement is mandatory even when
+    /// automatic upgrades are disabled. Never widen a pair to a new default.
+    pub fn plan(
+        self,
+        policy: &RuntimeEnvironmentPolicy,
+        retired: &BTreeSet<EnvironmentReference>,
+        activation: UpgradeActivation,
+        from: EnvironmentReference,
+        catalog: Option<&CatalogEnvironment>,
+    ) -> RuntimePlan {
+        if self == Self::Enabled
+            || (activation == UpgradeActivation::Restore && retired.contains(&from))
+        {
+            return decide(policy, retired, activation, from, catalog);
+        }
+        if let Self::RestoreOnly { from: source, to } = self
+            && activation == UpgradeActivation::Restore
+            && from == source
+            && policy.default_environment == Some(to)
+            && policy.environments.get(&from) == Some(&RuntimeEnvironmentState::Deprecated)
+            && policy.environments.get(&to) == Some(&RuntimeEnvironmentState::Allowed)
+            && catalog.is_some_and(|row| row.reference == from && row.upgrade_edges.contains(&to))
+        {
+            return RuntimePlan::ColdBootRestore(ColdBootRestore { from, to });
+        }
+        RuntimePlan::AsRecorded
     }
 }
 
@@ -507,11 +589,7 @@ const OPERATION_NAMESPACE: uuid::Uuid = uuid::uuid!("2f1d8f0e-6c0b-4c4b-9a37-9c4
 
 impl EnvironmentMove {
     /// What the upgrade runs under: the environment's state. A suspended
-    /// sandbox's memory is lost only under a block or memory retirement, the
-    /// audited admin writes that name the environment. A missing state names
-    /// nothing, since setting the first default leaves every other environment
-    /// without one, and a deprecated environment without memory retirement
-    /// moves only stopped sandboxes, so neither consents to memory loss.
+    /// sandbox's memory may be lost under a block or memory retirement.
     pub fn authorization(
         &self,
         activation: UpgradeActivation,

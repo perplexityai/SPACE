@@ -976,7 +976,7 @@ async fn redrive_cross_node_fences_predecessor_upgrade_mismatch_and_refused_meta
                 &cl_lag,
                 SandboxLifecycle::Restoring,
                 (Some("src"), Some("pred-old"), Some("s3://b/s")),
-                (None, None, None),
+                (None, None, None, None),
             )
             .await;
         match want_ok {

@@ -276,6 +276,8 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
             Duration::from_secs(20),
             service.start_from_checkpoint(StartFromCheckpointLaunch {
                 vcpu: None,
+                memory_mib: None,
+                cold_boot_target_environment: None,
                 activation_auto_lifecycle: None,
                 operation_activation_attempt_id: None,
                 sandbox: &row,
@@ -449,6 +451,8 @@ async fn a_runtime_upgrade_fence_refuses_a_concurrent_restore_before_allocation(
         Duration::from_secs(20),
         service.start_from_checkpoint(StartFromCheckpointLaunch {
             vcpu: None,
+            memory_mib: None,
+            cold_boot_target_environment: None,
             activation_auto_lifecycle: None,
             operation_activation_attempt_id: None,
             sandbox: &row,

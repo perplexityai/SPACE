@@ -321,6 +321,7 @@ fn restore_placement_sample_reflects_pin_shape() {
         suspend_restore_source_node: Some("source-node"),
         direct_node_name: None,
         preferred_node_name: Some("source-node"),
+        cold_boot_target_environment: None,
         runtime_upgrade: None,
     });
     let required = restore_placement_sample(&portable, true).unwrap();
@@ -339,6 +340,7 @@ fn restore_placement_sample_reflects_pin_shape() {
         suspend_restore_source_node: Some("source-node"),
         direct_node_name: Some("source-node"),
         preferred_node_name: None,
+        cold_boot_target_environment: None,
         runtime_upgrade: None,
     });
     let local_sample = restore_placement_sample(&local, true).unwrap();
@@ -351,6 +353,7 @@ fn restore_placement_sample_reflects_pin_shape() {
         suspend_restore_source_node: None,
         direct_node_name: None,
         preferred_node_name: None,
+        cold_boot_target_environment: None,
         runtime_upgrade: None,
     });
     let cross = restore_placement_sample(&storage_only, true).unwrap();
@@ -550,6 +553,7 @@ fn pre_bound_node_and_metric_path_are_reported_per_context() {
         suspend_restore_source_node: Some("source-node"),
         direct_node_name: Some("source-node"),
         preferred_node_name: None,
+        cold_boot_target_environment: None,
         runtime_upgrade: None,
     });
     assert_eq!(local_restore.direct_node_name(), Some("source-node"));
@@ -565,6 +569,7 @@ fn pre_bound_node_and_metric_path_are_reported_per_context() {
         suspend_restore_source_node: Some("source-node"),
         direct_node_name: None,
         preferred_node_name: Some("source-node"),
+        cold_boot_target_environment: None,
         runtime_upgrade: None,
     });
     assert_eq!(portable_restore.direct_node_name(), None);

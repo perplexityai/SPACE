@@ -270,6 +270,100 @@ fn a_deprecated_environment_moves_only_stopped_sandboxes_and_only_along_an_edge(
 }
 
 #[test]
+fn restore_pair_scopes_memory_loss_to_a_certified_deprecated_restore() {
+    use RuntimeEnvironmentState::{Allowed, Deprecated};
+    use UpgradeActivation::{Restore, Start};
+    let pair = RuntimeUpgradeAtActivation::from_settings(Ok(format!("{},{}", e0(), e1())), true);
+    assert_eq!(
+        RuntimeUpgradeAtActivation::from_settings(Err(std::env::VarError::NotPresent), true),
+        RuntimeUpgradeAtActivation::Enabled
+    );
+    assert!(pair.enables(Restore));
+    assert!(!pair.is_enabled());
+    assert!(!pair.enables(Start));
+    for raw in [
+        String::new(),
+        "true".into(),
+        format!("{},{}", e0(), e0()),
+        format!("{},bad", e0()),
+        format!("{},{},{}", e0(), e1(), e2()),
+    ] {
+        assert_eq!(
+            RuntimeUpgradeAtActivation::from_settings(Ok(raw), true),
+            RuntimeUpgradeAtActivation::Disabled
+        );
+    }
+    let current = policy(Some(e1()), &[(e0(), Deprecated), (e1(), Allowed)]);
+    let source = with_edges(catalog().remove(0), &[e1(), e2()], &[]);
+    let none = BTreeSet::new();
+    let other_source = with_edges(catalog().remove(2), &[e1()], &[]);
+    let other_policy = policy(Some(e1()), &[(e2(), Deprecated), (e1(), Allowed)]);
+    assert_eq!(
+        pair.plan(&other_policy, &none, Restore, e2(), Some(&other_source)),
+        RuntimePlan::AsRecorded
+    );
+    let plan = |p: &RuntimeEnvironmentPolicy, activation, row: &CatalogEnvironment| {
+        pair.plan(p, &none, activation, e0(), Some(row))
+    };
+    let expected = RuntimePlan::ColdBootRestore(ColdBootRestore {
+        from: e0(),
+        to: e1(),
+    });
+    assert_eq!(plan(&current, Restore, &source), expected);
+    assert_eq!(expected.as_str(), "cold_boot_restore");
+    assert_eq!(
+        pair.plan(&current, &none, Restore, e0(), None),
+        RuntimePlan::AsRecorded
+    );
+    assert_eq!(
+        plan(&current, Restore, &other_source),
+        RuntimePlan::AsRecorded
+    );
+    let memory_only = with_edges(catalog().remove(0), &[], &[e1()]);
+    assert_eq!(
+        plan(&current, Restore, &memory_only),
+        RuntimePlan::AsRecorded
+    );
+    assert_eq!(plan(&current, Start, &source), RuntimePlan::AsRecorded);
+    assert_eq!(
+        plan(&current, Restore, &catalog()[0]),
+        RuntimePlan::AsRecorded
+    );
+    for other in [
+        policy(None, &[(e0(), Deprecated), (e1(), Allowed)]),
+        policy(Some(e1()), &[(e0(), Deprecated), (e1(), Deprecated)]),
+        policy(
+            Some(e1()),
+            &[(e0(), RuntimeEnvironmentState::Blocked), (e1(), Allowed)],
+        ),
+        policy(Some(e2()), &[(e0(), Deprecated), (e2(), Allowed)]),
+        policy(Some(e1()), &[(e0(), Allowed), (e1(), Allowed)]),
+        policy(Some(e1()), &[(e1(), Allowed)]),
+    ] {
+        assert_eq!(plan(&other, Restore, &source), RuntimePlan::AsRecorded);
+    }
+    for mode in [
+        RuntimeUpgradeAtActivation::Disabled,
+        RuntimeUpgradeAtActivation::Enabled,
+    ] {
+        assert_eq!(
+            mode.plan(&current, &none, Restore, e0(), Some(&source)),
+            RuntimePlan::AsRecorded
+        );
+    }
+    assert!(matches!(
+        pair.plan(
+            &current,
+            &BTreeSet::from([e0()]),
+            Restore,
+            e0(),
+            Some(&source)
+        ),
+        RuntimePlan::DropMemoryAndColdBoot(_)
+    ));
+}
+
+#[test]
 fn a_blocked_environment_moves_every_activation_or_strands_it() {
     use RuntimeEnvironmentState::{Allowed, Blocked};
     let policy = policy(Some(e1()), &[(e0(), Blocked), (e1(), Allowed)]);

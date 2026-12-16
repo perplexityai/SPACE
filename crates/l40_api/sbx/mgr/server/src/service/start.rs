@@ -119,6 +119,10 @@ struct StartSandboxContext {
     open_activation_claim_eligible: bool,
     restore_artifact_as_new: Option<RestoreArtifactAsNewContext>,
     identity_free_direct_authority: IdentityFreeDirectActivationAuthority,
+    /// Set only on `checkpoint = "suspend-cold-boot"`: the target execution
+    /// environment to cold-boot the suspended sandbox's disk under without
+    /// restoring VM memory.
+    cold_boot_target_environment: Option<pplx_space_execution_spec::EnvironmentReference>,
     /// Set only by the runtime upgrade operation, never from the wire: this
     /// cold boot is that upgrade's, and may pass its activation fence.
     runtime_upgrade: Option<crate::db::RuntimeUpgradeOperationId>,
@@ -259,7 +263,7 @@ fn interrupted_restore_action(
     restore_artifact_as_new: bool,
 ) -> InterruptedRestoreAction {
     let state = state.into();
-    let suspend_restore = checkpoint == SUSPEND_CHECKPOINT
+    let suspend_restore = super::cold_boot_restore::is_suspend_checkpoint(checkpoint)
         && (matches!(
             state.unowned(),
             Some(SandboxState::Suspended | SandboxState::Restoring)
@@ -408,6 +412,13 @@ impl StartSandboxContext {
             _ => CrossNodeRestoreTarget::SuspendedCheckpoint,
         };
 
+        let cold_boot_target_environment =
+            super::cold_boot_restore::parse_cold_boot_target_environment(
+                &checkpoint,
+                target_state,
+                req.cold_boot_target_environment.as_deref(),
+            )?;
+
         Ok(Self {
             activation_auto_lifecycle: req
                 .activation_auto_lifecycle
@@ -435,6 +446,7 @@ impl StartSandboxContext {
             open_activation_claim_eligible,
             restore_artifact_as_new,
             identity_free_direct_authority: IdentityFreeDirectActivationAuthority::Denied,
+            cold_boot_target_environment,
             runtime_upgrade: None,
             expected_node_execution: None,
         })
@@ -962,7 +974,7 @@ impl SandboxManagerService {
             }
             Err(status)
                 if status.code() == tonic::Code::NotFound
-                    && (ctx.checkpoint == SUSPEND_CHECKPOINT
+                    && (super::cold_boot_restore::is_suspend_checkpoint(&ctx.checkpoint)
                         || ctx.restore_artifact_as_new.is_some()) =>
             {
                 if restrict_to_template_manager_owned {
@@ -1659,6 +1671,13 @@ impl SandboxManagerService {
             )));
         }
 
+        // Crash-safe rollback: if an earlier ColdBootRestore failed or crashed
+        // before reaching Started, restore the preserved pre-boot `instance/`,
+        // `metadata.json`, and SQLite `execution_metadata` before either an
+        // ordinary E0 resume or a retried E1 cold boot proceeds.
+        super::cold_boot_restore::rollback_interrupted_cold_boot_restore(self, &sandbox.id).await?;
+        sandbox = self.lookup_sandbox(&sandbox.id)?;
+
         self.resolve_start_context_route_identity(&sandbox, ctx)?;
         // Ask before staging the snapshot and before `restore_started`, so a
         // retry the control plane already retired neither stages a snapshot
@@ -1763,6 +1782,8 @@ impl SandboxManagerService {
         let result = self
             .start_from_checkpoint(StartFromCheckpointLaunch {
                 vcpu: ctx.req_vcpu,
+                memory_mib: ctx.req_memory_mib,
+                cold_boot_target_environment: ctx.cold_boot_target_environment,
                 activation_auto_lifecycle: ctx.activation_auto_lifecycle.as_ref(),
                 operation_activation_attempt_id: ctx.operation_activation_attempt_id,
                 sandbox: &sandbox,
@@ -1962,6 +1983,8 @@ impl SandboxManagerService {
         let response = self
             .start_from_checkpoint(StartFromCheckpointLaunch {
                 vcpu: ctx.req_vcpu,
+                memory_mib: None,
+                cold_boot_target_environment: None,
                 activation_auto_lifecycle: ctx.activation_auto_lifecycle.as_ref(),
                 operation_activation_attempt_id: ctx.operation_activation_attempt_id,
                 sandbox: &sandbox,
@@ -2125,7 +2148,7 @@ impl SandboxManagerService {
                 policy,
             )?;
         }
-        let restore_cleanup_id = if checkpoint == SUSPEND_CHECKPOINT {
+        let restore_cleanup_id = if super::cold_boot_restore::is_suspend_checkpoint(&checkpoint) {
             self.checkpoint_restore_cleanup_episode_id(&sandbox)?
         } else {
             None
@@ -2195,7 +2218,8 @@ impl SandboxManagerService {
         // and flipped the local row to `Started` must reattach to the live
         // runtime. This covers both suspend-checkpoint restores and
         // restore-as-new cold boots whose successful response was lost.
-        if (checkpoint == SUSPEND_CHECKPOINT || start_ctx.restore_artifact_as_new.is_some())
+        if (super::cold_boot_restore::is_suspend_checkpoint(&checkpoint)
+            || start_ctx.restore_artifact_as_new.is_some())
             && let Some(response) = checkpoint_start_response_for_existing_started_sandbox(
                 &sandbox,
                 target_state,

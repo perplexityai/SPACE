@@ -193,7 +193,14 @@ impl KubernetesSubstrate {
                 upgrade.target,
             ),
             RestoreContext::UserRestore {
+                cold_boot_target_environment: Some(target),
+                ..
+            } => pplx_space_substrate_placement::environment_placement::pod_environment(
+                gate, *target,
+            ),
+            RestoreContext::UserRestore {
                 runtime_upgrade: None,
+                cold_boot_target_environment: None,
                 ..
             }
             | RestoreContext::Evacuation { .. } => {
@@ -436,6 +443,7 @@ impl KubernetesSubstrate {
                 suspend_restore_source_node,
                 direct_node_name,
                 preferred_node_name,
+                cold_boot_target_environment,
                 runtime_upgrade,
             }) => {
                 // Source-aware shortlist, computed at request-build time so
@@ -487,6 +495,7 @@ impl KubernetesSubstrate {
                     restore_node_shortlist,
                     extra_tolerations: &[],
                     extra_required_affinity: None,
+                    cold_boot_target_environment: cold_boot_target_environment.map(Box::new),
                     runtime_upgrade: runtime_upgrade.map(|upgrade| Box::new(upgrade.rendered())),
                 }
             }
@@ -518,6 +527,7 @@ impl KubernetesSubstrate {
                 restore_node_shortlist: Vec::new(),
                 extra_tolerations,
                 extra_required_affinity,
+                cold_boot_target_environment: None,
                 runtime_upgrade: None,
             },
         }

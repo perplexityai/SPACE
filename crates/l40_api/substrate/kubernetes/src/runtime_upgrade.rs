@@ -38,9 +38,9 @@ use pplx_space_sandbox_pod::PodRuntimeUpgradeTargetState;
 use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_substrate::SubstrateError;
 use pplx_space_substrate::runtime_upgrade::{
-    EnvironmentMove, RestoreMemoryDrop, RestoreMemoryDropOutcome, RuntimePlan, UpgradeActivation,
-    UpgradeCause, attribute, decide, has_memory_retired_environment, stranded_error,
-    unattributed_memory_retired_error,
+    ColdBootRestore, EnvironmentMove, RestoreMemoryDrop, RestoreMemoryDropOutcome, RuntimePlan,
+    RuntimeUpgradeAtActivation, UpgradeActivation, UpgradeCause, attribute,
+    has_memory_retired_environment, stranded_error, unattributed_memory_retired_error,
 };
 use tokio::time::Instant;
 
@@ -56,6 +56,7 @@ pub(super) const FINAL_RESTORE_OBSERVATION_MAX_RESERVE: Duration = Duration::fro
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ActivationRuntimePlan {
     NoWakeUpgrade,
+    ColdBootRestore(ColdBootRestore),
     DropMemoryAndColdBoot(EnvironmentMove),
     PodUpgrade(PodUpgrade),
 }
@@ -63,6 +64,7 @@ pub(super) enum ActivationRuntimePlan {
 #[derive(Clone, Debug)]
 enum PlannedActivation {
     AsRecorded,
+    ColdBootRestore(ColdBootRestore),
     DropMemoryAndColdBoot(EnvironmentMove),
     ColdBootUpgrade(DecidedUpgrade),
 }
@@ -101,7 +103,9 @@ impl KubernetesSubstrate {
             )
             .await?
         {
-            ActivationRuntimePlan::NoWakeUpgrade => Ok(None),
+            ActivationRuntimePlan::NoWakeUpgrade | ActivationRuntimePlan::ColdBootRestore(_) => {
+                Ok(None)
+            }
             ActivationRuntimePlan::PodUpgrade(upgrade) => Ok(Some(upgrade)),
             ActivationRuntimePlan::DropMemoryAndColdBoot(to_default) => {
                 Err(retryable_timeout(format!(
@@ -124,10 +128,18 @@ impl KubernetesSubstrate {
         restore_storage_uri: Option<&str>,
     ) -> Result<Option<DecidedUpgrade>, SubstrateError> {
         match self
-            .plan_runtime_upgrade(sandbox_id, activation, restore_storage_uri, true, true)
+            .plan_runtime_upgrade(
+                sandbox_id,
+                activation,
+                restore_storage_uri,
+                RuntimeUpgradeAtActivation::Enabled,
+                true,
+            )
             .await?
         {
-            PlannedActivation::AsRecorded | PlannedActivation::DropMemoryAndColdBoot(_) => Ok(None),
+            PlannedActivation::AsRecorded
+            | PlannedActivation::ColdBootRestore(_)
+            | PlannedActivation::DropMemoryAndColdBoot(_) => Ok(None),
             PlannedActivation::ColdBootUpgrade(decided) => Ok(Some(decided)),
         }
     }
@@ -167,19 +179,42 @@ impl KubernetesSubstrate {
         restore_source_node: Option<&str>,
         allow_runtime_upgrade: bool,
     ) -> Result<ActivationRuntimePlan, SubstrateError> {
-        let upgrade_at_activation =
-            allow_runtime_upgrade && self.k8s.runtime_upgrade_at_activation.is_enabled();
+        let activation_setting = if allow_runtime_upgrade {
+            self.k8s.runtime_upgrade_at_activation
+        } else {
+            RuntimeUpgradeAtActivation::Disabled
+        };
         match self
             .plan_runtime_upgrade(
                 sandbox_id,
                 activation,
                 restore_storage_uri,
-                upgrade_at_activation,
+                activation_setting,
                 true,
             )
             .await?
         {
             PlannedActivation::AsRecorded => Ok(ActivationRuntimePlan::NoWakeUpgrade),
+            PlannedActivation::ColdBootRestore(cold_boot) => {
+                if self.k8s.environment_placement.refuses() {
+                    let pinned = restore_storage_uri
+                        .is_none()
+                        .then(|| restore_source_node.map(str::to_owned))
+                        .flatten();
+                    if let Some(node_name) = pinned
+                        && self.cached_node_lacks_environment(&node_name, &cold_boot.to)
+                    {
+                        self.ensure_restore_source_not_in_v2_drain(sandbox_id, &node_name)
+                            .await?;
+                        return Err(pinned_node_lacks_environment(
+                            sandbox_id,
+                            &node_name,
+                            &cold_boot.to,
+                        ));
+                    }
+                }
+                Ok(ActivationRuntimePlan::ColdBootRestore(cold_boot))
+            }
             PlannedActivation::DropMemoryAndColdBoot(to_default) => {
                 Ok(ActivationRuntimePlan::DropMemoryAndColdBoot(to_default))
             }
@@ -217,9 +252,10 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         activation: UpgradeActivation,
         restore_storage_uri: Option<&str>,
-        consider_cold_boot_upgrade: bool,
+        activation_setting: RuntimeUpgradeAtActivation,
         emit: bool,
     ) -> Result<PlannedActivation, SubstrateError> {
+        let consider_cold_boot_upgrade = activation_setting.enables(activation);
         if !consider_cold_boot_upgrade && activation == UpgradeActivation::Start {
             return Ok(PlannedActivation::AsRecorded);
         }
@@ -283,11 +319,16 @@ impl KubernetesSubstrate {
                 emit,
             );
         };
-        // A resume's upgrade boots the node's copy of the checkpoint only if
-        // the node can tell it's this one, by its local artifact; when memory
-        // retirement can't apply, leave an unidentified checkpoint to the
-        // node's own restore.
+        // A resume's `UpgradeRuntime` boots the node's copy of the checkpoint
+        // only if the node can tell it's this one, by its local artifact; when
+        // memory retirement and ordinary restore-pair cold boot can't apply,
+        // leave an unidentified checkpoint to the node's own restore.
+        let restore_pair_enabled = matches!(
+            activation_setting,
+            RuntimeUpgradeAtActivation::RestoreOnly { .. }
+        );
         if !retirement_possible
+            && !restore_pair_enabled
             && activation == UpgradeActivation::Restore
             && recorded.local_artifact_id.is_none()
         {
@@ -349,7 +390,7 @@ impl KubernetesSubstrate {
             .iter()
             .find(|environment| environment.reference == from);
         let mut fell_back = false;
-        let (policy_record, from, plan) = match decide(
+        let (policy_record, from, plan) = match activation_setting.plan(
             policy,
             &policy_record.memory_retired_environments,
             activation,
@@ -362,8 +403,14 @@ impl KubernetesSubstrate {
             plan if !retirement_possible
                 && matches!(
                     plan,
-                    RuntimePlan::ColdBootUpgrade(to_default)
-                        if to_default.authorization(activation).memory_loss
+                    RuntimePlan::ColdBootRestore(_)
+                        | RuntimePlan::ColdBootUpgrade(_)
+                            if matches!(plan, RuntimePlan::ColdBootRestore(_))
+                                || matches!(
+                                    plan,
+                                    RuntimePlan::ColdBootUpgrade(to_default)
+                                        if to_default.authorization(activation).memory_loss
+                                )
                 ) =>
             {
                 let (current, fresh_catalog) = self.refresh_serialized_policy_and_catalog().await?;
@@ -386,7 +433,7 @@ impl KubernetesSubstrate {
                 let fresh_from_catalog = fresh_catalog
                     .iter()
                     .find(|environment| environment.reference == fresh_from);
-                let next = decide(
+                let next = activation_setting.plan(
                     &current.policy,
                     &current.memory_retired_environments,
                     activation,
@@ -429,6 +476,7 @@ impl KubernetesSubstrate {
             return Ok(PlannedActivation::AsRecorded);
         }
         if !memory_retired
+            && !matches!(plan, RuntimePlan::ColdBootRestore(_))
             && activation == UpgradeActivation::Restore
             && recorded.local_artifact_id.is_none()
         {
@@ -492,6 +540,9 @@ impl KubernetesSubstrate {
         match plan {
             RuntimePlan::AsRecorded | RuntimePlan::RestoreOnDefault(_) => {
                 Ok(PlannedActivation::AsRecorded)
+            }
+            RuntimePlan::ColdBootRestore(cold_boot) => {
+                Ok(PlannedActivation::ColdBootRestore(cold_boot))
             }
             RuntimePlan::DropMemoryAndColdBoot(to_default) => {
                 Ok(PlannedActivation::DropMemoryAndColdBoot(to_default))
@@ -691,13 +742,19 @@ impl KubernetesSubstrate {
             None if !self.k8s.runtime_upgrade_at_activation.is_enabled() => Ok(None),
             None => Ok(
                 match self
-                    .plan_runtime_upgrade(sandbox_id, act, uri, true, false)
+                    .plan_runtime_upgrade(
+                        sandbox_id,
+                        act,
+                        uri,
+                        RuntimeUpgradeAtActivation::Enabled,
+                        false,
+                    )
                     .await?
                 {
                     PlannedActivation::ColdBootUpgrade(decided) => Some(op(decided)),
-                    PlannedActivation::AsRecorded | PlannedActivation::DropMemoryAndColdBoot(_) => {
-                        None
-                    }
+                    PlannedActivation::AsRecorded
+                    | PlannedActivation::ColdBootRestore(_)
+                    | PlannedActivation::DropMemoryAndColdBoot(_) => None,
                 },
             ),
         };
@@ -1274,22 +1331,27 @@ fn unattributed<T>(sandbox_id: SandboxId, activation: UpgradeActivation) -> Opti
 
 /// Count and log one decision.
 fn record(sandbox_id: SandboxId, activation: UpgradeActivation, plan: RuntimePlan) {
-    let to_default = match plan {
+    let move_info = match plan {
         RuntimePlan::AsRecorded => None,
+        RuntimePlan::ColdBootRestore(cold_boot) => {
+            Some((cold_boot.from, cold_boot.to, "restore_pair"))
+        }
         RuntimePlan::RestoreOnDefault(to_default)
         | RuntimePlan::DropMemoryAndColdBoot(to_default)
         | RuntimePlan::ColdBootUpgrade(to_default)
-        | RuntimePlan::Stranded(to_default) => Some(to_default),
+        | RuntimePlan::Stranded(to_default) => {
+            Some((to_default.from, to_default.to, to_default.cause.as_str()))
+        }
     };
-    let cause = to_default.map_or("none", |to_default| to_default.cause.as_str());
+    let cause = move_info.map_or("none", |(_, _, cause)| cause);
     crate::metrics::runtime_upgrade::activation_decision(activation.as_str(), plan.as_str(), cause);
-    if let Some(to_default) = to_default {
+    if let Some((from, to, _)) = move_info {
         tracing::info!(
             sandbox_id = %sandbox_id,
             activation = activation.as_str(),
             plan = plan.as_str(),
-            from = %to_default.from,
-            to = %to_default.to,
+            %from,
+            %to,
             cause,
             "decided the sandbox's runtime at activation"
         );
