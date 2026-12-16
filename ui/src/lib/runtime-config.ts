@@ -1,6 +1,10 @@
+export type SpaceUiVariant = 'new' | 'legacy';
+
 export interface SpaceUiRuntimeConfig {
   datadogDashboardUrl: string | null;
   datadogLogsUrl: string | null;
+  legacyUiAvailable: boolean;
+  uiVariant: SpaceUiVariant;
 }
 
 declare global {
@@ -14,5 +18,7 @@ export function getRuntimeConfig(): SpaceUiRuntimeConfig {
   return {
     datadogDashboardUrl: typeof cfg?.datadogDashboardUrl === 'string' ? cfg.datadogDashboardUrl : null,
     datadogLogsUrl: typeof cfg?.datadogLogsUrl === 'string' ? cfg.datadogLogsUrl : null,
+    legacyUiAvailable: cfg?.legacyUiAvailable === true,
+    uiVariant: cfg?.uiVariant === 'legacy' ? 'legacy' : 'new',
   };
 }

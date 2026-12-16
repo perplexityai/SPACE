@@ -1,6 +1,10 @@
 load("@aspect_rules_ts//ts:defs.bzl", "ts_config")
 load("//bazel:ts.bzl", "space_ts_bundler_config", "space_vite_build")
 
+# ui/legacy is a frozen classic-console snapshot built directly by Vite
+# (legacy/vite.config.ts) with no Bazel ts_library targets, so exclude it from
+# Gazelle BUILD generation.
+# gazelle:exclude legacy
 # gazelle:resolve_regexp ts ^@/(.*)/[^/]+$ //ui/src/$1
 
 exports_files([
@@ -46,6 +50,11 @@ space_vite_build(
         "//ui/src",
         "//ui/src:globals_css",
         "//ui/src/app/dashboard/sandboxes:inventory_css",
-    ] + glob(["public/**"]),
+    ] + glob(
+        ["public/**"],
+        # Public OSS builds may have no extra files under ui/public/ when fonts
+        # are bundled directly; allow_empty prevents empty-glob build errors.
+        allow_empty = True,
+    ),
     visibility = ["//visibility:public"],
 )
