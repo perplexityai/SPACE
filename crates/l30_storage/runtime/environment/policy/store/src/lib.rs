@@ -17,7 +17,8 @@
 //! [`set_upgrade_on_restore_enabled`] has no handler yet either, and nothing
 //! on the restore path calls [`get_upgrade_on_restore_enabled`] yet. It's also
 //! the one verb that takes the caller's expected generation and refuses a
-//! stale one before writing.
+//! stale one before writing. It sets one key of the policy row's `config`
+//! object, which [`get_config`] reads as a [`ClusterRuntimeEnvironmentConfig`].
 //!
 //! # Rules the store enforces
 //!
@@ -37,10 +38,11 @@
 //!   `allowed` or default requires unretiring its memory first.
 //! * **Upgrade on restore is off unless this cluster enabled it.** It's
 //!   permission for a suspended sandbox to restore onto a newer runtime
-//!   environment, so anything short of a stored `TRUE` reads as off: the
-//!   column's default, a schema without the column (before its migration or
-//!   after its rollback) and, for [`get_upgrade_on_restore_enabled`]'s caller,
-//!   any read error.
+//!   environment, so anything short of a stored `true` reads as off: a config
+//!   without the key, a schema without the `config` column (before its
+//!   migration or after its rollback) and, for
+//!   [`get_upgrade_on_restore_enabled`]'s caller, any read error. A stored
+//!   value that isn't a boolean fails the read rather than reading as off.
 //! * **The singleton row must exist.** Nothing in the schema protects it from
 //!   a `DELETE`, so a missing row is an error for readers and writers alike,
 //!   never the bootstrap policy.
@@ -66,7 +68,13 @@ use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
 
+mod config;
 mod write;
+
+pub use config::{
+    ClusterRuntimeEnvironmentConfig, GetRuntimeEnvironmentConfigError, get_config,
+    get_upgrade_on_restore_enabled,
+};
 
 pub use write::{
     PolicyChange, PolicyChangeReason, PolicyChangeReasonError, SetDefaultError,
@@ -444,32 +452,6 @@ where
         return Err(GetPolicyError::PolicyRowMissing);
     };
     u64::try_from(generation).map_err(|_| GetPolicyError::InvalidGeneration(generation))
-}
-
-/// Whether this cluster lets a suspended sandbox upgrade to a newer runtime
-/// environment when it restores. `false` until [`set_upgrade_on_restore_enabled`]
-/// enables it, and `false` on a schema without the column, so a binary that
-/// runs before the column's migration or after its rollback never reads a
-/// permission no one granted. A missing policy row is an error, never `false`
-/// or `true`; a caller deciding whether to upgrade treats every error as
-/// "don't". Takes no lock, and the flag isn't part of [`get_record`]: a
-/// caller that reports it together with the generation (as an `ETag` for a
-/// later conditional write) reads both in one snapshot, such as one
-/// `REPEATABLE READ` transaction, or after [`lock_generation`].
-pub async fn get_upgrade_on_restore_enabled(
-    executor: impl Executor<'_>,
-) -> Result<bool, GetPolicyError> {
-    // `to_jsonb(p)` yields `NULL` for the column before its migration has run
-    // (or after its down migration), which reads as off.
-    let row = sqlx::query_scalar::<_, bool>(sql!(
-        "SELECT COALESCE((to_jsonb(p) ->> 'upgrade_on_restore_enabled')::boolean, FALSE)
-         FROM runtime_environment_policy p
-         WHERE p.singleton"
-    ))
-    .fetch_optional(executor.into_sqlx())
-    .await
-    .map_err(DbError::from)?;
-    row.ok_or(GetPolicyError::PolicyRowMissing)
 }
 
 /// Read the `deprecated` or `blocked` environments with `memory_retired = true`

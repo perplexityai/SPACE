@@ -164,7 +164,7 @@ pub enum SetUpgradeOnRestoreError {
     StaleGeneration { expected: u64, current: u64 },
     #[error("runtime environment policy generation {0} is negative")]
     InvalidGeneration(i64),
-    #[error("the runtime_environment_policy upgrade-on-restore migration has not been applied yet")]
+    #[error("the runtime_environment_policy config migration has not been applied yet")]
     SchemaNotMigrated,
     #[error(transparent)]
     Database(#[from] DbError),
@@ -417,6 +417,10 @@ where
 /// and nothing is written. The caller then rolls back and rereads. Writing the
 /// value already stored still bumps the generation and records the change, as
 /// every verb here does, so a repeated disable succeeds and leaves its reason.
+///
+/// It writes only the `upgrade_on_restore_enabled` key of the row's `config`
+/// object, with `jsonb_set`, so every other key stays as it's stored. A stored
+/// value of the wrong type is replaced.
 pub async fn set_upgrade_on_restore_enabled<C>(
     tx: &mut C,
     enabled: bool,
@@ -443,7 +447,7 @@ where
     }
     let update = sqlx::query(sql!(
         "UPDATE runtime_environment_policy
-         SET upgrade_on_restore_enabled = $1
+         SET config = jsonb_set(config, '{upgrade_on_restore_enabled}', to_jsonb($1::boolean))
          WHERE singleton"
     ))
     .bind(enabled)

@@ -8882,6 +8882,8 @@ dependencies = [
  "pplx-space-postgres-pool",
  "pplx-space-sql-locator",
  "pplx-space-test-env",
+ "serde",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.20",
  "time",

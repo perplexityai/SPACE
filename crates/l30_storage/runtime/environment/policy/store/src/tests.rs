@@ -793,7 +793,7 @@ async fn upgrade_on_restore_reads_off_without_its_column_or_row() -> TestResult 
     let p = &db.pool;
     // The schema before the column's migration, or after its rollback.
     sqlx::query(sql!(
-        "ALTER TABLE runtime_environment_policy DROP COLUMN upgrade_on_restore_enabled"
+        "ALTER TABLE runtime_environment_policy DROP COLUMN config"
     ))
     .execute(p)
     .await?;
@@ -811,12 +811,120 @@ async fn upgrade_on_restore_reads_off_without_its_column_or_row() -> TestResult 
         .await?;
     assert!(matches!(
         get_upgrade_on_restore_enabled(p).await,
-        Err(GetPolicyError::PolicyRowMissing)
+        Err(GetRuntimeEnvironmentConfigError::PolicyRowMissing)
     ));
     assert!(matches!(
         set_upgrade_on_restore_committed(p, false, None, "gone").await,
         Err(E::PolicyRowMissing)
     ));
+    Ok(())
+}
+
+async fn store_raw_config(p: &PgPool, config: &str) -> TestResult {
+    sqlx::query(sql!(
+        "UPDATE runtime_environment_policy SET config = $1::jsonb WHERE singleton"
+    ))
+    .bind(config)
+    .execute(p)
+    .await?;
+    Ok(())
+}
+
+async fn raw_config(p: &PgPool) -> TestResult<serde_json::Value> {
+    let config = sqlx::query_scalar::<_, String>(sql!(
+        "SELECT config::text FROM runtime_environment_policy WHERE singleton"
+    ))
+    .fetch_one(p)
+    .await?;
+    Ok(serde_json::from_str(&config)?)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn setting_the_flag_keeps_every_other_config_key() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    assert_eq!(raw_config(p).await?, serde_json::json!({}));
+    assert_eq!(
+        get_config(p).await?,
+        ClusterRuntimeEnvironmentConfig::default()
+    );
+
+    // A key a later binary added, which this one doesn't know.
+    store_raw_config(p, r#"{"future_setting": {"limit": 3}}"#).await?;
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
+    set_upgrade_on_restore_committed(p, true, Some(0), "enable").await?;
+    set_upgrade_on_restore_committed(p, false, Some(1), "disable").await?;
+    assert_eq!(
+        raw_config(p).await?,
+        serde_json::json!({
+            "future_setting": {"limit": 3},
+            "upgrade_on_restore_enabled": false,
+        })
+    );
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_malformed_flag_fails_the_read_instead_of_reading_as_off() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    for malformed in [
+        r#"{"upgrade_on_restore_enabled": "true"}"#,
+        r#"{"upgrade_on_restore_enabled": 1}"#,
+        r#"{"upgrade_on_restore_enabled": null}"#,
+    ] {
+        store_raw_config(p, malformed).await?;
+        assert!(
+            matches!(
+                get_upgrade_on_restore_enabled(p).await,
+                Err(GetRuntimeEnvironmentConfigError::InvalidConfig(_))
+            ),
+            "{malformed} must fail the read"
+        );
+    }
+    // The schema refuses a config that isn't an object.
+    assert!(store_raw_config(p, "[]").await.is_err());
+
+    // A set replaces the malformed value and keeps the generation semantics.
+    assert_eq!(
+        set_upgrade_on_restore_committed(p, true, Some(0), "repair").await?,
+        1
+    );
+    assert!(get_upgrade_on_restore_enabled(p).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn concurrent_unconditional_sets_serialize() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(3).await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    let mut first = p.begin().await?;
+    assert_eq!(
+        set_upgrade_on_restore_enabled(&mut *first, true, None, &change("enable")).await?,
+        1
+    );
+    let p2 = p.clone();
+    let second =
+        tokio::spawn(
+            async move { set_upgrade_on_restore_committed(&p2, false, None, "disable").await },
+        );
+    wait_for_locked_query(p, "%SELECT generation%FOR UPDATE%", &second).await?;
+    first.commit().await?;
+    assert_eq!(second.await??, 2);
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
+    let record = get_record(p).await?;
+    assert_eq!(record.policy.generation, 2);
+    assert_eq!(
+        record.last_change.map(|c| c.reason).as_deref(),
+        Some("disable")
+    );
     Ok(())
 }
 
