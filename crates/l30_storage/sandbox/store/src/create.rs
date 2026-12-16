@@ -709,6 +709,25 @@ where
     }
 }
 
+pub async fn fence_late_started_failed_create_for_cleanup<C>(
+    tx: &mut C,
+    sid: SandboxId,
+    g: i64,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let q = sql!(
+        "UPDATE sandboxes s SET lifecycle = 'deleting', restore_lease_token = NULL, restore_lease_expires_at = NULL WHERE s.id = $1 AND LOWER(TRIM(s.lifecycle)) = 'started' AND s.restore_lease_token IS NULL AND EXISTS (SELECT 1 FROM sandbox_k8s_executions e WHERE e.sandbox_id = s.id AND e.active AND e.generation = $2 AND e.activation_attempt_id IS NULL)"
+    );
+    let r = sqlx::query(q)
+        .bind(sid.as_uuid())
+        .bind(g)
+        .execute(tx.into_sqlx())
+        .await?;
+    Ok(r.rows_affected() > 0)
+}
+
 macro_rules! rollback_ownership_where {
     () => {
         "s.id = $1 AND s.created_at = $2

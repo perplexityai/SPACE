@@ -1118,8 +1118,13 @@ impl CancelGuard {
         self.claim_updated_at = Some(claim_updated_at);
     }
 
-    pub(super) fn set_restore_lease_token(&mut self, t: Option<uuid::Uuid>) {
+    pub(super) fn set_cleanup_ctx(
+        &mut self,
+        t: Option<uuid::Uuid>,
+        sh: tokio_util::sync::CancellationToken,
+    ) {
         self.restore_lease_token = t;
+        self.shutdown = sh;
     }
     /// Mark pod create in flight so `Drop` fences late receipts instead of releasing.
     pub(super) fn begin_pod_create(&mut self) {
@@ -1130,9 +1135,6 @@ impl CancelGuard {
     }
     pub(super) fn mark_deleting_committed(&mut self) {
         self.marked_deleting = true;
-    }
-    pub(super) fn set_shutdown(&mut self, t: tokio_util::sync::CancellationToken) {
-        self.shutdown = t;
     }
 
     /// Widen the guard to the pod. Called after the pod is created, so that
@@ -1264,13 +1266,29 @@ impl Drop for CancelGuard {
         let shutdown = self.shutdown.clone();
         self.cancel_tracker.record_cancel();
         if matches!(self.cause, CancelCause::NodeMgrUnreachable) {
-            tracing::warn!(%sandbox_id, %pod_name, "create_execution cancelled (node-mgr unreachable) — deferring pod cleanup to reconciler");
+            // Node-mgr unreachable is exactly when *not* to spawn cleanup:
+            // it would just feed the saturated node-manager via the
+            // sbx-mgr cleanup path. Reconciler will GC the pod.
+            tracing::warn!(
+                sandbox_id = %sandbox_id,
+                pod_name = %pod_name,
+                "create_execution cancelled (node-mgr unreachable) — deferring pod cleanup to reconciler"
+            );
             crate::metrics::sandbox::api::create_cancel_cleanup_deferred();
             return;
         }
-        tracing::error!(%sandbox_id, %pod_name, "create_execution cancelled — spawning background pod cleanup");
-        let cleanup_span =
-            tracing::info_span!("substrate.k8s.cancel_cleanup", %sandbox_id, %pod_name);
+
+        tracing::error!(
+            sandbox_id = %sandbox_id,
+            pod_name = %pod_name,
+            "create_execution cancelled — spawning background pod cleanup"
+        );
+
+        let cleanup_span = tracing::info_span!(
+            "substrate.k8s.cancel_cleanup",
+            sandbox_id = %sandbox_id,
+            pod_name = %pod_name,
+        );
         self.task_tracker.spawn(
             async move {
                 let (Some(store), Some(claim_updated_at)) = (store, claim_updated_at) else { return };
@@ -1308,7 +1326,7 @@ impl Drop for CancelGuard {
                             if marked_deleting { break (false, Some(overall_dl)); }
                             if !matches!(l, Ok(Ok(None))) {
                                 let disarm_dl = (tokio::time::Instant::now() + CANCEL_RETIRE_BUDGET).min(overall_dl);
-                                let _ = tokio::time::timeout_at(disarm_dl, store.disarm_created_pod_attempt(sandbox_id, generation, activation_attempt_id, (Some(pod_uid.as_str()), claim_updated_at), disarm_dl)).await;
+                                let _ = tokio::time::timeout_at(disarm_dl, store.disarm_created_pod_attempt((sandbox_id, generation, activation_attempt_id, restore_lease_token), (Some(pod_uid.as_str()), claim_updated_at), disarm_dl)).await;
                             }
                             let mark_dl = (tokio::time::Instant::now() + CANCEL_RETIRE_BUDGET).min(overall_dl);
                             match tokio::time::timeout_at(mark_dl, store.mark_failed_create_sandbox_deleting_for_cleanup(sandbox_id, generation, activation_attempt_id, restore_lease_token, (Some(pod_uid.as_str()), claim_updated_at), mark_dl)).await {
@@ -1350,7 +1368,7 @@ impl Drop for CancelGuard {
                 let delete_confirmed = if should_retire {
                     del_fut.await
                 } else {
-                    let bf = store.retry_disarm_created_pod_attempt((sandbox_id, generation, activation_attempt_id), (Some(pod_uid.as_str()), claim_updated_at), overall_dl);
+                    let bf = store.retry_disarm_created_pod_attempt((sandbox_id, generation, activation_attempt_id, restore_lease_token), (Some(pod_uid.as_str()), claim_updated_at), overall_dl);
                     tokio::join!(del_fut, bf).0
                 };
                 if should_retire && delete_confirmed
@@ -1455,25 +1473,20 @@ pub(super) enum DeleteConflictCheck {
     StillPresentOrInconclusive,
 }
 
-/// Confirm whether an HTTP 409 on a UID-fenced pod `DELETE` means the target
-/// pod is gone (`Absent`) or replaced by a different UID (`Replaced`), rather
-/// than an admission webhook returning 409 while the same pod still exists.
 pub(super) async fn confirm_delete_conflict_uid(
     k8s: &KubernetesState,
     pod_name: &str,
     expected_uid: &PodUid,
     deadline: tokio::time::Instant,
 ) -> DeleteConflictCheck {
+    use DeleteConflictCheck as C;
     if tokio::time::Instant::now() >= deadline {
-        return DeleteConflictCheck::StillPresentOrInconclusive;
+        return C::StillPresentOrInconclusive;
     }
     match tokio::time::timeout_at(deadline, crate::fetch_sandbox_pod_uncached(k8s, pod_name)).await
     {
-        Ok(Ok(None)) => DeleteConflictCheck::Absent,
-        Ok(Ok(Some(pod))) => match pod.uid() {
-            Some(observed) if observed != expected_uid.as_str() => DeleteConflictCheck::Replaced,
-            _ => DeleteConflictCheck::StillPresentOrInconclusive,
-        },
-        Ok(Err(_)) | Err(_) => DeleteConflictCheck::StillPresentOrInconclusive,
+        Ok(Ok(None)) => C::Absent,
+        Ok(Ok(Some(p))) if p.uid().is_some_and(|u| u != expected_uid.as_str()) => C::Replaced,
+        _ => C::StillPresentOrInconclusive,
     }
 }

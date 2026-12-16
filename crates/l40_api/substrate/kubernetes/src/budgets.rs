@@ -6,29 +6,25 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-/// Wall-clock bound on failed-create `DELETE /pods/{name}` (including retries)
-/// inside the post-budget response margin (`5s + 5s + 2s = 12s < 15s`).
+/// Wall-clock bound on failed-create `DELETE /pods/{name}` inside the response margin.
 pub(super) const FAILED_CREATE_CLEANUP_BUDGET: Duration = Duration::from_secs(5);
-
-/// Wall-clock bound on failed-create Postgres execution-row retirement writes
-/// so lock contention can't push `create_execution` past `NODE_RPC_TIMEOUT`.
+/// Wall-clock bound on failed-create Postgres execution-row retirement writes.
 pub(super) const POST_CLEANUP_STORE_WRITE_BUDGET: Duration = Duration::from_secs(2);
 
 const _: () = assert!(
     super::PRESERVE_DECISION_BUDGET.as_millis()
         + FAILED_CREATE_CLEANUP_BUDGET.as_millis()
         + POST_CLEANUP_STORE_WRITE_BUDGET.as_millis()
-        < pplx_space_substrate::NODE_RPC_TIMEOUT
-            .as_millis()
-            .saturating_sub(super::CREATE_READY_BUDGET.as_millis()),
-    "preserve decision, failed-create cleanup DELETE, and post-cleanup store writes must fit inside the post-budget response margin",
+        < pplx_space_substrate::NODE_RPC_TIMEOUT.as_millis()
+            - super::CREATE_READY_BUDGET.as_millis(),
+    "failed-create cleanup budgets must fit inside the post-budget response margin",
 );
 
-/// The budgets of `create_execution`'s readiness wait, preserve decision, and
-/// failed-create cleanup, `suspend_execution`'s durability wait, started
-/// warm-pool adoption's split-receipt and command-readiness waits, warm-pool
-/// adoption's label write, teardown's worker connect, pod reads during
-/// readiness and a deferring restore claim's in-place retry grace.
+/// The budgets of `create_execution`'s readiness wait and preserve decision,
+/// `suspend_execution`'s durability wait, started warm-pool adoption's
+/// split-receipt and command-readiness waits, warm-pool adoption's label write,
+/// teardown's worker connect, pod reads during readiness and a
+/// deferring restore claim's in-place retry grace.
 ///
 /// Production uses [`Default`]; tests can shorten individual budgets.
 /// Other paths that share a constant (wake, start and access readiness, and
