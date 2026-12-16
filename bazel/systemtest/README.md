@@ -331,17 +331,16 @@ Two independent shadow workflows run the Bazel Kind lanes on
     `refs/heads/main` in `perplexityai/SPACE`.
 - **[`.github/workflows/bazel-kind-matrix-ci.yml`](../../.github/workflows/bazel-kind-matrix-ci.yml)
   (`Bazel Kind Matrix CI (shadow)`).** Uses read-only BuildBuddy access
-  (`BB_RO_KEY`, `BB_READ_ONLY: "1"`) to pull cached RBE artifacts and runs:
-  - `kind-smoke`: 14-shard Kubernetes + Firecracker smoke matrix
-    (`//bazel/systemtest:kind_smoke_shard_{1..14}_test`,
-    `telemetry_mode="otel"`, `storage_credentials="exchange"`) on `main` pushes
-    and `workflow_dispatch`.
-  - `kind-firewall-rules-smoke`: per-scenario firewall-rules matrix
-    (`//bazel/systemtest:kind_firewall_rules_<scenario>_test`,
-    `telemetry_mode="off"`) on nightly schedule and `workflow_dispatch`
-    (`run_kind_firewall_rules` defaults to `false`, so enable
-    `run_kind_firewall_rules=true` when manually dispatching the firewall
-    matrix).
+  (`BB_RO_KEY`, `BB_READ_ONLY: "1"`) to pull cached RBE artifacts and runs
+  `kind-smoke`: the 14-shard Kubernetes + Firecracker smoke matrix
+  (`//bazel/systemtest:kind_smoke_shard_{1..14}_test`,
+  `telemetry_mode="otel"`, `storage_credentials="exchange"`) on `main` pushes
+  and `workflow_dispatch`.
+- **[`.github/workflows/bazel-kind-firewall-rules-ci.yml`](../../.github/workflows/bazel-kind-firewall-rules-ci.yml)
+  (`Bazel Kind Firewall Rules CI (shadow)`).** Runs the 4-scenario
+  firewall-rules matrix (`//bazel/systemtest:kind_firewall_rules_<scenario>_test`,
+  `telemetry_mode="off"`) on nightly schedule, `workflow_dispatch`, and
+  firewall-touching PRs (matching `kind-firewall-rules-ci.yml`).
 
 Both workflows overlap Kind node-image preparation (`kind-node-image.sh ensure`
 and `prepare-cluster.sh`) in a background subshell with the single `bazel test`

@@ -1,0 +1,233 @@
+name: Bazel Kind Firewall Rules CI (shadow)
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - crates/**/*firewall*
+      - crates/**/*firewall*/**
+      - db/postgres/*firewall_rules*
+      - space_smoke/firewall_rules.py
+      - space_smoke/firewall_rules_faults.py
+      - space_smoke/scenarios/local_firewall_rules_*
+      - bazel/systemtest/**
+      - .github/workflows/bazel-kind-firewall-rules-ci.yml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+  BAZEL_REMOTE_EXEC: "1"
+
+jobs:
+  kind-firewall-rules-smoke:
+    name: Kind Firewall Rules (${{ matrix.scenario }}, Bazel systemtest shadow)
+    if: >-
+      github.repository == 'perplexityai/SPACE' &&
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.draft != true ||
+      contains(github.event.pull_request.labels.*.name, 'kind-smoke'))
+    runs-on: ubuntu-24.04-16core
+    timeout-minutes: 240
+    # Shadow lane: parity for all 4 scenarios from
+    # `kind-firewall-rules-ci.yml` via the Bazel-native `rules_oci` +
+    # `rules_systemtest` Kind fixture using `--config=kind-test-hooks`. Not a
+    # required check.
+    env:
+      BB_READ_ONLY: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario:
+          - rollout_proves_and_adopts
+          - refused_install_stops_rollout
+          - controller_and_wakeup_faults_are_safe
+          - node_manager_crashes_are_safe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to GHCR
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          if ! printf '%s' "$GHCR_TOKEN" |
+            timeout --kill-after=10 60 docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin; then
+            echo "::warning::Could not log in to GHCR; its reads fall back to their sources"
+          fi
+
+      - name: Prepare KVM, host sysctl limits, and Kind prerequisites
+        run: |
+          set -euo pipefail
+          # Enable KVM access for the runner user.
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          if [[ ! -c /dev/kvm ]]; then
+            echo "::error::The runner does not expose /dev/kvm"
+            exit 1
+          fi
+
+          # Raise host inotify and async-I/O floors required by multi-node Kind.
+          for spec in \
+            "fs.inotify.max_user_instances 8192" \
+            "fs.inotify.max_user_watches 1048576" \
+            "fs.aio-max-nr 1048576"
+          do
+            key="${spec%% *}"
+            want="${spec#* }"
+            if (( $(sysctl -n "${key}") < want )); then
+              sudo sysctl -w "${key}=${want}"
+            fi
+          done
+
+          # Install Kind/Tilt/kubectl/helm prerequisites via SPACE's existing scripts.
+          sudo install -d -m 0755 -o "${USER}" -g "$(id -gn)" /home/dev
+          install -d -m 0755 "${HOME}/.local/bin"
+          INSTALL_DIR="${HOME}/.local/bin" bash infra/space/kind/scripts/install-prereqs.sh
+          echo "${HOME}/.local/bin" >>"${GITHUB_PATH}"
+          sudo bash infra/space/kind/scripts/host-udev-mask.sh
+
+          # Load host device-mapper targets for BYOK snapshot smoke scenarios.
+          source scripts/lib/space-smoke-prereqs.sh
+          space_smoke_prepare_encrypted_targets
+
+      - name: Start background Kind cluster and seed builder preparation
+        env:
+          SPACE_KIND_CLUSTER: space-local
+          SPACE_KIND_OBSERVABILITY_LAYOUT: ci
+          SPACE_CI_IMAGE_MIRROR: ghcr
+          SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache
+          SPACE_M1_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
+        run: |
+          set -euo pipefail
+          mkdir -p bazel-profiles bazel-kind-diagnostics
+          precreate_done="${PWD}/bazel-kind-diagnostics/precreate-cluster.done"
+          rm -f "${precreate_done}" "${precreate_done}.tmp"
+
+          # Overlap Kind node image ensure + cluster creation and seed-builder
+          # warmup with setup-buildbuddy and `bazel test`.
+          bash ci/scripts/background-step.sh start kind-precreate bash -c '
+            set -euo pipefail
+            precreate_done="$1"
+            exec >bazel-kind-diagnostics/precreate-cluster.log 2>&1
+            trap '\''rc=$?; printf "%s\n" "${rc}" >"${precreate_done}.tmp" && mv -f "${precreate_done}.tmp" "${precreate_done}"'\'' EXIT
+            t0=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] precreate: kind-node-image.sh ensure ==="
+            bash infra/space/kind/scripts/kind-node-image.sh ensure
+            t1=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] precreate: kind-node-image.sh finished ($((t1 - t0))s) ==="
+            bash infra/space/kind/scripts/prepare-cluster.sh
+            t2=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] precreate: prepare-cluster.sh finished ($((t2 - t1))s, total $((t2 - t0))s) ==="
+          ' _ "${precreate_done}"
+
+          bash ci/scripts/background-step.sh start seed-builder bash -c '
+            set -euo pipefail
+            exec >bazel-kind-diagnostics/seed-builder.log 2>&1
+            t0=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] seed-builder: build-seed.sh --builder-only ==="
+            bash infra/space/kind/scripts/build-seed.sh --builder-only
+            t1=$SECONDS
+            echo "=== [$(date -u +%FT%TZ)] seed-builder: finished ($((t1 - t0))s) ==="
+          '
+
+      - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "true"
+          repo-cache-prefix: "bazel-repo-contents-kind-v1"
+
+      - name: Run Bazel-native Kind firewall rules scenario (${{ matrix.scenario }})
+        env:
+          SPACE_REPO_ROOT: ${{ github.workspace }}
+          SPACE_KIND_SKIP_TEARDOWN: "1"
+          SPACE_KIND_CLUSTER: space-local
+          SPACE_KIND_SUBSTRATE: kubernetes
+          SPACE_KIND_RUST_BUILD: test-hooks
+          SPACE_KIND_STORAGE_CREDENTIALS: exchange
+          SPACE_KIND_OBSERVABILITY_LAYOUT: ci
+          SPACE_KIND_TELEMETRY_MODE: off
+          SPACE_CI_IMAGE_MIRROR: ghcr
+          SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache
+          SPACE_M1_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
+        run: |
+          set -euo pipefail
+          mkdir -p bazel-profiles bazel-kind-diagnostics
+          precreate_done="${PWD}/bazel-kind-diagnostics/precreate-cluster.done"
+
+          test_rc=0
+          SPACE_KIND_PRECREATED_CLUSTER=1 \
+          SPACE_KIND_PRECREATE_DONE_FILE="${precreate_done}" \
+            bazel test \
+              --config=kind-test-hooks \
+              --remote_download_outputs=toplevel \
+              --test_timeout=60,300,900,10800 \
+              --test_output=streamed \
+              --profile="bazel-profiles/kind-firewall-${{ matrix.scenario }}.profile.gz" \
+              "//bazel/systemtest:kind_firewall_rules_${{ matrix.scenario }}_test" || test_rc=$?
+
+          seed_rc=0
+          bash ci/scripts/background-step.sh wait seed-builder || seed_rc=$?
+          if (( seed_rc != 0 )); then
+            echo "::warning::Background seed-builder warmup exited ${seed_rc}; main seed build ran its own path"
+            tail -n 80 bazel-kind-diagnostics/seed-builder.log || true
+          fi
+
+          prep_rc=0
+          bash ci/scripts/background-step.sh wait kind-precreate || prep_rc=$?
+          if (( prep_rc != 0 )); then
+            echo "::error::Background Kind cluster preparation failed (exit ${prep_rc})"
+            tail -n 120 bazel-kind-diagnostics/precreate-cluster.log || true
+            exit "${prep_rc}"
+          fi
+          exit "${test_rc}"
+
+      - name: Collect Kind provisioning logs and failure diagnostics
+        if: always()
+        # Weakened Safeguards Are Justified: diagnostic collection must not mask test outcome.
+        continue-on-error: true
+        run: |
+          mkdir -p bazel-kind-diagnostics
+          # Copy only provisioning/Tilt logs (never SSH private keys or seed disk images).
+          for f in "${HOME}/.space-devbox/kind"/plugin-provision-*.log "${HOME}/.space-devbox/kind"/tilt-*.log; do
+            if [[ -f "$f" ]]; then
+              cp -a "$f" bazel-kind-diagnostics/ || true
+            fi
+          done
+          if [[ "${{ job.status }}" == "failure" ]]; then
+            for f in bazel-kind-diagnostics/precreate-cluster.log bazel-kind-diagnostics/seed-builder.log bazel-kind-diagnostics/plugin-provision-*.log bazel-kind-diagnostics/tilt-*.log; do
+              if [[ -f "$f" ]]; then
+                echo "=== tail -n 120 $f ==="
+                tail -n 120 "$f" || true
+              fi
+            done
+            if command -v kubectl >/dev/null 2>&1; then
+              kubectl --context kind-space-local get pods -A -o wide >bazel-kind-diagnostics/pods.txt 2>&1 || true
+            fi
+          fi
+
+      - name: Upload failure telemetry and Bazel profile
+        if: always()
+        # Weakened Safeguards Are Justified: diagnostic artifact upload must not mask test outcome.
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-kind-firewall-${{ matrix.scenario }}-diagnostics-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          path: |
+            bazel-profiles/kind-firewall-${{ matrix.scenario }}.profile.gz
+            bazel-testlogs/bazel/systemtest/kind_firewall_rules_${{ matrix.scenario }}_test/
+            bazel-kind-diagnostics/
