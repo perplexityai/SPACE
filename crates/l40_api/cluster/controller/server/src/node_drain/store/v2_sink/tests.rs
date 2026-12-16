@@ -1904,6 +1904,10 @@ impl SeededExecution {
 struct SeededExecutions {
     /// A suspended row's active execution on the node's name.
     suspended_on: SeededExecution,
+    /// The same, of a suspended row still pinned to the node: `on_node`,
+    /// the node its active and target node. The fence keeps pins, so the
+    /// retirement must not depend on the row being released.
+    suspended_pinned: SeededExecution,
     /// A started row's active execution on the node's name.
     started_on: SeededExecution,
     /// A suspended row's active execution on another name.
@@ -1915,23 +1919,51 @@ impl SeededExecutions {
         let elsewhere = "worker-elsewhere.synthetic.internal";
         Ok(Self {
             suspended_on: SeededExecution::of(pool, released(pool, node).await?, node_name).await?,
+            suspended_pinned: SeededExecution::of(
+                pool,
+                pinned_suspended(pool, node).await?,
+                node_name,
+            )
+            .await?,
             started_on: SeededExecution::of(pool, started(pool, None).await?, node_name).await?,
             suspended_off: SeededExecution::of(pool, released(pool, node).await?, elsewhere)
                 .await?,
         })
     }
 
-    /// Only the suspended row's execution on the name retired, or none.
+    /// Only the suspended rows' executions on the name retired, or none.
     async fn assert(&self, pool: &PgPool, retired: bool, case: &str) -> TestResult {
-        if retired {
-            self.suspended_on.assert_retired(pool, case).await?;
-        } else {
-            self.suspended_on.assert_unchanged(pool, case).await?;
+        for suspended in [&self.suspended_on, &self.suspended_pinned] {
+            if retired {
+                suspended.assert_retired(pool, case).await?;
+            } else {
+                suspended.assert_unchanged(pool, case).await?;
+            }
         }
         self.started_on.assert_unchanged(pool, case).await?;
         self.suspended_off.assert_unchanged(pool, case).await?;
         Ok(())
     }
+}
+
+/// A [`suspended`] sandbox still pinned to `node`, checked: `on_node`, with
+/// `node` its active and target node.
+async fn pinned_suspended(pool: &PgPool, node: NodeId) -> TestResult<SandboxId> {
+    let id = suspended(pool, node).await?;
+    let pinned: (String, String, Option<NodeId>, Option<NodeId>) = sqlx::query_as(sql!(
+        "SELECT lifecycle, placement, active_node_id, target_node_id FROM sandboxes WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    let expected = (
+        "suspended".to_owned(),
+        "on_node".to_owned(),
+        Some(node),
+        Some(node),
+    );
+    assert_eq!(pinned, expected, "the pinned suspended row");
+    Ok(id)
 }
 
 /// The listing reads whether each drain evacuates, from its deadline by
