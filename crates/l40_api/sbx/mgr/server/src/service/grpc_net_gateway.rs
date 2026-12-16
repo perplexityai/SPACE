@@ -230,6 +230,7 @@ impl SandboxManagerService {
                     &INSTALLED_GATEWAY,
                     crate::gateway_capabilities::gateway_program(),
                     id,
+                    self.forward_rules_gateway_replacement,
                     async move {
                         service
                             .replace_gateway_for_forward_rules(&sandbox, uid, old_pid)

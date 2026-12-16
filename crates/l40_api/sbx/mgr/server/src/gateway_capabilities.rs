@@ -325,6 +325,13 @@ pub(crate) async fn run_advertiser(
     }
 }
 
+/// Turns on replacing a running gateway that can't enforce a policy's
+/// forward rules with the installed one that can. Off by default: such a
+/// gateway is then treated like one the installed binary can't help, so the
+/// policy waits and the gateway is closed until an operator cycles it.
+pub(crate) const REPLACEMENT_ENABLED_ENV: &str =
+    "SPACE_SBXMGR_FORWARD_RULES_GATEWAY_REPLACEMENT_ENABLED";
+
 /// Why a policy with forward rules was not delivered to a sandbox.
 pub(crate) const FORWARD_RULES_UNSUPPORTED: &str =
     "the sandbox's net-gateway cannot enforce egress forward rules";
@@ -386,8 +393,10 @@ impl Drop for ReplacementClaim {
     }
 }
 
-/// Replace a sandbox's gateway at most once per installed binary, and at
-/// most [`MAX_CONCURRENT_REPLACEMENTS`] at a time: without a free slot it
+/// Replace a sandbox's gateway, only while automatic replacement is
+/// `enabled` ([`REPLACEMENT_ENABLED_ENV`]; off, it reports
+/// [`ReplaceOutcome::Declined`] without a claim), at most once per installed
+/// binary, and at most [`MAX_CONCURRENT_REPLACEMENTS`] at a time: without a free slot it
 /// doesn't wait, it reports [`ReplaceOutcome::NotNow`]. `spawn` runs the
 /// replacement as its own task, so a cancelled caller neither abandons it
 /// halfway nor loses its outcome; it may decline, for example while Sandbox
@@ -397,6 +406,7 @@ pub(crate) async fn replace_once<F, S>(
     cache: &'static GatewayCapabilityCache,
     program: &Path,
     sandbox_id: &str,
+    enabled: bool,
     replace: F,
     spawn: S,
 ) -> ReplaceOutcome
@@ -404,6 +414,14 @@ where
     F: Future<Output = Result<u32, String>> + Send + 'static,
     S: FnOnce(ReplacementWork) -> Option<tokio::task::JoinHandle<Option<u32>>>,
 {
+    if !enabled {
+        tracing::debug!(
+            sandbox_id,
+            env_var = REPLACEMENT_ENABLED_ENV,
+            "not replacing the net-gateway: automatic replacement is off"
+        );
+        return ReplaceOutcome::Declined;
+    }
     let Ok(slot) = cache.replacement_slots.try_acquire() else {
         return ReplaceOutcome::NotNow;
     };

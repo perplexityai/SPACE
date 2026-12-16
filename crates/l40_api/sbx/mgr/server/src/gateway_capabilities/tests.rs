@@ -570,6 +570,7 @@ async fn a_cancelled_caller_leaves_the_replacement_to_finish_and_record_it() {
             cache,
             program,
             "sandbox-a",
+            true,
             async move {
                 started_tx.send(()).unwrap();
                 let outcome = outcome_rx.await.expect("outcome");
@@ -610,6 +611,7 @@ async fn a_replacement_the_drain_declines_gives_its_claim_back() {
         cache,
         &program,
         "sandbox-a",
+        true,
         async { panic!("a declined replacement must not run") },
         |_| None,
     )
@@ -618,6 +620,42 @@ async fn a_replacement_the_drain_declines_gives_its_claim_back() {
     assert!(
         cache.claim_replacement(&program, "sandbox-a").await.is_ok(),
         "a later check may still replace it"
+    );
+}
+
+/// With automatic replacement switched off, a gateway the installed binary
+/// could replace is declined like one it can't help: nothing runs, and no
+/// claim is taken, so turning the switch on later can still replace it.
+#[tokio::test]
+async fn a_replacement_switched_off_is_declined_without_running() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program = script(&dir, "exit 0");
+    let cache: &'static GatewayCapabilityCache = Box::leak(Box::default());
+    assert!(
+        cache
+            .refresh(&program, |_| async {
+                Some(names(&["egress_forward_rules"]))
+            })
+            .await
+    );
+    let replaced = replace_once(
+        cache,
+        &program,
+        "sandbox-a",
+        false,
+        async { panic!("a switched-off replacement must not run") },
+        |_| panic!("a switched-off replacement must not be spawned"),
+    )
+    .await;
+    assert_eq!(replaced, ReplaceOutcome::Declined);
+    assert_eq!(
+        replaced.gate_answer(),
+        Some(false),
+        "the gate reads it as unsupported"
+    );
+    assert!(
+        cache.claim_replacement(&program, "sandbox-a").await.is_ok(),
+        "no claim was taken"
     );
 }
 
@@ -639,6 +677,7 @@ async fn a_replacement_that_panics_gives_its_claim_back() {
         cache,
         &program,
         "sandbox-a",
+        true,
         async { panic!("the replacement panics") },
         |work| Some(tokio::spawn(work)),
     )
@@ -696,11 +735,11 @@ async fn a_sandbox_already_replaced_for_this_binary_is_declined() {
     let replace = |pid| async move { Ok::<u32, String>(pid) };
     let spawn = |work| Some(tokio::spawn(work));
     assert_eq!(
-        replace_once(cache, program, "sandbox-a", replace(7), spawn).await,
+        replace_once(cache, program, "sandbox-a", true, replace(7), spawn).await,
         ReplaceOutcome::Replaced(7)
     );
     assert_eq!(
-        replace_once(cache, program, "sandbox-a", replace(8), spawn).await,
+        replace_once(cache, program, "sandbox-a", true, replace(8), spawn).await,
         ReplaceOutcome::Declined,
         "a second replacement would launch the same binary"
     );
@@ -731,6 +770,7 @@ async fn automatic_replacements_run_a_few_at_a_time() {
             cache,
             program,
             sandbox_id,
+            true,
             async move {
                 running.fetch_add(1, Ordering::SeqCst);
                 release.acquire().await.expect("open").forget();
@@ -785,6 +825,7 @@ async fn a_check_during_a_replacement_retries_rather_than_giving_up() {
         cache,
         program,
         "sandbox-a",
+        true,
         async move {
             started_tx.send(()).unwrap();
             finish_rx.await.unwrap();
@@ -797,6 +838,7 @@ async fn a_check_during_a_replacement_retries_rather_than_giving_up() {
         cache,
         program,
         "sandbox-a",
+        true,
         // Running it at all would report it replaced.
         async { Ok(8) },
         |work| Some(tokio::spawn(work)),
@@ -806,7 +848,7 @@ async fn a_check_during_a_replacement_retries_rather_than_giving_up() {
 
     finish_tx.send(()).unwrap();
     assert_eq!(first.await.unwrap(), ReplaceOutcome::Replaced(7));
-    let after = replace_once(cache, program, "sandbox-a", async { Ok(9) }, |work| {
+    let after = replace_once(cache, program, "sandbox-a", true, async { Ok(9) }, |work| {
         Some(tokio::spawn(work))
     })
     .await;
