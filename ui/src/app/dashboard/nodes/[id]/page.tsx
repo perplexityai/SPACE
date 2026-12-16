@@ -27,6 +27,8 @@ import {
   holdGatesLabel,
   holdSentence,
   kubeNodePresence,
+  liveness,
+  nodeGone as isNodeGone,
   residencyLabel,
   terminateRefusal,
   type ActionRefusal,
@@ -568,6 +570,7 @@ export default function NodeDetailPage() {
   const beat = heartbeat(node, nowMs);
   const elapsed = drainElapsedMs(node, nowMs);
   const kubeNode = kubeNodePresence(node);
+  const gone = isNodeGone(node, liveness(node, nowMs));
   const history = events ? drainHistory(events, node.id) : [];
   const actions = nodeActions(node, substrate);
   const uploadAction = actions.find((item) => item.action === 'force-upload-local-snapshots');
@@ -726,8 +729,12 @@ export default function NodeDetailPage() {
             <Descriptions.Item label="Kubernetes Node">
               {kubeNode === 'present' ? (
                 <span>present{node.cordoned ? ', cordoned' : ''}</span>
+              ) : kubeNode === 'absent' ? (
+                <Tooltip title={gone ? node.k8s_node_name : "This node's last status is still fresh, so it is not treated as gone. The Kubernetes Node may have just been removed, or the API's Node cache may be behind."}>
+                  <Text type={gone ? 'warning' : 'secondary'}>not found</Text>
+                </Tooltip>
               ) : kubeNode === 'unknown' ? (
-                <Tooltip title="The API reports a Kubernetes Node only while its node cache holds it, so a missing Node and a cache that has not listed yet look the same.">
+                <Tooltip title="The API has not reported whether this Kubernetes Node exists.">
                   <Text type="secondary">not reported</Text>
                 </Tooltip>
               ) : (

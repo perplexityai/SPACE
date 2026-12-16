@@ -203,13 +203,20 @@ export function drainElapsedMs(node: Pick<AdminNodeResponse, 'drain_started_at'>
 
 // ------------------------------------------------------------- Kubernetes Node
 
-// `cordoned` is the only field that comes from the API's Kubernetes Node
-// cache. It is set when the cache holds the node's Node, so `present` is
-// certain; its absence also covers a cache that has not listed yet and the
-// Direct substrate, so absence is `unknown`, never "missing".
-export function kubeNodePresence(node: Pick<AdminNodeResponse, 'k8s_node_name' | 'cordoned'>): 'present' | 'unknown' | 'none' {
+type NodePresence = Pick<AdminNodeResponse, 'k8s_node_name' | 'k8s_node_present' | 'cordoned'>;
+
+// Older APIs report cordon only for Nodes they see. Its omission cannot
+// distinguish a missing Node from a cache with no inventory.
+export function kubeNodePresence(node: NodePresence): 'present' | 'absent' | 'unknown' | 'none' {
   if (!node.k8s_node_name) return 'none';
+  if (node.k8s_node_present === false) return 'absent';
+  if (node.k8s_node_present === true) return 'present';
   return typeof node.cordoned === 'boolean' ? 'present' : 'unknown';
+}
+
+// A live report wins over a cache miss when the Node watch lags.
+export function nodeGone(node: NodePresence, live: Liveness): boolean {
+  return live.state !== 'live' && kubeNodePresence(node) === 'absent';
 }
 
 // ------------------------------------------------------------- drain history

@@ -455,6 +455,8 @@ export interface NodeView {
   /** Set when the trigger could not be read; `reconcile_trigger` is then unknown. */
   read_state_error: string | null;
   /** As `AdminNodeResponse` reports them; absent means not reported. */
+  k8s_node_name: string | null;
+  k8s_node_present?: boolean;
   cordoned?: boolean;
   node_group_id?: string;
   runtime_installations?: NodeRuntimeInstallation[];
@@ -570,6 +572,11 @@ export interface AdminNodeResponse {
   /** Why the trigger and runtime installations were not read. While it is
    * set, an absent `reconcile_trigger` means unknown, not nothing queued. */
   read_state_error?: string;
+  /** Whether the API's Kubernetes Node cache contains `k8s_node_name`.
+   * Omitted on the Direct substrate, before the cache's first list, when
+   * the cache holds no Node at all, for a node without a Kubernetes name,
+   * on action responses and on older APIs. */
+  k8s_node_present?: boolean;
   /** The Kubernetes node's `spec.unschedulable`, on `GET /nodes` and
    * `GET /nodes/{id}` only. Absent on Direct, before the API's node cache has
    * listed, for a node the cache does not hold, and on releases that do not

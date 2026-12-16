@@ -1,6 +1,5 @@
-//! The node state the admin read routes add to each node: cordon from the
-//! substrate's Node cache, and the queued reconcile trigger and runtime
-//! installations from Postgres.
+//! Admin node reads add presence and cordon from the substrate's Node cache
+//! and the queued reconcile trigger and runtime installations from Postgres.
 
 use std::collections::HashMap;
 
@@ -18,7 +17,7 @@ use super::super::support::{format_optional_time, format_time};
 use crate::routes::AppState;
 
 /// Fill in the node state the read routes add to [`super::admin_node_response`]:
-/// cordon from the substrate's Node cache, and the queued reconcile trigger
+/// presence and cordon from the Node cache, and the queued reconcile trigger
 /// and runtime installations from Postgres, each looked up for the whole page
 /// at once. Action responses skip it.
 ///
@@ -32,12 +31,16 @@ pub(super) async fn attach_node_read_state(
     responses: &mut [AdminNodeResponse],
 ) {
     let node_ids: Vec<NodeId> = responses.iter().map(|node| node.id).collect();
-    let cordon_states = state.sandbox_controller.node_cordon_states();
+    // A running cluster has Nodes. An empty snapshot cannot establish absence.
+    let cordon_states = state
+        .sandbox_controller
+        .node_cordon_states()
+        .filter(|states| !states.is_empty());
     for node in responses.iter_mut() {
-        node.cordoned = cordon_states
-            .as_ref()
-            .zip(node.k8s_node_name.as_deref())
-            .and_then(|(states, name)| states.get(name).copied());
+        if let (Some(states), Some(name)) = (&cordon_states, node.k8s_node_name.as_deref()) {
+            node.cordoned = states.get(name).copied();
+            node.k8s_node_present = Some(node.cordoned.is_some());
+        }
     }
     match read_page_state(state, store, &node_ids).await {
         Ok((mut triggers, mut installations)) => {

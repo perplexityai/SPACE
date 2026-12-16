@@ -14,6 +14,11 @@ interface TestNode {
   address: string | null;
   instance_id?: string | null;
   role: string;
+  k8s_node_name: string | null;
+  k8s_node_present?: boolean;
+  cordoned?: boolean;
+  drain_phase: string | null;
+  drain_engine?: string;
   last_heartbeat: string | null;
   status: { observed_at: string; stale_after: string; stale: boolean; reachable: boolean } | null;
 }
@@ -34,13 +39,14 @@ const node = (id: string, fields: Partial<TestNode> = {}): TestNode => ({
   address: null,
   instance_id: null,
   role: 'worker',
+  k8s_node_name: id,
+  drain_phase: null,
   ...observed(1_000, false),
   ...fields,
 });
-// As the nodes page derives it: a cluster node has no liveness.
-const livenessOf = (n: TestNode) => (n.role === 'cluster' ? null : liveness(n as Parameters<typeof liveness>[0], NOW));
+const livenessOf = (n: TestNode) => liveness(n as Parameters<typeof liveness>[0], NOW);
 const list = (rows: readonly TestNode[], heartbeat: HeartbeatFilter, text: string) =>
-  listedNodes(rows, { heartbeat, text }, livenessOf);
+  listedNodes(rows, { heartbeat, text }, livenessOf).listed;
 const ids = (rows: readonly { id: string }[]) => rows.map((row) => row.id);
 
 test('the text matches part of the name, address or instance ID, ignoring case and the spaces around it', () => {
@@ -122,4 +128,62 @@ test('the check targets are every worker the filters leave, whichever roles the 
   assert.deepEqual(listedWorkers(list([builder], 'all', '10.0.1.')), []);
   // As the "Worker" role loads them.
   assert.deepEqual(ids(listedWorkers(list(workers, 'all', '10.0.2.'))), ids(workers.slice(20)));
+});
+
+test('a recorded drain keeps a gone node tagged, counted and listed', () => {
+  const rows = [
+    node('present', { ...STALE, k8s_node_present: true }),
+    node('cordoned', { ...NEVER, k8s_node_present: true, cordoned: true }),
+    node('reporting', { k8s_node_present: false }),
+    node('silent', { ...STALE, k8s_node_present: false }),
+    node('unreachable', { ...UNREACHABLE, k8s_node_present: false }),
+    node('draining', { ...STALE, k8s_node_present: false, drain_phase: 'draining' }),
+    node('cancelling', { ...NEVER, k8s_node_present: false, drain_engine: 'v2' }),
+    node('active-drain', { drain_phase: 'draining' }),
+    node('live-cancel', { drain_engine: 'v2' }),
+    node('cluster', { ...NEVER, role: 'cluster', k8s_node_present: true }),
+    node('missing-cluster', { ...NEVER, role: 'cluster', k8s_node_present: false }),
+    node('drained-cluster', { ...NEVER, role: 'cluster', k8s_node_present: false, drain_phase: 'drained' }),
+    node('reporting-cluster', { role: 'cluster', k8s_node_present: false }),
+  ];
+  const view = (focus: 'all' | 'draining' | 'cordoned') =>
+    listedNodes(rows, { heartbeat: 'all', text: '', focus }, livenessOf);
+  const { listed, fleet, gone, hidden } = view('all');
+  assert.deepEqual(ids(listed), ['present', 'cordoned', 'reporting', 'draining', 'cancelling', 'active-drain', 'live-cancel', 'cluster', 'drained-cluster', 'reporting-cluster']);
+  assert.deepEqual([...gone], ['silent', 'unreachable', 'draining', 'cancelling', 'missing-cluster', 'drained-cluster']);
+  assert.equal(hidden, 3);
+  assert.deepEqual(fleet, { current: 10, notLive: 4, draining: 5, cordoned: 1 });
+  assert.deepEqual(ids(view('draining').listed), ['draining', 'cancelling', 'active-drain', 'live-cancel', 'drained-cluster']);
+  assert.deepEqual(ids(list(rows, 'stale', '')), ['present', 'cordoned', 'draining', 'cancelling']);
+  assert.deepEqual(ids(list(rows, 'fresh', '')), ['reporting', 'active-drain', 'live-cancel']);
+  assert.deepEqual(ids(listedWorkers(list(rows, 'stale', ''))), ['present', 'cordoned', 'draining', 'cancelling']);
+  assert.deepEqual(ids(view('cordoned').listed), ['cordoned']);
+});
+
+test('an older API or cold cache omitting k8s_node_present hides nothing', () => {
+  const rows = [
+    node('stale', STALE),
+    node('never', NEVER),
+    node('legacy', { ...NEVER, cordoned: false }),
+    node('unnamed', { ...NEVER, k8s_node_name: null }),
+    node('no-name', { ...NEVER, k8s_node_name: null, k8s_node_present: false }),
+  ];
+  assert.deepEqual(ids(list(rows, 'all', '')), ids(rows));
+});
+
+test('the hidden count is the extra matches; preview includes those workers only when shown', () => {
+  const absent = { ...NEVER, k8s_node_present: false };
+  const rows = [node('other', absent), node('west-worker', absent), node('west-builder', { ...absent, role: 'builder' }), node('west-live')];
+  const filter = (text: string, heartbeat: HeartbeatFilter, showGone = false) =>
+    listedNodes(rows, { heartbeat, text, showGone }, livenessOf);
+  const hidden = filter('west', 'all');
+  assert.equal(hidden.hidden, 2);
+  assert.deepEqual(ids(listedWorkers(hidden.listed)), ['west-live']);
+  assert.equal(filter('west', 'fresh').hidden, 0);
+  assert.equal(filter('west-worker', 'all').hidden, 1);
+  assert.deepEqual(filter('west-worker', 'all').listed, []);
+  const visible = filter('west', 'all', true);
+  assert.equal(visible.hidden, 0);
+  assert.deepEqual(ids(listedWorkers(visible.listed)), ['west-worker', 'west-live']);
+  assert.deepEqual(ids(filter('west', 'stale', true).listed), ['west-worker', 'west-builder']);
 });

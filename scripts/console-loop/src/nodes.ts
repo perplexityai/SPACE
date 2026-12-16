@@ -28,6 +28,7 @@ export interface AdminNode {
   drain_mode: string | null;
   drain_started_at: string | null;
   k8s_node_name: string | null;
+  k8s_node_present?: boolean;
   cordoned: boolean | null;
   sandboxes_active: number | null;
   sandboxes_local_snapshots: number | null;

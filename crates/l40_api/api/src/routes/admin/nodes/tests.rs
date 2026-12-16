@@ -3345,10 +3345,9 @@ fn the_terminate_conflict_body_keeps_the_key_the_rollout_tool_reads() {
     );
 }
 
-/// The read routes report cordon from the substrate's Node cache, and the
-/// node group, queued trigger and runtime installations from Postgres. A node
-/// with none of them reads as absent or empty, and Direct, which has no
-/// cordon, never reports one.
+/// Both reads distinguish a missing Node in a nonempty cache from an unknown
+/// inventory. A present Node reports its cordon state, even when schedulable.
+/// Both also report group, queued trigger and runtimes, including on Direct.
 #[cfg(feature = "kubernetes")]
 #[tokio::test(flavor = "current_thread")]
 async fn node_reads_report_cordon_group_trigger_and_runtimes() -> TestResult {
@@ -3379,6 +3378,8 @@ async fn node_reads_report_cordon_group_trigger_and_runtimes() -> TestResult {
     .await?;
     let busy = insert_drain_test_node(&db.pool, Some("synthetic-busy"), None).await?;
     let idle = insert_drain_test_node(&db.pool, Some("synthetic-idle"), None).await?;
+    let missing = insert_drain_test_node(&db.pool, Some("synthetic-missing"), None).await?;
+    let unnamed = insert_drain_test_node(&db.pool, None, None).await?;
     let mirrored = mirror_worker_node_groups(
         &db.pool,
         &["synthetic-busy".to_owned()],
@@ -3419,6 +3420,14 @@ async fn node_reads_report_cordon_group_trigger_and_runtimes() -> TestResult {
     .await?;
 
     let direct = AppState::from_pool(db.pool.clone()).await?;
+    let empty_cache = |listed| {
+        let mut state = direct.clone();
+        state.sandbox_controller =
+            crate::controllers::sandbox::SandboxController::new(Substrate::from_kubernetes(
+                k8s::slot_headroom::substrate_with_caches(&[], &[], listed, true),
+            ));
+        state
+    };
     let mut kubernetes = direct.clone();
     kubernetes.sandbox_controller = crate::controllers::sandbox::SandboxController::new(
         Substrate::from_kubernetes(k8s::substrate_with_store_client_pods_and_nodes(
@@ -3452,9 +3461,12 @@ async fn node_reads_report_cordon_group_trigger_and_runtimes() -> TestResult {
     let actor = inventory_test_actor(
         pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
     );
-    for (state, busy_cordoned, idle_cordoned) in
-        [(direct, None, None), (kubernetes, Some(true), Some(false))]
-    {
+    for (state, has_inventory) in [
+        (empty_cache(false), false),
+        (empty_cache(true), false),
+        (direct, false),
+        (kubernetes, true),
+    ] {
         let app = axum::Router::new()
             .route("/admin/api/v1/nodes", axum::routing::get(list_admin_nodes))
             .route(
@@ -3483,7 +3495,12 @@ async fn node_reads_report_cordon_group_trigger_and_runtimes() -> TestResult {
         // and without occupancy.
         for suffix in ["", "?include_occupancy=false"] {
             let listed = read(format!("/admin/api/v1/nodes{suffix}")).await?;
-            for (node_id, cordoned) in [(busy, busy_cordoned), (idle, idle_cordoned)] {
+            for (node_id, present, cordoned) in [
+                (busy, Some(true), Some(true)),
+                (idle, Some(true), Some(false)),
+                (missing, Some(false), None),
+                (unnamed, None, None),
+            ] {
                 let from_list = listed
                     .as_array()
                     .unwrap()
@@ -3493,13 +3510,18 @@ async fn node_reads_report_cordon_group_trigger_and_runtimes() -> TestResult {
                     .clone();
                 let detail = read(format!("/admin/api/v1/nodes/{node_id}{suffix}")).await?;
                 for row in [from_list, detail] {
-                    assert_eq!(
-                        row.get("cordoned").and_then(|v| v.as_bool()),
-                        cordoned,
-                        "{suffix}"
-                    );
+                    for (field, expected) in [("k8s_node_present", present), ("cordoned", cordoned)]
+                    {
+                        assert_eq!(
+                            row.get(field).cloned(),
+                            expected
+                                .filter(|_| has_inventory)
+                                .map(serde_json::Value::Bool),
+                            "{node_id} {field} {suffix}"
+                        );
+                    }
                     let node: AdminNodeResponse = serde_json::from_value(row)?;
-                    if node_id == idle {
+                    if node_id != busy {
                         assert_eq!(node.node_group_id, None);
                         assert_eq!(node.reconcile_trigger, None);
                         assert_eq!(node.runtime_installations, Some(Vec::new()));
