@@ -24,6 +24,18 @@ exports_files(
     visibility = ["//scripts/tests:__pkg__"],
 )
 
+# Read from the checkout by the Kind lanes; see //:kind_host_inputs.
+filegroup(
+    name = "kind_host_inputs",
+    srcs = [
+        "background-step.sh",
+        "go-mod-download.sh",
+        "lib/test-deps.sh",
+        "mirror-images.sh",
+    ],
+    visibility = ["//:__pkg__"],
+)
+
 _SH_TEST_DATA = {
     "test-background-step.sh": [
         "background-step.sh",

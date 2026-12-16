@@ -12,6 +12,18 @@ _KIND_RUST_BUILD = select({
     "//conditions:default": "release",
 })
 
+# Everything a Kind test reads that is not a Bazel output. The tests run on the
+# host against the checkout (`SPACE_REPO_ROOT`), so these are declared here to
+# keep the dependency graph honest rather than read through runfiles.
+_KIND_HOST_DATA = [
+    # Bump to rerun every Kind test after a host change Bazel cannot see.
+    "kind_host_salt.txt",
+    "//:kind_host_inputs",
+    # The runner is selected by toolchain resolution, which `bazel query` (and
+    # so bazel-diff) does not follow. Naming it keeps a runner change visible.
+    "//bazel/systemtest/runner",
+]
+
 systemtest_plugin(
     name = "kind_plugin",
     binary = "//bazel/systemtest/plugin",
@@ -70,7 +82,7 @@ expand_template(
 sh_binary(
     name = "kind_direct_smoke_inner",
     srcs = [":kind_direct_smoke_script"],
-    data = [
+    data = _KIND_HOST_DATA + [
         "//docker:kind_service_images_manifest",
         "//space_smoke:space_smoke_bin",
     ],
@@ -194,7 +206,7 @@ expand_template(
 sh_binary(
     name = "kind_kubernetes_smoke_inner",
     srcs = [":kind_kubernetes_smoke_script"],
-    data = [
+    data = _KIND_HOST_DATA + [
         "//docker:kind_service_images_manifest",
         "//space_smoke:space_smoke_bin",
     ],

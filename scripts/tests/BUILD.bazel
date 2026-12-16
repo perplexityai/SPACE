@@ -24,6 +24,17 @@ exports_files(
     visibility = ["//docker:__pkg__"],
 )
 
+# Read from the checkout by the Kind lanes; see //:kind_host_inputs.
+filegroup(
+    name = "kind_host_inputs",
+    srcs = glob(["smoke-kind-*.sh"]) + [
+        "lib/bootstrap-kind-stack.sh",
+        "lib/kind-typed-shard.sh",
+        "lib/space-api-ops.sh",
+    ],
+    visibility = ["//:__pkg__"],
+)
+
 _BOOTSTRAP_KIND_STACK_DATA = [
     "lib/bootstrap-kind-stack.sh",
     "//:infra/space/kind/kind-cluster.yaml.tmpl",

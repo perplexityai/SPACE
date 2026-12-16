@@ -128,6 +128,46 @@ for Kubernetes). On failure, they collect node diagnostics into
 `TEST_UNDECLARED_OUTPUTS_DIR` via
 `infra/space/kind/scripts/collect-failure-telemetry.py`.
 
+### Declared host inputs
+
+The Kind tests are not hermetic: they run on the host, `cd` into the checkout
+(`SPACE_REPO_ROOT`), and let Tilt, Helm, and the bring-up scripts read files
+from it directly. Those files are still declared to Bazel. Both inner test
+binaries list `_KIND_HOST_DATA` as `data`:
+
+- [`//:kind_host_inputs`](../../BUILD.bazel) is everything the lanes read from
+  the checkout that is not already a Bazel dependency: `Tiltfile`,
+  `infra/space/kind/**`, `infra/space/observability/**`, the smoke entry scripts
+  and their libraries, and the CI helper scripts the jobs call.
+- [`kind_host_salt.txt`](./kind_host_salt.txt) is a manual switch. Bump it to
+  rerun every Kind test after a change Bazel cannot see, such as a GitHub
+  runner image update. The runner image, kernel, Docker, and the `kind`,
+  `kubectl`, `helm`, and `tilt` binaries on `PATH` are not tracked by Bazel.
+- `//bazel/systemtest/runner` is named because `bazel query` does not follow
+  toolchain resolution.
+
+This makes `deps(//bazel/systemtest:<test>)` the single answer to "what does a
+Kind run depend on". The `bazel-diff` gate uses it to decide whether a pull
+request needs the lane, so the Kind workflows keep no path list of their own.
+
+The list is measured. To re-measure it, age the access time of every checkout
+file before the job starts, run the lane, and list the files whose access time
+moved:
+
+```bash
+git status --porcelain >/dev/null && git config core.trustctime false
+find . -path ./.git -prune -o -type f -exec touch -a -d '2000-01-01T00:00:00Z' {} +
+# ... run the Kind lane ...
+find . -path ./.git -prune -o -type f -newerat '2001-01-01T00:00:00Z' -print
+```
+
+Every tracked file in that list must be in `deps()` of the test, be a Bazel
+configuration file (`MODULE.bazel`, `.bazelrc`, lockfiles, patches), or be a
+workflow file. One known exception remains: bring-up compiles the containerd
+shim from `shim/` with the host Go toolchain
+(`infra/space/kind/scripts/install-shim.sh`), so `shim/**` is read from the
+checkout but not yet declared.
+
 ### Image loading (`kind-load-image.py`)
 
 Every `custom_build` in [`Tiltfile`](../../Tiltfile) loads images through
