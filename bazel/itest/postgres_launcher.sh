@@ -96,7 +96,7 @@ stage_filtered_postgres() {
   chmod -R a+rX "${pg_stage}"
 }
 
-export LC_ALL=C
+export LC_ALL=C.UTF-8
 
 pg_stage=""
 pg_data=""
@@ -147,7 +147,7 @@ if [[ "$(id -u)" -eq 0 ]]; then
     --auth=trust \
     --no-sync \
     --encoding=UTF8 \
-    --locale=C >/dev/null
+    --locale=C.UTF-8 >/dev/null
 
   run_as_nobody "${pg_stage}/bin/postgres" -D "${pg_data}" "${pg_args[@]}" &
   child_pid=$!
@@ -165,7 +165,7 @@ pg_data="$(mktemp -d "${TEST_TMPDIR:-/tmp}/pg-itest.XXXXXX")"
   --auth=trust \
   --no-sync \
   --encoding=UTF8 \
-  --locale=C >/dev/null
+  --locale=C.UTF-8 >/dev/null
 
 "${pg_stage}/bin/postgres" -D "${pg_data}" "${pg_args[@]}" &
 child_pid=$!
