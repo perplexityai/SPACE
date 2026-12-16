@@ -16,9 +16,8 @@ async fn unpinned_pre_probe_metadata_is_deferred_and_rejects_concurrent_uid_repl
     let db = pg_test_db().await?;
     let sbx = SandboxId::new();
     let pod_name = "space-sbx-defer-pre-probe-g1";
-    insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
-    insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, "pod-a", Some("10.0.9.10"), true)
-        .await?;
+    let ip_a = Some("10.0.9.10");
+    seed_exec(&db.pool, sbx, "started", pod_name, "pod-a", ip_a).await?;
 
     let pod_b = sandbox_pod(pod_name, "pod-b", sbx, 1, "Running", Some("10.0.9.20"));
     let reply = Arc::new(Mutex::new(pod_b.clone()));
@@ -103,8 +102,7 @@ async fn record_confirmed_published_rechecks_active_ownership(
     let pod_name = "space-sbx-confirm-own-g1";
     let uid = "own-uid-1";
     let ip = PodIp::parse("10.0.10.5")?;
-    insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
-    insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, uid, Some("10.0.10.5"), true).await?;
+    seed_exec(&db.pool, sbx, "started", pod_name, uid, Some("10.0.10.5")).await?;
 
     let (client, _log) = scripted_kube_client(|_| kube_status(StatusCode::NOT_FOUND, "NotFound"));
     let (sub, _writer, _tx) = build_reflector_substrate(db.pool.clone(), client, None);
@@ -183,8 +181,7 @@ async fn wake_readiness_pins_recorded_pod_uid_against_same_name_mismatch() -> Re
     let db = pg_test_db().await?;
     let sbx = SandboxId::new();
     let pod_name = "space-sbx-wake-pin-g1";
-    insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
-    insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, "tracked-uid", None, true).await?;
+    seed_exec(&db.pool, sbx, "started", pod_name, "tracked-uid", None).await?;
 
     let foreign = sandbox_pod(
         pod_name,
@@ -194,8 +191,7 @@ async fn wake_readiness_pins_recorded_pod_uid_against_same_name_mismatch() -> Re
         "Running",
         Some("10.0.11.7"),
     );
-    let served = foreign.clone();
-    let (client, _log) = scripted_kube_client(move |_| pod_reply(&served));
+    let client = static_pod_client(foreign.clone());
     let (mut sub, writer, events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
     sub.budgets.readiness_unseen_pod_fallback = Duration::from_millis(20);
     sub.budgets.readiness_pod_get = Duration::from_millis(40);
@@ -208,14 +204,8 @@ async fn wake_readiness_pins_recorded_pod_uid_against_same_name_mismatch() -> Re
             Instant::now() + Duration::from_millis(120),
         )
         .await
-        .expect_err("foreign same-name pod must not satisfy pinned wake wait");
-    assert!(matches!(
-        err,
-        SubstrateError::Timeout {
-            phase: Some(WaitReadyTimeoutPhase::PodNeverReady),
-            ..
-        }
-    ));
+        .unwrap_err();
+    assert_timeout_phase(&err, WaitReadyTimeoutPhase::PodNeverReady);
 
     assert_active_pod(&sub, sbx, Some("tracked-uid"), None).await?;
     Ok(())
@@ -229,8 +219,7 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
     let sbx = SandboxId::new();
     let pod_name = "space-sbx-permit-narrow-g1";
     let uid = "permit-uid-1";
-    insert_unplaced_k8s_sandbox(&db.pool, sbx, "creating").await?;
-    insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, uid, None, true).await?;
+    seed_exec(&db.pool, sbx, "creating", pod_name, uid, None).await?;
 
     let get_done = Arc::new(tokio::sync::Notify::new());
     let get_done_tx = Arc::clone(&get_done);
@@ -280,6 +269,7 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
         res = &mut fut => panic!("fallback finished before lock: {res:?}"),
         () = &mut notified => {}
     }
+    assert_eq!(gate.available_permits(), 3);
     sqlx::query(sql!(
         "LOCK TABLE sandbox_k8s_executions IN ACCESS EXCLUSIVE MODE"
     ))
@@ -321,16 +311,11 @@ async fn deferred_confirmation_rejects_stale_fence_after_concurrent_ip_update()
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sbx = SandboxId::new();
     let (pod_name, uid) = ("space-sbx-stale-fence-g1", "uid-stale-fence");
-    insert_unplaced_k8s_sandbox(&db.pool, sbx, "creating").await?;
-    insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, uid, None, true).await?;
+    seed_exec(&db.pool, sbx, "creating", pod_name, uid, None).await?;
 
     let (client, _) = scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
     let (sub, _, _) = build_reflector_substrate(db.pool.clone(), client, None);
-    let initial = sub
-        .store
-        .active_execution_status(sbx)
-        .await?
-        .expect("active execution row exists");
+    let initial = sub.store.active_execution_status(sbx).await?.unwrap();
 
     let stale_ip = PodIp::parse("10.0.12.1")?;
     let pod = Arc::new(SandboxPodView::from(sandbox_pod(
@@ -348,6 +333,7 @@ async fn deferred_confirmation_rejects_stale_fence_after_concurrent_ip_update()
         pod_ip: stale_ip,
         observed_row_uid: initial.pod_uid.map(|u| u.to_string()),
         observed_row_updated_at: initial.updated_at,
+        observed_row_recovering: false,
     }));
     let mut state = super::proxy_reresolve::PostIpProxyState::new(
         &sub,
@@ -368,10 +354,7 @@ async fn deferred_confirmation_rejects_stale_fence_after_concurrent_ip_update()
     let confirmed = sub
         .record_confirmed(sbx, stale_ip, PodIpSource::Published, &target, &mut state)
         .await?;
-    assert!(
-        !confirmed,
-        "stale pre-probe fence must reject deferred metadata persistence"
-    );
+    assert!(!confirmed);
     assert_active_pod(&sub, sbx, Some(uid), Some("10.0.12.2")).await?;
     Ok(())
 }
@@ -383,16 +366,11 @@ async fn deferred_confirmation_fast_path_repairs_lagging_runtime_attribution()
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let sbx = SandboxId::new();
     let (pod_name, uid) = ("space-sbx-attr-repair-g1", "uid-attr-repair");
-    insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
-    insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, uid, Some("10.0.12.9"), true).await?;
+    seed_exec(&db.pool, sbx, "started", pod_name, uid, Some("10.0.12.9")).await?;
 
     let (client, _) = scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
     let (sub, _, _) = build_reflector_substrate(db.pool.clone(), client, None);
-    let initial = sub
-        .store
-        .active_execution_status(sbx)
-        .await?
-        .expect("active execution row exists");
+    let initial = sub.store.active_execution_status(sbx).await?.unwrap();
     assert_eq!(initial.activating_client_id, None);
 
     let mut raw_pod = sandbox_pod(pod_name, uid, sbx, 1, "Running", Some("10.0.12.9"));
@@ -410,6 +388,7 @@ async fn deferred_confirmation_fast_path_repairs_lagging_runtime_attribution()
         pod_ip: ip,
         observed_row_uid: initial.pod_uid.map(|u| u.to_string()),
         observed_row_updated_at: initial.updated_at,
+        observed_row_recovering: false,
     }));
     let mut state = super::proxy_reresolve::PostIpProxyState::new(
         &sub,
@@ -422,11 +401,7 @@ async fn deferred_confirmation_fast_path_repairs_lagging_runtime_attribution()
         .record_confirmed(sbx, ip, PodIpSource::Published, &target, &mut state)
         .await?;
     assert!(confirmed, "matching deferred confirmation should succeed");
-    let row = sub
-        .store
-        .active_execution_status(sbx)
-        .await?
-        .expect("active execution row exists");
+    let row = sub.store.active_execution_status(sbx).await?.unwrap();
     assert_eq!(
         row.activating_client_id.as_ref().map(|c| c.as_str()),
         Some("client-alpha")
@@ -450,8 +425,7 @@ async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
     pplx_space_node_test_fixtures::insert_ready_worker_node(&db.pool, replacement_node_id).await?;
 
     let replacement_pod = sandbox_pod(pod_name, new_uid, sbx, 1, "Running", Some("10.0.12.99"));
-    let served = replacement_pod.clone();
-    let (client, _) = scripted_kube_client(move |_| pod_reply(&served));
+    let client = static_pod_client(replacement_pod.clone());
     let (sub, _writer, events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
     let base_receivers = events_tx.receiver_count();
 
@@ -502,29 +476,24 @@ async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
     sub.pod_sandbox_rejections
         .observe(&event, jiff::Timestamp::now(), Instant::now());
 
-    let err = fut
-        .await
-        .expect_err("stale sealed refusal should return retryable Unavailable");
-    assert!(
-        matches!(err, SubstrateError::Unavailable { .. }),
-        "expected retryable Unavailable after ownership moved, got {err:?}"
-    );
-    // Matching active execution on undrained node -> Some(true); stale UID -> None.
+    let err = fut.await.expect_err("stale sealed refusal");
+    assert!(matches!(err, SubstrateError::Unavailable { .. }), "{err:?}");
+    let seal_msg = "node activations are sealed";
     assert_eq!(
         sub.store
-            .note_sealed_refusal_for_execution(sbx, 1, Some(new_uid), "node activations are sealed")
+            .note_sealed_refusal_for_execution(sbx, 1, Some(new_uid), seal_msg)
             .await,
         Some(true)
     );
     assert_eq!(
         sub.store
-            .note_sealed_refusal_for_execution(sbx, 1, Some(old_uid), "node activations are sealed")
+            .note_sealed_refusal_for_execution(sbx, 1, Some(old_uid), seal_msg)
             .await,
         None
     );
     assert_eq!(
         sub.store
-            .note_sealed_refusal_for_execution(sbx, 2, Some(new_uid), "node activations are sealed")
+            .note_sealed_refusal_for_execution(sbx, 2, Some(new_uid), seal_msg)
             .await,
         None
     );
@@ -570,14 +539,10 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
         (sbx_pre, pre_pod, "orig-pre"),
         (sbx_post, post_pod, "orig-post"),
     ] {
-        insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
-        insert_running_k8s_execution(&db.pool, sbx, 1, pod, uid, None, true).await?;
+        seed_exec(&db.pool, sbx, "started", pod, uid, None).await?;
     }
     let rep_pre = sandbox_pod(pre_pod, "new-pre", sbx_pre, 1, "Running", Some("10.0.13.2"));
-    let (c_pre, _) = scripted_kube_client({
-        let p = rep_pre.clone();
-        move |_| pod_reply(&p)
-    });
+    let c_pre = static_pod_client(rep_pre.clone());
     let (mut sub_pre, w_pre, tx_pre) = build_reflector_substrate(db.pool.clone(), c_pre, None);
     sub_pre.k8s.create_data_plane_ready_timeout = Duration::from_secs(5);
     let base_rx = tx_pre.receiver_count();
@@ -612,16 +577,10 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
         }
     }
     let err = fut.await.expect_err("pre-IP must fail once replaced");
-    assert!(matches!(
-        err,
-        SubstrateError::Timeout {
-            phase: Some(WaitReadyTimeoutPhase::PodNeverReady),
-            ..
-        }
-    ));
+    assert_timeout_phase(&err, WaitReadyTimeoutPhase::PodNeverReady);
     assert!(
         t0.elapsed() < Duration::from_secs(1),
-        "pre-IP ({order:?}) burned budget: {:?}",
+        "pre-IP ({order:?}): {:?}",
         t0.elapsed()
     );
 
@@ -732,12 +691,12 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
     assert_proxy_unreachable(&err);
     assert!(
         t1.elapsed() < Duration::from_secs(1),
-        "post-IP ({order:?}) burned budget: {:?}",
+        "post-IP ({order:?}): {:?}",
         t1.elapsed()
     );
     assert!(
         post_gets.load(Ordering::SeqCst) <= 1,
-        "post-IP ownership recheck must not repeat kube GETs past initial terminal verification, got {}",
+        "gets={}",
         post_gets.load(Ordering::SeqCst)
     );
     Ok(())
@@ -756,13 +715,9 @@ async fn proxy_reresolve_retry_defers_metadata_when_row_enters_recovering(
     let db = pg_test_db().await?;
     let sbx = SandboxId::new();
     let (pod_name, uid, ip_s) = ("space-sbx-rec-retry-g1", "rec-retry-uid", "10.0.14.2");
-    insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
-    insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, uid, None, true).await?;
+    seed_exec(&db.pool, sbx, "started", pod_name, uid, None).await?;
     let pod = sandbox_pod(pod_name, uid, sbx, 1, "Running", Some(ip_s));
-    let (client, _) = scripted_kube_client({
-        let p = pod.clone();
-        move |_| pod_reply(&p)
-    });
+    let client = static_pod_client(pod.clone());
     let (sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
     apply_pod(&writer, &tx, pod_name, pod);
     let initial = sub.store.active_execution_status(sbx).await?.unwrap();
@@ -839,10 +794,7 @@ async fn unpinned_probe_rejects_conflicting_worker_pod_uid_and_allows_omitted_ui
 
     let (worker, probe_calls) = start_counting_worker(sbx, worker_uid, ip_s, false, None).await?;
     let pod = sandbox_pod(pod_name, new_uid, sbx, 1, "Running", Some(ip_s));
-    let (client, _) = scripted_kube_client({
-        let p = pod.clone();
-        move |_| pod_reply(&p)
-    });
+    let client = static_pod_client(pod.clone());
     let (mut sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
     sub.k8s.sandbox_proxy_port = worker.port;
     apply_pod(&writer, &tx, pod_name, pod);
@@ -856,15 +808,9 @@ async fn unpinned_probe_rejects_conflicting_worker_pod_uid_and_allows_omitted_ui
             Instant::now() + Duration::from_millis(350),
         )
         .await;
-    assert!(
-        probe_calls.load(Ordering::SeqCst) >= 1,
-        "proxy probe must actually query WorkerApi/SandboxState"
-    );
+    assert!(probe_calls.load(Ordering::SeqCst) >= 1);
     if expect_ready {
-        assert!(
-            result.is_ok(),
-            "older worker omitting pod_uid must succeed: {result:?}"
-        );
+        assert!(result.is_ok(), "{result:?}");
         assert_active_pod(&sub, sbx, Some(new_uid), Some(ip_s)).await?;
     } else {
         assert_proxy_unreachable(&result.expect_err("conflicting worker pod_uid must reject"));
@@ -883,13 +829,9 @@ async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable()
     let db = pg_test_db().await?;
     let sbx = SandboxId::new();
     let (pod_name, uid, ip_s) = ("space-sbx-wake-pop-g1", "wake-pop-uid", "127.0.0.1");
-    insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
-    insert_running_k8s_execution(&db.pool, sbx, 1, pod_name, uid, Some(ip_s), true).await?;
+    seed_exec(&db.pool, sbx, "started", pod_name, uid, Some(ip_s)).await?;
     let pod = sandbox_pod(pod_name, uid, sbx, 1, "Running", Some(ip_s));
-    let (client, _) = scripted_kube_client({
-        let p = pod.clone();
-        move |_| pod_reply(&p)
-    });
+    let client = static_pod_client(pod.clone());
     let (mut sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
     sub.k8s.sandbox_proxy_port = 1;
     // Retained seal refusal must not preempt probing populated `execution.pod_ip`.
@@ -934,10 +876,7 @@ async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable()
         Instant::now() + Duration::from_secs(2),
     )
     .await?;
-    assert!(
-        probes.load(Ordering::SeqCst) >= 2,
-        "expected retry after failed first probe"
-    );
+    assert!(probes.load(Ordering::SeqCst) >= 2);
     Ok(())
 }
 
@@ -985,6 +924,19 @@ async fn start_counting_worker(
     Ok((start_scripted_worker(cfg).await?, calls))
 }
 
+async fn seed_exec(
+    pool: &sqlx::PgPool,
+    sbx: SandboxId,
+    lifecycle: &str,
+    pod_name: &str,
+    uid: &str,
+    ip: Option<&str>,
+) -> Result<(), BoxError> {
+    insert_unplaced_k8s_sandbox(pool, sbx, lifecycle).await?;
+    insert_running_k8s_execution(pool, sbx, 1, pod_name, uid, ip, true).await?;
+    Ok(())
+}
+
 async fn set_exec_uid(pool: &sqlx::PgPool, sbx: SandboxId, uid: &str) -> Result<(), BoxError> {
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions SET pod_uid = $2 WHERE sandbox_id = $1"
@@ -1008,6 +960,10 @@ async fn assert_active_pod(
     Ok(())
 }
 
+fn static_pod_client(pod: Pod) -> kube::Client {
+    scripted_kube_client(move |_| pod_reply(&pod)).0
+}
+
 fn wait_target<'a>(pod_name: &'a str, pod_uid: Option<&'a str>) -> PodProxyWaitTarget<'a> {
     PodProxyWaitTarget {
         pod_name,
@@ -1017,14 +973,12 @@ fn wait_target<'a>(pod_name: &'a str, pod_uid: Option<&'a str>) -> PodProxyWaitT
 }
 
 fn assert_proxy_unreachable(err: &SubstrateError) {
+    assert_timeout_phase(err, WaitReadyTimeoutPhase::ProxyUnreachable);
+}
+
+fn assert_timeout_phase(err: &SubstrateError, expected: WaitReadyTimeoutPhase) {
     assert!(
-        matches!(
-            err,
-            SubstrateError::Timeout {
-                phase: Some(WaitReadyTimeoutPhase::ProxyUnreachable),
-                ..
-            }
-        ),
-        "got {err:?}"
+        matches!(err, SubstrateError::Timeout { phase: Some(p), .. } if *p == expected),
+        "{err:?}"
     );
 }

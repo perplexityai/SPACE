@@ -1992,6 +1992,7 @@ impl KubernetesSubstrate {
                     pod_ip: ip,
                     observed_row_uid: row.pod_uid.as_ref().map(|u| u.to_string()),
                     observed_row_updated_at: row.updated_at,
+                    observed_row_recovering: row.state == ActiveExecutionState::Recovering,
                 });
             }
         } else if !pod.is_deleting() {
@@ -2073,6 +2074,8 @@ impl KubernetesSubstrate {
                                     pod_ip: ip,
                                     observed_row_uid: cur.pod_uid.as_ref().map(|u| u.to_string()),
                                     observed_row_updated_at: cur.updated_at,
+                                    observed_row_recovering: cur.state
+                                        == ActiveExecutionState::Recovering,
                                 });
                             }
                             (persisted, w_meta, did_write, st, res) =

@@ -21,6 +21,7 @@ pub(crate) struct DeferredPodMetadata {
     /// preserving the pre-probe row fence so deferred persistence cannot
     /// overwrite an intervening concurrent update to the row.
     pub(crate) observed_row_updated_at: time::OffsetDateTime,
+    pub(crate) observed_row_recovering: bool,
 }
 
 impl DeferredPodMetadata {
