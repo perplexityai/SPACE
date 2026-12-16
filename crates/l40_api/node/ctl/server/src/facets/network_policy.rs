@@ -183,16 +183,19 @@ pub(super) fn network_policy_state_requests(
         .collect()
 }
 
-/// Put the inheriting sandboxes in `deferred_inheritors` first, so the
-/// first batch fetches their templates. A template only inheritors name
-/// comes with its inheritor's batch, and in a later batch it would wait
-/// behind the first batch's templates every pass.
-pub(super) fn deferred_inheritors_first(
-    sandbox_ids: &mut [String],
+/// Put the inheriting sandboxes in `deferred_inheritors` first. In the
+/// request, the first batch then fetches their templates: a template only
+/// inheritors name comes with its inheritor's batch, and in a later batch it
+/// would wait behind the first batch's templates every pass. In a batch's
+/// answer, which the cluster returns in no particular order, they then go
+/// before the inheritors that could use the pass's budget ahead of them.
+pub(super) fn deferred_inheritors_first<T>(
+    items: &mut [T],
     deferred_inheritors: &BTreeSet<SandboxId>,
+    sandbox_id: impl Fn(&T) -> &str,
 ) {
-    sandbox_ids.sort_by_key(|sandbox_id| {
-        !parse_sandbox_id(sandbox_id).is_ok_and(|id| deferred_inheritors.contains(&id))
+    items.sort_by_key(|item| {
+        !parse_sandbox_id(sandbox_id(item)).is_ok_and(|id| deferred_inheritors.contains(&id))
     });
 }
 
@@ -220,7 +223,7 @@ pub(super) async fn refresh_network_policy(
         .lock()
         .map(|deferred| deferred.clone())
         .unwrap_or_default();
-    deferred_inheritors_first(&mut sandbox_ids, &deferred_inheritors);
+    deferred_inheritors_first(&mut sandbox_ids, &deferred_inheritors, String::as_str);
     let mut stats = ReconcileStats {
         templates_seen: templates.len() as u64,
         sandboxes_seen: sandbox_ids.len() as u64,
@@ -780,7 +783,10 @@ where
     // Template Manager's budget and the local read, which can wait on
     // Sandbox Manager's template fetches, each get their own quiet period.
     pass.touch();
-    let sandboxes = response.sandboxes;
+    let mut sandboxes = response.sandboxes;
+    deferred_inheritors_first(&mut sandboxes, &pass.deferred_inheritors, |sandbox| {
+        &sandbox.sandbox_id
+    });
     let local_sandbox_policies = managers.local_sandbox_policies(&sandboxes).await?;
     pass.touch();
     for sandbox in sandboxes {
