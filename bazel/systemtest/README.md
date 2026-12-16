@@ -204,8 +204,9 @@ What is not in the key: the runner image and the tools on it. Bump
 matters.
 
 Who writes a result: only a job that holds the BuildBuddy writer key. Kind
-Direct does on pushes to `main`. The Kind matrix and firewall shards are
-read-only by design, so their results are never uploaded.
+Direct does on pushes to `main` and on merge-queue runs for `main`, so the
+push that follows a merge reads what the queue run wrote. The Kind matrix and
+firewall shards are read-only by design, so their results are never uploaded.
 
 What a hit costs: Bazel has to assemble the eight image tarballs locally
 before it can look the test up, because `OCITarball` is `no-remote-cache`.
