@@ -34,4 +34,7 @@ pplx-space-sbx-mgr-protocol = { workspace = true }
 pplx-space-service-lifecycle = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true }
+http-body-util = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

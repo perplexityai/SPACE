@@ -15,10 +15,20 @@ fn validate_guest_path_input(path: String) -> Result<String, Status> {
     Ok(path)
 }
 
-/// Tag a status this host relays from the guest or from host control. Only the
-/// server that refuses may mark a status not ready, so a relayed one loses the
-/// mark and the trace layers here and upstream still log it as a failure.
+/// Tag a status this host relays from the guest or from host control, as
+/// [`relayed_status`] answers it.
 pub(super) fn host_relay_status(
+    status: Status,
+    command: &'static str,
+    bridge: &'static str,
+) -> Status {
+    tag_relayed_status(relayed_status(status), command, bridge)
+}
+
+/// Tag a status this host answers for a relayed call without reading it as
+/// the guest's or host control's, such as the failure of the caller's own
+/// upload stream.
+pub(super) fn tag_relayed_status(
     status: Status,
     command: &'static str,
     bridge: &'static str,
@@ -33,9 +43,25 @@ pub(super) fn host_relay_status(
     status
 }
 
+/// What this host answers for a status from the guest or host control. Only
+/// the server that refuses may mark a status not ready, so a relayed one loses
+/// the mark and the trace layers here and upstream still log it as a failure.
+/// A status this host's own client made because its connection failed before
+/// the answer, which names no answer of theirs, becomes a
+/// [`RelayTransportLost`](pplx_space_common_grpc::RelayTransportLost).
+fn relayed_status(status: Status) -> Status {
+    if pplx_space_common_grpc::is_client_transport_failure(&status) {
+        return pplx_space_common_grpc::RelayTransportLost.into_status(format!(
+            "the connection to the sandbox was lost before it answered: {}",
+            status.message()
+        ));
+    }
+    pplx_space_common_grpc::RetryableNotReady::strip(status)
+}
+
 /// Pull-based forwarding; dropping the consumer drops the upstream stream.
-/// Stop after the first transport or validation error. An upstream error loses
-/// its not-ready mark, as in [`host_relay_status`].
+/// Stop after the first transport or validation error. An upstream error is
+/// answered as [`relayed_status`] answers it.
 pub(super) fn relay_stream<In, Out, F>(
     stream: impl futures_util::Stream<Item = Result<In, Status>> + Send + 'static,
     map: F,
@@ -53,7 +79,7 @@ where
             let item = stream
                 .next()
                 .await?
-                .map_err(pplx_space_common_grpc::RetryableNotReady::strip)
+                .map_err(relayed_status)
                 .and_then(&mut map);
             let stream = if item.is_err() { None } else { Some(stream) };
             Some((item, (stream, map)))

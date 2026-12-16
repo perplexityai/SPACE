@@ -362,6 +362,10 @@ impl FileCallFailure for CallFailure {
     fn is_refused_for_successor(&self) -> bool {
         matches!(self, Self::Worker(error) if error.is_refused_for_successor())
     }
+
+    fn is_transport_lost(&self) -> bool {
+        matches!(self, Self::Worker(error) if error.is_transport_lost())
+    }
 }
 
 /// The public error for `operation`'s failed sandbox call.
@@ -444,5 +448,10 @@ impl FileCallFailure for WorkerCallError {
     fn is_refused_for_successor(&self) -> bool {
         self.worker_failure()
             .is_some_and(|failure| failure.is_refused_for_successor())
+    }
+
+    fn is_transport_lost(&self) -> bool {
+        self.worker_failure()
+            .is_some_and(|failure| failure.is_transport_lost())
     }
 }

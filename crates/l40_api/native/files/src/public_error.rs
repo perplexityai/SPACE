@@ -49,6 +49,14 @@ impl From<FileCallError> for PublicApiError {
                     .with_classification(ResponseOrigin::Node, ResponseKind::BackendStatus),
                 retry_after,
             ),
+            FileCallErrorKind::TransportLost {
+                message,
+                retry_after,
+            } => with_retry_after_hint(
+                Self::service_unavailable(message)
+                    .with_classification(ResponseOrigin::Node, ResponseKind::BackendTransport),
+                retry_after,
+            ),
             FileCallErrorKind::TimedOut { retry_after } => with_retry_after_hint(
                 Self::service_unavailable("sandbox did not answer in time")
                     .with_classification(ResponseOrigin::Node, ResponseKind::Timeout),

@@ -183,3 +183,24 @@ fn a_restart_handoff_refusal_stays_marked_for_a_resend() {
     let unmarked = ControllerError::from(tonic::Status::unavailable("connection reset"));
     assert!(!unmarked.is_refused_for_successor());
 }
+
+/// A relay's report that it lost its connection toward the guest survives the
+/// conversion, with its retry hint, so the Native routes answer it as a
+/// transport failure; an unmarked `UNAVAILABLE` is not one.
+#[test]
+fn a_connection_a_relay_lost_stays_marked_as_a_transport_failure() {
+    use pplx_space_native_files::FileCallFailure as _;
+
+    let lost = ControllerError::from(
+        pplx_space_common_grpc::RelayTransportLost.into_status("connection lost"),
+    );
+    assert_eq!(lost.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(lost.is_transport_lost());
+    assert_eq!(
+        pplx_space_native_files::FileCallFailure::retry_after(&lost),
+        Some(std::time::Duration::from_secs(1))
+    );
+
+    let unmarked = ControllerError::from(tonic::Status::unavailable("connection lost"));
+    assert!(!unmarked.is_transport_lost());
+}
