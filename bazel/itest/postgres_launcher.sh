@@ -111,25 +111,18 @@ export LC_ALL=C
 pg_stage=""
 pg_data=""
 child_pid=""
-# Stops the server and waits for it to exit. `child_pid` is not always the
-# server: as root it is the subshell that dropped privileges, and signalling
-# that leaves the server running. So this signals the postmaster by the PID it
-# recorded. SIGINT is a fast shutdown, which ends client sessions; SIGTERM
-# would wait for every session to close, and a test can still hold one when it
-# stops its server. A server that has not exited after 10 seconds is killed.
+# Stops the launched server process and waits for it to exit. SIGINT triggers
+# PostgreSQL fast shutdown (ending open client sessions); SIGTERM would wait
+# for every session to close, and a test can still hold one when dropping its
+# fixture. Bound teardown to the launched `child_pid` directly rather than
+# reading `postmaster.pid` from the `nobody`-owned data directory. A server
+# that has not exited after 10 seconds is killed.
 stop_postgres() {
-  local postmaster_pid=""
-  if [[ -n "${pg_data}" && -r "${pg_data}/postmaster.pid" ]]; then
-    postmaster_pid="$(head -n 1 "${pg_data}/postmaster.pid" 2>/dev/null || true)"
-  fi
-  if [[ ! "${postmaster_pid}" =~ ^[0-9]+$ ]]; then
-    return 0
-  fi
-  kill -INT "${postmaster_pid}" 2>/dev/null || return 0
+  kill -INT "${child_pid}" 2>/dev/null || return 0
   local waited=0
-  while kill -0 "${postmaster_pid}" 2>/dev/null; do
+  while kill -0 "${child_pid}" 2>/dev/null; do
     if [[ "${waited}" -ge 100 ]]; then
-      kill -KILL "${postmaster_pid}" 2>/dev/null || true
+      kill -KILL "${child_pid}" 2>/dev/null || true
       break
     fi
     sleep 0.1
@@ -140,7 +133,6 @@ stop_postgres() {
 cleanup() {
   if [[ -n "${child_pid}" ]]; then
     stop_postgres
-    kill -TERM "${child_pid}" 2>/dev/null || true
     wait "${child_pid}" 2>/dev/null || true
     child_pid=""
   fi
@@ -187,7 +179,15 @@ if [[ "$(id -u)" -eq 0 ]]; then
     --encoding=UTF8 \
     --locale=C >/dev/null
 
-  run_as_nobody "${pg_stage}/bin/postgres" -D "${pg_data}" "${pg_args[@]}" &
+  # Launch postgres directly (not via the shell function) so `setpriv` execs
+  # the postmaster in place and `child_pid` is the postmaster PID itself.
+  if command -v setpriv >/dev/null 2>&1; then
+    setpriv --reuid=nobody --regid="${pg_group}" --clear-groups       "${pg_stage}/bin/postgres" -D "${pg_data}" "${pg_args[@]}" &
+  else
+    quoted=""
+    printf -v quoted '%q ' env "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}"       "${pg_stage}/bin/postgres" -D "${pg_data}" "${pg_args[@]}"
+    su -s /bin/sh nobody -c "exec ${quoted}" &
+  fi
   child_pid=$!
   wait "${child_pid}"
   exit $?
