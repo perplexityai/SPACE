@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useSearchParams } from 'wouter';
 import styles from './inventory.module.css';
 import { lookupScopeText, orgOptionLabels, parseOrgParam, scopedRefreshKey } from '@/lib/org-filter';
@@ -62,10 +62,17 @@ import {
   type ListScope,
   type NodeFilter,
   type OlderThan,
+  nodeFilterMatches,
   type PagePosition,
   type SandboxListFilters,
 } from '@/lib/sandbox-list';
-import { OperationFailedError, createFailureText, settleAcceptedCreate } from '@/lib/accepted-create';
+import {
+  CreateDraftSession,
+  OperationFailedError,
+  createFailureText,
+  settleAcceptedCreate,
+  type CreateOutcome,
+} from '@/lib/accepted-create';
 import {
   SNAPSHOTS_NOT_ENABLED,
   SNAPSHOTS_OTHER_ORG_UNSUPPORTED,
@@ -83,6 +90,7 @@ import {
   type OwnerUsers,
 } from '@/lib/sandbox-owner';
 import {
+  AdminNodeResponse,
   AutoLifecyclePolicy,
   NetworkPolicyV1,
   Organization,
@@ -94,7 +102,7 @@ import {
 } from '@/lib/types';
 import { formatBytes } from '@/lib/sandbox-debug';
 import { CATALOG_NOTE, CATALOG_TITLE, catalogEmptyText } from '@/lib/snapshot-catalog';
-import { tablePagination } from '@/lib/table-pagination';
+import { tablePagination, type TablePage } from '@/lib/table-pagination';
 import {
   markViewRefreshed,
   runLockedViewRefresh,
@@ -104,7 +112,6 @@ import {
 import NetworkPolicyDesigner, {
   compactNetworkPolicyLabel,
 } from '@/components/network-policy-designer';
-import NetworkPolicyGenerationTag from '@/components/network-policy-generation-tag';
 import {
   AutoLifecycleEditor,
   disabledAutoLifecycle,
@@ -113,20 +120,115 @@ import {
   policyToFormValue,
   summarizeAutoLifecycle,
 } from '@/components/auto-lifecycle';
+import { PageHeader, SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
 import {
-  Alert, App, Table, Button, Form, Input, Select, Typography, Space, Tag, Popconfirm, Card, Tooltip, Switch, Checkbox, Modal,
+  Alert, App, Table, Button, Dropdown, Form, Input, Pagination, Select, Typography, Space, Tag, Popconfirm, Tooltip, Checkbox, Modal,
 } from 'antd';
+import type { MenuProps } from 'antd';
 import {
-  PlusOutlined, StopOutlined, PauseCircleOutlined, PlayCircleOutlined,
-  SaveOutlined, DeleteOutlined, CameraOutlined, RollbackOutlined, ReloadOutlined,
-  CopyOutlined, ClockCircleOutlined, GlobalOutlined, LockOutlined, LeftOutlined, RightOutlined,
-  QuestionCircleOutlined,
-} from '@ant-design/icons';
+  IconAdjustmentsHorizontal,
+  IconCamera,
+  IconChevronDown,
+  IconChevronLeft,
+  IconChevronRight,
+  IconClock,
+  IconCopy,
+  IconDeviceFloppy,
+  IconDotsVertical,
+  IconExternalLink,
+  IconHelpCircle,
+  IconLock,
+  IconNetwork,
+  IconPlayerPause,
+  IconPlayerPlay,
+  IconPlayerStop,
+  IconPlus,
+  IconRefresh,
+  IconRestore,
+  IconSearch,
+  IconTrash,
+} from '@tabler/icons-react';
 import type { ColumnsType } from 'antd/es/table';
 
-const { Title, Text } = Typography;
+const { Text } = Typography;
 const SANDBOXES_VIEW_REFRESH_KEY = 'dashboard:sandboxes';
 const LARGE_LIST_STALE_MS = 15_000;
+
+type TriagePreset = 'all' | 'attention' | 'stuck' | 'unassigned' | 'running' | 'suspended_paused' | 'stopped';
+const TRIAGE_PRESETS: readonly TriagePreset[] = [
+  'all',
+  'attention',
+  'stuck',
+  'unassigned',
+  'running',
+  'suspended_paused',
+  'stopped',
+];
+
+const STUCK_STATUSES = ['creating', 'starting', 'suspending', 'restoring', 'deleting'];
+
+const TRIAGE_STATUS_MAP: Record<TriagePreset, string[]> = {
+  all: [],
+  attention: ['failed', 'quarantined'],
+  stuck: STUCK_STATUSES,
+  unassigned: [],
+  running: ['started'],
+  suspended_paused: ['suspended', 'paused'],
+  stopped: ['stopped'],
+};
+
+const TRIAGE_LENS_OPTIONS: ReadonlyArray<{ key: TriagePreset; label: string; title?: string }> = [
+  { key: 'all', label: 'All' },
+  { key: 'attention', label: 'Needs attention' },
+  {
+    key: 'stuck',
+    label: 'Transitional (>1h old)',
+    title: 'Sandboxes in a transitional lifecycle state created more than 1 hour ago (creation-age filter)',
+  },
+  { key: 'unassigned', label: 'Unassigned' },
+  { key: 'running', label: 'Running' },
+  { key: 'suspended_paused', label: 'Suspended & paused' },
+  { key: 'stopped', label: 'Stopped' },
+];
+
+function parseTriageParam(raw: string | null): TriagePreset | null {
+  if (!raw) return null;
+  const normalized = raw.trim().toLowerCase();
+  return TRIAGE_PRESETS.includes(normalized as TriagePreset) ? (normalized as TriagePreset) : null;
+}
+
+function deriveTriage({
+  statuses,
+  olderThan,
+  nodeFilter,
+  nodeIdFilter,
+}: {
+  statuses: string[];
+  olderThan: OlderThan;
+  nodeFilter: NodeFilter;
+  nodeIdFilter: string | null;
+}): TriagePreset | null {
+  const sorted = [...statuses].sort().join(',');
+  if (!nodeIdFilter && nodeFilter === 'unassigned' && statuses.length === 0 && olderThan === 'any') {
+    return 'unassigned';
+  }
+  if (
+    !nodeIdFilter &&
+    nodeFilter === 'any' &&
+    olderThan === '1h' &&
+    sorted === [...STUCK_STATUSES].sort().join(',')
+  ) {
+    return 'stuck';
+  }
+  if (nodeIdFilter || nodeFilter !== 'any' || olderThan !== 'any') {
+    return null;
+  }
+  if (statuses.length === 0) return 'all';
+  for (const preset of ['attention', 'running', 'suspended_paused', 'stopped'] as const) {
+    if ([...TRIAGE_STATUS_MAP[preset]].sort().join(',') === sorted) return preset;
+  }
+  return null;
+}
 
 // See `scopedRefreshKey`: each org and load size of a sampled list keeps its
 // own timestamp, and so does each page of a paged list, with its filters.
@@ -138,21 +240,13 @@ function sandboxesRefreshKey(scope: ListScope): string {
     : `${SANDBOXES_VIEW_REFRESH_KEY}:paged:${scope.key}`;
 }
 
-// A refresh that loaded nothing, and did not mark the view's key fresh: its
-// page, org, size or filter is no longer selected.
 class RefreshSkipped extends Error {}
 const SCOPE_CHANGED = 'the selected page, filters or size changed';
 const VERSION_CHANGED = 'the API changed version while this page was open';
-// A load error, a stopped list or an older-format answer, which the page
-// already shows above the table.
 class ShownListError extends Error {}
 const alreadyReported = (err: unknown) => err instanceof RefreshSkipped || err instanceof ShownListError;
 const REFRESH_CLICK_COOLDOWN_MS = 3000;
 
-// The caption of the matches listed after the page: what the server was
-// asked for, the fragment search's `prefix`, the ID search's `search`, or
-// both. Without an ID search it is the caption from before the console sent
-// `search`.
 function beyondPageSearched(prefix: string | null, idSearch: string | null): string {
   if (idSearch === null) {
     return `Names and IDs starting with "${prefix}", not already listed above. Searched on the server with the filters above: names that start with it, case-sensitively, and IDs that start with it. Names and IDs that contain it elsewhere, such as an ID ending in the ID column's label, match on the page above only.`;
@@ -161,14 +255,8 @@ function beyondPageSearched(prefix: string | null, idSearch: string | null): str
   if (prefix === null) return `Matches not already listed above. Searched on the server with the filters above: ${ids}.`;
   return `Matches not already listed above. Searched on the server with the filters above: names and IDs that start with "${prefix}", case-sensitively, and ${ids}. Names and IDs that contain it elsewhere match on the page above only.`;
 }
-// Firecracker, the only runtime a control-plane create can place: nodes refuse
-// a Cloud Hypervisor create that carries a control-plane sandbox ID until
-// cluster placement can qualify a node for it. So the create form offers no
-// choice.
-const SANDBOX_RUNTIME = 'fc';
 
-// No age limit by default: long-running sandboxes are the ones support
-// cases tend to be about.
+const SANDBOX_RUNTIME = 'fc';
 const DEFAULT_AGE_WINDOW: AgeWindow = 'all';
 const DEFAULT_NODE_FILTER: NodeFilter = 'any';
 
@@ -182,7 +270,6 @@ const AGE_WINDOW_OPTIONS: { value: AgeWindow; label: string; ms: number | null }
   { value: 'all', label: 'All time',    ms: null },
 ];
 
-// "Created more than ... ago", the other end of the creation-time range.
 const OLDER_THAN_OPTIONS: { value: OlderThan; label: string; ms: number | null }[] = [
   { value: 'any', label: 'Older than: any', ms: null },
   ...AGE_WINDOW_OPTIONS.filter((opt) => opt.ms !== null).map((opt) => ({
@@ -196,16 +283,24 @@ const olderThanAge = (value: OlderThan): CreatedAge | null => (value === 'any' ?
 const ageWindowMs = (value: AgeWindow) => createdAgeMs(ageWindowAge(value));
 const olderThanMs = (value: OlderThan) => createdAgeMs(olderThanAge(value));
 
-// What the server-side filters are built from.
+function normalizeAgeWindowForOlderThan(age: AgeWindow, older: OlderThan): AgeWindow {
+  const within = ageWindowMs(age);
+  const olderMs = olderThanMs(older);
+  if (within !== null && olderMs !== null && olderMs >= within) {
+    return DEFAULT_AGE_WINDOW;
+  }
+  return age;
+}
+
 interface FilterInputs {
   org: string | null;
   statuses: string[];
   template: string | null;
+  nodeId: string | null;
+  assigned: NodeFilter;
   user: string | null;
   age: AgeWindow;
   older: OlderThan;
-  // The search box as a paging server's prefix; see `sandboxSearch`. A
-  // sampled request does not send it.
   prefix: string;
 }
 
@@ -214,19 +309,20 @@ function serverFilters(inputs: FilterInputs): SandboxListFilters {
     org: inputs.org,
     lifecycles: storedLifecycles(inputs.statuses),
     template: inputs.template,
+    nodeId: inputs.nodeId,
+    assigned: inputs.nodeId ? 'any' : inputs.assigned,
     userId: inputs.user,
     createdWithin: ageWindowAge(inputs.age),
     olderThan: olderThanAge(inputs.older),
     prefix: inputs.prefix,
-    // Only the ID search's own request sends `search` (`idSearchScope`).
     search: '',
   };
 }
 
 function formatRelativeTime(value: string | null | undefined, nowMs: number) {
-  if (!value) return '—';
+  if (!value) return '-';
   const timestamp = Date.parse(value);
-  if (!Number.isFinite(timestamp)) return '—';
+  if (!Number.isFinite(timestamp)) return '-';
   const seconds = Math.max(0, Math.floor((nowMs - timestamp) / 1000));
   if (seconds < 60) return 'just now';
   const minutes = Math.floor(seconds / 60);
@@ -263,9 +359,9 @@ function latestSandboxActivity(record: Sandbox): { at: string | null; source: Ac
 
 function activityTimeCell(record: Sandbox, nowMs: number) {
   const activity = latestSandboxActivity(record);
-  if (!activity.at || !activity.source) return '—';
+  if (!activity.at || !activity.source) return <span style={{ color: 'var(--fg-tertiary)' }}>-</span>;
   const timestamp = Date.parse(activity.at);
-  if (!Number.isFinite(timestamp)) return '—';
+  if (!Number.isFinite(timestamp)) return <span style={{ color: 'var(--fg-tertiary)' }}>-</span>;
   const label = formatRelativeTime(activity.at, nowMs);
   const sourceLabel =
     activity.source === 'command' ? 'command' : activity.source === 'action' ? 'action' : 'activity';
@@ -280,14 +376,20 @@ function activityTimeCell(record: Sandbox, nowMs: number) {
         </Space>
       }
     >
-      <Tag color={activity.source === 'command' ? 'blue' : 'default'} style={{ marginInlineEnd: 0 }}>
-        {activity.source === 'command' ? 'cmd' : 'act'} {label}
-      </Tag>
+      <span
+        className="space-tabular"
+        style={{
+          fontSize: 12.5,
+          color: activity.source === 'command' ? 'var(--fg-primary)' : 'var(--fg-secondary)',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        {label}
+      </span>
     </Tooltip>
   );
 }
 
-// State machine
 const STATE_ACTIONS: Record<string, Record<string, boolean>> = {
   creating:  { wake: false, stop: false, pause: false, suspend: false, delete: true },
   created:   { wake: true,  stop: false, pause: false, suspend: false, delete: true },
@@ -300,21 +402,41 @@ const STATE_ACTIONS: Record<string, Record<string, boolean>> = {
 };
 const TRANSIENT = { wake: false, stop: false, pause: false, suspend: false, delete: true };
 
-function statusTag(status: string | null, failureReason?: string | null) {
-  if (!status) return <Tag style={{ marginInlineEnd: 0 }}>unknown</Tag>;
-  const colorMap: Record<string, string> = {
-    started: 'green', running: 'green', created: 'gold', stopped: 'default',
-    paused: 'orange', suspended: 'purple', failed: 'red',
-  };
-  const tag = (
-    <Tag color={status.endsWith('ing') ? 'processing' : (colorMap[status] || 'default')} style={{ marginInlineEnd: 0 }}>
-      {status}
-    </Tag>
-  );
-  if (status === 'failed' && failureReason) {
-    return <Tooltip title={failureReason}>{tag}</Tooltip>;
+function statusTone(status: string | null): SemanticTone {
+  if (!status) return 'neutral';
+  if (status.endsWith('ing')) return 'info';
+  switch (status) {
+    case 'started':
+    case 'running':
+      return 'positive';
+    case 'created':
+    case 'paused':
+    case 'cleanup_required':
+      return 'warning';
+    case 'suspended':
+      return 'info';
+    case 'failed':
+    case 'quarantined':
+    case 'cleanup_failed':
+      return 'negative';
+    default:
+      return 'neutral';
   }
-  return tag;
+}
+
+function statusPill(status: string | null, failureReason?: string | null) {
+  const pill = <StatusPill tone={statusTone(status)}>{status || 'unknown'}</StatusPill>;
+  if (failureReason && failureReason.trim().length > 0) {
+    return (
+      <Tooltip title={failureReason}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+          {pill}
+          <span className={styles.failureDot} aria-label="Failure reason available" />
+        </span>
+      </Tooltip>
+    );
+  }
+  return pill;
 }
 
 function templateTooltip(sandbox: Sandbox, templateName: string, contentHash: string | null | undefined) {
@@ -337,11 +459,11 @@ function sandboxResourceTag(sandbox: Sandbox) {
     case 'pool_slot':
       return (
         <Tooltip title={sandbox.pool_id ? `Warm-pool slot of pool ${sandbox.pool_id}` : 'Warm-pool slot'}>
-          <Tag color="cyan" style={{ marginInlineEnd: 0 }}>Pool slot</Tag>
+          <span><StatusPill tone="info">Pool slot</StatusPill></span>
         </Tooltip>
       );
     case 'observed_local':
-      return <Tag color="default" style={{ marginInlineEnd: 0 }}>Observed local</Tag>;
+      return <StatusPill tone="neutral">Observed local</StatusPill>;
     default:
       return null;
   }
@@ -351,9 +473,11 @@ function encryptedTag(sandbox: Sandbox) {
   if (!sandbox.volume_encryption) return null;
   return (
     <Tooltip title="BYOK: this sandbox runs on encrypted volumes keyed to its org's master key">
-      <Tag color="geekblue" icon={<LockOutlined />} style={{ marginInlineEnd: 0 }}>
-        encrypted
-      </Tag>
+      <span>
+        <StatusPill tone="neutral" icon={<IconLock size={11} stroke={1.75} />}>
+          encrypted
+        </StatusPill>
+      </span>
     </Tooltip>
   );
 }
@@ -387,19 +511,6 @@ function formatSandboxNode(node: Sandbox['active_node']) {
   return node.name || node.address || node.id.slice(0, 8);
 }
 
-function nodeRoleColor(role: string | null | undefined) {
-  switch (role) {
-    case 'worker':
-      return 'blue';
-    case 'builder':
-      return 'green';
-    case 'cluster':
-      return 'gold';
-    default:
-      return 'default';
-  }
-}
-
 function sandboxNodeTooltipRows(
   node: Sandbox['active_node'],
   source: 'active',
@@ -407,10 +518,10 @@ function sandboxNodeTooltipRows(
   if (!node) return [];
   return [
     ['Source', source],
-    ['Name', node.name || '—'],
+    ['Name', node.name || '-'],
     ['Role', node.role || 'node'],
-    ['Managed by', node.managed_by || '—'],
-    ['Address', node.address || '—'],
+    ['Managed by', node.managed_by || '-'],
+    ['Address', node.address || '-'],
     ['ID', node.id],
   ];
 }
@@ -429,34 +540,20 @@ function sandboxNodeTooltip(rows: string[][], title?: string) {
 }
 
 function sandboxNodeDisplay(sandbox: Sandbox) {
-  const active = sandbox.active_node;
-  const node = active;
+  const node = sandbox.active_node;
   const label = formatSandboxNode(node);
-  if (!node || !label) return '—';
+  if (!node || !label) return <span style={{ color: 'var(--fg-tertiary)' }}>-</span>;
+  const shortHost = label.replace(/\.ec2\.internal$/i, '');
 
-  const tag = (
-    <Tag
-      color={nodeRoleColor(node.role)}
-      style={{
-        display: 'inline-block',
-        marginInlineEnd: 0,
-        maxWidth: 88,
-        overflow: 'hidden',
-        textOverflow: 'ellipsis',
-        verticalAlign: 'middle',
-        whiteSpace: 'nowrap',
-      }}
-    >
-      {label}
-    </Tag>
-  );
-
-  // The node page lists the sandboxes placed on the node, which the list's
-  // node filter cannot: the server has no node filter.
   return (
     <Tooltip title={sandboxNodeTooltip(sandboxNodeTooltipRows(node, 'active'))}>
-      <Link href={`/dashboard/nodes/${node.id}`} onClick={(event) => event.stopPropagation()}>
-        {tag}
+      <Link
+        href={`/dashboard/nodes/${node.id}`}
+        onClick={(event) => event.stopPropagation()}
+        className={`space-table-link space-mono ${styles.cellEllipsis}`}
+        style={{ fontSize: 12 }}
+      >
+        {shortHost}
       </Link>
     </Tooltip>
   );
@@ -497,9 +594,18 @@ function SandboxActions({ status, id, resourceType, poolTemplate, onAction }: {
 
   const btn = (action: string, enabled: boolean, icon: React.ReactNode, label: string, danger = false) => {
     const button = (
-      <Button type="text" size="small" className="icon-action-btn" icon={icon} disabled={!enabled || (action === 'stop' && stopping)} danger={danger}
+      <Button
+        type="text"
+        size="small"
+        icon={icon}
+        disabled={!enabled || (action === 'stop' && stopping)}
+        danger={danger}
         aria-label={label}
-        onClick={action === 'stop' ? undefined : () => enabled && onAction(id, action)} />
+        onClick={(e) => {
+          e.stopPropagation();
+          if (action !== 'stop' && enabled) void onAction(id, action);
+        }}
+      />
     );
     return (
       <Tooltip
@@ -531,12 +637,19 @@ function SandboxActions({ status, id, resourceType, poolTemplate, onAction }: {
   };
 
   return (
-    <Space size={0}>
+    <div className={styles.actionGroup} onClick={(e) => e.stopPropagation()}>
       {actions.wake && bringUp
-        ? btn(bringUp.action, true, bringUp.action === 'restore' ? <RollbackOutlined /> : <PlayCircleOutlined />, bringUp.label)
-        : btn('stop', actions.stop, <StopOutlined />, 'Stop', true)}
-      {btn('pause', actions.pause, <PauseCircleOutlined />, 'Pause')}
-      {btn('suspend', actions.suspend, <SaveOutlined />, 'Suspend')}
+        ? btn(
+            bringUp.action,
+            true,
+            bringUp.action === 'restore'
+              ? <IconRestore size={16} stroke={1.75} />
+              : <IconPlayerPlay size={16} stroke={1.75} />,
+            bringUp.label,
+          )
+        : btn('stop', actions.stop, <IconPlayerStop size={16} stroke={1.75} />, 'Stop', true)}
+      {btn('pause', actions.pause, <IconPlayerPause size={16} stroke={1.75} />, 'Pause')}
+      {btn('suspend', actions.suspend, <IconDeviceFloppy size={16} stroke={1.75} />, 'Suspend')}
       {actions.delete ? (
         <Tooltip title={poolSlot ? 'Delete pool slot' : observedLocal ? 'Delete observed local sandbox' : 'Delete'}>
           <Popconfirm
@@ -554,32 +667,32 @@ function SandboxActions({ status, id, resourceType, poolTemplate, onAction }: {
                   ? 'This deletes node-local runtime state that is not tracked by a control-plane sandbox row.'
                   : undefined
             }
+            okText="Delete"
+            cancelText="Cancel"
+            okButtonProps={{ danger: true }}
             onConfirm={() => onAction(id, 'delete')}
           >
-            <Button type="text" size="small" className="icon-action-btn" danger icon={<DeleteOutlined />} aria-label="Delete" />
+            <Button
+              type="text"
+              size="small"
+              danger
+              icon={<IconTrash size={16} stroke={1.75} />}
+              aria-label="Delete"
+            />
           </Popconfirm>
         </Tooltip>
-      ) : btn('delete', false, <DeleteOutlined />, 'Delete', true)}
-    </Space>
+      ) : btn('delete', false, <IconTrash size={16} stroke={1.75} />, 'Delete', true)}
+    </div>
   );
 }
 
-// The operator's own organization's snapshots list through the public routes;
-// another organization's through the admin list (see `listSnapshots`). The
-// list is display-only: rollback restores a snapshot the sandbox's node keeps,
-// which only the sandbox page shows (`rollbackTargets`). The panel lists when
-// the row expands and on its Refresh; a release without the admin list lists
-// no other organization's, until a Refresh finds one that has it.
 function SnapshotsPanel({ sandboxId, ownOrg }: { sandboxId: string; ownOrg: boolean }) {
   const { message } = App.useApp();
   const [snapshots, setSnapshots] = useState<SnapshotInfo[]>([]);
   const [more, setMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [snapshotsOff, setSnapshotsOff] = useState<string | null>(null);
-  // The last listing failed, so an empty table is not an empty catalog.
   const [listFailed, setListFailed] = useState(false);
-  // Only the newest listing may write: the row's sandbox or organization can
-  // change while a listing is in flight.
   const listingRequest = useRef(0);
 
   const list = () => {
@@ -612,13 +725,14 @@ function SnapshotsPanel({ sandboxId, ownOrg }: { sandboxId: string; ownOrg: bool
   };
 
   useEffect(list, [sandboxId, ownOrg]);
-  // Refresh: a panel that showed why it has no listing asks again.
   const relist = () => {
     setSnapshotsOff(null);
     list();
   };
   const refreshButton = (
-    <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={relist}>Refresh</Button>
+    <Button size="small" icon={<IconRefresh size={14} stroke={1.75} />} loading={loading} onClick={relist}>
+      Refresh
+    </Button>
   );
 
   const formatSnapshotBytes = (n: number) => {
@@ -629,60 +743,68 @@ function SnapshotsPanel({ sandboxId, ownOrg }: { sandboxId: string; ownOrg: bool
   };
 
   const snapshotColumns: ColumnsType<SnapshotInfo> = [
-    { title: 'Name', dataIndex: 'id', width: 220, ellipsis: true },
-    { title: 'Type', dataIndex: 'type', width: 60 },
-    { title: 'State', dataIndex: 'state', width: 90 },
+    { title: 'Name', dataIndex: 'id', width: 220, ellipsis: true, render: (v: string) => <span className="space-mono">{v}</span> },
+    { title: 'Type', dataIndex: 'type', width: 80 },
+    { title: 'State', dataIndex: 'state', width: 100, render: (v: string) => <StatusPill tone={v === 'ready' ? 'positive' : v === 'failed' ? 'negative' : 'neutral'}>{v}</StatusPill> },
     {
       title: 'Timestamp', dataIndex: 'timestamp', width: 200,
       render: (v: string | null) => {
-        if (!v) return '—';
-        // Parse compact "20260331T140000Z" → ISO "2026-03-31T14:00:00Z"
+        if (!v) return '-';
         if (v.length >= 16) {
           const iso = `${v.slice(0,4)}-${v.slice(4,6)}-${v.slice(6,8)}T${v.slice(9,11)}:${v.slice(11,13)}:${v.slice(13,15)}Z`;
           const d = new Date(iso);
           if (!isNaN(d.getTime())) {
-            return new Intl.DateTimeFormat(undefined, {
-              dateStyle: 'medium', timeStyle: 'medium',
-            }).format(d);
+            return (
+              <span className="space-tabular">
+                {new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' }).format(d)}
+              </span>
+            );
           }
         }
-        // Fallback: try parsing as-is (RFC3339 etc.)
         const d = new Date(v);
         if (!isNaN(d.getTime())) {
-          return new Intl.DateTimeFormat(undefined, {
-            dateStyle: 'medium', timeStyle: 'medium',
-          }).format(d);
+          return (
+            <span className="space-tabular">
+              {new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' }).format(d)}
+            </span>
+          );
         }
-        return v;
+        return <span className="space-tabular">{v}</span>;
       },
     },
-    { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number) => v ? formatSnapshotBytes(v) : '0' },
+    { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number) => <span className="space-tabular">{v ? formatSnapshotBytes(v) : '0 B'}</span> },
   ];
 
   if (snapshotsOff) {
     return (
-      <div style={{ padding: '8px 0' }}>
-        <Space size={12} wrap>
-          <Text strong><CameraOutlined /> Snapshots</Text>
+      <div className={styles.snapshotsPanel}>
+        <div className={styles.snapshotsHeader}>
+          <Space size={8} align="center">
+            <IconCamera size={15} stroke={1.75} style={{ color: 'var(--fg-secondary)' }} />
+            <Text strong>Snapshots</Text>
+          </Space>
           {refreshButton}
-        </Space>
-        <div style={{ marginTop: 8 }}>
-          <Text type="secondary">{snapshotsOff}</Text>
         </div>
+        <Text type="secondary">{snapshotsOff}</Text>
       </div>
     );
   }
 
   return (
-    <div style={{ padding: '8px 0' }}>
-      <Space size={12} wrap>
-        <Text strong><CameraOutlined /> Snapshots</Text>
+    <div className={styles.snapshotsPanel}>
+      <div className={styles.snapshotsHeader}>
+        <Space size={10} wrap align="center">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <IconCamera size={15} stroke={1.75} style={{ color: 'var(--fg-secondary)' }} />
+            <Text strong>Snapshots</Text>
+          </span>
+          <Link href={`/dashboard/sandboxes/${sandboxId}?tab=snapshots`}>
+            <Text type="secondary" style={{ fontSize: 12 }}>Roll back from the sandbox page</Text>
+          </Link>
+        </Space>
         {refreshButton}
-        <Link href={`/dashboard/sandboxes/${sandboxId}`}>
-          <Text type="secondary" style={{ fontSize: 12 }}>Roll back from the sandbox page</Text>
-        </Link>
-      </Space>
-      <div style={{ marginTop: 8 }}>
+      </div>
+      <div style={{ marginBottom: 8 }}>
         <Text strong style={{ fontSize: 12 }}>{CATALOG_TITLE}</Text>{' '}
         <Text type="secondary" style={{ fontSize: 12 }}>{CATALOG_NOTE}</Text>
       </div>
@@ -692,8 +814,8 @@ function SnapshotsPanel({ sandboxId, ownOrg }: { sandboxId: string; ownOrg: bool
         rowKey="id"
         loading={loading}
         size="small"
+        className="compact-table"
         pagination={tablePagination('snapshots', 10)}
-        style={{ marginTop: 8 }}
         locale={{ emptyText: catalogEmptyText(listFailed, null) }}
         footer={more ? () => <Text type="secondary" style={{ fontSize: 12 }}>The newest {snapshots.length} snapshots; older ones are not listed.</Text> : undefined}
       />
@@ -701,12 +823,6 @@ function SnapshotsPanel({ sandboxId, ownOrg }: { sandboxId: string; ownOrg: bool
   );
 }
 
-// `useSearchParams` inside the component below opts the route into client-side
-// rendering. Next 15 requires a Suspense boundary around any component that
-// reads searchParams; `next build` errors without one. The fallback is empty
-// because the hydration on mount is synchronous (initial state derived from
-// URL via lazy initializers) so the boundary effectively never resolves
-// "after" — it's just there to make the static analysis happy.
 export default function SandboxesPageRoute() {
   return (
     <Suspense fallback={null}>
@@ -719,12 +835,14 @@ function SandboxesPage() {
   const { message } = App.useApp();
   const [sandboxes, setSandboxes] = useState<Sandbox[]>([]);
   const [templates, setTemplates] = useState<Template[]>([]);
-  // The admin template list's names, for the template filter: undefined
-  // while loading, null when it could not be read.
   const [adminTemplateNames, setAdminTemplateNames] = useState<string[] | null | undefined>(undefined);
   const [templateSearch, setTemplateSearch] = useState('');
   const { org: authOrg } = useAuth();
   const [orgs, setOrgs] = useState<Organization[]>([]);
+  const [nodes, setNodes] = useState<AdminNodeResponse[]>([]);
+  const [nodesLoading, setNodesLoading] = useState(true);
+  const [nodesError, setNodesError] = useState<string | null>(null);
+  const nodesRequestRef = useRef(0);
   const [loading, setLoading] = useState(true);
   const loadingRef = useRef(true);
   const [form] = Form.useForm();
@@ -736,9 +854,6 @@ function SandboxesPage() {
   const [editingNetworkSandbox, setEditingNetworkSandbox] = useState<Sandbox | null>(null);
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const [creating, setCreating] = useState(false);
-  const creatingRef = useRef(false);
-  // The users of the organization a cross-organization create goes to, one
-  // of whom the operator chooses as the sandbox's owner.
   const [ownerUsers, setOwnerUsers] = useState<OwnerUsers | null>(null);
   const [ownerUsersReload, setOwnerUsersReload] = useState(0);
   const [refreshCooldown, setRefreshCooldown] = useState(false);
@@ -746,17 +861,35 @@ function SandboxesPage() {
   const refreshCooldownRef = useRef(false);
   const refreshCooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Filter state is hydrated once from the URL on mount and then written back
-  // on every change so the page is deep-linkable / shareable. We use
-  // `replaceState` rather than `router.replace` to avoid Next's full
-  // navigation cycle (no refetch, no re-render of the route tree) and to keep
-  // the browser history clean — filter twiddling shouldn't pile up entries
-  // the user has to step through.
   const [searchParams] = useSearchParams();
   const [pathname] = useLocation();
 
-  // Only what the list can apply is taken from the link; the rest is listed
-  // in a notice, and the rewritten URL drops it.
+  type CreateModalDraft = { template: string | undefined; customAutoLifecycle: AutoLifecyclePolicy | null };
+  const createSessionRef = useRef<CreateDraftSession<CreateModalDraft> | null>(null);
+  if (!createSessionRef.current) {
+    const initialSession = new CreateDraftSession<CreateModalDraft>();
+    if (searchParams.get('create') === '1') {
+      initialSession.openFresh({ template: undefined, customAutoLifecycle: null });
+    }
+    createSessionRef.current = initialSession;
+  }
+  const createSession = createSessionRef.current;
+
+  const [createModalOpen, setCreateModalOpen] = useState(() => createSession.open);
+  const openCreateModal = () => {
+    if (!createSession.openFresh({ template: templates[0]?.name, customAutoLifecycle: null })) return;
+    form.resetFields();
+    form.setFieldsValue({ template: templates[0]?.name });
+    setCustomCreateAutoLifecycle(null);
+    setCreateLifecycleModalOpen(false);
+    createLifecycleForm.resetFields();
+    setCreateModalOpen(true);
+  };
+  const closeCreateModal = () => {
+    if (!createSession.dismiss()) return;
+    setCreateModalOpen(false);
+  };
+
   const [link] = useState(() => {
     const parsed = parseListLink(searchParams);
     const rawOrg = searchParams.get('org')?.trim();
@@ -766,44 +899,53 @@ function SandboxesPage() {
   const [linkNoticeOpen, setLinkNoticeOpen] = useState(link.ignored.length > 0);
   const [idFilter, setIdFilter] = useState(() => searchParams.get('id') ?? '');
   const [templateFilter, setTemplateFilter] = useState<string | null>(link.template);
-  const [statusFilter, setStatusFilter] = useState<string[]>(link.statuses);
+  const [initialTriage] = useState<TriagePreset | null>(() => parseTriageParam(searchParams.get('triage')));
+  const explicitNodeAny = searchParams.get('node')?.trim() === 'any';
+  const explicitOlderAny = searchParams.get('older')?.trim() === 'any';
+  const [statusFilter, setStatusFilter] = useState<string[]>(() => {
+    if (link.statuses.length > 0) return link.statuses;
+    if (initialTriage && initialTriage !== 'all') return TRIAGE_STATUS_MAP[initialTriage];
+    return [];
+  });
   const [userFilter, setUserFilter] = useState<string | null>(link.user);
-  const [nodeFilter, setNodeFilter] = useState<NodeFilter>(link.node);
-  const [ageWindow, setAgeWindow] = useState<AgeWindow>(link.age);
-  const [olderThan, setOlderThan] = useState<OlderThan>(link.older);
-  // The sample size of a server that does not page.
+  const [nodeIdFilter, setNodeIdFilter] = useState<string | null>(link.nodeId);
+  const [nodeFilter, setNodeFilter] = useState<NodeFilter>(() => {
+    if (link.nodeId) return 'any';
+    if (link.node !== DEFAULT_NODE_FILTER) return link.node;
+    if (explicitNodeAny) return 'any';
+    return initialTriage === 'unassigned' ? 'unassigned' : DEFAULT_NODE_FILTER;
+  });
+  const initialOlderThan: OlderThan = link.older !== 'any'
+    ? link.older
+    : explicitOlderAny
+      ? 'any'
+      : (initialTriage === 'stuck' ? '1h' : 'any');
+  const [ageWindow, setAgeWindow] = useState<AgeWindow>(() => normalizeAgeWindowForOlderThan(link.age, initialOlderThan));
+  const [olderThan, setOlderThan] = useState<OlderThan>(initialOlderThan);
   const [listLimit, setListLimit] = useState(() => parseListLimit(searchParams.get('limit')));
   const [pageSize, setPageSize] = useState(link.pageSize);
-  // The list shape and page position of the rows on screen. Requests read
-  // the selection's (`selection` below), which the first answer can switch
-  // to sampling before the sample arrives; see `ListSelection.load`.
+  const [sampledPage, setSampledPage] = useState<TablePage>({ current: 1, pageSize: 25 });
+  const [loadedScope, setLoadedScope] = useState<ListScope | null>(null);
+  const loadedScopeKey = loadedScope?.key ?? null;
   const [listMode, setListMode] = useState<ListMode>('paged');
   const [position, setPosition] = useState<PagePosition>(FIRST_PAGE);
-  // Bumped after every list load, so a direct lookup refreshes with the list.
   const [listGeneration, setListGeneration] = useState(0);
-  // Applied by the admin API (`org_id`) on either list shape.
   const [orgFilter, setOrgFilter] = useState<string | null>(() => parseOrgParam(searchParams.get('org')));
+  const [moreFiltersOpen, setMoreFiltersOpen] = useState(() => (
+    link.age !== DEFAULT_AGE_WINDOW || link.older !== 'any' || link.statuses.length > 0
+  ));
+
   const query = useMemo(() => sandboxQuery(idFilter), [idFilter]);
-  // Whether the API takes `search`. Assumed until the ID search's request is
-  // refused as an unknown parameter (`isSearchUnsupported`), as an API from
-  // before it answers; the page then sends no ID search while it stays
-  // mounted, and searches only as it did before. A reload, or leaving the
-  // page and coming back, tries `search` again.
   const [serverSearch, setServerSearch] = useState(true);
-  // The selected statuses this list applies, and those it cannot.
   const statusSplit = useMemo(() => splitStatusFilter(listMode === 'paged', statusFilter), [listMode, statusFilter]);
-  // What the search box does on this list's shape: a direct lookup, a prefix
-  // the server matches, a match within the loaded rows, or both of the last
-  // two for hex digits and dashes; and, for an ID's hex digits, an ID search
-  // the server matches as well.
   const search = useMemo(() => sandboxSearch(idFilter, listMode, serverSearch), [idFilter, listMode, serverSearch]);
-  // The filters are those of a paged request whatever the shape on screen;
-  // a sampled request sends only the org (`listScope`).
   const pagedSearch = useMemo(() => sandboxSearch(idFilter, 'paged', serverSearch), [idFilter, serverSearch]);
   const filterInputs: FilterInputs = {
     org: orgFilter,
     statuses: splitStatusFilter(true, statusFilter).applied,
     template: templateFilter,
+    nodeId: nodeIdFilter,
+    assigned: nodeIdFilter ? 'any' : nodeFilter,
     user: userFilter,
     age: ageWindow,
     older: olderThan,
@@ -811,44 +953,18 @@ function SandboxesPage() {
   };
   const filterInputsKey = JSON.stringify(filterInputs);
   const appliedInputsRef = useRef({ key: filterInputsKey, prefix: filterInputs.prefix });
-  // The selected scope, the rows' scope and the next page's cursor, and the
-  // loads in flight; see `ListSelection`. The filters change only once a
-  // filter does. The creation-time bounds stay relative ("the last hour")
-  // and are computed as each request is sent, so a refresh an hour later
-  // still shows the last hour.
   const [selection] = useState(() => new ListSelection({ filters: serverFilters(filterInputs), pageSize, sampleSize: listLimit }));
-  // The selected scope and the next page's cursor, for rendering.
   const [selectedScope, setSelectedScope] = useState<ListScope>(() => selection.selected);
-  // Whether the first answer decided the list shape (`ListSelection.shapeDecided`).
   const [shapeDecided, setShapeDecided] = useState(false);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
-  // The error of the last load; a load of another scope that failed clears
-  // the rows rather than show them under the new label.
   const [listError, setListError] = useState<string | null>(null);
-  // Twenty bare arrays in a row answered paged requests, the list's or the
-  // prefix search's (`STOP_AFTER_MISMATCHES`): the API went back to a
-  // version without paging, and the list reads nothing more until the page
-  // is reloaded. Until then each is a failed refresh. A page between them
-  // starts the count over; a failed or superseded request neither counts
-  // nor starts it over.
   const [listStopped, setListStopped] = useState(false);
-  // The list's last outcome was a bare array to a paged request, as during a
-  // rolling deploy; the rows on screen are kept while the list retries. A
-  // failed request clears it and is reported as any failed refresh is
-  // (`showsOlderFormat`). The prefix search's answers, which its section
-  // reports, do not change it.
   const [olderFormat, setOlderFormat] = useState(false);
-  // A full identifier that matches no loaded row is looked up directly, so a
-  // sandbox outside the loaded rows can still be found.
   const [lookup, setLookup] = useState<
-    // `answered`: some answer for this ID has arrived; until then the table
-    // shows as loading. Later refetches never bring the spinner back.
     { publicId: string; sandbox: Sandbox | null; error: string | null; pending: boolean; answered: boolean } | null
   >(null);
   const lookupInFlightRef = useRef<string | null>(null);
   const lookupTargetRef = useRef<string | null>(null);
-  // The names and IDs that start with a `fragment` search, from a request of
-  // its own (`fragmentSearchScope`), keyed by that request's scope.
   const [fragmentMatches, setFragmentMatches] = useState<
     { key: string; sandboxes: Sandbox[]; more: boolean; error: string | null } | null
   >(null);
@@ -856,8 +972,6 @@ function SandboxesPage() {
   const prefixRequestsRef = useRef<PrefixRequests | null>(null);
   if (!prefixRequestsRef.current) prefixRequestsRef.current = new PrefixRequests();
   const prefixRequests = prefixRequestsRef.current;
-  // The IDs that end or start with an ID search's digits (`idSearch`), from
-  // a request of its own (`idSearchScope`), keyed as above.
   const [idMatches, setIdMatches] = useState<
     { key: string; sandboxes: Sandbox[]; more: boolean; error: string | null } | null
   >(null);
@@ -866,13 +980,38 @@ function SandboxesPage() {
   if (!idRequestsRef.current) idRequestsRef.current = new PrefixRequests();
   const idRequests = idRequestsRef.current;
 
+  const activeTriage = useMemo(
+    () => deriveTriage({ statuses: statusFilter, olderThan, nodeFilter, nodeIdFilter }),
+    [statusFilter, olderThan, nodeFilter, nodeIdFilter],
+  );
+
+  const applyTriagePreset = (preset: TriagePreset) => {
+    setStatusFilter(TRIAGE_STATUS_MAP[preset]);
+    if (preset === 'stuck') {
+      setOlderThan('1h');
+      setAgeWindow((current) => normalizeAgeWindowForOlderThan(current, '1h'));
+      setNodeFilter('any');
+      setNodeIdFilter(null);
+    } else if (preset === 'unassigned') {
+      setOlderThan('any');
+      setNodeFilter('unassigned');
+      setNodeIdFilter(null);
+    } else {
+      setOlderThan('any');
+      setNodeFilter('any');
+      setNodeIdFilter(null);
+    }
+  };
+
   useEffect(() => {
     const params = new URLSearchParams();
     if (idFilter.trim()) params.set('id', idFilter.trim());
     if (templateFilter) params.set('template', templateFilter);
     if (statusFilter.length) params.set('status', statusFilter.join(','));
+    if (activeTriage && activeTriage !== 'all') params.set('triage', activeTriage);
     if (userFilter) params.set('user', userFilter);
-    if (nodeFilter !== DEFAULT_NODE_FILTER) params.set('node', nodeFilter);
+    if (nodeIdFilter) params.set('node_id', nodeIdFilter);
+    else if (nodeFilter !== DEFAULT_NODE_FILTER) params.set('node', nodeFilter);
     if (ageWindow !== DEFAULT_AGE_WINDOW) params.set('age', ageWindow);
     if (olderThan !== 'any') params.set('older', olderThan);
     if (listLimit !== DEFAULT_LIST_LIMIT) params.set('limit', String(listLimit));
@@ -881,7 +1020,7 @@ function SandboxesPage() {
     const qs = params.toString();
     const next = qs ? `${pathname}?${qs}` : pathname;
     window.history.replaceState(null, '', next);
-  }, [idFilter, templateFilter, statusFilter, userFilter, nodeFilter, ageWindow, olderThan, listLimit, pageSize, orgFilter, pathname]);
+  }, [idFilter, templateFilter, statusFilter, activeTriage, userFilter, nodeFilter, nodeIdFilter, ageWindow, olderThan, listLimit, pageSize, orgFilter, pathname]);
 
   const startRefreshCooldown = () => {
     refreshCooldownRef.current = true;
@@ -906,34 +1045,28 @@ function SandboxesPage() {
     return secs;
   };
 
-  // After the selection changes, for rendering.
   const selectionChanged = () => {
     setSelectedScope(selection.selected);
     setNextCursor(selection.nextCursor());
     setShapeDecided(selection.shapeDecided);
   };
 
-  // The list stopped (`ListSelection.noteAnswer`), on a load or on the prefix
-  // search's answer.
   const stopList = (kept: boolean) => {
     setListStopped(true);
     selectionChanged();
-    // Rows of another org, page or filter are not shown under this one's label.
-    if (!kept) setSandboxes([]);
+    if (!kept) {
+      setSandboxes([]);
+      setLoadedScope(null);
+    }
   };
 
   const refresh = async ({
     showLoading = true,
     scope = selection.selected,
   }: { showLoading?: boolean; reconcile?: boolean; scope?: ListScope } = {}) => {
-    // A poll or Refresh captures its scope before its lock callback runs; if
-    // the selection changed meanwhile, it must not invalidate the load for
-    // the new selection.
     if (!sameScope(selection.selected, scope)) throw new RefreshSkipped(SCOPE_CHANGED);
     if (showLoading) setLoading(true);
     const result = await selection.load(scope, (sent) => getConsoleSandboxList(listRequestQuery(sent, Date.now())));
-    // Only a load that applies ends `loading`, whichever request started it;
-    // a change of scope that keeps the rows on screen ends it itself.
     if (result.kind === 'skipped') throw new RefreshSkipped(SCOPE_CHANGED);
     setLoading(false);
     selectionChanged();
@@ -942,33 +1075,26 @@ function SandboxesPage() {
       stopList(result.kept);
       throw new ShownListError(VERSION_CHANGED);
     }
-    // The shape and the page position on screen change with the rows.
     setListMode(result.scope.mode);
     setPosition(selection.position);
     if (result.kind === 'failed') {
       const err = result.error as { message?: string } | null;
       const text = err?.message || 'failed to refresh sandboxes';
       if (!result.kept) {
-        // The rows on screen belong to another org or size; do not show them
-        // under this one's label.
         setSandboxes([]);
+        setLoadedScope(null);
         setListError(text);
-        // A failure all the same: the key stays stale, and the alert, not a
-        // toast, reports it.
         throw new ShownListError(text);
       }
-      // The notice above the table reports an older format.
       if (result.error instanceof OlderFormatAnswer) throw new ShownListError(text);
-      // Keep the last rendered view when a node-local manager is briefly unavailable.
       throw new Error(text);
     }
     const data = result.response.sandboxes;
-    // A page keeps the server's order, newest first, so that the pages join
-    // up; a sample is sorted as it was before paging.
     if (result.response.mode === 'sampled') {
       data.sort((a, b) => parseUptime(b.uptime) - parseUptime(a.uptime) || a.id.localeCompare(b.id));
     }
     setSandboxes(data);
+    setLoadedScope(result.scope);
     setListError(null);
     setListGeneration((n) => n + 1);
     markViewRefreshed(sandboxesRefreshKey(result.scope));
@@ -981,17 +1107,12 @@ function SandboxesPage() {
   };
 
   const maybeRefresh = () => {
-    if (loadingRef.current) {
-      return;
-    }
-    if (selection.stopped || document.hidden) {
-      return;
-    }
+    if (loadingRef.current) return;
+    if (selection.stopped || document.hidden) return;
     const scope = selection.selected;
     void runLockedViewRefresh(
       sandboxesRefreshKey(scope),
       () => refresh({ showLoading: false, scope }),
-      // A larger load is a heavier query; poll it less often.
       { staleMs: scope.limit > DEFAULT_LIST_LIMIT ? LARGE_LIST_STALE_MS : VIEW_REFRESH_STALE_MS },
     ).catch((err: any) => {
       if (!alreadyReported(err)) console.warn(err.message || err);
@@ -1002,19 +1123,38 @@ function SandboxesPage() {
     loadingRef.current = loading;
   }, [loading]);
 
+  const loadNodes = useCallback(() => {
+    const requestId = ++nodesRequestRef.current;
+    setNodesLoading(true);
+    setNodesError(null);
+    return adminApi
+      .get<AdminNodeResponse[]>('/v1/nodes?include_occupancy=false')
+      .then((items) => {
+        if (requestId !== nodesRequestRef.current) return;
+        setNodes(Array.isArray(items) ? items : []);
+        setNodesError(null);
+      })
+      .catch((err: unknown) => {
+        if (requestId !== nodesRequestRef.current) return;
+        setNodesError(err instanceof Error && err.message ? err.message : 'Failed to load nodes');
+      })
+      .finally(() => {
+        if (requestId !== nodesRequestRef.current) return;
+        setNodesLoading(false);
+      });
+  }, []);
+
   useEffect(() => {
     adminApi.get<Organization[]>('/v1/orgs').then(setOrgs).catch(() => setOrgs([]));
+    void loadNodes();
     adminApi.get<Template[]>('/v1/templates')
       .then((items) => setAdminTemplateNames(items.map((t) => t.name)))
       .catch(() => setAdminTemplateNames(null));
-  }, []);
+  }, [loadNodes]);
 
   const createTargetOrgId = crossOrgCreateTarget(Form.useWatch('org_id', form), authOrg?.id);
   const owner = sandboxOwner({ targetOrgId: createTargetOrgId, loaded: ownerUsers, chosenUserId: Form.useWatch('user_id', form) });
 
-  // Each organization's users are read when it is chosen; an answer for an
-  // organization no longer chosen is dropped, and `sandboxOwner` offers only
-  // the list read for the chosen one.
   useEffect(() => {
     if (!createTargetOrgId) return;
     const orgId = createTargetOrgId;
@@ -1057,6 +1197,7 @@ function SandboxesPage() {
     if (refreshCooldownRef.current || manualRefreshing) return;
     startRefreshCooldown();
     setManualRefreshing(true);
+    void loadNodes();
     const scope = selection.selected;
     void runLockedViewRefresh(
       sandboxesRefreshKey(scope),
@@ -1076,6 +1217,19 @@ function SandboxesPage() {
     });
   };
 
+  const copySandboxId = async (sandboxId: string) => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard) {
+      message.error('Clipboard is unavailable');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(sandboxId);
+      message.success('Copied');
+    } catch {
+      message.error('Failed to copy sandbox ID');
+    }
+  };
+
   const handleCreate = async (values: {
     name?: string;
     org_id?: string;
@@ -1083,17 +1237,18 @@ function SandboxesPage() {
     template: string;
     snapshots?: boolean;
   }) => {
-    if (creatingRef.current) return;
-    // Cross-org creates go through the admin surface, with the owner the
-    // operator chose; the public path only ever creates under the signed-in
-    // admin's own org.
+    if (createSession.submitting) return;
     const targetOrgId = crossOrgCreateTarget(values.org_id, authOrg?.id);
     const ownerNow = sandboxOwner({ targetOrgId, loaded: ownerUsers, chosenUserId: values.user_id });
     if (!canCreateWithOwner(ownerNow)) {
       message.error(sandboxOwnerText(ownerNow) ?? 'Choose the user who owns the sandbox.');
       return;
     }
-    creatingRef.current = true;
+    if (!createSession.open || createSession.draft === null) {
+      createSession.openFresh({ template: values.template, customAutoLifecycle: customCreateAutoLifecycle });
+    } else {
+      createSession.updateDraft({ template: values.template, customAutoLifecycle: customCreateAutoLifecycle });
+    }
     setCreating(true);
     try {
       const payload = {
@@ -1105,34 +1260,39 @@ function SandboxesPage() {
         resources: null,
         auto_lifecycle: customCreateAutoLifecycle ?? undefined,
       };
-      const sandbox = ownerNow.kind === 'chosen'
-        ? await createConsoleSandboxForOrg(ownerNow.orgId, ownerNow.user.id, payload)
-        : await postPublicOperation('/sandboxes', payload);
-      // Accepted: the sandbox exists from here on, so whatever happens next
-      // is reported against it rather than through the error path below,
-      // where resubmitting the form would create a second sandbox.
-      const outcome = await settleAcceptedCreate({
-        waitForCreate: values.snapshots
-          ? () => targetOrgId
-            ? waitForAdminOperation(sandbox.operation_id)
-            : waitForPublicOperation(sandbox.operation_id)
-          : undefined,
-        enableSnapshots: values.snapshots
-          ? () => targetOrgId
-            ? forceConsoleSandboxAction(sandbox.sandbox_id, 'enable_snapshots')
-            : postPublicOperation(`/sandboxes/${sandbox.sandbox_id}:enable_snapshots`)
-          : undefined,
-        snapshotsOff: isHiddenOperationError,
-      });
+      let outcome: CreateOutcome = { type: 'success', text: 'Sandbox created' };
+      const submitted = await createSession.submit(
+        () => ownerNow.kind === 'chosen'
+          ? createConsoleSandboxForOrg(ownerNow.orgId, ownerNow.user.id, payload)
+          : postPublicOperation('/sandboxes', payload),
+        async (sandbox) => {
+          outcome = await settleAcceptedCreate({
+            waitForCreate: values.snapshots
+              ? () => targetOrgId
+                ? waitForAdminOperation(sandbox.operation_id)
+                : waitForPublicOperation(sandbox.operation_id)
+              : undefined,
+            enableSnapshots: values.snapshots
+              ? () => targetOrgId
+                ? forceConsoleSandboxAction(sandbox.sandbox_id, 'enable_snapshots')
+                : postPublicOperation(`/sandboxes/${sandbox.sandbox_id}:enable_snapshots`)
+              : undefined,
+            snapshotsOff: isHiddenOperationError,
+          });
+        },
+      );
+      if (!submitted.accepted) {
+        const err = submitted.error as { message?: string } | null;
+        message.error(err?.message || 'Failed to create sandbox');
+        return;
+      }
+      const sandbox = submitted.result;
       form.resetFields();
       form.setFieldsValue({ template: templates[0]?.name });
       setCustomCreateAutoLifecycle(null);
-      createLifecycleForm.resetFields();
+      closeCreateLifecycleModal();
+      setCreateModalOpen(false);
       refreshAndReport();
-      // The new row is listed once its create operation has run; refresh then
-      // instead of waiting for the next background refresh. With snapshots
-      // checked, settleAcceptedCreate has already waited for the create and the
-      // refresh above read the finished state.
       if (!values.snapshots) {
         void (targetOrgId ? waitForAdminOperation : waitForPublicOperation)(sandbox.operation_id)
           .then(() => refreshAndReport(), (err: unknown) => {
@@ -1142,9 +1302,7 @@ function SandboxesPage() {
       }
       const sandboxId = sandbox.sandbox_id;
       const copyId = () => {
-        if (typeof navigator !== 'undefined' && navigator.clipboard) {
-          void navigator.clipboard.writeText(sandboxId);
-        }
+        void copySandboxId(sandboxId);
       };
       message.open({
         type: outcome.type,
@@ -1152,12 +1310,12 @@ function SandboxesPage() {
           <Space size={6}>
             <span>{outcome.text}</span>
             <Link href={`/dashboard/sandboxes/${sandboxId}`}>
-              <code>{sandboxLabelOrId(sandboxId)}</code>
+              <code className="space-mono">{sandboxLabelOrId(sandboxId)}</code>
             </Link>
             <Button
               type="text"
               size="small"
-              icon={<CopyOutlined />}
+              icon={<IconCopy size={13} stroke={1.75} />}
               onClick={copyId}
               aria-label="Copy sandbox ID"
             />
@@ -1168,12 +1326,12 @@ function SandboxesPage() {
     } catch (err: any) {
       message.error(err.message);
     } finally {
-      creatingRef.current = false;
       setCreating(false);
     }
   };
 
   const openCreateLifecycleModal = () => {
+    if (createSession.submitting) return;
     createLifecycleForm.setFieldsValue({
       auto_lifecycle: policyToFormValue(customCreateAutoLifecycle ?? disabledAutoLifecycle()),
     });
@@ -1186,16 +1344,18 @@ function SandboxesPage() {
   };
 
   const handleCreateLifecycleSave = (values: { auto_lifecycle?: unknown }) => {
-    setCustomCreateAutoLifecycle(formValueToPolicy(values.auto_lifecycle as any));
+    const nextPolicy = formValueToPolicy(values.auto_lifecycle as any);
+    setCustomCreateAutoLifecycle(nextPolicy);
+    createSession.updateDraft({ template: form.getFieldValue('template'), customAutoLifecycle: nextPolicy });
     closeCreateLifecycleModal();
   };
 
   const handleCreateLifecycleClear = () => {
     setCustomCreateAutoLifecycle(null);
+    createSession.updateDraft({ template: form.getFieldValue('template'), customAutoLifecycle: null });
     closeCreateLifecycleModal();
   };
 
-  // Takes the row itself: a looked-up row is not among the loaded sandboxes.
   const openLifecycleModal = (sandbox: Sandbox) => {
     lifecycleForm.setFieldsValue({
       auto_lifecycle: policyToFormValue(sandbox.auto_lifecycle),
@@ -1208,9 +1368,7 @@ function SandboxesPage() {
     lifecycleForm.resetFields();
   };
 
-  const handleLifecycleUpdate = async (values: {
-    auto_lifecycle?: unknown;
-  }) => {
+  const handleLifecycleUpdate = async (values: { auto_lifecycle?: unknown }) => {
     if (!editingLifecycleSandbox) return;
     try {
       await updateConsoleSandbox(editingLifecycleSandbox.id, {
@@ -1304,10 +1462,6 @@ function SandboxesPage() {
   const paged = listMode === 'paged';
   const listTruncated = !paged && listIsCapped(sandboxes, listLimit);
 
-  // A changed filter, page size or sample size restarts paging from the
-  // first page, and reloads when the request it makes has changed: on a
-  // sampled list only the org and the sample size reach the server. Typing in
-  // the search box waits for a pause.
   const appliedSizesRef = useRef({ pageSize, listLimit });
   useEffect(() => {
     if (appliedInputsRef.current.key === filterInputsKey && appliedSizesRef.current.pageSize === pageSize && appliedSizesRef.current.listLimit === listLimit) {
@@ -1321,13 +1475,10 @@ function SandboxesPage() {
       if (plan === 'unchanged') return;
       setPosition(selection.position);
       selectionChanged();
-      // A change undone before its answer arrived: that answer is dropped and
-      // the rows on screen are the selected scope's already.
       if (plan === 'keep') {
         setLoading(false);
         return;
       }
-      // An error belongs to the request that failed.
       setListError(null);
       refreshAndReport();
     }, delay);
@@ -1343,14 +1494,12 @@ function SandboxesPage() {
   };
 
   const filteredSandboxes = useMemo(() => {
-    // A full identifier names one sandbox; the other filters do not hide it.
     if (query.kind === 'ref') {
       const loaded = sandboxes.filter((s) => matchesSandboxQuery(query, s));
       if (loaded.length > 0) return loaded;
       return lookup?.publicId === query.ref.publicId && lookup.sandbox ? [lookup.sandbox] : [];
     }
 
-    // The server applied the rest on a paged list; see `loadedRowFilter`.
     return sandboxes.filter(loadedRowFilter(listMode, {
       matchesSearch: search.kind === 'page' || search.kind === 'fragment' ? (s) => matchesSandboxQuery(search.query, s) : null,
       template: templateFilter,
@@ -1358,15 +1507,15 @@ function SandboxesPage() {
       statusKey: statusFilterKey,
       userId: userFilter,
       node: nodeFilter,
+      nodeId: nodeIdFilter,
+      loadedNode: loadedScope?.filters.assigned,
+      loadedNodeId: loadedScope?.filters.nodeId,
       createdWithin: ageWindowAge(ageWindow),
       olderThan: olderThanAge(olderThan),
       now: Date.now(),
     }));
-  }, [sandboxes, query, search, lookup, listMode, templateFilter, statusSplit, userFilter, nodeFilter, ageWindow, olderThan]);
+  }, [sandboxes, query, search, lookup, listMode, templateFilter, statusSplit, userFilter, nodeFilter, nodeIdFilter, loadedScope, ageWindow, olderThan]);
 
-  // A page lists its sandboxes, and the first page of the unfiltered list
-  // then the rows nodes report without a database row, apart from them. A
-  // full ID shows the row it names in the main table, whatever its kind.
   const exactLookup = query.kind === 'ref';
   const shownRows = useMemo(
     () => listSections(listMode, filteredSandboxes, exactLookup),
@@ -1378,12 +1527,10 @@ function SandboxesPage() {
   const lookupNeeded =
     query.kind === 'ref' && !loading && !sandboxes.some((s) => matchesSandboxQuery(query, s));
   const lookupId = lookupNeeded && query.kind === 'ref' ? query.ref.publicId : null;
-  // The ID the search box names now; an answer for any other ID is dropped.
   lookupTargetRef.current = query.kind === 'ref' ? query.ref.publicId : null;
 
   useEffect(() => {
     if (!lookupId) return;
-    // One request per ID at a time; the next list load refreshes it again.
     if (lookupInFlightRef.current === lookupId) return;
     lookupInFlightRef.current = lookupId;
     setLookup((prev) =>
@@ -1398,12 +1545,11 @@ function SandboxesPage() {
       })
       .catch((err: any) => {
         if (lookupTargetRef.current !== lookupId) return;
-        const message = err?.message || 'lookup failed';
-        // A 404 means the sandbox is gone; any other failure keeps the last row.
+        const msg = err?.message || 'lookup failed';
         setLookup((prev) => ({
           publicId: lookupId,
           sandbox: err?.status === 404 || prev?.publicId !== lookupId ? null : prev.sandbox,
-          error: message,
+          error: msg,
           pending: false,
           answered: true,
         }));
@@ -1415,41 +1561,31 @@ function SandboxesPage() {
 
   const lookupPending = lookupId !== null && !(lookup?.publicId === lookupId && lookup.answered);
 
-  // Sent only once the first answer has decided the list shape: before then
-  // the page only assumes paging, and a server without it would answer this
-  // request with a bare array too.
   const fragmentScope = useMemo(
     () => (search.kind === 'fragment' && shapeDecided ? fragmentSearchScope(selectedScope, search.prefix) : null),
     [search, selectedScope, shapeDecided],
   );
-  // The request the search box names now; an answer for any other is dropped.
   fragmentTargetRef.current = fragmentScope?.key ?? null;
 
   useEffect(() => {
     if (!fragmentScope || listStopped) return;
     const scope = fragmentScope;
-    // Typing waits for a pause, as a prefix the list sends does; the next
-    // list load refreshes it again.
     const timer = setTimeout(() => {
       const ticket = prefixRequests.begin(scope.key);
       getConsoleSandboxList(listRequestQuery(scope, Date.now()), ticket.signal)
         .then((response) => {
           if (!prefixRequests.applies(ticket, fragmentTargetRef.current)) return;
-          // A bare array counts toward stopping the list, as one answering
-          // the list does, and fails this refresh of the section.
           const note = selection.noteAnswer('paged', response.mode);
           if (note.kind === 'stopped') return stopList(note.kept);
-          // Not sent before then; should it answer first, it fails this refresh.
           if (note.kind === 'undecided') throw new Error('the list has not loaded yet; retrying');
           if (response.mode !== 'paged') throw new OlderFormatAnswer();
           setFragmentMatches({ key: scope.key, sandboxes: response.sandboxes, more: response.nextCursor !== null, error: null });
         })
         .catch((err: any) => {
           if (!prefixRequests.applies(ticket, fragmentTargetRef.current)) return;
-          const message = err?.message || 'search failed';
-          // A failed refresh keeps the last answer for the same search.
+          const msg = err?.message || 'search failed';
           setFragmentMatches((prev) =>
-            prev?.key === scope.key ? { ...prev, error: message } : { key: scope.key, sandboxes: [], more: false, error: message });
+            prev?.key === scope.key ? { ...prev, error: msg } : { key: scope.key, sandboxes: [], more: false, error: msg });
         });
     }, 300);
     return () => {
@@ -1468,7 +1604,6 @@ function SandboxesPage() {
   useEffect(() => {
     if (!idScope || listStopped) return;
     const scope = idScope;
-    // Waits for a pause and refreshes with the list, as the request above.
     const timer = setTimeout(() => {
       const ticket = idRequests.begin(scope.key);
       getConsoleSandboxList(listRequestQuery(scope, Date.now()), ticket.signal)
@@ -1482,15 +1617,13 @@ function SandboxesPage() {
         })
         .catch((err: any) => {
           if (!idRequests.applies(ticket, idTargetRef.current)) return;
-          // An API from before `search`: stop sending it. The fragment
-          // search's and the page's matches are those it always had.
           if (isSearchUnsupported(err)) {
             setServerSearch(false);
             return;
           }
-          const message = err?.message || 'search failed';
+          const msg = err?.message || 'search failed';
           setIdMatches((prev) =>
-            prev?.key === scope.key ? { ...prev, error: message } : { key: scope.key, sandboxes: [], more: false, error: message });
+            prev?.key === scope.key ? { ...prev, error: msg } : { key: scope.key, sandboxes: [], more: false, error: msg });
         });
     }, 300);
     return () => {
@@ -1499,10 +1632,20 @@ function SandboxesPage() {
     };
   }, [idScope?.key, listGeneration, listStopped]);
 
-  const fragmentAnswer = fragmentScope && fragmentMatches?.key === fragmentScope.key ? fragmentMatches : null;
-  const idAnswer = idScope && idMatches?.key === idScope.key ? idMatches : null;
-  // The section after the page: the fragment search's and the ID search's
-  // matches. `answered` once every request it sends has answered.
+  const requestedNodeFilter = useMemo(
+    () => ({ node: nodeIdFilter ? ('any' as NodeFilter) : nodeFilter, nodeId: nodeIdFilter }),
+    [nodeFilter, nodeIdFilter],
+  );
+  const fragmentNodeMatches = !fragmentScope || nodeFilterMatches(requestedNodeFilter, {
+    node: fragmentScope.filters.assigned,
+    nodeId: fragmentScope.filters.nodeId,
+  });
+  const idNodeMatches = !idScope || nodeFilterMatches(requestedNodeFilter, {
+    node: idScope.filters.assigned,
+    nodeId: idScope.filters.nodeId,
+  });
+  const fragmentAnswer = fragmentScope && fragmentNodeMatches && fragmentMatches?.key === fragmentScope.key ? fragmentMatches : null;
+  const idAnswer = idScope && idNodeMatches && idMatches?.key === idScope.key ? idMatches : null;
   const beyondPage = fragmentScope || idScope
     ? {
       answered: (!fragmentScope || !!fragmentAnswer) && (!idScope || !!idAnswer),
@@ -1515,29 +1658,12 @@ function SandboxesPage() {
       ].filter((error): error is string => error !== null),
     }
     : null;
-  // The server applied every filter but the node filter.
-  // Matches the main table already shows are left out of it, and a sandbox
-  // both requests found is listed once.
   const fragmentRows = useMemo(
-    () => supplementalMatches(beyondPage?.answers ?? [], shownRows.sandboxes).filter(loadedRowFilter('paged', {
-      matchesSearch: null,
-      template: null,
-      statuses: [],
-      statusKey: statusFilterKey,
-      userId: null,
-      node: nodeFilter,
-      createdWithin: null,
-      olderThan: null,
-      now: Date.now(),
-    })),
-    [fragmentAnswer, idAnswer, nodeFilter, shownRows.sandboxes],
+    () => supplementalMatches(beyondPage?.answers ?? [], shownRows.sandboxes),
+    [fragmentAnswer, idAnswer, shownRows.sandboxes],
   );
-  // The distinct matches the answers returned, which can be fewer than the
-  // page size when the server's byte budget ends a page early.
   const fragmentMatched = supplementalMatches(beyondPage?.answers ?? [], []).length;
 
-  // The window and the "older than" bound must leave a range between them;
-  // a window that would not drops the bound.
   const changeAgeWindow = (value: AgeWindow) => {
     setAgeWindow(value);
     const within = ageWindowMs(value);
@@ -1545,13 +1671,27 @@ function SandboxesPage() {
     if (within !== null && older !== null && older >= within) setOlderThan('any');
   };
 
-  // The selector's labels, which add the slug where a name repeats, so the
-  // notices never read "It belongs to Acme, not Acme".
   const orgNames = useMemo(() => new Map(orgOptionLabels(orgs).map((option) => [option.value, option.label])), [orgs]);
+
+  const nodeSelectOptions = useMemo(() => {
+    const base = [
+      { value: 'any', label: 'Node: any' },
+      { value: 'assigned', label: 'Node: assigned' },
+      { value: 'unassigned', label: 'Node: unassigned' },
+    ];
+    const sortedNodes = [...nodes].sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id));
+    const nodeOpts = sortedNodes.map((n) => ({
+      value: n.id,
+      label: `Node: ${(n.name || n.id.slice(0, 12)).replace(/\.ec2\.internal$/i, '')}`,
+    }));
+    if (nodeIdFilter && !sortedNodes.some((n) => n.id === nodeIdFilter)) {
+      nodeOpts.unshift({ value: nodeIdFilter, label: `Node: ${nodeIdFilter.slice(0, 12)}` });
+    }
+    return [...base, ...nodeOpts];
+  }, [nodes, nodeIdFilter]);
 
   const templateOptions = useMemo(() => {
     const options = templateFilterOptions({
-      // Until the admin list answers, the loaded and own templates.
       admin: adminTemplateNames ?? null,
       loaded: sandboxes.map((s) => s.template),
       own: templates.map((t) => t.name),
@@ -1567,8 +1707,6 @@ function SandboxesPage() {
     };
   }, [adminTemplateNames, sandboxes, templates, templateFilter, templateSearch]);
 
-  // A paged list filters on the stored lifecycle; a sampled one on the
-  // State column, with any other status its rows carry.
   const statusFilterOptionList = useMemo(
     () => (paged ? [...STORED_LIFECYCLE_FILTER_STATES] : statusFilterOptions(sandboxes.map((s) => s.status)))
       .map((status) => ({ value: status, label: status })),
@@ -1587,6 +1725,7 @@ function SandboxesPage() {
     setStatusFilter([]);
     setUserFilter(null);
     setNodeFilter('any');
+    setNodeIdFilter(null);
     setAgeWindow(DEFAULT_AGE_WINDOW);
     setOlderThan('any');
     setOrgFilter(null);
@@ -1598,360 +1737,364 @@ function SandboxesPage() {
     statusFilter.length > 0 ||
     !!userFilter ||
     nodeFilter !== 'any' ||
+    !!nodeIdFilter ||
     ageWindow !== DEFAULT_AGE_WINDOW ||
     olderThan !== 'any' ||
     !!orgFilter;
 
+  const secondaryFilterCount =
+    (statusFilter.length > 0 ? 1 : 0) +
+    (ageWindow !== DEFAULT_AGE_WINDOW ? 1 : 0) +
+    (olderThan !== 'any' ? 1 : 0) +
+    (!paged && listLimit !== DEFAULT_LIST_LIMIT ? 1 : 0);
+
+  const buildOverflowMenu = (record: Sandbox): MenuProps => {
+    const lifecycleConfigured = hasAutoLifecyclePolicy(record.auto_lifecycle);
+    const nextAuto = formatNextAutoEvent(record.auto_lifecycle_status);
+    const hasNext = nextAuto !== '\u2014' && nextAuto !== '-';
+    const effectiveNet = effectiveNetworkPolicy(record);
+    const netPolicyLabel = compactNetworkPolicyLabel(effectiveNet);
+    const netDesired = record.network_policy_generation;
+    const netApplied = record.network_policy_status?.observed_generation;
+    const netDesiredSource = record.network_policy_override ? 'override' : 'template';
+    const netObservedSource = record.network_policy_status?.observed_source;
+    const netSourceMatches = !netObservedSource || netObservedSource === netDesiredSource;
+    const netSyncSuffix = !netDesired
+      ? null
+      : (netApplied === null || netApplied === undefined || netApplied === 0 || !netSourceMatches)
+        ? `v${netDesired} pending`
+        : netApplied < netDesired
+          ? `v${netDesired} pending, node v${netApplied}`
+          : netApplied > netDesired
+            ? `node v${netApplied}, desired v${netDesired}`
+            : `v${netDesired} applied`;
+    const pool = isPoolSandbox(record);
+    const snapsOn = !pool && !!record.snapshots_enabled_desired;
+
+    return {
+      items: [
+        {
+          key: 'lifecycle',
+          icon: <IconClock size={14} stroke={1.75} />,
+          label: hasNext
+            ? `Auto lifecycle (next: ${nextAuto})`
+            : lifecycleConfigured
+              ? 'Auto lifecycle policy'
+              : 'Set auto lifecycle',
+          onClick: ({ domEvent }) => {
+            domEvent.stopPropagation();
+            openLifecycleModal(record);
+          },
+        },
+        {
+          key: 'network',
+          icon: <IconNetwork size={14} stroke={1.75} />,
+          label: netSyncSuffix
+            ? `Network policy (${netPolicyLabel} · ${netSyncSuffix})`
+            : `Network policy (${netPolicyLabel})`,
+          onClick: ({ domEvent }) => {
+            domEvent.stopPropagation();
+            setEditingNetworkSandbox(record);
+          },
+        },
+        {
+          key: 'snapshots',
+          icon: <IconCamera size={14} stroke={1.75} />,
+          disabled: pool,
+          label: pool
+            ? 'Snapshots unavailable (pool slot)'
+            : snapsOn
+              ? 'Disable periodic snapshots'
+              : 'Enable periodic snapshots',
+          title: snapshotsToggleTitle(record),
+          onClick: ({ domEvent }) => {
+            domEvent.stopPropagation();
+            void handleToggleSnapshots(record.id, !snapsOn);
+          },
+        },
+        { type: 'divider' },
+        {
+          key: 'open',
+          icon: <IconExternalLink size={14} stroke={1.75} />,
+          label: (
+            <Link href={`/dashboard/sandboxes/${record.id}`} onClick={(e) => e.stopPropagation()}>
+              Open sandbox detail
+            </Link>
+          ),
+        },
+      ],
+    };
+  };
+
   const columns: ColumnsType<Sandbox> = [
     {
-      title: 'ID',
+      title: 'ID / Name',
       dataIndex: 'id',
-      width: 90,
-      render: (id: string) => (
-        <Link href={`/dashboard/sandboxes/${id}`}>
-          <code>{sandboxLabelOrId(id)}</code>
-        </Link>
+      width: 155,
+      render: (id: string, record) => (
+        <div className={styles.stackedCell}>
+          <div className={styles.cellPrimaryRow}>
+            <Tooltip title={record.name ? `${id} — ${record.name}` : id}>
+              <Link
+                href={`/dashboard/sandboxes/${id}`}
+                onClick={(e) => e.stopPropagation()}
+                className={`space-table-link ${styles.cellEllipsis}`}
+              >
+                <code className={styles.monoId}>{sandboxLabelOrId(id)}</code>
+              </Link>
+            </Tooltip>
+            <Tooltip title="Copy sandbox ID">
+              <button
+                type="button"
+                className={styles.copyBtn}
+                aria-label="Copy sandbox ID"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void copySandboxId(id);
+                }}
+              >
+                <IconCopy size={13} stroke={1.75} />
+              </button>
+            </Tooltip>
+          </div>
+          {record.name ? (
+            <Tooltip title={record.name}>
+              <span className={styles.cellSubline}>{record.name}</span>
+            </Tooltip>
+          ) : null}
+        </div>
       ),
-    },
-    {
-      title: 'Runtime',
-      dataIndex: 'runtime',
-      width: 92,
-      render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{v || 'fc'}</span>,
     },
     {
       title: 'State',
       dataIndex: 'status',
-      width: 96,
+      width: 108,
       render: (status: string, record) => (
-        <Space size={2} wrap>
+        <div className={styles.cellPrimaryRow}>
+          {statusPill(status, record.failure_reason)}
           {sandboxResourceTag(record)}
-          {statusTag(status, record.failure_reason)}
           {encryptedTag(record)}
-        </Space>
+        </div>
       ),
-    },
-    {
-      title: 'Node',
-      width: 96,
-      render: (_, record) => sandboxNodeDisplay(record),
     },
     {
       title: 'Template',
       dataIndex: 'template',
-      width: 185,
+      width: 178,
       render: (v: string, record) => {
-        if (!v) return '—';
+        if (!v) return <span style={{ color: 'var(--fg-tertiary)' }}>-</span>;
         const contentHash = record.content_hash || record.image_hash;
-        const label = (
-          <span
-            style={{
-              cursor: contentHash ? 'help' : undefined,
-              display: '-webkit-box',
-              WebkitLineClamp: 2,
-              WebkitBoxOrient: 'vertical',
-              overflow: 'hidden',
-              overflowWrap: 'anywhere',
-              wordBreak: 'break-word',
-            }}
-          >
-            {v}
-          </span>
-        );
+        const showRuntime = !!record.runtime && record.runtime !== SANDBOX_RUNTIME;
         return (
-          <Tooltip title={contentHash ? templateTooltip(record, v, contentHash) : v}>
-            {label}
-          </Tooltip>
-        );
-      },
-    },
-    {
-      title: 'Lifecycle',
-      width: 88,
-      align: 'center',
-      render: (_, record) => {
-        const configured = hasAutoLifecyclePolicy(record.auto_lifecycle);
-        const nextAuto = formatNextAutoEvent(record.auto_lifecycle_status);
-        return (
-          <Tooltip
-            title={
-              nextAuto === '—'
-                ? configured
-                  ? 'Manage lifecycle policy'
-                  : 'Set lifecycle policy'
-                : `Next auto: ${nextAuto}`
-            }
-          >
-            <Button
-              type="text"
-              size="small"
-              icon={<ClockCircleOutlined />}
-              aria-label={configured ? 'Manage lifecycle policy' : 'Set lifecycle policy'}
-              onClick={() => openLifecycleModal(record)}
-            />
-          </Tooltip>
-        );
-      },
-    },
-    {
-      title: 'Network',
-      width: 118,
-      render: (_, record) => {
-        const effective = effectiveNetworkPolicy(record);
-        return (
-          <Space size={2} wrap>
-            <NetworkPolicyGenerationTag
-              desired={record.network_policy_generation}
-              applied={record.network_policy_status?.observed_generation}
-              policyLabel={compactNetworkPolicyLabel(effective)}
-              desiredSource={record.network_policy_override ? 'override' : 'template'}
-              observedSource={record.network_policy_status?.observed_source}
-            />
-            <Tooltip title="Manage network policy">
-              <Button
-                type="text"
-                size="small"
-                icon={<GlobalOutlined />}
-                aria-label="Manage network policy"
-                onClick={() => setEditingNetworkSandbox(record)}
-              />
+          <div className={styles.cellPrimaryRow}>
+            <Tooltip title={contentHash ? templateTooltip(record, v, contentHash) : v}>
+              <span
+                className={styles.cellEllipsis}
+                style={{ cursor: contentHash ? 'help' : undefined }}
+              >
+                {v}
+              </span>
             </Tooltip>
-          </Space>
+            {showRuntime ? (
+              <Tag style={{ marginInlineEnd: 0, fontSize: 11, lineHeight: '16px', flexShrink: 0 }}>
+                {record.runtime}
+              </Tag>
+            ) : null}
+          </div>
         );
       },
     },
-    { title: 'PID', dataIndex: 'pid', width: 65, render: (v: number) => v ? <code>{v}</code> : '—' },
-    { title: 'Disk', dataIndex: 'disk_usage_bytes', width: 70, render: (v: number | null) => formatBytes(v) },
-    { title: 'Age', dataIndex: 'age', width: 55, render: (v: string) => v || '—' },
+    {
+      title: 'Node',
+      width: 136,
+      render: (_, record) => sandboxNodeDisplay(record),
+    },
+    {
+      title: 'Org / User',
+      dataIndex: 'org_id',
+      width: 172,
+      render: (orgId: string | null, record) => {
+        const orgName = orgId ? (orgNames.get(orgId) ?? orgId) : null;
+        const userId = record.user_id;
+        const userLabel = userId ? sandboxUserLabel(record) : (record.user || null);
+        if (!orgName && !userLabel) return <span style={{ color: 'var(--fg-tertiary)' }}>-</span>;
+        return (
+          <div className={styles.stackedCell}>
+            {orgName && orgId ? (
+              <Tooltip title={orgName}>
+                <Link
+                  href={`/dashboard/orgs/${orgId}`}
+                  onClick={(e) => e.stopPropagation()}
+                  className={`space-table-link ${styles.cellEllipsis}`}
+                  style={{ fontSize: 12.5 }}
+                >
+                  {orgName}
+                </Link>
+              </Tooltip>
+            ) : (
+              <span className={styles.cellEllipsis} style={{ fontSize: 12.5, color: 'var(--fg-tertiary)' }}>-</span>
+            )}
+            {userId && userLabel ? (
+              <Tooltip title={`Filter by ${userLabel} (${userId})`}>
+                <button
+                  type="button"
+                  className={styles.cellSubline}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    padding: 0,
+                    textAlign: 'left',
+                    cursor: 'pointer',
+                  }}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setUserFilter(userId);
+                  }}
+                >
+                  {userLabel}
+                </button>
+              </Tooltip>
+            ) : userLabel ? (
+              <Tooltip title={userLabel}>
+                <span className={styles.cellSubline}>{userLabel}</span>
+              </Tooltip>
+            ) : null}
+          </div>
+        );
+      },
+    },
+    {
+      title: 'Disk',
+      dataIndex: 'disk_usage_bytes',
+      width: 64,
+      render: (v: number | null) => (
+        <span className="space-tabular" style={{ whiteSpace: 'nowrap' }}>
+          {formatBytes(v)}
+        </span>
+      ),
+    },
+    {
+      title: 'Age',
+      dataIndex: 'age',
+      width: 85,
+      render: (v: string) => (
+        <span className="space-tabular" style={{ whiteSpace: 'nowrap' }}>
+          {v || '-'}
+        </span>
+      ),
+    },
     {
       title: 'Activity',
-      width: 116,
+      width: 90,
       render: (_, record) => activityTimeCell(record, nowMs),
-    },
-    {
-      title: 'Org',
-      dataIndex: 'org_id',
-      width: 145,
-      ellipsis: { showTitle: false },
-      render: (orgId: string | null) => {
-        if (!orgId) return '—';
-        const name = orgNames.get(orgId) ?? orgId;
-        return (
-          <Tooltip title={name}>
-            <Link
-              href={`/dashboard/orgs/${orgId}`}
-              style={{
-                display: 'block',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              {name}
-            </Link>
-          </Tooltip>
-        );
-      },
-    },
-    {
-      title: 'User',
-      dataIndex: 'user',
-      width: 170,
-      ellipsis: true,
-      render: (v: string, record) => {
-        if (!record.user_id) return v || '—';
-        const userId = record.user_id;
-        const label = sandboxUserLabel(record);
-        return (
-          <Tooltip title={`Show only ${label}'s sandboxes (user ${userId})`}>
-            <Button
-              type="link"
-              size="small"
-              style={{ padding: 0, height: 'auto' }}
-              onClick={(event) => {
-                event.stopPropagation();
-                setUserFilter(userId);
-              }}
-            >
-              {label}
-            </Button>
-          </Tooltip>
-        );
-      },
-    },
-    {
-      title: 'Snaps',
-      width: 70,
-      render: (_, record) => {
-        return (
-          <Tooltip title={snapshotsToggleTitle(record)}>
-            <Switch
-              size="small"
-              checked={!isPoolSandbox(record) && !!record.snapshots_enabled_desired}
-              disabled={isPoolSandbox(record)}
-              onChange={(checked) => handleToggleSnapshots(record.id, checked)}
-            />
-          </Tooltip>
-        );
-      },
     },
     {
       title: 'Actions',
       fixed: 'right',
-      width: 122,
+      width: 140,
       render: (_, record) => (
-        <SandboxActions
-          status={record.status}
-          id={record.id}
-          resourceType={record.resource_type}
-          poolTemplate={record.pool_template}
-          onAction={handleAction}
-        />
+        <div className={styles.actionGroup} onClick={(e) => e.stopPropagation()}>
+          <SandboxActions
+            status={record.status}
+            id={record.id}
+            resourceType={record.resource_type}
+            poolTemplate={record.pool_template}
+            onAction={handleAction}
+          />
+          <Dropdown menu={buildOverflowMenu(record)} trigger={['click']} placement="bottomRight">
+            <Tooltip title="Lifecycle, network & snapshots">
+              <Button
+                type="text"
+                size="small"
+                icon={<IconDotsVertical size={15} stroke={1.75} />}
+                aria-label="More sandbox actions"
+              />
+            </Tooltip>
+          </Dropdown>
+        </div>
       ),
     },
   ];
 
   return (
     <div className={styles.inventory}>
-      <Space align="center" style={{ width: '100%', justifyContent: 'space-between' }}>
-        <Title level={3} style={{ marginTop: 0 }}>Sandboxes</Title>
-        <Button
-          icon={<ReloadOutlined />}
-          loading={manualRefreshing}
-          disabled={refreshCooldown || listStopped}
-          onClick={handleManualRefresh}
-        >
-          Refresh
-        </Button>
-      </Space>
-
-      <Card size="small" style={{ marginBottom: 24 }}>
-        <Form
-          form={form}
-          layout="inline"
-          onFinish={handleCreate}
-          // An owner belongs to one organization; choosing another clears it.
-          onValuesChange={(changed) => {
-            if ('org_id' in changed) form.setFieldValue('user_id', undefined);
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', flexWrap: 'wrap' }}>
-            <Text strong>Create sandbox</Text>
-            {orgs.length > 1 && (
-              <Form.Item name="org_id" style={{ marginBottom: 0 }}>
-                <Select
-                  placeholder="Org: mine"
-                  style={{ width: 160 }}
-                  allowClear
-                  options={orgs.map((org) => ({
-                    label: authOrg && org.id === authOrg.id ? `${org.name} (mine)` : org.name,
-                    value: org.id,
-                  }))}
-                />
-              </Form.Item>
-            )}
-            {createTargetOrgId && (
-              <>
-                <Form.Item
-                  name="user_id"
-                  label="Owner"
-                  rules={[{ required: true, message: 'Choose the owner' }]}
-                  style={{ marginBottom: 0 }}
-                >
-                  <Select
-                    aria-label="Owner"
-                    placeholder="Choose a user"
-                    style={{ width: 240 }}
-                    showSearch={{ optionFilterProp: 'label' }}
-                    loading={owner.kind === 'loading'}
-                    status={owner.kind === 'failed' ? 'error' : undefined}
-                    options={owner.kind === 'chosen' || owner.kind === 'unchosen'
-                      ? owner.users.map((user) => ({ label: ownerOptionLabel(user), value: user.id }))
-                      : []}
-                  />
-                </Form.Item>
-                {sandboxOwnerText(owner) ? (
-                  <Text type={owner.kind === 'failed' || owner.kind === 'no-users' ? 'danger' : 'secondary'}>
-                    {sandboxOwnerText(owner)}
-                    {owner.kind === 'failed' ? (
-                      <Button
-                        type="link"
-                        size="small"
-                        onClick={() => {
-                          setOwnerUsers(null);
-                          setOwnerUsersReload((value) => value + 1);
-                        }}
-                      >
-                        Retry
-                      </Button>
-                    ) : null}
-                  </Text>
-                ) : null}
-              </>
-            )}
-            <Form.Item name="name" style={{ marginBottom: 0 }}>
-              <Input placeholder="Name" style={{ width: 150 }} />
-            </Form.Item>
-            <Form.Item name="template" rules={[{ required: true }]} style={{ marginBottom: 0 }}>
-              <Select placeholder="Template" style={{ width: 150 }}>
-                {templates.map((t) => (
-                  <Select.Option key={t.name} value={t.name}>{t.name}</Select.Option>
-                ))}
-              </Select>
-            </Form.Item>
-            <Form.Item name="snapshots" valuePropName="checked" style={{ marginBottom: 0 }}>
-              <Checkbox>Snapshots</Checkbox>
-            </Form.Item>
-            <Space size={4} style={{ marginLeft: 'auto' }}>
-              <Button size="small" onClick={openCreateLifecycleModal}>
-                {customCreateAutoLifecycle ? 'Manage auto lifecycle' : 'Custom auto lifecycle'}
-              </Button>
-              {customCreateAutoLifecycle ? (
-                <Button type="text" size="small" danger onClick={() => setCustomCreateAutoLifecycle(null)}>
-                  Clear
-                </Button>
-              ) : null}
-              <Button
-                type="primary"
-                htmlType="submit"
-                icon={<PlusOutlined />}
-                loading={creating}
-                disabled={!canCreateWithOwner(owner)}
+      <PageHeader
+        title="Sandboxes"
+        subtitle="Inspect active workloads, quarantine queues, and sandbox lifecycle controls"
+        actions={(
+          <>
+            <Button
+              type="primary"
+              icon={<IconPlus size={16} stroke={1.75} />}
+              onClick={openCreateModal}
+            >
+              Create sandbox
+            </Button>
+            <Tooltip title="Refresh sandboxes">
+              <button
+                type="button"
+                className="space-icon-circle-btn"
+                onClick={handleManualRefresh}
+                disabled={refreshCooldown || listStopped || manualRefreshing}
+                aria-label="Refresh sandboxes"
               >
-                Create
-              </Button>
-            </Space>
-          </div>
-        </Form>
-      </Card>
+                <IconRefresh
+                  size={16}
+                  stroke={1.75}
+                  className={manualRefreshing ? styles.spinIcon : undefined}
+                />
+              </button>
+            </Tooltip>
+          </>
+        )}
+      />
 
-      <Card size="small" style={{ marginBottom: 12 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <Text strong>Filters</Text>
-          <Space size={2}>
+      <div className="space-triage-tabs" role="group" aria-label="Server-filtered triage lenses">
+        {TRIAGE_LENS_OPTIONS.map((preset) => (
+          <button
+            key={preset.key}
+            type="button"
+            title={preset.title}
+            aria-pressed={activeTriage === preset.key}
+            className="space-triage-pill"
+            data-active={activeTriage === preset.key ? 'true' : 'false'}
+            onClick={() => applyTriagePreset(preset.key)}
+          >
+            <span>{preset.label}</span>
+          </button>
+        ))}
+      </div>
+
+      <div className="space-filter-bar">
+        <div className={styles.filterPrimaryRow}>
+          <span className={styles.filterGroup} style={{ maxWidth: '100%', minWidth: 0 }}>
             <Input
               allowClear
-              size="small"
-              placeholder={!paged ? 'ID, pod name or name' : serverSearch ? 'Case-sensitive name prefix, ID prefix or label' : 'Case-sensitive name prefix, ID prefix or full ID'}
+              prefix={<IconSearch size={15} stroke={1.75} style={{ color: 'var(--fg-tertiary)' }} />}
+              placeholder={!paged ? 'ID, pod name or name' : serverSearch ? 'Search ID, prefix, or name' : 'Search name prefix or ID'}
               value={idFilter}
               onChange={(e) => setIdFilter(e.target.value)}
-              style={{ width: 290 }}
+              style={{ width: 270, maxWidth: '100%', minWidth: 0 }}
               aria-label="Search sandboxes"
             />
             {paged && serverSearch ? (
               <Tooltip title="A name or ID prefix is searched on the server as typed. Names match case-sensitively; an ID prefix starts with sbx_ or is a dashed UUID start, and its hex matches in either case. Hex digits and dashes alone, such as the ID column's label or a name like e2e-1, are matched two ways: anywhere in the IDs and names of this page, ignoring case, and on the server as the start of any name or ID, listed after this page. When the text is also an ID's hex digits (4 to 32, once dashes and a leading sbx_ are left out), the server is also searched for IDs that end with them, such as the ID column's label, and, from 8 digits, IDs that start with them; those matches are listed after this page too. A full ID or pod name is looked up directly.">
-                <QuestionCircleOutlined aria-label="About the search" style={{ color: 'rgba(0, 0, 0, 0.45)' }} />
+                <span className={styles.helpIcon} aria-label="About the search">
+                  <IconHelpCircle size={15} stroke={1.75} />
+                </span>
               </Tooltip>
             ) : paged ? (
               <Tooltip title="A name or ID prefix is searched on the server as typed. Names match case-sensitively; an ID prefix starts with sbx_ or is a dashed UUID start, and its hex matches in either case. Hex digits and dashes alone, such as the ID column's label or a name like e2e-1, are matched two ways: anywhere in the IDs and names of this page, ignoring case, and on the server as the start of any name or ID, listed after this page. A full ID or pod name is looked up directly.">
-                <QuestionCircleOutlined aria-label="About the search" style={{ color: 'rgba(0, 0, 0, 0.45)' }} />
+                <span className={styles.helpIcon} aria-label="About the search">
+                  <IconHelpCircle size={15} stroke={1.75} />
+                </span>
               </Tooltip>
             ) : null}
-          </Space>
-          <Space size={2}>
+          </span>
+
+          <span className={styles.filterGroup} style={{ maxWidth: '100%', minWidth: 0 }}>
             <Select
-              size="small"
-              placeholder={templateOptions.partial ? 'Template (partial list)' : 'Template'}
+              placeholder={templateOptions.partial ? 'Template (partial)' : 'Template'}
               value={templateFilter ?? undefined}
               onChange={(value) => {
                 setTemplateFilter((value as string | undefined) ?? null);
@@ -1960,117 +2103,160 @@ function SandboxesPage() {
               options={templateOptions.options}
               allowClear
               showSearch={{ optionFilterProp: 'label', onSearch: setTemplateSearch }}
-              style={{ minWidth: 160 }}
+              style={{ width: 165, maxWidth: '100%', minWidth: 0 }}
               aria-label="Template"
             />
             {templateOptions.partial ? (
               <Tooltip title="The admin template list could not be read, so these are only the templates of the loaded rows and of your organization. Type a template name to filter on another.">
-                <QuestionCircleOutlined aria-label="About the template list" style={{ color: 'rgba(0, 0, 0, 0.45)' }} />
+                <span className={styles.helpIcon} aria-label="About the template list">
+                  <IconHelpCircle size={15} stroke={1.75} />
+                </span>
               </Tooltip>
             ) : null}
-          </Space>
-          <Space size={2}>
-            <Select
-              mode="multiple"
-              size="small"
-              placeholder={paged ? 'Stored lifecycle' : 'Status'}
-              value={statusSplit.applied}
-              // The control shows the applied statuses; the rest stay under "Not applied".
-              onChange={(value) => setStatusFilter((current) => chooseAppliedStatuses(paged, current, value as string[]))}
-              options={statusFilterOptionList}
-              allowClear
-              style={{ minWidth: 180 }}
-              maxTagCount="responsive"
-              aria-label={paged ? 'Stored lifecycle' : 'Status'}
-            />
-            {paged ? (
-              <Tooltip title="Matches the lifecycle the control plane stores for each sandbox, not the State column, which shows what the sandbox's node reports. A sandbox can match one lifecycle and show another state.">
-                <QuestionCircleOutlined aria-label="About the lifecycle filter" style={{ color: 'rgba(0, 0, 0, 0.45)' }} />
-              </Tooltip>
-            ) : null}
-          </Space>
-          {statusSplit.notApplied.length ? (
-            <Tooltip title="The list filters on the lifecycle the control plane stores, and these are not stored lifecycles, so they are not applied.">
-              <Tag color="warning" closable onClose={() => setStatusFilter(statusSplit.applied)} style={{ marginInlineEnd: 0 }}>
-                Not applied: {statusSplit.notApplied.join(', ')}
-              </Tag>
-            </Tooltip>
+          </span>
+
+          <Select
+            allowClear
+            placeholder="Organization"
+            value={orgFilter ?? undefined}
+            onChange={(value) => setOrgFilter(value ?? null)}
+            options={orgOptionLabels(orgs)}
+            showSearch={{ optionFilterProp: 'label' }}
+            style={{ width: 185, maxWidth: '100%', minWidth: 0 }}
+            aria-label="Organization"
+          />
+
+          <Select
+            value={nodeIdFilter ?? nodeFilter}
+            onChange={(value) => {
+              if (value === 'any' || value === 'assigned' || value === 'unassigned') {
+                setNodeIdFilter(null);
+                setNodeFilter(value);
+              } else {
+                setNodeIdFilter(value);
+                setNodeFilter('any');
+              }
+            }}
+            options={nodeSelectOptions}
+            loading={nodesLoading}
+            status={nodesError ? 'error' : undefined}
+            showSearch={{ optionFilterProp: 'label' }}
+            style={{ width: 195, maxWidth: '100%', minWidth: 0 }}
+            aria-label="Node"
+          />
+
+          {nodesError ? (
+            <span
+              role="alert"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--status-error)' }}
+              title={nodesError}
+            >
+              <span>Nodes unavailable</span>
+              <Button
+                type="link"
+                size="small"
+                style={{ padding: 0, height: 'auto', fontSize: 12 }}
+                onClick={() => void loadNodes()}
+              >
+                Retry
+              </Button>
+            </span>
           ) : null}
+
+          <Button
+            icon={<IconAdjustmentsHorizontal size={15} stroke={1.75} />}
+            onClick={() => setMoreFiltersOpen((open) => !open)}
+          >
+            More filters{secondaryFilterCount > 0 ? ` (${secondaryFilterCount})` : ''}
+          </Button>
+
           {userFilter ? (
             <Tag closable onClose={() => setUserFilter(null)} style={{ marginInlineEnd: 0 }}>
               User: {userFilterLabel}
             </Tag>
           ) : null}
-          <Tooltip title={paged ? 'The server has no node filter yet, so this filters the page loaded below. A node\'s page, linked from the Node column, lists the sandboxes placed on it; the warm-pool slots and other rows it reports without a database row are listed on the first page of this list with no filter set.' : undefined}>
-            <Select
-              size="small"
-              value={nodeFilter}
-              onChange={(value) => setNodeFilter(value as NodeFilter)}
-              options={[
-                { value: 'any', label: paged ? 'Node (this page): any' : 'Node: any' },
-                { value: 'assigned', label: paged ? 'Node (this page): assigned' : 'Node: assigned' },
-                { value: 'unassigned', label: paged ? 'Node (this page): unassigned' : 'Node: unassigned' },
-              ]}
-              style={{ width: paged ? 230 : 170 }}
-              aria-label="Node"
-            />
-          </Tooltip>
-          <Select
-            size="small"
-            value={ageWindow}
-            onChange={(value) => changeAgeWindow(value as AgeWindow)}
-            options={AGE_WINDOW_OPTIONS.map((opt) => ({ value: opt.value, label: opt.label }))}
-            style={{ width: 150 }}
-            aria-label="Created within"
-          />
-          <Select
-            size="small"
-            value={olderThan}
-            onChange={(value) => setOlderThan(value as OlderThan)}
-            options={OLDER_THAN_OPTIONS.map((opt) => {
-              const within = ageWindowMs(ageWindow);
-              return {
-                value: opt.value,
-                label: opt.label,
-                disabled: opt.ms !== null && within !== null && opt.ms >= within,
-              };
-            })}
-            style={{ width: 170 }}
-            aria-label="Created before"
-          />
-          <Select
-            size="small"
-            allowClear
-            placeholder="Org: any"
-            value={orgFilter ?? undefined}
-            onChange={(value) => setOrgFilter(value ?? null)}
-            options={orgOptionLabels(orgs)}
-            showSearch={{ optionFilterProp: 'label' }}
-            style={{ width: 200 }}
-            aria-label="Organization"
-          />
-          {paged ? null : (
-            <Select
-              size="small"
-              value={listLimit}
-              onChange={setListLimit}
-              options={Array.from(new Set([...LIST_LIMIT_OPTIONS, listLimit]))
-                .sort((a, b) => a - b)
-                .map((value) => ({ value, label: `Load newest ${value}` }))}
-              style={{ width: 170 }}
-              aria-label="Number of sandboxes to load"
-            />
-          )}
-          <Text type="secondary" style={{ fontSize: 12 }}>
+
+          {filtersActive ? (
+            <Button type="link" size="small" onClick={clearFilters}>
+              Reset
+            </Button>
+          ) : null}
+
+          <span className={styles.filterCount}>
             {paged
               ? `${shownRows.sandboxes.length === loadedRows.sandboxes.length ? '' : `${shownRows.sandboxes.length} / `}${loadedRows.sandboxes.length} on page ${position.index + 1}`
               : `${filteredSandboxes.length} / ${sandboxes.length}${listTruncated ? '+' : ''}`}
-          </Text>
-          {filtersActive ? (
-            <Button size="small" type="link" onClick={clearFilters}>Reset</Button>
-          ) : null}
+          </span>
         </div>
-      </Card>
+
+        {moreFiltersOpen ? (
+          <div className={styles.filterSecondaryRow}>
+            <span className={styles.filterGroup} style={{ maxWidth: '100%', minWidth: 0 }}>
+              <Select
+                mode="multiple"
+                placeholder={paged ? 'Stored lifecycle' : 'Status'}
+                value={statusSplit.applied}
+                onChange={(value) => setStatusFilter((current) => chooseAppliedStatuses(paged, current, value as string[]))}
+                options={statusFilterOptionList}
+                allowClear
+                style={{ width: 220, maxWidth: '100%', minWidth: 0 }}
+                maxTagCount="responsive"
+                aria-label={paged ? 'Stored lifecycle' : 'Status'}
+              />
+              {paged ? (
+                <Tooltip title="Matches the lifecycle the control plane stores for each sandbox, not the State column, which shows what the sandbox's node reports. A sandbox can match one lifecycle and show another state.">
+                  <span className={styles.helpIcon} aria-label="About the lifecycle filter">
+                    <IconHelpCircle size={15} stroke={1.75} />
+                  </span>
+                </Tooltip>
+              ) : null}
+            </span>
+
+            {statusSplit.notApplied.length ? (
+              <Tooltip title="The list filters on the lifecycle the control plane stores, and these are not stored lifecycles, so they are not applied.">
+                <Tag color="warning" closable onClose={() => setStatusFilter(statusSplit.applied)} style={{ marginInlineEnd: 0 }}>
+                  Not applied: {statusSplit.notApplied.join(', ')}
+                </Tag>
+              </Tooltip>
+            ) : null}
+
+            <Select
+              value={ageWindow}
+              onChange={(value) => changeAgeWindow(value as AgeWindow)}
+              options={AGE_WINDOW_OPTIONS.map((opt) => ({ value: opt.value, label: opt.label }))}
+              style={{ width: 150, maxWidth: '100%', minWidth: 0 }}
+              aria-label="Created within"
+            />
+
+            <Select
+              value={olderThan}
+              onChange={(value) => setOlderThan(value as OlderThan)}
+              options={OLDER_THAN_OPTIONS.map((opt) => {
+                const within = ageWindowMs(ageWindow);
+                return {
+                  value: opt.value,
+                  label: opt.label,
+                  disabled: opt.ms !== null && within !== null && opt.ms >= within,
+                };
+              })}
+              style={{ width: 170, maxWidth: '100%', minWidth: 0 }}
+              aria-label="Created before"
+            />
+
+            {paged ? null : (
+              <Select
+                value={listLimit}
+                onChange={setListLimit}
+                options={Array.from(new Set([...LIST_LIMIT_OPTIONS, listLimit]))
+                  .sort((a, b) => a - b)
+                  .map((value) => ({ value, label: `Load newest ${value}` }))}
+                style={{ width: 170, maxWidth: '100%', minWidth: 0 }}
+                aria-label="Number of sandboxes to load"
+              />
+            )}
+          </div>
+        ) : null}
+      </div>
 
       {query.kind === 'ref' && lookupNeeded && lookup?.publicId === query.ref.publicId ? (
         lookup.sandbox ? (
@@ -2078,7 +2264,7 @@ function SandboxesPage() {
             type="info"
             showIcon
             style={{ marginBottom: 12 }}
-            title={`Found ${query.ref.publicId} by direct lookup. ${lookupScopeText(lookup.sandbox, orgFilter, (id) => orgNames.get(id), paged ? null : listLimit)}`}
+            title={`Found ${query.ref.publicId} by direct lookup. ${lookupScopeText(lookup.sandbox, orgFilter, (oid) => orgNames.get(oid), paged ? null : listLimit)}`}
             description={lookup.error ? `The last refresh of this row failed: ${lookup.error}` : undefined}
           />
         ) : lookup.error ? (
@@ -2126,7 +2312,6 @@ function SandboxesPage() {
           showIcon
           style={{ marginBottom: 12 }}
           title="The API changed version while this page was open. Reload to continue."
-          // A fresh page view; the URL keeps the filters.
           action={<Button size="small" onClick={() => window.location.reload()}>Reload</Button>}
         />
       ) : listError ? (
@@ -2148,115 +2333,331 @@ function SandboxesPage() {
         />
       ) : null}
 
-      <Table
-        // A table that mounted without pagination ignores `defaultPageSize`
-        // when it gains one, so a switch to sampling mounts a new table.
-        key={listMode}
-        columns={columns}
-        dataSource={shownRows.sandboxes}
-        rowKey="id"
-        loading={loading || lookupPending}
-        size="small"
-        // A page is the server's; a sample is paged here.
-        pagination={paged ? false : tablePagination('sandboxes')}
-        scroll={{ x: 1280 }}
-        expandable={{
-          showExpandColumn: false,
-          expandRowByClick: true,
-          // The table keeps a collapsed row's content mounted; unmounting the
-          // panel stops its reads.
-          expandedRowRender: (record, _index, _indent, expanded) => (expanded
-            ? <SnapshotsPanel sandboxId={record.id} ownOrg={isOwnOrg(authOrg?.id, record.org_id)} />
-            : null),
-          rowExpandable: snapshotsPanelAvailable,
-        }}
-      />
+      <SectionPanel noPadding>
+        {(() => {
+          const sampledPageCount = Math.max(1, Math.ceil(shownRows.sandboxes.length / sampledPage.pageSize));
+          const effectiveSampledPage = Math.min(sampledPage.current, sampledPageCount);
+          const mobileSandboxes = paged
+            ? shownRows.sandboxes
+            : shownRows.sandboxes.slice(
+              (effectiveSampledPage - 1) * sampledPage.pageSize,
+              effectiveSampledPage * sampledPage.pageSize,
+            );
+          const mobileScopeStale = (loading || lookupPending) && loadedScopeKey !== selectedScope.key;
+          const sampledPagination = {
+            ...tablePagination('sandboxes', sampledPage.pageSize),
+            current: effectiveSampledPage,
+            pageSize: sampledPage.pageSize,
+            onChange: (current: number, nextPageSize: number) => {
+              setSampledPage({ current, pageSize: nextPageSize });
+            },
+          };
 
-      {paged ? (
-        <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 8, marginTop: 12 }}>
-          <Text type="secondary" style={{ fontSize: 12 }}>Page {position.index + 1}, newest first</Text>
-          <Button
-            size="small"
-            icon={<LeftOutlined />}
-            disabled={loading || listStopped || position.index === 0}
-            onClick={() => goToPage(selection.previousPosition())}
-          >
-            Previous
-          </Button>
-          <Button
-            size="small"
-            icon={<RightOutlined />}
-            iconPlacement="end"
-            disabled={loading || listStopped || !nextCursor}
-            onClick={() => goToPage(selection.nextPosition())}
-          >
-            Next
-          </Button>
-          <Select
-            size="small"
-            value={pageSize}
-            onChange={setPageSize}
-            options={PAGE_SIZE_OPTIONS.map((value) => ({ value, label: `${value} / page` }))}
-            style={{ width: 110 }}
-            aria-label="Sandboxes per page"
-          />
-        </div>
-      ) : null}
+          return (
+            <>
+              <div className="space-desktop-only">
+                <Table
+                  key={listMode}
+                  columns={columns}
+                  dataSource={shownRows.sandboxes}
+                  rowKey="id"
+                  loading={loading || lookupPending}
+                  size="small"
+                  className="compact-table"
+                  pagination={paged ? false : sampledPagination}
+                  scroll={{ x: 1080 }}
+                  expandable={{
+                    showExpandColumn: true,
+                    columnWidth: 38,
+                    expandRowByClick: false,
+                    expandIcon: ({ expanded, onExpand, record, expandable }) => {
+                      if (!expandable) {
+                        return <span style={{ display: 'inline-block', width: 26 }} aria-hidden="true" />;
+                      }
+                      return (
+                        <Tooltip title={expanded ? 'Hide snapshots' : 'Show snapshots'}>
+                          <button
+                            type="button"
+                            className={styles.expandBtn}
+                            aria-label={expanded ? 'Hide snapshots' : 'Show snapshots'}
+                            aria-expanded={expanded}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onExpand(record, e);
+                            }}
+                          >
+                            {expanded ? <IconChevronDown size={15} stroke={1.75} /> : <IconChevronRight size={15} stroke={1.75} />}
+                          </button>
+                        </Tooltip>
+                      );
+                    },
+                    expandedRowRender: (record, _index, _indent, expanded) => (expanded
+                      ? <SnapshotsPanel sandboxId={record.id} ownOrg={isOwnOrg(authOrg?.id, record.org_id)} />
+                      : null),
+                    rowExpandable: snapshotsPanelAvailable,
+                  }}
+                />
+              </div>
 
-      {/* Left out once an answer leaves nothing to show beyond the main table
-          and has no older matches; with older ones it says to narrow the search. */}
+              <div className="space-mobile-only">
+                {!mobileScopeStale && (loading || lookupPending) && mobileSandboxes.length > 0 ? (
+                  <div style={{ padding: '8px 16px', fontSize: 12, color: 'var(--fg-tertiary)', borderBottom: '1px solid var(--border-subtle)' }}>
+                    Refreshing sandboxes...
+                  </div>
+                ) : null}
+                <div className="space-mobile-list">
+                  {mobileScopeStale ? (
+                    <div style={{ padding: '24px 16px', textAlign: 'center', color: 'var(--fg-secondary)', fontSize: 13 }}>
+                      Loading sandboxes...
+                    </div>
+                  ) : mobileSandboxes.length === 0 ? (
+                    <div style={{ padding: '24px 16px', textAlign: 'center', color: 'var(--fg-secondary)', fontSize: 13 }}>
+                      {loading || lookupPending ? 'Loading sandboxes...' : 'No sandboxes found'}
+                    </div>
+                  ) : (
+                    mobileSandboxes.map((record) => {
+                      const userId = record.user_id;
+                      const userLabel = userId ? sandboxUserLabel(record) : (record.user || null);
+                      const orgId = record.org_id || null;
+                      const orgLabel = orgId ? (orgNames.get(orgId) ?? orgId) : null;
+                      return (
+                        <div key={record.id} className="space-mobile-row">
+                          <div className="space-mobile-row-head">
+                            <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                                <Link
+                                  href={`/dashboard/sandboxes/${record.id}`}
+                                  style={{ fontWeight: 500, textDecoration: 'none', minWidth: 0, overflowWrap: 'anywhere' }}
+                                >
+                                  <code className="space-mono" style={{ fontSize: 13 }}>
+                                    {sandboxLabelOrId(record.id)}
+                                  </code>
+                                </Link>
+                                <Button
+                                  type="text"
+                                  size="small"
+                                  icon={<IconCopy size={13} stroke={1.75} />}
+                                  aria-label="Copy sandbox ID"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void copySandboxId(record.id);
+                                  }}
+                                />
+                              </div>
+                              {record.name ? (
+                                <span
+                                  style={{
+                                    fontSize: 12.5,
+                                    color: 'var(--fg-secondary)',
+                                    overflowWrap: 'anywhere',
+                                    lineHeight: 1.3,
+                                  }}
+                                >
+                                  {record.name}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                flexWrap: 'wrap',
+                                justifyContent: 'flex-end',
+                                flexShrink: 0,
+                              }}
+                            >
+                              {sandboxResourceTag(record)}
+                              {statusPill(record.status, record.failure_reason)}
+                              {encryptedTag(record)}
+                            </div>
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 12.5,
+                              color: 'var(--fg-primary)',
+                              overflowWrap: 'anywhere',
+                              wordBreak: 'break-word',
+                              lineHeight: 1.35,
+                            }}
+                          >
+                            {record.template || '-'}
+                          </div>
+                          <div className="space-mobile-row-meta">
+                            {orgLabel ? <span>{orgLabel}</span> : null}
+                            {record.active_node ? sandboxNodeDisplay(record) : null}
+                            {userId && userLabel ? (
+                              <Tooltip title={`Filter by ${userLabel} (${userId})`}>
+                                <button
+                                  type="button"
+                                  style={{
+                                    border: 'none',
+                                    background: 'transparent',
+                                    padding: 0,
+                                    color: 'var(--accent)',
+                                    fontSize: 12,
+                                    cursor: 'pointer',
+                                  }}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setUserFilter(userId);
+                                  }}
+                                >
+                                  {userLabel}
+                                </button>
+                              </Tooltip>
+                            ) : userLabel ? (
+                              <span>{userLabel}</span>
+                            ) : null}
+                            {record.runtime ? <span>{record.runtime}</span> : null}
+                            <span className="space-tabular">{formatBytes(record.disk_usage_bytes)}</span>
+                            <span className="space-tabular">{record.age || '-'}</span>
+                          </div>
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'flex-end',
+                              gap: 4,
+                              paddingTop: 6,
+                              borderTop: '1px solid var(--border-subtle)',
+                            }}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <SandboxActions
+                              status={record.status}
+                              id={record.id}
+                              resourceType={record.resource_type}
+                              poolTemplate={record.pool_template}
+                              onAction={handleAction}
+                            />
+                            <Dropdown menu={buildOverflowMenu(record)} trigger={['click']} placement="bottomRight">
+                              <Button
+                                type="text"
+                                size="small"
+                                icon={<IconDotsVertical size={15} stroke={1.75} />}
+                                aria-label="More sandbox actions"
+                              />
+                            </Dropdown>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+                {!paged && !mobileScopeStale && shownRows.sandboxes.length > 0 ? (
+                  <div className={styles.paginationBar}>
+                    <Pagination
+                      simple
+                      size="small"
+                      current={effectiveSampledPage}
+                      pageSize={sampledPage.pageSize}
+                      total={shownRows.sandboxes.length}
+                      onChange={(current, nextPageSize) => {
+                        setSampledPage({ current, pageSize: nextPageSize ?? sampledPage.pageSize });
+                      }}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            </>
+          );
+        })()}
+
+        {paged ? (
+          <div className={styles.paginationBar}>
+            <Text type="secondary" className="space-tabular" style={{ fontSize: 12 }}>
+              Page {position.index + 1}, newest first
+            </Text>
+            <div className={styles.paginationControls}>
+              <Button
+                size="small"
+                icon={<IconChevronLeft size={14} stroke={1.75} />}
+                disabled={loading || listStopped || position.index === 0}
+                onClick={() => goToPage(selection.previousPosition())}
+              >
+                Previous
+              </Button>
+              <Button
+                size="small"
+                icon={<IconChevronRight size={14} stroke={1.75} />}
+                iconPlacement="end"
+                disabled={loading || listStopped || !nextCursor}
+                onClick={() => goToPage(selection.nextPosition())}
+              >
+                Next
+              </Button>
+              <Select
+                size="small"
+                value={pageSize}
+                onChange={setPageSize}
+                options={PAGE_SIZE_OPTIONS.map((value) => ({ value, label: `${value} / page` }))}
+                style={{ width: 112 }}
+                aria-label="Sandboxes per page"
+              />
+            </div>
+          </div>
+        ) : null}
+      </SectionPanel>
+
       {paged && !listStopped && beyondPage
         && !(beyondPage.answered && beyondPage.errors.length === 0 && fragmentRows.length === 0 && !beyondPage.more) ? (
-        <div style={{ marginTop: 24 }}>
-          <Title level={5} style={{ marginTop: 0 }}>
-            More matches beyond this page{beyondPage.answered && fragmentRows.length > 0 ? ` (${fragmentRows.length}${beyondPage.more ? '+' : ''})` : ''}
-          </Title>
-          <Text type="secondary" style={{ display: 'block', fontSize: 12, marginBottom: 8 }}>
-            {`${beyondPageSearched(fragmentScope?.filters.prefix ?? null, idSearch ?? null)}${beyondPage.more && fragmentRows.length > 0 ? ` Showing the first ${fragmentMatched}, newest first; type more of the name or ID to narrow them.` : ''}`}
-          </Text>
-          {beyondPage.errors.map((error) => (
-            <Alert key={error} type="warning" showIcon style={{ marginBottom: 8 }} title={error} />
-          ))}
-          {beyondPage.answered && beyondPage.more && fragmentRows.length === 0 ? (
-            <Text style={{ display: 'block' }}>
-              {supplementalMatches(beyondPage.answers, shownRows.sandboxes).length === 0
-                ? `${fragmentMatched === 1 ? 'The first match is' : `All of the first ${fragmentMatched} matches are`} on this page; type more of the name or ID to find older ones.`
-                : `${fragmentMatched === 1 ? 'The first match is' : `The first ${fragmentMatched} matches are`} on this page or left out by the node filter; type more of the name or ID to find older ones.`}
-            </Text>
-          ) : (
-            <Table
-              columns={columns}
-              dataSource={fragmentRows}
-              rowKey="id"
-              loading={!beyondPage.answered}
-              size="small"
-              pagination={false}
-              scroll={{ x: 1280 }}
-            />
-          )}
+        <div className={styles.sectionGap}>
+          <SectionPanel
+            title={`More matches beyond this page${beyondPage.answered && fragmentRows.length > 0 ? ` (${fragmentRows.length}${beyondPage.more ? '+' : ''})` : ''}`}
+            subtitle={`${beyondPageSearched(fragmentScope?.filters.prefix ?? null, idSearch ?? null)}${beyondPage.more && fragmentRows.length > 0 ? ` Showing the first ${fragmentMatched}, newest first; type more of the name or ID to narrow them.` : ''}`}
+            noPadding
+          >
+            {beyondPage.errors.length > 0 ? (
+              <div style={{ padding: '12px 16px 0' }}>
+                {beyondPage.errors.map((error) => (
+                  <Alert key={error} type="warning" showIcon style={{ marginBottom: 8 }} title={error} />
+                ))}
+              </div>
+            ) : null}
+            {beyondPage.answered && beyondPage.more && fragmentRows.length === 0 ? (
+              <div style={{ padding: '14px 18px' }}>
+                <Text>
+                  {`${fragmentMatched === 1 ? 'The first match is' : `All of the first ${fragmentMatched} matches are`} on this page; type more of the name or ID to find older ones.`}
+                </Text>
+              </div>
+            ) : (
+              <Table
+                columns={columns}
+                dataSource={fragmentRows}
+                rowKey="id"
+                loading={!beyondPage.answered}
+                size="small"
+                className="compact-table"
+                pagination={false}
+                scroll={{ x: 1180 }}
+              />
+            )}
+          </SectionPanel>
         </div>
       ) : null}
 
       {paged && nodeReportedAt === 'here' && loadedRows.nodeReported.length > 0 ? (
-        <div style={{ marginTop: 24 }}>
-          <Title level={5} style={{ marginTop: 0 }}>
-            Reported by nodes, with no database row ({shownRows.nodeReported.length === loadedRows.nodeReported.length ? '' : `${shownRows.nodeReported.length} / `}{loadedRows.nodeReported.length})
-          </Title>
-          <Text type="secondary" style={{ display: 'block', fontSize: 12, marginBottom: 8 }}>
-            Warm-pool slots and observed-local sandboxes. They belong to no organization and are listed here, on the first page of the list with no filter set; any filter but the node filter leaves them out.
-          </Text>
-          <Table
-            columns={columns}
-            dataSource={shownRows.nodeReported}
-            rowKey="id"
-            loading={loading}
-            size="small"
-            pagination={tablePagination('node-reported rows')}
-            scroll={{ x: 1280 }}
-          />
+        <div className={styles.sectionGap}>
+          <SectionPanel
+            title={`Reported by nodes, with no database row (${shownRows.nodeReported.length === loadedRows.nodeReported.length ? '' : `${shownRows.nodeReported.length} / `}${loadedRows.nodeReported.length})`}
+            subtitle="Warm-pool slots and observed-local sandboxes. They belong to no organization and are listed here, on the first page of the list with no filter set; any filter leaves them out."
+            noPadding
+          >
+            <Table
+              columns={columns}
+              dataSource={shownRows.nodeReported}
+              rowKey="id"
+              loading={loading}
+              size="small"
+              className="compact-table"
+              pagination={tablePagination('node-reported rows')}
+              scroll={{ x: 1180 }}
+            />
+          </SectionPanel>
         </div>
       ) : paged && (nodeReportedAt === 'filtered' || nodeReportedAt === 'first-page') ? (
-        <Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 8 }}>
+        <Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 10 }}>
           {nodeReportedAt === 'filtered'
             ? 'Filters leave out the warm-pool slots and other rows nodes report without a database row; they are listed on the first page with no filter set.'
             : 'The warm-pool slots and other rows nodes report without a database row are listed on the first page.'}
@@ -2264,13 +2665,120 @@ function SandboxesPage() {
       ) : null}
 
       <Modal
+        title="Create sandbox"
+        open={createModalOpen}
+        closable={!creating}
+        maskClosable={!creating}
+        keyboard={!creating}
+        onCancel={closeCreateModal}
+        footer={[
+          <Button key="cancel" disabled={creating} onClick={closeCreateModal}>Cancel</Button>,
+          <Button
+            key="create"
+            type="primary"
+            icon={<IconPlus size={15} stroke={1.75} />}
+            loading={creating}
+            disabled={!canCreateWithOwner(owner)}
+            onClick={() => form.submit()}
+          >
+            Create sandbox
+          </Button>,
+        ]}
+        width={540}
+      >
+        <Form
+          form={form}
+          layout="vertical"
+          onFinish={handleCreate}
+          onValuesChange={(changed) => {
+            if ('org_id' in changed) form.setFieldValue('user_id', undefined);
+          }}
+        >
+          {orgs.length > 1 && (
+            <Form.Item name="org_id" label="Organization">
+              <Select
+                placeholder="Mine (default)"
+                allowClear
+                options={orgs.map((org) => ({
+                  label: authOrg && org.id === authOrg.id ? `${org.name} (mine)` : org.name,
+                  value: org.id,
+                }))}
+              />
+            </Form.Item>
+          )}
+          {createTargetOrgId && (
+            <>
+              <Form.Item
+                name="user_id"
+                label="Owner"
+                rules={[{ required: true, message: 'Choose the owner' }]}
+              >
+                <Select
+                  aria-label="Owner"
+                  placeholder="Choose a user"
+                  showSearch={{ optionFilterProp: 'label' }}
+                  loading={owner.kind === 'loading'}
+                  status={owner.kind === 'failed' ? 'error' : undefined}
+                  options={owner.kind === 'chosen' || owner.kind === 'unchosen'
+                    ? owner.users.map((user) => ({ label: ownerOptionLabel(user), value: user.id }))
+                    : []}
+                />
+              </Form.Item>
+              {sandboxOwnerText(owner) ? (
+                <div style={{ marginTop: -12, marginBottom: 12 }}>
+                  <Text type={owner.kind === 'failed' || owner.kind === 'no-users' ? 'danger' : 'secondary'} style={{ fontSize: 12 }}>
+                    {sandboxOwnerText(owner)}
+                    {owner.kind === 'failed' ? (
+                      <Button
+                        type="link"
+                        size="small"
+                        onClick={() => {
+                          setOwnerUsers(null);
+                          setOwnerUsersReload((value) => value + 1);
+                        }}
+                      >
+                        Retry
+                      </Button>
+                    ) : null}
+                  </Text>
+                </div>
+              ) : null}
+            </>
+          )}
+          <Form.Item name="name" label="Name (optional)">
+            <Input placeholder="e.g. eval-runner-01" />
+          </Form.Item>
+          <Form.Item name="template" label="Template" rules={[{ required: true, message: 'Select a template' }]}>
+            <Select placeholder="Select a template" showSearch>
+              {templates.map((t) => (
+                <Select.Option key={t.name} value={t.name}>{t.name}</Select.Option>
+              ))}
+            </Select>
+          </Form.Item>
+          <Form.Item name="snapshots" valuePropName="checked">
+            <Checkbox>Enable periodic snapshots</Checkbox>
+          </Form.Item>
+          <Space size={8} wrap>
+            <Button size="small" disabled={creating} onClick={openCreateLifecycleModal}>
+              {customCreateAutoLifecycle ? 'Manage auto lifecycle' : 'Custom auto lifecycle'}
+            </Button>
+            {customCreateAutoLifecycle ? (
+              <Button type="text" size="small" danger disabled={creating} onClick={() => setCustomCreateAutoLifecycle(null)}>
+                Clear
+              </Button>
+            ) : null}
+          </Space>
+        </Form>
+      </Modal>
+
+      <Modal
         title="Custom Auto Lifecycle"
         open={createLifecycleModalOpen}
         onCancel={closeCreateLifecycleModal}
         footer={[
-          <Button key="clear" danger onClick={handleCreateLifecycleClear}>Clear</Button>,
+          <Button key="clear" danger disabled={creating} onClick={handleCreateLifecycleClear}>Clear</Button>,
           <Button key="cancel" onClick={closeCreateLifecycleModal}>Cancel</Button>,
-          <Button key="save" type="primary" onClick={() => createLifecycleForm.submit()}>Save</Button>,
+          <Button key="save" type="primary" disabled={creating} onClick={() => createLifecycleForm.submit()}>Save</Button>,
         ]}
         destroyOnHidden
         width={760}
