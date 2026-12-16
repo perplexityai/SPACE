@@ -484,6 +484,8 @@ def _extra_env_inherit(tags):
         extra.extend(_PRIVILEGED_BTRFS_ENV_INHERIT)
     if "requires-docker" in tags:
         extra.append("DOCKER_HOST")
+    if "no-remote-exec" in tags:
+        extra.append("SPACE_RUNNER_FINGERPRINT")
     return extra
 
 def _with_include_ignored(args):

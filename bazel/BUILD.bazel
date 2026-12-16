@@ -244,6 +244,9 @@ sh_test(
         "//docker:build_git_sha",
         "//scripts:netgtw_traffic_srcs",
     ],
+    env_inherit = [
+        "SPACE_RUNNER_FINGERPRINT",
+    ],
     tags = [
         "gateway-traffic",
         "local",

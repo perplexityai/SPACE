@@ -1,8 +1,14 @@
-# Kind host salt. The Kind tests declare this file as `data`, so changing it
-# changes every Kind test's inputs: bazel-diff reruns the lanes and no cached
-# result from before the change can be reused.
+# Kind host salt / custom runner snapshot fingerprint pin.
 #
-# Bump the number when something the tests depend on changed outside the
-# repository, for example a GitHub runner image update that moved the kernel,
-# Docker, or Go. Say why in the commit message.
+# The Kind tests declare this file as `data`, so changing it changes every Kind
+# test's inputs: bazel-diff reruns the lanes and no cached result from before
+# the change can be reused.
+#
+# Two modes are supported by `ci/scripts/runner-fingerprint.sh verify`:
+# - 64-character lowercase SHA-256 hex digest (from `/etc/space-runner-fingerprint`
+#   stamped by `.github/workflows/runner-snapshot.yml`): hard-enforced at job
+#   start so any mismatch between the runner VM and this pin fails fast.
+# - Legacy integer salt (e.g. `1` while running on stock GitHub runners):
+#   accepted without failing, while `SPACE_RUNNER_FINGERPRINT` is still computed
+#   live and included in `env_inherit` so silent runner drift busts the cache.
 1

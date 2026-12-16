@@ -58,6 +58,7 @@ sh_test(
         "SPACE_CI_IMAGE_MIRROR",
         "SPACE_GUEST_KERNEL_CI_REPOSITORY",
         "SPACE_REPO_ROOT",
+        "SPACE_RUNNER_FINGERPRINT",
     ],
     tags = [
         "guest-kernel",

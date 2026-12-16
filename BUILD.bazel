@@ -508,6 +508,7 @@ filegroup(
     ]) + [
         "tools/ci/bazel.sh",
         "//bazel:workspace_status.sh",
+        "//ci/scripts:runner_fingerprint",
     ],
     # Kind tests list it as data: the workflows prepare the host they run on.
     visibility = ["//bazel/systemtest:__pkg__"],

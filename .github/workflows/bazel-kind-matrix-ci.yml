@@ -236,6 +236,7 @@ jobs:
         with:
           repo-cache: "true"
           repo-cache-prefix: "bazel-repo-contents-kind-v1"
+          runner-fingerprint-pin: "bazel/systemtest/kind_host_salt.txt"
 
       - name: Run Bazel-native Kind smoke shard (${{ format('{0}/14', matrix.shard) }})
         env:
