@@ -618,6 +618,71 @@ async fn exhausted_bucket_rate_limits_activation() -> TestResult {
     Ok(())
 }
 
+/// The pre-check refuses on an empty bucket exactly as the charge would and
+/// admits otherwise, and never takes a token itself.
+#[tokio::test]
+async fn precheck_refuses_an_empty_bucket_without_taking_a_token() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let Some((_node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    // The bucket key is fixed, so this test takes its own logical DB of a
+    // shared test Redis rather than racing the other bucket tests.
+    let bucket = ActivationBucket::from_url(&format!("{}/7", url.trim_end_matches('/')))?;
+    bucket.clear().await?;
+    seed_start_eligible_node(&db.pool).await?;
+    let config = ClusterSandboxAdmissionConfig {
+        refill_rps: 0.001,
+        burst: 1.0,
+        ..enabled_config()
+    };
+    let admission = admission(direct_substrate(&db.pool), config, Some(bucket));
+
+    // A full bucket admits, repeatedly: the pre-check leaves its token for
+    // the charge.
+    for _ in 0..3 {
+        admission
+            .precheck_activation(ClusterActivationClass::Restore)
+            .await?;
+    }
+    admission
+        .admit_activation(ClusterActivationClass::Restore)
+        .await?;
+
+    let error = admission
+        .precheck_activation(ClusterActivationClass::Restore)
+        .await
+        .expect_err("an empty bucket must be refused before the claim");
+    assert_eq!(
+        error.kind(),
+        ActivationRejectionKind::RateLimited,
+        "{error:?}"
+    );
+    assert!(error.retry_after() >= RETRY_AFTER_FLOOR, "{error:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn precheck_admits_a_disabled_limiter_or_one_without_a_bucket() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    // No eligible node either: the pre-check reads only the bucket, and the
+    // empty-cluster guard stays with the charge.
+    let disabled = ClusterSandboxAdmissionConfig {
+        enabled: false,
+        ..enabled_config()
+    };
+    for config in [disabled, enabled_config()] {
+        admission(direct_substrate(&db.pool), config, None)
+            .precheck_activation(ClusterActivationClass::Restore)
+            .await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn with_config_builds_bucket_from_config_redis_url() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
