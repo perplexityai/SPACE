@@ -177,7 +177,9 @@ toolchain.
 ### Result caching
 
 A passing Kind test result can be reused. A run whose inputs match an earlier
-passing run reports `(cached) PASSED` and never brings a cluster up.
+passing run reports `(cached) PASSED` and never brings a cluster up. Pass
+`--nocache_test_results` when you need the test to run, for example to inspect
+a live cluster.
 
 What decides a hit:
 
@@ -534,7 +536,8 @@ in `bazel/PERF_NOTES.md`.
    - `SPACE_KIND_SKIP_TEARDOWN=1`: leaves the Kind cluster running after the
      test exits so you can inspect pods and logs with `kubectl --context
      kind-space-local`. Tear it down afterward with
-     `bash infra/space/kind/scripts/teardown.sh`.
+     `bash infra/space/kind/scripts/teardown.sh`. Add `--nocache_test_results`:
+     a cached pass starts no cluster, so there is nothing to leave running.
 
 ## Troubleshooting and common pitfalls
 
