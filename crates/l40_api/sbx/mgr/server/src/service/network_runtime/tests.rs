@@ -862,7 +862,9 @@ fn a_gateway_reads_as_installing_for_a_minute_and_ready_only_when_ready() {
     );
     assert_eq!(
         install(NetworkState::Ready, 1_000),
-        NetGatewayInstall::Ready
+        NetGatewayInstall::Ready {
+            since_unix_ms: now_ms - 1_000
+        }
     );
     for unsettled in [NetworkState::PolicyError, NetworkState::Unspecified] {
         assert_eq!(install(unsettled, 1_000), NetGatewayInstall::Other);

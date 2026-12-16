@@ -1604,33 +1604,76 @@ async fn a_withheld_policy_asks_the_gateway_to_drop_what_it_holds() {
     );
 }
 
-/// The gateway's state is read first and its policy only once it is ready.
-/// Part-way through an install, including a reload of the policy it already
-/// holds, the gateway still shows that policy, which isn't in force yet.
+/// The gateway's state is read before and after its policy, and the policy
+/// counts only if the gateway was ready throughout. Part-way through an
+/// install, including a reload of the policy it already holds, the gateway
+/// still shows that policy, which isn't in force yet.
 #[tokio::test]
-async fn the_gateway_policy_counts_only_once_the_gateway_is_ready() {
-    let held = || FetchedNetworkPolicy {
-        policy: pplx_space_net_common::NetworkPolicy::allow_all(),
-        installed_policy_ref: String::new(),
-    };
+async fn the_gateway_policy_counts_only_while_the_gateway_stays_ready() {
+    use InstalledPolicy::{Differs, Matches, Pending};
+    use NetGatewayInstall::{Installing, Other, Ready};
+    let ready = |since_unix_ms| Ready { since_unix_ms };
     let read = std::cell::Cell::new(false);
-    let read_policy = || {
-        read.set(true);
-        std::future::ready(Ok(held()))
+    let installed = |states: Vec<NetGatewayInstall>, holds: bool| {
+        let states = std::cell::RefCell::new(std::collections::VecDeque::from(states));
+        let read = &read;
+        async move {
+            installed_policy(
+                || std::future::ready(states.borrow_mut().pop_front().unwrap()),
+                || {
+                    read.set(true);
+                    std::future::ready(Ok(FetchedNetworkPolicy {
+                        policy: pplx_space_net_common::NetworkPolicy::allow_all(),
+                        installed_policy_ref: String::new(),
+                    }))
+                },
+                |_| holds,
+            )
+            .await
+            .ok()
+        }
     };
-    let installed = installed_policy(NetGatewayInstall::Installing, read_policy, |_| true).await;
-    assert_eq!(installed.ok(), Some(InstalledPolicy::Pending));
-    let installed = installed_policy(NetGatewayInstall::Other, read_policy, |_| true).await;
-    assert_eq!(installed.ok(), Some(InstalledPolicy::Differs));
+    assert_eq!(installed(vec![Installing], true).await, Some(Pending));
+    assert_eq!(installed(vec![Other], true).await, Some(Differs));
     assert!(!read.get());
 
-    let installed = installed_policy(NetGatewayInstall::Ready, read_policy, |_| true).await;
-    assert_eq!(installed.ok(), Some(InstalledPolicy::Matches));
-    let installed = installed_policy(NetGatewayInstall::Ready, read_policy, |_| false).await;
-    assert_eq!(installed.ok(), Some(InstalledPolicy::Differs));
-    let failed_read = || std::future::ready(Err(Status::internal("GetNetworkPolicy failed")));
-    let installed = installed_policy(NetGatewayInstall::Ready, failed_read, |_| true).await;
-    assert_eq!(installed.unwrap_err().code(), tonic::Code::Internal);
+    assert_eq!(
+        installed(vec![ready(1), ready(1)], true).await,
+        Some(Matches)
+    );
+    assert_eq!(
+        installed(vec![ready(1), ready(1)], false).await,
+        Some(Differs)
+    );
+    // An install in progress at the first read, or one that starts or
+    // finishes during the policy read: what the gateway showed may not be in
+    // force, and a pull would repeat the install, so the reconcile asks for
+    // none and retries.
+    for (states, holds) in [
+        (vec![Installing], false),
+        (vec![ready(1), Installing], true),
+        (vec![ready(1), Installing], false),
+        (vec![ready(1), ready(2)], true),
+        (vec![ready(1), ready(2)], false),
+    ] {
+        let found = installed(states.clone(), holds).await.unwrap();
+        assert_eq!(found, Pending, "{states:?}");
+        for markers_match in [false, true] {
+            assert_eq!(
+                network_policy_delivery(markers_match, found),
+                NetworkPolicyDelivery::Wait
+            );
+        }
+    }
+    assert_eq!(installed(vec![ready(1), Other], true).await, Some(Differs));
+
+    let failed = installed_policy(
+        || std::future::ready(ready(1)),
+        || std::future::ready(Err(Status::internal("GetNetworkPolicy failed"))),
+        |_| true,
+    )
+    .await;
+    assert_eq!(failed.unwrap_err().code(), tonic::Code::Internal);
 }
 
 #[test]

@@ -1254,8 +1254,9 @@ pub(super) enum NetGatewayInstall {
     /// An install started within [`NET_GATEWAY_INSTALL_WAIT`]. Until it
     /// finishes, the gateway still shows its previous policy, or none.
     Installing,
-    /// The installed policy is in force.
-    Ready,
+    /// The installed policy is in force, since the gateway's last state
+    /// change at `since_unix_ms`. Every state change moves that time.
+    Ready { since_unix_ms: u64 },
     /// Anything else, including a state the gateway couldn't report.
     Other,
 }
@@ -1287,7 +1288,9 @@ fn net_gateway_install_from_state(
 ) -> NetGatewayInstall {
     use pplx_space_net_gateway_client::proto::NetworkState;
     match NetworkState::try_from(state.state) {
-        Ok(NetworkState::Ready) => NetGatewayInstall::Ready,
+        Ok(NetworkState::Ready) => NetGatewayInstall::Ready {
+            since_unix_ms: state.last_transition_unix_ms,
+        },
         Ok(NetworkState::PendingPolicy)
             if now_unix_ms
                 .checked_sub(state.last_transition_unix_ms)

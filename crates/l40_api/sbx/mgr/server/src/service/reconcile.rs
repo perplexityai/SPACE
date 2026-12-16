@@ -111,26 +111,34 @@ enum InstalledPolicy {
     Pending,
 }
 
-/// What the running gateway holds, given `install`, its network state, which
-/// the caller reads first. Its policy, read with `read_policy`, counts only
-/// once it is ready: part-way through an install, including a reload of the
-/// policy it already holds, the gateway still shows that policy, which isn't
-/// in force yet. Fails only when the policy read does.
-async fn installed_policy<Fut>(
-    install: NetGatewayInstall,
-    read_policy: impl FnOnce() -> Fut,
+/// What the running gateway holds. Its network state, read with
+/// `read_install`, is read before and after its policy, read with
+/// `read_policy`, and the policy counts only if the gateway stayed ready with
+/// no state change in between: part-way through an install, including a
+/// reload of the policy it already holds, the gateway still shows that policy,
+/// which isn't in force yet, and a pull would repeat the install. Fails only
+/// when the policy read does.
+async fn installed_policy<I, P>(
+    read_install: impl Fn() -> I,
+    read_policy: impl FnOnce() -> P,
     holds_effective: impl FnOnce(&FetchedNetworkPolicy) -> bool,
 ) -> Result<InstalledPolicy, Status>
 where
-    Fut: std::future::Future<Output = Result<FetchedNetworkPolicy, Status>>,
+    I: std::future::Future<Output = NetGatewayInstall>,
+    P: std::future::Future<Output = Result<FetchedNetworkPolicy, Status>>,
 {
-    Ok(match install {
-        NetGatewayInstall::Installing => InstalledPolicy::Pending,
+    let install = read_install().await;
+    match install {
+        NetGatewayInstall::Installing => return Ok(InstalledPolicy::Pending),
+        NetGatewayInstall::Other => return Ok(InstalledPolicy::Differs),
+        NetGatewayInstall::Ready { .. } => {}
+    }
+    let held = holds_effective(&read_policy().await?);
+    Ok(match read_install().await {
+        unchanged if unchanged == install && held => InstalledPolicy::Matches,
+        unchanged if unchanged == install => InstalledPolicy::Differs,
         NetGatewayInstall::Other => InstalledPolicy::Differs,
-        NetGatewayInstall::Ready if holds_effective(&read_policy().await?) => {
-            InstalledPolicy::Matches
-        }
-        NetGatewayInstall::Ready => InstalledPolicy::Differs,
+        NetGatewayInstall::Installing | NetGatewayInstall::Ready { .. } => InstalledPolicy::Pending,
     })
 }
 
@@ -1287,7 +1295,7 @@ impl SandboxManagerService {
             == effective_policy.generation
             && sandbox.applied_network_policy_source == applied_source;
         let installed = installed_policy(
-            net_gateway_install(&sandbox.id).await,
+            || net_gateway_install(&sandbox.id),
             || fetch_network_policy(&sandbox.id),
             |current| {
                 current.policy == effective_policy.policy
