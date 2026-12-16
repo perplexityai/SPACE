@@ -13,6 +13,7 @@ load(
     _service_test = "service_test",
     _sh_test = "sh_test",
 )
+load("@with_cfg.bzl", "with_cfg")
 
 _REPO_ROOT = Label("//:Cargo.toml").workspace_root
 
@@ -475,10 +476,24 @@ def _with_test_data(name, kwargs):
     return updated
 
 # Packages whose `unit_test` deps hold a `select()`, which a macro cannot
-# filter, and name a build script. Their documentation examples get the crates
-# listed here beside the library; the first has no example yet.
+# filter, and name a build script or a `:lib_test_hooks` variant. Their
+# documentation examples get the crates listed here beside the library; neither
+# package has an example yet.
 _DOC_TEST_DEPS = {
     "crates/l40_api/node/runtime/core": [],
+    "crates/l40_api/spaced/guest/server": [],
+}
+
+# Cargo dev-dependencies only a documentation example uses, so no `unit_test`
+# names them.
+_DOC_TEST_EXTRA_DEPS = {
+    "crates/l10_foundation/uuid/id": [
+        "//crates/l10_foundation/sql/codec:lib",
+        "@crates//:rusqlite-0.41.1",
+        "@crates//:serde-1.0.229",
+    ],
+    "crates/l20_domain/accounts": ["@crates//:uuid-1.26.1"],
+    "crates/l20_domain/artifact/model": ["@crates//:uuid-1.26.1"],
 }
 
 def _doc_test_deps(deps):
@@ -490,7 +505,9 @@ def _doc_test_deps(deps):
         return override
     if type(deps) != "list":
         return deps
-    return [dep for dep in deps if not dep.endswith((":lib_test_hooks", ":build_script"))]
+    extra = _DOC_TEST_EXTRA_DEPS.get(native.package_name(), [])
+    kept = [dep for dep in deps if not dep.endswith((":lib_test_hooks", ":build_script"))]
+    return kept + [dep for dep in extra if dep not in kept]
 
 def _space_rust_doc_tests(unit_test_kwargs):
     """Runs the package's documentation examples, as `cargo test --doc` does.
@@ -548,6 +565,40 @@ def space_rust_library(name, **kwargs):
             tags.append("manual")
         test_hooks_kwargs["tags"] = tags
         _space_rust_library(name = "lib_test_hooks", **test_hooks_kwargs)
+
+# A copy of a service binary built as `--config=kind-test-hooks` builds it.
+# buildifier: disable=unused-variable
+_test_hooks_filegroup, _test_hooks_filegroup_internal = (
+    with_cfg(native.filegroup)
+        .set(Label("//bazel/core:kind_test_hooks"), True)
+        .build()
+)
+
+# Integration tests that launch their package's binary and need it built with
+# `test-hooks`, which Cargo's `required-features` gives them.
+_TEST_HOOKS_BINARY_TESTS = {
+    ("crates/l50_app/node/ctl/svc", "integration_handoff"): "space-nodectl-svc",
+}
+
+def _with_test_hooks_binary(name, kwargs):
+    binary = _TEST_HOOKS_BINARY_TESTS.get((native.package_name(), name))
+    if not binary:
+        return kwargs
+    plain = ":" + binary
+    hooked = plain + "_test_hooks"
+    _test_hooks_filegroup(
+        name = binary + "_test_hooks",
+        testonly = True,
+        srcs = [plain],
+    )
+    updated = dict(kwargs)
+    for attr in ("data", "compile_data"):
+        updated[attr] = [hooked if label == plain else label for label in kwargs.get(attr) or []]
+    updated["rustc_env"] = {
+        key: value.replace(plain + ")", hooked + ")")
+        for key, value in (kwargs.get("rustc_env") or {}).items()
+    }
+    return updated
 
 def space_rust_binary(name, **kwargs):
     _register_crate_sources()
@@ -830,6 +881,7 @@ def space_rust_test(name, **kwargs):
     _register_crate_sources()
     if name == "unit_test":
         _space_rust_doc_tests(kwargs)
+    kwargs = _with_test_hooks_binary(name, kwargs)
     kwargs = _with_test_timeout(name, _with_test_data(name, _with_test_hooks_deps(_with_lint_config(kwargs))))
     tags = list(kwargs.get("tags") or [])
     needs_pg = "service-postgres" in tags
