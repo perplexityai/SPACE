@@ -1040,12 +1040,17 @@ impl WorkerApi for WorkerApiService {
         // deadline that Sandbox Manager sees on each attempt.
         let budget = GrpcRetryContext::none().with_grpc_timeout_metadata(r.metadata());
         // An inheriting update carries its rules only in the expected template
-        // default, which an older Sandbox Manager ignores.
+        // default, which an older Sandbox Manager ignores. A non-inheriting
+        // update doesn't use that default, so it isn't checked.
+        let request = r.get_ref();
         require_forward_rules_accepted(
             &self.clients,
             [
-                r.get_ref().policy.as_ref(),
-                r.get_ref().template_network_policy.as_ref(),
+                request.policy.as_ref(),
+                request
+                    .template_network_policy
+                    .as_ref()
+                    .filter(|_| request.inherit_template),
             ],
         )
         .await?;
