@@ -56,14 +56,23 @@ runs:
         restore-keys: |
           bazel-repo-download-cache-v1-${{ runner.os }}-${{ runner.arch }}-
     # Fallback to the legacy BCR-only cache until the first main push populates
-    # bazel-repo-download-cache-v1.
-    - if: ${{ !(inputs.save-download-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE') && steps.download-cache-restore.outputs.cache-matched-key == '' }}
+    # bazel-repo-download-cache-v1. Restore at its original path because
+    # actions/cache hashes the path into the cache version, then copy into
+    # bazel-repository-cache.
+    - id: bcr-cache-fallback-restore
+      if: ${{ !(inputs.save-download-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE') && steps.download-cache-restore.outputs.cache-matched-key == '' }}
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ runner.temp }}/bazel-repository-cache
+        path: ${{ runner.temp }}/bazel-bcr-cache
         key: bazel-bcr-cache-v1-${{ hashFiles('MODULE.bazel.lock') }}
         restore-keys: |
           bazel-bcr-cache-v1-
+    - if: ${{ steps.bcr-cache-fallback-restore.outputs.cache-matched-key != '' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "${RUNNER_TEMP}/bazel-repository-cache"
+        cp -a "${RUNNER_TEMP}/bazel-bcr-cache/." "${RUNNER_TEMP}/bazel-repository-cache/"
     # Omit restore-keys on the saving step: Bazel's --repo_contents_cache GC
     # (5m idle delay, 14d max age) never triggers on ephemeral CI runners, so
     # restoring an older lockfile's cache before saving causes unbounded

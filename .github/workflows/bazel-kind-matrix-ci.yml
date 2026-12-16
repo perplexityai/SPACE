@@ -5,6 +5,7 @@ on:
     branches:
       - main
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: '17 6 * * *'
   workflow_dispatch:
@@ -117,6 +118,7 @@ jobs:
             scripts/tests/smoke-kind-*.sh
             scripts/tests/lib/bootstrap-kind-stack.sh
             scripts/tests/lib/kind-typed-shard.sh
+            scripts/tests/lib/space-api-ops.sh
             scripts/lib/space-smoke-prereqs.sh
             examples/first_sandbox.py
             ci/mirrored-images.txt
