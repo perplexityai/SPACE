@@ -639,7 +639,7 @@ service_test(
 )
 
 # ---------------------------------------------------------------------------
-# Main CI artifacts parity (`main-ci.yml` / `artifact-ci.yml` non-UI coverage)
+# Main CI artifacts parity (`main-ci.yml` / `artifact-ci.yml` coverage)
 # ---------------------------------------------------------------------------
 
 filegroup(

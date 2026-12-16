@@ -1,0 +1,45 @@
+schemaVersion: "2.0.0"
+
+metadataTest:
+  workdir: "/space/ui"
+  user: "node"
+  exposedPorts: ["3000"]
+  cmd: ["node", "/space/ui/server.js"]
+  envVars:
+    - key: "PORT"
+      value: "3000"
+    - key: "HOSTNAME"
+      value: "0.0.0.0"
+    - key: "NEXT_PUBLIC_API_URL"
+      value: "http://localhost:8080"
+    - key: "NEXT_PUBLIC_DATA_PLANE_URL"
+      value: "http://localhost:8090"
+  labels:
+    - key: "org.opencontainers.image.title"
+      value: "space-ui"
+    - key: "org.opencontainers.image.description"
+      value: ".+"
+      isRegex: true
+    - key: "org.opencontainers.image.revision"
+      value: ".+"
+      isRegex: true
+
+fileExistenceTests:
+  - name: "server.js"
+    path: "/space/ui/server.js"
+    shouldExist: true
+  - name: "package.json"
+    path: "/space/ui/package.json"
+    shouldExist: true
+  - name: "index.html"
+    path: "/space/ui/dist/index.html"
+    shouldExist: true
+  - name: "node"
+    path: "/usr/local/bin/node"
+    shouldExist: true
+
+fileContentTests:
+  - name: "package.json marks server.js as an ES module"
+    path: "/space/ui/package.json"
+    expectedContents:
+      - '"type":"module"'
