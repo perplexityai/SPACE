@@ -129,11 +129,6 @@ impl UpgradeSwitch for FakeSwitch {
     }
 }
 
-const RETRY: DisableRetry = DisableRetry {
-    attempts: NonZeroU32::new(3).expect("non-zero"),
-    backoff: Duration::ZERO,
-};
-
 fn upgrade_failure(sandbox_id: SandboxId, admitted_generation: u64) -> RestoreFailure<'static> {
     RestoreFailure {
         sandbox_id,
@@ -149,15 +144,16 @@ async fn report<S: UpgradeSwitch>(switch: &S, failure: RestoreFailure<'_>) -> Di
 where
     S::Error: fmt::Debug,
 {
-    disable_restore_upgrades_on_failure(switch, &failure, RETRY)
+    disable_restore_upgrades_on_failure(switch, &failure)
         .await
         .expect("report succeeds")
 }
 
-/// Report an upgrade `failure` and return the alert it emits.
+/// Report an upgrade `failure` and return its outcome alert, with a nil
+/// `report_id`.
 async fn alert_for<S: UpgradeSwitch>(switch: &S, failure: RestoreFailure<'_>) -> AutoDisableAlert {
-    let result = disable_restore_upgrades_on_failure(switch, &failure, RETRY).await;
-    AutoDisableAlert::for_report(&failure, &result).expect("an upgrade failure alerts")
+    let result = disable_restore_upgrades_on_failure(switch, &failure).await;
+    AutoDisableAlert::for_report(Uuid::nil(), &failure, &result).expect("an upgrade failure alerts")
 }
 
 /// A field value as tracing recorded it, kind included.
@@ -233,11 +229,12 @@ fn str_field(value: &str) -> Recorded {
     Recorded::Str(value.to_owned())
 }
 
-/// The alert event is the monitor contract: its target, level, field names
-/// and value kinds, one event per upgrade report and none for an ordinary
-/// failure. Unknown values are absent, not empty.
+/// The alert events are the monitor contract: their target, levels, field
+/// names and value kinds, a `disabling` event and one outcome event sharing
+/// a `report_id` per upgrade report, and none for an ordinary failure.
+/// Unknown values are absent, not empty.
 #[tokio::test]
-async fn alert_event_carries_the_monitor_contract() {
+async fn alert_events_carry_the_monitor_contract() {
     pplx_space_observability::test_capture::ensure_scoped_capture_safe();
     let capture = TypedCapture::default();
     let _guard =
@@ -250,46 +247,58 @@ async fn alert_event_carries_the_monitor_contract() {
         activation_attempt_id: Some(activation_attempt_id),
         ..upgrade_failure(sandbox_id, 7)
     };
-    disable_restore_upgrades_on_failure(&switch, &disabled, RETRY)
-        .await
-        .expect("disables");
+    report(&switch, disabled).await;
     let ordinary = RestoreFailure {
         kind: RestoreKind::Ordinary,
         ..upgrade_failure(SandboxId::new(), 8)
     };
-    disable_restore_upgrades_on_failure(&switch, &ordinary, RETRY)
-        .await
-        .expect("ordinary");
-    disable_restore_upgrades_on_failure(&switch, &upgrade_failure(sandbox_id, 7), RETRY)
-        .await
-        .expect("already off");
-    let unreadable = FakeSwitch::scripted(7, [Step::FailBeforeRead]);
-    let once = DisableRetry {
-        attempts: NonZeroU32::MIN,
-        ..RETRY
-    };
-    disable_restore_upgrades_on_failure(&unreadable, &upgrade_failure(sandbox_id, 7), once)
-        .await
-        .expect_err("the only attempt fails");
+    report(&switch, ordinary).await;
+    report(&switch, upgrade_failure(sandbox_id, 7)).await;
+    for step in [Step::FailBeforeRead, Step::FailWrite] {
+        let failing = FakeSwitch::scripted(7, [step]);
+        disable_restore_upgrades_on_failure(&failing, &upgrade_failure(sandbox_id, 7))
+            .await
+            .expect_err("the call fails");
+    }
 
-    let alerts = capture.alerts();
+    let mut alerts = capture.alerts();
     let outcomes: Vec<_> = alerts
         .iter()
         .map(|alert| (alert.level, alert.fields.get("outcome").cloned()))
         .collect();
+    let disabling = (Level::WARN, Some(str_field("disabling")));
     assert_eq!(
         outcomes,
         [
+            disabling.clone(),
             (Level::WARN, Some(str_field("disabled"))),
+            disabling.clone(),
             (Level::WARN, Some(str_field("already_disabled"))),
+            disabling.clone(),
             (Level::ERROR, Some(str_field("disable_failed"))),
+            disabling,
+            (Level::ERROR, Some(str_field("disable_unconfirmed"))),
         ],
-        "one event per upgrade report, none for the ordinary one"
+        "a disabling and an outcome event per upgrade report, none for the ordinary one"
     );
+    let report_ids: Vec<_> = alerts
+        .iter_mut()
+        .map(|alert| {
+            alert.fields.remove("message");
+            match alert.fields.remove("report_id") {
+                Some(Recorded::Debug(id)) => Uuid::parse_str(&id).expect("a UUID"),
+                other => panic!("report_id is a displayed UUID: {other:?}"),
+            }
+        })
+        .collect();
+    for (i, pair) in report_ids.chunks(2).enumerate() {
+        assert_eq!(pair[0], pair[1], "report {i}'s events share a report_id");
+    }
+    assert_ne!(report_ids[0], report_ids[2], "reports have distinct ids");
 
     let mut expected = BTreeMap::from([
         ("event".to_owned(), str_field(AUTO_DISABLE_EVENT)),
-        ("outcome".to_owned(), str_field("disabled")),
+        ("outcome".to_owned(), str_field("disabling")),
         (
             "sandbox_id".to_owned(),
             Recorded::Debug(sandbox_id.to_string()),
@@ -303,6 +312,15 @@ async fn alert_event_carries_the_monitor_contract() {
             str_field("guest agent never became ready"),
         ),
         ("admitted_generation".to_owned(), Recorded::U64(7)),
+        (
+            "guidance".to_owned(),
+            str_field(AlertOutcome::Disabling.guidance()),
+        ),
+    ]);
+    assert_eq!(alerts[0].fields, expected, "nothing read before the call");
+
+    expected.extend([
+        ("outcome".to_owned(), str_field("disabled")),
         ("generation".to_owned(), Recorded::U64(8)),
         (
             "policy_changed_since_admission".to_owned(),
@@ -313,32 +331,23 @@ async fn alert_event_carries_the_monitor_contract() {
             str_field(AlertOutcome::Disabled.guidance()),
         ),
     ]);
-    let mut disabled_fields = alerts[0].fields.clone();
-    disabled_fields.remove("message");
-    assert_eq!(disabled_fields, expected);
+    assert_eq!(alerts[1].fields, expected);
 
-    let mut failed_fields = alerts[2].fields.clone();
-    failed_fields.remove("message");
+    expected.remove("activation_attempt_id");
+    expected.remove("generation");
+    expected.remove("policy_changed_since_admission");
     expected.extend([
         ("outcome".to_owned(), str_field("disable_failed")),
-        ("attempts".to_owned(), Recorded::U64(1)),
         (
             "error".to_owned(),
-            str_field("couldn't disable upgrade on restore after 1 attempts: write failed"),
+            str_field("couldn't disable upgrade on restore: write failed"),
         ),
         (
             "guidance".to_owned(),
             str_field(AlertOutcome::DisableFailed.guidance()),
         ),
     ]);
-    for absent in [
-        "activation_attempt_id",
-        "generation",
-        "policy_changed_since_admission",
-    ] {
-        expected.remove(absent);
-    }
-    assert_eq!(failed_fields, expected, "no attempt read the switch");
+    assert_eq!(alerts[5].fields, expected, "the call never read the switch");
 
     for outcome in [AlertOutcome::Disabled, AlertOutcome::AlreadyDisabled] {
         assert!(
@@ -365,6 +374,7 @@ async fn first_upgrade_failure_disables_records_why_and_alerts() {
     assert_eq!(
         alert,
         AutoDisableAlert {
+            report_id: Uuid::nil(),
             outcome: AlertOutcome::Disabled,
             sandbox_id,
             activation_attempt_id: Some(activation_attempt_id),
@@ -372,7 +382,6 @@ async fn first_upgrade_failure_disables_records_why_and_alerts() {
             admitted_generation: 7,
             generation: Some(8),
             policy_changed_since_admission: Some(false),
-            attempts: None,
             error: None,
         }
     );
@@ -398,13 +407,16 @@ async fn ordinary_restore_failure_never_reads_the_switch() {
         ..upgrade_failure(SandboxId::new(), 7)
     };
 
-    let result = disable_restore_upgrades_on_failure(&switch, &failure, RETRY).await;
+    let result = disable_restore_upgrades_on_failure(&switch, &failure).await;
 
     assert!(
         matches!(result, Ok(DisableOutcome::NotAnUpgrade)),
         "{result:?}"
     );
-    assert_eq!(AutoDisableAlert::for_report(&failure, &result), None);
+    assert_eq!(
+        AutoDisableAlert::for_report(Uuid::nil(), &failure, &result),
+        None
+    );
     assert_eq!(switch.reads.load(Ordering::Relaxed), 0);
     let policy = switch.snapshot().await;
     assert!(policy.enabled);
@@ -512,124 +524,100 @@ async fn concurrent_failures_disable_exactly_once() {
     );
 }
 
+/// A write that reports an error is unconfirmed whether or not it committed,
+/// and isn't retried.
 #[tokio::test]
-async fn failed_writes_are_retried_until_the_disable_lands() {
-    let switch = FakeSwitch::scripted(7, [Step::FailWrite, Step::FailWrite]);
+async fn a_write_that_reports_an_error_is_unconfirmed_and_not_retried() {
+    for (step, committed) in [(Step::FailWrite, false), (Step::CommitThenFail, true)] {
+        let switch = FakeSwitch::scripted(7, [step]);
+        let failure = upgrade_failure(SandboxId::new(), 7);
 
-    let outcome = report(&switch, upgrade_failure(SandboxId::new(), 7)).await;
+        let result = disable_restore_upgrades_on_failure(&switch, &failure).await;
 
-    assert!(
-        matches!(outcome, DisableOutcome::Disabled { generation: 8, .. }),
-        "{outcome:?}"
-    );
-    assert_eq!(
-        switch.reads.load(Ordering::Relaxed),
-        3,
-        "each attempt rereads under the lock"
-    );
-    let policy = switch.snapshot().await;
-    assert_eq!(
-        (policy.disables, policy.generation, policy.enabled),
-        (1, 8, false)
-    );
+        let alert = AutoDisableAlert::for_report(Uuid::nil(), &failure, &result)
+            .expect("an upgrade failure alerts");
+        let err = result.expect_err("the write reported an error");
+        assert!(
+            matches!(
+                err,
+                DisableError::Unconfirmed {
+                    generation: 7,
+                    source: WriteFailed
+                }
+            ),
+            "{step:?}: {err}"
+        );
+        assert_eq!(alert.outcome, AlertOutcome::DisableUnconfirmed, "{step:?}");
+        assert_eq!(
+            (alert.generation, alert.policy_changed_since_admission),
+            (Some(7), Some(false))
+        );
+        assert_eq!(switch.reads.load(Ordering::Relaxed), 1, "{step:?}");
+        let policy = switch.snapshot().await;
+        assert_eq!(
+            (policy.disables, policy.enabled),
+            (u32::from(committed), !committed),
+            "{step:?}"
+        );
+    }
 }
 
-/// A write that committed but reported an error is found by the retry, which
-/// writes nothing more.
+/// A call that fails before reading wrote nothing; it isn't retried, and the
+/// next confirmed upgrade failure tries again.
 #[tokio::test]
-async fn retry_after_an_ambiguous_commit_finds_upgrades_already_off() {
-    let switch = FakeSwitch::scripted(7, [Step::CommitThenFail]);
-
-    let alert = alert_for(&switch, upgrade_failure(SandboxId::new(), 7)).await;
-
-    assert_eq!(alert.outcome, AlertOutcome::AlreadyDisabled);
-    assert_eq!(
-        (alert.generation, alert.policy_changed_since_admission),
-        (Some(8), Some(true))
-    );
-    assert_eq!(switch.reads.load(Ordering::Relaxed), 2);
-    let policy = switch.snapshot().await;
-    assert_eq!(
-        (policy.disables, policy.generation, policy.enabled),
-        (1, 8, false)
-    );
-}
-
-/// The alert keeps the last generation any attempt read, even when later
-/// attempts fail before reading.
-#[tokio::test]
-async fn exhausted_retries_keep_the_last_generation_read() {
-    let switch = FakeSwitch::scripted(
-        7,
-        [Step::FailWrite, Step::FailBeforeRead, Step::FailBeforeRead],
-    );
-
-    let alert = alert_for(&switch, upgrade_failure(SandboxId::new(), 7)).await;
-
-    assert_eq!(alert.outcome, AlertOutcome::DisableFailed);
-    assert_eq!(alert.attempts, Some(RETRY.attempts.get()));
-    assert_eq!(
-        (alert.generation, alert.policy_changed_since_admission),
-        (Some(7), Some(false))
-    );
-    assert_eq!(switch.reads.load(Ordering::Relaxed), 1);
-}
-
-#[tokio::test]
-async fn exhausted_retries_are_returned_and_the_next_failure_disables() {
-    let switch = FakeSwitch::scripted(7, [Step::FailWrite; 3]);
+async fn a_call_that_fails_before_writing_isnt_retried() {
+    let switch = FakeSwitch::scripted(7, [Step::FailBeforeRead]);
     let failure = upgrade_failure(SandboxId::new(), 7);
 
-    let result = disable_restore_upgrades_on_failure(&switch, &failure, RETRY).await;
+    let result = disable_restore_upgrades_on_failure(&switch, &failure).await;
 
-    let alert = AutoDisableAlert::for_report(&failure, &result).expect("an upgrade failure alerts");
-    let err = result.expect_err("every attempt fails");
+    let alert = AutoDisableAlert::for_report(Uuid::nil(), &failure, &result)
+        .expect("an upgrade failure alerts");
+    let err = result.expect_err("the call fails");
     assert!(
-        matches!(err, DisableError::Switch { attempts, source: WriteFailed, .. } if attempts == RETRY.attempts),
+        matches!(
+            err,
+            DisableError::NotWritten {
+                generation: None,
+                source: WriteFailed
+            }
+        ),
         "{err}"
     );
     assert_eq!(alert.outcome, AlertOutcome::DisableFailed);
-    assert_eq!(alert.generation, Some(7), "the last generation read");
-    assert_eq!(alert.attempts, Some(RETRY.attempts.get()));
     assert_eq!(
-        alert.error.as_deref(),
-        Some("couldn't disable upgrade on restore after 3 attempts: write failed")
+        (alert.generation, alert.policy_changed_since_admission),
+        (None, None),
+        "the call never read the switch"
     );
-    assert_eq!(switch.reads.load(Ordering::Relaxed), RETRY.attempts.get());
-    let policy = switch.snapshot().await;
-    assert!(policy.enabled, "upgrades stay as they were");
-    assert_eq!((policy.disables, policy.generation), (0, 7));
+    assert_eq!(switch.reads.load(Ordering::Relaxed), 0);
+    assert!(switch.snapshot().await.enabled);
 
-    // The next confirmed upgrade failure, from another sandbox, tries again.
     let next = report(&switch, upgrade_failure(SandboxId::new(), 7)).await;
-    assert_eq!(
-        next,
-        DisableOutcome::Disabled {
-            admitted_generation: 7,
-            generation: 8,
-            policy_changed_since_admission: false,
-        }
+    assert!(
+        matches!(next, DisableOutcome::Disabled { generation: 8, .. }),
+        "{next:?}"
     );
 }
 
 /// A switch that writes nothing while upgrades are on breaks its contract;
-/// the report fails closed instead of claiming upgrades are off, and doesn't
-/// retry.
+/// the report fails closed instead of claiming upgrades are off.
 #[tokio::test]
 async fn unchanged_while_enabled_fails_closed() {
     let switch = FakeSwitch::scripted(7, [Step::IgnoreDecision]);
     let failure = upgrade_failure(SandboxId::new(), 7);
 
-    let result = disable_restore_upgrades_on_failure(&switch, &failure, RETRY).await;
+    let result = disable_restore_upgrades_on_failure(&switch, &failure).await;
 
-    let alert = AutoDisableAlert::for_report(&failure, &result).expect("an upgrade failure alerts");
+    let alert = AutoDisableAlert::for_report(Uuid::nil(), &failure, &result)
+        .expect("an upgrade failure alerts");
     let err = result.expect_err("upgrades are still on");
     assert!(
-        matches!(err, DisableError::StillEnabled { attempts, generation: 7 } if attempts == NonZeroU32::MIN),
+        matches!(err, DisableError::StillEnabled { generation: 7 }),
         "{err}"
     );
     assert_eq!(alert.outcome, AlertOutcome::DisableFailed);
-    assert_eq!((alert.generation, alert.attempts), (Some(7), Some(1)));
+    assert_eq!(alert.generation, Some(7));
     assert_eq!(switch.reads.load(Ordering::Relaxed), 1);
     assert!(switch.snapshot().await.enabled);
 }
@@ -659,5 +647,5 @@ fn disable_reason_fits_the_schema_for_any_detail() {
 #[expect(dead_code, reason = "compile-time check only")]
 fn report_future_is_send(switch: &FakeSwitch, failure: &RestoreFailure<'_>) {
     fn assert_send<T: Send>(_: T) {}
-    assert_send(disable_restore_upgrades_on_failure(switch, failure, RETRY));
+    assert_send(disable_restore_upgrades_on_failure(switch, failure));
 }
