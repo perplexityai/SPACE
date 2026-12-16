@@ -702,14 +702,14 @@ async fn admin_pinned_create_follows_the_running_substrate() -> TestResult {
         return Ok(());
     };
     let actor = managing_org_admin(&db.pool).await?;
-    let direct = AppState::from_pool(db.pool.clone()).await?;
+    let direct = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     assert_eq!(direct.sandbox_controller.managed_by(), "space");
 
     #[cfg_attr(not(feature = "kubernetes"), allow(unused_mut))]
     let mut cases = vec![(direct, StatusCode::BAD_REQUEST)];
     #[cfg(feature = "kubernetes")]
     {
-        let mut kubernetes = AppState::from_pool(db.pool.clone()).await?;
+        let mut kubernetes = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
         kubernetes.sandbox_controller = crate::controllers::sandbox::SandboxController::new(
             crate::controllers::substrate::Substrate::from_kubernetes(
                 crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(
@@ -859,7 +859,7 @@ async fn admin_create_through_handler(
     let mut headers = HeaderMap::new();
     headers.insert(IDEMPOTENCY_KEY_HEADER, Uuid::now_v7().to_string().parse()?);
     let response = create_sandbox(
-        State(AppState::from_pool(pool.clone()).await?),
+        State(crate::routes::test_app_state_from_pool(pool.clone()).await?),
         Extension(AuthUser(admin.clone())),
         headers,
         AdminCreateJson(serde_json::from_value(admin_create_request(org_id, owner))?),

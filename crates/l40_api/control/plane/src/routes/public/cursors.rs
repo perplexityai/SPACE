@@ -145,13 +145,13 @@ fn verify_cursor_signature(
 }
 
 fn public_cursor_secret() -> Result<String, PublicCursorConfigError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         configured_cursor_secret()
             .or_else(|_| Ok("space-api-unit-test-public-cursor-secret".to_string()))
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     configured_cursor_secret()
 }
 

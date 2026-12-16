@@ -15,7 +15,7 @@ async fn password_update_revokes_existing_sessions_but_profile_update_does_not()
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
         return Ok(());
     };
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = managing_org_admin(&db.pool).await?;
     let initial_password_hash = crate::auth::hash_password_for_tests("initial-password");
     users::set_user_password_hash(&db.pool, actor.id, &initial_password_hash).await?;
@@ -77,7 +77,7 @@ async fn password_update_is_rejected_for_federated_user() -> pplx_space_test_env
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
         return Ok(());
     };
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = managing_org_admin(&db.pool).await?;
     let org_id = OrgId::new();
     let user_id = UserId::new();
@@ -272,7 +272,7 @@ async fn delete_user_answers_conflict_while_the_user_owns_sandboxes()
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
         return Ok(());
     };
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = managing_org_admin(&db.pool).await?;
     let user_id = seed_user(&db.pool, actor.org_id, UserRole::Member, "Sandbox Owner")
         .await?
@@ -569,7 +569,7 @@ async fn delete_org_answers_conflict_naming_what_still_references_it()
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
         return Ok(());
     };
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = managing_org_admin(&db.pool).await?;
     let org_id = insert_org(&db.pool, None).await?;
     let delete = || {
@@ -902,7 +902,7 @@ async fn an_email_in_use_answers_conflict_on_create_and_update() -> pplx_space_t
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
         return Ok(());
     };
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = managing_org_admin(&db.pool).await?;
     let create = |email: String| {
         create_user_for_org(

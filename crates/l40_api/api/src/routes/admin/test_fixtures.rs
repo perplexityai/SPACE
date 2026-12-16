@@ -60,7 +60,7 @@ pub(super) async fn admin_router_harness_with(
     let (tenant_admin, tenant_admin_token) = sessions.pop().expect("tenant session");
     let (operator, operator_token) = sessions.pop().expect("operator session");
     let tenant_admin = tenant_admin.id;
-    let mut state = crate::routes::AppState::from_pool(db.pool.clone()).await?;
+    let mut state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     configure(&mut state);
     let app = super::shared_host_router(state.clone()).with_state(state.clone());
     Ok(Some(AdminRouterHarness {

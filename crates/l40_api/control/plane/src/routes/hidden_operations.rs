@@ -82,6 +82,7 @@ impl HiddenOperationsGate {
     }
 
     /// Every org enabled, for tests that sweep every mounted operation.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn all_orgs() -> Self {
         Self {
             orgs: EnabledOrgs::All,

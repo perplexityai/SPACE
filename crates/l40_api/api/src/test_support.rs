@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use sqlx::PgPool;
 
 use crate::controllers::substrate::{Substrate, direct::DirectSubstrate};
@@ -7,9 +9,7 @@ pub(crate) use pplx_space_node_api_sim::{
     enter_sim_worker_process, enter_sim_worker_process_with_owned_token_files,
 };
 #[cfg(feature = "kubernetes")]
-pub(crate) use pplx_space_node_api_sim::{
-    enter_sim_worker_process_with, enter_sim_worker_process_with_owned_token_files_and,
-};
+pub(crate) use pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files_and;
 
 #[cfg(feature = "kubernetes")]
 pub(crate) mod kubernetes;

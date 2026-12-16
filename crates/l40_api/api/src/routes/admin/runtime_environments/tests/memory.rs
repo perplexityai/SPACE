@@ -104,7 +104,7 @@ async fn direct_substrate_refuses_retire_with_501_and_allows_unretire() -> TestR
     let Some(db) = postgres_fixture().await? else {
         return Ok(());
     };
-    let base = AppState::from_pool(db.pool.clone()).await?;
+    let base = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let mut s = base.clone();
     (s.memory_drop_enabled, s.disk_pinned_restore_supported) = (true, true);
     let Some(h) = harness_with_state(db, s).await? else {
@@ -203,7 +203,7 @@ async fn retire_enforces_gates_certifications_and_in_use_templates() -> TestResu
     let Some(db) = postgres_fixture().await? else {
         return Ok(());
     };
-    let raw = AppState::from_pool(db.pool.clone()).await?;
+    let raw = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let base = k8s_reconfigure(&raw, &db.pool, (true, true), Gate::On, Ep::DefaultEndpoints);
     let Some(h) = harness_with_state(db, base.clone()).await? else {
         return Ok(());
@@ -264,7 +264,7 @@ async fn retire_enforces_coverage_if_match_catalog_lock_and_schema() -> TestResu
     let Some(db) = pg_pool_n(4).await? else {
         return Ok(());
     };
-    let raw = AppState::from_pool(db.pool.clone()).await?;
+    let raw = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let base = k8s_reconfigure(&raw, &db.pool, (true, true), Gate::On, Ep::DefaultEndpoints);
     let Some(h) = harness_with_state(db, base.clone()).await? else {
         return Ok(());
@@ -376,7 +376,7 @@ async fn audit_persistence_is_atomic_with_memory_policy_commit_and_disconnect() 
     let Some(db) = pg_pool_n(4).await? else {
         return Ok(());
     };
-    let raw = AppState::from_pool(db.pool.clone()).await?;
+    let raw = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let base = k8s_reconfigure(&raw, &db.pool, (true, true), Gate::On, Ep::DefaultEndpoints);
     let mut state = base.clone();
     let tracker = tokio_util::task::TaskTracker::new();

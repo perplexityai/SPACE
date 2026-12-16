@@ -204,7 +204,7 @@ async fn harness() -> TestDbResult<Option<Harness>> {
     let pool = db.pool.clone();
     let admin_token = insert_session_user(&pool, UserRole::OrganizationAdmin).await?;
     let member_token = insert_session_user(&pool, UserRole::Member).await?;
-    let state = AppState::from_pool(pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(pool.clone()).await?;
     let app = crate::routes::admin::shared_host_router(state.clone()).with_state(state);
     Ok(Some(Harness {
         _db: db,

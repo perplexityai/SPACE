@@ -7,10 +7,7 @@ use pplx_space_node_model::NodeRole;
 use pplx_space_node_registration_store::drain_v2::StoredV2Status;
 
 #[cfg(test)]
-pub(super) use crate::drain_probe::{
-    DEFAULT_DRAIN_V2_MAX_EVACUATING_NODES, DRAIN_NODE_PROBE_TIMEOUT,
-    MAX_DRAIN_V2_MAX_EVACUATING_NODES, V2DrainPreview, V2DrainProbe, drain_v2_max_evacuating_nodes,
-};
+pub(super) use crate::drain_probe::DEFAULT_DRAIN_V2_MAX_EVACUATING_NODES;
 use crate::drain_probe::{DRAIN_V2_ENABLED_ENV, DRAIN_V2_MAX_EVACUATING_NODES_ENV};
 
 /// The longest hold a v2 drain takes, a year: what bounds the deadline's

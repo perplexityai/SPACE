@@ -51,3 +51,38 @@ pub fn dedicated_admin_router(state: AppState) -> Router {
         )))
         .layer(CorsLayer::permissive())
 }
+
+#[cfg(test)]
+pub(crate) async fn test_app_state_from_pool(
+    pool: sqlx::PgPool,
+) -> Result<AppState, AppStateError> {
+    AppState::from_shared_credentials_pool(pplx_space_postgres_pool::CredentialsPool::shared(pool))
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_app_state_from_pool;
+
+    #[tokio::test]
+    async fn api_federated_identity_feature_forwards_to_control_plane_app_state()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !pplx_space_test_env::enter_test_process(&[
+            (
+                "SPACE_K8S_CONTROL_PLANE",
+                Some(std::ffi::OsStr::new("false")),
+            ),
+            ("SPACE_FEDERATED_IDENTITY_TRUSTED_ISSUERS", None),
+            ("SPACE_FEDERATED_IDENTITY_GRANT_AUDIENCE", None),
+        ]) {
+            return Ok(());
+        }
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let state = test_app_state_from_pool(db.pool.clone()).await?;
+        assert_eq!(
+            state.federated_identity.enabled,
+            cfg!(feature = "federated-identity")
+        );
+        Ok(())
+    }
+}

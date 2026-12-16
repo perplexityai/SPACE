@@ -38,7 +38,7 @@ pub(super) const DRAIN_PREVIEW_DEADLINE: std::time::Duration = std::time::Durati
 
 pub(super) use crate::drain_probe::DrainPreviewError;
 #[cfg(test)]
-pub(super) use crate::drain_probe::{DRAIN_PREVIEW_BUSY_RETRY_AFTER, ORPHANED_SEAL_REASON};
+pub(super) use crate::drain_probe::ORPHANED_SEAL_REASON;
 
 /// The `reason` of the 409 a preview of a node with a v2 drain gets.
 pub(super) const DRAIN_IN_PROGRESS_REASON: &str = "drain_v2_in_progress";

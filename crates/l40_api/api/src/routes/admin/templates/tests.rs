@@ -252,7 +252,7 @@ async fn template_rows_include_observed_base_snapshot_inventory() -> TestResult 
 #[tokio::test]
 async fn named_release_tag_moves_existing_release_into_warm_retention() -> TestResult {
     let db = pg_test_db().await?;
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = managing_org_admin(&db.pool).await?;
     let managing_org_id = actor.org_id;
     let template = TemplateName::parse("named-retag")?;
@@ -325,7 +325,7 @@ async fn named_release_tag_moves_existing_release_into_warm_retention() -> TestR
 #[tokio::test]
 async fn a_release_tag_move_honours_its_expected_current_release() -> TestResult {
     let db = pg_test_db().await?;
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = managing_org_admin(&db.pool).await?;
     let template = TemplateName::parse("cas-retag")?;
     insert_template_owned_by(&db.pool, &template, Some(actor.org_id)).await?;
@@ -734,7 +734,7 @@ async fn a_fieldless_template_update_reaches_the_fanout_without_writing()
                 .options([("lock_timeout", "50ms")]),
         )
         .await?;
-    let state = AppState::from_pool(bounded)
+    let state = crate::routes::test_app_state_from_pool(bounded)
         .await
         .expect("app state from the test pool");
 
@@ -888,7 +888,7 @@ async fn a_contended_base_snapshot_reconcile_read_is_retryable()
                 .options([("lock_timeout", "50ms")]),
         )
         .await?;
-    let state = AppState::from_pool(bounded)
+    let state = crate::routes::test_app_state_from_pool(bounded)
         .await
         .expect("app state from the test pool");
     let actor = User {
@@ -982,7 +982,7 @@ async fn a_delete_after_a_failed_delete_operation_starts_a_replacement()
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let template = TemplateName::parse("failed-delete-retry-probe").expect("valid template name");
     insert_template(&db.pool, &template).await?;
-    let state = AppState::from_pool(db.pool.clone())
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone())
         .await
         .expect("app state from the test pool");
     let actor = User {
@@ -1124,7 +1124,7 @@ async fn delete_is_refused_while_the_template_is_in_use() -> TestResult {
     const RETIRE: &str = "clears when that sandbox's pod is retired, for example when the \
                           sandbox is deleted or suspended";
     let db = pg_test_db().await?;
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let uses = [
         Use::EnabledPoolConfig,
         Use::EnabledPolicy,
@@ -1286,7 +1286,7 @@ async fn an_in_use_refusal_needs_one_connection() -> TestResult {
         .acquire_timeout(std::time::Duration::from_secs(2))
         .connect(&db.database_url)
         .await?;
-    let state = AppState::from_pool(one_connection).await?;
+    let state = crate::routes::test_app_state_from_pool(one_connection).await?;
 
     let (status, body) = request_template_delete(&state, &template, "one-connection").await?;
 
@@ -1304,7 +1304,7 @@ async fn an_in_use_refusal_needs_one_connection() -> TestResult {
 #[tokio::test]
 async fn a_use_added_after_the_delete_was_accepted_fails_the_operation() -> TestResult {
     let db = pg_test_db().await?;
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let template = TemplateName::parse("late-policy")?;
     insert_template(&db.pool, &template).await?;
     insert_release(&db.pool, &template, 0x40).await?;
@@ -1753,7 +1753,7 @@ async fn template_builds_list_reports_each_jobs_builder_status() -> TestResult {
         return Ok(());
     }
     let db = pg_test_db().await?;
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let managing_org_id =
         pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?;
     let actor = User {
@@ -1987,7 +1987,7 @@ async fn template_builds_list_reports_each_jobs_builder_status() -> TestResult {
 #[tokio::test]
 async fn admin_tags_and_deletes_keep_the_original_release() -> TestResult {
     let db = pg_test_db().await?;
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = managing_org_admin(&db.pool).await?;
     let template = TemplateName::parse("twin-admin")?;
     insert_template_owned_by(&db.pool, &template, Some(actor.org_id)).await?;
@@ -2086,7 +2086,7 @@ async fn admin_tags_only_the_digest_original(#[case] twins: bool) -> TestResult 
     use pplx_space_template_release_store::spelling_pairs::seed_spelling_pairs;
     use pplx_space_template_store::test_support::tag_release;
     let db = pg_test_db().await?;
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = managing_org_admin(&db.pool).await?;
     let template = TemplateName::parse("spelling-pairs")?;
     insert_template_owned_by(&db.pool, &template, Some(actor.org_id)).await?;
@@ -2146,7 +2146,7 @@ async fn admin_tags_only_the_digest_original(#[case] twins: bool) -> TestResult 
 async fn deleting_a_digest_original_waits_for_a_tag_on_the_other_spelling() -> TestResult {
     use pplx_space_template_release_store::spelling_pairs::seed_spelling_pairs;
     let db = pg_test_db().await?;
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = managing_org_admin(&db.pool).await?;
     let template = TemplateName::parse("spelling-delete-lock")?;
     insert_template_owned_by(&db.pool, &template, Some(actor.org_id)).await?;
@@ -2190,7 +2190,7 @@ async fn deleting_a_digest_original_waits_for_a_tag_on_the_other_spelling() -> T
 #[tokio::test]
 async fn deleting_a_release_waits_for_a_registration_holding_the_template() -> TestResult {
     let db = pg_test_db().await?;
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = managing_org_admin(&db.pool).await?;
     let template = TemplateName::parse("twin-delete-lock")?;
     insert_template_owned_by(&db.pool, &template, Some(actor.org_id)).await?;
@@ -2230,7 +2230,7 @@ async fn deleting_a_release_waits_for_a_registration_holding_the_template() -> T
 #[tokio::test]
 async fn tagging_a_release_locks_the_template_before_the_release() -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(6).await?;
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = managing_org_admin(&db.pool).await?;
     let template = TemplateName::parse("tag-lock-order")?;
     insert_template_owned_by(&db.pool, &template, Some(actor.org_id)).await?;
@@ -2288,7 +2288,7 @@ async fn tagging_a_release_locks_the_template_before_the_release() -> TestResult
 #[tokio::test]
 async fn an_admin_release_delete_and_the_template_mark_queue_rather_than_deadlock() -> TestResult {
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(6).await?;
-    let state = AppState::from_pool(db.pool.clone()).await?;
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
     let actor = managing_org_admin(&db.pool).await?;
     let template = TemplateName::parse("delete-lock-order")?;
     insert_template(&db.pool, &template).await?;
@@ -2391,7 +2391,7 @@ fn template_named<'a>(
 #[tokio::test]
 async fn create_template_rejects_egress_forward_rules() -> TestResult {
     let db = pg_test_db().await?;
-    let state = AppState::from_pool(db.pool.clone())
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone())
         .await
         .expect("app state from the test pool");
     let actor = managing_org_admin(&db.pool).await?;
@@ -2419,7 +2419,7 @@ async fn update_template_rejects_egress_forward_rules() -> TestResult {
     let db = pg_test_db().await?;
     let template = TemplateName::parse("forward-rules-update-probe")?;
     insert_template(&db.pool, &template).await?;
-    let state = AppState::from_pool(db.pool.clone())
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone())
         .await
         .expect("app state from the test pool");
     let actor = managing_org_admin(&db.pool).await?;

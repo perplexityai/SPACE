@@ -207,13 +207,23 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub async fn from_pool(pool: sqlx::PgPool) -> Result<Self, AppStateError> {
+        Self::from_shared_credentials_pool(pplx_space_postgres_pool::CredentialsPool::shared(pool))
+            .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn from_shared_credentials_pool(
+        credentials_pool: pplx_space_postgres_pool::CredentialsPool,
+    ) -> Result<Self, AppStateError> {
         let route_ed25519_authority =
             pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority::load_from_env()?
                 .map(std::sync::Arc::new);
+        let db = credentials_pool.db();
         Self::from_pools_with_lifecycle(
-            pool.clone(),
-            pplx_space_postgres_pool::CredentialsPool::shared(pool),
+            db,
+            credentials_pool,
             pplx_space_service_lifecycle::DrainSignal::new(),
             CancellationToken::new(),
             TaskTracker::new(),
