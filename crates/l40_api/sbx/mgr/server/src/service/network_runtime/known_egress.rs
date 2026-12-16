@@ -266,13 +266,17 @@ fn known_egress_domains_from_assignment(
 #[derive(Debug, Default)]
 pub(crate) struct NetGatewayLaunchConfig {
     pub(super) known_egress_domains: Vec<DomainName>,
+    pub(super) platform_allow_domains: Vec<DomainName>,
 }
 
 pub(crate) fn net_gateway_launch_config(
     feature_flags: &pplx_space_feature_flags::FeatureFlagClient,
     sandbox_id: &str,
 ) -> NetGatewayLaunchConfig {
-    net_gateway_launch_config_with(feature_flags, sandbox_id, KnownEgressConfig::current())
+    NetGatewayLaunchConfig {
+        platform_allow_domains: super::platform_allow::platform_allow_domains().to_vec(),
+        ..net_gateway_launch_config_with(feature_flags, sandbox_id, KnownEgressConfig::current())
+    }
 }
 
 /// [`net_gateway_launch_config`] against a supplied deploy-time configuration.
@@ -288,6 +292,7 @@ fn net_gateway_launch_config_with(
 ) -> NetGatewayLaunchConfig {
     NetGatewayLaunchConfig {
         known_egress_domains: known_egress_domains(feature_flags, sandbox_id, known_egress),
+        platform_allow_domains: Vec::new(),
     }
 }
 

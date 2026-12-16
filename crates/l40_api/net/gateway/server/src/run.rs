@@ -70,6 +70,9 @@ pub struct NetGatewayRunConfig {
     /// Exact domains whose failed DNS or TCP flows are logged; see
     /// [`KnownEgressState`] for which failures are errors.
     pub known_egress_domains: Vec<DomainName>,
+    /// Exact domains a default-deny policy allows in addition to its own
+    /// rules; see [`GatewayNetworkState::with_platform_allow_domains`].
+    pub platform_allow_domains: Vec<DomainName>,
     /// May be partial while execution identity is being enriched.
     pub route_identity: Option<SpaceApiRouteIdentity>,
     /// The W3C `traceparent` of the traced launch that started this gateway,
@@ -291,7 +294,8 @@ pub async fn run(
     } else {
         GatewayNetworkState::pending_policy()
     }
-    .with_readiness_metrics();
+    .with_readiness_metrics()
+    .with_platform_allow_domains(config.platform_allow_domains.clone());
     let policy_loader = host_control_policy_loader(
         config.sandbox_id,
         stats.clone(),

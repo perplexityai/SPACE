@@ -26,6 +26,7 @@ fn known_egress_assignment_becomes_gateway_launch_arguments() {
         None,
         &NetGatewayLaunchConfig {
             known_egress_domains: domains,
+            ..Default::default()
         },
     );
 
@@ -71,6 +72,7 @@ fn a_known_egress_assignment_reads_the_same_as_an_array_or_as_a_domains_object()
                 None,
                 &NetGatewayLaunchConfig {
                     known_egress_domains: from_object,
+                    ..Default::default()
                 },
             ),
             "--known-egress-domain"
@@ -109,6 +111,7 @@ fn a_known_egress_assignment_reads_the_same_when_flagd_stringifies_the_array() {
                 None,
                 &NetGatewayLaunchConfig {
                     known_egress_domains: from_stringified,
+                    ..Default::default()
                 },
             ),
             "--known-egress-domain"

@@ -18,6 +18,8 @@ mod known_egress;
 pub(crate) use known_egress::{
     NetGatewayLaunchConfig, log_known_egress_configuration, net_gateway_launch_config,
 };
+mod platform_allow;
+pub(crate) use platform_allow::log_platform_allow_configuration;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum NetworkPolicyRefreshError {
@@ -94,6 +96,11 @@ pub(crate) fn netgtw_launch_args(
     }
     for domain in &config.known_egress_domains {
         args.push("--known-egress-domain".to_string());
+        args.push(domain.to_string());
+    }
+    // Only when configured: a gateway binary older than this flag rejects it.
+    for domain in &config.platform_allow_domains {
+        args.push("--platform-allow-domain".to_string());
         args.push(domain.to_string());
     }
     args
