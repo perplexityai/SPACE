@@ -57,6 +57,7 @@ jobs:
         with:
           repo-cache: "true"
           save-repo-cache: "true"
+          save-download-cache: "true"
           repo-cache-prefix: "bazel-repo-contents-kind-v1"
 
       - name: Warm BuildBuddy cache for Kind smoke targets
