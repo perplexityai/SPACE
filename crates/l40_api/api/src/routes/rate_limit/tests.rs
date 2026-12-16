@@ -59,6 +59,13 @@ fn requests_are_keyed_by_their_span_http_route() {
             "/v1/sandboxes",
             "HEAD /v1/sandboxes",
         ),
+        // Extension methods share one key per route.
+        (
+            Method::from_bytes(b"ZZZ").expect("method"),
+            "/v1/sandboxes",
+            "/v1/sandboxes",
+            "_OTHER /v1/sandboxes",
+        ),
     ] {
         assert_eq!(
             request_route(&method, raw, Some(matched)).as_deref(),

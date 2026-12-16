@@ -155,15 +155,31 @@ pub(super) fn retry_after(wait: Duration) -> Duration {
 /// `http.server` span records as `http.route`, such as
 /// `POST /v2/sandboxes/{sandboxID}/connect` or, for a native action route,
 /// `POST /v1/sandboxes/{sandbox_id}:wake`. `None` when no route matched.
+/// A matched path still takes any method and an extension method still
+/// reaches auth, so every extension method shares one `_OTHER` key per route
+/// (OpenTelemetry's spelling): limited, without letting a caller mint keys
+/// and metric tags.
 pub(super) fn request_route(
     method: &Method,
     raw_path: &str,
     matched: Option<&str>,
 ) -> Option<String> {
     let matched = matched?;
+    let label = match *method {
+        Method::GET
+        | Method::HEAD
+        | Method::POST
+        | Method::PUT
+        | Method::PATCH
+        | Method::DELETE
+        | Method::OPTIONS
+        | Method::CONNECT
+        | Method::TRACE => method.as_str(),
+        _ => "_OTHER",
+    };
     let (_, route) =
         ApiHttpSpanMetadata.span_path_and_route(method, &HeaderMap::new(), raw_path, Some(matched));
-    Some(format!("{method} {route}"))
+    Some(format!("{label} {route}"))
 }
 
 /// A refusal in the error shape of the API the path belongs to: native under
