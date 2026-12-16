@@ -38,11 +38,11 @@
 //!   `allowed` or default requires unretiring its memory first.
 //! * **Upgrade on restore is off unless this cluster enabled it.** It's
 //!   permission for a suspended sandbox to restore onto a newer runtime
-//!   environment, so anything short of a stored `true` reads as off: a config
-//!   without the key, a schema without the `config` column (before its
-//!   migration or after its rollback) and, for
-//!   [`get_upgrade_on_restore_enabled`]'s caller, any read error. A stored
-//!   value that isn't a boolean fails the read rather than reading as off.
+//!   environment. A config without the key and a schema without the `config`
+//!   column (before its migration or after its rollback) read as off. A
+//!   stored value that isn't a boolean and a missing row are errors, never
+//!   `true` or `false`, and a caller deciding whether to upgrade treats any
+//!   error as off.
 //! * **The singleton row must exist.** Nothing in the schema protects it from
 //!   a `DELETE`, so a missing row is an error for readers and writers alike,
 //!   never the bootstrap policy.

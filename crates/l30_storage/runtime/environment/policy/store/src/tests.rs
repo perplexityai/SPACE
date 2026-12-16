@@ -785,7 +785,7 @@ async fn a_concurrent_writer_at_the_same_generation_is_refused() -> TestResult {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn upgrade_on_restore_reads_off_without_its_column_or_row() -> TestResult {
+async fn upgrade_on_restore_reads_off_without_its_column_and_fails_without_its_row() -> TestResult {
     use SetUpgradeOnRestoreError as E;
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());

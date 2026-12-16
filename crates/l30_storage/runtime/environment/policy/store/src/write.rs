@@ -431,6 +431,7 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     use SetUpgradeOnRestoreError as E;
+    // `lock_generation`'s query, inline because that returns `GetPolicyError`.
     let current = sqlx::query_scalar::<_, i64>(sql!(
         "SELECT generation
          FROM runtime_environment_policy
