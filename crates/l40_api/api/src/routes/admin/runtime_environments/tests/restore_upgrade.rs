@@ -84,8 +84,8 @@ async fn enable_needs_if_match_and_pause_always_goes_through() -> TestResult {
     assert_eq!(h.generation().await?, 1);
     assert!(enabled_in_store(&h.db.pool).await?);
 
-    // A pause without If-Match goes through.
-    let (status, body) = h.put(PATH, pause("rollback")).await;
+    // A pause naming the current generation goes through.
+    let (status, body) = h.put_if_match(PATH, pause("rollback"), "1").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body,
@@ -93,7 +93,8 @@ async fn enable_needs_if_match_and_pause_always_goes_through() -> TestResult {
     );
     assert!(!enabled_in_store(&h.db.pool).await?);
 
-    // Pausing again succeeds, bumps the generation and keeps its reason.
+    // So does one without If-Match; pausing again bumps the generation and
+    // keeps its reason.
     let (status, body) = h.put(PATH, pause("still paused")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["generation"], 3);
@@ -178,6 +179,7 @@ async fn without_the_column_status_reads_paused_and_writes_are_unavailable() -> 
         assert_error_contains(&response, "migration");
     }
     assert_eq!(h.generation().await?, 0);
+    assert_eq!(audited(&h.db.pool).await?, [(503, 2)]);
     Ok(())
 }
 
