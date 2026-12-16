@@ -1712,7 +1712,11 @@ impl SandboxManagerService {
         let sandbox_dir = std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
         let local_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
         let local_vmstate = local_snapshot_dir.join("vmstate");
-        if sandbox.current_local_artifact_id.is_none() && local_vmstate.exists() {
+        let adopt_preexisting_local_vmstate =
+            sandbox.current_local_artifact_id.is_none() && local_vmstate.exists();
+        if rollback_outcome == super::cold_boot_restore::ColdBootRollbackOutcome::Settled
+            && adopt_preexisting_local_vmstate
+        {
             let local_artifact_id = LocalArtifactId::new();
             let local_snapshot_path = local_snapshot_dir.to_string_lossy().into_owned();
             self.local_artifacts
@@ -1772,6 +1776,19 @@ impl SandboxManagerService {
                 ));
             }
             sandbox = self.lookup_sandbox(&sandbox.id)?;
+            if adopt_preexisting_local_vmstate
+                && sandbox.current_local_artifact_id.is_none()
+                && local_vmstate.exists()
+            {
+                let local_artifact_id = LocalArtifactId::new();
+                let local_snapshot_path = local_snapshot_dir.to_string_lossy().into_owned();
+                self.local_artifacts
+                    .adopt_suspended(&sandbox.id, local_artifact_id, &local_snapshot_path)
+                    .map_err(|err| {
+                        Status::internal(format!("db artifact adoption failed: {err}"))
+                    })?;
+                sandbox = self.lookup_sandbox(&sandbox.id)?;
+            }
         }
 
         let restore_lease = if let Some(local_artifact_id) = sandbox.current_local_artifact_id {
@@ -2279,9 +2296,10 @@ impl SandboxManagerService {
                     ));
                 }
                 super::cold_boot_restore::discard_committed_cold_boot_on_reattach(
-                    self.cache_root(),
-                    &self.node_manager,
+                    self,
                     &sandbox.id,
+                    start_ctx.space_api_route_identity.execution_generation,
+                    target_env,
                 )
                 .await;
             }

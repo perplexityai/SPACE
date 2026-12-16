@@ -44,6 +44,8 @@ const PRESERVED_ARMED_FILE: &str = ".cold-boot-restore-armed.json";
 struct ArmedColdBootRollback {
     #[serde(default)]
     attempt_id: Option<Uuid>,
+    #[serde(default)]
+    execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     checkpoint_local_artifact_id: Option<LocalArtifactId>,
     #[serde(default)]
     checkpoint_storage_uri: Option<String>,
@@ -247,6 +249,7 @@ pub(super) async fn preserve_before_cold_boot(
     service: &SandboxManagerService,
     node_client: &mut NodeManagerGrpcClient,
     sandbox: &crate::db::SandboxRow,
+    execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     checkpoint_storage_uri: Option<&str>,
 ) -> Result<Uuid, Status> {
     let effective_artifact_id = sandbox.current_local_artifact_id;
@@ -312,6 +315,7 @@ pub(super) async fn preserve_before_cold_boot(
     let attempt_id = Uuid::now_v7();
     let armed = ArmedColdBootRollback {
         attempt_id: Some(attempt_id),
+        execution_generation,
         checkpoint_local_artifact_id: effective_artifact_id,
         checkpoint_storage_uri: effective_storage_uri.map(str::to_string),
         previous_execution: sandbox.execution_metadata.clone(),
@@ -360,16 +364,23 @@ fn classify_cold_boot_rollback(
     let Some(armed_uri) = record.checkpoint_storage_uri.as_deref() else {
         return ColdBootRollbackDecision::DiscardStale;
     };
-    // URI-only armed record: a newer local checkpoint pin on the row proves
-    // the backup is stale.
-    if current_local_artifact_id.is_some() {
-        return ColdBootRollbackDecision::DiscardStale;
+    // URI-only armed record: an explicit different storage URI proves a
+    // different checkpoint, so stale leftovers can be discarded. A local pin
+    // alone does not prove a newer checkpoint (start.rs can adopt pre-existing
+    // local vmstate bytes under a fresh LocalArtifactId), so fail closed by
+    // keeping the backup armed whenever a local pin is present without a
+    // proven URI mismatch.
+    if let Some(uri) = current_storage_uri {
+        if uri != armed_uri {
+            return ColdBootRollbackDecision::DiscardStale;
+        }
+        return if current_local_artifact_id.is_none() {
+            ColdBootRollbackDecision::Rollback
+        } else {
+            ColdBootRollbackDecision::KeepArmed
+        };
     }
-    match current_storage_uri {
-        Some(uri) if uri == armed_uri => ColdBootRollbackDecision::Rollback,
-        Some(_) => ColdBootRollbackDecision::DiscardStale,
-        None => ColdBootRollbackDecision::KeepArmed,
-    }
+    ColdBootRollbackDecision::KeepArmed
 }
 
 /// Restore preserved local `instance/`, `metadata.json`, and SQLite execution
@@ -497,20 +508,48 @@ pub(super) async fn discard_preserved_cold_boot(
 /// Settle any leftover armed cold-boot marker and backup when a retry
 /// reattaches to a live `Started` runtime (for example after a manager restart
 /// between committing `Started` and running the post-commit finalizer).
+///
+/// Serialized under `cold_boot_backup_lock` and fenced by both the live SQLite
+/// row (still `Started` at `expected_execution_generation` on
+/// `expected_target_env`) and the armed sidecar's recorded
+/// `execution_generation`, so a suspend + newer `ColdBootRestore` arm can never
+/// have its backup deleted by a stale reattach cleanup.
 pub(super) async fn discard_committed_cold_boot_on_reattach(
-    cache_root: &Path,
-    node_manager: &crate::node_manager_transport::NodeManagerConnector,
+    service: &SandboxManagerService,
     sandbox_id: &str,
+    expected_execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
+    expected_target_env: pplx_space_execution_spec::EnvironmentReference,
 ) {
+    let Some(expected_gen) = expected_execution_generation else {
+        return;
+    };
     let lock = cold_boot_backup_lock(sandbox_id);
     let _backup_guard = lock.lock().await;
-    if !preserved_armed_path(cache_root, sandbox_id).exists()
-        && !preserved_metadata_path(cache_root, sandbox_id).exists()
-        && !preserved_snapshot_path(cache_root, sandbox_id).exists()
+    let Ok(live_row) = service.lookup_sandbox(sandbox_id) else {
+        return;
+    };
+    let live_env = live_row
+        .execution_metadata
+        .as_ref()
+        .and_then(pplx_space_execution_spec::ExecutionMetadata::environment);
+    if !live_row.state.is_unowned(SandboxState::Started)
+        || live_row.space_api_route_identity.execution_generation != Some(expected_gen)
+        || live_env != Some(expected_target_env)
     {
         return;
     }
-    discard_preserved_cold_boot_locked(cache_root, node_manager, sandbox_id).await;
+    let cache_root = service.cache_root();
+    let armed_path = preserved_armed_path(cache_root, sandbox_id);
+    let Ok(bytes) = std::fs::read(&armed_path) else {
+        return;
+    };
+    let Ok(record) = serde_json::from_slice::<ArmedColdBootRollback>(&bytes) else {
+        return;
+    };
+    if record.execution_generation != Some(expected_gen) {
+        return;
+    }
+    discard_preserved_cold_boot_locked(cache_root, &service.node_manager, sandbox_id).await;
 }
 
 async fn discard_preserved_cold_boot_locked(

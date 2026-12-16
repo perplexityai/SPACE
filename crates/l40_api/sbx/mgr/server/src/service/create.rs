@@ -1049,6 +1049,7 @@ impl SandboxManagerService {
                 self,
                 &mut node_client,
                 sandbox,
+                execution_generation.or(space_api_route_identity.execution_generation),
                 restored_snapshot.storage_uri.as_deref(),
             )
             .await
