@@ -338,8 +338,8 @@ pub(crate) async fn run_advertiser(
 /// Turns on replacing a running gateway that can't enforce a policy's
 /// forward rules with the installed one that can. Off by default: such a
 /// gateway is then treated like one the installed binary can't help, so the
-/// policy waits, and the gateway keeps its current policy, until an operator
-/// cycles it.
+/// policy waits, and the gateway drops its current policy and stays closed,
+/// until an operator cycles it.
 pub(crate) const REPLACEMENT_ENABLED_ENV: &str =
     "SPACE_SBXMGR_FORWARD_RULES_GATEWAY_REPLACEMENT_ENABLED";
 
