@@ -55,9 +55,17 @@ async fn assert_bounded_growth(phase: CampaignPhase, max_g: f64) -> TestResult {
     };
     for (s, l) in s.iter().zip(&l) {
         let g = l.2 / s.2.max(1.0);
+        let pass = g <= max_g;
+        eprintln!(
+            "PLAN_PARITY | nodeless_growth | phase={phase:?} | label={} | mode={} | small_blocks={:.1} | large_blocks={:.1} | ratio={g:.2} | max={max_g:.2} | pass={pass}",
+            s.0, s.1, s.2, l.2
+        );
+    }
+    for (s, l) in s.iter().zip(&l) {
+        let g = l.2 / s.2.max(1.0);
         assert!(g <= max_g, "{phase:?} {} ({}): {g:.2}x:{}", s.0, s.1, l.3);
     }
-    Ok(())
+    Err(format!("PLAN_PARITY_PROBE (expected failure): {phase:?}; see stderr").into())
 }
 
 async fn measure(n: usize, phase: CampaignPhase) -> TestResult<Option<Vec<Measured>>> {
@@ -65,6 +73,28 @@ async fn measure(n: usize, phase: CampaignPhase) -> TestResult<Option<Vec<Measur
         return Ok(None);
     };
     let pool = &db.pool;
+    if n == ITEMS {
+        let version: String = sqlx::query_scalar(sql!("SELECT version()"))
+            .fetch_one(pool)
+            .await?;
+        let (datname, datcollate, datctype, datlocprovider, daticulocale): (
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = sqlx::query_as(sql!(
+            "SELECT datname::text, datcollate::text, datctype::text, datlocprovider::text,
+                    COALESCE(daticulocale, '')::text
+               FROM pg_database
+              WHERE datname = current_database()"
+        ))
+        .fetch_one(pool)
+        .await?;
+        eprintln!(
+            "PLAN_PARITY | nodeless | phase={phase:?} | server | version={version} | datname={datname} | datcollate={datcollate} | datctype={datctype} | datlocprovider={datlocprovider} | daticulocale={daticulocale}"
+        );
+    }
     let fx = seed_fx(pool, n, phase).await?;
     let analyze = sql!("ANALYZE runtime_upgrade_campaigns, runtime_upgrade_items");
     sqlx::query(analyze).execute(pool).await?;
@@ -78,10 +108,15 @@ async fn measure(n: usize, phase: CampaignPhase) -> TestResult<Option<Vec<Measur
             let (r, rep) = (plan.rows_handled(), plan.repeated_rows_handled());
             let outline = plan.outline();
             let seq = outline.contains("Seq Scan on runtime_upgrade_items");
+            let blocks = plan.blocks_touched();
+            let one_line = outline.replace('\n', " ; ");
+            eprintln!(
+                "PLAN_PARITY | nodeless | phase={phase:?} | n={n} | label={label} | mode={mode} | blocks={blocks:.1} | seq={seq} | rows={r:.1} | rep={rep:.1} | outline={one_line}"
+            );
             assert!(!seq, "{label} ({mode}):{outline}");
             let ok = r > 0.0 && r <= max_r && (!is_can || rep <= 64.0);
             assert!(ok, "{label} ({mode}): {r}/{rep}:{outline}");
-            out.push(Measured(label, mode, plan.blocks_touched(), outline));
+            out.push(Measured(label, mode, blocks, outline));
         }
     }
     if !is_can {
