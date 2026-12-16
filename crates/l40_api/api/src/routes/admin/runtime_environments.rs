@@ -33,15 +33,22 @@
 
 mod memory;
 mod nodes;
+mod population;
 
 pub use memory::DISK_PINNED_RESTORE_SUPPORTED;
 pub(super) use memory::set_runtime_environment_memory;
 pub(super) use nodes::list_runtime_environment_nodes;
+use population::{AtRisk, read_population};
+pub(super) use population::{
+    Binding, PopulationExecutor, binding, count, get_runtime_environment_population,
+};
 
 #[cfg(test)]
 use nodes::*;
+#[cfg(test)]
+use population::*;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use axum::{
     Extension, Json,
@@ -53,11 +60,11 @@ use axum::{
 use pplx_space_accounts::{NodeId, UserId};
 use pplx_space_execution_spec::{EnvironmentReference, ExecutionPolicyObservation};
 use pplx_space_node_model::NodeRole;
-use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
+use pplx_space_postgres_pool::{Db, DbError, Tx};
 use pplx_space_runtime_environment_policy_store::{
     self as policy_store, GetPolicyError, PolicyChange, PolicyChangeReason, RecordedChange,
-    RuntimeEnvironmentPolicy, RuntimeEnvironmentPolicyRecord, RuntimeEnvironmentState,
-    SetDefaultError, SetEnvironmentStateError,
+    RuntimeEnvironmentPolicyRecord, RuntimeEnvironmentState, SetDefaultError,
+    SetEnvironmentStateError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1071,136 +1078,6 @@ pub(super) struct NodeRuntimePolicyStatus {
     pub(super) conformance: NodePolicyConformance,
 }
 
-/// Work bound to one environment, or to none.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
-struct PopulationCounts {
-    sandboxes: u64,
-    /// `sandboxes`, split by raw `sandboxes.lifecycle`.
-    sandboxes_by_lifecycle: BTreeMap<String, u64>,
-    /// How many of `sandboxes` can't run again: `deleting`, or `failed`
-    /// with no live evidence and nothing the repair
-    /// loop could revert to.
-    sandboxes_not_runnable: u64,
-    template_releases: u64,
-    /// How many of `template_releases` a tag points to or an enabled pool
-    /// config pins: the ones that still create sandboxes.
-    template_releases_in_use: u64,
-}
-
-impl PopulationCounts {
-    fn add_sandboxes(&mut self, lifecycle: String, runnable: bool, count: u64) {
-        self.sandboxes += count;
-        if !runnable {
-            self.sandboxes_not_runnable += count;
-        }
-        *self.sandboxes_by_lifecycle.entry(lifecycle).or_default() += count;
-    }
-
-    /// Sandboxes that can run again. One that can't, per
-    /// [`store::SandboxPopulationRow::runnable`], is reported but strands
-    /// nothing, so it never asks for `strand`.
-    fn runnable_sandboxes(&self) -> u64 {
-        self.sandboxes.saturating_sub(self.sandboxes_not_runnable)
-    }
-
-    /// Whether this work bound to a stopping environment needs `strand`.
-    fn gates(&self) -> bool {
-        self.runnable_sandboxes() > 0 || self.template_releases_in_use > 0
-    }
-
-    fn add(&mut self, other: &Self) {
-        self.sandboxes += other.sandboxes;
-        self.sandboxes_not_runnable += other.sandboxes_not_runnable;
-        self.template_releases += other.template_releases;
-        self.template_releases_in_use += other.template_releases_in_use;
-        for (lifecycle, count) in &other.sandboxes_by_lifecycle {
-            *self
-                .sandboxes_by_lifecycle
-                .entry(lifecycle.clone())
-                .or_default() += count;
-        }
-    }
-}
-
-/// What a binding record says about the environment of one group of rows.
-#[derive(Debug, Eq, PartialEq)]
-pub(super) enum Binding {
-    Bound(EnvironmentReference),
-    /// A record with no environment: legacy work.
-    Unbound,
-    /// No record at all: a sandbox its node publishes no observation of, a
-    /// suspended or restoring one with no snapshot a restore could pick, or a
-    /// failed one with no live
-    /// observation and no repair snapshot, whether or not an execution is
-    /// still live.
-    Unrecorded,
-    /// A recorded environment this build can't parse.
-    Invalid,
-}
-
-pub(super) fn binding(environment_ref: Option<&str>, recorded: bool, malformed: bool) -> Binding {
-    if malformed {
-        return Binding::Invalid;
-    }
-    match environment_ref {
-        Some(value) => value.parse().map_or(Binding::Invalid, Binding::Bound),
-        None if recorded => Binding::Unbound,
-        None => Binding::Unrecorded,
-    }
-}
-
-/// `COUNT(*)` is never negative; a value that somehow is counts as zero
-/// rather than failing the read.
-pub(super) fn count(value: i64) -> u64 {
-    u64::try_from(value).unwrap_or_default()
-}
-
-#[derive(Debug, Default, Eq, PartialEq)]
-struct Population {
-    environments: BTreeMap<EnvironmentReference, PopulationCounts>,
-    unbound: PopulationCounts,
-    unrecorded: PopulationCounts,
-    invalid: PopulationCounts,
-}
-
-impl Population {
-    fn from_rows(
-        sandboxes: Vec<store::SandboxPopulationRow>,
-        template_releases: Vec<store::TemplateReleasePopulationRow>,
-    ) -> Self {
-        let mut population = Self::default();
-        for row in sandboxes {
-            population
-                .counts(binding(
-                    row.environment_ref.as_deref(),
-                    row.recorded,
-                    row.malformed,
-                ))
-                .add_sandboxes(row.lifecycle, row.runnable, count(row.sandboxes));
-        }
-        for row in template_releases {
-            // The release row is its own binding record.
-            let counts =
-                population.counts(binding(row.environment_ref.as_deref(), true, row.malformed));
-            let releases = count(row.template_releases);
-            counts.template_releases += releases;
-            if row.in_use {
-                counts.template_releases_in_use += releases;
-            }
-        }
-        population
-    }
-
-    fn counts(&mut self, binding: Binding) -> &mut PopulationCounts {
-        match binding {
-            Binding::Bound(environment) => self.environments.entry(environment).or_default(),
-            Binding::Unbound => &mut self.unbound,
-            Binding::Unrecorded => &mut self.unrecorded,
-            Binding::Invalid => &mut self.invalid,
-        }
-    }
-}
-
 /// What a block's recheck read before the write: the generation it read at,
 /// and what blocking the environment would stop then.
 struct Recheck {
@@ -1275,214 +1152,6 @@ fn block_at_risk(
             None,
         ) if generation == stopped_at + 1 => Ok(None),
         (BlockCheck::AlreadyStopped { .. }, None) => Err(PolicyMovedDuringRecheck),
-    }
-}
-
-/// `boots_template_twins`: whether this deployment's creates boot the twin
-/// they resolve to ([`crate::controllers::substrate::Substrate::boots_template_twins`]),
-/// so a tag stops counting for a release that has one.
-///
-/// On `&Db` (the block check, the first-default check and the population
-/// report) each read is its own statement on the pool, outside any
-/// transaction; on `&mut Tx` (the recheck under the policy row lock) both
-/// run in the caller's transaction. One body, so the check and the recheck
-/// can't count differently.
-async fn read_population(
-    mut executor: impl PopulationExecutor,
-    boots_template_twins: bool,
-) -> Result<Population, DbError> {
-    let sandboxes = store::sandbox_population(executor.reborrow()).await?;
-    let template_releases =
-        store::template_release_population(executor.reborrow(), boots_template_twins).await?;
-    Ok(Population::from_rows(sandboxes, template_releases))
-}
-
-/// Where [`read_population`] runs its two reads. An [`Executor`] is spent by
-/// one statement, so this hands out a fresh one per read: the pool again, or
-/// a reborrow of the same transaction.
-pub(super) trait PopulationExecutor: Send {
-    fn reborrow(&mut self) -> impl Executor<'_>;
-}
-
-impl PopulationExecutor for &Db {
-    fn reborrow(&mut self) -> impl Executor<'_> {
-        &**self
-    }
-}
-
-impl PopulationExecutor for &mut Tx<'_> {
-    fn reborrow(&mut self) -> impl Executor<'_> {
-        &mut **self
-    }
-}
-
-/// The work a policy write could strand: everything bound to the
-/// environments that would stop executing, and the sandboxes whose
-/// environment this server can't tell, because they have no binding, an
-/// unreadable one, or no record.
-///
-/// A template release counts only while it's in use: creates by tag run it
-/// (where creates boot the twin they resolve to, the release the tagged build
-/// resolves to) or an enabled pool config pins it. A superseded release stays until its
-/// template is deleted, so counting it would make blocking an old environment
-/// need `strand` long after every template was rebuilt; sandboxes already
-/// made from it count on their own. An in-use release counts when it's bound
-/// to a stopping environment, or when its environment can't be told, since
-/// new creates from it may run on the one that stops. All of them are
-/// reported.
-#[derive(Debug, Eq, PartialEq, Serialize)]
-struct AtRisk {
-    /// The environments that would stop executing with work bound to them,
-    /// whether or not that work needs `strand`.
-    environments: Vec<EnvironmentReference>,
-    /// The work bound to `environments`, summed.
-    bound: PopulationCounts,
-    unbound: PopulationCounts,
-    unrecorded: PopulationCounts,
-    invalid: PopulationCounts,
-}
-
-impl AtRisk {
-    fn of<'a>(
-        population: &Population,
-        stopping: impl IntoIterator<Item = (&'a EnvironmentReference, &'a PopulationCounts)>,
-    ) -> Self {
-        let mut environments = Vec::new();
-        let mut bound = PopulationCounts::default();
-        // Every stopping environment with work bound to it is reported;
-        // whether that work needs `strand` is `is_empty`'s question.
-        for (environment, counts) in stopping {
-            if counts.sandboxes > 0 || counts.template_releases > 0 {
-                environments.push(*environment);
-                bound.add(counts);
-            }
-        }
-        Self {
-            environments,
-            bound,
-            unbound: population.unbound.clone(),
-            unrecorded: population.unrecorded.clone(),
-            invalid: population.invalid.clone(),
-        }
-    }
-
-    /// Blocking `environment` stops it executing.
-    fn of_block(population: &Population, environment: EnvironmentReference) -> Self {
-        Self::of(
-            population,
-            population
-                .environments
-                .iter()
-                .filter(|(candidate, _)| **candidate == environment),
-        )
-    }
-
-    /// The first default starts narrowing: every environment with no state,
-    /// or with one that doesn't execute (a block only direct SQL can leave
-    /// without a default), stops executing, other than the new default. Later
-    /// defaults only add the new one as `allowed`, so they never stop
-    /// anything.
-    fn of_first_default(
-        population: &Population,
-        policy: &RuntimeEnvironmentPolicy,
-        default: EnvironmentReference,
-    ) -> Self {
-        Self::of(
-            population,
-            population.environments.iter().filter(|(environment, _)| {
-                **environment != default
-                    && policy
-                        .environments
-                        .get(environment)
-                        .is_none_or(|state| !state.executes())
-            }),
-        )
-    }
-
-    fn is_empty(&self) -> bool {
-        !self.bound.gates()
-            && self.unbound.runnable_sandboxes() == 0
-            && self.unrecorded.runnable_sandboxes() == 0
-            && self.invalid.runnable_sandboxes() == 0
-            // A tag or pool on a release whose environment can't be told may
-            // create on the one that stops.
-            && self.unbound.template_releases_in_use == 0
-            && self.invalid.template_releases_in_use == 0
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct EnvironmentPopulationResponse {
-    environment_ref: EnvironmentReference,
-    /// `null` for an environment with work bound to it but no state row.
-    state: Option<&'static str>,
-    is_default: bool,
-    #[serde(flatten)]
-    counts: PopulationCounts,
-}
-
-/// `GET /runtime-environments/population`.
-#[derive(Debug, Serialize)]
-struct PopulationResponse {
-    /// The policy generation `state` and `is_default` were read at.
-    generation: u64,
-    /// Every environment with a state or with work bound to it.
-    environments: Vec<EnvironmentPopulationResponse>,
-    /// Records with no environment binding: legacy work, which executes as
-    /// the environment it matches.
-    unbound: PopulationCounts,
-    /// Sandboxes with no binding record: no observation from their node, a
-    /// suspended or restoring one with no snapshot a restore could pick, or a
-    /// failed one with no live observation and no repair snapshot.
-    unrecorded: PopulationCounts,
-    /// Records whose environment binding this build can't parse.
-    invalid: PopulationCounts,
-}
-
-fn population_response(
-    policy: &RuntimeEnvironmentPolicy,
-    mut population: Population,
-) -> PopulationResponse {
-    for environment in policy.environments.keys() {
-        population.environments.entry(*environment).or_default();
-    }
-    PopulationResponse {
-        generation: policy.generation,
-        environments: population
-            .environments
-            .into_iter()
-            .map(|(environment, counts)| EnvironmentPopulationResponse {
-                environment_ref: environment,
-                state: policy
-                    .environments
-                    .get(&environment)
-                    .map(|state| state.as_str()),
-                is_default: policy.default_environment == Some(environment),
-                counts,
-            })
-            .collect(),
-        unbound: population.unbound,
-        unrecorded: population.unrecorded,
-        invalid: population.invalid,
-    }
-}
-
-/// `GET /runtime-environments/population`: aggregate counts of sandboxes
-/// and template releases per environment binding. Never a row list.
-pub(super) async fn get_runtime_environment_population(
-    State(state): State<AppState>,
-    Extension(AuthUser(actor)): Extension<AuthUser>,
-) -> Response {
-    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
-        return err.into_response();
-    }
-    let policy = match policy_store::get(&state.pool).await {
-        Ok(policy) => policy,
-        Err(error) => return policy_read_error(error),
-    };
-    match read_population(&state.pool, state.sandbox_controller.boots_template_twins()).await {
-        Ok(population) => Json(population_response(&policy, population)).into_response(),
-        Err(err) => read_db_error(err),
     }
 }
 
