@@ -38,7 +38,7 @@ pub(super) struct PassRecord {
     /// Every item the pass saw.
     pub(super) seen: BTreeSet<String>,
     /// The default each template took this pass.
-    pub(super) template_defaults: BTreeMap<String, ProtoNetworkPolicyV1>,
+    pub(super) template_defaults: BTreeMap<String, AppliedTemplateDefault>,
     /// Template Manager didn't answer within [`TEMPLATE_APPLY_TIMEOUT`], so
     /// the rest of the pass doesn't wait on it again.
     pub(super) template_manager_unanswered: bool,
@@ -64,6 +64,15 @@ impl PassRecord {
             progress.touch();
         }
     }
+}
+
+/// A template default Template Manager took this pass. An inheriting sandbox
+/// is sent with it, and Sandbox Manager keeps the sandbox's override until the
+/// default it serves meets this one.
+#[derive(Debug)]
+pub(super) struct AppliedTemplateDefault {
+    pub(super) policy: ProtoNetworkPolicyV1,
+    pub(super) generation: u64,
 }
 
 /// How long Template Manager may take to store one template's default. The
@@ -315,8 +324,9 @@ pub(super) trait PolicyManagers {
         sandbox_id: &str,
         policy: Option<ProtoNetworkPolicyV1>,
         inherit_template: bool,
+        expected_template_default: Option<&AppliedTemplateDefault>,
         generation: u64,
-    ) -> Result<NetworkPolicyApplyDecision, String>;
+    ) -> Result<NetworkPolicyApplyDecision, tonic::Status>;
 }
 
 /// A connection a pass opens on first use and keeps for the rest of it. A
@@ -380,9 +390,17 @@ impl PolicyManagers for LocalManagers {
         sandbox_id: &str,
         policy: Option<ProtoNetworkPolicyV1>,
         inherit_template: bool,
+        expected_template_default: Option<&AppliedTemplateDefault>,
         generation: u64,
-    ) -> Result<NetworkPolicyApplyDecision, String> {
-        apply_sandbox_policy(sandbox_id, policy, inherit_template, generation, false).await
+    ) -> Result<NetworkPolicyApplyDecision, tonic::Status> {
+        apply_sandbox_policy(
+            sandbox_id,
+            policy,
+            inherit_template,
+            expected_template_default,
+            generation,
+        )
+        .await
     }
 }
 
@@ -715,8 +733,13 @@ where
                 match template_decision_error(decision) {
                     Some(error) => record_element_error(element_errors, &item, error),
                     None => {
-                        pass.template_defaults
-                            .insert(template.template.clone(), policy);
+                        pass.template_defaults.insert(
+                            template.template.clone(),
+                            AppliedTemplateDefault {
+                                policy,
+                                generation: template.generation,
+                            },
+                        );
                     }
                 }
                 if apply_decision_counts_as_applied(decision) {
@@ -772,7 +795,7 @@ where
             && pass
                 .template_defaults
                 .get(&sandbox.template)
-                .is_none_or(|applied| sandbox.policy.as_ref() != Some(applied));
+                .is_none_or(|applied| sandbox.policy.as_ref() != Some(&applied.policy));
         let policy = if inherit_template {
             None
         } else {
@@ -799,11 +822,15 @@ where
             }
             None => {}
         }
+        let expected_template_default = inherit_template
+            .then(|| pass.template_defaults.get(&sandbox.template))
+            .flatten();
         match managers
             .apply_sandbox(
                 &sandbox.sandbox_id,
                 policy,
                 inherit_template,
+                expected_template_default,
                 sandbox.generation,
             )
             .await
@@ -818,6 +845,19 @@ where
                 if apply_decision_counts_as_applied(decision) {
                     stats.sandboxes_applied = stats.sandboxes_applied.saturating_add(1);
                 }
+            }
+            // Sandbox Manager doesn't serve the template's default yet. The
+            // sandbox keeps its override, and the cluster retries the item.
+            Err(status) if pplx_space_sbx_mgr_client::is_template_policy_dependency(&status) => {
+                note_forward_rules(&item, false, node_id, sandbox.generation, "");
+                record_element_error(
+                    element_errors,
+                    &item,
+                    &format!(
+                        "sandbox-manager doesn't serve the template's default yet: {}",
+                        status.message()
+                    ),
+                );
             }
             Err(error) => {
                 return Err(format!(
@@ -1087,18 +1127,20 @@ async fn apply_template_policy(
     }
 }
 
-pub async fn apply_sandbox_policy(
+async fn apply_sandbox_policy(
     sandbox_id: &str,
     policy: Option<ProtoNetworkPolicyV1>,
     inherit_template: bool,
+    expected_template_default: Option<&AppliedTemplateDefault>,
     generation: u64,
-    sync_cluster: bool,
-) -> Result<NetworkPolicyApplyDecision, String> {
+) -> Result<NetworkPolicyApplyDecision, tonic::Status> {
     let mut client = match pplx_space_sbx_mgr_client::connect().await {
         Ok(client) => client,
         Err(error) => {
             tracing::warn!(sandbox_id, %error, "cannot connect to sbx-manager");
-            return Err(format!("connect sbx-manager: {error}"));
+            return Err(tonic::Status::unavailable(format!(
+                "connect sbx-manager: {error}"
+            )));
         }
     };
     match client
@@ -1110,8 +1152,13 @@ pub async fn apply_sandbox_policy(
                 policy_generation: generation,
                 authority: PolicyAuthority::Cluster.as_proto_i32(),
                 sync_to_gateway: false,
+                template_network_policy: expected_template_default
+                    .map(|default| default.policy.clone()),
+                template_network_policy_generation: expected_template_default
+                    .map_or(0, |default| default.generation),
+                template_network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
             },
-            sync_cluster,
+            false,
         ))
         .await
     {
@@ -1125,7 +1172,7 @@ pub async fn apply_sandbox_policy(
                 %error,
                 "failed to apply sandbox network policy"
             );
-            Err(error.to_string())
+            Err(error)
         }
     }
 }

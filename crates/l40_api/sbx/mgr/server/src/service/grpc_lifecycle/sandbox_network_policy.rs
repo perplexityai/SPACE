@@ -39,6 +39,35 @@ pub(super) async fn check_before_refresh<T>(
 }
 
 impl SandboxManagerService {
+    /// An inheriting sandbox keeps its override until the template default
+    /// this Manager serves meets the one the caller expects, so it can't take
+    /// an older default Template Manager has already replaced. A first check
+    /// against an older cached default drops it, so the second fetches what
+    /// Template Manager serves now. Refusals carry the template-policy
+    /// dependency marker.
+    async fn require_expected_template_default(
+        &self,
+        template: &str,
+        req: &SetNetworkPolicyRequest,
+    ) -> Result<(), Status> {
+        let Some(expected) = crate::service::network_policy::template_network_policy_from_proto(
+            req.template_network_policy.as_ref(),
+            req.template_network_policy_generation,
+            req.template_network_policy_authority,
+        )?
+        else {
+            return Ok(());
+        };
+        let policies = &self.template_network_policies;
+        match policies.require_hint(template, &expected, true).await {
+            Err(status) if status.code() == tonic::Code::Unavailable => {
+                policies.require_hint(template, &expected, true).await
+            }
+            checked => checked,
+        }
+        .map(drop)
+    }
+
     pub(in crate::service) async fn get_network_policy(
         &self,
         request: Request<GetNetworkPolicyRequest>,
@@ -123,6 +152,10 @@ impl SandboxManagerService {
         let requested_authority = crate::db::PolicyAuthority::try_from(req.authority)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         require_local_authority_peer(peer.principal(), requested_authority)?;
+        if req.inherit_template {
+            self.require_expected_template_default(&sandbox.template, req)
+                .await?;
+        }
         let desired_generation = set_network_policy_desired_generation(
             &sandbox,
             &policy_override,

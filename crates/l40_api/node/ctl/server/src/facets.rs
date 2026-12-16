@@ -66,7 +66,7 @@ use cluster_deleted_eviction::*;
 pub(crate) use inbound_sandbox_listing::InboundSandboxListing;
 use inventory_publish::*;
 use local_state::*;
-pub use network_policy::*;
+use network_policy::*;
 use port_exposure::*;
 use sandbox_desired_state::*;
 use template_desired_state::*;

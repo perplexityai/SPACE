@@ -438,6 +438,7 @@ impl KubernetesSubstrate {
                     policy_generation: network_policy_generation,
                     authority: authority.as_proto_i32(),
                     sync_to_gateway: true,
+                    ..Default::default()
                 },
                 WARM_POOL_SETUP_RPC_TIMEOUT,
             )

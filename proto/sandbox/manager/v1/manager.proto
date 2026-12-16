@@ -1925,6 +1925,13 @@ message SetNetworkPolicyRequest {
   // than enqueuing the background reconciler. Callers that need the policy
   // enforced before the sandbox is woken should set this.
   bool sync_to_gateway = 6;
+  // The template default the caller expects an inheriting sandbox to take, as
+  // on CreateSandboxRequest. Sandbox Manager keeps the sandbox's override and
+  // answers with a template-policy dependency status until the default it
+  // serves meets this one. Ignored unless inherit_template is set.
+  optional space.net.policy.v1.NetworkPolicyV1 template_network_policy = 7;
+  uint64 template_network_policy_generation = 8;
+  space.net.policy.v1.PolicyAuthority template_network_policy_authority = 9;
 }
 
 message SetNetworkPolicyResponse {

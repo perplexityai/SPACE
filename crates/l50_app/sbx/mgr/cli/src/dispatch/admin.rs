@@ -71,6 +71,7 @@ pub(super) async fn handle(
                         policy_generation: next_generation,
                         authority: PolicyAuthority::Local.as_proto_i32(),
                         sync_to_gateway: false,
+                        ..Default::default()
                     })
                     .await
                     .unwrap_or_else(|error| exit_error(error))
@@ -84,6 +85,7 @@ pub(super) async fn handle(
                         policy_generation: next_generation,
                         authority: PolicyAuthority::Local.as_proto_i32(),
                         sync_to_gateway: false,
+                        ..Default::default()
                     })
                     .await
                     .unwrap_or_else(|error| exit_error(error))

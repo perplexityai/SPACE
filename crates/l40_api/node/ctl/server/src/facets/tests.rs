@@ -2061,8 +2061,12 @@ struct FakeManagers {
     progress: Option<crate::FacetProgress>,
     progress_at_local_read: Option<tokio::time::Instant>,
     sandbox_decision: Option<NetworkPolicyApplyDecision>,
+    /// Sandboxes Sandbox Manager refuses, and how.
+    sandbox_refusals: BTreeMap<String, tonic::Status>,
     applied_templates: Vec<String>,
     applied_sandboxes: Vec<(String, bool)>,
+    /// The generation of the template default each sandbox was sent with.
+    expected_template_generations: Vec<(String, Option<u64>)>,
 }
 
 impl network_policy::PolicyManagers for FakeManagers {
@@ -2102,10 +2106,18 @@ impl network_policy::PolicyManagers for FakeManagers {
         sandbox_id: &str,
         _policy: Option<ProtoNetworkPolicyV1>,
         inherit_template: bool,
+        expected_template_default: Option<&network_policy::AppliedTemplateDefault>,
         _generation: u64,
-    ) -> Result<NetworkPolicyApplyDecision, String> {
+    ) -> Result<NetworkPolicyApplyDecision, tonic::Status> {
         self.applied_sandboxes
             .push((sandbox_id.to_owned(), inherit_template));
+        self.expected_template_generations.push((
+            sandbox_id.to_owned(),
+            expected_template_default.map(|default| default.generation),
+        ));
+        if let Some(status) = self.sandbox_refusals.get(sandbox_id) {
+            return Err(status.clone());
+        }
         Ok(self
             .sandbox_decision
             .unwrap_or(NetworkPolicyApplyDecision::Apply))
@@ -2520,6 +2532,64 @@ async fn templates_the_budget_cut_off_go_first_next_pass() {
     let second = pass(&mut managers, &names, first.deferred_templates).await;
     assert!(second.template_defaults.contains_key("t-7"));
     assert!(second.template_defaults.contains_key("t-8"));
+}
+
+/// An inheriting sandbox goes to Sandbox Manager with the template default
+/// this pass applied, so Sandbox Manager keeps the sandbox's override until
+/// it serves that default. A sandbox Sandbox Manager refuses for that reason
+/// is an item error, and the rest of the batch still goes out.
+#[tokio::test]
+async fn an_inheritor_is_sent_with_the_default_this_pass_applied() {
+    use network_policy::ForwardRuleReaders;
+    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
+    let sandbox = |source: NetworkPolicySource| SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: source as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: "cold".to_owned(),
+    };
+    let waiting = sandbox(NetworkPolicySource::Template);
+    let inheritor = sandbox(NetworkPolicySource::Template);
+    let override_ = sandbox(NetworkPolicySource::Override);
+    let mut managers = FakeManagers::default();
+    managers.sandbox_refusals.insert(
+        waiting.sandbox_id.clone(),
+        pplx_space_sbx_mgr_client::template_policy_dependency_status(tonic::Status::unavailable(
+            "template-manager has not reconciled the requested template policy generation; retry",
+        )),
+    );
+    let mut element_errors = BTreeMap::new();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: vec![TemplateNetworkPolicyState {
+                template: "cold".to_owned(),
+                policy: Some(ProtoNetworkPolicyV1::default()),
+                generation: 7,
+            }],
+            sandboxes: vec![waiting.clone(), inheritor.clone(), override_.clone()],
+        },
+        &mut ReconcileStats::default(),
+        "node-1",
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut network_policy::PassRecord::default(),
+        &mut element_errors,
+    )
+    .await
+    .expect("a sandbox waiting on its template's default doesn't fail the pass");
+
+    assert_eq!(
+        managers.expected_template_generations,
+        [
+            (waiting.sandbox_id.clone(), Some(7)),
+            (inheritor.sandbox_id, Some(7)),
+            (override_.sandbox_id, None),
+        ]
+    );
+    let item = format!("sandbox:{}", waiting.sandbox_id);
+    assert_eq!(element_errors.keys().collect::<Vec<_>>(), [&item]);
+    assert!(element_errors[&item].contains("has not reconciled"));
 }
 
 /// Templates deferred again wait behind the ones already waiting, so a

@@ -1063,6 +1063,7 @@ fn set_policy_request(
         policy_generation,
         authority,
         sync_to_gateway: false,
+        ..Default::default()
     })
 }
 
@@ -1685,4 +1686,153 @@ async fn artifact_backup_refuses_gc_staging() {
         );
     }
     assert_eq!(snapshot_upload_jobs(&service, &id), 0);
+}
+
+/// A Template Manager that serves `egress` at `generation` as the template's
+/// default, as it does once node-controller has stored it.
+fn template_manager_serving(
+    egress: Egress,
+    generation: u64,
+) -> Arc<crate::template_resolver::fake::FakeTemplateResolver> {
+    let policy = wire_policy(egress);
+    Arc::new(crate::template_resolver::fake::FakeTemplateResolver::new(
+        move || {
+            let mut response =
+                tonic::Response::new(pplx_space_template_mgr_client::proto::GetTemplateResponse {
+                    network_policy: Some(policy.clone()),
+                    network_policy_generation: generation,
+                    network_policy_authority: policy_proto::PolicyAuthority::Cluster as i32,
+                    ..Default::default()
+                });
+            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                .receipt(&mut response);
+            Ok(response)
+        },
+    ))
+}
+
+/// A sandbox with a cluster override, on a Sandbox Manager that cached the
+/// template's default at generation 4 before Template Manager began serving
+/// `template_manager`'s.
+async fn override_with_cached_default(
+    template_manager: Arc<crate::template_resolver::fake::FakeTemplateResolver>,
+) -> (SandboxManagerService, String) {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+    crate::db::set_network_policy_fields(
+        &conn,
+        &id,
+        Some(&NetworkPolicyV1::deny_all()),
+        2,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            template_resolver: template_manager,
+            ..SandboxManagerServiceOptions::for_test()
+        },
+    );
+    let cached = EffectiveNetworkPolicy::new(
+        stored_policy(Egress::Deny),
+        4,
+        PolicyAuthority::Cluster,
+        true,
+    );
+    service
+        .template_network_policies
+        .get_or_fetch_with("seed", move |_| async move { Ok(cached) })
+        .await
+        .unwrap();
+    (service, id)
+}
+
+/// Inherit the template's default, expecting `egress` at `generation`.
+fn inherit_expecting(
+    id: &str,
+    egress: Egress,
+    generation: u64,
+) -> tonic::Request<crate::proto::SetNetworkPolicyRequest> {
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+    let mut request = set_policy_request(id, None, true, 3, cluster);
+    let request_body = request.get_mut();
+    request_body.template_network_policy = Some(wire_policy(egress));
+    request_body.template_network_policy_generation = generation;
+    request_body.template_network_policy_authority = cluster;
+    request
+}
+
+/// Template Manager stored the default node-controller expects, but Sandbox
+/// Manager still had the older one cached: it fetches the default again and
+/// the sandbox inherits it.
+#[tokio::test]
+async fn an_inheritor_takes_the_expected_default_once_template_manager_serves_it() {
+    let template_manager = template_manager_serving(Egress::Allow, 5);
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+
+    service
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+        .await
+        .expect("the older cached default is fetched again");
+
+    assert!(
+        service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .network_policy_override
+            .is_none()
+    );
+    assert_eq!(template_manager.lookups().len(), 1);
+    drain_service_tasks(&service).await;
+}
+
+/// While the default Sandbox Manager can serve doesn't meet the one
+/// node-controller expects, the sandbox keeps its override and the answer is
+/// a template-policy dependency status.
+#[tokio::test]
+async fn an_inheritor_keeps_its_override_until_the_expected_default_is_served() {
+    for (name, template_manager, code) in [
+        (
+            "template-manager is older",
+            template_manager_serving(Egress::Allow, 4),
+            tonic::Code::Unavailable,
+        ),
+        (
+            "template-manager differs at that generation",
+            template_manager_serving(Egress::Deny, 5),
+            tonic::Code::FailedPrecondition,
+        ),
+        (
+            "template-manager doesn't answer",
+            Arc::new(
+                crate::template_resolver::fake::FakeTemplateResolver::refusing(
+                    tonic::Status::unavailable("template-manager is restarting"),
+                ),
+            ),
+            tonic::Code::Internal,
+        ),
+    ] {
+        let (service, id) = override_with_cached_default(template_manager).await;
+
+        let error = service
+            .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code(), code, "{name}: {error}");
+        assert!(
+            pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+            "{name}"
+        );
+        let row = service.lookup_sandbox(&id).unwrap();
+        assert_eq!(
+            row.network_policy_override,
+            Some(NetworkPolicyV1::deny_all()),
+            "{name}"
+        );
+        assert_eq!(row.network_policy_generation, 2, "{name}");
+        drain_service_tasks(&service).await;
+    }
 }
