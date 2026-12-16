@@ -666,6 +666,160 @@ async fn memory_retirement_transitions_pre_migration_and_locks() -> TestResult {
     Ok(())
 }
 
+async fn set_upgrade_on_restore_committed(
+    pool: &PgPool,
+    enabled: bool,
+    expected_generation: Option<u64>,
+    reason: &str,
+) -> Result<u64, SetUpgradeOnRestoreError> {
+    let mut tx = pool.begin().await.map_err(DbError::from)?;
+    let generation =
+        set_upgrade_on_restore_enabled(&mut *tx, enabled, expected_generation, &change(reason))
+            .await?;
+    tx.commit().await.map_err(DbError::from)?;
+    Ok(generation)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn upgrade_on_restore_is_off_until_enabled_and_records_each_change() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
+    assert_eq!(get_generation(p).await?, 0);
+
+    assert_eq!(
+        set_upgrade_on_restore_committed(p, true, Some(0), "enable").await?,
+        1
+    );
+    assert!(get_upgrade_on_restore_enabled(p).await?);
+    let record = get_record(p).await?;
+    assert_eq!(record.policy.generation, 1);
+    let last = record.last_change.expect("the enable is recorded");
+    assert_eq!(last.updated_by, Some(UserId::from_uuid(SEED_USER)));
+    assert_eq!(last.reason, "enable");
+
+    // Disabling twice succeeds both times, and each records its own reason.
+    assert_eq!(
+        set_upgrade_on_restore_committed(p, false, Some(1), "disable").await?,
+        2
+    );
+    assert_eq!(
+        set_upgrade_on_restore_committed(p, false, None, "disable again").await?,
+        3
+    );
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
+    let last = get_record(p)
+        .await?
+        .last_change
+        .expect("the disable is recorded");
+    assert_eq!(last.reason, "disable again");
+
+    // Other policy writes leave the flag as it is.
+    set_upgrade_on_restore_committed(p, true, None, "enable").await?;
+    set_default_committed(p, environment(0)).await?;
+    let mut tx = p.begin().await?;
+    set_legacy_unbound_allowed(&mut *tx, false, &change("disable legacy")).await?;
+    tx.commit().await?;
+    assert!(get_upgrade_on_restore_enabled(p).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stale_generation_writes_nothing() -> TestResult {
+    use SetUpgradeOnRestoreError as E;
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    assert!(matches!(
+        set_upgrade_on_restore_committed(p, true, Some(1), "ahead").await,
+        Err(E::StaleGeneration {
+            expected: 1,
+            current: 0
+        })
+    ));
+    set_default_committed(p, environment(0)).await?;
+    assert!(matches!(
+        set_upgrade_on_restore_committed(p, true, Some(0), "behind").await,
+        Err(E::StaleGeneration {
+            expected: 0,
+            current: 1
+        })
+    ));
+    let record = get_record(p).await?;
+    assert_eq!(record.policy.generation, 1);
+    assert_eq!(
+        record.last_change.map(|c| c.reason).as_deref(),
+        Some("set default")
+    );
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_concurrent_writer_at_the_same_generation_is_refused() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(3).await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    let mut first = p.begin().await?;
+    set_upgrade_on_restore_enabled(&mut *first, true, Some(0), &change("enable")).await?;
+    let p2 = p.clone();
+    let second = tokio::spawn(async move {
+        set_upgrade_on_restore_committed(&p2, false, Some(0), "disable").await
+    });
+    wait_for_locked_query(p, "%SELECT generation%FOR UPDATE%", &second).await?;
+    first.commit().await?;
+    assert!(matches!(
+        second.await?,
+        Err(SetUpgradeOnRestoreError::StaleGeneration {
+            expected: 0,
+            current: 1
+        })
+    ));
+    assert!(get_upgrade_on_restore_enabled(p).await?);
+    assert_eq!(get_generation(p).await?, 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn upgrade_on_restore_reads_off_without_its_column_or_row() -> TestResult {
+    use SetUpgradeOnRestoreError as E;
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    // The schema before the column's migration, or after its rollback.
+    sqlx::query(sql!(
+        "ALTER TABLE runtime_environment_policy DROP COLUMN upgrade_on_restore_enabled"
+    ))
+    .execute(p)
+    .await?;
+    assert!(!get_upgrade_on_restore_enabled(p).await?);
+    assert!(matches!(
+        set_upgrade_on_restore_committed(p, true, Some(0), "early").await,
+        Err(E::SchemaNotMigrated)
+    ));
+    assert_eq!(get_generation(p).await?, 0);
+    set_default_committed(p, environment(0)).await?;
+    assert_eq!(get(p).await?.generation, 1);
+
+    sqlx::query(sql!("DELETE FROM runtime_environment_policy"))
+        .execute(p)
+        .await?;
+    assert!(matches!(
+        get_upgrade_on_restore_enabled(p).await,
+        Err(GetPolicyError::PolicyRowMissing)
+    ));
+    assert!(matches!(
+        set_upgrade_on_restore_committed(p, false, None, "gone").await,
+        Err(E::PolicyRowMissing)
+    ));
+    Ok(())
+}
+
 async fn wait_for_locked_query<T>(
     p: &PgPool,
     pat: &str,

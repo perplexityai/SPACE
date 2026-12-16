@@ -156,6 +156,20 @@ pub enum SetLegacyUnboundAllowedError {
     Database(#[from] DbError),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum SetUpgradeOnRestoreError {
+    #[error("the runtime environment policy row is missing")]
+    PolicyRowMissing,
+    #[error("the policy is at generation {current}, not the expected {expected}")]
+    StaleGeneration { expected: u64, current: u64 },
+    #[error("runtime environment policy generation {0} is negative")]
+    InvalidGeneration(i64),
+    #[error("the runtime_environment_policy upgrade-on-restore migration has not been applied yet")]
+    SchemaNotMigrated,
+    #[error(transparent)]
+    Database(#[from] DbError),
+}
+
 /// The policy row as seen under its row lock.
 struct LockedPolicy {
     default_environment_ref: Option<String>,
@@ -389,6 +403,59 @@ where
     .execute((&mut *tx).into_sqlx())
     .await
     .map_err(DbError::from)?;
+    Ok(bump_generation(tx, change).await?)
+}
+
+/// Enable (`true`) or disable (`false`) upgrading suspended sandboxes to a
+/// newer runtime environment when they restore. Returns the new generation.
+/// The caller must pass its open transaction.
+///
+/// `expected_generation` is the generation the caller decided at, as an
+/// admin write's `If-Match` names it; `None` writes unconditionally. It's
+/// compared under the policy row lock, so a write that landed after the
+/// caller's read is refused with [`SetUpgradeOnRestoreError::StaleGeneration`]
+/// and nothing is written. The caller then rolls back and rereads. Writing the
+/// value already stored still bumps the generation and records the change, as
+/// every verb here does, so a repeated disable succeeds and leaves its reason.
+pub async fn set_upgrade_on_restore_enabled<C>(
+    tx: &mut C,
+    enabled: bool,
+    expected_generation: Option<u64>,
+    change: &PolicyChange,
+) -> Result<u64, SetUpgradeOnRestoreError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    use SetUpgradeOnRestoreError as E;
+    let current = sqlx::query_scalar::<_, i64>(sql!(
+        "SELECT generation
+         FROM runtime_environment_policy
+         WHERE singleton
+         FOR UPDATE"
+    ))
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await
+    .map_err(DbError::from)?
+    .ok_or(E::PolicyRowMissing)?;
+    let current = u64::try_from(current).map_err(|_| E::InvalidGeneration(current))?;
+    if let Some(expected) = expected_generation.filter(|&expected| expected != current) {
+        return Err(E::StaleGeneration { expected, current });
+    }
+    let update = sqlx::query(sql!(
+        "UPDATE runtime_environment_policy
+         SET upgrade_on_restore_enabled = $1
+         WHERE singleton"
+    ))
+    .bind(enabled)
+    .execute((&mut *tx).into_sqlx())
+    .await;
+    if let Err(err) = update {
+        let err = DbError::from(err);
+        if err.sqlstate() == Some("42703") {
+            return Err(E::SchemaNotMigrated);
+        }
+        return Err(E::Database(err));
+    }
     Ok(bump_generation(tx, change).await?)
 }
 
