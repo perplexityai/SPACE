@@ -161,24 +161,28 @@ async fn an_out_of_date_view_conflicts_and_bad_documents_are_refused() {
     }
     // A blank or zero version would be no precondition at all.
     let oversized = format!(r#"{{"default": 1{}}}"#, " ".repeat(64 * 1024));
-    for (document, version) in [
-        ("[]", None),
-        (r#"{"a": 0}"#, None),
-        (oversized.as_str(), None),
-        ("{}", Some("")),
-        ("{}", Some("0")),
-        ("{}", Some("00")),
-    ] {
+    // A document the parser refuses is `Invalid`, whatever the version.
+    for document in ["[]", r#"{"a": 0}"#, oversized.as_str()] {
         let (store, log) = store(|_, _| status(StatusCode::INTERNAL_SERVER_ERROR));
         let error = store
-            .replace(document, version, "ops@example.com")
+            .replace(document, Some("7"), "ops@example.com")
             .await
             .expect_err("refused");
         assert!(
-            matches!(
-                error,
-                LimitsStoreError::Invalid(_) | LimitsStoreError::InvalidVersion
-            ),
+            matches!(error, LimitsStoreError::Invalid(_)),
+            "{document:.20}: {error}"
+        );
+        assert!(log.lock().expect("log").is_empty());
+    }
+    // A valid document at a blank or zero version is `InvalidVersion`.
+    for version in ["", "0", "00"] {
+        let (store, log) = store(|_, _| status(StatusCode::INTERNAL_SERVER_ERROR));
+        let error = store
+            .replace("{}", Some(version), "ops@example.com")
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(error, LimitsStoreError::InvalidVersion),
             "{version:?}: {error}"
         );
         assert!(log.lock().expect("log").is_empty());
