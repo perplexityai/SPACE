@@ -276,6 +276,38 @@ impl FlowOutcome {
             }
         }
     }
+
+    /// The opt-in OCSF decision record for this flow. A cancelled flow has no
+    /// record: cancellation can land before or after admission, so it does not
+    /// say what policy decided.
+    fn ocsf_decision(
+        &self,
+        sandbox_id: &'static str,
+        src: Option<SocketAddr>,
+        dst: SocketAddr,
+    ) -> Option<crate::ocsf::Decision> {
+        use crate::ocsf::Decision;
+        let tcp = EgressProtocol::Tcp;
+        match self {
+            Self::Cancelled => None,
+            Self::Rejected(Rejection::Admission(denial)) => Some(Decision::tcp_admission_denied(
+                sandbox_id, src, dst, *denial,
+            )),
+            Self::Rejected(Rejection::PolicyMissing(_) | Rejection::TlsInterception(_)) => Some(
+                Decision::blocked(sandbox_id, tcp, src, dst, self.metric_tags().1),
+            ),
+            Self::Relayed(_)
+            | Self::HandledDns { .. }
+            | Self::InspectedTls
+            | Self::RelayFailed(_) => Some(Decision::allowed(
+                sandbox_id,
+                tcp,
+                src,
+                dst,
+                self.metric_tags().1,
+            )),
+        }
+    }
 }
 
 /// Who refused the flow, and why. The state says it was refused; these say by
@@ -424,6 +456,8 @@ impl TcpProxy {
             permit,
         } = accepted;
         let _permit = permit;
+        // Read before `handle` takes the stream; only the decision record uses it.
+        let src = client.peer_addr().ok();
 
         self.stats.tcp_active.fetch_add(1, Ordering::Relaxed);
         let shutdown = self.shutdown_token.child_token();
@@ -438,6 +472,9 @@ impl TcpProxy {
             outcome = self.handle(client, dst, &shutdown) => outcome,
             _ = shutdown.cancelled() => (None, FlowOutcome::Cancelled),
         };
+        if let Some(decision) = outcome.ocsf_decision(self.sandbox_id, src, dst) {
+            decision.emit();
+        }
         self.record(dst, host.as_ref(), outcome);
         self.stats.tcp_active.fetch_sub(1, Ordering::Relaxed);
     }

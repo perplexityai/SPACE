@@ -1059,3 +1059,41 @@ fn refusal_warning_budget_separates_details_within_one_outcome() {
         (false, 0)
     );
 }
+
+#[test]
+fn ocsf_decision_follows_the_admission_outcome() {
+    use crate::ocsf::Disposition;
+
+    let src: SocketAddr = "10.0.0.2:40000".parse().unwrap();
+    let dst: SocketAddr = "192.0.2.10:443".parse().unwrap();
+    let decision = |outcome: FlowOutcome| outcome.ocsf_decision("sbx-test", Some(src), dst);
+
+    assert_eq!(decision(FlowOutcome::Cancelled), None);
+
+    let guardrail = decision(FlowOutcome::Rejected(Rejection::Admission(
+        TcpAdmissionDenial::DnsAttribution(DenyReason::PlatformGuardrail {
+            guardrail_id: "test",
+        }),
+    )))
+    .unwrap();
+    assert_eq!(guardrail.disposition, Disposition::Blocked);
+    assert_eq!(guardrail.reason, "platform_guardrail");
+    assert_eq!(guardrail.rule, Some("test"));
+    assert_eq!(guardrail.src, Some(src));
+
+    let not_ready = decision(FlowOutcome::Rejected(Rejection::PolicyMissing(
+        PolicyNotReady::PendingPolicyTimeout,
+    )))
+    .unwrap();
+    assert_eq!(not_ready.disposition, Disposition::Blocked);
+    assert_eq!(not_ready.rule, None);
+
+    // A flow the policy admitted stays admitted in the record even when the
+    // upstream connect then fails.
+    let connect_failed = decision(FlowOutcome::RelayFailed(RelayFailure::Connect(
+        io::Error::new(io::ErrorKind::ConnectionRefused, "test connect failure").into(),
+    )))
+    .unwrap();
+    assert_eq!(connect_failed.disposition, Disposition::Allowed);
+    assert_eq!(connect_failed.reason, "connect");
+}

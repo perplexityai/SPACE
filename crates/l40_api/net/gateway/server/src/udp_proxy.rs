@@ -685,6 +685,16 @@ impl UdpProxy {
                 reason = decision.label(),
                 "denied UDP egress"
             );
+            if let EgressDecision::Deny { reason } = decision {
+                crate::ocsf::Decision::denied(
+                    self.sandbox_id,
+                    EgressProtocol::Udp,
+                    Some(flow.guest_src),
+                    flow.orig_dst,
+                    reason,
+                )
+                .emit();
+            }
             return;
         }
 
@@ -981,6 +991,16 @@ impl UdpProxy {
         let dead = Arc::new(AtomicBool::new(false));
         let completion = SessionCompletion::new();
         let session_id = self.take_next_session_id();
+        // One record per new flow, not per datagram: admission already passed
+        // in `forward_udp_bytes`, and later datagrams reuse this session.
+        crate::ocsf::Decision::allowed(
+            self.sandbox_id,
+            EgressProtocol::Udp,
+            Some(flow.guest_src),
+            flow.orig_dst,
+            "session_created",
+        )
+        .emit();
         let task = ResponseTask {
             sandbox_id: self.sandbox_id,
             flow,
