@@ -103,7 +103,7 @@ pub fn cold_boot_empty_disk_slots(config: &Value) -> Result<EmptyDiskSlots, Boot
         .and_then(|count| EmptyDiskSlots::new(count).ok())
         .ok_or(BootConfigError::Invalid("too many empty disk slots"))?;
     let expected = drives(serde_json::Map::new(), count);
-    if rest != &expected[1..] {
+    if rest.iter().ne(expected.iter().skip(1)) {
         return Err(BootConfigError::Invalid(
             "unexpected drive after the root disk",
         ));
