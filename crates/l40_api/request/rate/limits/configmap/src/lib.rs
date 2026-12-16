@@ -8,15 +8,12 @@
 //! `kubectl rollout restart` does, so new pods start with the new limits.
 //! Each change is logged; there is no other history.
 //!
-//! [`LimitsStoreConfig`] is where a process learns which ConfigMap and
-//! Deployments those are.
+//! Which ConfigMap and Deployments those are is a
+//! [`pplx_space_request_rate_limits::LimitsStoreConfig`], parsed there with
+//! every other rate-limit setting.
 
-mod config;
 mod store;
 
-pub use config::{
-    CONFIGMAP_ENV, DEFAULT_DEPLOYMENTS, DEPLOYMENTS_ENV, LimitsStoreConfig, LimitsStoreConfigError,
-};
 pub use store::{LimitsStore, LimitsStoreError, StoredLimits};
 
 /// The ConfigMap key holding the limits document.

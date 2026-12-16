@@ -3,12 +3,15 @@ import { Alert, App, Button, Descriptions, Input, Space, Typography } from 'antd
 import { ReloadOutlined } from '@ant-design/icons';
 
 import { ApiError, adminApi } from '@/lib/api';
-import { rateLimitsProblem, requestGenerations } from '@/lib/rate-limits';
+import { requestGenerations } from '@/lib/rate-limits';
 
 const { Title, Text, Paragraph } = Typography;
 
 // `GET|PUT /admin/api/v1/rate-limits` (routes/admin/rate_limits.rs): the
-// request-rate limits the API pods read from their ConfigMap at startup.
+// request-rate limits the API pods read from their ConfigMap at startup. The
+// page doesn't check a draft itself: the API checks it with the parser the
+// pods read it with (`RequestRateLimits::parse`), and its 400 says what is
+// wrong.
 interface StoredLimits {
   limits: string | null;
   version: string | null;
@@ -48,7 +51,6 @@ export default function RateLimitsPage() {
 
   useEffect(load, []);
 
-  const problem = rateLimitsProblem(draft);
   const busy = loading || saving;
 
   // Saving the stored document unchanged is allowed: after a failed
@@ -111,11 +113,9 @@ export default function RateLimitsPage() {
         spellCheck={false}
         style={{ fontFamily: 'monospace' }}
         disabled={stored === null || busy}
-        status={problem ? 'error' : undefined}
         aria-label="Rate limits JSON"
       />
-      {problem && <Text type="danger">{problem}</Text>}
-      <Button type="primary" onClick={save} loading={saving} disabled={stored === null || busy || problem !== null}>
+      <Button type="primary" onClick={save} loading={saving} disabled={stored === null || busy}>
         Save
       </Button>
     </Space>

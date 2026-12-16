@@ -27,8 +27,6 @@ fn a_document_lists_limits_by_route_with_a_default() {
 #[test]
 fn a_document_that_is_not_an_object_of_limits_fails() {
     for document in [
-        "",
-        " ",
         "not json",
         "[]",
         "5",
@@ -45,6 +43,26 @@ fn a_document_that_is_not_an_object_of_limits_fails() {
     assert_eq!(
         RequestRateLimits::parse(r#"{"POST /v1/sandboxes": 0}"#),
         Err("POST /v1/sandboxes: every limit must be at least 0.001".to_owned())
+    );
+}
+
+#[test]
+fn a_blank_document_is_the_default_and_an_oversized_one_fails() {
+    for document in ["", " ", " \n"] {
+        assert_eq!(
+            RequestRateLimits::parse(document),
+            Ok(RequestRateLimits::default()),
+            "{document:?}"
+        );
+    }
+    let at_cap = format!("{{}}{}", " ".repeat(MAX_DOCUMENT_BYTES - 2));
+    assert_eq!(
+        RequestRateLimits::parse(&at_cap),
+        Ok(RequestRateLimits::default())
+    );
+    assert_eq!(
+        RequestRateLimits::parse(&format!("{at_cap} ")),
+        Err("the document is over 65536 bytes".to_owned())
     );
 }
 
