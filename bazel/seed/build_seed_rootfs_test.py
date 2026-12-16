@@ -82,8 +82,8 @@ version = "0.8.2"
             tmp_path = Path(tmp)
             apt_tar = tmp_path / "apt.tar"
             with tarfile.open(apt_tar, "w") as tf:
-                # Setuid sudo binary
-                sudo_info = tarfile.TarInfo("./usr/bin/sudo")
+                # Setuid sudo-rs binary (Ubuntu 26.04 alternatives target)
+                sudo_info = tarfile.TarInfo("./usr/lib/cargo/bin/sudo")
                 sudo_data = b"ELF-sudo"
                 sudo_info.size = len(sudo_data)
                 sudo_info.mode = 0o4755
@@ -174,6 +174,22 @@ version = "0.8.2"
                 (staging / "etc/alternatives/which").readlink().as_posix(),
                 "/usr/bin/which.debianutils",
             )
+            self.assertEqual(
+                (staging / "usr/bin/sudo").readlink().as_posix(),
+                "/etc/alternatives/sudo",
+            )
+            self.assertEqual(
+                (staging / "etc/alternatives/sudo").readlink().as_posix(),
+                "/usr/lib/cargo/bin/sudo",
+            )
+            self.assertEqual(
+                (staging / "usr/bin/sudoedit").readlink().as_posix(),
+                "/etc/alternatives/sudoedit",
+            )
+            self.assertEqual(
+                (staging / "etc/alternatives/sudoedit").readlink().as_posix(),
+                "/usr/lib/cargo/bin/sudo",
+            )
 
             # Guest apt/dpkg configuration and directories present
             self.assertTrue((staging / "etc/apt/sources.list.d/ubuntu.sources").is_file())
@@ -182,7 +198,7 @@ version = "0.8.2"
             self.assertTrue((staging / "var/lib/dpkg/status").is_file())
 
             # Critical metadata recorded accurately
-            self.assertEqual(meta["usr/bin/sudo"].mode, 0o4755)
+            self.assertEqual(meta["usr/lib/cargo/bin/sudo"].mode, 0o4755)
             self.assertEqual(meta["etc/sudoers"].mode, 0o440)
             self.assertEqual(meta["etc/sudoers.d/user"].mode, 0o440)
             self.assertEqual(meta["etc/shadow"].mode, 0o640)
@@ -193,7 +209,7 @@ version = "0.8.2"
 
             fixups = build_seed_rootfs.generate_debugfs_fixups(staging, meta)
             joined = "\n".join(fixups)
-            self.assertIn('sif "/usr/bin/sudo" mode 0104755', joined)
+            self.assertIn('sif "/usr/lib/cargo/bin/sudo" mode 0104755', joined)
             self.assertIn('sif "/etc/sudoers" mode 0100440', joined)
             self.assertIn('sif "/etc/shadow" gid 42', joined)
             self.assertIn('sif "/etc/shadow" mode 0100640', joined)

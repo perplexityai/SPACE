@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import posixpath
 import re
 import subprocess
 import unittest
@@ -77,7 +78,42 @@ def _stat_inode(debugfs_bin: str, rootfs: str, path: str) -> dict[str, str]:
     m = re.search(r"Device major/minor number:\s+(\d+:\d+)", out)
     if m:
         info["dev"] = m.group(1)
+    m = re.search(r'Fast link dest:\s+"([^"]*)"', out)
+    if m:
+        info["link_target"] = m.group(1)
     return info
+
+
+def _readlink(debugfs_bin: str, rootfs: str, path: str, st: dict[str, str]) -> str:
+    if "link_target" in st:
+        return st["link_target"]
+    proc = subprocess.run(
+        [debugfs_bin, "-R", f"cat {path}", rootfs],
+        env=_tool_env(),
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    target = proc.stdout.rstrip("\n")
+    if not target:
+        raise AssertionError(f"empty symlink target for {path}:\nstat={st.get('raw', '')}")
+    return target
+
+
+def _resolve_symlink_chain(
+    debugfs_bin: str, rootfs: str, path: str, max_hops: int = 16
+) -> tuple[str, dict[str, str]]:
+    cur = path
+    for _ in range(max_hops):
+        st = _stat_inode(debugfs_bin, rootfs, cur)
+        if st.get("type") != "symlink":
+            return cur, st
+        target = _readlink(debugfs_bin, rootfs, cur, st)
+        if target.startswith("/"):
+            cur = posixpath.normpath(target)
+        else:
+            cur = posixpath.normpath(posixpath.join(posixpath.dirname(cur), target))
+    raise AssertionError(f"symlink chain exceeded {max_hops} hops starting at {path} (at {cur})")
 
 
 class VerifySeedRootfsTest(unittest.TestCase):
@@ -108,7 +144,7 @@ class VerifySeedRootfsTest(unittest.TestCase):
 
     def test_critical_permissions_and_ownership(self) -> None:
         checks = [
-            ("/usr/bin/sudo", "regular", "04755", "0", "0"),
+            ("/usr/lib/cargo/bin/sudo", "regular", "04755", "0", "0"),
             ("/etc/sudoers", "regular", "0440", "0", "0"),
             ("/etc/sudoers.d/user", "regular", "0440", "0", "0"),
             ("/home/user", "directory", "0755", "2000", "2000"),
@@ -131,6 +167,14 @@ class VerifySeedRootfsTest(unittest.TestCase):
                 self.assertEqual(st.get("mode"), want_mode, f"{path} mode mismatch: {st}")
                 self.assertEqual(st.get("uid"), want_uid, f"{path} uid mismatch: {st}")
                 self.assertEqual(st.get("gid"), want_gid, f"{path} gid mismatch: {st}")
+
+    def test_sudo_resolves_to_setuid_binary(self) -> None:
+        resolved, st = _resolve_symlink_chain(self.debugfs, self.rootfs, "/usr/bin/sudo")
+        self.assertEqual(resolved, "/usr/lib/cargo/bin/sudo")
+        self.assertEqual(st.get("type"), "regular", f"/usr/bin/sudo target type mismatch: {st}")
+        self.assertEqual(st.get("mode"), "04755", f"/usr/bin/sudo target mode mismatch: {st}")
+        self.assertEqual(st.get("uid"), "0", f"/usr/bin/sudo target uid mismatch: {st}")
+        self.assertEqual(st.get("gid"), "0", f"/usr/bin/sudo target gid mismatch: {st}")
 
     def test_dev_vsock_node(self) -> None:
         st = _stat_inode(self.debugfs, self.rootfs, "/dev/vsock")
@@ -164,6 +208,9 @@ class VerifySeedRootfsTest(unittest.TestCase):
             "/usr/bin/tar",
             "/usr/bin/python3",
             "/usr/bin/sleep",
+            "/usr/bin/gnusleep",
+            "/usr/bin/sudo",
+            "/etc/alternatives/sudo",
             "/usr/bin/ip",
             "/usr/bin/ss",
             "/usr/bin/curl",

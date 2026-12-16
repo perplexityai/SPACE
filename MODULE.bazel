@@ -603,9 +603,27 @@ apt.install(
 )
 use_repo(apt, "worker_noble_apt")
 
-# Hermetic Firecracker seed rootfs packages (Ubuntu 24.04 noble) via rules_distroless.
+# Hermetic Firecracker seed rootfs packages (Ubuntu 26.04 resolute) via
+# rules_distroless. Matches templates/firecracker/recipes/seed.toml: the
+# snapshot timestamp tracks the recipe's minimal cloud image date
+# (release-20260908), so both seed paths resolve the same archive state.
+apt.sources_list(
+    allow_unsigned = True,
+    architectures = ["amd64"],
+    components = [
+        "main",
+        "universe",
+    ],
+    suites = [
+        "resolute",
+        "resolute-updates",
+        "resolute-security",
+    ],
+    types = ["deb"],
+    uris = ["https://snapshot.ubuntu.com/ubuntu/20260908T000000Z"],
+)
 apt.install(
-    dependency_set = "seed_noble_apt",
+    dependency_set = "seed_resolute_apt",
     packages = [
         "apt",
         "base-files",
@@ -618,6 +636,7 @@ apt.install(
         "diffutils",
         "dpkg",
         "findutils",
+        "gnu-coreutils",
         "grep",
         "gzip",
         "hostname",
@@ -640,6 +659,7 @@ apt.install(
         "python3",
         "sed",
         "sudo",
+        "sudo-rs",
         "systemd",
         "systemd-sysv",
         "tar",
@@ -647,12 +667,12 @@ apt.install(
         "util-linux",
     ],
     suites = [
-        "noble",
-        "noble-updates",
-        "noble-security",
+        "resolute",
+        "resolute-updates",
+        "resolute-security",
     ],
 )
-use_repo(apt, "seed_noble_apt")
+use_repo(apt, "seed_resolute_apt")
 
 http_archive(
     name = "aws_cli_linux_x86_64",

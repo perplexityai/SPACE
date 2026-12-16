@@ -36,7 +36,7 @@ _LINUX_AMD64_ONLY = [
 
 cacerts(
     name = "seed_cacerts",
-    package = "@seed_noble_apt//ca-certificates/amd64:data",
+    package = "@seed_resolute_apt//ca-certificates/amd64:data",
 )
 
 py_binary(
@@ -81,7 +81,7 @@ py_binary(
     ],
 )
 
-# Stage 1a: Cached Ubuntu 24.04 base ext4 rootfs (apt packages + CA bundle +
+# Stage 1a: Cached Ubuntu 26.04 base ext4 rootfs (apt packages + CA bundle +
 # static guest config). Has zero dependency on spaced/spaced-svc or Cargo.toml
 # so Rust edits reuse this cached base image without re-unpacking .debs.
 run_binary(
@@ -91,13 +91,13 @@ run_binary(
         "mke2fs.conf",
         ":rootfs_files",
         ":seed_cacerts",
-        "@seed_noble_apt//:flat",
+        "@seed_resolute_apt//:flat",
     ],
     outs = ["base_rootfs.ext4"],
     args = [
         "base",
         "--apt-tar",
-        "$(execpath @seed_noble_apt//:flat)",
+        "$(execpath @seed_resolute_apt//:flat)",
         "--cacerts-tar",
         "$(execpath :seed_cacerts)",
         "--rootfs-files-dir",
