@@ -2621,8 +2621,9 @@ const stoppedMaterializationCheckpoint = "stopped-materialization"
 
 // suspendColdBootCheckpoint is the checkpoint annotation of an ordinary
 // suspended restore that cold-boots the checkpoint's disk under an explicit
-// target environment without restoring VM memory. An older shim or sbx-manager
-// fails closed on the unknown checkpoint instead of silently resuming memory.
+// target environment without restoring VM memory. An older shim forwards it
+// unchanged, and an older sbx-manager only resumes memory for "suspend", so it
+// refuses this checkpoint instead of silently resuming memory.
 const suspendColdBootCheckpoint = "suspend-cold-boot"
 
 func (s *ociSpec) sandboxRestoreTargetEnvironment() *string {

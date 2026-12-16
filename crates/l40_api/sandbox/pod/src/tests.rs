@@ -4511,9 +4511,10 @@ fn a_cold_boot_restore_renders_its_own_checkpoint_and_exact_target() {
     let target = bound_environment();
     let pod = render_suspended_restore(Some(target));
     let annotations = pod.metadata.annotations.as_ref().unwrap();
-    // A distinct checkpoint value, not "suspend": a shim or sandbox-manager
-    // that predates it refuses an unknown checkpoint instead of resuming the
-    // checkpoint's memory under its original environment.
+    // A distinct checkpoint value, not "suspend": a sandbox-manager that
+    // predates it only resumes memory for "suspend", so it refuses this one
+    // instead of resuming the checkpoint's memory under its original
+    // environment.
     assert_eq!(
         annotations
             .get(SANDBOX_CHECKPOINT_ANNOTATION)

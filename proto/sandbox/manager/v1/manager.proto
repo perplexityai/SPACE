@@ -622,8 +622,8 @@ message StartRequest {
   // (`sha256:...`) to cold-boot the suspended sandbox's disk under, without
   // restoring VM memory or mutating the source checkpoint. The attempt it
   // belongs to is `route_identity.activation_attempt_id`, which is required
-  // with it. A sandbox-manager that predates this field refuses the
-  // `suspend-cold-boot` checkpoint as unknown, so it never resumes memory.
+  // with it. A sandbox-manager that predates this field only resumes memory
+  // for a `suspend` checkpoint, so it refuses `suspend-cold-boot`.
   optional string cold_boot_target_environment = 21;
 }
 

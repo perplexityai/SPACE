@@ -7,9 +7,10 @@
 //! `StartRequest.cold_boot_target_environment`.
 //!
 //! The checkpoint value is distinct from `"suspend"` on purpose: a
-//! sandbox-manager that predates this module refuses an unknown checkpoint,
-//! so it never resumes the checkpoint's memory under its original
-//! environment. This module keeps that refusal explicit while the restore
+//! sandbox-manager that predates this module only materializes or resumes a
+//! suspended sandbox for `"suspend"`, so it refuses this checkpoint (no local
+//! row is `NOT_FOUND`, a suspended row is `FAILED_PRECONDITION`) and never
+//! resumes the checkpoint's memory under its original environment. This module keeps that refusal explicit while the restore
 //! path that consumes the intent isn't present: [`refuse_unsupported`] turns a
 //! well-formed intent away with `FAILED_PRECONDITION`.
 
@@ -83,7 +84,8 @@ pub(super) fn decode_cold_boot_restore_intent(
 
 /// Refuse a well-formed cold-boot restore on a worker that can't run one.
 ///
-/// `FAILED_PRECONDITION`, like an unknown checkpoint, so the control plane
+/// `FAILED_PRECONDITION`, like an older sandbox-manager's refusal of this
+/// checkpoint on a suspended row, so the control plane
 /// treats it as this worker's refusal rather than a malformed request.
 pub(super) fn refuse_unsupported(intent: &ColdBootRestoreIntent) -> Status {
     Status::failed_precondition(format!(

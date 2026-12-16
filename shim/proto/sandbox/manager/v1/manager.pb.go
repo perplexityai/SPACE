@@ -3106,8 +3106,8 @@ type StartRequest struct {
 	// (`sha256:...`) to cold-boot the suspended sandbox's disk under, without
 	// restoring VM memory or mutating the source checkpoint. The attempt it
 	// belongs to is `route_identity.activation_attempt_id`, which is required
-	// with it. A sandbox-manager that predates this field refuses the
-	// `suspend-cold-boot` checkpoint as unknown, so it never resumes memory.
+	// with it. A sandbox-manager that predates this field only resumes memory
+	// for a `suspend` checkpoint, so it refuses `suspend-cold-boot`.
 	ColdBootTargetEnvironment *string `protobuf:"bytes,21,opt,name=cold_boot_target_environment,json=coldBootTargetEnvironment,proto3,oneof" json:"cold_boot_target_environment,omitempty"`
 	unknownFields             protoimpl.UnknownFields
 	sizeCache                 protoimpl.SizeCache
