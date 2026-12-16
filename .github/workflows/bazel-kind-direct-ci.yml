@@ -53,11 +53,13 @@ jobs:
         shard: [1, 2, 3, 4, 5]
     # Shadow lane: not a required check during migration while the Bazel-native
     # `rules_oci` + `rules_systemtest` Kind fixture proves parity with `kind-ci.yml`.
-    # Main pushes and merge-queue runs write to the remote cache, so the push
-    # run after a merge finds the result its queue run already produced.
-    environment: ${{ github.repository == 'perplexityai/SPACE' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'merge_group') && 'ci' || '' }}
+    # Main pushes and merge-queue runs for `main` write to the remote cache, so
+    # the push run after a merge finds the result its queue run already
+    # produced. A queue for any other base branch gets neither the `ci`
+    # environment nor the writer key, matching `tools/ci/bazel.sh`.
+    environment: ${{ github.repository == 'perplexityai/SPACE' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) && 'ci' || '' }}
     env:
-      BB_RW_KEY: ${{ github.repository == 'perplexityai/SPACE' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'merge_group') && secrets.BB_RW_KEY || '' }}
+      BB_RW_KEY: ${{ github.repository == 'perplexityai/SPACE' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/'))) && secrets.BB_RW_KEY || '' }}
       BAZEL_REMOTE_EXEC: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
