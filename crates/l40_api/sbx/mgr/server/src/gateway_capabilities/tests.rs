@@ -134,6 +134,47 @@ async fn cache_probes_once_per_binary_identity() {
     );
 }
 
+/// A rollback can rename a different build over the path with the same
+/// length and modification time. The cache tells the files apart, so the
+/// next refresh probes the build now installed.
+#[tokio::test]
+async fn an_equal_sized_build_renamed_over_the_path_is_probed() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("space-netgtw-svc");
+    std::fs::write(&program, "build one").unwrap();
+    let modified = std::fs::metadata(&program).unwrap().modified().unwrap();
+    let cache = GatewayCapabilityCache::default();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let supported = Some(names(&[
+        pplx_space_net_gateway_client::EGRESS_FORWARD_RULES_CAPABILITY,
+    ]));
+    assert!(cache.refresh(&program, counting_probe(&calls, supported)).await);
+
+    let staged = dir.path().join("staged");
+    std::fs::write(&staged, "build two").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&staged)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    std::fs::rename(&staged, &program).unwrap();
+    let swapped = std::fs::metadata(&program).unwrap();
+    assert_eq!((swapped.len(), swapped.modified().unwrap()), (9, modified));
+
+    assert!(
+        !cache
+            .refresh(&program, counting_probe(&calls, Some(names(&[]))))
+            .await
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the new build was probed");
+    assert_eq!(
+        cache.installed_supports_forward_rules(&program).await,
+        Some(false)
+    );
+}
+
 #[tokio::test]
 async fn a_failed_probe_is_retried_and_an_answer_is_kept() {
     use std::sync::atomic::Ordering;

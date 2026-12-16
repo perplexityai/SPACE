@@ -79,19 +79,29 @@ pub(crate) fn gateway_program() -> &'static Path {
 }
 
 /// The installed binary as of a check: a change means a new build to probe.
+/// The file's device and inode tell apart a build renamed over the path with
+/// the same length and modification time, and its change time an in-place
+/// rewrite that restored them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BinaryIdentity {
     path: PathBuf,
+    device: u64,
+    inode: u64,
     len: u64,
     modified: Option<SystemTime>,
+    changed: (i64, i64),
 }
 
 async fn binary_identity(program: &Path) -> Option<BinaryIdentity> {
+    use std::os::unix::fs::MetadataExt;
     let path = tokio::fs::canonicalize(program).await.ok()?;
     let metadata = tokio::fs::metadata(&path).await.ok()?;
     Some(BinaryIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
         len: metadata.len(),
         modified: metadata.modified().ok(),
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
         path,
     })
 }
