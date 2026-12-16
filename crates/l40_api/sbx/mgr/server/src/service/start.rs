@@ -1675,7 +1675,7 @@ impl SandboxManagerService {
         // before reaching Started, restore the preserved pre-boot `instance/`,
         // `metadata.json`, and SQLite `execution_metadata` before either an
         // ordinary E0 resume or a retried E1 cold boot proceeds.
-        super::cold_boot_restore::rollback_interrupted_cold_boot_restore(self, &sandbox.id).await?;
+        super::cold_boot_restore::rollback_interrupted_cold_boot_restore(self, &sandbox).await?;
         sandbox = self.lookup_sandbox(&sandbox.id)?;
 
         self.resolve_start_context_route_identity(&sandbox, ctx)?;

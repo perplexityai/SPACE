@@ -8,10 +8,12 @@ use pplx_space_execution_spec::{EnvironmentReference, ExecutionMetadata};
 use pplx_space_node_mgr_client::proto::{
     CreateBtrfsSnapshotRequest, DeleteBtrfsSnapshotRequest, RestoreInstanceSnapshotRequest,
 };
+use pplx_space_snapshot_model::LocalArtifactId;
+use serde::{Deserialize, Serialize};
 use tonic::Status;
 
 use super::{
-    CACHE_DIR, SandboxManagerService, cleanup_support::read_node_execution_fence,
+    SandboxManagerService, cleanup_support::read_node_execution_fence,
     create_support::SUSPEND_CHECKPOINT, environment_selection, tail_support::connect_node,
 };
 use crate::node_manager_transport::NodeManagerGrpcClient;
@@ -19,7 +21,7 @@ use crate::state::SandboxState;
 
 /// Checkpoint token carried on `StartRequest.checkpoint` for `ColdBootRestore`.
 /// Distinct from [`SUSPEND_CHECKPOINT`] so older shims and sandbox-managers
-/// reject the request fail-closed instead of silently resuming VM memory.
+/// reject the request fail-closed instead of silently resuming memory.
 pub(super) const SUSPEND_COLD_BOOT_CHECKPOINT: &str = "suspend-cold-boot";
 
 /// Deterministic internal btrfs snapshot name (under
@@ -28,7 +30,18 @@ pub(super) const SUSPEND_COLD_BOOT_CHECKPOINT: &str = "suspend-cold-boot";
 /// back cleanly to the pre-boot disk.
 const PRESERVED_SNAPSHOT_NAME: &str = "d-operation-cold-boot-restore";
 const PRESERVED_METADATA_FILE: &str = ".cold-boot-restore-metadata.json";
-const PRESERVED_EXECUTION_FILE: &str = ".cold-boot-restore-prev-execution.json";
+const PRESERVED_ARMED_FILE: &str = ".cold-boot-restore-armed.json";
+
+/// Armed rollback sidecar written before mutating `instance/` or SQLite
+/// `execution_metadata`, and removed as soon as the attempt reaches `Started`.
+/// Binding it to `checkpoint_local_artifact_id` ensures a stale backup left
+/// behind by a crash or failed delete after `Started` can never roll back a
+/// later suspend/restore cycle on the new environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ArmedColdBootRollback {
+    checkpoint_local_artifact_id: Option<LocalArtifactId>,
+    previous_execution: Option<ExecutionMetadata>,
+}
 
 /// Whether `checkpoint` selects the suspended-checkpoint restore pipeline
 /// (ordinary RAM resume or `ColdBootRestore`).
@@ -74,8 +87,8 @@ fn preserved_metadata_path(cache_root: &Path, sandbox_id: &str) -> PathBuf {
     cache_root.join(sandbox_id).join(PRESERVED_METADATA_FILE)
 }
 
-fn preserved_execution_path(cache_root: &Path, sandbox_id: &str) -> PathBuf {
-    cache_root.join(sandbox_id).join(PRESERVED_EXECUTION_FILE)
+fn preserved_armed_path(cache_root: &Path, sandbox_id: &str) -> PathBuf {
+    cache_root.join(sandbox_id).join(PRESERVED_ARMED_FILE)
 }
 
 fn preserved_snapshot_path(cache_root: &Path, sandbox_id: &str) -> PathBuf {
@@ -85,26 +98,66 @@ fn preserved_snapshot_path(cache_root: &Path, sandbox_id: &str) -> PathBuf {
         .join(PRESERVED_SNAPSHOT_NAME)
 }
 
+fn select_cold_boot_component(
+    target: EnvironmentReference,
+    producer_execution: &ExecutionMetadata,
+) -> Result<Option<pplx_space_execution_spec::ArtifactComponentMetadata>, Status> {
+    let Some(kernel_comp) = producer_execution.components().first() else {
+        return Ok(None);
+    };
+    if let Some(digest) = kernel_comp.digest {
+        let is_stock = pplx_space_execution_catalog::catalog::is_compiled_kernel_digest(digest)
+            .map_err(|error| {
+                Status::failed_precondition(format!(
+                    "cold-boot restore kernel catalog check failed: {error}"
+                ))
+            })?;
+        if is_stock {
+            return Ok(None);
+        }
+        let env =
+            environment_selection::compiled_custom_kernel_environment(target).ok_or_else(|| {
+                Status::failed_precondition(
+                    "cold-boot restore target does not allow custom kernel preservation",
+                )
+            })?;
+        let exec = env
+            .cold_boot_execution(producer_execution)
+            .map_err(|error| {
+                Status::failed_precondition(format!(
+                    "cold-boot restore cannot preserve custom kernel: {error}"
+                ))
+            })?;
+        return Ok(exec.components().first().cloned());
+    }
+    if let Some(version) = kernel_comp.version.as_ref() {
+        let is_stock_version = pplx_space_execution_catalog::catalog::compiled_kernel_pins()
+            .map_err(|error| {
+                Status::failed_precondition(format!(
+                    "cold-boot restore kernel catalog check failed: {error}"
+                ))
+            })?
+            .iter()
+            .any(|pin| pin.version == *version);
+        if !is_stock_version {
+            return Err(Status::failed_precondition(
+                "cold-boot restore cannot preserve unhashed custom kernel",
+            ));
+        }
+    }
+    Ok(None)
+}
+
 /// Resolve the exact target execution environment for `ColdBootRestore` against
 /// the checkpoint's verified `producer_execution`. Fails closed before any
-/// mutation if the target is missing or incompatible with the disk's guest.
+/// mutation if the target is missing, incompatible with the disk's guest, or
+/// cannot preserve a pinned/custom guest kernel.
 pub(super) async fn resolve_cold_boot_target(
     node_client: &mut NodeManagerGrpcClient,
     target: EnvironmentReference,
     producer_execution: &ExecutionMetadata,
 ) -> Result<ExecutionMetadata, Status> {
-    let boot = environment_selection::compiled_custom_kernel_environment(target).and_then(|env| {
-        producer_execution.environment()?;
-        let comp = env
-            .cold_boot_execution(producer_execution)
-            .ok()?
-            .components()
-            .first()?
-            .clone();
-        env.kernel()
-            .is_none_or(|k| Some(k.sha256) != comp.digest)
-            .then_some(comp)
-    });
+    let boot = select_cold_boot_component(target, producer_execution)?;
     let resolved = environment_selection::resolve_exact(node_client, target, boot.as_ref())
         .await?
         .execution;
@@ -133,14 +186,17 @@ pub(super) async fn preserve_before_cold_boot(
         ))
     })?;
 
-    let prev_exec_bytes = serde_json::to_vec(&sandbox.execution_metadata).map_err(|error| {
-        Status::internal(format!("serialize prior execution metadata: {error}"))
-    })?;
+    let armed = ArmedColdBootRollback {
+        checkpoint_local_artifact_id: sandbox.current_local_artifact_id,
+        previous_execution: sandbox.execution_metadata.clone(),
+    };
+    let armed_bytes = serde_json::to_vec(&armed)
+        .map_err(|error| Status::internal(format!("serialize armed rollback sidecar: {error}")))?;
     crate::snapshot_scheduler::write_file_atomic(
-        preserved_execution_path(cache_root, &sandbox.id),
-        &prev_exec_bytes,
+        preserved_armed_path(cache_root, &sandbox.id),
+        &armed_bytes,
     )
-    .map_err(|error| Status::internal(format!("preserve prior execution metadata: {error}")))?;
+    .map_err(|error| Status::internal(format!("preserve armed rollback sidecar: {error}")))?;
 
     let metadata_path = sandbox_dir.join("metadata.json");
     if metadata_path.exists() {
@@ -181,19 +237,49 @@ pub(super) async fn preserve_before_cold_boot(
     Ok(())
 }
 
-/// Restore `instance/`, `metadata.json`, and SQLite `execution_metadata` if a
-/// previous `ColdBootRestore` attempt failed or crashed before reaching
-/// `Started`. Safe to call on every restore entry (including flag-off ordinary
-/// E0 resume) while holding the sandbox artifact lock after `MarkSuspended`
-/// cleanup.
+fn should_rollback_cold_boot(
+    armed: Option<&ArmedColdBootRollback>,
+    current_local_artifact_id: Option<LocalArtifactId>,
+) -> bool {
+    armed.is_some_and(|record| {
+        record.checkpoint_local_artifact_id.is_some()
+            && record.checkpoint_local_artifact_id == current_local_artifact_id
+    })
+}
+
+/// Restore preserved local `instance/`, `metadata.json`, and SQLite execution
+/// metadata if a previous `ColdBootRestore` attempt failed or crashed before
+/// reaching `Started`. Only rolls back when an armed sidecar is present and
+/// matches the sandbox's current checkpoint artifact; any stale snapshot left
+/// behind after a committed `Started` transition is discarded without touching
+/// `instance/`.
 pub(super) async fn rollback_interrupted_cold_boot_restore(
     service: &SandboxManagerService,
-    sandbox_id: &str,
+    sandbox: &crate::db::SandboxRow,
 ) -> Result<(), Status> {
     let cache_root = service.cache_root();
+    let sandbox_id = &sandbox.id;
     let snap_path = preserved_snapshot_path(cache_root, sandbox_id);
     let meta_path = preserved_metadata_path(cache_root, sandbox_id);
-    let exec_path = preserved_execution_path(cache_root, sandbox_id);
+    let armed_path = preserved_armed_path(cache_root, sandbox_id);
+
+    let armed = if armed_path.exists() {
+        let bytes = std::fs::read(&armed_path)
+            .map_err(|error| Status::internal(format!("read armed rollback sidecar: {error}")))?;
+        let parsed: ArmedColdBootRollback = serde_json::from_slice(&bytes)
+            .map_err(|error| Status::internal(format!("decode armed rollback sidecar: {error}")))?;
+        Some(parsed)
+    } else {
+        None
+    };
+
+    if !should_rollback_cold_boot(armed.as_ref(), sandbox.current_local_artifact_id) {
+        // Stale leftover from a previously committed restore (e.g. crash or
+        // delete failure after `Started` committed): discard without touching
+        // the live disk or metadata.
+        discard_preserved_cold_boot(cache_root, &service.node_manager, sandbox_id).await;
+        return Ok(());
+    }
 
     if snap_path.exists() {
         let mut node_client = connect_node(&service.node_manager)
@@ -224,42 +310,35 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
         let bytes = std::fs::read(&meta_path)
             .map_err(|error| Status::internal(format!("read preserved metadata.json: {error}")))?;
         crate::snapshot_scheduler::write_file_atomic(
-            PathBuf::from(format!("{CACHE_DIR}/{sandbox_id}/metadata.json")),
+            cache_root.join(sandbox_id).join("metadata.json"),
             &bytes,
         )
         .map_err(|error| Status::internal(format!("restore metadata.json: {error}")))?;
         let _ = std::fs::remove_file(&meta_path);
     }
 
-    if exec_path.exists() {
-        let bytes = std::fs::read(&exec_path).map_err(|error| {
-            Status::internal(format!("read preserved execution metadata: {error}"))
-        })?;
-        let prior: Option<ExecutionMetadata> = serde_json::from_slice(&bytes).map_err(|error| {
-            Status::internal(format!("decode preserved execution metadata: {error}"))
-        })?;
-        if let Some(execution) = prior {
-            let db = service.db_conn()?;
-            crate::db::upsert_sandbox_execution_metadata(&db, sandbox_id, &execution).map_err(
-                |error| Status::internal(format!("restore prior execution metadata: {error}")),
-            )?;
-        }
-        let _ = std::fs::remove_file(&exec_path);
+    if let Some(execution) = armed.and_then(|record| record.previous_execution) {
+        let db = service.db_conn()?;
+        crate::db::upsert_sandbox_execution_metadata(&db, sandbox_id, &execution).map_err(
+            |error| Status::internal(format!("restore prior execution metadata: {error}")),
+        )?;
     }
+    let _ = std::fs::remove_file(&armed_path);
 
     Ok(())
 }
 
-/// Discard the temporary pre-boot snapshot and metadata sidecars once a
-/// `ColdBootRestore` attempt has reached `Started`. Leaves `snapshot/` and S3
-/// completely untouched.
+/// Disarm rollback and discard the temporary pre-boot snapshot and metadata
+/// sidecars once a `ColdBootRestore` attempt has reached `Started`. Removes the
+/// armed marker first so even a failed snapshot delete cannot trigger a later
+/// rollback. Leaves `snapshot/` and S3 completely untouched.
 pub(super) async fn discard_preserved_cold_boot(
     cache_root: &Path,
     node_manager: &crate::node_manager_transport::NodeManagerConnector,
     sandbox_id: &str,
 ) {
+    let _ = std::fs::remove_file(preserved_armed_path(cache_root, sandbox_id));
     let _ = std::fs::remove_file(preserved_metadata_path(cache_root, sandbox_id));
-    let _ = std::fs::remove_file(preserved_execution_path(cache_root, sandbox_id));
     if !preserved_snapshot_path(cache_root, sandbox_id).exists() {
         return;
     }
@@ -357,6 +436,113 @@ mod tests {
             .unwrap_err()
             .code(),
             tonic::Code::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn should_rollback_cold_boot_requires_matching_armed_artifact() {
+        let first = LocalArtifactId::new();
+        let second = LocalArtifactId::new();
+        let armed = ArmedColdBootRollback {
+            checkpoint_local_artifact_id: Some(first),
+            previous_execution: None,
+        };
+        assert!(should_rollback_cold_boot(Some(&armed), Some(first)));
+        assert!(!should_rollback_cold_boot(Some(&armed), Some(second)));
+        assert!(!should_rollback_cold_boot(Some(&armed), None));
+        assert!(!should_rollback_cold_boot(None, Some(first)));
+        let empty = ArmedColdBootRollback {
+            checkpoint_local_artifact_id: None,
+            previous_execution: None,
+        };
+        assert!(!should_rollback_cold_boot(Some(&empty), None));
+    }
+
+    #[test]
+    fn select_cold_boot_component_handles_stock_and_custom_kernels() {
+        use pplx_space_cpu_arch::Arch;
+        use pplx_space_execution_catalog::catalog::CompiledEnvironment;
+        use pplx_space_execution_spec::{
+            ArtifactComponentKind, ArtifactComponentMetadata, ArtifactVersion, ExecutionMetadata,
+        };
+
+        let envs = CompiledEnvironment::for_architecture(Arch::X86_64).expect("compiled envs");
+        let target_env = envs
+            .iter()
+            .find(|e| e.definition().allows_pinned_guest_kernel())
+            .expect("pinned-kernel-capable compiled environment");
+        let target_ref = target_env.definition().reference();
+
+        let base = target_env
+            .definition()
+            .execution_requirements()
+            .expect("execution requirements");
+
+        let base_kernel = &base.components()[0];
+
+        // Stock compiled kernel (even without an environment binding) upgrades to target's stock kernel.
+        let stock_kernel = target_env.kernel().expect("stock kernel");
+        let stock_exec = ExecutionMetadata::new(
+            base.runtime().clone(),
+            base.guest(),
+            None,
+            vec![ArtifactComponentMetadata {
+                kind: ArtifactComponentKind::Kernel,
+                version: Some(stock_kernel.version.clone()),
+                digest: Some(stock_kernel.sha256),
+                role: base_kernel.role.clone(),
+                format: base_kernel.format.clone(),
+            }],
+        )
+        .unwrap();
+        assert!(
+            select_cold_boot_component(target_ref, &stock_exec)
+                .expect("stock kernel upgrades cleanly")
+                .is_none()
+        );
+
+        // Unbound custom kernel with sha256 digest is preserved when target allows pinned kernels.
+        let custom_digest =
+            "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+                .parse()
+                .unwrap();
+        let custom_exec = ExecutionMetadata::new(
+            base.runtime().clone(),
+            base.guest(),
+            None,
+            vec![ArtifactComponentMetadata {
+                kind: ArtifactComponentKind::Kernel,
+                version: Some(ArtifactVersion::parse("custom-6.6.0").unwrap()),
+                digest: Some(custom_digest),
+                role: base_kernel.role.clone(),
+                format: base_kernel.format.clone(),
+            }],
+        )
+        .unwrap();
+        let preserved = select_cold_boot_component(target_ref, &custom_exec)
+            .expect("custom kernel preserved")
+            .expect("custom boot component returned");
+        assert_eq!(preserved.digest, Some(custom_digest));
+
+        // Unhashed custom kernel fails closed instead of silently switching to stock.
+        let unhashed_custom = ExecutionMetadata::new(
+            base.runtime().clone(),
+            base.guest(),
+            None,
+            vec![ArtifactComponentMetadata {
+                kind: ArtifactComponentKind::Kernel,
+                version: Some(ArtifactVersion::parse("custom-unhashed").unwrap()),
+                digest: None,
+                role: None,
+                format: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            select_cold_boot_component(target_ref, &unhashed_custom)
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
         );
     }
 }
