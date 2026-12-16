@@ -121,6 +121,11 @@ struct ArmedColdBootRollback {
     /// rollback so a failed fresh cross-node cold boot restores clean absence.
     #[serde(default)]
     metadata_existed: Option<bool>,
+    /// Whether `instance/` existed before this attempt mutated local state;
+    /// `Some(false)` moves aside any partial E1 `instance/` created by a failed
+    /// cold boot so the next ordinary E0 restore cannot inherit E1 disk writes.
+    #[serde(default)]
+    instance_existed: Option<bool>,
     /// Durable proof that this cold-boot attempt reached a committed state
     /// (`Started` or `Paused`). Once set, rollback never undoes disk state, and
     /// startup/periodic settlement can finish retiring the backup even if
@@ -381,7 +386,8 @@ pub(super) async fn preserve_before_cold_boot(
     }
 
     let instance_dir = sandbox_dir.join("instance");
-    if instance_dir.exists() {
+    let instance_existed = instance_dir.exists();
+    if instance_existed {
         node_client
             .create_btrfs_snapshot(CreateBtrfsSnapshotRequest {
                 sandbox_id: sandbox.id.clone(),
@@ -420,6 +426,7 @@ pub(super) async fn preserve_before_cold_boot(
         snapshot_dir_identity,
         snapshot_vmstate_sha256,
         metadata_existed: Some(metadata_existed),
+        instance_existed: Some(instance_existed),
         committed: false,
         previous_execution: sandbox.execution_metadata.clone(),
     };
@@ -615,6 +622,32 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
             Ok(_) => {}
             Err(status) if status.code() == tonic::Code::NotFound => {}
             Err(status) => return Err(status),
+        }
+    } else if armed.as_ref().and_then(|record| record.instance_existed) == Some(false) {
+        let sandbox_dir = cache_root.join(sandbox_id);
+        let live_instance_dir = sandbox_dir.join("instance");
+        if live_instance_dir.exists() {
+            let lane = super::suspend_snapshot_publication::suspend_snapshot_staging_parent_dir(
+                &sandbox_dir,
+            );
+            let garbage = lane.join(format!("cold-boot-instance-{}", Uuid::now_v7()));
+            match std::fs::create_dir_all(&lane)
+                .and_then(|()| std::fs::rename(&live_instance_dir, &garbage))
+            {
+                Ok(()) => {
+                    drop(super::recovery::staging_cleanup::reclaim_garbage_now(
+                        sandbox_id.to_string(),
+                        garbage,
+                        service.node_manager.clone(),
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(Status::internal(format!(
+                        "retire partial cold-boot instance/: {error}"
+                    )));
+                }
+            }
         }
     }
 

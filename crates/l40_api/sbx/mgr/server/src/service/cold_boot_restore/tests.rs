@@ -102,6 +102,7 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         snapshot_dir_identity: None,
         snapshot_vmstate_sha256: None,
         metadata_existed: None,
+        instance_existed: None,
         committed: false,
         previous_execution: None,
     };
@@ -144,6 +145,7 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         snapshot_dir_identity: Some(dir_id),
         snapshot_vmstate_sha256: Some("abc123".to_string()),
         metadata_existed: Some(false),
+        instance_existed: Some(false),
         committed: false,
         previous_execution: None,
     };
@@ -247,6 +249,7 @@ fn classify_cold_boot_rollback_requires_consistent_identity_and_preserves_ambigu
         snapshot_dir_identity: None,
         snapshot_vmstate_sha256: None,
         metadata_existed: None,
+        instance_existed: None,
         committed: false,
         previous_execution: None,
     };
@@ -554,12 +557,15 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
         snapshot_dir_identity: None,
         snapshot_vmstate_sha256: None,
         metadata_existed: Some(false),
+        instance_existed: Some(false),
         committed: false,
         previous_execution: None,
     };
-    // Simulate a partial E1 metadata.json written before the cold boot failed:
-    // rollback must remove it because metadata_existed was recorded as false.
+    // Simulate a partial E1 metadata.json and instance/ written before the cold
+    // boot failed: rollback must remove both because both existed=false.
     std::fs::write(sandbox_dir.join("metadata.json"), br#"{"partial":true}"#).unwrap();
+    std::fs::create_dir_all(sandbox_dir.join("instance")).unwrap();
+    std::fs::write(sandbox_dir.join("instance/rootfs.ext4"), b"e1-writes").unwrap();
     std::fs::write(
         preserved_armed_path(&cache, &id.to_string()),
         serde_json::to_vec(&armed).unwrap(),
@@ -594,6 +600,10 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
         !sandbox_dir.join("metadata.json").exists(),
         "rollback must remove partial metadata.json when metadata_existed was false"
     );
+    assert!(
+        !sandbox_dir.join("instance").exists(),
+        "rollback must retire partial instance/ when instance_existed was false"
+    );
 
     // URI-only retry: calling rollback without any identity yet leaves the
     // armed sidecar intact; retrying with the matching pre-stage URI rolls back
@@ -613,6 +623,7 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
         snapshot_dir_identity: None,
         snapshot_vmstate_sha256: None,
         metadata_existed: None,
+        instance_existed: None,
         committed: false,
         previous_execution: None,
     };
@@ -912,6 +923,7 @@ async fn reattach_cleanup_only_discards_matching_committed_generation_and_preser
             snapshot_dir_identity: None,
             snapshot_vmstate_sha256: None,
             metadata_existed: None,
+            instance_existed: None,
             committed: false,
             previous_execution: None,
         };
@@ -1123,6 +1135,7 @@ async fn discard_retains_marker_on_snapshot_delete_or_proof_failure_and_stop_rec
         snapshot_dir_identity: Some(snap_id),
         snapshot_vmstate_sha256: probe_snapshot_vmstate_sha256(&snap_dir).unwrap(),
         metadata_existed: Some(false),
+        instance_existed: Some(false),
         committed: false,
         previous_execution: None,
     };
