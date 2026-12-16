@@ -1691,14 +1691,16 @@ class DrainV2Assertions:
         ([`pins`]), naming the drained node, and its execution rows are the
         same generations and pods, none active, each one active in `before`
         now `forgotten` and every other one as it was. A `before` with no
-        active execution fails before anything is read. Reads only the control
-        plane, so it holds with the node gone."""
+        execution row fails before anything is read; on a substrate whose
+        suspend leaves no active execution, nothing is retired and every row
+        must be as it was. Reads only the control plane, so it holds with the
+        node gone."""
 
         row_before, executions_before = before
         self._fixture.verify(
-            any(each.active for each in executions_before),
-            "the suspended sandbox had no active execution before the let-go: "
-            "there was nothing for the let-go to retire",
+            bool(executions_before),
+            "the suspended sandbox had no execution row before the drain: an empty list "
+            "compares equal to an empty list and shows nothing",
             before=row_before.__dict__,
         )
         row, executions = self.pins(sandbox)
