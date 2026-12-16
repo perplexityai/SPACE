@@ -1248,10 +1248,20 @@ async fn bounded_network_policy_read(
 /// so a refresh its caller dropped part-way can't hold the policy back.
 const NET_GATEWAY_INSTALL_WAIT: Duration = Duration::from_secs(60);
 
-/// Whether the sandbox's gateway reports a policy install in progress. While
-/// one runs, the gateway still shows its previous policy, or none, and another
-/// pull would only repeat it. A gateway that can't say counts as not installing.
-pub(super) async fn net_gateway_installing(sandbox_id: &str) -> bool {
+/// What a gateway's network state says about the policy it shows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum NetGatewayInstall {
+    /// An install started within [`NET_GATEWAY_INSTALL_WAIT`]. Until it
+    /// finishes, the gateway still shows its previous policy, or none.
+    Installing,
+    /// The installed policy is in force.
+    Ready,
+    /// Anything else, including a state the gateway couldn't report.
+    Other,
+}
+
+/// Read the sandbox's gateway's network state.
+pub(super) async fn net_gateway_install(sandbox_id: &str) -> NetGatewayInstall {
     let state = tokio::time::timeout(NETWORK_POLICY_READ_TIMEOUT, async {
         let mut client = pplx_space_net_gateway_client::connect(sandbox_id)
             .await
@@ -1266,17 +1276,27 @@ pub(super) async fn net_gateway_installing(sandbox_id: &str) -> bool {
     .ok()
     .flatten();
     let now_unix_ms = u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap_or(0);
-    state.is_some_and(|state| net_gateway_install_in_progress(&state, now_unix_ms))
+    state.map_or(NetGatewayInstall::Other, |state| {
+        net_gateway_install_from_state(&state, now_unix_ms)
+    })
 }
 
-fn net_gateway_install_in_progress(
+fn net_gateway_install_from_state(
     state: &pplx_space_net_gateway_client::proto::GetNetworkStateResponse,
     now_unix_ms: u64,
-) -> bool {
-    state.state == pplx_space_net_gateway_client::proto::NetworkState::PendingPolicy as i32
-        && now_unix_ms
-            .checked_sub(state.last_transition_unix_ms)
-            .is_some_and(|age_ms| age_ms < NET_GATEWAY_INSTALL_WAIT.as_millis() as u64)
+) -> NetGatewayInstall {
+    use pplx_space_net_gateway_client::proto::NetworkState;
+    match NetworkState::try_from(state.state) {
+        Ok(NetworkState::Ready) => NetGatewayInstall::Ready,
+        Ok(NetworkState::PendingPolicy)
+            if now_unix_ms
+                .checked_sub(state.last_transition_unix_ms)
+                .is_some_and(|age_ms| age_ms < NET_GATEWAY_INSTALL_WAIT.as_millis() as u64) =>
+        {
+            NetGatewayInstall::Installing
+        }
+        _ => NetGatewayInstall::Other,
+    }
 }
 
 async fn read_network_policy(sandbox_id: &str) -> Result<FetchedNetworkPolicy, Status> {

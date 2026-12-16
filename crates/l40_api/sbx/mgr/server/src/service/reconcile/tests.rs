@@ -1604,6 +1604,35 @@ async fn a_withheld_policy_asks_the_gateway_to_drop_what_it_holds() {
     );
 }
 
+/// The gateway's state is read first and its policy only once it is ready.
+/// Part-way through an install, including a reload of the policy it already
+/// holds, the gateway still shows that policy, which isn't in force yet.
+#[tokio::test]
+async fn the_gateway_policy_counts_only_once_the_gateway_is_ready() {
+    let held = || FetchedNetworkPolicy {
+        policy: pplx_space_net_common::NetworkPolicy::allow_all(),
+        installed_policy_ref: String::new(),
+    };
+    let read = std::cell::Cell::new(false);
+    let read_policy = || {
+        read.set(true);
+        std::future::ready(Ok(held()))
+    };
+    let installed = installed_policy(NetGatewayInstall::Installing, read_policy, |_| true).await;
+    assert_eq!(installed.ok(), Some(InstalledPolicy::Pending));
+    let installed = installed_policy(NetGatewayInstall::Other, read_policy, |_| true).await;
+    assert_eq!(installed.ok(), Some(InstalledPolicy::Differs));
+    assert!(!read.get());
+
+    let installed = installed_policy(NetGatewayInstall::Ready, read_policy, |_| true).await;
+    assert_eq!(installed.ok(), Some(InstalledPolicy::Matches));
+    let installed = installed_policy(NetGatewayInstall::Ready, read_policy, |_| false).await;
+    assert_eq!(installed.ok(), Some(InstalledPolicy::Differs));
+    let failed_read = || std::future::ready(Err(Status::internal("GetNetworkPolicy failed")));
+    let installed = installed_policy(NetGatewayInstall::Ready, failed_read, |_| true).await;
+    assert_eq!(installed.unwrap_err().code(), tonic::Code::Internal);
+}
+
 #[test]
 fn a_gateway_holding_the_effective_policy_is_confirmed_without_a_pull() {
     use InstalledPolicy::{Differs, Matches, Pending};

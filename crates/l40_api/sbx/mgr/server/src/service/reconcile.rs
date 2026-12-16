@@ -101,13 +101,37 @@ fn queued_network_policy_result(
 /// policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InstalledPolicy {
-    /// The gateway holds the effective policy and reference.
+    /// The gateway is ready and holds the effective policy and reference.
     Matches,
-    /// The gateway holds something else, or the read failed outright.
+    /// The gateway holds something else or is in a state a refresh may
+    /// recover, such as `policy_error`.
     Differs,
     /// The gateway reports a policy install that started within the last
     /// minute.
     Pending,
+}
+
+/// What the running gateway holds, given `install`, its network state, which
+/// the caller reads first. Its policy, read with `read_policy`, counts only
+/// once it is ready: part-way through an install, including a reload of the
+/// policy it already holds, the gateway still shows that policy, which isn't
+/// in force yet. Fails only when the policy read does.
+async fn installed_policy<Fut>(
+    install: NetGatewayInstall,
+    read_policy: impl FnOnce() -> Fut,
+    holds_effective: impl FnOnce(&FetchedNetworkPolicy) -> bool,
+) -> Result<InstalledPolicy, Status>
+where
+    Fut: std::future::Future<Output = Result<FetchedNetworkPolicy, Status>>,
+{
+    Ok(match install {
+        NetGatewayInstall::Installing => InstalledPolicy::Pending,
+        NetGatewayInstall::Other => InstalledPolicy::Differs,
+        NetGatewayInstall::Ready if holds_effective(&read_policy().await?) => {
+            InstalledPolicy::Matches
+        }
+        NetGatewayInstall::Ready => InstalledPolicy::Differs,
+    })
 }
 
 /// How the per-sandbox reconcile delivers the effective policy.
@@ -1262,35 +1286,28 @@ impl SandboxManagerService {
         let markers_match = sandbox.applied_network_policy_generation
             == effective_policy.generation
             && sandbox.applied_network_policy_source == applied_source;
-        let installed = match fetch_network_policy(&sandbox.id).await {
-            Ok(current_policy)
-                if current_policy.policy == effective_policy.policy
+        let installed = installed_policy(
+            net_gateway_install(&sandbox.id).await,
+            || fetch_network_policy(&sandbox.id),
+            |current| {
+                current.policy == effective_policy.policy
                     && pplx_space_net_common::effective_network_policy_refs_match(
-                        &current_policy.installed_policy_ref,
+                        &current.installed_policy_ref,
                         &effective_policy_ref.to_string(),
-                    ) =>
-            {
-                InstalledPolicy::Matches
+                    )
+            },
+        )
+        .await
+        .unwrap_or_else(|error| {
+            if markers_match {
+                tracing::warn!(
+                    sandbox_id = %sandbox.id,
+                    %error,
+                    "failed to read net-gateway policy before repair; applying desired policy"
+                );
             }
-            // A gateway part-way through an install still shows its previous
-            // policy, or none; pulling again would only repeat that install.
-            read => {
-                if net_gateway_installing(&sandbox.id).await {
-                    InstalledPolicy::Pending
-                } else {
-                    if let Err(error) = read
-                        && markers_match
-                    {
-                        tracing::warn!(
-                            sandbox_id = %sandbox.id,
-                            %error,
-                            "failed to read net-gateway policy before repair; applying desired policy"
-                        );
-                    }
-                    InstalledPolicy::Differs
-                }
-            }
-        };
+            InstalledPolicy::Differs
+        });
         let (decision, pull) = match network_policy_delivery(markers_match, installed) {
             NetworkPolicyDelivery::Skip => {
                 crate::metrics::reconcile::apply_skipped(FACET_NETWORK_POLICY, "idempotent");
