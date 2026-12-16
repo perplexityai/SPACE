@@ -282,15 +282,7 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
     let wait_q = sql!(
         "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND relation = 'sandbox_k8s_executions'::regclass AND NOT granted)"
     );
-    let blocked = async {
-        while !sqlx::query_scalar::<_, bool>(wait_q)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap()
-        {
-            tokio::task::yield_now().await;
-        }
-    };
+    let blocked = wait_lock(&db.pool, wait_q);
     tokio::select! {
         res = &mut fut => panic!("fallback finished while table locked: {res:?}"),
         () = blocked => {}
@@ -660,14 +652,14 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
 
 /// Covers early and retry-after-fence-mismatch `Recovering` deferral paths.
 #[rstest::rstest]
-#[case::same_ip_published_upgrade(PodIpSource::NodeReported, true, false)]
-#[case::retry_after_fence_mismatch(PodIpSource::Published, false, true)]
+#[case::same_ip_published_upgrade(false)]
+#[case::retry_after_fence_mismatch(true)]
 #[tokio::test(flavor = "current_thread")]
 async fn proxy_reresolve_retry_defers_metadata_when_row_enters_recovering(
-    #[case] initial_source: PodIpSource,
-    #[case] track_uid: bool,
-    #[case] stale_fence: bool,
+    #[case] race_fenced_write: bool,
 ) -> Result<(), BoxError> {
+    use sqlx::Connection as _;
+
     let db = pg_test_db().await?;
     let sbx = SandboxId::new();
     let (pod_name, uid, ip_s) = ("space-sbx-rec-retry-g1", "rec-retry-uid", "10.0.14.2");
@@ -676,44 +668,63 @@ async fn proxy_reresolve_retry_defers_metadata_when_row_enters_recovering(
     let client = static_pod_client(pod.clone());
     let (sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
     apply_pod(&writer, &tx, pod_name, pod);
-    let initial = sub.store.active_execution_status(sbx).await?.unwrap();
     let rq = sql!(
         "UPDATE sandbox_k8s_executions SET state = 'recovering', updated_at = updated_at + INTERVAL '1 second' WHERE sandbox_id = $1"
     );
-    sqlx::query(rq).bind(sbx).execute(&db.pool).await?;
-    let row_ts = match stale_fence {
-        true => initial.updated_at,
-        false => {
-            sub.store
-                .active_execution_status(sbx)
-                .await?
-                .unwrap()
-                .updated_at
-        }
-    };
-
+    if !race_fenced_write {
+        sqlx::query(rq).bind(sbx).execute(&db.pool).await?;
+    }
+    let row_ts = sub
+        .store
+        .active_execution_status(sbx)
+        .await?
+        .unwrap()
+        .updated_at;
     let ip = PodIp::parse(ip_s)?;
     let target = wait_target(pod_name, Some(uid));
     let handoff = PreIpHandoff::default();
     handoff.set_persisted(ReadinessPersistedState(
         Some("worker-1".to_string()),
-        track_uid.then(|| uid.to_string()),
+        Some(uid.to_string()),
         Some(row_ts),
         false,
     ));
-    let mut state = PostIpProxyState::new(&sub, &target, (ip, initial_source), &handoff);
-    if !track_uid {
-        state.tracked_uid = None;
-    }
+    let mut state = PostIpProxyState::new(&sub, &target, (ip, PodIpSource::NodeReported), &handoff);
     let now = Instant::now();
-    sub.reresolve_post_ip_proxy_candidate(
-        sbx,
-        &target,
-        now + Duration::from_secs(2),
-        now,
-        &mut state,
-    )
-    .await?;
+    if race_fenced_write {
+        let mut conn = sqlx::PgConnection::connect_with(&db.pool.connect_options()).await?;
+        let mut lock_tx = conn.begin().await?;
+        let lq = sql!("SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 FOR UPDATE");
+        sqlx::query(lq).bind(sbx).execute(&mut *lock_tx).await?;
+        let fut = sub.reresolve_post_ip_proxy_candidate(
+            sbx,
+            &target,
+            now + Duration::from_secs(2),
+            now,
+            &mut state,
+        );
+        tokio::pin!(fut);
+        let wq = sql!(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE a.datname = current_database() AND l.locktype = 'transactionid' AND NOT l.granted)"
+        );
+        let blocked = wait_lock(&db.pool, wq);
+        tokio::select! {
+            res = &mut fut => panic!("reresolve finished before fenced write blocked: {res:?}"),
+            () = blocked => {}
+        }
+        sqlx::query(rq).bind(sbx).execute(&mut *lock_tx).await?;
+        lock_tx.commit().await?;
+        fut.await?;
+    } else {
+        sub.reresolve_post_ip_proxy_candidate(
+            sbx,
+            &target,
+            now + Duration::from_secs(2),
+            now,
+            &mut state,
+        )
+        .await?;
+    }
     assert_eq!(state.candidate, Some((ip, PodIpSource::Published)));
     assert!(state.take_deferred_for(ip).is_some());
     assert_active_pod(&sub, sbx, Some(uid), None).await?;
@@ -935,6 +946,16 @@ fn deferred_handoff(
         observed_row_recovering: false,
     }));
     h
+}
+
+async fn wait_lock(pool: &PgPool, q: &'static str) {
+    while !sqlx::query_scalar::<_, bool>(q)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    {
+        tokio::task::yield_now().await;
+    }
 }
 
 fn static_pod_client(pod: Pod) -> kube::Client {
