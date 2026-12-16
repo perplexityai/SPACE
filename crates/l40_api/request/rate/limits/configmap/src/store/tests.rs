@@ -200,3 +200,64 @@ async fn a_failed_rotation_says_the_limits_were_saved() {
     );
     assert!(error.to_string().contains("were saved"), "{error}");
 }
+
+/// space-api's environment with the limits mode on and `document` as its
+/// limits, as the chart sets it from the ConfigMap.
+struct StartupEnv<'a>(&'a str);
+
+impl pplx_space_env_vars::Environment for StartupEnv<'_> {
+    fn var_os(&self, name: &str) -> Option<std::ffi::OsString> {
+        match name {
+            pplx_space_request_rate_limits::MODE_ENV => Some("enforce".into()),
+            pplx_space_request_rate_limits::LIMITS_ENV => Some(self.0.into()),
+            _ => None,
+        }
+    }
+}
+
+/// Every document the editor stores is one space-api starts with, with the
+/// same limits, and the editor refuses nothing else startup accepts but a
+/// blank or oversized document. Without this, a save the editor accepted
+/// could stop space-api starting on the restart the save triggers.
+#[test]
+fn the_editor_stores_only_documents_space_api_starts_with() {
+    let oversized = format!(r#"{{"default": 1{}}}"#, " ".repeat(64 * 1024));
+    let documents = [
+        "",
+        " \n",
+        "{}",
+        " {} ",
+        r#"{"default": 50}"#,
+        r#"{"default": 50, "POST /v1/sandboxes": 0.5}"#,
+        r#"{"POST /v2/sandboxes/{sandboxID}/connect": 400}"#,
+        r#"{"POST /v1/sandboxes": 0.001}"#,
+        r#"{"POST /v1/sandboxes": 1e3}"#,
+        r#"{"default": 5, "default": 7}"#,
+        r#"{"POST /v1/sandboxes": 0}"#,
+        r#"{"POST /v1/sandboxes": 0.0009}"#,
+        r#"{"default": -5}"#,
+        r#"{"POST /v1/sandboxes": "10"}"#,
+        r#"{"POST /v1/sandboxes": null}"#,
+        r#"{"POST /v1/sandboxes": {"cluster": 10}}"#,
+        r#"{"POST /v1/sandboxes": 1e400}"#,
+        "[]",
+        "5",
+        "null",
+        "not json",
+        r#"{"default": 50"#,
+        oversized.as_str(),
+    ];
+    for document in documents {
+        let startup = pplx_space_request_rate_limits::RequestRateLimitConfig::from_environment(
+            &StartupEnv(document),
+        )
+        .map(|config| config.limits);
+        match check_document(document) {
+            Ok(limits) => assert_eq!(startup, Ok(limits), "{document:?}"),
+            Err(error) => assert!(
+                startup.is_err() || document.trim().is_empty() || document.len() > 64 * 1024,
+                "{document:?}: startup accepts it, but the editor refused it: {error}"
+            ),
+        }
+    }
+}

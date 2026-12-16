@@ -47,15 +47,24 @@ impl RequestRateLimitConfig {
             return Ok(Self::default());
         }
         let store_url = read(env, STORE_URL_ENV)?.trim().to_owned();
-        let limits = match read(env, LIMITS_ENV)? {
-            raw if raw.trim().is_empty() => RequestRateLimits::default(),
-            raw => RequestRateLimits::parse(&raw).map_err(error(LIMITS_ENV))?,
-        };
+        let limits = Self::limits_from(&read(env, LIMITS_ENV)?).map_err(error(LIMITS_ENV))?;
         Ok(Self {
             mode,
             store_url: (!store_url.is_empty()).then_some(store_url),
             limits,
         })
+    }
+
+    /// The limits a process runs with when [`LIMITS_ENV`] holds `raw`: the
+    /// default limits when it is blank, otherwise the document as
+    /// [`RequestRateLimits::parse`] reads it. Anything that writes the
+    /// document, such as the admin API's editor, checks it with this, so a
+    /// document it stores is one the process starts with.
+    pub fn limits_from(raw: &str) -> Result<RequestRateLimits, String> {
+        if raw.trim().is_empty() {
+            return Ok(RequestRateLimits::default());
+        }
+        RequestRateLimits::parse(raw)
     }
 }
 

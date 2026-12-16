@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use k8s_openapi::api::{apps::v1::Deployment, core::v1::ConfigMap};
 use kube::api::{Api, ObjectMeta, Patch, PatchParams, PostParams};
-use pplx_space_request_rate_limits::RequestRateLimits;
+use pplx_space_request_rate_limits::{RequestRateLimitConfig, RequestRateLimits};
 use serde::Serialize;
 use serde_json::json;
 
@@ -95,21 +95,7 @@ impl LimitsStore {
         version: Option<&str>,
         actor: &str,
     ) -> Result<StoredLimits, LimitsStoreError> {
-        // Blank would read as the default limits, but an editor sending
-        // nothing is more likely a mistake; `{}` says it.
-        if limits.trim().is_empty() {
-            return Err(LimitsStoreError::Invalid(
-                "the document is empty; send {} for the default limits".to_owned(),
-            ));
-        }
-        // The pods read the document as one environment variable, which
-        // Linux caps at 128 KiB; a bigger one would stop them starting.
-        if limits.len() > MAX_LIMITS_BYTES {
-            return Err(LimitsStoreError::Invalid(format!(
-                "the document is over {MAX_LIMITS_BYTES} bytes"
-            )));
-        }
-        RequestRateLimits::parse(limits).map_err(LimitsStoreError::Invalid)?;
+        check_document(limits)?;
         // The apiserver parses resourceVersion as an integer and reads blank
         // or zero (`0`, `00`, ...) as no precondition, which would make this
         // an unconditional overwrite.
@@ -181,6 +167,29 @@ impl LimitsStore {
         }
         Ok(stored(written))
     }
+}
+
+/// The limits `document` sets, if the editor may store it. It is checked by
+/// the same function space-api reads it with at startup
+/// ([`RequestRateLimitConfig::limits_from`]), so a stored document never stops
+/// space-api starting. The editor refuses two documents startup would accept:
+/// a blank one, which startup reads as the default limits but an editor
+/// sending nothing more likely means by mistake (`{}` says it), and one over
+/// [`MAX_LIMITS_BYTES`].
+pub(crate) fn check_document(document: &str) -> Result<RequestRateLimits, LimitsStoreError> {
+    if document.trim().is_empty() {
+        return Err(LimitsStoreError::Invalid(
+            "the document is empty; send {} for the default limits".to_owned(),
+        ));
+    }
+    // The pods read the document as one environment variable, which Linux
+    // caps at 128 KiB; a bigger one would stop them starting.
+    if document.len() > MAX_LIMITS_BYTES {
+        return Err(LimitsStoreError::Invalid(format!(
+            "the document is over {MAX_LIMITS_BYTES} bytes"
+        )));
+    }
+    RequestRateLimitConfig::limits_from(document).map_err(LimitsStoreError::Invalid)
 }
 
 fn stored(configmap: ConfigMap) -> StoredLimits {
