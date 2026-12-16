@@ -161,9 +161,11 @@
 //!    `node_k8s.instance_id`, as the fence (`drain_status.terminate_instance`).
 //!    It releases nothing itself, and nothing is repaired once a node is
 //!    fenced: a node an older controller fenced already ran that
-//!    controller's own release. Any other outcome, a failed call
-//!    (an unreadable seal among them) or a report that isn't finished, fences
-//!    nothing: the node returns to `drained`, with why in
+//!    controller's own release. A numbered request waiting only on local
+//!    cleanup that may settle gets fresh checks on normal ticks during
+//!    the first minute from acceptance, without another `:terminate`.
+//!    Otherwise a failed call (an unreadable seal among them) or an unfinished
+//!    report fences nothing: the node returns to `drained`, with why in
 //!    `drain_last_error`, and the operator retries. So does a node whose
 //!    terminate transaction, after a finished report, finds no instance
 //!    recorded under the row's lock. A call refused
@@ -255,9 +257,8 @@ use step::{
 
 use crate::warn_pacer::PerNodeWarnPacer;
 
-/// The v2 loop's bounds. Each has a test-hooks override
-/// ([`Self::from_environment`]) so Kind and tests can shrink it; a release
-/// build reads the defaults.
+/// The v2 loop's policy. The duration bounds have test-hooks overrides
+/// ([`Self::from_environment`]) so Kind and tests can shrink them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct V2LoopConfig {
     /// How long, counted from the stall stamp (`evacuated_grew_at`), a
@@ -299,9 +300,9 @@ impl Default for V2LoopConfig {
 }
 
 impl V2LoopConfig {
-    /// The defaults, each overridden by its test hook when the build has
-    /// `test-hooks` and the hook names a positive number of seconds. A base
-    /// above [`DISPATCH_BACKOFF_CAP`] is the cap.
+    /// The bounds, each duration overridden by its
+    /// test hook only in a `test-hooks` build. A dispatch base above
+    /// [`DISPATCH_BACKOFF_CAP`] is the cap.
     pub fn from_environment(env: &dyn pplx_space_env_vars::Environment) -> Self {
         let env = crate::env_config::EnvConfig(env);
         let defaults = Self::default();
@@ -596,6 +597,10 @@ pub struct V2Node {
     pub instance_id: Option<String>,
     /// The node's heartbeat is fresh by the API's node-status rule.
     pub heartbeat_fresh: bool,
+    /// Database time of this `:terminate` request in Unix seconds, if known.
+    pub terminate_requested_at: Option<i64>,
+    /// The number of the last accepted `:terminate` in this drain.
+    pub terminate_attempt: Option<i64>,
     /// `drain_status.terminate_instance`: the fence, the instance the
     /// terminate transaction chose to terminate.
     pub fence: Option<String>,
@@ -920,7 +925,7 @@ pub trait DrainV2Sink: Send + Sync + 'static {
     /// Store `report` under `generation`, add `running`, the sandboxes it
     /// lists running, to `drain_status.observed_running`, and `evacuated`,
     /// the evacuations recorded, to `drain_status.evacuated_total`; both
-    /// only grow. False when the row's generation moved on.
+    /// only grow. False when the generation or terminate attempt moved on.
     fn record_report(
         &self,
         node_id: NodeId,
@@ -936,11 +941,11 @@ pub trait DrainV2Sink: Send + Sync + 'static {
         node_id: NodeId,
         generation: u64,
     ) -> impl std::future::Future<Output = Result<bool, String>> + Send;
-    /// `terminating -> drained` under `generation`, unfenced, recording
-    /// `refused` in `drain_last_error`.
+    /// `terminating -> drained` under `generation`, still the listed
+    /// unfenced attempt, recording `refused` in `drain_last_error`.
     fn return_drained(
         &self,
-        node_id: NodeId,
+        node: &V2Node,
         generation: u64,
         refused: &str,
     ) -> impl std::future::Future<Output = Result<bool, String>> + Send;

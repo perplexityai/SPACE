@@ -513,12 +513,8 @@ export function holdNotice(node: Pick<AdminNodeResponse, 'drain_engine'>): strin
 // node to `drained`.
 export const TERMINATE_REFUSED_PREFIX = 'terminate refused:';
 
-// Why the last `:terminate` of a v2 node didn't terminate it, when it didn't:
-// `:terminate` moves a drained node to terminating at once, and the cluster
-// controller's terminating tick makes one fresh `DrainNode` call; a failed
-// call (an unreadable seal among them) or a report with anything pending or
-// blocked returns the node to `drained`, with why in `drain_last_error`. Null
-// otherwise. The node's own words are displayed, not read.
+// A cleanup recheck or a reference hold keeps the node terminating.
+// Show the refusal only after it returns to drained, without parsing the reason.
 export function controllerTerminateRefusal(
   node: Pick<AdminNodeResponse, 'drain_engine' | 'drain_phase' | 'drain_last_error'>,
 ): V2DrainRefusal | null {

@@ -61,11 +61,9 @@ export const V2_SHORTEN_HOLD =
 export const V2_END_HOLD =
   'Moves this v2 drain\'s deadline to now: the node suspends the running sandboxes it was holding and makes them durable elsewhere, and calls to them are refused until each restores on another node on its next call. The deadline can\'t be moved back; Undrain cancels the drain, and a sandbox it suspended stays suspended.';
 
-// What :terminate does to a drained v2 node: it moves to terminating at
-// once, and the cluster controller asks the node once more before it fences
-// the instance.
+// One confirmation can authorize termination on a later tick.
 export const V2_TERMINATE_ENDS =
-  'The node moves to terminating. The cluster controller then asks the node once more, and terminates it only if nothing is pending or blocked and no sandbox or execution still names it. A failed or non-empty check returns the node to drained and the node page says why. You can terminate again once it is resolved; a sandbox or execution that still names the node keeps it terminating ("terminate held: ..." in Last error) until it clears. Until the instance is fenced the node can still be undrained.';
+  'The node moves to terminating. While cleanup settles, the controller may check again for 60 seconds from acceptance. A later clean check can lead to termination without another confirmation. Refusal or expiry returns the node to drained. A sandbox or execution that still references the node can keep it terminating ("terminate held" in Last error). The node can still be undrained until the instance is fenced.';
 
 // What happens to a drained v2 node: the drained-node terminator skips v2
 // drains, so only Terminate ends one.

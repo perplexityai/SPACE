@@ -1,9 +1,8 @@
 //! The v2 node drain's columns of `nodes`: `drain_engine`, and the
 //! `drain_status` JSON a v2 drain keeps its generation, deadline, report and
 //! fence in ([`StoredV2Status`], the one typed shape of its keys).
-//! Every statement and SQL fragment over them is here, so the cluster
-//! controller's v2 loop, the admin API, the drain gates and registration
-//! read and write them one way.
+//! The admin phase write in [`crate::drain_write`] stamps `:terminate`
+//! atomically with its phase. The v2 loop's reads and writes are here.
 
 use pplx_space_accounts::NodeId;
 use pplx_space_node_drain::NodeDrainEngine;
@@ -35,6 +34,14 @@ pub struct StoredV2Status {
     /// the node's report.
     #[serde(default)]
     pub evacuated_total: Vec<String>,
+    /// When the API accepted `:terminate`. Absent on older attempts, which
+    /// get no extra time on a non-clean report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminate_requested_at: Option<i64>,
+    /// Number of accepted terminate requests in this generation. Retained
+    /// on refusal so a retry never reuses the previous report's number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminate_attempt: Option<i64>,
     /// The fence: the EC2 instance the drain terminates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminate_instance: Option<String>,
@@ -76,6 +83,9 @@ impl StoredV2Status {
 pub struct StoredV2Report {
     /// When the controller stored it.
     pub reported_at: i64,
+    /// The terminate attempt the tick listed before asking the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminate_attempt: Option<i64>,
     /// The one stall stamp: the last time the set of sandboxes the node
     /// reports evacuated grew, or when the evacuation began
     /// ([`Self::evacuate_asked_at`]) if the set hasn't grown since, so this
@@ -450,6 +460,10 @@ pub struct V2NodeRow {
     pub k8s_node_uid: Option<String>,
     pub instance_id: Option<String>,
     pub heartbeat_fresh: bool,
+    /// `drain_status.terminate_requested_at`.
+    pub terminate_requested_at: Option<i64>,
+    /// `drain_status.terminate_attempt`.
+    pub terminate_attempt: Option<i64>,
     /// `drain_status.terminate_instance`.
     pub fence: Option<String>,
     /// `drain_status.dispatched_at`.
@@ -497,6 +511,8 @@ static LIST_V2_NODES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| 
                 n.drain_status->'report' AS report,
                 k.k8s_node_name, k.k8s_node_uid, k.instance_id,
                 {fresh} AS heartbeat_fresh,
+                (n.drain_status->>'terminate_requested_at')::BIGINT AS terminate_requested_at,
+                (n.drain_status->>'terminate_attempt')::BIGINT AS terminate_attempt,
                 {FENCE} AS fence,
                 (n.drain_status->>'dispatched_at')::BIGINT AS dispatched_at,
                 CASE
@@ -578,6 +594,10 @@ pub struct LockedV2Node {
     /// The stored report lists nothing pending, blocked or unrecorded
     /// ([`StoredV2Report::finished`]).
     pub report_finished: bool,
+    /// The last accepted terminate attempt and the one that made the
+    /// stored report. A retry retains the previous report for display.
+    pub terminate_attempt: Option<i64>,
+    pub report_terminate_attempt: Option<i64>,
     /// When the loop stored that report (`report.reported_at`), in Unix
     /// seconds by the database clock: which report the row holds.
     pub report_reported_at: Option<i64>,
@@ -600,6 +620,8 @@ static LOCKED_V2_NODE: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
                 ) AS terminated_observed,
                 k.k8s_node_name, k.k8s_node_uid, k.instance_id,
                 COALESCE({REPORT_FINISHED}, FALSE) AS report_finished,
+                (n.drain_status->>'terminate_attempt')::BIGINT AS terminate_attempt,
+                (n.drain_status->'report'->>'terminate_attempt')::BIGINT AS report_terminate_attempt,
                 (n.drain_status->'report'->>'reported_at')::BIGINT AS report_reported_at
            FROM nodes n
            LEFT JOIN node_k8s k ON k.node_id = n.id
@@ -872,7 +894,10 @@ static RECORD_V2_REPORT_STATEMENT: std::sync::LazyLock<String> = std::sync::Lazy
                 )
           WHERE id = $1
             AND drain_engine = 'v2'
-            AND {GENERATION} = $2"
+            AND {GENERATION} = $2
+            AND drain_status->'terminate_attempt' IS NOT DISTINCT FROM ($3::JSONB->'terminate_attempt')
+            AND (NOT drain_status ? 'terminate_attempt'
+                 OR (drain_phase = 'terminating' AND NOT drain_status ? 'terminate_instance'))"
     ))
 });
 
@@ -882,7 +907,7 @@ static RECORD_V2_REPORT_STATEMENT: std::sync::LazyLock<String> = std::sync::Lazy
 /// controller recorded, to `drain_status.evacuated_total`; both sets only
 /// grow. Leaves `drain_last_error` to the loop's status write
 /// ([`write_v2_status`]). Returns false when the row is no longer that
-/// generation's v2 drain.
+/// generation's v2 drain or the listed terminate attempt has moved on.
 pub async fn record_v2_report(
     executor: impl Executor<'_>,
     node_id: NodeId,
@@ -947,11 +972,13 @@ static RETURN_V2_DRAINED_STATEMENT: std::sync::LazyLock<String> = std::sync::Laz
     sql!(format!(
         "UPDATE nodes
             SET drain_phase = 'drained',
+                drain_status = drain_status - 'terminate_requested_at',
                 drain_last_error = $3
           WHERE id = $1
             AND drain_engine = 'v2'
             AND drain_phase = 'terminating'
             AND {GENERATION} = $2
+            AND (drain_status->>'terminate_attempt')::BIGINT IS NOT DISTINCT FROM $4
             AND NOT drain_status ? 'terminate_instance'"
     ))
 });
@@ -959,11 +986,12 @@ static RETURN_V2_DRAINED_STATEMENT: std::sync::LazyLock<String> = std::sync::Laz
 /// `terminating -> drained` for the v2 drain under `generation` whose
 /// terminating tick's fresh check refused the fence, recording `refused`
 /// as its last error: the operator retries `:terminate`. False for a row
-/// that is no longer that generation's unfenced `terminating` node.
+/// that is no longer that generation's unfenced `terminating` attempt.
 pub async fn return_v2_drained(
     executor: impl Executor<'_>,
     node_id: NodeId,
     generation: i64,
+    terminate_attempt: Option<i64>,
     refused: &str,
 ) -> Result<bool, DbError> {
     Ok(
@@ -971,6 +999,7 @@ pub async fn return_v2_drained(
             .bind(node_id)
             .bind(generation)
             .bind(refused)
+            .bind(terminate_attempt)
             .execute(executor.into_sqlx())
             .await?
             .rows_affected()

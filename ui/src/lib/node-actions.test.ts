@@ -221,6 +221,11 @@ test("a v2 drain's texts: its undrain, its start's stopped sandboxes and refused
   assert.notEqual(nodeActions(node('draining', 'gentle'), 'k8s').find((a) => a.action === 'undrain')?.confirm, V2_UNDRAIN_CANCELS);
   assert.match(V2_DRAIN_STARTS, /but a running or stopped one/);
   assert.match(V2_DRAIN_STARTS, /:stop, :kill and rollbacks without restart/);
+  const terminate = nodeActions(v2('drained'), 'k8s').find((a) => a.action === 'terminate');
+  assert.equal(terminate?.confirm, V2_TERMINATE_ENDS);
+  assert.match(V2_TERMINATE_ENDS, /check again for 60 seconds from acceptance/);
+  assert.match(V2_TERMINATE_ENDS, /termination without another confirmation/);
+  assert.match(V2_TERMINATE_ENDS, /Refusal or expiry returns the node to drained/);
   assert.match(V2_TERMINATE_ENDS, /terminate held/);
-  assert.match(V2_TERMINATE_ENDS, /A failed or non-empty check returns the node to drained/);
+  assert.match(V2_TERMINATE_ENDS, /can still be undrained until the instance is fenced/);
 });

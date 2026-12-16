@@ -207,6 +207,13 @@ async fn done_with_mode(
             }
             if matches!(reached, Reached::Terminating) {
                 move_phase(pool, node_id, Some("terminating")).await?;
+                // The terminating tick stores its own fresh report before
+                // either pin repair or the fence can consume it.
+                let report = StoredV2Report {
+                    terminate_attempt: listed(pool, node_id).await?.terminate_attempt,
+                    ..finished()
+                };
+                assert!(record_v2_report(pool, node_id, generation, &report, &[], &[]).await?);
             }
         }
     }
@@ -1177,6 +1184,56 @@ async fn listed(pool: &PgPool, node_id: NodeId) -> TestResult<V2Node> {
         .ok_or("listed")?)
 }
 
+/// A tick paused after recording a clean report resumes after another
+/// tick refused the request and the operator retried the same drain.
+#[tokio::test(flavor = "current_thread")]
+async fn a_retry_cannot_consume_the_previous_terminate_attempts_clean_report() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (id, generation) = done(pool, Reached::Terminating, &[]).await?;
+    identity(pool, id, Some(INSTANCE)).await?;
+    let pin = suspended(pool, id).await?;
+    durable(pool, pin).await?;
+    let old = listed(pool, id).await?;
+    let mut clean = old.report.clone().ok_or("clean report")?;
+    let at = clean.reported_at;
+    let attempt = old.terminate_attempt;
+    assert_eq!(attempt, Some(1));
+    assert!(return_v2_drained(pool, id, generation, attempt, "call failed").await?);
+    move_phase(pool, id, Some("terminating")).await?;
+    let retry = listed(pool, id).await?;
+    assert_eq!(retry.terminate_attempt, Some(2));
+    assert_eq!(retry.report, old.report);
+
+    let repair = repair_v2_pins(pool, &old, generation, at, &HashMap::new(), TARGET_START).await?;
+    let fence = fence_v2_node(pool, &old, generation, at, &[]).await?;
+    assert_eq!((repair, fence), (PinRepair::Moved, Fence::Moved));
+    assert_eq!(homes(pool, pin).await?, (Some(id), Some(id)));
+    assert_eq!(
+        fence_v2_node(pool, &retry, generation, at, &[]).await?,
+        Fence::Moved
+    );
+
+    // Even if the retry's new report has the same timestamp, it belongs
+    // only to the tick that listed the new attempt.
+    clean.terminate_attempt = retry.terminate_attempt;
+    assert!(record_v2_report(pool, id, generation, &clean, &[], &[]).await?);
+    assert_eq!(
+        fence_v2_node(pool, &old, generation, at, &[]).await?,
+        Fence::Moved
+    );
+    let repair =
+        repair_v2_pins(pool, &retry, generation, at, &HashMap::new(), TARGET_START).await?;
+    assert!(matches!(repair, PinRepair::Batch(batch) if batch.released == [pin]));
+    assert_eq!(
+        fence_v2_node(pool, &retry, generation, at, &[]).await?,
+        Fence::Fenced(INSTANCE.to_owned())
+    );
+    Ok(())
+}
+
 /// The terminate transaction fences only its generation's unfenced
 /// `terminating` node with a recorded instance, holding the clean report the
 /// tick stored, once nothing names it. It releases nothing: a durable
@@ -1198,6 +1255,7 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
     let pool = &db.pool;
     for case in [
         "fenced",
+        "legacy request and report",
         "a durable pin the repair left holds",
         "another generation",
         "already fenced",
@@ -1214,18 +1272,29 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
         "a newer clean report stored since",
         "a report with an entry pending",
     ] {
-        let reached = if case == "drained" {
+        let reached = if matches!(case, "drained" | "legacy request and report") {
             Reached::Drained
         } else {
             Reached::Terminating
         };
         let (node_id, drain) = done(pool, reached, &[]).await?;
+        if case == "legacy request and report" {
+            // Older admission changed the phase without numbering it.
+            sqlx::query(sql!(
+                "UPDATE nodes SET drain_phase = 'terminating' WHERE id = $1"
+            ))
+            .bind(node_id)
+            .execute(pool)
+            .await?;
+            assert!(record_v2_report(pool, node_id, drain, &finished(), &[], &[]).await?);
+        }
         if case == "already fenced" {
             fence(pool, node_id, "i-0000000000000e0e0").await?;
         }
         let name = identity(pool, node_id, (case != "no instance").then_some(INSTANCE)).await?;
         if case == "a report with an entry pending" {
             let mut pending = finished();
+            pending.terminate_attempt = listed(pool, node_id).await?.terminate_attempt;
             pending.pending.push(drain_v2::StoredV2Pending {
                 sandbox_id: SandboxId::new().to_string(),
                 wait: drain_v2::StoredV2Wait::Moving,
@@ -1238,6 +1307,7 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
         }
         if case == "a newer clean report stored since" {
             let newer = StoredV2Report {
+                terminate_attempt: listed(pool, node_id).await?.terminate_attempt,
                 reported_at: finished().reported_at + 1,
                 ..finished()
             };
@@ -1305,7 +1375,9 @@ async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
         match case {
-            "fenced" | "an instance recorded since a listing with none" => {
+            "fenced"
+            | "legacy request and report"
+            | "an instance recorded since a listing with none" => {
                 assert_eq!(fence, Fence::Fenced(INSTANCE.to_owned()), "{case}");
                 assert_eq!(fenced.as_deref(), Some(INSTANCE), "{case}");
                 assert_eq!(
@@ -1417,6 +1489,7 @@ async fn a_repair_batch_releases_only_under_the_listed_unfenced_clean_drain() ->
         }
         if case == "pending" {
             let mut pending = finished();
+            pending.terminate_attempt = listed(pool, node_id).await?.terminate_attempt;
             pending.pending.push(drain_v2::StoredV2Pending {
                 sandbox_id: SandboxId::new().to_string(),
                 wait: drain_v2::StoredV2Wait::Moving,
@@ -1429,6 +1502,7 @@ async fn a_repair_batch_releases_only_under_the_listed_unfenced_clean_drain() ->
         }
         if case == "a newer clean report" {
             let newer = StoredV2Report {
+                terminate_attempt: listed(pool, node_id).await?.terminate_attempt,
                 reported_at: finished().reported_at + 1,
                 ..finished()
             };

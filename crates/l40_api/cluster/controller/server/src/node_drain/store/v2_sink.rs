@@ -213,6 +213,8 @@ pub(crate) async fn list_v2_nodes(pool: &PgPool) -> Result<Vec<V2Node>, sqlx::Er
             k8s_node_uid: row.k8s_node_uid,
             instance_id: row.instance_id,
             heartbeat_fresh: row.heartbeat_fresh,
+            terminate_requested_at: row.terminate_requested_at,
+            terminate_attempt: row.terminate_attempt,
             fence: row.fence,
             dispatched_at: row.dispatched_at,
             terminated_observed_at: row.terminated_observed_at,
@@ -265,6 +267,10 @@ fn locked_as_listed(
             .is_none_or(|listed| locked.instance_id.as_deref() == Some(listed))
         && locked.report_finished
         && locked.report_reported_at == Some(reported_at)
+        // Readmission can retain a clean report, and a new one can share
+        // its timestamp. Only a legacy request can match three absent numbers.
+        && locked.terminate_attempt == node.terminate_attempt
+        && locked.report_terminate_attempt == node.terminate_attempt
 }
 
 /// One batch of the pin repair of `node`, listed `terminating` under
@@ -818,13 +824,19 @@ impl DrainV2Sink for V2Sink {
 
     async fn return_drained(
         &self,
-        node_id: NodeId,
+        node: &V2Node,
         generation: u64,
         refused: &str,
     ) -> Result<bool, String> {
-        return_v2_drained(&self.pool, node_id, generation_i64(generation)?, refused)
-            .await
-            .map_err(|error| error.to_string())
+        return_v2_drained(
+            &self.pool,
+            node.id,
+            generation_i64(generation)?,
+            node.terminate_attempt,
+            refused,
+        )
+        .await
+        .map_err(|error| error.to_string())
     }
 
     async fn finish_cancel(&self, node: &V2Node) -> Result<bool, String> {

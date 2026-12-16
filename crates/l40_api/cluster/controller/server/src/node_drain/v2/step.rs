@@ -5,13 +5,18 @@ use pplx_space_node_registration_store::drain_v2::{
     StoredV2ArtifactKind, StoredV2Blocked, StoredV2Evacuated, StoredV2Pending, StoredV2Unrecorded,
     StoredV2Wait,
 };
-use pplx_space_sbx_mgr_client::proto::{DrainReport, DrainWait, drain_node_response};
+use pplx_space_sbx_mgr_client::proto::{
+    DrainPendingReason, DrainReport, DrainWait, drain_node_response,
+};
 
 use super::repair::{PinRepairs, Repaired, repair_pins, repair_progress};
 use super::*;
 
 /// How many of a refused terminate's reasons its `drain_last_error` names.
 const REFUSAL_REASONS: usize = 3;
+
+/// Time from accepting `:terminate` during which a pending report can wait.
+const TERMINATE_RECHECK_SECONDS: i64 = 60;
 
 /// What the loop recorded of one report: each evacuation's record, and
 /// since when each one still unrecorded has been, in Unix seconds.
@@ -102,9 +107,11 @@ pub fn stored_report(
     recording: &Recording,
     evacuated_grew_at: i64,
     evacuate_asked_at: Option<i64>,
+    terminate_attempt: Option<i64>,
 ) -> StoredV2Report {
     StoredV2Report {
         reported_at: recording.now,
+        terminate_attempt,
         evacuated_grew_at,
         evacuate_asked_at,
         evacuated: report
@@ -469,7 +476,7 @@ struct Stored {
 /// recorded and the sandboxes it lists running, and what its gauges read.
 /// The draining and the terminating tick store a report the same way, so
 /// the same report reads the same. `Ok(None)` when the row no longer
-/// carries the generation; `Err` with the status when storing failed.
+/// carries the generation or attempt; `Err` with the status when storing failed.
 async fn store<S: DrainV2Sink>(
     sink: &S,
     node: &V2Node,
@@ -479,7 +486,13 @@ async fn store<S: DrainV2Sink>(
 ) -> Result<Option<Stored>, String> {
     let recording = record_evacuations(sink, node, report).await;
     let grew_at = evacuated_grew_at(node, report);
-    let stored = stored_report(report, &recording, grew_at, evacuate_asked_at(node));
+    let stored = stored_report(
+        report,
+        &recording,
+        grew_at,
+        evacuate_asked_at(node),
+        node.terminate_attempt,
+    );
     let stall = stalled(
         stored.finished(),
         node.evacuate,
@@ -659,11 +672,29 @@ async fn drained<S: DrainV2Sink>(
     }
 }
 
-/// A terminating node's one fresh check: the report must list nothing
+/// A deleting row and a row changed during confirmation can settle between
+/// ticks. Neither code proves progress: they buy time, never a clean report.
+/// Older nodes omit reason codes and get the usual immediate refusal.
+fn settling(report: &DrainReport) -> bool {
+    report.blocked.is_empty()
+        && !report.pending.is_empty()
+        && report.pending.iter().all(|entry| {
+            !entry.sandbox_id.is_empty()
+                && !entry.running
+                && entry.wait() == DrainWait::External
+                && matches!(
+                    entry.reason_code(),
+                    DrainPendingReason::LifecycleSettling | DrainPendingReason::RecheckRequired
+                )
+        })
+}
+
+/// A terminating node's fresh check: the report must list nothing
 /// pending or blocked, and every evacuation it lists must be recorded
 /// ([`StoredV2Report::finished`]), before the loop fences. A Node under the
 /// name with another UID (without a call), a failed call, a report that
-/// isn't finished, or a node the terminate transaction finds recording no
+/// isn't finished (apart from the bounded recheck of [`settling`] rows),
+/// or a node the terminate transaction finds recording no
 /// instance to terminate (decided under the row's lock, after a finished
 /// report) returns the node to `drained` with why
 /// ([`DrainV2Sink::return_drained`]), and the operator retries
@@ -688,6 +719,24 @@ async fn terminate<S: DrainV2Sink, A: V2InstanceAuthority>(
     if !authority.terminates() {
         return NodeOutcome::says(super::cleanup::NOT_AWS_TERMINATOR);
     }
+    // Expiry stops a recheck, never an attempt's first call. Reports from
+    // another attempt can share the acceptance second; the clock measures
+    // the window, not which request made the call.
+    let mut can_recheck = false;
+    if let (Some(start), Some(attempt)) = (node.terminate_requested_at, node.terminate_attempt) {
+        can_recheck = (0..TERMINATE_RECHECK_SECONDS).contains(&node.db_now.saturating_sub(start));
+        if !can_recheck
+            && let Some(last) = &node.report
+            && last.terminate_attempt == Some(attempt)
+            && !last.pending.is_empty()
+        {
+            let why = format!(
+                "{TERMINATE_REFUSED}: recheck window expired; last report had {} pending",
+                last.pending.len()
+            );
+            return return_drained(sink, node, generation, &why).await;
+        }
+    }
     let refused = match converge_cordon(sink, node).await {
         Err(NoCall::Moved) => return NodeOutcome::kept(),
         Err(NoCall::AnotherNode(error)) => format!("{TERMINATE_REFUSED}: {error}"),
@@ -702,12 +751,19 @@ async fn terminate<S: DrainV2Sink, A: V2InstanceAuthority>(
                     return repair_then_fence(sink, node, generation, &stored, repairs, shutdown)
                         .await;
                 } else if !report.pending.is_empty() || !report.blocked.is_empty() {
-                    format!(
-                        "{TERMINATE_REFUSED}: the node reports {} pending, {} blocked: {}",
+                    let detail = format!(
+                        "the node reports {} pending, {} blocked: {}",
                         report.pending.len(),
                         report.blocked.len(),
                         first_reasons(&report)
-                    )
+                    );
+                    if can_recheck && stored.report.unrecorded.is_empty() && settling(&report) {
+                        return NodeOutcome::says(format!(
+                            "terminate waiting: {detail}; checking again next tick"
+                        ))
+                        .with_gauges(stored.gauges.unstalled());
+                    }
+                    format!("{TERMINATE_REFUSED}: {detail}")
                 } else {
                     // An evacuation not yet recorded hasn't left the node's
                     // books.
