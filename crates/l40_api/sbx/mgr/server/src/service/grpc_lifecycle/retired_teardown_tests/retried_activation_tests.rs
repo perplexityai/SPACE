@@ -222,31 +222,53 @@ async fn a_retried_activation_of_a_retired_execution_does_not_start() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prepared_restore_refuses_retirement_after_receive() {
-    refused_after_receive(ExecutionCurrency::Retired, tonic::Code::FailedPrecondition).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prepared_restore_refuses_generation_only_peer() {
-    refused_after_receive(ExecutionCurrency::Current, tonic::Code::Unavailable).await;
-}
-
-async fn refused_after_receive(currency: ExecutionCurrency, expected: tonic::Code) {
-    with_cluster_api(CurrencyClusterApi::new(currency), async || {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = crate::db::test_conn();
-        let (id, prepared) =
-            crate::service::recovery_cross_node::tests::reconstructed_checkpoint(&conn, dir.path());
-        let service = SandboxManagerService::for_test(conn);
-        let refused = service
-            .seal_preparation(&prepared, dir.path(), None)
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code(), expected, "{refused}");
-        assert!(prepared.matches(dir.path()), "the receive really completed");
-        let row = service.lookup_sandbox(&id).unwrap();
-        assert!(row.is_retryable_interrupted_restore());
-        assert_eq!(row.node_execution_id, Some(prepared.node_execution));
+async fn prepared_restore_requires_the_current_binding_after_receive() {
+    use tonic::Code::{FailedPrecondition, Unavailable};
+    let api = CurrencyClusterApi::bound();
+    let mut other_pod = api.response.clone();
+    other_pod.pod_uid = Some("successor".into());
+    let mut other_route = api.response.clone();
+    other_route.route_activation_id = Some(SandboxActivationAttemptId::new().to_string());
+    let cases = [
+        (
+            CurrencyClusterApi::new(ExecutionCurrency::Retired).response,
+            FailedPrecondition,
+        ),
+        (
+            CurrencyClusterApi::new(ExecutionCurrency::Unspecified).response,
+            Unavailable,
+        ),
+        (
+            CurrencyClusterApi::new(ExecutionCurrency::Current).response,
+            Unavailable,
+        ),
+        (other_pod, FailedPrecondition),
+        (other_route, FailedPrecondition),
+    ];
+    api.replies
+        .lock()
+        .unwrap()
+        .extend(cases.iter().map(|(reply, _)| reply.clone()));
+    with_cluster_api(api, async || {
+        for (reply, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = crate::db::test_conn();
+            let (id, prepared) =
+                crate::service::recovery_cross_node::tests::reconstructed_checkpoint(
+                    &conn,
+                    dir.path(),
+                );
+            let service = SandboxManagerService::for_test(conn);
+            let refused = service
+                .seal_preparation(&prepared, dir.path(), None)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code(), expected, "{reply:?}: {refused}");
+            assert!(prepared.matches(dir.path()), "the receive really completed");
+            let row = service.lookup_sandbox(&id).unwrap();
+            assert!(row.is_retryable_interrupted_restore());
+            assert_eq!(row.node_execution_id, Some(prepared.node_execution));
+        }
     })
     .await;
 }
