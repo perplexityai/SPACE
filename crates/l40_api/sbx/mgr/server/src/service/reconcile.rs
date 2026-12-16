@@ -97,6 +97,23 @@ fn queued_network_policy_result(
     }
 }
 
+/// How the per-sandbox reconcile delivers the effective policy, given whether
+/// the applied record matches it and whether the running gateway already
+/// holds it: `None` when the record stands, or the decision and whether the
+/// gateway has to pull the policy again. A gateway that already holds the
+/// policy, such as one that pulled it at launch, is recorded as it is, since
+/// a pull of a policy with credential rules fetches its credentials again.
+fn network_policy_delivery(
+    markers_match: bool,
+    installed: bool,
+) -> Option<(ApplyDecisionKind, bool)> {
+    match (markers_match, installed) {
+        (true, true) => None,
+        (true, false) => Some((ApplyDecisionKind::Repair, true)),
+        (false, installed) => Some((ApplyDecisionKind::Apply, !installed)),
+    }
+}
+
 /// What the per-sandbox reconcile does with the forward-rules gate's answer
 /// for its policy: `None` to deliver it, or the decision to return without
 /// delivering it. A gateway that can't enforce the rules is asked, by
@@ -1211,30 +1228,28 @@ impl SandboxManagerService {
         let markers_match = sandbox.applied_network_policy_generation
             == effective_policy.generation
             && sandbox.applied_network_policy_source == applied_source;
-        let decision = if markers_match {
-            match fetch_network_policy(&sandbox.id).await {
-                Ok(current_policy)
-                    if current_policy.policy == effective_policy.policy
-                        && pplx_space_net_common::effective_network_policy_refs_match(
-                            &current_policy.installed_policy_ref,
-                            &effective_policy_ref.to_string(),
-                        ) =>
-                {
-                    crate::metrics::reconcile::apply_skipped(FACET_NETWORK_POLICY, "idempotent");
-                    return Ok(ApplyDecisionKind::Skip);
-                }
-                Ok(_) => ApplyDecisionKind::Repair,
-                Err(error) => {
+        let installed = match fetch_network_policy(&sandbox.id).await {
+            Ok(current_policy) => {
+                current_policy.policy == effective_policy.policy
+                    && pplx_space_net_common::effective_network_policy_refs_match(
+                        &current_policy.installed_policy_ref,
+                        &effective_policy_ref.to_string(),
+                    )
+            }
+            Err(error) => {
+                if markers_match {
                     tracing::warn!(
                         sandbox_id = %sandbox.id,
                         %error,
                         "failed to read net-gateway policy before repair; applying desired policy"
                     );
-                    ApplyDecisionKind::Repair
                 }
+                false
             }
-        } else {
-            ApplyDecisionKind::Apply
+        };
+        let Some((decision, pull)) = network_policy_delivery(markers_match, installed) else {
+            crate::metrics::reconcile::apply_skipped(FACET_NETWORK_POLICY, "idempotent");
+            return Ok(ApplyDecisionKind::Skip);
         };
         // Every queued and periodic delivery passes here, so a policy the
         // gateway cannot enforce stays unapplied until a later pass finds it
@@ -1249,16 +1264,18 @@ impl SandboxManagerService {
         {
             return Ok(withheld);
         }
-        refresh_network_policy(
-            &self.db,
-            &sandbox.id,
-            Some(&effective_policy_ref),
-            "reconcile",
-        )
-        .await
-        .inspect_err(|_| {
-            crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "gateway");
-        })?;
+        if pull {
+            refresh_network_policy(
+                &self.db,
+                &sandbox.id,
+                Some(&effective_policy_ref),
+                "reconcile",
+            )
+            .await
+            .inspect_err(|_| {
+                crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "gateway");
+            })?;
+        }
         self.mark_network_policy_applied(
             &sandbox.id,
             effective_policy.inherited,

@@ -1603,3 +1603,20 @@ async fn a_withheld_policy_asks_the_gateway_to_drop_what_it_holds() {
         "every withheld policy asks for a close"
     );
 }
+
+#[test]
+fn a_gateway_holding_the_effective_policy_is_confirmed_without_a_pull() {
+    assert_eq!(network_policy_delivery(true, true), None);
+    assert_eq!(
+        network_policy_delivery(false, true),
+        Some((ApplyDecisionKind::Apply, false))
+    );
+    assert_eq!(
+        network_policy_delivery(true, false),
+        Some((ApplyDecisionKind::Repair, true))
+    );
+    assert_eq!(
+        network_policy_delivery(false, false),
+        Some((ApplyDecisionKind::Apply, true))
+    );
+}
