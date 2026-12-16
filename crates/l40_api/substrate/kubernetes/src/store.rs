@@ -1083,7 +1083,8 @@ impl K8sStore {
         use pplx_space_sandbox_store::k8s_executions::{
             activation_fence as af, active_execution as aex, pod_tracking as pt,
         };
-        let ((sid, g, att, tok), mut tok_cleared, mut deleting) = (k, false, false);
+        let ((sid, g, att, tok), mut tok_cleared, mut deleting, mut started) =
+            (k, false, false, false);
         let mut tx = self.begin_bounded_tx(dl).await?;
         if let Some(exp) = tok {
             use pplx_space_sandbox_store::{
@@ -1094,7 +1095,11 @@ impl K8sStore {
                 Some(None) => {
                     tok_cleared = true;
                     let lc = llc(&mut tx, sid).await.db_context("lc")?;
-                    deleting = lc.is_some_and(|l| l.trim().eq_ignore_ascii_case("deleting"));
+                    let eq = |s| {
+                        lc.as_deref()
+                            .is_some_and(|l| l.trim().eq_ignore_ascii_case(s))
+                    };
+                    (deleting, started) = (eq("deleting"), eq("started"));
                 }
                 _ => return Ok(Out::UnmatchedOrSuperseded),
             }
@@ -1103,33 +1108,47 @@ impl K8sStore {
         let Some(t) = self.lock_tracked_pod_in(&mut tx, sid, g).await? else {
             return Ok(Out::UnmatchedOrSuperseded);
         };
-        let own = af::lock_attempt_owner(&mut tx, sid, g).await;
-        let own = own.db_context("own")?;
+        let own = af::lock_attempt_owner(&mut tx, sid, g)
+            .await
+            .db_context("own")?;
         let own_att = own.as_ref().and_then(|o| o.activation_attempt_id);
         tok_cleared &= !(deleting && own_att == Some(att.as_uuid()));
-        let cur = t.pod_uid.as_deref().map(str::trim);
-        let cur = cur.filter(|u| !u.is_empty());
-        let unm = Out::UnmatchedOrSuperseded;
-        let rel_out = if own.is_some() && own_att.is_none() {
-            Out::AlreadyReleasedSameExecution
-        } else {
-            unm
-        };
-        let ae = aex(&mut tx, sid, 0).await.db_context("exec")?;
-        let aexp = ae.and_then(|r| r.activation_attempt_expires_at);
+        let cur = t
+            .pod_uid
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty());
+        let (unm, rel_out) = (
+            Out::UnmatchedOrSuperseded,
+            if own.is_some() && own_att.is_none() {
+                Out::AlreadyReleasedSameExecution
+            } else {
+                Out::UnmatchedOrSuperseded
+            },
+        );
+        let aexp = aex(&mut tx, sid, 0)
+            .await
+            .db_context("exec")?
+            .and_then(|r| r.activation_attempt_expires_at);
         let cw = (cur, t.pod_ip.is_none(), t.updated_at, aexp);
         if tok_cleared || !Self::pod_witness_ok(cw, witness, own_att == Some(att.as_uuid())) {
-            let hit = !tok_cleared && witness.0.is_none_or(|w| cur == Some(w));
+            let hit = (!tok_cleared || started) && witness.0.is_none_or(|w| cur == Some(w));
             return Ok(if hit { rel_out } else { unm });
         }
         if let (None, Some(uid)) = (cur, witness.0) {
             let ra = own.and_then(|o| o.route_activation_id.map(Att::from_uuid));
-            let args = (Some(g), Some(att), uid, ra, Some(witness.1));
-            let f = pt::backfill_missing_pod_uid_if_updated_at(&mut tx, sid, args);
-            let _ = f.await.db_context("bf")?;
+            let _ = pt::backfill_missing_pod_uid_if_updated_at(
+                &mut tx,
+                sid,
+                (Some(g), Some(att), uid, ra, Some(witness.1)),
+            )
+            .await
+            .db_context("bf")?;
         }
-        let n = af::disarm_attempt_completion(&mut tx, sid, g, att).await;
-        let ok = n.db_context("dis")? == 1;
+        let ok = af::disarm_attempt_completion(&mut tx, sid, g, att)
+            .await
+            .db_context("dis")?
+            == 1;
         tx.commit().await.db_context("commit")?;
         Ok(if ok { Out::Disarmed } else { rel_out })
     }
@@ -1164,14 +1183,34 @@ impl K8sStore {
             _ => None,
         }
     }
+    pub(crate) fn mark_revoked_pod(&self, id: SandboxId, g: i64, u: &str, ts: RevTs) {
+        let u = u.trim();
+        if !u.is_empty() {
+            let mut m = self.revoked_pods.lock().unwrap_or_else(|e| e.into_inner());
+            m.insert((id, g, u.to_owned()), (ts, ts, std::time::Instant::now()));
+        }
+    }
+    fn cancel_window(&self, s: u64) -> Duration {
+        #[cfg(test)]
+        return self
+            .revoked_cleanup_max_delay
+            .unwrap_or(Duration::from_secs(s));
+        #[cfg(not(test))]
+        {
+            let _ = s;
+            Duration::from_secs(300)
+        }
+    }
     pub(crate) async fn retry_revoke_failed_create_until_shutdown(
         &self,
         ck: CreateKey,
         w: PodWitness<'_>,
         sh: &CancelTok,
     ) {
-        let end = TInst::now() + Duration::from_secs(if cfg!(test) { 5 } else { 300 });
-        let mut bo = Duration::from_millis(100);
+        let (end, mut bo) = (
+            TInst::now() + self.cancel_window(5),
+            Duration::from_millis(100),
+        );
         while !sh.is_cancelled() && TInst::now() < end {
             let Some(_p) = acq(&self.revoke_db_sem, sh, end).await else {
                 return;
@@ -1188,14 +1227,17 @@ impl K8sStore {
         k8s: &crate::KubernetesState,
         pod: (&str, &PodUid, Duration),
         (ck, cw): (CreateKey, PodWitness<'_>),
-        (mut can, mut del, ret): (bool, bool, bool),
+        (mut can, mut del, mut ret): (bool, bool, bool),
         sh: &CancelTok,
     ) {
-        let (ms, end) = (
+        let (ms, end, mut bo) = (
             Duration::from_millis,
-            TInst::now() + Duration::from_secs(if cfg!(test) { 2 } else { 300 }),
+            TInst::now() + self.cancel_window(2),
+            Duration::from_millis(100),
         );
-        let (mut bo, lt) = (ms(100), Some(ms(1500)));
+        if can && !del {
+            self.mark_revoked_pod(ck.0, ck.1, pod.1.as_str(), cw.1);
+        }
         while !sh.is_cancelled() && TInst::now() < end {
             let sem = if !can || del {
                 &self.revoke_db_sem
@@ -1205,25 +1247,44 @@ impl K8sStore {
             let Some(_p) = acq(sem, sh, end).await else {
                 return;
             };
+            let s = (TInst::now() + pod.2).min(end);
             let step = if !can {
                 match self.revoke_once_state(ck, cw, end).await {
-                    Some(true) => (can = true, true).1,
+                    Some(true) => {
+                        self.mark_revoked_pod(ck.0, ck.1, pod.1.as_str(), cw.1);
+                        (can = true, ret = true, true).2
+                    }
                     Some(false) => {
-                        let r = self.execution_generation_retired(ck.0, ck.1, pod.0).await;
-                        if !r.unwrap_or(false) {
-                            return;
+                        let f = timeout_at(s, self.execution_generation_retired(ck.0, ck.1, pod.0));
+                        match tokio::select! { () = sh.cancelled() => return, r = f => r } {
+                            Ok(Ok(true)) => {
+                                self.mark_revoked_pod(ck.0, ck.1, pod.1.as_str(), cw.1);
+                                (can = true, true).1
+                            }
+                            Ok(Ok(false)) => return,
+                            _ => false,
                         }
-                        (can = true, true).1
                     }
                     None => false,
                 }
             } else if !del {
-                let s = (TInst::now() + pod.2).min(end);
-                let f = delete_pod_if_uid_confirmed(k8s, (pod.0, pod.1), s, false);
-                (del = f.await.is_some(), del).1
+                del = delete_pod_if_uid_confirmed(k8s, (pod.0, pod.1), s, false)
+                    .await
+                    .is_some();
+                if del {
+                    self.clear_revoked_pod(ck.0, ck.1, pod.1.as_str());
+                }
+                del
             } else {
-                let f = self.forget_created_pod_tracking(ck.0, ck.1, ck.2, pod.1, cw.1, lt);
-                if matches!(tokio::time::timeout(pod.2, f).await, Ok(Ok(_))) {
+                let rem = s.saturating_duration_since(TInst::now());
+                let lt = rem
+                    .checked_sub(ms(25))
+                    .unwrap_or(rem / 2)
+                    .max(ms(1))
+                    .min(ms(1500));
+                let f = self.forget_created_pod_tracking(ck.0, ck.1, ck.2, pod.1, cw.1, Some(lt));
+                let r = tokio::select! { () = sh.cancelled() => return, r = timeout_at(s, f) => r };
+                if matches!(r, Ok(Ok(_))) {
                     return;
                 }
                 false

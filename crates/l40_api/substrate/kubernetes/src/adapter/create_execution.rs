@@ -415,7 +415,11 @@ impl KubernetesSubstrate {
                         w,
                         lt.filter(|_| bnd),
                     );
-                    !bnd || matches!(timeout(pcb, ff).await, Ok(Ok(_)))
+                    if bnd {
+                        matches!(timeout(pcb, ff).await, Ok(Ok(_)))
+                    } else {
+                        ff.await.is_ok()
+                    }
                 } else if lt.is_some() {
                     let k = (sandbox_uuid, g, activation_attempt_id, tok);
                     let w = (None, exec_ts.0, exec_ts.1);
@@ -793,23 +797,36 @@ impl KubernetesSubstrate {
                     Plan::Retired | Plan::Changed => return bail(cancel_guard, err),
                     Plan::Retire(_) => {
                         let rb = pcb.saturating_sub(pre_elapsed);
-                        let Some(rlt) = bounded_store_lock_timeout(rb) else {
-                            return bail(cancel_guard, err);
+                        let ret = match bounded_store_lock_timeout(rb) {
+                            Some(rlt) => Some(
+                                timeout(rb, async {
+                                    let o = ret_f(Some(rlt)).await?;
+                                    Ok::<_, SubstrateError>(
+                                        matches!(o, C::Retired)
+                                            || (matches!(o, C::Unmatched) && is_ret().await),
+                                    )
+                                })
+                                .await,
+                            ),
+                            None => None,
                         };
-                        let rf = async {
-                            let out = ret_f(Some(rlt)).await?;
-                            Ok::<_, SubstrateError>(
-                                matches!(out, C::Retired)
-                                    || (matches!(out, C::Unmatched) && is_ret().await),
-                            )
-                        };
-                        let ret = timeout(rb, rf).await;
-                        if matches!(ret, Ok(Ok(true))) && preserve_retryable {
+                        if matches!(ret, Some(Ok(Ok(true)))) && preserve_retryable {
                             cancel_guard.defuse();
                             return Err(err);
                         }
-                        if !matches!(ret, Ok(Ok(_))) {
+                        if !matches!(ret, Some(Ok(Ok(_)))) {
                             tracing::warn!(%sandbox_id, generation = g, ?ret, "failed/timed out retiring pod tracking after cleanup delete");
+                            let (st2, k8s2, sh2) =
+                                (st.clone(), self.k8s.clone(), self.shutdown_token.clone());
+                            let (pn2, u2) = (pod_name.clone(), uid.clone());
+                            self.task_tracker.spawn(async move {
+                                let (p3, kw) = (
+                                    (&pn2 as &str, &u2, pcb),
+                                    (k, (Some(u2.as_str()), exec_ts.0, exec_ts.1)),
+                                );
+                                st2.retry_cancel_cleanup(&k8s2, p3, kw, (true, true, true), &sh2)
+                                    .await;
+                            });
                         }
                         return bail(cancel_guard, err);
                     }

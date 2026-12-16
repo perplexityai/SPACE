@@ -1336,27 +1336,34 @@ impl Drop for CancelGuard {
                 let plan = match own_res {
                     Ok(Ok(Own::Owned(dl))) => Some((true, Some(dl))),
                     Ok(Ok(Own::ExecutionChanged)) => return,
-                    Ok(Ok(Own::Unmatched)) => match store.execution_generation_retired(sandbox_id, generation, &pod_name).await {
-                        Ok(true) => Some((false, None)),
-                        Ok(false) => match store.revoke_once_state(ck, cw, (tokio::time::Instant::now() + ret_b).min(overall_dl)).await {
-                            Some(true) => Some((false, Some(overall_dl))),
-                            Some(false) => return,
-                            None => None,
-                        },
-                        Err(_) => None,
-                    },
+                    Ok(Ok(Own::Unmatched)) => {
+                        let r_dl = (tokio::time::Instant::now() + ret_b).min(overall_dl);
+                        match tokio::time::timeout_at(r_dl, store.execution_generation_retired(sandbox_id, generation, &pod_name)).await {
+                            Ok(Ok(true)) => Some((false, None)),
+                            Ok(Ok(false)) => match store.revoke_once_state(ck, cw, (tokio::time::Instant::now() + ret_b).min(overall_dl)).await {
+                                Some(true) => Some((true, Some(overall_dl))),
+                                Some(false) => return,
+                                None => None,
+                            },
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 };
                 let Some((should_retire, lease_dl)) = plan else {
                     store.retry_cancel_cleanup(&k8s, (&pod_name, &pod_uid, ret_b), (ck, cw), (false, false, false), &shutdown).await;
                     return;
                 };
+                store.mark_revoked_pod(sandbox_id, generation, pod_uid.as_str(), claim_updated_at);
                 let now = tokio::time::Instant::now();
                 let del_dl = lease_dl.map_or(Some(overall_dl), |dl| (now < dl).then(|| dl.min(overall_dl)));
                 let del_done = match del_dl {
                     Some(dl) => crate::store::delete_pod_if_uid_confirmed(&k8s, (&pod_name, &pod_uid), dl, false).await.is_some(),
                     None => false,
                 };
+                if del_done {
+                    store.clear_revoked_pod(sandbox_id, generation, pod_uid.as_str());
+                }
                 let ret_ok = !should_retire || (del_done && matches!(
                     tokio::time::timeout(ret_b, store.forget_created_pod_tracking(sandbox_id, generation, activation_attempt_id, &pod_uid, claim_updated_at, Some(ms(1500)))).await,
                     Ok(Ok(_))

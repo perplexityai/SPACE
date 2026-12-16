@@ -357,7 +357,7 @@ enum ExpectedEnd {
     /// Ownership verification contended during cleanup: nothing is deleted or
     /// retired, cancel-storm backpressure stays untouched, and the error is
     /// demoted.
-    ContendedCleanup(ExpectedError),
+    ContendedCleanup(ExpectedError, bool),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -512,7 +512,13 @@ impl ApiserverState {
     ReadinessFailure::LockContention,
     PodAfterFailure::ScheduledReachable,
     CleanupDelete::ContendedOwnership,
-    ExpectedEnd::ContendedCleanup(ExpectedError::Failed)
+    ExpectedEnd::ContendedCleanup(ExpectedError::Failed, true)
+)]
+#[case::contention_during_cleanup_ownership_flag_off_skips_delete(
+    ReadinessFailure::LockContention,
+    PodAfterFailure::ScheduledReachable,
+    CleanupDelete::ContendedOwnership,
+    ExpectedEnd::ContendedCleanup(ExpectedError::Failed, false)
 )]
 #[tokio::test(flavor = "current_thread")]
 async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
@@ -732,7 +738,9 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
         | ReadinessFailure::GuestPastItsRequestedWait => db.pool.clone(),
     };
     let mut substrate = substrate_on(pool, client, &worker);
-    substrate.budgets.bounded_failed_create_cleanup = true;
+    substrate.budgets.bounded_failed_create_cleanup =
+        !matches!(expected, ExpectedEnd::ContendedCleanup(_, false));
+    substrate.store.revoked_cleanup_max_delay = Some(Duration::from_millis(250));
     match failure {
         // A data-plane timeout far past the budget, so only the outer budget
         // can end the wait.
@@ -785,7 +793,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
     }
     if matches!(
         (expected, cleanup_delete),
-        (ExpectedEnd::ContendedCleanup(_), _) | (_, CleanupDelete::Rejected)
+        (ExpectedEnd::ContendedCleanup(_, true), _) | (_, CleanupDelete::Rejected)
     ) {
         substrate.task_tracker.close();
         tokio::time::timeout(Duration::from_secs(10), substrate.task_tracker.wait())
@@ -840,6 +848,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                 error.matches(&outcome),
                 "expected {error:?}, got {outcome:?}"
             );
+            // Rejected DELETEs (500) hand off to CancelGuard's bounded retry worker, so >= 2 UID-fenced DELETEs occur.
             let rejected = matches!(cleanup_delete, CleanupDelete::Rejected);
             assert!(
                 if rejected {
@@ -881,11 +890,19 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
             );
             assert_eq!(substrate.cancel_tracker.recorded_cancels(), 1);
         }
-        ExpectedEnd::ContendedCleanup(error) => {
+        ExpectedEnd::ContendedCleanup(error, bounded) => {
             let err = outcome.err().ok_or("expected create to fail")?;
             assert!(
                 error.matches(&err) && state.delete_during_table_lock.load(Ordering::SeqCst) == 0
             );
+            if !bounded {
+                assert!(
+                    deletes.is_empty()
+                        && active == 1
+                        && substrate.cancel_tracker.recorded_cancels() == 0
+                );
+                return Ok(());
+            }
             assert!(!deletes.is_empty());
             deletes.iter().for_each(assert_fenced_delete);
             let q = sql!(
@@ -1060,6 +1077,7 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
     sub.k8s.sandbox_proxy_port = worker.port;
     sub.budgets = test_create_budgets(sub.budgets);
     sub.budgets.bounded_failed_create_cleanup = true;
+    sub.store.revoked_cleanup_max_delay = Some(Duration::from_millis(250));
     if pre_node.is_none() {
         let expected_cached_uid = if post_pod == PostCreatePod::StaleSameUidDegradedWatch {
             format!("{pn0}-uid")
@@ -1094,6 +1112,7 @@ async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup
     let cur = sub.store.active_execution_status(sid).await?;
     let active = usize::from(cur.is_some());
     assert!(matches!(res, Err(SubstrateError::Failed { .. })));
+    // Unconfirmed DELETEs hand off to CancelGuard's bounded retry worker, adding background DELETE/GET retries while retaining tracking.
     let bg = matches!(
         post_pod,
         PostCreatePod::PostGetUnavailableDeleteConflict | PostCreatePod::TerminatingSameUid
