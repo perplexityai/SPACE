@@ -96,6 +96,7 @@ _STATIC_ROOTFS_FILES: tuple[tuple[str, int, int, int], ...] = (
     ("etc/systemd/system/space.slice", 0o644, 0, 0),
     ("etc/systemd/system/space-sessions.slice", 0o644, 0, 0),
     ("etc/tmpfiles.d/systemd-nologin.conf", 0o644, 0, 0),
+    ("etc/tmpfiles.d/tmp.conf", 0o644, 0, 0),
     ("etc/systemd/system/space-user-sessions.service", 0o644, 0, 0),
     ("etc/systemd/system/space.target", 0o644, 0, 0),
     ("etc/systemd/system/space-workloads.service", 0o644, 0, 0),
