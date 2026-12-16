@@ -2487,15 +2487,27 @@ impl KubernetesSubstrate {
                     (requested_attempt_id, Some(owner_attempt_id))
                 }
                 Err(MaterializeError { error, upgrade_pod }) => {
-                    // A pod carrying the upgrade may have been created, or
-                    // kept, before the materialization failed: its shim may be
-                    // running it, so this isn't a clean failure.
-                    if upgrade_pod == UpgradePod::MayRun {
+                    // A pod carrying the upgrade or cold-boot restore may have
+                    // been created, or kept, before the materialization failed:
+                    // its shim runs the upgrade or cold-boot `Start` without
+                    // waiting for Wake, so this isn't a clean failure.
+                    if upgrade_pod == UpgradePod::MayRun
+                        || (cold_boot_target_environment.is_some()
+                            && pod_materialization_entered.load(Ordering::Acquire))
+                    {
                         node_work_may_run.store(true, Ordering::Release);
                     }
                     return Err(error);
                 }
             };
+            // A cold-boot restore pod's shim runs `Start` on pod creation
+            // without waiting for Wake. Once materialization has produced or
+            // joined a pod for a cold-boot target, preserve lease and row
+            // ownership on any subsequent failure so a second restore cannot
+            // race an in-flight cold-boot `Start`.
+            if cold_boot_target_environment.is_some() {
+                node_work_may_run.store(true, Ordering::Release);
+            }
             // A `restoring` sandbox's pod carrying an upgrade this restore
             // doesn't render is kept (`runtime_upgrade_stale_reason`), since
             // that upgrade may have retired the checkpoint the restore read.

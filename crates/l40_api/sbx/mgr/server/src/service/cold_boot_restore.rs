@@ -540,6 +540,10 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
     Ok(ColdBootRollbackOutcome::Settled)
 }
 
+pub(super) fn is_committed_cold_boot_state(state: crate::state::SandboxStatus) -> bool {
+    state.is_unowned(SandboxState::Started) || state.is_unowned(SandboxState::Paused)
+}
+
 pub(super) fn has_armed_cold_boot_backup(cache_root: &Path, sandbox_id: &str) -> bool {
     match std::fs::symlink_metadata(preserved_armed_path(cache_root, sandbox_id)) {
         Ok(_) => true,
@@ -705,7 +709,7 @@ pub(super) async fn discard_committed_cold_boot_on_reattach(
         .execution_metadata
         .as_ref()
         .and_then(pplx_space_execution_spec::ExecutionMetadata::environment);
-    if !live_row.state.is_unowned(SandboxState::Started)
+    if !is_committed_cold_boot_state(live_row.state)
         || live_row.space_api_route_identity.execution_generation != Some(expected_gen)
         || live_env != Some(expected_target_env)
     {
@@ -778,7 +782,7 @@ pub(super) async fn settle_committed_cold_boot_on_startup(
         .execution_metadata
         .as_ref()
         .and_then(pplx_space_execution_spec::ExecutionMetadata::environment);
-    if !live_row.state.is_unowned(SandboxState::Started) {
+    if !is_committed_cold_boot_state(live_row.state) {
         return;
     }
     let Ok(bytes) = std::fs::read(&armed_path) else {

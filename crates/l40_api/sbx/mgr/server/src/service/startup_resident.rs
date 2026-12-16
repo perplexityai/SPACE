@@ -84,9 +84,11 @@ impl SandboxManagerService {
             if shutdown.is_cancelled() {
                 return;
             }
-            if row.state.is_unowned(SandboxState::Started) {
+            if super::cold_boot_restore::is_committed_cold_boot_state(row.state) {
                 super::cold_boot_restore::settle_committed_cold_boot_on_startup(self, &row.id)
                     .await;
+            }
+            if row.state.is_unowned(SandboxState::Started) {
                 // Both adapters use fenced execution identities. Do not run
                 // process-exit recovery on development hosts without pidfds.
                 if !cfg!(target_os = "linux") { return; }

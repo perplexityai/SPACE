@@ -347,9 +347,12 @@ impl SandboxManagerService {
         };
         for row in started
             .into_iter()
-            .filter(|row| row.state.is_unowned(SandboxState::Started))
+            .filter(|row| super::cold_boot_restore::is_committed_cold_boot_state(row.state))
         {
             super::cold_boot_restore::settle_committed_cold_boot_on_startup(self, &row.id).await;
+            if !row.state.is_unowned(SandboxState::Started) {
+                continue;
+            }
             if row.pool_template.is_some() && row.snapshots_enabled {
                 tracing::warn!(
                     sandbox_id = %row.id,

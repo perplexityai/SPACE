@@ -823,10 +823,16 @@ impl SandboxManagerService {
         };
         let (snapshot_memory_mib, cold_boot_memory_mib, effective_guest_memory, cgroup_memory_mib) =
             if is_cold_boot_restore {
+                let legacy_memory_mib = if req_memory_mib.is_none() && captured_memory.is_none() {
+                    snapshot_memory_file_mib(&snapshot_dir)?
+                } else {
+                    None
+                };
                 let requested_mib = req_memory_mib
                     .or_else(|| {
                         captured_memory.and_then(|size| u32::try_from(size.as_mib_ceil()).ok())
                     })
+                    .or_else(|| legacy_memory_mib.and_then(|mib| u32::try_from(mib).ok()))
                     .unwrap_or(node_memory_policy.guest_memory_max_mib);
                 let mem_mib = ensure_snapshot_memory_allowed(
                     Some(u64::from(requested_mib)),

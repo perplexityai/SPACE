@@ -427,13 +427,27 @@ impl KubernetesSubstrate {
                 "sandbox {sandbox_id} pod {pod_name} lacks a valid UID for cold-boot replacement; retry"
             )));
         };
-        match delete_sandbox_pod_fenced_with_throttle_retry(&self.k8s, pod_name, &uid, operation)
-            .await
+        let Some(rv) = existing
+            .resource_version()
+            .and_then(|v| PodResourceVersion::parse(v).ok())
+        else {
+            return Err(SubstrateError::restore_in_flight(format!(
+                "sandbox {sandbox_id} pod {pod_name} lacks a valid resourceVersion for cold-boot replacement; retry"
+            )));
+        };
+        match delete_sandbox_pod_fenced_with_throttle_retry(
+            &self.k8s,
+            pod_name,
+            &uid,
+            Some(&rv),
+            operation,
+        )
+        .await
         {
             Ok(FencedPodDeleteOutcome::Deleted | FencedPodDeleteOutcome::NotFound) => Ok(()),
             Ok(FencedPodDeleteOutcome::PreconditionFailed) => {
                 Err(SubstrateError::restore_in_flight(format!(
-                    "sandbox {sandbox_id} pod {pod_name} (uid {uid}) was replaced before cold-boot delete; retry"
+                    "sandbox {sandbox_id} pod {pod_name} (uid {uid}, rv {rv}) changed before cold-boot delete; retry"
                 )))
             }
             Err(err) => Err(kube_error_for_substrate(error_context, err)),

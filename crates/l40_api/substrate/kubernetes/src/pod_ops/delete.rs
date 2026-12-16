@@ -63,11 +63,14 @@ pub(super) async fn delete_sandbox_pod_fenced_with_throttle_retry(
     k8s: &KubernetesState,
     pod_name: &str,
     pod_uid: &PodUid,
+    resource_version: Option<&PodResourceVersion>,
     operation: &'static str,
 ) -> Result<FencedPodDeleteOutcome, KubeError> {
+    let pods: Api<Pod> = Api::namespaced(k8s.client.clone(), &k8s.sandbox_namespace);
+    let params = pod_delete_params(pod_uid, resource_version);
     retry_kube_throttling(operation, || async {
-        match delete_sandbox_pod_if_uid(k8s, pod_name, pod_uid).await {
-            Ok(()) => Ok(FencedPodDeleteOutcome::Deleted),
+        match pods.delete(pod_name, &params).await {
+            Ok(_) => Ok(FencedPodDeleteOutcome::Deleted),
             Err(err) => match classify_fenced_pod_delete_error(&err) {
                 Some(outcome) => Ok(outcome),
                 None => Err(err),

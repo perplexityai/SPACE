@@ -1488,3 +1488,94 @@ async fn revoked_pod_cleanup_exits_promptly_on_shutdown_cancellation() -> TestRe
     assert!(st.active_execution_status(sid).await?.is_some());
     Ok(())
 }
+
+#[tokio::test]
+async fn cold_boot_fenced_delete_retries_429_and_yields_on_uid_or_rv_conflict() -> TestResult {
+    type SeenPrecondition = (Option<String>, Option<String>);
+    let seen_preconditions: Arc<Mutex<Vec<SeenPrecondition>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen_for_svc = Arc::clone(&seen_preconditions);
+    let calls_for_svc = Arc::clone(&calls);
+
+    let svc = service_fn(move |req: Request<Body>| {
+        let seen = Arc::clone(&seen_for_svc);
+        let calls = Arc::clone(&calls_for_svc);
+        async move {
+            assert_eq!(req.method(), Method::DELETE);
+            let body_bytes = http_body_util::BodyExt::collect(req.into_body())
+                .await
+                .expect("collect delete body")
+                .to_bytes();
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&body_bytes).expect("delete options json");
+            let uid = parsed
+                .pointer("/preconditions/uid")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let rv = parsed
+                .pointer("/preconditions/resourceVersion")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            seen.lock().expect("lock").push((uid, rv));
+
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            let resp = if n == 0 {
+                json_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    serde_json::json!({
+                        "kind": "Status",
+                        "apiVersion": "v1",
+                        "status": "Failure",
+                        "message": "throttled",
+                        "reason": "TooManyRequests",
+                        "code": 429
+                    }),
+                )
+            } else {
+                json_response(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "kind": "Status",
+                        "apiVersion": "v1",
+                        "status": "Failure",
+                        "message": "the UID or resourceVersion in the precondition does not match",
+                        "reason": "Conflict",
+                        "code": 409
+                    }),
+                )
+            };
+            Ok::<_, std::convert::Infallible>(resp)
+        }
+    });
+
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(1))
+        .connect_lazy("postgres://postgres@127.0.0.1:1/postgres")?;
+    let substrate = substrate_with_store_client_proxy_port_and_pod(
+        pool,
+        Client::new(svc, "space"),
+        DEFAULT_SANDBOX_PROXY_PORT,
+        None,
+    );
+
+    let uid = PodUid::parse("stale-pod-uid").expect("valid uid");
+    let rv = PodResourceVersion::parse("42").expect("valid rv");
+    let outcome = delete_sandbox_pod_fenced_with_throttle_retry(
+        &substrate.k8s,
+        "sbx-pod-1",
+        &uid,
+        Some(&rv),
+        "test_cold_boot_fenced_delete",
+    )
+    .await?;
+
+    assert_eq!(outcome, FencedPodDeleteOutcome::PreconditionFailed);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let recorded = seen_preconditions.lock().expect("lock");
+    assert_eq!(recorded.len(), 2);
+    for (seen_uid, seen_rv) in recorded.iter() {
+        assert_eq!(seen_uid.as_deref(), Some("stale-pod-uid"));
+        assert_eq!(seen_rv.as_deref(), Some("42"));
+    }
+    Ok(())
+}

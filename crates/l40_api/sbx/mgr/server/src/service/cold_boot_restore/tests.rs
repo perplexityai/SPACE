@@ -939,7 +939,24 @@ async fn reattach_cleanup_only_discards_matching_committed_generation_and_preser
         b"e1-new-checkpoint"
     );
 
-    // 6) probe_snapshot_dir_identity distinguishes NotFound from I/O errors
+    // 6) Committed Paused rows also settle cleanly on startup/periodic recovery
+    //    without rolling back committed disk state.
+    {
+        let db = service.db.lock().unwrap();
+        db.execute(
+            "UPDATE sandboxes SET state = 'paused' WHERE id = ?1",
+            [id.to_string()],
+        )
+        .unwrap();
+    }
+    write_armed(Some(gen1), Some(target_env));
+    settle_committed_cold_boot_on_startup(&service, &id.to_string()).await;
+    assert!(
+        !preserved_armed_path(&cache, &id.to_string()).exists(),
+        "committed Paused row must clear its armed cold-boot marker"
+    );
+
+    // 7) probe_snapshot_dir_identity distinguishes NotFound from I/O errors
     //    (e.g. ENOTDIR when a parent path component is a regular file).
     let file_parent = dir.path().join("not-a-dir");
     std::fs::write(&file_parent, b"x").unwrap();
