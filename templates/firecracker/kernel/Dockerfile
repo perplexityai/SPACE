@@ -20,12 +20,14 @@ RUN apt-get -o Acquire::Retries=5 update --error-on=any \
     && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install --yes --no-install-recommends \
         bc \
         binutils \
+        binutils-aarch64-linux-gnu \
         bison \
         build-essential \
         ca-certificates \
         curl \
         dwarves \
         flex \
+        gcc-aarch64-linux-gnu \
         git \
         libelf-dev \
         libssl-dev \
@@ -37,6 +39,7 @@ FROM toolchain AS build
 
 # Declared after the toolchain: a RUN depends on every ARG declared before it,
 # so a kernel bump would otherwise reinstall the packages.
+ARG ARCH=x86_64
 ARG KERNEL_VERSION
 ARG FIRECRACKER_CI_VERSION
 ARG KERNEL_SOURCE_COMMIT
@@ -67,12 +70,13 @@ RUN test -n "${KERNEL_VERSION}" \
     && rm -rf linux/.git
 
 RUN curl --fail --location --retry 5 --output base.config \
-        "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/${FIRECRACKER_CI_VERSION}/x86_64/vmlinux-${KERNEL_VERSION}.config" \
+        "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/${FIRECRACKER_CI_VERSION}/${ARCH}/vmlinux-${KERNEL_VERSION}.config" \
     && echo "${BASE_CONFIG_SHA256}  base.config" | sha256sum --check --strict
 
 ENV KBUILD_BUILD_USER=space \
     KBUILD_BUILD_HOST=kernel-builder \
-    KERNEL_VERSION=${KERNEL_VERSION}
+    KERNEL_VERSION=${KERNEL_VERSION} \
+    TARGET_ARCH=${ARCH}
 
 COPY build-kernel.sh ./
 # Optional caller-supplied fragments stay in the input context, not the image.

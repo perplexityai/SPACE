@@ -13,6 +13,8 @@ No vendor fragment is required.
 
 ```bash
 ./templates/firecracker/kernel/build.sh
+# Cross-compile an aarch64 Firecracker PE kernel image (Image -> vmlinux.bin):
+ARCH=aarch64 ./templates/firecracker/kernel/build.sh
 ```
 
 Docker with BuildKit is required. The default artifacts are written to

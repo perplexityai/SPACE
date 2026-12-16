@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+readonly TARGET_ARCH="${TARGET_ARCH:-x86_64}"
 readonly SOURCE_DIR="${SOURCE_DIR:-/build/linux}"
 readonly BASE_CONFIG="${BASE_CONFIG:-/build/base.config}"
 readonly CONFIG_FRAGMENT="${CONFIG_FRAGMENT:-}"
 readonly SOURCE_TIMESTAMP_FILE="${SOURCE_TIMESTAMP_FILE:-/build/source-date-epoch}"
 readonly KERNEL_VERSION="${KERNEL_VERSION:-6.1.155}"
-readonly OUTPUT_DIR="${OUTPUT_DIR:-/output/vmlinux-${KERNEL_VERSION}${CONFIG_FRAGMENT:+-bpf-modsig}}"
+arch_suffix=""
+if [[ "$TARGET_ARCH" != "x86_64" ]]; then
+  arch_suffix="-${TARGET_ARCH}"
+fi
+readonly OUTPUT_DIR="${OUTPUT_DIR:-/output/vmlinux-${KERNEL_VERSION}${arch_suffix}${CONFIG_FRAGMENT:+-bpf-modsig}}"
 
 # Modern iptables uses nf_tables even when a container only requests NET_ADMIN.
 # Keep filtering and NAT built in for both frontends, including inet-family
@@ -92,9 +97,10 @@ verify_config() {
 verify_btf_section() {
   local image="$1"
   local section="$2"
+  local objdump_bin="${3:-objdump}"
   local size
 
-  size="$(objdump --section-headers "$image" | awk -v section="$section" '$2 == section { print $3; exit }')"
+  size="$("$objdump_bin" --section-headers "$image" | awk -v section="$section" '$2 == section { print $3; exit }')"
   if [[ ! "$size" =~ ^[0-9a-fA-F]*[1-9a-fA-F][0-9a-fA-F]*$ ]]; then
     echo "ERROR: ${image} has no non-empty ${section} section" >&2
     return 1
@@ -103,6 +109,20 @@ verify_btf_section() {
 
 main() {
   local resolved_version source_version source_timestamp symbol
+  local -a kbuild_make_args=()
+  local objdump_bin="objdump"
+
+  case "$TARGET_ARCH" in
+    x86_64) ;;
+    aarch64)
+      kbuild_make_args=(ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-)
+      objdump_bin="aarch64-linux-gnu-objdump"
+      ;;
+    *)
+      echo "ERROR: unsupported TARGET_ARCH '${TARGET_ARCH}' (expected x86_64 or aarch64)" >&2
+      return 1
+      ;;
+  esac
 
   cd "$SOURCE_DIR"
   source_version="$(make -s kernelversion)"
@@ -119,7 +139,7 @@ main() {
   for symbol in "${REQUIRED_NETFILTER_CONFIGS[@]}"; do
     scripts/config --enable "${symbol#CONFIG_}"
   done
-  make olddefconfig
+  make "${kbuild_make_args[@]}" olddefconfig
   for symbol in "${REQUIRED_NETFILTER_CONFIGS[@]}"; do
     if ! grep -qx "${symbol}=y" .config; then
       echo "ERROR: Kconfig did not resolve ${symbol}=y" >&2
@@ -130,7 +150,7 @@ main() {
     verify_config .config
   fi
 
-  resolved_version="$(make -s kernelrelease)"
+  resolved_version="$(make "${kbuild_make_args[@]}" -s kernelrelease)"
   if [[ "$resolved_version" != "$KERNEL_VERSION" ]]; then
     echo "ERROR: resolved kernel release is ${resolved_version}, expected ${KERNEL_VERSION}" >&2
     return 1
@@ -143,18 +163,28 @@ main() {
   fi
   export KBUILD_BUILD_TIMESTAMP="@${source_timestamp}"
   export SOURCE_DATE_EPOCH="$source_timestamp"
-  make -j"$(nproc)" vmlinux
 
   mkdir -p "$OUTPUT_DIR"
-  objcopy \
-    --preserve-dates \
-    --strip-debug \
-    --keep-section=.BTF \
-    --keep-section=.BTF_ids \
-    vmlinux "${OUTPUT_DIR}/vmlinux.bin"
-  if [[ -n "$CONFIG_FRAGMENT" ]]; then
-    verify_btf_section "${OUTPUT_DIR}/vmlinux.bin" .BTF
-    verify_btf_section "${OUTPUT_DIR}/vmlinux.bin" .BTF_ids
+  if [[ "$TARGET_ARCH" == "aarch64" ]]; then
+    # Firecracker on aarch64 boots the uncompressed PE kernel image.
+    make "${kbuild_make_args[@]}" -j"$(nproc)" Image
+    cp arch/arm64/boot/Image "${OUTPUT_DIR}/vmlinux.bin"
+    if [[ -n "$CONFIG_FRAGMENT" ]]; then
+      verify_btf_section vmlinux .BTF "$objdump_bin"
+      verify_btf_section vmlinux .BTF_ids "$objdump_bin"
+    fi
+  else
+    make -j"$(nproc)" vmlinux
+    objcopy \
+      --preserve-dates \
+      --strip-debug \
+      --keep-section=.BTF \
+      --keep-section=.BTF_ids \
+      vmlinux "${OUTPUT_DIR}/vmlinux.bin"
+    if [[ -n "$CONFIG_FRAGMENT" ]]; then
+      verify_btf_section "${OUTPUT_DIR}/vmlinux.bin" .BTF "$objdump_bin"
+      verify_btf_section "${OUTPUT_DIR}/vmlinux.bin" .BTF_ids "$objdump_bin"
+    fi
   fi
   chmod 0644 "${OUTPUT_DIR}/vmlinux.bin"
   cp .config "${OUTPUT_DIR}/config"
