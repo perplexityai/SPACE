@@ -1432,6 +1432,11 @@ impl SandboxManagerService {
         } else {
             "snapshot"
         };
+        let spaced_host_boot_type = if is_cold_boot_restore {
+            "fresh"
+        } else {
+            "snapshot"
+        };
         let spaced_host_resp = if is_cold_boot_restore {
             let mut spaced_host_client = node_client.clone();
             match launch_spaced_host_via_node(
@@ -1441,7 +1446,7 @@ impl SandboxManagerService {
                 sbx_uid,
                 &vsock_uds_path,
                 &self.host_control_socket_path,
-                boot_type,
+                spaced_host_boot_type,
             )
             .await
             {
@@ -1492,7 +1497,7 @@ impl SandboxManagerService {
                     sbx_uid,
                     &vsock_uds_path,
                     &self.host_control_socket_path,
-                    boot_type,
+                    spaced_host_boot_type,
                 );
                 tokio::join!(load_snapshot, launch_spaced_host)
             };
@@ -1669,7 +1674,9 @@ impl SandboxManagerService {
             .await;
         // Whatever the restore's final state, paused included: the guest's
         // first diagnostics drain is the snapshot's, not this sandbox's.
-        self.watchdog.mark_restored_from_snapshot(id);
+        if !is_cold_boot_restore {
+            self.watchdog.mark_restored_from_snapshot(id);
+        }
 
         // Resume snapshot scheduling if enabled
         if sandbox.snapshots_enabled && sandbox.pool_template.is_none() {
