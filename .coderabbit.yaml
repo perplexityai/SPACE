@@ -353,6 +353,16 @@ reviews:
         is the regression no test would catch any more, so it is Major even
         when production code is unchanged.
 
+        Before you post a finding, read CodeRabbit's earlier findings on this
+        pull request and the replies to them. Do not ask for the opposite of
+        an earlier CodeRabbit request. Do not report as a defect a design that
+        an earlier CodeRabbit finding or reply asked for, unless it fails when
+        one caller or operator uses it as documented and nothing else goes
+        wrong; then name the earlier comment and say what it missed. Do not
+        raise again a finding that CodeRabbit withdrew. The test check below
+        is exempt from this paragraph: report its findings whenever their
+        evidence fails.
+
         Check each test, test case, or assertion the diff deletes, in any file,
         against the code before accepting it. Check the same way a test whose
         setup or inputs the diff changes, when an assertion may no longer
@@ -392,6 +402,13 @@ reviews:
         evidence holds in the review summary, one line each, not as inline
         comments.
 
+        That check and its Major rating cover tests that exist on the pull
+        request's base branch. A test the pull request itself adds is outside
+        them, also when a later push changes that test. When such a test
+        cannot fail or covers less than it claims, report that as a Minor
+        finding under the test instructions: it removes no coverage the base
+        branch had.
+
         This repository is public. Flag credentials, internal hostnames or
         links, cloud account IDs, cluster names, personal workstation paths,
         raw production logs or measurements, incident details, and
@@ -421,8 +438,11 @@ reviews:
         hand-picked subset of an enum instead of every variant, wall-clock
         sleeps where injected time or an explicit wait would do, fixtures that
         touch host state or shared services without isolation, and loosened
-        assertions without a replacement. Do not ask for more tests than the
-        policy requires.
+        assertions without a replacement. Loosened means weaker than the
+        assertion on the pull request's base branch. In a test the pull
+        request itself adds, an assertion that cannot fail or covers less
+        than the test claims is a Minor finding. Do not ask for more tests
+        than the policy requires.
 
     - path: "crates/**/*tests.rs"
       instructions: *test_instructions
