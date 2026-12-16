@@ -479,9 +479,9 @@ async fn selected_remote_stage_retries_a_fenced_local_checkpoint_but_not_a_live_
             conn,
             crate::service::SandboxManagerServiceOptions::for_test_in(dir.path()),
         );
-        let stage = async |service: &SandboxManagerService| {
-            let mut called = false;
-            stage_remote_suspend_restore_if_needed(
+        let stage = async |service: &SandboxManagerService, expected_calls| {
+            let mut calls = 0;
+            let result = stage_remote_suspend_restore_if_needed(
                 &id,
                 service,
                 placement,
@@ -490,12 +490,13 @@ async fn selected_remote_stage_retries_a_fenced_local_checkpoint_but_not_a_live_
                 |sandbox, source| {
                     assert_eq!(sandbox, id);
                     assert_eq!(source.as_deref(), uri);
-                    called = true;
+                    calls += 1;
                     std::future::ready(Ok(RestoredSnapshotProvenance::default()))
                 },
             )
-            .await?;
-            Ok::<_, Status>(called)
+            .await;
+            assert_eq!(calls, expected_calls);
+            result
         };
         write_suspend_snapshot_files(
             service.cache_root(),
@@ -503,7 +504,7 @@ async fn selected_remote_stage_retries_a_fenced_local_checkpoint_but_not_a_live_
             LOCAL_SNAPSHOT_DIR,
             crate::snapshot_upload::COMMON_VM_ARTIFACTS,
         );
-        assert!(!stage(&service).await.unwrap(), "healthy local checkpoint");
+        stage(&service, 0).await.expect("healthy local checkpoint");
 
         // A failed receive can leave both runtime files but no instance.
         let scope = TransferScopeId::new();
@@ -517,19 +518,18 @@ async fn selected_remote_stage_retries_a_fenced_local_checkpoint_but_not_a_live_
         };
         let row = service.lookup_sandbox(&id).unwrap();
         assert!(begin_in_place_restore(&service.db_conn().unwrap(), &row, None, &owner).unwrap());
-        assert!(
-            stage(&service).await.unwrap(),
-            "retry must enter ordinary staging"
-        );
+        stage(&service, 1)
+            .await
+            .expect("retry must enter ordinary staging");
         write_cache_file(service.cache_root(), &id, "instance/rootfs.ext4");
         assert_eq!(
-            stage(&service).await.unwrap_err().code(),
+            stage(&service, 0).await.unwrap_err().code(),
             tonic::Code::Unavailable
         );
         std::fs::remove_file(service.cache_root().join(&id).join("instance/rootfs.ext4")).unwrap();
         service.sandbox_runtime_live = Arc::new(|_| true);
         assert_eq!(
-            stage(&service).await.unwrap_err().code(),
+            stage(&service, 0).await.unwrap_err().code(),
             tonic::Code::Unavailable
         );
         assert_eq!(

@@ -4295,7 +4295,10 @@ class KindHarness:
     def restored_instance_id(self, node_name: str, sandbox_id: str) -> str | None:
         path = shlex.quote(f"{SANDBOX_CACHE_ROOT}/{_sql_uuid(sandbox_id)}/instance")
         result = self._node_shell_exec(
-            node_name, f"test -f {path}/rootfs.ext4 || exit 4; btrfs inspect-internal rootid {path}",
+            node_name,
+            f"test -f {path}/rootfs.ext4 || exit 4; "
+            f"btrfs subvolume show {path} >/dev/null || exit 3; "
+            f"btrfs inspect-internal rootid {path}",
             timeout=10,
         )
         if result.returncode == 4:

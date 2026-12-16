@@ -366,16 +366,19 @@ async fn prepared_restore_replaces_the_previous_suspend_pin() {
     .await;
 }
 
-/// The receive writes canonical files before the second binding check.
-/// Neither a failed check nor a failed verification may turn those files
-/// into an ordinary local checkpoint, even after restarting without reuse.
+/// The receive overwrites A with B. Refusal at admission leaves A pinned;
+/// refusal after verification leaves B pinned. Neither pin authorizes a
+/// local restore while the transfer is open, even after restarting without reuse.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_restore_withholds_an_unpublished_in_place_replacement() {
     let api = CurrencyClusterApi::bound();
-    api.replies
-        .lock()
-        .unwrap()
-        .extend([api.response.clone(), Default::default()]);
+    api.replies.lock().unwrap().extend([
+        api.response.clone(), // before receive
+        Default::default(),   // refuse admission
+        api.response.clone(), // admit, but verification fails
+        api.response.clone(), // admit the verified replacement
+        Default::default(),   // refuse activation after repinning
+    ]);
     with_cluster_api(api, async || Box::pin(check_in_place_replacement()).await).await;
 }
 
@@ -515,7 +518,7 @@ async fn check_in_place_replacement() {
         artifact_kind: meta.artifact_kind,
         meta,
     };
-    let refuse_local = async |service: &SandboxManagerService| {
+    let refuse_local = async |service: &SandboxManagerService, pin| {
         let request = StartRequest {
             sandbox_id: id.clone(),
             checkpoint: Some("suspend".into()),
@@ -531,9 +534,10 @@ async fn check_in_place_replacement() {
         )).await;
         assert!(
             !node.calls().iter().any(|call| call == "LaunchSandbox"),
-            "unpublished checkpoint reached launch: loaded (memory, metadata, pin, scope) = {:?}",
+            "fenced checkpoint reached launch: loaded (memory, metadata, pin, scope) = {:?}",
             loaded.lock().unwrap()
         );
+        assert!(loaded.lock().unwrap().is_empty());
         assert_eq!(result.unwrap_err().code(), tonic::Code::Unavailable);
         let db = service.db_conn().unwrap();
         assert_eq!(
@@ -541,7 +545,7 @@ async fn check_in_place_replacement() {
                 .unwrap()
                 .unwrap()
                 .current_local_artifact_id,
-            Some(a)
+            Some(pin)
         );
         assert_eq!(
             crate::db::restore_transfer_scope(&db, id)
@@ -558,10 +562,10 @@ async fn check_in_place_replacement() {
     assert!(
         matches!(finish(&service).await, Err(crate::snapshot_restore::RestoreError::AdmissionRejected(e)) if e.code()==tonic::Code::Unavailable)
     );
-    refuse_local(&service).await;
+    refuse_local(&service, a).await;
     drop(service);
     let mut service = manager(crate::db::Connection::open_at(&db_path).unwrap(), false);
-    refuse_local(&service).await;
+    refuse_local(&service, a).await;
     service.reuse_restore_preparation = true;
     std::fs::remove_file(pplx_space_volmgr_client::verified_replica_provenance_path(
         received.snapshot_dir.join("rootfs.btrfs-send"),
@@ -570,9 +574,17 @@ async fn check_in_place_replacement() {
     assert!(
         matches!(finish(&service).await, Err(crate::snapshot_restore::RestoreError::AdmissionRejected(e)) if e.code()==tonic::Code::FailedPrecondition)
     );
-    refuse_local(&service).await;
+    refuse_local(&service, a).await;
     write_received(&root, &uri, &received.meta);
-    finish(&service).await.unwrap();
+    assert!(
+        matches!(finish(&service).await, Err(crate::snapshot_restore::RestoreError::AdmissionRejected(e)) if e.code()==tonic::Code::Unavailable)
+    );
+    drop(service);
+    let mut service = manager(crate::db::Connection::open_at(&db_path).unwrap(), false);
+    refuse_local(&service, b).await;
+
+    // Retry from B's durable row and receipt, not the pre-receive row for A.
+    service.reuse_restore_preparation = true;
     let response = with_completed_restore_scope(
         &service,
         scope,
