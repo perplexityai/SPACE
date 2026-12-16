@@ -1848,7 +1848,7 @@ async fn the_let_go_clears_only_the_row_the_tick_read() -> TestResult {
 /// it, with its executions as seeded.
 struct SeededExecution {
     id: SandboxId,
-    before: Vec<(Uuid, i64, String, Option<String>, String, bool, bool)>,
+    before: Vec<ExecutionRow>,
 }
 
 impl SeededExecution {
@@ -1857,7 +1857,10 @@ impl SeededExecution {
         let pod = format!("space-sbx-seeded-{}", id.as_uuid().simple());
         first_generation(pool, id, &pod, "sandboxes", node_name).await?;
         let before = executions_of(pool, id).await?;
-        assert!(before.iter().all(|execution| execution.5), "seeded active");
+        assert!(
+            !before.is_empty() && before.iter().all(|execution| execution.5),
+            "seeded active"
+        );
         Ok(Self { id, before })
     }
 
@@ -1891,11 +1894,11 @@ impl SeededExecution {
 
 /// The executions a let-go of `node` may retire and the ones it must not.
 struct SeededExecutions {
-    /// A released suspended row's active execution on the node's name.
+    /// A suspended row's active execution on the node's name.
     suspended_on: SeededExecution,
     /// A started row's active execution on the node's name.
     started_on: SeededExecution,
-    /// A released suspended row's active execution on another name.
+    /// A suspended row's active execution on another name.
     suspended_off: SeededExecution,
 }
 
@@ -2340,12 +2343,12 @@ async fn another_workers_rows_neither_hold_nor_change_at_a_drains_fence() -> Tes
     Ok(())
 }
 
-/// Every execution of `id`, by id: `(id, generation, pod_name,
+/// One execution as [`executions_of`] reads it: `(id, generation, pod_name,
 /// k8s_node_name, state, active, terminated)`.
-async fn executions_of(
-    pool: &PgPool,
-    id: SandboxId,
-) -> TestResult<Vec<(Uuid, i64, String, Option<String>, String, bool, bool)>> {
+type ExecutionRow = (Uuid, i64, String, Option<String>, String, bool, bool);
+
+/// Every execution of `id`, by id ([`ExecutionRow`]).
+async fn executions_of(pool: &PgPool, id: SandboxId) -> TestResult<Vec<ExecutionRow>> {
     Ok(sqlx::query_as(sql!(
         "SELECT id, generation::BIGINT, pod_name, k8s_node_name, state, active,
                 terminated_at IS NOT NULL

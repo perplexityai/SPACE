@@ -151,9 +151,11 @@ pub async fn node_references(
 /// name of `node_id`, a fenced v2 node whose drain lets it go once its
 /// machine is terminated, as `forgotten`, the pod-tracking write-off state,
 /// without checking that each pod is gone: the machine's termination took
-/// them. These are the executions the pin repair retired. Left active, one
-/// keeps a wake's restore claim refused for the restore ownership window and
-/// stays active for good while the suspended-execution reaper is off. The
+/// them. It takes every such execution, not only those of rows whose
+/// capture the pin repair would prove. Left active, one in a fresh-ownership
+/// state can keep a wake's restore claim refused for the restore ownership
+/// window, and stays active for good while the suspended-execution reaper is
+/// off. The
 /// caller holds the node's row lock, so the name can't move under it. Writes
 /// no `sandboxes` row: each sandbox keeps its lifecycle and pins.
 ///
@@ -197,7 +199,8 @@ const RETIRE_TERMINATED_NODE_EXECUTIONS: &str = sql!(
             )"
 );
 
-/// Evidence for one sandbox in the terminate fence's union of references.
+/// Evidence for one sandbox in the union of references that keep a v2
+/// node's row from deletion.
 /// Execution-only holders survive even when there is no sandbox row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewNodeReference {
@@ -268,8 +271,8 @@ struct PreviewRow {
 /// recorded Kubernetes name, read in the same short read-only snapshot as
 /// this evidence and its pool/evacuation reads. A name mismatch is not
 /// resolved here; `None` matches no named executions. This evidence is
-/// advisory: the repair proves each row again under its lock, and
-/// termination must still run its mutating fence.
+/// advisory: the drain doesn't act on it, and termination runs its own
+/// fence on the node's fresh report.
 pub async fn preview_node_references<C>(
     tx: &mut C,
     node_id: NodeId,

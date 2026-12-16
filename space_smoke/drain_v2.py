@@ -1690,10 +1690,17 @@ class DrainV2Assertions:
         with the lifecycle, placement and both node columns it had in `before`
         ([`pins`]), naming the drained node, and its execution rows are the
         same generations and pods, none active, each one active in `before`
-        now `forgotten` and every other one as it was. Reads only the control
+        now `forgotten` and every other one as it was. A `before` with no
+        active execution fails before anything is read. Reads only the control
         plane, so it holds with the node gone."""
 
         row_before, executions_before = before
+        self._fixture.verify(
+            any(each.active for each in executions_before),
+            "the suspended sandbox had no active execution before the let-go: "
+            "there was nothing for the let-go to retire",
+            before=row_before.__dict__,
+        )
         row, executions = self.pins(sandbox)
 
         def placement(each: SandboxRowState) -> tuple[str, str, str | None, str | None]:
