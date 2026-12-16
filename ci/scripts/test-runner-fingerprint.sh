@@ -143,4 +143,19 @@ if [[ "${verified_legacy}" != "${fp1}" ]]; then
   exit 1
 fi
 
+# 8. verify rejects malformed pins (truncated hex, uppercase hex, arbitrary text).
+PIN_TRUNCATED="${TMP_DIR}/pin-truncated.txt"
+printf '%s\n' "${fp1:0:63}" >"${PIN_TRUNCATED}"
+if run_fp verify --file "${STAMP_FILE}" --pin "${PIN_TRUNCATED}" >/dev/null 2>&1; then
+  echo "FAIL: verify should have rejected 63-char truncated hex pin" >&2
+  exit 1
+fi
+
+PIN_UPPER="${TMP_DIR}/pin-upper.txt"
+printf '%s\n' "${fp1^^}" >"${PIN_UPPER}"
+if run_fp verify --file "${STAMP_FILE}" --pin "${PIN_UPPER}" >/dev/null 2>&1; then
+  echo "FAIL: verify should have rejected uppercase hex pin" >&2
+  exit 1
+fi
+
 echo "PASS: runner-fingerprint.sh"

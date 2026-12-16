@@ -233,8 +233,12 @@ cmd_verify() {
       exit 1
     fi
     echo "runner fingerprint verified against ${pin_file}: ${actual}" >&2
-  else
+  elif [[ "${expected}" =~ ^[0-9]+$ ]]; then
     echo "info: ${pin_file} holds legacy manual salt (${expected}); using live runner fingerprint ${actual}" >&2
+  else
+    echo "error: malformed runner fingerprint pin in ${pin_file}: ${expected}" >&2
+    echo "  expected a 64-character lowercase SHA-256 hex digest or a legacy integer salt." >&2
+    exit 1
   fi
   printf '%s\n' "${actual}"
 }

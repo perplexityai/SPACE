@@ -146,13 +146,14 @@ binaries list `_KIND_HOST_DATA` as `data`:
   `SPACE_RUNNER_FINGERPRINT` stamped into `/etc/space-runner-fingerprint` by
   [`.github/workflows/runner-snapshot.yml`](../../.github/workflows/runner-snapshot.yml).
   `.github/actions/setup-buildbuddy` exports `SPACE_RUNNER_FINGERPRINT` on
-  every Bazel CI job (reading `/etc/space-runner-fingerprint` or computing it
-  live via `ci/scripts/runner-fingerprint.sh`), and every `no-remote-exec` host
-  test includes `SPACE_RUNNER_FINGERPRINT` in `env_inherit` so kernel, Docker,
-  or host tool changes automatically miss the Bazel cache. When
-  `kind_host_salt.txt` holds a 64-character SHA-256, `setup-buildbuddy`
-  hard-enforces it at job start and bumping it in a PR forces `bazel-diff` to
-  re-run every Kind lane against the new custom runner snapshot.
+  every Bazel CI job (reading `/etc/space-runner-fingerprint` when stamped, or
+  computing it live via `ci/scripts/runner-fingerprint.sh` on unstamped stock
+  runners), and every `no-remote-exec` host test includes
+  `SPACE_RUNNER_FINGERPRINT` in `env_inherit`. Automatic runtime drift detection
+  applies when computing live on unstamped runners; when `kind_host_salt.txt`
+  holds a 64-character SHA-256 on a stamped custom snapshot, `setup-buildbuddy`
+  hard-enforces snapshot identity at job start and bumping it in a PR forces
+  `bazel-diff` to re-run every Kind lane against the new snapshot.
 - `//bazel/systemtest/runner` is named because `bazel query` does not follow
   toolchain resolution.
 
@@ -222,13 +223,16 @@ scenarios need it.
 Stamped images are still built and checked by
 `bazel-main-artifacts-ci.yml` (`--config=release`).
 
-What is in the key for the host runtime: `SPACE_RUNNER_FINGERPRINT` (stamped at
-`/etc/space-runner-fingerprint` by `.github/workflows/runner-snapshot.yml` or
-computed live by `ci/scripts/runner-fingerprint.sh`), which hashes the OS
-release, kernel, Docker, containerd, and pinned host tool versions. Pinning that
-64-character SHA-256 in [`kind_host_salt.txt`](./kind_host_salt.txt) also turns
-a runner rollout into a git-tracked PR that triggers `bazel-diff` and fails fast
-on any runner mismatch.
+What is in the key for the host runtime: `SPACE_RUNNER_FINGERPRINT` (read from
+`/etc/space-runner-fingerprint` when stamped by
+`.github/workflows/runner-snapshot.yml`, or computed live by
+`ci/scripts/runner-fingerprint.sh` on unstamped runners), which hashes the OS
+release, kernel, Docker, containerd, and pinned host tool versions. On unstamped
+stock runners, live computation automatically busts the cache on runtime drift;
+on stamped snapshots, pinning that 64-character SHA-256 in
+[`kind_host_salt.txt`](./kind_host_salt.txt) verifies snapshot identity at job
+start and turns a runner rollout into a git-tracked PR that triggers
+`bazel-diff`.
 
 Who writes a result: only a job that holds the BuildBuddy writer key, which
 is bound to pushes to `main`. Kind Direct writes there; pull requests and
