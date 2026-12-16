@@ -111,3 +111,85 @@ fn descriptive_wire_enums_preserve_future_values() {
         );
     }
 }
+
+/// A status this host's client made because its connection to the guest
+/// failed with `error`, as tonic makes one: the error is only its source.
+fn guest_connection_lost(mut status: Status, error: std::io::Error) -> Status {
+    status.set_source(std::sync::Arc::new(error));
+    status
+}
+
+#[tokio::test]
+async fn a_lost_guest_connection_is_relayed_as_unavailable_not_as_the_guests_fault() {
+    use futures_util::StreamExt;
+    use pplx_space_common_grpc::RelayTransportLost;
+
+    // The two shapes tonic gives a connection lost under a call: an HTTP/2
+    // error whose reason maps to `Internal`, and a bare transport error.
+    let lost = || {
+        [
+            guest_connection_lost(
+                Status::internal("h2 protocol error: http2 error"),
+                std::io::Error::from(std::io::ErrorKind::BrokenPipe),
+            ),
+            guest_connection_lost(
+                Status::unknown("transport error"),
+                std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+            ),
+        ]
+    };
+    for status in lost() {
+        let relayed = host_relay_status(
+            status,
+            "bridge_guest_write_batch",
+            "bridge_guest_filesystem",
+        );
+        assert_eq!(relayed.code(), tonic::Code::Unavailable, "{relayed:?}");
+        assert_eq!(
+            RelayTransportLost::from_status(&relayed),
+            Some(RelayTransportLost)
+        );
+        assert_eq!(
+            pplx_space_common_grpc::retry_after(&relayed),
+            Some(std::time::Duration::from_secs(1))
+        );
+        assert!(!pplx_space_common_grpc::is_refused_before_start(&relayed));
+    }
+    for status in lost() {
+        let mut stream = relay_stream(
+            futures_util::stream::iter([Ok(1_u8), Err(status)]),
+            Ok::<_, Status>,
+        );
+        assert_eq!(stream.next().await.map(|item| item.ok()), Some(Some(1)));
+        let relayed = stream.next().await.expect("error item").expect_err("lost");
+        assert_eq!(
+            RelayTransportLost::from_status(&relayed),
+            Some(RelayTransportLost)
+        );
+    }
+
+    // The same code and words the guest itself answered are its own answer.
+    for status in [
+        Status::internal("h2 protocol error: http2 error"),
+        Status::unknown("transport error"),
+    ] {
+        let code = status.code();
+        let relayed = host_relay_status(
+            status,
+            "bridge_guest_write_batch",
+            "bridge_guest_filesystem",
+        );
+        assert_eq!(relayed.code(), code);
+        assert_eq!(RelayTransportLost::from_status(&relayed), None);
+    }
+    // The caller's own upload failing is not read as the guest's connection.
+    let input = tag_relayed_status(
+        guest_connection_lost(
+            Status::unknown("transport error"),
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+        ),
+        "bridge_guest_write",
+        "bridge_guest_filesystem",
+    );
+    assert_eq!(input.code(), tonic::Code::Unknown);
+}

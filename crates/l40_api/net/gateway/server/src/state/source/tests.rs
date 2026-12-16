@@ -296,3 +296,15 @@ async fn policy_pull_attaches_its_pending_refusal_mark_to_the_request() {
     }
     assert_eq!(*capture.0.lock().unwrap(), [Some(pending), None]);
 }
+
+/// The pull declares forward-rule enforcement exactly when this build's
+/// capability list includes it, so Sandbox Manager never serves forward rules
+/// to a gateway that would not enforce them.
+#[test]
+fn policy_pull_declares_forward_rules_from_the_build_capabilities() {
+    assert_eq!(
+        policy_pull_request().enforces_egress_forward_rules,
+        crate::SUPPORTED_CAPABILITIES
+            .contains(&pplx_space_net_gateway_client::EGRESS_FORWARD_RULES_CAPABILITY)
+    );
+}

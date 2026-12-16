@@ -34,7 +34,12 @@ message IssueGatewayIntermediateCertificateResponse {
   bytes issuer_certificate_der = 3;
 }
 
-message GetNetworkPolicyRequest {}
+message GetNetworkPolicyRequest {
+  // The calling gateway enforces egress forward rules. Sandbox Manager serves
+  // a policy with forward rules only to a gateway that sets it; older
+  // gateways leave it false.
+  bool enforces_egress_forward_rules = 1;
+}
 
 message GetNetworkPolicyResponse {
   space.net.policy.v1.NetworkPolicyV1 effective_policy = 1;

@@ -85,7 +85,7 @@ fn a_runtime_the_connection_to_failed_is_answered_as_unreachable_and_retryable()
     assert!(!broke.is_refused_before_start());
     assert!(matches!(
         file_call_error(&broke).kind,
-        FileCallErrorKind::Unavailable { .. }
+        FileCallErrorKind::TransportLost { .. }
     ));
     // Not unprotected-mutation retryable: it may have taken effect.
     assert!(unprotected_mutation_error(&broke).not_retryable);
@@ -133,4 +133,56 @@ fn an_older_guests_directory_not_empty_is_answered_as_a_current_guest_answers_it
             "{other:?}"
         );
     }
+}
+
+/// A relay toward the guest whose own connection failed before the guest
+/// answered says so, and the client is answered as for a connection this
+/// service lost: a retryable 503 counted as the node's transport, with a
+/// retry hint.
+#[tokio::test]
+async fn a_connection_a_relay_lost_is_answered_as_a_retryable_transport_failure() {
+    use http::StatusCode;
+    use http_body_util::BodyExt;
+    use pplx_space_public_api::{PublicErrorCode, PublicErrorEnvelope};
+    use pplx_space_public_api_http::PublicApiError;
+    use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
+
+    let lost = WorkerFailure::from_status(
+        &pplx_space_common_grpc::RelayTransportLost.into_status("connection lost"),
+    );
+    assert_eq!(lost.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(lost.is_transport_lost());
+    assert!(!lost.is_refused_before_start());
+    // A mutation the sandbox replays by key is retried with that key.
+    assert!(!file_call_error(&lost).not_retryable);
+    // One it cannot replay may have taken effect.
+    assert!(unprotected_mutation_error(&lost).not_retryable);
+
+    let public = PublicApiError::from(file_call_error(&lost));
+    assert_eq!(
+        public.classification(),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ResponseOrigin::Node,
+            ResponseKind::BackendTransport
+        )
+    );
+    let response = axum::response::IntoResponse::into_response(public);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.headers().get(http::header::RETRY_AFTER).unwrap(),
+        "1"
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let envelope: PublicErrorEnvelope = serde_json::from_slice(&body).unwrap();
+    assert_eq!(envelope.code, PublicErrorCode::ServiceUnavailable);
+    assert!(envelope.retryable);
+
+    // An unmarked `Unavailable` is the answering server's own refusal.
+    let refused = WorkerFailure::from_status(&tonic::Status::unavailable("connection lost"));
+    assert!(!refused.is_transport_lost());
+    assert!(matches!(
+        file_call_error(&refused).kind,
+        FileCallErrorKind::Unavailable { .. }
+    ));
 }

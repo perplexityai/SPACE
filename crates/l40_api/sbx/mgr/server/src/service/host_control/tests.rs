@@ -91,8 +91,9 @@ fn install_policy(
     .unwrap();
 }
 
+/// A pull from a gateway that doesn't declare forward-rule enforcement.
 fn policy_request() -> Request<GetNetworkPolicyRequest> {
-    Request::new(GetNetworkPolicyRequest {})
+    Request::new(GetNetworkPolicyRequest::default())
 }
 
 fn set_generation(conn: &crate::db::Connection, sandbox_id: SandboxId, generation: Option<i64>) {
@@ -589,4 +590,75 @@ async fn network_policy_resolution_honors_caller_and_service_deadlines() {
         )
         .await;
     }
+}
+
+/// A valid policy with one forward rule.
+fn forward_rule_policy() -> NetworkPolicyV1 {
+    use pplx_space_net_common::{
+        EgressDestinationV1, EgressForwardRuleV1, EgressForwardTargetV1,
+        NetworkCredentialDestinationV1, TlsInterception,
+    };
+    let mut policy = NetworkPolicyV1::deny_all();
+    policy.tls_interception = TlsInterception::On;
+    policy.egress.allow = vec![EgressDestinationV1::Domain(
+        "api.example.test".parse().unwrap(),
+    )];
+    policy.egress.forward_rules = vec![EgressForwardRuleV1 {
+        rule_id: "r1".into(),
+        destination: NetworkCredentialDestinationV1::new(
+            "api.example.test".parse().unwrap(),
+            None,
+            None,
+        )
+        .unwrap(),
+        target: EgressForwardTargetV1::new("proxy.example.net".parse().unwrap(), None, None)
+            .unwrap(),
+        credential_header_bindings: Vec::new(),
+    }];
+    policy
+}
+
+fn applied_generation(service: &SandboxManagerService, sandbox_id: SandboxId) -> u64 {
+    crate::db::get_sandbox(&service.db_conn().unwrap(), &sandbox_id.to_string())
+        .unwrap()
+        .unwrap()
+        .applied_network_policy_generation
+}
+
+#[tokio::test]
+async fn forward_rules_reach_only_a_gateway_that_enforces_them() {
+    with_agent_gate(
+        Ok(resolved_network()),
+        false,
+        false,
+        async |service, sandbox_id, _, _agent, mut client, _gateway| {
+            install_policy(&service, sandbox_id, &forward_rule_policy());
+            let applied_before = applied_generation(&service, sandbox_id);
+
+            let refused = client
+                .get_network_policy(policy_request())
+                .await
+                .expect_err("a gateway that doesn't enforce forward rules is refused them");
+            assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(
+                applied_generation(&service, sandbox_id),
+                applied_before,
+                "a refused pull is not an acknowledgement"
+            );
+
+            let pulled = client
+                .get_network_policy(Request::new(GetNetworkPolicyRequest {
+                    enforces_egress_forward_rules: true,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(
+                pulled.effective_policy.unwrap().egress_forward_rules.len(),
+                1
+            );
+            assert_eq!(applied_generation(&service, sandbox_id), 1);
+        },
+    )
+    .await;
 }

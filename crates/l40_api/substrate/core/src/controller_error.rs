@@ -37,6 +37,9 @@ pub struct ControllerError {
     /// The guest reported the requested path missing, as its status said
     /// (`pplx_space_rpc_status_protocol::is_guest_path_not_found`).
     guest_path_not_found: bool,
+    /// A connection on the way to the sandbox was lost before it answered
+    /// (`pplx_space_native_files::FileCallFailure::is_transport_lost`).
+    transport_lost: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +181,7 @@ impl ControllerError {
             refused_before_start: false,
             refused_for_successor: false,
             guest_path_not_found: false,
+            transport_lost: false,
         }
     }
 
@@ -758,10 +762,12 @@ impl From<tonic::Status> for ControllerError {
         let refused_before_start = failure.is_refused_before_start();
         let refused_for_successor = failure.is_refused_for_successor();
         let guest_path_not_found = failure.is_guest_path_not_found();
+        let transport_lost = failure.is_transport_lost();
         let mut error = Self::new(http_status, failure.into_message());
         error.refused_before_start = refused_before_start;
         error.refused_for_successor = refused_for_successor;
         error.guest_path_not_found = guest_path_not_found;
+        error.transport_lost = transport_lost;
         match retry_after {
             Some(try_again) => error.with_retry_after_header(try_again),
             None => error,
@@ -821,6 +827,10 @@ impl pplx_space_native_files::FileCallFailure for ControllerError {
 
     fn is_refused_for_successor(&self) -> bool {
         self.refused_for_successor
+    }
+
+    fn is_transport_lost(&self) -> bool {
+        self.transport_lost
     }
 
     fn sandbox_not_running(

@@ -115,6 +115,31 @@ async fn a_native_refusal_carries_its_request_id() {
     }
 }
 
+/// ECW's template file upload callback is refused in ECW's shape, a numeric
+/// `code` and a `message`, on its `/e2b/api` mount and on a dedicated host,
+/// though its path starts `v1` like a native route's.
+#[tokio::test]
+async fn an_ecw_upload_refusal_keeps_the_ecw_shape() {
+    for path in [
+        "/e2b/api/v1/internal/e2b-files/tmpl_1/hash_1",
+        "/v1/internal/e2b-files/tmpl_1/hash_1",
+    ] {
+        let response = refused_response(&HeaderMap::new(), path, Duration::from_secs(1));
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+        assert!(response.headers().get("x-request-id").is_none(), "{path}");
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(body["code"], 429, "{path}: {body}");
+        assert!(body["message"].is_string(), "{path}: {body}");
+        assert!(body.get("request_id").is_none(), "{path}: {body}");
+    }
+}
+
 /// `Retry-After` is the bucket's wait in whole seconds, rounded up, from 1
 /// to 3600.
 #[test]

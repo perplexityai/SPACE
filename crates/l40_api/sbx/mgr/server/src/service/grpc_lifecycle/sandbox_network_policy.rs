@@ -183,8 +183,8 @@ impl SandboxManagerService {
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         let effective_policy = self.effective_network_policy(&sandbox).await?;
         // A policy with forward rules reaches only a gateway that enforces
-        // them. Otherwise it stays unapplied, the gateway keeps the policy it
-        // had, and the reply says UNSUPPORTED.
+        // them. Otherwise it stays unapplied, the gateway is asked to drop the
+        // policy it had, and the reply says UNSUPPORTED.
         // A pool member's policy reaches its gateway only at adoption, which
         // checks again, so its gateway is left alone here.
         let check = async {
@@ -249,11 +249,38 @@ impl SandboxManagerService {
                     event_details().error(crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED),
                 );
             }
+            // Don't leave the gateway enforcing the policy this one replaces.
+            // Done under the wake lock, so a caller's rollback can't land
+            // between this policy and the gateway fetching it.
+            let mut closed = None;
+            if Self::sandbox_has_live_net_gateway(&sandbox)
+                && let Ok(refused_ref) = effective_network_policy_ref(&sandbox, &effective_policy)
+            {
+                use crate::service::grpc_net_gateway::GatewayClose;
+                let close = crate::service::grpc_net_gateway::close_gateway_without_forward_rules(
+                    &sandbox.id,
+                    sandbox.netgtw_pid,
+                    &refused_ref,
+                );
+                let answer = match budget.remaining() {
+                    Some(remaining) => tokio::time::timeout(remaining, close)
+                        .await
+                        .unwrap_or(GatewayClose::Recheck),
+                    None => close.await,
+                };
+                // Queued even when this write was skipped: the close was
+                // attempted for the current policy and isn't confirmed.
+                if matches!(answer, GatewayClose::Recheck | GatewayClose::Enforces) {
+                    self.enqueue_network_policy_reconcile(sandbox.id.clone());
+                }
+                closed = Some(answer);
+            }
             // A synchronous caller treats success as the gateway confirming
-            // the policy, so it gets an error and rolls back.
+            // the policy, so it gets an error: it rolls back, or retries when
+            // a gateway that enforces the rules has taken over.
             if req.sync_to_gateway {
-                return Err(Status::failed_precondition(
-                    crate::gateway_capabilities::FORWARD_RULES_UNSUPPORTED,
+                return Err(crate::service::grpc_net_gateway::refusal_for_sync_caller(
+                    closed,
                 ));
             }
         } else if req.sync_to_gateway {

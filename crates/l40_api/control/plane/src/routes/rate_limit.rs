@@ -183,16 +183,22 @@ pub(super) fn request_route(
 }
 
 /// A refusal in the error shape of the API the path belongs to: native under
-/// `/v1` and `/api/v1`, ECW everywhere else. A native refusal never reaches
-/// the native routes' request-id layer, so it is given its id here, as that
-/// layer would.
+/// `/v1` and `/api/v1`, ECW everywhere else, including ECW's template file
+/// upload callback, whose path also starts `v1` once its `/e2b/api` mount is
+/// stripped. A native refusal never reaches the native routes' request-id
+/// layer, so it is given its id here, as that layer would.
 fn refused_response(headers: &HeaderMap, raw_path: &str, retry_after: Duration) -> Response {
     let segments = raw_path
         .trim_matches('/')
         .split('/')
         .filter(|segment| !segment.is_empty())
         .collect::<Vec<_>>();
-    if normalized_route_segments(&segments).first() == Some(&"v1") {
+    let native = match normalized_route_segments(&segments) {
+        ["v1", "internal", "e2b-files", ..] => false,
+        ["v1", ..] => true,
+        _ => false,
+    };
+    if native {
         respond_with_public_request_id(headers, || {
             PublicApiError::rate_limited(SERVER_RATE_LIMIT_MESSAGE)
                 .with_retry_after(retry_after)
@@ -207,6 +213,43 @@ fn refused_response(headers: &HeaderMap, raw_path: &str, retry_after: Duration) 
 
 const SERVER_RATE_LIMIT_MESSAGE: &str = "Server rate limit: the sandbox platform is shedding load \
      to protect shared cluster capacity. Not specific to your client — retry with backoff.";
+
+/// The admin API's handle on the stored limits: none unless the process names
+/// a ConfigMap, which takes a build with the `kubernetes` feature.
+#[derive(Clone, Default)]
+pub struct RateLimitSettings {
+    #[cfg(feature = "kubernetes")]
+    store: Option<pplx_space_request_rate_limits_configmap::LimitsStore>,
+}
+
+impl RateLimitSettings {
+    #[cfg(feature = "kubernetes")]
+    pub async fn from_env() -> Result<Self, String> {
+        use pplx_space_request_rate_limits_configmap::{LimitsStore, LimitsStoreConfig};
+        let Some(config) = LimitsStoreConfig::from_env().map_err(|error| error.to_string())? else {
+            return Ok(Self::default());
+        };
+        Ok(Self {
+            store: Some(LimitsStore::connect(config).await?),
+        })
+    }
+
+    #[cfg(not(feature = "kubernetes"))]
+    pub async fn from_env() -> Result<Self, String> {
+        const CONFIGMAP_ENV: &str = "SPACE_API_RATE_LIMITS_CONFIGMAP";
+        match std::env::var(CONFIGMAP_ENV) {
+            Ok(name) if !name.trim().is_empty() => Err(format!(
+                "{CONFIGMAP_ENV} needs a build with the kubernetes feature"
+            )),
+            _ => Ok(Self::default()),
+        }
+    }
+
+    #[cfg(feature = "kubernetes")]
+    pub fn store(&self) -> Option<&pplx_space_request_rate_limits_configmap::LimitsStore> {
+        self.store.as_ref()
+    }
+}
 
 #[cfg(test)]
 mod tests;

@@ -32,6 +32,7 @@ test-support = [
 kubernetes = [
     "dep:kube",
     "dep:k8s-openapi",
+    "dep:pplx-space-request-rate-limits-configmap",
     "dep:pplx-space-sandbox-pod",
     "pplx-space-control-plane/kubernetes",
     "pplx-space-sandbox-lifecycle/kubernetes",
@@ -172,6 +173,8 @@ pplx-space-runtime-upgrade-campaign-store = { workspace = true }
 pplx-space-template-release-store = { workspace = true }
 pplx-space-sandbox-quarantine-store = { workspace = true }
 pplx-space-sandbox-residency = { workspace = true }
+pplx-space-request-rate-limits = { workspace = true }
+pplx-space-request-rate-limits-configmap = { workspace = true, optional = true }
 pplx-space-sandbox-admission = { workspace = true }
 pplx-space-sandbox-store = { workspace = true }
 pplx-space-sandbox-teardown = { workspace = true }
