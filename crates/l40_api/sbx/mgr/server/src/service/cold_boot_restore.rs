@@ -2,7 +2,9 @@
 //! explicit target execution environment without restoring VM memory or
 //! mutating the source checkpoint.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, Weak};
 
 use pplx_space_execution_spec::{EnvironmentReference, ExecutionMetadata};
 use pplx_space_node_mgr_client::proto::{
@@ -11,6 +13,7 @@ use pplx_space_node_mgr_client::proto::{
 use pplx_space_snapshot_model::LocalArtifactId;
 use serde::{Deserialize, Serialize};
 use tonic::Status;
+use uuid::Uuid;
 
 use super::{
     SandboxManagerService, cleanup_support::read_node_execution_fence,
@@ -39,8 +42,27 @@ const PRESERVED_ARMED_FILE: &str = ".cold-boot-restore-armed.json";
 /// later suspend/restore cycle on the new environment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ArmedColdBootRollback {
+    #[serde(default)]
+    attempt_id: Option<Uuid>,
     checkpoint_local_artifact_id: Option<LocalArtifactId>,
     previous_execution: Option<ExecutionMetadata>,
+}
+
+/// Per-sandbox gate serializing backup arming, rollback, and deferred
+/// post-commit discard so a delayed finalizer can never race with or delete a
+/// subsequent `ColdBootRestore` attempt's preserved snapshot.
+fn cold_boot_backup_lock(sandbox_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(sandbox_id).and_then(Weak::upgrade) {
+        return existing;
+    }
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(sandbox_id.to_string(), Arc::downgrade(&lock));
+    lock
 }
 
 /// Whether `checkpoint` selects the suspended-checkpoint restore pipeline
@@ -193,7 +215,9 @@ pub(super) async fn preserve_before_cold_boot(
     service: &SandboxManagerService,
     node_client: &mut NodeManagerGrpcClient,
     sandbox: &crate::db::SandboxRow,
-) -> Result<(), Status> {
+) -> Result<Uuid, Status> {
+    let lock = cold_boot_backup_lock(&sandbox.id);
+    let _backup_guard = lock.lock().await;
     let cache_root = service.cache_root();
     let sandbox_dir = cache_root.join(&sandbox.id);
     std::fs::create_dir_all(&sandbox_dir).map_err(|error| {
@@ -242,7 +266,9 @@ pub(super) async fn preserve_before_cold_boot(
             .await?;
     }
 
+    let attempt_id = Uuid::now_v7();
     let armed = ArmedColdBootRollback {
+        attempt_id: Some(attempt_id),
         checkpoint_local_artifact_id: sandbox.current_local_artifact_id,
         previous_execution: sandbox.execution_metadata.clone(),
     };
@@ -254,7 +280,7 @@ pub(super) async fn preserve_before_cold_boot(
     )
     .map_err(|error| Status::internal(format!("preserve armed rollback sidecar: {error}")))?;
 
-    Ok(())
+    Ok(attempt_id)
 }
 
 fn should_rollback_cold_boot(
@@ -277,6 +303,8 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
     service: &SandboxManagerService,
     sandbox: &crate::db::SandboxRow,
 ) -> Result<(), Status> {
+    let lock = cold_boot_backup_lock(&sandbox.id);
+    let _backup_guard = lock.lock().await;
     let cache_root = service.cache_root();
     let sandbox_id = &sandbox.id;
     let snap_path = preserved_snapshot_path(cache_root, sandbox_id);
@@ -297,7 +325,7 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
         // Stale leftover from a previously committed restore (e.g. crash or
         // delete failure after `Started` committed): discard without touching
         // the live disk or metadata.
-        discard_preserved_cold_boot(cache_root, &service.node_manager, sandbox_id).await;
+        discard_preserved_cold_boot_locked(cache_root, &service.node_manager, sandbox_id).await;
         return Ok(());
     }
 
@@ -356,10 +384,33 @@ pub(super) async fn rollback_interrupted_cold_boot_restore(
 }
 
 /// Disarm rollback and discard the temporary pre-boot snapshot and metadata
-/// sidecars once a `ColdBootRestore` attempt has reached `Started`. Removes the
-/// armed marker first so even a failed snapshot delete cannot trigger a later
-/// rollback. Leaves `snapshot/` and S3 completely untouched.
+/// sidecars once a `ColdBootRestore` attempt has reached `Started`. Serialized
+/// per sandbox and bound to `expected_attempt_id` so a delayed finalizer can
+/// never delete a subsequent attempt's backup. Removes the armed marker first
+/// so even a failed snapshot delete cannot trigger a later rollback. Leaves
+/// `snapshot/` and S3 completely untouched.
 pub(super) async fn discard_preserved_cold_boot(
+    cache_root: &Path,
+    node_manager: &crate::node_manager_transport::NodeManagerConnector,
+    sandbox_id: &str,
+    expected_attempt_id: Uuid,
+) {
+    let lock = cold_boot_backup_lock(sandbox_id);
+    let _backup_guard = lock.lock().await;
+    let armed_path = preserved_armed_path(cache_root, sandbox_id);
+    let Ok(bytes) = std::fs::read(&armed_path) else {
+        return;
+    };
+    let Ok(record) = serde_json::from_slice::<ArmedColdBootRollback>(&bytes) else {
+        return;
+    };
+    if record.attempt_id != Some(expected_attempt_id) {
+        return;
+    }
+    discard_preserved_cold_boot_locked(cache_root, node_manager, sandbox_id).await;
+}
+
+async fn discard_preserved_cold_boot_locked(
     cache_root: &Path,
     node_manager: &crate::node_manager_transport::NodeManagerConnector,
     sandbox_id: &str,

@@ -1040,14 +1040,18 @@ impl SandboxManagerService {
         )
         .map_err(|error| activation_cleanup.failure(error))?;
 
-        if is_cold_boot_restore {
+        let cold_boot_attempt_id = if is_cold_boot_restore {
             // Allocate has now bound this attempt's execution fence in
             // node-manager, while Prepare has not yet touched instance/ or
             // metadata.json. Preserve local pre-boot state first, then publish
             // the target execution metadata in SQLite.
-            super::cold_boot_restore::preserve_before_cold_boot(self, &mut node_client, sandbox)
-                .await
-                .map_err(|error| activation_cleanup.failure(error))?;
+            let attempt_id = super::cold_boot_restore::preserve_before_cold_boot(
+                self,
+                &mut node_client,
+                sandbox,
+            )
+            .await
+            .map_err(|error| activation_cleanup.failure(error))?;
             let db = self
                 .db_conn()
                 .map_err(|error| activation_cleanup.failure(error))?;
@@ -1058,7 +1062,10 @@ impl SandboxManagerService {
                     )))
                 },
             )?;
-        }
+            Some(attempt_id)
+        } else {
+            None
+        };
 
         let guest_cid = alloc.slot + 3;
         let runtime = requested_execution.runtime().kind;
@@ -1704,11 +1711,12 @@ impl SandboxManagerService {
             {
                 return Err(activation_cleanup.failure(error));
             }
-            if is_cold_boot_restore {
+            if let Some(attempt_id) = cold_boot_attempt_id {
                 super::cold_boot_restore::discard_preserved_cold_boot(
                     cache_root,
                     &self.node_manager,
                     id,
+                    attempt_id,
                 )
                 .await;
             } else if sandbox.pool_template.is_none() {
@@ -1716,8 +1724,10 @@ impl SandboxManagerService {
             }
             activation_cleanup.complete_success();
         } else {
-            let post_commit_cleanup = if is_cold_boot_restore {
-                super::activation_support::RestoreFinalizerCleanup::DiscardColdBootBackup
+            let post_commit_cleanup = if let Some(attempt_id) = cold_boot_attempt_id {
+                super::activation_support::RestoreFinalizerCleanup::DiscardColdBootBackup(
+                    attempt_id,
+                )
             } else if sandbox.pool_template.is_none() {
                 super::activation_support::RestoreFinalizerCleanup::RemoveSnapshotDir(snapshot_dir)
             } else {

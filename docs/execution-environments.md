@@ -2662,16 +2662,21 @@ Keep the pair unset until every API and cluster controller understands it and
 eligible workers have the new shim and sandbox-manager. An older sender could
 resume the original environment, and an incompatible worker can refuse the
 new checkpoint mode. Verify target placement before enabling the pair on both
-services. To roll back, unset the pair everywhere and leave the broad flag off. Don't
-downgrade a worker while any `ColdBootRestore` attempt on it remains armed
-(`.cold-boot-restore-armed.json` or `d-operation-cold-boot-restore` on disk):
-an older worker image doesn't run the start-path rollback that restores the
-preserved `instance/`, `metadata.json`, and SQLite execution metadata. Lease
-expiry alone doesn't clear an armed attempt; an attempt clears only when it
-reaches `Started` and discards its backup, or when the release that wrote the
-armed marker rolls it back on a subsequent restore. Keep support for
-already-booted target environments. Disabling cold restore can't recover RAM
-already discarded.
+services. To revert, unset the pair everywhere, leave the broad flag off, and
+let in-flight cold-boot restores finish before checking the downgrade condition
+(unsetting the pair doesn't cancel restores already dispatched that haven't
+written their armed marker yet). Don't downgrade a worker while any
+`ColdBootRestore` attempt remains armed (`.cold-boot-restore-armed.json`
+present): an older worker image doesn't run the start-path rollback that
+restores preserved `instance/`, `metadata.json`, and SQLite execution metadata.
+Lease expiry alone doesn't clear an armed attempt; it clears only when the
+attempt reaches `Started` and discards its backup, or when the release that
+wrote the armed marker rolls it back on a subsequent restore. A leftover
+`d-operation-cold-boot-restore` snapshot without `.cold-boot-restore-armed.json`
+doesn't block downgrade once the sandbox has reached `Started` and no
+`.cold-boot-restore-armed.json` remains; the next restore removes it
+automatically, or it can be removed separately. Keep support for already-booted
+target environments. Disabling cold restore can't recover RAM already discarded.
 
 1. **Evidence.** A resume reads the producer of the checkpoint it would load,
    which the restore plan already chose: the full `snapshots` row at the

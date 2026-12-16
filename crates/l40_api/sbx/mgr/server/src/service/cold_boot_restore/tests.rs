@@ -94,6 +94,7 @@ fn should_rollback_cold_boot_requires_matching_armed_artifact() {
     let first = LocalArtifactId::new();
     let second = LocalArtifactId::new();
     let armed = ArmedColdBootRollback {
+        attempt_id: None,
         checkpoint_local_artifact_id: Some(first),
         previous_execution: None,
     };
@@ -102,6 +103,7 @@ fn should_rollback_cold_boot_requires_matching_armed_artifact() {
     assert!(!should_rollback_cold_boot(Some(&armed), None));
     assert!(!should_rollback_cold_boot(None, Some(first)));
     let empty = ArmedColdBootRollback {
+        attempt_id: None,
         checkpoint_local_artifact_id: None,
         previous_execution: None,
     };
@@ -347,6 +349,7 @@ async fn rollback_clears_execution_metadata_when_previous_binding_was_none() {
     let sandbox_dir = cache.join(id.to_string());
     std::fs::create_dir_all(&sandbox_dir).unwrap();
     let armed = ArmedColdBootRollback {
+        attempt_id: None,
         checkpoint_local_artifact_id: Some(artifact_id),
         previous_execution: None,
     };
@@ -467,6 +470,82 @@ async fn cold_boot_reattach_rejects_mismatched_live_environment() {
         .expect("reattach succeeds when live environment matches target")
         .into_inner();
     assert_eq!(resp.sandbox_id, id.to_string());
+
+    service.shutdown_token.cancel();
+    service.task_tracker.close();
+    service.task_tracker.wait().await;
+}
+
+#[tokio::test]
+async fn late_discard_does_not_delete_newer_attempts_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let db_path = dir.path().join("sandbox.sqlite");
+    crate::db::create_test_schema_on_disk(&db_path);
+    let conn = crate::db::Connection::open_at(&db_path).unwrap();
+    let id = SandboxId::new();
+    let artifact_id = LocalArtifactId::new();
+    insert_suspended_test_sandbox(&conn, id, None);
+
+    let sandbox_dir = cache.join(id.to_string());
+    let snap_path = preserved_snapshot_path(&cache, &id.to_string());
+    std::fs::create_dir_all(&snap_path).unwrap();
+    std::fs::write(sandbox_dir.join("metadata.json"), b"{}").unwrap();
+
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let deletes_seen = deletes.clone();
+    let node = FakeNodeManager::default()
+        .unary(
+            "DeleteBtrfsSnapshot",
+            move |_: DeleteBtrfsSnapshotRequest| {
+                deletes_seen.fetch_add(1, Ordering::SeqCst);
+                Ok(DeleteBtrfsSnapshotResponse::default())
+            },
+        )
+        .serve();
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        crate::service::SandboxManagerServiceOptions {
+            node_manager: node.connector(),
+            create_cache_dir: Some(cache.clone()),
+            ..crate::service::SandboxManagerServiceOptions::for_test()
+        },
+    );
+    service
+        .local_artifacts
+        .adopt_suspended(&id.to_string(), artifact_id, "/tmp/snapshot")
+        .unwrap();
+    let row = service.lookup_sandbox(&id.to_string()).unwrap();
+    let mut client = connect_node(&service.node_manager).await.unwrap();
+
+    // Arm attempt 1, then a later attempt 2 overwrites the backup.
+    let attempt_1 = preserve_before_cold_boot(&service, &mut client, &row)
+        .await
+        .expect("arm attempt 1");
+    let attempt_2 = preserve_before_cold_boot(&service, &mut client, &row)
+        .await
+        .expect("arm attempt 2");
+    assert_ne!(attempt_1, attempt_2);
+    let deletes_before_late_discard = deletes.load(Ordering::SeqCst);
+
+    // A delayed finalizer for attempt 1 must leave attempt 2's backup untouched.
+    discard_preserved_cold_boot(&cache, &service.node_manager, &id.to_string(), attempt_1).await;
+    assert_eq!(
+        deletes.load(Ordering::SeqCst),
+        deletes_before_late_discard,
+        "late discard must not delete newer attempt's snapshot"
+    );
+    assert!(preserved_armed_path(&cache, &id.to_string()).exists());
+    assert!(preserved_metadata_path(&cache, &id.to_string()).exists());
+
+    // Discarding attempt 2 itself cleans up both sidecars and the snapshot.
+    discard_preserved_cold_boot(&cache, &service.node_manager, &id.to_string(), attempt_2).await;
+    assert_eq!(
+        deletes.load(Ordering::SeqCst),
+        deletes_before_late_discard + 1
+    );
+    assert!(!preserved_armed_path(&cache, &id.to_string()).exists());
+    assert!(!preserved_metadata_path(&cache, &id.to_string()).exists());
 
     service.shutdown_token.cancel();
     service.task_tracker.close();
