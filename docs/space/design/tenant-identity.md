@@ -15,7 +15,7 @@ manager and key broker do not change:
 ```mermaid
 flowchart LR
     caller["Caller"] -- "x-api-key + x-tenant-id" --> ingress["space-api ingress"]
-    ingress -- "Named: the UUID; Unset: nil UUID" --> sandboxes["sandboxes.tenant_id"]
+    ingress -- "Named: the UUID; Unset: NULL" --> sandboxes["sandboxes.tenant_id"]
 ```
 
 In the end state every owned row carries the tenant, and the credential
@@ -25,7 +25,7 @@ of today's `COALESCE(upstream_org_id, organizations.id)`:
 ```mermaid
 flowchart LR
     caller["Caller"] -- "x-api-key + x-tenant-id" --> ingress["space-api / data plane ingress"]
-    ingress -- "Named: the UUID; Unset: nil UUID" --> rows["Owned rows<br/>sandboxes, templates, node_groups, ..."]
+    ingress -- "Named: the UUID; Unset: NULL" --> rows["Owned rows<br/>sandboxes, templates, node_groups, ..."]
     ingress -- "tenant_id" --> limits["Rate limits and quotas<br/>(keyed by tenant)"]
     rows -- "the sandbox's tenant_id" --> credmgr["Credential manager"]
     credmgr -- "which tenant's key: tenant_id" --> broker["Key broker"]
@@ -35,8 +35,9 @@ flowchart LR
 - The API key says which caller it is. `x-tenant-id` says which tenant the
   request is for. The caller is fully trusted: it authenticates end users and
   assigns requests to tenants, and SPACE runs no tenant checks.
-- A request with no `x-tenant-id` is `Tenant::Unset`, stored as the nil UUID
-  `00000000-0000-0000-0000-000000000000`. Sending the nil UUID is a 400. The
+- A request with no `x-tenant-id` is `Tenant::Unset`, stored as NULL. NULL
+  never equals anything, so Unset callers never share a tenant. Sending the
+  nil UUID is a 400. The
   types are in the RFC's "Types" section.
 - `tenant_id uuid` is the owner column on every owned row. There is no
   tenants table and no registry. API keys carry no tenant, and the actor on

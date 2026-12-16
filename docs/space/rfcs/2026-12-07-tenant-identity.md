@@ -19,8 +19,8 @@ workload moves.
    SPACE keeps no tenants table and no mapping; a tenant that changes a
    default has an optional `tenant_settings` row.
 4. **Unset, not a default tenant:** a request without `x-tenant-id` is
-   `Tenant::Unset`. Stored, Unset is the nil UUID
-   (`00000000-0000-0000-0000-000000000000`); a caller cannot send the nil
+   `Tenant::Unset`. Stored, Unset is NULL, which never equals anything, so
+   two Unset requests never share a tenant; a caller cannot send the nil
    UUID as a tenant.
 5. **Delete, don't migrate:** `organizations` and `users` are dropped, with
    console and password login, the organization hierarchy, organization and
@@ -66,7 +66,7 @@ manager names the broker tenant from the row.
 ```mermaid
 flowchart LR
     accTitle: Proposed tenant identity
-    accDescr: A caller sends its API key and x-tenant-id. Key auth checks only the key. The tenant, or Unset (stored as the nil UUID) when the header is absent, is written to owned rows and keys rate limits and quotas. Optional tenant_settings rows supply non-default settings. The credential manager names the broker tenant by the row's tenant_id.
+    accDescr: A caller sends its API key and x-tenant-id. Key auth checks only the key. The tenant, or Unset (stored as NULL) when the header is absent, is written to owned rows and keys rate limits and quotas. Optional tenant_settings rows supply non-default settings. The credential manager names the broker tenant by the row's tenant_id.
     caller["Caller"] -- "x-api-key + x-tenant-id" --> auth["Key auth"]
     auth -- "Named, or Unset" --> rows["Owned rows<br/>tenant_id"]
     auth -- "tenant" --> limits["Rate limits and quotas"]
@@ -117,8 +117,10 @@ service uses, so `space-api`, the data plane and the node plane cannot drift:
 - `enum Tenant { Named(TenantId), Unset }`: what a request carries. It is not
   `PartialEq`, because two Unset requests are not the same tenant; code
   matches on the variant or compares `named()`.
-- A store writes `Named` as its UUID and `Unset` as the nil UUID, and reads
-  the column as `Option<Tenant>`: NULL is a row that predates the column.
+- A store writes `Named` as its UUID and `Unset` as NULL
+  (`Tenant::stored`, `Tenant::from_stored`). A NULL row is either Unset or
+  predates the column; scoping treats both the same, since NULL matches no
+  tenant.
 
 In `space-api`, `require_tenant` is its own layer, mounted inside
 `require_native_auth` and `require_e2b_api_key` on the native `/v1` and ECW
@@ -257,11 +259,13 @@ logged with both values. The counter finds wrong values while nothing reads
 the column, and the tenant-against-organization gate below requires
 `mismatch` and `owner_not_uuid` at zero.
 
-Rows that predate the column (NULL) take the value the credential manager
+Rows that predate the column take the value the credential manager
 sends the broker today, `upstream_org_id` for federated organizations and
-`organizations.id` for local ones, so no intermediate key is reissued. Rows
-written Unset (the nil UUID) stay Unset: that is what a caller omitting the
-header reads, and they move only once that caller sends the header. Before any
+`organizations.id` for local ones, so no intermediate key is reissued. Unset
+rows are NULL too, so the backfill selects only rows created before the
+release that writes the column; rows written Unset after it stay NULL, which
+is what a caller omitting the header reads, and they move only once that
+caller sends the header. Before any
 row is given a tenant, check read-only that every non-NULL `upstream_org_id`
 parses as a UUID and that no two organizations produce one UUID, grouping by
 `COALESCE(upstream_org_id::uuid, id)` rather than by text: the column is text,
