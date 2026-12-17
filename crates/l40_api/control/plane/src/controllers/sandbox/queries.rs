@@ -190,11 +190,56 @@ impl PoolCreateObservation {
     }
 }
 
+const MAX_SANDBOX_GPU_COUNT: u32 = 8;
+
 fn pool_bypass_observation(
     placement_requested: bool,
     restore_requested: bool,
+    gpu_requested: bool,
 ) -> Option<PoolCreateObservation> {
-    (placement_requested || restore_requested).then_some(PoolCreateObservation::cold_direct())
+    (placement_requested || restore_requested || gpu_requested)
+        .then_some(PoolCreateObservation::cold_direct())
+}
+
+fn validate_create_gpu_request(
+    req: &CreateSandboxRequest,
+    boot_mode: CreateBootMode,
+    restore_requested: bool,
+) -> Result<Option<pplx_space_substrate::GpuExecutionSpec>, ControllerError> {
+    match req.gpu_count {
+        Some(gpu_count) if gpu_count > MAX_SANDBOX_GPU_COUNT => Err(ControllerError::bad_request(
+            format!("gpu_count must be at most {MAX_SANDBOX_GPU_COUNT}"),
+        )),
+        Some(gpu_count) if gpu_count > 0 => {
+            if restore_requested {
+                return Err(ControllerError::bad_request(
+                    "GPU execution is not supported for fork disk restores",
+                ));
+            }
+            if matches!(
+                boot_mode,
+                CreateBootMode::Pool | CreateBootMode::BaseSnapshot
+            ) {
+                return Err(ControllerError::bad_request(
+                    "GPU execution is incompatible with boot_mode=pool or boot_mode=snapshot",
+                ));
+            }
+            Ok(Some(pplx_space_substrate::GpuExecutionSpec {
+                gpu_count,
+                queue_name: req.gpu_queue_name.clone(),
+                priority_class_name: req.gpu_priority_class.clone(),
+                active_deadline_seconds: None,
+            }))
+        }
+        _ => {
+            if req.gpu_queue_name.is_some() || req.gpu_priority_class.is_some() {
+                return Err(ControllerError::bad_request(
+                    "gpu_queue_name and gpu_priority_class require gpu_count > 0",
+                ));
+            }
+            Ok(None)
+        }
+    }
 }
 
 struct PoolCreateResult {
@@ -1229,6 +1274,7 @@ impl SandboxController {
             || req.memory_mib.is_some()
             || req.disk_mib.is_some()
             || req.node_pool.is_some()
+            || req.gpu_count.is_some_and(|count| count > 0)
         {
             return AdmissionPoolPlan::Ineligible;
         }
@@ -1525,6 +1571,8 @@ impl SandboxController {
                 "node_pool placement is incompatible with boot_mode=pool",
             ));
         }
+        let gpu_spec = validate_create_gpu_request(req, boot_mode, restore_from.is_some())?;
+        let gpu_requested = gpu_spec.is_some();
         // The live cap runs before the create branches between an admitted
         // claim, a pool bypass and a pool attempt, so forks and pinned creates
         // are capped too and a warm pod isn't claimed only to be refused. A
@@ -1597,7 +1645,7 @@ impl SandboxController {
             }
             skip_pool_reserved_generation = true;
         } else if let Some(observation) =
-            pool_bypass_observation(placement_requested, restore_from.is_some())
+            pool_bypass_observation(placement_requested, restore_from.is_some(), gpu_requested)
         {
             create_path.set_observation(observation);
         } else {
@@ -1874,6 +1922,7 @@ impl SandboxController {
                 command_ready_wait: req.command_ready_wait,
                 volume_encryption,
                 node_pool: req.node_pool.as_ref(),
+                gpu: gpu_spec.as_ref(),
                 client_id: client_id.as_ref(),
             })
             .await
@@ -2828,7 +2877,7 @@ impl SandboxController {
         boot_mode: CreateBootMode,
         backend: &str,
     ) -> bool {
-        if req.node_pool.is_some() {
+        if req.node_pool.is_some() || req.gpu_count.is_some_and(|count| count > 0) {
             return false;
         }
         let file_changes_enabled = req

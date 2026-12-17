@@ -4517,6 +4517,14 @@ impl SubstrateAdapter for DirectSubstrate {
         if let Some(node_pool) = request.node_pool {
             refuse_node_pool_placement(node_pool)?;
         }
+        if request
+            .gpu
+            .is_some_and(pplx_space_substrate::GpuExecutionSpec::is_enabled)
+        {
+            return Err(SubstrateError::Unsupported {
+                message: "GPU execution requires the Kubernetes substrate".to_string(),
+            });
+        }
         ensure_direct_create_supported(request.restore_from.is_some())?;
         let one_shot_create = use_one_shot_create(
             request.wait_until_ready,
