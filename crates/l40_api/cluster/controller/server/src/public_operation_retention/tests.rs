@@ -231,7 +231,7 @@ async fn tick_scrubs_when_its_deletes_fail() {
     let result = reconciler.tick().await;
     let counters = counters.finish();
 
-    assert!(result.is_err());
+    result.expect_err("failed deletes fail the tick");
     assert_eq!(sink.scrub_requests(), vec![vec![FORK, CREATE]]);
     assert!(
         counters.contains(&counter(
@@ -354,8 +354,14 @@ async fn a_refused_payload_scrub_does_not_roll_back_retention() -> TestResult {
     let counters = counters.finish();
 
     assert_eq!(report.operations_deleted, 1);
-    assert!(store.fetch_operation(org_id, expired).await?.is_none());
-    assert!(store.fetch_operation(org_id, fork).await?.is_some());
+    assert_eq!(stored_payload(&db.pool, expired).await?, None);
+    assert_eq!(
+        stored_payload(&db.pool, fork).await?,
+        Some(serde_json::json!({
+            "payload": {"federated_create": {"service_grant_base64": "sensitive"}}
+        })),
+        "the refused scrub changed nothing, so the next one selects the row again"
+    );
     for expected in [
         counter(
             "operations.retention.scrub_batches",
@@ -415,6 +421,18 @@ async fn finished_operation(
         return Err("the operation lost its claim".into());
     }
     Ok(operation_id)
+}
+
+async fn stored_payload(
+    pool: &PgPool,
+    operation_id: OperationId,
+) -> TestResult<Option<serde_json::Value>> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT payload_json FROM public_operations WHERE operation_id = $1"
+    ))
+    .bind(operation_id.as_uuid())
+    .fetch_optional(pool)
+    .await?)
 }
 
 async fn seed_org(pool: &PgPool) -> Result<uuid::Uuid, sqlx::Error> {
