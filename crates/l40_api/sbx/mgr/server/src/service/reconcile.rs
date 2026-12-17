@@ -871,7 +871,10 @@ impl SandboxManagerService {
     /// this write. The write then refuses and this returns `false`: the caller
     /// skips the transition without recording it, and the next scan
     /// re-evaluates the row in its new state.
-    async fn stop_suspended_for_auto_lifecycle(&self, sandbox_id: &str) -> Result<bool, Status> {
+    pub(in crate::service) async fn stop_suspended_for_auto_lifecycle(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<bool, Status> {
         const CONTEXT: &str = "reconcile suspended sandbox to stopped";
         let edge = &crate::db::edges::AUTO_LIFECYCLE_STOP_SUSPENDED;
         #[cfg(test)]
@@ -886,6 +889,21 @@ impl SandboxManagerService {
                 barrier.wait().await;
                 barrier.wait().await;
             }
+        }
+        // Stopping would cold-boot `instance/` later under the row's binding.
+        // The refusal settles the attempt, so skipping doesn't wedge the
+        // scan: the next one finds the row held or the copy gone.
+        if let Err(status) = self
+            .refuse_unsettled_restore_upgrade_unlocked(sandbox_id)
+            .await
+        {
+            tracing::warn!(
+                sandbox_id,
+                %status,
+                "skipping due auto-lifecycle Stop over an unsettled restore upgrade; \
+                 nothing recorded"
+            );
+            return Ok(false);
         }
         let outcome = crate::db::stop_suspended_for_auto_lifecycle(&*self.db_conn()?, sandbox_id)
             .map_err(|error| Status::internal(format!("{CONTEXT}: {error}")))?;

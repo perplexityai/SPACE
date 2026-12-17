@@ -10,6 +10,10 @@
 )]
 
 use pplx_space_execution_spec::EnvironmentReference;
+use pplx_space_node_mgr_client::NodeManagerGrpcClient;
+use pplx_space_node_mgr_client::proto::{
+    AttemptDiskState, DeleteBtrfsSnapshotRequest, InspectAttemptDiskRequest,
+};
 use pplx_space_sandbox_model::SandboxActivationAttemptId;
 use tonic::Status;
 
@@ -42,4 +46,86 @@ pub(super) fn validate_restore_upgrade_target(
         ));
     }
     Ok(())
+}
+
+/// Every attempt disk's snapshot name starts with this.
+pub(in crate::service) const ATTEMPT_DISK_PREFIX: &str = "d-operation-restore-upgrade-";
+
+/// The snapshot under `snapshots/` that holds `attempt`'s disk: a writable
+/// copy of `instance/` before the commit, and the displaced `instance/`
+/// after it.
+pub(in crate::service) fn attempt_disk_name(attempt: SandboxActivationAttemptId) -> String {
+    format!("{ATTEMPT_DISK_PREFIX}{}", attempt.as_uuid().hyphenated())
+}
+
+fn attempt_id_wire(attempt: SandboxActivationAttemptId) -> String {
+    attempt.as_uuid().hyphenated().to_string()
+}
+
+/// Delete `attempt`'s snapshot; an absent one is already deleted.
+pub(in crate::service) async fn delete_attempt_disk(
+    client: &mut NodeManagerGrpcClient,
+    sandbox_id: &str,
+    attempt: SandboxActivationAttemptId,
+) -> Result<(), Status> {
+    match client
+        .delete_btrfs_snapshot(DeleteBtrfsSnapshotRequest {
+            sandbox_id: sandbox_id.to_string(),
+            snapshot_name: attempt_disk_name(attempt),
+        })
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(status) if status.code() == tonic::Code::NotFound => Ok(()),
+        Err(status) => Err(status),
+    }
+}
+
+/// How `attempt`'s disk relates to `instance/`.
+pub(in crate::service) async fn inspect_attempt_disk(
+    client: &mut NodeManagerGrpcClient,
+    sandbox_id: &str,
+    attempt: SandboxActivationAttemptId,
+) -> Result<AttemptDiskState, Status> {
+    let state = client
+        .inspect_attempt_disk(InspectAttemptDiskRequest {
+            sandbox_id: sandbox_id.to_string(),
+            attempt_id: attempt_id_wire(attempt),
+        })
+        .await?
+        .into_inner()
+        .state();
+    match state {
+        AttemptDiskState::Unspecified => Err(Status::internal(
+            "node-manager answered an unspecified attempt disk state",
+        )),
+        state => Ok(state),
+    }
+}
+
+/// Delete `attempt`'s disk only while it's the uncommitted copy, and
+/// confirm it's gone. `instance/` is never touched.
+pub(in crate::service) async fn discard_pending_attempt_disk(
+    client: &mut NodeManagerGrpcClient,
+    sandbox_id: &str,
+    attempt: SandboxActivationAttemptId,
+) -> Result<(), Status> {
+    match inspect_attempt_disk(client, sandbox_id, attempt).await? {
+        AttemptDiskState::Absent => return Ok(()),
+        AttemptDiskState::Pending => {}
+        state => {
+            return Err(Status::failed_precondition(format!(
+                "the attempt disk is {}, not a discardable copy",
+                state.as_str_name()
+            )));
+        }
+    }
+    delete_attempt_disk(client, sandbox_id, attempt).await?;
+    match inspect_attempt_disk(client, sandbox_id, attempt).await? {
+        AttemptDiskState::Absent => Ok(()),
+        state => Err(Status::internal(format!(
+            "the attempt disk is still {} after its deletion",
+            state.as_str_name()
+        ))),
+    }
 }
