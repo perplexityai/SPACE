@@ -807,7 +807,7 @@ fn a_superseded_application_changes_neither_policy_nor_verdict() {
         .unwrap();
     // The earlier arrival is from a higher generation that turns it off. Its
     // policy is superseded, but its disable already applied on arrival.
-    state.refuse_if_off(Some((3, Some(false))), &gate);
+    state.refuse_if_off(1, Some((3, Some(false))), &gate);
     assert!(
         state
             .enforce(
@@ -836,8 +836,37 @@ fn a_superseded_application_changes_neither_policy_nor_verdict() {
     );
     assert!(!gate.is_open());
     // Nor does arriving at all: only enforcement opens it.
-    state.refuse_if_off(Some((9, Some(true))), &gate);
+    state.refuse_if_off(3, Some((9, Some(true))), &gate);
     assert!(!gate.is_open());
+}
+
+/// A same-generation disable that never reaches enforcement still keeps an
+/// enable that arrived before it from opening the gate, and a later enable
+/// at that generation still opens it.
+#[test]
+fn an_enable_from_before_an_unenforced_disable_stays_off() {
+    let root = tempfile::tempdir().unwrap();
+    let state =
+        ExecutionPolicyState::load(startup(BOTH), root.path().join("execution-policy.json"));
+    let gate = AttemptDiskGate::default();
+    state.refuse_if_off(1, Some((9, Some(true))), &gate);
+    // Arrival 2 serves the setting absent, then fails before enforcing.
+    state.refuse_if_off(2, Some((9, None)), &gate);
+    let enforce = |arrival| {
+        state
+            .enforce(
+                arrival,
+                Arc::new(startup(BOTH)),
+                None,
+                Some((9, Some(true))),
+                &gate,
+            )
+            .map(|(_, _, permitted)| permitted.enabled())
+    };
+    assert_eq!(enforce(1), Some(false), "the earlier enable is stale");
+    assert!(!gate.is_open());
+    assert_eq!(enforce(3), Some(true), "a later enable recovers");
+    assert!(gate.is_open());
 }
 
 /// What the cluster served between verifying E1 and checking it again.
@@ -1251,11 +1280,18 @@ async fn a_disable_overtaken_by_a_stale_enable_still_closes_the_gate() {
     let (_root, mut service, _) = policy_service(BOTH).await;
     let (_fixture, paths) = crate::service::tests::service_tests::installed_runtime();
     service.runtime_paths = paths;
+    // A budget the test never waits out: the disable's check finishes only
+    // once the lock below is released.
+    let path = service.execution_policy.record_path.clone();
+    service.execution_policy = Arc::new(
+        ExecutionPolicyState::load(startup(BOTH), path)
+            .with_usability_budget(std::time::Duration::from_secs(600)),
+    );
     assert_eq!(
         apply_permission(&service, Some(permitting(2, Some(true)))).await,
         Some(true)
     );
-    // The disable's default check stalls for its whole budget.
+    // The disable's default check stalls until the lock is released.
     let discovery = service
         .runtime_inventory_refresh_lock
         .clone()
@@ -1272,21 +1308,26 @@ async fn a_disable_overtaken_by_a_stale_enable_still_closes_the_gate() {
                 .await
         })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     // Closed on arrival, before its check finishes.
-    assert!(!service.upgrade_on_restore_enabled());
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while service.upgrade_on_restore_enabled() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the disable arrives");
     // A delayed enable from before the disable enforces first.
     assert_eq!(
         apply_permission(&service, Some(permitting(2, Some(true)))).await,
         Some(false)
     );
+    drop(discovery);
     let disable = disable.await.unwrap().unwrap_err();
     assert_eq!(
         disable.code(),
         tonic::Code::Aborted,
         "its policy is superseded"
     );
-    drop(discovery);
     assert!(!service.upgrade_on_restore_enabled());
     assert!(!advertised(&service).await);
 }

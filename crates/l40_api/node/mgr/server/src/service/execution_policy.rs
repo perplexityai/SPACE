@@ -168,6 +168,10 @@ pub(crate) struct ExecutionPolicyState {
     /// `effective`, in arrival order. It drives the service's
     /// [`AttemptDiskGate`], which is what admission reads.
     upgrade_on_restore: std::sync::Mutex<UpgradeOnRestore>,
+    /// The latest arrival whose setting was off, written and read under the
+    /// `upgrade_on_restore` lock. An enable that arrived before it never
+    /// turns the permission on, even if that disable is never enforced.
+    refused_arrival: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for ExecutionPolicyState {
@@ -241,6 +245,7 @@ impl ExecutionPolicyState {
             verified_default: std::sync::Mutex::new(None),
             usability_budget: USABILITY_BUDGET,
             upgrade_on_restore: std::sync::Mutex::new(UpgradeOnRestore::default()),
+            refused_arrival: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -286,7 +291,15 @@ impl ExecutionPolicyState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = *permission;
-        *permission = before.apply(upgrade_on_restore);
+        let next = before.apply(upgrade_on_restore);
+        let refused = self
+            .refused_arrival
+            .load(std::sync::atomic::Ordering::SeqCst);
+        // An enable from before a later disable is stale, whether or not
+        // that disable got this far.
+        if !(next.enabled() && arrival < refused) {
+            *permission = next;
+        }
         // Under both locks, so the gate follows arrival order too.
         gate.set_open(permission.enabled());
         Some((self.effective.swap(policy), before, *permission))
@@ -299,6 +312,7 @@ impl ExecutionPolicyState {
     /// opens the gate, and neither loses a disable.
     fn refuse_if_off(
         &self,
+        arrival: u64,
         upgrade_on_restore: Option<(u64, Option<bool>)>,
         gate: &AttemptDiskGate,
     ) {
@@ -310,6 +324,8 @@ impl ExecutionPolicyState {
         if next.enabled() {
             return;
         }
+        self.refused_arrival
+            .fetch_max(arrival, std::sync::atomic::Ordering::SeqCst);
         if permission.enabled() {
             tracing::info!(
                 generation = ?upgrade_on_restore.map(|(generation, _)| generation),
@@ -618,13 +634,13 @@ impl NodeManagerService {
             .map(|policy| (policy.generation, policy.upgrade_on_restore_enabled));
         let cluster = policy.map(parse_cluster_policy);
         let state = &self.execution_policy;
-        // Before anything that can wait, fail or be superseded: off applies
-        // even if the rest of this application doesn't.
-        state.refuse_if_off(upgrade_on_restore, &self.attempt_disk_gate);
         let arrival = state
             .arrivals
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
+        // Before anything that can wait, fail or be superseded: off applies
+        // even if the rest of this application doesn't.
+        state.refuse_if_off(arrival, upgrade_on_restore, &self.attempt_disk_gate);
         // A verdict to record once this application is enforced.
         let mut verdict = None;
         let (policy, outcome, record) = match cluster {
