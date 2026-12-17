@@ -6859,6 +6859,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-guest-access"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-execution-spec",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "pplx-space-guest-capability"
 version = "0.8.2"
 dependencies = [
