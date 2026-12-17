@@ -93,6 +93,10 @@ mkdir -p "${tmp_dir}/linux/scripts/kconfig"
 printf '1234567890\n' >"${tmp_dir}/source-date-epoch"
 cat >"${fake_bin}/make" <<'EOF'
 #!/usr/bin/env bash
+if [[ "${ARCH:-}" == "aarch64" ]] && [[ " $* " != *" ARCH=arm64 "* ]]; then
+  echo "Makefile: arch/aarch64/Makefile: No such file or directory" >&2
+  exit 2
+fi
 case "$*" in
   *'-s kernelversion'|*'-s kernelrelease') echo 6.1.155 ;;
   *ARCH=arm64*Image*)
@@ -137,8 +141,9 @@ for fragment in '' "$valid_config" "$unsigned_modules"; do
   fi
 done
 
-# Exercise aarch64 cross-compile path (ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- Image).
-env PATH="${fake_bin}:${PATH}" TARGET_ARCH=aarch64 SOURCE_DIR="${tmp_dir}/linux" \
+# Exercise aarch64 cross-compile path (ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- Image),
+# including Dockerfile's ARG ARCH=aarch64 in the environment.
+env PATH="${fake_bin}:${PATH}" ARCH=aarch64 TARGET_ARCH=aarch64 SOURCE_DIR="${tmp_dir}/linux" \
   BASE_CONFIG="${tmp_dir}/base.config" CONFIG_FRAGMENT="$valid_config" \
   SOURCE_TIMESTAMP_FILE="${tmp_dir}/source-date-epoch" OUTPUT_DIR="${tmp_dir}/compiled-arm64" \
   bash "${kernel_dir}/build-kernel.sh" >"${tmp_dir}/build-arm64.log" 2>&1

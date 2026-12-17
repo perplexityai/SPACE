@@ -46,6 +46,8 @@ pub enum RecipeAdapterError {
     UnexpectedSource,
     #[error("[guest_kernel] is only supported when building from scratch")]
     UnexpectedGuestKernel,
+    #[error("[guest_kernel] has no kernel pin for architecture {arch}")]
+    MissingGuestKernelForArch { arch: String },
     #[error("recipe metadata.image is only supported when building from an OCI image")]
     UnexpectedImage,
     #[error("--base is only supported for recipes that build from a template")]
@@ -191,9 +193,80 @@ pub enum Origin {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct GuestKernelPin {
     pub version: ArtifactVersion,
     pub digest: Digest,
+}
+
+/// Guest kernel pins declared in a TOML recipe.
+///
+/// Accepts the legacy flat `[guest_kernel]` (`version` / `digest`) form for
+/// `x86_64` alongside per-architecture subtables (`[guest_kernel.x86_64]`,
+/// `[guest_kernel.aarch64]`). Non-`x86_64` architectures never fall back to
+/// the flat fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TomlGuestKernel {
+    x86_64: Option<GuestKernelPin>,
+    aarch64: Option<GuestKernelPin>,
+}
+
+impl TomlGuestKernel {
+    pub fn for_arch(&self, arch: &str) -> Option<&GuestKernelPin> {
+        match arch {
+            "x86_64" => self.x86_64.as_ref(),
+            "aarch64" => self.aarch64.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn x86_64(&self) -> Option<&GuestKernelPin> {
+        self.x86_64.as_ref()
+    }
+
+    pub fn aarch64(&self) -> Option<&GuestKernelPin> {
+        self.aarch64.as_ref()
+    }
+}
+
+impl<'de> Deserialize<'de> for TomlGuestKernel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawTomlGuestKernel {
+            version: Option<ArtifactVersion>,
+            digest: Option<Digest>,
+            x86_64: Option<GuestKernelPin>,
+            aarch64: Option<GuestKernelPin>,
+        }
+
+        let raw = RawTomlGuestKernel::deserialize(deserializer)?;
+        let flat = match (raw.version, raw.digest) {
+            (Some(version), Some(digest)) => Some(GuestKernelPin { version, digest }),
+            (Some(_), None) => return Err(serde::de::Error::missing_field("digest")),
+            (None, Some(_)) => return Err(serde::de::Error::missing_field("version")),
+            (None, None) => None,
+        };
+        let x86_64 = match (flat, raw.x86_64) {
+            (Some(_), Some(_)) => {
+                return Err(serde::de::Error::custom(
+                    "[guest_kernel] cannot specify both top-level version/digest and [guest_kernel.x86_64]",
+                ));
+            }
+            (Some(pin), None) | (None, Some(pin)) => Some(pin),
+            (None, None) => None,
+        };
+        let aarch64 = raw.aarch64;
+        if x86_64.is_none() && aarch64.is_none() {
+            return Err(serde::de::Error::custom(
+                "[guest_kernel] must declare top-level version/digest or an architecture table",
+            ));
+        }
+        Ok(Self { x86_64, aarch64 })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,7 +333,7 @@ pub struct TomlRecipe {
     #[serde(default)]
     pub source: Option<TomlSourceConfig>,
     #[serde(default)]
-    pub guest_kernel: Option<GuestKernelPin>,
+    pub guest_kernel: Option<TomlGuestKernel>,
     #[serde(default)]
     pub steps: Vec<TomlNamedStep>,
 }
@@ -371,21 +444,47 @@ impl TomlRecipe {
         self,
         path: &str,
         base_override: Option<&str>,
+        copy_payload: F,
+    ) -> Result<build_proto::Recipe, RecipeError>
+    where
+        F: FnMut(usize, &str) -> Result<build_proto::recipe::copy::Payload, RecipeAdapterError>,
+    {
+        self.into_proto_for_arch(path, base_override, "x86_64", copy_payload)
+    }
+
+    pub fn into_proto_for_arch<F>(
+        self,
+        path: &str,
+        base_override: Option<&str>,
+        arch: &str,
         mut copy_payload: F,
     ) -> Result<build_proto::Recipe, RecipeError>
     where
         F: FnMut(usize, &str) -> Result<build_proto::recipe::copy::Payload, RecipeAdapterError>,
     {
-        self.try_into_proto(base_override, &mut copy_payload)
+        self.try_into_proto_for_arch(base_override, arch, &mut copy_payload)
             .map_err(|source| RecipeError::Adapt {
                 path: path.to_string(),
                 source,
             })
     }
 
+    #[cfg(test)]
     fn try_into_proto<F>(
         self,
         base_override: Option<&str>,
+        copy_payload: &mut F,
+    ) -> Result<build_proto::Recipe, RecipeAdapterError>
+    where
+        F: FnMut(usize, &str) -> Result<build_proto::recipe::copy::Payload, RecipeAdapterError>,
+    {
+        self.try_into_proto_for_arch(base_override, "x86_64", copy_payload)
+    }
+
+    fn try_into_proto_for_arch<F>(
+        self,
+        base_override: Option<&str>,
+        arch: &str,
         copy_payload: &mut F,
     ) -> Result<build_proto::Recipe, RecipeAdapterError>
     where
@@ -422,12 +521,19 @@ impl TomlRecipe {
                 let source = self.source.ok_or(RecipeAdapterError::MissingSource)?;
                 let source = Some(source.try_into()?);
                 let kind = match self.guest_kernel {
-                    Some(guest_kernel) => build_proto::recipe::origin::Kind::PinnedFromScratch(
-                        build_proto::recipe::origin::PinnedFromScratch {
-                            source,
-                            guest_kernel: Some(guest_kernel.into()),
-                        },
-                    ),
+                    Some(guest_kernel) => {
+                        let pin = guest_kernel.for_arch(arch).cloned().ok_or_else(|| {
+                            RecipeAdapterError::MissingGuestKernelForArch {
+                                arch: arch.to_string(),
+                            }
+                        })?;
+                        build_proto::recipe::origin::Kind::PinnedFromScratch(
+                            build_proto::recipe::origin::PinnedFromScratch {
+                                source,
+                                guest_kernel: Some(pin.into()),
+                            },
+                        )
+                    }
                     None => build_proto::recipe::origin::Kind::FromScratch(
                         build_proto::recipe::origin::FromScratch { source },
                     ),
