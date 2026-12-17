@@ -121,6 +121,12 @@ impl NodeManagerService {
         let attempt = super::encrypted_attempt::requested_disk(&sandbox_id, &req, attempt_rpc)?;
         self.check_execution(&sandbox_id.to_string(), req.execution_fence.as_ref(), false)?;
 
+        // The old RPC builds over instance/, so it waits out a pending trial
+        // the way PrepareSandbox and LaunchSandbox do: a restore staged here
+        // would replace E0's COW while an attempt still needs it.
+        if attempt.is_none() {
+            super::launch_source::refuse_pending_trial(&sandbox_id.to_string()).await?;
+        }
         let disk_dir = match &attempt {
             Some(disk) => PathBuf::from(disk.clone_dir()),
             None => PathBuf::from(paths::sandbox_instance_dir(&sandbox_id.to_string())),
@@ -204,6 +210,14 @@ impl NodeManagerService {
             restore_cow_source
         };
 
+        // An attempt's COW is staged through the pinned clone, not by name.
+        let restore_cow_source = match (&clone, restore_cow_source) {
+            (Some(clone), Some(source)) => {
+                super::encrypted_attempt::stage_restore_cow(sandbox_id, clone, source).await?;
+                None
+            }
+            (_, source) => source,
+        };
         let prepared = rootfs_dmcrypt::prepare(rootfs_dmcrypt::PrepareParams {
             sandbox_id,
             origin_path: origin_path.clone(),

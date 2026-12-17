@@ -147,24 +147,45 @@ pub(super) fn booted_identity(stat: &nix::sys::stat::FileStat) -> Result<FileIde
 /// The live composite's backings: `None` when there's no composite, and an
 /// error when one exists in a shape that can't be read.
 fn live_backings(sandbox_id: &SandboxId) -> Result<Option<Backings>, Status> {
+    match live_composite(sandbox_id)? {
+        LiveComposite::Absent => Ok(None),
+        LiveComposite::Encrypted(backings) => Ok(Some(backings)),
+        LiveComposite::Unidentified => Err(Status::failed_precondition(format!(
+            "/dev/mapper/sbxroot-{sandbox_id} isn't an encrypted composite whose disks can be identified"
+        ))),
+    }
+}
+
+/// What, if anything, is live under this sandbox's composite name.
+enum LiveComposite {
+    Absent,
+    Encrypted(Backings),
+    /// Live but not encrypted-shaped, such as a pool's plaintext stack,
+    /// which never reads an encrypted attempt clone.
+    Unidentified,
+}
+
+fn live_composite(sandbox_id: &SandboxId) -> Result<LiveComposite, Status> {
     use std::os::unix::fs::MetadataExt;
     let mapper = format!("/dev/mapper/sbxroot-{sandbox_id}");
     let rdev = match std::fs::metadata(&mapper) {
         Ok(metadata) => metadata.rdev(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LiveComposite::Absent);
+        }
         Err(error) => return Err(super::artifact_fs::error(error)),
     };
     let name = format!("sbxroot-{sandbox_id}");
     if !is_dm_named(rdev, &name).map_err(super::artifact_fs::error)? {
         // A stale node: nothing by that name is live.
-        return Ok(None);
+        return Ok(LiveComposite::Absent);
     }
-    match composite_backings(rdev).map_err(super::artifact_fs::error)? {
-        Some(backings) => Ok(Some(backings)),
-        None => Err(Status::failed_precondition(format!(
-            "{mapper} isn't an encrypted composite whose disks can be identified"
-        ))),
-    }
+    Ok(
+        match composite_backings(rdev).map_err(super::artifact_fs::error)? {
+            Some(backings) => LiveComposite::Encrypted(backings),
+            None => LiveComposite::Unidentified,
+        },
+    )
 }
 
 /// The attempt disk a PrepareEncryptedRootfsRequest names. The old RPC
@@ -203,6 +224,37 @@ pub(super) async fn open_clone(disk: AttemptDisk, staged: bool) -> Result<File, 
     .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
 }
 
+/// Stage a restore COW into the pinned clone's descriptor. A cache peer can
+/// rename entries in the sandbox directory, so a pathname here could name
+/// instance/ by the time it's written, and E0's COW would be replaced. A live
+/// stack wins, as on the E0 path: nothing's staged under a running COW, and
+/// the build's re-entry check then requires that stack to be over the clone.
+pub(super) async fn stage_restore_cow(
+    sandbox_id: SandboxId,
+    clone: &File,
+    source: PathBuf,
+) -> Result<(), Status> {
+    let clone = clone.try_clone().map_err(super::artifact_fs::error)?;
+    tokio::task::spawn_blocking(move || {
+        if live_backings(&sandbox_id)?.is_some() {
+            return Ok(());
+        }
+        let root = PathBuf::from(pplx_space_host_layout::paths::sandbox_cache_dir(
+            &sandbox_id.to_string(),
+        ));
+        crate::contained_copy::stage_disk_file_into(&root, &source, &clone, COW.as_ref())
+            .map(drop)
+            .map_err(|error| match error {
+                error @ crate::contained_copy::ContainedCopyError::Escape { .. } => {
+                    Status::invalid_argument(error.to_string())
+                }
+                error => Status::internal(format!("stage restore COW: {error}")),
+            })
+    })
+    .await
+    .map_err(|error| Status::internal(format!("restore COW staging task: {error}")))?
+}
+
 /// After a build, the composite must read the pinned clone's own files. A
 /// mismatch means a name changed under the build, so the stack is torn down.
 pub(super) async fn require_built_over(
@@ -210,18 +262,21 @@ pub(super) async fn require_built_over(
     clone: File,
     origin_path: &Path,
 ) -> Result<(), Status> {
+    // Any outcome but a confirmed match, including a failed check, unwinds
+    // the stack this build just made.
     let over_clone = tokio::task::spawn_blocking(move || {
-        Ok::<_, Status>(live_backings(&sandbox_id)?.map(|backings| backings.of(&clone)))
+        live_backings(&sandbox_id)?.map_or(Ok(false), |backings| backings.of(&clone))
     })
     .await
-    .map_err(|error| Status::internal(format!("attempt composite check failed: {error}")))??;
-    if let Some(Ok(true)) = over_clone {
+    .map_err(|error| Status::internal(format!("attempt composite check failed: {error}")))
+    .and_then(|checked| checked);
+    if let Ok(true) = over_clone {
         return Ok(());
     }
     if let Err(error) = crate::rootfs_dmcrypt::release(&sandbox_id, origin_path).await {
         tracing::warn!(%sandbox_id, %error, "attempt composite unwind failed");
     }
-    over_clone.transpose()?;
+    over_clone?;
     Err(Status::failed_precondition(
         "the encrypted composite isn't over this attempt disk",
     ))
@@ -266,15 +321,16 @@ pub(super) fn open_clone_device_in(
 
 /// Whether DeleteBtrfsSnapshot must close the composite before deleting
 /// `clone_dir`: only when the composite reads that clone and no VM boots
-/// from it. A running VM's clone is refused, as is a composite whose disks
-/// can't be identified.
+/// from it. A running VM's clone is refused. A live stack that isn't
+/// encrypted-shaped, such as a pool's plaintext one, isn't over an encrypted
+/// clone, so it leaves the delete as it was before encrypted attempts.
 pub(super) fn composite_to_close(sandbox_id: &SandboxId, clone_dir: &Path) -> Result<bool, Status> {
     let clone = match trusted_paths::open_directory(clone_dir) {
         Ok(clone) => clone,
         Err(error) if error.code() == tonic::Code::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    let Some(backings) = live_backings(sandbox_id)? else {
+    let LiveComposite::Encrypted(backings) = live_composite(sandbox_id)? else {
         return Ok(false);
     };
     if !backings.of(&clone)? {
