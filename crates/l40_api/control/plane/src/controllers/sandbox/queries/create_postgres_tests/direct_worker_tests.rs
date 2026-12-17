@@ -254,7 +254,11 @@ impl DirectCreateFixture {
                 &self.actor,
                 request,
                 crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("create"),
-                crate::controllers::sandbox::FederatedSandboxCreateContext::new(None, None),
+                crate::controllers::sandbox::FederatedSandboxCreateContext::new(
+                    None,
+                    None,
+                    pplx_space_tenant::Tenant::Unset,
+                ),
                 activating_client,
             )
             .await

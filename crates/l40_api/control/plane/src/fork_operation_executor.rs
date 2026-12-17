@@ -1097,9 +1097,12 @@ impl ForkSandboxOperationExecutor {
                 .as_ref()
                 .map(|(owner, service_grant)| (Some(owner), Some(service_grant)))
                 .unwrap_or((None, None));
-            let federated =
-                FederatedSandboxCreateContext::new(federated_owner, federated_service_grant)
-                    .with_egress_profiles(Some(&config.egress_profiles));
+            let federated = FederatedSandboxCreateContext::new(
+                federated_owner,
+                federated_service_grant,
+                pplx_space_tenant::Tenant::Unset,
+            )
+            .with_egress_profiles(Some(&config.egress_profiles));
             let request = create_request(
                 &config,
                 payload.requested_timeout_seconds(),

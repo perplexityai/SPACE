@@ -53,6 +53,7 @@ use pplx_space_sbx_mgr_client::proto::{SpacedEnableFileChangesRequest, SpacedWai
 use pplx_space_state_reconciliation::{NetworkPolicyTarget, ReconcileReason};
 use pplx_space_substrate::fetch_sandbox;
 use pplx_space_template_model::{TemplateName, TemplateReference};
+use pplx_space_tenant::Tenant;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{
     Arc,
@@ -131,6 +132,7 @@ struct PooledCreateInput<'a> {
     /// create cannot adopt one.
     sandbox_id_pinned: bool,
     create_owner: &'a SandboxCreateOwner,
+    tenant: Tenant,
     auto_lifecycle: &'a AutoLifecyclePolicy,
     backend: &'a str,
     requested_template: &'a TemplateReference,
@@ -363,22 +365,25 @@ impl From<crate::federated_identity::FederatedOwnerRecord> for SandboxCreateOwne
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct FederatedSandboxCreateContext<'a> {
     owner: Option<&'a crate::federated_identity::FederatedOwner>,
     service_grant: Option<&'a crate::federated_identity::FederatedServiceGrant>,
     egress_profiles: Option<&'a crate::egress_profiles::EgressProfileSelection>,
+    tenant: Tenant,
 }
 
 impl<'a> FederatedSandboxCreateContext<'a> {
     pub fn new(
         owner: Option<&'a crate::federated_identity::FederatedOwner>,
         service_grant: Option<&'a crate::federated_identity::FederatedServiceGrant>,
+        tenant: Tenant,
     ) -> Self {
         Self {
             owner,
             service_grant,
             egress_profiles: None,
+            tenant,
         }
     }
 
@@ -1527,6 +1532,7 @@ impl SandboxController {
             planned_sandbox_id: sandbox_id,
             sandbox_id_pinned,
             create_owner: &create_owner,
+            tenant: federated.tenant,
             auto_lifecycle: &auto_lifecycle,
             backend: &backend,
             requested_template: &template_reference,
@@ -1666,6 +1672,7 @@ impl SandboxController {
             (None, None) => pplx_space_sandbox_store::create::insert_unplaced_at(
                 db,
                 &insert,
+                federated.tenant,
                 volume_encryption,
                 restore_operation_id.map(|operation_id| operation_id.as_uuid()),
                 i64::from(restore_lease_seconds),
@@ -1682,6 +1689,7 @@ impl SandboxController {
                 let inserted_at = pplx_space_sandbox_store::create::insert_unplaced_at(
                     &mut tx,
                     &insert,
+                    federated.tenant,
                     volume_encryption,
                     restore_operation_id.map(|operation_id| operation_id.as_uuid()),
                     i64::from(restore_lease_seconds),
@@ -3321,7 +3329,7 @@ async fn insert_pooled_sandbox(
             ControllerError::internal(format!("failed to serialize network policy: {error}"))
         })?;
 
-    pplx_space_sandbox_store::insert_pooled(
+    pplx_space_sandbox_store::create::insert_pooled_with_tenant(
         &mut *tx,
         &pplx_space_sandbox_store::SandboxCreate {
             id: claim.sandbox_id,
@@ -3343,6 +3351,7 @@ async fn insert_pooled_sandbox(
             activating_client_id: input.client_id,
         },
         claim.active_node_id,
+        input.tenant,
     )
     .await
     // Classified like its five siblings in this transaction. The

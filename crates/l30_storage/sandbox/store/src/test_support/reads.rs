@@ -13,6 +13,19 @@ use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
+/// The tag on an existing sandbox. A missing row is an error, not an unset tenant.
+pub async fn stored_tenant_id(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Option<Uuid>, DbError> {
+    Ok(
+        sqlx::query_scalar(sql!("SELECT tenant_id FROM sandboxes WHERE id = $1"))
+            .bind(sandbox_id)
+            .fetch_one(executor.into_sqlx())
+            .await?,
+    )
+}
+
 /// The `pod_uid` of `sandbox_id`'s execution at `generation`, exactly as
 /// stored: a blank or padded UID reads as written, where
 /// [`crate::debug_reads::executions`] returns `NULLIF(BTRIM(pod_uid), '')`.

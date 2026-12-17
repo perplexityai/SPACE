@@ -874,6 +874,7 @@ fn pooled_create_input<'a>(
         planned_sandbox_id: SandboxId::new(),
         sandbox_id_pinned: false,
         create_owner,
+        tenant: pplx_space_tenant::Tenant::Unset,
         auto_lifecycle,
         backend: "fc",
         requested_template,
@@ -2010,7 +2011,7 @@ async fn postgres_cold_create_on_a_full_cluster_is_refused_before_its_row() -> T
             &actor,
             &req,
             SandboxApiMetricIdentity::native("create"),
-            FederatedSandboxCreateContext::new(None, None),
+            FederatedSandboxCreateContext::new(None, None, Tenant::Unset),
             crate::controllers::substrate::ActivationClient::Native,
         )
         .await
@@ -2045,7 +2046,7 @@ async fn postgres_cold_create_on_a_full_cluster_is_refused_before_its_row() -> T
             &actor,
             &backlog_req,
             SandboxApiMetricIdentity::native("create"),
-            FederatedSandboxCreateContext::new(None, None),
+            FederatedSandboxCreateContext::new(None, None, Tenant::Unset),
             crate::controllers::substrate::ActivationClient::Native,
         )
         .await
@@ -2101,6 +2102,7 @@ async fn postgres_cold_federated_create_is_atomic_with_grant_upsert() -> TestRes
             FederatedSandboxCreateContext::new(
                 Some(&federated_owner),
                 Some(&federated_service_grant),
+                Tenant::Unset,
             ),
             crate::controllers::substrate::ActivationClient::Native,
         )
@@ -2142,6 +2144,7 @@ async fn postgres_federated_create_denies_api_key_org_specific_template() -> Tes
             FederatedSandboxCreateContext::new(
                 Some(&federated_owner),
                 Some(&federated_service_grant),
+                Tenant::Unset,
             ),
             crate::controllers::substrate::ActivationClient::Native,
         )
@@ -2192,6 +2195,7 @@ async fn postgres_federated_create_allows_mapped_org_specific_template() -> Test
             FederatedSandboxCreateContext::new(
                 Some(&federated_owner),
                 Some(&federated_service_grant),
+                Tenant::Unset,
             ),
             crate::controllers::substrate::ActivationClient::Native,
         )
@@ -3662,8 +3666,12 @@ async fn postgres_federated_restore_inserts_restore_ownership() -> TestResult {
                 added_egress_profiles: &Default::default(),
                 volume_encryption: false,
                 sandbox_id: SandboxId::new(),
-                federated: FederatedSandboxCreateContext::new(Some(&owner), Some(&grant))
-                    .with_egress_profiles(Some(&selection)),
+                federated: FederatedSandboxCreateContext::new(
+                    Some(&owner),
+                    Some(&grant),
+                    Tenant::Unset,
+                )
+                .with_egress_profiles(Some(&selection)),
                 operation_id,
                 restore_lease_seconds: 300,
                 snapshot: crate::controllers::substrate::SnapshotRef {
@@ -3755,8 +3763,12 @@ async fn postgres_federated_fork_restore_composes_only_added_profiles() -> TestR
                 added_egress_profiles: &added,
                 volume_encryption: false,
                 sandbox_id: SandboxId::new(),
-                federated: FederatedSandboxCreateContext::new(Some(&owner), Some(&grant))
-                    .with_egress_profiles(Some(&selection)),
+                federated: FederatedSandboxCreateContext::new(
+                    Some(&owner),
+                    Some(&grant),
+                    Tenant::Unset,
+                )
+                .with_egress_profiles(Some(&selection)),
                 operation_id: pplx_space_public_api::OperationId::new(),
                 restore_lease_seconds: 300,
                 snapshot: crate::controllers::substrate::SnapshotRef {
@@ -4397,7 +4409,7 @@ async fn create_rejects_egress_forward_rules_before_persisting() -> TestResult {
             &actor,
             &req,
             SandboxApiMetricIdentity::native("create"),
-            FederatedSandboxCreateContext::new(None, None),
+            FederatedSandboxCreateContext::new(None, None, Tenant::Unset),
             crate::controllers::substrate::ActivationClient::Native,
         )
         .await

@@ -536,6 +536,7 @@ impl CreateSandboxOperationExecutor {
         let federated_context = FederatedSandboxCreateContext::new(
             federated.as_ref().map(|(owner, _)| owner),
             federated.as_ref().map(|(_, grant)| grant),
+            pplx_space_tenant::Tenant::Unset,
         )
         .with_egress_profiles(Some(
             payload
