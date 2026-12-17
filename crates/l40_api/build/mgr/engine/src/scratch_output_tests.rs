@@ -23,25 +23,54 @@ fn scratch_output_permission_targets_skip_registered_digest_dirs() {
     );
 }
 
+/// Writes an executable test script without this process ever holding a
+/// writable descriptor to it. libtest runs tests on many threads, and a
+/// sibling test that forks inherits any such descriptor until its child
+/// execs; exec of a file still open for writing anywhere fails with ETXTBSY
+/// ("Text file busy"). `cp` writes the file in its own process, which has
+/// exited before this returns, and `chmod` opens no descriptor.
+fn write_executable_script(path: &Path, contents: &str) {
+    let staged = tempfile::NamedTempFile::new().expect("stage script");
+    fs::write(staged.path(), contents).expect("write staged script");
+    let status = std::process::Command::new("cp")
+        .arg("--")
+        .arg(staged.path())
+        .arg(path)
+        .status()
+        .expect("run cp");
+    assert!(
+        status.success(),
+        "cp to {} failed: {status}",
+        path.display()
+    );
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+}
+
 #[tokio::test]
 async fn installed_guest_versions_come_from_both_binaries_not_the_builder() {
     let directory = tempfile::tempdir().unwrap();
-    for (service_version, expected) in [("9.4.2", Some("9.4.2")), ("9.4.3", None)] {
+    for (service_version, expected) in [
+        ("9.4.2", Ok("9.4.2")),
+        (
+            "9.4.3",
+            Err("installed spaced and spaced-svc versions differ"),
+        ),
+    ] {
         for (name, version) in [("spaced", "9.4.2"), ("spaced-svc", service_version)] {
-            let path = directory.path().join(name);
-            fs::write(
-                &path,
-                format!("#!/bin/sh\nprintf '%s\\n' '{name} {version}'\n"),
-            )
-            .unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            write_executable_script(
+                &directory.path().join(name),
+                &format!("#!/bin/sh\nprintf '%s\\n' '{name} {version}'\n"),
+            );
         }
+        // Compare the error text, not just `is_err`: a failed exec must not
+        // pass as the expected version mismatch.
+        let actual = installed_guest_binary_version(directory.path())
+            .await
+            .map_err(|error| error.to_string());
         assert_eq!(
-            installed_guest_binary_version(directory.path())
-                .await
-                .ok()
-                .as_deref(),
-            expected
+            actual.as_deref().map_err(String::as_str),
+            expected,
+            "spaced-svc {service_version}"
         );
     }
 }
@@ -619,7 +648,7 @@ fn inspect_immutable_prebuilt_seed_accepts_empty_ca_bundle_and_rejects_debugfs_e
 
     // 3. A debugfs script that fails `cat` with empty stdout and stderr error (exit 0) fails closed.
     let fake_debugfs = tempdir.path().join("fake-debugfs.sh");
-    fs::write(
+    write_executable_script(
         &fake_debugfs,
         r#"#!/bin/sh
 req="$2"
@@ -649,9 +678,7 @@ case "$req" in
 esac
 exit 0
 "#,
-    )
-    .expect("write fake debugfs");
-    fs::set_permissions(&fake_debugfs, fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
 
     let err = inspect_immutable_prebuilt_seed_with_debugfs(&fake_debugfs, &empty_ca_img, None)
         .unwrap_err();
