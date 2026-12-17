@@ -116,5 +116,10 @@ runs:
             runner_fp="$(bash "$GITHUB_WORKSPACE/ci/scripts/runner-fingerprint.sh" read)"
           fi
           echo "SPACE_RUNNER_FINGERPRINT=${runner_fp}" >> "$GITHUB_ENV"
+          echo "::group::Runner fingerprint (${runner_fp}, image=${ImageOS:-unknown}/${ImageVersion:-unknown})"
           echo "SPACE_RUNNER_FINGERPRINT=${runner_fp}"
+          echo "ImageOS=${ImageOS:-unknown}"
+          echo "ImageVersion=${ImageVersion:-unknown}"
+          bash "$GITHUB_WORKSPACE/ci/scripts/runner-fingerprint.sh" manifest
+          echo "::endgroup::"
         fi

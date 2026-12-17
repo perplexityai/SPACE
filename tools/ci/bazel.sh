@@ -52,12 +52,21 @@ case "$command" in
       key=$BB_RW_KEY
       upload=--remote_upload_local_results
     fi
+    metadata_flags=(
+      "--build_metadata=COMMIT_SHA=${GITHUB_SHA:?}"
+      "--build_metadata=CI_RUN_ID=${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
+    )
+    if [[ -n "${SPACE_RUNNER_FINGERPRINT:-}" ]]; then
+      metadata_flags+=("--build_metadata=RUNNER_FINGERPRINT=${SPACE_RUNNER_FINGERPRINT}")
+    fi
+    if [[ -n "${ImageVersion:-}" ]]; then
+      metadata_flags+=("--build_metadata=RUNNER_IMAGE_VERSION=${ImageVersion}")
+    fi
     exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" --config=bb-workflow \
       "--remote_header=x-buildbuddy-api-key=$key" \
       "--bes_header=x-buildbuddy-api-key=$key" \
       "${cache_flags[@]}" "$upload" \
-      "--build_metadata=COMMIT_SHA=${GITHUB_SHA:?}" \
-      "--build_metadata=CI_RUN_ID=${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}" "$@"
+      "${metadata_flags[@]}" "$@"
     ;;
   *) exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" "$@" ;;
 esac
