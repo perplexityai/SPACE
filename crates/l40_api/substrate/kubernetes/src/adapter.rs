@@ -51,6 +51,8 @@ mod substrate_adapter;
 mod suspend;
 mod teardown;
 #[cfg(test)]
+pub(crate) use create_execution::KueueTimeoutResolution;
+#[cfg(test)]
 use create_execution::create_ready_timeout_error;
 pub(super) use node_eligibility::{
     NetworkSlotCapacityPreflight, network_slot_capacity_preflight, network_slot_headroom,
