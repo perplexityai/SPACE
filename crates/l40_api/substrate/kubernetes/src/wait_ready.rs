@@ -406,7 +406,13 @@ impl KubernetesSubstrate {
                     .fallback_resolve_pod_ip_for_readiness(
                         sandbox_id,
                         target,
-                        (deadline, false, is_term, skipped_cached.as_ref()),
+                        crate::pod_ops::ReadinessFallbackLookup {
+                            deadline,
+                            bypass_settled_cache: false,
+                            for_terminal_or_absent: is_term,
+                            skipped_cached: skipped_cached.as_ref(),
+                            refused_kueue_rvs: None,
+                        },
                         &permit,
                         observed,
                         (&mut fallback_since, &mut unseen_dispatched),
@@ -445,7 +451,7 @@ impl KubernetesSubstrate {
                     }
                     return Ok(Some((resolved, "fallback_get")));
                 }
-                ReadinessFallback::PendingAlive => {
+                ReadinessFallback::PendingAlive(_) => {
                     if is_term {
                         if let Some(tp) = cached.as_deref().filter(|p| is_terminal_or_deleting(p)) {
                             checked_terminal = Some(pod_term_key(tp));
