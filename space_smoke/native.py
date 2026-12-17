@@ -74,7 +74,6 @@ class NativeConfig:
     poll_interval_seconds: float = 0.2
     # Templates built from this tree retain a finished command's exit.
     reports_exited_processes: bool = True
-    admin_api_url: str | None = None
 
     def __post_init__(self) -> None:
         if not self.api_url or not self.data_plane_url or not self.token:
@@ -794,28 +793,6 @@ class _NativeSandbox:
 
     def get_network_policy(self) -> dict[str, object]:
         return self._factory.get_network_policy(self.sandbox_id)
-
-    def network_policy_override_status(
-        self, *, timeout: float
-    ) -> tuple[int, int | None, str | None]:
-        """Read the desired override generation and the node's applied generation/source."""
-        config = self._factory.config
-        admin = self._factory
-        if config.admin_api_url:
-            admin = NativeSandboxFactory(replace(config, api_url=config.admin_api_url))
-        record = admin._json_request(
-            "GET",
-            f"/admin/api/v1/sandboxes/{quote(self.sandbox_id, safe='')}",
-            expected_status=200,
-            timeout=min(timeout, config.request_timeout_seconds),
-        )
-        if not isinstance(record.get("network_policy_override"), dict):
-            raise RuntimeError("sandbox has no network policy override")
-        desired = _required_integer(record, "network_policy_generation")
-        status = record.get("network_policy_status")
-        if not isinstance(status, dict):
-            return desired, None, None
-        return desired, status.get("observed_generation"), status.get("observed_source")
 
     def retire_credential_reference(self, credential_reference_id: str) -> None:
         self._factory.retire_credential_reference(credential_reference_id)

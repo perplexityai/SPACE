@@ -797,14 +797,6 @@ class SmokeServices:
                 )
             api_url = values.get("SPACE_API_URL", "http://127.0.0.1:8080")
             data_plane_url = values.get("SPACE_DATA_PLANE_URL", api_url)
-            admin_api_url = values.get("SPACE_SMOKE_ADMIN_API_URL") or None
-            if admin_api_url:
-                validate_loopback_environment(
-                    admin_api_url,
-                    False,
-                    scenario_id=scenario.id,
-                    endpoint_name="SPACE_SMOKE_ADMIN_API_URL",
-                )
             template = values.get("SPACE_TEMPLATE") or scenario.sandbox.template
             kind = bench = None
             if backend == KIND_BACKEND:
@@ -837,7 +829,6 @@ class SmokeServices:
                 native=NativeSandboxFactory(
                     NativeConfig(
                         api_url=api_url,
-                        admin_api_url=admin_api_url,
                         data_plane_url=data_plane_url,
                         token=token,
                         template=template,
