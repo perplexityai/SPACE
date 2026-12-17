@@ -30,10 +30,21 @@ async fn unpinned_pre_probe_metadata_is_deferred_and_rejects_concurrent_uid_repl
     let handoff = PreIpHandoff::default();
     let (obs_tx, _) = tokio::sync::watch::channel(None);
     let dl = Instant::now() + Duration::from_secs(2);
-    let ((ip, src), _) = sub
-        .reflect_until_pod_ip_assigned(sbx, &target, dl, &obs_tx, Some(&handoff))
+    let ReflectPodIpOutcome::Assigned((ip, src), _) = sub
+        .reflect_until_pod_ip_assigned(
+            sbx,
+            &target,
+            dl,
+            &obs_tx,
+            PreIpWaitOptions {
+                handoff: Some(&handoff),
+                ..Default::default()
+            },
+        )
         .await?
-        .expect("unpinned wait resolves candidate IP");
+    else {
+        panic!("unpinned wait resolves candidate IP");
+    };
     assert_eq!(
         (ip, src),
         (PodIp::parse("10.0.9.20")?, PodIpSource::Published)
@@ -58,10 +69,21 @@ async fn unpinned_pre_probe_metadata_is_deferred_and_rejects_concurrent_uid_repl
         .persist_pod_metadata(sbx, 1, Some("pod-a"), Some("10.0.9.10"), None)
         .await?;
     let handoff2 = PreIpHandoff::default();
-    let ((ip2, src2), _) = sub
-        .reflect_until_pod_ip_assigned(sbx, &target, dl, &obs_tx, Some(&handoff2))
+    let ReflectPodIpOutcome::Assigned((ip2, src2), _) = sub
+        .reflect_until_pod_ip_assigned(
+            sbx,
+            &target,
+            dl,
+            &obs_tx,
+            PreIpWaitOptions {
+                handoff: Some(&handoff2),
+                ..Default::default()
+            },
+        )
         .await?
-        .expect("re-observed unpinned wait resolves candidate IP");
+    else {
+        panic!("re-observed unpinned wait resolves candidate IP");
+    };
     let mut fresh_post = PostIpProxyState::new(&sub, &target, (ip2, src2), &handoff2);
     assert!(
         sub.record_confirmed(sbx, ip2, src2, &target, &mut fresh_post)

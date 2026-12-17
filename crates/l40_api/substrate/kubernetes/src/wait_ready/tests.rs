@@ -529,17 +529,22 @@ async fn degraded_watch_falls_back_to_bounded_get_and_stops_polling_once_healthy
     // Postgres round trips, and the Postgres the tests share has stalled for
     // longer than the 2 s this used to allow.
     let handoff = PreIpHandoff::default();
-    let (ip, source) = substrate
+    let PodIpWaitOutcome::Assigned(ip, source) = substrate
         .wait_for_pod_ip_assignment(
             SandboxApiMetricIdentity::native("create"),
             sandbox_id,
             &target,
             Instant::now() + Duration::from_secs(30),
             None,
-            Some(&handoff),
+            PreIpWaitOptions {
+                handoff: Some(&handoff),
+                ..Default::default()
+            },
         )
         .await?
-        .expect("pod IP resolved");
+    else {
+        panic!("pod IP resolved");
+    };
     driver.await?;
 
     assert_eq!(
@@ -884,7 +889,7 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     assert_eq!(g0, (ip("10.0.8.8"), 1, exp_row(old_uid, Some("10.0.1.1"))));
     let mut post = proxy_reresolve::PostIpProxyState::new(&sub, &target, resolved_ip, &handoff);
     assert!(
-        sub.record_confirmed(sbx, resolved.0.0, resolved.0.1, &target, &mut post)
+        sub.record_confirmed(sbx, resolved_ip.0, resolved_ip.1, &target, &mut post)
             .await?
     );
     assert_eq!(row_uid_ip().await?, exp_row(new_uid, Some("10.0.8.8")));
