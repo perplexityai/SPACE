@@ -180,16 +180,18 @@ def read_only_script(query: str) -> str:
     )
 
 
-def node_state_query(node: str) -> str:
+def node_state_query(node: str, evidence_for: str | None = None) -> str:
     """The node row(s) matching `node` (an id or Kubernetes node name), the
     database clock, and the control-plane evidence for every sandbox id its
-    stored report lists pending, as one JSON document.
+    stored report lists pending (only `evidence_for`, when given), as one
+    JSON document.
 
     A sandbox's newest snapshot is ranked the way the store ranks captures:
     by registration time, the first `timestamp` of any row of the same
     capture (`capture_registered_at`, sandbox/portability/src/
     capture_order.rs), then by `timestamp` and `id`."""
     literal = prune.sql_literal(node)
+    only = f"\n       AND lower(e->>'sandbox_id') = lower({prune.sql_literal(evidence_for)})" if evidence_for else ""
     return f"""
 WITH node AS (
     SELECT n.id, k.k8s_node_name, n.drain_engine, n.drain_phase, n.drain_status,
@@ -203,7 +205,7 @@ one AS (SELECT * FROM node WHERE (SELECT count(*) FROM node) = 1),
 ids AS (
     SELECT DISTINCT (e->>'sandbox_id')::uuid AS sandbox_id
       FROM one, jsonb_array_elements(COALESCE(one.drain_status->'report'->'pending', '[]'::jsonb)) e
-     WHERE (e->>'sandbox_id') ~* '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$'
+     WHERE (e->>'sandbox_id') ~* '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$'{only}
 ),
 evidence AS (
     SELECT ids.sandbox_id,
@@ -264,8 +266,10 @@ SELECT json_build_object(
 """
 
 
-def read_node_state(args: argparse.Namespace, node: str) -> dict[str, Any]:
-    raw = prune.psql_script(args, read_only_script(node_state_query(node)))
+def read_node_state(
+    args: argparse.Namespace, node: str, *, evidence_for: str | None = None
+) -> dict[str, Any]:
+    raw = prune.psql_script(args, read_only_script(node_state_query(node, evidence_for)))
     # The whole document is one CSV field, and a large report outgrows the
     # csv module's default field limit.
     csv.field_size_limit(max(csv.field_size_limit(), len(raw) + 1))
@@ -276,7 +280,7 @@ def read_node_state(args: argparse.Namespace, node: str) -> dict[str, Any]:
 
 
 def load_live_sandbox_ids_on_node(args: argparse.Namespace, k8s_node_name: str) -> set[str]:
-    pods = prune.load_live_pods(args)
+    pods = prune.load_live_pods(args, node_name=k8s_node_name)
     live = {
         name: pod
         for name, pod in pods.items()
@@ -870,7 +874,7 @@ def run_apply(args: argparse.Namespace) -> int:
         """Re-run the node gates and the fresh selection for one id, reading
         its cache through the one sandbox-manager pod resolved here; that pod,
         to delete it through, or None to leave it."""
-        fresh_state = read_node_state(args, plan["node_id"])
+        fresh_state = read_node_state(args, plan["node_id"], evidence_for=item["sandbox_id"])
         fresh_identity, _ = gate_node(fresh_state)
         gate_same_drain(plan, fresh_identity)
         manager = manager_pod_for(args, fresh_identity.k8s_node_name, require_running=True)
@@ -954,9 +958,14 @@ def run_apply(args: argparse.Namespace) -> int:
             print(f"canary gate refused: canary ids still pending after a newer report: {still}",
                   file=sys.stderr)
             return 1
-        moved = [sid for sid, reason in after.items() if sid in before and before[sid] != reason]
+        # Only an entry the tool selects from could show what the canary's
+        # delete did; the drain moves its own entries between its reasons.
+        moved = [
+            sid for sid, reason in after.items()
+            if before.get(sid) in SHAPE_BY_REASON and before[sid] != reason
+        ]
         if moved:
-            print(f"canary gate refused: entries moved to a different reason after the canary: "
+            print(f"canary gate refused: created or restoring entries moved to a different reason after the canary: "
                   f"{moved}", file=sys.stderr)
             return 1
         print(f"canary gate passed for {', '.join(released)}: report stored at "

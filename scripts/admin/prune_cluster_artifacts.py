@@ -649,7 +649,10 @@ def effective_oldest_limit(args: argparse.Namespace) -> int:
     return args.oldest_limit
 
 
-def load_live_pods(args: argparse.Namespace) -> dict[str, PodInfo]:
+def load_live_pods(args: argparse.Namespace, node_name: str | None = None) -> dict[str, PodInfo]:
+    """The sandbox namespace's pods; with `node_name`, only those the API
+    server lists on that node."""
+    selector = ("--field-selector", f"spec.nodeName={node_name}") if node_name else ()
     proc = run(
         kubectl(
             args,
@@ -657,6 +660,7 @@ def load_live_pods(args: argparse.Namespace) -> dict[str, PodInfo]:
             args.sandbox_namespace,
             "get",
             "pods",
+            *selector,
             "-o",
             "json",
         )

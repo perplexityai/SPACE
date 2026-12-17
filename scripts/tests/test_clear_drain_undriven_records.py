@@ -261,6 +261,7 @@ class FakeKubectl:
         self.manager_lookups = 0
         self.served: set[str] = {MANAGER_POD}
         self.fail_psql = False
+        self.state_reads: list[tuple[int, set[str]]] = []
         self.on_manager_lookup: Callable[[int], None] | None = None
         self.delete_exit: dict[str, int] = {}
         # sandbox_id -> (stdout, exit) of the read; unlisted: no local capture.
@@ -280,7 +281,13 @@ class FakeKubectl:
         if "psql" in rest:
             if self.fail_psql:
                 raise RuntimeError("synthetic psql failure")
-            return self._completed(self._psql(input_text or ""))
+            answer = self._psql(input_text or "")
+            if "'evidence'" in (input_text or ""):
+                # (calls so far, evidence ids answered) for each state read
+                field = answer.strip()  # one CSV field, quoted
+                doc = json.loads(field[1:-1].replace('""', '"') if field.startswith('"') else field)
+                self.state_reads.append((len(self.calls), set(doc["evidence"])))
+            return self._completed(answer)
         if "get" in rest and "pods" in rest:
             if "-l" in rest:
                 self.manager_lookups += 1
@@ -290,9 +297,12 @@ class FakeKubectl:
                 self.served.add(name)
                 items = [self._pod(name, NODE_NAME, self.manager_phase, {})] if self.managers_present else []
             else:
+                # The API server's field selector, as kubectl passes it.
+                selector = rest[rest.index("--field-selector") + 1] if "--field-selector" in rest else ""
                 items = [
                     self._pod(f"sbx-{i}", node, phase, {prune.SANDBOX_ID_METADATA_KEY: sbx})
                     for i, (sbx, node, phase) in enumerate(self.sandbox_pods)
+                    if selector in ("", f"spec.nodeName={node}")
                 ]
             return self._completed(json.dumps({"items": items}))
         if "exec" in rest:
@@ -733,6 +743,38 @@ class ClearDrainUndrivenRecordsTests(unittest.TestCase):
         self.assert_twin(manifest, sid(1), sid(2), "live_sandbox_pod_on_node")
         self.assertEqual(manifest[sid(3)]["decision"], "select")
 
+    def test_sandbox_pods_are_read_for_this_node_only(self) -> None:
+        self.db.sandbox(sid(1), "created")
+        self.db.sandbox(sid(2), "created")
+        # The same id live on another node; sid(2) live here.
+        self.kubectl.sandbox_pods = [(sid(1), OTHER_NODE_NAME, "Running"), (sid(2), NODE_NAME, "Running")]
+        self.db.drain([self.e(sid(1)), self.e(sid(2))])
+        _, manifest = self.plan()
+        self.assertEqual(manifest[sid(1)]["decision"], "select")
+        self.assert_twin(manifest, sid(2), sid(1), "live_sandbox_pod_on_node")
+        listings = [c for c in self.kubectl.calls if "pods" in c and "-l" not in c]
+        self.assertTrue(listings)
+        for c in listings:
+            self.assertEqual(c[c.index("--field-selector") + 1], f"spec.nodeName={NODE_NAME}")
+
+    def test_reproof_reads_evidence_for_its_one_id(self) -> None:
+        self.db.sandbox(sid(1), "created")
+        self.db.sandbox(sid(2), "created")
+        self.db.drain([self.e(sid(1)), self.e(sid(2))])
+        args = tool.parse_args(["verify", "--context", "example-cluster", "--node", NODE_ID])
+        self.assertEqual(set(tool.read_node_state(args, NODE_ID)["evidence"]), {sid(1), sid(2)})
+        self.assertEqual(set(tool.read_node_state(args, NODE_ID, evidence_for=sid(2).upper())["evidence"]), {sid(2)})
+        self.assertEqual(set(tool.read_node_state(args, NODE_ID, evidence_for=sid(9))["evidence"]), set())
+        self.assertEqual(self.plan()[0], 0)
+        self.kubectl.calls.clear()
+        self.kubectl.state_reads.clear()
+        self.assertEqual(self.apply("--live", "--canary", "5")[0], 0)
+        for at, call in enumerate(self.kubectl.calls):
+            if prune.SBXMGR_BIN in call:
+                last = max(n for n, _ in self.kubectl.state_reads if n <= at)
+                ids = next(e for n, e in self.kubectl.state_reads if n == last)
+                self.assertEqual(ids, {call[call.index("delete") + 1]})
+
     def test_created_lifecycle_rule(self) -> None:
         self.db.sandbox(sid(1), "creating")
         self.db.sandbox(sid(2), "started")
@@ -1043,6 +1085,41 @@ class ClearDrainUndrivenRecordsTests(unittest.TestCase):
         def moved() -> list[dict[str, Any]]:
             rest = [p for p in self.db.pending() if p["sandbox_id"] not in self.kubectl.deleted]
             rest[0]["reason"] = "the node refuses its suspend"
+            return rest
+
+        self.kubectl.report_after_delete = moved
+        code, _, err = self.apply("--live")
+        self.assertEqual(code, 1)
+        self.assertIn("moved to a different reason", err)
+        self.assertEqual(self.kubectl.deletes(), [sid(1)])
+
+    def test_canary_gate_ignores_entries_the_drain_moves(self) -> None:
+        self.planned([1, 2])
+        self.db.drain([self.e(sid(1)), self.e(sid(2)),
+                       self.e(sid(50), "waiting for an evacuation slot", wait="moving", running=True)])
+
+        def drain_moved() -> list[dict[str, Any]]:
+            rest = [p for p in self.db.pending() if p["sandbox_id"] not in self.kubectl.deleted]
+            for p in rest:
+                if p["sandbox_id"] == sid(50):
+                    p["reason"] = "the drain's suspend failed"
+            return rest
+
+        self.kubectl.report_after_delete = drain_moved
+        code, out, err = self.apply("--live")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.kubectl.deletes(), [sid(1), sid(2)])
+        self.assertIn("canary gate passed for created", out)
+
+    def test_canary_gate_refuses_when_an_unplanned_selected_entry_changed_reason(self) -> None:
+        self.planned([1, 2])
+        self.db.drain([self.e(sid(1)), self.e(sid(2)), self.e(sid(60), RESTORING, age_hours=1)])
+
+        def moved() -> list[dict[str, Any]]:
+            rest = [p for p in self.db.pending() if p["sandbox_id"] not in self.kubectl.deleted]
+            for p in rest:
+                if p["sandbox_id"] == sid(60):
+                    p["reason"] = "the node refuses its suspend"
             return rest
 
         self.kubectl.report_after_delete = moved
