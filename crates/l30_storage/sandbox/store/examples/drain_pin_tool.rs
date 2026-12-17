@@ -37,7 +37,8 @@
 //!   that nothing the proof rests on moved and the restore selector picks the
 //!   pinned capture. On a `draining` node it then asks the evacuation
 //!   verdict the controller records by, for the reported capture, and
-//!   journals the answer; a pin it still holds for is kept and reported.
+//!   journals the answer on every end after the pin, a woken row's too; a
+//!   pin it still holds for, woken or not, is kept and reported.
 //!   Every row's end is journaled; a stop doesn't undo a pin that committed.
 //!   A node that moved from `draining` to `drained` to `terminating` since
 //!   the dry run is no drift; one that left the drain stops the run. A row
@@ -214,6 +215,37 @@ impl NodeFacts {
             .collect()
     }
 
+    /// The sandboxes whose every unrecorded entry is the unordered hold of
+    /// the one full capture `evacuated` names for them: the only ones a
+    /// `draining` node's dry run takes as candidates, so a hold for another
+    /// reason never counts toward `--max-candidates`.
+    fn unordered_held_ids(&self) -> Vec<Uuid> {
+        let unrecorded = self.unrecorded().unwrap_or_default();
+        let evacuated = self.evacuated().unwrap_or_default();
+        let mut ids: Vec<Uuid> = unrecorded
+            .iter()
+            .filter_map(|u| Uuid::parse_str(&u.sandbox_id).ok())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.retain(|id| {
+            let held = match evacuated
+                .iter()
+                .filter(|e| e.sandbox_id == *id)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                [e] if e.artifact_kind == "full" => unordered_held(e.artifact_id),
+                _ => return false,
+            };
+            unrecorded
+                .iter()
+                .filter(|u| Uuid::parse_str(&u.sandbox_id).ok() == Some(*id))
+                .all(|u| u.reason == held)
+        });
+        ids
+    }
+
     /// The open lists' lengths: pending, blocked, unrecorded.
     fn open_counts(&self) -> (usize, usize, usize) {
         let n = |v: &Option<Value>| list(v).map_or(0, <[Value]>::len);
@@ -248,8 +280,10 @@ impl NodeFacts {
     /// neither pending nor blocked. The second value is whether the row is
     /// no candidate at all: unrecorded for another reason, or not
     /// unrecorded; the tool leaves those alone and they don't fail a dry
-    /// run.
-    fn draining_hold(&self, sb: SandboxId) -> (Vec<String>, bool) {
+    /// run. A report with no single full `evacuated` entry for the row, or
+    /// whose hold names `capture` while `evacuated` names another, refuses
+    /// it as a candidate.
+    fn draining_hold(&self, sb: SandboxId, capture: Option<Uuid>) -> (Vec<String>, bool) {
         let mut r = Vec::new();
         let id = sb.to_string();
         let sbu = sb.as_uuid();
@@ -293,15 +327,21 @@ impl NodeFacts {
             return (r, true);
         }
         let held = match evacuated.as_slice() {
-            [e] if e.artifact_kind == "full" => Some(unordered_held(e.artifact_id)),
-            _ => None,
+            [e] if e.artifact_kind == "full" => unordered_held(e.artifact_id),
+            _ => {
+                r.push("report_evacuated_entry_not_one_full".to_owned());
+                return (r, false);
+            }
         };
-        let other: Vec<&&Unrecorded> = mine
+        let held_for_capture = capture.map(unordered_held);
+        let other: Vec<&&Unrecorded> = mine.iter().filter(|u| u.reason != held).collect();
+        if other
             .iter()
-            .filter(|u| held.as_deref() != Some(u.reason.as_str()))
-            .collect();
-        if held.is_none() {
-            r.push("report_evacuated_entry_not_one_full".to_owned());
+            .any(|u| held_for_capture.as_deref() == Some(u.reason.as_str()))
+        {
+            // The hold is this capture's, the evacuated entry another's.
+            r.push("report_hold_names_another_capture".to_owned());
+            return (r, false);
         }
         if !other.is_empty() {
             for u in &other {
@@ -572,11 +612,6 @@ async fn prove(
         return Ok(v);
     };
     v.refusals.extend(nf.refusals());
-    if nf.draining() {
-        let (r, not_candidate) = nf.draining_hold(sb);
-        v.refusals.extend(r);
-        v.not_candidate = not_candidate;
-    }
     let d = nf.drain_started_at;
 
     // Row columns the store's pin state doesn't carry.
@@ -684,6 +719,14 @@ async fn prove(
                 refuse(&mut v, "report_names_another_capture");
             }
         }
+    }
+
+    // A `draining` node's report must hold the row for the unordered
+    // refusal of this capture.
+    if nf.draining() {
+        let (r, not_candidate) = nf.draining_hold(sb, v.capture);
+        v.refusals.extend(r);
+        v.not_candidate = not_candidate;
     }
 
     // The store agrees, and the selector a wake uses refuses as unordered.
@@ -794,14 +837,23 @@ struct DryRun {
     verdicts: Vec<Verdict>,
     /// The node's facts as the run began, for its summary lines.
     node: Option<NodeFacts>,
+    /// A `draining` node's unrecorded entries no verdict covers: held for
+    /// another reason, or otherwise no candidate. Listed, left alone.
+    not_candidates: Vec<Unrecorded>,
 }
+
+/// How many [`DryRun::not_candidates`] the dry run prints; it counts all.
+const NOT_CANDIDATES_SHOWN: usize = 64;
 
 /// One read-only snapshot per candidate, so no transaction pins the
 /// primary's xmin across the batch. A `drain_started_at` that moves
 /// mid-run stops it. The candidates are the node's suspended, unpinned rows
 /// naming it as target or active node with a ready full suspend capture
 /// from it since the drain started, and on a `draining` node only those its
-/// report lists unrecorded; `ids` replaces them (tests only).
+/// report holds unrecorded for the unordered refusal
+/// ([`NodeFacts::unordered_held_ids`]); `ids` replaces them (tests only).
+/// `max_candidates` bounds the candidates only: a draining node's other
+/// unrecorded entries are listed apart and never count toward it.
 async fn dry_run(
     pool: &PgPool,
     node: NodeId,
@@ -810,13 +862,10 @@ async fn dry_run(
 ) -> R<DryRun> {
     let nf = node_facts(&mut *pool.acquire().await?, node).await?;
     let d = nf.as_ref().and_then(|n| n.drain_started_at);
-    let unrecorded: Option<Vec<Uuid>> = nf.as_ref().filter(|n| n.draining()).map(|n| {
-        n.unrecorded()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|u| Uuid::parse_str(&u.sandbox_id).ok())
-            .collect()
-    });
+    let unrecorded: Option<Vec<Uuid>> = nf
+        .as_ref()
+        .filter(|n| n.draining())
+        .map(NodeFacts::unordered_held_ids);
     let ids = match ids {
         Some(ids) => ids,
         None => {
@@ -862,6 +911,21 @@ async fn dry_run(
         verdicts.push(prove(&mut tx, node, row_nf.as_ref(), sb).await?);
         tx.rollback().await?;
     }
+    let not_candidates = nf
+        .as_ref()
+        .filter(|n| n.draining())
+        .map(|n| {
+            n.unrecorded()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|u| {
+                    !verdicts.iter().any(|v| {
+                        Uuid::parse_str(&u.sandbox_id).ok() == Some(v.sandbox_id.as_uuid())
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(DryRun {
         drain_started_at: d,
         node_refusals: nf
@@ -869,6 +933,7 @@ async fn dry_run(
             .map_or_else(|| vec!["node_missing".to_owned()], NodeFacts::refusals),
         verdicts,
         node: nf,
+        not_candidates,
     })
 }
 
@@ -1143,7 +1208,9 @@ enum RowEnd {
     Pinned,
     /// Pinned on a `draining` node, but the evacuation verdict still holds.
     PinnedStillHeld,
-    Woke,
+    /// Pinned, then a wake took the row; `true` when the evacuation verdict
+    /// still holds for it.
+    Woke(bool),
     Refused(Vec<String>),
     /// The run must stop: the error it ends with and the reasons.
     Stop(String, Vec<String>),
@@ -1156,6 +1223,9 @@ enum RowEnd {
 struct Progress {
     pinned: Option<bool>,
     verified: Option<bool>,
+    /// The evacuation verdict read after a committed pin on a `draining`
+    /// node, as journaled.
+    evacuation_verdict: Option<String>,
     before: Option<Value>,
     after: Option<Value>,
 }
@@ -1223,8 +1293,11 @@ async fn pin_with(
                 sum.pinned_still_held += 1;
                 continue;
             }
-            Ok(RowEnd::Woke) => {
+            Ok(RowEnd::Woke(held)) => {
                 sum.pinned_then_woke += 1;
+                if held {
+                    sum.pinned_still_held += 1;
+                }
                 continue;
             }
             Ok(RowEnd::Refused(reasons)) => {
@@ -1246,6 +1319,9 @@ async fn pin_with(
         set(&mut rec, "error", json!(error));
         set(&mut rec, "before", json!(progress.before));
         set(&mut rec, "after", json!(progress.after));
+        if let Some(text) = &progress.evacuation_verdict {
+            set(&mut rec, "evacuation_verdict", json!(text));
+        }
         set(&mut rec, "note", json!(STOP_NOTE));
         // Said before the append: a journal that failed after a committed
         // pin likely fails this append too, and the operator must still
@@ -1407,6 +1483,22 @@ async fn pin_row(
         None
     };
     t1.commit().await?;
+    // Every end after the committed pin carries the verdict.
+    let held = matches!(evacuation, Some(EvacuationVerdict::Holds(_)));
+    let verdict_text = evacuation.as_ref().map(|e| match e {
+        EvacuationVerdict::Released(reason) => format!("released({reason:?})"),
+        EvacuationVerdict::Holds(why) => format!("holds({why})"),
+    });
+    progress.evacuation_verdict.clone_from(&verdict_text);
+    let shown = verdict_text
+        .as_deref()
+        .map(|t| {
+            format!(
+                " evacuation_verdict={t}{}",
+                if held { " still_held" } else { "" }
+            )
+        })
+        .unwrap_or_default();
 
     let Some(after) = after else {
         progress.verified = Some(false);
@@ -1426,9 +1518,12 @@ async fn pin_row(
             set(&mut rec, "verified", json!(null));
             set(&mut rec, "before", json!(progress.before));
             set(&mut rec, "after", json!(progress.after));
+            if let Some(text) = &verdict_text {
+                set(&mut rec, "evacuation_verdict", json!(text));
+            }
             journal.append(rec)?;
-            println!("sandbox={sb} pinned, then woke");
-            return Ok(RowEnd::Woke);
+            println!("sandbox={sb} pinned, then woke{shown}");
+            return Ok(RowEnd::Woke(held));
         }
         progress.verified = Some(false);
         return Ok(RowEnd::Stop(
@@ -1480,34 +1575,18 @@ async fn pin_row(
     set(&mut rec, "verified", json!(true));
     set(&mut rec, "before", json!(progress.before));
     set(&mut rec, "after", json!(progress.after));
-    let held = match &evacuation {
-        Some(EvacuationVerdict::Holds(why)) => Some(why.clone()),
-        _ => None,
-    };
-    let verdict_text = evacuation.as_ref().map(|e| match e {
-        EvacuationVerdict::Released(reason) => format!("released({reason:?})"),
-        EvacuationVerdict::Holds(why) => format!("holds({why})"),
-    });
     if let Some(text) = &verdict_text {
         set(&mut rec, "evacuation_verdict", json!(text));
     }
     journal.append(rec)?;
-    match (&verdict_text, held) {
-        (Some(text), Some(_)) => {
-            // Not undone: the pin is right; what still holds the node is
-            // for the operator to read.
-            println!("sandbox={sb} pinned capture={capture} evacuation_verdict={text} still_held");
-            Ok(RowEnd::PinnedStillHeld)
-        }
-        (Some(text), None) => {
-            println!("sandbox={sb} pinned capture={capture} evacuation_verdict={text}");
-            Ok(RowEnd::Pinned)
-        }
-        (None, _) => {
-            println!("sandbox={sb} pinned capture={capture}");
-            Ok(RowEnd::Pinned)
-        }
-    }
+    println!("sandbox={sb} pinned capture={capture}{shown}");
+    // Not undone when held: the pin is right; what still holds the node is
+    // for the operator to read.
+    Ok(if held {
+        RowEnd::PinnedStillHeld
+    } else {
+        RowEnd::Pinned
+    })
 }
 
 // ---------------------------------------------------------------- cli
@@ -1632,7 +1711,8 @@ fn connect_kind(e: &sqlx::Error) -> &'static str {
 
 /// Exit status of a run that finished but left a candidate refused or
 /// unpinned: a dry run that lists any candidate or whose node fails its own
-/// checks, or a pin run that refused a row of its allowlist. A pin run's 0
+/// checks, or a pin run that refused a row of its allowlist or pinned one
+/// the evacuation verdict still holds for, woken or not. A pin run's 0
 /// covers only that allowlist; a dry run's 0 means the node has no candidate
 /// left. 1 is an error or a stop.
 const EXIT_INCOMPLETE: i32 = 2;
@@ -1652,7 +1732,7 @@ async fn run(argv: &[String]) -> R<bool> {
         let mut journal = Journal::create(&jp)?;
         let s = pin(&pool, node, &al, &mut journal, a.batch).await?;
         println!("{}", s.line(al.rows.len(), al.rows.len()));
-        return Ok(s.refused == 0 && s.pinned_still_held == 0);
+        return Ok(pin_complete(&s));
     }
     let out_path = a.allowlist_out.as_deref().map(private_path).transpose()?;
     let pool = connect(true).await?;
@@ -1673,19 +1753,20 @@ async fn run(argv: &[String]) -> R<bool> {
             nf.report_age_secs()
                 .map_or_else(|| "-".to_owned(), |a| a.to_string())
         );
-        // Unrecorded entries no verdict covers: not candidates, left alone.
-        for u in nf.unrecorded().unwrap_or_default() {
-            let covered = out
-                .verdicts
-                .iter()
-                .any(|v| Uuid::parse_str(&u.sandbox_id).ok() == Some(v.sandbox_id.as_uuid()));
-            if !covered {
-                println!(
-                    "# not_candidate sandbox={} unrecorded_reason={:?}",
-                    u.sandbox_id, u.reason
-                );
-            }
-        }
+    }
+    // Unrecorded entries no verdict covers: not candidates, left alone.
+    if !out.not_candidates.is_empty() {
+        println!(
+            "# not_candidates={} shown={}",
+            out.not_candidates.len(),
+            out.not_candidates.len().min(NOT_CANDIDATES_SHOWN)
+        );
+    }
+    for u in out.not_candidates.iter().take(NOT_CANDIDATES_SHOWN) {
+        println!(
+            "# not_candidate sandbox={} unrecorded_reason={:?}",
+            u.sandbox_id, u.reason
+        );
     }
     for v in &out.verdicts {
         println!("{}", v.line(node, d));
@@ -1726,16 +1807,33 @@ fn dry_run_complete(out: &DryRun) -> bool {
     out.verdicts.iter().all(|v| v.not_candidate) && out.node_refusals.is_empty()
 }
 
+/// A pin run is complete, exit 0, only when it refused no row of its
+/// allowlist and the evacuation verdict holds for none it pinned, woken or
+/// not.
+fn pin_complete(s: &Summary) -> bool {
+    s.refused == 0 && s.pinned_still_held == 0
+}
+
+/// The process exit status of a run's result: 0 complete,
+/// [`EXIT_INCOMPLETE`] finished with something left, 1 an error or a stop.
+fn exit_status(result: &R<bool>) -> i32 {
+    match result {
+        Ok(true) => 0,
+        Ok(false) => EXIT_INCOMPLETE,
+        Err(_) => 1,
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    match run(&argv).await {
-        Ok(true) => {}
-        Ok(false) => std::process::exit(EXIT_INCOMPLETE),
-        Err(e) => {
-            eprintln!("drain_pin_tool: {e}");
-            std::process::exit(1);
-        }
+    let result = run(&argv).await;
+    if let Err(e) = &result {
+        eprintln!("drain_pin_tool: {e}");
+    }
+    let status = exit_status(&result);
+    if status != 0 {
+        std::process::exit(status);
     }
 }
 
@@ -3090,6 +3188,7 @@ mod tests {
         let sum = pin(p, s.node, &al, &mut j, 8).await?;
         assert_eq!(counts(&sum), (1, 0, 0));
         assert_eq!(sum.pinned_still_held, 0);
+        assert_eq!(exit_status(&Ok(pin_complete(&sum))), 0);
         assert_eq!(current(p, s.sb).await?, Some(s.capture));
         let RestoreSourceSelection::Selected(sel) = selection(p, s.sb).await? else {
             return Err("selector did not select after the pin".into());
@@ -3137,7 +3236,18 @@ mod tests {
             .await?;
         let run = dry_run(p, s.node, None, 16).await?;
         assert!(run.node_refusals.is_empty(), "{:?}", run.node_refusals);
-        let v = run.verdicts.first().ok_or("no verdict")?;
+        assert!(run.verdicts.is_empty(), "{:?}", run.verdicts);
+        assert_eq!(
+            run.not_candidates,
+            [Unrecorded {
+                sandbox_id: s.sb.to_string(),
+                reason: other.clone(),
+            }]
+        );
+        assert!(dry_run_complete(&run));
+        assert!(parse_allowlist(&allow_text(s.node, &run), s.node).is_err());
+        // Proven by name, as a pin's re-proof does: no candidate either.
+        let v = verdict(p, &s).await?;
         assert_eq!(v.status(), "not_candidate", "{}", v.line(s.node, None));
         assert!(
             v.refusals
@@ -3145,8 +3255,6 @@ mod tests {
             "{:?}",
             v.refusals
         );
-        assert!(dry_run_complete(&run));
-        assert!(parse_allowlist(&allow_text(s.node, &run), s.node).is_err());
         assert_eq!(current(p, s.sb).await?, None);
         Ok(())
     }
@@ -3326,12 +3434,161 @@ mod tests {
         let sum = pin(p, s.node, &al, &mut j, 8).await?;
         assert_eq!(counts(&sum), (1, 0, 0));
         assert_eq!(sum.pinned_still_held, 1);
+        assert_eq!(exit_status(&Ok(pin_complete(&sum))), EXIT_INCOMPLETE);
         assert_eq!(current(p, s.sb).await?, Some(s.capture));
         let recs = journal(&dir.join("j.jsonl"))?;
         let after = recs.last().ok_or("no journal")?;
         assert_eq!(after["phase"], "after");
         let text = after["evacuation_verdict"].as_str().unwrap_or_default();
         assert!(text.starts_with("holds("), "{text}");
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// Pins, then a wake takes the row and starts it on an execution bound
+    /// to another node by name, as a user's call that moved it does.
+    fn pin_then_run_elsewhere(
+        db: &Db,
+        sb: SandboxId,
+        a: LocalArtifactId,
+        t: OffsetDateTime,
+        n: Option<NodeId>,
+    ) -> BoxFuture<'_, R<bool>> {
+        Box::pin(async move {
+            let pinned = restore_pin::pin_restore_source(db, sb, a, t, n).await?;
+            sqlx::query(sql!("INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active) VALUES ($1, 2, $2, 'ns', 'w-elsewhere', 'running', TRUE)"))
+                .bind(sb)
+                .bind(format!("p-{sb}-2"))
+                .execute(db.into_sqlx())
+                .await?;
+            sqlx::query(sql!(
+                "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
+            ))
+            .bind(sb)
+            .execute(db.into_sqlx())
+            .await?;
+            Ok(pinned)
+        })
+    }
+
+    /// A row a wake takes right after its pin on a `draining` node keeps
+    /// the verdict: `restoring` with no execution bound elsewhere still
+    /// holds, is journaled so and leaves the run unfinished; one started on
+    /// another node is released and the run is complete.
+    #[tokio::test(flavor = "current_thread")]
+    async fn draining_pin_then_wake_carries_the_verdict() -> TestResult {
+        let db = pg_test_db().await?;
+        let p = &db.pool;
+        let dir = private_dir()?;
+        let cases: [(PinWrite, bool); 2] = [(pin_then_wake, true), (pin_then_run_elsewhere, false)];
+        for (i, (write, holds)) in cases.into_iter().enumerate() {
+            let s = draining_scene(p).await?;
+            let al = allow(p, &s).await?;
+            assert_eq!(al.rows.len(), 1);
+            let path = dir.join(format!("{i}.jsonl"));
+            let mut j = Journal::create(&path)?;
+            let sum = pin_with(p, s.node, &al, &mut j, 8, write).await?;
+            assert_eq!(counts(&sum), (0, 1, 0), "case {i}");
+            assert_eq!(sum.pinned_still_held, usize::from(holds), "case {i}");
+            let status = exit_status(&Ok(pin_complete(&sum)));
+            assert_eq!(status, if holds { EXIT_INCOMPLETE } else { 0 }, "case {i}");
+            let recs = journal(&path)?;
+            let after = recs.last().ok_or("no journal")?;
+            assert_eq!(after["phase"], "after", "case {i}");
+            assert_eq!(after["woke_after_pin"], json!(true), "case {i}");
+            let text = after["evacuation_verdict"].as_str().unwrap_or_default();
+            if holds {
+                assert!(
+                    text.starts_with("holds(the row is restoring"),
+                    "case {i}: {text}"
+                );
+            } else {
+                assert_eq!(text, "released(RunsElsewhere)", "case {i}");
+            }
+        }
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// `--max-candidates` bounds candidates only: unrecorded entries held for
+    /// another reason are listed apart and never count toward it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn draining_cap_counts_candidates_only() -> TestResult {
+        let db = pg_test_db().await?;
+        let p = &db.pool;
+        let host = host();
+        let n = node(p, &host).await?;
+        draining(p, n).await?;
+        let evacuate = |sb: SandboxId, capture: Uuid| json!({"sandbox_id": sb.to_string(), "artifact_kind": "full", "artifact_id": capture.to_string()});
+        for _ in 0..2 {
+            let (sb, capture) = paused(p, n, &host, true).await?;
+            append(p, n, "evacuated", evacuate(sb, capture)).await?;
+            let other = format!(
+                "a newer suspend upload may still need this node (reported artifact {capture})"
+            );
+            unrecorded(p, n, &sb.to_string(), &other).await?;
+        }
+        let run = dry_run(p, n, None, 1).await?;
+        assert!(run.node_refusals.is_empty(), "{:?}", run.node_refusals);
+        assert!(run.verdicts.is_empty(), "{:?}", run.verdicts);
+        assert_eq!(run.not_candidates.len(), 2);
+        assert!(dry_run_complete(&run));
+        for _ in 0..2 {
+            let (sb, capture) = paused(p, n, &host, true).await?;
+            append(p, n, "evacuated", evacuate(sb, capture)).await?;
+            unrecorded(p, n, &sb.to_string(), &unordered_held(capture)).await?;
+        }
+        let e = dry_run(p, n, None, 1)
+            .await
+            .err()
+            .ok_or("two candidates over a cap of 1 must refuse")?;
+        assert!(e.to_string().starts_with("more than 1 candidates"), "{e}");
+        let run = dry_run(p, n, None, 2).await?;
+        assert_eq!(run.verdicts.iter().filter(|v| v.eligible()).count(), 2);
+        assert_eq!(run.not_candidates.len(), 2);
+        Ok(())
+    }
+
+    /// The candidate's `evacuated` entry missing, or naming another capture
+    /// than the unordered hold does: refused, and a pin writes nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn draining_evacuated_entry_must_match_the_hold() -> TestResult {
+        let db = pg_test_db().await?;
+        let p = &db.pool;
+        let dir = private_dir()?;
+        let cases: [(&'static str, &str); 2] = [
+            (
+                sql!(
+                    "UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,evacuated}', '[]'::jsonb) WHERE id = $1"
+                ),
+                "report_evacuated_entry_not_one_full",
+            ),
+            (
+                sql!(
+                    "UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,evacuated,0,artifact_id}', to_jsonb(gen_random_uuid()::TEXT)) WHERE id = $1"
+                ),
+                "report_hold_names_another_capture",
+            ),
+        ];
+        for (i, (q, reason)) in cases.into_iter().enumerate() {
+            let s = draining_scene(p).await?;
+            let al = allow(p, &s).await?;
+            assert_eq!(al.rows.len(), 1, "case {i}");
+            sqlx::query(q).bind(s.node).execute(p).await?;
+            let v = verdict(p, &s).await?;
+            assert_eq!(v.status(), "refused", "case {i}: {:?}", v.refusals);
+            assert!(
+                v.refusals.iter().any(|r| r == reason),
+                "case {i}: {:?}",
+                v.refusals
+            );
+            let mut j = Journal::create(&dir.join(format!("{i}.jsonl")))?;
+            let sum = pin(p, s.node, &al, &mut j, 8).await?;
+            assert_eq!(counts(&sum), (0, 0, 1), "case {i}");
+            assert_eq!(sum.refused_by_reason.get(reason), Some(&1), "case {i}");
+            assert_eq!(exit_status(&Ok(pin_complete(&sum))), EXIT_INCOMPLETE);
+            assert_eq!(current(p, s.sb).await?, None, "case {i}");
+        }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
