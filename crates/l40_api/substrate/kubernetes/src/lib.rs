@@ -65,7 +65,7 @@ mod unscheduled_pods;
 
 use budgets::SubstrateBudgets;
 pub use pod_reflector::ReflectorReady;
-pub use pplx_space_sandbox_pod::SandboxGpuPodSpec;
+pub use pplx_space_sandbox_pod::{SandboxGpuPodSpec, SandboxGvisorPodConfig};
 use sandbox_pod_view::NodeNetworkSlots;
 #[cfg(any(test, feature = "test-support"))]
 use sandbox_pod_view::SandboxPodIndexes;

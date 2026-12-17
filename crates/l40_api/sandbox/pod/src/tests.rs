@@ -516,6 +516,8 @@ fn test_runtime<'a>(
         disk_mib: None,
         disk_io_limits: Default::default(),
         volume_encryption: false,
+        runtime_kind: None,
+        gvisor: None,
         gpu: None,
     }
 }
@@ -2744,6 +2746,8 @@ fn placement_test_runtime<'a>(
         disk_mib: None,
         disk_io_limits: Default::default(),
         volume_encryption: false,
+        runtime_kind: None,
+        gvisor: None,
         gpu: None,
     }
 }
@@ -4204,7 +4208,70 @@ fn an_environment_write_round_trips_and_stays_outside_the_template_write_prefix(
 }
 
 #[test]
-fn gpu_pod_spec_renders_gvisor_resources_node_selector_kueue_labels_and_active_deadline() {
+fn gvisor_runtime_renders_without_gpu_spec() {
+    let config = test_pod_config();
+    let env = BTreeMap::new();
+    let sandbox_owner = SandboxOwner::try_from("alice".to_string()).unwrap();
+    let auto_lifecycle_json = "{}".to_string();
+    let network_policy_json = "{}".to_string();
+
+    let pod = build_sandbox_pod(
+        &config,
+        SandboxPodRequest::OnDemand {
+            common: test_common("space-sbx-gvisor-cpu-g1", TEST_SANDBOX_ID, 1, &env),
+            runtime: SandboxRuntimePodMetadata {
+                runtime_kind: Some(RuntimeKind::Gvisor),
+                ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
+            },
+            node_pool: None,
+            node_group_placement: None,
+        },
+    );
+
+    let spec = pod.spec.as_ref().expect("gvisor pod spec");
+    assert_eq!(
+        spec.runtime_class_name.as_deref(),
+        Some(DEFAULT_GVISOR_SANDBOX_RUNTIME_CLASS)
+    );
+    assert_eq!(spec.active_deadline_seconds, None);
+
+    let node_selector = spec.node_selector.as_ref().expect("node selector");
+    assert_eq!(
+        node_selector
+            .get(GVISOR_READY_NODE_SELECTOR_KEY)
+            .map(String::as_str),
+        Some(GVISOR_READY_NODE_SELECTOR_VALUE)
+    );
+    assert_eq!(
+        node_selector
+            .get(config.sandbox_node_selector_key)
+            .map(String::as_str),
+        Some(config.sandbox_node_selector_value)
+    );
+
+    let labels = pod.metadata.labels.as_ref().expect("labels");
+    assert!(!labels.contains_key(KUEUE_QUEUE_NAME_LABEL));
+    assert!(!labels.contains_key(KUEUE_PRIORITY_CLASS_LABEL));
+
+    let resources = spec.containers[0].resources.as_ref().expect("resources");
+    assert!(
+        !resources
+            .requests
+            .as_ref()
+            .unwrap()
+            .contains_key(NVIDIA_GPU_RESOURCE)
+    );
+    assert!(
+        !resources
+            .limits
+            .as_ref()
+            .unwrap()
+            .contains_key(NVIDIA_GPU_RESOURCE)
+    );
+}
+
+#[test]
+fn gvisor_runtime_with_gpu_pod_spec_renders_runtime_class_resources_selector_kueue_and_deadline() {
     let config = test_pod_config();
     let env = BTreeMap::new();
     let sandbox_owner = SandboxOwner::try_from("alice".to_string()).unwrap();
@@ -4220,6 +4287,7 @@ fn gpu_pod_spec_renders_gvisor_resources_node_selector_kueue_labels_and_active_d
         SandboxPodRequest::OnDemand {
             common: test_common("space-sbx-gpu-g1", TEST_SANDBOX_ID, 1, &env),
             runtime: SandboxRuntimePodMetadata {
+                runtime_kind: Some(RuntimeKind::Gvisor),
                 gpu: Some(&gpu),
                 ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
             },
@@ -4231,16 +4299,16 @@ fn gpu_pod_spec_renders_gvisor_resources_node_selector_kueue_labels_and_active_d
     let spec = pod.spec.as_ref().expect("gpu pod spec");
     assert_eq!(
         spec.runtime_class_name.as_deref(),
-        Some(DEFAULT_GPU_SANDBOX_RUNTIME_CLASS)
+        Some(DEFAULT_GVISOR_SANDBOX_RUNTIME_CLASS)
     );
     assert_eq!(spec.active_deadline_seconds, Some(3600));
 
     let node_selector = spec.node_selector.as_ref().expect("gpu pod node selector");
     assert_eq!(
         node_selector
-            .get(GPU_GVISOR_READY_NODE_SELECTOR_KEY)
+            .get(GVISOR_READY_NODE_SELECTOR_KEY)
             .map(String::as_str),
-        Some(GPU_GVISOR_READY_NODE_SELECTOR_VALUE)
+        Some(GVISOR_READY_NODE_SELECTOR_VALUE)
     );
     assert_eq!(
         node_selector
@@ -4278,6 +4346,74 @@ fn gpu_pod_spec_renders_gvisor_resources_node_selector_kueue_labels_and_active_d
         limits.get(SANDBOX_NETWORK_SLOTS_RESOURCE),
         Some(&Quantity("1".into()))
     );
+}
+
+#[test]
+fn non_gvisor_runtime_with_gpu_spec_keeps_base_runtime_class_and_omits_gvisor_selector() {
+    let config = test_pod_config();
+    let env = BTreeMap::new();
+    let sandbox_owner = SandboxOwner::try_from("alice".to_string()).unwrap();
+    let auto_lifecycle_json = "{}".to_string();
+    let network_policy_json = "{}".to_string();
+    let gpu = SandboxGpuPodSpec::new(1)
+        .with_kueue_queue_name("gpu-local-queue")
+        .with_active_deadline_seconds(1800);
+    let gvisor_override = SandboxGvisorPodConfig::new()
+        .with_runtime_class_name("gvisor-custom")
+        .with_ready_node_selector("example.com/gvisor-ready", "enabled");
+
+    for runtime_kind in [
+        None,
+        Some(RuntimeKind::Firecracker),
+        Some(RuntimeKind::CloudHypervisor),
+    ] {
+        let pod = build_sandbox_pod(
+            &config,
+            SandboxPodRequest::OnDemand {
+                common: test_common("space-sbx-ch-gpu-g1", TEST_SANDBOX_ID, 1, &env),
+                runtime: SandboxRuntimePodMetadata {
+                    runtime_kind,
+                    gvisor: Some(&gvisor_override),
+                    gpu: Some(&gpu),
+                    ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
+                },
+                node_pool: None,
+                node_group_placement: None,
+            },
+        );
+
+        let spec = pod.spec.as_ref().expect("pod spec");
+        assert_eq!(
+            spec.runtime_class_name.as_deref(),
+            Some(config.runtime_class_name),
+            "non-gVisor runtime_kind {runtime_kind:?} must keep base runtimeClassName"
+        );
+        assert_eq!(spec.active_deadline_seconds, Some(1800));
+
+        let node_selector = spec.node_selector.as_ref().expect("node selector");
+        assert!(!node_selector.contains_key(GVISOR_READY_NODE_SELECTOR_KEY));
+        assert!(!node_selector.contains_key("example.com/gvisor-ready"));
+
+        let labels = pod.metadata.labels.as_ref().expect("labels");
+        assert_eq!(
+            labels.get(KUEUE_QUEUE_NAME_LABEL).map(String::as_str),
+            Some("gpu-local-queue")
+        );
+
+        let resources = spec.containers[0].resources.as_ref().expect("resources");
+        assert_eq!(
+            resources
+                .requests
+                .as_ref()
+                .unwrap()
+                .get(NVIDIA_GPU_RESOURCE),
+            Some(&Quantity("1".into()))
+        );
+        assert_eq!(
+            resources.limits.as_ref().unwrap().get(NVIDIA_GPU_RESOURCE),
+            Some(&Quantity("1".into()))
+        );
+    }
 }
 
 #[test]
@@ -4326,7 +4462,7 @@ fn gpu_pod_spec_zero_gpus_matches_cpu_only_pod_exactly() {
             .node_selector
             .as_ref()
             .expect("node selector")
-            .contains_key(GPU_GVISOR_READY_NODE_SELECTOR_KEY)
+            .contains_key(GVISOR_READY_NODE_SELECTOR_KEY)
     );
     let labels = cpu_only.metadata.labels.as_ref().expect("labels");
     assert!(!labels.contains_key(KUEUE_QUEUE_NAME_LABEL));
@@ -4349,22 +4485,24 @@ fn gpu_pod_spec_zero_gpus_matches_cpu_only_pod_exactly() {
 }
 
 #[test]
-fn gpu_pod_spec_supports_custom_runtime_class_and_omits_unset_optional_fields() {
+fn gvisor_config_supports_custom_runtime_class_and_omits_unset_optional_gpu_fields() {
     let config = test_pod_config();
     let env = BTreeMap::new();
     let sandbox_owner = SandboxOwner::try_from("alice".to_string()).unwrap();
     let auto_lifecycle_json = "{}".to_string();
     let network_policy_json = "{}".to_string();
-    let gpu = SandboxGpuPodSpec::new(1)
+    let gvisor = SandboxGvisorPodConfig::new()
         .with_runtime_class_name("gvisor-nvproxy-v2")
-        .with_gvisor_ready_node_selector("example.com/gpu-ready", "enabled")
-        .with_active_deadline_seconds(0);
+        .with_ready_node_selector("example.com/gpu-ready", "enabled");
+    let gpu = SandboxGpuPodSpec::new(1).with_active_deadline_seconds(0);
 
     let pod = build_sandbox_pod(
         &config,
         SandboxPodRequest::OnDemand {
             common: test_common("space-sbx-gpu-custom-g1", TEST_SANDBOX_ID, 1, &env),
             runtime: SandboxRuntimePodMetadata {
+                runtime_kind: Some(RuntimeKind::Gvisor),
+                gvisor: Some(&gvisor),
                 gpu: Some(&gpu),
                 ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
             },
@@ -4405,7 +4543,7 @@ fn gpu_pod_spec_supports_custom_runtime_class_and_omits_unset_optional_fields() 
 }
 
 #[test]
-fn gpu_pod_spec_node_selector_does_not_overwrite_base_placement_constraints() {
+fn gvisor_node_selector_does_not_overwrite_base_placement_constraints() {
     let mut extra = BTreeMap::new();
     extra.insert("space.pplx.net/tier".to_string(), "prod-only".to_string());
     let mut config = test_pod_config();
@@ -4416,14 +4554,20 @@ fn gpu_pod_spec_node_selector_does_not_overwrite_base_placement_constraints() {
     let network_policy_json = "{}".to_string();
 
     // Attempt to overwrite the configured worker discriminator key.
-    let gpu_conflicting_worker = SandboxGpuPodSpec::new(1)
-        .with_gvisor_ready_node_selector(config.sandbox_node_selector_key, "rogue-value");
+    let gvisor_conflicting_worker = SandboxGvisorPodConfig::new()
+        .with_ready_node_selector(config.sandbox_node_selector_key, "rogue-value");
     let pod = build_sandbox_pod(
         &config,
         SandboxPodRequest::OnDemand {
-            common: test_common("space-sbx-gpu-conflict-worker-g1", TEST_SANDBOX_ID, 1, &env),
+            common: test_common(
+                "space-sbx-gvisor-conflict-worker-g1",
+                TEST_SANDBOX_ID,
+                1,
+                &env,
+            ),
             runtime: SandboxRuntimePodMetadata {
-                gpu: Some(&gpu_conflicting_worker),
+                runtime_kind: Some(RuntimeKind::Gvisor),
+                gvisor: Some(&gvisor_conflicting_worker),
                 ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
             },
             node_pool: None,
@@ -4440,18 +4584,24 @@ fn gpu_pod_spec_node_selector_does_not_overwrite_base_placement_constraints() {
             .get(config.sandbox_node_selector_key)
             .map(String::as_str),
         Some(config.sandbox_node_selector_value),
-        "GPU node selector must preserve the deployment's base worker discriminator"
+        "gVisor node selector must preserve the deployment's base worker discriminator"
     );
 
     // Attempt to overwrite an extra base node selector label.
-    let gpu_conflicting_extra = SandboxGpuPodSpec::new(1)
-        .with_gvisor_ready_node_selector("space.pplx.net/tier", "rogue-tier");
+    let gvisor_conflicting_extra =
+        SandboxGvisorPodConfig::new().with_ready_node_selector("space.pplx.net/tier", "rogue-tier");
     let pod = build_sandbox_pod(
         &config,
         SandboxPodRequest::OnDemand {
-            common: test_common("space-sbx-gpu-conflict-extra-g1", TEST_SANDBOX_ID, 1, &env),
+            common: test_common(
+                "space-sbx-gvisor-conflict-extra-g1",
+                TEST_SANDBOX_ID,
+                1,
+                &env,
+            ),
             runtime: SandboxRuntimePodMetadata {
-                gpu: Some(&gpu_conflicting_extra),
+                runtime_kind: Some(RuntimeKind::Gvisor),
+                gvisor: Some(&gvisor_conflicting_extra),
                 ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
             },
             node_pool: None,
@@ -4466,7 +4616,7 @@ fn gpu_pod_spec_node_selector_does_not_overwrite_base_placement_constraints() {
     assert_eq!(
         node_selector.get("space.pplx.net/tier").map(String::as_str),
         Some("prod-only"),
-        "GPU node selector must preserve extra base node selector labels"
+        "gVisor node selector must preserve extra base node selector labels"
     );
 }
 

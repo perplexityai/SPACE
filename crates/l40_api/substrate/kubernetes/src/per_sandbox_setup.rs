@@ -272,6 +272,8 @@ impl ColdPodMetadata {
             disk_mib: resources.disk_mib,
             disk_io_limits: self.disk_io_limits,
             volume_encryption: self.volume_encryption,
+            runtime_kind: None,
+            gvisor: None,
             gpu: None,
         }
     }

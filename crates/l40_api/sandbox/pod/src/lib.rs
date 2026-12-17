@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use pplx_space_accounts::{ROOT_SANDBOX_OWNER, SandboxOwner};
 use pplx_space_byte_size::MemorySize;
-use pplx_space_execution_spec::VcpuCount;
+use pplx_space_execution_spec::{RuntimeKind, VcpuCount};
 use pplx_space_node_model::NodePoolName;
 use pplx_space_policy_authority::PolicyAuthority;
 use pplx_space_template_model::TemplateReference;
@@ -151,18 +151,19 @@ pub const MAX_SANDBOX_NETWORK_POLICY_ANNOTATION_BYTES: usize = 128 * 1024;
 /// request and limit are both `1` and the resource is never overcommitted.
 pub const SANDBOX_NETWORK_SLOTS_RESOURCE: &str = "space.pplx.net/network-slots";
 
-/// Default `spec.runtimeClassName` for GPU sandbox pods running under gVisor
-/// (`nvproxy`).
-pub const DEFAULT_GPU_SANDBOX_RUNTIME_CLASS: &str = "gvisor";
+/// Default `spec.runtimeClassName` for sandbox pods executing under
+/// [`RuntimeKind::Gvisor`].
+pub const DEFAULT_GVISOR_SANDBOX_RUNTIME_CLASS: &str = "gvisor";
 
 /// Extended resource name for NVIDIA GPUs requested/limited on GPU sandbox pods.
 pub const NVIDIA_GPU_RESOURCE: &str = "nvidia.com/gpu";
 
-/// Node selector key requiring a gVisor-GPU-ready worker node.
-pub const GPU_GVISOR_READY_NODE_SELECTOR_KEY: &str = "space.pplx.net/gvisor-ready";
+/// Node selector key requiring a gVisor-ready worker node for
+/// [`RuntimeKind::Gvisor`] pods.
+pub const GVISOR_READY_NODE_SELECTOR_KEY: &str = "space.pplx.net/gvisor-ready";
 
-/// Node selector value paired with [`GPU_GVISOR_READY_NODE_SELECTOR_KEY`].
-pub const GPU_GVISOR_READY_NODE_SELECTOR_VALUE: &str = "true";
+/// Node selector value paired with [`GVISOR_READY_NODE_SELECTOR_KEY`].
+pub const GVISOR_READY_NODE_SELECTOR_VALUE: &str = "true";
 
 /// Kueue local queue pod label (`kueue.x-k8s.io/queue-name`).
 pub const KUEUE_QUEUE_NAME_LABEL: &str = "kueue.x-k8s.io/queue-name";
@@ -544,32 +545,89 @@ pub struct SandboxPodCommon<'a> {
     pub environment: Option<PodEnvironment>,
 }
 
-/// Configuration for rendering a GPU sandbox pod on gVisor (`nvproxy`) with
-/// optional Kueue admission labels and `activeDeadlineSeconds`.
+/// Kubernetes placement and `RuntimeClass` overrides for sandbox pods executing
+/// under [`RuntimeKind::Gvisor`].
 ///
-/// When `gpu_count == 0` (or when `gpu` is `None` on
-/// [`SandboxRuntimePodMetadata`]), [`build_sandbox_pod`] leaves the rendered
-/// pod spec unchanged relative to a CPU-only sandbox pod.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SandboxGpuPodSpec {
-    /// Requested NVIDIA GPU count (`nvidia.com/gpu` requests and limits).
-    /// Zero disables GPU pod rendering.
-    pub gpu_count: u32,
-    /// `spec.runtimeClassName` override for GPU pods. When `None` or empty,
-    /// defaults to [`DEFAULT_GPU_SANDBOX_RUNTIME_CLASS`] (`"gvisor"`).
+/// Used only when [`SandboxRuntimePodMetadata::runtime_kind`] is
+/// `Some(RuntimeKind::Gvisor)`; ignored for microVM runtimes
+/// ([`RuntimeKind::Firecracker`], [`RuntimeKind::CloudHypervisor`]) and when
+/// `runtime_kind` is `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SandboxGvisorPodConfig {
+    /// `spec.runtimeClassName` override for gVisor pods. When `None` or empty,
+    /// defaults to [`DEFAULT_GVISOR_SANDBOX_RUNTIME_CLASS`] (`"gvisor"`).
     pub runtime_class_name: Option<String>,
-    /// Node selector key requiring a gVisor-GPU-ready worker node. When `None`
-    /// or empty, defaults to [`GPU_GVISOR_READY_NODE_SELECTOR_KEY`]
+    /// Node selector key requiring a gVisor-ready worker node. When `None` or
+    /// empty, defaults to [`GVISOR_READY_NODE_SELECTOR_KEY`]
     /// (`"space.pplx.net/gvisor-ready"`).
     ///
     /// Additive only: [`build_sandbox_pod`] preserves any existing key in the
     /// deployment's base `node_selector` (the configured worker discriminator
     /// or `extra_node_selector_labels`) rather than overwriting it.
-    pub gvisor_ready_node_selector_key: Option<String>,
-    /// Node selector value paired with `gvisor_ready_node_selector_key`. When
-    /// `None` or empty, defaults to [`GPU_GVISOR_READY_NODE_SELECTOR_VALUE`]
-    /// (`"true"`).
-    pub gvisor_ready_node_selector_value: Option<String>,
+    pub ready_node_selector_key: Option<String>,
+    /// Node selector value paired with `ready_node_selector_key`. When `None`
+    /// or empty, defaults to [`GVISOR_READY_NODE_SELECTOR_VALUE`] (`"true"`).
+    pub ready_node_selector_value: Option<String>,
+}
+
+impl SandboxGvisorPodConfig {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn effective_runtime_class_name(&self) -> &str {
+        self.runtime_class_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(DEFAULT_GVISOR_SANDBOX_RUNTIME_CLASS)
+    }
+
+    pub fn effective_ready_node_selector(&self) -> (&str, &str) {
+        let key = self
+            .ready_node_selector_key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+            .unwrap_or(GVISOR_READY_NODE_SELECTOR_KEY);
+        let value = self
+            .ready_node_selector_value
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(GVISOR_READY_NODE_SELECTOR_VALUE);
+        (key, value)
+    }
+
+    pub fn with_runtime_class_name(mut self, runtime_class_name: impl Into<String>) -> Self {
+        self.runtime_class_name = Some(runtime_class_name.into());
+        self
+    }
+
+    pub fn with_ready_node_selector(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.ready_node_selector_key = Some(key.into());
+        self.ready_node_selector_value = Some(value.into());
+        self
+    }
+}
+
+/// Runtime-agnostic GPU and Kueue scheduling settings for a sandbox pod.
+///
+/// Independent of [`SandboxRuntimePodMetadata::runtime_kind`]: whether a pod
+/// runs under [`RuntimeKind::Gvisor`] or a microVM runtime such as
+/// [`RuntimeKind::CloudHypervisor`], enabling this spec (`gpu_count > 0`) adds
+/// equal `nvidia.com/gpu` requests/limits, optional Kueue admission labels, and
+/// optional `spec.activeDeadlineSeconds`.
+///
+/// When `gpu_count == 0` (or when `gpu` is `None` on
+/// [`SandboxRuntimePodMetadata`]), [`build_sandbox_pod`] leaves GPU resources,
+/// Kueue labels, and `activeDeadlineSeconds` unset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxGpuPodSpec {
+    /// Requested NVIDIA GPU count (`nvidia.com/gpu` requests and limits).
+    /// Zero disables GPU pod rendering.
+    pub gpu_count: u32,
     /// Optional Kueue local queue label (`kueue.x-k8s.io/queue-name`).
     pub kueue_queue_name: Option<String>,
     /// Optional Kueue workload priority class label
@@ -584,9 +642,6 @@ impl SandboxGpuPodSpec {
     pub fn new(gpu_count: u32) -> Self {
         Self {
             gpu_count,
-            runtime_class_name: None,
-            gvisor_ready_node_selector_key: None,
-            gvisor_ready_node_selector_value: None,
             kueue_queue_name: None,
             kueue_priority_class: None,
             active_deadline_seconds: None,
@@ -595,42 +650,6 @@ impl SandboxGpuPodSpec {
 
     pub fn is_enabled(&self) -> bool {
         self.gpu_count > 0
-    }
-
-    pub fn effective_runtime_class_name(&self) -> &str {
-        self.runtime_class_name
-            .as_deref()
-            .filter(|name| !name.is_empty())
-            .unwrap_or(DEFAULT_GPU_SANDBOX_RUNTIME_CLASS)
-    }
-
-    pub fn effective_gvisor_ready_node_selector(&self) -> (&str, &str) {
-        let key = self
-            .gvisor_ready_node_selector_key
-            .as_deref()
-            .filter(|key| !key.is_empty())
-            .unwrap_or(GPU_GVISOR_READY_NODE_SELECTOR_KEY);
-        let value = self
-            .gvisor_ready_node_selector_value
-            .as_deref()
-            .filter(|value| !value.is_empty())
-            .unwrap_or(GPU_GVISOR_READY_NODE_SELECTOR_VALUE);
-        (key, value)
-    }
-
-    pub fn with_runtime_class_name(mut self, runtime_class_name: impl Into<String>) -> Self {
-        self.runtime_class_name = Some(runtime_class_name.into());
-        self
-    }
-
-    pub fn with_gvisor_ready_node_selector(
-        mut self,
-        key: impl Into<String>,
-        value: impl Into<String>,
-    ) -> Self {
-        self.gvisor_ready_node_selector_key = Some(key.into());
-        self.gvisor_ready_node_selector_value = Some(value.into());
-        self
     }
 
     pub fn with_kueue_queue_name(mut self, queue_name: impl Into<String>) -> Self {
@@ -668,8 +687,20 @@ pub struct SandboxRuntimePodMetadata<'a> {
     /// BYOK: render the [`SANDBOX_VOLUME_ENCRYPTION_ANNOTATION`] so the shim
     /// creates the node sandbox with its immutable encrypted-volumes flag.
     pub volume_encryption: bool,
-    /// Optional gVisor GPU + Kueue pod spec settings. `None` (or `gpu_count == 0`)
-    /// renders a standard CPU-only sandbox pod unchanged.
+    /// Runtime technology executing this sandbox pod. `None`,
+    /// `Some(RuntimeKind::Firecracker)`, and
+    /// `Some(RuntimeKind::CloudHypervisor)` render SPACE's default microVM
+    /// shim pod (`config.runtime_class_name`). `Some(RuntimeKind::Gvisor)`
+    /// renders a Kubernetes gVisor pod (`RuntimeClass: gvisor` and additive
+    /// `space.pplx.net/gvisor-ready=true` node selector), independent of
+    /// whether GPUs are requested.
+    pub runtime_kind: Option<RuntimeKind>,
+    /// Optional overrides for `RuntimeKind::Gvisor` pod rendering. Ignored
+    /// unless `runtime_kind == Some(RuntimeKind::Gvisor)`.
+    pub gvisor: Option<&'a SandboxGvisorPodConfig>,
+    /// Optional runtime-agnostic GPU + Kueue pod spec settings. `None` (or
+    /// `gpu_count == 0`) leaves GPU resources, Kueue labels, and
+    /// `activeDeadlineSeconds` unset.
     pub gpu: Option<&'a SandboxGpuPodSpec>,
 }
 
@@ -1117,6 +1148,15 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
         );
     }
 
+    let is_gvisor = matches!(
+        runtime.and_then(|r| r.runtime_kind),
+        Some(RuntimeKind::Gvisor)
+    );
+    let gvisor_config = if is_gvisor {
+        runtime.and_then(|r| r.gvisor)
+    } else {
+        None
+    };
     let active_gpu = runtime.and_then(|r| r.gpu).filter(|gpu| gpu.is_enabled());
 
     if let Some(gpu) = active_gpu {
@@ -1140,8 +1180,13 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
     }
 
     let mut node_selector = config.base_node_selector().into_labels();
-    if let Some(gpu) = active_gpu {
-        let (key, value) = gpu.effective_gvisor_ready_node_selector();
+    if is_gvisor {
+        let (key, value) = gvisor_config
+            .map(SandboxGvisorPodConfig::effective_ready_node_selector)
+            .unwrap_or((
+                GVISOR_READY_NODE_SELECTOR_KEY,
+                GVISOR_READY_NODE_SELECTOR_VALUE,
+            ));
         node_selector
             .entry(key.to_string())
             .or_insert_with(|| value.to_string());
@@ -1603,9 +1648,13 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
         None
     };
 
-    let runtime_class_name = active_gpu
-        .map(SandboxGpuPodSpec::effective_runtime_class_name)
-        .unwrap_or(config.runtime_class_name);
+    let runtime_class_name = if is_gvisor {
+        gvisor_config
+            .map(SandboxGvisorPodConfig::effective_runtime_class_name)
+            .unwrap_or(DEFAULT_GVISOR_SANDBOX_RUNTIME_CLASS)
+    } else {
+        config.runtime_class_name
+    };
     let active_deadline_seconds = active_gpu
         .and_then(|gpu| gpu.active_deadline_seconds)
         .filter(|&secs| secs > 0);
