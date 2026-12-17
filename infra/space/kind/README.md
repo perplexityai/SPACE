@@ -2856,8 +2856,11 @@ SPACE_SMOKE_BACKEND=kind SPACE_SMOKE_API_SURFACE=ecw \
 #    identity must be able to sts:AssumeRole and sts:TagSession on that role;
 #    the role reads the task-owned ARN only when the secret's space-org-id tag
 #    equals the smoke organization's ID (docs/configuration.md).
-#    The controlled HTTPS endpoint must return only the lowercase SHA-256 of
-#    the Authorization header it receives. Bring the cluster up with
+#    Use a non-sensitive test value and two distinct controlled HTTPS origins.
+#    Both must echo the lowercase SHA-256 of Authorization for GET at
+#    <base-path>/bound. The primary must also echo GET at
+#    <base-path>/bound-sibling and POST at <base-path>/bound.
+#    Bring the cluster up with
 #    SPACE_KIND_STORAGE_CREDENTIALS=static: with exchanged storage
 #    credentials the authority's AWS credentials and STS endpoint are the
 #    STS bridge's (see "Object-store credentials").
@@ -2867,15 +2870,18 @@ SPACE_SMOKE_BACKEND=kind SPACE_SMOKE_API_SURFACE=native \
   SPACE_API_TOKEN="$TOKEN" SPACE_TEMPLATE=seed:latest \
   SPACE_SMOKE_SECRET_ARN="$TASK_OWNED_SECRET_ARN" \
   SPACE_SMOKE_ECHO_URL="$CONTROLLED_DIGEST_ECHO_URL" \
+  SPACE_SMOKE_ECHO_OTHER_ORIGIN="$SECOND_HTTPS_ORIGIN" \
   SPACE_SMOKE_SECRET_HEADER_SHA256="$SECRET_HEADER_SHA256" \
   uv run --frozen --python 3.11 -m space_smoke run \
     native.aws_secret_network_credential_injection
 ```
 
 The AWS scenario is excluded from implicit inventory runs because its secret
-and echo service are intentionally caller-owned. It deletes its sandbox,
-detaches the policy rule, and retires the SPACE credential reference; the
-caller remains responsible for deleting the AWS secret and echo fixture.
+and echo services are caller-owned. Set the second origin to a bare origin
+such as `https://other.example.org`, without a path. The test verifies that
+only the matching GET receives the injected value. After removing the rule,
+it checks the next two GETs before retiring the reference. The harness deletes
+the sandbox; the caller owns cleanup of the AWS secret and echo fixtures.
 
 The template-build scenario (typed, run by name; the shell suite was retired
 2026-09-23) mints a run-scoped local ECW key through the admin API, uses the
