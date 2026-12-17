@@ -2292,6 +2292,58 @@ async fn a_cluster_update_leaves_a_locally_owned_override_without_a_template_loo
     drain_service_tasks(&service).await;
 }
 
+/// A local clear can't remove an override the cluster owns, so it changes
+/// nothing and doesn't wait on Template Manager's default.
+#[tokio::test]
+async fn a_local_clear_leaves_a_cluster_owned_override_without_a_template_lookup() {
+    let template_manager = Arc::new(
+        crate::template_resolver::fake::FakeTemplateResolver::refusing(tonic::Status::unavailable(
+            "template-manager is restarting",
+        )),
+    );
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+    crate::db::set_network_policy_fields(
+        &conn,
+        &id,
+        Some(&NetworkPolicyV1::deny_all()),
+        3,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            template_resolver: template_manager.clone(),
+            ..SandboxManagerServiceOptions::for_test()
+        },
+    );
+    let mut request = tonic::Request::new(crate::proto::SetNetworkPolicyRequest {
+        sandbox_id: id.clone(),
+        inherit_template: true,
+        authority: policy_proto::PolicyAuthority::Local as i32,
+        ..Default::default()
+    });
+    request
+        .extensions_mut()
+        .insert(pplx_space_uds_peer_auth::PeerIdentity::new(0, 0, None));
+
+    service
+        .set_network_policy(request)
+        .await
+        .expect("the cluster-owned override stays");
+
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(
+        row.network_policy_override,
+        Some(NetworkPolicyV1::deny_all())
+    );
+    assert_eq!(row.network_policy_authority, PolicyAuthority::Cluster);
+    assert!(template_manager.lookups().is_empty());
+    drain_service_tasks(&service).await;
+}
+
 /// An orphaned sandbox's effective policy is deny-all whatever its template's
 /// default, so an inheriting update clears its override without asking
 /// Template Manager, as it did before the check.

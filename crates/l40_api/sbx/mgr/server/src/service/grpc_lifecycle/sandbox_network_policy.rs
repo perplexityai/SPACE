@@ -323,7 +323,12 @@ impl SandboxManagerService {
         let forward_rules = if expected_policy_ref.is_some() {
             crate::db::ForwardRulesWrite::Guarded
         } else {
+            // A local clear leaves a cluster-owned policy in place.
+            let cluster_policy_stays = requested_authority == crate::db::PolicyAuthority::Local
+                && policy_override.is_none()
+                && sandbox.network_policy_authority == crate::db::PolicyAuthority::Cluster;
             let involves_template_default = !override_stays
+                && !cluster_policy_stays
                 && (policy_override.is_none() || sandbox.network_policy_override.is_none());
             let template_default_has_rules = involves_template_default
                 && self
