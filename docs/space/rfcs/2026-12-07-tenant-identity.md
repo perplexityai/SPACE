@@ -122,10 +122,14 @@ service uses, so `space-api`, the data plane and the node plane cannot drift:
   predates the column; scoping treats both the same, since NULL matches no
   tenant.
 
-In `space-api` there is no tenant middleware. A handler that writes an owned
-row parses `x-tenant-id` itself with `Tenant::from_header_values` and refuses
-a bad value with 400 in its surface's envelope. Today that means the native
-and ECW sandbox creates. Nothing falls back to `x-space-federated-org-id`.
+One tenant layer (`pplx-space-tenant-http`) runs on every native `/v1`, ECW
+and data plane API route: inside key auth in `space-api`, and on the data
+plane's native session, file and envd routes. It puts the `Tenant` in the
+request extensions and on the span and counts `space.api.tenant_resolved` by
+surface and source. Probes and the proxies to sandbox ports skip it and pass
+the header through. Handlers take `RequestTenant`; on a route without the
+layer that is a 500, never a silent default. Nothing falls back to
+`x-space-federated-org-id`.
 
 ### Trust, keys and actor
 
@@ -239,7 +243,7 @@ unbounded.
 | Workload | Today | On `tenant_id` | Works? |
 | --- | --- | --- | --- |
 | Billing and usage | SPACE meters nothing. Callers bill on their own IDs; API platform bills on `api_org_id`, a random UUID. | Usage events SPACE emits are keyed on `tenant_id` (Unset reported as such, with the key ID); the caller maps it to a billing account. | Yes. Both known callers hold a UUID per billed customer. |
-| Request-rate limits | Cluster-wide buckets per endpoint (#3025 to #3030), checked before auth. | Those stay first, as a cheap shield; a per-tenant bucket runs after key auth and tenant parsing, limits from `tenant_settings`. | Yes. Unset gets its own limit. |
+| Request-rate limits | Cluster-wide buckets per endpoint (#3025 to #3030), checked before auth. | Those stay first, as a cheap shield; a per-tenant bucket runs after key auth and the tenant layer, limits from `tenant_settings`. | Yes. Unset gets its own limit. |
 | Sandbox quotas | Live sandboxes per `org_id` plus a per-user share ([`quota.rs`](../../../crates/l30_storage/public/operation/store/src/quota.rs)); per-org overrides in config. | Count by `tenant_id`, limits from `tenant_settings`. | Yes, with an index on live rows. The per-user share moves to the caller. |
 | Dedicated node groups | A `node_groups` row with `org_id` is dedicated; `restricted` requires an org. | The same rules on `tenant_id`; placement matches the sandbox's tenant. | Yes. Any key naming the tenant gets its capacity, which is the caller's call. |
 | BYOK and credential encryption | `byok_enabled` on the organization; key tables by `org_id`; broker name `COALESCE(upstream_org_id, organizations.id)` with a per-user grant; AAD binds `organizations.id`. | `tenant_settings`; key tables by `tenant_id`; broker name `tenant_id`; workload identity. | Partly. The name carries over only if the caller sends `upstream_org_id`. Workload identity and legacy AAD are still needed. |
@@ -295,7 +299,7 @@ would mean re-encrypting every snapshot and template object. Before
 
 | Phase | Ships | Gate |
 | --- | --- | --- |
-| 1. Tag sandboxes | `sandboxes.tenant_id`; create handlers parse `x-tenant-id` and write it, children copy it. Native creates carry it behind a flag. Nothing reads it. | The native flag turns on only once every executor reads the payload field. |
+| 1. Tag sandboxes | `sandboxes.tenant_id`; the tenant layer on every API route; creates write it, children copy it. Native creates carry it behind a flag. Nothing reads it. | The native flag turns on only once every executor reads the payload field. |
 | 2. Tag the rest | `tenant_id` on the other owned tables, with the idempotency record's tenant; `tenant_settings`. Callers send the header everywhere. New check constraints are added `NOT VALID` after their writers deploy, then validated. | The Unset count shows who still omits it. |
 | 3. Switch | Settle NULL rows; `NOT NULL` and indexes; reads, scoping, idempotency, quotas, settings and limits move to the tenant; executors run as tenant plus key. Writers keep writing `org_id` and `user_id`. | See below. |
 | 4. Remove | The federated headers, console login, organization and user admin; then the `org_id` and `*_user_id` columns, `organizations`, `users`, `sessions` and the federated tables. | Phase 3 is the rollback floor; the broker accepts workload identity before the grant headers go. |
