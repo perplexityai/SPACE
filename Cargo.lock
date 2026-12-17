@@ -8614,6 +8614,7 @@ dependencies = [
  "deadpool",
  "deadpool-redis",
  "pplx-space-db-test-fixtures",
+ "pplx-space-metrics-emit",
  "pplx-space-observability",
  "pplx-space-test-env",
  "redis",

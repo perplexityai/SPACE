@@ -12,7 +12,11 @@ space_rust_library(
         "src/lib.rs",
         "src/span.rs",
         "src/token_bucket.rs",
+        "src/token_bucket/metrics.rs",
     ],
+    aliases = {
+        "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
+    },
     compile_data = [
         "src/concurrency.lua",
         "src/token_bucket.lua",
@@ -26,6 +30,7 @@ space_rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/metrics/emit:lib",
         "@crates//:deadpool-0.13.1",
         "@crates//:deadpool-redis-0.23.1",
         "@crates//:redis-1.7.0",
@@ -43,9 +48,11 @@ space_rust_test(
         "src/lib.rs",
         "src/span.rs",
         "src/token_bucket.rs",
+        "src/token_bucket/metrics.rs",
         "src/token_bucket/tests.rs",
     ],
     aliases = {
+        "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
         "//crates/l10_foundation/observability:lib": "pplx_space_observability",
         "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
@@ -68,6 +75,7 @@ space_rust_test(
     ],
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/metrics/emit:lib",
         "//crates/l10_foundation/observability:lib",
         "//crates/test_support/db/test/fixtures:lib",
         "//crates/test_support/test/env:lib",
