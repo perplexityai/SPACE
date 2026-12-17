@@ -1292,17 +1292,23 @@ async fn the_applied_policy_opens_and_closes_the_attempt_disk_gate() {
     }
 }
 
-/// A trial started while permitted can still be settled once it isn't.
+/// A trial started while permitted can still be settled once it isn't. The
+/// sandbox is a fresh ID, so nothing under the host's cache can match it and
+/// the settling RPCs only report that it's absent.
 #[tokio::test]
 async fn settling_a_trial_is_served_while_the_gate_is_closed() {
     use crate::proto::node_manager_server::NodeManager;
     let (_root, service, _) = policy_service(BOTH).await;
     apply_permission(&service, Some(permitting(1, Some(false)))).await;
     assert!(!service.upgrade_on_restore_enabled());
+    let sandbox = pplx_space_sandbox_model::SandboxId::new().to_string();
+    let snapshot_name = super::super::launch_source::AttemptDisk::parse(&sandbox, ATTEMPT)
+        .unwrap()
+        .snapshot_name();
     let inspect = NodeManager::inspect_attempt_disk(
         &service,
         root_request(crate::proto::InspectAttemptDiskRequest {
-            sandbox_id: SANDBOX.into(),
+            sandbox_id: sandbox.clone(),
             attempt_id: ATTEMPT.into(),
         }),
     )
@@ -1310,7 +1316,7 @@ async fn settling_a_trial_is_served_while_the_gate_is_closed() {
     let commit = NodeManager::commit_attempt_disk(
         &service,
         root_request(crate::proto::CommitAttemptDiskRequest {
-            sandbox_id: SANDBOX.into(),
+            sandbox_id: sandbox.clone(),
             attempt_id: ATTEMPT.into(),
             execution_fence: None,
         }),
@@ -1319,20 +1325,19 @@ async fn settling_a_trial_is_served_while_the_gate_is_closed() {
     let delete = NodeManager::delete_btrfs_snapshot(
         &service,
         root_request(crate::proto::DeleteBtrfsSnapshotRequest {
-            sandbox_id: SANDBOX.into(),
-            snapshot_name: attempt_name(),
+            sandbox_id: sandbox,
+            snapshot_name,
         }),
     )
     .await;
-    for (rpc, outcome) in [
-        ("InspectAttemptDisk", inspect.map(drop)),
-        ("CommitAttemptDisk", commit.map(drop)),
-        ("DeleteBtrfsSnapshot", delete.map(drop)),
-    ] {
-        if let Err(error) = outcome {
-            assert_ne!(error.message(), DISABLED, "{rpc} is gated");
-        }
-    }
+    assert_eq!(
+        inspect.unwrap().into_inner().state(),
+        crate::proto::AttemptDiskState::Absent
+    );
+    let commit = commit.unwrap_err();
+    assert_eq!(commit.code(), tonic::Code::FailedPrecondition);
+    assert_ne!(commit.message(), DISABLED, "CommitAttemptDisk is gated");
+    assert_eq!(delete.unwrap_err().code(), tonic::Code::NotFound);
 }
 
 /// A disable that arrives first and is still checking its default when a
