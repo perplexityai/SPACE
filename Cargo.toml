@@ -252,6 +252,7 @@ members = [
     "crates/l20_domain/template/manifest",
     "crates/l20_domain/template/model",
     "crates/l20_domain/snapshot/model",
+    "crates/l20_domain/volume/model",
     "crates/l20_domain/artifact/model",
     "crates/l20_domain/byok/model",
     "crates/l20_domain/subject/model",
@@ -654,6 +655,7 @@ pplx-space-template-runtime = { path = "crates/l20_domain/template/runtime" }
 pplx-space-template-manifest = { path = "crates/l20_domain/template/manifest" }
 pplx-space-template-model = { path = "crates/l20_domain/template/model" }
 pplx-space-snapshot-model = { path = "crates/l20_domain/snapshot/model" }
+pplx-space-volume-model = { path = "crates/l20_domain/volume/model" }
 pplx-space-artifact-model = { path = "crates/l20_domain/artifact/model" }
 pplx-space-byok-model = { path = "crates/l20_domain/byok/model" }
 pplx-space-subject-model = { path = "crates/l20_domain/subject/model" }

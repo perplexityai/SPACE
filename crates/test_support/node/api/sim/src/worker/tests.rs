@@ -2,7 +2,486 @@ use super::*;
 use pplx_space_guest_process::MAX_ENV_VALUE_BYTES;
 use pplx_space_node_api_client::proto::worker_api_internal_server::WorkerApiInternal;
 use pplx_space_node_api_client::proto::worker_api_server::WorkerApi;
+use pplx_space_node_api_client::proto::{
+    VolumeAccess, VolumeCleanupEvidence, attach_volume_response::Outcome as Attach,
+    detach_volume_response::Outcome as Detach,
+};
 use pplx_space_sbx_mgr_client::operations as ops;
+
+fn volume_attach(id: &str) -> AttachVolumeRequest {
+    AttachVolumeRequest {
+        sandbox_id: "sandbox-a".into(),
+        volume_id: "00000000-0000-4000-8000-000000000001".into(),
+        operation_id: id.into(),
+        path: "/data".into(),
+        access: VolumeAccess::Write.into(),
+        subpath: None,
+    }
+}
+
+fn volume_detach(id: &str) -> DetachVolumeRequest {
+    DetachVolumeRequest {
+        operation_id: id.into(),
+        attach_operation_id: "bind".into(),
+        sandbox_id: "sandbox-a".into(),
+        volume_id: "00000000-0000-4000-8000-000000000001".into(),
+        path: "/data".into(),
+    }
+}
+
+#[tokio::test]
+async fn volume_replay_preserves_the_original_binding_and_cleanup_outcome() {
+    let (_dir, worker, _, state) = fresh_pair("worker");
+    let attached = AttachVolumeResponse {
+        outcome: Attach::Attached.into(),
+        cleanup: None,
+    };
+    state.script_volume_attach(Ok(attached)).await;
+    let bind = || worker.attach_volume(Request::new(volume_attach("bind")));
+    let (first, replay) = tokio::join!(bind(), bind());
+    assert_eq!(first.unwrap().into_inner(), attached);
+    assert_eq!(replay.unwrap().into_inner(), attached);
+    let mut changed = volume_attach("bind");
+    changed.path = "/other".into();
+    assert_eq!(
+        worker
+            .attach_volume(Request::new(changed))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::AlreadyExists
+    );
+    let mut changed_subpath = volume_attach("bind");
+    changed_subpath.subpath = Some("sub".into());
+    assert_eq!(
+        worker
+            .attach_volume(Request::new(changed_subpath))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::AlreadyExists
+    );
+    assert_eq!(
+        worker
+            .attach_volume(Request::new(volume_attach("")))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+
+    let detached = DetachVolumeResponse {
+        outcome: Detach::Detached.into(),
+        cleanup: Some(VolumeCleanupEvidence {
+            disconnected: true,
+            never_exposed_to_workload: false,
+        }),
+    };
+    state.script_volume_detach(Ok(detached)).await;
+    assert_eq!(
+        worker
+            .detach_volume(Request::new(volume_detach("")))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    for _ in 0..2 {
+        let response = worker
+            .detach_volume(Request::new(volume_detach("unbind")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response, detached);
+        assert!(!response.safe_to_reuse());
+    }
+    let mut stale = volume_detach("unbind");
+    stale.attach_operation_id = "other".into();
+    assert_eq!(
+        worker
+            .detach_volume(Request::new(stale))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::AlreadyExists
+    );
+}
+
+#[tokio::test]
+async fn volume_replay_supports_multiple_operations_for_paths_on_same_volume() {
+    let (_dir, worker, _, state) = fresh_pair("worker");
+    let proof = VolumeCleanupEvidence {
+        disconnected: true,
+        never_exposed_to_workload: true,
+    };
+    let attached = AttachVolumeResponse {
+        outcome: Attach::Attached.into(),
+        cleanup: None,
+    };
+    let path_not_empty = AttachVolumeResponse {
+        outcome: Attach::PathNotEmpty.into(),
+        cleanup: None,
+    };
+    state.script_volume_attach(Ok(attached)).await;
+    state.script_volume_attach(Ok(path_not_empty)).await;
+    state.script_volume_attach(Ok(attached)).await;
+
+    let op_a = AttachVolumeRequest {
+        operation_id: "bind-a".into(),
+        path: "/data/a".into(),
+        subpath: Some("dir-a".into()),
+        ..volume_attach("bind-a")
+    };
+    let op_b = AttachVolumeRequest {
+        operation_id: "bind-b".into(),
+        path: "/data/b".into(),
+        subpath: Some("dir-b/nested".into()),
+        ..volume_attach("bind-b")
+    };
+    let op_whole = AttachVolumeRequest {
+        operation_id: "bind-whole".into(),
+        path: "/data/whole".into(),
+        subpath: None,
+        ..volume_attach("bind-whole")
+    };
+
+    // Execute all three distinct operations on the same volume, then replay
+    // them independently (including concurrent replay of the same operation).
+    assert_eq!(
+        worker
+            .attach_volume(Request::new(op_a.clone()))
+            .await
+            .unwrap()
+            .into_inner(),
+        attached
+    );
+    let b_reply = worker
+        .attach_volume(Request::new(op_b.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(b_reply, path_not_empty);
+    assert_eq!(
+        b_reply.failure_reason().map(|reason| reason.as_str()),
+        Some("path_not_empty")
+    );
+    assert!(!b_reply.safe_to_reuse(), "the first path is still mounted");
+    assert_eq!(
+        worker
+            .attach_volume(Request::new(op_whole.clone()))
+            .await
+            .unwrap()
+            .into_inner(),
+        attached
+    );
+
+    let (replay_a, replay_b, replay_whole) = tokio::join!(
+        worker.attach_volume(Request::new(op_a.clone())),
+        worker.attach_volume(Request::new(op_b.clone())),
+        worker.attach_volume(Request::new(op_whole.clone())),
+    );
+    assert_eq!(replay_a.unwrap().into_inner(), attached);
+    assert_eq!(replay_b.unwrap().into_inner(), path_not_empty);
+    assert_eq!(replay_whole.unwrap().into_inner(), attached);
+
+    // Changing subpath on an existing operation_id is rejected even when valid.
+    let mut op_a_changed = op_a.clone();
+    op_a_changed.subpath = Some("dir-a-other".into());
+    assert_eq!(
+        worker
+            .attach_volume(Request::new(op_a_changed))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::AlreadyExists
+    );
+    let mut op_a_cleared = op_a;
+    op_a_cleared.subpath = None;
+    assert_eq!(
+        worker
+            .attach_volume(Request::new(op_a_cleared))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::AlreadyExists
+    );
+
+    // Multiple detach operations for distinct paths on the same volume replay
+    // independently as well.
+    let detached_a = DetachVolumeResponse {
+        outcome: Detach::Detached.into(),
+        cleanup: Some(proof),
+    };
+    let detached_whole = DetachVolumeResponse {
+        outcome: Detach::Detached.into(),
+        cleanup: Some(VolumeCleanupEvidence {
+            never_exposed_to_workload: false,
+            ..proof
+        }),
+    };
+    state.script_volume_detach(Ok(detached_a)).await;
+    state.script_volume_detach(Ok(detached_whole)).await;
+
+    let detach_a = DetachVolumeRequest {
+        operation_id: "unbind-a".into(),
+        attach_operation_id: "bind-a".into(),
+        path: "/data/a".into(),
+        ..volume_detach("unbind-a")
+    };
+    let detach_whole = DetachVolumeRequest {
+        operation_id: "unbind-whole".into(),
+        attach_operation_id: "bind-whole".into(),
+        path: "/data/whole".into(),
+        ..volume_detach("unbind-whole")
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            worker
+                .detach_volume(Request::new(detach_a.clone()))
+                .await
+                .unwrap()
+                .into_inner(),
+            detached_a
+        );
+        assert_eq!(
+            worker
+                .detach_volume(Request::new(detach_whole.clone()))
+                .await
+                .unwrap()
+                .into_inner(),
+            detached_whole
+        );
+    }
+}
+
+#[tokio::test]
+async fn volume_attach_rejects_invalid_subpath_and_non_write_without_consuming_script() {
+    let (_dir, worker, _, state) = fresh_pair("worker");
+    let attached = AttachVolumeResponse {
+        outcome: Attach::Attached.into(),
+        cleanup: None,
+    };
+    state.script_volume_attach(Ok(attached)).await;
+
+    for bad_subpath in ["", "/", "/abs", "..", "../a", "a/..", "a/../b", ".", "./."] {
+        let req = AttachVolumeRequest {
+            operation_id: "bad-subpath".into(),
+            subpath: Some(bad_subpath.into()),
+            ..volume_attach("bad-subpath")
+        };
+        assert_eq!(
+            worker
+                .attach_volume(Request::new(req))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument,
+            "{bad_subpath:?}"
+        );
+    }
+    for bad_access in [VolumeAccess::Unspecified as i32, 2] {
+        let req = AttachVolumeRequest {
+            operation_id: "bad-access".into(),
+            access: bad_access,
+            ..volume_attach("bad-access")
+        };
+        assert_eq!(
+            worker
+                .attach_volume(Request::new(req))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument,
+            "access={bad_access}"
+        );
+    }
+
+    // None of the invalid requests consumed the scripted reply or poisoned the
+    // operation_id replay journal.
+    let valid = AttachVolumeRequest {
+        operation_id: "bad-subpath".into(),
+        subpath: Some("good/dir".into()),
+        ..volume_attach("bad-subpath")
+    };
+    assert_eq!(
+        worker
+            .attach_volume(Request::new(valid))
+            .await
+            .unwrap()
+            .into_inner(),
+        attached
+    );
+}
+
+#[tokio::test]
+async fn volume_client_requires_proof_and_never_retries_a_lost_reply() {
+    use pplx_space_node_api_client::connected::{connect_worker, node_api_endpoint};
+    if !crate::enter_sim_worker_process_with_owned_token_files() {
+        return;
+    }
+    let worker = crate::start_sim_worker().await.unwrap();
+    let timeout = std::time::Duration::from_secs(5);
+    let mut client =
+        connect_worker(node_api_endpoint(worker.endpoint(), timeout, timeout).unwrap())
+            .await
+            .unwrap();
+    let state = worker.state();
+    let proof = VolumeCleanupEvidence {
+        disconnected: true,
+        never_exposed_to_workload: true,
+    };
+    for (i, (outcome, cleanup, reusable)) in [
+        (Attach::Attached, Some(proof), false),
+        (Attach::LiveAttachUnsupported, Some(proof), false),
+        (Attach::DeviceAttachFailed, Some(proof), true),
+        (
+            Attach::MountFailed,
+            Some(VolumeCleanupEvidence {
+                disconnected: false,
+                ..proof
+            }),
+            false,
+        ),
+        (
+            Attach::MountFailed,
+            Some(VolumeCleanupEvidence {
+                never_exposed_to_workload: false,
+                ..proof
+            }),
+            false,
+        ),
+        (Attach::MountFailed, Some(proof), true),
+        (Attach::PathNotEmpty, None, false),
+        (Attach::PathNotEmpty, Some(proof), true),
+        (Attach::AttachOutcomeUnknown, Some(proof), false),
+        (Attach::SandboxNotRunning, None, false),
+        (Attach::NoFreeSlot, None, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state
+            .script_volume_attach(Ok(AttachVolumeResponse {
+                outcome: outcome.into(),
+                cleanup,
+            }))
+            .await;
+        let reply = client
+            .attach_volume_once(volume_attach(&i.to_string()))
+            .await;
+        assert_eq!(reply.outcome(), outcome);
+        assert_eq!(reply.safe_to_reuse(), reusable);
+    }
+    state
+        .script_volume_attach(Ok(AttachVolumeResponse {
+            outcome: Attach::PathNotEmpty.into(),
+            cleanup: Some(VolumeCleanupEvidence {
+                never_exposed_to_workload: false,
+                ..proof
+            }),
+        }))
+        .await;
+    let reply = client
+        .attach_volume_once(volume_attach("contradiction"))
+        .await;
+    assert_eq!(reply.outcome(), Attach::AttachOutcomeUnknown);
+    assert!(!reply.safe_to_reuse());
+    state
+        .script_volume_detach(Ok(DetachVolumeResponse {
+            outcome: Detach::Detached.into(),
+            cleanup: Some(proof),
+        }))
+        .await;
+    assert!(
+        client
+            .detach_volume_once(volume_detach("cleanup"))
+            .await
+            .safe_to_reuse()
+    );
+    // Reuse needs both halves of the proof and a clean detach.
+    for (i, (outcome, cleanup)) in [
+        (
+            Detach::Detached,
+            VolumeCleanupEvidence {
+                disconnected: false,
+                ..proof
+            },
+        ),
+        (
+            Detach::Detached,
+            VolumeCleanupEvidence {
+                never_exposed_to_workload: false,
+                ..proof
+            },
+        ),
+        (Detach::UnmountFailed, proof),
+        (Detach::DeviceDetachFailed, proof),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state
+            .script_volume_detach(Ok(DetachVolumeResponse {
+                outcome: outcome.into(),
+                cleanup: Some(cleanup),
+            }))
+            .await;
+        let reply = client
+            .detach_volume_once(volume_detach(&format!("unsafe-{i}")))
+            .await;
+        assert_eq!(reply.outcome(), outcome);
+        assert!(!reply.safe_to_reuse());
+    }
+
+    for op in ["lost", "future"] {
+        if op == "lost" {
+            state
+                .script_volume_attach(Err(Status::unavailable("reply lost")))
+                .await;
+            state
+                .script_volume_detach(Err(Status::unavailable("reply lost")))
+                .await;
+        } else {
+            state
+                .script_volume_attach(Ok(AttachVolumeResponse {
+                    outcome: 999,
+                    cleanup: Some(proof),
+                }))
+                .await;
+            state
+                .script_volume_detach(Ok(DetachVolumeResponse {
+                    outcome: 999,
+                    cleanup: Some(proof),
+                }))
+                .await;
+        }
+        let attaches = state.volume_attaches.lock().await.calls;
+        let detaches = state.volume_detaches.lock().await.calls;
+        let attach = client.attach_volume_once(volume_attach(op)).await;
+        let detach = client.detach_volume_once(volume_detach(op)).await;
+        assert_eq!(state.volume_attaches.lock().await.calls, attaches + 1);
+        assert_eq!(state.volume_detaches.lock().await.calls, detaches + 1);
+        assert_eq!(attach.outcome(), Attach::AttachOutcomeUnknown);
+        assert_eq!(detach.outcome(), Detach::DetachOutcomeUnknown);
+        assert!(!attach.safe_to_reuse());
+        assert!(!detach.safe_to_reuse());
+    }
+    // A worker without either RPC is not an ambiguous transport failure.
+    assert_eq!(
+        client
+            .attach_volume_once(volume_attach("old"))
+            .await
+            .outcome(),
+        Attach::LiveAttachUnsupported
+    );
+    assert_eq!(
+        client
+            .detach_volume_once(volume_detach("old"))
+            .await
+            .outcome(),
+        Detach::LiveAttachUnsupported
+    );
+}
 
 fn fresh_pair(
     node_id: &str,

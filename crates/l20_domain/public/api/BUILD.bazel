@@ -10,6 +10,8 @@ space_rust_library(
         "src/routes.rs",
         "src/sandbox.rs",
         "src/schema.rs",
+        "src/volumes.rs",
+        "src/volumes/fake.rs",
     ],
     aliases = {
         "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
@@ -21,6 +23,7 @@ space_rust_library(
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
         "//crates/l20_domain/snapshot/model:lib": "pplx_space_snapshot_model",
         "//crates/l20_domain/template/model:lib": "pplx_space_template_model",
+        "//crates/l20_domain/volume/model:lib": "pplx_space_volume_model",
     },
     crate_features = [
         "default",
@@ -41,6 +44,7 @@ space_rust_library(
         "//crates/l20_domain/sandbox/model:lib",
         "//crates/l20_domain/snapshot/model:lib",
         "//crates/l20_domain/template/model:lib",
+        "//crates/l20_domain/volume/model:lib",
         "@crates//:regex-1.13.1",
         "@crates//:schemars-1.2.2",
         "@crates//:serde-1.0.229",
@@ -64,6 +68,9 @@ space_rust_test(
         "src/sandbox.rs",
         "src/schema.rs",
         "src/tests.rs",
+        "src/volumes.rs",
+        "src/volumes/fake.rs",
+        "src/volumes/tests.rs",
     ],
     aliases = {
         "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
@@ -75,6 +82,7 @@ space_rust_test(
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
         "//crates/l20_domain/snapshot/model:lib": "pplx_space_snapshot_model",
         "//crates/l20_domain/template/model:lib": "pplx_space_template_model",
+        "//crates/l20_domain/volume/model:lib": "pplx_space_volume_model",
     },
     crate_features = [
         "default",
@@ -95,6 +103,7 @@ space_rust_test(
         "//crates/l20_domain/sandbox/model:lib",
         "//crates/l20_domain/snapshot/model:lib",
         "//crates/l20_domain/template/model:lib",
+        "//crates/l20_domain/volume/model:lib",
         "@crates//:regex-1.13.1",
         "@crates//:schemars-1.2.2",
         "@crates//:serde-1.0.229",

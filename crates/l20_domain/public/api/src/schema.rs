@@ -107,6 +107,13 @@ pub(crate) fn public_sandbox_id(generator: &mut SchemaGenerator) -> Schema {
     string_with_pattern(generator, prefixed_uuid_pattern(PublicSandboxId::PREFIX))
 }
 
+pub(crate) fn public_volume_id(generator: &mut SchemaGenerator) -> Schema {
+    string_with_pattern(
+        generator,
+        prefixed_uuid_pattern(crate::volumes::PublicVolumeId::PREFIX),
+    )
+}
+
 pub(crate) fn operation_id(generator: &mut SchemaGenerator) -> Schema {
     string_with_pattern(generator, prefixed_uuid_pattern(OperationId::PREFIX))
 }

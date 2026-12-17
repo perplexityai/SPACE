@@ -74,6 +74,7 @@ space_rust_library(
         "src/selection/policy.rs",
         "src/snapshot_files.rs",
         "src/vm_state.rs",
+        "src/volume_disk.rs",
     ],
     aliases = {
         "//crates/l10_foundation/atomic/file:lib": "pplx_space_atomic_file",
@@ -97,6 +98,7 @@ space_rust_library(
         "//crates/l20_domain/network/roles:lib": "pplx_space_network_roles",
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
         "//crates/l20_domain/template/runtime:lib": "pplx_space_template_runtime",
+        "//crates/l20_domain/volume/model:lib": "pplx_space_volume_model",
         "//crates/l40_api/execution/catalog:lib": "pplx_space_execution_catalog",
     },
     crate_features = [
@@ -131,6 +133,7 @@ space_rust_library(
         "//crates/l20_domain/network/roles:lib",
         "//crates/l20_domain/sandbox/model:lib",
         "//crates/l20_domain/template/runtime:lib",
+        "//crates/l20_domain/volume/model:lib",
         "//crates/l40_api/execution/catalog:lib",
         "@crates//:aws-lc-rs-1.18.1",
         "@crates//:http-body-util-0.1.5",
@@ -220,6 +223,8 @@ space_rust_test(
         "src/snapshot_files/tests.rs",
         "src/tests.rs",
         "src/vm_state.rs",
+        "src/volume_disk.rs",
+        "src/volume_disk/tests.rs",
     ],
     aliases = {
         "//crates/l10_foundation/atomic/file:lib": "pplx_space_atomic_file",
@@ -244,6 +249,7 @@ space_rust_test(
         "//crates/l20_domain/network/roles:lib": "pplx_space_network_roles",
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
         "//crates/l20_domain/template/runtime:lib": "pplx_space_template_runtime",
+        "//crates/l20_domain/volume/model:lib": "pplx_space_volume_model",
         "//crates/l40_api/execution/catalog:lib": "pplx_space_execution_catalog",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
@@ -287,6 +293,7 @@ space_rust_test(
         "//crates/l20_domain/network/roles:lib",
         "//crates/l20_domain/sandbox/model:lib",
         "//crates/l20_domain/template/runtime:lib",
+        "//crates/l20_domain/volume/model:lib",
         "//crates/l40_api/execution/catalog:lib",
         "//crates/test_support/test/env:lib",
         "@crates//:aws-lc-rs-1.18.1",

@@ -324,6 +324,42 @@ impl PublicApiError {
         )
     }
 
+    /// A volume request refused before any operation started: its code,
+    /// message and `reason` detail, with the status and `retryable` of
+    /// [`error_contract`], except a mount without `volume_id`, which answers
+    /// 422 like a body the decoder rejects.
+    pub fn volume(error: pplx_space_public_api::volumes::VolumeApiError) -> Self {
+        use pplx_space_public_api::volumes::VolumeApiError;
+
+        let message = error.to_string();
+        let mut rejected = match error {
+            VolumeApiError::InvalidSize
+            | VolumeApiError::PathInvalid
+            | VolumeApiError::PathReserved
+            | VolumeApiError::SubpathInvalid
+            | VolumeApiError::PathOverlap
+            | VolumeApiError::MissingVolumeId => Self::bad_request(message),
+            VolumeApiError::NotFound => Self::not_found(message),
+            VolumeApiError::VolumeInUse | VolumeApiError::SandboxNotRunning => {
+                Self::conflict(message)
+            }
+            VolumeApiError::IdempotencyConflict => Self::idempotency_conflict(message),
+            VolumeApiError::LiveAttachUnsupported => Self::failed_precondition(message),
+            VolumeApiError::PolicyDenied { .. } | VolumeApiError::ApprovalRequired { .. } => {
+                Self::forbidden(message)
+            }
+            VolumeApiError::StorageUnavailable | VolumeApiError::PolicyUnavailable => {
+                Self::service_unavailable(message)
+            }
+        };
+        debug_assert_eq!(rejected.code, error.code());
+        rejected.details = error.details();
+        if error == VolumeApiError::MissingVolumeId {
+            rejected = rejected.with_status(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        rejected
+    }
+
     pub fn internal() -> Self {
         Self::from_contract(
             PublicErrorCode::Internal,

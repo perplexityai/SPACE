@@ -932,6 +932,29 @@ impl WorkerApi for WorkerApiService {
 
     // ── Sandbox state management (sandbox-manager) ───────────────────────────
 
+    async fn attach_volume(
+        &self,
+        _: Request<crate::proto::AttachVolumeRequest>,
+    ) -> Result<Response<crate::proto::AttachVolumeResponse>, Status> {
+        // This refusal says nothing about existing mounts of the same device.
+        Ok(Response::new(crate::proto::AttachVolumeResponse {
+            outcome: crate::proto::attach_volume_response::Outcome::LiveAttachUnsupported.into(),
+            cleanup: None,
+        }))
+    }
+
+    async fn detach_volume(
+        &self,
+        _: Request<crate::proto::DetachVolumeRequest>,
+    ) -> Result<Response<crate::proto::DetachVolumeResponse>, Status> {
+        // No proof: this stub does not inspect the attachment, so it cannot
+        // say the device is disconnected or was never exposed.
+        Ok(Response::new(crate::proto::DetachVolumeResponse {
+            outcome: crate::proto::detach_volume_response::Outcome::LiveAttachUnsupported.into(),
+            cleanup: None,
+        }))
+    }
+
     async fn pause_sandbox(
         &self,
         r: Request<pplx_space_sbx_mgr_client::proto::PauseRequest>,

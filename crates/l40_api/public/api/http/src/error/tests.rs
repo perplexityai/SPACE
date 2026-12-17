@@ -288,3 +288,140 @@ async fn unhandled_429_keeps_its_retry_after_when_normalized() {
     assert!(envelope.retryable);
     assert_eq!(envelope.request_id.as_deref(), Some(REQUEST_ID));
 }
+
+/// Every volume refusal answers the contract's status, code, `retryable`,
+/// message and `reason` detail, inside the usual envelope.
+#[tokio::test]
+async fn volume_errors_answer_their_contract_rows() {
+    use pplx_space_public_api::volumes::VolumeApiError;
+
+    let rows = [
+        (VolumeApiError::InvalidSize, 400, "invalid_request", false),
+        (VolumeApiError::PathInvalid, 400, "invalid_request", false),
+        (VolumeApiError::PathReserved, 400, "invalid_request", false),
+        (
+            VolumeApiError::SubpathInvalid,
+            400,
+            "invalid_request",
+            false,
+        ),
+        (VolumeApiError::PathOverlap, 400, "invalid_request", false),
+        (
+            VolumeApiError::MissingVolumeId,
+            422,
+            "invalid_request",
+            false,
+        ),
+        (VolumeApiError::NotFound, 404, "not_found", false),
+        (VolumeApiError::VolumeInUse, 409, "conflict", false),
+        (VolumeApiError::SandboxNotRunning, 409, "conflict", false),
+        (
+            VolumeApiError::IdempotencyConflict,
+            409,
+            "idempotency_conflict",
+            false,
+        ),
+        (
+            VolumeApiError::LiveAttachUnsupported,
+            412,
+            "failed_precondition",
+            false,
+        ),
+        (
+            VolumeApiError::StorageUnavailable,
+            503,
+            "service_unavailable",
+            true,
+        ),
+        (
+            VolumeApiError::PolicyDenied {
+                rule_id: None,
+                policy_version: "none".into(),
+            },
+            403,
+            "forbidden",
+            false,
+        ),
+        (
+            VolumeApiError::ApprovalRequired {
+                rule_id: None,
+                policy_version: "none".into(),
+            },
+            403,
+            "forbidden",
+            false,
+        ),
+        (
+            VolumeApiError::PolicyUnavailable,
+            503,
+            "service_unavailable",
+            true,
+        ),
+    ];
+    assert_eq!(
+        rows.iter().map(|row| row.0.clone()).collect::<Vec<_>>(),
+        VolumeApiError::all()
+    );
+    for (error, status, code, retryable) in rows {
+        let response = scope_request_id(REQUEST_ID.to_string(), async {
+            axum::response::IntoResponse::into_response(PublicApiError::volume(error.clone()))
+        })
+        .await;
+        assert_eq!(response.status().as_u16(), status, "{error:?}");
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let details = match error.reason() {
+            Some(reason) if status == 403 => serde_json::json!([
+                {"key": "reason", "value": reason},
+                {"key": "policy_version", "value": "none"},
+            ]),
+            Some(reason) => serde_json::json!([{"key": "reason", "value": reason}]),
+            None => serde_json::json!([]),
+        };
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "code": code,
+                "message": error.to_string(),
+                "request_id": REQUEST_ID,
+                "retryable": retryable,
+                "details": details,
+            }),
+            "{error:?}"
+        );
+    }
+    for (error, reason) in [
+        (
+            VolumeApiError::PolicyDenied {
+                rule_id: Some("deny-A".into()),
+                policy_version: "v3".into(),
+            },
+            "volume_policy_denied",
+        ),
+        (
+            VolumeApiError::ApprovalRequired {
+                rule_id: Some("deny-A".into()),
+                policy_version: "v3".into(),
+            },
+            "volume_approval_required",
+        ),
+    ] {
+        let response = scope_request_id(REQUEST_ID.to_string(), async {
+            axum::response::IntoResponse::into_response(PublicApiError::volume(error))
+        })
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            body["details"],
+            serde_json::json!([
+                {"key": "reason", "value": reason},
+                {"key": "rule_id", "value": "deny-A"},
+                {"key": "policy_version", "value": "v3"},
+            ])
+        );
+    }
+}

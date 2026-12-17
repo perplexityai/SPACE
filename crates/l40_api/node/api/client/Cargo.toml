@@ -40,6 +40,7 @@ pplx-space-observability = { workspace = true }
 pplx-space-rpc-contracts = { workspace = true }
 pplx-space-sbx-mgr-client = { workspace = true }
 pplx-space-template-mgr-client = { workspace = true }
+pplx-space-volume-model = { workspace = true }
 
 [build-dependencies]
 anyhow = { workspace = true }

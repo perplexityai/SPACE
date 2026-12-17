@@ -5,6 +5,135 @@ use pplx_space_common_grpc::ConnectionWatch;
 use super::*;
 
 #[test]
+fn volume_rpc_maps_only_terminal_failures_to_operation_reasons() {
+    use crate::proto::{
+        AttachVolumeResponse, VolumeAccess, VolumeCleanupEvidence, attach_volume_response::Outcome,
+    };
+    use pplx_space_volume_model::VolumeAccess as Access;
+
+    assert_eq!(VolumeAccess::from(Access::Write), VolumeAccess::Write);
+    for (outcome, reason) in [
+        (Outcome::Attached, None),
+        (Outcome::DeviceAttachFailed, Some("device_attach_failed")),
+        (Outcome::MountFailed, Some("mount_failed")),
+        (Outcome::PathNotEmpty, Some("path_not_empty")),
+        (
+            Outcome::AttachOutcomeUnknown,
+            Some("attach_outcome_unknown"),
+        ),
+        (Outcome::Unspecified, Some("attach_outcome_unknown")),
+        (Outcome::LiveAttachUnsupported, None),
+        (Outcome::SandboxNotRunning, None),
+        (Outcome::NoFreeSlot, None),
+    ] {
+        let reply = AttachVolumeResponse {
+            outcome: outcome.into(),
+            cleanup: None,
+        };
+        assert_eq!(reply.failure_reason().map(|reason| reason.as_str()), reason);
+    }
+
+    let proof = VolumeCleanupEvidence {
+        disconnected: true,
+        never_exposed_to_workload: true,
+    };
+    assert!(
+        AttachVolumeResponse {
+            outcome: Outcome::PathNotEmpty.into(),
+            cleanup: Some(proof),
+        }
+        .safe_to_reuse()
+    );
+    assert!(
+        !AttachVolumeResponse {
+            outcome: Outcome::PathNotEmpty.into(),
+            cleanup: None,
+        }
+        .safe_to_reuse()
+    );
+    for evidence in [
+        VolumeCleanupEvidence {
+            disconnected: false,
+            ..proof
+        },
+        VolumeCleanupEvidence {
+            never_exposed_to_workload: false,
+            ..proof
+        },
+    ] {
+        let reply = AttachVolumeResponse {
+            outcome: Outcome::PathNotEmpty.into(),
+            cleanup: Some(evidence),
+        };
+        assert!(!reply.safe_to_reuse());
+        assert_eq!(
+            reply.failure_reason().map(|reason| reason.as_str()),
+            Some("attach_outcome_unknown")
+        );
+    }
+}
+
+#[test]
+fn attach_volume_request_validates_write_only_and_optional_relative_subpath() {
+    use crate::AttachVolumeRequestError;
+    use crate::proto::{AttachVolumeRequest, VolumeAccess};
+    use pplx_space_volume_model::VolumeSubpathParseError;
+
+    let base = AttachVolumeRequest {
+        operation_id: "op-1".into(),
+        sandbox_id: "sbx-1".into(),
+        volume_id: "00000000-0000-4000-8000-000000000001".into(),
+        path: "/data".into(),
+        access: VolumeAccess::Write.into(),
+        subpath: None,
+    };
+    assert_eq!(base.validate(), Ok(()));
+
+    let with_subpath = AttachVolumeRequest {
+        subpath: Some("nested/dir".into()),
+        ..base.clone()
+    };
+    assert_eq!(with_subpath.validate(), Ok(()));
+
+    assert_eq!(
+        AttachVolumeRequest {
+            operation_id: String::new(),
+            ..base.clone()
+        }
+        .validate(),
+        Err(AttachVolumeRequestError::MissingOperationId)
+    );
+    for invalid_access in [VolumeAccess::Unspecified as i32, 2] {
+        assert_eq!(
+            AttachVolumeRequest {
+                access: invalid_access,
+                ..base.clone()
+            }
+            .validate(),
+            Err(AttachVolumeRequestError::UnsupportedAccess(invalid_access))
+        );
+    }
+    for (bad, err) in [
+        ("", VolumeSubpathParseError::Empty),
+        ("/abs", VolumeSubpathParseError::Absolute),
+        ("..", VolumeSubpathParseError::ParentTraversal),
+        ("a/../b", VolumeSubpathParseError::ParentTraversal),
+        (".", VolumeSubpathParseError::CurrentDirOnly),
+        ("a\0b", VolumeSubpathParseError::ControlChar),
+    ] {
+        assert_eq!(
+            AttachVolumeRequest {
+                subpath: Some(bad.into()),
+                ..base.clone()
+            }
+            .validate(),
+            Err(AttachVolumeRequestError::InvalidSubpath(err)),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
 fn node_api_endpoint_is_scheme_aware() {
     if !pplx_space_test_env::enter_test_process(&[("SPACE_INTERNAL_RPC_INSECURE_DEV", None)]) {
         return;
