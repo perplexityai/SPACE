@@ -85,6 +85,15 @@ impl PassRecord {
             progress.touch();
         }
     }
+
+    /// Hand `item` back unattempted, also through the progress marker, so it
+    /// goes back even if the watchdog or shutdown ends the pass.
+    fn hand_back(&mut self, item: String) {
+        if let Some(progress) = &self.progress {
+            progress.hand_back(&item);
+        }
+        self.unattempted.insert(item);
+    }
 }
 
 /// A template default Template Manager took this pass. An inheriting sandbox
@@ -106,11 +115,11 @@ const TEMPLATE_APPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// most of the facet watchdog's time for sandboxes that don't depend on them.
 const TEMPLATE_PASS_BUDGET: Duration = Duration::from_secs(30);
 
-/// How long a pass may spend sending inheriting sandboxes. Sandbox Manager
-/// checks each against Template Manager's stored default, which can be as slow
-/// as a template write. Templates keep their own budget, so a template backlog
-/// can't starve inheritors, and the two together stay well inside the facet
-/// watchdog.
+/// How long a pass may spend sending inheriting sandboxes, including a send
+/// still waiting when it runs out. Sandbox Manager checks each against
+/// Template Manager's stored default, which can be as slow as a template
+/// write. Templates keep their own budget, so a template backlog can't starve
+/// inheritors, and the two together stay well inside the facet watchdog.
 const INHERITANCE_PASS_BUDGET: Duration = Duration::from_secs(20);
 
 /// [`PassRecord::deferred_templates`] from the last pass that finished.
@@ -884,25 +893,40 @@ where
         if inherit_template && pass.inheritance_spent >= INHERITANCE_PASS_BUDGET {
             pass.defer_inheritor(sandbox_id, deferred_place);
             note_forward_rules(&item, false, node_id, sandbox.generation, "");
-            pass.unattempted.insert(item);
+            pass.hand_back(item);
             continue;
         }
         let expected_template_default = inherit_template
             .then(|| pass.template_defaults.get(&sandbox.template))
             .flatten();
         let started = tokio::time::Instant::now();
-        let applied = managers
-            .apply_sandbox(
-                &sandbox.sandbox_id,
-                policy,
-                inherit_template,
-                expected_template_default,
-                sandbox.generation,
-            )
-            .await;
-        if inherit_template {
+        let apply = managers.apply_sandbox(
+            &sandbox.sandbox_id,
+            policy,
+            inherit_template,
+            expected_template_default,
+            sandbox.generation,
+        );
+        let applied = if inherit_template {
+            let remaining = INHERITANCE_PASS_BUDGET.saturating_sub(pass.inheritance_spent);
+            let applied = tokio::time::timeout(remaining, apply).await;
             pass.inheritance_spent += started.elapsed();
-        }
+            // The write may have landed, so the sandbox counts as attempted
+            // and goes first next pass, which checks it again.
+            let Ok(applied) = applied else {
+                pass.defer_inheritor(sandbox_id, deferred_place);
+                note_forward_rules(&item, false, node_id, sandbox.generation, "");
+                record_element_error(
+                    element_errors,
+                    &item,
+                    "sandbox-manager didn't answer within the pass's inheritance budget",
+                );
+                continue;
+            };
+            applied
+        } else {
+            apply.await
+        };
         match applied {
             Ok(decision) => {
                 let unsupported = decision == NetworkPolicyApplyDecision::Unsupported;

@@ -114,21 +114,69 @@ const CLUSTER_RPC_MAX_BATCH_SIZE: usize = 200;
 /// multi-batch run on a large node therefore gets a budget that scales with
 /// the work it is actually completing, while a wedged run (hung RPC or local
 /// apply) is still detected within one quiet period.
+///
+/// It also keeps the elements the run has handed back unattempted, so a run
+/// the watchdog or shutdown ends still hands them back.
 #[derive(Clone, Debug)]
-pub(crate) struct FacetProgress(Arc<Mutex<tokio::time::Instant>>);
+pub(crate) struct FacetProgress {
+    last: Arc<Mutex<tokio::time::Instant>>,
+    handed_back: Arc<Mutex<BTreeSet<String>>>,
+}
 
 impl FacetProgress {
     fn new() -> Self {
-        Self(Arc::new(Mutex::new(tokio::time::Instant::now())))
+        Self {
+            last: Arc::new(Mutex::new(tokio::time::Instant::now())),
+            handed_back: Arc::default(),
+        }
     }
 
     pub(crate) fn touch(&self) {
-        *self.0.lock().expect("facet progress lock poisoned") = tokio::time::Instant::now();
+        *self.last.lock().expect("facet progress lock poisoned") = tokio::time::Instant::now();
     }
 
     fn last(&self) -> tokio::time::Instant {
-        *self.0.lock().expect("facet progress lock poisoned")
+        *self.last.lock().expect("facet progress lock poisoned")
     }
+
+    pub(crate) fn hand_back(&self, element: &str) {
+        self.handed_back
+            .lock()
+            .expect("facet progress lock poisoned")
+            .insert(element.to_owned());
+    }
+
+    fn handed_back(&self) -> BTreeSet<String> {
+        self.handed_back
+            .lock()
+            .expect("facet progress lock poisoned")
+            .clone()
+    }
+}
+
+/// Run an inbound facet pass until it ends, shutdown cancels it, or it goes
+/// `quiet_period` without progress. A pass ended early still hands back the
+/// elements it had handed back.
+async fn watch_inbound_facet(
+    facet: facets::FacetKind,
+    token: &CancellationToken,
+    progress: &FacetProgress,
+    quiet_period: Duration,
+    pass: impl std::future::Future<Output = Result<InboundFacetResult, InboundFacetFailure>>,
+) -> Result<InboundFacetResult, InboundFacetFailure> {
+    let message = tokio::select! {
+        () = token.cancelled() => format!("inbound facet {} cancelled during shutdown", facet.name()),
+        () = facet_stalled(progress.clone(), quiet_period) => format!(
+            "inbound facet {} stalled: no progress for {}s",
+            facet.name(),
+            quiet_period.as_secs()
+        ),
+        result = pass => return result,
+    };
+    Err(InboundFacetFailure {
+        message,
+        unattempted: progress.handed_back(),
+    })
 }
 
 /// Resolves when `progress` has gone `quiet_period` without a touch.
@@ -1420,18 +1468,25 @@ impl NodeCtlWorker {
                         async move {
                             let started_at = Instant::now();
                             let progress = FacetProgress::new();
-                            let result = tokio::select! {
-                                () = facet_token.cancelled() => Err(format!(
-                                    "inbound facet {} cancelled during shutdown",
-                                    facet.name(),
-                                ).into()),
-                                () = facet_stalled(progress.clone(), FACET_RUN_TIMEOUT) => Err(format!(
-                                    "inbound facet {} stalled: no progress for {}s",
-                                    facet.name(),
-                                    FACET_RUN_TIMEOUT.as_secs()
-                                ).into()),
-                                result = facet.run_inbound(&node_id, node_role, scope, progress.clone(), poll_interval, facets::InboundPass { provisioning: &provisioning, sandbox_listing: &sandbox_listing }) => result,
-                            };
+                            let pass = facet.run_inbound(
+                                &node_id,
+                                node_role,
+                                scope,
+                                progress.clone(),
+                                poll_interval,
+                                facets::InboundPass {
+                                    provisioning: &provisioning,
+                                    sandbox_listing: &sandbox_listing,
+                                },
+                            );
+                            let result = watch_inbound_facet(
+                                facet,
+                                &facet_token,
+                                &progress,
+                                FACET_RUN_TIMEOUT,
+                                pass,
+                            )
+                            .await;
                             (facet, status_name, started_at, result)
                         }
                         .instrument(span),

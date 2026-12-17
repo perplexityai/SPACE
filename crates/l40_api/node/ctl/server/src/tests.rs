@@ -165,6 +165,44 @@ fn completion_releases_only_element_refs_the_pass_did_not_get_to() {
     assert!(failed[0].error.contains("1 network-policy item(s)"));
 }
 
+/// A pass that shutdown or the watchdog ends still hands back the elements it
+/// had already handed back, so their refs go back released rather than
+/// charged an attempt.
+#[tokio::test(start_paused = true)]
+async fn an_ended_pass_keeps_the_elements_it_handed_back() {
+    for shutdown in [true, false] {
+        let token = CancellationToken::new();
+        let progress = FacetProgress::new();
+        let pass = async {
+            progress.hand_back("sandbox:a");
+            std::future::pending().await
+        };
+        let end = async {
+            if shutdown {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                token.cancel();
+            }
+        };
+        let (result, ()) = tokio::join!(
+            watch_inbound_facet(
+                facets::FacetKind::NetworkPolicy,
+                &token,
+                &progress,
+                Duration::from_secs(90),
+                pass,
+            ),
+            end,
+        );
+
+        let failure = result.expect_err("the pass never finishes");
+        assert_eq!(
+            failure.unattempted,
+            BTreeSet::from(["sandbox:a".to_owned()]),
+            "shutdown: {shutdown}: {failure}"
+        );
+    }
+}
+
 /// A pass that failed after handing elements back still releases their refs.
 /// Every other ref fails with the pass, the whole-facet one included: the pass
 /// didn't finish, so their outcomes are unknown.

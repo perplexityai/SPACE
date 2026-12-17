@@ -2820,7 +2820,11 @@ async fn slow_inheritance_checks_share_a_pass_budget() {
     }
     let mut sandboxes = inheritors.clone();
     sandboxes.push(override_.clone());
-    let mut pass = network_policy::PassRecord::default();
+    let progress = crate::FacetProgress::new();
+    let mut pass = network_policy::PassRecord {
+        progress: Some(progress.clone()),
+        ..Default::default()
+    };
     let mut element_errors = BTreeMap::new();
     let started = tokio::time::Instant::now();
     network_policy::apply_network_policy_state(
@@ -2855,12 +2859,95 @@ async fn slow_inheritance_checks_share_a_pass_budget() {
             .any(|(sandbox_id, _)| *sandbox_id == override_.sandbox_id)
     );
     // They weren't sent, so the cluster gets them back without an attempt
-    // counted against them.
+    // counted against them, even if the pass is then ended early.
     let last = inheritors[19].sandbox_id.parse::<SandboxId>().unwrap();
     assert!(pass.deferred_inheritors.contains_key(&last));
     let last_item = format!("sandbox:{}", inheritors[19].sandbox_id);
     assert!(pass.unattempted.contains(&last_item));
+    assert!(progress.handed_back().contains(&last_item));
     assert!(!element_errors.contains_key(&last_item));
+}
+
+/// The inheritance budget bounds the time spent, not only the checks started:
+/// a check still running when it runs out is cut off. Its write may have
+/// landed, so it counts as attempted and goes first next pass rather than
+/// back unattempted, and the override after it still goes out.
+#[tokio::test(start_paused = true)]
+async fn an_inheritance_check_that_outlasts_the_budget_is_cut_off() {
+    use network_policy::ForwardRuleReaders;
+    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
+    let inheritors = ["slow-0", "slow-1"]
+        .map(|name| SandboxNetworkPolicyState {
+            sandbox_id: SandboxId::new().to_string(),
+            source: NetworkPolicySource::Template as i32,
+            policy: Some(ProtoNetworkPolicyV1::default()),
+            generation: 2,
+            template: name.to_owned(),
+        })
+        .to_vec();
+    let override_ = SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Override as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: "slow-0".to_owned(),
+    };
+    let mut managers = FakeManagers {
+        refusal_delay: Duration::from_secs(30),
+        ..Default::default()
+    };
+    for inheritor in &inheritors {
+        managers.sandbox_refusals.insert(
+            inheritor.sandbox_id.clone(),
+            pplx_space_sbx_mgr_client::template_policy_dependency_status(
+                tonic::Status::deadline_exceeded("template policy wait timed out"),
+            ),
+        );
+    }
+    let mut sandboxes = inheritors.clone();
+    sandboxes.push(override_.clone());
+    let mut pass = network_policy::PassRecord::default();
+    let mut element_errors = BTreeMap::new();
+    let started = tokio::time::Instant::now();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: ["slow-0", "slow-1"]
+                .map(|name| TemplateNetworkPolicyState {
+                    template: name.to_owned(),
+                    policy: Some(ProtoNetworkPolicyV1::default()),
+                    generation: 2,
+                })
+                .to_vec(),
+            sandboxes,
+        },
+        &mut ReconcileStats::default(),
+        "node-1",
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut pass,
+        &mut element_errors,
+    )
+    .await
+    .expect("a check cut off by the budget doesn't fail the pass");
+
+    assert_eq!(started.elapsed(), Duration::from_secs(20));
+    assert!(
+        managers
+            .applied_sandboxes
+            .iter()
+            .any(|(sandbox_id, _)| *sandbox_id == override_.sandbox_id)
+    );
+    let [cut_off, waiting] = [0, 1].map(|i| {
+        (
+            inheritors[i].sandbox_id.parse::<SandboxId>().unwrap(),
+            format!("sandbox:{}", inheritors[i].sandbox_id),
+        )
+    });
+    assert!(pass.deferred_inheritors.contains_key(&cut_off.0));
+    assert!(!pass.unattempted.contains(&cut_off.1));
+    assert!(element_errors.contains_key(&cut_off.1));
+    assert!(pass.deferred_inheritors.contains_key(&waiting.0));
+    assert!(pass.unattempted.contains(&waiting.1));
 }
 
 /// A deferred inheritor keeps the place it took when first deferred, so
