@@ -587,7 +587,7 @@ struct InboundFacetResult {
     stats: ReconcileStats,
     element_errors: BTreeMap<String, String>,
     /// Elements the pass didn't get to, such as inheriting sandboxes it
-    /// deferred once its time budget ran out. Their claimed refs go back
+    /// deferred once its time budget ran out. Their element refs go back
     /// released, counting no attempt.
     unattempted: BTreeSet<String>,
 }
@@ -2245,8 +2245,10 @@ fn claimed_ref_sandbox_id(reference: &ProtoFacetRef) -> Option<String> {
 }
 
 /// Sort claimed refs into succeeded, failed and released: a ref whose element
-/// the pass didn't get to, or a whole-facet ref whose pass skipped elements
-/// but failed none, goes back released.
+/// the pass didn't get to goes back released. A whole-facet ref whose pass
+/// failed nothing completes even if the pass deferred elements: a full pass
+/// sends every element again, so a released one could defer some every time
+/// it came back, and the periodic full pass sends the deferred ones first.
 fn partition_completed_refs(
     refs: Vec<dirty_state::FacetRef>,
     report: &BTreeMap<facets::FacetKind, Result<InboundFacetResult, String>>,
@@ -2280,10 +2282,6 @@ fn partition_completed_refs(
                         result.element_errors.len(),
                         reference.facet
                     )),
-                    None if !result.unattempted.is_empty() => {
-                        released.push(proto_ref);
-                        continue;
-                    }
                     None => None,
                 },
                 None => Some("node-ctl did not run claimed reconcile ref".to_string()),

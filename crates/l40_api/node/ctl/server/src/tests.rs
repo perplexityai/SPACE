@@ -120,10 +120,13 @@ fn completion_retries_every_ref_after_shared_dependency_failure() {
     assert!(released.is_empty());
 }
 
-/// A ref whose element the pass didn't get to goes back released, and so
-/// does a whole-facet ref whose pass skipped an element but failed none.
+/// A ref whose element the pass didn't get to goes back released. A
+/// whole-facet ref whose pass failed nothing completes even when the pass
+/// deferred elements: every full pass sends every inheritor, so one that
+/// went back released would come straight back to defer some again, and the
+/// periodic full pass sends the deferred ones first.
 #[test]
-fn completion_releases_refs_the_pass_did_not_get_to() {
+fn completion_releases_only_element_refs_the_pass_did_not_get_to() {
     let skipped = "sandbox:019e6370-cfc9-7a43-9337-399c7b51a1d9";
     let failed_element = "sandbox:019e6370-cfc9-7a43-9337-399c7b51a1da";
     let refs = || {
@@ -144,9 +147,11 @@ fn completion_releases_refs_the_pass_did_not_get_to() {
     };
 
     let (succeeded, failed, released) = partition_completed_refs(refs(), &report(BTreeMap::new()));
-    assert!(succeeded.is_empty());
+    assert_eq!(succeeded.len(), 1);
+    assert!(succeeded[0].element.is_none());
     assert!(failed.is_empty());
-    assert_eq!(released.len(), 2);
+    assert_eq!(released.len(), 1);
+    assert!(released[0].element.is_some());
 
     let (succeeded, failed, released) = partition_completed_refs(
         refs(),

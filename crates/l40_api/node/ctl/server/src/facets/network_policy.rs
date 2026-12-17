@@ -873,7 +873,7 @@ where
             continue;
         }
         // A deferred inheritor goes in the next pass's first batch, and its
-        // claimed ref, if any, goes back to the cluster unattempted.
+        // own claimed ref, if any, goes back to the cluster unattempted.
         if inherit_template && pass.inheritance_spent >= INHERITANCE_PASS_BUDGET {
             pass.defer_inheritor(sandbox_id, deferred_place);
             note_forward_rules(&item, false, node_id, sandbox.generation, "");
