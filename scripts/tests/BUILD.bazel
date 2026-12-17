@@ -116,6 +116,9 @@ _SH_TEST_DATA = {
         "//scripts:check_sqlite_migrations_rollback.py",
         "//scripts:lib/migration-base.sh",
     ],
+    "test-drain-pin-pod.sh": [
+        "//scripts:admin/drain_pin_pod.sh",
+    ],
     "test-firecracker-kernel-build.sh": [
         "//:firecracker_kernel",
     ],
