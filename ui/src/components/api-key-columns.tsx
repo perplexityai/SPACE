@@ -41,7 +41,7 @@ export function apiKeyColumns(): ColumnsType<ApiKeyMetadata> {
       render: (surfaces: ApiSurface[]) => (
         <Space size={4} wrap>
           {surfaces.map((surface) => (
-            <Tag key={surface} color={surface === 'native' ? 'blue' : 'purple'}>
+            <Tag key={surface} color={surface === 'native' ? 'blue' : 'default'}>
               {surface === 'native' ? 'SPACE' : 'E2B-compatible'}
             </Tag>
           ))}

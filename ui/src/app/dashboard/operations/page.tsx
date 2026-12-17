@@ -1,16 +1,29 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'wouter';
-import { Alert, App, Button, Input, Select, Space, Table, Tag, Tooltip, Typography } from 'antd';
-import { InfoCircleOutlined, ReloadOutlined } from '@ant-design/icons';
+import { Link, useLocation, useSearchParams } from 'wouter';
+import { Alert, App, Button, Input, Select, Space, Table, Tooltip, Typography } from 'antd';
+import {
+  IconActivity,
+  IconAlertCircle,
+  IconAlertTriangle,
+  IconBan,
+  IconCircleCheck,
+  IconClock,
+  IconInfoCircle,
+  IconLoader2,
+  IconRefresh,
+  IconRotate,
+  IconSearch,
+} from '@tabler/icons-react';
 import type { ColumnsType } from 'antd/es/table';
 
+import { MetricCard, PageHeader, SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
 import { adminApi } from '@/lib/api';
 import { actorsToLookUp, mergeNewest, sandboxTargetForms } from '@/lib/operation-list';
 import { publicSandboxIdFromAny } from '@/lib/sandbox-id';
 import { tablePagination } from '@/lib/table-pagination';
 import type { Organization, PublicOperationRecord, User } from '@/lib/types';
 
-const { Title, Text } = Typography;
+const { Text } = Typography;
 
 // `GET /admin/api/v1/operations` (newest first, at most 250 rows).
 interface AdminOperation extends PublicOperationRecord {
@@ -25,23 +38,138 @@ interface AdminOperation extends PublicOperationRecord {
 }
 
 const ACTOR_LOOKUPS = 6;
+const PROBE_CAP = 25;
+const PROBE_LIMIT = PROBE_CAP + 1; // 26 so >25 renders as "25+"
+const API_MAX_LIMIT = 250;
 
-const STATES = ['queued', 'running', 'succeeded', 'failed', 'canceled', 'expired'];
-const STATE_COLORS: Record<string, string> = {
-  succeeded: 'green', failed: 'red', canceled: 'default', expired: 'orange', running: 'processing', queued: 'processing',
-};
+const STATES = ['queued', 'running', 'succeeded', 'failed', 'canceled', 'expired'] as const;
+
+const OPERATION_KINDS = [
+  'create_sandbox',
+  'fork_sandbox',
+  'update_sandbox',
+  'delete_sandbox',
+  'start_sandbox',
+  'stop_sandbox',
+  'pause_sandbox',
+  'resume_sandbox',
+  'suspend_sandbox',
+  'restore_sandbox',
+  'wake_sandbox',
+  'kill_sandbox',
+  'checkpoint_sandbox',
+  'enable_sandbox_snapshots',
+  'disable_sandbox_snapshots',
+  'rollback_sandbox',
+  'drop_sandbox_memory',
+  'delete_template',
+  'create_session',
+] as const;
+
+const TARGET_TYPES = ['sandbox', 'session', 'template', 'snapshot', 'volume'] as const;
+
+type OperationsTriageTab = 'all' | 'failed' | 'in_flight';
+
+interface QueueDepthProbe {
+  failed: number | null;
+  running: number | null;
+  queued: number | null;
+  loading: boolean;
+}
+
+function formatBoundedCount(count: number | null): string {
+  if (count === null) return '—';
+  return count > PROBE_CAP ? `${PROBE_CAP}+` : String(count);
+}
+
+function formatInFlightCount(running: number | null, queued: number | null): string {
+  if (running === null || queued === null) return '—';
+  if (running > PROBE_CAP || queued > PROBE_CAP || running + queued > PROBE_CAP) return `${PROBE_CAP}+`;
+  return String(running + queued);
+}
+
+function formatWindowSpan(rows: { created_at: string }[]): string | null {
+  if (rows.length < 2) return null;
+  let minMs = Infinity;
+  let maxMs = -Infinity;
+  for (const row of rows) {
+    const ms = Date.parse(row.created_at);
+    if (!Number.isFinite(ms)) continue;
+    if (ms < minMs) minMs = ms;
+    if (ms > maxMs) maxMs = ms;
+  }
+  if (!Number.isFinite(minMs) || !Number.isFinite(maxMs) || maxMs <= minMs) return null;
+  const totalSecs = Math.max(1, Math.round((maxMs - minMs) / 1000));
+  if (totalSecs < 60) return `${totalSecs}s`;
+  const mins = Math.floor(totalSecs / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+}
+
+function stateTone(state: string): SemanticTone {
+  switch (state) {
+    case 'succeeded':
+      return 'positive';
+    case 'failed':
+      return 'negative';
+    case 'expired':
+      return 'warning';
+    case 'running':
+    case 'queued':
+      return 'info';
+    default:
+      return 'neutral';
+  }
+}
+
+function stateIcon(state: string) {
+  switch (state) {
+    case 'succeeded':
+      return <IconCircleCheck size={13} stroke={1.75} />;
+    case 'failed':
+      return <IconAlertCircle size={13} stroke={1.75} />;
+    case 'expired':
+      return <IconAlertTriangle size={13} stroke={1.75} />;
+    case 'running':
+      return <IconLoader2 size={13} stroke={1.75} />;
+    case 'queued':
+      return <IconClock size={13} stroke={1.75} />;
+    case 'canceled':
+      return <IconBan size={13} stroke={1.75} />;
+    default:
+      return null;
+  }
+}
 
 function targetLink(op: AdminOperation) {
-  if (!op.target_id) return '—';
+  if (!op.target_id) return '-';
   if (op.target_type === 'sandbox') {
-    const link = <Link href={`/dashboard/sandboxes/${publicSandboxIdFromAny(op.target_id)}`}><code>{op.target_id}</code></Link>;
+    const link = (
+      <Link href={`/dashboard/sandboxes/${publicSandboxIdFromAny(op.target_id)}`}>
+        <code className="space-mono">{op.target_id}</code>
+      </Link>
+    );
     // A fork records its source sandbox by the bare UUID, not the sbx_ ID;
     // filtering by either form searches both.
     return op.target_id.startsWith('sbx_') ? link : (
-      <Tooltip title={`A fork lists its source sandbox by the bare UUID. Filter by ${publicSandboxIdFromAny(op.target_id)} to find the sandbox's operations and its forks.`}>{link}</Tooltip>
+      <Tooltip title={`A fork lists its source sandbox by the bare UUID. Filter by ${publicSandboxIdFromAny(op.target_id)} to find the sandbox's operations and its forks.`}>
+        {link}
+      </Tooltip>
     );
   }
-  return <code>{op.target_type ? `${op.target_type}:` : ''}{op.target_id}</code>;
+  if (op.target_type === 'template') {
+    return (
+      <Link href={`/dashboard/templates/${encodeURIComponent(op.target_id)}`}>
+        <code className="space-mono">template:{op.target_id}</code>
+      </Link>
+    );
+  }
+  return <code className="space-mono">{op.target_type ? `${op.target_type}:` : ''}{op.target_id}</code>;
 }
 
 // The terminal error's message for the cell; the full value goes in a tooltip.
@@ -59,66 +187,236 @@ const FAULT_STATES = new Set(['failed', 'expired']);
 
 function resultCell(op: AdminOperation) {
   const failed = failureSummary(op);
-  const text = op.progress_message || failed?.text || '—';
+  const text = op.progress_message || failed?.text || '-';
   const fault = FAULT_STATES.has(op.state);
-  const body = fault ? <Text type="danger">{text}</Text> : <span>{text}</span>;
+  const body = fault ? (
+    <Text style={{ color: 'var(--negative-fg)', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{text}</Text>
+  ) : (
+    <span style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{text}</span>
+  );
   return (
-    <Space size={4}>
-      {op.terminal_error_code ? <Tag color={fault ? 'red' : 'default'} style={{ marginInlineEnd: 0 }}>{op.terminal_error_code}</Tag> : null}
-      {failed ? <Tooltip title={<pre style={{ margin: 0, whiteSpace: 'pre-wrap' }}>{failed.full}</pre>}>{body}</Tooltip> : body}
+    <Space size={6} wrap>
+      {op.terminal_error_code ? (
+        <StatusPill tone={fault ? 'negative' : 'neutral'}>
+          <span className="space-mono">{op.terminal_error_code}</span>
+        </StatusPill>
+      ) : null}
+      {failed ? (
+        <Tooltip title={<pre style={{ margin: 0, whiteSpace: 'pre-wrap' }}>{failed.full}</pre>}>{body}</Tooltip>
+      ) : body}
     </Space>
   );
 }
 
+interface OperationsUrlState {
+  state?: string;
+  org_id?: string;
+  kind?: string;
+  target_type?: string;
+  target_id?: string;
+  op?: string;
+}
+
+function readUrlFilters(params: URLSearchParams): OperationsUrlState {
+  const rawState = params.get('state')?.trim() || undefined;
+  const validState = rawState && (rawState === 'in_flight' || (STATES as readonly string[]).includes(rawState))
+    ? rawState
+    : undefined;
+  const rawKind = params.get('kind')?.trim() || undefined;
+  const validKind = rawKind && (OPERATION_KINDS as readonly string[]).includes(rawKind) ? rawKind : undefined;
+  const rawTargetType = params.get('target_type')?.trim() || undefined;
+  const validTargetType = rawTargetType && (TARGET_TYPES as readonly string[]).includes(rawTargetType)
+    ? rawTargetType
+    : undefined;
+  return {
+    state: validState,
+    org_id: params.get('org_id')?.trim() || undefined,
+    kind: validKind,
+    target_type: validTargetType,
+    target_id: params.get('target_id')?.trim() || undefined,
+    op: params.get('op')?.trim() || undefined,
+  };
+}
+
+function buildUrlQuery(filters: OperationsUrlState): string {
+  const params = new URLSearchParams();
+  if (filters.state) params.set('state', filters.state);
+  if (filters.org_id) params.set('org_id', filters.org_id);
+  if (filters.kind) params.set('kind', filters.kind);
+  if (filters.target_type) params.set('target_type', filters.target_type);
+  if (filters.target_id) params.set('target_id', filters.target_id);
+  if (filters.op) params.set('op', filters.op);
+  const encoded = params.toString();
+  return encoded ? `?${encoded}` : '';
+}
+
 export default function OperationsPage() {
   const { message } = App.useApp();
+  const [pathname, navigate] = useLocation();
+  const [searchParams] = useSearchParams();
+  const initial = useMemo(() => readUrlFilters(searchParams), []);
+
   const [operations, setOperations] = useState<AdminOperation[]>([]);
   const [orgs, setOrgs] = useState<Organization[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [state, setState] = useState<string | undefined>();
-  const [orgId, setOrgId] = useState<string | undefined>();
-  // What is typed, and what the loaded rows were filtered by.
-  const [kindInput, setKindInput] = useState('');
-  const [targetInput, setTargetInput] = useState('');
-  const [kind, setKind] = useState('');
-  const [targetId, setTargetId] = useState('');
+
+  const [state, setState] = useState<string | undefined>(initial.state);
+  const [orgId, setOrgId] = useState<string | undefined>(initial.org_id);
+  const [kind, setKind] = useState<string | undefined>(initial.kind);
+  const [targetType, setTargetType] = useState<string | undefined>(initial.target_type);
+  const [targetInput, setTargetInput] = useState(initial.target_id ?? '');
+  const [targetId, setTargetId] = useState(initial.target_id ?? '');
+  const [opInput, setOpInput] = useState(initial.op ?? '');
+  const [opId, setOpId] = useState(initial.op ?? '');
   const [limit, setLimit] = useState(100);
+
+  const [queueDepth, setQueueDepth] = useState<QueueDepthProbe>({
+    failed: null,
+    running: null,
+    queued: null,
+    loading: true,
+  });
+
   // Only the newest request may write its answer.
   const request = useRef(0);
-  // Every path that applies filters (a dropdown, Enter in either box,
-  // clearing a box, Refresh) applies both text boxes as typed, so a box never
-  // shows a filter the rows do not have. A cleared box passes its new, empty
-  // value, which its state may not hold yet. Loading follows from the applied
-  // filters (the effect below).
-  const applyTyped = (typed: { kind?: string; target?: string } = {}) => {
-    const nextKind = (typed.kind ?? kindInput).trim();
+  const probeRequest = useRef(0);
+
+  // Sync URL when filter state changes.
+  useEffect(() => {
+    const nextSearch = buildUrlQuery({
+      state,
+      org_id: orgId,
+      kind,
+      target_type: targetType,
+      target_id: targetId.trim() || undefined,
+      op: opId.trim() || undefined,
+    });
+    const currentSearch = window.location.search;
+    if (nextSearch !== currentSearch) {
+      navigate(`${pathname}${nextSearch}`, { replace: true });
+    }
+  }, [state, orgId, kind, targetType, targetId, opId, pathname]);
+
+  // React to external URL navigation (e.g., clicking a deep link or Back button).
+  const searchKey = searchParams.toString();
+  useEffect(() => {
+    const parsed = readUrlFilters(searchParams);
+    setState((prev) => (prev === parsed.state ? prev : parsed.state));
+    setOrgId((prev) => (prev === parsed.org_id ? prev : parsed.org_id));
+    setKind((prev) => (prev === parsed.kind ? prev : parsed.kind));
+    setTargetType((prev) => (prev === parsed.target_type ? prev : parsed.target_type));
+    setTargetId((prev) => (prev === (parsed.target_id ?? '') ? prev : (parsed.target_id ?? '')));
+    setTargetInput((prev) => (prev === (parsed.target_id ?? '') ? prev : (parsed.target_id ?? '')));
+    setOpId((prev) => (prev === (parsed.op ?? '') ? prev : (parsed.op ?? '')));
+    setOpInput((prev) => (prev === (parsed.op ?? '') ? prev : (parsed.op ?? '')));
+  }, [searchKey]);
+
+  const applyTyped = (typed: { target?: string; op?: string } = {}) => {
     const nextTarget = (typed.target ?? targetInput).trim();
-    setKind(nextKind);
+    const nextOp = (typed.op ?? opInput).trim();
     setTargetId(nextTarget);
-    return nextKind !== kind || nextTarget !== targetId;
+    setOpId(nextOp);
+    return nextTarget !== targetId || nextOp !== opId;
   };
+
   const withTypedFilters = <V,>(set: (value: V) => void) => (value: V) => {
     applyTyped();
     set(value);
   };
 
+  const withListFilter = <V,>(set: (value: V) => void) => (value: V) => {
+    setOpInput('');
+    applyTyped({ op: '' });
+    set(value);
+  };
+
+  const resetFilters = () => {
+    setState(undefined);
+    setOrgId(undefined);
+    setKind(undefined);
+    setTargetType(undefined);
+    setTargetInput('');
+    setTargetId('');
+    setOpInput('');
+    setOpId('');
+    setLimit(100);
+  };
+
+  const hasFilters = Boolean(
+    state || orgId || kind || targetType || targetInput.trim() || targetId || opInput.trim() || opId || limit !== 100,
+  );
+
+  const loadQueueDepth = () => {
+    const current = ++probeRequest.current;
+    setQueueDepth((prev) => ({ ...prev, loading: true }));
+    Promise.allSettled([
+      adminApi.get<AdminOperation[]>(`/v1/operations?state=failed&limit=${PROBE_LIMIT}`),
+      adminApi.get<AdminOperation[]>(`/v1/operations?state=running&limit=${PROBE_LIMIT}`),
+      adminApi.get<AdminOperation[]>(`/v1/operations?state=queued&limit=${PROBE_LIMIT}`),
+    ]).then(([failedRes, runningRes, queuedRes]) => {
+      if (current !== probeRequest.current) return;
+      setQueueDepth({
+        failed: failedRes.status === 'fulfilled' ? failedRes.value.length : null,
+        running: runningRes.status === 'fulfilled' ? runningRes.value.length : null,
+        queued: queuedRes.status === 'fulfilled' ? queuedRes.value.length : null,
+        loading: false,
+      });
+    });
+  };
+
   const load = () => {
     const current = ++request.current;
-    const query = (target: string | null) => {
+    const directOp = opId.trim();
+    setLoading(true);
+
+    if (directOp) {
+      adminApi
+        .get<AdminOperation>(`/v1/operations/${encodeURIComponent(directOp)}`)
+        .then((row) => {
+          if (current !== request.current) return;
+          setOperations(row ? [row] : []);
+          setError(null);
+        })
+        .catch((err: unknown) => {
+          if (current !== request.current) return;
+          setOperations([]);
+          setError(err instanceof Error ? err.message : `Operation ${directOp} not found`);
+        })
+        .finally(() => {
+          if (current === request.current) setLoading(false);
+        });
+      return;
+    }
+
+    const queryState = (effectiveState: string | undefined, target: string | null) => {
       const params = new URLSearchParams({ limit: String(limit) });
-      if (state) params.set('state', state);
+      if (effectiveState) params.set('state', effectiveState);
       if (orgId) params.set('org_id', orgId);
-      if (kind.trim()) params.set('kind', kind.trim());
+      if (kind) params.set('kind', kind);
+      if (targetType) params.set('target_type', targetType);
       if (target) params.set('target_id', target);
       return adminApi.get<AdminOperation[]>(`/v1/operations?${params}`);
     };
-    // A fork records its source sandbox by the bare UUID, so a sandbox ID or
-    // UUID reads both forms, and the two answers are merged.
+
     const typed = targetId.trim() || null;
-    const forms = typed ? sandboxTargetForms(typed) : null;
-    setLoading(true);
-    (forms ? Promise.all(forms.map(query)).then((pages) => mergeNewest(pages, limit)) : query(typed))
+    const targetForms = typed && (!targetType || targetType === 'sandbox') ? sandboxTargetForms(typed) : null;
+    const statesToQuery: (string | undefined)[] = state === 'in_flight' ? ['running', 'queued'] : [state];
+
+    const calls: Promise<AdminOperation[]>[] = [];
+    for (const s of statesToQuery) {
+      if (targetForms) {
+        for (const form of targetForms) calls.push(queryState(s, form));
+      } else {
+        calls.push(queryState(s, typed));
+      }
+    }
+
+    const promise = calls.length === 1
+      ? calls[0]
+      : Promise.all(calls).then((pages) => mergeNewest(pages, limit));
+
+    promise
       .then((rows) => {
         if (current !== request.current) return;
         setOperations(rows);
@@ -133,17 +431,22 @@ export default function OperationsPage() {
       });
   };
 
-  useEffect(load, [state, orgId, kind, targetId, limit]);
+  useEffect(load, [state, orgId, kind, targetType, targetId, opId, limit]);
   useEffect(() => {
-    adminApi.get<Organization[]>('/v1/orgs').then(setOrgs).catch((err: unknown) => message.error(err instanceof Error ? err.message : 'Failed to load organizations'));
+    loadQueueDepth();
+  }, []);
+  useEffect(() => {
+    adminApi
+      .get<Organization[]>('/v1/orgs')
+      .then(setOrgs)
+      .catch((err: unknown) => message.error(err instanceof Error ? err.message : 'Failed to load organizations'));
   }, []);
 
   const orgNames = useMemo(() => new Map(orgs.map((org) => [org.id, org.name])), [orgs]);
 
   // Resolve each distinct actor to an email. One queue per page keeps at
   // most ACTOR_LOOKUPS lookups in flight across loads; leaving the page
-  // cancels them. A failed lookup is not remembered: the next load that
-  // lists the actor tries again.
+  // cancels them.
   const [actorEmails, setActorEmails] = useState<Record<string, string>>({});
   const actorQueue = useRef<string[]>([]);
   const actorPending = useRef(new Set<string>());
@@ -160,7 +463,9 @@ export default function OperationsPage() {
       actorInFlight.current += 1;
       adminApi
         .get<User>(`/v1/users/${userId}`, { signal })
-        .then((u) => { if (!signal.aborted) setActorEmails((current) => ({ ...current, [userId]: u.email })); })
+        .then((u) => {
+          if (!signal.aborted) setActorEmails((current) => ({ ...current, [userId]: u.email }));
+        })
         .catch(() => {})
         .finally(() => {
           actorInFlight.current -= 1;
@@ -170,8 +475,9 @@ export default function OperationsPage() {
     }
   };
   useEffect(() => {
-    const missing = actorsToLookUp(operations)
-      .filter((userId) => !(userId in actorEmails) && !actorPending.current.has(userId));
+    const missing = actorsToLookUp(operations).filter(
+      (userId) => !(userId in actorEmails) && !actorPending.current.has(userId),
+    );
     for (const userId of missing) {
       actorPending.current.add(userId);
       actorQueue.current.push(userId);
@@ -179,74 +485,263 @@ export default function OperationsPage() {
     pumpActors();
   }, [operations]);
 
+  const viewSummary = useMemo(() => {
+    let succeeded = 0;
+    for (const op of operations) {
+      if (op.state === 'succeeded') succeeded += 1;
+    }
+    const span = formatWindowSpan(operations);
+    return { total: operations.length, succeeded, span };
+  }, [operations]);
+
+  const activeTriageTab: OperationsTriageTab | null =
+    !state ? 'all' : state === 'failed' ? 'failed' : state === 'in_flight' ? 'in_flight' : null;
+
+  const failedDisplay = formatBoundedCount(queueDepth.failed);
+  const inFlightDisplay = formatInFlightCount(queueDepth.running, queueDepth.queued);
+  const inFlightNumeric = (queueDepth.running ?? 0) + (queueDepth.queued ?? 0);
+  const isTruncated = !opId.trim() && operations.length === limit;
+
+  const selectTriageTab = (tab: OperationsTriageTab) => {
+    setOpInput('');
+    setOpId('');
+    if (tab === 'all') setState(undefined);
+    else if (tab === 'failed') setState('failed');
+    else setState('in_flight');
+  };
+
+  const handleRefresh = () => {
+    loadQueueDepth();
+    if (!applyTyped()) load();
+  };
+
   const columns: ColumnsType<AdminOperation> = [
     {
-      title: 'Requested', dataIndex: 'created_at', width: 180,
-      render: (v: string) => <Tooltip title={v}>{new Date(v).toLocaleString()}</Tooltip>,
+      title: 'Requested',
+      dataIndex: 'created_at',
+      width: 126,
+      render: (v: string) => (
+        <Tooltip title={v}>
+          <span className="space-tabular" style={{ whiteSpace: 'nowrap', fontSize: 12.5 }}>
+            {new Date(v).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+          </span>
+        </Tooltip>
+      ),
     },
-    { title: 'Operation', dataIndex: 'kind', width: 180, render: (v: string) => <code>{v}</code> },
-    { title: 'State', dataIndex: 'state', width: 100, render: (v: string) => <Tag color={STATE_COLORS[v] ?? 'default'}>{v}</Tag> },
-    { title: 'Target', render: (_, op) => targetLink(op) },
     {
-      title: 'Org', dataIndex: 'org_id', width: 175,
-      render: (v: string | null) => (v ? (
-        <Link href={`/dashboard/orgs/${v}`} style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
-          {orgNames.get(v) ?? v}
-        </Link>
-      ) : '—'),
+      title: 'Operation & target',
+      dataIndex: 'kind',
+      width: 310,
+      render: (v: string, op) => (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <code className="space-mono" style={{ fontSize: 12.5, color: 'var(--fg-primary)', overflowWrap: 'anywhere' }}>
+              {v}
+            </code>
+            <Tooltip title={`Click to filter by ${op.id}`}>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpInput(op.id);
+                  setOpId(op.id);
+                }}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  padding: 0,
+                  cursor: 'pointer',
+                  fontSize: 11,
+                  color: 'var(--fg-tertiary)',
+                }}
+                className="space-mono"
+              >
+                {op.id}
+              </button>
+            </Tooltip>
+          </div>
+          <div style={{ fontSize: 11.5, overflowWrap: 'anywhere' }}>{targetLink(op)}</div>
+        </div>
+      ),
     },
-    { title: 'Via', dataIndex: 'api_product', width: 80, render: (v: string | null) => v || '—' },
     {
-      title: <Tooltip title="The user the operation was recorded for. Creates through the admin API record the sandbox owner.">Recorded for</Tooltip>,
-      dataIndex: 'actor_user_id', width: 250,
-      render: (v: string | null, op) => (v ? (
-        <Link href={`/dashboard/users/${v}`} style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
-          {op.actor_email ?? actorEmails[v] ?? v}
-        </Link>
-      ) : '—'),
+      title: 'State',
+      dataIndex: 'state',
+      width: 112,
+      render: (v: string) => (
+        <StatusPill tone={stateTone(v)} icon={stateIcon(v)}>
+          {v}
+        </StatusPill>
+      ),
     },
-    { title: 'Attempts', dataIndex: 'attempts', width: 85 },
-    { title: 'Result', render: (_, op) => resultCell(op) },
+    {
+      title: 'Organization & actor',
+      dataIndex: 'org_id',
+      width: 230,
+      render: (v: string | null, op) => {
+        const actor = op.actor_user_id ? (op.actor_email ?? actorEmails[op.actor_user_id] ?? op.actor_user_id) : null;
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            {v ? (
+              <Link href={`/dashboard/orgs/${v}`} style={{ fontSize: 12.5, overflowWrap: 'anywhere' }}>
+                {orgNames.get(v) ?? v}
+              </Link>
+            ) : (
+              <span style={{ color: 'var(--fg-tertiary)' }}>-</span>
+            )}
+            {op.actor_user_id && actor ? (
+              <Link
+                href={`/dashboard/users/${op.actor_user_id}`}
+                style={{ fontSize: 11.5, color: 'var(--fg-secondary)', overflowWrap: 'anywhere' }}
+              >
+                {actor}
+              </Link>
+            ) : null}
+          </div>
+        );
+      },
+    },
+    {
+      title: 'Result',
+      render: (_, op) => (
+        <div style={{ overflowWrap: 'anywhere', wordBreak: 'break-word', lineHeight: 1.4 }}>
+          {resultCell(op)}
+        </div>
+      ),
+    },
+  ];
+
+  const triageTabs: { key: OperationsTriageTab; label: string; badge?: string }[] = [
+    { key: 'all', label: 'All recent' },
+    { key: 'failed', label: 'Failed', badge: queueDepth.failed !== null ? failedDisplay : undefined },
+    { key: 'in_flight', label: 'In flight', badge: queueDepth.running !== null && queueDepth.queued !== null ? inFlightDisplay : undefined },
   ];
 
   return (
     <div>
-      <Space align="center" style={{ width: '100%', justifyContent: 'space-between' }}>
-        <div>
-          <Title level={3} style={{ marginBottom: 4 }}>Operations</Title>
-          <Text type="secondary">Lifecycle operations across every organization, newest first.</Text>
-        </div>
-        <Button icon={<ReloadOutlined />} onClick={() => { if (!applyTyped()) load(); }} loading={loading}>Refresh</Button>
-      </Space>
-      <Space wrap style={{ margin: '16px 0' }}>
-        <Select allowClear placeholder="State" value={state} onChange={withTypedFilters(setState)} style={{ width: 150 }} options={STATES.map((s) => ({ value: s, label: s }))} />
-        <Select
-          allowClear
-          placeholder="Organization"
-          value={orgId}
-          onChange={withTypedFilters(setOrgId)}
-          style={{ width: 200 }}
-          options={orgs.map((org) => ({ value: org.id, label: org.name }))}
+      <PageHeader
+        title="Operations"
+        subtitle="Track asynchronous lifecycle mutations, template builds, and node drain jobs"
+        actions={
+          <Tooltip title="Refresh operations and queue probes">
+            <Button
+              shape="circle"
+              icon={<IconRefresh size={16} stroke={1.75} />}
+              onClick={handleRefresh}
+              loading={loading || queueDepth.loading}
+              aria-label="Refresh operations"
+            />
+          </Tooltip>
+        }
+      />
+
+      <div className="space-metric-strip">
+        <MetricCard
+          label="Failed (fleet)"
+          value={failedDisplay}
+          tone={(queueDepth.failed ?? 0) > 0 ? 'negative' : 'neutral'}
+          meta={state === 'failed' ? 'Filtered to failed (click to show all)' : 'Independent probe (capped at 25+)'}
+          icon={<IconAlertCircle size={15} stroke={1.75} />}
+          onClick={() => selectTriageTab(state === 'failed' ? 'all' : 'failed')}
         />
+        <MetricCard
+          label="In flight (fleet)"
+          value={inFlightDisplay}
+          tone={inFlightNumeric > 0 ? 'warning' : 'neutral'}
+          meta={`${formatBoundedCount(queueDepth.running)} running · ${formatBoundedCount(queueDepth.queued)} queued`}
+          icon={<IconClock size={15} stroke={1.75} />}
+          onClick={() => selectTriageTab(state === 'in_flight' ? 'all' : 'in_flight')}
+        />
+        <MetricCard
+          label="Loaded rows"
+          value={viewSummary.total}
+          meta={
+            opId.trim()
+              ? `Direct lookup: ${opId.trim()}`
+              : viewSummary.span
+                ? `Newest ${limit} · spans ${viewSummary.span}`
+                : `Newest ${limit} requested`
+          }
+          icon={<IconActivity size={15} stroke={1.75} />}
+          onClick={state ? () => selectTriageTab('all') : undefined}
+        />
+        <MetricCard
+          label="Succeeded in view"
+          value={viewSummary.succeeded}
+          tone="positive"
+          meta={state === 'succeeded' ? 'Filtered to succeeded' : `In current ${viewSummary.total}-row window`}
+          icon={<IconCircleCheck size={15} stroke={1.75} />}
+          onClick={() => withListFilter(setState)(state === 'succeeded' ? undefined : 'succeeded')}
+        />
+      </div>
+
+      <div className="space-triage-tabs" role="tablist" aria-label="Operation triage">
+        {triageTabs.map((item) => (
+          <button
+            key={item.key}
+            type="button"
+            role="tab"
+            aria-selected={activeTriageTab === item.key}
+            className="space-triage-pill"
+            data-active={activeTriageTab === item.key ? 'true' : 'false'}
+            onClick={() => selectTriageTab(item.key)}
+          >
+            <span>{item.label}</span>
+            {item.badge !== undefined ? <span className="space-triage-count">{item.badge}</span> : null}
+          </button>
+        ))}
+      </div>
+
+      <div className="space-filter-bar">
         <Input
           allowClear
-          placeholder="Kind, e.g. suspend_sandbox"
-          value={kindInput}
+          placeholder="Operation ID (op_...)"
+          prefix={<IconSearch size={14} stroke={1.75} style={{ color: 'var(--fg-tertiary)' }} />}
+          value={opInput}
           onChange={(e) => {
-            setKindInput(e.target.value);
-            if (!e.target.value) applyTyped({ kind: '' });
+            setOpInput(e.target.value);
+            if (!e.target.value) applyTyped({ op: '' });
           }}
           onPressEnter={() => applyTyped()}
-          style={{ width: 220 }}
+          style={{ flex: '1 1 170px', minWidth: 0, maxWidth: '100%' }}
+          aria-label="Operation ID"
+        />
+        <Select
+          allowClear
+          placeholder="State"
+          value={state === 'in_flight' ? undefined : state}
+          onChange={withListFilter(setState)}
+          style={{ flex: '1 1 130px', minWidth: 0, maxWidth: '100%' }}
+          options={STATES.map((s) => ({ value: s, label: s }))}
+          aria-label="State"
+        />
+        <Select
+          allowClear
+          showSearch
+          placeholder="Kind"
+          value={kind}
+          onChange={withListFilter(setKind)}
+          style={{ flex: '1 1 175px', minWidth: 0, maxWidth: '100%' }}
+          options={OPERATION_KINDS.map((k) => ({ value: k, label: k }))}
           aria-label="Kind"
+        />
+        <Select
+          allowClear
+          placeholder="Target type"
+          value={targetType}
+          onChange={withListFilter(setTargetType)}
+          style={{ flex: '1 1 130px', minWidth: 0, maxWidth: '100%' }}
+          options={TARGET_TYPES.map((t) => ({ value: t, label: t }))}
+          aria-label="Target type"
         />
         <Input
           allowClear
-          placeholder="Target ID, e.g. sbx_… (Enter to apply)"
+          placeholder="Target ID"
           title="Forks are listed under their source sandbox's bare UUID; an sbx_ ID or a UUID finds both."
           suffix={
-            <Tooltip title="Forks are listed under their source sandbox's bare UUID. An sbx_ ID or a bare UUID, dashed or not, in either case, searches both forms, so the sandbox's own operations and its forks are included.">
-              <InfoCircleOutlined style={{ color: 'rgba(0,0,0,0.45)' }} />
+            <Tooltip title="Forks are listed under their source sandbox's bare UUID. An sbx_ ID or a bare UUID, dashed or not, searches both forms so the sandbox's own operations and its forks are included.">
+              <span style={{ display: 'inline-flex', color: 'var(--fg-tertiary)' }}>
+                <IconInfoCircle size={15} stroke={1.75} />
+              </span>
             </Tooltip>
           }
           value={targetInput}
@@ -255,29 +750,194 @@ export default function OperationsPage() {
             if (!e.target.value) applyTyped({ target: '' });
           }}
           onPressEnter={() => applyTyped()}
-          style={{ width: 320 }}
+          style={{ flex: '1 1 155px', minWidth: 0, maxWidth: '100%' }}
           aria-label="Target ID"
         />
-        <Select value={limit} onChange={withTypedFilters(setLimit)} style={{ width: 140 }} options={[50, 100, 250].map((n) => ({ value: n, label: `Newest ${n}` }))} />
-      </Space>
+        <Select
+          allowClear
+          showSearch
+          optionFilterProp="label"
+          placeholder="Organization"
+          value={orgId}
+          onChange={withListFilter(setOrgId)}
+          style={{ flex: '1 1 150px', minWidth: 0, maxWidth: '100%' }}
+          options={orgs.map((org) => ({ value: org.id, label: org.name }))}
+          aria-label="Organization"
+        />
+        <Select
+          value={limit}
+          onChange={withTypedFilters(setLimit)}
+          style={{ width: 120, flexShrink: 0 }}
+          options={[50, 100, API_MAX_LIMIT].map((n) => ({ value: n, label: `Newest ${n}` }))}
+          aria-label="Row limit"
+        />
+        <Button
+          onClick={() => {
+            if (!applyTyped()) load();
+          }}
+        >
+          Apply
+        </Button>
+        <Button
+          type="text"
+          icon={<IconRotate size={15} stroke={1.75} />}
+          onClick={resetFilters}
+          disabled={!hasFilters}
+        >
+          Reset
+        </Button>
+      </div>
+
+      {isTruncated ? (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            marginBottom: 10,
+            fontSize: 12.5,
+            color: 'var(--fg-secondary)',
+          }}
+        >
+          <IconInfoCircle size={14} stroke={1.75} style={{ flexShrink: 0 }} />
+          <span className="space-tabular">
+            Showing newest {limit} matching{viewSummary.span ? ` (spans ${viewSummary.span}; API cap ${API_MAX_LIMIT})` : ` (API cap ${API_MAX_LIMIT})`}. Narrow by state, kind, org, target, or operation ID to look further back.
+          </span>
+        </div>
+      ) : null}
+
       {error ? (
         <Alert
           type="error"
           showIcon
           title={operations.length ? `${error}. The rows below are from the previous filters.` : error}
-          style={{ marginBottom: 12 }}
+          style={{ marginBottom: 14 }}
         />
       ) : null}
-      <Table
-        columns={columns}
-        dataSource={operations}
-        rowKey="id"
-        size="small"
-        loading={loading}
-        scroll={{ x: 1300 }}
-        pagination={tablePagination('operations')}
-        locale={{ emptyText: error ? 'Not loaded' : 'No operations match these filters' }}
-      />
+
+      <SectionPanel noPadding>
+        <div className="space-desktop-only">
+          <Table
+            className="compact-table"
+            columns={columns}
+            dataSource={operations}
+            rowKey="id"
+            size="small"
+            loading={loading}
+            scroll={{ x: 960 }}
+            pagination={tablePagination('operations')}
+            locale={{ emptyText: error ? 'Not loaded' : 'No operations match these filters' }}
+          />
+        </div>
+
+        <div className="space-mobile-only">
+          {operations.length === 0 ? (
+            <div style={{ padding: 18, fontSize: 13, color: 'var(--fg-secondary)' }}>
+              {loading ? 'Loading operations...' : error ? 'Not loaded' : 'No operations match these filters'}
+            </div>
+          ) : (
+            <div className="space-mobile-list">
+              {operations.map((op) => {
+                const actor = op.actor_user_id
+                  ? (op.actor_email ?? actorEmails[op.actor_user_id] ?? op.actor_user_id)
+                  : null;
+                return (
+                  <div key={op.id} className="space-mobile-row">
+                    <div className="space-mobile-row-head">
+                      <code
+                        className="space-mono"
+                        style={{
+                          fontSize: 13,
+                          fontWeight: 500,
+                          color: 'var(--fg-primary)',
+                          overflowWrap: 'anywhere',
+                          minWidth: 0,
+                        }}
+                      >
+                        {op.kind}
+                      </code>
+                      <span style={{ flexShrink: 0 }}>
+                        <StatusPill tone={stateTone(op.state)} icon={stateIcon(op.state)}>
+                          {op.state}
+                        </StatusPill>
+                      </span>
+                    </div>
+
+                    <div
+                      className="space-mono"
+                      style={{
+                        fontSize: 11.5,
+                        overflowWrap: 'anywhere',
+                      }}
+                    >
+                      {targetLink(op)}
+                    </div>
+
+                    <div className="space-mobile-row-meta" style={{ justifyContent: 'space-between' }}>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', flexWrap: 'wrap', gap: '4px 10px', minWidth: 0 }}>
+                        {op.org_id ? (
+                          <Link
+                            href={`/dashboard/orgs/${op.org_id}`}
+                            className="space-inline-link"
+                            style={{
+                              overflowWrap: 'anywhere',
+                            }}
+                          >
+                            {orgNames.get(op.org_id) ?? op.org_id}
+                          </Link>
+                        ) : (
+                          <span style={{ color: 'var(--fg-tertiary)' }}>-</span>
+                        )}
+                        {op.actor_user_id && actor ? (
+                          <Link
+                            href={`/dashboard/users/${op.actor_user_id}`}
+                            style={{
+                              color: 'var(--fg-secondary)',
+                              textDecoration: 'none',
+                              overflowWrap: 'anywhere',
+                            }}
+                          >
+                            {actor}
+                          </Link>
+                        ) : null}
+                      </div>
+                      <Tooltip title={op.created_at}>
+                        <span
+                          className="space-tabular"
+                          style={{
+                            whiteSpace: 'nowrap',
+                            marginLeft: 'auto',
+                            color: 'var(--fg-tertiary)',
+                          }}
+                        >
+                          {new Date(op.created_at).toLocaleString([], {
+                            month: 'short',
+                            day: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                      </Tooltip>
+                    </div>
+
+                    <div
+                      style={{
+                        fontSize: 12.5,
+                        overflowWrap: 'anywhere',
+                        wordBreak: 'break-word',
+                        lineHeight: 1.4,
+                        minWidth: 0,
+                      }}
+                    >
+                      {resultCell(op)}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </SectionPanel>
     </div>
   );
 }

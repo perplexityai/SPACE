@@ -1,18 +1,24 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Link } from 'wouter';
+import { App, Button, Form, Input, Modal, Popconfirm, Select, Table, Tooltip, Typography } from 'antd';
+import { IconPlus, IconRefresh, IconSearch, IconTrash } from '@tabler/icons-react';
+import type { ColumnsType } from 'antd/es/table';
+
+import { PageHeader, SectionPanel, StatusPill } from '@/components/ui-primitives';
 import { adminApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { AdminUser, Organization, UserRole } from '@/lib/types';
-import { Table, Button, Form, Input, Select, Typography, Popconfirm, App, Card, Space, Tag } from 'antd';
-import { assignableRoleOptions, canDeleteUser, canManageUserRole, roleChangeConfirmation, roleColors, roleLabels } from '@/lib/userRoles';
-import { PlusOutlined, DeleteOutlined } from '@ant-design/icons';
 import { USER_DELETE_CONSEQUENCES, userDeleteFailureMessage } from '@/lib/user-delete';
 import { passwordChangeOutcome } from '@/lib/user-password';
-import { Link } from 'wouter';
-import type { ColumnsType } from 'antd/es/table';
+import {
+  assignableRoleOptions,
+  canDeleteUser,
+  canManageUserRole,
+  roleChangeConfirmation,
+  roleLabels,
+} from '@/lib/userRoles';
 
-const { Title } = Typography;
-
-export default function UsersPage() {
+export default function UsersPage({ embedded = false }: { embedded?: boolean }) {
   const { message, modal } = App.useApp();
   const { user: currentUser, org: currentOrg, cluster, authMode } = useAuth();
   const createPasswordHint = passwordChangeOutcome(authMode, false).createHint;
@@ -20,50 +26,119 @@ export default function UsersPage() {
   const [selectedOrgId, setSelectedOrgId] = useState('');
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [loading, setLoading] = useState(false);
+  const [query, setQuery] = useState('');
   const [updatingRoleId, setUpdatingRoleId] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [creating, setCreating] = useState(false);
   const [form] = Form.useForm();
+  const createFormId = useId();
   const createRoleOptions = assignableRoleOptions(currentUser, cluster);
   const visibleOrgIds = orgs.map((org) => org.id);
 
+  const selectedOrgRef = useRef(selectedOrgId);
+  selectedOrgRef.current = selectedOrgId;
+  const usersLoadRequest = useRef(0);
+  const usersLoadAbortRef = useRef<AbortController | null>(null);
+
   useEffect(() => {
-    adminApi.get<Organization[]>('/v1/orgs').then((orgs) => {
-      setOrgs(orgs);
-      if (orgs.length > 0 && !selectedOrgId) {
-        setSelectedOrgId((orgs.find((org) => org.id === currentOrg?.id) ?? orgs[0]).id);
-      }
-    }).catch((err: any) => message.error(err.message));
+    const controller = new AbortController();
+    adminApi
+      .get<Organization[]>('/v1/orgs', { signal: controller.signal })
+      .then((loaded) => {
+        if (controller.signal.aborted) return;
+        setOrgs(loaded);
+        if (loaded.length > 0 && !selectedOrgRef.current) {
+          setSelectedOrgId((loaded.find((org) => org.id === currentOrg?.id) ?? loaded[0]).id);
+        }
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        message.error(err instanceof Error ? err.message : 'Failed to load organizations');
+      });
+    return () => controller.abort();
   }, []);
+
+  const loadUsers = (orgId: string) => {
+    if (!orgId) return;
+    const requestId = ++usersLoadRequest.current;
+    usersLoadAbortRef.current?.abort();
+    const controller = new AbortController();
+    usersLoadAbortRef.current = controller;
+    setLoading(true);
+    adminApi
+      .get<AdminUser[]>(`/v1/orgs/${orgId}/users`, { signal: controller.signal })
+      .then((loaded) => {
+        if (controller.signal.aborted || requestId !== usersLoadRequest.current || selectedOrgRef.current !== orgId) return;
+        setUsers(loaded);
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted || requestId !== usersLoadRequest.current || selectedOrgRef.current !== orgId) return;
+        setUsers([]);
+        message.error(err instanceof Error ? err.message : 'Failed to load users');
+      })
+      .finally(() => {
+        if (usersLoadAbortRef.current === controller) usersLoadAbortRef.current = null;
+        if (!controller.signal.aborted && requestId === usersLoadRequest.current) setLoading(false);
+      });
+  };
 
   useEffect(() => {
     if (selectedOrgId) {
-      setLoading(true);
-      adminApi
-        .get<AdminUser[]>(`/v1/orgs/${selectedOrgId}/users`)
-        .then(setUsers)
-        .catch((err: any) => {
-          setUsers([]);
-          message.error(err.message);
-        })
-        .finally(() => setLoading(false));
+      loadUsers(selectedOrgId);
     }
+    return () => {
+      usersLoadRequest.current += 1;
+      usersLoadAbortRef.current?.abort();
+      usersLoadAbortRef.current = null;
+    };
   }, [selectedOrgId]);
 
+  const openCreate = () => {
+    form.resetFields();
+    form.setFieldsValue({ role: 'member' });
+    setCreateOpen(true);
+  };
+
   const handleCreate = async (values: { email: string; password: string; display_name: string; role: UserRole }) => {
+    const targetOrgId = selectedOrgId;
+    if (!targetOrgId) return;
+    setCreating(true);
     try {
-      await adminApi.post(`/v1/orgs/${selectedOrgId}/users`, values);
+      await adminApi.post(`/v1/orgs/${targetOrgId}/users`, values);
+      setCreateOpen(false);
       form.resetFields();
-      const updated = await adminApi.get<AdminUser[]>(`/v1/orgs/${selectedOrgId}/users`);
-      setUsers(updated);
+      if (selectedOrgRef.current === targetOrgId) {
+        const requestId = ++usersLoadRequest.current;
+        usersLoadAbortRef.current?.abort();
+        const controller = new AbortController();
+        usersLoadAbortRef.current = controller;
+        try {
+          const updated = await adminApi.get<AdminUser[]>(`/v1/orgs/${targetOrgId}/users`, {
+            signal: controller.signal,
+          });
+          if (!controller.signal.aborted && requestId === usersLoadRequest.current && selectedOrgRef.current === targetOrgId) {
+            setUsers(updated);
+          }
+        } finally {
+          if (usersLoadAbortRef.current === controller) usersLoadAbortRef.current = null;
+          if (!controller.signal.aborted && requestId === usersLoadRequest.current) setLoading(false);
+        }
+      }
       message.success('User created');
-    } catch (err: any) {
-      message.error(err.message);
+    } catch (err: unknown) {
+      message.error(err instanceof Error ? err.message : 'Failed to create user');
+    } finally {
+      setCreating(false);
     }
   };
 
   const handleRoleChange = (target: AdminUser, role: UserRole) => {
     if (target.role === role) return;
     modal.confirm({
-      ...roleChangeConfirmation(target.email, role, { inManagingOrg: cluster ? target.org_id === cluster.managing_org_id : null, currentRole: target.role }),
+      ...roleChangeConfirmation(target.email, role, {
+        inManagingOrg: cluster ? target.org_id === cluster.managing_org_id : null,
+        currentRole: target.role,
+      }),
       onOk: () => applyRole(target, role),
     });
   };
@@ -72,10 +147,14 @@ export default function UsersPage() {
     setUpdatingRoleId(target.id);
     try {
       const updated = await adminApi.put<AdminUser>(`/v1/users/${target.id}/role`, { role });
+      usersLoadRequest.current += 1;
+      usersLoadAbortRef.current?.abort();
+      usersLoadAbortRef.current = null;
+      setLoading(false);
       setUsers((current) => current.map((user) => (user.id === updated.id ? updated : user)));
       message.success('Role updated');
-    } catch (err: any) {
-      message.error(err.message);
+    } catch (err: unknown) {
+      message.error(err instanceof Error ? err.message : 'Failed to update role');
     } finally {
       setUpdatingRoleId(null);
     }
@@ -84,19 +163,33 @@ export default function UsersPage() {
   const handleDelete = async (id: string) => {
     try {
       await adminApi.delete(`/v1/users/${id}`);
-      setUsers(users.filter((u) => u.id !== id));
+      usersLoadRequest.current += 1;
+      usersLoadAbortRef.current?.abort();
+      usersLoadAbortRef.current = null;
+      setLoading(false);
+      setUsers((current) => current.filter((u) => u.id !== id));
       message.success('User deleted');
     } catch (err: unknown) {
       message.error(userDeleteFailureMessage(err));
     }
   };
 
+  const filteredUsers = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return users;
+    return users.filter((u) =>
+      [u.email, u.display_name, roleLabels[u.role]].some((v) => v?.toLowerCase().includes(needle)),
+    );
+  }, [users, query]);
+
   const columns: ColumnsType<AdminUser> = [
     {
       title: 'Email',
       dataIndex: 'email',
       render: (email: string, record: AdminUser) => (
-        <Link href={`/dashboard/users/${record.id}`}>{email}</Link>
+        <Link href={`/dashboard/users/${record.id}`} style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+          {email}
+        </Link>
       ),
     },
     {
@@ -109,11 +202,15 @@ export default function UsersPage() {
     {
       title: 'Role',
       dataIndex: 'role',
-      width: 180,
+      width: 195,
       render: (role: UserRole, record: AdminUser) => {
         const options = assignableRoleOptions(currentUser, cluster);
         if (!canManageUserRole(currentUser, record, cluster, visibleOrgIds) || options.length === 0) {
-          return <Tag color={roleColors[role]}>{roleLabels[role]}</Tag>;
+          return (
+            <StatusPill tone={role === 'organization_admin' ? 'info' : 'neutral'}>
+              {roleLabels[role]}
+            </StatusPill>
+          );
         }
 
         return (
@@ -134,14 +231,15 @@ export default function UsersPage() {
       dataIndex: 'password_login_configured',
       width: 150,
       render: (configured: boolean) => (
-        <Tag color={configured ? 'green' : 'default'}>
+        <StatusPill tone={configured ? 'positive' : 'neutral'}>
           {configured ? 'Configured' : 'Not configured'}
-        </Tag>
+        </StatusPill>
       ),
     },
     {
       title: 'Actions',
-      width: 100,
+      width: 90,
+      align: 'right',
       render: (_, record) => {
         const canDelete = canDeleteUser(currentUser, record, cluster, visibleOrgIds);
         return (
@@ -156,9 +254,10 @@ export default function UsersPage() {
             <Button
               type="text"
               danger
-              icon={<DeleteOutlined />}
+              icon={<IconTrash size={15} stroke={1.75} />}
               size="small"
               disabled={!canDelete}
+              aria-label={`Delete ${record.email}`}
             />
           </Popconfirm>
         );
@@ -166,65 +265,140 @@ export default function UsersPage() {
     },
   ];
 
+  const selectedOrgName = orgs.find((o) => o.id === selectedOrgId)?.name ?? 'this organization';
+
+  const createButton = (
+    <Button
+      type="primary"
+      icon={<IconPlus size={16} stroke={1.75} />}
+      onClick={openCreate}
+      disabled={!selectedOrgId}
+    >
+      Create user
+    </Button>
+  );
+
+  const refreshButton = (
+    <Tooltip title="Refresh users">
+      <Button
+        shape="circle"
+        icon={<IconRefresh size={16} stroke={1.75} />}
+        onClick={() => loadUsers(selectedOrgId)}
+        loading={loading}
+        disabled={!selectedOrgId}
+        aria-label="Refresh users"
+      />
+    </Tooltip>
+  );
+
   return (
     <div>
-      <Title level={3}>Users</Title>
+      {!embedded ? (
+        <PageHeader
+          title="Users"
+          subtitle="Manage organization accounts, operator roles, and password login status"
+          actions={
+            <>
+              {refreshButton}
+              {createButton}
+            </>
+          }
+        />
+      ) : null}
 
-      <Space style={{ marginBottom: 16 }}>
-        <Typography.Text>Organization:</Typography.Text>
-        <Select
-          value={selectedOrgId}
-          onChange={setSelectedOrgId}
-          style={{ width: 300 }}
+      <div className="space-filter-bar" style={{ justifyContent: 'space-between' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flex: '1 1 auto' }}>
+          <Select
+            value={selectedOrgId || undefined}
+            onChange={setSelectedOrgId}
+            placeholder="Select organization"
+            style={{ width: 340, maxWidth: '100%' }}
+            aria-label="Organization"
+          >
+            {orgs.map((o) => (
+              <Select.Option key={o.id} value={o.id}>
+                {o.name} ({o.slug})
+              </Select.Option>
+            ))}
+          </Select>
+          <Input
+            allowClear
+            prefix={<IconSearch size={15} stroke={1.75} style={{ color: 'var(--fg-tertiary)' }} />}
+            placeholder="Search by email or name"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            style={{ width: 260, maxWidth: '100%' }}
+          />
+        </div>
+        {embedded ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {refreshButton}
+            {createButton}
+          </div>
+        ) : null}
+      </div>
+
+      <SectionPanel noPadding>
+        <Table
+          className="compact-table"
+          columns={columns}
+          dataSource={filteredUsers}
+          rowKey="id"
+          loading={loading}
+          size="small"
+          pagination={false}
+          locale={{ emptyText: query.trim() ? 'No users match' : 'No users in this organization' }}
+        />
+      </SectionPanel>
+
+      <Modal
+        title={`Create user in ${selectedOrgName}`}
+        open={createOpen}
+        onCancel={() => {
+          if (!creating) setCreateOpen(false);
+        }}
+        okText="Create user"
+        okButtonProps={{ htmlType: 'submit', form: createFormId }}
+        confirmLoading={creating}
+        cancelButtonProps={{ disabled: creating }}
+        closable={!creating}
+        mask={{ closable: !creating }}
+        destroyOnHidden
+      >
+        <Form
+          id={createFormId}
+          form={form}
+          layout="vertical"
+          onFinish={handleCreate}
+          initialValues={{ role: 'member' }}
+          disabled={creating}
+          preserve={false}
         >
-          {orgs.map((o) => (
-            <Select.Option key={o.id} value={o.id}>
-              {o.name} ({o.slug})
-            </Select.Option>
-          ))}
-        </Select>
-      </Space>
-
-      <Card size="small" style={{ marginBottom: 24 }}>
-        <Form form={form} layout="inline" onFinish={handleCreate} initialValues={{ role: 'member' }}>
-          <Form.Item name="email" rules={[{ required: true }]}>
-            <Input placeholder="Email" />
+          <Form.Item name="email" label="Email" rules={[{ required: true, message: 'Email is required' }]}>
+            <Input placeholder="operator@example.com" autoComplete="off" />
           </Form.Item>
-          <Form.Item name="password" rules={[{ required: true }]}>
-            <Input.Password placeholder="Password" />
+          <Form.Item name="display_name" label="Display name" rules={[{ required: true, message: 'Display name is required' }]}>
+            <Input placeholder="Full name" autoComplete="off" />
           </Form.Item>
-          <Form.Item name="display_name" rules={[{ required: true }]}>
-            <Input placeholder="Display Name" />
+          <Form.Item name="password" label="Password" rules={[{ required: true, message: 'Password is required' }]}>
+            <Input.Password placeholder="Password" autoComplete="new-password" />
           </Form.Item>
-          <Form.Item name="role">
-            <Select style={{ width: 180 }}>
+          <Form.Item name="role" label="Role">
+            <Select>
               {createRoleOptions.map((option) => (
-                <Select.Option key={option.value} value={option.value}>{option.label}</Select.Option>
+                <Select.Option key={option.value} value={option.value}>
+                  {option.label}
+                </Select.Option>
               ))}
             </Select>
           </Form.Item>
-          <Form.Item>
-            <Button type="primary" htmlType="submit" icon={<PlusOutlined />}>
-              Create
-            </Button>
-          </Form.Item>
         </Form>
         {createPasswordHint ? (
-          <Typography.Paragraph type="secondary" style={{ marginTop: 8, marginBottom: 0 }}>
+          <Typography.Paragraph type="secondary" style={{ marginTop: 4, marginBottom: 0, fontSize: 12.5 }}>
             {createPasswordHint}
           </Typography.Paragraph>
         ) : null}
-      </Card>
-
-      <Table
-        columns={columns}
-        dataSource={users}
-        rowKey="id"
-        loading={loading}
-        size="middle"
-        pagination={false}
-      />
-
+      </Modal>
     </div>
   );
 }
