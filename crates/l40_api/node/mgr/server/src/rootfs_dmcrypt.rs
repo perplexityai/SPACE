@@ -512,7 +512,17 @@ pub struct PrepareParams<'a> {
 /// path for Firecracker. Idempotent: if the composite already exists this
 /// returns it without touching anything. On any failure after a device is
 /// created, the partial stack is unwound before the error is returned.
+#[cfg(test)]
 pub async fn prepare(params: PrepareParams<'_>) -> Result<PreparedRootfs, DmCryptError> {
+    prepare_in(params, None).await
+}
+
+/// [`prepare`] that opens the origin and COW by name in `pinned`, so a renamed
+/// entry can't redirect the build, and refuses a missing COW.
+pub async fn prepare_in(
+    params: PrepareParams<'_>,
+    pinned: Option<std::fs::File>,
+) -> Result<PreparedRootfs, DmCryptError> {
     let PrepareParams {
         sandbox_id,
         origin_path,
@@ -536,8 +546,13 @@ pub async fn prepare(params: PrepareParams<'_>) -> Result<PreparedRootfs, DmCryp
     }
     let (origin, origin_bytes) = {
         let path = origin_path.clone();
+        let dir = pinned.as_ref().map(std::fs::File::try_clone).transpose();
+        let dir = dir.map_err(device_backing::error)?;
         device_backing::blocking(move || {
-            let origin = Backing::require(Backing::open(&path, false)?)?;
+            let origin = match (dir, path.file_name().unwrap_or_default()) {
+                (Some(dir), name) => Backing::open_pinned(dir, name, false)?,
+                (None, _) => Backing::require(Backing::open(&path, false)?)?,
+            };
             let size = origin.file.metadata()?.len();
             Ok((origin, size))
         })
@@ -561,7 +576,8 @@ pub async fn prepare(params: PrepareParams<'_>) -> Result<PreparedRootfs, DmCryp
     // Remove only the partial stack, preserving any committed COW bytes.
     release(&sandbox_id, &origin_path).await?;
     // Run the fallible build; on any error unwind whatever we created.
-    match build_stack(&sandbox_id, origin, cow_path, rootfs_size_bytes, dek).await {
+    let cow = (cow_path, pinned);
+    match build_stack(&sandbox_id, origin, cow, rootfs_size_bytes, dek).await {
         Ok(()) => Ok(PreparedRootfs { mapper_path }),
         Err(e) => {
             // Best-effort unwind; surface the original error, not the cleanup's.
@@ -648,7 +664,7 @@ async fn stage_restore_cow(
 async fn build_stack(
     sandbox_id: &SandboxId,
     origin: Backing,
-    cow_path: PathBuf,
+    (cow_path, pinned): (PathBuf, Option<std::fs::File>),
     rootfs_size_bytes: u64,
     dek: &[u8],
 ) -> Result<(), DmCryptError> {
@@ -684,10 +700,14 @@ async fn build_stack(
         .file_name()
         .ok_or_else(|| device_backing::error(std::io::ErrorKind::InvalidInput.into()))?
         .to_owned();
+    let pinned_name = cow_name.clone();
     let (cow_backing, cow_loop, fresh) = device_backing::blocking(move || {
-        let (cow_backing, fresh) = match Backing::open(&cow_path, true)? {
-            Some(file) => (file, false),
-            None => (Backing::create_unpublished(&cow_path)?, true),
+        let (cow_backing, fresh) = match pinned {
+            Some(dir) => (Backing::open_pinned(dir, &pinned_name, true)?, false),
+            None => match Backing::open(&cow_path, true)? {
+                Some(file) => (file, false),
+                None => (Backing::create_unpublished(&cow_path)?, true),
+            },
         };
         if fresh {
             cow_backing.resize(cow_backing_size_bytes(origin_bytes))?;

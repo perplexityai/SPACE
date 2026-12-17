@@ -218,7 +218,7 @@ impl NodeManagerService {
             }
             (_, source) => source,
         };
-        let prepared = rootfs_dmcrypt::prepare(rootfs_dmcrypt::PrepareParams {
+        let params = rootfs_dmcrypt::PrepareParams {
             sandbox_id,
             origin_path: origin_path.clone(),
             cow_path,
@@ -227,8 +227,10 @@ impl NodeManagerService {
             // caller-supplied size to cross-check.
             rootfs_size_bytes: 0,
             dek: &target_key.plaintext_dek,
-        })
-        .await;
+        };
+        let pinned = clone.as_ref().map(std::fs::File::try_clone).transpose();
+        let pinned = pinned.map_err(super::artifact_fs::error)?;
+        let prepared = rootfs_dmcrypt::prepare_in(params, pinned).await;
         let prepared = record_outcome(&metric, prepared)?;
         // plaintext_dek drops here → Zeroizing scrubs it; cryptsetup already
         // loaded the key into the kernel keyring.

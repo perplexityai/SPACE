@@ -342,7 +342,7 @@ pub(super) fn prepare_pinned_clone_in(
     let clone = open_pending_clone_as(sandbox, disk, CloneDisk::Any)?;
     refuse_other_trial_clones(sandbox, disk)?;
     let parent = clone.try_clone().map_err(artifact_fs::error)?;
-    let rootfs = crate::device_backing::Backing::open_pinned(parent, OsStr::new(ROOTFS))
+    let rootfs = crate::device_backing::Backing::open_pinned(parent, OsStr::new(ROOTFS), true)
         .map_err(artifact_fs::error)?;
     super::launch_prepare::validate_rootfs_file(&rootfs.file)?;
     trusted_paths::reown(&rootfs.file, uid)?;

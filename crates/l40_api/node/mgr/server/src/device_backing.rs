@@ -192,9 +192,18 @@ impl Backing {
         self.parent.sync_all()
     }
 
-    /// Open an existing file writable through an already pinned parent.
-    pub(crate) fn open_pinned(parent: File, name: &std::ffi::OsStr) -> io::Result<Self> {
-        Self::open_at(parent, name, OFlag::O_RDWR)
+    /// Open an existing file through an already pinned parent.
+    pub(crate) fn open_pinned(
+        parent: File,
+        name: &std::ffi::OsStr,
+        writable: bool,
+    ) -> io::Result<Self> {
+        let read = if writable {
+            OFlag::O_RDWR
+        } else {
+            OFlag::O_RDONLY
+        };
+        Self::open_at(parent, name, read)
     }
 
     pub(crate) fn require(file: Option<Self>) -> io::Result<Self> {

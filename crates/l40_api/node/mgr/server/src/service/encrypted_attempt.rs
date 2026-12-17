@@ -97,22 +97,6 @@ fn sysfs_device(rdev: u64) -> PathBuf {
     PathBuf::from(format!("/sys/dev/block/{major}:{minor}"))
 }
 
-/// Whether device `rdev` is the live device-mapper device named `name`.
-/// A `/dev/mapper` node can outlive its device, or name a device whose number
-/// was reused, when no udev removes it, so the node's name alone proves
-/// nothing.
-fn is_dm_named(rdev: u64, name: &str) -> std::io::Result<bool> {
-    #[cfg(target_os = "linux")]
-    {
-        Ok(dm_name(&sysfs_device(rdev))?.as_deref() == Some(name))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (rdev, name);
-        Ok(false)
-    }
-}
-
 #[cfg(target_os = "linux")]
 fn dm_name(device: &Path) -> std::io::Result<Option<String>> {
     match std::fs::read_to_string(device.join("dm/name")) {
@@ -166,8 +150,6 @@ enum LiveComposite {
 }
 
 fn live_composite(sandbox_id: &SandboxId) -> Result<LiveComposite, Status> {
-    // The kernel's table, not /dev/mapper: a node can be missing while the
-    // device is live, or name another device once its number is reused.
     let name = format!("sbxroot-{sandbox_id}");
     let Some(rdev) = dm_device_named(&name).map_err(super::artifact_fs::error)? else {
         return Ok(LiveComposite::Absent);
@@ -181,7 +163,9 @@ fn live_composite(sandbox_id: &SandboxId) -> Result<LiveComposite, Status> {
 }
 
 /// The device number of the live device-mapper device named `name`, read
-/// from sysfs. An unreadable entry is an error, not an absence.
+/// from sysfs, not `/dev/mapper`: a node can be missing while the device is
+/// live, or name another device once its number is reused. An unreadable
+/// entry is an error, not an absence. Only device-mapper devices have a dm/name.
 fn dm_device_named(name: &str) -> std::io::Result<Option<u64>> {
     dm_device_named_in(Path::new("/sys/class/block"), name)
 }
@@ -191,24 +175,14 @@ fn dm_device_named_in(class_block: &Path, name: &str) -> std::io::Result<Option<
     {
         for entry in std::fs::read_dir(class_block)? {
             let device = entry?.path();
-            let is_dm = device
-                .file_name()
-                .and_then(|file| file.to_str())
-                .is_some_and(|file| file.starts_with("dm-"));
-            if !is_dm || dm_name(&device)?.as_deref() != Some(name) {
+            if dm_name(&device)?.as_deref() != Some(name) {
                 continue;
             }
             let dev = std::fs::read_to_string(device.join("dev"))?;
-            let parsed = dev
-                .trim()
-                .split_once(':')
-                .and_then(|(major, minor)| Some((major.parse().ok()?, minor.parse().ok()?)));
-            let Some((major, minor)) = parsed else {
-                return Err(std::io::Error::other(format!(
-                    "{}: unreadable device number {dev:?}",
-                    device.display()
-                )));
-            };
+            let number = |part: &str| part.parse().ok();
+            let (major, minor) = (dev.trim().split_once(':'))
+                .and_then(|(major, minor)| Some((number(major)?, number(minor)?)))
+                .ok_or_else(|| std::io::Error::other(format!("unreadable dev {dev:?}")))?;
             return Ok(Some(nix::sys::stat::makedev(major, minor)));
         }
         Ok(None)
@@ -300,8 +274,6 @@ pub(super) async fn require_built_over(
     clone: File,
     origin_path: &Path,
 ) -> Result<(), Status> {
-    // Any outcome but a confirmed match, including a failed check, unwinds
-    // the stack this build just made.
     let over_clone = tokio::task::spawn_blocking(move || {
         live_backings(&sandbox_id)?.map_or(Ok(false), |backings| backings.of(&clone))
     })
@@ -344,7 +316,7 @@ pub(super) fn open_clone_device_in(
     launch_source::refuse_other_trial_clones(sandbox, disk)?;
     let rdev = file.metadata().map_err(super::artifact_fs::error)?.rdev();
     let name = format!("sbxroot-{}", disk.sandbox_id());
-    if !is_dm_named(rdev, &name).map_err(super::artifact_fs::error)? {
+    if dm_device_named(&name).map_err(super::artifact_fs::error)? != Some(rdev) {
         return Err(Status::failed_precondition(format!(
             "the rootfs device isn't this sandbox's live composite {name}"
         )));
@@ -359,9 +331,8 @@ pub(super) fn open_clone_device_in(
 
 /// Whether DeleteBtrfsSnapshot must close the composite before deleting
 /// `clone_dir`: only when the composite reads that clone and no VM boots
-/// from it. A running VM's clone is refused. A live stack that isn't
-/// encrypted-shaped, such as a pool's plaintext one, isn't over an encrypted
-/// clone, so it leaves the delete as it was before encrypted attempts.
+/// from it. A running VM's clone is refused. A stack that isn't encrypted,
+/// such as a pool's, leaves the delete as it was.
 pub(super) fn composite_to_close(sandbox_id: &SandboxId, clone_dir: &Path) -> Result<bool, Status> {
     let clone = match trusted_paths::open_directory(clone_dir) {
         Ok(clone) => clone,
