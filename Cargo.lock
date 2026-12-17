@@ -10904,6 +10904,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-tenant"
+version = "0.8.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-test-env"
 version = "0.8.2"
 dependencies = [
