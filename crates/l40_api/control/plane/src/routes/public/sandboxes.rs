@@ -1369,11 +1369,11 @@ fn validate_update_request(request: &UpdateSandboxRequest) -> Result<(), PublicA
         .map_err(PublicApiError::request_limit)
 }
 
-fn request_fingerprint(
+pub(super) fn request_fingerprint(
     request: &impl serde::Serialize,
 ) -> Result<RequestFingerprint, PublicApiError> {
     let bytes = serde_json::to_vec(request).map_err(|error| {
-        tracing::error!(error = %error, "failed to serialize public create sandbox request");
+        tracing::error!(error = %error, "failed to serialize public create request");
         PublicApiError::internal()
     })?;
     let digest = Sha256::digest(bytes);

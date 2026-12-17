@@ -380,6 +380,7 @@ pub fn public_openapi_value() -> Value {
     insert_sandbox_lifecycle_paths(paths, &idempotency_key_parameter);
     insert_process_paths(paths);
     insert_snapshot_paths(paths);
+    insert_volume_paths(paths, &idempotency_key_parameter);
     insert_port_paths(paths, &idempotency_key_parameter);
     insert_file_mutation_paths(paths, &idempotency_key_parameter);
     insert_path_parameters(&mut spec);
@@ -561,6 +562,42 @@ fn insert_port_paths(paths: &mut Map<String, Value>, idempotency_key_parameter: 
                 "responses": {
                     "200": { "description": "Port exposure intent" },
                     "404": { "description": "Sandbox not found" }
+                }
+            }
+        }),
+    );
+}
+
+fn insert_volume_paths(paths: &mut Map<String, Value>, idempotency_key_parameter: &Value) {
+    paths.insert(
+        "/volumes".to_string(),
+        json!({
+            "post": {
+                "summary": "Create a volume",
+                "parameters": [idempotency_key_parameter.clone()],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["limit_mib"],
+                                "additionalProperties": false,
+                                "properties": {
+                                    "limit_mib": { "type": "integer", "minimum": 1 }
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "201": { "description": "Volume created" },
+                    "400": { "description": "Invalid request" },
+                    "401": { "description": "Unauthorized" },
+                    "403": { "description": "Owner assertion rejected" },
+                    "409": { "description": "Idempotency conflict" },
+                    "422": { "description": "Invalid request body" },
+                    "503": { "description": "Service unavailable" }
                 }
             }
         }),

@@ -29,6 +29,7 @@ pub(crate) mod sessions;
 pub(crate) mod snapshots;
 mod templates;
 mod timeout;
+pub(crate) mod volumes;
 
 fn method_filter(method: NativeHttpMethod) -> MethodFilter {
     match method {
@@ -88,6 +89,7 @@ fn mounted_operations() -> Vec<(NativeOperation, MethodRouter<AppState>)> {
         mount(native::LIST_TEMPLATES, templates::list_templates),
         mount(native::GET_TEMPLATE, templates::get_template),
         mount(native::CREATE_SANDBOX, sandboxes::create_sandbox),
+        mount(native::CREATE_VOLUME, volumes::create_volume),
         mount(native::LIST_SANDBOXES, sandboxes::list_sandboxes),
         mount(native::GET_SANDBOX, sandboxes::get_sandbox),
         mount(native::UPDATE_SANDBOX, sandboxes::update_sandbox),
@@ -261,7 +263,11 @@ async fn native_data_plane(
 }
 
 pub fn v1_router(state: AppState) -> Router<AppState> {
-    native_router(state, mounted_operations())
+    let mut operations = mounted_operations();
+    if state.volume_store.is_none() {
+        operations.retain(|(operation, _)| *operation != native::CREATE_VOLUME);
+    }
+    native_router(state, operations)
 }
 
 /// The `files:*` operations with [`files::access::decide`] in place of their

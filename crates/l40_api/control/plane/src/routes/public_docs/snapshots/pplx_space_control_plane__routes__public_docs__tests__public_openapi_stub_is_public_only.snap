@@ -175,5 +175,8 @@ expression: paths_by_method
   ],
   "/templates/{template_name}": [
     "get"
+  ],
+  "/volumes": [
+    "post"
   ]
 }
