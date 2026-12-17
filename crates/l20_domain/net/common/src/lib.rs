@@ -362,6 +362,13 @@ pub enum NetworkPolicyVersion {
 /// (`skip_serializing_if`); every node's shim must accept it before any API sets
 /// it; and the shim must keep accepting it while pods annotated with it exist.
 /// `shim/testdata/network-policy-v1.json` pins this serialization for both sides.
+///
+/// A gateway installs a pulled policy only if it hashes to the digest in its
+/// ref (`network_policy_hash`). A gateway that predates a field drops it while
+/// decoding, hashes without it and refuses the policy. So a field at any level
+/// must also be left unset for a sandbox until its gateway reports that it
+/// understands the field, as forward rules wait for
+/// `supports_egress_forward_rules`.
 #[cfg_attr(feature = "serde", derive(Serialize))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkPolicyV1 {
