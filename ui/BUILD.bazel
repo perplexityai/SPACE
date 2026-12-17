@@ -1,4 +1,5 @@
 load("@aspect_rules_ts//ts:defs.bzl", "ts_config")
+load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
 load("//bazel:ts.bzl", "space_ts_bundler_config", "space_vite_build")
 
 # gazelle:resolve_regexp ts ^@/(.*)/[^/]+$ //ui/src/$1
@@ -36,7 +37,7 @@ space_ts_bundler_config(
 )
 
 space_vite_build(
-    name = "dist",
+    name = "dist_primary",
     srcs = [
         "index.html",
         "tsconfig.json",
@@ -46,6 +47,24 @@ space_vite_build(
         "//ui/src",
         "//ui/src:globals_css",
         "//ui/src/app/dashboard/sandboxes:inventory_css",
-    ] + glob(["public/**"]),
+    ] + glob(
+        ["public/**"],
+        # Public OSS builds may have no extra files under ui/public/ when fonts
+        # are bundled directly; allow_empty prevents empty-glob build errors.
+        allow_empty = True,
+    ),
+    out_dir = "dist_primary",
+)
+
+copy_to_directory(
+    name = "dist",
+    srcs = [
+        ":dist_primary",
+        "//ui/legacy:dist",
+    ],
+    replace_prefixes = {
+        "dist_primary": "",
+        "legacy/dist": "_legacy",
+    },
     visibility = ["//visibility:public"],
 )

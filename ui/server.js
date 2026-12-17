@@ -6,6 +6,9 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.resolve(__dirname, 'dist');
+const LEGACY_DIST_DIR = path.resolve(DIST_DIR, '_legacy');
+const UI_VARIANT_COOKIE = 'space_ui';
+const UI_VARIANT_MAX_AGE_SECS = 60 * 60 * 24 * 30;
 const PORT = Number(process.env.PORT || 3000);
 const HOSTNAME = process.env.HOSTNAME || '0.0.0.0';
 const PROXY_TIMEOUT_MS = Number(process.env.PROXY_TIMEOUT_MS || 600_000);
@@ -56,19 +59,84 @@ function configuredLink(name, hides) {
   return url;
 }
 
-const runtimeConfig = {
+const baseRuntimeConfig = {
   datadogDashboardUrl: configuredLink('SPACE_UI_DATADOG_DASHBOARD_URL', 'the dashboard link'),
   datadogLogsUrl: configuredLink('SPACE_UI_DATADOG_LOGS_URL', 'the logs link'),
 };
 
+function renderIndexBuffer(templatePath, variant, legacyUiAvailable) {
+  const cfg = {
+    ...baseRuntimeConfig,
+    legacyUiAvailable,
+    uiVariant: variant,
+  };
+  const html = fs
+    .readFileSync(templatePath, 'utf8')
+    .replace(
+      '<!--__SPACE_UI_CONFIG__-->',
+      `<script>window.__SPACE_UI_CONFIG__=${JSON.stringify(cfg).replace(/</g, '\\u003c')};</script>`,
+    );
+  return Buffer.from(html, 'utf8');
+}
+
 const indexTemplatePath = path.join(DIST_DIR, 'index.html');
-const indexHtml = fs
-  .readFileSync(indexTemplatePath, 'utf8')
-  .replace(
-    '<!--__SPACE_UI_CONFIG__-->',
-    `<script>window.__SPACE_UI_CONFIG__=${JSON.stringify(runtimeConfig).replace(/</g, '\\u003c')};</script>`,
-  );
-const indexHtmlBuffer = Buffer.from(indexHtml, 'utf8');
+const legacyIndexTemplatePath = path.join(LEGACY_DIST_DIR, 'index.html');
+const HAS_LEGACY = fs.existsSync(legacyIndexTemplatePath);
+const DEFAULT_VARIANT =
+  HAS_LEGACY && (process.env.SPACE_UI_DEFAULT_VARIANT || '').trim().toLowerCase() === 'legacy'
+    ? 'legacy'
+    : 'new';
+
+const indexHtmlBuffer = renderIndexBuffer(indexTemplatePath, 'new', HAS_LEGACY);
+const legacyIndexHtmlBuffer = HAS_LEGACY
+  ? renderIndexBuffer(legacyIndexTemplatePath, 'legacy', true)
+  : null;
+
+function parseUiCookie(cookieHeader) {
+  if (typeof cookieHeader !== 'string' || !cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key !== UI_VARIANT_COOKIE) continue;
+    const val = part.slice(idx + 1).trim().toLowerCase();
+    if (val === 'legacy' || val === 'new') return val;
+  }
+  return null;
+}
+
+function selectUiVariant(req) {
+  if (!HAS_LEGACY) return 'new';
+  return parseUiCookie(req.headers.cookie) || DEFAULT_VARIANT;
+}
+
+function isHttpsRequest(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return proto === 'https';
+}
+
+function buildVariantCookieHeader(variant, secure) {
+  return `${UI_VARIANT_COOKIE}=${variant}; Path=/; Max-Age=${UI_VARIANT_MAX_AGE_SECS}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
+}
+
+function parseVariantToggleRedirect(rawUrl) {
+  if (!HAS_LEGACY || !rawUrl || !rawUrl.includes('ui=')) return null;
+  if (!rawUrl.startsWith('/') || rawUrl.startsWith('//')) return null;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl, 'http://localhost');
+  } catch {
+    return null;
+  }
+  if (parsed.origin !== 'http://localhost') return null;
+  const requested = (parsed.searchParams.get('ui') || '').trim().toLowerCase();
+  if (requested !== 'legacy' && requested !== 'new') return null;
+  parsed.searchParams.delete('ui');
+  const nextQuery = parsed.searchParams.toString();
+  const safePathname = `/${parsed.pathname.replace(/^\/+/, '')}`;
+  const location = `${safePathname}${nextQuery ? `?${nextQuery}` : ''}`;
+  return { variant: requested, location };
+}
 
 function matchProxyRoute(rawUrl) {
   const pathname = (rawUrl || '/').split('?')[0];
@@ -276,7 +344,19 @@ function proxyUpgradeRequest(req, clientSocket, head, target) {
   upstreamReq.end();
 }
 
-function resolveStaticFile(rawUrl) {
+function isNormalizedAssetPath(rawUrl) {
+  const pathname = (rawUrl || '/').split('?')[0];
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return false;
+  }
+  const normalized = path.posix.normalize(decoded);
+  return normalized.startsWith('/assets/') && normalized.length > '/assets/'.length;
+}
+
+function resolveStaticFile(rawUrl, rootDir, forbidLegacyPrefix) {
   const pathname = (rawUrl || '/').split('?')[0];
   let decoded;
   try {
@@ -286,8 +366,17 @@ function resolveStaticFile(rawUrl) {
   }
   const relative = decoded.replace(/^\/+/, '');
   if (!relative) return null;
-  const fullPath = path.resolve(DIST_DIR, relative);
-  if (!fullPath.startsWith(`${DIST_DIR}${path.sep}`)) return null;
+  if (forbidLegacyPrefix && (relative === '_legacy' || relative.startsWith('_legacy/'))) {
+    return null;
+  }
+  const fullPath = path.resolve(rootDir, relative);
+  if (!fullPath.startsWith(`${rootDir}${path.sep}`)) return null;
+  if (
+    forbidLegacyPrefix &&
+    (fullPath === LEGACY_DIST_DIR || fullPath.startsWith(`${LEGACY_DIST_DIR}${path.sep}`))
+  ) {
+    return null;
+  }
   try {
     const stat = fs.statSync(fullPath);
     if (stat.isFile()) return { fullPath, stat, pathname: decoded };
@@ -318,8 +407,31 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  const staticFile = resolveStaticFile(req.url);
-  if (staticFile && staticFile.fullPath !== indexTemplatePath) {
+  if (req.method === 'GET') {
+    const toggle = parseVariantToggleRedirect(req.url);
+    if (toggle) {
+      res.writeHead(302, {
+        Location: toggle.location,
+        'Set-Cookie': buildVariantCookieHeader(toggle.variant, isHttpsRequest(req)),
+        'Cache-Control': 'no-store',
+        Vary: 'Cookie',
+      });
+      res.end();
+      return;
+    }
+  }
+
+  const variant = selectUiVariant(req);
+  const activeDistDir = variant === 'legacy' ? LEGACY_DIST_DIR : DIST_DIR;
+  const activeIndexPath = variant === 'legacy' ? legacyIndexTemplatePath : indexTemplatePath;
+  const activeIndexBuffer = variant === 'legacy' && legacyIndexHtmlBuffer ? legacyIndexHtmlBuffer : indexHtmlBuffer;
+
+  let staticFile = resolveStaticFile(req.url, activeDistDir, variant !== 'legacy');
+  if (!staticFile && HAS_LEGACY && isNormalizedAssetPath(req.url)) {
+    const alternateDistDir = variant === 'legacy' ? DIST_DIR : LEGACY_DIST_DIR;
+    staticFile = resolveStaticFile(req.url, alternateDistDir, variant === 'legacy');
+  }
+  if (staticFile && staticFile.fullPath !== activeIndexPath) {
     const ext = path.extname(staticFile.fullPath).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
     const isImmutable =
@@ -328,6 +440,7 @@ const server = http.createServer((req, res) => {
       'Content-Type': contentType,
       'Content-Length': staticFile.stat.size,
       'Cache-Control': isImmutable ? 'public, max-age=31536000, immutable' : 'no-cache',
+      ...(HAS_LEGACY && !isImmutable ? { Vary: 'Cookie' } : {}),
     });
     if (req.method === 'HEAD') {
       res.end();
@@ -344,10 +457,11 @@ const server = http.createServer((req, res) => {
   // SPA fallback to index.html with runtime configuration.
   res.writeHead(200, {
     'Content-Type': 'text/html; charset=utf-8',
-    'Content-Length': indexHtmlBuffer.length,
+    'Content-Length': activeIndexBuffer.length,
     'Cache-Control': 'no-store',
+    ...(HAS_LEGACY ? { Vary: 'Cookie' } : {}),
   });
-  res.end(req.method === 'HEAD' ? undefined : indexHtmlBuffer);
+  res.end(req.method === 'HEAD' ? undefined : activeIndexBuffer);
 });
 
 server.on('upgrade', (req, socket, head) => {

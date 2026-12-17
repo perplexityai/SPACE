@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --port 3000",
-    "build": "vite build",
+    "build": "vite build && vite build --config legacy/vite.config.ts",
     "test": "node --experimental-strip-types --test src/lib/*.test.ts",
     "start": "node server.js"
   },

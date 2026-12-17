@@ -4,7 +4,9 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
 interface ViteModule {
-  build: (inlineConfig?: { build?: { outDir?: string } }) => Promise<unknown>;
+  build: (inlineConfig?: {
+    build?: { outDir?: string; emptyOutDir?: boolean };
+  }) => Promise<unknown>;
 }
 
 const outDir: string = process.argv[2] ?? 'dist';
@@ -18,7 +20,7 @@ if (fs.lstatSync(indexPath).isSymbolicLink()) {
   fs.writeFileSync(indexPath, indexContents);
 }
 
-const require = createRequire(path.resolve('index.html'));
+const require = createRequire(indexPath);
 const viteEntry: string = require.resolve('vite');
 const vite = (await import(pathToFileURL(viteEntry).href)) as ViteModule;
-await vite.build({ build: { outDir } });
+await vite.build({ build: { outDir: path.resolve(outDir), emptyOutDir: true } });
