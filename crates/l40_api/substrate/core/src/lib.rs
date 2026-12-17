@@ -67,6 +67,7 @@ mod local_artifact;
 pub mod node_api_client;
 mod pool_claims;
 mod recovery_charge;
+pub mod restore_upgrade_auto_disable;
 pub mod runtime_upgrade;
 pub mod runtime_upgrade_dispatch;
 mod sandbox_state_probe;
