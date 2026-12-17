@@ -28,14 +28,19 @@ variable "general_staging_node_group" {
     The staged group can't be general_serving_node_group, so cluster-autoscaler
     never discovers or scales it and the capacity checks never count it. To
     serve from it, set this back to null first, then follow the serve and
-    switch steps on aws_eks_node_group.general_blue_green.
+    switch steps on aws_eks_node_group.general_blue_green. Don't stage a
+    group in the change that stops it serving: until that apply lands,
+    cluster-autoscaler can still grow it, and the size cap would then shrink
+    it. Switch serving away and empty the group first, then stage it.
 
     Before the apply that creates the group, setting this back to null
     withdraws it and gives the plan it had before. Once the group exists,
     null lifts its taint and size cap in place without rolling its nodes;
     removing the group itself goes through general_node_group_retired or
-    general_blue_green_node_group, whose checks refuse it while it runs
-    instances.
+    general_blue_green_node_group. Empty it first: the check that refuses
+    removing a group that still runs instances covers only the cases the
+    comment before data.aws_eks_clusters.retiring_general lists, and
+    dropping general-2 while general serves with no per-AZ groups isn't one.
 
     A staged general-2 takes its ownership tags from
     general_blue_green_node_group.node_group_tags.
