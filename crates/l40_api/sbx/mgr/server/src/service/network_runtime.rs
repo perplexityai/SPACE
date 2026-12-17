@@ -1222,6 +1222,9 @@ pub(super) async fn set_network_no_identity(
 pub(super) struct FetchedNetworkPolicy {
     pub policy: NetworkPolicy,
     pub installed_policy_ref: String,
+    /// The gateway's state in the same snapshot as `policy`, or
+    /// `Unspecified` from a gateway that predates reporting it.
+    pub state: pplx_space_net_gateway_client::proto::NetworkState,
 }
 
 pub(super) async fn fetch_network_policy(sandbox_id: &str) -> Result<FetchedNetworkPolicy, Status> {
@@ -1257,8 +1260,10 @@ pub(super) enum NetGatewayInstall {
     /// The installed policy is in force, since the gateway's last state
     /// change at `since_unix_ms`. Every state change moves that time.
     Ready { since_unix_ms: u64 },
-    /// Anything else, including a state the gateway couldn't report.
+    /// Any other state the gateway reports.
     Other,
+    /// The gateway didn't report its state in time.
+    Unread,
 }
 
 /// Read the sandbox's gateway's network state.
@@ -1277,7 +1282,7 @@ pub(super) async fn net_gateway_install(sandbox_id: &str) -> NetGatewayInstall {
     .ok()
     .flatten();
     let now_unix_ms = u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap_or(0);
-    state.map_or(NetGatewayInstall::Other, |state| {
+    state.map_or(NetGatewayInstall::Unread, |state| {
         net_gateway_install_from_state(&state, now_unix_ms)
     })
 }
@@ -1319,6 +1324,8 @@ async fn read_network_policy(sandbox_id: &str) -> Result<FetchedNetworkPolicy, S
     Ok(FetchedNetworkPolicy {
         policy,
         installed_policy_ref: response.installed_policy_ref,
+        state: pplx_space_net_gateway_client::proto::NetworkState::try_from(response.state)
+            .unwrap_or(pplx_space_net_gateway_client::proto::NetworkState::Unspecified),
     })
 }
 

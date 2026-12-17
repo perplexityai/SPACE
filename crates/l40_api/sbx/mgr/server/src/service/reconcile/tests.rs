@@ -1611,10 +1611,13 @@ async fn a_withheld_policy_asks_the_gateway_to_drop_what_it_holds() {
 #[tokio::test]
 async fn the_gateway_policy_counts_only_while_the_gateway_stays_ready() {
     use InstalledPolicy::{Differs, Matches, Pending};
-    use NetGatewayInstall::{Installing, Other, Ready};
+    use NetGatewayInstall::{Installing, Other, Ready, Unread};
     let ready = |since_unix_ms| Ready { since_unix_ms };
     let read = std::cell::Cell::new(false);
-    let installed = |states: Vec<NetGatewayInstall>, holds: bool| {
+    use pplx_space_net_gateway_client::proto::NetworkState;
+    // `snapshot` is the state a gateway reports with its policy; one that
+    // predates that field leaves it unspecified.
+    let read_with = |states: Vec<NetGatewayInstall>, holds: bool, snapshot: NetworkState| {
         let states = std::cell::RefCell::new(std::collections::VecDeque::from(states));
         let read = &read;
         async move {
@@ -1625,6 +1628,7 @@ async fn the_gateway_policy_counts_only_while_the_gateway_stays_ready() {
                     std::future::ready(Ok(FetchedNetworkPolicy {
                         policy: pplx_space_net_common::NetworkPolicy::allow_all(),
                         installed_policy_ref: String::new(),
+                        state: snapshot,
                     }))
                 },
                 |_| holds,
@@ -1633,8 +1637,10 @@ async fn the_gateway_policy_counts_only_while_the_gateway_stays_ready() {
             .ok()
         }
     };
+    let installed = |states, holds| read_with(states, holds, NetworkState::Unspecified);
     assert_eq!(installed(vec![Installing], true).await, Some(Pending));
     assert_eq!(installed(vec![Other], true).await, Some(Differs));
+    assert_eq!(installed(vec![Unread], true).await, Some(Differs));
     assert!(!read.get());
 
     assert_eq!(
@@ -1655,6 +1661,8 @@ async fn the_gateway_policy_counts_only_while_the_gateway_stays_ready() {
         (vec![ready(1), Installing], false),
         (vec![ready(1), ready(2)], true),
         (vec![ready(1), ready(2)], false),
+        // The second read got no answer: inconclusive, not a reason to pull.
+        (vec![ready(1), Unread], true),
     ] {
         let found = installed(states.clone(), holds).await.unwrap();
         assert_eq!(found, Pending, "{states:?}");
@@ -1666,6 +1674,21 @@ async fn the_gateway_policy_counts_only_while_the_gateway_stays_ready() {
         }
     }
     assert_eq!(installed(vec![ready(1), Other], true).await, Some(Differs));
+
+    // A gateway that reports its state with its policy answers from one
+    // snapshot, so the state isn't read again. A reload that starts and
+    // finishes within the transition time's millisecond still shows here.
+    let snapshot = |held, state| read_with(vec![ready(1)], held, state);
+    assert_eq!(snapshot(true, NetworkState::Ready).await, Some(Matches));
+    assert_eq!(snapshot(false, NetworkState::Ready).await, Some(Differs));
+    assert_eq!(
+        snapshot(true, NetworkState::PendingPolicy).await,
+        Some(Pending)
+    );
+    assert_eq!(
+        snapshot(true, NetworkState::PolicyError).await,
+        Some(Differs)
+    );
 
     let failed = installed_policy(
         || std::future::ready(ready(1)),

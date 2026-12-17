@@ -220,6 +220,11 @@ message GetNetworkPolicyResponse {
 
   space.net.policy.v1.NetworkPolicyV1 policy = 1;
   string installed_policy_ref = 2;
+  // The gateway's state in the same snapshot as `policy`. While it installs a
+  // pull, the gateway still shows the policy it holds, with
+  // NETWORK_STATE_PENDING_POLICY here. A gateway that predates this field
+  // leaves it NETWORK_STATE_UNSPECIFIED.
+  NetworkState state = 5;
   // True when this gateway installs a pulled policy only if the policy hashes
   // to the digest in its ref. A gateway that predates this field leaves it
   // false.

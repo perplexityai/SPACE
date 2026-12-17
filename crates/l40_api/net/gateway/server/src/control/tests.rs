@@ -261,3 +261,93 @@ async fn a_policy_read_says_the_gateway_checks_the_policy_digest() {
         .into_inner();
     assert!(reply.verifies_policy_digest);
 }
+
+/// A policy read reports the gateway's state from the same snapshot as the
+/// policy. During a reload the gateway still shows the policy it holds, and
+/// the reply says it is pending, so a caller can't take that policy as in
+/// force.
+#[tokio::test]
+async fn a_policy_read_reports_the_state_of_the_same_snapshot() {
+    use super::*;
+    use crate::proto::NetworkState as ProtoNetworkState;
+    use crate::state::PulledNetworkPolicy;
+    use pplx_space_net_common::{EffectiveNetworkPolicyRefScope, NetworkPolicyV1};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let policy_ref = |digest: char| {
+        EffectiveNetworkPolicyRef::local(
+            EffectiveNetworkPolicyRefScope::Sandbox,
+            "sandbox-1",
+            digest.to_string().repeat(64),
+        )
+        .unwrap()
+    };
+    let (first, second) = (policy_ref('a'), policy_ref('b'));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let pulls = Arc::new(AtomicUsize::new(0));
+    let loader: PolicyLoader = Arc::new({
+        let (first, second) = (first.clone(), second.clone());
+        let (started, release) = (started.clone(), release.clone());
+        move || {
+            let reload = pulls.fetch_add(1, Ordering::SeqCst) > 0;
+            let policy_ref = if reload {
+                second.clone()
+            } else {
+                first.clone()
+            };
+            let (started, release) = (started.clone(), release.clone());
+            Box::pin(async move {
+                if reload {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                Ok(PulledNetworkPolicy {
+                    policy: NetworkPolicyV1::allow_all(),
+                    policy_ref,
+                    network_credentials: Default::default(),
+                })
+            })
+        }
+    });
+    let service = NetGatewayControlService::new(
+        Arc::default(),
+        GatewayNetworkState::pending_policy(),
+        loader,
+        GatewayDebugState::default(),
+        ServicePortIngressState::default(),
+        CancellationToken::new(),
+    );
+    let refresh = |expected: &EffectiveNetworkPolicyRef| {
+        service.refresh_network_policy(root_request(RefreshNetworkPolicyRequest {
+            expected_policy_ref: expected.to_string(),
+            reason: "reconcile".to_owned(),
+            unless_enforcing_egress_forward_rules: false,
+        }))
+    };
+    let read = || async {
+        service
+            .get_network_policy(root_request(GetNetworkPolicyRequest {}))
+            .await
+            .unwrap()
+            .into_inner()
+    };
+    refresh(&first).await.unwrap();
+    let installed = read().await;
+    assert_eq!(installed.state, ProtoNetworkState::Ready as i32);
+    assert_eq!(installed.installed_policy_ref, first.to_string());
+
+    let (reloaded, during) = tokio::join!(refresh(&second), async {
+        started.notified().await;
+        let during = read().await;
+        release.notify_one();
+        during
+    });
+    reloaded.unwrap();
+    assert!(during.policy.is_some());
+    assert_eq!(during.installed_policy_ref, first.to_string());
+    assert_eq!(during.state, ProtoNetworkState::PendingPolicy as i32);
+    let after = read().await;
+    assert_eq!(after.state, ProtoNetworkState::Ready as i32);
+    assert_eq!(after.installed_policy_ref, second.to_string());
+}
