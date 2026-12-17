@@ -41,8 +41,10 @@ fn the_clone_is_an_internal_operation_snapshot_of_its_own_sandbox() {
     super::super::validation::validate_snapshot_name(&disk.snapshot_name()).unwrap();
 }
 
+/// A device beside an attempt disk passes here; the bind checks it against
+/// the clone. A memory restore never boots from one.
 #[test]
-fn an_attempt_disk_is_refused_beside_an_encrypted_rootfs_device() {
+fn an_attempt_disk_is_a_cold_boot() {
     let request = crate::proto::LaunchSandboxRequest {
         sandbox_id: SANDBOX.into(),
         rootfs_block_device_path: Some(format!("/dev/mapper/sbxroot-{SANDBOX}")),
@@ -51,8 +53,10 @@ fn an_attempt_disk_is_refused_beside_an_encrypted_rootfs_device() {
         }),
         ..Default::default()
     };
-    let error = launch_disk(&request).unwrap_err();
-    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        launch_disk(&request).unwrap(),
+        Some(AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap())
+    );
     let memory_restore = crate::proto::LaunchSandboxRequest {
         rootfs_block_device_path: None,
         snapshot_restore: true,

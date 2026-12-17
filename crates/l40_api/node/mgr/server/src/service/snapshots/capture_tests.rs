@@ -46,10 +46,11 @@ fn encrypted_capture_publishes_only_the_copy_permissions() {
     );
 }
 
-/// An encrypted attempt clone is refused before anything's published, so an
-/// ordinary prepare or launch still passes the pending-trial check.
+/// An encrypted attempt clone is a direct snapshot of instance/, never the
+/// exported copy, so off btrfs it fails without writing a partial copy and
+/// leaves the E0 COW as it was. The btrfs path runs in `encrypted_attempt`.
 #[test]
-fn an_encrypted_attempt_clone_is_refused_before_its_name_is_published() {
+fn an_encrypted_attempt_clone_is_never_an_exported_copy() {
     let temp = tempfile::tempdir().unwrap();
     let instance = temp.path().join("instance");
     std::fs::create_dir(&instance).unwrap();
@@ -61,13 +62,9 @@ fn an_encrypted_attempt_clone_is_refused_before_its_name_is_published() {
     )
     .unwrap()
     .snapshot_name();
-    let refused = capture_idle(&instance, &snapshots, attempt.as_ref(), true, true).unwrap_err();
-    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
-    assert_eq!(
-        refused.message(),
-        "attempt disks aren't supported for encrypted sandboxes"
-    );
-    assert!(!snapshots.exists(), "nothing was created or published");
+    assert!(capture_idle(&instance, &snapshots, attempt.as_ref(), true, true).is_err());
+    assert!(!snapshots.join(&attempt).exists(), "a copy was published");
+    assert_eq!(std::fs::read(instance.join("cow.luks")).unwrap(), b"sealed");
     super::super::launch_source::refuse_pending_trial_at(&snapshots).unwrap();
 }
 
@@ -90,7 +87,7 @@ fn a_pool_disk_attempt_clone_is_refused_before_its_name_is_published() {
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     assert_eq!(
         refused.message(),
-        "attempt disks aren't supported for encrypted sandboxes"
+        "attempt disks aren't supported for warm-pool disks"
     );
     assert!(!snapshots.exists(), "nothing was created or published");
 }

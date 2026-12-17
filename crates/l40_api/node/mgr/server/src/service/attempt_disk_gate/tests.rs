@@ -63,15 +63,24 @@ async fn the_handlers_refuse_new_attempt_work_while_the_gate_is_closed() {
         let prepare = Box::pin(service.prepare_sandbox(root_request(prepare()))).await;
         let launch = Box::pin(service.launch_sandbox(root_request(launch()))).await;
         let snapshot = Box::pin(service.create_btrfs_snapshot(root_request(snapshot()))).await;
+        let encrypted = Box::pin(service.prepare_encrypted_attempt_rootfs(root_request(
+            crate::proto::PrepareEncryptedRootfsRequest {
+                sandbox_id: SANDBOX.into(),
+                launch_disk_source: source.clone(),
+                ..Default::default()
+            },
+        )))
+        .await;
         [
             prepare.unwrap_err(),
             launch.unwrap_err(),
             snapshot.unwrap_err(),
+            encrypted.unwrap_err(),
         ]
         .map(|error| error.message().to_owned())
     };
 
-    assert_eq!(messages().await, [DISABLED; 3]);
+    assert_eq!(messages().await, [DISABLED; 4]);
     service.attempt_disk_gate.set_open(true);
     // Open, each reaches the handler's ordinary checks.
     for message in messages().await {

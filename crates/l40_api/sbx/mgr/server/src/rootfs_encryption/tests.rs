@@ -508,3 +508,41 @@ async fn an_unusable_pinned_checkpoint_cow_is_refused_before_node_manager_is_ask
         "node-manager was asked"
     );
 }
+
+/// A node-manager that predates PrepareEncryptedAttemptRootfs answers it with
+/// UNIMPLEMENTED and builds nothing: the call never reaches its
+/// PrepareEncryptedRootfs, which is the only path that opens instance/. The
+/// code alone tells a caller the node is ineligible, not that a build failed.
+#[tokio::test(flavor = "current_thread")]
+async fn an_older_node_refuses_an_encrypted_attempt_prepare_as_unimplemented() {
+    use pplx_space_node_mgr_client::proto::{
+        LaunchDiskSource, PrepareEncryptedRootfsRequest, PrepareEncryptedRootfsResponse,
+    };
+    let built = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&built);
+    let node = crate::node_manager_transport::fake::FakeNodeManager::default()
+        .unary(
+            "PrepareEncryptedRootfs",
+            move |_: PrepareEncryptedRootfsRequest| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(PrepareEncryptedRootfsResponse {
+                    mapper_path: "/dev/mapper/rootfs".into(),
+                })
+            },
+        )
+        .serve();
+    let mut client = node.connector().connect().await.unwrap();
+    let error = client
+        .prepare_encrypted_attempt_rootfs(PrepareEncryptedRootfsRequest {
+            sandbox_id: pplx_space_sandbox_model::SandboxId::new().to_string(),
+            launch_disk_source: Some(LaunchDiskSource {
+                attempt_id: uuid::Uuid::now_v7().hyphenated().to_string(),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unimplemented, "{error}");
+    assert_eq!(built.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(node.calls(), ["PrepareEncryptedAttemptRootfs"]);
+}

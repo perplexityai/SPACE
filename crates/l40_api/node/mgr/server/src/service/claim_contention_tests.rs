@@ -112,7 +112,7 @@ fn assert_unowned(service: &NodeManagerService, sandbox_id: &str, context: &str)
 }
 
 /// Shared-work RPCs that refuse instead of waiting for cleanup or reset.
-fn immediate_work_rpcs() -> [Case; 8] {
+fn immediate_work_rpcs() -> [Case; 9] {
     [
         Case {
             rpc: "ExposePort",
@@ -185,6 +185,25 @@ fn immediate_work_rpcs() -> [Case; 8] {
                     service
                         .prepare_encrypted_rootfs(root(PrepareEncryptedRootfsRequest {
                             sandbox_id,
+                            ..Default::default()
+                        }))
+                        .await
+                        .map(drop)
+                })
+            },
+            admitted: Admitted(tonic::Code::FailedPrecondition, NO_EXECUTION),
+        },
+        Case {
+            rpc: "PrepareEncryptedAttemptRootfs",
+            call: |service, sandbox_id| {
+                Box::pin(async move {
+                    service.attempt_disk_gate.set_open(true);
+                    service
+                        .prepare_encrypted_attempt_rootfs(root(PrepareEncryptedRootfsRequest {
+                            sandbox_id,
+                            launch_disk_source: Some(crate::proto::LaunchDiskSource {
+                                attempt_id: uuid::Uuid::now_v7().hyphenated().to_string(),
+                            }),
                             ..Default::default()
                         }))
                         .await

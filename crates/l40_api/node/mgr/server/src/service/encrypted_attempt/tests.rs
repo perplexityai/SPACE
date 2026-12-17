@@ -1,0 +1,398 @@
+use std::os::unix::fs::FileExt;
+
+use super::*;
+use crate::proto::{EncryptedRootfsForkSource, LaunchDiskSource};
+use crate::rootfs_dmcrypt::{PrepareParams, prepare, release};
+use crate::service::artifact_fs::{self, btrfs};
+use crate::service::commit_exchange::{commit_in, delete_unless_booted, file_identity};
+use crate::service::launch_source::AttemptDiskState;
+use crate::service::tests::service_tests::{root_request, service_for_unit_tests};
+
+const ATTEMPT: &str = "0193d1f4-6a2b-7c3d-8e4f-000000000001";
+
+fn source() -> Option<LaunchDiskSource> {
+    Some(LaunchDiskSource {
+        attempt_id: ATTEMPT.into(),
+    })
+}
+
+#[test]
+fn only_the_attempt_rpc_takes_an_attempt_disk() {
+    let sandbox_id = SandboxId::new();
+    let request = |launch_disk_source, fork: bool| PrepareEncryptedRootfsRequest {
+        sandbox_id: sandbox_id.to_string(),
+        launch_disk_source,
+        fork_source: fork.then(|| EncryptedRootfsForkSource {
+            sandbox_id: SandboxId::new().to_string(),
+        }),
+        ..Default::default()
+    };
+    let code = |req: &PrepareEncryptedRootfsRequest, attempt_rpc| {
+        requested_disk(&sandbox_id, req, attempt_rpc)
+            .unwrap_err()
+            .code()
+    };
+    assert_eq!(
+        requested_disk(&sandbox_id, &request(None, false), false).unwrap(),
+        None
+    );
+    assert_eq!(
+        code(&request(source(), false), false),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        code(&request(None, false), true),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        code(&request(source(), true), true),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        requested_disk(&sandbox_id, &request(source(), false), true).unwrap(),
+        Some(AttemptDisk::parse(&sandbox_id.to_string(), ATTEMPT).unwrap())
+    );
+}
+
+/// The old RPC refuses the field before it fetches a key or opens a disk.
+/// This is the refusal a new node gives; an older one never sees the attempt
+/// RPC at all.
+#[tokio::test(flavor = "current_thread")]
+async fn the_old_rpc_refuses_an_attempt_disk_before_touching_one() {
+    let service = service_for_unit_tests().await;
+    service.attempt_disk_gate.set_open(true);
+    let error = service
+        .prepare_encrypted_rootfs(root_request(PrepareEncryptedRootfsRequest {
+            sandbox_id: SandboxId::new().to_string(),
+            launch_disk_source: source(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert!(
+        error.message().contains("PrepareEncryptedAttemptRootfs"),
+        "{error}"
+    );
+}
+
+/// A disposable sandbox directory on real btrfs whose `instance/` holds an
+/// encrypted E0 disk with one guest write. `None` unless opted in.
+struct Fixture {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    sandbox: File,
+    id: SandboxId,
+    disk: AttemptDisk,
+    key: zeroize::Zeroizing<Vec<u8>>,
+    /// Both whole E0 files, taken before any attempt work.
+    e0: [Vec<u8>; 2],
+}
+
+const SECTOR: u64 = 4096;
+
+impl Fixture {
+    async fn new() -> Option<Self> {
+        // CI includes ignored tests; host mutation still requires explicit opt-in.
+        let Some(root) = std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR") else {
+            eprintln!(
+                "not opted in: set SPACE_NODEMGR_TEST_BTRFS_DIR to a disposable btrfs directory"
+            );
+            return None;
+        };
+        assert!(nix::unistd::geteuid().is_root());
+        let temp = tempfile::tempdir_in(root).unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let sandbox = trusted_paths::open_directory(&root).unwrap();
+        btrfs::create(&sandbox, "instance".as_ref()).unwrap();
+        File::create(root.join("instance").join(ROOTFS))
+            .unwrap()
+            .set_len(16 << 20)
+            .unwrap();
+        std::fs::create_dir(root.join("snapshots")).unwrap();
+        let id = SandboxId::new();
+        let mut fixture = Self {
+            _temp: temp,
+            root,
+            sandbox,
+            id,
+            disk: AttemptDisk::parse(&id.to_string(), ATTEMPT).unwrap(),
+            key: zeroize::Zeroizing::new(vec![7; 32]),
+            e0: [Vec::new(), Vec::new()],
+        };
+        let mapper = fixture.open("instance").await.unwrap();
+        write(&mapper, b"E0");
+        fixture.close("instance").await;
+        fixture.e0 = fixture.bytes("instance");
+        let [rootfs, cow] = &fixture.e0;
+        assert!(
+            btrfs::is_subvolume(&trusted_paths::open_directory(&fixture.dir("instance")).unwrap())
+                .unwrap()
+        );
+        eprintln!(
+            "fixture ready: btrfs subvolume {} with E0 rootfs {} bytes sha256 {}, cow.luks {} bytes sha256 {}",
+            fixture.dir("instance").display(),
+            rootfs.len(),
+            digest(rootfs),
+            cow.len(),
+            digest(cow),
+        );
+        Some(fixture)
+    }
+
+    fn dir(&self, name: &str) -> PathBuf {
+        match name {
+            "instance" => self.root.join("instance"),
+            _ => self.clone_path(),
+        }
+    }
+
+    fn clone_path(&self) -> PathBuf {
+        self.root.join("snapshots").join(self.disk.snapshot_name())
+    }
+
+    async fn open(&self, name: &str) -> Result<PathBuf, crate::rootfs_dmcrypt::DmCryptError> {
+        self.open_with(name, &self.key).await
+    }
+
+    async fn open_with(
+        &self,
+        name: &str,
+        dek: &[u8],
+    ) -> Result<PathBuf, crate::rootfs_dmcrypt::DmCryptError> {
+        prepare(PrepareParams {
+            sandbox_id: self.id,
+            origin_path: self.dir(name).join(ROOTFS),
+            cow_path: self.dir(name).join(COW),
+            restore_cow_source: None,
+            rootfs_size_bytes: 0,
+            dek,
+        })
+        .await
+        .map(|prepared| prepared.mapper_path)
+    }
+
+    async fn close(&self, name: &str) {
+        release(&self.id, &self.dir(name).join(ROOTFS))
+            .await
+            .unwrap();
+    }
+
+    /// What CreateBtrfsSnapshot makes for an encrypted attempt name.
+    fn make_clone(&self) -> File {
+        let name = self.disk.snapshot_name();
+        crate::service::snapshots::capture_instance_snapshot(
+            &self.dir("instance"),
+            &self.root.join("snapshots"),
+            name.as_ref(),
+            true,
+            true,
+        )
+        .unwrap();
+        trusted_paths::open_directory(&self.clone_path()).unwrap()
+    }
+
+    /// Both whole disk files in `name`.
+    fn bytes(&self, name: &str) -> [Vec<u8>; 2] {
+        [ROOTFS, COW].map(|file| std::fs::read(self.dir(name).join(file)).unwrap())
+    }
+
+    /// Compare every byte of both files in `name` with the E0 baseline.
+    fn assert_e0(&self, name: &str, stage: &str) {
+        let now = self.bytes(name);
+        for (file, (now, then)) in [ROOTFS, COW].iter().zip(now.iter().zip(&self.e0)) {
+            assert!(now == then, "{name}/{file} changed {stage}");
+        }
+        eprintln!(
+            "E0 byte-for-byte equal at {name}/ {stage}: rootfs {} cow.luks {}",
+            digest(&now[0]),
+            digest(&now[1]),
+        );
+    }
+
+    fn remove_subvolumes(&self) {
+        let snapshots = trusted_paths::open_directory(&self.root.join("snapshots")).unwrap();
+        for name in artifact_fs::entries(&snapshots).unwrap() {
+            artifact_fs::remove_at(&snapshots, &name).unwrap();
+        }
+        artifact_fs::remove_at(&self.sandbox, "instance".as_ref()).unwrap();
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+fn write(mapper: &Path, data: &[u8]) {
+    let disk = File::options().write(true).open(mapper).unwrap();
+    disk.write_all_at(data, SECTOR).unwrap();
+    disk.sync_all().unwrap();
+}
+
+fn read(mapper: &Path) -> [u8; 2] {
+    let mut data = [0; 2];
+    File::open(mapper)
+        .unwrap()
+        .read_exact_at(&mut data, SECTOR)
+        .unwrap();
+    data
+}
+
+fn code<T: std::fmt::Debug>(result: Result<T, Status>) -> tonic::Code {
+    result.unwrap_err().code()
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires root with loop/dm-crypt and an explicitly supplied disposable btrfs fixture"]
+async fn an_encrypted_clone_boots_through_its_own_composite_and_commits() {
+    let Some(fx) = Fixture::new().await else {
+        return;
+    };
+    let mapper = format!("/dev/mapper/sbxroot-{}", fx.id);
+    fx.assert_e0("instance", "before the attempt");
+    let clone = fx.make_clone();
+    fx.assert_e0("instance", "after the attempt clone");
+    fx.assert_e0("clone", "as the fresh clone");
+    assert_eq!(
+        launch_source::inspect(&fx.sandbox, &fx.disk).unwrap(),
+        AttemptDiskState::Pending
+    );
+
+    // A stale composite over instance/ is never reused or bound for the clone.
+    fx.open("instance").await.unwrap();
+    fx.open("clone").await.unwrap_err();
+    assert_eq!(
+        code(open_clone_device_in(&fx.sandbox, &mapper, &fx.disk)),
+        tonic::Code::FailedPrecondition
+    );
+    assert!(!composite_to_close(&fx.id, &fx.clone_path()).unwrap());
+    fx.close("instance").await;
+    fx.assert_e0("instance", "after refusing a stale E0 composite");
+
+    // A failed prepare unwinds without touching E0.
+    fx.open_with("clone", &[9; 32]).await.unwrap_err();
+    assert!(live_backings(&fx.id).unwrap().is_none());
+    fx.assert_e0("instance", "after a failed attempt prepare");
+
+    // The clone's composite reads the clone and carries E0's guest writes.
+    let built = PathBuf::from(&mapper);
+    assert_eq!(fx.open("clone").await.unwrap(), built);
+    let backings = live_backings(&fx.id).unwrap().unwrap();
+    assert!(backings.of(&clone).unwrap());
+    assert!(
+        !backings
+            .of(&trusted_paths::open_directory(&fx.dir("instance")).unwrap())
+            .unwrap()
+    );
+    open_clone_device_in(&fx.sandbox, &mapper, &fx.disk).unwrap();
+    assert_eq!(&read(&built), b"E0");
+    write(&built, b"E1");
+    assert_eq!(&read(&built), b"E1");
+    fx.assert_e0("instance", "after prepare and a synced E1 write");
+
+    // The bound composite stands for the clone's origin.
+    let stat = nix::sys::stat::stat(built.as_path()).unwrap();
+    let booted = booted_identity(&stat).unwrap();
+    assert_eq!(Some(booted), file_identity(&clone, ROOTFS).unwrap());
+    assert_eq!(
+        code(commit_in(
+            &fx.sandbox,
+            &fx.disk,
+            file_identity(&fx.sandbox, "instance").unwrap()
+        )),
+        tonic::Code::FailedPrecondition
+    );
+    fx.assert_e0("instance", "after a refused commit");
+    assert!(!commit_in(&fx.sandbox, &fx.disk, Some(booted)).unwrap());
+    assert_eq!(
+        launch_source::inspect(&fx.sandbox, &fx.disk).unwrap(),
+        AttemptDiskState::Committed
+    );
+    fx.close("instance").await;
+    // The displaced copy under the clone's name is E0, and it still opens.
+    fx.assert_e0("clone", "at the displaced path after the exchange");
+    assert_eq!(&read(&fx.open("clone").await.unwrap()), b"E0");
+    fx.close("clone").await;
+    fx.assert_e0("clone", "after reopening the displaced E0");
+    assert_eq!(&read(&fx.open("instance").await.unwrap()), b"E1");
+    fx.close("instance").await;
+    eprintln!("released: the fixture's displaced E0 and E1 subvolumes are deleted at test cleanup");
+    fx.remove_subvolumes();
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires root with loop/dm-crypt and an explicitly supplied disposable btrfs fixture"]
+async fn a_discard_refuses_a_booted_clone_and_leaves_e0_after_removal() {
+    let Some(fx) = Fixture::new().await else {
+        return;
+    };
+    let mapper = format!("/dev/mapper/sbxroot-{}", fx.id);
+    fx.assert_e0("instance", "before the attempt");
+    fx.make_clone();
+    fx.open("clone").await.unwrap();
+    write(Path::new(&mapper), b"E1");
+    fx.assert_e0("instance", "after prepare and a synced E1 write");
+
+    // A VM booted from the composite keeps its clone.
+    let device = trusted_paths::open_rootfs_device(Path::new(&mapper)).unwrap();
+    std::fs::create_dir(fx.root.join("jail")).unwrap();
+    let jail = trusted_paths::open_directory(&fx.root.join("jail")).unwrap();
+    let target = trusted_paths::open_bind_target(&jail, ROOTFS.as_ref()).unwrap();
+    trusted_paths::bind_pinned_files(&device, &target).unwrap();
+    let refused = delete_unless_booted(&fx.root.join("jail"), &fx.clone_path(), |_| {
+        unreachable!("a booted clone isn't deleted")
+    });
+    assert_eq!(code(refused), tonic::Code::FailedPrecondition);
+    assert!(fx.clone_path().exists());
+    assert!(
+        crate::service::cleanup_helpers::unmount_existing_path(fx.root.join("jail").join(ROOTFS))
+            .unwrap()
+    );
+
+    // With no VM, the composite over the clone closes, then the clone goes.
+    assert!(composite_to_close(&fx.id, &fx.clone_path()).unwrap());
+    fx.close("clone").await;
+    assert!(live_backings(&fx.id).unwrap().is_none());
+    assert!(!composite_to_close(&fx.id, &fx.clone_path()).unwrap());
+    let snapshots = trusted_paths::open_directory(&fx.root.join("snapshots")).unwrap();
+    assert!(artifact_fs::remove_at(&snapshots, fx.disk.snapshot_name().as_ref()).unwrap());
+    assert!(!fx.clone_path().exists());
+    assert_eq!(
+        launch_source::inspect(&fx.sandbox, &fx.disk).unwrap(),
+        AttemptDiskState::Absent
+    );
+    fx.assert_e0("instance", "after the attempt is discarded and removed");
+    assert_eq!(&read(&fx.open("instance").await.unwrap()), b"E0");
+    fx.close("instance").await;
+    fx.assert_e0("instance", "after reopening E0");
+    fx.remove_subvolumes();
+}
+
+/// A node downgraded to a build without this RPC after the clone was prepared:
+/// the older launch path opens a clone only as a plaintext file and refuses a
+/// device plus a launch source, so it can't boot it, and E0 stays as it was.
+/// The new node still boots the prepared copy.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires root with loop/dm-crypt and an explicitly supplied disposable btrfs fixture"]
+async fn a_prepared_clone_is_refused_by_the_older_launch_path() {
+    let Some(fx) = Fixture::new().await else {
+        return;
+    };
+    let mapper = format!("/dev/mapper/sbxroot-{}", fx.id);
+    fx.make_clone();
+    fx.open("clone").await.unwrap();
+    assert_eq!(
+        code(launch_source::open_pending_clone(&fx.sandbox, &fx.disk)),
+        tonic::Code::FailedPrecondition
+    );
+    fx.assert_e0(
+        "instance",
+        "after the older launch path refused the prepared clone",
+    );
+    open_clone_device_in(&fx.sandbox, &mapper, &fx.disk).unwrap();
+    assert_eq!(&read(Path::new(&mapper)), b"E0");
+    fx.close("clone").await;
+    fx.assert_e0("instance", "after the prepared clone closed");
+    fx.remove_subvolumes();
+}
