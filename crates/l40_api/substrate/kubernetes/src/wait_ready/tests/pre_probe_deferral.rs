@@ -15,37 +15,24 @@ use pplx_space_sql_locator::sql;
 async fn unpinned_pre_probe_metadata_is_deferred_and_rejects_concurrent_uid_replacement()
 -> Result<(), BoxError> {
     let db = pg_test_db().await?;
-    let (sbx, pod_name) = (SandboxId::new(), "space-sbx-defer-pre-probe-g1");
-    seed_exec(
-        &db.pool,
-        sbx,
-        "started",
-        pod_name,
-        "pod-a",
-        Some("10.0.9.10"),
-    )
-    .await?;
-    let pod_b = run_pod(pod_name, "pod-b", sbx, Some("10.0.9.20"));
+    let (sbx, pod) = (SandboxId::new(), "space-sbx-defer-pre-probe-g1");
+    seed_exec(&db.pool, sbx, "started", pod, "pod-a", Some("10.0.9.10")).await?;
+    let pod_b = run_pod(pod, "pod-b", sbx, Some("10.0.9.20"));
     let served = Arc::new(Mutex::new(pod_b.clone()));
     let (client, _) = scripted_kube_client(move |_| pod_reply(&served.lock().unwrap()));
     let (sub, writer, events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
-    apply_pod(&writer, &events_tx, pod_name, pod_b);
+    apply_pod(&writer, &events_tx, pod, pod_b);
     let (target, (obs_tx, _), dl) = (
-        wait_target(pod_name, None),
+        wait_target(pod, None),
         tokio::sync::watch::channel(None),
         Instant::now() + Duration::from_secs(2),
     );
     let reflect_ip = |h| {
-        sub.reflect_until_pod_ip_assigned(
-            sbx,
-            &target,
-            dl,
-            &obs_tx,
-            PreIpWaitOptions {
-                handoff: Some(h),
-                ..Default::default()
-            },
-        )
+        let opts = PreIpWaitOptions {
+            handoff: Some(h),
+            ..Default::default()
+        };
+        sub.reflect_until_pod_ip_assigned(sbx, &target, dl, &obs_tx, opts)
     };
     let handoff = PreIpHandoff::default();
     let ReflectPodIpOutcome::Assigned((ip, src), _) = reflect_ip(&handoff).await? else {
