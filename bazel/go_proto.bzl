@@ -14,6 +14,7 @@ def _executable_file_impl(ctx):
         DefaultInfo(
             files = depset([out]),
             executable = out,
+            runfiles = ctx.runfiles(files = [ctx.file.src]),
         ),
     ]
 

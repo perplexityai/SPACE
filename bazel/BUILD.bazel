@@ -745,6 +745,17 @@ alias(
 )
 
 # ---------------------------------------------------------------------------
+# Squawk binary (`bazel run //bazel:squawk -- ...`, resolved via
+# `//bazel/squawk:toolchain_type`)
+# ---------------------------------------------------------------------------
+
+alias(
+    name = "squawk",
+    actual = "//bazel/squawk",
+    visibility = ["//visibility:public"],
+)
+
+# ---------------------------------------------------------------------------
 # Pinned protoc 35.0 binary (used by //shim/proto go_proto_library targets to
 # match legacy CI's PROTOC_VERSION=35.0 headers while both pipelines coexist)
 # ---------------------------------------------------------------------------
