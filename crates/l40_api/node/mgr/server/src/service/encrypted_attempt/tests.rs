@@ -217,13 +217,13 @@ impl Fixture {
 
     /// What CreateBtrfsSnapshot makes for an encrypted attempt name.
     fn make_clone(&self) -> File {
-        let name = self.disk.snapshot_name();
         crate::service::snapshots::capture_instance_snapshot(
             &self.dir("instance"),
             &self.root.join("snapshots"),
-            name.as_ref(),
+            self.disk.snapshot_name().as_ref(),
             true,
             true,
+            || Ok(()),
         )
         .unwrap();
         trusted_paths::open_directory(&self.clone_path()).unwrap()
