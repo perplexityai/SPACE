@@ -16,20 +16,22 @@ use pplx_space_accounts::SandboxOwner;
 use pplx_space_artifact_model::ExactStorageUri;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_sandbox_model::{
-    ExecutionGeneration, SandboxCleanupEpisodeId, SandboxId, SandboxQuarantineNextAction,
-    SandboxQuarantineReasonCode, SandboxQuarantineSource, SandboxRuntimeLabel,
+    ExecutionGeneration, SandboxActivationAttemptId, SandboxCleanupEpisodeId, SandboxId,
+    SandboxQuarantineNextAction, SandboxQuarantineReasonCode, SandboxQuarantineSource,
+    SandboxRuntimeLabel,
 };
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, TransferScopeId};
 use rusqlite::params;
 
 use crate::db::{
-    ActivationKind, CleanupCompletion, CleanupEpisode, CleanupEpisodeRequestOutcome,
-    CleanupEpisodeSpec, InsertSandboxParams, PauseFailedRecoveryTarget, PolicyAuthority,
-    RollbackActivationEpisodeError, SandboxRow, begin_activation, begin_suspend,
-    begin_teardown_suspend, charge_prepared_clone_disposal_attempt,
-    claim_stopped_sandbox_for_eviction, claim_suspended_sandbox_for_eviction, cleanup_episode,
-    complete_row_intent_cleanup, get_local_artifact, get_sandbox, insert_restore_transfer_scope,
-    insert_sandbox, insert_sandbox_with_cleanup_episode_and_route_evidence, mark_cleanup_failed,
+    ActivationKind, ActivationRouteAdmission, CleanupCompletion, CleanupEpisode,
+    CleanupEpisodeRequestOutcome, CleanupEpisodeSpec, InsertSandboxParams,
+    PauseFailedRecoveryTarget, PolicyAuthority, RollbackActivationEpisodeError, SandboxRow,
+    begin_activation, begin_activation_with_route_evidence, begin_suspend, begin_teardown_suspend,
+    charge_prepared_clone_disposal_attempt, claim_stopped_sandbox_for_eviction,
+    claim_suspended_sandbox_for_eviction, cleanup_episode, complete_row_intent_cleanup,
+    get_local_artifact, get_sandbox, insert_restore_transfer_scope, insert_sandbox,
+    insert_sandbox_with_cleanup_episode_and_route_evidence, mark_cleanup_failed,
     mark_cleanup_required, mark_quarantined_from_state, pin_suspended_artifact_for_cleanup,
     publish_restored_disk_as_new, publish_restored_suspended_artifact,
     publish_restored_suspended_without_artifact, publish_stopped_artifact,
@@ -671,6 +673,66 @@ fn activation_episode_rollback_requires_the_activation_state_and_its_armed_episo
         .unwrap()
     );
     assert_unchanged(&conn, &before, "already rolled back");
+}
+
+/// A restore upgrade's episode quarantines unless its resolver proves the
+/// checkpoint safe, so neither wrapper writes its row back to `suspended`:
+/// the refusal leaves the row and the armed episode for cleanup. The same
+/// activation without the flag still rolls back.
+#[test]
+fn activation_episode_rollback_refuses_a_restore_upgrade_episode() {
+    for (kind, restoring_wrapper) in [
+        (ActivationKind::ColdStart, false),
+        (ActivationKind::Restore, true),
+    ] {
+        for restore_upgrade in [true, false] {
+            let case = format!("{kind:?} with restore_upgrade={restore_upgrade}");
+            let conn = test_conn();
+            let (id, _) = insert_suspended_with_artifact(&conn);
+            let armed = begin_activation_with_route_evidence(
+                &conn,
+                &id,
+                SandboxState::Suspended,
+                kind,
+                None,
+                Some(SandboxActivationAttemptId::new()),
+                ActivationRouteAdmission {
+                    restore_upgrade,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(armed.is_restore_upgrade_armed(), restore_upgrade, "{case}");
+            let rollback = || {
+                if restoring_wrapper {
+                    rollback_restoring_episode(&conn, &id, SandboxState::Suspended, armed.id)
+                } else {
+                    rollback_starting_episode(&conn, &id, SandboxState::Suspended, armed.id)
+                }
+            };
+            if restore_upgrade {
+                let before = database_rows(&conn);
+                assert!(
+                    matches!(
+                        rollback(),
+                        Err(RollbackActivationEpisodeError::RestoreUpgradeArmed)
+                    ),
+                    "{case}"
+                );
+                assert_unchanged(&conn, &before, &case);
+                assert_eq!(episode(&conn, &id), Some(armed), "{case}");
+            } else {
+                assert!(rollback().unwrap(), "{case}");
+                assert_eq!(
+                    row(&conn, &id).state,
+                    SandboxStatus::from(SandboxState::Suspended),
+                    "{case}"
+                );
+                assert!(episode(&conn, &id).is_none(), "{case}");
+            }
+        }
+    }
 }
 
 #[test]

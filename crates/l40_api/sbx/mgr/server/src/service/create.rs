@@ -898,6 +898,7 @@ impl SandboxManagerService {
                     runtime_upgrade: None,
                     expected_node_execution: expected_node_execution
                         .or_else(|| prepared.map(|p| Some(p.node_execution))),
+                    restore_upgrade: false,
                 },
             )
             .map_err(|error| {

@@ -3230,6 +3230,69 @@ fn startup_requests_interrupted_activation_cleanup_with_the_activation_reason() 
     }
 }
 
+/// A restart that interrupts a restore upgrade's activation quarantines the
+/// sandbox with its checkpoint, never returning it to `suspended`.
+#[test]
+fn startup_quarantines_an_interrupted_restore_upgrade() {
+    for kind in [
+        crate::db::ActivationKind::Restore,
+        crate::db::ActivationKind::ColdStart,
+    ] {
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        super::super::tests::service_tests::insert_test_sandbox(
+            &conn,
+            &id,
+            SandboxState::Suspended,
+        );
+        let checkpoint = LocalArtifactId::new();
+        assert!(
+            crate::db::adopt_suspended_local_artifact(&conn, &id, checkpoint, "/cache/suspend")
+                .unwrap()
+        );
+        let episode = crate::db::begin_activation_with_route_evidence(
+            &conn,
+            &id,
+            SandboxState::Suspended,
+            kind,
+            None,
+            None,
+            crate::db::ActivationRouteAdmission {
+                restore_upgrade: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("the upgrade arms a cleanup episode");
+        let db = crate::db::SharedConnection::new(conn);
+
+        let targets = discover_cleanup_targets(&db, CleanupRecoveryAuthority::Startup);
+
+        let [target] = targets.try_into().unwrap();
+        assert_eq!(target.cleanup_id, Some(episode.id), "{kind:?}");
+        assert_eq!(target.completion, CleanupCompletion::Quarantine, "{kind:?}");
+        assert!(target.keep_filesystem, "{kind:?}");
+        let db = db.lock().unwrap();
+        let requested = crate::db::cleanup_episode(&db, &id).unwrap().unwrap();
+        let code = requested.quarantine_reason_code.unwrap();
+        assert_eq!(code.automatic_recovery_policy(), None, "{kind:?}");
+        crate::db::complete_cleanup_episode_for_job(&db, &id, episode.id, None)
+            .unwrap()
+            .expect("the requested cleanup completes");
+        let row = crate::db::get_sandbox(&db, &id).unwrap().unwrap();
+        assert_eq!(row.state.lifecycle(), SandboxState::Quarantined, "{kind:?}");
+        assert_eq!(row.current_local_artifact_id, Some(checkpoint), "{kind:?}");
+        let scan = crate::db::scan_quarantine_recovery_candidates(&db).unwrap();
+        assert!(
+            scan.candidates
+                .iter()
+                .all(|candidate| candidate.sandbox_id != sandbox_id),
+            "{kind:?}"
+        );
+    }
+}
+
 /// An armed activation cleanup whose row has already left the activation state
 /// no longer describes the row; startup retires it instead of adopting it.
 #[test]

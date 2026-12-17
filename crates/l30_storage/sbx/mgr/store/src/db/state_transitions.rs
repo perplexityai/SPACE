@@ -42,6 +42,8 @@ pub enum RollbackActivationEpisodeError {
     UnsupportedActivationState { state: SandboxState },
     #[error("an activation episode cannot roll back to quarantined")]
     QuarantinedTarget,
+    #[error("a restore upgrade's armed episode completes by its cleanup, not a rollback")]
+    RestoreUpgradeArmed,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -224,6 +226,11 @@ pub struct ActivationRouteAdmission<'a> {
     /// the claim's transaction: `Some` refuses a sandbox another activation
     /// has moved to another execution since.
     pub expected_node_execution: Option<Option<SandboxActivationAttemptId>>,
+    /// Arm a suspended sandbox's activation as a runtime-upgrade cold boot:
+    /// its episode completes by quarantine, keeping the filesystem, so a
+    /// failure that nothing has judged safe never lands back in `suspended`.
+    /// Only the restore-upgrade resolver re-arms it to `mark_suspended`.
+    pub restore_upgrade: bool,
 }
 
 /// Claim the caller-observed sandbox state for activation.
@@ -250,6 +257,11 @@ pub fn begin_activation_with_route_evidence(
                 state: expected_state,
             });
         }
+    };
+    let completion = match (route_admission.restore_upgrade, expected_state) {
+        (false, _) => completion,
+        (true, SandboxState::Suspended) => CleanupCompletion::Quarantine,
+        (true, state) => return Err(BeginActivationError::UnsupportedState { kind, state }),
     };
     let activation_state = kind.activation_state();
     let tx = immediate_transaction(conn)?;
@@ -1096,6 +1108,13 @@ fn rollback_activation_episode(
         return Err(RollbackActivationEpisodeError::QuarantinedTarget);
     }
     let tx = immediate_transaction(conn)?;
+    // It quarantines unless its resolver proves the checkpoint safe, so it
+    // stays armed for cleanup instead of writing the row back unchecked.
+    if cleanup_episode(&tx, id)?
+        .is_some_and(|episode| episode.id == cleanup_id && episode.is_restore_upgrade_armed())
+    {
+        return Err(RollbackActivationEpisodeError::RestoreUpgradeArmed);
+    }
     let changed = tx.execute(
         "UPDATE sandboxes
             SET state = ?1,
