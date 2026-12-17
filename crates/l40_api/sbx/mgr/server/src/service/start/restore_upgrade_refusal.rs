@@ -35,7 +35,9 @@ use super::restore_upgrade::{
 };
 use crate::service::SandboxManagerService;
 use crate::service::cleanup_support::read_node_execution_fence;
-use crate::service::tail_support::{checkpoint_execution_metadata, connect_node};
+use crate::service::tail_support::{
+    RuntimeArtifactReadError, checkpoint_execution_metadata, connect_node,
+};
 use crate::service::write_gate::{ArtifactWriteGuard, DrainCompatible};
 use crate::state::SandboxState;
 
@@ -296,7 +298,7 @@ fn leftover_attempts(
 /// Refuse to adopt a legacy canonical checkpoint the row's environment
 /// didn't produce: after an upgrade, the stale one predates the target.
 /// Both sides must be known; a legacy checkpoint or row without an
-/// environment adopts as before.
+/// environment adopts as before, and an unreadable checkpoint is refused.
 pub(in crate::service) fn refuse_superseded_checkpoint(
     snapshot_dir: &Path,
     row_execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
@@ -304,9 +306,19 @@ pub(in crate::service) fn refuse_superseded_checkpoint(
     let Some(row_environment) = row_execution.and_then(|e| e.environment()) else {
         return Ok(());
     };
-    let Ok(checkpoint) = checkpoint_execution_metadata(&snapshot_dir.to_string_lossy()) else {
-        return Ok(());
-    };
+    // An absent `runtime.json` reads as legacy; any other failure refuses,
+    // since adopting records the checkpoint without reading it again.
+    let checkpoint =
+        checkpoint_execution_metadata(&snapshot_dir.to_string_lossy()).map_err(|error| {
+            let message = format!(
+                "read the environment of the checkpoint under {}: {error}",
+                snapshot_dir.display()
+            );
+            match error {
+                RuntimeArtifactReadError::Read { .. } => Status::unavailable(message),
+                _ => Status::failed_precondition(message),
+            }
+        })?;
     match checkpoint.execution().environment() {
         Some(producer) if producer != row_environment => Err(Status::failed_precondition(format!(
             "{RESTORE_UPGRADE_SUPERSEDED_CHECKPOINT}: {} was produced by {producer}, \

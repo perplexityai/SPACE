@@ -562,4 +562,12 @@ fn a_superseded_canonical_checkpoint_is_refused_for_adoption() {
     refuse_superseded_checkpoint(dir.path(), None).unwrap();
     let unread = tempfile::tempdir().unwrap();
     refuse_superseded_checkpoint(unread.path(), Some(&e1)).unwrap();
+    // A `runtime.json` that can't be read or parsed isn't taken for legacy.
+    std::fs::create_dir(unread.path().join("runtime.json")).unwrap();
+    let unreadable = refuse_superseded_checkpoint(unread.path(), Some(&e1)).unwrap_err();
+    assert_eq!(unreadable.code(), tonic::Code::Unavailable, "{unreadable}");
+    let corrupt = tempfile::tempdir().unwrap();
+    std::fs::write(corrupt.path().join("runtime.json"), b"{").unwrap();
+    let refused = refuse_superseded_checkpoint(corrupt.path(), Some(&e1)).unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
 }
