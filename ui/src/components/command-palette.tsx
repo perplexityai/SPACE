@@ -9,6 +9,7 @@ import {
   IconBuilding,
   IconCornerDownLeft,
   IconFileText,
+  IconGauge,
   IconKey,
   IconLayersSubtract,
   IconLayoutDashboard,
@@ -176,6 +177,15 @@ const NAV_ITEMS: PaletteItem[] = [
     href: '/dashboard/access',
     keywords: 'access security hub iam permissions',
     icon: <IconShieldLock size={16} stroke={1.75} />,
+  },
+  {
+    id: 'nav-rate-limits',
+    group: 'Navigation',
+    title: 'Rate limits',
+    subtitle: 'Set the default request rate and per-route overrides',
+    href: '/dashboard/rate-limits',
+    keywords: 'rate limits requests per second rps throttling',
+    icon: <IconGauge size={16} stroke={1.75} />,
   },
   {
     id: 'nav-users',
