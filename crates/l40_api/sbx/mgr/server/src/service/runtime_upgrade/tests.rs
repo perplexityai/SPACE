@@ -304,12 +304,9 @@ impl RuntimeUpgradeEffects for Arc<Fake> {
         exclusion: &(dyn std::any::Any + Send + Sync),
     ) -> Result<(), Status> {
         assert!(exclusion.downcast_ref::<Exclusion>().is_some());
-        if self.unsettled_at_fence.load(Ordering::SeqCst) {
-            return Err(Status::failed_precondition(
-                "scripted unsettled attempt disk",
-            ));
-        }
-        Ok(())
+        let unsettled = self.unsettled_at_fence.load(Ordering::SeqCst);
+        let refusal = || Status::failed_precondition("scripted unsettled attempt disk");
+        unsettled.then(refusal).map_or(Ok(()), Err)
     }
 
     async fn refuse_unsettled_restore_upgrade(&self, _sandbox_id: &str) -> Result<(), Status> {
@@ -1107,17 +1104,15 @@ async fn an_unsettled_restore_upgrade_refuses_a_new_upgrade_before_its_fence() {
     let h = harness(SandboxState::Suspended);
     h.fake.unsettled_at_fence.store(true, Ordering::SeqCst);
     let operation_id = operation();
-
     let error = h
         .upgrader
         .upgrade(h.request(operation_id, RuntimeUpgradeTargetState::Started))
         .await
         .unwrap_err();
-
     assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
-    assert!(error.message().contains("scripted unsettled attempt disk"));
     assert_eq!(h.fake.calls(), ["exclude", "release unfenced"]);
     assert_eq!(h.fence(), None);
+    assert_eq!(h.report_status(operation_id), None);
     assert!(h.record(operation_id).is_none());
     assert!(h.fake.preserved.lock().unwrap().is_none());
 }

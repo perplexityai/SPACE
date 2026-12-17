@@ -158,8 +158,7 @@ impl SandboxManagerService {
                 )))
             }
             (AttemptDiskState::Pending, AttemptRecord::Unproven) => {
-                // Nothing shows a restore upgrade made it, so it may be a
-                // snapshot someone took under the name. It isn't deleted.
+                // Nothing shows a restore upgrade made it, so it's kept.
                 self.hold_row(sandbox_id, UNOWNED_REASON)?;
                 Err(unsettled(attempt, disk, "the row is held for an operator"))
             }

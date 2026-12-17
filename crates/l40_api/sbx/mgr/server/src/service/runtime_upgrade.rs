@@ -271,8 +271,7 @@ pub(super) trait RuntimeUpgradeEffects: Send + Sync {
         &self,
         sandbox_id: &str,
     ) -> Result<Box<dyn std::any::Any + Send + Sync>, Status>;
-    /// [`Self::refuse_unsettled_restore_upgrade`] for a new upgrade's fence,
-    /// under the `exclusion` [`Self::exclude_disk_mutations`] returned.
+    /// [`Self::refuse_unsettled_restore_upgrade`] under a new fence's `exclusion`.
     async fn refuse_unsettled_restore_upgrade_excluded(
         &self,
         sandbox_id: &str,
@@ -1001,10 +1000,8 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
                 "runtime upgrade {other} already owns this sandbox"
             ))));
         }
-        // A restore upgrade's unsettled attempt disk refuses the upgrade, as
-        // a retry, before anything is recorded or fenced: a fence over it
-        // would preserve that disk, and a rollback can't settle it under the
-        // fence.
+        // An unsettled restore upgrade attempt disk refuses, unrecorded and
+        // unfenced: a rollback couldn't settle it under the fence.
         self.effects
             .refuse_unsettled_restore_upgrade_excluded(&request.sandbox_id, exclusion)
             .await

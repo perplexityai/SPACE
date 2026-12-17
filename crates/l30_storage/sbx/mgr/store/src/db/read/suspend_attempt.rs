@@ -48,32 +48,13 @@ pub fn restore_upgrade_bound_attempt(
     conn: &Connection,
     id: &str,
 ) -> Result<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>> {
-    restore_upgrade_attempt(
-        conn,
-        "SELECT restore_upgrade_bound_attempt_id FROM sandboxes WHERE id = ?1",
-        id,
-    )
-}
-
-/// The restore upgrade attempt this manager last recorded staging a disk
-/// for, if any. A missing row reads as `None`.
-pub fn restore_upgrade_staged_attempt(
-    conn: &Connection,
-    id: &str,
-) -> Result<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>> {
-    restore_upgrade_attempt(
-        conn,
-        "SELECT restore_upgrade_staged_attempt_id FROM sandboxes WHERE id = ?1",
-        id,
-    )
-}
-
-fn restore_upgrade_attempt(
-    conn: &Connection,
-    query: &str,
-    id: &str,
-) -> Result<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>> {
-    let raw: Option<Option<String>> = conn.query_row(query, [id], |row| row.get(0)).optional()?;
+    let raw: Option<Option<String>> = conn
+        .query_row(
+            "SELECT restore_upgrade_bound_attempt_id FROM sandboxes WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
     Ok(raw
         .flatten()
         .map(|raw| {
@@ -86,4 +67,18 @@ fn restore_upgrade_attempt(
             })
         })
         .transpose()?)
+}
+
+/// The restore upgrade attempt this manager last recorded staging a disk
+/// for, if any. A missing row reads as `None`.
+pub fn restore_upgrade_staged_attempt(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>> {
+    let sql = "SELECT restore_upgrade_staged_attempt_id FROM sandboxes WHERE id = ?1";
+    let raw: Option<Option<String>> = conn.query_row(sql, [id], |row| row.get(0)).optional()?;
+    let parse = |raw: String| raw.parse().map_err(|e| Box::new(e) as Box<_>);
+    Ok(raw.flatten().map(parse).transpose().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, e)
+    })?)
 }

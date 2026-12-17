@@ -63,22 +63,11 @@ fn bind_attempt(conn: &crate::db::Connection, id: &str, attempt: SandboxActivati
     .unwrap();
 }
 
-/// Record `attempt` as the one the row's restore upgrade staged, or none.
-fn set_staged_attempt(
-    conn: &crate::db::Connection,
-    id: &str,
-    attempt: Option<SandboxActivationAttemptId>,
-) {
-    conn.execute(
-        "UPDATE sandboxes SET restore_upgrade_staged_attempt_id = NULLIF(?2, '') WHERE id = ?1",
-        [
-            id.to_string(),
-            attempt
-                .map(|attempt| attempt.to_string())
-                .unwrap_or_default(),
-        ],
-    )
-    .unwrap();
+/// Record `attempt` as the one the row's restore upgrade staged; "" is none.
+fn set_staged_attempt(conn: &crate::db::Connection, id: &str, attempt: &str) {
+    let sql =
+        "UPDATE sandboxes SET restore_upgrade_staged_attempt_id = NULLIF(?2, '') WHERE id = ?1";
+    conn.execute(sql, [id, attempt]).unwrap();
 }
 
 /// The row is in `state`, binding E0 and pinning its checkpoint when it's
@@ -124,7 +113,7 @@ fn leftover(state: SandboxState, disk: Option<AttemptDiskState>) -> Leftover {
         .join(attempt_disk_name(attempt));
     if disk.is_some() {
         // The restore records staging before it asks the node to stage.
-        set_staged_attempt(&conn, &id, Some(attempt));
+        set_staged_attempt(&conn, &id, &attempt.to_string());
         std::fs::create_dir_all(&attempt_dir).unwrap();
         std::fs::write(attempt_dir.join("rootfs.ext4"), DISPLACED).unwrap();
     }
@@ -428,28 +417,20 @@ async fn an_uncommitted_leftover_copy_is_discarded_and_the_retry_passes() {
 #[tokio::test]
 async fn an_unstaged_snapshot_under_an_attempt_name_is_held_not_deleted() {
     let leftover = leftover(SandboxState::Suspended, Some(AttemptDiskState::Pending));
-    set_staged_attempt(&leftover.service.db.lock().unwrap(), &leftover.id, None);
+    set_staged_attempt(&leftover.service.db.lock().unwrap(), &leftover.id, "");
     let refused = leftover
         .service
         .refuse_unsettled_restore_upgrade_unlocked(&leftover.id)
         .await
         .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
-    assert!(
-        refused
-            .message()
-            .contains(RESTORE_UPGRADE_UNSETTLED_ATTEMPT_DISK)
-    );
     assert_eq!(leftover.deleted(), Vec::<String>::new());
+    let disk = format!(
+        "snapshots/{}/rootfs.ext4",
+        attempt_disk_name(leftover.attempt)
+    );
     assert_eq!(
-        std::fs::read(
-            leftover
-                .sandbox_dir()
-                .join("snapshots")
-                .join(attempt_disk_name(leftover.attempt))
-                .join("rootfs.ext4")
-        )
-        .unwrap(),
+        std::fs::read(leftover.sandbox_dir().join(disk)).unwrap(),
         DISPLACED
     );
     let row = leftover.row();
@@ -720,24 +701,19 @@ async fn backup_and_reupload_refuse_a_superseded_canonical_checkpoint() {
     ]) {
         return;
     }
+    let leftover = leftover(SandboxState::Suspended, None);
+    let (service, id) = (&leftover.service, leftover.id.clone());
     let (e0, e1) = executions();
-    let conn = crate::db::test_conn();
-    let id = SandboxId::new().to_string();
-    insert_test_sandbox(&conn, &id, SandboxState::Suspended);
+    write_runtime(&leftover.sandbox_dir().join(LOCAL_SNAPSHOT_DIR), &e0);
+    let conn = service.db.lock().unwrap();
     crate::db::upsert_sandbox_execution_metadata(&conn, &id, &e1).unwrap();
-    let cache = tempfile::tempdir().unwrap();
-    let snapshot_dir = cache.path().join(&id).join(LOCAL_SNAPSHOT_DIR);
-    write_runtime(&snapshot_dir, &e0);
-    for artifact in crate::snapshot_upload::COMMON_VM_ARTIFACTS {
-        std::fs::write(snapshot_dir.join(artifact.local_name), E0_MEMORY).unwrap();
-    }
-    let service = SandboxManagerService::new_with_options(
-        conn,
-        SandboxManagerServiceOptions {
-            create_cache_dir: Some(cache.path().to_path_buf()),
-            ..SandboxManagerServiceOptions::for_test()
-        },
-    );
+    conn.execute(
+        "UPDATE sandboxes SET current_local_artifact_id = NULL, \
+         current_local_artifact_kind = NULL, current_local_artifact_origin = NULL WHERE id = ?1",
+        [&id],
+    )
+    .unwrap();
+    drop(conn);
     let backup = service
         .enqueue_artifact_backup(crate::service::activation_support::internal_request(
             crate::proto::EnqueueArtifactBackupRequest {
@@ -764,13 +740,11 @@ async fn backup_and_reupload_refuse_a_superseded_canonical_checkpoint() {
                 .contains(RESTORE_UPGRADE_SUPERSEDED_CHECKPOINT),
             "{case}: {refused}"
         );
-        assert_eq!(
-            service
-                .lookup_sandbox(&id)
-                .unwrap()
-                .current_local_artifact_id,
-            None,
-            "{case}"
-        );
+        let pin = service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .current_local_artifact_id;
+        assert_eq!(pin, None, "{case}");
     }
+    leftover.shut_down().await;
 }

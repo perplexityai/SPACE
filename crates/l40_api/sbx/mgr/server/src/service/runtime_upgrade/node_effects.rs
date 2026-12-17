@@ -234,6 +234,20 @@ impl NodeRuntimeUpgradeEffects {
     }
 }
 
+/// A restore upgrade settlement, bounded like the rollback's own lock wait.
+/// Every step it may cut short is inspected again by the retry.
+async fn settled_in_time(
+    settlement: impl std::future::Future<Output = Result<(), Status>>,
+) -> Result<(), Status> {
+    tokio::time::timeout(ARTIFACT_LOCK_WAIT, settlement)
+        .await
+        .map_err(|_| {
+            Status::unavailable(
+                "the sandbox's restore upgrade attempt disk isn't settled in time; retry later",
+            )
+        })?
+}
+
 #[tonic::async_trait]
 impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
     async fn complete_staged_disk(&self, sandbox: &SandboxRow) -> Result<(), Refusal> {
@@ -523,35 +537,19 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
         let artifact_lock = exclusion
             .downcast_ref::<ArtifactWriteGuard>()
             .ok_or_else(|| Status::internal("the disk exclusion isn't an artifact lock"))?;
-        tokio::time::timeout(
-            ARTIFACT_LOCK_WAIT,
+        settled_in_time(
             self.service
                 .refuse_unsettled_restore_upgrade(sandbox_id, artifact_lock),
         )
         .await
-        .map_err(|_| {
-            Status::unavailable(
-                "the sandbox's restore upgrade attempt disk isn't settled in time; \
-                 retry the runtime upgrade",
-            )
-        })?
     }
 
     async fn refuse_unsettled_restore_upgrade(&self, sandbox_id: &str) -> Result<(), Status> {
-        // Bounded like the rollback's own lock wait. Every step it may cut
-        // short is inspected again by the retry.
-        tokio::time::timeout(
-            ARTIFACT_LOCK_WAIT,
+        settled_in_time(
             self.service
                 .refuse_unsettled_restore_upgrade_unlocked(sandbox_id),
         )
         .await
-        .map_err(|_| {
-            Status::unavailable(
-                "the sandbox's restore upgrade attempt disk isn't settled in time; \
-                 the rollback retries later",
-            )
-        })?
     }
 
     async fn exclude_disk_mutations_to_restore(
