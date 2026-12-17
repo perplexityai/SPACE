@@ -1927,11 +1927,11 @@ async fn an_update_for_a_sandbox_that_already_inherits_checks_the_cached_default
     drain_service_tasks(&service).await;
 }
 
-/// The default an inheriting update was checked against is the one the
-/// sandbox takes once its override is cleared, without looking the template up
-/// again: another update can drop the cached copy in between.
+/// Given the template default an update was checked against, effective-policy
+/// resolution for a sandbox without an override uses it and doesn't look the
+/// template up, even after the cached copy was dropped.
 #[tokio::test]
-async fn an_inheritor_takes_the_default_it_was_checked_against() {
+async fn a_checked_template_default_resolves_without_a_template_lookup() {
     let template_manager = Arc::new(
         crate::template_resolver::fake::FakeTemplateResolver::refusing(tonic::Status::unavailable(
             "template-manager is restarting",
@@ -1956,6 +1956,49 @@ async fn an_inheritor_takes_the_default_it_was_checked_against() {
     assert_eq!(effective.policy, stored_policy(Egress::Allow));
     assert_eq!(effective.generation, 5);
     assert!(effective.inherited);
+    assert!(template_manager.lookups().is_empty());
+    drain_service_tasks(&service).await;
+}
+
+/// A cluster update can't replace an override the node owns locally, so it
+/// changes nothing and doesn't wait on Template Manager's default.
+#[tokio::test]
+async fn a_cluster_update_leaves_a_locally_owned_override_without_a_template_lookup() {
+    let template_manager = Arc::new(
+        crate::template_resolver::fake::FakeTemplateResolver::refusing(tonic::Status::unavailable(
+            "template-manager is restarting",
+        )),
+    );
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+    crate::db::set_network_policy_fields(
+        &conn,
+        &id,
+        Some(&NetworkPolicyV1::deny_all()),
+        0,
+        PolicyAuthority::Local,
+    )
+    .unwrap();
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            template_resolver: template_manager.clone(),
+            ..SandboxManagerServiceOptions::for_test()
+        },
+    );
+
+    service
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+        .await
+        .expect("the locally owned override stays");
+
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(
+        row.network_policy_override,
+        Some(NetworkPolicyV1::deny_all())
+    );
+    assert_eq!(row.network_policy_authority, PolicyAuthority::Local);
     assert!(template_manager.lookups().is_empty());
     drain_service_tasks(&service).await;
 }

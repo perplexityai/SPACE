@@ -161,7 +161,11 @@ impl SandboxManagerService {
         let requested_authority = crate::db::PolicyAuthority::try_from(req.authority)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         require_local_authority_peer(peer.principal(), requested_authority)?;
-        let checked_template_default = if req.inherit_template {
+        // A cluster update leaves a locally owned override in place, so it has
+        // no template default to check.
+        let local_override_stays = requested_authority == crate::db::PolicyAuthority::Cluster
+            && sandbox.network_policy_authority == crate::db::PolicyAuthority::Local;
+        let checked_template_default = if req.inherit_template && !local_override_stays {
             self.require_expected_template_default(
                 &sandbox.template,
                 sandbox.network_policy_override.is_some(),
