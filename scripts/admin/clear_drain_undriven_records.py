@@ -32,6 +32,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import re
 import sys
 import time
 from collections import Counter
@@ -395,6 +396,17 @@ def min_age_hours_arg(value: str) -> int:
     return hours
 
 
+def run_id_arg(value: str) -> str:
+    """A run id names the results file, so it must be one safe file-name
+    component: no path separator and no `..`."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", value) or ".." in value:
+        raise argparse.ArgumentTypeError(
+            "--run-id must be letters, digits, '.', '_' or '-', start with a letter or "
+            "digit, and not contain '..'"
+        )
+    return value
+
+
 def run_plan(args: argparse.Namespace) -> int:
     include_ids = {prune.parse_uuid(value) for value in args.include_id}
     state = read_node_state(args, args.node)
@@ -609,8 +621,39 @@ def run_apply(args: argparse.Namespace) -> int:
         for item in left
     ]
 
-    def delete_all(items: list[dict[str, Any]]) -> bool:
+    def leave(items: list[dict[str, str]]) -> None:
         for item in items:
+            print(f"left alone {item['sandbox_id']}: {item['why']}")
+            results.append(
+                {"sandbox_id": item["sandbox_id"], "shape": item["shape"],
+                 "action": "left_alone", "exit_status": "", "message": item["why"],
+                 "started_at": "", "finished_at": ""}
+            )
+
+    def recheck(queue: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Re-run the node gates and the fresh selection; keep only queued ids
+        still selected with unchanged evidence."""
+        state = read_node_state(args, plan["node_id"])
+        fresh_identity, fresh_rows = select(
+            args,
+            state,
+            min_age_hours=plan["min_age_hours"],
+            include_ids=set(plan["include_ids"]),
+        )
+        gate_same_drain(plan, fresh_identity)
+        still, gone = actionable({**plan, "selected": queue}, fresh_rows)
+        leave(gone)
+        return still
+
+    since_recheck = 0
+
+    def delete_all(items: list[dict[str, Any]]) -> bool:
+        """Delete one id at a time, stopping at the first failure, and
+        re-prove the rest of `items` after every --recheck-every deletes."""
+        nonlocal since_recheck
+        queue = list(items)
+        while queue:
+            item = queue.pop(0)
             started = now_utc()
             cmd = delete_command(args, manager, item["sandbox_id"])
             try:
@@ -627,6 +670,14 @@ def run_apply(args: argparse.Namespace) -> int:
             print(f"delete {item['sandbox_id']}: exit {status}")
             if status != 0:
                 return False
+            since_recheck += 1
+            if queue and since_recheck >= args.recheck_every:
+                since_recheck = 0
+                try:
+                    queue = recheck(queue)
+                except Refusal as refusal:
+                    print(f"recheck refused: {refusal}", file=sys.stderr)
+                    return False
         return True
 
     def finish(code: int) -> int:
@@ -648,13 +699,9 @@ def run_apply(args: argparse.Namespace) -> int:
             print(f"canary gate refused: {refusal}", file=sys.stderr)
             return finish(1)
         still, gone = actionable({**plan, "selected": rest}, rows)
-        for item in gone:
-            results.append(
-                {"sandbox_id": item["sandbox_id"], "shape": item["shape"],
-                 "action": "left_alone", "exit_status": "", "message": item["why"],
-                 "started_at": "", "finished_at": ""}
-            )
+        leave(gone)
         rest = still
+        since_recheck = 0
     return finish(0 if delete_all(rest) else 1)
 
 
@@ -694,19 +741,27 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="append",
         default=[],
         help="a created record whose control-plane lifecycle is not created or "
-        "suspended; overrides only that rule",
+        "suspended; overrides only that rule. Naming one whose lifecycle is transient "
+        "(for example creating) removes the node's report of it, after which the control "
+        "plane's orphan handling may resolve that sandbox: check the row first",
     )
 
     apply = sub.add_parser("apply", help="delete the plan's still-selected ids")
     common(apply)
     apply.add_argument("--plan", required=True)
-    apply.add_argument("--run-id", required=True)
+    apply.add_argument("--run-id", required=True, type=run_id_arg)
     apply.add_argument("--live", action="store_true")
     apply.add_argument("--canary", type=prune.positive_int, default=1)
     apply.add_argument("--max", type=prune.non_negative_int, default=0, help="0: no cap")
     apply.add_argument("--output-dir")
     apply.add_argument("--canary-wait-seconds", type=prune.positive_int, default=600)
     apply.add_argument("--poll-seconds", type=prune.positive_int, default=10)
+    apply.add_argument(
+        "--recheck-every",
+        type=prune.positive_int,
+        default=25,
+        help="re-run the node gates and the selection after this many deletes",
+    )
     apply.add_argument("--delete-timeout-seconds", type=prune.positive_int, default=600)
 
     verify = sub.add_parser("verify", help="read-only: pending counts per reason")

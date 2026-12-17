@@ -377,13 +377,18 @@ the only copy of data: other reasons, including these with a suffix, are skipped
 2. `plan --context <ctx> --node <node> --output-dir <dir>` writes `manifest.csv`
    (every pending entry, selected or skipped with its reasons and the evidence
    read) and `plan.json`. A skip means the tool found a reason the record may
-   still matter; resolve it the ordinary way, not with this tool.
+   still matter; resolve it the ordinary way, not with this tool. A repeatable
+   `--include-id <uuid>` overrides only the control-plane lifecycle rule for a
+   `created` record; naming a record whose control-plane lifecycle is transient
+   (for example `creating`) removes the node's report of it, after which the
+   control plane's orphan handling may resolve that sandbox, so check the row
+   before naming it.
 3. A cluster administrator reviews and approves the manifest: the exact node
    and sandbox ids are what gets approved.
 4. `apply --context <ctx> --plan <dir>/plan.json --run-id <id>` prints what it
    would run; add `--live` to delete. It re-reads the drain, deletes only planned
-   ids still selected with unchanged evidence, canary first, and stops at the
-   first failure.
+   ids still selected with unchanged evidence, canary first, re-proves the rest
+   every `--recheck-every` deletes (25), and stops at the first failure.
 5. `verify --context <ctx> --node <node>`, then `:terminate` once the drain is
    `drained`.
 

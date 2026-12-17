@@ -619,6 +619,54 @@ class ClearDrainUndrivenRecordsTests(unittest.TestCase):
         self.assertEqual([(r["sandbox_id"], r["action"], r["exit_status"]) for r in rows],
                          [(sid(1), "deleted", "0"), (sid(2), "delete_failed", "1")])
 
+    def recheck_fixture(self, *, change_later_id: bool) -> None:
+        self.planned([1, 2, 3])
+
+        def on_delete(sandbox_id: str) -> None:
+            if change_later_id and sandbox_id == sid(1):
+                self.db.run("UPDATE sandboxes SET last_command_at = now() WHERE id = %s", (sid(3),))
+
+        self.kubectl.on_delete = on_delete
+
+    def test_recheck_leaves_an_id_whose_evidence_changed_after_a_batch(self) -> None:
+        self.recheck_fixture(change_later_id=True)
+        code, out, _ = self.apply("--live", "--canary", "5", "--recheck-every", "1")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.kubectl.deletes(), [sid(1), sid(2)])
+        self.assertIn(f"left alone {sid(3)}: no_longer_selected:control_plane_recorded_activity", out)
+        with (self.out / "results-unit-test.csv").open() as fh:
+            actions = {r["sandbox_id"]: r["action"] for r in csv.DictReader(fh)}
+        self.assertEqual(actions, {sid(1): "deleted", sid(2): "deleted", sid(3): "left_alone"})
+
+    def test_recheck_twin_deletes_the_later_id_when_nothing_changed(self) -> None:
+        self.recheck_fixture(change_later_id=False)
+        self.assertEqual(self.apply("--live", "--canary", "5", "--recheck-every", "1")[0], 0)
+        self.assertEqual(self.kubectl.deletes(), [sid(1), sid(2), sid(3)])
+
+    def test_recheck_refuses_a_restarted_drain_mid_run(self) -> None:
+        self.planned([1, 2])
+        self.kubectl.on_delete = lambda _sid: self.db.drain(
+            [self.e(sid(2))], started_at="2026-01-02 00:00:00+00", generation=GENERATION + 86400000000
+        )
+        self.assertEqual(self.apply("--live", "--canary", "5", "--recheck-every", "1")[0], 1)
+        self.assertEqual(self.kubectl.deletes(), [sid(1)])
+
+    def test_recheck_every_must_be_positive(self) -> None:
+        base = ["apply", "--context", "c", "--plan", "p", "--run-id", "r"]
+        self.assertEqual(tool.parse_args(base).recheck_every, 25)
+        self.assertEqual(tool.parse_args([*base, "--recheck-every", "1"]).recheck_every, 1)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            tool.parse_args([*base, "--recheck-every", "0"])
+
+    def test_run_id_is_a_safe_file_name_component(self) -> None:
+        base = ["apply", "--context", "c", "--plan", "p", "--run-id"]
+        for good in ("kind1", "run-2026.01_a"):
+            self.assertEqual(tool.parse_args([*base, good]).run_id, good)
+        for bad in ("../x", "a/b", "..", "a..b", "a\\b", "/abs", "", ".hidden", "-x"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                tool.parse_args([*base, bad])
+
     def test_apply_respects_max(self) -> None:
         self.planned([1, 2, 3])
         self.assertEqual(self.apply("--live", "--canary", "5", "--max", "2")[0], 0)
