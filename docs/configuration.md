@@ -614,6 +614,15 @@ calls.
 | `SPACE_EGRESS_PROFILES`, `SPACE_NET_GATEWAY_KNOWN_EGRESS_DOMAINS` | unset / empty | |
 | `SPACE_FORK_EGRESS_PROFILE_ADDITIONS_ENABLED` | off | API: whether a federated ECW fork may add egress profiles with `X-Space-Egress-Profiles: +name`. Off, forks ignore the header. Turn it on only after every cluster-controller applies fork additions, and off before downgrading one; see [egress-profiles.md](egress-profiles.md). |
 
+### Who sets `x-tenant-id`
+
+SPACE trusts the caller to name the tenant. It checks the format of
+`x-tenant-id`, not whether the caller may act for that tenant. The header
+does not grant access.
+
+At your gateway, strip any client-supplied `x-tenant-id`. Send one hyphenated,
+non-nil UUID for the tenant you authorized, or omit the header if none applies.
+
 ### Turning firewall enrollment off
 
 Turn `SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED` off in these steps, in order.
