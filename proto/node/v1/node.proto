@@ -166,6 +166,17 @@ service NodeManager {
   // FAILED_PRECONDITION, not a state, when the clone isn't related to the
   // current instance/, e.g. after a stopped restore replaced instance/.
   rpc InspectAttemptDisk(InspectAttemptDiskRequest) returns (InspectAttemptDiskResponse);
+  // Delete an attempt's disk clone only while it's still pending: a snapshot
+  // of the current instance/ that the running VM doesn't boot from. The check
+  // and the delete are one operation, serialized with CommitAttemptDisk, so a
+  // discard delivered or retried after a commit is refused instead of deleting
+  // the displaced original under the same name. A committed, booted,
+  // unrelated or encrypted clone fails with FAILED_PRECONDITION, unchanged.
+  // An absent one returns was_present = false, so a retry is safe. Not gated
+  // by the attempt-disk switch, so existing attempts can still be settled. A
+  // node-manager without it returns UNIMPLEMENTED, and callers must not fall
+  // back to DeleteBtrfsSnapshot.
+  rpc DiscardAttemptDisk(DiscardAttemptDiskRequest) returns (DiscardAttemptDiskResponse);
   // Get exclusive disk usage for a batch of sandboxes.
   rpc GetDiskUsage(GetDiskUsageRequest) returns (GetDiskUsageResponse);
   // Flush host filesystem caches for the sandbox rootfs backing file.
@@ -1336,6 +1347,15 @@ enum AttemptDiskState {
 }
 message InspectAttemptDiskResponse {
   AttemptDiskState state = 1;
+}
+message DiscardAttemptDiskRequest {
+  string sandbox_id = 1;
+  string attempt_id = 2;
+  ExecutionFence execution_fence = 3;
+}
+message DiscardAttemptDiskResponse {
+  // Whether a pending clone was there and is now deleted.
+  bool was_present = 1;
 }
 message DeleteBtrfsSnapshotRequest {
   string sandbox_id = 1;

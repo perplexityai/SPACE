@@ -414,6 +414,13 @@ impl NodeManager for NodeManagerService {
         NodeManagerService::inspect_attempt_disk(self, request).await
     }
 
+    async fn discard_attempt_disk(
+        &self,
+        request: Request<crate::proto::DiscardAttemptDiskRequest>,
+    ) -> Result<Response<crate::proto::DiscardAttemptDiskResponse>, Status> {
+        NodeManagerService::discard_attempt_disk(self, request).await
+    }
+
     async fn get_disk_usage(
         &self,
         request: Request<GetDiskUsageRequest>,
