@@ -18,8 +18,8 @@ import type { AdminOperationRecord } from '@/lib/public-api';
 import {
   envNames,
   formatAge,
-  formatBytes,
   formatMetadataValue,
+  quarantineCardShown,
   quarantineStatus,
   sectionData,
   sectionError,
@@ -34,6 +34,7 @@ import {
 } from '@/lib/sandbox-debug';
 import { tablePagination } from '@/lib/table-pagination';
 import { actorsToLookUp } from '@/lib/operation-list';
+import { operationResult } from '@/lib/sandbox-summary';
 import type { AdminUser, Organization } from '@/lib/types';
 import { SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
 
@@ -128,34 +129,11 @@ function useUserEmails(userIds: string[]): Map<string, string> {
   return emails;
 }
 
-function nodeRoleTone(role: string | null | undefined): SemanticTone {
-  switch (role) {
-    case 'worker': return 'info';
-    case 'builder': return 'positive';
-    case 'cluster': return 'warning';
-    default: return 'neutral';
-  }
-}
-
-function nodeLabel(name: string | null, address: string | null, role: string | null) {
-  if (!name && !address) return <Text type="secondary">none</Text>;
-  return (
-    <Space size={6} wrap>
-      <span style={{ overflowWrap: 'anywhere' }}>{name || address}</span>
-      {role ? <StatusPill tone={nodeRoleTone(role)}>{role}</StatusPill> : null}
-      {name && address ? <Text type="secondary" className="space-mono" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>{address}</Text> : null}
-    </Space>
-  );
-}
-
-export function PlacementCard({ view, nowMs }: { view: DebugView; nowMs: number }) {
+// The sandbox's pods. Its placement and nodes are in the page's summary.
+export function PlacementCard({ view }: { view: DebugView }) {
   const { debug } = view;
-  const placement = sectionData(debug?.placement);
   const pods = sectionData(debug?.pods) ?? [];
-  const placementState = sectionState(view, debug?.placement);
   const podsState = sectionState(view, debug?.pods);
-  const node = (name: string | null | undefined, address: string | null | undefined, role: string | null | undefined) =>
-    placement ? nodeLabel(name ?? null, address ?? null, role ?? null) : unknown;
   const podColumns: ColumnsType<DebugPod> = [
     {
       title: 'Pod',
@@ -193,29 +171,19 @@ export function PlacementCard({ view, nowMs }: { view: DebugView; nowMs: number 
       render: (v: string) => <StatusPill tone={v === 'running' ? 'positive' : 'neutral'}>{v}</StatusPill>,
     },
   ];
+  const title = (label: string) => (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+      <IconServer size={16} stroke={1.75} style={{ color: 'var(--fg-secondary)' }} />
+      <span>{label}</span>
+    </span>
+  );
+  // A sandbox without pods (every Direct sandbox) takes one line.
+  if (!pods.length && !podsState.error && !podsState.pending) {
+    return <SectionPanel title={title('Pods: none recorded')} noPadding>{null}</SectionPanel>;
+  }
   return (
-    <SectionPanel
-      title={(
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-          <IconServer size={16} stroke={1.75} style={{ color: 'var(--fg-secondary)' }} />
-          <span>Placement and pods</span>
-        </span>
-      )}
-    >
-      <SectionError what="placement" error={placementState.error} />
-      {podsState.error !== placementState.error ? <SectionError what="pods" error={podsState.error} /> : null}
-      <Descriptions size="small" column={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }} style={{ marginBottom: 12 }}>
-        <Descriptions.Item label="Placement">{placement?.state ?? '-'}</Descriptions.Item>
-        <Descriptions.Item label="Changed">
-          <When value={placement?.changed_at} nowMs={nowMs} />
-        </Descriptions.Item>
-        <Descriptions.Item label="Active node" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>
-          {node(placement?.active_k8s_node_name, placement?.active_node_address, placement?.active_node_role)}
-        </Descriptions.Item>
-        <Descriptions.Item label="Target node" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>
-          {node(placement?.target_k8s_node_name, placement?.target_node_address, placement?.target_node_role)}
-        </Descriptions.Item>
-      </Descriptions>
+    <SectionPanel title={title('Pods')}>
+      <SectionError what="pods" error={podsState.error} />
       <Table
         columns={podColumns}
         dataSource={pods}
@@ -231,20 +199,15 @@ export function PlacementCard({ view, nowMs }: { view: DebugView; nowMs: number 
   );
 }
 
-export function ResourcesCard({ view, nowMs }: { view: DebugView; nowMs: number }) {
+// The sandbox's environment names, metadata and ports. Its sizing, usage and
+// the node's report are in the page's summary.
+export function ResourcesCard({ view }: { view: DebugView }) {
   const { debug } = view;
   const resources = sectionData(debug?.resources);
   const ports = sectionData(debug?.ports) ?? [];
   const resourcesState = sectionState(view, debug?.resources);
   const portsState = sectionState(view, debug?.ports);
-  const observed = resources?.observed ?? null;
-  // "template default" and "none" are answers only when the section loaded.
-  const shape = (value: number | null | undefined, unit: string) =>
-    !resources
-      ? unknown
-      : value === null || value === undefined
-        ? <Text type="secondary">template default</Text>
-        : <span className="space-tabular">{`${value}${unit}`}</span>;
+  // "none" is an answer only when the section loaded.
   // Only variable names: values can hold credentials.
   const envKeys = envNames(resources?.env);
   const metadata = Object.entries(resources?.metadata ?? {});
@@ -263,28 +226,14 @@ export function ResourcesCard({ view, nowMs }: { view: DebugView; nowMs: number 
       title={(
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
           <IconCpu size={16} stroke={1.75} style={{ color: 'var(--fg-secondary)' }} />
-          <span>Resources and runtime</span>
+          <span>Environment, metadata and ports</span>
         </span>
       )}
     >
       <SectionError what="resources" error={resourcesState.error} />
       {portsState.error !== resourcesState.error ? <SectionError what="ports" error={portsState.error} /> : null}
-      <Descriptions size="small" column={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>
-        <Descriptions.Item label="vCPU">{shape(resources?.vcpu, '')}</Descriptions.Item>
-        <Descriptions.Item label="Memory">{shape(resources?.memory_mib, ' MiB')}</Descriptions.Item>
-        <Descriptions.Item label="Disk">{shape(resources?.disk_mib, ' MiB')}</Descriptions.Item>
-        <Descriptions.Item label="Network rx / tx">
-          <span className="space-tabular">
-            {observed ? `${formatBytes(observed.network_rx_bytes)} / ${formatBytes(observed.network_tx_bytes)}` : '-'}
-          </span>
-        </Descriptions.Item>
-        <Descriptions.Item label="Observed">
-          <When value={observed?.observed_at} nowMs={nowMs} />
-        </Descriptions.Item>
-        <Descriptions.Item label="Missed node reports">
-          <span className="space-tabular">{observed ? observed.missing_publish_count : '-'}</span>
-        </Descriptions.Item>
-        <Descriptions.Item label="Environment" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>
+      <Descriptions size="small" column={1}>
+        <Descriptions.Item label="Environment">
           {!resources ? unknown : envKeys.length ? (
             <Space size={4} wrap>
               {envKeys.map((key) => (
@@ -295,7 +244,7 @@ export function ResourcesCard({ view, nowMs }: { view: DebugView; nowMs: number 
             </Space>
           ) : <Text type="secondary">none</Text>}
         </Descriptions.Item>
-        <Descriptions.Item label="Metadata" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>
+        <Descriptions.Item label="Metadata">
           {!resources ? unknown : metadata.length ? (
             <Space size={4} wrap>
               {metadata.map(([key, value]) => (
@@ -332,13 +281,12 @@ const QUARANTINE_EVENTS_SHOWN = 10;
 export function QuarantineCard({ view, nowMs }: { view: DebugView; nowMs: number }) {
   const { debug } = view;
   // The other cards already show a debug read that is pending or failed.
-  if (!debug || debug.quarantine === undefined) return null;
-  const quarantine = sectionData(debug?.quarantine);
-  const state = sectionState(view, debug?.quarantine);
+  if (!debug || debug.quarantine === undefined || !quarantineCardShown(debug, view.error !== null)) return null;
+  const quarantine = sectionData(debug.quarantine);
+  const state = sectionState(view, debug.quarantine);
   const active = quarantine?.active ?? null;
   const history = (quarantine?.history ?? []).slice(0, QUARANTINE_EVENTS_SHOWN);
   const status = quarantineStatus(debug.quarantine, view.error !== null);
-  if (status === 'not-quarantined' && history.length === 0) return null;
   const columns: ColumnsType<DebugQuarantineEvent> = [
     { title: 'When', dataIndex: 'occurred_at', width: 96, render: (v: string) => <When value={v} nowMs={nowMs} /> },
     { title: 'Action', dataIndex: 'action', width: 170, render: (v: string) => <StatusPill tone="neutral">{v.replace(/_/g, ' ')}</StatusPill> },
@@ -472,11 +420,6 @@ const OPERATION_TONES: Record<string, SemanticTone> = {
   queued: 'info',
 };
 
-function operationError(op: AdminOperationRecord): string | null {
-  if (op.terminal_error === null || op.terminal_error === undefined) return null;
-  return typeof op.terminal_error === 'string' ? op.terminal_error : JSON.stringify(op.terminal_error);
-}
-
 export function OperationsCard({
   operations,
   more,
@@ -529,8 +472,8 @@ export function OperationsCard({
     {
       title: 'Result',
       render: (_, op) => {
-        const failure = operationError(op);
-        return failure ? <Text type="danger">{op.terminal_error_code ? `${op.terminal_error_code}: ` : ''}{failure}</Text> : op.progress_message || '-';
+        const result = operationResult(op);
+        return result ? <Text type={result.error ? 'danger' : undefined}>{result.text}</Text> : '-';
       },
     },
   ];

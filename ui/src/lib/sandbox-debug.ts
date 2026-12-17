@@ -45,6 +45,8 @@ export interface DebugPlacement {
 
 export interface DebugObserved {
   node_id: string | null;
+  // The reporting node's address; absent on releases that do not report it.
+  node_address?: string | null;
   k8s_node_name: string | null;
   status: string | null;
   pid: number | null;
@@ -192,6 +194,15 @@ export function quarantineStatus(section: DebugSection<DebugQuarantine>, readFai
   return quarantine.quarantined || quarantine.active ? 'quarantined' : 'not-quarantined';
 }
 
+// Whether the page shows the Quarantine card: the server sends the section,
+// and the sandbox is quarantined, the section or the read failed, or past
+// episodes are listed.
+export function quarantineCardShown(debug: SandboxDebug | null, readFailed: boolean): boolean {
+  if (!debug || debug.quarantine === undefined) return false;
+  const history = sectionData(debug.quarantine)?.history ?? [];
+  return quarantineStatus(debug.quarantine, readFailed) !== 'not-quarantined' || history.length > 0;
+}
+
 export interface SandboxDebug {
   sandbox_id: string;
   fetched_at: string;
@@ -244,18 +255,23 @@ export function formatBytes(n: number | null | undefined): string {
   return `${n} B`;
 }
 
-// A short age such as "5m" or "3d" for a timestamp relative to `nowMs`.
-export function formatAge(value: string | null | undefined, nowMs: number): string {
-  if (!value) return '—';
-  const at = Date.parse(value);
-  if (!Number.isFinite(at)) return '—';
-  const seconds = Math.max(0, Math.floor((nowMs - at) / 1000));
+// A short duration such as "5m" or "3d"; a negative one reads "0s".
+export function formatDurationMs(durationMs: number): string {
+  const seconds = Math.max(0, Math.floor(durationMs / 1000));
   if (seconds < 60) return `${seconds}s`;
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `${minutes}m`;
   const hours = Math.floor(minutes / 60);
   if (hours < 48) return `${hours}h`;
   return `${Math.floor(hours / 24)}d`;
+}
+
+// A short age such as "5m" or "3d" for a timestamp relative to `nowMs`.
+export function formatAge(value: string | null | undefined, nowMs: number): string {
+  if (!value) return '—';
+  const at = Date.parse(value);
+  if (!Number.isFinite(at)) return '—';
+  return formatDurationMs(nowMs - at);
 }
 
 // Metadata values are usually strings; anything else renders as compact JSON.
