@@ -344,6 +344,11 @@ fn native_router(
     }
     router
         .fallback(error::public_route_not_found)
+        // Inside auth, so it runs only once a credential is admitted.
+        .layer(middleware::from_fn_with_state(
+            crate::middleware::tenant::NATIVE,
+            pplx_space_tenant_http::resolve_tenant,
+        ))
         .layer(middleware::from_fn_with_state(state, require_native_auth))
         .layer(middleware::from_fn(error::normalize_public_error_response))
         .layer(middleware::from_fn(

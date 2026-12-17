@@ -343,3 +343,129 @@ async fn a_credential_acting_as_itself_may_mutate_as_its_actor() -> TestResult {
     }
     Ok(())
 }
+
+/// Reports the tenant the tenant layer attached: its id, `unset`, or
+/// `no-tenant` when the layer never ran.
+async fn tenant_probe(tenant: Option<Extension<pplx_space_tenant_http::Tenant>>) -> String {
+    match tenant {
+        None => "no-tenant".to_string(),
+        Some(Extension(tenant)) => tenant
+            .named()
+            .map_or_else(|| "unset".to_string(), |id| id.to_string()),
+    }
+}
+
+fn tenant_app(state: AppState) -> Router {
+    let native: Router<AppState> = Router::new()
+        .route(
+            routes::GET_SANDBOX.relative_runtime_path(),
+            get(tenant_probe),
+        )
+        .layer(middleware::from_fn_with_state(
+            crate::middleware::tenant::NATIVE,
+            pplx_space_tenant_http::resolve_tenant,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_native_auth,
+        ));
+    let ecw: Router<AppState> = Router::new()
+        .route("/sandboxes", get(tenant_probe))
+        .layer(middleware::from_fn_with_state(
+            crate::middleware::tenant::ECW,
+            pplx_space_tenant_http::resolve_tenant,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            super::require_e2b_api_key,
+        ));
+    Router::new()
+        .nest("/v1", native)
+        .nest("/ecw", ecw)
+        .with_state(state)
+}
+
+const TENANT: &str = "7d444840-9dc0-11d1-b245-5ffdce74fad2";
+const NIL_TENANT: &str = "00000000-0000-0000-0000-000000000000";
+
+async fn send_tenant(
+    app: Router,
+    uri: &str,
+    credential: (&str, String),
+    tenant: Option<&str>,
+) -> TestResult<(StatusCode, String)> {
+    let mut request = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(credential.0, credential.1);
+    if let Some(tenant) = tenant {
+        request = request.header("x-tenant-id", tenant);
+    }
+    let response = app.oneshot(request.body(Body::empty())?).await?;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+fn native_key() -> (&'static str, String) {
+    ("authorization", format!("Bearer {NATIVE_KEY}"))
+}
+
+fn ecw_key() -> (&'static str, String) {
+    ("x-api-key", ECW_KEY.to_string())
+}
+
+#[tokio::test]
+async fn key_auth_precedes_tenant_then_handler_on_both_surfaces() -> TestResult {
+    let fixture = fixture().await?;
+    let app = tenant_app(fixture.state);
+    let upper = TENANT.to_uppercase();
+    for (uri, accepted, rejected) in [
+        (
+            "/v1/sandboxes/sbx_1",
+            native_key(),
+            ("authorization", "Bearer bad".to_string()),
+        ),
+        (
+            "/ecw/sandboxes",
+            ecw_key(),
+            ("x-api-key", "bad".to_string()),
+        ),
+    ] {
+        for (credential, tenant, expected) in [
+            (&rejected, Some("bad"), StatusCode::UNAUTHORIZED),
+            (&rejected, Some(TENANT), StatusCode::UNAUTHORIZED),
+            (&rejected, None, StatusCode::UNAUTHORIZED),
+            (&accepted, Some("bad"), StatusCode::BAD_REQUEST),
+            (&accepted, Some(NIL_TENANT), StatusCode::BAD_REQUEST),
+            (&accepted, Some(""), StatusCode::BAD_REQUEST),
+            (&accepted, Some(upper.as_str()), StatusCode::OK),
+            (&accepted, None, StatusCode::OK),
+        ] {
+            let (status, body) = send_tenant(app.clone(), uri, credential.clone(), tenant).await?;
+            assert_eq!(status, expected, "{uri} {tenant:?}: {body}");
+            if status == StatusCode::OK {
+                assert_eq!(body, if tenant.is_some() { TENANT } else { "unset" });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_console_session_on_v1_names_its_tenant_like_any_caller() -> TestResult {
+    // The tenant layer reads the header after any credential `/v1` admits,
+    // a console session included; SPACE checks the value for none of them.
+    let fixture = fixture().await?;
+    let token = seed_session(&fixture).await?;
+    let (status, body) = send_tenant(
+        tenant_app(fixture.state.clone()),
+        "/v1/sandboxes/sbx_1",
+        ("authorization", format!("Bearer {token}")),
+        Some(TENANT),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, TENANT);
+    Ok(())
+}

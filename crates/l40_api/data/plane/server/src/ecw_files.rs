@@ -40,13 +40,13 @@ use super::{
     AttachedStreamPermit, DataPlaneState, ECW_FILE_WATCH_STREAM_KIND, EcwProxyError,
     EcwResolvedRoute, ResponseKind, ResponseOrigin, acquire_ecw_stream_permit,
     before_stream_deadline, ecw_backend_channel, ecw_connect,
-    node_api_request_with_route_token_state, resolve_ecw_envd_route,
+    node_api_request_with_route_token_state,
 };
 use crate::ecw_process::EmptyUnaryConnectResponseE2b;
 use crate::http_traffic::RequestBodyBytes;
 use crate::runtime_route::{
     EcwRouteAttemptError, bounded_ecw_route_transfer, bounded_node_api_unary,
-    refuse_new_ecw_stream_while_draining, retryable_bounded_node_api_unary,
+    retryable_bounded_node_api_unary,
 };
 use crate::upload_admission::{AdmittedUpload, UploadPermit, UploadTenant, body_ended_error};
 use multipart::{multipart_boundary, resolve_multipart_uploads, spool_multipart_uploads};
@@ -229,10 +229,9 @@ pub(super) struct E2bRemoveWatcherResponse {}
 
 pub(super) async fn read_file(
     State(state): State<DataPlaneState>,
-    headers: HeaderMap,
+    Extension(route): Extension<EcwResolvedRoute>,
     Query(query): Query<FileReadQueryE2b>,
 ) -> Result<Response, EcwProxyError> {
-    let route = resolve_ecw_envd_route(&state, &headers).await?;
     let user = extract_query_user(query.username.as_deref())?;
     // Before the read reaches the guest, so a refused download costs nothing.
     let download = match (&state.uploads, route.org_id) {
@@ -288,11 +287,11 @@ pub(super) async fn write_file(
     State(state): State<DataPlaneState>,
     request_bytes: Option<Extension<RequestBodyBytes>>,
     version: axum::http::Version,
+    Extension(route): Extension<EcwResolvedRoute>,
     headers: HeaderMap,
     Query(query): Query<FileWritePathQueryE2b>,
     body: Body,
 ) -> Result<Json<Vec<FileWriteInfoE2b>>, EcwProxyError> {
-    let route = resolve_ecw_envd_route(&state, &headers).await?;
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -547,10 +546,10 @@ fn extract_basic_user(headers: &HeaderMap) -> Result<Option<GuestUserName>, EcwP
 
 pub(super) async fn filesystem_stat(
     State(state): State<DataPlaneState>,
+    Extension(route): Extension<EcwResolvedRoute>,
     headers: HeaderMap,
     Json(request): Json<FilesystemPathRequestE2b>,
 ) -> Result<Json<FilesystemStatResponseE2b>, EcwProxyError> {
-    let route = resolve_ecw_envd_route(&state, &headers).await?;
     let user = extract_basic_user(&headers)?;
     let path = e2b_request_root(&request.path, user.as_ref())?;
     let message = SpacedStatRequest {
@@ -584,6 +583,7 @@ pub(super) async fn filesystem_stat(
 
 pub(super) async fn filesystem_list_dir(
     State(state): State<DataPlaneState>,
+    Extension(route): Extension<EcwResolvedRoute>,
     headers: HeaderMap,
     Json(request): Json<FilesystemListDirRequestE2b>,
 ) -> Result<Json<FilesystemListDirResponseE2b>, EcwProxyError> {
@@ -592,7 +592,6 @@ pub(super) async fn filesystem_list_dir(
         return Err(EcwProxyError::bad_request("depth must be at least 1"));
     }
 
-    let route = resolve_ecw_envd_route(&state, &headers).await?;
     let user = extract_basic_user(&headers)?;
     let message = SpacedListRequest {
         sandbox_id: route.sandbox_id.to_string(),
@@ -629,10 +628,10 @@ pub(super) async fn filesystem_list_dir(
 
 pub(super) async fn filesystem_make_dir(
     State(state): State<DataPlaneState>,
+    Extension(route): Extension<EcwResolvedRoute>,
     headers: HeaderMap,
     Json(request): Json<FilesystemPathRequestE2b>,
 ) -> Result<Json<FilesystemMakeDirResponseE2b>, EcwProxyError> {
-    let route = resolve_ecw_envd_route(&state, &headers).await?;
     let user = extract_basic_user(&headers)?;
     let path = e2b_request_root(&request.path, user.as_ref())?;
     let message = SpacedMkdirRequest {
@@ -667,10 +666,10 @@ pub(super) async fn filesystem_make_dir(
 
 pub(super) async fn filesystem_move(
     State(state): State<DataPlaneState>,
+    Extension(route): Extension<EcwResolvedRoute>,
     headers: HeaderMap,
     Json(request): Json<FilesystemMoveRequestE2b>,
 ) -> Result<Json<FilesystemMoveResponseE2b>, EcwProxyError> {
-    let route = resolve_ecw_envd_route(&state, &headers).await?;
     let user = extract_basic_user(&headers)?;
     let source = e2b_request_root(&request.source, user.as_ref())?;
     let destination = e2b_request_root(&request.destination, user.as_ref())?;
@@ -704,10 +703,10 @@ pub(super) async fn filesystem_move(
 
 pub(super) async fn filesystem_remove(
     State(state): State<DataPlaneState>,
+    Extension(route): Extension<EcwResolvedRoute>,
     headers: HeaderMap,
     Json(request): Json<FilesystemPathRequestE2b>,
 ) -> Result<Json<EmptyUnaryConnectResponseE2b>, EcwProxyError> {
-    let route = resolve_ecw_envd_route(&state, &headers).await?;
     let user = extract_basic_user(&headers)?;
     let message = SpacedRemoveRequest {
         sandbox_id: route.sandbox_id.to_string(),
@@ -1273,16 +1272,10 @@ fn e2b_parent_dir(path: &str) -> Option<String> {
 
 pub(super) async fn e2b_watch_dir(
     State(state): State<DataPlaneState>,
+    Extension(route): Extension<EcwResolvedRoute>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if let Err(error) = refuse_new_ecw_stream_while_draining(&state, ECW_FILE_WATCH_STREAM_KIND) {
-        return error.into_response();
-    }
-    let route = match resolve_ecw_envd_route(&state, &headers).await {
-        Ok(route) => route,
-        Err(error) => return error.into_response(),
-    };
     let user = match extract_basic_user(&headers) {
         Ok(user) => user,
         Err(error) => return error.into_response(),
@@ -1536,10 +1529,10 @@ async fn normalized_e2b_watch_root(
 
 pub(super) async fn e2b_create_watcher(
     State(state): State<DataPlaneState>,
+    Extension(route): Extension<EcwResolvedRoute>,
     headers: HeaderMap,
     Json(request): Json<E2bWatchDirRequest>,
 ) -> Result<Json<E2bCreateWatcherResponse>, EcwProxyError> {
-    let route = resolve_ecw_envd_route(&state, &headers).await?;
     let user = extract_basic_user(&headers)?;
     let message = SpacedCreateWatcherRequest {
         sandbox_id: route.sandbox_id.to_string(),
@@ -1573,10 +1566,9 @@ pub(super) async fn e2b_create_watcher(
 
 pub(super) async fn e2b_get_watcher_events(
     State(state): State<DataPlaneState>,
-    headers: HeaderMap,
+    Extension(route): Extension<EcwResolvedRoute>,
     Json(request): Json<E2bGetWatcherEventsRequest>,
 ) -> Result<Json<E2bGetWatcherEventsResponseJson>, EcwProxyError> {
-    let route = resolve_ecw_envd_route(&state, &headers).await?;
     let (watcher_id, root) = decode_e2b_watcher_id(&request.watcher_id)?;
     let message = SpacedGetWatcherEventsRequest {
         sandbox_id: route.sandbox_id.to_string(),
@@ -1612,10 +1604,9 @@ pub(super) async fn e2b_get_watcher_events(
 
 pub(super) async fn e2b_remove_watcher(
     State(state): State<DataPlaneState>,
-    headers: HeaderMap,
+    Extension(route): Extension<EcwResolvedRoute>,
     Json(request): Json<E2bRemoveWatcherRequest>,
 ) -> Result<Json<E2bRemoveWatcherResponse>, EcwProxyError> {
-    let route = resolve_ecw_envd_route(&state, &headers).await?;
     let (watcher_id, _) = decode_e2b_watcher_id(&request.watcher_id)?;
     let message = SpacedRemoveWatcherRequest {
         sandbox_id: route.sandbox_id.to_string(),

@@ -13,7 +13,7 @@ use crate::metrics::{
     ProcessStartDeliveryOutcome, ProcessStartRecoveryInterruption, ProcessStartRecoveryMode,
 };
 use axum::{
-    Json,
+    Extension, Json,
     body::Body,
     extract::State,
     http::{HeaderMap, header},
@@ -53,7 +53,6 @@ use super::{
     ECW_PROCESS_STREAM_KIND, EcwProxyError, EcwResolvedRoute, acquire_ecw_stream_permit,
     before_stream_deadline, ecw_backend_channel, ecw_connect,
     node_api_request_with_route_token_state, optional_header, refuse_new_ecw_stream_while_draining,
-    resolve_ecw_envd_route,
 };
 use crate::runtime_route::{
     EcwRouteAttemptError, bounded_ecw_route_call_with_timeout_observer, bounded_node_api_unary,
@@ -271,9 +270,8 @@ struct ProcessConfigResponseE2b {
 
 pub(super) async fn process_list(
     State(state): State<DataPlaneState>,
-    headers: HeaderMap,
+    Extension(route): Extension<EcwResolvedRoute>,
 ) -> Result<Json<ProcessListResponseE2b>, EcwProxyError> {
-    let route = resolve_ecw_envd_route(&state, &headers).await?;
     let processes = list_processes(&state, &route).await?;
 
     Ok(Json(ProcessListResponseE2b {
@@ -283,11 +281,10 @@ pub(super) async fn process_list(
 
 pub(super) async fn process_start(
     State(state): State<DataPlaneState>,
+    Extension(route): Extension<EcwResolvedRoute>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, EcwProxyError> {
-    refuse_new_ecw_stream_while_draining(&state, ECW_PROCESS_STREAM_KIND)?;
-    let route = resolve_ecw_envd_route(&state, &headers).await?;
     let request: ProcessStartConnectRequestE2b =
         ecw_connect::decode_connect_json_request(body).await?;
     let native_request = build_process_start_request(&headers, &route, request)?;
@@ -390,11 +387,10 @@ pub(super) async fn process_start(
 
 pub(super) async fn process_connect(
     State(state): State<DataPlaneState>,
+    Extension(route): Extension<EcwResolvedRoute>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, EcwProxyError> {
-    refuse_new_ecw_stream_while_draining(&state, ECW_PROCESS_STREAM_KIND)?;
-    let route = resolve_ecw_envd_route(&state, &headers).await?;
     let request: ProcessConnectRequestE2b = ecw_connect::decode_connect_json_request(body).await?;
     let process = process_for_selector(&state, &route, request.process).await?;
     let stdout_stream = process_stdout_stream(&process);
@@ -468,10 +464,9 @@ pub(super) async fn process_connect(
 
 pub(super) async fn process_update(
     State(state): State<DataPlaneState>,
-    headers: HeaderMap,
+    Extension(route): Extension<EcwResolvedRoute>,
     body: Body,
 ) -> Result<Json<EmptyUnaryConnectResponseE2b>, EcwProxyError> {
-    let route = resolve_ecw_envd_route(&state, &headers).await?;
     let request: ProcessUpdateRequestE2b = ecw_connect::decode_connect_json_request(body).await?;
     let pty_size = translate_process_pty_resize(request.pty.as_ref())?;
     let process_id = process_id_for_selector(&state, &route, request.process).await?;
@@ -503,10 +498,9 @@ pub(super) async fn process_update(
 
 pub(super) async fn process_send_signal(
     State(state): State<DataPlaneState>,
-    headers: HeaderMap,
+    Extension(route): Extension<EcwResolvedRoute>,
     body: Body,
 ) -> Result<Json<EmptyUnaryConnectResponseE2b>, EcwProxyError> {
-    let route = resolve_ecw_envd_route(&state, &headers).await?;
     let request: ProcessSendSignalRequestE2b =
         ecw_connect::decode_connect_json_request(body).await?;
     let process_id = process_id_for_selector(&state, &route, request.process).await?;
@@ -535,10 +529,9 @@ pub(super) async fn process_send_signal(
 
 pub(super) async fn process_send_input(
     State(state): State<DataPlaneState>,
-    headers: HeaderMap,
+    Extension(route): Extension<EcwResolvedRoute>,
     body: Body,
 ) -> Result<Json<EmptyUnaryConnectResponseE2b>, EcwProxyError> {
-    let route = resolve_ecw_envd_route(&state, &headers).await?;
     let request: ProcessSendInputRequestE2b =
         ecw_connect::decode_connect_json_request(body).await?;
     let process_id = process_id_for_selector(&state, &route, request.process).await?;
@@ -556,16 +549,11 @@ pub(super) async fn process_send_input(
 
 pub(super) async fn process_stream_input(
     State(state): State<DataPlaneState>,
+    Extension(mut route): Extension<EcwResolvedRoute>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Json<EmptyUnaryConnectResponseE2b>, EcwProxyError> {
     let streaming = is_connect_json_stream_request(&headers);
-    // A streamed input request stays open as long as its client keeps
-    // sending, so the drain treats it as a stream; the unary form is served.
-    if streaming {
-        refuse_new_ecw_stream_while_draining(&state, ECW_PROCESS_INPUT_STREAM_KIND)?;
-    }
-    let mut route = resolve_ecw_envd_route(&state, &headers).await?;
     let mut process_id = None::<String>;
     let mut input_guard = None::<OwnedMutexGuard<()>>;
 
@@ -685,7 +673,7 @@ async fn send_process_input(
     .map(|(_, route)| route)
 }
 
-fn is_connect_json_stream_request(headers: &HeaderMap) -> bool {
+pub(super) fn is_connect_json_stream_request(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -694,10 +682,9 @@ fn is_connect_json_stream_request(headers: &HeaderMap) -> bool {
 
 pub(super) async fn process_close_stdin(
     State(state): State<DataPlaneState>,
-    headers: HeaderMap,
+    Extension(route): Extension<EcwResolvedRoute>,
     body: Body,
 ) -> Result<Json<EmptyUnaryConnectResponseE2b>, EcwProxyError> {
-    let route = resolve_ecw_envd_route(&state, &headers).await?;
     let request: ProcessCloseStdinRequestE2b =
         ecw_connect::decode_connect_json_request(body).await?;
     let process_id = process_id_for_selector(&state, &route, request.process).await?;

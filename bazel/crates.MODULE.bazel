@@ -1697,6 +1697,11 @@ crate.annotation(
     repositories = ["space_crates"],
 )
 crate.annotation(
+    crate = "pplx-space-tenant-http",
+    crate_features = ["default"],
+    repositories = ["space_crates"],
+)
+crate.annotation(
     crate = "pplx-space-volmgr-client",
     crate_features = [],
     repositories = ["space_crates"],
