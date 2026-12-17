@@ -1,4 +1,5 @@
 load("@aspect_rules_ts//ts:defs.bzl", "ts_config")
+load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
 load("//bazel:ts.bzl", "space_ts_bundler_config", "space_vite_build")
 
 # ui/legacy is a frozen classic-console snapshot built directly by Vite
@@ -40,7 +41,8 @@ space_ts_bundler_config(
 )
 
 space_vite_build(
-    name = "dist",
+    name = "dist_primary",
+    out_dir = "dist_primary",
     srcs = [
         "index.html",
         "tsconfig.json",
@@ -56,5 +58,27 @@ space_vite_build(
         # are bundled directly; allow_empty prevents empty-glob build errors.
         allow_empty = True,
     ),
+)
+
+space_vite_build(
+    name = "dist_legacy",
+    config = "legacy/vite.config.ts",
+    out_dir = "dist_legacy",
+    srcs = [
+        "//:node_modules",
+        "//:package_json",
+    ] + glob(["legacy/**"]),
+)
+
+copy_to_directory(
+    name = "dist",
+    replace_prefixes = {
+        "dist_legacy": "_legacy",
+        "dist_primary": "",
+    },
+    srcs = [
+        ":dist_legacy",
+        ":dist_primary",
+    ],
     visibility = ["//visibility:public"],
 )

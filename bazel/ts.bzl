@@ -217,6 +217,7 @@ def space_vite_build(
         name,
         srcs,
         out_dir = "dist",
+        config = None,
         visibility = None):
     """Builds a Vite production bundle into an output directory.
 
@@ -224,12 +225,16 @@ def space_vite_build(
         name: Target name for the built bundle directory.
         srcs: All input files and libraries (index.html, vite_config, node_modules, app sources, assets).
         out_dir: Output directory name relative to the package (defaults to "dist").
+        config: Optional Vite config path relative to the package (defaults to package vite.config.ts).
         visibility: Bazel visibility list.
     """
+    args = [out_dir]
+    if config:
+        args.append(config)
     js_run_binary(
         name = name,
         srcs = srcs,
-        args = [out_dir],
+        args = args,
         chdir = native.package_name(),
         mnemonic = "ViteBuild",
         out_dirs = [out_dir],

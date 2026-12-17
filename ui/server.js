@@ -116,7 +116,7 @@ function isHttpsRequest(req) {
 }
 
 function buildVariantCookieHeader(variant, secure) {
-  return `${UI_VARIANT_COOKIE}=${variant}; Path=/; Max-Age=${UI_VARIANT_MAX_AGE_SECS}; SameSite=Lax${secure ? '; Secure' : ''}`;
+  return `${UI_VARIANT_COOKIE}=${variant}; Path=/; Max-Age=${UI_VARIANT_MAX_AGE_SECS}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
 }
 
 function parseVariantToggleRedirect(rawUrl) {
