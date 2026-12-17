@@ -1,11 +1,16 @@
 mod fallback_and_proxy;
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
-use k8s_openapi::api::core::v1::{Node, NodeAddress, NodeStatus, Pod, PodCondition};
+use k8s_openapi::api::core::v1::{
+    Container, Node, NodeAddress, NodeStatus, Pod, PodCondition, PodSchedulingGate,
+    ResourceRequirements,
+};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::runtime::watcher::Event;
 use pplx_space_node_api_sim::{
     ScriptedWorker, ScriptedWorkerConfig, WORKER_NODE, start_scripted_worker,
@@ -140,6 +145,30 @@ async fn wait_create_ip(
     target: &PodProxyWaitTarget<'_>,
     budget: Duration,
 ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
+    match wait_ip_with_kueue_action(
+        substrate,
+        sandbox_id,
+        target,
+        budget,
+        KueueAdmissionTimeoutAction::DetectOwnedPod,
+    )
+    .await?
+    {
+        PodIpWaitOutcome::Assigned(ip, src) => Ok(Some((ip, src))),
+        PodIpWaitOutcome::TimedOut => Ok(None),
+        PodIpWaitOutcome::KueueAdmissionTimedOut(timeout) => {
+            panic!("unexpected KueueAdmissionTimedOut in wait_create_ip: {timeout:?}")
+        }
+    }
+}
+
+async fn wait_ip_with_kueue_action(
+    substrate: &KubernetesSubstrate,
+    sandbox_id: SandboxId,
+    target: &PodProxyWaitTarget<'_>,
+    budget: Duration,
+    kueue_timeout_action: KueueAdmissionTimeoutAction,
+) -> Result<PodIpWaitOutcome, SubstrateError> {
     substrate
         .wait_for_pod_ip_assignment(
             SandboxApiMetricIdentity::native("create"),
@@ -147,7 +176,12 @@ async fn wait_create_ip(
             target,
             Instant::now() + budget,
             None,
-            None,
+            PreIpWaitOptions {
+                handoff: None,
+                kueue_timeout_action,
+                refused_kueue_rvs: None,
+                kueue_gate_timer: None,
+            },
         )
         .await
 }
@@ -797,8 +831,21 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     handoff.set_persisted(def_ps.clone());
     assert_eq!(handoff.persisted(), Some(def_ps));
     let dl = Instant::now() + Duration::from_secs(2);
-    let rf = sub.reflect_until_pod_ip_assigned(sbx, &target, dl, &obs_tx, Some(&handoff));
-    let resolved = rf.await?.unwrap();
+    let rf = sub.reflect_until_pod_ip_assigned(
+        sbx,
+        &target,
+        dl,
+        &obs_tx,
+        PreIpWaitOptions {
+            handoff: Some(&handoff),
+            kueue_timeout_action: KueueAdmissionTimeoutAction::ObserveOnly,
+            refused_kueue_rvs: None,
+            kueue_gate_timer: None,
+        },
+    );
+    let ReflectPodIpOutcome::Assigned(resolved_ip, _) = rf.await? else {
+        panic!("expected ReflectPodIpOutcome::Assigned");
+    };
     let ip = |s| PodIp::parse(s).unwrap();
     let pub_ip = |s| Some((ip(s), PodIpSource::Published));
     let pp = pod_path(pod_name);
@@ -807,9 +854,9 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
         m.into_iter().filter(|r| r.path == pp).count()
     };
     let exp_row = |u: &str, i: Option<&str>| (Some(u.into()), i.map(str::to_owned));
-    let g0 = (resolved.0.0, gets(), row_uid_ip().await?);
+    let g0 = (resolved_ip.0, gets(), row_uid_ip().await?);
     assert_eq!(g0, (ip("10.0.8.8"), 1, exp_row(new_uid, Some("10.0.8.8"))));
-    let mut post = proxy_reresolve::PostIpProxyState::new(&sub, &target, resolved.0, &handoff);
+    let mut post = proxy_reresolve::PostIpProxyState::new(&sub, &target, resolved_ip, &handoff);
     let (far, store) = (Instant::now() + Duration::from_secs(5), &sub.store);
     macro_rules! step_post {
         () => {{
@@ -1011,4 +1058,182 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     feed_pod(running_pod("new-uid-4", "10.0.8.12", Some("60")));
     assert!(step_w!().is_none());
     Ok(())
+}
+
+const KUEUE_GATED_RV: &str = "101";
+
+fn gated_pending_pod(
+    pod_name: &str,
+    pod_uid: &str,
+    sandbox_id: SandboxId,
+    gate_name: &str,
+    resource_version: Option<&str>,
+    requests_gpu: bool,
+) -> Pod {
+    let mut pod = sandbox_pod(pod_name, pod_uid, sandbox_id, 1, "Pending", None);
+    pod.metadata.resource_version = resource_version.map(str::to_owned);
+    let spec = pod.spec.get_or_insert_with(Default::default);
+    spec.node_name = None;
+    spec.scheduling_gates = Some(vec![PodSchedulingGate {
+        name: gate_name.to_string(),
+    }]);
+    if requests_gpu {
+        let mut resources = BTreeMap::new();
+        resources.insert(
+            pplx_space_sandbox_pod::NVIDIA_GPU_RESOURCE.to_string(),
+            Quantity("1".to_string()),
+        );
+        spec.containers = vec![Container {
+            name: "sandbox".to_string(),
+            resources: Some(ResourceRequirements {
+                requests: Some(resources.clone()),
+                limits: Some(resources),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+    }
+    pod.status.get_or_insert_with(Default::default).conditions = Some(vec![PodCondition {
+        type_: "PodScheduled".to_string(),
+        status: "False".to_string(),
+        reason: Some("SchedulingGated".to_string()),
+        message: Some("Scheduling is blocked due to non-empty scheduling gates".to_string()),
+        ..Default::default()
+    }]);
+    pod
+}
+
+fn kueue_gated_pending_pod(pod_name: &str, pod_uid: &str, sandbox_id: SandboxId) -> Pod {
+    gated_pending_pod(
+        pod_name,
+        pod_uid,
+        sandbox_id,
+        "kueue.x-k8s.io/admission",
+        Some(KUEUE_GATED_RV),
+        true,
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reflector_kueue_admission_timeout_reports_timed_out_without_deleting_pod()
+-> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-kueue-timeout-g1", "kueue-timeout-uid");
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+
+    let gated_pod = kueue_gated_pending_pod(pod_name, pod_uid, sandbox_id);
+    let (client, log) =
+        scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+    let (mut substrate, writer, events_tx) =
+        build_reflector_substrate(db.pool.clone(), client, None);
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(80));
+
+    let driver_tx = events_tx.clone();
+    let driver = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        apply_pod(&writer, &driver_tx, pod_name, gated_pod);
+    });
+
+    let target = PodProxyWaitTarget {
+        generation: 1,
+        pod_name,
+        pod_uid: Some(pod_uid),
+    };
+    let outcome = wait_ip_with_kueue_action(
+        &substrate,
+        sandbox_id,
+        &target,
+        Duration::from_secs(2),
+        KueueAdmissionTimeoutAction::DetectOwnedPod,
+    )
+    .await?;
+    driver.await?;
+    match outcome {
+        PodIpWaitOutcome::KueueAdmissionTimedOut(timeout) => {
+            assert_eq!(timeout.pod_uid, PodUid::parse(pod_uid)?);
+            assert_eq!(timeout.resource_version.as_str(), KUEUE_GATED_RV);
+            assert_eq!(timeout.timeout, Duration::from_millis(80));
+        }
+        other => panic!("expected KueueAdmissionTimedOut, got {other:?}"),
+    }
+    assert!(
+        requests_matching(&log, &Method::DELETE).is_empty(),
+        "wait_ready must not delete the pod before create_execution retires execution tracking"
+    );
+    assert_no_kube_gets_or_watches(&log);
+    Ok(())
+}
+
+#[test]
+fn kueue_gate_timer_resets_when_pod_uid_changes() {
+    let mut timer = KueueGateTimer::default();
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(5);
+    let t2 = t0 + Duration::from_secs(12);
+
+    assert_eq!(timer.record_gated(Some("uid-1"), t0), t0);
+    assert!(timer.matches_uid(Some("uid-1")));
+    assert_eq!(timer.record_gated(Some("uid-1"), t1), t0);
+
+    // A same-name replacement pod observed without an intervening absent event
+    // must start a fresh timer rather than inheriting the predecessor's `since`.
+    assert!(!timer.matches_uid(Some("uid-2")));
+    assert_eq!(timer.record_gated(Some("uid-2"), t2), t2);
+    assert!(timer.matches_uid(Some("uid-2")));
+    assert!(!timer.matches_uid(Some("uid-1")));
+    assert_eq!(timer.since(), Some(t2));
+
+    timer.clear();
+    assert_eq!(timer.since(), None);
+    assert!(!timer.matches_uid(Some("uid-2")));
+}
+
+#[test]
+fn prefer_newer_pod_observation_prefers_higher_rv_from_fallback_over_stale_cache() {
+    let sandbox_id = SandboxId::new();
+    let mut pod_101 = kueue_gated_pending_pod("sandbox-pod", "uid-1", sandbox_id);
+    pod_101.metadata.resource_version = Some("101".to_owned());
+    let cached_gated = Arc::new(SandboxPodView::from(pod_101));
+
+    let mut pod_102 = kueue_gated_pending_pod("sandbox-pod", "uid-1", sandbox_id);
+    pod_102.metadata.resource_version = Some("102".to_owned());
+    let mut ungated = pod_102.clone();
+    let fallback_newer_gated = Arc::new(SandboxPodView::from(pod_102));
+
+    if let Some(spec) = ungated.spec.as_mut() {
+        spec.scheduling_gates = None;
+    }
+    let fallback_newer_ungated = Arc::new(SandboxPodView::from(ungated));
+
+    let chosen_gated =
+        prefer_newer_pod_observation(Some(Arc::clone(&cached_gated)), Some(&fallback_newer_gated))
+            .expect("should return newer gated fallback");
+    assert_eq!(chosen_gated.resource_version(), Some("102"));
+
+    let chosen_ungated = prefer_newer_pod_observation(
+        Some(Arc::clone(&cached_gated)),
+        Some(&fallback_newer_ungated),
+    )
+    .expect("should return newer ungated fallback");
+    assert_eq!(chosen_ungated.resource_version(), Some("102"));
+    assert!(!is_kueue_gpu_admission_gated_unbound(&chosen_ungated));
+
+    let kept_cached =
+        prefer_newer_pod_observation(Some(Arc::clone(&fallback_newer_gated)), Some(&cached_gated))
+            .expect("should keep newer cached pod");
+    assert_eq!(kept_cached.resource_version(), Some("102"));
+
+    assert!(
+        prefer_newer_pod_observation(None, Some(&fallback_newer_ungated)).is_none(),
+        "non-gated fallback pod must not mask a missing reflector entry"
+    );
+    assert_eq!(
+        prefer_newer_pod_observation(None, Some(&fallback_newer_gated))
+            .and_then(|p| p.resource_version().map(str::to_owned))
+            .as_deref(),
+        Some("102"),
+        "Kueue-gated fallback pod should still be retained across a reflector cache gap"
+    );
 }

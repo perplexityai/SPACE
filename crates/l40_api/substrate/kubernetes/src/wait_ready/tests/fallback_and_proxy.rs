@@ -892,7 +892,7 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
                 &tgt(n4, u4),
                 Instant::now() + Duration::from_secs(10),
                 &obs_tx,
-                None,
+                PreIpWaitOptions::default(),
             )
             .await
     });
@@ -905,7 +905,8 @@ async fn creating_joins_and_unpersisted_metadata_converge_without_spin_or_retire
     let timed_out = paced_wait.await??;
     drop(ptx);
     let delta_paced = acquires.load(Ordering::SeqCst) - q1;
-    assert_eq!((timed_out, delta_paced), (None, 1));
+    assert!(matches!(timed_out, ReflectPodIpOutcome::TimedOut));
+    assert_eq!(delta_paced, 1);
 
     // 4. Post-IP Creating row with pod_uid == None backfills metadata and worker placement atomically.
     let far = Instant::now() + Duration::from_secs(30);
