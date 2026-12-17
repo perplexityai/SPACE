@@ -10,7 +10,7 @@ use pplx_space_events::{
 };
 use pplx_space_net_common::{
     EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefParseError, NetworkPolicyV1,
-    proto::NetworkPolicyV1 as NetworkPolicyProto,
+    network_policy_hash, proto::NetworkPolicyV1 as NetworkPolicyProto,
 };
 use pplx_space_spaced_protocol::proto::host_control::{
     GetNetworkPolicyRequest, GetNetworkPolicyResponse, host_control_client::HostControlClient,
@@ -73,6 +73,13 @@ pub enum HydrateNetworkStateError {
         reference: String,
         #[source]
         source: EffectiveNetworkPolicyRefParseError,
+    },
+    #[error(
+        "policy does not match the digest in its ref: {reference} (policy sha256 {policy_sha256})"
+    )]
+    PolicyDigestMismatch {
+        reference: EffectiveNetworkPolicyRef,
+        policy_sha256: String,
     },
 }
 
@@ -348,12 +355,24 @@ impl InitialNetworkState {
         let network_credentials =
             NetworkCredentialSnapshot::from_wire(response.network_credentials, &policy)
                 .map_err(NetworkPolicyFromHostControlError::InvalidNetworkCredentials)?;
-        let policy_ref = response.effective_policy_ref.parse().map_err(|source| {
-            HydrateNetworkStateError::InvalidReference {
-                reference: response.effective_policy_ref,
-                source,
+        let policy_ref: EffectiveNetworkPolicyRef =
+            response.effective_policy_ref.parse().map_err(|source| {
+                HydrateNetworkStateError::InvalidReference {
+                    reference: response.effective_policy_ref,
+                    source,
+                }
+            })?;
+        // Sandbox Manager derives the digest from the policy it serves, so a
+        // policy that hashes differently is not the one the ref names.
+        if let Some(expected) = policy_ref.sha256() {
+            let policy_sha256 = network_policy_hash(&policy);
+            if !policy_sha256.eq_ignore_ascii_case(expected) {
+                return Err(HydrateNetworkStateError::PolicyDigestMismatch {
+                    reference: policy_ref,
+                    policy_sha256,
+                });
             }
-        })?;
+        }
         Ok(Self {
             policy,
             network_credentials,

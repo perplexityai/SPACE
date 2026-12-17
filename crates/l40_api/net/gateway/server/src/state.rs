@@ -810,6 +810,23 @@ impl GatewayNetworkState {
                             "net-gateway policy hydration returned invalid policy ref"
                         );
                     }
+                    Ok(Err(error @ HydrateNetworkStateError::PolicyDigestMismatch { .. })) => {
+                        set_mode(inner, NetworkState::PolicyError, reason);
+                        inner.policy = None;
+                        inner.network_credentials = None;
+                        inner.last_error = error.to_string();
+                        inner.last_error_kind = NetworkPolicyErrorKind::PolicyRefMismatch;
+                        inner.consecutive_hydration_failures =
+                            inner.consecutive_hydration_failures.saturating_add(1);
+                        crate::metrics::policy_hydration_error("policy_digest_mismatch");
+                        crate::metrics::policy_hydration_latency("error", latency_ms as f64);
+                        warn!(
+                            last_error = %inner.last_error,
+                            latency_ms,
+                            reason = reason.as_str(),
+                            "net-gateway policy hydration returned a policy that does not match its ref"
+                        );
+                    }
                     Ok(Err(error)) => {
                         set_mode(inner, NetworkState::PolicyError, reason);
                         inner.policy = None;

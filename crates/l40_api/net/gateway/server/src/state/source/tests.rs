@@ -40,6 +40,47 @@ fn host_control_policy_with_forward_rules_is_refused() {
     ));
 }
 
+/// Sandbox Manager derives a reference's digest from the policy it serves, so a
+/// pulled policy that hashes differently is not the one its reference names.
+#[test]
+fn host_control_policy_must_match_its_reference_digest() {
+    use pplx_space_net_common::{EffectiveNetworkPolicyRefScope, network_policy_hash};
+    let policy = NetworkPolicyV1::deny_all();
+    let digest = network_policy_hash(&policy);
+    let response = |reference: &EffectiveNetworkPolicyRef| GetNetworkPolicyResponse {
+        effective_policy: Some(NetworkPolicyProto::from(&policy)),
+        effective_policy_ref: reference.to_string(),
+        ..Default::default()
+    };
+
+    let other = EffectiveNetworkPolicyRef::local(
+        EffectiveNetworkPolicyRefScope::Sandbox,
+        "sandbox-1",
+        network_policy_hash(&NetworkPolicyV1::allow_all()),
+    )
+    .unwrap();
+    assert!(matches!(
+        InitialNetworkState::from_host_control(response(&other)),
+        Err(HydrateNetworkStateError::PolicyDigestMismatch { reference, policy_sha256 })
+            if reference == other && policy_sha256 == digest
+    ));
+
+    for sha256 in [digest.clone(), digest.to_ascii_uppercase()] {
+        let matching = EffectiveNetworkPolicyRef::cluster(
+            EffectiveNetworkPolicyRefScope::Template,
+            "template-1",
+            3,
+            sha256,
+        )
+        .unwrap();
+        let pulled = InitialNetworkState::from_host_control(response(&matching))
+            .unwrap()
+            .into_policy();
+        assert_eq!(pulled.policy_ref, matching);
+        assert_eq!(pulled.policy, policy);
+    }
+}
+
 #[test]
 fn network_policy_loader_requires_v1_and_a_valid_reference() {
     let v1 = NetworkPolicyV1::deny_all();
