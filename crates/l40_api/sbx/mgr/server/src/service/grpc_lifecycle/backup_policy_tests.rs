@@ -2347,6 +2347,187 @@ async fn an_orphaned_inheritor_clears_its_override_without_a_template_lookup() {
     drain_service_tasks(&service).await;
 }
 
+/// `request`, carrying `reference` as its expected policy reference.
+fn guarded(
+    mut request: tonic::Request<crate::proto::SetNetworkPolicyRequest>,
+    reference: &pplx_space_net_common::EffectiveNetworkPolicyRef,
+) -> tonic::Request<crate::proto::SetNetworkPolicyRequest> {
+    request.get_mut().expected_policy_ref = reference.to_string();
+    request
+}
+
+fn cluster_reference(
+    scope: pplx_space_net_common::EffectiveNetworkPolicyRefScope,
+    owner: &str,
+    generation: u64,
+    egress: Egress,
+) -> pplx_space_net_common::EffectiveNetworkPolicyRef {
+    pplx_space_net_common::EffectiveNetworkPolicyRef::cluster(
+        scope,
+        owner,
+        generation,
+        pplx_space_net_common::network_policy_hash(&stored_policy(egress)),
+    )
+    .unwrap()
+}
+
+/// An override whose expected reference names the sandbox, the request's
+/// generation and the digest of the policy it decodes to is stored.
+#[tokio::test]
+async fn a_guarded_override_is_stored_when_its_reference_matches() {
+    use pplx_space_net_common::EffectiveNetworkPolicyRefScope::Sandbox;
+    let (service, id) =
+        override_with_cached_default(template_manager_serving(Egress::Allow, 5)).await;
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+
+    service
+        .set_network_policy(guarded(
+            set_policy_request(&id, Some(Egress::Allow), false, 3, cluster),
+            &cluster_reference(Sandbox, &id, 3, Egress::Allow),
+        ))
+        .await
+        .expect("the reference matches the override");
+
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(
+        row.network_policy_override,
+        Some(NetworkPolicyV1::allow_all())
+    );
+    assert_eq!(row.network_policy_generation, 3);
+    drain_service_tasks(&service).await;
+}
+
+/// An override whose expected reference names another policy, generation or
+/// scope is refused as a reference mismatch, and nothing changes.
+#[tokio::test]
+async fn a_guarded_override_whose_reference_differs_is_refused_unchanged() {
+    use pplx_space_net_common::EffectiveNetworkPolicyRefScope::{Sandbox, Template};
+    type ReferenceFor = fn(&str) -> pplx_space_net_common::EffectiveNetworkPolicyRef;
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+    let cases: [(&str, ReferenceFor); 3] = [
+        ("another policy", |id: &str| {
+            cluster_reference(Sandbox, id, 3, Egress::Deny)
+        }),
+        ("another generation", |id: &str| {
+            cluster_reference(Sandbox, id, 4, Egress::Allow)
+        }),
+        ("the template's scope", |_: &str| {
+            cluster_reference(Template, "seed", 3, Egress::Allow)
+        }),
+    ];
+    for (name, reference) in cases {
+        let (service, id) =
+            override_with_cached_default(template_manager_serving(Egress::Allow, 5)).await;
+
+        let error = service
+            .set_network_policy(guarded(
+                set_policy_request(&id, Some(Egress::Allow), false, 3, cluster),
+                &reference(&id),
+            ))
+            .await
+            .expect_err(name);
+
+        assert_eq!(
+            error.code(),
+            tonic::Code::FailedPrecondition,
+            "{name}: {error}"
+        );
+        assert!(
+            pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+            "{name}"
+        );
+        let row = service.lookup_sandbox(&id).unwrap();
+        assert_eq!(
+            row.network_policy_override,
+            Some(NetworkPolicyV1::deny_all()),
+            "{name}"
+        );
+        assert_eq!(row.network_policy_generation, 2, "{name}");
+        drain_service_tasks(&service).await;
+    }
+}
+
+/// An inheriting update's expected reference names the template default it
+/// expects. One a generation behind that default, as when the template changed
+/// between two reads of the cluster, is a template-policy dependency status
+/// the caller retries, and the override stays. One without an expected
+/// default is invalid.
+#[tokio::test]
+async fn a_guarded_inheritor_needs_a_reference_to_its_expected_default() {
+    use pplx_space_net_common::EffectiveNetworkPolicyRefScope::Template;
+    let (service, id) =
+        override_with_cached_default(template_manager_serving(Egress::Allow, 5)).await;
+    service
+        .set_network_policy(guarded(
+            inherit_expecting(&id, Egress::Allow, 5),
+            &cluster_reference(Template, "seed", 5, Egress::Allow),
+        ))
+        .await
+        .expect("the reference names the expected default");
+    assert!(
+        service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .network_policy_override
+            .is_none()
+    );
+    drain_service_tasks(&service).await;
+
+    let (service, id) =
+        override_with_cached_default(template_manager_serving(Egress::Allow, 5)).await;
+    let error = service
+        .set_network_policy(guarded(
+            inherit_expecting(&id, Egress::Allow, 5),
+            &cluster_reference(Template, "seed", 4, Egress::Allow),
+        ))
+        .await
+        .expect_err("the reference is a generation behind the expected default");
+    assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
+    assert!(pplx_space_sbx_mgr_client::is_template_policy_dependency(
+        &error
+    ));
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().network_policy_override,
+        Some(NetworkPolicyV1::deny_all())
+    );
+    drain_service_tasks(&service).await;
+
+    let (service, id) =
+        override_with_cached_default(template_manager_serving(Egress::Allow, 5)).await;
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+    let error = service
+        .set_network_policy(guarded(
+            set_policy_request(&id, None, true, 3, cluster),
+            &cluster_reference(Template, "seed", 5, Egress::Allow),
+        ))
+        .await
+        .expect_err("a reference needs the default it names");
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().network_policy_override,
+        Some(NetworkPolicyV1::deny_all())
+    );
+    drain_service_tasks(&service).await;
+}
+
+#[tokio::test]
+async fn an_unparsable_expected_reference_is_invalid() {
+    let (service, id) =
+        override_with_cached_default(template_manager_serving(Egress::Allow, 5)).await;
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+    let mut request = set_policy_request(&id, Some(Egress::Allow), false, 3, cluster);
+    request.get_mut().expected_policy_ref = "not a policy reference".to_string();
+
+    let error = service.set_network_policy(request).await.unwrap_err();
+
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().network_policy_override,
+        Some(NetworkPolicyV1::deny_all())
+    );
+    drain_service_tasks(&service).await;
+}
+
 /// While the default Sandbox Manager can serve doesn't meet the one
 /// node-controller expects, the sandbox keeps its override and the answer is
 /// a template-policy dependency status.
