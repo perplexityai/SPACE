@@ -403,3 +403,44 @@ async fn a_prepared_clone_is_refused_by_the_older_launch_path() {
     fx.assert_e0("instance", "after the prepared clone closed");
     fx.remove_subvolumes();
 }
+
+/// Staging trusts the kernel's device-mapper table, not the mapper node: a
+/// live composite whose node is gone keeps its COW, though the node-based
+/// lookup reads as no stack.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires root with loop/dm-crypt and an explicitly supplied disposable btrfs fixture"]
+async fn a_live_composite_without_its_mapper_node_keeps_its_cow() {
+    let Some(fx) = Fixture::new().await else {
+        return;
+    };
+    let name = format!("sbxroot-{}", fx.id);
+    let mapper = format!("/dev/mapper/{name}");
+    let clone = fx.make_clone();
+    fx.open("clone").await.unwrap();
+    write(Path::new(&mapper), b"E1");
+    let before = fx.bytes("clone");
+    std::fs::remove_file(&mapper).unwrap();
+    assert!(live_backings(&fx.id).unwrap().is_none());
+
+    let source = fx.root.join("snapshots").join("restore.cow.luks");
+    std::fs::write(&source, b"a restore that must not land").unwrap();
+    stage_restore_cow(fx.id, &clone, source).await.unwrap();
+    assert!(fx.bytes("clone") == before, "the live clone's COW changed");
+    eprintln!(
+        "clone COW unchanged under a live composite with no mapper node: cow.luks {}",
+        digest(&before[1])
+    );
+    fx.assert_e0(
+        "instance",
+        "after staging was refused under a live composite",
+    );
+
+    let mknodes = std::process::Command::new("dmsetup")
+        .args(["mknodes", &name])
+        .status()
+        .unwrap();
+    assert!(mknodes.success());
+    assert_eq!(&read(Path::new(&mapper)), b"E1");
+    fx.close("clone").await;
+    fx.remove_subvolumes();
+}
