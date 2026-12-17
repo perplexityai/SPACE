@@ -275,14 +275,26 @@ def pause_sandbox(args: argparse.Namespace, key: str, sandbox_id: str) -> None:
 
 
 def connect_sandbox(args: argparse.Namespace, key: str, sandbox_id: str) -> str | None:
-    result = api_request(
-        args,
-        key,
-        "POST",
-        f"/sandboxes/{sandbox_id}/connect",
-        {"timeout": args.idle_timeout},
-        timeout=args.connect_timeout,
-    )
+    deadline = time.monotonic() + args.connect_timeout
+    remaining = args.connect_timeout
+    while True:
+        result = api_request(
+            args,
+            key,
+            "POST",
+            f"/sandboxes/{sandbox_id}/connect",
+            {"timeout": args.idle_timeout},
+            timeout=remaining,
+        )
+        if result.status != 503 or "Suspend is still finalizing" not in result.text():
+            break
+        # The suspend fence returns Retry-After: 1. Keep the original ID and budget.
+        if deadline - time.monotonic() <= 1:
+            break
+        time.sleep(1)
+        remaining = int(deadline - time.monotonic())
+        if remaining <= 0:
+            break
     require_2xx(result, "connect", sandbox_id)
     body = result.json()
     token = body.get("envdAccessToken")

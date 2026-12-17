@@ -57,6 +57,8 @@ service VolumeManager {
 
     // Query the status of a previously submitted transfer job.
     rpc GetTransferJob(GetTransferJobRequest) returns (GetTransferJobResponse);
+    // Raise a queued push only. Never submit, restart or cancel a transfer.
+    rpc PromotePush(GetTransferJobRequest) returns (GetTransferJobResponse);
 
     // Wait until a previously submitted transfer job reaches a terminal state.
     // The durable job continues independently if this request disconnects.

@@ -694,10 +694,23 @@ impl SandboxManagerService {
             .await
             {
                 Ok(submitted) => {
-                    match crate::snapshot_upload_jobs::persist_submitted_transfer_ids(
+                    match crate::snapshot_upload_jobs::priority::checkpoint(
                         &self.db, job_id, &submitted,
                     ) {
-                        Ok(()) => Ok(submitted),
+                        Ok(promote) => {
+                            // Optional acceleration mustn't consume the handoff deadline.
+                            if promote {
+                                let socket = self.volume_manager_socket_path.clone();
+                                let ids = submitted.job_ids.clone();
+                                self.task_tracker.spawn(async move {
+                                    crate::snapshot_upload_jobs::priority::promote_pushes(
+                                        &socket, &ids,
+                                    )
+                                    .await;
+                                });
+                            }
+                            Ok(submitted)
+                        }
                         Err(error) => {
                             // The durable worker may have persisted the same
                             // deterministic transfers or completed between our

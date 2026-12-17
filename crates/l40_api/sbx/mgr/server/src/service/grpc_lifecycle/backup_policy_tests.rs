@@ -566,6 +566,7 @@ async fn durable_artifact_backup_persists_the_submitted_artifact_identity() {
         name: &'static str,
         kind: ArtifactKind,
         origin: ArtifactOrigin,
+        committed: bool,
         snapshot_name: Option<&'static str>,
         files: &'static [&'static str],
         metadata: Option<&'static [u8]>,
@@ -578,6 +579,7 @@ async fn durable_artifact_backup_persists_the_submitted_artifact_identity() {
         name: "",
         kind: ArtifactKind::Full,
         origin: ArtifactOrigin::Suspend,
+        committed: false,
         snapshot_name: None,
         files: FULL,
         metadata: None,
@@ -588,6 +590,11 @@ async fn durable_artifact_backup_persists_the_submitted_artifact_identity() {
     let cases = [
         Case {
             name: "request override wins over the node default",
+            ..base
+        },
+        Case {
+            name: "committed suspend",
+            committed: true,
             ..base
         },
         Case {
@@ -623,7 +630,15 @@ async fn durable_artifact_backup_persists_the_submitted_artifact_identity() {
     for case in cases {
         let conn = crate::db::test_conn();
         let id = SandboxId::new().to_string();
-        insert_test_sandbox(&conn, &id, SandboxState::Suspended);
+        insert_test_sandbox(
+            &conn,
+            &id,
+            if case.origin == ArtifactOrigin::Suspend && !case.committed {
+                SandboxState::Paused
+            } else {
+                SandboxState::Suspended
+            },
+        );
         let mut service = SandboxManagerService::for_test(conn);
         service.snapshot_upload_config = case.default_bucket.map(|b| Arc::new(upload_config(b)));
         let sandbox = service.lookup_sandbox(&id).unwrap();
@@ -748,6 +763,41 @@ async fn durable_artifact_backup_persists_the_submitted_artifact_identity() {
             case.name
         );
         assert!(payload.meta.execution.is_some(), "{}", case.name);
+        let promote = |attempt: String| {
+            artifact_backup_request(
+                &id,
+                crate::proto::ArtifactKind::Unspecified,
+                Some(Source::PromoteSuspendUpload(
+                    crate::proto::PromoteSuspendUpload {
+                        local_artifact_id: local_artifact_id.to_string(),
+                        backup_attempt_id: attempt,
+                    },
+                )),
+            )
+        };
+        let stale = service
+            .enqueue_artifact_backup(promote(BackupAttemptId::new().to_string()))
+            .await
+            .unwrap_err();
+        assert_eq!(stale.code(), tonic::Code::FailedPrecondition);
+        let worker = service.snapshot_upload_worker();
+        let priority = || worker.get_job(&job_id).unwrap().unwrap().priority.get();
+        assert_eq!(priority(), 0);
+        let result = service
+            .enqueue_artifact_backup(promote(returned_attempt.clone()))
+            .await;
+        if case.origin == ArtifactOrigin::Suspend {
+            let response = result.unwrap().into_inner();
+            assert_eq!(response.backup_attempt_id, returned_attempt);
+            assert_eq!(
+                priority(),
+                pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY
+            );
+        } else {
+            assert_eq!(result.unwrap_err().code(), tonic::Code::FailedPrecondition);
+            assert_eq!(priority(), 0);
+        }
+        assert_eq!(snapshot_upload_jobs(&service, &id), 1);
     }
 }
 

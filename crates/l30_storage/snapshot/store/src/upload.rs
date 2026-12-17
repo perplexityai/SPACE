@@ -9,6 +9,72 @@ use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId, SnapshotState};
 use pplx_space_sql_locator::sql;
 use sqlx::FromRow;
 
+/// Identity for a scheduling hint, never authority to restore an execution.
+#[derive(Clone, Copy, Debug, FromRow)]
+pub struct SuspendUpload {
+    pub id: SnapshotId,
+    pub local_artifact_id: Option<LocalArtifactId>,
+    pub source_node_id: Option<NodeId>,
+}
+
+/// All identifiable full suspend uploads blocking user deletion.
+pub async fn pending_suspends(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Vec<SuspendUpload>, DbError> {
+    Ok(sqlx::query_as(sql!(
+        "SELECT id, local_artifact_id, source_node_id FROM snapshots
+         WHERE sandbox_id = $1 AND state = 'creating' AND type = 'full'
+           AND artifact_origin = 'suspend'
+           AND local_artifact_id IS NOT NULL AND source_node_id IS NOT NULL"
+    ))
+    .bind(sandbox_id)
+    .fetch_all(executor.into_sqlx())
+    .await?)
+}
+
+/// Order by first registration, not the timestamp of a later re-upload.
+/// A suspending row can still pin the previous cycle's artifact. Once
+/// suspended, only hint for the committed pin, never wait for its backup.
+pub async fn reconnect_upload(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    generation: Option<i64>,
+) -> Result<Option<SuspendUpload>, DbError> {
+    static QUERY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let captured = pplx_space_sandbox_portability::capture_registered_at("sn");
+        sql!(format!(
+            "SELECT sn.id, sn.local_artifact_id, sn.source_node_id
+               FROM snapshots sn JOIN sandboxes s ON s.id = sn.sandbox_id
+              WHERE sn.sandbox_id = $1 AND sn.type = 'full'
+                AND (sn.state = 'creating' OR (sn.state = 'ready' AND s.lifecycle = 'started'
+                     AND NOT EXISTS (SELECT 1 FROM sandbox_k8s_executions carrier
+                                  WHERE carrier.sandbox_id = s.id AND carrier.active
+                                    AND carrier.state IN ('recovering', 'recovery_failed'))))
+                AND (sn.artifact_origin = 'suspend' OR sn.artifact_origin IS NULL)
+                AND CASE WHEN s.lifecycle IN ('suspended', 'restoring') THEN
+                    s.current_local_artifact_id = sn.local_artifact_id
+                ELSE
+                    s.lifecycle IN ('started', 'suspending', 'paused')
+                    AND ($2::bigint IS NULL OR sn.generation IS NULL OR sn.generation = $2)
+                    AND (sn.generation IS NOT NULL OR s.lifecycle <> 'started' OR NOT EXISTS (
+                        SELECT 1 FROM sandbox_k8s_executions e
+                         WHERE e.sandbox_id = s.id AND e.active AND e.created_at > {captured}
+                    ))
+                    AND (s.active_node_id IS NULL OR sn.source_node_id IS NULL
+                         OR sn.source_node_id = s.active_node_id)
+                    AND {captured} >= s.lifecycle_changed_at
+                END
+              ORDER BY {captured} DESC, sn.timestamp DESC, sn.id DESC LIMIT 1"
+        ))
+    });
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(sandbox_id)
+        .bind(generation)
+        .fetch_optional(executor.into_sqlx())
+        .await?)
+}
+
 /// How long the stalest `creating` snapshot of `sandbox_id` has gone without
 /// upload activity, by the database clock, or `None` when none is in flight.
 /// Fork snapshots don't count; suspend, stop, and named-snapshot backups all

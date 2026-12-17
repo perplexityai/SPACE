@@ -21,15 +21,17 @@ use crate::public_operations::{
 use crate::public_sandbox_operations::SandboxLifecycleOperationPayload;
 
 const CONNECT_UNREACHABLE_TOUCH_RETRY_ATTEMPTS: usize = 2;
+mod suspend_fence;
+#[cfg(all(test, feature = "kubernetes"))]
+pub(super) use suspend_fence::FENCE_ENTERED;
+use suspend_fence::fenced_connect;
+
 const CONNECT_UNREACHABLE_TOUCH_RETRY_DELAY: std::time::Duration =
     std::time::Duration::from_millis(50);
 const CONNECT_V2_DEFAULT_TIMEOUT_SECS: u32 = 300;
 const DELETE_OPERATION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const DELETE_OPERATION_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 const DELETE_NOT_ACCEPTED_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
-fn connect_activation_request() -> Option<crate::models::SandboxActivationRequest> {
-    None
-}
 
 /// Client identifier used for concurrency admission, reconnect classification,
 /// and request diagnostics. HTTP header names are case-insensitive.
@@ -938,6 +940,16 @@ pub(super) async fn connect_sandbox_inner(
     if let Some(err) = teardown_lifecycle_connect_error(&sandbox) {
         return Err(err);
     }
+    let context = (reconnect_identity, reconnect_started_at);
+    let fence = |row, view| fenced_connect(&state, &scope, row, view, context);
+    let (sandbox, native, in_place) =
+        if matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
+            || should_wake_on_connect(&sandbox, &native)
+        {
+            fence(sandbox, native).await?
+        } else {
+            (sandbox, native, None)
+        };
     // Renewed only once the lifecycle checks pass, so a renewal error cannot
     // preempt their answer and a refused sandbox gets no newer grant.
     // Warn-and-continue, unlike refresh: renewal on connect is opportunistic
@@ -961,7 +973,7 @@ pub(super) async fn connect_sandbox_inner(
 
     let mut touched_by_wake = false;
     let mut wake_attempted = false;
-    if should_wake_on_connect(&sandbox, &native) {
+    if in_place.is_some() || should_wake_on_connect(&sandbox, &native) {
         wake_attempted = true;
         wake_trace.wake_required();
         if let Err(err) =
@@ -972,14 +984,13 @@ pub(super) async fn connect_sandbox_inner(
         }
         match state
             .sandbox_controller
-            .action(
+            .connect_wake(
                 &state.pool,
-                sandbox.id,
-                Some(&sandbox),
+                &sandbox,
                 reconnect_identity,
-                SandboxAction::Wake,
-                connect_activation_request(),
+                in_place,
                 request_activation_client(client_id.as_deref()),
+                reconnect_started_at,
             )
             .await
         {
@@ -1036,6 +1047,7 @@ pub(super) async fn connect_sandbox_inner(
             };
             match connect_touch_recovery(touch_outcome, &sandbox, &native, retries_remaining) {
                 ConnectTouchRecovery::Wake => {
+                    let (sandbox, _, in_place) = fence(sandbox, native).await?;
                     wake_attempted = true;
                     wake_trace.wake_required();
                     if let Err(err) =
@@ -1047,14 +1059,13 @@ pub(super) async fn connect_sandbox_inner(
                     }
                     state
                         .sandbox_controller
-                        .action(
+                        .connect_wake(
                             &state.pool,
-                            sandbox.id,
-                            Some(&sandbox),
+                            &sandbox,
                             reconnect_identity,
-                            SandboxAction::Wake,
-                            None,
+                            in_place,
                             request_activation_client(client_id.as_deref()),
+                            reconnect_started_at,
                         )
                         .await
                         .map_err(|err| {

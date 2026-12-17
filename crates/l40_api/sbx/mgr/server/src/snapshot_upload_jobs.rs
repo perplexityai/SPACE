@@ -41,6 +41,8 @@
 
 use pplx_space_accounts::JobId;
 
+pub(crate) mod priority;
+
 use std::time::{Duration, Instant};
 
 use crate::db::jobs::{Job, JobError, JobExecutor, JobWorker, WorkerConfig};
@@ -233,6 +235,7 @@ impl JobExecutor for SnapshotUploadExecutor {
         // jobs survive it. Persist the durable transfer handles before allowing
         // a teardown-gated caller to release the runtime.
         if payload.job_ids.is_empty() {
+            priority::refresh(&self.db, &job.job_id, &mut payload);
             payload = match crate::snapshot_upload::submit_prepared_snapshot(
                 &payload,
                 &self.node_manager,
@@ -241,7 +244,13 @@ impl JobExecutor for SnapshotUploadExecutor {
             .await
             {
                 Ok(submitted) => {
-                    persist_submitted_transfer_ids(&self.db, &job.job_id, &submitted)?;
+                    priority::record_transfers(
+                        &self.db,
+                        &job.job_id,
+                        &submitted,
+                        &self.volume_manager_socket,
+                    )
+                    .await?;
                     submitted
                 }
                 Err(SubmitPreparedSnapshotError::Superseded(superseded)) => {
@@ -318,6 +327,7 @@ impl JobExecutor for SnapshotUploadExecutor {
                 .ok_or_else(|| {
                     JobError::permanent("streamed snapshot is missing its rootfs transfer")
                 })?;
+            priority::refresh(&self.db, &job.job_id, &mut payload);
             let metadata_job = crate::snapshot_upload::submit_streamed_metadata(
                 &payload,
                 logical_bytes,
@@ -327,7 +337,13 @@ impl JobExecutor for SnapshotUploadExecutor {
             .await
             .map_err(JobError::retriable)?;
             payload.job_ids.push(metadata_job);
-            persist_submitted_transfer_ids(&self.db, &job.job_id, &payload)?;
+            priority::record_transfers(
+                &self.db,
+                &job.job_id,
+                &payload,
+                &self.volume_manager_socket,
+            )
+            .await?;
             match wait_for_artifact_job(
                 &self.volume_manager_socket,
                 &sandbox_id,

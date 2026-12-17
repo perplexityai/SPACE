@@ -660,7 +660,14 @@ impl SandboxManagerService {
         request: Request<EnqueueArtifactBackupRequest>,
     ) -> Result<Response<EnqueueArtifactBackupResponse>, Status> {
         self.authorize_peer(&request, "EnqueueArtifactBackup", ALLOW_SANDBOX_OPERATOR)?;
-        self.enqueue_artifact_backup_authorized(request.into_inner(), BackupCaller::Rpc)
+        let request = request.into_inner();
+        if let Some(crate::proto::enqueue_artifact_backup_request::Source::PromoteSuspendUpload(
+            hint,
+        )) = request.source.as_ref()
+        {
+            return self.promote_suspend_upload(&request.sandbox_id, hint).await;
+        }
+        self.enqueue_artifact_backup_authorized(request, BackupCaller::Rpc)
             .await
     }
 
@@ -742,6 +749,11 @@ impl SandboxManagerService {
         // an unpinned suspend; its inner None selects the configured env default.
         let mut pre_adoption_upload_config = None;
         let (artifact, skip_ready_lookup) = match req.source {
+            Some(crate::proto::enqueue_artifact_backup_request::Source::PromoteSuspendUpload(
+                _,
+            )) => {
+                return Err(Status::invalid_argument("promotion is not a backup source"));
+            }
             Some(crate::proto::enqueue_artifact_backup_request::Source::LocalArtifactId(value)) => {
                 let id = value.parse::<LocalArtifactId>().map_err(|err| {
                     Status::invalid_argument(format!("invalid local_artifact_id: {err}"))

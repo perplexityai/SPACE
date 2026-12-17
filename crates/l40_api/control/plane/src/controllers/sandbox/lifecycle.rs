@@ -1,3 +1,4 @@
+use super::upload_priority::Hint;
 use axum::http::StatusCode;
 use pplx_space_accounts::OrgId;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
@@ -701,6 +702,43 @@ pub(super) async fn charge_control_wake_activation(
 }
 
 impl super::lifecycle_controller::LifecycleController {
+    async fn resume_resident(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        options: crate::controllers::substrate::ActivationOptions,
+    ) -> Result<(), ControllerError> {
+        use pplx_space_sbx_mgr_client::proto::{SandboxLifecycleState, StateRequest};
+        let id = sandbox.id;
+        let mut client = self.reachable_runtime_client_or_unavailable(id).await?;
+        let request = self
+            .resume_request_with_current_policy(db, id, &mut client, options)
+            .await?;
+        let generation = sandbox.active_execution_generation;
+        if request.expected_execution_generation != generation {
+            return Err(ControllerError::service_unavailable(
+                "resident generation changed",
+            ));
+        }
+        let Err(error) = client.resume_sandbox(request).await else {
+            return Ok(());
+        };
+        if error.code() == tonic::Code::FailedPrecondition {
+            // A peer may have resumed this execution under the worker's wake lock.
+            let query = StateRequest {
+                sandbox_ids: vec![id.to_string()],
+            };
+            let state = client.sandbox_state(query).await?.into_inner();
+            if matches!(state.sandboxes.as_slice(), [vm] if vm.sandbox_id == id.to_string()
+                && vm.execution_generation == generation && vm.runtime_alive && !vm.state_degraded
+                && vm.cleanup.is_none() && vm.lifecycle() == SandboxLifecycleState::Started)
+            {
+                return Ok(());
+            }
+        }
+        Err(error.into())
+    }
+
     async fn resume_request_with_current_policy(
         &self,
         db: &Db,
@@ -1096,6 +1134,9 @@ impl super::lifecycle_controller::LifecycleController {
                 "rejecting sandbox DELETE pre-flight: \
                  suspend-snapshot upload in flight"
             );
+            if idle_guard.is_none() {
+                Box::pin(self.promote_without_probe(db, id, Hint::Delete)).await;
+            }
             return Err(in_flight_suspend_upload_conflict(
                 crate::controllers::SnapshotUploadCheck::Preflight,
                 idle_for,
@@ -1150,6 +1191,9 @@ impl super::lifecycle_controller::LifecycleController {
                 // pre-flight and the finalize). The runtime is gone,
                 // but the user can retry DELETE after the upload finalizes.
                 FinalizeSandboxDbDeleteError::InFlightSuspendUpload { idle_for } => {
+                    if !guarded {
+                        Box::pin(self.promote_without_probe(db, id, Hint::Delete)).await;
+                    }
                     tracing::info!(
                         sandbox_id = %id,
                         "rejecting sandbox DELETE at locked check: \
@@ -1217,12 +1261,28 @@ impl super::lifecycle_controller::LifecycleController {
         activation: Option<SandboxActivationRequest>,
         activating_client: ActivationClient,
     ) -> Result<serde_json::Value, ControllerError> {
-        admit_user_lifecycle(id, UserLifecycleRequest::Action(action));
         let Some(sandbox) = sandbox else {
+            admit_user_lifecycle(id, UserLifecycleRequest::Action(action));
             return self
                 .untracked_action(id, metric_identity, action, activation, activating_client)
                 .await;
         };
+        let options = (activation, activating_client);
+        let action = self.tracked_action(db, sandbox, metric_identity, action, options, None);
+        Box::pin(action).await
+    }
+
+    pub(super) async fn tracked_action(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        metric_identity: SandboxApiMetricIdentity,
+        action: SandboxAction,
+        (activation, activating_client): (Option<SandboxActivationRequest>, ActivationClient),
+        connect_start: Option<std::time::Instant>,
+    ) -> Result<serde_json::Value, ControllerError> {
+        let id = sandbox.id;
+        admit_user_lifecycle(id, UserLifecycleRequest::Action(action));
         // Resolved once, from the row this action loaded, so the charge and
         // the pod label agree even if pod tracking moves the record meanwhile.
         let attribution = ActivationAttribution::resolve(
@@ -1234,7 +1294,7 @@ impl super::lifecycle_controller::LifecycleController {
         let mut requested_kind = action.requested_size_kind(entry_lifecycle);
         // The body's early returns leave this block, so the sample below sees
         // every outcome.
-        let result: Result<serde_json::Value, ControllerError> = async {
+        let result: Result<serde_json::Value, ControllerError> = Box::pin(async {
             let typed_id = id;
             let reconnect_started_at = std::time::Instant::now();
             if action.affects_lifecycle()
@@ -1446,6 +1506,16 @@ impl super::lifecycle_controller::LifecycleController {
                     // node finishes the restore whether or not the caller
                     // stays connected — but the `restoring -> started` CAS
                     // below lives in this request future and dies with it.
+                    // Charge the fence and admission to the same request, keeping
+                    // the response margin for the access idle deadline update.
+                    let remaining = DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(
+                        connect_start.map_or(std::time::Duration::ZERO, |start| start.elapsed()),
+                    );
+                    if remaining.is_zero() {
+                        return Err(ControllerError::service_unavailable(
+                            "connect deadline elapsed",
+                        ));
+                    }
                     // Armed here, defused on every explicit exit; a Drop
                     // while armed is a cancelled request, and the guard
                     // spawns a bounded redrive that hydrates the execution
@@ -1474,7 +1544,7 @@ impl super::lifecycle_controller::LifecycleController {
                         .wake_execution(
                             metric_identity,
                             sandbox,
-                            DEFAULT_BLOCKING_WAIT_TIMEOUT,
+                            remaining,
                             action.wake_activity(),
                             self.action_charge(
                                 action,
@@ -1510,6 +1580,14 @@ impl super::lifecycle_controller::LifecycleController {
                                     .reason("substrate")
                                     .error(err.to_string()),
                             );
+                            if connect_start.is_some()
+                                && matches!(err, SubstrateError::SuspendInFlight { .. })
+                            {
+                                return Err(ControllerError::service_unavailable(
+                                    "Suspend is still finalizing; retry connect",
+                                )
+                                .with_retry_after_header(std::time::Duration::from_secs(1)));
+                            }
                             return Err(ControllerError::from(err));
                         }
                     };
@@ -1887,6 +1965,11 @@ impl super::lifecycle_controller::LifecycleController {
                                 .map(|_| (Some(SandboxLifecycleStatus::Paused), body))
                                 .map_err(ControllerError::from)
                         }
+                        SandboxAction::Resume if connect_start.is_some() => {
+                            Box::pin(self.resume_resident(db, sandbox, activation_options))
+                                .await
+                                .map(|_| (Some(SandboxLifecycleStatus::Started), body))
+                        }
                         SandboxAction::Resume => {
                             let activation = activation_options;
                             let mut client = self
@@ -1985,7 +2068,7 @@ impl super::lifecycle_controller::LifecycleController {
                 );
             }
             Ok(body)
-        }
+        })
         .await;
         requested_size_metrics::record_lifecycle_action(
             requested_kind,

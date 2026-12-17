@@ -217,6 +217,30 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
         assert_eq!(request.expected_execution_generation, generation);
         client.resume_sandbox(request).await?;
         assert_eq!(worker.state().get(&id.to_string()).await?.status, "running");
+        if generation.is_some() {
+            // A worker can roll back to paused while the control row stays started.
+            assert!(stamp_action_lifecycle(&db.pool, id, ActionStamp::Resume).await?);
+            worker.state().set_status(&id.to_string(), "paused").await?;
+            let row = crate::controllers::sandbox::fetch_sandbox(&db.pool, id)
+                .await?
+                .ok_or("missing resident")?;
+            assert_eq!(row.lifecycle, "started");
+            // Both callers observed the pause before the first resume.
+            for _ in 0..2 {
+                controller
+                    .connect_wake(
+                        &Db::from(db.pool.clone()),
+                        &row,
+                        SandboxApiMetricIdentity::ecw("connect"),
+                        Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused),
+                        ActivationClient::Native,
+                        std::time::Instant::now(),
+                    )
+                    .await?;
+            }
+            assert_eq!(worker.state().get(&id.to_string()).await?.status, "running");
+            assert!(worker.state().wakes(&id.to_string()).await.is_empty());
+        }
     }
     Ok(())
 }

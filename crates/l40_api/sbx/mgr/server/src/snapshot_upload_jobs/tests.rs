@@ -936,6 +936,23 @@ fn submitted_transfer_ids_replace_the_durable_prepared_intent() {
         // The second durable checkpoint includes metadata; a restart must
         // poll this handle instead of recreating the sidecar after teardown.
         let mut finalized = recovered;
+        if job_id == running {
+            crate::db::snapshot_upload_jobs::promote_active_upload(
+                &db.lock().unwrap(),
+                &job_id,
+                crate::db::jobs::JobPriority::new(
+                    pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY,
+                ),
+            )
+            .unwrap();
+            priority::refresh(&db, &job_id, &mut finalized);
+            // An unavailable hint mustn't undo promotion or fail the handoff.
+            priority::refresh(&db, &JobId::new(), &mut finalized);
+            assert_eq!(
+                finalized.push_priority,
+                pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY
+            );
+        }
         finalized.job_ids.push(JobId::new());
         persist_submitted_transfer_ids(&db, &job_id, &finalized).unwrap();
         let saved = crate::db::read::cleanup_job(&db.lock().unwrap(), &job_id)

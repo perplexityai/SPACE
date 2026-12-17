@@ -101,6 +101,20 @@ impl K8sStore {
         let claim = self
             .ensure_active_execution_claim_in(&mut tx, sandbox_id, None, None, None)
             .await?;
+        // The sandbox FOR UPDATE lock conflicts with registration's FK key
+        // share. Recheck after acquiring it, before taking the carrier.
+        if !claim.created
+            && pplx_space_snapshot_store::upload::reconnect_upload(
+                &mut tx,
+                sandbox_id,
+                Some(claim.row.generation),
+            )
+            .await
+            .db_context("failed to check suspend ownership")?
+            .is_some()
+        {
+            return Err(SubstrateError::suspend_in_flight(sandbox_id));
+        }
         let generation = pplx_space_sandbox_store::k8s_executions::started_recovery::claim(
             &mut tx,
             sandbox_uuid,
