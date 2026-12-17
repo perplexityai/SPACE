@@ -1,0 +1,84 @@
+//! `SetGuestConfig` RPC handler on `SandboxManagerService`.
+
+use pplx_space_guest_config::{ApplyState, GuestConfigV1};
+use pplx_space_sbx_mgr_store::db;
+use pplx_space_sbx_mgr_store::state::{SandboxState, SandboxStatus};
+use tonic::{Request, Response, Status};
+
+use crate::proto::{SetGuestConfigRequest, SetGuestConfigResponse};
+
+use super::SandboxManagerService;
+
+impl SandboxManagerService {
+    pub(in crate::service) async fn set_guest_config(
+        &self,
+        request: Request<SetGuestConfigRequest>,
+    ) -> Result<Response<SetGuestConfigResponse>, Status> {
+        let req = request.into_inner();
+        if req.sandbox_id.trim().is_empty() {
+            return Err(Status::invalid_argument("sandbox_id is required"));
+        }
+        let config: GuestConfigV1 = serde_json::from_str(&req.config_json).map_err(|error| {
+            Status::invalid_argument(format!("invalid guest_config JSON: {error}"))
+        })?;
+
+        let (is_running, existing_applied, existing_service_gen) = {
+            let conn = self.db_conn()?;
+            let sandbox = db::read::sandbox(&conn, &req.sandbox_id)
+                .map_err(|error| Status::internal(format!("db error: {error}")))?
+                .ok_or_else(|| {
+                    Status::not_found(format!("sandbox {} not found", req.sandbox_id))
+                })?;
+            let _ = db::guest_config::set_guest_config_desired(
+                &conn,
+                &req.sandbox_id,
+                &req.config_json,
+                req.generation,
+            )
+            .map_err(|error| Status::internal(format!("persist guest_config: {error}")))?;
+            let local = db::guest_config::get_guest_config(&conn, &req.sandbox_id)
+                .map_err(|error| Status::internal(format!("read guest_config: {error}")))?;
+            (
+                sandbox.state == SandboxStatus::Unowned(SandboxState::Started),
+                local.as_ref().map_or(0, |s| s.applied_generation),
+                local.and_then(|s| s.service_generation),
+            )
+        };
+
+        if !is_running {
+            return Ok(Response::new(SetGuestConfigResponse {
+                applied_generation: existing_applied,
+                apply_state: ApplyState::Pending.as_str().to_string(),
+                error: None,
+                service_generation: existing_service_gen,
+            }));
+        }
+
+        let outcome = crate::guest_config::apply_guest_config_to_spaced(
+            &req.sandbox_id,
+            &config,
+            req.generation,
+        )
+        .await;
+
+        {
+            let conn = self.db_conn()?;
+            let _ = db::guest_config::record_guest_config_apply(
+                &conn,
+                &req.sandbox_id,
+                outcome.applied_generation,
+                outcome.apply_state.as_str(),
+                outcome.error.as_deref(),
+                outcome.service_generation.as_deref(),
+            )
+            .map_err(|error| Status::internal(format!("record guest_config apply: {error}")))?;
+        }
+
+        Ok(Response::new(SetGuestConfigResponse {
+            applied_generation: outcome.applied_generation,
+            apply_state: outcome.apply_state.as_str().to_string(),
+            error: outcome.error,
+            service_generation: outcome.service_generation,
+        }))
+    }
+}

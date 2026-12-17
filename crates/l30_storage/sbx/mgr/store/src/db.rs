@@ -46,6 +46,7 @@ pub mod auto_lifecycle_delete_receipts;
 pub mod cleanup_jobs;
 pub mod cleanup_target_scan;
 pub mod eviction_scan;
+pub mod guest_config;
 pub mod guest_health_scan;
 pub mod guest_updates;
 pub mod inventory;
