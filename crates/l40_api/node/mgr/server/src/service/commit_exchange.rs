@@ -5,6 +5,7 @@
 //! read-only, so nothing writes the protected disk in place.
 use std::ffi::OsStr;
 use std::fs::File;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use tonic::{Request, Response, Status};
@@ -172,20 +173,40 @@ fn resident_boots_from(
     Ok(())
 }
 
+/// A snapshot directory checked not to hold the running VM's rootfs.
+/// `identity` is `None` when it was absent then, so nothing is deleted.
+#[derive(Debug)]
+pub(super) struct CheckedSnapshot {
+    dir: std::path::PathBuf,
+    identity: Option<(u64, u64)>,
+}
+
 /// Refuse to delete a snapshot whose rootfs the sandbox's VM is running on.
 /// btrfs deletes a subvolume even while a file in it is bind-mounted, which
-/// would orphan the running disk.
-pub(super) fn refuse_if_booted(sandbox_id: &str, snapshot_dir: &Path) -> Result<(), Status> {
+/// would orphan the running disk. The checked directory is returned so the
+/// delete can go through it, see [`remove_checked`].
+pub(super) fn refuse_if_booted(
+    sandbox_id: &str,
+    snapshot_dir: &Path,
+) -> Result<Option<CheckedSnapshot>, Status> {
     refuse_if_booted_from(jail_rootfs(sandbox_id)?, snapshot_dir)
 }
 
-fn refuse_if_booted_from(booted: Option<FileIdentity>, snapshot_dir: &Path) -> Result<(), Status> {
+fn refuse_if_booted_from(
+    booted: Option<FileIdentity>,
+    snapshot_dir: &Path,
+) -> Result<Option<CheckedSnapshot>, Status> {
     if booted.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     let snapshot = match trusted_paths::open_directory(snapshot_dir) {
         Ok(snapshot) => snapshot,
-        Err(error) if error.code() == tonic::Code::NotFound => return Ok(()),
+        Err(error) if error.code() == tonic::Code::NotFound => {
+            return Ok(Some(CheckedSnapshot {
+                dir: snapshot_dir.to_path_buf(),
+                identity: None,
+            }));
+        }
         Err(error) => return Err(error),
     };
     if file_identity(&snapshot, ROOTFS)? == booted {
@@ -193,17 +214,85 @@ fn refuse_if_booted_from(booted: Option<FileIdentity>, snapshot_dir: &Path) -> R
             "the running VM boots from this snapshot; commit or stop it first",
         ));
     }
-    Ok(())
+    let checked = snapshot.metadata().map_err(artifact_fs::error)?;
+    Ok(Some(CheckedSnapshot {
+        dir: snapshot_dir.to_path_buf(),
+        identity: Some((checked.dev(), checked.ino())),
+    }))
 }
 
 /// [`refuse_if_booted`] for a generic cache-artifact delete, which can name
 /// a snapshot, or a file inside one, under `CACHE_DIR/<sandbox>/snapshots/`.
-pub(super) fn refuse_if_booted_artifact(sandbox_id: &str, path: &Path) -> Result<(), Status> {
+pub(super) fn refuse_if_booted_artifact(
+    sandbox_id: &str,
+    path: &Path,
+) -> Result<Option<CheckedSnapshot>, Status> {
     let snapshots = Path::new(super::CACHE_DIR).join(sandbox_id).join(SNAPSHOTS);
     match booted_candidate(&snapshots, path) {
         Some(snapshot) => refuse_if_booted(sandbox_id, &snapshot),
-        None => Ok(()),
+        None => Ok(None),
     }
+}
+
+/// Remove `path`, the checked snapshot or an entry inside it, only through
+/// the snapshot directory [`refuse_if_booted`] checked. A replaced snapshot
+/// is refused rather than deleted.
+pub(super) fn remove_checked(checked: &CheckedSnapshot, path: &Path) -> Result<bool, Status> {
+    let changed = || Status::aborted("the snapshot changed after its booted check; retry");
+    let Some(identity) = checked.identity else {
+        return Ok(false);
+    };
+    let (parent, name) = artifact_fs::parent(&checked.dir)?;
+    let Ok(rest) = path.strip_prefix(&checked.dir) else {
+        return Err(Status::invalid_argument(
+            "path isn't inside the checked snapshot",
+        ));
+    };
+    let mut names: Vec<&OsStr> = Vec::new();
+    for component in rest.components() {
+        let std::path::Component::Normal(part) = component else {
+            return Err(Status::invalid_argument("path must be normalized"));
+        };
+        names.push(part);
+    }
+    let Some((leaf, ancestors)) = names.split_last() else {
+        return crate::clone_cleanup::remove_identified_at(&parent, name, Some(identity)).map_err(
+            |error| match error {
+                crate::clone_cleanup::CloneDisposalError::RootIdentity => changed(),
+                error => artifact_fs::error(error),
+            },
+        );
+    };
+    let mut directory = match open_child(&parent, name)? {
+        Some(snapshot) if same_identity(&snapshot, identity)? => snapshot,
+        Some(_) => return Err(changed()),
+        None => return Ok(false),
+    };
+    for ancestor in ancestors {
+        match open_child(&directory, ancestor)? {
+            Some(child) => directory = child,
+            None => return Ok(false),
+        }
+    }
+    artifact_fs::remove_at(&directory, leaf)
+}
+
+fn open_child(parent: &File, name: &OsStr) -> Result<Option<File>, Status> {
+    match nix::fcntl::openat(
+        parent,
+        name,
+        artifact_fs::DIRECTORY,
+        nix::sys::stat::Mode::empty(),
+    ) {
+        Ok(fd) => Ok(Some(File::from(fd))),
+        Err(nix::errno::Errno::ENOENT) => Ok(None),
+        Err(errno) => Err(artifact_fs::error(std::io::Error::from(errno))),
+    }
+}
+
+fn same_identity(directory: &File, identity: (u64, u64)) -> Result<bool, Status> {
+    let actual = directory.metadata().map_err(artifact_fs::error)?;
+    Ok((actual.dev(), actual.ino()) == identity)
 }
 
 /// The snapshot under `snapshots` that holds `path`, if any.

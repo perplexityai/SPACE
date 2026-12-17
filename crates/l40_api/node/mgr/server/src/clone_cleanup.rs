@@ -141,15 +141,31 @@ struct Budget {
 /// Bounded descriptor-relative disposal shared by published cache cleanup.
 /// Unlinking a symlink is safe; no symlink is traversed, including parents.
 pub(crate) fn remove_at(parent: &File, name: &OsStr) -> Result<bool, CloneDisposalError> {
+    remove_identified_at(parent, name, None)
+}
+
+/// [`remove_at`] for a directory a caller already checked: with `expected`,
+/// only the directory with that `(st_dev, st_ino)` is removed.
+pub(crate) fn remove_identified_at(
+    parent: &File,
+    name: &OsStr,
+    expected: Option<(u64, u64)>,
+) -> Result<bool, CloneDisposalError> {
     let directory = match openat(parent, name, DIRECTORY, Mode::empty()) {
         Ok(fd) => File::from(fd),
         Err(nix::errno::Errno::ENOENT) => return Ok(false),
-        Err(nix::errno::Errno::ENOTDIR | nix::errno::Errno::ELOOP) => {
+        Err(nix::errno::Errno::ENOTDIR | nix::errno::Errno::ELOOP) if expected.is_none() => {
             unlinkat(parent, name, UnlinkatFlags::NoRemoveDir)?;
             return Ok(true);
         }
         Err(error) => return Err(error.into()),
     };
+    if let Some(expected) = expected {
+        let actual = directory.metadata()?;
+        if (actual.dev(), actual.ino()) != expected {
+            return Err(CloneDisposalError::RootIdentity);
+        }
+    }
     let mut budget = Budget {
         remaining: 100_000,
         deadline: Instant::now() + Duration::from_secs(60),

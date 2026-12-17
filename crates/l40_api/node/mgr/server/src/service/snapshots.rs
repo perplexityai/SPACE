@@ -1123,20 +1123,27 @@ impl NodeManagerService {
         let sandbox_id = req.sandbox_id.clone();
         self.off_runtime("delete btrfs snapshot", move || {
             let _ownership = (guard, claim);
-            super::commit_exchange::refuse_if_booted(&sandbox_id, Path::new(&snapshot_path))?;
+            let checked =
+                super::commit_exchange::refuse_if_booted(&sandbox_id, Path::new(&snapshot_path))?;
             if !std::path::Path::new(&snapshot_path).exists() {
                 return Err(Status::not_found(format!(
                     "snapshot not found: {snapshot_path}"
                 )));
             }
 
-            match delete_cache_artifact_at(&snapshot_path) {
-                Ok(true) => Ok(Response::new(DeleteBtrfsSnapshotResponse {})),
-                Ok(false) => Err(Status::not_found(format!(
+            // Under a running VM, delete only through the checked snapshot.
+            let deleted = match &checked {
+                Some(checked) => {
+                    super::commit_exchange::remove_checked(checked, Path::new(&snapshot_path))
+                }
+                None => delete_cache_artifact_at(&snapshot_path).map_err(|error| {
+                    Status::internal(format!("delete snapshot {snapshot_path}: {error}"))
+                }),
+            };
+            match deleted? {
+                true => Ok(Response::new(DeleteBtrfsSnapshotResponse {})),
+                false => Err(Status::not_found(format!(
                     "snapshot not found: {snapshot_path}"
-                ))),
-                Err(error) => Err(Status::internal(format!(
-                    "delete snapshot {snapshot_path}: {error}"
                 ))),
             }
         })
@@ -1193,20 +1200,27 @@ impl NodeManagerService {
             let _permit = permit;
             let _guard = guard;
             let _claim = claim;
-            if let Some(id) = booted_check.as_deref() {
-                super::commit_exchange::refuse_if_booted_artifact(id, Path::new(&local_path))?;
-            }
+            let checked = match booted_check.as_deref() {
+                Some(id) => {
+                    super::commit_exchange::refuse_if_booted_artifact(id, Path::new(&local_path))?
+                }
+                None => None,
+            };
             if !std::path::Path::new(&local_path).exists() {
                 return Ok(Response::new(DeleteCacheArtifactResponse {
                     was_present: false,
                 }));
             }
 
-            delete_cache_artifact_at(&local_path)
-                .map(|was_present| Response::new(DeleteCacheArtifactResponse { was_present }))
-                .map_err(|error| {
+            match &checked {
+                Some(checked) => {
+                    super::commit_exchange::remove_checked(checked, Path::new(&local_path))
+                }
+                None => delete_cache_artifact_at(&local_path).map_err(|error| {
                     Status::internal(format!("delete cache artifact {local_path}: {error}"))
-                })
+                }),
+            }
+            .map(|was_present| Response::new(DeleteCacheArtifactResponse { was_present }))
         })
         .await
     }

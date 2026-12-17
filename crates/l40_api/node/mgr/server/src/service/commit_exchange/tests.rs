@@ -133,6 +133,28 @@ fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanl
     );
     refuse_if_booted_from(booted, &fx.root.join("instance")).unwrap();
     refuse_if_booted_from(None, &fx.clone_path()).unwrap();
+    // A delete goes only through the snapshot the booted check examined.
+    let spare = fx.root.join("snapshots/spare");
+    let moved = fx.root.join("snapshots/moved");
+    btrfs::snapshot(&fx.instance(), &fx.snapshots(), "spare".as_ref(), false).unwrap();
+    let checked = refuse_if_booted_from(booted, &spare).unwrap().unwrap();
+    std::fs::rename(&spare, &moved).unwrap();
+    btrfs::snapshot(&fx.instance(), &fx.snapshots(), "spare".as_ref(), false).unwrap();
+    for path in [spare.clone(), spare.join(ROOTFS)] {
+        assert_eq!(code(remove_checked(&checked, &path)), tonic::Code::Aborted);
+    }
+    assert!(spare.join(ROOTFS).exists());
+    artifact_fs::remove_at(&fx.snapshots(), "spare".as_ref()).unwrap();
+    std::fs::rename(&moved, &spare).unwrap();
+    assert!(remove_checked(&checked, &spare.join(ROOTFS)).unwrap());
+    assert!(remove_checked(&checked, &spare).unwrap());
+    assert!(!spare.exists());
+    // Absent when checked: a snapshot moved in afterwards isn't deleted.
+    let absent = refuse_if_booted_from(booted, &spare).unwrap().unwrap();
+    btrfs::snapshot(&fx.instance(), &fx.snapshots(), "spare".as_ref(), false).unwrap();
+    assert!(!remove_checked(&absent, &spare).unwrap());
+    assert!(spare.join(ROOTFS).exists());
+    artifact_fs::remove_at(&fx.snapshots(), "spare".as_ref()).unwrap();
     // A launch retry adopts the resident VM only when it runs on this clone.
     resident_boots_from(&fx.sandbox, disk, booted).unwrap();
     for wrong in [None, instance_rootfs] {
