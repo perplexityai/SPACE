@@ -53,6 +53,16 @@ struct Leftover {
     cache: tempfile::TempDir,
 }
 
+/// Record `attempt` as the one the row's restore upgrade bound, as the
+/// target bind does in its transaction.
+fn bind_attempt(conn: &crate::db::Connection, id: &str, attempt: SandboxActivationAttemptId) {
+    conn.execute(
+        "UPDATE sandboxes SET restore_upgrade_bound_attempt_id = ?2 WHERE id = ?1",
+        [id.to_string(), attempt.to_string()],
+    )
+    .unwrap();
+}
+
 /// The row is in `state`, binding E0 and pinning its checkpoint when it's
 /// `suspended`, or binding E1 with no pin when it's `started`. `disk` is
 /// `None` for no attempt snapshot at all.
@@ -88,6 +98,9 @@ fn leftover(state: SandboxState, disk: Option<AttemptDiskState>) -> Leftover {
         Some(checkpoint)
     };
     let attempt = SandboxActivationAttemptId::new();
+    if state == SandboxState::Started {
+        bind_attempt(&conn, &id, attempt);
+    }
     let attempt_dir = sandbox_dir
         .join("snapshots")
         .join(attempt_disk_name(attempt));
@@ -252,9 +265,9 @@ async fn an_ordinary_sandbox_passes_without_a_node_call() {
     leftover.shut_down().await;
 }
 
-/// A committed attempt whose row started on the target drops the
-/// checkpoint pin in the same transaction, so its displaced disk is
-/// deleted and the guard passes.
+/// A committed attempt whose row started on the target records the attempt
+/// in the same transaction, so its displaced disk is deleted and the guard
+/// passes.
 #[tokio::test]
 async fn a_committed_attempt_the_row_started_on_retires_its_displaced_disk() {
     let leftover = leftover(SandboxState::Started, Some(AttemptDiskState::Committed));
@@ -269,6 +282,53 @@ async fn a_committed_attempt_the_row_started_on_retires_its_displaced_disk() {
     );
     assert!(!leftover.attempt_dir_exists());
     assert_eq!(leftover.row().state.lifecycle(), SandboxState::Started);
+    leftover.shut_down().await;
+}
+
+/// The bound attempt outlives a later suspend: a row that bound the attempt
+/// and suspended again, so it pins a new checkpoint, still retires the
+/// displaced disk instead of being held.
+#[tokio::test]
+async fn a_bound_attempt_retires_its_displaced_disk_after_a_later_suspend() {
+    let leftover = leftover(SandboxState::Suspended, Some(AttemptDiskState::Committed));
+    bind_attempt(
+        &leftover.service.db_conn().unwrap(),
+        &leftover.id,
+        leftover.attempt,
+    );
+    leftover
+        .service
+        .refuse_unsettled_restore_upgrade_unlocked(&leftover.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        leftover.deleted(),
+        vec![attempt_disk_name(leftover.attempt)]
+    );
+    assert!(!leftover.attempt_dir_exists());
+    assert_eq!(leftover.row().state.lifecycle(), SandboxState::Suspended);
+    leftover.shut_down().await;
+}
+
+/// A record naming another attempt proves nothing about this one: a row
+/// with no pin that bound an earlier upgrade's attempt is still held.
+#[tokio::test]
+async fn a_record_of_another_attempt_holds_the_row() {
+    let leftover = leftover(SandboxState::Started, Some(AttemptDiskState::Committed));
+    bind_attempt(
+        &leftover.service.db_conn().unwrap(),
+        &leftover.id,
+        SandboxActivationAttemptId::new(),
+    );
+    let refused = leftover
+        .service
+        .refuse_unsettled_restore_upgrade_unlocked(&leftover.id)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(leftover.row().state.lifecycle(), SandboxState::Quarantined);
+    assert!(leftover.deleted().is_empty());
+    assert!(leftover.attempt_dir_exists());
     leftover.shut_down().await;
 }
 

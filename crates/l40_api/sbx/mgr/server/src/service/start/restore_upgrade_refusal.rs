@@ -11,8 +11,8 @@
 //! The check reads one directory and asks node-manager about an attempt only
 //! when that attempt's snapshot exists, so an ordinary sandbox pays a
 //! `read_dir`. It deletes only two things: an attempt's uncommitted copy, and
-//! a committed attempt's displaced `instance/` once the row has bound the
-//! target and dropped the old checkpoint. Anything else is held for an
+//! a committed attempt's displaced `instance/` once the row records that
+//! its target bind committed that attempt. Anything else is held for an
 //! operator, deleting nothing. An attempt whose cleanup episode is still
 //! outstanding is left to the episode's owner: its activation, or the
 //! cleanup executor once a failure or startup recovery requested it. That
@@ -62,13 +62,11 @@ enum AttemptRecord {
     InFlight,
     /// The row is already held.
     Quarantined,
-    /// The row was started on the attempt's disk and dropped the checkpoint
-    /// that disk displaced.
+    /// The row records the attempt as the one its target bind committed.
     Committed,
-    /// No episode, but the row still pins a checkpoint: either the episode
-    /// was compensated ordinarily or the row was suspended again since.
-    /// SQLite can't tell the two apart, so the row can't be shown to bind
-    /// the target.
+    /// No episode and no record of the attempt: the episode was compensated
+    /// ordinarily, or the bind never committed, so the row can't be shown
+    /// to bind the target.
     Unproven,
 }
 
@@ -209,6 +207,8 @@ impl SandboxManagerService {
                 episode.activation_attempt_id == Some(attempt)
                     || episode.operation_activation_attempt_id == Some(attempt)
             });
+        let bound = crate::db::read::restore_upgrade_bound_attempt(&conn, sandbox_id)
+            .map_err(|e| Status::internal(format!("read restore upgrade bound attempt: {e}")))?;
         drop(conn);
         let row = self.lookup_sandbox(sandbox_id)?;
         let lifecycle = row.state.lifecycle();
@@ -218,11 +218,10 @@ impl SandboxManagerService {
         Ok(match episode {
             Some(_) => AttemptRecord::InFlight,
             None if lifecycle == SandboxState::Quarantined => AttemptRecord::Quarantined,
-            // `started` with the target binding clears the pin in the same
-            // transaction, and an ordinary compensation keeps it.
-            None if row.current_local_artifact_id.is_none() && row.execution_metadata.is_some() => {
-                AttemptRecord::Committed
-            }
+            // `started` records the attempt in the transaction that binds the
+            // target, and nothing else writes it, so it holds through any
+            // later suspend. Without it the row may still bind the copy.
+            None if bound == Some(attempt) => AttemptRecord::Committed,
             None => AttemptRecord::Unproven,
         })
     }

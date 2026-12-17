@@ -104,7 +104,10 @@ pub(in crate::service) async fn inspect_attempt_disk(
 }
 
 /// Delete `attempt`'s disk only while it's the uncommitted copy, and
-/// confirm it's gone. `instance/` is never touched.
+/// confirm it's gone. `instance/` is never touched. The inspection and the
+/// delete are two calls, so the caller must exclude a commit of the same
+/// attempt between them: every sbx-mgr commit of an attempt disk runs under
+/// the sandbox's artifact write lock, and so does every caller here.
 pub(in crate::service) async fn discard_pending_attempt_disk(
     client: &mut NodeManagerGrpcClient,
     sandbox_id: &str,

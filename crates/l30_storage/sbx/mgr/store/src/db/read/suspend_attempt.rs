@@ -40,3 +40,31 @@ pub fn suspend_staging_pins(conn: &Connection, id: &str) -> Result<Vec<LocalArti
             .collect::<rusqlite::Result<Vec<_>>>(),
     ).optional()?.unwrap_or_default())
 }
+
+/// The restore upgrade attempt whose committed disk the row was bound to, if
+/// any. It outlives later suspends, so it still names that attempt once the
+/// row carries a new pin. A missing row reads as `None`.
+pub fn restore_upgrade_bound_attempt(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>> {
+    let raw: Option<Option<String>> = conn
+        .query_row(
+            "SELECT restore_upgrade_bound_attempt_id FROM sandboxes WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .flatten()
+        .map(|raw| {
+            raw.parse().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })
+        })
+        .transpose()?)
+}
