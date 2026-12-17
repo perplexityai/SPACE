@@ -263,8 +263,10 @@ async fn refusals_keep_the_server_error_and_add_the_next_step() {
     for (status, hint) in [
         (StatusCode::PRECONDITION_REQUIRED, "--if-generation"),
         (StatusCode::SERVICE_UNAVAILABLE, "otherwise retry"),
-        (StatusCode::CONFLICT, "concurrent admin write"),
+        (StatusCode::CONFLICT, "so nothing was written"),
         (StatusCode::INTERNAL_SERVER_ERROR, "may have landed"),
+        (StatusCode::BAD_GATEWAY, "may have landed"),
+        (StatusCode::GATEWAY_TIMEOUT, "may have landed"),
         (StatusCode::BAD_REQUEST, ""),
         (StatusCode::FORBIDDEN, ""),
         (StatusCode::UNAUTHORIZED, ""),
