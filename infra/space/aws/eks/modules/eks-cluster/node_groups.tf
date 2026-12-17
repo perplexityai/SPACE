@@ -346,6 +346,23 @@ check "managed_node_groups_on_latest_launch_template" {
   }
 }
 
+# Also a warning: release_version only picks what a new group comes up on, so
+# a pool that sets it on a group that already exists, on another release,
+# keeps running that other release.
+locals {
+  managed_node_groups_off_release = {
+    for name, group in aws_eks_node_group.managed : name => coalesce(group.release_version, "none")
+    if var.node_pools[name].release_version != null && group.release_version != var.node_pools[name].release_version
+  }
+}
+
+check "managed_node_groups_on_requested_release" {
+  assert {
+    condition     = length(local.managed_node_groups_off_release) == 0
+    error_message = "Node groups ${join(", ", [for name, release in local.managed_node_groups_off_release : "${name} (release ${release}, requested ${var.node_pools[name].release_version})"])} already exist on another AMI release than their pool's release_version, and an apply doesn't move them; release_version applies only when a group is created."
+  }
+}
+
 locals {
   managed_node_groups_outside_bounds = [
     for name, group in aws_eks_node_group.managed : name

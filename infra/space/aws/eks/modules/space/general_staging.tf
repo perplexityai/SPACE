@@ -1,9 +1,9 @@
 variable "general_staging_node_group" {
   description = <<-EOT
     Opt-in staging mode for a general MNG that doesn't serve: general-2 beside
-    a serving general, or general returning beside a serving general-2 or
-    per-AZ set (general_node_group_retired = false declares it again). Null,
-    the default, leaves every group as it is.
+    a serving general or per-AZ set, or general returning beside a serving
+    general-2 or per-AZ set (general_node_group_retired = false declares it
+    again). Null, the default, leaves every group as it is.
 
     The staged group runs on general's launch template, role, subnets and
     labels, as it would serving, with these differences:
@@ -18,8 +18,12 @@ variable "general_staging_node_group" {
       release for kubernetes_version, such as "1.36.1-20260801". The plan
       reads that release's public SSM parameter and fails unless it names
       exactly this release, so the planning role needs ssm:GetParameter on
-      it. The release is read at creation only; changing it
-      later doesn't roll the group.
+      it. The release applies only when this apply creates the group:
+      staging a group that already exists keeps its release, with a check
+      warning when it differs, and changing it later doesn't roll the group.
+      A kubernetes_version change fails validation until release_version
+      names a release for the new version or staging is withdrawn, and
+      neither moves a staged group that already exists.
 
     The staged group can't be general_serving_node_group, so cluster-autoscaler
     never discovers or scales it and the capacity checks never count it. To
@@ -115,4 +119,20 @@ locals {
   # Null unless staging. Taken from the checked parameter, so the staged
   # group's creation waits on the check and runs exactly that release.
   general_staging_release_version = one(data.aws_ssm_parameter.general_staging_release[*].insecure_value)
+}
+
+# A warning, like the release check on the core pools in eks-cluster: a
+# general-2 that already exists keeps the release it runs.
+locals {
+  general_2_off_staging_release = local.general_staging_target == "general-2" ? [
+    for group in aws_eks_node_group.general_blue_green : coalesce(group.release_version, "none")
+    if group.release_version != var.general_staging_node_group.release_version
+  ] : []
+}
+
+check "general_staging_release_on_general_2" {
+  assert {
+    condition     = length(local.general_2_off_staging_release) == 0
+    error_message = "general-2 already exists on AMI release ${join(", ", local.general_2_off_staging_release)}, not general_staging_node_group.release_version, and an apply doesn't move it; the release applies only when the group is created."
+  }
 }
