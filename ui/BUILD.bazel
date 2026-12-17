@@ -2,10 +2,6 @@ load("@aspect_rules_ts//ts:defs.bzl", "ts_config")
 load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
 load("//bazel:ts.bzl", "space_ts_bundler_config", "space_vite_build")
 
-# ui/legacy is a frozen classic-console snapshot built directly by Vite
-# (legacy/vite.config.ts) with no Bazel ts_library targets, so exclude it from
-# Gazelle BUILD generation.
-# gazelle:exclude legacy
 # gazelle:resolve_regexp ts ^@/(.*)/[^/]+$ //ui/src/$1
 
 exports_files([
@@ -42,7 +38,6 @@ space_ts_bundler_config(
 
 space_vite_build(
     name = "dist_primary",
-    out_dir = "dist_primary",
     srcs = [
         "index.html",
         "tsconfig.json",
@@ -58,27 +53,18 @@ space_vite_build(
         # are bundled directly; allow_empty prevents empty-glob build errors.
         allow_empty = True,
     ),
-)
-
-space_vite_build(
-    name = "dist_legacy",
-    config = "legacy/vite.config.ts",
-    out_dir = "dist_legacy",
-    srcs = [
-        "//:node_modules",
-        "//:package_json",
-    ] + glob(["legacy/**"]),
+    out_dir = "dist_primary",
 )
 
 copy_to_directory(
     name = "dist",
-    replace_prefixes = {
-        "dist_legacy": "_legacy",
-        "dist_primary": "",
-    },
     srcs = [
-        ":dist_legacy",
         ":dist_primary",
+        "//ui/legacy:dist",
     ],
+    replace_prefixes = {
+        "dist_primary": "",
+        "legacy/dist": "_legacy",
+    },
     visibility = ["//visibility:public"],
 )

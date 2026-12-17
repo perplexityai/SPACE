@@ -1,0 +1,45 @@
+load("@aspect_rules_ts//ts:defs.bzl", "ts_config")
+load("//bazel:ts.bzl", "space_ts_bundler_config", "space_vite_build")
+
+# gazelle:resolve_regexp ts ^@/(.*)/[^/]+$ //ui/legacy/src/$1
+
+exports_files([
+    "index.html",
+    "tsconfig.json",
+])
+
+ts_config(
+    name = "tsconfig",
+    src = "tsconfig.json",
+    visibility = ["//ui/legacy:__subpackages__"],
+)
+
+space_ts_bundler_config(
+    name = "vite_config",
+    srcs = ["vite.config.ts"],
+    tsconfig_types = ["node"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:node_modules/@types/node",
+        "//:node_modules/@vitejs/plugin-react",
+        "//:node_modules/vite",
+    ],
+)
+
+space_vite_build(
+    name = "dist",
+    srcs = [
+        "index.html",
+        "tsconfig.json",
+        ":vite_config",
+        "//:node_modules",
+        "//:package_json",
+        "//ui/legacy/src",
+        "//ui/legacy/src:globals_css",
+        "//ui/legacy/src/app/dashboard/sandboxes:inventory_css",
+    ] + glob(
+        ["public/**"],
+        allow_empty = True,
+    ),
+    visibility = ["//ui:__pkg__"],
+)

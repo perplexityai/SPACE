@@ -3,12 +3,18 @@
 load("@aspect_rules_js//js:defs.bzl", "js_library", "js_run_binary", "js_test")
 load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
 
+def _is_ui_legacy_package():
+    pkg = native.package_name()
+    return pkg == "ui/legacy" or pkg.startswith("ui/legacy/")
+
 def _is_ui_package():
     pkg = native.package_name()
     return pkg == "ui" or pkg.startswith("ui/")
 
 def _default_tsconfig():
     pkg = native.package_name()
+    if _is_ui_legacy_package():
+        return "//ui/legacy:tsconfig"
     if _is_ui_package():
         return "//ui:tsconfig"
     if pkg == "scripts/console-loop" or pkg.startswith("scripts/console-loop/"):
@@ -28,6 +34,11 @@ def _ui_root_dir():
     if not _is_ui_package():
         return None
     pkg = native.package_name()
+    if _is_ui_legacy_package():
+        if pkg == "ui/legacy":
+            return "."
+        rel = pkg.removeprefix("ui/legacy/")
+        return "/".join([".."] * len(rel.split("/")))
     if pkg == "ui":
         return "."
     rel = pkg.removeprefix("ui/")
@@ -42,7 +53,9 @@ def _ui_extra_typecheck_deps(srcs):
         "//:node_modules/@types/react-dom",
         "//:node_modules/vite",
     ]
-    if pkg.startswith("ui/src/"):
+    if pkg.startswith("ui/legacy/src/"):
+        extra.append("//ui/legacy/src:vite_env")
+    elif pkg.startswith("ui/src/"):
         extra.append("//ui/src:vite_env")
     if any([s.endswith(".tsx") for s in srcs]):
         extra.append("//:node_modules/react")
@@ -217,7 +230,6 @@ def space_vite_build(
         name,
         srcs,
         out_dir = "dist",
-        config = None,
         visibility = None):
     """Builds a Vite production bundle into an output directory.
 
@@ -225,16 +237,12 @@ def space_vite_build(
         name: Target name for the built bundle directory.
         srcs: All input files and libraries (index.html, vite_config, node_modules, app sources, assets).
         out_dir: Output directory name relative to the package (defaults to "dist").
-        config: Optional Vite config path relative to the package (defaults to package vite.config.ts).
         visibility: Bazel visibility list.
     """
-    args = [out_dir]
-    if config:
-        args.append(config)
     js_run_binary(
         name = name,
         srcs = srcs,
-        args = args,
+        args = [out_dir],
         chdir = native.package_name(),
         mnemonic = "ViteBuild",
         out_dirs = [out_dir],

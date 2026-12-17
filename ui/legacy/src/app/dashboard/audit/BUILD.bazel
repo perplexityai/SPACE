@@ -1,0 +1,15 @@
+load("//bazel:ts.bzl", "space_ts_library")
+
+space_ts_library(
+    name = "audit",
+    srcs = ["page.tsx"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:node_modules/@ant-design/icons",
+        "//:node_modules/@types/react",
+        "//:node_modules/antd",
+        "//:node_modules/react",
+        "//:node_modules/wouter",
+        "//ui/legacy/src/lib",
+    ],
+)
