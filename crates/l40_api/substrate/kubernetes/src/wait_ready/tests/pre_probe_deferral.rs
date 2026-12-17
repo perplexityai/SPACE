@@ -855,26 +855,21 @@ async fn start_counting_worker(
 }
 
 async fn seed_exec(
-    pool: &sqlx::PgPool,
+    pool: &PgPool,
     sbx: SandboxId,
-    lifecycle: &str,
-    pod_name: &str,
+    lc: &str,
+    pod: &str,
     uid: &str,
     ip: Option<&str>,
 ) -> Result<(), BoxError> {
-    insert_unplaced_k8s_sandbox(pool, sbx, lifecycle).await?;
-    insert_running_k8s_execution(pool, sbx, 1, pod_name, uid, ip, true).await?;
+    insert_unplaced_k8s_sandbox(pool, sbx, lc).await?;
+    insert_running_k8s_execution(pool, sbx, 1, pod, uid, ip, true).await?;
     Ok(())
 }
 
-async fn set_exec_uid(pool: &sqlx::PgPool, sbx: SandboxId, uid: &str) -> Result<(), BoxError> {
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET pod_uid = $2 WHERE sandbox_id = $1"
-    ))
-    .bind(sbx)
-    .bind(uid)
-    .execute(pool)
-    .await?;
+async fn set_exec_uid(pool: &PgPool, sbx: SandboxId, uid: &str) -> Result<(), BoxError> {
+    let q = sql!("UPDATE sandbox_k8s_executions SET pod_uid = $2 WHERE sandbox_id = $1");
+    sqlx::query(q).bind(sbx).bind(uid).execute(pool).await?;
     Ok(())
 }
 
@@ -884,9 +879,11 @@ async fn assert_active_pod(
     uid: Option<&str>,
     ip: Option<&str>,
 ) -> Result<(), BoxError> {
-    let row = sub.store.active_execution_status(sbx).await?.unwrap();
-    assert_eq!(row.pod_uid.as_ref().map(PodUid::as_str), uid);
-    assert_eq!(row.pod_ip.as_deref(), ip);
+    let r = sub.store.active_execution_status(sbx).await?.unwrap();
+    assert_eq!(
+        (r.pod_uid.as_ref().map(PodUid::as_str), r.pod_ip.as_deref()),
+        (uid, ip)
+    );
     Ok(())
 }
 
@@ -894,10 +891,10 @@ fn sealed_event(
     name: &str,
     pod: &str,
     uid: &str,
-    gen_n: i64,
+    g: i64,
 ) -> Result<k8s_openapi::api::core::v1::Event, BoxError> {
     let msg = format!(
-        "Failed to create pod sandbox: sbx-manager Start [space-err=FailedPrecondition]: node activations are sealed (generation {gen_n}); refusing the restore activation of sandbox s"
+        "Failed to create pod sandbox: sbx-manager Start [space-err=FailedPrecondition]: node activations are sealed (generation {g}); refusing the restore activation of sandbox s"
     );
     Ok(serde_json::from_value(serde_json::json!({
         "apiVersion": "v1", "kind": "Event", "type": "Warning",
@@ -910,14 +907,14 @@ fn sealed_event(
 fn deferred_handoff(
     pod: Arc<SandboxPodView>,
     pod_ip: PodIp,
-    row: &crate::store::ActiveExecutionStatusRow,
+    r: &crate::store::ActiveExecutionStatusRow,
 ) -> PreIpHandoff {
     let h = PreIpHandoff::default();
     h.set_deferred_metadata(Some(super::DeferredPodMetadata {
         pod,
         pod_ip,
-        observed_row_uid: row.pod_uid.as_ref().map(|u| u.to_string()),
-        observed_row_updated_at: row.updated_at,
+        observed_row_uid: r.pod_uid.as_ref().map(ToString::to_string),
+        observed_row_updated_at: r.updated_at,
         observed_row_recovering: false,
     }));
     h
