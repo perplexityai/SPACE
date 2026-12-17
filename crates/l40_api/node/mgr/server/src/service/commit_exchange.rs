@@ -20,7 +20,7 @@ const ROOTFS: &str = "rootfs.ext4";
 const SNAPSHOTS: &str = "snapshots";
 
 /// A file's `(st_dev, st_ino)`. A bind mount reports its source's identity.
-pub(super) type FileIdentity = (u64, u64);
+pub(super) type FileIdentity = (libc::dev_t, libc::ino_t);
 
 pub(super) fn file_identity(directory: &File, name: &str) -> Result<Option<FileIdentity>, Status> {
     match nix::sys::stat::fstatat(directory, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW) {

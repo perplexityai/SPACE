@@ -216,7 +216,7 @@ fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanl
             .success()
     );
     drop(writer);
-    nix::mount::umount(jail.as_path()).unwrap();
+    unmount(&jail);
     fx.remove_subvolumes();
 }
 
@@ -239,7 +239,7 @@ fn a_commit_interrupted_after_the_exchange_seals_on_retry() {
     // The restarted node-mgr may not see the VM, which doesn't matter once exchanged.
     assert!(commit_in(&fx.sandbox, &fx.disk, None).unwrap());
     assert!(btrfs::is_readonly(&displaced).unwrap());
-    nix::mount::umount(jail.as_path()).unwrap();
+    unmount(&jail);
     fx.remove_subvolumes();
 }
 
@@ -461,7 +461,7 @@ fn a_pending_clone_is_never_captured_restored_or_joined_by_a_second_trial() {
     );
     launch_source::refuse_trial_clones_except(&snapshots_dir, None).unwrap();
     launch_source::refuse_other_trial_clones(&fx.sandbox, &other).unwrap();
-    nix::mount::umount(jail.as_path()).unwrap();
+    unmount(&jail);
     fx.remove_subvolumes();
 }
 
@@ -482,4 +482,10 @@ fn a_cache_delete_inside_a_snapshot_checks_that_snapshot() {
         booted_candidate(snapshots, Path::new("/c/s/snapshot")),
         None
     );
+}
+
+/// Detach the jail's rootfs bind through the portable helper, so this module
+/// compiles where `nix::mount::umount` doesn't exist.
+fn unmount(jail: &Path) {
+    assert!(crate::service::cleanup_helpers::unmount_existing_path(jail).unwrap());
 }
