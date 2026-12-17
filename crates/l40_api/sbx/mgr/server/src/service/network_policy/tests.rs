@@ -221,6 +221,47 @@ async fn custom_policy_override_does_not_require_template_owner_progress() {
     assert!(templates.lookups().is_empty());
 }
 
+/// A read that needs a fetch begun after a given instant waits for an earlier
+/// fetch in flight rather than ending it, so that fetch's other waiters still
+/// get its policy, and then fetches again.
+#[tokio::test(start_paused = true)]
+async fn a_read_needing_a_newer_fetch_waits_for_an_older_one_instead_of_ending_it() {
+    let cache = refusing_cache().0;
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let mut older = Box::pin(cache.get_or_fetch_with("seed", |_| async move {
+        released.await.unwrap();
+        Ok(EffectiveNetworkPolicy::new(
+            NetworkPolicyV1::deny_all(),
+            4,
+            crate::db::PolicyAuthority::Cluster,
+            true,
+        ))
+    }));
+    assert!(futures_util::poll!(&mut older).is_pending());
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    let since = tokio::time::Instant::now();
+    let mut newer = Box::pin(cache.get_or_fetch_with_since(
+        "seed",
+        |_| async move {
+            Ok(EffectiveNetworkPolicy::new(
+                NetworkPolicyV1::allow_all(),
+                5,
+                crate::db::PolicyAuthority::Cluster,
+                true,
+            ))
+        },
+        Some(since),
+    ));
+    assert!(futures_util::poll!(&mut newer).is_pending());
+
+    release.send(()).unwrap();
+
+    assert_eq!(older.await.unwrap().generation, 4);
+    assert_eq!(newer.await.unwrap().generation, 5);
+    cache.task_tracker.close();
+    cache.task_tracker.wait().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn template_policy_invalidation_fences_fetch_callers_and_successor_claims() {
     let cache = refusing_cache().0;
@@ -247,6 +288,7 @@ async fn template_policy_invalidation_fences_fetch_callers_and_successor_claims(
             .complete_fetch(
                 "seed".to_string(),
                 &old_claim,
+                tokio::time::Instant::now(),
                 Ok(EffectiveNetworkPolicy::new(
                     NetworkPolicyV1::allow_all(),
                     100,

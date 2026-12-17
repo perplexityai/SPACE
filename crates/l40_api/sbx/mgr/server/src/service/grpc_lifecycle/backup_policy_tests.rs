@@ -1694,21 +1694,26 @@ fn template_manager_serving(
     egress: Egress,
     generation: u64,
 ) -> Arc<crate::template_resolver::fake::FakeTemplateResolver> {
+    Arc::new(fake_template_manager_serving(egress, generation))
+}
+
+fn fake_template_manager_serving(
+    egress: Egress,
+    generation: u64,
+) -> crate::template_resolver::fake::FakeTemplateResolver {
     let policy = wire_policy(egress);
-    Arc::new(crate::template_resolver::fake::FakeTemplateResolver::new(
-        move || {
-            let mut response =
-                tonic::Response::new(pplx_space_template_mgr_client::proto::GetTemplateResponse {
-                    network_policy: Some(policy.clone()),
-                    network_policy_generation: generation,
-                    network_policy_authority: policy_proto::PolicyAuthority::Cluster as i32,
-                    ..Default::default()
-                });
-            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
-                .receipt(&mut response);
-            Ok(response)
-        },
-    ))
+    crate::template_resolver::fake::FakeTemplateResolver::new(move || {
+        let mut response =
+            tonic::Response::new(pplx_space_template_mgr_client::proto::GetTemplateResponse {
+                network_policy: Some(policy.clone()),
+                network_policy_generation: generation,
+                network_policy_authority: policy_proto::PolicyAuthority::Cluster as i32,
+                ..Default::default()
+            });
+        pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+            .receipt(&mut response);
+        Ok(response)
+    })
 }
 
 /// A sandbox with a cluster override, on a Sandbox Manager that cached the
@@ -1786,6 +1791,77 @@ async fn an_inheritor_takes_the_expected_default_once_template_manager_serves_it
     );
     assert_eq!(template_manager.lookups().len(), 1);
     drain_service_tasks(&service).await;
+}
+
+/// A sandbox created inheriting a locally owned default records `Local` with
+/// no override. Once the template is cluster-owned again, a cluster update
+/// expecting a newer default than Sandbox Manager serves is still the
+/// dependency status: only a locally owned override stays without a check.
+#[tokio::test]
+async fn an_inheritor_recorded_as_locally_owned_still_waits_for_the_expected_default() {
+    let (service, id) =
+        override_with_cached_default(template_manager_serving(Egress::Deny, 4)).await;
+    crate::db::set_network_policy_fields(
+        &service.db_conn().unwrap(),
+        &id,
+        None,
+        0,
+        PolicyAuthority::Local,
+    )
+    .unwrap();
+
+    let error = service
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+        .await
+        .expect_err("the served default is older than the expected one");
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{error}"
+    );
+    drain_service_tasks(&service).await;
+}
+
+/// A Template Manager lookup slower than Sandbox Manager's five-second wait
+/// still lets the override go: a later attempt takes the default the first
+/// attempt's lookup fetched, whether it retries while that lookup runs or
+/// after it finished, rather than dropping it and starting another.
+#[tokio::test(start_paused = true)]
+async fn a_slow_template_lookup_lets_the_override_go_on_a_later_attempt() {
+    for (name, retry_after) in [
+        ("retried while the lookup runs", std::time::Duration::ZERO),
+        (
+            "retried after the lookup finished",
+            std::time::Duration::from_secs(2),
+        ),
+    ] {
+        let template_manager = Arc::new(
+            fake_template_manager_serving(Egress::Allow, 5)
+                .delayed(std::time::Duration::from_secs(6)),
+        );
+        let (service, id) = override_with_cached_default(template_manager.clone()).await;
+
+        service
+            .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+            .await
+            .expect_err("the first attempt outlasts the wait");
+        tokio::time::sleep(retry_after).await;
+        service
+            .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+            .await
+            .unwrap_or_else(|status| panic!("{name}: {status}"));
+
+        assert!(
+            service
+                .lookup_sandbox(&id)
+                .unwrap()
+                .network_policy_override
+                .is_none(),
+            "{name}"
+        );
+        assert_eq!(template_manager.lookups().len(), 1, "{name}");
+        drain_service_tasks(&service).await;
+    }
 }
 
 /// A locally owned default takes precedence over the cluster's, but the cached
@@ -1883,10 +1959,11 @@ async fn an_inheritor_never_takes_a_cluster_default_the_owner_has_replaced_local
     drain_service_tasks(&service).await;
 }
 
-/// A full pass sends every inheriting sandbox again. One that already
-/// inherits has no override to clear, so its update checks the cached default
-/// rather than asking Template Manager each pass, and is refused when that
-/// default conflicts with the expected one.
+/// node-controller can send an inheriting sandbox again, as when a full pass
+/// revisits one it deferred. One that already inherits has no override to
+/// clear, so its update checks the cached default rather than asking Template
+/// Manager each time, and is refused when that default conflicts with the
+/// expected one.
 #[tokio::test]
 async fn an_update_for_a_sandbox_that_already_inherits_checks_the_cached_default() {
     let template_manager = template_manager_serving(Egress::Allow, 5);

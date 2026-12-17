@@ -34,6 +34,7 @@ pub(crate) struct Lookup {
 pub(crate) struct FakeTemplateResolver {
     answer: Box<Answer>,
     lookups: Mutex<Vec<Lookup>>,
+    delay: std::time::Duration,
 }
 
 impl FakeTemplateResolver {
@@ -59,6 +60,19 @@ impl FakeTemplateResolver {
         Self {
             answer: Box::new(answer),
             lookups: Mutex::new(Vec::new()),
+            delay: std::time::Duration::ZERO,
+        }
+    }
+
+    /// Answer each lookup only after `delay`, as a slow template-manager does.
+    pub(crate) fn delayed(mut self, delay: std::time::Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+
+    async fn wait(&self) {
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
         }
     }
 
@@ -106,6 +120,7 @@ impl TemplateResolver for FakeTemplateResolver {
         &self,
         request: tonic::Request<GetTemplateRequest>,
     ) -> Result<tonic::Response<GetTemplateResponse>, TemplateLookupError> {
+        self.wait().await;
         self.answer(LookupChannel::Dialed, request)
     }
 
@@ -113,6 +128,7 @@ impl TemplateResolver for FakeTemplateResolver {
         &self,
         request: tonic::Request<GetTemplateRequest>,
     ) -> Result<tonic::Response<GetTemplateResponse>, tonic::Status> {
+        self.wait().await;
         self.answer(LookupChannel::Shared, request)
             .map_err(|error| match error {
                 TemplateLookupError::Rpc(status) => status,

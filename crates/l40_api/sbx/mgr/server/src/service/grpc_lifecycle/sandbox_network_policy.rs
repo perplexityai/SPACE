@@ -44,15 +44,18 @@ impl SandboxManagerService {
     /// an older default Template Manager has already replaced. The cached
     /// default can predate an owner change whose invalidation hasn't arrived,
     /// including a switch to a locally owned default that takes precedence
-    /// over the expected one, so it is dropped and fetched again before an
-    /// override goes. An unavailable answer, such as from a fetch already in
-    /// flight that dropping the entry ended, gets one more fetch. A sandbox
-    /// that already inherits has no override to clear, so its update checks
-    /// the cached default. Refusals carry the template-policy dependency
-    /// marker; a malformed hint is invalid. Returns the served default the
-    /// hint was checked against, or `None` without a hint.
+    /// over the expected one, so before an override goes Sandbox Manager takes
+    /// only a default fetched since the sandbox's first attempt to clear it
+    /// began. A fetch started for an earlier attempt counts, so a fetch slower
+    /// than the wait doesn't keep every attempt waiting. An unavailable
+    /// answer, such as from a fetch a change notification ended, gets one more
+    /// fetch. A sandbox that already inherits has no override to clear, so its
+    /// update checks the cached default. Refusals carry the template-policy
+    /// dependency marker; a malformed hint is invalid. Returns the served
+    /// default the hint was checked against, or `None` without a hint.
     async fn require_expected_template_default(
         &self,
+        sandbox_id: &str,
         template: &str,
         clears_override: bool,
         req: &SetNetworkPolicyRequest,
@@ -66,13 +69,17 @@ impl SandboxManagerService {
             return Ok(None);
         };
         let policies = &self.template_network_policies;
-        if clears_override {
-            policies.invalidate(template).await;
-        }
-        match policies.require_hint(template, &expected, true).await {
-            Err(status) if status.code() == tonic::Code::Unavailable => {
+        let check = || async {
+            if clears_override {
+                policies
+                    .require_hint_fetched_since_first_attempt(template, &expected, sandbox_id)
+                    .await
+            } else {
                 policies.require_hint(template, &expected, true).await
             }
+        };
+        match check().await {
+            Err(status) if status.code() == tonic::Code::Unavailable => check().await,
             checked => checked,
         }
     }
@@ -162,11 +169,14 @@ impl SandboxManagerService {
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         require_local_authority_peer(peer.principal(), requested_authority)?;
         // A cluster update leaves a locally owned override in place, so it has
-        // no template default to check.
+        // no template default to check. A locally owned row without an
+        // override inherits the default, which the update must still check.
         let local_override_stays = requested_authority == crate::db::PolicyAuthority::Cluster
-            && sandbox.network_policy_authority == crate::db::PolicyAuthority::Local;
+            && sandbox.network_policy_authority == crate::db::PolicyAuthority::Local
+            && sandbox.network_policy_override.is_some();
         let checked_template_default = if req.inherit_template && !local_override_stays {
             self.require_expected_template_default(
+                &sandbox.id,
                 &sandbox.template,
                 sandbox.network_policy_override.is_some(),
                 req,
