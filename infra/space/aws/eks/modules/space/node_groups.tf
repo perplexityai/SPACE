@@ -242,6 +242,9 @@ resource "aws_eks_node_group" "general_blue_green" {
   ami_type       = "AL2023_x86_64_STANDARD"
   capacity_type  = local.node_pools.general.capacity_type
   instance_types = var.general_blue_green_node_group.instance_types
+  # Set only while general_staging_node_group stages this group, and held
+  # below, so it decides only the release a new group comes up on.
+  release_version = local.general_staging_target == "general-2" ? local.general_staging_release_version : null
 
   launch_template {
     id      = module.eks.launch_templates["general"].id
@@ -250,9 +253,11 @@ resource "aws_eks_node_group" "general_blue_green" {
 
   labels = local.node_pools.general.labels
 
+  # Staged, it comes up empty with room for one node; its serving sizes stay
+  # recorded for when it serves.
   scaling_config {
-    desired_size = var.general_blue_green_node_group.recorded_active_size
-    max_size     = var.general_blue_green_node_group.max_size
+    desired_size = local.general_staging_target == "general-2" ? local.general_staging_sizes.desired_size : var.general_blue_green_node_group.recorded_active_size
+    max_size     = local.general_staging_target == "general-2" ? local.general_staging_sizes.max_size : var.general_blue_green_node_group.max_size
     # As on general: the recorded floor only while this pool serves.
     min_size = var.general_serving_node_group == "general-2" ? var.general_blue_green_node_group.recorded_active_size : 0
   }
@@ -262,7 +267,7 @@ resource "aws_eks_node_group" "general_blue_green" {
   }
 
   dynamic "taint" {
-    for_each = local.node_pools.general.taints
+    for_each = concat(local.node_pools.general.taints, local.general_staging_target == "general-2" ? local.general_staging_taints : [])
 
     content {
       effect = taint.value.effect
@@ -271,7 +276,7 @@ resource "aws_eks_node_group" "general_blue_green" {
     }
   }
 
-  tags = merge(var.common_tags, {
+  tags = merge(var.common_tags, var.general_blue_green_node_group.node_group_tags, {
     Name = "${local.name}-general-2"
   })
 
@@ -309,10 +314,14 @@ resource "aws_eks_node_group" "general_blue_green" {
   # that's already on it: the steps below for the per-AZ groups, and the same
   # declare, switch, drain and park sequence for general-2 or general,
   # declaring the target again first if it was removed.
+  #
+  # The AMI release is held too, so general_staging_node_group's
+  # release_version only picks the release a new group comes up on.
   lifecycle {
     ignore_changes = [
       scaling_config[0].desired_size,
       launch_template[0].version,
+      release_version,
     ]
   }
 }

@@ -188,6 +188,9 @@ resource "aws_eks_node_group" "managed" {
   # version at create time, so a pinned node version would fail CreateNodegroup
   # on any cluster built while the control plane leads the AMI. Groups start at
   # their cluster's version and lag only by staying put through later bumps.
+  # release_version, when a pool sets it, picks that version's AMI release at
+  # creation; null takes the newest. It's held below, like desired_size.
+  release_version = each.value.release_version
 
   launch_template {
     id      = aws_launch_template.node_group[each.key].id
@@ -309,10 +312,14 @@ resource "aws_eks_node_group" "managed" {
   # Don't `-replace` a group that runs nodes: EKS deletes them with it.
   # The next refresh records the version the group runs, so neither path
   # leaves drift. Until a group is moved, the check below warns about it.
+  # The AMI release is held the same way: a pool's release_version decides
+  # only what a new group comes up with, and changing or dropping it later
+  # doesn't roll the group.
   lifecycle {
     ignore_changes = [
       scaling_config[0].desired_size,
       launch_template[0].version,
+      release_version,
     ]
   }
 }
@@ -332,6 +339,23 @@ check "managed_node_groups_on_latest_launch_template" {
   assert {
     condition     = length(local.managed_node_groups_behind_launch_template) == 0
     error_message = "Node groups ${join(", ", [for name, version in local.managed_node_groups_behind_launch_template : "${name} (version ${version}, latest ${aws_launch_template.node_group[name].latest_version})"])} run an older version of their launch template, and an apply doesn't move them. The comment on aws_eks_node_group.managed in the eks-cluster module describes how to move them."
+  }
+}
+
+# Also a warning: release_version only picks what a new group comes up on, so
+# a pool that sets it on a group that already exists, on another release,
+# keeps running that other release.
+locals {
+  managed_node_groups_off_release = {
+    for name, group in aws_eks_node_group.managed : name => coalesce(group.release_version, "none")
+    if var.node_pools[name].release_version != null && group.release_version != var.node_pools[name].release_version
+  }
+}
+
+check "managed_node_groups_on_requested_release" {
+  assert {
+    condition     = length(local.managed_node_groups_off_release) == 0
+    error_message = "Node groups ${join(", ", [for name, release in local.managed_node_groups_off_release : "${name} (release ${release}, requested ${var.node_pools[name].release_version})"])} already exist on another AMI release than their pool's release_version, and an apply doesn't move them; release_version applies only when a group is created."
   }
 }
 

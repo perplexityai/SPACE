@@ -152,6 +152,10 @@ variable "node_pools" {
     `update_strategy` is the group's rolling-update strategy: null leaves
     EKS's default, which launches replacements before draining; `MINIMAL`
     drains first, so a roll never runs more nodes than the group's size.
+    `release_version` applies to an EKS-managed-AMI pool only: the AMI
+    release, such as `1.36.1-20260801`, its node group is created with. Null
+    takes the newest release for the cluster's version. It's read at creation
+    only, like `desired_size`, so changing it never rolls an existing group.
 
     `launch_template_and_role_only` true keeps only the pool's launch template,
     node IAM role, and the role's policy attachments, and creates no node
@@ -179,6 +183,7 @@ variable "node_pools" {
     volume_tags                             = optional(map(string), {})
     update_strategy                         = optional(string)
     launch_template_version                 = optional(string)
+    release_version                         = optional(string)
     launch_template_and_role_only           = optional(bool, false)
   }))
   default = {}
@@ -195,6 +200,15 @@ variable "node_pools" {
       for pool in values(var.node_pools) : pool.launch_template_version == null || pool.ami_id != null
     ])
     error_message = "launch_template_version applies only to a custom-AMI pool (ami_id set); an EKS-managed-AMI pool's node group already stays on its launch-template version."
+  }
+
+  validation {
+    condition = alltrue([
+      for pool in values(var.node_pools) : pool.release_version == null || (
+        pool.ami_id == null && can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+-[0-9]{8}$", pool.release_version))
+      )
+    ])
+    error_message = "A node pool's release_version must be null, or, on an EKS-managed-AMI pool (no ami_id), an EKS AMI release such as \"1.36.1-20260801\"."
   }
 
   validation {
