@@ -788,9 +788,9 @@ run_binary(
 py_test(
     name = "m1_sdk_conformance_test",
     size = "small",
-    srcs = ["m1_sdk_conformance_test.py"],
+    srcs = ["check_m1_python_sdk.py"],
     args = ["$(rlocationpaths :m1_python_sdk)"],
     data = [":m1_python_sdk"],
-    main = "m1_sdk_conformance_test.py",
+    main = "check_m1_python_sdk.py",
     deps = ["@rules_python//python/runfiles"],
 )
