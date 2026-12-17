@@ -394,6 +394,7 @@ impl NetGatewayControl for NetGatewayControlService {
         Ok(Response::new(GetNetworkPolicyResponse {
             policy: Some(ProtoNetworkPolicyV1::from(policy.as_ref())),
             installed_policy_ref: snapshot.installed_policy_ref,
+            state: snapshot.mode as i32,
             verifies_policy_digest: true,
         }))
     }

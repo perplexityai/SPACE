@@ -606,7 +606,15 @@ impl SandboxManagerService {
                                 "pool-adoption",
                             )
                             .await
-                            .map_err(network_policy_refresh_error_to_status)
+                            .map_err(network_policy_refresh_error_to_status)?;
+                            // Recorded for the gateway read before the refresh,
+                            // as the reconciler does.
+                            self.mark_network_policy_applied(
+                                &id,
+                                effective_policy.inherited,
+                                effective_policy.generation,
+                                adopted.netgtw_pid,
+                            )
                         },
                         move |identity_profile_version| async move {
                             if let Some(bundle) = route_verification_bundle.as_deref() {

@@ -313,6 +313,7 @@ impl SandboxManagerService {
                         &sandbox.id,
                         effective_policy.inherited,
                         effective_policy.generation,
+                        sandbox.netgtw_pid,
                     )?;
                     // Still hand the sandbox to the in-memory reconciler: it reads
                     // the *latest* desired policy at drain time, so a concurrent

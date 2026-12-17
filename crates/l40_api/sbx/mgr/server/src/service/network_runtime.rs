@@ -254,6 +254,7 @@ pub(super) async fn refresh_network_policy(
 /// Dependencies still not ready after this long are worth a warning.
 const INTERCEPTION_NOT_READY_WARN_AFTER: Duration = Duration::from_secs(5);
 const INTERCEPTION_READINESS_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+const NETWORK_POLICY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What the delayed re-check of a gateway's TLS-interception readiness found.
 #[derive(Debug, PartialEq)]
@@ -1221,9 +1222,87 @@ pub(super) async fn set_network_no_identity(
 pub(super) struct FetchedNetworkPolicy {
     pub policy: NetworkPolicy,
     pub installed_policy_ref: String,
+    /// The gateway's state in the same snapshot as `policy`, or
+    /// `Unspecified` from a gateway that predates reporting it.
+    pub state: pplx_space_net_gateway_client::proto::NetworkState,
 }
 
 pub(super) async fn fetch_network_policy(sandbox_id: &str) -> Result<FetchedNetworkPolicy, Status> {
+    bounded_network_policy_read(read_network_policy(sandbox_id)).await
+}
+
+/// Bound a gateway policy read, connection included, so a gateway that holds
+/// the connection open without answering can't keep a reconcile attempt, and
+/// its queue slot, from reaching the refresh's own budget.
+async fn bounded_network_policy_read(
+    read: impl std::future::Future<Output = Result<FetchedNetworkPolicy, Status>>,
+) -> Result<FetchedNetworkPolicy, Status> {
+    tokio::time::timeout(NETWORK_POLICY_READ_TIMEOUT, read)
+        .await
+        .unwrap_or_else(|_| {
+            Err(Status::deadline_exceeded(
+                "netgtw GetNetworkPolicy did not answer in time",
+            ))
+        })
+}
+
+/// How long a reconcile leaves a gateway's policy install to finish before it
+/// refreshes the gateway anyway: twice the gateway's own 30 s install deadline,
+/// so a refresh its caller dropped part-way can't hold the policy back.
+const NET_GATEWAY_INSTALL_WAIT: Duration = Duration::from_secs(60);
+
+/// What a gateway's network state says about the policy it shows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum NetGatewayInstall {
+    /// An install started within [`NET_GATEWAY_INSTALL_WAIT`]. Until it
+    /// finishes, the gateway still shows its previous policy, or none.
+    Installing,
+    /// The installed policy is in force.
+    Ready,
+    /// Anything else, including a state the gateway couldn't report.
+    Other,
+}
+
+/// Read the sandbox's gateway's network state.
+pub(super) async fn net_gateway_install(sandbox_id: &str) -> NetGatewayInstall {
+    let state = tokio::time::timeout(NETWORK_POLICY_READ_TIMEOUT, async {
+        let mut client = pplx_space_net_gateway_client::connect(sandbox_id)
+            .await
+            .ok()?;
+        client
+            .get_network_state(pplx_space_net_gateway_client::proto::GetNetworkStateRequest {})
+            .await
+            .ok()
+            .map(Response::into_inner)
+    })
+    .await
+    .ok()
+    .flatten();
+    let now_unix_ms = u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap_or(0);
+    state.map_or(NetGatewayInstall::Other, |state| {
+        net_gateway_install_from_state(&state, now_unix_ms)
+    })
+}
+
+fn net_gateway_install_from_state(
+    state: &pplx_space_net_gateway_client::proto::GetNetworkStateResponse,
+    now_unix_ms: u64,
+) -> NetGatewayInstall {
+    use pplx_space_net_gateway_client::proto::NetworkState;
+    match NetworkState::try_from(state.state) {
+        Ok(NetworkState::Ready) => NetGatewayInstall::Ready,
+        Ok(NetworkState::PendingPolicy)
+            if now_unix_ms
+                .checked_sub(state.last_transition_unix_ms)
+                .is_some_and(|age_ms| age_ms < NET_GATEWAY_INSTALL_WAIT.as_millis() as u64) =>
+        {
+            NetGatewayInstall::Installing
+        }
+        _ => NetGatewayInstall::Other,
+    }
+}
+
+async fn read_network_policy(sandbox_id: &str) -> Result<FetchedNetworkPolicy, Status> {
     let mut client = pplx_space_net_gateway_client::connect(sandbox_id)
         .await
         .map_err(|error| Status::internal(format!("netgtw connect failed: {error}")))?;
@@ -1240,6 +1319,8 @@ pub(super) async fn fetch_network_policy(sandbox_id: &str) -> Result<FetchedNetw
     Ok(FetchedNetworkPolicy {
         policy,
         installed_policy_ref: response.installed_policy_ref,
+        state: pplx_space_net_gateway_client::proto::NetworkState::try_from(response.state)
+            .unwrap_or(pplx_space_net_gateway_client::proto::NetworkState::Unspecified),
     })
 }
 

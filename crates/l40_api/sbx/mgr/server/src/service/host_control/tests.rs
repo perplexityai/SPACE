@@ -657,7 +657,96 @@ async fn forward_rules_reach_only_a_gateway_that_enforces_them() {
                 pulled.effective_policy.unwrap().egress_forward_rules.len(),
                 1
             );
-            assert_eq!(applied_generation(&service, sandbox_id), 1);
+            assert_eq!(
+                applied_generation(&service, sandbox_id),
+                applied_before,
+                "a pull is not a confirmation"
+            );
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_pull_queues_a_confirmation_instead_of_recording_one() {
+    with_agent(
+        Ok(resolved_network()),
+        false,
+        async |service, sandbox_id, _, _agent, mut client, _gateway| {
+            install_policy(&service, sandbox_id, &NetworkPolicyV1::allow_all());
+            let queue = service.network_policy_reconcile_queue.clone();
+            queue.drain_pending();
+
+            client.get_network_policy(policy_request()).await.unwrap();
+            assert_eq!(
+                applied_generation(&service, sandbox_id),
+                0,
+                "the gateway hasn't installed what it pulled yet"
+            );
+            assert!(
+                queue.drain_pending().contains(&sandbox_id.to_string()),
+                "the reconciler confirms it with the gateway"
+            );
+
+            let netgtw_pid =
+                crate::db::get_sandbox(&service.db_conn().unwrap(), &sandbox_id.to_string())
+                    .unwrap()
+                    .unwrap()
+                    .netgtw_pid;
+            service
+                .mark_network_policy_applied(&sandbox_id.to_string(), false, 1, netgtw_pid)
+                .unwrap();
+            client.get_network_policy(policy_request()).await.unwrap();
+            assert!(
+                queue.drain_pending().is_empty(),
+                "a re-pull of a confirmed policy has nothing to confirm"
+            );
+        },
+    )
+    .await;
+}
+
+/// A pull while the gateway's confirmation waits to retry leaves that retry
+/// and its backoff alone.
+#[tokio::test]
+async fn a_pull_leaves_a_waiting_confirmation_retry_alone() {
+    with_agent(
+        Ok(resolved_network()),
+        false,
+        async |service, sandbox_id, _, _agent, mut client, _gateway| {
+            install_policy(&service, sandbox_id, &NetworkPolicyV1::allow_all());
+            let queue = service.network_policy_reconcile_queue.clone();
+            queue.drain_pending();
+            queue.enqueue(sandbox_id.to_string());
+            let attempt = queue.take_pending(&Default::default(), 1).pop().unwrap();
+            queue.finish_attempt(
+                attempt,
+                Some("the gateway didn't install it"),
+                std::time::Duration::from_secs(5),
+            );
+
+            client.get_network_policy(policy_request()).await.unwrap();
+            assert!(queue.drain_pending().is_empty());
+        },
+    )
+    .await;
+}
+
+/// The queued confirmation takes no state-writer lease, so a pull that can't
+/// get one, while draining or at writer capacity, still queues it.
+#[tokio::test]
+async fn a_pull_queues_a_confirmation_without_a_state_writer_lease() {
+    with_agent(
+        Ok(resolved_network()),
+        false,
+        async |service, sandbox_id, _, _agent, mut client, _gateway| {
+            install_policy(&service, sandbox_id, &NetworkPolicyV1::allow_all());
+            let queue = service.network_policy_reconcile_queue.clone();
+            queue.drain_pending();
+            service.begin_draining_for_restart();
+
+            client.get_network_policy(policy_request()).await.unwrap();
+            assert!(queue.drain_pending().contains(&sandbox_id.to_string()));
         },
     )
     .await;

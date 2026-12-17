@@ -571,6 +571,43 @@ fn network_policy_reconcile_queue_retries_without_duplicates() {
     assert_eq!(queue.retry_len(), 0);
 }
 
+/// A repeated request that says nothing new about the desired policy, such
+/// as a gateway pull before the gateway confirms, keeps the failed attempts'
+/// backoff, so a gateway that keeps failing to install waits longer each
+/// time. It doesn't revive a dead-lettered sandbox either.
+#[tokio::test(start_paused = true)]
+async fn network_policy_reconcile_queue_repeated_request_keeps_backoff() {
+    let queue = NetworkPolicyReconcileQueue::default();
+    let base = Duration::from_secs(5);
+    let fail = |queue: &NetworkPolicyReconcileQueue| {
+        let attempt = queue.take_pending(&Default::default(), 1).pop().unwrap();
+        queue.finish_attempt(attempt, Some("the gateway didn't install it"), base);
+    };
+    queue.enqueue("sandbox-1");
+    fail(&queue);
+    assert!(!queue.enqueue_keeping_backoff("sandbox-1"));
+    assert_eq!(queue.pending_len(), 0);
+    assert_eq!(
+        queue.next_retry_deadline(),
+        Some(tokio::time::Instant::now() + base)
+    );
+
+    tokio::time::advance(base).await;
+    queue.promote_due_retries(tokio::time::Instant::now());
+    fail(&queue);
+    assert!(!queue.enqueue_keeping_backoff("sandbox-1"));
+    assert_eq!(
+        queue.next_retry_deadline(),
+        Some(tokio::time::Instant::now() + base * 2)
+    );
+
+    for _ in 0..NETWORK_POLICY_RECONCILE_MAX_ATTEMPTS {
+        queue.enqueue_retry("sandbox-2".to_string(), Duration::ZERO);
+    }
+    assert!(!queue.enqueue_keeping_backoff("sandbox-2"));
+    assert_eq!(queue.dead_len(), 1);
+}
+
 #[test]
 fn network_policy_reconcile_queue_direct_enqueue_clears_retry() {
     let queue = NetworkPolicyReconcileQueue::default();

@@ -1603,3 +1603,144 @@ async fn a_withheld_policy_asks_the_gateway_to_drop_what_it_holds() {
         "every withheld policy asks for a close"
     );
 }
+
+/// The gateway's state is read before its policy, and the policy counts only
+/// if the gateway reports it ready in the same snapshot. Part-way through an
+/// install, including a reload of the policy it already holds, the gateway
+/// still shows that policy, which isn't in force yet. A gateway that doesn't
+/// report its state with its policy can't show that, so it's refreshed.
+#[tokio::test]
+async fn the_gateway_policy_counts_only_from_a_ready_snapshot() {
+    use InstalledPolicy::{Differs, Matches, Pending};
+    use NetGatewayInstall::{Installing, Other};
+    use pplx_space_net_gateway_client::proto::NetworkState;
+    let ready = NetGatewayInstall::Ready;
+    let read = std::cell::Cell::new(false);
+    let installed = |install: NetGatewayInstall, holds: bool, snapshot: NetworkState| {
+        let read = &read;
+        async move {
+            installed_policy(
+                || std::future::ready(install),
+                || {
+                    read.set(true);
+                    std::future::ready(Ok(FetchedNetworkPolicy {
+                        policy: pplx_space_net_common::NetworkPolicy::allow_all(),
+                        installed_policy_ref: String::new(),
+                        state: snapshot,
+                    }))
+                },
+                |_| holds,
+            )
+            .await
+            .ok()
+        }
+    };
+    // Not ready at the first read: the policy isn't read.
+    assert_eq!(
+        installed(Installing, true, NetworkState::Ready).await,
+        Some(Pending)
+    );
+    assert_eq!(
+        installed(Other, true, NetworkState::Ready).await,
+        Some(Differs)
+    );
+    assert!(!read.get());
+
+    assert_eq!(
+        installed(ready, true, NetworkState::Ready).await,
+        Some(Matches)
+    );
+    assert_eq!(
+        installed(ready, false, NetworkState::Ready).await,
+        Some(Differs)
+    );
+    // A refresh started after the first read: what the gateway shows may not
+    // be in force, and a pull would repeat the install, so the reconcile asks
+    // for none and retries.
+    for holds in [true, false] {
+        let found = installed(ready, holds, NetworkState::PendingPolicy)
+            .await
+            .unwrap();
+        assert_eq!(found, Pending);
+        for markers_match in [false, true] {
+            assert_eq!(
+                network_policy_delivery(markers_match, found),
+                NetworkPolicyDelivery::Wait
+            );
+        }
+    }
+    // A gateway that predates reporting its state with its policy can't show
+    // that what it holds is in force. A policy not yet confirmed is pulled
+    // again; a confirmed one it still shows stands, as before.
+    let older = installed(ready, true, NetworkState::Unspecified)
+        .await
+        .unwrap();
+    assert_eq!(
+        network_policy_delivery(false, older),
+        NetworkPolicyDelivery::Deliver {
+            decision: ApplyDecisionKind::Apply,
+            pull: true
+        }
+    );
+    assert_eq!(
+        network_policy_delivery(true, older),
+        NetworkPolicyDelivery::Skip
+    );
+    assert_eq!(
+        installed(ready, false, NetworkState::Unspecified).await,
+        Some(Differs)
+    );
+    assert_eq!(
+        installed(ready, true, NetworkState::PolicyError).await,
+        Some(Differs)
+    );
+
+    let failed = installed_policy(
+        || std::future::ready(ready),
+        || std::future::ready(Err(Status::internal("GetNetworkPolicy failed"))),
+        |_| true,
+    )
+    .await;
+    assert_eq!(failed.unwrap_err().code(), tonic::Code::Internal);
+}
+
+#[test]
+fn a_gateway_holding_the_effective_policy_is_confirmed_without_a_pull() {
+    use InstalledPolicy::{Differs, Matches, Pending, Shown};
+    let deliver = |decision, pull| NetworkPolicyDelivery::Deliver { decision, pull };
+    assert_eq!(
+        network_policy_delivery(true, Matches),
+        NetworkPolicyDelivery::Skip
+    );
+    assert_eq!(
+        network_policy_delivery(false, Matches),
+        deliver(ApplyDecisionKind::Apply, false)
+    );
+    assert_eq!(
+        network_policy_delivery(true, Differs),
+        deliver(ApplyDecisionKind::Repair, true)
+    );
+    assert_eq!(
+        network_policy_delivery(false, Differs),
+        deliver(ApplyDecisionKind::Apply, true)
+    );
+    // A gateway that shows the policy without its state keeps an applied
+    // record and is refreshed to confirm a new one.
+    assert_eq!(
+        network_policy_delivery(true, Shown),
+        NetworkPolicyDelivery::Skip
+    );
+    assert_eq!(
+        network_policy_delivery(false, Shown),
+        deliver(ApplyDecisionKind::Apply, true)
+    );
+    // A gateway still installing a pull is left to finish it.
+    assert_eq!(
+        network_policy_delivery(false, Pending),
+        NetworkPolicyDelivery::Wait
+    );
+    assert_eq!(
+        network_policy_delivery(true, Pending),
+        NetworkPolicyDelivery::Wait
+    );
+}

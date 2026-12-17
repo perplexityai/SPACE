@@ -97,6 +97,94 @@ fn queued_network_policy_result(
     }
 }
 
+/// What a read of the running gateway's policy showed against the effective
+/// policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InstalledPolicy {
+    /// The gateway is ready and holds the effective policy and reference.
+    Matches,
+    /// The gateway holds something else or is in a state a refresh may
+    /// recover, such as `policy_error`.
+    Differs,
+    /// The gateway reports a policy install that started within the last
+    /// minute.
+    Pending,
+    /// The gateway holds the effective policy and reference but doesn't
+    /// report its state with them, so they may still be installing.
+    Shown,
+}
+
+/// What the running gateway holds. Its network state, read with
+/// `read_install`, is read before its policy, read with `read_policy`, and the
+/// policy counts only if the gateway reports it ready in the same snapshot:
+/// part-way through an install, including a reload of the policy it already
+/// holds, the gateway still shows that policy, which isn't in force yet, and a
+/// pull would repeat the install. A gateway that doesn't report its state with
+/// its policy can't show that. Fails only when the policy read does.
+async fn installed_policy<I, P>(
+    read_install: impl FnOnce() -> I,
+    read_policy: impl FnOnce() -> P,
+    holds_effective: impl FnOnce(&FetchedNetworkPolicy) -> bool,
+) -> Result<InstalledPolicy, Status>
+where
+    I: std::future::Future<Output = NetGatewayInstall>,
+    P: std::future::Future<Output = Result<FetchedNetworkPolicy, Status>>,
+{
+    use pplx_space_net_gateway_client::proto::NetworkState;
+    match read_install().await {
+        NetGatewayInstall::Installing => return Ok(InstalledPolicy::Pending),
+        NetGatewayInstall::Other => return Ok(InstalledPolicy::Differs),
+        NetGatewayInstall::Ready => {}
+    }
+    let current = read_policy().await?;
+    let held = holds_effective(&current);
+    Ok(match current.state {
+        NetworkState::Ready if held => InstalledPolicy::Matches,
+        NetworkState::PendingPolicy => InstalledPolicy::Pending,
+        NetworkState::Unspecified if held => InstalledPolicy::Shown,
+        _ => InstalledPolicy::Differs,
+    })
+}
+
+/// How the per-sandbox reconcile delivers the effective policy.
+#[derive(Debug, Eq, PartialEq)]
+enum NetworkPolicyDelivery {
+    /// The applied record stands.
+    Skip,
+    /// Try again later without asking the gateway to pull.
+    Wait,
+    /// Record `decision`, after asking the gateway to pull again if `pull`.
+    Deliver {
+        decision: ApplyDecisionKind,
+        pull: bool,
+    },
+}
+
+/// How the per-sandbox reconcile delivers the effective policy, given whether
+/// the applied record matches it and what the running gateway holds. A
+/// gateway that already holds the policy, such as one that pulled it at
+/// launch, is recorded as it is, and one still installing a pull is left to
+/// finish it, since a pull of a policy with credential rules fetches its
+/// credentials again. A gateway that only shows the policy, without its state,
+/// keeps an applied record but is refreshed to confirm a new one.
+fn network_policy_delivery(
+    markers_match: bool,
+    installed: InstalledPolicy,
+) -> NetworkPolicyDelivery {
+    match (markers_match, installed) {
+        (_, InstalledPolicy::Pending) => NetworkPolicyDelivery::Wait,
+        (true, InstalledPolicy::Matches | InstalledPolicy::Shown) => NetworkPolicyDelivery::Skip,
+        (true, _) => NetworkPolicyDelivery::Deliver {
+            decision: ApplyDecisionKind::Repair,
+            pull: true,
+        },
+        (false, installed) => NetworkPolicyDelivery::Deliver {
+            decision: ApplyDecisionKind::Apply,
+            pull: installed != InstalledPolicy::Matches,
+        },
+    }
+}
+
 /// What the per-sandbox reconcile does with the forward-rules gate's answer
 /// for its policy: `None` to deliver it, or the decision to return without
 /// delivering it. A gateway that can't enforce the rules is asked, by
@@ -1211,30 +1299,40 @@ impl SandboxManagerService {
         let markers_match = sandbox.applied_network_policy_generation
             == effective_policy.generation
             && sandbox.applied_network_policy_source == applied_source;
-        let decision = if markers_match {
-            match fetch_network_policy(&sandbox.id).await {
-                Ok(current_policy)
-                    if current_policy.policy == effective_policy.policy
-                        && pplx_space_net_common::effective_network_policy_refs_match(
-                            &current_policy.installed_policy_ref,
-                            &effective_policy_ref.to_string(),
-                        ) =>
-                {
-                    crate::metrics::reconcile::apply_skipped(FACET_NETWORK_POLICY, "idempotent");
-                    return Ok(ApplyDecisionKind::Skip);
-                }
-                Ok(_) => ApplyDecisionKind::Repair,
-                Err(error) => {
-                    tracing::warn!(
-                        sandbox_id = %sandbox.id,
-                        %error,
-                        "failed to read net-gateway policy before repair; applying desired policy"
-                    );
-                    ApplyDecisionKind::Repair
-                }
+        let installed = installed_policy(
+            || net_gateway_install(&sandbox.id),
+            || fetch_network_policy(&sandbox.id),
+            |current| {
+                current.policy == effective_policy.policy
+                    && pplx_space_net_common::effective_network_policy_refs_match(
+                        &current.installed_policy_ref,
+                        &effective_policy_ref.to_string(),
+                    )
+            },
+        )
+        .await
+        .unwrap_or_else(|error| {
+            if markers_match {
+                tracing::warn!(
+                    sandbox_id = %sandbox.id,
+                    %error,
+                    "failed to read net-gateway policy before repair; applying desired policy"
+                );
             }
-        } else {
-            ApplyDecisionKind::Apply
+            InstalledPolicy::Differs
+        });
+        let (decision, pull) = match network_policy_delivery(markers_match, installed) {
+            NetworkPolicyDelivery::Skip => {
+                crate::metrics::reconcile::apply_skipped(FACET_NETWORK_POLICY, "idempotent");
+                return Ok(ApplyDecisionKind::Skip);
+            }
+            NetworkPolicyDelivery::Wait => {
+                return Err(Status::unavailable(
+                    "the net-gateway hasn't finished installing its policy; retrying",
+                )
+                .into());
+            }
+            NetworkPolicyDelivery::Deliver { decision, pull } => (decision, pull),
         };
         // Every queued and periodic delivery passes here, so a policy the
         // gateway cannot enforce stays unapplied until a later pass finds it
@@ -1249,20 +1347,23 @@ impl SandboxManagerService {
         {
             return Ok(withheld);
         }
-        refresh_network_policy(
-            &self.db,
-            &sandbox.id,
-            Some(&effective_policy_ref),
-            "reconcile",
-        )
-        .await
-        .inspect_err(|_| {
-            crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "gateway");
-        })?;
+        if pull {
+            refresh_network_policy(
+                &self.db,
+                &sandbox.id,
+                Some(&effective_policy_ref),
+                "reconcile",
+            )
+            .await
+            .inspect_err(|_| {
+                crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "gateway");
+            })?;
+        }
         self.mark_network_policy_applied(
             &sandbox.id,
             effective_policy.inherited,
             effective_policy.generation,
+            sandbox.netgtw_pid,
         )?;
         crate::metrics::reconcile::apply_applied(FACET_NETWORK_POLICY, decision.as_str());
         Ok(decision)

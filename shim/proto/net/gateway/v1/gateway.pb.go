@@ -1141,6 +1141,11 @@ type GetNetworkPolicyResponse struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	Policy             *v1.NetworkPolicyV1    `protobuf:"bytes,1,opt,name=policy,proto3" json:"policy,omitempty"`
 	InstalledPolicyRef string                 `protobuf:"bytes,2,opt,name=installed_policy_ref,json=installedPolicyRef,proto3" json:"installed_policy_ref,omitempty"`
+	// The gateway's state in the same snapshot as `policy`. While it installs a
+	// pull, the gateway still shows the policy it holds, with
+	// NETWORK_STATE_PENDING_POLICY here. A gateway that predates this field
+	// leaves it NETWORK_STATE_UNSPECIFIED.
+	State NetworkState `protobuf:"varint,5,opt,name=state,proto3,enum=space.net.gateway.v1.NetworkState" json:"state,omitempty"`
 	// True when this gateway installs a pulled policy only if the policy hashes
 	// to the digest in its ref. A gateway that predates this field leaves it
 	// false.
@@ -1191,6 +1196,13 @@ func (x *GetNetworkPolicyResponse) GetInstalledPolicyRef() string {
 		return x.InstalledPolicyRef
 	}
 	return ""
+}
+
+func (x *GetNetworkPolicyResponse) GetState() NetworkState {
+	if x != nil {
+		return x.State
+	}
+	return NetworkState_NETWORK_STATE_UNSPECIFIED
 }
 
 func (x *GetNetworkPolicyResponse) GetVerifiesPolicyDigest() bool {
@@ -1899,10 +1911,11 @@ const file_net_gateway_v1_gateway_proto_rawDesc = "" +
 	"last_error\x18\x03 \x01(\tR\tlastError\x12T\n" +
 	"\x0flast_error_kind\x18\x04 \x01(\x0e2,.space.net.gateway.v1.NetworkPolicyErrorKindR\rlastErrorKind\x12D\n" +
 	"\x1econsecutive_hydration_failures\x18\x05 \x01(\x04R\x1cconsecutiveHydrationFailures\"\x19\n" +
-	"\x17GetNetworkPolicyRequest\"\xe0\x01\n" +
+	"\x17GetNetworkPolicyRequest\"\x9a\x02\n" +
 	"\x18GetNetworkPolicyResponse\x12<\n" +
 	"\x06policy\x18\x01 \x01(\v2$.space.net.policy.v1.NetworkPolicyV1R\x06policy\x120\n" +
-	"\x14installed_policy_ref\x18\x02 \x01(\tR\x12installedPolicyRef\x124\n" +
+	"\x14installed_policy_ref\x18\x02 \x01(\tR\x12installedPolicyRef\x128\n" +
+	"\x05state\x18\x05 \x01(\x0e2\".space.net.gateway.v1.NetworkStateR\x05state\x124\n" +
 	"\x16verifies_policy_digest\x18\x06 \x01(\bR\x14verifiesPolicyDigestJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\bdocumentR\bidentity\"C\n" +
 	"\x12EnableDebugRequest\x12-\n" +
 	"\x13debug_until_unix_ms\x18\x01 \x01(\x04R\x10debugUntilUnixMs\"^\n" +
@@ -2049,37 +2062,38 @@ var file_net_gateway_v1_gateway_proto_depIdxs = []int32{
 	0,  // 10: space.net.gateway.v1.SetNoIdentityResponse.state:type_name -> space.net.gateway.v1.NetworkState
 	2,  // 11: space.net.gateway.v1.SetNoIdentityResponse.last_error_kind:type_name -> space.net.gateway.v1.NetworkPolicyErrorKind
 	27, // 12: space.net.gateway.v1.GetNetworkPolicyResponse.policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	18, // 13: space.net.gateway.v1.ServicePortIngressFrame.start:type_name -> space.net.gateway.v1.ServicePortIngressStart
-	28, // 14: space.net.gateway.v1.ServicePortIngressFrame.eof:type_name -> google.protobuf.Empty
-	28, // 15: space.net.gateway.v1.ServicePortIngressFrame.complete:type_name -> google.protobuf.Empty
-	3,  // 16: space.net.gateway.v1.SpaceApiRouteIdentity.substrate_kind:type_name -> space.net.gateway.v1.SandboxSubstrateKind
-	20, // 17: space.net.gateway.v1.SetRouteIdentityRequest.identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	23, // 18: space.net.gateway.v1.SetRouteVerificationKeysRequest.keys:type_name -> space.net.gateway.v1.RouteVerificationKey
-	4,  // 19: space.net.gateway.v1.NetGatewayControl.Ping:input_type -> space.net.gateway.v1.GatewayPingRequest
-	6,  // 20: space.net.gateway.v1.NetGatewayControl.GetStats:input_type -> space.net.gateway.v1.GetStatsRequest
-	8,  // 21: space.net.gateway.v1.NetGatewayControl.GetNetworkState:input_type -> space.net.gateway.v1.GetNetworkStateRequest
-	10, // 22: space.net.gateway.v1.NetGatewayControl.RefreshNetworkPolicy:input_type -> space.net.gateway.v1.RefreshNetworkPolicyRequest
-	12, // 23: space.net.gateway.v1.NetGatewayControl.SetNoIdentity:input_type -> space.net.gateway.v1.SetNoIdentityRequest
-	14, // 24: space.net.gateway.v1.NetGatewayControl.GetNetworkPolicy:input_type -> space.net.gateway.v1.GetNetworkPolicyRequest
-	16, // 25: space.net.gateway.v1.NetGatewayControl.EnableDebug:input_type -> space.net.gateway.v1.EnableDebugRequest
-	19, // 26: space.net.gateway.v1.NetGatewayControl.ServicePortIngress:input_type -> space.net.gateway.v1.ServicePortIngressFrame
-	21, // 27: space.net.gateway.v1.NetGatewayControl.SetRouteIdentity:input_type -> space.net.gateway.v1.SetRouteIdentityRequest
-	24, // 28: space.net.gateway.v1.NetGatewayControl.SetRouteVerificationKeys:input_type -> space.net.gateway.v1.SetRouteVerificationKeysRequest
-	5,  // 29: space.net.gateway.v1.NetGatewayControl.Ping:output_type -> space.net.gateway.v1.GatewayPingResponse
-	7,  // 30: space.net.gateway.v1.NetGatewayControl.GetStats:output_type -> space.net.gateway.v1.GetStatsResponse
-	9,  // 31: space.net.gateway.v1.NetGatewayControl.GetNetworkState:output_type -> space.net.gateway.v1.GetNetworkStateResponse
-	11, // 32: space.net.gateway.v1.NetGatewayControl.RefreshNetworkPolicy:output_type -> space.net.gateway.v1.RefreshNetworkPolicyResponse
-	13, // 33: space.net.gateway.v1.NetGatewayControl.SetNoIdentity:output_type -> space.net.gateway.v1.SetNoIdentityResponse
-	15, // 34: space.net.gateway.v1.NetGatewayControl.GetNetworkPolicy:output_type -> space.net.gateway.v1.GetNetworkPolicyResponse
-	17, // 35: space.net.gateway.v1.NetGatewayControl.EnableDebug:output_type -> space.net.gateway.v1.EnableDebugResponse
-	19, // 36: space.net.gateway.v1.NetGatewayControl.ServicePortIngress:output_type -> space.net.gateway.v1.ServicePortIngressFrame
-	22, // 37: space.net.gateway.v1.NetGatewayControl.SetRouteIdentity:output_type -> space.net.gateway.v1.SetRouteIdentityResponse
-	25, // 38: space.net.gateway.v1.NetGatewayControl.SetRouteVerificationKeys:output_type -> space.net.gateway.v1.SetRouteVerificationKeysResponse
-	29, // [29:39] is the sub-list for method output_type
-	19, // [19:29] is the sub-list for method input_type
-	19, // [19:19] is the sub-list for extension type_name
-	19, // [19:19] is the sub-list for extension extendee
-	0,  // [0:19] is the sub-list for field type_name
+	0,  // 13: space.net.gateway.v1.GetNetworkPolicyResponse.state:type_name -> space.net.gateway.v1.NetworkState
+	18, // 14: space.net.gateway.v1.ServicePortIngressFrame.start:type_name -> space.net.gateway.v1.ServicePortIngressStart
+	28, // 15: space.net.gateway.v1.ServicePortIngressFrame.eof:type_name -> google.protobuf.Empty
+	28, // 16: space.net.gateway.v1.ServicePortIngressFrame.complete:type_name -> google.protobuf.Empty
+	3,  // 17: space.net.gateway.v1.SpaceApiRouteIdentity.substrate_kind:type_name -> space.net.gateway.v1.SandboxSubstrateKind
+	20, // 18: space.net.gateway.v1.SetRouteIdentityRequest.identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	23, // 19: space.net.gateway.v1.SetRouteVerificationKeysRequest.keys:type_name -> space.net.gateway.v1.RouteVerificationKey
+	4,  // 20: space.net.gateway.v1.NetGatewayControl.Ping:input_type -> space.net.gateway.v1.GatewayPingRequest
+	6,  // 21: space.net.gateway.v1.NetGatewayControl.GetStats:input_type -> space.net.gateway.v1.GetStatsRequest
+	8,  // 22: space.net.gateway.v1.NetGatewayControl.GetNetworkState:input_type -> space.net.gateway.v1.GetNetworkStateRequest
+	10, // 23: space.net.gateway.v1.NetGatewayControl.RefreshNetworkPolicy:input_type -> space.net.gateway.v1.RefreshNetworkPolicyRequest
+	12, // 24: space.net.gateway.v1.NetGatewayControl.SetNoIdentity:input_type -> space.net.gateway.v1.SetNoIdentityRequest
+	14, // 25: space.net.gateway.v1.NetGatewayControl.GetNetworkPolicy:input_type -> space.net.gateway.v1.GetNetworkPolicyRequest
+	16, // 26: space.net.gateway.v1.NetGatewayControl.EnableDebug:input_type -> space.net.gateway.v1.EnableDebugRequest
+	19, // 27: space.net.gateway.v1.NetGatewayControl.ServicePortIngress:input_type -> space.net.gateway.v1.ServicePortIngressFrame
+	21, // 28: space.net.gateway.v1.NetGatewayControl.SetRouteIdentity:input_type -> space.net.gateway.v1.SetRouteIdentityRequest
+	24, // 29: space.net.gateway.v1.NetGatewayControl.SetRouteVerificationKeys:input_type -> space.net.gateway.v1.SetRouteVerificationKeysRequest
+	5,  // 30: space.net.gateway.v1.NetGatewayControl.Ping:output_type -> space.net.gateway.v1.GatewayPingResponse
+	7,  // 31: space.net.gateway.v1.NetGatewayControl.GetStats:output_type -> space.net.gateway.v1.GetStatsResponse
+	9,  // 32: space.net.gateway.v1.NetGatewayControl.GetNetworkState:output_type -> space.net.gateway.v1.GetNetworkStateResponse
+	11, // 33: space.net.gateway.v1.NetGatewayControl.RefreshNetworkPolicy:output_type -> space.net.gateway.v1.RefreshNetworkPolicyResponse
+	13, // 34: space.net.gateway.v1.NetGatewayControl.SetNoIdentity:output_type -> space.net.gateway.v1.SetNoIdentityResponse
+	15, // 35: space.net.gateway.v1.NetGatewayControl.GetNetworkPolicy:output_type -> space.net.gateway.v1.GetNetworkPolicyResponse
+	17, // 36: space.net.gateway.v1.NetGatewayControl.EnableDebug:output_type -> space.net.gateway.v1.EnableDebugResponse
+	19, // 37: space.net.gateway.v1.NetGatewayControl.ServicePortIngress:output_type -> space.net.gateway.v1.ServicePortIngressFrame
+	22, // 38: space.net.gateway.v1.NetGatewayControl.SetRouteIdentity:output_type -> space.net.gateway.v1.SetRouteIdentityResponse
+	25, // 39: space.net.gateway.v1.NetGatewayControl.SetRouteVerificationKeys:output_type -> space.net.gateway.v1.SetRouteVerificationKeysResponse
+	30, // [30:40] is the sub-list for method output_type
+	20, // [20:30] is the sub-list for method input_type
+	20, // [20:20] is the sub-list for extension type_name
+	20, // [20:20] is the sub-list for extension extendee
+	0,  // [0:20] is the sub-list for field type_name
 }
 
 func init() { file_net_gateway_v1_gateway_proto_init() }

@@ -1918,6 +1918,33 @@ pub(super) async fn publish_sandbox_states_with_census(
     )
     .await?;
 
+    // A sandbox reported with its policy but nothing applied, as after a
+    // net-gateway replacement, retires this node's earlier observation. A
+    // report without the policy leaves the observation as it is.
+    let unapplied_elements = rows
+        .iter()
+        .filter(|row| {
+            accepted_id_set.contains(&row.sandbox_id)
+                && row.observed_network_policy_json.is_some()
+                && row.observed_network_policy_generation.is_none()
+        })
+        .map(|row| NetworkPolicyTarget::sandbox(row.sandbox_id).as_element_string())
+        .collect::<Vec<_>>();
+    if !unapplied_elements.is_empty() {
+        observed_status::delete_for_elements(
+            &mut *conn,
+            node_id,
+            FACET_NETWORK_POLICY,
+            &unapplied_elements,
+        )
+        .await
+        .map_err(|err| {
+            Status::internal(format!(
+                "retire unapplied network policy facet status: {err}"
+            ))
+        })?;
+    }
+
     if publishes_network_policy {
         let accepted_id_set = accepted_ids.iter().copied().collect::<BTreeSet<_>>();
         let accepted_row_refs = rows
