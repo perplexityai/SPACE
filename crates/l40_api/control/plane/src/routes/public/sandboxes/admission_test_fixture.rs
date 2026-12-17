@@ -259,6 +259,7 @@ impl AdmissionPoolFixture {
             &IdempotencyKey::parse(idempotency_key).expect("fixture idempotency key parses"),
             request,
             None,
+            pplx_space_tenant::Tenant::Unset,
             pool_claims,
             None,
             None,

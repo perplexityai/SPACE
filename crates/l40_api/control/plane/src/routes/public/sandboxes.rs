@@ -34,6 +34,7 @@ use pplx_space_sandbox_store::direct::sandbox_listing::{self, PageWalk, public::
 use pplx_space_sandbox_store::{
     SandboxMetadata as ControllerSandboxMetadata, SandboxMetadataValue,
 };
+use pplx_space_tenant::Tenant;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -89,6 +90,7 @@ pub async fn create_sandbox(
     Extension(AuthOrg(org)): Extension<AuthOrg>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
     federated: Option<Extension<AuthFederatedOwner>>,
+    Extension(tenant): Extension<Tenant>,
     headers: HeaderMap,
     PublicJson(request): PublicJson<CreateSandboxRequest>,
 ) -> Result<impl IntoResponse, PublicApiError> {
@@ -120,6 +122,7 @@ pub async fn create_sandbox(
         &idempotency_key,
         request,
         federated_create,
+        tenant,
         pool_claims,
         state
             .native_sandbox_limits
@@ -232,6 +235,7 @@ pub(crate) async fn create_native_sandbox_operation(
     idempotency_key: &IdempotencyKey,
     request: CreateSandboxRequest,
     federated_create: Option<crate::fork_operations::ForkFederatedCreateContext>,
+    tenant: Tenant,
     pool_claims: Option<NativeCreatePoolClaims<'_>>,
     sandbox_quota: Option<SandboxQuota>,
     inline: Option<&InlineLifecycle>,
@@ -245,6 +249,13 @@ pub(crate) async fn create_native_sandbox_operation(
     {
         fingerprint = request_fingerprint(&serde_json::json!({
             "request": fingerprint, "egress_profiles": profiles,
+        }))?;
+    }
+    // Preserve existing fingerprints for untagged creates. A retry naming
+    // another tenant must not replay the first tenant's sandbox.
+    if let Tenant::Named(tenant_id) = tenant {
+        fingerprint = request_fingerprint(&serde_json::json!({
+            "request": fingerprint, "tenant_id": tenant_id,
         }))?;
     }
     let cold_inline = inline;
@@ -309,6 +320,7 @@ pub(crate) async fn create_native_sandbox_operation(
                     federated_create: federated_create.clone(),
                     pool_claim: pool_claim.map(|claim| claim.claim.into()),
                     requested_by_user_id: None,
+                    tenant,
                 }
                 .into_json(),
                 idempotency: Some(idempotency.clone()),

@@ -57,6 +57,7 @@ fn assert_same_create(
         federated_create,
         pool_claim,
         requested_by_user_id,
+        tenant,
     } = got;
     assert_eq!(sandbox_id, &want.sandbox_id, "{case}: sandbox_id");
     assert_eq!(request, &want.request, "{case}: request");
@@ -74,6 +75,7 @@ fn assert_same_create(
         requested_by_user_id, &want.requested_by_user_id,
         "{case}: requested_by_user_id"
     );
+    assert_eq!(tenant.named(), want.tenant.named(), "{case}: tenant_id");
 }
 
 fn create_request() -> TestResult<CreateSandboxRequest> {
@@ -124,6 +126,7 @@ fn create_payload_fixture_decodes_and_re_encodes() -> TestResult {
         federated_create: None,
         pool_claim: None,
         requested_by_user_id: None,
+        tenant: Tenant::Unset,
     };
     // The admin route pins placement and records who asked; it sets nothing
     // the native route sets.
@@ -144,6 +147,12 @@ fn create_payload_fixture_decodes_and_re_encodes() -> TestResult {
         }),
         ..minimal.clone()
     };
+    let tagged = CreateSandboxOperationPayload {
+        tenant: Tenant::Named(pplx_space_tenant::TenantId::try_from(Uuid::from_u128(
+            0x0193_0000_0000_7000_8000_0000_0000_0025,
+        ))?),
+        ..minimal.clone()
+    };
     assert_payload_fixture(
         "create-sandbox.json",
         include_str!("fixtures/create-sandbox.json"),
@@ -154,6 +163,7 @@ fn create_payload_fixture_decodes_and_re_encodes() -> TestResult {
                 "native federated with client attribution and pool claim",
                 native_federated,
             ),
+            ("native with tenant", tagged),
         ],
         assert_same_create,
     )
