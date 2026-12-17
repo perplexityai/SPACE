@@ -25,6 +25,7 @@ service Meta {
   rpc Ping(PingRequest) returns (PingResponse);
   rpc WaitReady(WaitReadyRequest) returns (WaitReadyResponse);
   rpc ConfigureProcessEnv(ConfigureProcessEnvRequest) returns (ConfigureProcessEnvResponse);
+  rpc ConfigureGuest(ConfigureGuestRequest) returns (ConfigureGuestResponse);
   rpc NotifyResume(NotifyResumeRequest) returns (NotifyResumeResponse);
   rpc FlushFilesystems(FlushFilesystemsRequest) returns (FlushFilesystemsResponse);
 }
@@ -126,6 +127,30 @@ message ConfigureProcessEnvRequest {
   map<string, string> env = 1;
 }
 message ConfigureProcessEnvResponse {}
+
+enum PrivilegeElevation {
+  PRIVILEGE_ELEVATION_UNSPECIFIED = 0;
+  PRIVILEGE_ELEVATION_DISABLED = 1;
+  PRIVILEGE_ELEVATION_ENABLED = 2;
+}
+
+message GuestAccessConfig {
+  PrivilegeElevation privilege_elevation = 1;
+}
+
+message GuestConfig {
+  GuestAccessConfig access = 1;
+}
+
+message ConfigureGuestRequest {
+  GuestConfig config = 1;
+  uint64 generation = 2;
+}
+
+message ConfigureGuestResponse {
+  uint64 applied_generation = 1;
+  string service_generation = 2;
+}
 
 
 message NotifyResumeRequest {

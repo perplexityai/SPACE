@@ -101,6 +101,18 @@ impl BridgeGuestMeta for ReadyWaitGuest {
         Err(Status::unimplemented("not used"))
     }
 
+    async fn configure_guest(
+        &self,
+        _request: Request<
+            pplx_space_spaced_guest_protocol::proto::bridge_guest::ConfigureGuestRequest,
+        >,
+    ) -> Result<
+        Response<pplx_space_spaced_guest_protocol::proto::bridge_guest::ConfigureGuestResponse>,
+        Status,
+    > {
+        Err(Status::unimplemented("not used"))
+    }
+
     async fn notify_resume(
         &self,
         _request: Request<BridgeGuestNotifyResumeRequest>,

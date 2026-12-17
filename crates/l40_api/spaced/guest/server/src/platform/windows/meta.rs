@@ -83,6 +83,22 @@ impl meta_server::Meta for Meta {
         )?;
         Ok(Response::new(ConfigureProcessEnvResponse {}))
     }
+    async fn configure_guest(
+        &self,
+        _request: Request<
+            pplx_space_spaced_guest_protocol::proto::bridge_guest::ConfigureGuestRequest,
+        >,
+    ) -> Result<
+        Response<pplx_space_spaced_guest_protocol::proto::bridge_guest::ConfigureGuestResponse>,
+        Status,
+    > {
+        Err(
+            pplx_space_guest_capability::guest_capability_unsupported_status(
+                pplx_space_guest_capability::GuestCapability::PlatformOperations,
+                "guest setting access.privilege_elevation is not supported on Windows guests yet",
+            ),
+        )
+    }
     async fn notify_resume(
         &self,
         request: Request<NotifyResumeRequest>,
