@@ -491,6 +491,21 @@ pub struct KubernetesState {
     /// Whether user restores fence their unsent Wake and re-drives take over
     /// an expired fence (`SPACE_RESTORE_DISPATCH_FENCE_ENABLED`, default off).
     pub restore_dispatch_fence: RestoreDispatchFence,
+    /// Cluster-level gVisor pod rendering config (`RuntimeClass` and node
+    /// readiness selector). Applied only when a sandbox requests
+    /// `RuntimeKind::Gvisor`.
+    pub gvisor_pod_config: SandboxGvisorPodConfig,
+    /// Optional default Kueue LocalQueue name stamped on GPU sandbox pods when
+    /// the create request does not specify one (`SPACE_GPU_KUEUE_QUEUE_NAME`).
+    pub default_gpu_queue_name: Option<String>,
+    /// Optional default Kueue workload priority class stamped on GPU sandbox
+    /// pods when the create request does not specify one
+    /// (`SPACE_GPU_KUEUE_PRIORITY_CLASS`).
+    pub default_gpu_priority_class_name: Option<String>,
+    /// Optional default `activeDeadlineSeconds` stamped on GPU sandbox pods
+    /// when the create request does not specify one
+    /// (`SPACE_GPU_ACTIVE_DEADLINE_SECONDS`).
+    pub default_gpu_active_deadline_seconds: Option<i64>,
     pub caches: Arc<K8sCaches>,
 }
 
@@ -557,11 +572,39 @@ impl KubernetesState {
                 )?,
             activation_client_attribution: pplx_space_substrate::ActivationClientAttribution::from_env(),
             restore_dispatch_fence: RestoreDispatchFence::from_env(),
+            gvisor_pod_config: gvisor_pod_config_from_env(),
+            default_gpu_queue_name: non_empty_env("SPACE_GPU_KUEUE_QUEUE_NAME"),
+            default_gpu_priority_class_name: non_empty_env("SPACE_GPU_KUEUE_PRIORITY_CLASS"),
+            default_gpu_active_deadline_seconds: std::env::var("SPACE_GPU_ACTIVE_DEADLINE_SECONDS")
+                .ok()
+                .and_then(|raw| raw.trim().parse::<i64>().ok())
+                .filter(|secs| *secs > 0),
             sandbox_proxy_port: DEFAULT_SANDBOX_PROXY_PORT,
             node_api_port: DEFAULT_SANDBOX_PROXY_PORT,
             sandbox_pod_config: SandboxPodConfigValues::from_env()?,
         }))
     }
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn gvisor_pod_config_from_env() -> SandboxGvisorPodConfig {
+    let mut cfg = SandboxGvisorPodConfig::default();
+    if let Some(rc) = non_empty_env("SPACE_GVISOR_RUNTIME_CLASS_NAME") {
+        cfg = cfg.with_runtime_class_name(rc);
+    }
+    if let (Some(key), Some(val)) = (
+        non_empty_env("SPACE_GVISOR_READY_NODE_SELECTOR_KEY"),
+        non_empty_env("SPACE_GVISOR_READY_NODE_SELECTOR_VALUE"),
+    ) {
+        cfg = cfg.with_ready_node_selector(key, val);
+    }
+    cfg
 }
 
 fn sandbox_pod_config(k8s: &KubernetesState) -> SandboxPodConfig<'_> {

@@ -419,6 +419,35 @@ pub struct SnapshotRef<'a> {
     pub source_sandbox_id: SandboxId,
 }
 
+/// Runtime-agnostic GPU execution request carried from sandbox creation to a
+/// substrate capable of scheduling GPU pods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuExecutionSpec {
+    /// Number of GPUs requested (`0` means no GPU).
+    pub gpu_count: u32,
+    /// Optional Kueue LocalQueue name override (falls back to cluster config).
+    pub queue_name: Option<String>,
+    /// Optional Kueue workload priority class override (falls back to cluster config).
+    pub priority_class_name: Option<String>,
+    /// Optional pod `activeDeadlineSeconds` override (falls back to cluster config).
+    pub active_deadline_seconds: Option<i64>,
+}
+
+impl GpuExecutionSpec {
+    pub fn new(gpu_count: u32) -> Self {
+        Self {
+            gpu_count,
+            queue_name: None,
+            priority_class_name: None,
+            active_deadline_seconds: None,
+        }
+    }
+
+    pub const fn is_enabled(&self) -> bool {
+        self.gpu_count > 0
+    }
+}
+
 pub struct CreateExecutionRequest<'a> {
     pub metric_identity: SandboxApiMetricIdentity,
     pub sandbox_id: SandboxId,
@@ -453,6 +482,10 @@ pub struct CreateExecutionRequest<'a> {
     /// pod is labeled with it as `space.pplx.net/client-id`; `None` creates
     /// it unlabeled.
     pub client_id: Option<&'a pplx_space_accounts::ClientId>,
+    /// Optional GPU execution request (`gpu_count > 0`). Independent of runtime
+    /// selection (`template_ref.runtime`); substrates without GPU scheduling
+    /// reject enabled GPU requests.
+    pub gpu: Option<&'a GpuExecutionSpec>,
 }
 
 pub struct CreateExecutionOutcome {
