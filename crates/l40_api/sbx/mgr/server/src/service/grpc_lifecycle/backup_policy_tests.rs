@@ -1885,7 +1885,8 @@ async fn an_inheritor_never_takes_a_cluster_default_the_owner_has_replaced_local
 
 /// A full pass sends every inheriting sandbox again. One that already
 /// inherits has no override to clear, so its update checks the cached default
-/// rather than asking Template Manager each pass.
+/// rather than asking Template Manager each pass, and is refused when that
+/// default conflicts with the expected one.
 #[tokio::test]
 async fn an_update_for_a_sandbox_that_already_inherits_checks_the_cached_default() {
     let template_manager = template_manager_serving(Egress::Allow, 5);
@@ -1902,7 +1903,26 @@ async fn an_update_for_a_sandbox_that_already_inherits_checks_the_cached_default
         .set_network_policy(again)
         .await
         .expect("the sandbox still inherits");
+    assert_eq!(template_manager.lookups().len(), 1);
 
+    let mut conflicting = inherit_expecting(&id, Egress::Deny, 5);
+    conflicting.get_mut().policy_generation = 5;
+    let error = service
+        .set_network_policy(conflicting)
+        .await
+        .expect_err("the cached default conflicts at that generation");
+
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert!(pplx_space_sbx_mgr_client::is_template_policy_dependency(
+        &error
+    ));
+    assert_eq!(
+        service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .network_policy_generation,
+        4
+    );
     assert_eq!(template_manager.lookups().len(), 1);
     drain_service_tasks(&service).await;
 }
