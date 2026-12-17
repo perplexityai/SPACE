@@ -23,9 +23,7 @@ pub(crate) enum ReadinessFallback {
     PendingAlive(Option<std::sync::Arc<SandboxPodView>>),
     TerminalOrAbsent,
     DeferredInGrace,
-    TimedOut {
-        dispatched_get: bool,
-    },
+    TimedOut { dispatched_get: bool },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
