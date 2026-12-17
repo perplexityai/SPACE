@@ -332,21 +332,33 @@ fn booted_candidate(snapshots: &Path, path: &Path) -> Option<std::path::PathBuf>
 pub(super) async fn refuse_resident_trial(sandbox_id: &str) -> Result<(), Status> {
     let sandbox_id = sandbox_id.to_owned();
     tokio::task::spawn_blocking(move || {
-        let Some(booted) = jail_rootfs(&sandbox_id)? else {
-            return Ok(());
-        };
+        let jail = pplx_space_host_layout::paths::jail_root(&sandbox_id);
         let root = format!("{}/{sandbox_id}", super::CACHE_DIR);
-        match trusted_paths::open_directory(root.as_ref()) {
-            Ok(sandbox) => refuse_resident_trial_in(&sandbox, booted),
-            Err(error) if error.code() == tonic::Code::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
+        refuse_resident_trial_at(&jail, root.as_ref())
     })
     .await
     .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
 }
 
+fn refuse_resident_trial_at(jail: &Path, root: &Path) -> Result<(), Status> {
+    let Some(booted) = jail_rootfs_at(jail)? else {
+        return Ok(());
+    };
+    match trusted_paths::open_directory(root) {
+        Ok(sandbox) => refuse_resident_trial_in(&sandbox, booted),
+        Err(error) if error.code() == tonic::Code::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 fn refuse_resident_trial_in(sandbox: &File, booted: FileIdentity) -> Result<(), Status> {
+    // A VM booted from instance/ isn't running a pending trial, so an
+    // ordinary capture doesn't depend on snapshots/ being readable.
+    if let Ok(instance) = artifact_fs::directory(sandbox, "instance".as_ref())
+        && matches!(file_identity(&instance, ROOTFS), Ok(Some(rootfs)) if rootfs == booted)
+    {
+        return Ok(());
+    }
     let snapshots = match artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()) {
         Ok(snapshots) => snapshots,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),

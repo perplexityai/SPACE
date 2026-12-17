@@ -573,3 +573,22 @@ fn a_failed_jail_lookup_keeps_the_snapshot() {
     assert!(!snapshot.exists());
     assert!(!delete_unless_booted(&absent, &snapshot, delete).unwrap());
 }
+
+#[test]
+fn a_vm_booted_from_instance_is_captured_without_reading_snapshots() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("instance")).unwrap();
+    std::fs::write(temp.path().join("instance").join(ROOTFS), "disk").unwrap();
+    std::fs::write(temp.path().join("other.ext4"), "disk").unwrap();
+    // ENOTDIR stands in for an unreadable snapshots/.
+    std::fs::write(temp.path().join(SNAPSHOTS), "").unwrap();
+    let sandbox = File::open(temp.path()).unwrap();
+    let instance = File::open(temp.path().join("instance")).unwrap();
+    let booted = file_identity(&instance, ROOTFS).unwrap().unwrap();
+    refuse_resident_trial_in(&sandbox, booted).unwrap();
+    // Any other disk still needs snapshots/, so the failed lookup refuses.
+    let other = file_identity(&sandbox, "other.ext4").unwrap().unwrap();
+    refuse_resident_trial_in(&sandbox, other).unwrap_err();
+    // A failed jail lookup still refuses the capture before any shortcut.
+    refuse_resident_trial_at(&failing_lookup(&temp), temp.path()).unwrap_err();
+}
