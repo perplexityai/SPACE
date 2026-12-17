@@ -82,7 +82,7 @@ CANCEL_SETTLE_SECONDS = 3.0
 # How long the browser is given to report what it has seen before a judgement
 # that reads its events: an answer already on its way is then counted.
 BROWSER_SETTLE_SECONDS = 1.0
-# The rows the Operations card shows on its first page.
+# The rows the operations panel shows on its first page.
 OPERATIONS_PAGE_SIZE = 10
 
 # What the console shows when the page it was asked for did not resolve: a
@@ -90,7 +90,7 @@ OPERATIONS_PAGE_SIZE = 10
 # the notice that turns away a signed-in non-operator.
 UNRESOLVED_PAGE = re.compile(
     r"\b(?:Sandbox|Organization|User|Node) not found\b"
-    r"|Could not load the (?:sandbox|organization|user|node)\b"
+    r"|Could not load (?:the )?(?:sandbox|organization|user|node)\b"
     r"|This page could not be found"
     r"|This console is for cluster operators"
 )
@@ -177,7 +177,7 @@ class Expected:
 
 @dataclass(frozen=True)
 class RecordedOperation:
-    """One row of a sandbox's Operations card: what the admin API records, or what the page shows."""
+    """One row of a sandbox's operations panel: what the admin API records, or what the page shows."""
 
     id: str
     kind: str
@@ -835,7 +835,7 @@ class ConsoleAssertions:
         page = session.page
         if session.path != "/dashboard/sandboxes":
             session.open("/dashboard/sandboxes")
-        search = page.get_by_placeholder("ID, pod name or name")
+        search = page.get_by_placeholder(LIST_SEARCH_PLACEHOLDER)
         search.fill("")
         target = f"/dashboard/sandboxes/{public_id}"
         other = f"/dashboard/sandboxes/{other_public_id}"
@@ -886,7 +886,7 @@ class ConsoleAssertions:
                 failure_evidence=self._evidence(session),
             )
             session.open("/dashboard/sandboxes")
-            session.page.get_by_placeholder("ID, pod name or name").fill(missing)
+            session.page.get_by_placeholder(LIST_SEARCH_PLACEHOLDER).fill(missing)
             warned = self._visible(session.page.get_by_text(f"{missing}:", exact=False).first)
             rows = session.page.locator(".ant-table-tbody tr.ant-table-row").count()
             self._fixture.verify(
@@ -904,11 +904,11 @@ class ConsoleAssertions:
 
         `state` is the admin API's lifecycle state: a running sandbox is `started`.
 
-        The header carries its ID and state; the Details card its template,
+        The header carries its ID and state; the page shows its template,
         node (or `unassigned` without one), organization by name and owner by
-        email, each linking to its page; the Controls card enables exactly the
-        lifecycle moves valid from that state; the Operations card lists every
-        operation the admin API records against it. Returns those operations.
+        email, each linking to its page; the controls toolbar enables exactly
+        the lifecycle moves valid from that state; the operations panel lists
+        every operation the admin API records against it. Returns those operations.
         The page is left at the end: its polls would otherwise read the
         sandbox while the next phase changes it.
         """
@@ -981,12 +981,16 @@ class ConsoleAssertions:
         return operations
 
     def recorded_operations(self, public_id: str, org_id: object) -> list[RecordedOperation]:
-        """Every operation the admin API records against the sandbox, as its page reads them.
+        """Every operation the admin API records against the sandbox, once each, as its page reads them.
 
-        By its `sbx_` ID and by its bare UUID, which a fork names its source by.
+        By its `sbx_` ID and by its bare UUID, which a fork names its source
+        by. The admin route matches a sandbox ID in either form against both
+        forms, so the two reads answer the same rows; a route that matches the
+        typed form alone answers each row to one read. The page merges the
+        reads by operation ID, and so does this.
         """
 
-        operations: list[RecordedOperation] = []
+        by_id: dict[str, RecordedOperation] = {}
         for target in (public_id, public_id.removeprefix("sbx_")):
             query = f"target_type=sandbox&target_id={target}&limit=50"
             if isinstance(org_id, str):
@@ -994,19 +998,18 @@ class ConsoleAssertions:
             recorded = self._api("GET", f"/admin/api/v1/operations?{query}")
             if not isinstance(recorded, list):
                 raise SmokeConfigurationError("the admin operations read answered no list")
-            operations.extend(
-                RecordedOperation(str(op["id"]), str(op["kind"]), str(op["state"]))
-                for op in recorded
-                if isinstance(op, dict)
-            )
+            for op in recorded:
+                if isinstance(op, dict):
+                    by_id.setdefault(str(op["id"]), RecordedOperation(str(op["id"]), str(op["kind"]), str(op["state"])))
+        operations = list(by_id.values())
         if len(operations) > OPERATIONS_PAGE_SIZE:
             raise SmokeConfigurationError(
-                f"the sandbox has {len(operations)} operations, more than the Operations card's first page shows"
+                f"the sandbox has {len(operations)} operations, more than the operations panel's first page shows"
             )
         return operations
 
     def expect_operations_listed(self, session: ConsoleSession, public_id: str, org_id: object) -> list[RecordedOperation]:
-        """The page's Operations card shows each operation the admin API records for the sandbox, once.
+        """The page's operations panel shows each operation the admin API records for the sandbox, once.
 
         Row by row: its ID (the row key), kind and state, as many times as
         the API records it, so a page that drops or repeats one record of a
@@ -1295,12 +1298,18 @@ class ConsoleAssertions:
         public_id, _ = self._linked(sandbox_id)
         detail = f"/dashboard/sandboxes/{public_id}"
         session.open("/dashboard/sandboxes")
-        session.page.get_by_placeholder("ID, pod name or name").fill(public_id)
+        session.page.get_by_placeholder(LIST_SEARCH_PLACEHOLDER).fill(public_id)
         link = session.page.locator(f'.ant-table-tbody a[href="{detail}"]').first
         self.follow(session, link, detail, shows=public_id, what="the list's sandbox link")
 
     def follow_organization_links(self, session: ConsoleSession, sandbox_id: str) -> None:
-        """The sandbox's organization link opens that organization, which links back."""
+        """The sandbox's organization link opens that organization, which links back.
+
+        The organization page lists its sandboxes in its Sandboxes tab, read
+        when the tab opens, newest first, fifty to a page. Only the first page
+        is read: the scenario's sandbox is on it as long as fewer than fifty
+        sandboxes of its organization were created after it.
+        """
 
         public_id, record = self._linked(sandbox_id)
         detail = f"/dashboard/sandboxes/{public_id}"
@@ -1310,7 +1319,8 @@ class ConsoleAssertions:
         self.expect_page_resolved(session, detail, shows=public_id, what="the sandbox's page")
         link = self._description(session, "Org").locator("a").first
         self.follow(session, link, org_page, shows=str(org["name"]), what="the sandbox's organization link")
-        back = session.page.locator(f'.space-panel a[href="{detail}"], .ant-card a[href="{detail}"]').first
+        session.page.get_by_role("tab", name="Sandboxes", exact=True).click()
+        back = session.page.locator(f'.ant-tabs-tabpane-active a[href="{detail}"]').first
         self.follow(session, back, detail, shows=public_id, what="the organization's sandbox link")
 
     def follow_owner_links(self, session: ConsoleSession, sandbox_id: str) -> None:
@@ -1333,7 +1343,14 @@ class ConsoleAssertions:
         self.follow(session, back, detail, shows=public_id, what="the owner's sandbox link")
 
     def follow_node_links(self, session: ConsoleSession, sandbox_id: str) -> None:
-        """The nodes list links to the sandbox's node, whose page links back to the sandbox."""
+        """The nodes list links to the sandbox's node, whose page links back to the sandbox.
+
+        The node page lists every sandbox that names the node in its Sandboxes
+        tab, newest lifecycle change first, a hundred to a page. Only the first
+        page is read: the scenario's sandbox is on it as long as fewer than a
+        hundred other sandboxes that name the node have a lifecycle change as
+        recent as its own.
+        """
 
         public_id, record = self._linked(sandbox_id)
         detail = f"/dashboard/sandboxes/{public_id}"
@@ -1345,7 +1362,8 @@ class ConsoleAssertions:
         session.open("/dashboard/nodes")
         link = session.page.locator(f'a[href="{node_page}"]').first
         self.follow(session, link, node_page, shows=node_name, what="the nodes list's link to the sandbox's node")
-        back = session.page.locator(f'.space-panel a[href="{detail}"], .ant-card a[href="{detail}"]').first
+        session.page.get_by_role("tab", name="Sandboxes", exact=True).click()
+        back = session.page.locator(f'#node-sandboxes a[href="{detail}"]').first
         self.follow(session, back, detail, shows=public_id, what="the node's sandbox link")
 
     def expect_template_listed(self, session: ConsoleSession, sandbox_id: str) -> None:
@@ -1394,7 +1412,14 @@ ROLE_LABELS = {"member": "Member", "organization_admin": "Organization Admin"}
 CONSOLE_MENU = (
     "Overview", "Sandboxes", "Nodes", "Templates & Pools",
     "Operations", "Audit Log", "Organizations", "Access & Security",
+    "Rate limits",
 )
+
+# The Sandboxes list's search box. The bench's API pages the list and
+# searches it, so the box offers a server search by name or ID prefix or by
+# the ID column's label; the list falls back to other placeholders only for
+# an API that does not page or does not search.
+LIST_SEARCH_PLACEHOLDER = "Search ID, prefix, or name"
 
 
 def _button(scope: Locator, label: str) -> Locator:
@@ -1404,7 +1429,7 @@ def _button(scope: Locator, label: str) -> Locator:
 
 
 def _shown_operations(card: Locator) -> list[RecordedOperation]:
-    """The Operations card's rows: each row's key is its operation's ID."""
+    """The operations panel's rows: each row's key is its operation's ID."""
 
     rows = card.locator(".ant-table-tbody tr.ant-table-row").evaluate_all(
         """rows => rows.map(row => [
