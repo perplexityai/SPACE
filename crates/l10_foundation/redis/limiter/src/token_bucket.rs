@@ -77,36 +77,21 @@ enum Backend {
 
 struct ClusterManager(ClusterClient);
 
-struct ClusterSession {
-    connection: ClusterConnection,
-    reusable: bool,
-}
-
 impl managed::Manager for ClusterManager {
-    type Type = ClusterSession;
+    type Type = ClusterConnection;
     type Error = redis::RedisError;
 
-    async fn create(&self) -> redis::RedisResult<ClusterSession> {
-        Ok(ClusterSession {
-            connection: self.0.get_async_connection().await?,
-            reusable: true,
-        })
+    async fn create(&self) -> redis::RedisResult<ClusterConnection> {
+        self.0.get_async_connection().await
     }
 
-    // The default cluster PING waits for every primary, even when the
-    // caller needs only one healthy shard. Reuse successful sessions locally.
+    // A cluster PING would wait for every primary, not just the key's shard.
     async fn recycle(
         &self,
-        session: &mut ClusterSession,
+        _: &mut ClusterConnection,
         _: &managed::Metrics,
     ) -> managed::RecycleResult<Self::Error> {
-        if session.reusable {
-            Ok(())
-        } else {
-            Err(managed::RecycleError::message(
-                "previous command did not complete",
-            ))
-        }
+        Ok(())
     }
 }
 
@@ -198,10 +183,8 @@ impl RedisTokenBucket {
                 command.query_async::<()>(&mut conn).await?;
             }
             Backend::Cluster(pool) => {
-                let mut session = pool.get().await?;
-                session.reusable = false;
-                command.query_async::<()>(&mut session.connection).await?;
-                session.reusable = true;
+                let mut conn = pool.get().await?;
+                command.query_async::<()>(&mut *conn).await?;
             }
         }
         Ok(())
@@ -254,13 +237,8 @@ impl RedisTokenBucket {
                 invocation.invoke_async(&mut conn).await?
             }
             Backend::Cluster(pool) => {
-                let mut session = cluster_checkout(pool).await?;
-                // A timed-out command can still be in flight on its socket.
-                // Only return this connection to service after a reply.
-                session.reusable = false;
-                let reply = invocation.invoke_async(&mut session.connection).await?;
-                session.reusable = true;
-                reply
+                let mut conn = cluster_checkout(pool).await?;
+                invocation.invoke_async(&mut *conn).await?
             }
         };
         let remaining = remaining
