@@ -126,6 +126,12 @@ impl CancelRateTracker {
         total
     }
 
+    #[cfg(test)]
+    pub(crate) fn recorded_cancels(&self) -> u64 {
+        let f = |b: &AtomicU64| b.load(Ordering::Relaxed) & 0xFFFF_FFFF;
+        self.buckets.iter().map(f).sum()
+    }
+
     fn current_epoch(&self) -> u64 {
         let elapsed_ms = self
             .started_at

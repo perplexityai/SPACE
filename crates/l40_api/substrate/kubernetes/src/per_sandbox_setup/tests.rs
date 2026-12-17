@@ -60,6 +60,7 @@ fn assert_cold_matches_adoption(
         template_network_policy_generation: 7,
         disk_io_limits: Default::default(),
         restore_from: None,
+        restore_lease_token: None,
         wait_until_ready: true,
         command_ready_wait: None,
         volume_encryption: false,

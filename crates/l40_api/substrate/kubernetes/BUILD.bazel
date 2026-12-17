@@ -210,6 +210,7 @@ space_rust_test(
     srcs = [
         "src/adapter.rs",
         "src/adapter/create_execution.rs",
+        "src/adapter/create_execution/cleanup_tests.rs",
         "src/adapter/node_eligibility.rs",
         "src/adapter/pooled.rs",
         "src/adapter/pooled_claim.rs",

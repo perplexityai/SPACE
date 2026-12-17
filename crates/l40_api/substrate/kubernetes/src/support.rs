@@ -1067,11 +1067,15 @@ pub(super) struct CancelGuard {
     activation_attempt_id: SandboxActivationAttemptId,
     pod_uid: Option<PodUid>,
     claim_updated_at: Option<time::OffsetDateTime>,
+    claim_expires_at: Option<time::OffsetDateTime>,
+    restore_lease_token: Option<uuid::Uuid>,
     k8s: Option<KubernetesState>,
     store: Option<K8sStore>,
     /// Set once the pod create is sent and cleared once its pod arms the
     /// guard; while set, nothing is released.
     pod_create_in_flight: bool,
+    bounded_cleanup: bool,
+    shutdown: tokio_util::sync::CancellationToken,
     cancel_tracker: Arc<CancelRateTracker>,
     /// The substrate's tracker: graceful shutdown waits for the background
     /// release or cleanup a dropped create leaves running.
@@ -1095,9 +1099,13 @@ impl CancelGuard {
             activation_attempt_id,
             pod_uid: None,
             claim_updated_at: None,
+            claim_expires_at: None,
+            restore_lease_token: None,
             k8s: None,
             store: None,
             pod_create_in_flight: false,
+            bounded_cleanup: false,
+            shutdown: tokio_util::sync::CancellationToken::new(),
             cancel_tracker,
             task_tracker,
             cause: CancelCause::CallerDropped,
@@ -1107,15 +1115,32 @@ impl CancelGuard {
     /// Arm the guard for the execution claim alone. Called right after the
     /// claim, so that every exit before the pod exists gives the claim back
     /// without touching Kubernetes.
-    pub(super) fn arm_claim(&mut self, store: K8sStore) {
-        self.store = Some(store);
+    pub(super) fn arm_claim(
+        &mut self,
+        store: K8sStore,
+        ts: (time::OffsetDateTime, Option<time::OffsetDateTime>),
+    ) {
+        (self.store, self.claim_updated_at, self.claim_expires_at) =
+            (Some(store), Some(ts.0), ts.1);
     }
-
-    /// Called just before the pod create is sent. From here until its
-    /// response arrives, a pod this call cannot see may exist, and only the
-    /// claim's execution row still names it — so the guard stops releasing.
+    pub(super) fn set_cleanup_ctx(
+        &mut self,
+        t: Option<uuid::Uuid>,
+        sh: tokio_util::sync::CancellationToken,
+        bounded: bool,
+    ) {
+        (
+            self.restore_lease_token,
+            self.shutdown,
+            self.bounded_cleanup,
+        ) = (t, sh, bounded);
+    }
+    /// Mark pod create in flight so `Drop` fences late receipts instead of releasing.
     pub(super) fn begin_pod_create(&mut self) {
         self.pod_create_in_flight = true;
+    }
+    pub(super) fn clear_pod_create_in_flight(&mut self) {
+        self.pod_create_in_flight = false;
     }
 
     /// Widen the guard to the pod. Called after the pod is created, so that
@@ -1154,16 +1179,19 @@ impl CancelGuard {
         if self.k8s.is_some() || self.pod_create_in_flight {
             return;
         }
-        if let Some(store) = self.store.clone() {
-            release_claimed_execution(
+        if let Some(store) = self.store.clone()
+            && release_claimed_execution(
                 store,
                 self.sandbox_id,
                 self.generation,
                 self.activation_attempt_id,
+                self.claim_updated_at
+                    .map(|ts| (ts, self.restore_lease_token)),
             )
-            .await;
+            .await
+        {
+            self.store = None;
         }
-        self.store = None;
     }
 
     /// Annotate the guard with the cause of the impending drop so `Drop`
@@ -1193,15 +1221,30 @@ impl Drop for CancelGuard {
                 return;
             };
             if self.pod_create_in_flight {
-                // The apiserver may have accepted the pod. Retiring the claim
-                // would drop the only record naming it, so leave the claim to
-                // the reconcilers that age out a `creating` sandbox.
-                tracing::warn!(
-                    sandbox_id = %self.sandbox_id,
-                    pod_name = %self.pod_name,
-                    "create_execution cancelled while its pod create was in flight — leaving \
-                     the claimed execution to reconciliation"
-                );
+                if self.bounded_cleanup
+                    && let Some(ts) = self.claim_updated_at
+                {
+                    let Some(permit) = store.try_acquire_cleanup_worker() else {
+                        tracing::warn!(sandbox_id = %self.sandbox_id, pod_name = %self.pod_name, "cancel cleanup worker queue full; leaving claim to reconciliation");
+                        return;
+                    };
+                    tracing::warn!(sandbox_id = %self.sandbox_id, pod_name = %self.pod_name, "create_execution cancelled or unconfirmed while pod create was in flight — fencing late receipts");
+                    let k = (
+                        self.sandbox_id,
+                        self.generation,
+                        self.activation_attempt_id,
+                        self.restore_lease_token,
+                    );
+                    let (sh, exp) = (self.shutdown.clone(), self.claim_expires_at.take());
+                    self.task_tracker.spawn(async move {
+                        let _permit = permit;
+                        store
+                            .retry_revoke_failed_create_until_shutdown(k, (None, ts, exp), &sh)
+                            .await;
+                    });
+                } else {
+                    tracing::warn!(sandbox_id = %self.sandbox_id, pod_name = %self.pod_name, "create_execution cancelled while pod create was in flight — leaving claim to reconciliation");
+                }
                 return;
             }
             // No pod create was sent, so there is nothing to delete and
@@ -1219,6 +1262,8 @@ impl Drop for CancelGuard {
                     self.sandbox_id,
                     self.generation,
                     self.activation_attempt_id,
+                    self.claim_updated_at
+                        .map(|ts| (ts, self.restore_lease_token)),
                 )
                 .instrument(tracing::info_span!(
                     "substrate.k8s.cancel_release_claim",
@@ -1235,11 +1280,11 @@ impl Drop for CancelGuard {
         let activation_attempt_id = self.activation_attempt_id;
         let pod_uid = self.pod_uid.take();
         let claim_updated_at = self.claim_updated_at.take();
-
-        // Always record the cancel — both branches contribute to the
-        // backpressure signal that gates new creates upstream.
+        let claim_expires_at = self.claim_expires_at.take();
+        let restore_lease_token = self.restore_lease_token;
+        let bounded = self.bounded_cleanup;
+        let shutdown = self.shutdown.clone();
         self.cancel_tracker.record_cancel();
-
         if matches!(self.cause, CancelCause::NodeMgrUnreachable) {
             // Node-mgr unreachable is exactly when *not* to spawn cleanup:
             // it would just feed the saturated node-manager via the
@@ -1264,154 +1309,93 @@ impl Drop for CancelGuard {
             sandbox_id = %sandbox_id,
             pod_name = %pod_name,
         );
-
+        let permit = if bounded {
+            let Some(p) = store.as_ref().and_then(|s| s.try_acquire_cleanup_worker()) else {
+                tracing::warn!(%sandbox_id, %pod_name, "cancel cleanup worker queue full; leaving tracking for reconciliation");
+                return;
+            };
+            Some(p)
+        } else {
+            None
+        };
         self.task_tracker.spawn(
             async move {
+                let _permit = permit;
+                use crate::store::PodTrackingCleanup as Ptc;
                 let (Some(store), Some(claim_updated_at)) = (store, claim_updated_at) else {
                     return;
                 };
-                let Some(pod_uid) = pod_uid else {
-                    tracing::warn!(
-                        sandbox_id = %sandbox_id,
-                        pod_name = %pod_name,
-                        "cancel cleanup: pod has no UID; leaving it for reconciliation"
-                    );
-                    return;
-                };
-                let cleanup = match store
-                    .forget_created_pod_tracking(
+                if !bounded {
+                    let Some(pod_uid) = pod_uid else { return };
+                    let ck = (
                         sandbox_id,
                         generation,
                         activation_attempt_id,
-                        &pod_uid,
-                        claim_updated_at,
-                        None,
-                    )
-                    .await
-                {
-                    Ok(cleanup) => cleanup,
-                    Err(err) => {
-                        tracing::error!(
-                            sandbox_id = %sandbox_id,
-                            pod_name = %pod_name,
-                            generation,
-                            error = %err,
-                            "cancel cleanup: failed to retire pod tracking"
-                        );
+                        restore_lease_token,
+                    );
+                    let Ok(cl) = store
+                        .forget_created_pod_tracking(ck, &pod_uid, claim_updated_at, None)
+                        .await
+                    else {
                         return;
+                    };
+                    let go = matches!(cl, Ptc::Retired | Ptc::ExecutionChanged)
+                        || (matches!(cl, Ptc::Unmatched)
+                            && store
+                                .execution_generation_retired(sandbox_id, generation, &pod_name)
+                                .await
+                                .unwrap_or(false));
+                    if go {
+                        let _ = crate::pod_ops::retry_kube_throttling(
+                            "delete_pod_after_cancel",
+                            || crate::delete_sandbox_pod_if_uid(&k8s, &pod_name, &pod_uid),
+                        )
+                        .await;
                     }
-                };
-                if matches!(cleanup, crate::store::PodTrackingCleanup::Deferred(_)) {
                     return;
                 }
-                let retired = matches!(
-                    cleanup,
-                    crate::store::PodTrackingCleanup::Retired
-                        | crate::store::PodTrackingCleanup::ExecutionChanged
+                let ck = (
+                    sandbox_id,
+                    generation,
+                    activation_attempt_id,
+                    restore_lease_token,
                 );
-                // The fenced retire matches nothing when another writer has
-                // already retired this execution — for example the control
-                // plane applying a node's activation-rollback receipt, which
-                // retires the row as `replaced` without deleting the pod. The
-                // pod is still this attempt's (its UID was recorded above), and
-                // a retired generation never runs again, so delete it here;
-                // otherwise kubelet retries its sandbox create against the
-                // retired execution indefinitely. When the row is still active
-                // (a newer attempt owns it), leave the pod alone.
-                if !retired {
-                    let already_retired = match store
-                        .execution_generation_retired(sandbox_id, generation, &pod_name)
-                        .await
-                    {
-                        Ok(already_retired) => already_retired,
-                        Err(err) => {
-                            tracing::error!(
-                                sandbox_id = %sandbox_id,
-                                pod_name = %pod_name,
-                                generation,
-                                error = %err,
-                                "cancel cleanup: failed to read execution retirement; \
-                                 leaving the pod for reconciliation"
-                            );
-                            return;
-                        }
-                    };
-                    if !already_retired {
-                        tracing::info!(
-                            sandbox_id = %sandbox_id,
-                            pod_name = %pod_name,
-                            generation,
-                            "cancel cleanup: execution is owned by a newer activation; \
-                             leaving the pod"
-                        );
-                        return;
-                    }
-                    tracing::info!(
-                        sandbox_id = %sandbox_id,
-                        pod_name = %pod_name,
-                        generation,
-                        "cancel cleanup: execution was already retired; deleting its pod"
-                    );
-                }
-                match delete_sandbox_pod_if_uid(&k8s, &pod_name, &pod_uid).await {
-                    Ok(()) => {
-                        tracing::warn!(
-                            sandbox_id = %sandbox_id,
-                            pod_name = %pod_name,
-                            "cancel cleanup: sandbox pod delete issued successfully"
-                        );
-                    }
-                    Err(err) if classify_fenced_pod_delete_error(&err).is_some() => {
-                        tracing::info!(
-                            sandbox_id = %sandbox_id,
-                            pod_name = %pod_name,
-                            error = %err,
-                            "cancel cleanup: created pod already absent or superseded"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::error!(
-                            sandbox_id = %sandbox_id,
-                            pod_name = %pod_name,
-                            error = %err,
-                            "cancel cleanup: failed to delete sandbox pod — pod may be orphaned"
-                        );
-                    }
-                }
+                store
+                    .run_bounded_cancel_cleanup(
+                        &k8s,
+                        (&pod_name, pod_uid.as_ref()),
+                        ck,
+                        (claim_updated_at, claim_expires_at),
+                        &shutdown,
+                    )
+                    .await;
             }
             .instrument(cleanup_span),
         );
     }
 }
 
-/// Retire the execution a create claimed, fenced on its generation and
-/// activation attempt, when the create gives up before sending its pod
-/// create. This is the release the pod-create failure arm of
-/// `create_execution` runs, from the same database state. Fenced and
-/// idempotent: a repeat, or a release racing a newer execution, changes
-/// nothing.
+/// Fenced, idempotent claim release for a create abandoned before pod create.
 async fn release_claimed_execution(
     store: K8sStore,
     sandbox_id: SandboxId,
     generation: i64,
     activation_attempt_id: SandboxActivationAttemptId,
-) {
-    if let Err(error) = store
-        .forget_pod_tracking_if_generation_and_attempt(
-            sandbox_id,
-            generation,
-            activation_attempt_id,
-            None,
-        )
-        .await
-    {
-        tracing::warn!(
-            sandbox_id = %sandbox_id,
-            generation,
-            error = %error,
-            "failed to release the Kubernetes execution claimed by a create that ended before \
-             its pod; leaving it to sandbox cleanup"
-        );
+    claim_witness: Option<(time::OffsetDateTime, Option<uuid::Uuid>)>,
+) -> bool {
+    let f = store.forget_pod_tracking_if_generation_and_attempt(
+        sandbox_id,
+        generation,
+        activation_attempt_id,
+        claim_witness,
+        Some(Duration::from_secs(4)),
+    );
+    match tokio::time::timeout(Duration::from_secs(5), f).await {
+        Ok(Ok(_)) => true,
+        other => {
+            tracing::warn!(%sandbox_id, generation, ?other, "unclaimed Kubernetes execution release did not commit; leaving to reconciliation");
+            false
+        }
     }
 }
 
@@ -1474,4 +1458,28 @@ pub(super) fn current_pod_ip_with_source(
 
 pub(super) fn assigned_pod_node_name(pod: &SandboxPodView) -> Option<&str> {
     pod.node_name().filter(|node_name| !node_name.is_empty())
+}
+
+pub(super) enum DeleteConflictCheck {
+    Absent,
+    Replaced,
+    StillPresentOrInconclusive,
+}
+
+pub(super) async fn confirm_delete_conflict_uid(
+    k8s: &KubernetesState,
+    pod_name: &str,
+    expected_uid: &PodUid,
+    deadline: tokio::time::Instant,
+) -> DeleteConflictCheck {
+    use DeleteConflictCheck as C;
+    if tokio::time::Instant::now() >= deadline {
+        return C::StillPresentOrInconclusive;
+    }
+    match tokio::time::timeout_at(deadline, crate::fetch_sandbox_pod_uncached(k8s, pod_name)).await
+    {
+        Ok(Ok(None)) => C::Absent,
+        Ok(Ok(Some(p))) if p.uid().is_some_and(|u| u != expected_uid.as_str()) => C::Replaced,
+        _ => C::StillPresentOrInconclusive,
+    }
 }

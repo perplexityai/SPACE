@@ -432,6 +432,9 @@ pub struct CreateExecutionRequest<'a> {
     pub template_network_policy: &'a NetworkPolicyV1,
     pub template_network_policy_generation: u64,
     pub restore_from: Option<SnapshotRef<'a>>,
+    /// Restore-operation lease token stamped on a disk-fork destination sandbox
+    /// while its lifecycle is `restoring`; `None` for cold creates (`creating`).
+    pub restore_lease_token: Option<uuid::Uuid>,
     pub wait_until_ready: bool,
     /// The caller's cap on a `wait_until_ready` create's wait for its guest,
     /// below the substrate's own bound; see

@@ -5601,6 +5601,7 @@ async fn forget_pod_tracking_if_generation_does_not_forget_successor_attempt(
                 execution.generation,
                 stale_attempt,
                 None,
+                None,
             )
             .await?,
         "a stale activation must not retire a successor that reused its generation"
