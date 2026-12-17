@@ -112,7 +112,6 @@ space_rust_test(
         "src/lib.rs",
         "src/metrics/operations.rs",
         "src/metrics/sandbox_fork.rs",
-        "src/payload_scrub_index_tests.rs",
         "src/public_api_error.rs",
         "src/public_operation_driver.rs",
         "src/public_operation_driver/tests.rs",
