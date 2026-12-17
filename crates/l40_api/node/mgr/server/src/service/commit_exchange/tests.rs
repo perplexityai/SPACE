@@ -465,6 +465,15 @@ fn a_pending_clone_is_never_captured_restored_or_joined_by_a_second_trial() {
         tonic::Code::FailedPrecondition
     );
     launch_source::refuse_other_trial_clones(&fx.sandbox, &fx.disk).unwrap();
+    launch_source::open_clone_rootfs_in(&fx.sandbox, &fx.disk).unwrap();
+    // A second trial boots neither disk, since the config is the first's.
+    let second = other.snapshot_name();
+    btrfs::snapshot(&fx.instance(), &fx.snapshots(), second.as_ref(), false).unwrap();
+    for disk in [&fx.disk, &other] {
+        let refused = launch_source::open_clone_rootfs_in(&fx.sandbox, disk);
+        assert_eq!(code(refused), tonic::Code::FailedPrecondition);
+    }
+    artifact_fs::remove_at(&fx.snapshots(), second.as_ref()).unwrap();
     launch_source::prepare_pinned_clone_in(&fx.sandbox, &fx.disk, 4242).unwrap();
     let owner =
         |path: &Path| std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(path).unwrap());

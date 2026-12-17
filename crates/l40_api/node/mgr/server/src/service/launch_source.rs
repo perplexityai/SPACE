@@ -260,6 +260,8 @@ pub(super) fn open_clone_rootfs(disk: &AttemptDisk) -> Result<File, Status> {
 
 pub(super) fn open_clone_rootfs_in(sandbox: &File, disk: &AttemptDisk) -> Result<File, Status> {
     let clone = open_pending_clone(sandbox, disk)?;
+    // The shared VM config was prepared for the one writable trial.
+    refuse_other_trial_clones(sandbox, disk)?;
     trusted_paths::open_regular_file(&clone, ROOTFS.as_ref())
 }
 
