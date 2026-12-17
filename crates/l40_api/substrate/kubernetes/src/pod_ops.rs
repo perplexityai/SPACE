@@ -52,7 +52,7 @@ use ensure_pod::restore_placement_sample;
 use ensure_pod::runtime_upgrade_stale_reason;
 pub(super) use read::{
     LiveExecutionSnapshot, NodeLookupCoalescer, PodGetFailure, PooledClaimPodObservation,
-    ReadinessFallback, ReadinessPersistedState, ResolutionGetKind,
+    ReadinessFallback, ReadinessFallbackLookup, ReadinessPersistedState, ResolutionGetKind,
 };
 #[cfg(test)]
 pub(crate) use read::{
