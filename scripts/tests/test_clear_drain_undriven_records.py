@@ -444,8 +444,13 @@ class LocalSnapshotScriptTests(unittest.TestCase):
         self.assertEqual((code, seen["state"], skips),
                          (12, "capture_without_metadata", ["local_capture_is_not_the_stored_capture"]))
 
-    def test_suspend_staging_directory_is_a_capture(self) -> None:
-        (self.sandbox / "snapshots").mkdir(parents=True)
+    def test_suspend_staging_directory_is_a_capture_once_it_holds_one(self) -> None:
+        staging = self.sandbox / "snapshots"
+        staging.mkdir(parents=True)  # left behind empty after every suspend
+        self.assertEqual(self.read(), (11, {"state": "no_local_capture"}, []))
+        (self.snapshot_dir() / "snapshot.json").write_text(local_meta(self.STORED))
+        self.assertEqual(self.read()[0::2], (0, []))
+        (staging / "staged-capture").mkdir()
         code, seen, skips = self.read()
         self.assertEqual((code, seen["state"], skips),
                          (12, "capture_without_metadata", ["local_capture_is_not_the_stored_capture"]))
@@ -475,6 +480,12 @@ class LocalSnapshotScriptTests(unittest.TestCase):
         self.sandbox.write_text("")  # not a directory: never taken as absent
         self.assertEqual(self.read()[:2], (14, {"state": "probe_failed"}))
         self.sandbox.unlink()
+        (self.sandbox / "snapshots").mkdir(parents=True)
+        (self.sandbox / "snapshots").chmod(0)
+        self.addCleanup((self.sandbox / "snapshots").chmod, 0o700)
+        if not os.access(self.sandbox / "snapshots", os.R_OK):
+            self.assertEqual(self.read()[:2], (14, {"state": "probe_failed"}))
+        (self.sandbox / "snapshots").chmod(0o700)
         self.snapshot_dir().chmod(0)
         self.addCleanup((self.sandbox / "snapshot").chmod, 0o700)
         if os.access(self.sandbox / "snapshot", os.R_OK):

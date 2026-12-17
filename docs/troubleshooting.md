@@ -378,8 +378,9 @@ record, and a `created` one whose sandbox is `suspended`, the tool also reads
 the record's cache directory on the node through the sandbox-manager pod that
 then receives the delete: it must hold no local capture, or only the stored
 capture. A local capture is `snapshot/snapshot.json`, `snapshot/vmstate`
-(which a later start adopts even without metadata) or the suspend staging
-directory `snapshots/`; a `snapshot.json` must name the stored capture's
+(which a later start adopts even without metadata) or an entry in the suspend
+staging directory `snapshots/`, which otherwise stays behind empty after a
+suspend; a `snapshot.json` must name the stored capture's
 `local_artifact_id`. A cache it can't read, or a `snapshot` directory holding
 neither file, skips the record. This proves nothing about which snapshot a wake
 selects. For a row flagged `stored_capture_predates_placement` in the manifest,

@@ -100,8 +100,9 @@ DEFAULT_MIN_AGE_HOURS = 24
 #   snapshot/vmstate        what a later start adopts as a capture on its own
 #                           (service/start.rs, `adopt_suspended`), with or
 #                           without metadata;
-#   snapshots/              the suspend staging parent of a capture not yet
-#                           published (suspend_snapshot_publication.rs).
+#   snapshots/<entry>       a capture staged by a suspend and not yet
+#                           published (suspend_snapshot_publication.rs); the
+#                           staging parent itself stays behind empty.
 SANDBOX_CACHE_DIR = "/space/cache/firecracker/sandboxes"
 # Run in the sandbox-manager container as `sh -c SCRIPT sh <root> <id>`. Only
 # exit 0 prints, and what it prints is snapshot.json's content. A path is
@@ -112,7 +113,11 @@ root=$1; d=$1/$2; s=$1/$2/snapshot
 [ -r "$root" ] && [ -x "$root" ] || exit 14
 if [ ! -e "$d" ] && [ ! -L "$d" ]; then exit 11; fi
 [ -d "$d" ] && [ -r "$d" ] && [ -x "$d" ] || exit 14
-if [ -e "$d/snapshots" ] || [ -L "$d/snapshots" ]; then exit 12; fi
+t=$1/$2/snapshots
+if [ -e "$t" ] || [ -L "$t" ]; then
+  staged=$(ls -A -- "$t") || exit 14
+  [ -z "$staged" ] || exit 12
+fi
 if [ ! -e "$s" ] && [ ! -L "$s" ]; then exit 11; fi
 [ -d "$s" ] && [ -r "$s" ] && [ -x "$s" ] || exit 14
 if [ -e "$s/snapshot.json" ]; then exec cat -- "$s/snapshot.json"; fi
