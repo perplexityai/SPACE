@@ -2787,6 +2787,10 @@ impl SandboxManagerService {
             }
         };
         let pid = jailer_resp.pid;
+        // Reported as soon as Firecracker launches with the clamped memory, so
+        // pre-launch failures count no clamp and later sidecar/activation
+        // failures still preserve the clamp signal.
+        memory_policy.report_clamp(id, MemoryClampOperation::Start);
         let (spaced_host_result, netgtw_result) = {
             let mut spaced_host_client = node_client.clone();
             let launch_spaced_host = async {
@@ -2932,9 +2936,6 @@ impl SandboxManagerService {
         }
         drop(activation_fence);
         drop(activation_lock_owner);
-        // Reported once the VM runs with the clamped memory, so a start that
-        // fails before launch counts no clamp.
-        memory_policy.report_clamp(id, MemoryClampOperation::Start);
         emit_runtime_activated_event(RuntimeActivatedEvent {
             sandbox_id: id,
             boot_type: "fresh",
