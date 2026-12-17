@@ -15,7 +15,7 @@ use kube::runtime::watcher::Event;
 use pplx_space_node_api_sim::{
     ScriptedWorker, ScriptedWorkerConfig, WORKER_NODE, start_scripted_worker,
 };
-use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
 use sqlx::PgPool;
 
 use super::super::pod_reflector::{PodEventSignal, PodEvents};
@@ -27,6 +27,7 @@ use super::super::test_fixtures::{
 };
 use super::super::test_fixtures::{node_api_pod_on_node, substrate_with_inventory_caches_and_pool};
 use super::*;
+use crate::adapter::KueueTimeoutResolution;
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use pplx_space_sandbox_test_fixtures::{insert_running_k8s_execution, insert_unplaced_k8s_sandbox};
 
@@ -1153,6 +1154,447 @@ async fn reflector_kueue_admission_timeout_reports_timed_out_without_deleting_po
         "wait_ready must not delete the pod before create_execution retires execution tracking"
     );
     assert_no_kube_gets_or_watches(&log);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum KueueTimeoutDeleteReply {
+    Deleted,
+    NotFound,
+}
+
+async fn setup_claimed_k8s_create_execution(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    pod_name: &str,
+    pod_uid: &str,
+) -> Result<(SandboxActivationAttemptId, time::OffsetDateTime), BoxError> {
+    insert_unplaced_k8s_sandbox(pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+    let attempt_id = SandboxActivationAttemptId::new();
+    let updated_at: time::OffsetDateTime = sqlx::query_scalar(
+        "UPDATE sandbox_k8s_executions \
+         SET activation_attempt_id = $1 \
+         WHERE sandbox_id = $2 AND generation = 1 \
+         RETURNING updated_at",
+    )
+    .bind(attempt_id.as_uuid())
+    .bind(sandbox_id.as_uuid())
+    .fetch_one(pool)
+    .await?;
+    Ok((attempt_id, updated_at))
+}
+
+#[rstest::rstest]
+#[case::deleted(KueueTimeoutDeleteReply::Deleted)]
+#[case::not_found(KueueTimeoutDeleteReply::NotFound)]
+#[tokio::test(flavor = "current_thread")]
+async fn cleanup_kueue_admission_timed_out_create_deletes_then_retires_and_returns_gpu_capacity_unavailable(
+    #[case] reply: KueueTimeoutDeleteReply,
+) -> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-kueue-cleanup-g1", "kueue-cleanup-uid");
+    let (attempt_id, updated_at) =
+        setup_claimed_k8s_create_execution(&db.pool, sandbox_id, pod_name, pod_uid).await?;
+
+    let gated_pod = kueue_gated_pending_pod(pod_name, pod_uid, sandbox_id);
+    let expected_path = pod_path(pod_name);
+    let retired_during_delete = Arc::new(Mutex::new(None));
+    let retired_during_delete_for_handler = Arc::clone(&retired_during_delete);
+    let store_for_handler = crate::store::K8sStore::new(
+        db.pool.clone(),
+        "space".to_string(),
+        pplx_space_substrate::ActivationClientAttribution::default(),
+    );
+    let (client, log) = scripted_kube_client_async(move |req| {
+        let gated_pod = gated_pod.clone();
+        let expected_path = expected_path.clone();
+        let retired_during_delete = Arc::clone(&retired_during_delete_for_handler);
+        let store = store_for_handler.clone();
+        async move {
+            if req.method == Method::DELETE && req.path == expected_path {
+                let retired_now = store
+                    .execution_generation_retired(sandbox_id, 1, pod_name)
+                    .await
+                    .expect("check execution_generation_retired during DELETE");
+                *retired_during_delete.lock().unwrap() = Some(retired_now);
+                return match reply {
+                    KueueTimeoutDeleteReply::Deleted => pod_reply(&gated_pod),
+                    KueueTimeoutDeleteReply::NotFound => {
+                        kube_status(StatusCode::NOT_FOUND, "NotFound")
+                    }
+                };
+            }
+            kube_status(StatusCode::BAD_REQUEST, "BadRequest")
+        }
+    });
+    let (substrate, _writer, _events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    let timeout = KueueAdmissionTimeout {
+        pod_uid: PodUid::parse(pod_uid)?,
+        resource_version: PodResourceVersion::parse(KUEUE_GATED_RV)?,
+        timeout: Duration::from_millis(80),
+    };
+
+    let resolution = substrate
+        .cleanup_kueue_admission_timed_out_create(
+            sandbox_id, pod_name, 1, attempt_id, updated_at, &timeout,
+        )
+        .await;
+    assert!(
+        matches!(
+            resolution,
+            KueueTimeoutResolution::Finished(SubstrateError::GpuCapacityUnavailable { .. })
+        ),
+        "expected Finished(GpuCapacityUnavailable), got {resolution:?}"
+    );
+    assert_eq!(
+        *retired_during_delete.lock().unwrap(),
+        Some(false),
+        "execution must remain active while the fenced DELETE is in flight"
+    );
+    let retired = substrate
+        .store
+        .execution_generation_retired(sandbox_id, 1, pod_name)
+        .await?;
+    assert!(
+        retired,
+        "execution must be retired after fenced DELETE succeeds"
+    );
+    let deletes = requests_matching(&log, &Method::DELETE);
+    assert_eq!(deletes.len(), 1, "timed-out pod must be deleted once");
+    assert_eq!(deletes[0].path, pod_path(pod_name));
+    assert_eq!(
+        deletes[0]
+            .body
+            .as_ref()
+            .and_then(|body| body.pointer("/preconditions/uid"))
+            .and_then(|v| v.as_str()),
+        Some(pod_uid),
+    );
+    assert_eq!(
+        deletes[0]
+            .body
+            .as_ref()
+            .and_then(|body| body.pointer("/preconditions/resourceVersion"))
+            .and_then(|v| v.as_str()),
+        Some(KUEUE_GATED_RV),
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cleanup_kueue_admission_timed_out_create_retirement_failure_after_delete_returns_failed()
+-> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-kueue-retire-fail-g1", "kueue-retire-fail-uid");
+    let (_attempt_id, updated_at) =
+        setup_claimed_k8s_create_execution(&db.pool, sandbox_id, pod_name, pod_uid).await?;
+
+    let gated_pod = kueue_gated_pending_pod(pod_name, pod_uid, sandbox_id);
+    let expected_path = pod_path(pod_name);
+    let (client, log) = scripted_kube_client(move |req| {
+        if req.method == Method::DELETE && req.path == expected_path {
+            return pod_reply(&gated_pod);
+        }
+        kube_status(StatusCode::BAD_REQUEST, "BadRequest")
+    });
+    let (substrate, _writer, _events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    let timeout = KueueAdmissionTimeout {
+        pod_uid: PodUid::parse(pod_uid)?,
+        resource_version: PodResourceVersion::parse(KUEUE_GATED_RV)?,
+        timeout: Duration::from_millis(80),
+    };
+
+    // Case 1: unretired unmatched attempt (different activation_attempt_id) -> must return Failed, not GpuCapacityUnavailable.
+    let wrong_attempt = SandboxActivationAttemptId::new();
+    let res_unmatched = substrate
+        .cleanup_kueue_admission_timed_out_create(
+            sandbox_id,
+            pod_name,
+            1,
+            wrong_attempt,
+            updated_at,
+            &timeout,
+        )
+        .await;
+    assert!(
+        matches!(
+            res_unmatched,
+            KueueTimeoutResolution::Finished(SubstrateError::Failed { .. })
+        ),
+        "unconfirmed retirement must return Finished(Failed), got {res_unmatched:?}"
+    );
+    let deletes_case1 = requests_matching(&log, &Method::DELETE);
+    assert_eq!(deletes_case1.len(), 1);
+    assert_eq!(
+        deletes_case1[0]
+            .body
+            .as_ref()
+            .and_then(|body| body.pointer("/preconditions/uid"))
+            .and_then(|v| v.as_str()),
+        Some(pod_uid),
+    );
+    assert_eq!(
+        deletes_case1[0]
+            .body
+            .as_ref()
+            .and_then(|body| body.pointer("/preconditions/resourceVersion"))
+            .and_then(|v| v.as_str()),
+        Some(KUEUE_GATED_RV),
+    );
+    assert!(
+        !substrate
+            .store
+            .execution_generation_retired(sandbox_id, 1, pod_name)
+            .await?,
+        "unmatched attempt must leave execution active"
+    );
+
+    // Case 2: fresh execution + store error (closed pool) after fenced delete -> must issue one fenced DELETE and return Failed.
+    let sandbox_id_2 = SandboxId::new();
+    let (pod_name_2, pod_uid_2) = ("space-sbx-kueue-retire-err-g1", "kueue-retire-err-uid");
+    let (attempt_id_2, updated_at_2) =
+        setup_claimed_k8s_create_execution(&db.pool, sandbox_id_2, pod_name_2, pod_uid_2).await?;
+    let gated_pod_2 = kueue_gated_pending_pod(pod_name_2, pod_uid_2, sandbox_id_2);
+    let expected_path_2 = pod_path(pod_name_2);
+    let (client_2, log_2) = scripted_kube_client(move |req| {
+        if req.method == Method::DELETE && req.path == expected_path_2 {
+            return pod_reply(&gated_pod_2);
+        }
+        kube_status(StatusCode::BAD_REQUEST, "BadRequest")
+    });
+    let (substrate_2, _writer_2, _events_tx_2) =
+        build_reflector_substrate(db.pool.clone(), client_2, None);
+    let timeout_2 = KueueAdmissionTimeout {
+        pod_uid: PodUid::parse(pod_uid_2)?,
+        resource_version: PodResourceVersion::parse(KUEUE_GATED_RV)?,
+        timeout: Duration::from_millis(80),
+    };
+
+    db.pool.close().await;
+    let res_store = substrate_2
+        .cleanup_kueue_admission_timed_out_create(
+            sandbox_id_2,
+            pod_name_2,
+            1,
+            attempt_id_2,
+            updated_at_2,
+            &timeout_2,
+        )
+        .await;
+    let deletes_case2 = requests_matching(&log_2, &Method::DELETE);
+    assert_eq!(
+        deletes_case2.len(),
+        1,
+        "closed-pool case must issue exactly one fenced DELETE"
+    );
+    assert_eq!(
+        deletes_case2[0]
+            .body
+            .as_ref()
+            .and_then(|body| body.pointer("/preconditions/uid"))
+            .and_then(|v| v.as_str()),
+        Some(pod_uid_2),
+    );
+    assert_eq!(
+        deletes_case2[0]
+            .body
+            .as_ref()
+            .and_then(|body| body.pointer("/preconditions/resourceVersion"))
+            .and_then(|v| v.as_str()),
+        Some(KUEUE_GATED_RV),
+    );
+    assert!(
+        matches!(
+            res_store,
+            KueueTimeoutResolution::Finished(SubstrateError::Failed { .. })
+        ),
+        "store failure during retirement must return Finished(Failed), got {res_store:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cleanup_kueue_admission_timed_out_create_precondition_failed_resumes_readiness_with_active_execution()
+-> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-kueue-admit-race-g1", "kueue-admit-race-uid");
+    let (attempt_id, updated_at) =
+        setup_claimed_k8s_create_execution(&db.pool, sandbox_id, pod_name, pod_uid).await?;
+
+    let stale_gated = kueue_gated_pending_pod(pod_name, pod_uid, sandbox_id);
+    let stale_gated_for_get = stale_gated.clone();
+    let first_get_observed = Arc::new(tokio::sync::Notify::new());
+    let first_get_observed_for_handler = Arc::clone(&first_get_observed);
+    let expected_path = pod_path(pod_name);
+    let (client, log) = scripted_kube_client(move |req| {
+        if req.method == Method::DELETE && req.path == expected_path {
+            return kube_status(StatusCode::CONFLICT, "Conflict");
+        }
+        if req.method == Method::GET && req.path == expected_path {
+            first_get_observed_for_handler.notify_one();
+            return pod_reply(&stale_gated_for_get);
+        }
+        kube_status(StatusCode::BAD_REQUEST, "BadRequest")
+    });
+    let (mut substrate, writer, events_tx) =
+        build_reflector_substrate(db.pool.clone(), client, None);
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(50));
+
+    let timeout = KueueAdmissionTimeout {
+        pod_uid: PodUid::parse(pod_uid)?,
+        resource_version: PodResourceVersion::parse(KUEUE_GATED_RV)?,
+        timeout: Duration::from_millis(50),
+    };
+    let resolution = substrate
+        .cleanup_kueue_admission_timed_out_create(
+            sandbox_id, pod_name, 1, attempt_id, updated_at, &timeout,
+        )
+        .await;
+    assert!(
+        matches!(resolution, KueueTimeoutResolution::PreconditionConflict),
+        "409 PreconditionFailed must return PreconditionConflict, got {resolution:?}"
+    );
+    assert!(
+        !substrate
+            .store
+            .execution_generation_retired(sandbox_id, 1, pod_name)
+            .await?,
+        "execution must remain active after 409 PreconditionFailed so admitted pod is never orphaned"
+    );
+    let deletes = requests_matching(&log, &Method::DELETE);
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(
+        deletes[0]
+            .body
+            .as_ref()
+            .and_then(|body| body.pointer("/preconditions/resourceVersion"))
+            .and_then(|v| v.as_str()),
+        Some(KUEUE_GATED_RV),
+    );
+
+    // Resuming readiness with `refused_kueue_rvs` must not suppress live
+    // fallback GETs while the reflector is healthy, must not re-trigger
+    // KueueAdmissionTimedOut on any refused RV even after the Kueue timeout
+    // elapses, and must resolve the pod IP once the admitted pod arrives.
+    apply_pod(&writer, &events_tx, pod_name, stale_gated);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let driver = tokio::spawn(async move {
+        tokio::select! {
+            _ = first_get_observed.notified() => {}
+            _ = done_rx => return,
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut admitted = sandbox_pod(
+            pod_name,
+            pod_uid,
+            sandbox_id,
+            1,
+            "Running",
+            Some("10.0.0.77"),
+        );
+        admitted.metadata.resource_version = Some("43".to_string());
+        admitted.spec.get_or_insert_with(Default::default).node_name =
+            Some(WORKER_NODE.to_string());
+        apply_pod(&writer, &events_tx, pod_name, admitted);
+    });
+    let target = PodProxyWaitTarget {
+        generation: 1,
+        pod_name,
+        pod_uid: Some(pod_uid),
+    };
+    let refused_rvs = std::collections::HashSet::from([
+        "41".to_string(),
+        timeout.resource_version.as_str().to_owned(),
+    ]);
+    let outcome = substrate
+        .wait_for_pod_ip_assignment(
+            SandboxApiMetricIdentity::native("create"),
+            sandbox_id,
+            &target,
+            Instant::now() + Duration::from_secs(2),
+            None,
+            PreIpWaitOptions {
+                handoff: None,
+                kueue_timeout_action: KueueAdmissionTimeoutAction::DetectOwnedPod,
+                refused_kueue_rvs: Some(&refused_rvs),
+                kueue_gate_timer: None,
+            },
+        )
+        .await?;
+    let _ = done_tx.send(());
+    driver.await?;
+    assert!(
+        !requests_matching(&log, &Method::GET).is_empty(),
+        "refused cached RV must allow live fallback GETs while reflector is healthy"
+    );
+    match outcome {
+        PodIpWaitOutcome::Assigned(ip, _) => assert_eq!(ip.to_string(), "10.0.0.77"),
+        other => panic!("expected Assigned after resuming readiness, got {other:?}"),
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cleanup_kueue_admission_timed_out_create_delete_error_preserves_active_execution()
+-> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-kueue-del-err-g1", "kueue-del-err-uid");
+    let (attempt_id, updated_at) =
+        setup_claimed_k8s_create_execution(&db.pool, sandbox_id, pod_name, pod_uid).await?;
+
+    let expected_path = pod_path(pod_name);
+    let (client, log) = scripted_kube_client(move |req| {
+        if req.method == Method::DELETE && req.path == expected_path {
+            return kube_status(StatusCode::INTERNAL_SERVER_ERROR, "InternalError");
+        }
+        kube_status(StatusCode::BAD_REQUEST, "BadRequest")
+    });
+    let (substrate, _writer, _events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    let timeout = KueueAdmissionTimeout {
+        pod_uid: PodUid::parse(pod_uid)?,
+        resource_version: PodResourceVersion::parse(KUEUE_GATED_RV)?,
+        timeout: Duration::from_millis(80),
+    };
+
+    let resolution = substrate
+        .cleanup_kueue_admission_timed_out_create(
+            sandbox_id, pod_name, 1, attempt_id, updated_at, &timeout,
+        )
+        .await;
+    assert!(
+        matches!(resolution, KueueTimeoutResolution::TransientDeleteFailure),
+        "transient delete error must return TransientDeleteFailure, got {resolution:?}"
+    );
+    assert!(
+        !substrate
+            .store
+            .execution_generation_retired(sandbox_id, 1, pod_name)
+            .await?,
+        "execution must remain active after delete error so create stays alive and ownership is preserved"
+    );
+    let deletes = requests_matching(&log, &Method::DELETE);
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(
+        deletes[0]
+            .body
+            .as_ref()
+            .and_then(|body| body.pointer("/preconditions/uid"))
+            .and_then(|v| v.as_str()),
+        Some(pod_uid),
+    );
+    assert_eq!(
+        deletes[0]
+            .body
+            .as_ref()
+            .and_then(|body| body.pointer("/preconditions/resourceVersion"))
+            .and_then(|v| v.as_str()),
+        Some(KUEUE_GATED_RV),
+    );
     Ok(())
 }
 
