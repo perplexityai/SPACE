@@ -165,7 +165,8 @@ impl SandboxManagerService {
     /// Repeat the attempt's commit before holding its row. A node-manager that
     /// died between the exchange and the seal reports the attempt committed
     /// with its displaced copy still writable; the repeat only seals it.
-    /// Best effort: the row is held either way.
+    /// Best effort: the row is held either way. The node refuses a commit
+    /// without a fence, so a row with none skips the repeat.
     async fn reseal_committed_attempt_disk(
         &self,
         client: &mut NodeManagerGrpcClient,
@@ -173,14 +174,18 @@ impl SandboxManagerService {
         attempt: SandboxActivationAttemptId,
     ) {
         let result = async {
-            let execution_fence = read_node_execution_fence(&self.db, sandbox_id)?;
+            let Some(execution_fence) = read_node_execution_fence(&self.db, sandbox_id)? else {
+                tracing::warn!(sandbox_id, %attempt, "committed attempt disk has no fence to reseal under");
+                return Ok(());
+            };
             client
                 .commit_attempt_disk(CommitAttemptDiskRequest {
                     sandbox_id: sandbox_id.to_string(),
                     attempt_id: attempt_id_wire(attempt),
-                    execution_fence: execution_fence.map(Into::into),
+                    execution_fence: Some(execution_fence.into()),
                 })
                 .await
+                .map(drop)
         }
         .await;
         if let Err(error) = result {
