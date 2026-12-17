@@ -63,6 +63,24 @@ fn bind_attempt(conn: &crate::db::Connection, id: &str, attempt: SandboxActivati
     .unwrap();
 }
 
+/// Record `attempt` as the one the row's restore upgrade staged, or none.
+fn set_staged_attempt(
+    conn: &crate::db::Connection,
+    id: &str,
+    attempt: Option<SandboxActivationAttemptId>,
+) {
+    conn.execute(
+        "UPDATE sandboxes SET restore_upgrade_staged_attempt_id = NULLIF(?2, '') WHERE id = ?1",
+        [
+            id.to_string(),
+            attempt
+                .map(|attempt| attempt.to_string())
+                .unwrap_or_default(),
+        ],
+    )
+    .unwrap();
+}
+
 /// The row is in `state`, binding E0 and pinning its checkpoint when it's
 /// `suspended`, or binding E1 with no pin when it's `started`. `disk` is
 /// `None` for no attempt snapshot at all.
@@ -105,6 +123,8 @@ fn leftover(state: SandboxState, disk: Option<AttemptDiskState>) -> Leftover {
         .join("snapshots")
         .join(attempt_disk_name(attempt));
     if disk.is_some() {
+        // The restore records staging before it asks the node to stage.
+        set_staged_attempt(&conn, &id, Some(attempt));
         std::fs::create_dir_all(&attempt_dir).unwrap();
         std::fs::write(attempt_dir.join("rootfs.ext4"), DISPLACED).unwrap();
     }
@@ -398,6 +418,43 @@ async fn an_uncommitted_leftover_copy_is_discarded_and_the_retry_passes() {
     assert_eq!(row.state.lifecycle(), SandboxState::Suspended);
     leftover.assert_e0_row(&row, "discarded");
     leftover.assert_e0_bytes("discarded");
+    leftover.shut_down().await;
+}
+
+/// A snapshot under an attempt's exact name that the row never recorded
+/// staging, such as a read-only one an operator took through the node API
+/// before this release, isn't discarded: the row is held and its bytes
+/// survive.
+#[tokio::test]
+async fn an_unstaged_snapshot_under_an_attempt_name_is_held_not_deleted() {
+    let leftover = leftover(SandboxState::Suspended, Some(AttemptDiskState::Pending));
+    set_staged_attempt(&leftover.service.db.lock().unwrap(), &leftover.id, None);
+    let refused = leftover
+        .service
+        .refuse_unsettled_restore_upgrade_unlocked(&leftover.id)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    assert!(
+        refused
+            .message()
+            .contains(RESTORE_UPGRADE_UNSETTLED_ATTEMPT_DISK)
+    );
+    assert_eq!(leftover.deleted(), Vec::<String>::new());
+    assert_eq!(
+        std::fs::read(
+            leftover
+                .sandbox_dir()
+                .join("snapshots")
+                .join(attempt_disk_name(leftover.attempt))
+                .join("rootfs.ext4")
+        )
+        .unwrap(),
+        DISPLACED
+    );
+    let row = leftover.row();
+    assert_eq!(row.state.lifecycle(), SandboxState::Quarantined);
+    leftover.assert_e0_bytes("unstaged");
     leftover.shut_down().await;
 }
 

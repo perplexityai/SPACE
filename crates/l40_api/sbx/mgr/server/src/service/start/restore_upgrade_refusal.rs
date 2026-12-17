@@ -10,9 +10,10 @@
 //!
 //! The check reads one directory and asks node-manager about an attempt only
 //! when that attempt's snapshot exists, so an ordinary sandbox pays a
-//! `read_dir`. It deletes only two things: an attempt's uncommitted copy, and
-//! a committed attempt's displaced `instance/` once the row records that
-//! its target bind committed that attempt. Anything else is held for an
+//! `read_dir`. It deletes only two things: an attempt's uncommitted copy once
+//! the row records staging or binding that attempt, and a committed
+//! attempt's displaced `instance/` once the row records that its target bind
+//! committed that attempt. Anything else is held for an
 //! operator, deleting nothing. An attempt whose cleanup episode is still
 //! outstanding is left to the episode's owner: its activation, or the
 //! cleanup executor once a failure or startup recovery requested it. That
@@ -53,6 +54,9 @@ pub(in crate::service) const RESTORE_UPGRADE_SUPERSEDED_CHECKPOINT: &str =
 const HELD_REASON: &str = "a restore upgrade's attempt disk is committed, \
      but the row doesn't bind its target";
 
+const UNOWNED_REASON: &str = "a snapshot under a restore upgrade attempt's name \
+     wasn't staged by one";
+
 /// What SQLite says about one attempt.
 #[derive(Debug)]
 enum AttemptRecord {
@@ -64,6 +68,8 @@ enum AttemptRecord {
     Quarantined,
     /// The row records the attempt as the one its target bind committed.
     Committed,
+    /// The row records staging the attempt's disk, but not binding it.
+    Staged,
     /// No episode and no record of the attempt: the episode was compensated
     /// ordinarily, or the bind never committed, so the row can't be shown
     /// to bind the target.
@@ -142,7 +148,7 @@ impl SandboxManagerService {
                  is outstanding; retry"
             ))),
             (_, AttemptRecord::Quarantined) => Err(unsettled(attempt, disk, "the row is held")),
-            (AttemptDiskState::Pending, AttemptRecord::Committed | AttemptRecord::Unproven) => {
+            (AttemptDiskState::Pending, AttemptRecord::Committed | AttemptRecord::Staged) => {
                 // Never committed, so the row still binds what `instance/`
                 // holds. The retry finds no leftover.
                 discard_pending_attempt_disk(client, sandbox_id, attempt).await?;
@@ -151,12 +157,18 @@ impl SandboxManagerService {
                      uncommitted copy; retry"
                 )))
             }
-            (disk, AttemptRecord::Committed | AttemptRecord::Unproven) => {
+            (AttemptDiskState::Pending, AttemptRecord::Unproven) => {
+                // Nothing shows a restore upgrade made it, so it may be a
+                // snapshot someone took under the name. It isn't deleted.
+                self.hold_row(sandbox_id, UNOWNED_REASON)?;
+                Err(unsettled(attempt, disk, "the row is held for an operator"))
+            }
+            (disk, AttemptRecord::Committed | AttemptRecord::Staged | AttemptRecord::Unproven) => {
                 if disk == AttemptDiskState::Committed {
                     self.reseal_committed_attempt_disk(client, sandbox_id, attempt)
                         .await;
                 }
-                self.hold_row(sandbox_id)?;
+                self.hold_row(sandbox_id, HELD_REASON)?;
                 Err(unsettled(attempt, disk, "the row is held for an operator"))
             }
         }
@@ -209,6 +221,8 @@ impl SandboxManagerService {
             });
         let bound = crate::db::read::restore_upgrade_bound_attempt(&conn, sandbox_id)
             .map_err(|e| Status::internal(format!("read restore upgrade bound attempt: {e}")))?;
+        let staged = crate::db::read::restore_upgrade_staged_attempt(&conn, sandbox_id)
+            .map_err(|e| Status::internal(format!("read restore upgrade staged attempt: {e}")))?;
         drop(conn);
         let row = self.lookup_sandbox(sandbox_id)?;
         let lifecycle = row.state.lifecycle();
@@ -222,12 +236,13 @@ impl SandboxManagerService {
             // target, and nothing else writes it, so it holds through any
             // later suspend. Without it the row may still bind the copy.
             None if bound == Some(attempt) => AttemptRecord::Committed,
+            None if staged == Some(attempt) => AttemptRecord::Staged,
             None => AttemptRecord::Unproven,
         })
     }
 
     /// Quarantine the row in whatever lifecycle it's in, for an operator.
-    fn hold_row(&self, sandbox_id: &str) -> Result<(), Status> {
+    fn hold_row(&self, sandbox_id: &str, reason: &str) -> Result<(), Status> {
         let row = self.lookup_sandbox(sandbox_id)?;
         let conn = self.db_conn()?;
         let held = crate::db::mark_quarantined_from_state(
@@ -236,7 +251,7 @@ impl SandboxManagerService {
             row.state.lifecycle(),
             SandboxQuarantineSource::SbxManager,
             SandboxQuarantineReasonCode::RestoreActivationInterrupted,
-            HELD_REASON,
+            reason,
             SandboxQuarantineNextAction::RequiresOperatorAttention,
         )
         .map_err(|e| Status::internal(format!("hold restore upgrade row: {e}")))?;
