@@ -1257,13 +1257,10 @@ pub(super) enum NetGatewayInstall {
     /// An install started within [`NET_GATEWAY_INSTALL_WAIT`]. Until it
     /// finishes, the gateway still shows its previous policy, or none.
     Installing,
-    /// The installed policy is in force, since the gateway's last state
-    /// change at `since_unix_ms`. Every state change moves that time.
-    Ready { since_unix_ms: u64 },
-    /// Any other state the gateway reports.
+    /// The installed policy is in force.
+    Ready,
+    /// Anything else, including a state the gateway couldn't report.
     Other,
-    /// The gateway didn't report its state in time.
-    Unread,
 }
 
 /// Read the sandbox's gateway's network state.
@@ -1282,7 +1279,7 @@ pub(super) async fn net_gateway_install(sandbox_id: &str) -> NetGatewayInstall {
     .ok()
     .flatten();
     let now_unix_ms = u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap_or(0);
-    state.map_or(NetGatewayInstall::Unread, |state| {
+    state.map_or(NetGatewayInstall::Other, |state| {
         net_gateway_install_from_state(&state, now_unix_ms)
     })
 }
@@ -1293,9 +1290,7 @@ fn net_gateway_install_from_state(
 ) -> NetGatewayInstall {
     use pplx_space_net_gateway_client::proto::NetworkState;
     match NetworkState::try_from(state.state) {
-        Ok(NetworkState::Ready) => NetGatewayInstall::Ready {
-            since_unix_ms: state.last_transition_unix_ms,
-        },
+        Ok(NetworkState::Ready) => NetGatewayInstall::Ready,
         Ok(NetworkState::PendingPolicy)
             if now_unix_ms
                 .checked_sub(state.last_transition_unix_ms)

@@ -113,14 +113,14 @@ enum InstalledPolicy {
 
 /// What the running gateway holds. Its network state, read with
 /// `read_install`, is read before its policy, read with `read_policy`, and the
-/// policy counts only if the gateway was ready when it was read: part-way
-/// through an install, including a reload of the policy it already holds, the
-/// gateway still shows that policy, which isn't in force yet, and a pull would
-/// repeat the install. A gateway reports its state with its policy, from the
-/// same snapshot; for one that predates that, the state is read again after
-/// the policy and must not have moved. Fails only when the policy read does.
+/// policy counts only if the gateway reports it ready in the same snapshot:
+/// part-way through an install, including a reload of the policy it already
+/// holds, the gateway still shows that policy, which isn't in force yet, and a
+/// pull would repeat the install. A gateway that doesn't report its state with
+/// its policy can't show that, so it's refreshed. Fails only when the policy
+/// read does.
 async fn installed_policy<I, P>(
-    read_install: impl Fn() -> I,
+    read_install: impl FnOnce() -> I,
     read_policy: impl FnOnce() -> P,
     holds_effective: impl FnOnce(&FetchedNetworkPolicy) -> bool,
 ) -> Result<InstalledPolicy, Status>
@@ -129,30 +129,17 @@ where
     P: std::future::Future<Output = Result<FetchedNetworkPolicy, Status>>,
 {
     use pplx_space_net_gateway_client::proto::NetworkState;
-    let install = read_install().await;
-    match install {
+    match read_install().await {
         NetGatewayInstall::Installing => return Ok(InstalledPolicy::Pending),
-        NetGatewayInstall::Other | NetGatewayInstall::Unread => {
-            return Ok(InstalledPolicy::Differs);
-        }
-        NetGatewayInstall::Ready { .. } => {}
+        NetGatewayInstall::Other => return Ok(InstalledPolicy::Differs),
+        NetGatewayInstall::Ready => {}
     }
     let current = read_policy().await?;
-    let held = holds_effective(&current);
-    match current.state {
-        NetworkState::Unspecified => {}
-        NetworkState::Ready if held => return Ok(InstalledPolicy::Matches),
-        NetworkState::PendingPolicy => return Ok(InstalledPolicy::Pending),
-        _ => return Ok(InstalledPolicy::Differs),
-    }
-    Ok(match read_install().await {
-        unchanged if unchanged == install && held => InstalledPolicy::Matches,
-        unchanged if unchanged == install => InstalledPolicy::Differs,
-        NetGatewayInstall::Other => InstalledPolicy::Differs,
-        // Moved, or no answer: inconclusive, so read again later.
-        NetGatewayInstall::Installing
-        | NetGatewayInstall::Ready { .. }
-        | NetGatewayInstall::Unread => InstalledPolicy::Pending,
+    Ok(match current.state {
+        NetworkState::Ready if holds_effective(&current) => InstalledPolicy::Matches,
+        NetworkState::PendingPolicy => InstalledPolicy::Pending,
+        // Any other state, or none from a gateway that predates reporting it.
+        _ => InstalledPolicy::Differs,
     })
 }
 
