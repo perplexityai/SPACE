@@ -47,7 +47,10 @@ pub(crate) enum PodGet<T = std::sync::Arc<SandboxPodView>> {
 /// deletes the pod — owned create retires the execution record first and only
 /// then issues the UID + `resourceVersion`-fenced delete.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "wired by stacked Kueue admission-timeout cleanup PR #3385"
+)]
 pub(super) enum KueueAdmissionTimeoutAction {
     #[default]
     ObserveOnly,
@@ -69,20 +72,29 @@ pub(super) enum ReflectPodIpOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "wired by stacked Kueue admission-timeout cleanup PR #3385"
+)]
 pub(super) enum PodIpWaitOutcome {
     Assigned(PodIp, PodIpSource),
     TimedOut,
     KueueAdmissionTimedOut(KueueAdmissionTimeout),
 }
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "wired by stacked Kueue admission-timeout cleanup PR #3385"
+)]
 pub(super) enum OwnedCreatePodProxyOutcome {
     Ready(PodIp, Box<ExecutionBinding>),
     KueueAdmissionTimedOut(KueueAdmissionTimeout),
 }
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "wired by stacked Kueue admission-timeout cleanup PR #3385"
+)]
 pub(super) struct OwnedCreateKueueWait<'a> {
     pub refused_rvs: Option<&'a std::collections::HashSet<String>>,
     pub gate_timer: &'a mut KueueGateTimer,
@@ -1300,7 +1312,10 @@ impl KubernetesSubstrate {
         })
     }
 
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "wired by stacked Kueue admission-timeout cleanup PR #3385"
+    )]
     pub(super) fn wait_for_owned_create_pod_proxy_reachable<'a>(
         &'a self,
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
