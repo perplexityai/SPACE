@@ -275,6 +275,10 @@ pub struct SandboxCreate<'a> {
     pub name: Option<&'a str>,
     pub user_id: UserId,
     pub org_id: OrgId,
+    /// The tenant the caller named in `x-tenant-id`, the source's tenant for a
+    /// fork, or `None` when there is none. Written to `tenant_id` as given, so
+    /// no tenant is NULL.
+    pub tenant_id: Option<Uuid>,
     pub managed_by: &'a str,
     pub template: &'a str,
     pub content_hash: &'a str,
@@ -331,7 +335,7 @@ pub async fn insert_unplaced_at(
             network_policy_generation, volume_encryption,
             restore_lease_token, restore_lease_expires_at,
             preserve_local_artifact_on_restore_failure, egress_profiles,
-            activating_client_id
+            activating_client_id, tenant_id
         ) VALUES (
             $1, $2, $3, $4, $5,
             CASE WHEN $18::uuid IS NULL THEN 'creating' ELSE 'restoring' END,
@@ -341,7 +345,7 @@ pub async fn insert_unplaced_at(
                  THEN NULL
                  ELSE NOW() + make_interval(secs => $19::double precision)
             END,
-            $18::uuid IS NOT NULL, $20, $21
+            $18::uuid IS NOT NULL, $20, $21, $22
         )
         RETURNING created_at"
     ))
@@ -366,6 +370,7 @@ pub async fn insert_unplaced_at(
     .bind(restore_lease_seconds)
     .bind(input.egress_profiles)
     .bind(input.activating_client_id)
+    .bind(input.tenant_id)
     .fetch_one(executor.into_sqlx())
     .await?)
 }
@@ -390,12 +395,12 @@ where
             disk_io_max_operations_per_sec,
             disk_io_max_bandwidth_mib_per_sec, env, metadata,
             auto_lifecycle_json, network_policy_override_json, network_policy_generation,
-            egress_profiles, activating_client_id
+            egress_profiles, activating_client_id, tenant_id
         )
         VALUES (
             $1, $2, $3, $4, $5, 'paused', 'on_node',
             $6, $6, NOW(),
-            $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19
+            $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19, $20
         )"
     ))
     .bind(input.id)
@@ -417,9 +422,25 @@ where
     .bind(input.network_policy_override_json)
     .bind(input.egress_profiles)
     .bind(input.activating_client_id)
+    .bind(input.tenant_id)
     .execute(tx.into_sqlx())
     .await?;
     Ok(())
+}
+
+/// The tenant `sandbox_id` is tagged with, which a fork copies onto its
+/// targets. `None` when the row is gone, has no tenant, or predates the
+/// column.
+pub async fn sandbox_tenant_id(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Option<Uuid>, SandboxStoreError> {
+    let tenant: Option<Option<Uuid>> =
+        sqlx::query_scalar(sql!("SELECT tenant_id FROM sandboxes WHERE id = $1"))
+            .bind(sandbox_id)
+            .fetch_optional(executor.into_sqlx())
+            .await?;
+    Ok(tenant.flatten())
 }
 
 /// Finish a create (or a create that restores from a snapshot) by moving the

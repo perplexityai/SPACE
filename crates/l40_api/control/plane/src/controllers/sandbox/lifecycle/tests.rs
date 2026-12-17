@@ -62,6 +62,7 @@ async fn insert_pooled_sandbox(
             network_policy_override_json,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         active_node_id,
     )
@@ -101,6 +102,7 @@ async fn insert_created_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestRes
             network_policy_override_json: Some(&network_policy),
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         None,

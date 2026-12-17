@@ -59,6 +59,7 @@ async fn a_tick_reports_every_pair_from_the_rows() -> TestResult {
                 network_policy_override_json: None,
                 egress_profiles: &[],
                 activating_client_id: None,
+                tenant_id: Default::default(),
             },
             false,
             Some(Uuid::now_v7()),

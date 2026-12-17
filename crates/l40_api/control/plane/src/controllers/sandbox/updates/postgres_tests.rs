@@ -71,6 +71,7 @@ pub(in crate::controllers::sandbox) fn update_path_create<'a>(
         network_policy_override_json: None,
         egress_profiles: &[],
         activating_client_id: None,
+        tenant_id: Default::default(),
     }
 }
 

@@ -32,6 +32,7 @@ async fn insert_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
             network_policy_override_json: Some(&network_policy),
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         None,

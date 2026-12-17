@@ -63,6 +63,7 @@ fn claimed_create_operation_for(
             pool_claim: None,
             metric_client_id: None,
             requested_by_user_id: None,
+            tenant_id: None,
         }
         .into_json(),
         attempts: 1,
@@ -215,6 +216,7 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
             pool_claim: None,
             metric_client_id: None,
             requested_by_user_id: None,
+            tenant_id: None,
         }
         .into_json();
 
@@ -546,6 +548,7 @@ async fn existing_row_create_persists_the_renewed_grant() -> TestResult {
             pool_claim: None,
             metric_client_id: None,
             requested_by_user_id: None,
+            tenant_id: None,
         }
         .into_json();
 
@@ -1065,6 +1068,7 @@ async fn seed_unpinned_create_operation(pool: &PgPool) -> ClaimedPublicOperation
             pool_claim: None,
             metric_client_id: None,
             requested_by_user_id: None,
+            tenant_id: None,
         }
         .into_json(),
         attempts: 1,
@@ -1210,6 +1214,7 @@ fn create_operation_payload_is_wire_compatible_with_old_shape() {
         pool_claim: None,
         metric_client_id: None,
         requested_by_user_id: None,
+        tenant_id: None,
     };
     let value = serde_json::to_value(&unpinned).unwrap();
     assert!(
@@ -1256,6 +1261,7 @@ fn create_operation_payload_is_wire_compatible_with_old_shape() {
         pool_claim: None,
         metric_client_id: None,
         requested_by_user_id: None,
+        tenant_id: None,
     };
     let pinned_value = serde_json::to_value(&pinned).unwrap();
     assert_eq!(
@@ -1290,6 +1296,7 @@ fn create_payload_without_a_requester_is_wire_compatible_with_old_shape() {
         pool_claim: None,
         metric_client_id: None,
         requested_by_user_id,
+        tenant_id: None,
     };
 
     // Unrecorded, an older executor parses the payload, and an old payload
@@ -1649,6 +1656,7 @@ fn create_operation_payload_pool_claim_is_optional_on_the_wire() {
         pool_claim: None,
         metric_client_id: None,
         requested_by_user_id: None,
+        tenant_id: None,
     };
     let value = serde_json::to_value(&cold).unwrap();
     assert!(

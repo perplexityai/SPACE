@@ -125,6 +125,7 @@ pub(in crate::routes::admin) async fn start_on(
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         None,

@@ -2676,6 +2676,7 @@ pub(super) async fn adopt_pooled(
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         Some(node_id),
     )

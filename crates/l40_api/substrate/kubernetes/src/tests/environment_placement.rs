@@ -1046,6 +1046,7 @@ async fn a_materialized_on_demand_pod_requires_its_release_environment() -> Resu
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         None,

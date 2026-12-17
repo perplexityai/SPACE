@@ -1931,6 +1931,7 @@ async fn opening_a_port_on_a_suspended_sandbox_admits_its_access_wake()
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         };
         if let Some(node) = active_node {
             // A cold create placed on the node, which records only the active

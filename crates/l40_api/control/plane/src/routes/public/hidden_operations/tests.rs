@@ -287,6 +287,7 @@ impl Fixture {
                 )?),
                 egress_profiles: &[],
                 activating_client_id: None,
+                tenant_id: Default::default(),
             },
             false,
             None,

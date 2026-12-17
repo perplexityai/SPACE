@@ -53,6 +53,7 @@ use pplx_space_sbx_mgr_client::proto::{SpacedEnableFileChangesRequest, SpacedWai
 use pplx_space_state_reconciliation::{NetworkPolicyTarget, ReconcileReason};
 use pplx_space_substrate::fetch_sandbox;
 use pplx_space_template_model::{TemplateName, TemplateReference};
+use pplx_space_tenant::Tenant;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{
     Arc,
@@ -341,6 +342,9 @@ pub(crate) struct SandboxCreateOwner {
     pub(crate) user_id: UserId,
     pub(crate) org_id: OrgId,
     pub(crate) email: String,
+    /// The tenant written to the new row: the request's, or the source's for a
+    /// fork. [`Tenant::Unset`] until [`Self::with_tenant`] sets it.
+    pub(crate) tenant: Tenant,
 }
 
 impl SandboxCreateOwner {
@@ -349,7 +353,13 @@ impl SandboxCreateOwner {
             user_id: actor.id,
             org_id: actor.org_id,
             email: actor.email.clone(),
+            tenant: Tenant::Unset,
         }
+    }
+
+    fn with_tenant(mut self, tenant: Tenant) -> Self {
+        self.tenant = tenant;
+        self
     }
 }
 
@@ -359,15 +369,27 @@ impl From<crate::federated_identity::FederatedOwnerRecord> for SandboxCreateOwne
             user_id: owner.user_id,
             org_id: owner.org_id,
             email: owner.email,
+            tenant: Tenant::Unset,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct FederatedSandboxCreateContext<'a> {
     owner: Option<&'a crate::federated_identity::FederatedOwner>,
     service_grant: Option<&'a crate::federated_identity::FederatedServiceGrant>,
     egress_profiles: Option<&'a crate::egress_profiles::EgressProfileSelection>,
+    /// The tenant the new row is tagged with. [`Tenant::Unset`] unless
+    /// [`Self::with_tenant`] names one.
+    tenant: Tenant,
+}
+
+/// No owner, grant or egress profiles, and [`Tenant::Unset`]: what a create
+/// that names none of them gets.
+impl Default for FederatedSandboxCreateContext<'_> {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
 }
 
 impl<'a> FederatedSandboxCreateContext<'a> {
@@ -379,7 +401,15 @@ impl<'a> FederatedSandboxCreateContext<'a> {
             owner,
             service_grant,
             egress_profiles: None,
+            tenant: Tenant::Unset,
         }
+    }
+
+    /// Tag the created sandbox with `tenant`: the request's `x-tenant-id`,
+    /// or the source sandbox's tenant for a fork.
+    pub(crate) fn with_tenant(mut self, tenant: Tenant) -> Self {
+        self.tenant = tenant;
+        self
     }
 
     pub(crate) fn with_egress_profiles(
@@ -1390,7 +1420,8 @@ impl SandboxController {
                 .map_err(crate::controllers::materialize_owner_error)?
                 .into(),
             None => SandboxCreateOwner::local(actor),
-        };
+        }
+        .with_tenant(federated.tenant);
         let resolved_template = self
             .resolve_create_template(
                 db,
@@ -1640,6 +1671,7 @@ impl SandboxController {
             name: req.name.as_deref(),
             user_id: create_owner.user_id,
             org_id: create_owner.org_id,
+            tenant_id: create_owner.tenant.stored(),
             managed_by: self.lifecycle.substrate.managed_by(),
             template,
             content_hash: &resolved_content_hash,
@@ -3320,6 +3352,7 @@ async fn insert_pooled_sandbox(
             name: input.req.name.as_deref(),
             user_id: create_owner.user_id,
             org_id: create_owner.org_id,
+            tenant_id: create_owner.tenant.stored(),
             managed_by,
             template: input.template,
             content_hash: &claim.content_hash,

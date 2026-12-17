@@ -444,6 +444,7 @@ where
             network_policy_override_json: seed.network_policy_override,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         restores.then(uuid::Uuid::now_v7),

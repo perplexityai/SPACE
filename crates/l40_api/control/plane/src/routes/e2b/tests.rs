@@ -5482,6 +5482,7 @@ impl SandboxSeed {
             network_policy_override_json: self.network_policy_override.as_ref(),
             egress_profiles: &[],
             activating_client_id: self.activating_client_id.as_ref(),
+            tenant_id: Default::default(),
         }
     }
 }

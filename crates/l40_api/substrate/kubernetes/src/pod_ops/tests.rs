@@ -822,6 +822,7 @@ mod seed {
                 network_policy_override_json: Some(&policy),
                 egress_profiles: &[],
                 activating_client_id: None,
+                tenant_id: Default::default(),
             },
             false,
             None,

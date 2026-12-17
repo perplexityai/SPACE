@@ -112,6 +112,7 @@ async fn seed_sandbox(
         network_policy_override_json: Some(&network_policy),
         egress_profiles: &[],
         activating_client_id: None,
+        tenant_id: Default::default(),
     };
     let inserted = match placed {
         Placed::OnNode(node_id) if lifecycle != "created" => {

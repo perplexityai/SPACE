@@ -2240,6 +2240,7 @@ async fn place_started_sandbox(
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         None,

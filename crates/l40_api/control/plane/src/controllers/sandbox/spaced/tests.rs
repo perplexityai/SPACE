@@ -146,6 +146,7 @@ async fn insert_direct_sandbox_on_node(
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         Some(node_id),
     )

@@ -95,6 +95,7 @@ async fn insert_owned_sandbox_as(
         network_policy_override_json: None,
         egress_profiles: &[],
         activating_client_id: None,
+        tenant_id: Default::default(),
     };
     let Some((node_id, lifecycle)) = listed.on_node else {
         pplx_space_sandbox_store::insert_unplaced(pool, &create, false, None, 0).await?;

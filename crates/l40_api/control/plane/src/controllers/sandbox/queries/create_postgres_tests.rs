@@ -114,6 +114,7 @@ async fn insert_unplaced_create(
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         restore_lease_token,
@@ -183,6 +184,7 @@ async fn insert_started_without_placement_clock(
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         Some(node_id),
     )

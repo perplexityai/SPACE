@@ -887,6 +887,7 @@ async fn native_executor_requeues_create_when_cluster_admission_rejects() -> Tes
             node_pool: None,
             metric_client_id: None,
             requested_by_user_id: None,
+            tenant_id: None,
         }
         .into_json(),
         attempts: 1,
@@ -1631,6 +1632,7 @@ async fn create_started_sandbox(
             network_policy_override_json: None,
             egress_profiles,
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         None,

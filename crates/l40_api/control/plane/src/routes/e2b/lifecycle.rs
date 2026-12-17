@@ -343,6 +343,7 @@ pub(super) async fn create_sandbox(
         crate::middleware::auth::AuthEcwActor,
     >,
     federated: Option<Extension<crate::middleware::auth::AuthFederatedOwner>>,
+    pplx_space_tenant_http::RequestTenant(tenant): pplx_space_tenant_http::RequestTenant,
     headers: HeaderMap,
     crate::e2b::E2bJson(req): crate::e2b::E2bJson<CreateSandboxRequestE2b>,
 ) -> Result<impl IntoResponse, E2bApiError> {
@@ -387,7 +388,8 @@ pub(super) async fn create_sandbox(
                 federated_owner_ref(&federated),
                 federated_service_grant.as_ref(),
             )
-            .with_egress_profiles(Some(&egress_profiles));
+            .with_egress_profiles(Some(&egress_profiles))
+            .with_tenant(tenant);
             state
                 .sandbox_controller
                 .create(

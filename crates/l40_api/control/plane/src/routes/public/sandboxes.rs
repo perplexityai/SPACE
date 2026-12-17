@@ -34,6 +34,8 @@ use pplx_space_sandbox_store::direct::sandbox_listing::{self, PageWalk, public::
 use pplx_space_sandbox_store::{
     SandboxMetadata as ControllerSandboxMetadata, SandboxMetadataValue,
 };
+use pplx_space_tenant::TenantId;
+use pplx_space_tenant_http::RequestTenant;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -89,10 +91,12 @@ pub async fn create_sandbox(
     Extension(AuthOrg(org)): Extension<AuthOrg>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
     federated: Option<Extension<AuthFederatedOwner>>,
+    RequestTenant(tenant): RequestTenant,
     headers: HeaderMap,
     PublicJson(request): PublicJson<CreateSandboxRequest>,
 ) -> Result<impl IntoResponse, PublicApiError> {
     let idempotency_key = idempotency_key(&headers)?;
+    let tenant_id = crate::public_sandbox_operations::native_create_payload_tenant(tenant);
     let template_name = request.template.name().as_str().to_owned();
     let owner = federated
         .as_ref()
@@ -120,6 +124,7 @@ pub async fn create_sandbox(
         &idempotency_key,
         request,
         federated_create,
+        tenant_id,
         pool_claims,
         state
             .native_sandbox_limits
@@ -232,6 +237,7 @@ pub(crate) async fn create_native_sandbox_operation(
     idempotency_key: &IdempotencyKey,
     request: CreateSandboxRequest,
     federated_create: Option<crate::fork_operations::ForkFederatedCreateContext>,
+    tenant_id: Option<TenantId>,
     pool_claims: Option<NativeCreatePoolClaims<'_>>,
     sandbox_quota: Option<SandboxQuota>,
     inline: Option<&InlineLifecycle>,
@@ -309,6 +315,7 @@ pub(crate) async fn create_native_sandbox_operation(
                     federated_create: federated_create.clone(),
                     pool_claim: pool_claim.map(|claim| claim.claim.into()),
                     requested_by_user_id: None,
+                    tenant_id,
                 }
                 .into_json(),
                 idempotency: Some(idempotency.clone()),

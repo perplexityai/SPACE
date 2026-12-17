@@ -149,6 +149,7 @@ async fn insert_sandbox_managed_by(
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         node_id,
     )

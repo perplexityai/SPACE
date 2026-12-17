@@ -126,6 +126,7 @@ async fn create_sandbox(
         network_policy_override_json: Some(&network_policy),
         egress_profiles: &[],
         activating_client_id: None,
+        tenant_id: Default::default(),
     };
     if pooled {
         sandbox_store::insert_pooled(&mut *pool.acquire().await?, &create, active_node_id).await?;

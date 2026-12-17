@@ -212,6 +212,7 @@ mod not_running {
                 network_policy_override_json: None,
                 egress_profiles: &[],
                 activating_client_id: None,
+                tenant_id: Default::default(),
             },
             false,
             (lifecycle == "restoring").then(Uuid::now_v7),

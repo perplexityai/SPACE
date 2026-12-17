@@ -98,6 +98,7 @@ async fn seed_sandbox(
         network_policy_override_json: None,
         egress_profiles: &[],
         activating_client_id: None,
+        tenant_id: Default::default(),
     };
     insert_unplaced(&db.pool, &create, false, None, 0).await?;
     if let Some(node_id) = node_id {

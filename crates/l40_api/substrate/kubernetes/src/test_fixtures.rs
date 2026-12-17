@@ -1874,6 +1874,7 @@ pub mod k8s_store_postgres_tests {
                 network_policy_override_json: Some(&network_policy),
                 egress_profiles: &[],
                 activating_client_id: None,
+                tenant_id: Default::default(),
             },
             false,
             None,

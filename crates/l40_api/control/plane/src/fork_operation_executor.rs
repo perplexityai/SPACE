@@ -1097,9 +1097,18 @@ impl ForkSandboxOperationExecutor {
                 .as_ref()
                 .map(|(owner, service_grant)| (Some(owner), Some(service_grant)))
                 .unwrap_or((None, None));
+            // A fork's targets carry its source's tenant, never the request's.
+            let source_tenant = pplx_space_sandbox_store::create::sandbox_tenant_id(
+                self.store.db(),
+                payload.source_sandbox_id(),
+            )
+            .await
+            .map_err(ForkExecutionError::retry_error)
+            .map(pplx_space_tenant::Tenant::from_stored)?;
             let federated =
                 FederatedSandboxCreateContext::new(federated_owner, federated_service_grant)
-                    .with_egress_profiles(Some(&config.egress_profiles));
+                    .with_egress_profiles(Some(&config.egress_profiles))
+                    .with_tenant(source_tenant);
             let request = create_request(
                 &config,
                 payload.requested_timeout_seconds(),

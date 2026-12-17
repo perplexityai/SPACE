@@ -50,6 +50,7 @@ struct Row {
     preserve_local_artifact_on_restore_failure: bool,
     egress_profiles: Vec<String>,
     activating_client_id: Option<String>,
+    tenant_id: Option<Uuid>,
 }
 
 async fn row(pool: &PgPool, id: SandboxId) -> TestResult<Row> {
@@ -62,7 +63,7 @@ async fn row(pool: &PgPool, id: SandboxId) -> TestResult<Row> {
                 EXTRACT(EPOCH FROM (restore_lease_expires_at - NOW()))::float8
                     AS lease_remaining_secs,
                 preserve_local_artifact_on_restore_failure, egress_profiles,
-                activating_client_id
+                activating_client_id, tenant_id
            FROM sandboxes WHERE id = $1"
     ))
     .bind(id)
@@ -88,6 +89,7 @@ struct Inputs {
     network_policy_override_json: JsonValue,
     egress_profiles: Vec<String>,
     activating_client_id: ClientId,
+    tenant_id: Option<Uuid>,
 }
 
 impl Inputs {
@@ -133,6 +135,10 @@ impl Inputs {
             } else {
                 ClientId::native()
             },
+            // The last variant names no tenant, so its row stores NULL.
+            tenant_id: (variant != 3).then(|| {
+                Uuid::from_u128(0x7e4a_0000_0000_4000_8000_0000_0000_0000 + u128::from(variant))
+            }),
         })
     }
 
@@ -155,6 +161,7 @@ impl Inputs {
             network_policy_override_json: Some(&self.network_policy_override_json),
             egress_profiles,
             activating_client_id: Some(&self.activating_client_id),
+            tenant_id: self.tenant_id,
         }
     }
 
@@ -233,6 +240,7 @@ async fn insert_unplaced_stores_every_input_and_starts_by_restore_token() -> Tes
                 preserve_local_artifact_on_restore_failure: restores,
                 egress_profiles: inputs.egress_profiles.clone(),
                 activating_client_id: Some(inputs.activating_client_id.as_str().to_owned()),
+                tenant_id: inputs.tenant_id,
             },
             "{case}"
         );
@@ -328,5 +336,32 @@ async fn insert_pooled_records_the_adopting_client() -> TestResult {
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(recorded.as_deref(), Some("client-4"));
+    Ok(())
+}
+
+/// A warm-pool adoption writes the create's tenant, and
+/// [`crate::create::sandbox_tenant_id`] reads it back for a fork to copy.
+#[tokio::test(flavor = "current_thread")]
+async fn insert_pooled_records_the_tenant_a_fork_reads_back() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let inputs = Inputs::new(6)?;
+    let egress_profiles = inputs.egress_profiles();
+    let id = SandboxId::new();
+
+    let mut tx = db.pool.begin().await?;
+    crate::insert_pooled(&mut *tx, &inputs.create(id, &egress_profiles), None).await?;
+    tx.commit().await?;
+
+    assert_eq!(
+        crate::create::sandbox_tenant_id(&db.pool, id).await?,
+        inputs.tenant_id
+    );
+    assert_eq!(
+        crate::create::sandbox_tenant_id(&db.pool, SandboxId::new()).await?,
+        None,
+        "a missing row has no tenant"
+    );
     Ok(())
 }

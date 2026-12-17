@@ -4279,6 +4279,7 @@ async fn create_sandbox(
             network_policy_override_json: network_policy_override,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         None,

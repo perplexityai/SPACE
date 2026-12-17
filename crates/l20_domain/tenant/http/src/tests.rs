@@ -127,3 +127,35 @@ async fn the_layer_refuses_in_the_surface_envelope() {
         )
     );
 }
+
+async fn echo_request_tenant(RequestTenant(tenant): RequestTenant) -> String {
+    tenant
+        .named()
+        .map_or_else(|| "unset".to_owned(), |id| id.to_string())
+}
+
+#[tokio::test]
+async fn request_tenant_reads_what_the_layer_resolved() {
+    let router =
+        Router::new()
+            .route("/", get(echo_request_tenant))
+            .layer(middleware::from_fn_with_state(
+                TenantLayer::new("test", refuse),
+                resolve_tenant,
+            ));
+    assert_eq!(
+        call(router.clone(), &[]).await,
+        (StatusCode::OK, "unset".to_owned())
+    );
+    assert_eq!(
+        call(router, &[TENANT]).await,
+        (StatusCode::OK, TENANT.to_owned())
+    );
+}
+
+#[tokio::test]
+async fn request_tenant_without_the_layer_is_a_500() {
+    let router = Router::new().route("/", get(echo_request_tenant));
+    let (status, _) = call(router, &[TENANT]).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}

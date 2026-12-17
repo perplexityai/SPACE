@@ -119,6 +119,18 @@ pub struct CreateSandboxOperationPayload {
     /// create sets it unless [`ADMIN_CREATE_REQUESTED_BY_ENV`] is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by_user_id: Option<UserId>,
+    /// The tenant the admitting request named in `x-tenant-id`, which the
+    /// executor writes to the sandbox row. Absent means
+    /// [`pplx_space_tenant::Tenant::Unset`]; never the nil UUID, which
+    /// [`pplx_space_tenant::TenantId`] refuses to parse.
+    ///
+    /// Same mixed-version rule as `node_pool`: absent payloads serialize
+    /// byte-identically and old payloads parse unchanged, while a present key
+    /// is rejected by an older executor's `deny_unknown_fields`. Native create
+    /// admission sets it only while [`NATIVE_CREATE_TENANT_ID_ENV`] is on, and
+    /// only for a named tenant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<pplx_space_tenant::TenantId>,
 }
 
 /// Identifies the warm-pool slot claim recorded on an admitted native create.
@@ -289,6 +301,29 @@ pub(crate) const NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV: &str =
 /// [`NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV`].
 pub(crate) fn native_create_client_attribution_enabled() -> bool {
     pplx_space_env_vars::env_flag_var(NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV, false)
+}
+
+/// The switch for recording [`CreateSandboxOperationPayload::tenant_id`] on
+/// native creates: `1`, `true`, `yes`, `on` or `enabled`, in any case, turns it
+/// on; unset or anything else keeps it off. Off, native creates go in without
+/// it and their sandboxes are stored unset. Same rollout and rollback rule as
+/// [`NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV`]: turn it on only once every
+/// `space-api` and `space-cluster-controller` replica runs this release or a
+/// later one, and turn it off, then drain, before rolling either back.
+pub(crate) const NATIVE_CREATE_TENANT_ID_ENV: &str = "SPACE_NATIVE_CREATE_TENANT_ID_ENABLED";
+
+/// Whether native creates record their tenant; see
+/// [`NATIVE_CREATE_TENANT_ID_ENV`].
+pub(crate) fn native_create_tenant_id_enabled() -> bool {
+    pplx_space_env_vars::env_flag_var(NATIVE_CREATE_TENANT_ID_ENV, false)
+}
+
+/// The `tenant_id` a native create records in its payload: the request's
+/// tenant while [`NATIVE_CREATE_TENANT_ID_ENV`] is on and it named one.
+pub(crate) fn native_create_payload_tenant(
+    tenant: pplx_space_tenant::Tenant,
+) -> Option<pplx_space_tenant::TenantId> {
+    tenant.named().filter(|_| native_create_tenant_id_enabled())
 }
 
 impl SandboxLifecycleOperationPayload {
@@ -543,6 +578,10 @@ impl CreateSandboxOperationExecutor {
                 .as_ref()
                 .and_then(|context| context.egress_profiles.as_ref())
                 .unwrap_or(&empty_profiles),
+        ))
+        .with_tenant(payload.tenant_id.map_or(
+            pplx_space_tenant::Tenant::Unset,
+            pplx_space_tenant::Tenant::Named,
         ));
         let response = match payload.pool_claim {
             None => {

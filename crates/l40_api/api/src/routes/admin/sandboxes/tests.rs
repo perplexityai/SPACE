@@ -438,6 +438,7 @@ async fn seed_sandbox(pool: &sqlx::PgPool, org_id: OrgId, user_id: UserId) -> Te
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         None,
@@ -961,6 +962,7 @@ async fn an_admin_create_reports_its_requester_apart_from_the_owner() -> TestRes
                 pool_claim: None,
                 metric_client_id: None,
                 requested_by_user_id: None,
+                tenant_id: None,
             }
             .into_json(),
             idempotency: None,

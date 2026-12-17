@@ -125,6 +125,7 @@ pub(super) async fn insert_sandbox_with(
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         volume_encryption,
         None,

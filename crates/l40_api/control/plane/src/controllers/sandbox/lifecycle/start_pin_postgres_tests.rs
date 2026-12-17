@@ -85,6 +85,7 @@ async fn insert_pinned(
             network_policy_override_json: Some(&network_policy),
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         None,

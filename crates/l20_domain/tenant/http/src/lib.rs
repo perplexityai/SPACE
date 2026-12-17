@@ -11,12 +11,13 @@
 //! The resolved [`Tenant`] goes into the request extensions and onto the
 //! request span (never a metric tag: a tag per tenant is unbounded
 //! cardinality), and `space.api.tenant_resolved{surface,source}` counts it.
+//! A handler reads it by taking a [`RequestTenant`] argument.
 
 use axum::{
-    extract::{Request, State},
-    http::{HeaderMap, HeaderValue},
+    extract::{FromRequestParts, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, request::Parts},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use pplx_space_metrics_emit::{counter, metric_vocabulary, tag};
 pub use pplx_space_tenant::{InvalidTenant, TENANT_ID_HEADER, Tenant, TenantId};
@@ -111,4 +112,50 @@ pub async fn resolve_tenant(
     );
     request.extensions_mut().insert(tenant);
     next.run(request).instrument(span).await
+}
+
+/// The request's tenant, as a handler argument:
+/// `RequestTenant(tenant): RequestTenant`.
+///
+/// Only the tenant layer supplies it. On a route without the layer the
+/// extractor fails with 500 ([`MissingTenantLayer`]) instead of reading
+/// [`Tenant::Unset`], so a handler mounted in the wrong place is loud.
+#[derive(Debug, Clone, Copy)]
+pub struct RequestTenant(pub Tenant);
+
+impl RequestTenant {
+    /// The tenant.
+    #[must_use]
+    pub const fn into_inner(self) -> Tenant {
+        self.0
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for RequestTenant {
+    type Rejection = MissingTenantLayer;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<Tenant>()
+            .copied()
+            .map(Self)
+            .ok_or(MissingTenantLayer)
+    }
+}
+
+/// A handler asked for [`RequestTenant`] on a route the tenant layer does
+/// not cover: a wiring bug, answered with 500.
+#[derive(Debug, Clone, Copy)]
+pub struct MissingTenantLayer;
+
+impl IntoResponse for MissingTenantLayer {
+    fn into_response(self) -> Response {
+        tracing::error!("RequestTenant extracted on a route without the tenant layer");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the tenant layer is not mounted on this route",
+        )
+            .into_response()
+    }
 }

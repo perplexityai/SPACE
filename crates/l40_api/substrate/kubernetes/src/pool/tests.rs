@@ -442,6 +442,7 @@ async fn insert_claimed_sandbox(
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         claim.active_node_id,
     )

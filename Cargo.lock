@@ -5986,6 +5986,7 @@ dependencies = [
  "pplx-space-template-runtime",
  "pplx-space-template-store",
  "pplx-space-template-test-fixtures",
+ "pplx-space-tenant",
  "pplx-space-tenant-http",
  "pplx-space-test-env",
  "pplx-space-test-hooks",

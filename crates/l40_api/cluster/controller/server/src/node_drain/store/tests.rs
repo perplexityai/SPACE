@@ -685,6 +685,7 @@ pub(in crate::node_drain) mod seed {
                 network_policy_override_json: None,
                 egress_profiles: &[],
                 activating_client_id: None,
+                tenant_id: Default::default(),
             },
             false,
             None,
@@ -814,6 +815,7 @@ pub(in crate::node_drain) mod seed {
                 network_policy_override_json: None,
                 egress_profiles: &[],
                 activating_client_id: None,
+                tenant_id: Default::default(),
             },
             Some(slot_node),
         )

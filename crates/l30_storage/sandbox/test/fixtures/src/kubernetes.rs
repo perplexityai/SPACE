@@ -60,6 +60,7 @@ pub async fn insert_unplaced_k8s_sandbox(
             network_policy_override_json: Some(&network_policy),
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         None,

@@ -315,6 +315,7 @@ mod postgres {
                 network_policy_override_json: None,
                 egress_profiles: &[],
                 activating_client_id: None,
+                tenant_id: Default::default(),
             },
             None,
         )
@@ -1160,6 +1161,7 @@ mod postgres {
             &pplx_space_guest_process::IdempotencyKey::parse(idempotency_key)
                 .expect("test key parses"),
             fixture.request(),
+            None,
             None,
             None,
             quota,

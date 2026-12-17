@@ -45,6 +45,7 @@ async fn insert_suspended_sandbox(
             network_policy_override_json: Some(&network_policy),
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         None,

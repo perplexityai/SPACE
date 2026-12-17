@@ -168,6 +168,7 @@ async fn seed_target(fixture: &Fixture, response: &Value) -> TestDbResult<Public
             )?),
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         None,

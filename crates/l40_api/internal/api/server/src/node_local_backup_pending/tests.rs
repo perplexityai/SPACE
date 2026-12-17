@@ -70,6 +70,7 @@ fn sandbox_create(sandbox_id: SandboxId, managed_by: SubstrateKind) -> SandboxCr
         network_policy_override_json: Some(&POLICY),
         egress_profiles: &[],
         activating_client_id: None,
+        tenant_id: Default::default(),
     }
 }
 

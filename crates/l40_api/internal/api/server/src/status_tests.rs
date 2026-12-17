@@ -68,6 +68,7 @@ async fn insert_pooled_sandbox(
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         Some(node_id),
     )
@@ -417,6 +418,7 @@ async fn insert_pinned_id_on_another_sandbox(
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         None,

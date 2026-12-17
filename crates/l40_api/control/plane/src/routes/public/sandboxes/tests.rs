@@ -171,6 +171,7 @@ impl SandboxSeed {
                 network_policy_override_json: Some(&network_policy),
                 egress_profiles: &[],
                 activating_client_id: None,
+                tenant_id: Default::default(),
             },
             false,
             None,
@@ -617,6 +618,7 @@ async fn native_create_records_no_client_with_the_attribution_switch_unset() -> 
             None,
             None,
             None,
+            None,
         ),
     )
     .await
@@ -665,6 +667,7 @@ async fn native_create_persists_default_policy_in_operation_payload() -> TestDbR
                 None,
                 None,
                 None,
+                None,
             ),
         )
         .await
@@ -681,6 +684,7 @@ async fn native_create_persists_default_policy_in_operation_payload() -> TestDbR
                     &idempotency_key,
                     create_request_with_auto_lifecycle(None),
                     Some(retried),
+                    None,
                     None,
                     None,
                     None,
@@ -756,6 +760,7 @@ async fn native_create_refuses_a_new_create_at_the_org_quota() -> TestDbResult<(
                 user_id,
                 &IdempotencyKey::parse(key).expect("test key parses"),
                 create_request_with_auto_lifecycle(None),
+                None,
                 None,
                 None,
                 quota,
@@ -867,6 +872,7 @@ async fn a_native_create_that_waits_out_its_quota_lock_is_retryable() -> TestDbR
         user_id,
         &IdempotencyKey::parse("quota-contended").expect("test key parses"),
         create_request_with_auto_lifecycle(None),
+        None,
         None,
         None,
         Some(SandboxQuota {
@@ -1328,6 +1334,7 @@ async fn queued_native_create(pool: &PgPool) -> TestDbResult<SandboxOperationRes
         UserId::from_uuid(SEED_USER_ID),
         &IdempotencyKey::parse("queued-native-create")?,
         create_request_with_auto_lifecycle(None),
+        None,
         None,
         None,
         None,
@@ -2400,6 +2407,7 @@ mod admission_pool_claim {
             &capped_key,
             fixture.request(),
             None,
+            None,
             Some(NativeCreatePoolClaims {
                 controller: &controller,
                 inline: None,
@@ -3018,6 +3026,7 @@ async fn native_create_is_admitted_for_the_sandbox_it_records() -> TestDbResult<
         UserId::from_uuid(SEED_USER_ID),
         &IdempotencyKey::parse("native-create-admission")?,
         create_request_with_auto_lifecycle(None),
+        None,
         None,
         None,
         None,

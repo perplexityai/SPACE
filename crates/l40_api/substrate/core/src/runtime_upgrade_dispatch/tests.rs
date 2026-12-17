@@ -53,6 +53,7 @@ async fn seed_sandbox(pool: impl Executor<'_> + Copy, lc: Life) -> TestResult<Sa
         network_policy_override_json: None,
         egress_profiles: &[],
         activating_client_id: None,
+        tenant_id: Default::default(),
     };
     let lease = (lc == Life::Restoring).then(Uuid::now_v7);
     insert_unplaced(pool, &req, false, lease, 300).await?;

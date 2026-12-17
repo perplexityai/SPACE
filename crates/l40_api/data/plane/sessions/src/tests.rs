@@ -991,6 +991,7 @@ async fn seed_sandbox(pool: &PgPool, org_id: OrgId, user_id: UserId) -> TestResu
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         None,

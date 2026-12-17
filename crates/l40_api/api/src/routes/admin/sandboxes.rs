@@ -312,6 +312,7 @@ async fn create_sandbox_for_org(
         pool_claim: None,
         metric_client_id: None,
         requested_by_user_id: requested_by,
+        tenant_id: None,
     }
     .into_json();
 

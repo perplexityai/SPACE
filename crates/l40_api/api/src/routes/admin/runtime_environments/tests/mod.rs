@@ -734,6 +734,7 @@ async fn insert_creating(pool: &PgPool, substrate: SubstrateKind) -> TestResult<
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         None,

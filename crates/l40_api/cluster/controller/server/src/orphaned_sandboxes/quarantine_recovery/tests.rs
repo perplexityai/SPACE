@@ -203,6 +203,7 @@ async fn seed(pool: &PgPool, history: History) -> TestResult<SandboxId> {
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         Some(node),
     )
@@ -402,6 +403,7 @@ async fn direct_rows_are_not_recovery_candidates() -> TestResult {
             network_policy_override_json: None,
             egress_profiles: &[],
             activating_client_id: None,
+            tenant_id: Default::default(),
         },
         false,
         None,
