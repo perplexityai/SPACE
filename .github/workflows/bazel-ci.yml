@@ -131,7 +131,9 @@ jobs:
           LEFTHOOK="$EXEC_ROOT/$(bazel cquery --config=ci --output=files //bazel:lefthook_bin | head -n 1)"
           test -x "$BUILDIFIER"
           test -x "$LEFTHOOK"
-          printf 'LEFTHOOK_BIN=%s\n' "$LEFTHOOK" >> "$GITHUB_ENV"
+          cp "$LEFTHOOK" "$RUNNER_TEMP/lefthook"
+          chmod +x "$RUNNER_TEMP/lefthook"
+          printf 'LEFTHOOK_BIN=%s/lefthook\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
           TOOL_DIR="$(mktemp -d)"
           trap 'rm -rf "$TOOL_DIR"' EXIT
           ln -s "$BUILDIFIER" "$TOOL_DIR/buildifier"
