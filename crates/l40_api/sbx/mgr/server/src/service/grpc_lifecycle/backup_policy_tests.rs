@@ -1309,6 +1309,7 @@ async fn get_network_policy_reports_each_sandbox_policy_source() {
             crate::db::NetworkPolicyAppliedSource::Template,
             2,
             None,
+            "",
         )
         .unwrap()
     );
@@ -1415,6 +1416,7 @@ async fn a_replaced_gateway_reports_the_policy_unapplied_until_it_confirms() {
         crate::db::NetworkPolicyAppliedSource::Override,
         3,
         Some(4_242),
+        "",
     )
     .unwrap();
     crate::db::replace_netgtw_pid(&conn, &id, 10_042, Some(4_242), 4_243).unwrap();
@@ -1441,7 +1443,7 @@ async fn a_replaced_gateway_reports_the_policy_unapplied_until_it_confirms() {
         (3, 0, NetworkPolicySource::Unspecified as i32)
     );
     service
-        .mark_network_policy_applied(&id, false, 3, Some(4_243))
+        .mark_network_policy_applied(&id, false, 3, Some(4_243), "")
         .unwrap();
     assert_eq!(
         applied().await,
@@ -1469,16 +1471,16 @@ async fn a_confirmation_from_a_replaced_gateway_is_retried() {
     let service = service_with_template_policy(conn, Egress::Allow, 5).await;
 
     service
-        .mark_network_policy_applied(&id, false, 3, Some(4_242))
+        .mark_network_policy_applied(&id, false, 3, Some(4_242), "")
         .unwrap();
     service
-        .mark_network_policy_applied(&id, false, 3, Some(4_242))
+        .mark_network_policy_applied(&id, false, 3, Some(4_242), "")
         .expect("a repeated confirmation from the same gateway succeeds");
 
     crate::db::replace_netgtw_pid(&service.db_conn().unwrap(), &id, 10_042, Some(4_242), 4_243)
         .unwrap();
     let refused = service
-        .mark_network_policy_applied(&id, false, 4, Some(4_242))
+        .mark_network_policy_applied(&id, false, 4, Some(4_242), "")
         .expect_err("the gateway that confirmed was replaced before the record");
     assert_eq!(refused.code(), tonic::Code::Unavailable);
 }
@@ -2884,6 +2886,46 @@ async fn a_guarded_update_is_not_checked_for_forward_rules_here() {
         Some(NetworkPolicyV1::allow_all())
     );
     drain_service_tasks(&service).await;
+}
+
+/// The policy detail reports the reference the gateway installed, as
+/// recorded with the applied generation.
+#[tokio::test]
+async fn the_policy_detail_reports_the_installed_reference() {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+    crate::db::set_network_policy_fields(
+        &conn,
+        &id,
+        Some(&NetworkPolicyV1::deny_all()),
+        2,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
+    assert!(
+        crate::db::mark_network_policy_applied(
+            &conn,
+            &id,
+            crate::db::NetworkPolicyAppliedSource::Override,
+            2,
+            None,
+            "installed-a",
+        )
+        .unwrap()
+    );
+    let service = SandboxManagerService::for_test(conn);
+
+    let response = service
+        .get_network_policy(internal_request(crate::proto::GetNetworkPolicyRequest {
+            sandbox_ids: vec![id.clone()],
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+
+    assert_eq!(response.policies.len(), 1);
+    assert_eq!(response.policies[0].applied_policy_ref, "installed-a");
 }
 
 /// While the default Sandbox Manager can serve doesn't meet the one

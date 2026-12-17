@@ -1364,6 +1364,7 @@ impl SandboxManagerService {
             effective_policy.inherited,
             effective_policy.generation,
             sandbox.netgtw_pid,
+            "",
         )?;
         crate::metrics::reconcile::apply_applied(FACET_NETWORK_POLICY, decision.as_str());
         Ok(decision)

@@ -66,6 +66,8 @@ pub struct SandboxRow {
     pub network_policy_generation: u64,
     pub applied_network_policy_generation: u64,
     pub applied_network_policy_source: NetworkPolicyAppliedSource,
+    /// The reference of the policy the gateway installed and checked, or empty.
+    pub applied_network_policy_ref: String,
     pub network_policy_authority: PolicyAuthority,
     pub auto_lifecycle_authority: PolicyAuthority,
     pub network_tx_bytes: u64,
@@ -423,6 +425,7 @@ pub(super) fn row_to_sandbox(row: &rusqlite::Row) -> rusqlite::Result<SandboxRow
                 .as_deref()
                 .unwrap_or(""),
         ),
+        applied_network_policy_ref: row.get("applied_network_policy_ref")?,
         network_policy_authority: parse_policy_authority(
             row.get::<_, Option<String>>("network_policy_authority")?
                 .as_deref()

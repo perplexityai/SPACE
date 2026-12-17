@@ -498,30 +498,37 @@ pub fn delete_node_dirty_refs(conn: &Connection, refs: &[NodeDirtyRefRow]) -> Re
 /// Record a policy the net-gateway confirmed. `netgtw_pid` is the gateway
 /// registered when the caller asked it to confirm. A different gateway
 /// registered since then hasn't applied the policy, so nothing is recorded.
+/// `applied_network_policy_ref` is the reference the gateway installed and
+/// checked, or empty; a different one is recorded even at the same
+/// generation and source.
 pub fn mark_network_policy_applied(
     conn: &Connection,
     id: &str,
     applied_network_policy_source: NetworkPolicyAppliedSource,
     applied_network_policy_generation: u64,
     netgtw_pid: Option<u32>,
+    applied_network_policy_ref: &str,
 ) -> Result<bool> {
     let changed = conn.execute(
         "UPDATE sandboxes
          SET applied_network_policy_generation = ?1,
              applied_network_policy_source = ?2,
+             applied_network_policy_ref = ?6,
              updated_at = ?3
          WHERE id = ?4
            AND netgtw_pid IS ?5
            AND (
                ?1 > applied_network_policy_generation
                OR applied_network_policy_source != ?2
+               OR applied_network_policy_ref != ?6
            )",
         params![
             u64_to_sql_i64(applied_network_policy_generation),
             applied_network_policy_source.as_str(),
             now()?,
             id,
-            netgtw_pid
+            netgtw_pid,
+            applied_network_policy_ref
         ],
     )?;
     Ok(changed != 0)

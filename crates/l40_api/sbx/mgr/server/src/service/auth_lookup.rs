@@ -1301,6 +1301,7 @@ impl SandboxManagerService {
             effective_policy.inherited,
             effective_policy.generation,
             sandbox.netgtw_pid,
+            "",
         )
     }
 
@@ -1316,6 +1317,7 @@ impl SandboxManagerService {
         inherited: bool,
         generation: u64,
         netgtw_pid: Option<u32>,
+        applied_policy_ref: &str,
     ) -> Result<(), Status> {
         let db = self.db_conn()?;
         let recorded = crate::db::mark_network_policy_applied(
@@ -1324,6 +1326,7 @@ impl SandboxManagerService {
             Self::network_policy_applied_source(inherited),
             generation,
             netgtw_pid,
+            applied_policy_ref,
         )
         .map_err(|e| Status::internal(format!("db network_policy applied failed: {e}")))?;
         if !recorded

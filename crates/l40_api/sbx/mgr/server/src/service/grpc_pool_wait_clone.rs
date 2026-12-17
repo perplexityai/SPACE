@@ -614,6 +614,7 @@ impl SandboxManagerService {
                                 effective_policy.inherited,
                                 effective_policy.generation,
                                 adopted.netgtw_pid,
+                                "",
                             )
                         },
                         move |identity_profile_version| async move {

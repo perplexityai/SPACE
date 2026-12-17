@@ -3417,7 +3417,8 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
             "sandbox-1",
             NetworkPolicyAppliedSource::Override,
             1,
-            None
+            None,
+            ""
         )
         .unwrap()
     );
@@ -3427,7 +3428,8 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
             "sandbox-1",
             NetworkPolicyAppliedSource::Override,
             1,
-            None
+            None,
+            ""
         )
         .unwrap()
     );
@@ -3437,7 +3439,8 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
             "sandbox-1",
             NetworkPolicyAppliedSource::Template,
             1,
-            None
+            None,
+            ""
         )
         .unwrap()
     );
@@ -3474,6 +3477,7 @@ fn replacing_the_net_gateway_clears_the_applied_network_policy() {
         NetworkPolicyAppliedSource::Override,
         3,
         Some(4_242),
+        "",
     )
     .unwrap();
 
@@ -3496,7 +3500,8 @@ fn replacing_the_net_gateway_clears_the_applied_network_policy() {
             "sandbox-1",
             NetworkPolicyAppliedSource::Override,
             3,
-            Some(4_242)
+            Some(4_242),
+            ""
         )
         .unwrap(),
         "the replaced gateway's confirmation doesn't count"
@@ -3507,7 +3512,8 @@ fn replacing_the_net_gateway_clears_the_applied_network_policy() {
             "sandbox-1",
             NetworkPolicyAppliedSource::Override,
             3,
-            Some(4_243)
+            Some(4_243),
+            ""
         )
         .unwrap()
     );
@@ -3533,6 +3539,7 @@ fn a_relaunched_net_gateway_has_not_applied_its_predecessors_policy() {
         NetworkPolicyAppliedSource::Template,
         5,
         Some(4_242),
+        "",
     )
     .unwrap();
 
@@ -3556,6 +3563,7 @@ fn a_relaunched_net_gateway_has_not_applied_its_predecessors_policy() {
         NetworkPolicyAppliedSource::Template,
         5,
         Some(4_243),
+        "",
     )
     .unwrap();
     update_runtime_fields(
@@ -10613,6 +10621,7 @@ fn teardown_suspend_reconciliation_skips_healthy_and_retained_jobs_and_bounds_cl
 mod accepted_shapes_cleanup_episodes;
 mod accepted_shapes_quarantine;
 mod accepted_shapes_single_statement;
+mod applied_network_policy_ref;
 mod cleanup_delete_receipt;
 mod cleanup_quarantine_refusal;
 mod cleanup_state_split;
