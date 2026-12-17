@@ -166,26 +166,54 @@ enum LiveComposite {
 }
 
 fn live_composite(sandbox_id: &SandboxId) -> Result<LiveComposite, Status> {
-    use std::os::unix::fs::MetadataExt;
-    let mapper = format!("/dev/mapper/sbxroot-{sandbox_id}");
-    let rdev = match std::fs::metadata(&mapper) {
-        Ok(metadata) => metadata.rdev(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(LiveComposite::Absent);
-        }
-        Err(error) => return Err(super::artifact_fs::error(error)),
-    };
+    // The kernel's table, not /dev/mapper: a node can be missing while the
+    // device is live, or name another device once its number is reused.
     let name = format!("sbxroot-{sandbox_id}");
-    if !is_dm_named(rdev, &name).map_err(super::artifact_fs::error)? {
-        // A stale node: nothing by that name is live.
+    let Some(rdev) = dm_device_named(&name).map_err(super::artifact_fs::error)? else {
         return Ok(LiveComposite::Absent);
-    }
+    };
     Ok(
         match composite_backings(rdev).map_err(super::artifact_fs::error)? {
             Some(backings) => LiveComposite::Encrypted(backings),
             None => LiveComposite::Unidentified,
         },
     )
+}
+
+/// The device number of the live device-mapper device named `name`, read
+/// from sysfs. An unreadable entry is an error, not an absence.
+fn dm_device_named(name: &str) -> std::io::Result<Option<u64>> {
+    #[cfg(target_os = "linux")]
+    {
+        for entry in std::fs::read_dir("/sys/class/block")? {
+            let device = entry?.path();
+            let is_dm = device
+                .file_name()
+                .and_then(|file| file.to_str())
+                .is_some_and(|file| file.starts_with("dm-"));
+            if !is_dm || dm_name(&device)?.as_deref() != Some(name) {
+                continue;
+            }
+            let dev = std::fs::read_to_string(device.join("dev"))?;
+            let parsed = dev
+                .trim()
+                .split_once(':')
+                .and_then(|(major, minor)| Some((major.parse().ok()?, minor.parse().ok()?)));
+            let Some((major, minor)) = parsed else {
+                return Err(std::io::Error::other(format!(
+                    "{}: unreadable device number {dev:?}",
+                    device.display()
+                )));
+            };
+            return Ok(Some(nix::sys::stat::makedev(major, minor)));
+        }
+        Ok(None)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = name;
+        Ok(None)
+    }
 }
 
 /// The attempt disk a PrepareEncryptedRootfsRequest names. The old RPC
