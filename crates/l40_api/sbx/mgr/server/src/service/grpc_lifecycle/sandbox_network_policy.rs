@@ -130,6 +130,41 @@ const UNGUARDED_FORWARD_RULES: &str =
     "a network policy change involving forward rules needs an expected policy reference";
 
 impl SandboxManagerService {
+    /// What an update without an expected reference tells the store about
+    /// forward rules. The template default counts when the sandbox inherits it
+    /// before or after the update, unless the update leaves the policy in
+    /// place: a cluster update on a locally owned override, or a local clear of
+    /// a cluster-owned policy. Sandbox Manager reads the default only while it
+    /// accepts forward rules: until then no default it reads can have them,
+    /// since every policy decodes through `network_policy_from_proto`.
+    pub(in crate::service) async fn unguarded_forward_rules(
+        &self,
+        accepts_forward_rules: bool,
+        sandbox: &crate::db::SandboxRow,
+        requested_authority: crate::db::PolicyAuthority,
+        installs_override: bool,
+        template_default: Option<crate::service::network_policy::EffectiveNetworkPolicy>,
+    ) -> Result<crate::db::ForwardRulesWrite, Status> {
+        use crate::db::PolicyAuthority::{Cluster, Local};
+        let policy_stays = match (requested_authority, sandbox.network_policy_authority) {
+            (Cluster, Local) => true,
+            (Local, Cluster) => !installs_override,
+            _ => false,
+        };
+        let involves_template_default =
+            !policy_stays && (!installs_override || sandbox.network_policy_override.is_none());
+        let template_default_has_rules = accepts_forward_rules
+            && involves_template_default
+            && self
+                .inherited_network_policy(sandbox, template_default)
+                .await?
+                .policy
+                .has_egress_forward_rules();
+        Ok(crate::db::ForwardRulesWrite::Unguarded {
+            template_default_has_rules,
+        })
+    }
+
     /// An inheriting sandbox keeps its override until the template default
     /// this Manager serves meets the one the caller expects, so it can't take
     /// an older default Template Manager has already replaced. The check reads
@@ -317,28 +352,19 @@ impl SandboxManagerService {
                 .network_policy_generation(desired_generation.to_string())
         };
         // Without an expected reference, a write can't replace or install
-        // forward rules, including the template default's when the sandbox
-        // inherits it now or would after the write. The store refuses, so a
-        // request that changes nothing isn't refused.
+        // forward rules. The store refuses, so a request that changes nothing
+        // isn't refused.
         let forward_rules = if expected_policy_ref.is_some() {
             crate::db::ForwardRulesWrite::Guarded
         } else {
-            // A local clear leaves a cluster-owned policy in place.
-            let cluster_policy_stays = requested_authority == crate::db::PolicyAuthority::Local
-                && policy_override.is_none()
-                && sandbox.network_policy_authority == crate::db::PolicyAuthority::Cluster;
-            let involves_template_default = !override_stays
-                && !cluster_policy_stays
-                && (policy_override.is_none() || sandbox.network_policy_override.is_none());
-            let template_default_has_rules = involves_template_default
-                && self
-                    .inherited_network_policy(&sandbox, checked_template_default.clone())
-                    .await?
-                    .policy
-                    .has_egress_forward_rules();
-            crate::db::ForwardRulesWrite::Unguarded {
-                template_default_has_rules,
-            }
+            self.unguarded_forward_rules(
+                crate::service::network_policy::ACCEPTS_EGRESS_FORWARD_RULES,
+                &sandbox,
+                requested_authority,
+                policy_override.is_some(),
+                checked_template_default.clone(),
+            )
+            .await?
         };
         let outcome = {
             let db = self.db_conn()?;

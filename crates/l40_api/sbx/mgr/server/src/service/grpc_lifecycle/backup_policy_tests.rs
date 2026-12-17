@@ -2613,70 +2613,109 @@ async fn inheriting_with_cached_default(
     (service, id, template_manager)
 }
 
-/// A sandbox inheriting a default with forward rules can't be given an
-/// override by a request without an expected policy reference.
+/// Once Sandbox Manager accepts forward rules, an update without an expected
+/// reference reads the template default when the sandbox inherits it before
+/// or after the update, unless the update leaves the policy in place, and an
+/// unknown default refuses it.
 #[tokio::test]
-async fn an_unguarded_update_is_refused_when_the_inherited_default_has_forward_rules() {
-    let (service, id, _) =
+async fn an_unguarded_update_reads_the_template_default_only_when_it_counts() {
+    use crate::db::ForwardRulesWrite::Unguarded;
+    use PolicyAuthority::{Cluster, Local};
+    let (service, inheriting, template_manager) =
         inheriting_with_cached_default(crate::service::host_control::tests::forward_rule_policy())
             .await;
-    let before = service.lookup_sandbox(&id).unwrap();
-    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
-
-    let error = service
-        .set_network_policy(set_policy_request(
+    let overridden = |authority| {
+        let id = SandboxId::new().to_string();
+        let db = service.db_conn().unwrap();
+        insert_test_sandbox(&db, &id, SandboxState::Stopped);
+        crate::db::set_network_policy_fields(
+            &db,
             &id,
-            Some(Egress::Allow),
-            false,
+            Some(&NetworkPolicyV1::deny_all()),
             3,
-            cluster,
-        ))
-        .await
-        .unwrap_err();
+            authority,
+        )
+        .unwrap();
+        id
+    };
+    let cluster_owned = overridden(Cluster);
+    let locally_owned = overridden(Local);
+    // (sandbox, requested authority, installs an override, reads the default)
+    let cases = [
+        (&inheriting, Cluster, true, true),
+        (&inheriting, Cluster, false, true),
+        (&cluster_owned, Cluster, false, true),
+        (&cluster_owned, Cluster, true, false),
+        (&cluster_owned, Local, true, false),
+        (&cluster_owned, Local, false, false),
+        (&locally_owned, Cluster, false, false),
+        (&locally_owned, Local, false, true),
+    ];
+    for (id, authority, installs_override, reads) in cases {
+        let sandbox = service.lookup_sandbox(id).unwrap();
+        assert_eq!(
+            service
+                .unguarded_forward_rules(true, &sandbox, authority, installs_override, None)
+                .await
+                .unwrap(),
+            Unguarded {
+                template_default_has_rules: reads
+            },
+            "{authority:?} update installing an override: {installs_override}, on {:?} {:?}",
+            sandbox.network_policy_authority,
+            sandbox.network_policy_override.is_some(),
+        );
+        assert_eq!(
+            service
+                .unguarded_forward_rules(false, &sandbox, authority, installs_override, None)
+                .await
+                .unwrap(),
+            Unguarded {
+                template_default_has_rules: false
+            }
+        );
+    }
 
-    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
-    assert_eq!(
-        error.message(),
-        "a network policy change involving forward rules needs an expected policy reference"
-    );
-    let row = service.lookup_sandbox(&id).unwrap();
-    assert_eq!(row.network_policy_override, None);
-    assert_eq!(
-        row.network_policy_generation,
-        before.network_policy_generation
-    );
-    drain_service_tasks(&service).await;
-}
-
-/// Without an expected reference, an override for an inheriting sandbox waits
-/// on the template default it replaces: an unknown default refuses it.
-#[tokio::test]
-async fn an_unguarded_override_for_an_inheritor_needs_the_template_default() {
-    let (service, id, template_manager) =
-        inheriting_with_cached_default(NetworkPolicyV1::deny_all()).await;
     service.template_network_policies.invalidate("seed").await;
-    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
-
+    let sandbox = service.lookup_sandbox(&inheriting).unwrap();
     let error = service
-        .set_network_policy(set_policy_request(
-            &id,
-            Some(Egress::Allow),
-            false,
-            3,
-            cluster,
-        ))
+        .unguarded_forward_rules(true, &sandbox, Cluster, true, None)
         .await
         .unwrap_err();
-
     assert!(
         pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
         "{error}"
     );
     assert_eq!(template_manager.lookups().len(), 1);
+    drain_service_tasks(&service).await;
+}
+
+/// While Sandbox Manager refuses forward rules, no template default it reads
+/// can have them, so an override for an inheriting sandbox doesn't wait on
+/// Template Manager's default.
+#[tokio::test]
+async fn an_unguarded_override_for_an_inheritor_doesnt_wait_on_template_manager() {
+    let (service, id, template_manager) =
+        inheriting_with_cached_default(NetworkPolicyV1::deny_all()).await;
+    service.template_network_policies.invalidate("seed").await;
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+
+    service
+        .set_network_policy(set_policy_request(
+            &id,
+            Some(Egress::Allow),
+            false,
+            3,
+            cluster,
+        ))
+        .await
+        .expect("the override is stored");
+
     assert_eq!(
         service.lookup_sandbox(&id).unwrap().network_policy_override,
-        None
+        Some(NetworkPolicyV1::allow_all())
     );
+    assert!(template_manager.lookups().is_empty());
     drain_service_tasks(&service).await;
 }
 

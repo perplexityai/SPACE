@@ -5381,7 +5381,6 @@ pub(crate) mod service_tests {
         insert_test_sandbox(&conn, &sandbox_id, SandboxState::Paused);
         let policy = NetworkPolicyV1::deny_all();
         let service = SandboxManagerService::for_test(conn);
-        cache_template_default(&service).await;
 
         let error = service
             .set_network_policy(internal_request(SetNetworkPolicyRequest {
@@ -5523,8 +5522,6 @@ pub(crate) mod service_tests {
         // Once the resume releases the wake lock, the update proceeds and the
         // desired policy is committed.
         drop(wake_guard);
-        // The paused clock ran past the cached default's lifetime above.
-        cache_template_default(&service).await;
         service
             .set_network_policy(make_request())
             .await
@@ -7701,22 +7698,6 @@ pub(crate) mod service_tests {
         )
         .unwrap();
         assert!(crate::db::record_remote_restore_artifact_staging(conn, id).unwrap());
-    }
-
-    /// Caches deny-all as the test template's default, so a request that needs
-    /// the default doesn't look Template Manager up.
-    pub(crate) async fn cache_template_default(service: &SandboxManagerService) {
-        let default = crate::service::network_policy::EffectiveNetworkPolicy::new(
-            NetworkPolicyV1::deny_all(),
-            1,
-            crate::db::PolicyAuthority::Cluster,
-            true,
-        );
-        service
-            .template_network_policies
-            .get_or_fetch_with("seed", move |_| async move { Ok(default) })
-            .await
-            .unwrap();
     }
 
     pub(crate) fn insert_test_sandbox_with_runtime(
