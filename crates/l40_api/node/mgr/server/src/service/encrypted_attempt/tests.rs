@@ -91,6 +91,48 @@ struct Fixture {
 
 const SECTOR: u64 = 4096;
 
+/// On a failed assertion, tear the host state down best effort, so a failure
+/// doesn't strand a device-mapper stack, loop devices or a bind mount.
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let run = |program: &str, args: &[&str]| {
+            std::process::Command::new(program).args(args).output().ok()
+        };
+        let jail_rootfs = self.root.join("jail").join(ROOTFS);
+        run("umount", &["-l", &jail_rootfs.to_string_lossy()]);
+        run(
+            "dmsetup",
+            &["remove", "--retry", &format!("sbxroot-{}", self.id)],
+        );
+        run(
+            "cryptsetup",
+            &["close", &format!("sbxroot-{}-cow", self.id)],
+        );
+        for name in ["instance", "clone", "recovered"] {
+            for file in [ROOTFS, COW] {
+                let path = self.dir(name).join(file);
+                let Some(found) = run("losetup", &["-j", &path.to_string_lossy()]) else {
+                    continue;
+                };
+                for line in String::from_utf8_lossy(&found.stdout).lines() {
+                    if let Some((device, _)) = line.split_once(':') {
+                        run("losetup", &["-d", device]);
+                    }
+                }
+            }
+        }
+        if let Ok(snapshots) = trusted_paths::open_directory(&self.root.join("snapshots")) {
+            for name in artifact_fs::entries(&snapshots).unwrap_or_default() {
+                let _ = artifact_fs::remove_at(&snapshots, &name);
+            }
+        }
+        let _ = artifact_fs::remove_at(&self.sandbox, "instance".as_ref());
+    }
+}
+
 impl Fixture {
     async fn new() -> Option<Self> {
         // CI includes ignored tests; host mutation still requires explicit opt-in.
@@ -404,9 +446,9 @@ async fn a_prepared_clone_is_refused_by_the_older_launch_path() {
     fx.remove_subvolumes();
 }
 
-/// Staging trusts the kernel's device-mapper table, not the mapper node: a
-/// live composite whose node is gone keeps its COW, though the node-based
-/// lookup reads as no stack.
+/// The kernel's device-mapper table, not the mapper node, decides what's
+/// live: with its node gone, a composite over the clone keeps its COW
+/// through staging and is still found, and closed, for a discard.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires root with loop/dm-crypt and an explicitly supplied disposable btrfs fixture"]
 async fn a_live_composite_without_its_mapper_node_keeps_its_cow() {
@@ -420,7 +462,11 @@ async fn a_live_composite_without_its_mapper_node_keeps_its_cow() {
     write(Path::new(&mapper), b"E1");
     let before = fx.bytes("clone");
     std::fs::remove_file(&mapper).unwrap();
-    assert!(live_backings(&fx.id).unwrap().is_none());
+    let backings = live_backings(&fx.id)
+        .unwrap()
+        .expect("found by its kernel name");
+    assert!(backings.of(&clone).unwrap());
+    assert!(composite_to_close(&fx.id, &fx.clone_path()).unwrap());
 
     let source = fx.root.join("snapshots").join("restore.cow.luks");
     std::fs::write(&source, b"a restore that must not land").unwrap();
