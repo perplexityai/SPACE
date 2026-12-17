@@ -396,6 +396,22 @@ pub(super) async fn refuse_instance_trial(sandbox_id: &str) -> Result<(), Status
 }
 
 pub(super) fn refuse_instance_trial_in(sandbox: &File) -> Result<(), Status> {
+    refuse_trial_of(sandbox, |instance, clone| {
+        let subvolume =
+            |dir: &File| artifact_fs::btrfs::is_subvolume(dir).map_err(artifact_fs::error);
+        if subvolume(instance)? && subvolume(clone)? {
+            return lineage(instance, clone);
+        }
+        Ok(None)
+    })
+}
+
+/// `trial` classifies one clone against `instance/`; any error it returns
+/// holds the work back.
+fn refuse_trial_of(
+    sandbox: &File,
+    trial: impl Fn(&File, &File) -> Result<Option<AttemptDiskState>, Status>,
+) -> Result<(), Status> {
     let directory = |parent: &File, name: &OsStr| match artifact_fs::directory(parent, name) {
         Ok(directory) => Ok(Some(directory)),
         Err(error)
@@ -417,11 +433,7 @@ pub(super) fn refuse_instance_trial_in(sandbox: &File) -> Result<(), Status> {
         let Some(clone) = directory(&snapshots, &name)? else {
             continue;
         };
-        let subvolume =
-            |dir: &File| artifact_fs::btrfs::is_subvolume(dir).map_err(artifact_fs::error);
-        if subvolume(&instance)?
-            && subvolume(&clone)?
-            && lineage(&instance, &clone)?.is_some()
+        if trial(&instance, &clone)?.is_some()
             && !artifact_fs::btrfs::is_readonly(&clone).map_err(artifact_fs::error)?
         {
             return Err(Status::failed_precondition(format!(

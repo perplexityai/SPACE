@@ -161,3 +161,15 @@ fn a_failed_lineage_lookup_fails_closed() {
     let open = || File::open(directory.path()).unwrap();
     lineage(&open(), &open()).unwrap_err();
 }
+
+#[test]
+fn a_failed_lineage_lookup_holds_back_work_on_instance() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let clone = format!("d-operation-restore-upgrade-{ATTEMPT}");
+    std::fs::create_dir_all(sandbox.path().join(SNAPSHOTS).join(clone)).unwrap();
+    std::fs::create_dir(sandbox.path().join(INSTANCE)).unwrap();
+    let open = || File::open(sandbox.path()).unwrap();
+    refuse_trial_of(&open(), |_, _| Ok(None)).unwrap();
+    let failed = refuse_trial_of(&open(), |_, _| Err(Status::unavailable("lookup failed")));
+    assert_eq!(failed.unwrap_err().code(), tonic::Code::Unavailable);
+}
