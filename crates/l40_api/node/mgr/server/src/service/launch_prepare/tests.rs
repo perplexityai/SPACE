@@ -1212,6 +1212,32 @@ async fn a_disable_while_waiting_refuses_an_attempt_disk_preparation(
     assert_eq!(error.message() == ATTEMPT_DISK_DISABLED, close, "{error:?}");
 }
 
+/// So does one applied while an encrypted attempt-disk build waits.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_disable_while_waiting_refuses_an_encrypted_attempt_build(
+    #[values(false, true)] close: bool,
+) {
+    let admitted = AdmittedSandbox::new().await;
+    let service = &admitted.service;
+    service.attempt_disk_gate.set_open(true);
+    let (held, parked) = hold_vm_family(service, &admitted.lease.sandbox_id).await;
+    let build = Box::pin(service.prepare_encrypted_attempt_rootfs(
+        crate::service::tests::service_tests::root_request(
+            crate::proto::PrepareEncryptedRootfsRequest {
+                sandbox_id: admitted.lease.sandbox_id.clone(),
+                execution_fence: Some(admitted.fence.clone()),
+                launch_disk_source: Some(crate::proto::LaunchDiskSource {
+                    attempt_id: WAITING_ATTEMPT.into(),
+                }),
+                ..Default::default()
+            },
+        ),
+    ));
+    let error = refusal_after_waiting(service, held, build, parked, close).await;
+    assert_eq!(error.message() == ATTEMPT_DISK_DISABLED, close, "{error:?}");
+}
+
 /// A disable applied while a new attempt-disk clone waits for its locks
 /// refuses it before anything's captured.
 #[rstest::rstest]

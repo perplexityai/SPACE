@@ -120,6 +120,8 @@ impl NodeManagerService {
         let metric = DeviceOpMetric::prepare(crate::metrics::byok::OP_ROOTFS);
         let attempt = super::encrypted_attempt::requested_disk(&sandbox_id, &req, attempt_rpc)?;
         self.check_execution(&sandbox_id.to_string(), req.execution_fence.as_ref(), false)?;
+        // Re-checked after waiting for ownership, as a launch re-checks it.
+        self.attempt_disk_gate.require_open(attempt_rpc)?;
 
         // The old RPC builds over instance/, so it waits out a pending trial
         // of instance/: a restore staged here would replace E0's COW while an
