@@ -189,11 +189,12 @@ run_feature_isolation_checks() {
 
     # And the direction that actually ships by default: the vendor-neutral
     # `open-feature` adapter IS present in the default normal dependency graph,
-    # while vendor SDKs (`eppo`, `eppo_core`) are NOT pulled in by default.
+    # while concrete backend SDKs (`open-feature-flagd`, `eppo`, `eppo_core`)
+    # are NOT pulled in by default.
     #
     # Both blocks resolve `-e normal`, the normal plus proc-macro graph, so
     # build- and dev-dependency channels are out of scope.
-    echo "--- :rust: Asserting open-feature IS present and eppo IS absent in the default normal dep graph"
+    echo "--- :rust: Asserting open-feature IS present and backend SDKs ARE absent in the default normal dep graph"
     local default_graph default_packages
     default_graph="$(
         CARGO_TARGET_DIR="${target_dir}" cargo tree \
@@ -207,8 +208,8 @@ run_feature_isolation_checks() {
         echo "pplx-space-feature-flags no longer pulls open-feature with default features" >&2
         return 1
     fi
-    if grep -qxE 'eppo|eppo_core' <<<"${default_packages}"; then
-        echo "pplx-space-feature-flags still pulls eppo with default features" >&2
+    if grep -qxE 'open-feature-flagd|eppo|eppo_core' <<<"${default_packages}"; then
+        echo "pplx-space-feature-flags pulls a concrete backend SDK with default features" >&2
         return 1
     fi
 }
