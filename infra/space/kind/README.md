@@ -2860,6 +2860,10 @@ SPACE_SMOKE_BACKEND=kind SPACE_SMOKE_API_SURFACE=ecw \
 #    Both must echo the lowercase SHA-256 of Authorization for GET at
 #    <base-path>/bound. The primary must also echo GET at
 #    <base-path>/bound-sibling and POST at <base-path>/bound.
+#    Use a managing-organization admin session for TOKEN. The scenario reads
+#    the applied override generation at /admin/api/v1/sandboxes/{id} on the
+#    shared host before the two GETs after removal. For a separate admin
+#    service, set SPACE_SMOKE_ADMIN_API_URL to its loopback origin (no path).
 #    Bring the cluster up with
 #    SPACE_KIND_STORAGE_CREDENTIALS=static: with exchanged storage
 #    credentials the authority's AWS credentials and STS endpoint are the

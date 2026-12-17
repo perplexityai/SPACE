@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import shlex
+import time
 from collections.abc import Mapping
 from importlib.resources import files
 from typing import Protocol, cast
@@ -21,10 +22,15 @@ class _CredentialInjectionSandbox(CommandSandbox, Protocol):
 
     def set_network_policy(self, policy: Mapping[str, object]) -> None: ...
 
+    def network_policy_override_status(
+        self, *, timeout: float
+    ) -> tuple[int, int | None, str | None]: ...
+
     def retire_credential_reference(self, credential_reference_id: str) -> None: ...
 
 
 _GUEST_DIGEST_PATH = "/tmp/space-smoke-credential-header-digest.py"
+_APPLY_TIMEOUT_SECONDS = 90
 
 
 def _required_environment(name: str) -> str:
@@ -70,9 +76,10 @@ def _install_header_digest_script(test: smoke.CommandSandboxFixture) -> None:
     api_surfaces=("native",),
     # Both echo origins and the dummy secret are caller-owned fixtures.
     tier="manual",
-    manual_reason="Requires a provisioned AWS test secret and two HTTPS echo origins.",
+    manual_reason="Requires an admin session, an AWS test secret and two HTTPS echo origins.",
     rerun_environment=(
         "SPACE_SMOKE_SECRET_ARN",
+        "SPACE_SMOKE_ADMIN_API_URL",
         "SPACE_SMOKE_ECHO_URL",
         "SPACE_SMOKE_ECHO_OTHER_ORIGIN",
         "SPACE_SMOKE_ECHO_FORMAT",
@@ -82,7 +89,7 @@ def _install_header_digest_script(test: smoke.CommandSandboxFixture) -> None:
 def aws_secret_network_credential_injection(
     test: smoke.CommandSandboxFixture,
 ) -> None:
-    """Injection matches HTTPS origin, path prefix and method and stops on rule removal."""
+    """Injection matches HTTPS origin, path prefix and method and stops once removal is applied."""
 
     secret_arn = _required_environment("SPACE_SMOKE_SECRET_ARN")
     echo_url = _required_environment("SPACE_SMOKE_ECHO_URL")
@@ -187,6 +194,33 @@ def aws_secret_network_credential_injection(
             "bound GET still receives the injected header", command, expected_digest
         )
 
+    def wait_for_removal(generation: int) -> None:
+        # PATCH acknowledges desired state. Poll the node observation, never
+        # the credential-bearing GET: even one wrong header after apply fails.
+        deadline = time.monotonic() + _APPLY_TIMEOUT_SECONDS
+        observed = source = None
+        while (remaining := deadline - time.monotonic()) > 0:
+            desired, observed, source = sandbox.network_policy_override_status(
+                timeout=remaining
+            )
+            test.verify(
+                desired == generation,
+                "removal did not produce the expected override or was superseded",
+                expected_generation=generation,
+                desired_generation=desired,
+            )
+            if observed == generation and source == "override":
+                test.record("applied_removal_generation", observed)
+                return
+            test.wait(min(test.lifecycle_poll_interval, max(0, deadline - time.monotonic())))
+        test.verify(
+            False,
+            "node did not confirm the credential-free override before timeout",
+            expected_generation=generation,
+            observed_generation=observed,
+            observed_source=source,
+        )
+
     def detach() -> None:
         try:
             with test.phase("detach credential reference"):
@@ -234,9 +268,17 @@ def aws_secret_network_credential_injection(
             with test.phase("bind reference in sandbox network policy"):
                 sandbox.set_network_policy(injected_policy)
             check_bound_requests()
+            # This scenario is the sole writer. Replacing the bound override
+            # with the baseline advances its generation exactly once.
+            bound_generation, _, _ = sandbox.network_policy_override_status(
+                timeout=_APPLY_TIMEOUT_SECONDS
+            )
+            test.record("bound_generation", bound_generation)
         finally:
             detach()
-        # The PATCH has completed, but the reference is still active.
+        with test.phase("wait for the node to apply the credential-free override"):
+            wait_for_removal(bound_generation + 1)
+        # The same reference remains active through both single-shot checks.
         for attempt in ("first", "second"):
             check_once(
                 f"{attempt} GET after detach keeps the guest header", command, guest_digest
