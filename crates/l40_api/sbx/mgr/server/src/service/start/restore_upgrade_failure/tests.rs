@@ -517,6 +517,37 @@ fn a_hold_that_fails_to_write_keeps_the_episode_from_ordinary_cleanup() {
     );
 }
 
+/// A re-arm the database can't write rolls back too, leaving the episode
+/// armed to quarantine and unrequested, and its error mustn't hand the
+/// episode to ordinary cleanup either.
+#[test]
+fn a_rearm_that_fails_to_write_keeps_the_episode_from_ordinary_cleanup() {
+    let upgrade = armed_upgrade(ActivationKind::Restore);
+    upgrade
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_rearm BEFORE UPDATE OF cleanup_completion ON sandboxes
+             BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END",
+        )
+        .unwrap();
+    let before = upgrade.rows();
+
+    let resolution = upgrade.resolve(
+        &upgrade.failure(ActivationFailureStage::RestoreResume),
+        CONFIRMED,
+    );
+
+    let error = resolution.unwrap_err();
+    assert!(!error_allows_ordinary_cleanup(&error), "{error}");
+    assert_eq!(
+        upgrade.rows(),
+        before,
+        "the episode's half of the re-arm rolled back with the row's"
+    );
+}
+
 #[test]
 fn a_snapshot_must_match_the_rows_layout() {
     let digest = |byte: &str| format!("sha256:{}", byte.repeat(32));
