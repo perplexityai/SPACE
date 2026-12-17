@@ -81,8 +81,8 @@ use tonic::{Response, Status};
 use tracing::Instrument;
 
 mod restore_staging;
-mod restore_upgrade_failure;
 mod restore_upgrade;
+mod restore_upgrade_failure;
 pub(super) mod restore_upgrade_refusal;
 
 #[cfg(test)]
