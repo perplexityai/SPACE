@@ -190,6 +190,7 @@ fn a_booted_unrelated_or_encrypted_clone_is_refused_unchanged() {
     fx.remove_subvolumes();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
 fn the_handler_path_refuses_a_clone_bound_into_the_jail() {
