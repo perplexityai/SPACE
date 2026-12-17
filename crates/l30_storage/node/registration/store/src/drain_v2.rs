@@ -143,10 +143,13 @@ pub struct StoredV2Pending {
     /// A started VM at the node's planning read.
     #[serde(default)]
     pub running: bool,
-    /// Human text: displayed, never parsed or asserted on.
+    /// Human text: displayed, never parsed or asserted on, except that
+    /// scripts/admin/clear_drain_undriven_records.py matches the `created`
+    /// and `restoring` settle texts exactly (drain_node/planner.rs `detail`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
-    /// When the row entered its state, by the node's clock; display only.
+    /// When the row entered its state, by the node's clock; display only,
+    /// except that the same script reads it for its age rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<i64>,
     /// A warm-pool member, not a user's sandbox. Absent reads false.

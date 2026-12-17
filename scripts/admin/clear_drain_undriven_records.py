@@ -4,21 +4,24 @@
 A v2 drain lists every local sandbox record it can't move in its report's
 `pending`. Two shapes are records the drain never drives: a `created` row and
 a `restoring` row, each with no started VM. This tool selects only those, and
-only when the control plane shows that nothing the sandbox could need lives in
-them, then feeds the selected ids one at a time to the node's ordinary
+only when the control plane (and, for `restoring`, the record's own snapshot
+directory) shows that nothing the sandbox could need lives in them, then feeds
+the selected ids one at a time to the node's ordinary
 `space-sbxmgr delete <id> --blocking`.
 
 That delete is not conditional on state, age or ownership, so every safety
 check is in the selection here, and in the node being sealed by its v2 drain.
 
   plan    read-only: refuse unless the node is in a fresh v2 `draining`
-          drain, then write a CSV manifest of every pending entry and a plan
-          file of the selected ids.
+          drain with no node-wide `blocked` problem, then write a CSV
+          manifest of every pending entry and a plan file of the selected ids.
   apply   without --live, print what it would run and exec nothing. With
-          --live: re-read the node and recompute the selection, delete only
-          ids that are in the plan and still selected with unchanged
-          evidence, canary first, stop at the first failure.
-  verify  read-only: print the stored report's pending counts per reason.
+          --live: before each delete, re-read the node and recompute the
+          selection, and delete the id only while it is in the plan and still
+          selected with unchanged evidence; canary first, stop at the first
+          failure.
+  verify  read-only: print the stored report's pending, blocked and
+          unrecorded counts; exit non-zero unless all are empty.
 
 It reuses prune_cluster_artifacts.py's Kubernetes and bastion helpers.
 """
@@ -59,10 +62,14 @@ prune = _load_prune()
 
 # The node's report text for the two shapes: `Wait::Settle(status)` with no
 # extra reason, `"{legacy_label}, which the drain doesn't drive"`
-# (crates/l40_api/sbx/mgr/server/src/service/drain_node/planner.rs, `detail`).
-# The node's `reason_code` gives both one code (`LifecycleSettling`) and the
-# controller doesn't store it, so the exact text is the only discriminator.
-# Any other text, including one of these with a suffix, selects nothing.
+# (crates/l40_api/sbx/mgr/server/src/service/drain_node/planner.rs, `detail`;
+# its `reason_text_tests` pin both strings). The stored report calls `reason`
+# and `since` display-only (StoredV2Pending, node/registration/store/src/
+# drain_v2.rs); this script depends on both: it matches these two texts
+# exactly and reads `since` for the age rule. The node's `reason_code` gives
+# both one code (`LifecycleSettling`) and the controller doesn't store it, so
+# the exact text is the only discriminator. Any other text, including one of
+# these with a suffix, selects nothing.
 SHAPE_BY_REASON = {
     "created, which the drain doesn't drive": "created",
     "restoring, which the drain doesn't drive": "restoring",
@@ -85,16 +92,35 @@ REPORT_MAX_AGE_SECONDS = 5 * DRAIN_NODE_TIMEOUT_SECONDS
 MIN_AGE_FLOOR_HOURS = 9
 DEFAULT_MIN_AGE_HOURS = 24
 
+# Where sandbox-manager keeps a sandbox's suspend capture or staged restore:
+# `<SANDBOX_CACHE_DIR>/<id>/snapshot` (host/layout `SANDBOX_CACHE_DIR`,
+# suspend_snapshot_publication.rs `LOCAL_SNAPSHOT_DIR`). Its `snapshot.json`
+# (snapshot_upload.rs `SnapshotMeta`) carries the capture's
+# `local_artifact_id`: a local capture writes it, and a remote staging pulls
+# the uploaded copy, which keeps it.
+SANDBOX_CACHE_DIR = "/space/cache/firecracker/sandboxes"
+LOCAL_SNAPSHOT_DIR = "snapshot"
+# Run in the sandbox-manager container with the directory as `$1`: print
+# `absent` when there is no snapshot directory, else the metadata file.
+# Anything else, including a directory without the file, fails the read.
+READ_LOCAL_SNAPSHOT_SCRIPT = (
+    'if [ -d "$1" ]; then exec cat -- "$1/snapshot.json"; '
+    'elif [ -e "$1" ]; then exit 3; else echo absent; fi'
+)
+
 # Flags of `space-sbxmgr delete` this tool never passes.
 FORBIDDEN_DELETE_FLAGS = ("--all", "--template", "--discard-retained-filesystem", "--reason")
 
 MANIFEST_FIELDS = [
+    "node_id",
+    "generation",
     "sandbox_id",
     "reason",
     "since",
     "shape",
     "decision",
     "skip_reasons",
+    "wake_needs_pin",
     "evidence",
 ]
 RESULT_FIELDS = [
@@ -132,7 +158,12 @@ def read_only_script(query: str) -> str:
 def node_state_query(node: str) -> str:
     """The node row(s) matching `node` (an id or Kubernetes node name), the
     database clock, and the control-plane evidence for every sandbox id its
-    stored report lists pending, as one JSON document."""
+    stored report lists pending, as one JSON document.
+
+    A sandbox's newest snapshot is ranked the way the store ranks captures:
+    by registration time, the first `timestamp` of any row of the same
+    capture (`capture_registered_at`, sandbox/portability/src/
+    capture_order.rs), then by `timestamp` and `id`."""
     literal = prune.sql_literal(node)
     return f"""
 WITH node AS (
@@ -154,6 +185,7 @@ evidence AS (
            s.id IS NOT NULL AS cp_exists,
            s.lifecycle AS cp_lifecycle,
            s.active_node_id::text AS cp_active_node_id,
+           s.target_node_id::text AS cp_target_node_id,
            s.current_local_artifact_id::text AS cp_pinned_artifact_id,
            s.current_local_artifact_kind AS cp_pinned_artifact_kind,
            (s.last_access_at IS NOT NULL OR s.last_command_at IS NOT NULL) AS cp_recorded_activity,
@@ -161,25 +193,38 @@ evidence AS (
              WHERE x.sandbox_id = ids.sandbox_id AND x.active
                AND x.k8s_node_name = one.k8s_node_name) AS active_executions_on_node,
            (SELECT count(*) FROM snapshots sn
-             WHERE sn.sandbox_id = ids.sandbox_id AND sn.type = 'full' AND sn.state = 'ready'
-               AND EXISTS (SELECT 1 FROM snapshot_storage_locations ssl
-                            WHERE ssl.snapshot_id = sn.id AND ssl.orphaned_at IS NULL))
-               AS ready_full_snapshots,
-           (SELECT count(*) FROM snapshots sn
-             WHERE sn.sandbox_id = ids.sandbox_id AND sn.type = 'full' AND sn.state = 'ready'
-               AND s.current_local_artifact_id IS NOT NULL
-               AND sn.local_artifact_id = s.current_local_artifact_id
-               AND sn.artifact_kind = s.current_local_artifact_kind
-               AND EXISTS (SELECT 1 FROM snapshot_storage_locations ssl
-                            WHERE ssl.snapshot_id = sn.id AND ssl.orphaned_at IS NULL))
-               AS ready_pinned_full_snapshots,
-           (SELECT count(*) FROM snapshots sn
-             WHERE sn.sandbox_id = ids.sandbox_id AND sn.state = 'creating') AS creating_snapshots
+             WHERE sn.sandbox_id = ids.sandbox_id AND sn.state = 'creating') AS creating_snapshots,
+           newest.snapshot_id AS newest_snapshot_id,
+           newest.type AS newest_snapshot_type,
+           newest.state AS newest_snapshot_state,
+           newest.local_artifact_id AS newest_local_artifact_id,
+           newest.artifact_kind AS newest_artifact_kind,
+           newest.live_location AS newest_has_live_location,
+           (newest.snapshot_id IS NOT NULL AND s.current_local_artifact_id IS NULL
+             AND s.placement_changed_at IS NOT NULL
+             AND newest.registered_at < s.placement_changed_at) AS newest_predates_placement
       FROM ids
       LEFT JOIN sandboxes s ON s.id = ids.sandbox_id
+      LEFT JOIN LATERAL (
+          SELECT sn.id::text AS snapshot_id, sn.type, sn.state,
+                 sn.local_artifact_id::text AS local_artifact_id, sn.artifact_kind,
+                 reg.registered_at,
+                 EXISTS (SELECT 1 FROM snapshot_storage_locations ssl
+                          WHERE ssl.snapshot_id = sn.id AND ssl.orphaned_at IS NULL) AS live_location
+            FROM snapshots sn
+           CROSS JOIN LATERAL (
+               SELECT COALESCE((SELECT MIN(f.timestamp) FROM snapshots f
+                                 WHERE f.sandbox_id = sn.sandbox_id AND f.type = sn.type
+                                   AND f.local_artifact_id = sn.local_artifact_id
+                                   AND f.artifact_kind IS NOT DISTINCT FROM sn.artifact_kind),
+                               sn.timestamp) AS registered_at) reg
+           WHERE sn.sandbox_id = ids.sandbox_id
+           ORDER BY reg.registered_at DESC, sn.timestamp DESC, sn.id DESC
+           LIMIT 1
+      ) newest ON TRUE
 )
 SELECT json_build_object(
-    'db_now', EXTRACT(EPOCH FROM clock_timestamp())::bigint,
+    'db_now', floor(EXTRACT(EPOCH FROM clock_timestamp()))::bigint,
     'nodes', COALESCE((SELECT json_agg(json_build_object(
         'id', node.id::text,
         'k8s_node_name', node.k8s_node_name,
@@ -196,6 +241,9 @@ SELECT json_build_object(
 
 def read_node_state(args: argparse.Namespace, node: str) -> dict[str, Any]:
     raw = prune.psql_script(args, read_only_script(node_state_query(node)))
+    # The whole document is one CSV field, and a large report outgrows the
+    # csv module's default field limit.
+    csv.field_size_limit(max(csv.field_size_limit(), len(raw) + 1))
     rows = list(csv.reader(io.StringIO(raw.strip())))
     if len(rows) != 1 or len(rows[0]) != 1:
         raise Refusal(f"unexpected database answer: {raw[:200]!r}")
@@ -219,11 +267,18 @@ class DrainIdentity:
     drain_started_at: str
     generation: int
     reported_at: int
+    unrecorded: int
+
+
+def stored_report(state: dict[str, Any]) -> dict[str, Any]:
+    node = state["nodes"][0]
+    return (node["drain_status"] or {}).get("report") or {}
 
 
 def gate_node(state: dict[str, Any]) -> tuple[DrainIdentity, list[dict[str, Any]]]:
     """Refuse unless exactly one node matches and it is in a v2 drain in phase
-    `draining` with a stored report no older than REPORT_MAX_AGE_SECONDS."""
+    `draining` with a stored report no older than REPORT_MAX_AGE_SECONDS, not
+    from the future, and with nothing `blocked`."""
     nodes = state["nodes"]
     if len(nodes) != 1:
         raise Refusal(f"expected exactly one node to match, found {len(nodes)}")
@@ -238,22 +293,106 @@ def gate_node(state: dict[str, Any]) -> tuple[DrainIdentity, list[dict[str, Any]
     if node["drain_started_us"] is None or status.get("generation") != node["drain_started_us"]:
         raise Refusal("the drain's status does not name the drain's generation")
     report = status.get("report")
-    if not report or not isinstance(report.get("reported_at"), int):
+    if not report or type(report.get("reported_at")) is not int:
         raise Refusal("the drain has no stored report")
     age = int(state["db_now"]) - report["reported_at"]
+    if age < 0:
+        raise Refusal(f"the stored report is dated {-age}s in the future")
     if age > REPORT_MAX_AGE_SECONDS:
         raise Refusal(
             f"the stored report is {age}s old, over {REPORT_MAX_AGE_SECONDS}s "
             "(5 x the controller's DrainNode timeout)"
         )
+    # A node-wide problem: the node's report may be incomplete.
+    blocked = report.get("blocked") or []
+    if blocked:
+        reasons = [str(b.get("reason", b)) if isinstance(b, dict) else str(b) for b in blocked]
+        raise Refusal(f"the node reports blocked: {reasons}")
     identity = DrainIdentity(
         node_id=node["id"],
         k8s_node_name=node["k8s_node_name"],
         drain_started_at=node["drain_started_at"],
         generation=node["drain_started_us"],
         reported_at=report["reported_at"],
+        unrecorded=len(report.get("unrecorded") or []),
     )
     return identity, list(report.get("pending") or [])
+
+
+def local_snapshot_path(sandbox_id: str) -> str:
+    return f"{SANDBOX_CACHE_DIR}/{prune.parse_uuid(sandbox_id)}/{LOCAL_SNAPSHOT_DIR}"
+
+
+def read_local_snapshot_command(
+    args: argparse.Namespace, manager_pod: str, sandbox_id: str
+) -> list[str]:
+    return kubectl(
+        args,
+        "-n",
+        args.space_namespace,
+        "exec",
+        manager_pod,
+        "-c",
+        "sandbox-manager",
+        "--",
+        "sh",
+        "-c",
+        READ_LOCAL_SNAPSHOT_SCRIPT,
+        "sh",
+        local_snapshot_path(sandbox_id),
+    )
+
+
+def read_local_snapshot(args: argparse.Namespace, manager_pod: str, sandbox_id: str) -> dict[str, Any]:
+    """What the record's snapshot directory holds, read-only: `absent`, or
+    the capture its `snapshot.json` names, or `unreadable`."""
+    try:
+        proc = prune.run(
+            read_local_snapshot_command(args, manager_pod, sandbox_id), timeout=60, check=False
+        )
+    except Exception as error:  # a timeout or exec failure reads as unreadable
+        return {"state": "unreadable", "error": str(error)[:200]}
+    if proc.returncode != 0:
+        return {"state": "unreadable", "error": f"exit {proc.returncode}"}
+    if proc.stdout.strip() == "absent":
+        return {"state": "absent"}
+    try:
+        meta = json.loads(proc.stdout)
+    except ValueError:
+        return {"state": "unreadable", "error": "snapshot.json is not JSON"}
+    if not isinstance(meta, dict):
+        return {"state": "unreadable", "error": "snapshot.json is not an object"}
+    artifact = meta.get("local_artifact_id")
+    try:
+        artifact = prune.parse_uuid(artifact) if isinstance(artifact, str) else artifact
+    except ValueError:
+        pass  # kept as read; it matches no stored id
+    return {"state": "present", "local_artifact_id": artifact, "created_at": meta.get("created_at")}
+
+
+def stored_capture_proof(cp: dict[str, Any]) -> list[str]:
+    """Why the stored capture is not proven the newest capture of this
+    sandbox: the newest `snapshots` row, of any state, must be a `ready`
+    full snapshot with a location that isn't orphaned, nothing may be
+    `creating`, and a pin must name that snapshot. This proves nothing about
+    which snapshot a wake selects; that is the store's choice."""
+    why = []
+    if not cp.get("newest_snapshot_id"):
+        why.append("no_snapshot_registered")
+    else:
+        if cp.get("newest_snapshot_type") != "full" or cp.get("newest_snapshot_state") != "ready":
+            why.append("newest_snapshot_not_ready_full")
+        if not cp.get("newest_has_live_location"):
+            why.append("newest_snapshot_has_no_live_location")
+    if cp.get("creating_snapshots"):
+        why.append("snapshot_upload_in_flight")
+    pinned = cp.get("cp_pinned_artifact_id")
+    if pinned and (
+        pinned != cp.get("newest_local_artifact_id")
+        or cp.get("cp_pinned_artifact_kind") != cp.get("newest_artifact_kind")
+    ):
+        why.append("pin_is_not_the_newest_snapshot")
+    return why
 
 
 def classify(
@@ -263,9 +402,9 @@ def classify(
     counts: Counter[str],
     evidence: dict[str, Any],
     live_ids: set[str],
+    local: dict[str, dict[str, Any]],
     db_now: int,
     min_age_hours: int,
-    include_ids: set[str],
 ) -> tuple[str, list[str], dict[str, Any]]:
     """The shape, the skip reasons (empty: selected) and the evidence read
     for one pending entry."""
@@ -282,8 +421,8 @@ def classify(
         "reason": reason,
         "wait": entry.get("wait"),
         "since": entry.get("since"),
-        "running": entry.get("running", False),
-        "pool_member": entry.get("pool_member", False),
+        "running": entry.get("running"),
+        "pool_member": entry.get("pool_member"),
         "live_pod_on_node": sandbox_id in live_ids,
         **{key: cp.get(key) for key in sorted(cp)},
     }
@@ -295,13 +434,14 @@ def classify(
         skips.append("listed_more_than_once")
     if entry.get("wait") != "external":
         skips.append("wait_not_external")
-    if entry.get("running", False) is not False:
+    # The node always serializes both; absent is not false.
+    if entry.get("running") is not False:
         skips.append("running")
-    if entry.get("pool_member", False) is not False:
+    if entry.get("pool_member") is not False:
         skips.append("pool_member")
     since = entry.get("since")
-    if not isinstance(since, int):
-        skips.append("since_missing")
+    if not (type(since) is int and 0 < since <= db_now):
+        skips.append("since_invalid")
     elif db_now - since < min_age_hours * 3600:
         skips.append("younger_than_min_age")
     if sandbox_id and not cp:
@@ -313,26 +453,36 @@ def classify(
     if sandbox_id in live_ids:
         skips.append("live_sandbox_pod_on_node")
 
-    def restorable_from_storage() -> list[str]:
-        why = []
-        if not cp.get("ready_full_snapshots"):
-            why.append("no_ready_full_snapshot_in_storage")
-        if cp.get("cp_pinned_artifact_id") and not cp.get("ready_pinned_full_snapshots"):
-            why.append("pinned_artifact_not_ready_in_storage")
-        if cp.get("creating_snapshots"):
-            why.append("snapshot_upload_in_flight")
-        return why
-
     lifecycle = cp.get("cp_lifecycle")
     if shape == "restoring":
         if lifecycle != "suspended":
             skips.append(f"restoring_control_plane_lifecycle:{lifecycle}")
-        skips.extend(restorable_from_storage())
+        # A suspended row with a target is mid-placement, wherever it points.
+        if cp.get("cp_target_node_id"):
+            skips.append("restoring_control_plane_has_target")
+        skips.extend(stored_capture_proof(cp))
+        # The control plane can't show a newer capture the worker never
+        # registered, which a later start here would adopt: the record's own
+        # snapshot directory must be absent or hold the stored capture.
+        seen = local.get(sandbox_id, {"state": "not_read"})
+        facts["local_snapshot"] = seen
+        if seen["state"] == "present":
+            stored = cp.get("newest_local_artifact_id")
+            if not stored or seen.get("local_artifact_id") != stored:
+                skips.append("local_capture_is_not_the_stored_capture")
+        elif seen["state"] != "absent":
+            skips.append("local_snapshot_not_read")
     elif shape == "created" and cp.get("cp_exists"):
+        # `target_node_id` isn't read for `created`: a created row keeps the
+        # target of a placement whose create never started, and its local
+        # record is exactly the no-data record this tool exists for. A new
+        # placement elsewhere does a fresh create. Refusing a target here
+        # would leave the main case stuck; an active placement here stays
+        # refused above.
         if lifecycle == "suspended":
-            skips.extend(restorable_from_storage())
+            skips.extend(stored_capture_proof(cp))
         else:
-            if lifecycle != "created" and sandbox_id not in include_ids:
+            if lifecycle != "created":
                 skips.append(f"created_control_plane_lifecycle:{lifecycle}")
             # A failed cold start returns a row to `created` (cleanup
             # completion `mark_created`), keeping its filesystem. Refuse any
@@ -345,16 +495,43 @@ def classify(
     return shape, skips, facts
 
 
+def wake_needs_pin(shape: str, facts: dict[str, Any]) -> str:
+    """For a row whose sandbox rests on its stored snapshot: whether a plain
+    wake won't select that snapshot, because it was registered before the
+    row's last placement change and nothing pins it. Empty otherwise."""
+    if shape == "restoring" or (shape == "created" and facts.get("cp_lifecycle") == "suspended"):
+        return "true" if facts.get("newest_predates_placement") else "false"
+    return ""
+
+
 def select(
     args: argparse.Namespace,
     state: dict[str, Any],
     *,
     min_age_hours: int,
-    include_ids: set[str],
+    read_local_for: set[str] | None = None,
 ) -> tuple[DrainIdentity, list[dict[str, Any]]]:
+    """Gate the node and classify every pending entry. A `restoring` entry's
+    snapshot directory is read only for ids in `read_local_for` (None: all);
+    any other `restoring` entry is skipped unread."""
     identity, pending = gate_node(state)
     live_ids = load_live_sandbox_ids_on_node(args, identity.k8s_node_name)
     counts = Counter(str(entry.get("sandbox_id", "")) for entry in pending)
+    to_read = []
+    for entry in pending:
+        raw_id = str(entry.get("sandbox_id", ""))
+        if SHAPE_BY_REASON.get(entry.get("reason", "")) != "restoring":
+            continue
+        try:
+            sandbox_id = prune.parse_uuid(raw_id)
+        except ValueError:
+            continue
+        if sandbox_id == raw_id and (read_local_for is None or sandbox_id in read_local_for):
+            to_read.append(sandbox_id)
+    local: dict[str, dict[str, Any]] = {}
+    if to_read:
+        manager = manager_pod_for(args, identity.k8s_node_name, require_running=True)
+        local = {sandbox_id: read_local_snapshot(args, manager, sandbox_id) for sandbox_id in to_read}
     rows = []
     for entry in pending:
         shape, skips, facts = classify(
@@ -363,9 +540,9 @@ def select(
             counts=counts,
             evidence=state["evidence"],
             live_ids=live_ids,
+            local=local,
             db_now=int(state["db_now"]),
             min_age_hours=min_age_hours,
-            include_ids=include_ids,
         )
         rows.append(
             {
@@ -375,6 +552,7 @@ def select(
                 "shape": shape,
                 "decision": "skip" if skips else "select",
                 "skip_reasons": skips,
+                "wake_needs_pin": wake_needs_pin(shape, facts),
                 "evidence": facts,
             }
         )
@@ -407,12 +585,16 @@ def run_id_arg(value: str) -> str:
     return value
 
 
-def run_plan(args: argparse.Namespace) -> int:
-    include_ids = {prune.parse_uuid(value) for value in args.include_id}
-    state = read_node_state(args, args.node)
-    identity, rows = select(
-        args, state, min_age_hours=args.min_age_hours, include_ids=include_ids
+def print_unrecorded(identity: DrainIdentity) -> None:
+    print(
+        f"unrecorded: {identity.unrecorded} (evacuations the controller hasn't recorded; "
+        "not a refusal)"
     )
+
+
+def run_plan(args: argparse.Namespace) -> int:
+    state = read_node_state(args, args.node)
+    identity, rows = select(args, state, min_age_hours=args.min_age_hours)
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
     prune.write_csv(
@@ -420,6 +602,8 @@ def run_plan(args: argparse.Namespace) -> int:
         [
             {
                 **row,
+                "node_id": identity.node_id,
+                "generation": identity.generation,
                 "skip_reasons": ";".join(row["skip_reasons"]),
                 "evidence": json.dumps(row["evidence"], sort_keys=True),
             }
@@ -434,7 +618,6 @@ def run_plan(args: argparse.Namespace) -> int:
         "generation": identity.generation,
         "report_reported_at": identity.reported_at,
         "min_age_hours": args.min_age_hours,
-        "include_ids": sorted(include_ids),
         "selected": [
             {"sandbox_id": row["sandbox_id"], "shape": row["shape"], "evidence": row["evidence"]}
             for row in rows
@@ -448,6 +631,7 @@ def run_plan(args: argparse.Namespace) -> int:
         f"selected created={selected['created']} restoring={selected['restoring']}, "
         f"skipped {len(rows) - sum(selected.values())}"
     )
+    print_unrecorded(identity)
     print(f"wrote {out / 'manifest.csv'} and {out / 'plan.json'}")
     return 0
 
@@ -524,16 +708,49 @@ def manager_pod_for(args: argparse.Namespace, k8s_node_name: str, *, require_run
 
 
 def pending_by_id(state: dict[str, Any]) -> dict[str, str]:
-    node = state["nodes"][0]
-    report = (node["drain_status"] or {}).get("report") or {}
-    return {str(e.get("sandbox_id")): str(e.get("reason", "")) for e in report.get("pending") or []}
+    """Pending reasons by id, for the canary's comparison only."""
+    return {
+        str(e.get("sandbox_id")): str(e.get("reason", ""))
+        for e in stored_report(state).get("pending") or []
+    }
 
 
 def print_remaining(state: dict[str, Any]) -> None:
-    counts = Counter(pending_by_id(state).values())
-    print(f"remaining pending: {sum(counts.values())}")
+    pending = list(stored_report(state).get("pending") or [])
+    counts = Counter(str(e.get("reason", "")) for e in pending)
+    print(f"remaining pending: {len(pending)}")
     for reason, count in sorted(counts.items()):
         print(f"  {count}\t{reason}")
+
+
+def wait_for_report_after(
+    args: argparse.Namespace, plan: dict[str, Any], done_at: int, *, draining: bool
+) -> dict[str, Any]:
+    """The state once the planned drain has a report stored after `done_at`,
+    by the database clock. With `draining`, every read passes the full node
+    gate; without it (the closing count), the drain only has to be the same
+    v2 drain, which may have reached `drained`."""
+    deadline = time.monotonic() + args.canary_wait_seconds
+    while True:
+        state = read_node_state(args, plan["node_id"])
+        reported_at: Any
+        if draining:
+            identity, _ = gate_node(state)
+            gate_same_drain(plan, identity)
+            reported_at = identity.reported_at
+        else:
+            nodes = state["nodes"]
+            if len(nodes) != 1:
+                raise Refusal(f"expected exactly one node to match, found {len(nodes)}")
+            status = nodes[0]["drain_status"] or {}
+            if nodes[0]["drain_engine"] != "v2" or status.get("generation") != plan["generation"]:
+                raise Refusal("the node is no longer in the planned drain")
+            reported_at = (status.get("report") or {}).get("reported_at")
+        if type(reported_at) is int and reported_at > done_at:
+            return state
+        if time.monotonic() >= deadline:
+            raise Refusal(f"no report stored within {args.canary_wait_seconds}s")
+        time.sleep(args.poll_seconds)
 
 
 def wait_for_canary(
@@ -541,22 +758,15 @@ def wait_for_canary(
     plan: dict[str, Any],
     canary_ids: list[str],
     before: dict[str, str],
-) -> tuple[DrainIdentity, list[dict[str, Any]], dict[str, Any]]:
+) -> int:
     """Wait for a report stored after the canary deletes, then require the
-    canary ids gone from `pending` and no other entry's reason changed."""
+    canary ids gone from `pending` and no other entry's reason changed;
+    returns that report's time."""
     done_at = int(read_node_state(args, plan["node_id"])["db_now"])
-    deadline = time.monotonic() + args.canary_wait_seconds
-    while True:
-        state = read_node_state(args, plan["node_id"])
-        identity, _ = gate_node(state)
-        gate_same_drain(plan, identity)
-        if identity.reported_at > done_at:
-            break
-        if time.monotonic() >= deadline:
-            raise Refusal(
-                f"no report stored after the canary within {args.canary_wait_seconds}s"
-            )
-        time.sleep(args.poll_seconds)
+    try:
+        state = wait_for_report_after(args, plan, done_at, draining=True)
+    except Refusal as refusal:
+        raise Refusal(f"no report stored after the canary: {refusal}") from None
     after = pending_by_id(state)
     still = [sid for sid in canary_ids if sid in after]
     if still:
@@ -566,13 +776,7 @@ def wait_for_canary(
     ]
     if moved:
         raise Refusal(f"entries moved to a different reason after the canary: {moved}")
-    identity, rows = select(
-        args,
-        state,
-        min_age_hours=plan["min_age_hours"],
-        include_ids=set(plan["include_ids"]),
-    )
-    return identity, rows, state
+    return int(stored_report(state)["reported_at"])
 
 
 def run_apply(args: argparse.Namespace) -> int:
@@ -583,28 +787,25 @@ def run_apply(args: argparse.Namespace) -> int:
         print(
             f"dry run: would re-read node {plan['node_id']}, require the same v2 drain "
             f"(started {plan['drain_started_at']}) still draining with a fresh report, "
-            "recompute the selection, and delete only planned ids still selected with "
-            "unchanged evidence, canary first:"
+            "and before each delete recompute the selection and delete only a planned id "
+            "still selected with unchanged evidence, canary first:"
         )
         for item in plan["selected"][: args.max or None]:
             print("  " + " ".join(delete_command(args, manager, item["sandbox_id"])))
         return 0
 
+    planned = {item["sandbox_id"] for item in plan["selected"]}
     state = read_node_state(args, plan["node_id"])
     identity, rows = select(
-        args,
-        state,
-        min_age_hours=plan["min_age_hours"],
-        include_ids=set(plan["include_ids"]),
+        args, state, min_age_hours=plan["min_age_hours"], read_local_for=planned
     )
     gate_same_drain(plan, identity)
+    print_unrecorded(identity)
     before = pending_by_id(state)
     keep, left = actionable(plan, rows)
-    for item in left:
-        print(f"left alone {item['sandbox_id']}: {item['why']}")
     if args.max:
         keep = keep[: args.max]
-    manager = manager_pod_for(args, identity.k8s_node_name, require_running=True)
+    manager_pod_for(args, identity.k8s_node_name, require_running=True)
 
     per_shape: Counter[str] = Counter()
     canary, rest = [], []
@@ -615,11 +816,8 @@ def run_apply(args: argparse.Namespace) -> int:
         else:
             rest.append(item)
 
-    results: list[dict[str, object]] = [
-        {"sandbox_id": item["sandbox_id"], "shape": item["shape"], "action": "left_alone",
-         "exit_status": "", "message": item["why"], "started_at": "", "finished_at": ""}
-        for item in left
-    ]
+    results: list[dict[str, object]] = []
+    deleted_any = False
 
     def leave(items: list[dict[str, str]]) -> None:
         for item in items:
@@ -630,30 +828,37 @@ def run_apply(args: argparse.Namespace) -> int:
                  "started_at": "", "finished_at": ""}
             )
 
-    def recheck(queue: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Re-run the node gates and the fresh selection; keep only queued ids
-        still selected with unchanged evidence."""
-        state = read_node_state(args, plan["node_id"])
+    leave(left)
+
+    def reprove(item: dict[str, Any]) -> str | None:
+        """Re-run the node gates and the fresh selection for one id; the
+        sandbox-manager pod to delete it through, or None to leave it."""
+        fresh_state = read_node_state(args, plan["node_id"])
         fresh_identity, fresh_rows = select(
             args,
-            state,
+            fresh_state,
             min_age_hours=plan["min_age_hours"],
-            include_ids=set(plan["include_ids"]),
+            read_local_for={item["sandbox_id"]},
         )
         gate_same_drain(plan, fresh_identity)
-        still, gone = actionable({**plan, "selected": queue}, fresh_rows)
-        leave(gone)
-        return still
-
-    since_recheck = 0
+        _still, gone = actionable({**plan, "selected": [item]}, fresh_rows)
+        if gone:
+            leave(gone)
+            return None
+        return manager_pod_for(args, fresh_identity.k8s_node_name, require_running=True)
 
     def delete_all(items: list[dict[str, Any]]) -> bool:
-        """Delete one id at a time, stopping at the first failure, and
-        re-prove the rest of `items` after every --recheck-every deletes."""
-        nonlocal since_recheck
-        queue = list(items)
-        while queue:
-            item = queue.pop(0)
+        """Re-prove, then delete, one id at a time; stop at the first refusal
+        or failure."""
+        nonlocal deleted_any
+        for item in items:
+            try:
+                manager = reprove(item)
+            except Refusal as refusal:
+                print(f"re-proof refused before {item['sandbox_id']}: {refusal}", file=sys.stderr)
+                return False
+            if manager is None:
+                continue
             started = now_utc()
             cmd = delete_command(args, manager, item["sandbox_id"])
             try:
@@ -661,6 +866,7 @@ def run_apply(args: argparse.Namespace) -> int:
                 status, message = proc.returncode, (proc.stdout + proc.stderr).strip()[:500]
             except Exception as error:  # a timeout or exec failure stops the run
                 status, message = -1, str(error)[:500]
+            deleted_any = True
             results.append(
                 {"sandbox_id": item["sandbox_id"], "shape": item["shape"],
                  "action": "deleted" if status == 0 else "delete_failed",
@@ -670,14 +876,6 @@ def run_apply(args: argparse.Namespace) -> int:
             print(f"delete {item['sandbox_id']}: exit {status}")
             if status != 0:
                 return False
-            since_recheck += 1
-            if queue and since_recheck >= args.recheck_every:
-                since_recheck = 0
-                try:
-                    queue = recheck(queue)
-                except Refusal as refusal:
-                    print(f"recheck refused: {refusal}", file=sys.stderr)
-                    return False
         return True
 
     def finish(code: int) -> int:
@@ -685,23 +883,33 @@ def run_apply(args: argparse.Namespace) -> int:
         path = out / f"results-{args.run_id}.csv"
         prune.write_csv(path, results, RESULT_FIELDS)
         print(f"wrote {path}")
-        print_remaining(read_node_state(args, plan["node_id"]))
+        state = read_node_state(args, plan["node_id"])
+        if not deleted_any:
+            print_remaining(state)
+            return code
+        # The count must come from a report stored after the last delete.
+        try:
+            state = wait_for_report_after(args, plan, int(state["db_now"]), draining=False)
+        except Refusal as refusal:
+            print_remaining(state)
+            print(
+                f"the remaining count predates the last delete: {refusal}", file=sys.stderr
+            )
+            return code or 1
+        print_remaining(state)
         return code
 
     if not delete_all(canary):
         return finish(1)
     if canary and rest:
         try:
-            identity, rows, _ = wait_for_canary(
+            proved_at = wait_for_canary(
                 args, plan, [item["sandbox_id"] for item in canary], before
             )
         except Refusal as refusal:
             print(f"canary gate refused: {refusal}", file=sys.stderr)
             return finish(1)
-        still, gone = actionable({**plan, "selected": rest}, rows)
-        leave(gone)
-        rest = still
-        since_recheck = 0
+        print(f"canary gate passed: report stored at {proved_at}")
     return finish(0 if delete_all(rest) else 1)
 
 
@@ -711,14 +919,40 @@ def run_verify(args: argparse.Namespace) -> int:
     if len(nodes) != 1:
         raise Refusal(f"expected exactly one node to match, found {len(nodes)}")
     node = nodes[0]
-    report = (node["drain_status"] or {}).get("report") or {}
-    age = int(state["db_now"]) - report["reported_at"] if report else None
+    report = stored_report(state)
+    reported_at = report.get("reported_at")
+    age = int(state["db_now"]) - reported_at if type(reported_at) is int else None
     print(
         f"node {node['id']} ({node['k8s_node_name']}): engine={node['drain_engine']} "
         f"phase={node['drain_phase']} report_age_seconds={age}"
     )
+    if not report:
+        print("verify failed: the node has no stored report", file=sys.stderr)
+        return 1
+    pending = list(report.get("pending") or [])
+    blocked = list(report.get("blocked") or [])
+    unrecorded = list(report.get("unrecorded") or [])
     print_remaining(state)
-    return 0
+    print(f"blocked: {len(blocked)}")
+    for item in blocked:
+        print(f"  {item.get('reason', item) if isinstance(item, dict) else item}")
+    print(f"unrecorded: {len(unrecorded)}")
+    ids = Counter(str(e.get("sandbox_id", "")) for e in pending)
+    for sandbox_id, count in sorted(ids.items()):
+        if count > 1:
+            print(f"warning: {sandbox_id} is listed {count} times in pending", file=sys.stderr)
+    failures = [
+        message
+        for message, items in (
+            ("pending is not empty", pending),
+            ("blocked is not empty", blocked),
+            ("unrecorded is not empty", unrecorded),
+        )
+        if items
+    ]
+    for message in failures:
+        print(f"verify failed: {message}", file=sys.stderr)
+    return 1 if failures else 0
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -736,15 +970,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     plan.add_argument("--node", required=True, help="node id or Kubernetes node name")
     plan.add_argument("--output-dir", required=True)
     plan.add_argument("--min-age-hours", type=min_age_hours_arg, default=DEFAULT_MIN_AGE_HOURS)
-    plan.add_argument(
-        "--include-id",
-        action="append",
-        default=[],
-        help="a created record whose control-plane lifecycle is not created or "
-        "suspended; overrides only that rule. Naming one whose lifecycle is transient "
-        "(for example creating) removes the node's report of it, after which the control "
-        "plane's orphan handling may resolve that sandbox: check the row first",
-    )
 
     apply = sub.add_parser("apply", help="delete the plan's still-selected ids")
     common(apply)
@@ -756,15 +981,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     apply.add_argument("--output-dir")
     apply.add_argument("--canary-wait-seconds", type=prune.positive_int, default=600)
     apply.add_argument("--poll-seconds", type=prune.positive_int, default=10)
-    apply.add_argument(
-        "--recheck-every",
-        type=prune.positive_int,
-        default=25,
-        help="re-run the node gates and the selection after this many deletes",
-    )
     apply.add_argument("--delete-timeout-seconds", type=prune.positive_int, default=600)
 
-    verify = sub.add_parser("verify", help="read-only: pending counts per reason")
+    verify = sub.add_parser("verify", help="read-only: pending, blocked and unrecorded counts")
     common(verify)
     verify.add_argument("--node", required=True)
     return parser.parse_args(argv)

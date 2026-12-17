@@ -305,6 +305,9 @@ impl Wait {
             Self::WarmPoolEviction => {
                 "an unclaimed warm-pool VM, left to the warm-pool reconciler's eviction".to_owned()
             }
+            // scripts/admin/clear_drain_undriven_records.py matches the
+            // `created` and `restoring` texts exactly and reads `since` for
+            // age; `reason_text_tests` pins both texts.
             Self::Settle(status) => {
                 format!("{}, which the drain doesn't drive", status.legacy_label())
             }
@@ -1386,5 +1389,24 @@ pub(super) fn classify_orphan_page(
                 .blocked
                 .push(format!("orphan inventory scan failed: {warning}"));
         }
+    }
+}
+
+/// scripts/admin/clear_drain_undriven_records.py selects records by these
+/// two exact texts; changing either changes what that script clears.
+#[cfg(test)]
+mod reason_text_tests {
+    use super::*;
+
+    #[test]
+    fn created_and_restoring_settle_reasons_match_the_clearing_script() {
+        assert_eq!(
+            Wait::Settle(SandboxState::Created.into()).detail(),
+            "created, which the drain doesn't drive"
+        );
+        assert_eq!(
+            Wait::Settle(SandboxState::Restoring.into()).detail(),
+            "restoring, which the drain doesn't drive"
+        );
     }
 }

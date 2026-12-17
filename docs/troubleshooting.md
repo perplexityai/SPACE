@@ -325,8 +325,8 @@ Before any removal under the retention policy, independently verify the
 exact snapshot name, its registry row and a durable copy elsewhere that
 will survive local deletion. Get a cluster administrator's approval of the
 exact node, sandbox and snapshot, the blast radius, rollback and verification
-plan first. Respect refusals. Never delete in bulk or edit SQLite to clear a
-drain; the one exception is the reviewed, approved manifest of
+plan first. Respect refusals. Never edit SQLite to clear a drain. Never
+delete in bulk; the one exception is the reviewed, approved manifest of
 `scripts/admin/clear_drain_undriven_records.py` described below. If you can't
 meet these conditions, keep the node and the data and
 ask a sandbox-manager maintainer for help.
@@ -365,32 +365,38 @@ exactly `created, which the drain doesn't drive` or `restoring, which the drain
 doesn't drive`, not `running` and not a warm-pool member, holds the drain until
 it is deleted. `scripts/admin/clear_drain_undriven_records.py` clears only these
 two shapes, only while the node's v2 drain is `draining` with a report stored in
-the last 5 minutes, and only when the control plane shows nothing the sandbox
-needs is in the record: no active execution, placement or live pod on this node;
-for `restoring`, a `suspended` sandbox with a ready full snapshot in storage (the
-pinned one, when it pins one) and no upload in flight; for `created`, no
-control-plane row, or one `created` with no recorded activity or pin, or one
-`suspended` that restores from storage. It never touches a record that may hold
-the only copy of data: other reasons, including these with a suffix, are skipped.
+the last 5 minutes and nothing `blocked`, and only when the control plane shows
+nothing the sandbox needs is in the record: no active execution or live pod on
+this node, no active placement on this node, and for `restoring` no target
+anywhere; for `restoring`, a `suspended` sandbox whose stored capture is its
+newest capture, and a record whose own snapshot directory is absent or holds
+that capture; for `created`, no control-plane row, or one `created` with no
+recorded activity or pin, or one `suspended` whose stored capture is its newest
+capture. The stored capture is the newest capture when the sandbox's newest
+snapshot row, of any state, is a `ready` full snapshot with a location that
+isn't orphaned, none is `creating`, and any pin names it. This proves nothing
+about which snapshot a wake selects. A row flagged `wake_needs_pin` in the
+manifest needs that snapshot pinned before a wake; the tool does not pin. It
+never touches a record that may hold the only copy of data: other reasons,
+including these with a suffix, are skipped.
 
 1. Drain the node with `engine: v2`.
 2. `plan --context <ctx> --node <node> --output-dir <dir>` writes `manifest.csv`
-   (every pending entry, selected or skipped with its reasons and the evidence
-   read) and `plan.json`. A skip means the tool found a reason the record may
-   still matter; resolve it the ordinary way, not with this tool. A repeatable
-   `--include-id <uuid>` overrides only the control-plane lifecycle rule for a
-   `created` record; naming a record whose control-plane lifecycle is transient
-   (for example `creating`) removes the node's report of it, after which the
-   control plane's orphan handling may resolve that sandbox, so check the row
-   before naming it.
+   (every pending entry with its node and drain generation, selected or
+   skipped with its reasons and the evidence read) and `plan.json`. A skip
+   means the tool found a reason the record may still matter; resolve it the
+   ordinary way, by hand, not with this tool.
 3. A cluster administrator reviews and approves the manifest: the exact node
    and sandbox ids are what gets approved.
 4. `apply --context <ctx> --plan <dir>/plan.json --run-id <id>` prints what it
-   would run; add `--live` to delete. It re-reads the drain, deletes only planned
-   ids still selected with unchanged evidence, canary first, re-proves the rest
-   every `--recheck-every` deletes (25), and stops at the first failure.
-5. `verify --context <ctx> --node <node>`, then `:terminate` once the drain is
-   `drained`.
+   would run; add `--live` to delete. Before each delete it re-reads the drain
+   and deletes the id only while it is planned and still selected with
+   unchanged evidence. It deletes a canary of each shape first and waits for
+   the next stored report to drop them, stops at the first failure, and takes
+   its closing count from a report stored after the last delete.
+5. `verify --context <ctx> --node <node>` exits non-zero until the report's
+   `pending`, `blocked` and `unrecorded` are empty; then `:terminate` once the
+   drain is `drained`.
 
 Once the controller asks the node to evacuate, a drain whose node has reported no further sandbox evacuated for 15 minutes is stalled: `drain_last_error` starts `the drain is stalled`, and `node_drain.v2.stalled` reads 1 for the node. The 15 minutes count from the later of the last evacuation and the first evacuating tick whose report the controller stored (the report's `evacuate_asked_at`; a failed or aborted evacuating call stamps nothing), so a hold shortened into the past doesn't stall the drain at once. The console shows it stalled from `evacuated_grew_at` plus 15 minutes. The mark changes nothing else, and it clears once the node reports another sandbox evacuated or the drain finishes. Before its deadline a drain is never stalled, however long it holds. A sandbox that never becomes durable keeps its wakes getting the 503.
 
