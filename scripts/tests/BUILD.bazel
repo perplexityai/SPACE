@@ -820,6 +820,22 @@ space_py_test(
 )
 
 space_py_test(
+    name = "test_clear_drain_undriven_records_test",
+    timeout = "moderate",
+    srcs = ["test_clear_drain_undriven_records.py"],
+    data = [
+        "//:db_inputs",
+        "//scripts:admin/clear_drain_undriven_records.py",
+        "//scripts:admin/prune_cluster_artifacts.py",
+    ],
+    tags = ["service-postgres"],
+    deps = [
+        ":firewall_rules_postgres",
+        "@pip//psycopg",
+    ],
+)
+
+space_py_test(
     name = "test_prune_cluster_artifacts_test",
     timeout = "moderate",
     srcs = ["test_prune_cluster_artifacts.py"],

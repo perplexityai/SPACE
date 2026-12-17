@@ -2,6 +2,7 @@ load("//bazel:rust.bzl", "space_rust_binary")
 
 exports_files(
     [
+        "admin/clear_drain_undriven_records.py",
         "admin/prune_cluster_artifacts.py",
         "benchmarks/README.md",
         "benchmarks/bench-sbx-balloon-summary.py",
