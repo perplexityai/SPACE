@@ -23,6 +23,7 @@ uuid = { workspace = true, features = ["v7"] }
 
 # internal
 pplx-space-host-layout = { workspace = true }
+pplx-space-guest-access = { workspace = true }
 pplx-space-guest-process = { workspace = true }
 pplx-space-pii = { workspace = true }
 pplx-space-spaced-guest-protocol = { workspace = true }

@@ -326,6 +326,45 @@ impl BridgeGuestMeta for SpacedGuestService {
         Ok(Response::new(ConfigureProcessEnvResponse {}))
     }
 
+    async fn configure_guest_access(
+        &self,
+        request: Request<ConfigureGuestAccessRequest>,
+    ) -> Result<Response<ConfigureGuestAccessResponse>, Status> {
+        let request = request.into_inner();
+        let settings = request
+            .settings
+            .ok_or_else(|| Status::invalid_argument("guest access settings are required"))?;
+        let privilege_elevation =
+            match ProtoPrivilegeElevation::try_from(settings.privilege_elevation) {
+                Ok(ProtoPrivilegeElevation::Disabled) => {
+                    pplx_space_guest_access::PrivilegeElevation::Disabled
+                }
+                Ok(ProtoPrivilegeElevation::Enabled) => {
+                    pplx_space_guest_access::PrivilegeElevation::Enabled
+                }
+                Ok(ProtoPrivilegeElevation::Unspecified) | Err(_) => {
+                    return Err(Status::invalid_argument(
+                        "privilege_elevation must be disabled or enabled",
+                    ));
+                }
+            };
+        let applied_generation = self
+            .inner
+            .guest_access
+            .apply(privilege_elevation, request.generation)
+            .await?;
+        tracing::info!(
+            command = "bridge_guest_configure_guest_access",
+            privilege_elevation = privilege_elevation.as_str(),
+            applied_generation,
+            "configured sandbox guest access"
+        );
+        Ok(Response::new(ConfigureGuestAccessResponse {
+            applied_generation,
+            service_generation: self.inner.service_generation.clone(),
+        }))
+    }
+
     async fn notify_resume(
         &self,
         request: Request<NotifyResumeRequest>,

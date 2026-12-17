@@ -9944,6 +9944,7 @@ dependencies = [
  "pplx-space-common-grpc",
  "pplx-space-connection-admission",
  "pplx-space-grpc-metrics",
+ "pplx-space-guest-access",
  "pplx-space-guest-capability",
  "pplx-space-guest-process",
  "pplx-space-observability",
@@ -10053,6 +10054,7 @@ name = "pplx-space-spaced-host-client"
 version = "0.8.2"
 dependencies = [
  "futures-util",
+ "pplx-space-guest-access",
  "pplx-space-guest-process",
  "pplx-space-host-layout",
  "pplx-space-pii",

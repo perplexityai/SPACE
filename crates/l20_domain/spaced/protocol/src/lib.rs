@@ -90,6 +90,7 @@ pub fn allowed_guest_operations(
             Resume,
             LoopbackForward,
             InteractiveProcessControl,
+            GuestAccess,
         ],
         QualifiedGuestAgent::WindowsV1 => {
             &[Process, Files, Flush, Resume, InteractiveProcessControl]

@@ -25,14 +25,15 @@ use pplx_space_spaced_guest_protocol::proto::bridge_guest::meta_client::MetaClie
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::networking_client::NetworkingClient as BridgeGuestNetworkingClient;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_client::ProcessClient as BridgeGuestProcessClient;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
+    ConfigureGuestAccessRequest as BridgeGuestConfigureGuestAccessRequest,
     ConfigureProcessEnvRequest as BridgeGuestConfigureProcessEnvRequest,
     DisableFileChangesRequest as BridgeGuestDisableFileChangesRequest,
     FlushFilesystemsRequest as BridgeGuestFlushFilesystemsRequest,
     GetModifiedFilesRequest as BridgeGuestGetModifiedFilesRequest,
     GetWatcherEventsRequest as BridgeGuestGetWatcherEventsRequest,
-    MkdirRequest as BridgeGuestMkdirRequest, NotifyResumeRequest as BridgeGuestNotifyResumeRequest,
-    PingRequest as BridgeGuestPingRequest, ReadRequest as BridgeGuestReadRequest,
-    RemoveRequest as BridgeGuestRemoveRequest,
+    GuestAccessSettings as BridgeGuestAccessSettings, MkdirRequest as BridgeGuestMkdirRequest,
+    NotifyResumeRequest as BridgeGuestNotifyResumeRequest, PingRequest as BridgeGuestPingRequest,
+    ReadRequest as BridgeGuestReadRequest, RemoveRequest as BridgeGuestRemoveRequest,
     RemoveWatcherRequest as BridgeGuestRemoveWatcherRequest,
     RenameRequest as BridgeGuestRenameRequest, WaitReadyRequest as BridgeGuestWaitReadyRequest,
     WaitReadyResponse as BridgeGuestWaitReadyResponse,
@@ -65,7 +66,8 @@ use proto::meta_server::{Meta, MetaServer};
 use proto::networking_server::{Networking, NetworkingServer};
 use proto::process_server::{Process, ProcessServer};
 use proto::{
-    CloseStdinRequest, CloseStdinResponse, ConfigureProcessEnvRequest, ConfigureProcessEnvResponse,
+    CloseStdinRequest, CloseStdinResponse, ConfigureGuestAccessRequest,
+    ConfigureGuestAccessResponse, ConfigureProcessEnvRequest, ConfigureProcessEnvResponse,
     ConnectProcessRequest, CreateWatcherRequest, CreateWatcherResponse, DisableFileChangesRequest,
     DisableFileChangesResponse, EnableFileChangesRequest, EnableFileChangesResponse, FileChunk,
     FileEvent, FileInfo, FlushGuestFilesystemsRequest, FlushGuestFilesystemsResponse,

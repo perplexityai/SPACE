@@ -35,12 +35,13 @@ use pplx_space_spaced_guest_protocol::proto::bridge_guest::meta_server::{
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::networking_server::NetworkingServer as BridgeGuestNetworkingServer;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_server::Process;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
-    ClockSyncStatus, CloseStdinRequest, CloseStdinResponse, ConfigureProcessEnvRequest,
-    ConfigureProcessEnvResponse, ConnectProcessRequest, FlushFilesystemsRequest,
-    FlushFilesystemsResponse, GuestDiagnosticCallsite, ListProcessesRequest, NotifyResumeRequest,
-    NotifyResumeResponse, PingRequest as BridgeGuestPingRequest,
-    PingResponse as BridgeGuestPingResponse, ResizePtyRequest, ResizePtyResponse, SendInputRequest,
-    SendInputResponse, SendSignalRequest, SendSignalResponse, StartRequest,
+    ClockSyncStatus, CloseStdinRequest, CloseStdinResponse, ConfigureGuestAccessRequest,
+    ConfigureGuestAccessResponse, ConfigureProcessEnvRequest, ConfigureProcessEnvResponse,
+    ConnectProcessRequest, FlushFilesystemsRequest, FlushFilesystemsResponse,
+    GuestDiagnosticCallsite, ListProcessesRequest, NotifyResumeRequest, NotifyResumeResponse,
+    PingRequest as BridgeGuestPingRequest, PingResponse as BridgeGuestPingResponse,
+    PrivilegeElevation as ProtoPrivilegeElevation, ResizePtyRequest, ResizePtyResponse,
+    SendInputRequest, SendInputResponse, SendSignalRequest, SendSignalResponse, StartRequest,
     WaitReadyRequest as BridgeGuestWaitReadyRequest,
     WaitReadyResponse as BridgeGuestWaitReadyResponse,
 };
@@ -168,6 +169,7 @@ pub use pplx_space_spaced_guest_execution::{
     ExecutionService, ExecutionServiceConfig, FilesystemExecutionMode, RunFilesystemWorkerError,
     WORKER_SERVICE_NAME, filesystem_worker_requested, run_filesystem_worker_from_environment,
 };
+mod guest_access;
 mod local_admission;
 #[cfg(all(target_os = "linux", feature = "service-entrypoint"))]
 mod memlock;
@@ -321,6 +323,7 @@ struct SpacedGuestServiceInner {
     /// in-memory authorized port set) and re-apply port bridges.
     service_generation: String,
     execution: ExecutionService,
+    guest_access: guest_access::GuestAccessController,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -409,6 +412,9 @@ impl SpacedGuestService {
                 loopback_bridge,
                 service_generation,
                 execution,
+                guest_access: guest_access::GuestAccessController::new(
+                    config.default_operation_user,
+                ),
             }),
         })
     }
