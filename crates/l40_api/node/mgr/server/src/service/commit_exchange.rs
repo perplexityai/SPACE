@@ -90,6 +90,7 @@ pub(super) fn commit_in(
                     "the running VM doesn't boot from attempt disk {name}"
                 )));
             }
+            super::encrypted_attempt::require_booted_cow(disk.sandbox_id(), &clone)?;
             exchange_published(sandbox, &snapshots, &name, &instance, &clone)?;
             // The pre-exchange `instance/` is now the displaced copy.
             (false, instance)
@@ -155,11 +156,16 @@ fn exchange_published(
 }
 
 /// A launch retry may adopt a resident VM only if it already runs on the
-/// requested attempt's disk, pending or committed.
-pub(super) async fn require_resident_boots(disk: AttemptDisk) -> Result<(), Status> {
+/// requested attempt's disk, pending or committed, in the requested mode.
+pub(super) async fn require_resident_boots(
+    disk: AttemptDisk,
+    encrypted: bool,
+) -> Result<(), Status> {
     tokio::task::spawn_blocking(move || {
-        let booted = jail_rootfs(&disk.sandbox_id().to_string())?;
-        resident_boots_from(&sandbox_dir(&disk)?, &disk, booted)
+        let sandbox_id = disk.sandbox_id().to_string();
+        resident_boots_from(&sandbox_dir(&disk)?, &disk, jail_rootfs(&sandbox_id)?)?;
+        let jail = pplx_space_host_layout::paths::jail_root(&sandbox_id);
+        resident_mode_matches(&trusted_paths::open_directory(&jail)?, encrypted)
     })
     .await
     .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
@@ -183,6 +189,19 @@ fn resident_boots_from(
         return Err(Status::failed_precondition(format!(
             "the resident VM doesn't boot from attempt disk {name}"
         )));
+    }
+    Ok(())
+}
+
+/// An encrypted VM's composite stands for the `rootfs.ext4` a plaintext VM
+/// binds, so the mode is checked apart: a block device or a file.
+fn resident_mode_matches(jail: &File, encrypted: bool) -> Result<(), Status> {
+    let stat = nix::sys::stat::fstatat(jail, ROOTFS, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)
+        .map_err(|errno| artifact_fs::error(std::io::Error::from(errno)))?;
+    if (stat.st_mode & libc::S_IFMT == libc::S_IFBLK) != encrypted {
+        return Err(Status::failed_precondition(
+            "the resident VM doesn't run in the requested encryption mode",
+        ));
     }
     Ok(())
 }
@@ -261,6 +280,10 @@ pub(super) fn refuse_if_booted_artifact(
 ) -> Result<Option<CheckedSnapshot>, Status> {
     let snapshots = Path::new(super::CACHE_DIR).join(sandbox_id).join(SNAPSHOTS);
     match booted_candidate(&snapshots, path) {
+        // DeleteBtrfsSnapshot closes an attempt disk's device stack first.
+        Some(dir) if launch_source::is_attempt_name(dir.file_name().unwrap_or_default()) => Err(
+            Status::failed_precondition("an attempt disk is deleted with DeleteBtrfsSnapshot"),
+        ),
         Some(snapshot) => refuse_if_booted(sandbox_id, &snapshot),
         None => Ok(None),
     }

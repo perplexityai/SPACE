@@ -226,6 +226,8 @@ pub(super) fn materialize(
     encrypted: bool,
 ) -> Result<(StagedDiskPart, StagedDiskPart), Status> {
     let sandbox = trusted_paths::open_directory(sandbox_root)?;
+    // A pending trial still needs E0's COW and the metadata its launch read.
+    crate::service::launch_source::refuse_instance_trial_in(&sandbox)?;
     let found = CheckpointIdentity::staged(&staged_checkpoint(&sandbox)?)?;
     if &found != requested {
         return Err(Status::failed_precondition(format!(

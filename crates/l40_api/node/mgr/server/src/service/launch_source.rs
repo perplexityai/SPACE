@@ -376,6 +376,53 @@ pub(super) fn refuse_pending_trial_at(snapshots: &std::path::Path) -> Result<(),
     }
 }
 
+/// For work that writes `instance/` itself: only a writable clone in its
+/// lineage holds it back, not anything else under an attempt name.
+pub(super) async fn refuse_instance_trial(sandbox_id: &str) -> Result<(), Status> {
+    let root = format!("{}/{sandbox_id}", super::CACHE_DIR);
+    tokio::task::spawn_blocking(move || match trusted_paths::open_directory(root.as_ref()) {
+        Ok(sandbox) => refuse_instance_trial_in(&sandbox),
+        Err(error) if error.code() == tonic::Code::NotFound => Ok(()),
+        Err(error) => Err(error),
+    })
+    .await
+    .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
+}
+
+pub(super) fn refuse_instance_trial_in(sandbox: &File) -> Result<(), Status> {
+    let directory = |parent: &File, name: &OsStr| match artifact_fs::directory(parent, name) {
+        Ok(directory) => Ok(Some(directory)),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(artifact_fs::error(error)),
+    };
+    let (Some(snapshots), Some(instance)) = (
+        directory(sandbox, SNAPSHOTS.as_ref())?,
+        directory(sandbox, INSTANCE.as_ref())?,
+    ) else {
+        return Ok(());
+    };
+    let names = artifact_fs::entries(&snapshots)?.into_iter();
+    for name in names.filter(|name| is_attempt_name(name)) {
+        let Some(clone) = directory(&snapshots, &name)? else {
+            continue;
+        };
+        if state_of(&instance, &clone).is_ok()
+            && !artifact_fs::btrfs::is_readonly(&clone).map_err(artifact_fs::error)?
+        {
+            return Err(Status::failed_precondition(format!(
+                "attempt disk {} is still pending; commit or discard it first",
+                name.to_string_lossy()
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn refuse_trial_clones_except(
     snapshots: &File,
     own: Option<&str>,

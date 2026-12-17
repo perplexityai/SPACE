@@ -460,7 +460,12 @@ impl NodeManagerService {
         // VM would write `instance/` behind the clone or join the trial.
         match launch_disk.clone() {
             Some(disk) if existing_pid.is_some() => {
-                super::commit_exchange::require_resident_boots(disk).await?
+                let encrypted = !req
+                    .rootfs_block_device_path
+                    .as_deref()
+                    .unwrap_or("")
+                    .is_empty();
+                super::commit_exchange::require_resident_boots(disk, encrypted).await?
             }
             Some(_) => {}
             None => super::launch_source::refuse_pending_trial(sandbox_id).await?,

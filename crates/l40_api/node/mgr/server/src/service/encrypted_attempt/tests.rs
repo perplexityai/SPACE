@@ -341,6 +341,19 @@ async fn an_encrypted_clone_boots_through_its_own_composite_and_commits() {
         tonic::Code::FailedPrecondition
     );
     fx.assert_e0("instance", "after a refused commit");
+    // A COW renamed over the clone's after the build isn't the one the VM
+    // writes, so it isn't published as the trial's disk.
+    let cow = fx.clone_path().join(COW);
+    let (kept, copy) = (cow.with_extension("kept"), cow.with_extension("copy"));
+    std::fs::hard_link(&cow, &kept).unwrap();
+    std::fs::copy(&cow, &copy).unwrap();
+    std::fs::rename(&copy, &cow).unwrap();
+    assert_eq!(
+        code(commit_in(&fx.sandbox, &fx.disk, Some(booted))),
+        tonic::Code::FailedPrecondition
+    );
+    std::fs::rename(&kept, &cow).unwrap();
+    fx.assert_e0("instance", "after refusing a commit over a replaced COW");
     assert!(!commit_in(&fx.sandbox, &fx.disk, Some(booted)).unwrap());
     assert_eq!(
         launch_source::inspect(&fx.sandbox, &fx.disk).unwrap(),
@@ -388,6 +401,23 @@ async fn a_discard_refuses_a_booted_clone_and_leaves_e0_after_removal() {
     });
     assert_eq!(code(refused), tonic::Code::FailedPrecondition);
     assert!(fx.clone_path().exists());
+    // Nor is a disk-only checkpoint of instance/ taken while the trial runs.
+    let resident = || commit_exchange::refuse_resident_trial_at(&fx.root.join("jail"), &fx.root);
+    let refused = crate::service::snapshots::capture_instance_snapshot(
+        &fx.dir("instance"),
+        &fx.root.join("snapshots"),
+        "checkpoint".as_ref(),
+        false,
+        true,
+        resident,
+    );
+    assert_eq!(code(refused), tonic::Code::FailedPrecondition);
+    assert!(!fx.root.join("snapshots/checkpoint").exists());
+    // Work on instance/ itself waits out the trial of instance/.
+    assert_eq!(
+        code(launch_source::refuse_instance_trial_in(&fx.sandbox)),
+        tonic::Code::FailedPrecondition
+    );
     assert!(
         crate::service::cleanup_helpers::unmount_existing_path(fx.root.join("jail").join(ROOTFS))
             .unwrap()
@@ -471,12 +501,56 @@ async fn a_live_composite_without_its_mapper_node_keeps_its_cow() {
         "instance",
         "after staging was refused under a live composite",
     );
+    // Preparing again reuses the live composite and makes its node again.
+    assert_eq!(fx.open("clone").await.unwrap(), PathBuf::from(&mapper));
+    assert!(Path::new(&mapper).exists());
 
     fx.close("clone").await;
     for name in [name.clone(), format!("{name}-cow")] {
         assert_eq!(dm_device_named(&name).unwrap(), None, "{name}");
     }
     assert!(!composite_to_close(&fx.id, &fx.clone_path()).unwrap());
+    fx.remove_subvolumes();
+}
+
+/// A build that stopped before making the composite leaves its COW crypt
+/// device. A discard closes it with the clone it reads, and only that one.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires root with loop/dm-crypt and an explicitly supplied disposable btrfs fixture"]
+async fn a_lone_cow_crypt_device_closes_with_its_clone() {
+    let Some(fx) = Fixture::new().await else {
+        return;
+    };
+    let (name, cow) = (
+        format!("sbxroot-{}", fx.id),
+        format!("sbxroot-{}-cow", fx.id),
+    );
+    let remove_composite = || {
+        let removed = std::process::Command::new("dmsetup")
+            .args(["remove", &name])
+            .status();
+        assert!(removed.unwrap().success());
+    };
+    fx.make_clone();
+    fx.open("instance").await.unwrap();
+    remove_composite();
+    assert!(!composite_to_close(&fx.id, &fx.clone_path()).unwrap());
+    fx.close("instance").await;
+
+    fx.open("clone").await.unwrap();
+    remove_composite();
+    assert!(dm_device_named(&cow).unwrap().is_some());
+    assert!(live_backings(&fx.id).unwrap().is_none());
+    assert!(composite_to_close(&fx.id, &fx.clone_path()).unwrap());
+    fx.close("clone").await;
+    assert_eq!(dm_device_named(&cow).unwrap(), None);
+    let loops = std::process::Command::new("losetup")
+        .args(["-j", &fx.clone_path().join(COW).to_string_lossy()])
+        .output()
+        .unwrap();
+    assert!(loops.stdout.is_empty());
+    assert!(!composite_to_close(&fx.id, &fx.clone_path()).unwrap());
+    fx.assert_e0("instance", "after a lone COW device closed with its clone");
     fx.remove_subvolumes();
 }
 

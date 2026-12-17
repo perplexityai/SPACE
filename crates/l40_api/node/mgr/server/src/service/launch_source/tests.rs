@@ -129,3 +129,28 @@ fn a_failed_snapshots_lookup_refuses_an_ordinary_launch() {
     assert!(refuse_pending_trial_at(&file.join(SNAPSHOTS)).is_err());
     refuse_pending_trial_at(&temp.path().join(SNAPSHOTS)).unwrap();
 }
+
+/// Work on `instance/` waits only for a trial of `instance/`. A file, a link
+/// or a directory that isn't a clone under an attempt name doesn't hold it
+/// back, though the launch check still refuses on the same tree.
+#[test]
+fn only_a_trial_of_instance_holds_back_work_on_it() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let snapshots = sandbox.path().join(SNAPSHOTS);
+    let instance = sandbox.path().join(INSTANCE);
+    std::fs::create_dir(&snapshots).unwrap();
+    let open = || File::open(sandbox.path()).unwrap();
+    let name = |n| {
+        snapshots.join(format!(
+            "d-operation-restore-upgrade-0193d1f4-6a2b-7c3d-8e4f-00000000000{n}"
+        ))
+    };
+    std::fs::create_dir(&instance).unwrap();
+    std::fs::create_dir(name(1)).unwrap();
+    std::fs::write(name(2), "").unwrap();
+    std::os::unix::fs::symlink(&instance, name(3)).unwrap();
+    refuse_instance_trial_in(&open()).unwrap();
+    assert!(refuse_pending_trial_at(&snapshots).is_err());
+    std::fs::remove_dir(&instance).unwrap();
+    refuse_instance_trial_in(&open()).unwrap();
+}

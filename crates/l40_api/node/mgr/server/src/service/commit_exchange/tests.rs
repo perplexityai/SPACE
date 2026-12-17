@@ -531,6 +531,12 @@ fn a_cache_delete_inside_a_snapshot_checks_that_snapshot() {
         Some(clone.as_path())
     );
     assert_eq!(booted_candidate(snapshots, snapshots), None);
+    let cache = super::super::CACHE_DIR;
+    let attempt = format!("{cache}/{SANDBOX}/{SNAPSHOTS}/d-operation-restore-upgrade-{ATTEMPT}");
+    for path in [attempt.clone(), format!("{attempt}/cow.luks")] {
+        let refused = refuse_if_booted_artifact(SANDBOX, path.as_ref());
+        assert_eq!(code(refused), tonic::Code::FailedPrecondition);
+    }
     assert_eq!(
         booted_candidate(snapshots, Path::new("/c/s/snapshot")),
         None
@@ -591,4 +597,16 @@ fn a_vm_booted_from_instance_is_captured_without_reading_snapshots() {
     refuse_resident_trial_in(&sandbox, other).unwrap_err();
     // A failed jail lookup still refuses the capture before any shortcut.
     refuse_resident_trial_at(&failing_lookup(&temp), temp.path()).unwrap_err();
+}
+
+/// A retry adopts a resident VM only in the disk mode it asks for: a VM
+/// booted from the plaintext file isn't taken as the encrypted trial.
+#[test]
+fn a_resident_vm_is_adopted_only_in_its_own_disk_mode() {
+    let jail = tempfile::tempdir().unwrap();
+    std::fs::write(jail.path().join(ROOTFS), b"").unwrap();
+    let jail = File::open(jail.path()).unwrap();
+    resident_mode_matches(&jail, false).unwrap();
+    let refused = resident_mode_matches(&jail, true);
+    assert_eq!(code(refused), tonic::Code::FailedPrecondition);
 }

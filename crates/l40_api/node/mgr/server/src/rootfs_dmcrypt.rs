@@ -619,6 +619,9 @@ async fn reuse_live_composite(
             "live composite owns a different origin inode".into(),
         ));
     }
+    // The node can be gone while the kernel's table lives on; the caller
+    // binds the path it's handed, so it's made again as the fresh build does.
+    run("dmsetup", &["mknodes", composite]).await?;
     Ok(PreparedRootfs { mapper_path })
 }
 

@@ -287,3 +287,34 @@ fn an_unencrypted_checkpoint_may_name_no_template() {
     materialize(root.path(), &staged(), &requested, Some(b"{}"), false).unwrap();
     assert!(root.path().join("metadata.json").exists());
 }
+
+/// A staged checkpoint's COW isn't laid over E0's while a trial of E0 is
+/// pending: the trial's commit or discard still needs E0 as it was.
+#[test]
+#[ignore = "requires root and an explicitly supplied disposable btrfs fixture"]
+fn a_pending_trial_keeps_the_instance_cow() {
+    // CI includes ignored tests; host mutation still requires explicit opt-in.
+    let Some(root) = std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR") else {
+        return;
+    };
+    let temp = tempfile::tempdir_in(root).unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("snapshot")).unwrap();
+    write_sidecar(&root, sidecar());
+    fs::write(root.join("snapshot/cow.luks"), b"checkpoint cow").unwrap();
+    let sandbox = trusted_paths::open_directory(&root).unwrap();
+    artifact_fs::btrfs::create(&sandbox, "instance".as_ref()).unwrap();
+    fs::write(instance_cow(&root), b"E0").unwrap();
+    fs::create_dir(root.join("snapshots")).unwrap();
+    let snapshots = trusted_paths::open_directory(&root.join("snapshots")).unwrap();
+    let attempt = "d-operation-restore-upgrade-0193d1f4-6a2b-7c3d-8e4f-000000000001";
+    let instance = trusted_paths::open_directory(&root.join("instance")).unwrap();
+    artifact_fs::btrfs::snapshot(&instance, &snapshots, attempt.as_ref(), false).unwrap();
+    let materialize = || materialize(&root, &staged(), &requested(), None, true);
+    assert!(materialize().is_err_and(|e| e.code() == tonic::Code::FailedPrecondition));
+    assert_eq!(fs::read(instance_cow(&root)).unwrap(), b"E0");
+    artifact_fs::remove_at(&snapshots, attempt.as_ref()).unwrap();
+    materialize().unwrap();
+    assert_eq!(fs::read(instance_cow(&root)).unwrap(), b"checkpoint cow");
+    artifact_fs::remove_at(&sandbox, "instance".as_ref()).unwrap();
+}

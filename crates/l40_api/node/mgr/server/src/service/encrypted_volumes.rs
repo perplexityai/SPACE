@@ -122,10 +122,10 @@ impl NodeManagerService {
         self.check_execution(&sandbox_id.to_string(), req.execution_fence.as_ref(), false)?;
 
         // The old RPC builds over instance/, so it waits out a pending trial
-        // the way PrepareSandbox and LaunchSandbox do: a restore staged here
-        // would replace E0's COW while an attempt still needs it.
+        // of instance/: a restore staged here would replace E0's COW while an
+        // attempt still needs it.
         if attempt.is_none() {
-            super::launch_source::refuse_pending_trial(&sandbox_id.to_string()).await?;
+            super::launch_source::refuse_instance_trial(&sandbox_id.to_string()).await?;
         }
         let disk_dir = match &attempt {
             Some(disk) => PathBuf::from(disk.clone_dir()),
@@ -231,12 +231,15 @@ impl NodeManagerService {
         let pinned = clone.as_ref().map(std::fs::File::try_clone).transpose();
         let pinned = pinned.map_err(super::artifact_fs::error)?;
         let prepared = rootfs_dmcrypt::prepare_in(params, pinned).await;
-        let prepared = record_outcome(&metric, prepared)?;
         // plaintext_dek drops here → Zeroizing scrubs it; cryptsetup already
-        // loaded the key into the kernel keyring.
-        if let Some(clone) = clone {
-            super::encrypted_attempt::require_built_over(sandbox_id, clone, &origin_path).await?;
+        // loaded the key into the kernel keyring. An attempt build counts as
+        // a success only once it's confirmed over the clone.
+        if let (Ok(_), Some(clone)) = (&prepared, clone) {
+            super::encrypted_attempt::require_built_over(sandbox_id, clone, &origin_path)
+                .await
+                .inspect_err(|_| metric.failed(crate::metrics::byok::PHASE_DEVICE))?;
         }
+        let prepared = record_outcome(&metric, prepared)?;
 
         Ok(Response::new(PrepareEncryptedRootfsResponse {
             mapper_path: prepared.mapper_path.to_string_lossy().into_owned(),

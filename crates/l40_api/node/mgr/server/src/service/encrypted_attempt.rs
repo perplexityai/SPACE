@@ -68,18 +68,7 @@ pub(super) fn composite_backings(rdev: u64) -> std::io::Result<Option<Backings>>
         let ([origin], [crypt]) = (origin.as_slice(), crypt.as_slice()) else {
             return Ok(None);
         };
-        let cow = slaves(crypt)?;
-        let [cow] = cow.as_slice() else {
-            return Ok(None);
-        };
-        let backing = |name: &str| {
-            if name.starts_with("loop") {
-                crate::device_backing::loop_backing(&Path::new("/dev").join(name))
-            } else {
-                Ok(None)
-            }
-        };
-        Ok(match (backing(origin)?, backing(cow)?) {
+        Ok(match (loop_backing(origin)?, crypt_backing(crypt)?) {
             (Some(origin), Some(cow)) => Some(Backings { origin, cow }),
             _ => None,
         })
@@ -89,6 +78,24 @@ pub(super) fn composite_backings(rdev: u64) -> std::io::Result<Option<Backings>>
         let _ = rdev;
         Ok(None)
     }
+}
+
+/// The file a crypt device reads through its one loop, or `None` for any
+/// other shape.
+#[cfg(target_os = "linux")]
+fn crypt_backing(crypt: &Path) -> std::io::Result<Option<FileIdentity>> {
+    match slaves(crypt)?.as_slice() {
+        [cow] => loop_backing(cow),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn loop_backing(name: &str) -> std::io::Result<Option<FileIdentity>> {
+    if !name.starts_with("loop") {
+        return Ok(None);
+    }
+    crate::device_backing::loop_backing(&Path::new("/dev").join(name))
 }
 
 #[cfg(target_os = "linux")]
@@ -339,8 +346,10 @@ pub(super) fn composite_to_close(sandbox_id: &SandboxId, clone_dir: &Path) -> Re
         Err(error) if error.code() == tonic::Code::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    let LiveComposite::Encrypted(backings) = live_composite(sandbox_id)? else {
-        return Ok(false);
+    let backings = match live_composite(sandbox_id)? {
+        LiveComposite::Encrypted(backings) => backings,
+        LiveComposite::Absent => return lone_crypt_over(sandbox_id, &clone),
+        LiveComposite::Unidentified => return Ok(false),
     };
     if !backings.of(&clone)? {
         return Ok(false);
@@ -351,6 +360,44 @@ pub(super) fn composite_to_close(sandbox_id: &SandboxId, clone_dir: &Path) -> Re
         ));
     }
     Ok(true)
+}
+
+/// A build that stopped before making the composite leaves the COW's crypt
+/// device holding the clone's `cow.luks`, so it's closed with that clone.
+fn lone_crypt_over(sandbox_id: &SandboxId, clone: &File) -> Result<bool, Status> {
+    let name = format!("sbxroot-{sandbox_id}-cow");
+    let Some(rdev) = dm_device_named(&name).map_err(super::artifact_fs::error)? else {
+        return Ok(false);
+    };
+    #[cfg(target_os = "linux")]
+    let backing = crypt_backing(&sysfs_device(rdev)).map_err(super::artifact_fs::error)?;
+    #[cfg(not(target_os = "linux"))]
+    let backing: Option<FileIdentity> = {
+        let _ = rdev;
+        None
+    };
+    match backing {
+        Some(backing) => Ok(Some(backing) == commit_exchange::file_identity(clone, COW)?),
+        None => Err(Status::failed_precondition(format!(
+            "/dev/mapper/{name} doesn't read one identifiable file"
+        ))),
+    }
+}
+
+/// A composite over the clone's origin must write the clone's `cow.luks`:
+/// one renamed over it after the build holds none of the trial's writes.
+pub(super) fn require_booted_cow(sandbox_id: &SandboxId, clone: &File) -> Result<(), Status> {
+    match live_composite(sandbox_id)? {
+        LiveComposite::Encrypted(backings)
+            if Some(backings.origin) == commit_exchange::file_identity(clone, ROOTFS)?
+                && !backings.of(clone)? =>
+        {
+            Err(Status::failed_precondition(
+                "the running VM doesn't write this attempt disk's COW",
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 impl NodeManagerService {
