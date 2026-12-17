@@ -58,6 +58,8 @@ fn capture_instance_snapshot(
     writable: bool,
     encrypted: bool,
 ) -> Result<(), Status> {
+    let attempt = super::launch_source::is_attempt_name(name);
+    super::attempt_disk_gate::refuse_encrypted_clone(attempt, encrypted)?;
     if !instance_dir.exists() {
         return Err(Status::not_found(format!(
             "instance dir not found: {}",
@@ -1079,7 +1081,6 @@ impl NodeManagerService {
         })
         .await
         .map_err(|error| Status::unavailable(error.to_string()))?;
-        super::attempt_disk_gate::refuse_encrypted_clone(attempt, encrypted)?;
         let create_id = req.sandbox_id.clone();
         let capture = self.off_runtime("create btrfs snapshot", move || {
             let name = Path::new(&snapshot_path)
@@ -1200,7 +1201,10 @@ impl NodeManagerService {
                 }
                 None => None,
             };
-            if !std::path::Path::new(&local_path).exists() {
+            if !Path::new(&local_path)
+                .try_exists()
+                .map_err(super::artifact_fs::error)?
+            {
                 return Ok(Response::new(DeleteCacheArtifactResponse {
                     was_present: false,
                 }));
@@ -1489,7 +1493,7 @@ fn restore_instance_snapshot_in(
 /// is what the caller asked for and the parent's other content
 /// owns the dir entry.
 fn delete_cache_artifact_at(local_path: &str) -> std::io::Result<bool> {
-    if !std::path::Path::new(local_path).exists() {
+    if !Path::new(local_path).try_exists()? {
         return Ok(false);
     }
     delete_dir_btrfs_aware(local_path)?;

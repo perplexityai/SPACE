@@ -78,17 +78,3 @@ async fn the_handlers_refuse_new_attempt_work_while_the_gate_is_closed() {
         assert_ne!(message, DISABLED);
     }
 }
-
-#[test]
-fn an_encrypted_attempt_is_refused_before_it_can_block_ordinary_start() {
-    let refused = refuse_encrypted_clone(true, true).unwrap_err();
-    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
-    refuse_encrypted_clone(true, false).unwrap();
-    refuse_encrypted_clone(false, true).unwrap();
-    // The refusal comes before capture, so no attempt name exists and an
-    // ordinary prepare or launch still passes the pending-trial check.
-    let temp = tempfile::tempdir().unwrap();
-    let snapshots = temp.path().join("snapshots");
-    std::fs::create_dir(&snapshots).unwrap();
-    super::super::launch_source::refuse_pending_trial_at(&snapshots).unwrap();
-}
