@@ -217,7 +217,7 @@ async fn a_discard_needs_a_fence_and_is_refused_as_busy_during_other_artifact_wo
 
 #[test]
 #[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
-fn a_read_only_nested_or_checkpoint_stand_in_is_refused_unchanged() {
+fn a_read_only_stand_in_or_a_nested_subvolume_is_refused_unchanged() {
     let Some(fx) = Fixture::new() else { return };
     // An ordinary snapshot moved under the attempt's name isn't its clone.
     fx.sibling(&fx.disk.snapshot_name());
@@ -233,11 +233,5 @@ fn a_read_only_nested_or_checkpoint_stand_in_is_refused_unchanged() {
     refused(fx.discard(None), "NESTED");
     assert_eq!(bytes(&fx.clone_path()), b"E1");
     assert!(fx.clone_path().join("inner").is_dir());
-    artifact_fs::remove_at(&fx.dir("snapshots"), fx.disk.snapshot_name().as_ref()).unwrap();
-    // So is a writable full checkpoint, which carries VM state.
-    fx.make_clone();
-    std::fs::write(fx.clone_path().join("vmstate"), b"state").unwrap();
-    refused(fx.discard(None), "CHECKPOINT");
-    assert!(fx.clone_path().join("vmstate").exists());
     fx.remove_subvolumes();
 }

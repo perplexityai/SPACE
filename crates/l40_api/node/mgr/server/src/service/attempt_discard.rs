@@ -8,10 +8,10 @@ use std::fs::File;
 use pplx_space_sandbox_model::sandbox_storage::DiskFile;
 use tonic::{Request, Response, Status};
 
-use super::commit_exchange::{FileIdentity, file_identity, jail_rootfs};
+use super::commit_exchange::{FileIdentity, jail_rootfs};
 use super::launch_source::{self, AttemptDisk, AttemptDiskState};
 use super::{ALLOW_NODE_ADMIN_OR_SBXMGR, NodeManagerService, artifact_fs, trusted_paths};
-use crate::clone_cleanup::{CloneDisposalError, destroy_pinned_subvolume};
+use crate::clone_cleanup::{CloneDisposalError, commit_transaction, destroy_pinned_subvolume};
 use crate::proto::{DiscardAttemptDiskRequest, DiscardAttemptDiskResponse};
 
 /// A refusal whose message starts with the observed state, so it can be
@@ -32,6 +32,8 @@ pub(super) fn discard_in(
 ) -> Result<bool, Status> {
     let name = disk.snapshot_name();
     let Some((_, instance, clone)) = launch_source::open_parts(sandbox, &name)? else {
+        // A retry after a crash may find a delete that isn't committed yet.
+        commit_transaction(sandbox).map_err(artifact_fs::error)?;
         return Ok(false);
     };
     match launch_source::state_of(&instance, &clone) {
@@ -63,17 +65,6 @@ pub(super) fn discard_in(
             "is read-only, so it isn't an attempt clone",
         ));
     }
-    // A full checkpoint is also a writable snapshot of instance/, but it
-    // carries VM state, which an attempt clone never does.
-    for file in ["vmstate", "memory"] {
-        if file_identity(&clone, file)?.is_some() {
-            return Err(refuse(
-                "CHECKPOINT",
-                &name,
-                "holds VM state, so it isn't an attempt clone",
-            ));
-        }
-    }
     for file in launch_source::ENCRYPTED_DISK_FILES {
         if artifact_fs::disk_file_at(&clone, file)? != DiskFile::Absent {
             return Err(refuse(
@@ -84,7 +75,11 @@ pub(super) fn discard_in(
         }
     }
     match destroy_pinned_subvolume(&clone) {
-        Ok(true) => Ok(true),
+        Ok(true) => {
+            // Acknowledge only a delete that survives a host crash.
+            commit_transaction(sandbox).map_err(artifact_fs::error)?;
+            Ok(true)
+        }
         Ok(false) => Err(refuse("UNRELATED", &name, "isn't a subvolume root")),
         Err(CloneDisposalError::Io(error)) if error.raw_os_error() == Some(libc::ENOTEMPTY) => {
             Err(refuse("NESTED", &name, "holds another subvolume"))

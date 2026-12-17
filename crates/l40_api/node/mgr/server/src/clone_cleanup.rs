@@ -151,6 +151,30 @@ pub(crate) fn destroy_pinned_subvolume(directory: &File) -> Result<bool, CloneDi
     delete_subvolume(directory)
 }
 
+/// Wait until btrfs has committed every change made so far on `directory`'s
+/// filesystem, so a deletion survives a host crash. This commits the
+/// transaction only, like `btrfs subvolume delete --commit-after`.
+#[cfg(target_os = "linux")]
+pub(crate) fn commit_transaction(directory: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut transid: u64 = 0;
+    // SAFETY: BTRFS_IOC_START_SYNC writes one u64 transaction ID and
+    // BTRFS_IOC_WAIT_SYNC reads one; both pointers outlive the calls.
+    if unsafe { libc::ioctl(directory.as_raw_fd(), 0x8008_9418u32 as _, &mut transid) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: as above.
+    if unsafe { libc::ioctl(directory.as_raw_fd(), 0x4008_9416u32 as _, &transid) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn commit_transaction(_directory: &File) -> io::Result<()> {
+    Ok(())
+}
+
 /// [`remove_at`] for a directory a caller already checked: with `expected`,
 /// only the directory with that `(st_dev, st_ino)` is removed.
 pub(crate) fn remove_identified_at(
