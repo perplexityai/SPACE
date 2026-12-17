@@ -38,6 +38,21 @@ bazel_dep(name = "zlib", version = "1.4", dev_dependency = True)
 
 bazel_dep(name = "protobuf", version = "35.1")
 
+# protobuf 35.1 calls the rules_rust `crate` extension without a lockfile for
+# its own Rust runtime, which rules_rust rejects in a non-root module. Builds
+# never evaluate that extension, but `bazel mod graph` / `bazel mod show_repo`
+# (run by the bazel-diff CI gate) evaluate every extension and report it as
+# failed. SPACE does not use `@protobuf//rust`, so mark the usage dev-only.
+# Drop once protobuf >= 37.0 (ships a lockfile) is adopted.
+single_version_override(
+    module_name = "protobuf",
+    patch_strip = 1,
+    patches = ["//bazel/patches:protobuf-crate-universe-dev-dependency.patch"],
+    # Pinned so the patch is only applied to the resolved version's MODULE.bazel
+    # (older versions requested transitively have a different layout).
+    version = "35.1",
+)
+
 bazel_dep(name = "redis", version = "7.2.4.bcr.2", dev_dependency = True)
 bazel_dep(name = "rules_distroless", version = "0.11.2", dev_dependency = True)
 bazel_dep(name = "rules_helm", version = "0.39.0", dev_dependency = True)
