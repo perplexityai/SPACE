@@ -576,14 +576,31 @@ fn a_newer_owner_changes_nothing() {
 }
 
 #[test]
-fn an_episode_requested_without_automatic_recovery_is_settled() {
+fn an_unsafe_failure_on_an_already_requested_episode_leaves_it_to_its_cleanup() {
     let upgrade = armed_upgrade(ActivationKind::Restore);
+    let id = upgrade.id();
     upgrade.request(SandboxQuarantineReasonCode::RestoreResumeFailed);
+    let before = upgrade.rows();
     let failure = upgrade.failure(ActivationFailureStage::RestorePrepare);
 
     let resolution = upgrade.resolve(&failure, RestoreUpgradeEvidence::default());
 
-    assert_eq!(resolution.unwrap(), RestoreUpgradeResolution::Quarantined);
+    // The cleanup executor may own the request: nothing quarantines in its
+    // place, and its own completion quarantines.
+    assert_eq!(
+        resolution.unwrap(),
+        RestoreUpgradeResolution::AlreadyQuarantining
+    );
+    assert_eq!(upgrade.rows(), before);
+    crate::db::test_fixtures::complete_cleanup_episode(
+        &upgrade.db.lock().unwrap(),
+        &id,
+        upgrade.episode.id,
+    )
+    .unwrap()
+    .unwrap();
+    let row = upgrade.row_keeping_its_checkpoint("completed");
+    assert_eq!(row.state.lifecycle(), SandboxState::Quarantined);
     let audit =
         crate::db::test_fixtures::quarantine_audit(&upgrade.db.lock().unwrap(), upgrade.sandbox_id)
             .unwrap();
@@ -607,7 +624,7 @@ fn a_safe_failure_on_an_already_requested_episode_leaves_that_request() {
 
     assert_eq!(
         resolution.unwrap(),
-        RestoreUpgradeResolution::AlreadyCompensating
+        RestoreUpgradeResolution::AlreadyQuarantining
     );
     // The earlier request's reason and message stand, and nothing is
     // requested again.
@@ -638,6 +655,11 @@ fn an_ordinary_request_on_an_armed_upgrade_quarantines_without_automatic_recover
             "the store clamps {code:?}"
         );
         assert_eq!(episode.completion, CleanupCompletion::Quarantine);
+        // The requested code isn't lost: the recorded message names it.
+        let requested_as = format!("requested as {}", code.as_str());
+        let message = episode.failure_message.unwrap();
+        assert!(message.starts_with("activation failed"), "{message}");
+        assert!(message.contains(&requested_as), "{message}");
 
         crate::db::test_fixtures::complete_cleanup_episode(&conn, &id, upgrade.episode.id)
             .unwrap()
@@ -646,6 +668,8 @@ fn an_ordinary_request_on_an_armed_upgrade_quarantines_without_automatic_recover
         let row = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
         assert_eq!(row.state.lifecycle(), SandboxState::Quarantined, "{code:?}");
         assert_eq!(row.current_local_artifact_id, Some(upgrade.checkpoint));
+        let reason = row.failure_reason.unwrap();
+        assert!(reason.contains(&requested_as), "{reason}");
         let scan = crate::db::scan_quarantine_recovery_candidates(&conn).unwrap();
         assert!(
             scan.candidates
@@ -673,7 +697,7 @@ fn a_clamped_request_is_settled_without_rearming() {
     // Its cleanup quarantines; nothing re-arms it to `suspended`.
     assert_eq!(
         resolution.unwrap(),
-        RestoreUpgradeResolution::AlreadyCompensating
+        RestoreUpgradeResolution::AlreadyQuarantining
     );
     assert_eq!(upgrade.rows(), before);
 }
@@ -708,11 +732,136 @@ fn rearming_needs_both_halves_of_the_armed_episode() {
 }
 
 #[test]
+fn rearming_needs_the_episode_still_armed_to_quarantine() {
+    let upgrade = armed_upgrade(ActivationKind::Restore);
+    let id = upgrade.id();
+    {
+        let conn = upgrade.db.lock().unwrap();
+        // The episode's half no longer matches; the row's still does.
+        conn.execute(
+            "UPDATE sandbox_cleanup_episodes SET keep_filesystem = 0 WHERE sandbox_id = ?1",
+            [&id],
+        )
+        .unwrap();
+    }
+    let before = upgrade.rows();
+
+    let outcome = crate::db::request_restore_upgrade_cleanup_episode(
+        &upgrade.db.lock().unwrap(),
+        &id,
+        upgrade.episode.id,
+        SandboxQuarantineReasonCode::RestoreActivationInterrupted,
+        "safe",
+    );
+
+    // Either refused up front or superseded; nothing applied either way.
+    assert!(
+        matches!(
+            outcome,
+            Ok(CleanupEpisodeRequestOutcome::Superseded)
+                | Err(crate::db::RequestCleanupEpisodeError::NotRestoreUpgrade { .. })
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(upgrade.rows(), before);
+}
+
+#[test]
+fn a_rearmed_episode_isnt_rearmed_again() {
+    let upgrade = armed_upgrade(ActivationKind::Restore);
+    let failure = upgrade.failure(ActivationFailureStage::RestoreResume);
+    assert_eq!(
+        upgrade.resolve(&failure, CONFIRMED).unwrap(),
+        RestoreUpgradeResolution::Compensating
+    );
+    let before = upgrade.rows();
+
+    // Now indistinguishable from an ordinary restore's requested episode.
+    let again = upgrade.resolve(&failure, CONFIRMED).unwrap_err();
+
+    assert_eq!(again.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(upgrade.rows(), before);
+}
+
+#[test]
+fn a_requested_ordinary_restore_is_refused() {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Suspended);
+    let episode = crate::db::begin_activation(
+        &conn,
+        &id,
+        SandboxState::Suspended,
+        ActivationKind::Restore,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    // As startup recovery requests an interrupted ordinary restore.
+    crate::db::request_cleanup_episode(
+        &conn,
+        &id,
+        episode.id,
+        SandboxQuarantineReasonCode::RestoreActivationInterrupted,
+        "interrupted",
+    )
+    .unwrap();
+    let db = crate::db::SharedConnection::new(conn);
+    let before = crate::db::test_fixtures::database_rows(&db.lock().unwrap());
+
+    let rearm = crate::db::request_restore_upgrade_cleanup_episode(
+        &db.lock().unwrap(),
+        &id,
+        episode.id,
+        SandboxQuarantineReasonCode::RestoreActivationInterrupted,
+        "safe",
+    );
+    let resolved = resolve_failed_restore_upgrade(
+        &db,
+        tempfile::tempdir().unwrap().path(),
+        &id,
+        episode.id,
+        &RestoreUpgradeFailure {
+            stage: ActivationFailureStage::RestoreResume,
+            activation_attempt_id: None,
+            checkpoint: LocalArtifactId::new(),
+            detail: "the restore failed",
+        },
+        CONFIRMED,
+        &Default::default(),
+        None,
+    );
+
+    assert!(matches!(
+        rearm,
+        Err(crate::db::RequestCleanupEpisodeError::NotRestoreUpgrade { .. })
+    ));
+    assert_eq!(
+        resolved.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        crate::db::test_fixtures::database_rows(&db.lock().unwrap()),
+        before
+    );
+}
+
+#[test]
 fn an_ordinary_restore_is_neither_clamped_nor_resolved() {
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new();
     let id = sandbox_id.to_string();
     insert_test_sandbox(&conn, &id, SandboxState::Suspended);
+    assert!(
+        crate::db::adopt_suspended_local_artifact(
+            &conn,
+            &id,
+            LocalArtifactId::new(),
+            "/cache/suspend"
+        )
+        .unwrap()
+    );
     let episode = crate::db::begin_activation(
         &conn,
         &id,
@@ -770,13 +919,21 @@ fn an_ordinary_restore_is_neither_clamped_nor_resolved() {
         "activation failed",
     )
     .unwrap();
+    let requested = crate::db::cleanup_episode(&conn, &id).unwrap().unwrap();
     assert_eq!(
-        crate::db::cleanup_episode(&conn, &id)
-            .unwrap()
-            .unwrap()
-            .quarantine_reason_code,
+        requested.quarantine_reason_code,
         Some(SandboxQuarantineReasonCode::RestorePrepareFailed)
     );
+    assert_eq!(
+        requested.failure_message.as_deref(),
+        Some("activation failed")
+    );
+    // Completing it still returns an ordinary restore to suspended.
+    crate::db::test_fixtures::complete_cleanup_episode(&conn, &id, episode.id)
+        .unwrap()
+        .unwrap();
+    let row = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+    assert_eq!(row.state.lifecycle(), SandboxState::Suspended);
 }
 
 #[test]

@@ -108,19 +108,29 @@ impl CleanupEpisode {
     }
 }
 
-/// The reason recorded when `episode` is requested with `reason_code`.
+/// The reason and message recorded when `episode` is requested with
+/// `reason_code` and `failure_message`.
 ///
 /// A restore-upgrade episode never records a code with an automatic recovery
 /// policy: quarantine recovery would retry an ordinary restore of a sandbox
-/// whose upgrade failed. Such a code becomes `RestoreActivationInterrupted`.
+/// whose upgrade failed. Such a code becomes `RestoreActivationInterrupted`,
+/// and the message keeps the requested code for diagnosis.
 fn clamped_request_reason(
     episode: &CleanupEpisode,
     reason_code: SandboxQuarantineReasonCode,
-) -> SandboxQuarantineReasonCode {
+    failure_message: &str,
+) -> (SandboxQuarantineReasonCode, String) {
     if episode.is_restore_upgrade_armed() && reason_code.automatic_recovery_policy().is_some() {
-        SandboxQuarantineReasonCode::RestoreActivationInterrupted
+        (
+            SandboxQuarantineReasonCode::RestoreActivationInterrupted,
+            format!(
+                "{failure_message} (requested as {}; a restore upgrade's failure isn't retried \
+                 automatically)",
+                reason_code.as_str()
+            ),
+        )
     } else {
-        reason_code
+        (reason_code, failure_message.to_owned())
     }
 }
 
@@ -503,7 +513,7 @@ pub fn request_cleanup_episode(
         request_cleanup_episode_in(&tx, sandbox_id, cleanup_id, reason_code, failure_message)?;
     tx.commit()?;
     if let Some(event) = event {
-        event.emit(sandbox_id, failure_message);
+        event.emit(sandbox_id);
     }
     Ok(outcome)
 }
@@ -516,7 +526,9 @@ pub fn request_cleanup_episode(
 /// suspend checkpoint intact may call this. The re-arm compares and sets both
 /// the episode's and the row's completion from `mark_failed`, so it can't
 /// apply to an episode that something else already requested or replaced.
-/// An episode this call already requested reports `AlreadyRequested`.
+/// An armed episode something already requested reports `AlreadyRequested`
+/// and keeps completing by quarantine. Any other episode, including one this
+/// call already re-armed, is `NotRestoreUpgrade`.
 pub fn request_restore_upgrade_cleanup_episode(
     conn: &Connection,
     sandbox_id: &str,
@@ -528,12 +540,12 @@ pub fn request_restore_upgrade_cleanup_episode(
     let Some(episode) = cleanup_episode(&tx, sandbox_id)?.filter(|e| e.id == cleanup_id) else {
         return Ok(CleanupEpisodeRequestOutcome::Superseded);
     };
+    if !episode.is_restore_upgrade_armed() {
+        return Err(RequestCleanupEpisodeError::NotRestoreUpgrade {
+            sandbox_id: sandbox_id.to_owned(),
+        });
+    }
     if episode.requested_at.is_none() {
-        if !episode.is_restore_upgrade_armed() {
-            return Err(RequestCleanupEpisodeError::NotRestoreUpgrade {
-                sandbox_id: sandbox_id.to_owned(),
-            });
-        }
         let episode_changed = tx.execute(
             "UPDATE sandbox_cleanup_episodes
                 SET completion = 'mark_suspended'
@@ -565,7 +577,7 @@ pub fn request_restore_upgrade_cleanup_episode(
     }
     tx.commit()?;
     if let Some(event) = event {
-        event.emit(sandbox_id, failure_message);
+        event.emit(sandbox_id);
     }
     Ok(outcome)
 }
@@ -596,8 +608,13 @@ pub fn request_and_quarantine_cleanup_episode_for_job(
     if outcome == CleanupEpisodeRequestOutcome::Superseded {
         return Ok(false);
     }
+    // The quarantine records the message the request did, naming any
+    // clamped code.
+    let recorded = requested.as_ref().map_or(failure_message, |requested| {
+        requested.failure_message.as_str()
+    });
     let Some(quarantined) =
-        quarantine_cleanup_episode_in(&tx, sandbox_id, cleanup_id, failure_message, job_id)?
+        quarantine_cleanup_episode_in(&tx, sandbox_id, cleanup_id, recorded, job_id)?
     else {
         // Dropping `tx` rolls the request back: an armed episode stays
         // unrequested, and one requested earlier keeps that request.
@@ -607,7 +624,7 @@ pub fn request_and_quarantine_cleanup_episode_for_job(
     };
     tx.commit()?;
     if let Some(requested) = requested {
-        requested.emit(sandbox_id, failure_message);
+        requested.emit(sandbox_id);
     }
     quarantined.emit(sandbox_id);
     Ok(true)
@@ -631,10 +648,12 @@ struct CleanupRequestedEvent {
     previous_state: Option<SandboxStatus>,
     requested: SandboxStatus,
     reason_code: SandboxQuarantineReasonCode,
+    /// The message as recorded, naming any clamped code.
+    failure_message: String,
 }
 
 impl CleanupRequestedEvent {
-    fn emit(self, sandbox_id: &str, failure_message: &str) {
+    fn emit(self, sandbox_id: &str) {
         emit_sandbox_state_event(
             sandbox_id,
             SandboxEventType::CleanupRequested,
@@ -642,7 +661,7 @@ impl CleanupRequestedEvent {
             self.reason_code.as_str(),
             "request_cleanup_episode",
             self.requested,
-            Some(failure_message),
+            Some(&self.failure_message),
         );
     }
 }
@@ -672,7 +691,8 @@ fn request_cleanup_episode_in(
         };
         return Ok((outcome, None));
     }
-    let reason_code = clamped_request_reason(&episode, reason_code);
+    let (reason_code, failure_message) =
+        clamped_request_reason(&episode, reason_code, failure_message);
     let previous_state = get_sandbox(tx, sandbox_id)?.map(|row| row.state);
     let requested_at = now_epoch_i64()?;
     let changed = tx.execute(
@@ -737,6 +757,7 @@ fn request_cleanup_episode_in(
             previous_state,
             requested,
             reason_code,
+            failure_message,
         }),
     ))
 }
