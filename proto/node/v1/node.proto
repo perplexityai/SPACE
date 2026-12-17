@@ -1004,8 +1004,9 @@ message PrepareSandboxRequest {
   optional string content_hash = 13;
   ExecutionFence execution_fence = 14;
   // Prepare the attempt's disk clone in place of instance/: an existing
-  // rootfs is kept, and resizing and ownership changes apply to the clone.
-  // The response's cache_dir and rootfs_path then name the clone.
+  // rootfs is kept, and ownership changes apply to the clone. The clone keeps
+  // its origin's size, so rootfs_size_mb is refused. The response's cache_dir
+  // and rootfs_path then name the clone.
   optional LaunchDiskSource launch_disk_source = 15;
 }
 
