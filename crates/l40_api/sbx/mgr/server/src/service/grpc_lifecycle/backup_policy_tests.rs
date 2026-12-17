@@ -2499,6 +2499,50 @@ async fn a_guarded_override_whose_reference_differs_is_refused_unchanged() {
     }
 }
 
+/// A guarded cluster override whose generation Sandbox Manager can't store is
+/// invalid and changes nothing, so a matching reference never stands for a
+/// generation other than the stored one. The largest storable generation is
+/// stored.
+#[tokio::test]
+async fn a_guarded_override_beyond_the_storable_generation_is_refused_unchanged() {
+    use pplx_space_net_common::EffectiveNetworkPolicyRefScope::Sandbox;
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+    let largest = i64::MAX as u64;
+    let (service, id) =
+        override_with_cached_default(template_manager_serving(Egress::Allow, 5)).await;
+
+    let error = service
+        .set_network_policy(guarded(
+            set_policy_request(&id, Some(Egress::Allow), false, largest + 1, cluster),
+            &cluster_reference(Sandbox, &id, largest + 1, Egress::Allow),
+        ))
+        .await
+        .expect_err("the generation can't be stored");
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(
+        row.network_policy_override,
+        Some(NetworkPolicyV1::deny_all())
+    );
+    assert_eq!(row.network_policy_generation, 2);
+
+    service
+        .set_network_policy(guarded(
+            set_policy_request(&id, Some(Egress::Allow), false, largest, cluster),
+            &cluster_reference(Sandbox, &id, largest, Egress::Allow),
+        ))
+        .await
+        .expect("the largest storable generation is stored");
+    assert_eq!(
+        service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .network_policy_generation,
+        largest
+    );
+    drain_service_tasks(&service).await;
+}
+
 /// An inheriting update's expected reference names the template default it
 /// expects. One a generation behind that default, as when the template changed
 /// between two reads of the cluster, is a template-policy dependency status

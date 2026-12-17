@@ -322,6 +322,15 @@ impl SandboxManagerService {
             req.policy_generation,
         );
         if let (Some(reference), Some(policy)) = (&expected_policy_ref, &policy_override) {
+            // The store keeps a cluster generation as an `i64`, and a reference
+            // must name the generation it stores.
+            if requested_authority == crate::db::PolicyAuthority::Cluster
+                && i64::try_from(desired_generation).is_err()
+            {
+                return Err(Status::invalid_argument(
+                    "policy_generation is beyond the largest generation Sandbox Manager stores",
+                ));
+            }
             let decoded = crate::service::network_policy::EffectiveNetworkPolicy::new(
                 policy.clone(),
                 desired_generation,
