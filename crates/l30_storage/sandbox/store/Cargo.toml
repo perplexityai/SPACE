@@ -71,6 +71,7 @@ pplx-space-semver = { workspace = true, features = ["sqlx"] }
 pplx-space-snapshot-model = { workspace = true, features = ["sqlx"] }
 pplx-space-sql-locator = { workspace = true }
 pplx-space-state-reconciliation = { workspace = true }
+pplx-space-tenant = { workspace = true }
 
 [dev-dependencies]
 pplx-space-db-test-fixtures = { workspace = true }

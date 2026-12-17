@@ -6,6 +6,7 @@ use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
 use pplx_space_sql_locator::sql;
+use pplx_space_tenant::Tenant;
 use sqlx::types::JsonValue;
 use uuid::Uuid;
 
@@ -305,6 +306,7 @@ pub async fn insert_unplaced(
     insert_unplaced_at(
         executor,
         input,
+        Tenant::Unset,
         volume_encryption,
         restore_lease_token,
         restore_lease_seconds,
@@ -313,10 +315,11 @@ pub async fn insert_unplaced(
     .map(drop)
 }
 
-/// [`insert_unplaced`], returning the inserted row's `created_at`.
+/// [`insert_unplaced`] with the request's optional tenant, returning `created_at`.
 pub async fn insert_unplaced_at(
     executor: impl Executor<'_>,
     input: &SandboxCreate<'_>,
+    tenant: Tenant,
     volume_encryption: bool,
     restore_lease_token: Option<Uuid>,
     restore_lease_seconds: i64,
@@ -331,7 +334,7 @@ pub async fn insert_unplaced_at(
             network_policy_generation, volume_encryption,
             restore_lease_token, restore_lease_expires_at,
             preserve_local_artifact_on_restore_failure, egress_profiles,
-            activating_client_id
+            activating_client_id, tenant_id
         ) VALUES (
             $1, $2, $3, $4, $5,
             CASE WHEN $18::uuid IS NULL THEN 'creating' ELSE 'restoring' END,
@@ -341,7 +344,7 @@ pub async fn insert_unplaced_at(
                  THEN NULL
                  ELSE NOW() + make_interval(secs => $19::double precision)
             END,
-            $18::uuid IS NOT NULL, $20, $21
+            $18::uuid IS NOT NULL, $20, $21, $22
         )
         RETURNING created_at"
     ))
@@ -366,6 +369,7 @@ pub async fn insert_unplaced_at(
     .bind(restore_lease_seconds)
     .bind(input.egress_profiles)
     .bind(input.activating_client_id)
+    .bind(tenant.stored())
     .fetch_one(executor.into_sqlx())
     .await?)
 }
@@ -382,6 +386,20 @@ pub async fn insert_pooled<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    insert_pooled_with_tenant(tx, input, active_node_id, Tenant::Unset).await
+}
+
+/// [`insert_pooled`] with the adopting request's tenant. The caller must
+/// pass the open transaction that records the pool claim.
+pub async fn insert_pooled_with_tenant<C>(
+    tx: &mut C,
+    input: &SandboxCreate<'_>,
+    active_node_id: Option<NodeId>,
+    tenant: Tenant,
+) -> Result<(), SandboxStoreError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     sqlx::query(sql!(
         "INSERT INTO sandboxes (
             id, name, user_id, org_id, managed_by, lifecycle, placement,
@@ -390,12 +408,12 @@ where
             disk_io_max_operations_per_sec,
             disk_io_max_bandwidth_mib_per_sec, env, metadata,
             auto_lifecycle_json, network_policy_override_json, network_policy_generation,
-            egress_profiles, activating_client_id
+            egress_profiles, activating_client_id, tenant_id
         )
         VALUES (
             $1, $2, $3, $4, $5, 'paused', 'on_node',
             $6, $6, NOW(),
-            $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19
+            $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19, $20
         )"
     ))
     .bind(input.id)
@@ -417,6 +435,7 @@ where
     .bind(input.network_policy_override_json)
     .bind(input.egress_profiles)
     .bind(input.activating_client_id)
+    .bind(tenant.stored())
     .execute(tx.into_sqlx())
     .await?;
     Ok(())

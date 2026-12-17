@@ -309,7 +309,7 @@ async fn insert_unplaced_refuses_an_existing_id_in_every_lifecycle() -> TestResu
 /// A warm-pool adoption records its adopter as the sandbox's activating
 /// client, the same as a cold create.
 #[tokio::test(flavor = "current_thread")]
-async fn insert_pooled_records_the_adopting_client() -> TestResult {
+async fn insert_pooled_records_the_adopting_client_and_tenant() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -317,16 +317,24 @@ async fn insert_pooled_records_the_adopting_client() -> TestResult {
     let egress_profiles = inputs.egress_profiles();
     let id = SandboxId::new();
 
+    let tenant = pplx_space_tenant::TenantId::try_from(Uuid::now_v7())?;
     let mut tx = db.pool.begin().await?;
-    crate::insert_pooled(&mut *tx, &inputs.create(id, &egress_profiles), None).await?;
+    crate::create::insert_pooled_with_tenant(
+        &mut *tx,
+        &inputs.create(id, &egress_profiles),
+        None,
+        pplx_space_tenant::Tenant::Named(tenant),
+    )
+    .await?;
     tx.commit().await?;
 
-    let recorded: Option<String> = sqlx::query_scalar(sql!(
-        "SELECT activating_client_id FROM sandboxes WHERE id = $1"
+    let (recorded, tenant_id): (Option<String>, Option<Uuid>) = sqlx::query_as(sql!(
+        "SELECT activating_client_id, tenant_id FROM sandboxes WHERE id = $1"
     ))
     .bind(id)
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(recorded.as_deref(), Some("client-4"));
+    assert_eq!(tenant_id, Some(tenant.as_uuid()));
     Ok(())
 }

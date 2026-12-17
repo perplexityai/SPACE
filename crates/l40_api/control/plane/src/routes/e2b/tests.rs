@@ -8205,8 +8205,11 @@ async fn a_create_a_direct_worker_refuses_as_full_marks_the_worker_full() -> Tes
 /// A cold ECW create is admitted once, for the ID it answers with.
 #[cfg(feature = "kubernetes")]
 #[rstest]
+#[case::untagged(None)]
+#[case::named(Some(Uuid::now_v7()))]
 #[tokio::test(flavor = "current_thread")]
 async fn ecw_create_is_admitted_for_the_sandbox_it_creates(
+    #[case] tenant_id: Option<Uuid>,
     #[future] kubernetes_app_state_fixture: TestResult<KubernetesAppStateFixture>,
 ) -> TestResult {
     use crate::controllers::sandbox::lifecycle::user_admission::{
@@ -8218,15 +8221,17 @@ async fn ecw_create_is_admitted_for_the_sandbox_it_creates(
     let fixture = kubernetes_app_state_fixture.await?;
     seed_ecw_create_template(&fixture.pool).await?;
     let (_, actor) = seed_ecw_caller(&fixture.pool).await?;
+    let mut request = Request::builder().method(Method::POST).uri("/sandboxes");
+    if let Some(id) = tenant_id {
+        request = request.header("x-tenant-id", id.to_string());
+    }
 
     let response = e2b_api_routes()
         .layer(Extension(AuthEcwActor(Some(actor))))
         .layer(Extension(test_ecw_host_config()))
         .with_state(fixture.state.clone())
         .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/sandboxes")
+            request
                 .header(header::HOST, TEST_ECW_API_HOST)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"templateID":"seed"}"#))?,
@@ -8239,6 +8244,11 @@ async fn ecw_create_is_admitted_for_the_sandbox_it_creates(
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let sandbox_id: SandboxId = body["sandboxID"].as_str().ok_or("sandboxID")?.parse()?;
     assert_eq!(admitted(sandbox_id), [UserLifecycleRequest::Create]);
+    assert_eq!(
+        pplx_space_sandbox_store::test_support::reads::stored_tenant_id(&fixture.pool, sandbox_id)
+            .await?,
+        tenant_id
+    );
     Ok(())
 }
 
