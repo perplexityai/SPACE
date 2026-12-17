@@ -1301,6 +1301,7 @@ impl SandboxManagerService {
             sandbox_id,
             effective_policy.inherited,
             effective_policy.generation,
+            effective_policy.authority,
             sandbox.netgtw_pid,
             &digest.installed_reference(&effective_policy_ref),
         )
@@ -1317,6 +1318,7 @@ impl SandboxManagerService {
         sandbox_id: &str,
         inherited: bool,
         generation: u64,
+        authority: crate::db::PolicyAuthority,
         netgtw_pid: Option<u32>,
         applied_policy_ref: &str,
     ) -> Result<(), Status> {
@@ -1326,6 +1328,7 @@ impl SandboxManagerService {
             sandbox_id,
             Self::network_policy_applied_source(inherited),
             generation,
+            authority,
             netgtw_pid,
             applied_policy_ref,
         )

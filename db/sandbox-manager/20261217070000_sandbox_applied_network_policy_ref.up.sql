@@ -8,3 +8,13 @@ ALTER TABLE sandboxes ADD COLUMN applied_network_policy_ref TEXT NOT NULL DEFAUL
 -- know the reference keeps it when it replaces the gateway, so the reference
 -- counts only while this is the sandbox's gateway.
 ALTER TABLE sandboxes ADD COLUMN applied_network_policy_ref_netgtw_pid INTEGER;
+-- The applied generation and source applied_network_policy_ref was recorded
+-- with. A release that doesn't know the reference can change the applied
+-- generation or source on the same gateway, so the reference counts only while
+-- both still match.
+ALTER TABLE sandboxes ADD COLUMN applied_network_policy_ref_generation INTEGER;
+ALTER TABLE sandboxes ADD COLUMN applied_network_policy_ref_source TEXT;
+-- Who owned the applied policy, cluster or local, or empty when not recorded.
+-- Cluster and local policies number their generations separately, so an
+-- older generation is refused only from the same owner.
+ALTER TABLE sandboxes ADD COLUMN applied_network_policy_authority TEXT NOT NULL DEFAULT '';

@@ -1766,6 +1766,7 @@ fn the_applied_record_matches_only_an_unrecorded_or_equal_reference() {
             &id,
             crate::db::NetworkPolicyAppliedSource::Override,
             3,
+            crate::db::PolicyAuthority::Cluster,
             None,
             "",
         )

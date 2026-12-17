@@ -1308,6 +1308,7 @@ async fn get_network_policy_reports_each_sandbox_policy_source() {
             &inherited,
             crate::db::NetworkPolicyAppliedSource::Template,
             2,
+            crate::db::PolicyAuthority::Cluster,
             None,
             "",
         )
@@ -1415,6 +1416,7 @@ async fn a_replaced_gateway_reports_the_policy_unapplied_until_it_confirms() {
         &id,
         crate::db::NetworkPolicyAppliedSource::Override,
         3,
+        crate::db::PolicyAuthority::Cluster,
         Some(4_242),
         "",
     )
@@ -1443,7 +1445,14 @@ async fn a_replaced_gateway_reports_the_policy_unapplied_until_it_confirms() {
         (3, 0, NetworkPolicySource::Unspecified as i32)
     );
     service
-        .mark_network_policy_applied(&id, false, 3, Some(4_243), "")
+        .mark_network_policy_applied(
+            &id,
+            false,
+            3,
+            crate::db::PolicyAuthority::Cluster,
+            Some(4_243),
+            "",
+        )
         .unwrap();
     assert_eq!(
         applied().await,
@@ -1471,16 +1480,37 @@ async fn a_confirmation_from_a_replaced_gateway_is_retried() {
     let service = service_with_template_policy(conn, Egress::Allow, 5).await;
 
     service
-        .mark_network_policy_applied(&id, false, 3, Some(4_242), "")
+        .mark_network_policy_applied(
+            &id,
+            false,
+            3,
+            crate::db::PolicyAuthority::Cluster,
+            Some(4_242),
+            "",
+        )
         .unwrap();
     service
-        .mark_network_policy_applied(&id, false, 3, Some(4_242), "")
+        .mark_network_policy_applied(
+            &id,
+            false,
+            3,
+            crate::db::PolicyAuthority::Cluster,
+            Some(4_242),
+            "",
+        )
         .expect("a repeated confirmation from the same gateway succeeds");
 
     crate::db::replace_netgtw_pid(&service.db_conn().unwrap(), &id, 10_042, Some(4_242), 4_243)
         .unwrap();
     let refused = service
-        .mark_network_policy_applied(&id, false, 4, Some(4_242), "")
+        .mark_network_policy_applied(
+            &id,
+            false,
+            4,
+            crate::db::PolicyAuthority::Cluster,
+            Some(4_242),
+            "",
+        )
         .expect_err("the gateway that confirmed was replaced before the record");
     assert_eq!(refused.code(), tonic::Code::Unavailable);
 }
@@ -2909,6 +2939,7 @@ async fn the_policy_detail_reports_the_installed_reference() {
             &id,
             crate::db::NetworkPolicyAppliedSource::Override,
             2,
+            crate::db::PolicyAuthority::Cluster,
             None,
             "installed-a",
         )

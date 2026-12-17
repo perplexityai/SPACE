@@ -3404,7 +3404,8 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
             &conn,
             "sandbox-1",
             NetworkPolicyAppliedSource::Override,
-            1,
+            3,
+            PolicyAuthority::Cluster,
             None,
             ""
         )
@@ -3415,7 +3416,8 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
             &conn,
             "sandbox-1",
             NetworkPolicyAppliedSource::Override,
-            1,
+            3,
+            PolicyAuthority::Cluster,
             None,
             ""
         )
@@ -3440,6 +3442,7 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
             "sandbox-1",
             NetworkPolicyAppliedSource::Template,
             1,
+            PolicyAuthority::Cluster,
             None,
             ""
         )
@@ -3485,6 +3488,7 @@ fn replacing_the_net_gateway_clears_the_applied_network_policy() {
         "sandbox-1",
         NetworkPolicyAppliedSource::Override,
         3,
+        PolicyAuthority::Cluster,
         Some(4_242),
         "",
     )
@@ -3509,6 +3513,7 @@ fn replacing_the_net_gateway_clears_the_applied_network_policy() {
             "sandbox-1",
             NetworkPolicyAppliedSource::Override,
             3,
+            PolicyAuthority::Cluster,
             Some(4_242),
             ""
         )
@@ -3521,6 +3526,7 @@ fn replacing_the_net_gateway_clears_the_applied_network_policy() {
             "sandbox-1",
             NetworkPolicyAppliedSource::Override,
             3,
+            PolicyAuthority::Cluster,
             Some(4_243),
             ""
         )
@@ -3547,6 +3553,7 @@ fn a_relaunched_net_gateway_has_not_applied_its_predecessors_policy() {
         &id,
         NetworkPolicyAppliedSource::Template,
         5,
+        PolicyAuthority::Cluster,
         Some(4_242),
         "",
     )
@@ -3571,6 +3578,7 @@ fn a_relaunched_net_gateway_has_not_applied_its_predecessors_policy() {
         &id,
         NetworkPolicyAppliedSource::Template,
         5,
+        PolicyAuthority::Cluster,
         Some(4_243),
         "",
     )

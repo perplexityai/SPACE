@@ -499,15 +499,18 @@ pub fn delete_node_dirty_refs(conn: &Connection, refs: &[NodeDirtyRefRow]) -> Re
 /// registered when the caller asked it to confirm. A different gateway
 /// registered since then hasn't applied the policy, so nothing is recorded.
 /// `applied_network_policy_ref` is the reference the gateway installed and
-/// checked, or empty. At the recorded generation, a different reference or
-/// gateway is recorded even with the same source; an older generation never is.
-/// A confirmation of an override or of the template default that the sandbox
-/// no longer has records nothing.
+/// checked, or empty, and is recorded with the generation and source it
+/// belongs to. A confirmation of an override is recorded only for the override
+/// the sandbox has now: its generation and owner. One of the template default
+/// is recorded unless the sandbox has an override or the confirmation is of an
+/// older generation from the owner already recorded; cluster and local
+/// defaults number their generations separately.
 pub fn mark_network_policy_applied(
     conn: &Connection,
     id: &str,
     applied_network_policy_source: NetworkPolicyAppliedSource,
     applied_network_policy_generation: u64,
+    applied_network_policy_authority: PolicyAuthority,
     netgtw_pid: Option<u32>,
     applied_network_policy_ref: &str,
 ) -> Result<bool> {
@@ -515,25 +518,33 @@ pub fn mark_network_policy_applied(
         "UPDATE sandboxes
          SET applied_network_policy_generation = ?1,
              applied_network_policy_source = ?2,
+             applied_network_policy_authority = ?7,
              applied_network_policy_ref = ?6,
              applied_network_policy_ref_netgtw_pid = ?5,
+             applied_network_policy_ref_generation = ?1,
+             applied_network_policy_ref_source = ?2,
              updated_at = ?3
          WHERE id = ?4
            AND netgtw_pid IS ?5
            AND CASE ?2
                WHEN 'override' THEN network_policy_override_json IS NOT NULL
+                   AND network_policy_generation = ?1
+                   AND network_policy_authority = ?7
                ELSE network_policy_override_json IS NULL
+                   AND (
+                       ?1 >= applied_network_policy_generation
+                       OR applied_network_policy_source != ?2
+                       OR applied_network_policy_authority != ?7
+                   )
            END
            AND (
-               ?1 > applied_network_policy_generation
+               ?1 != applied_network_policy_generation
                OR applied_network_policy_source != ?2
-               OR (
-                   ?1 = applied_network_policy_generation
-                   AND (
-                       applied_network_policy_ref != ?6
-                       OR applied_network_policy_ref_netgtw_pid IS NOT ?5
-                   )
-               )
+               OR applied_network_policy_authority != ?7
+               OR applied_network_policy_ref != ?6
+               OR applied_network_policy_ref_netgtw_pid IS NOT ?5
+               OR applied_network_policy_ref_generation IS NOT ?1
+               OR applied_network_policy_ref_source IS NOT ?2
            )",
         params![
             u64_to_sql_i64(applied_network_policy_generation),
@@ -541,7 +552,8 @@ pub fn mark_network_policy_applied(
             now()?,
             id,
             netgtw_pid,
-            applied_network_policy_ref
+            applied_network_policy_ref,
+            applied_network_policy_authority.as_str()
         ],
     )?;
     Ok(changed != 0)

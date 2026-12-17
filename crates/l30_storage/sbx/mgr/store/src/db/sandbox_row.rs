@@ -428,10 +428,15 @@ pub(super) fn row_to_sandbox(row: &rusqlite::Row) -> rusqlite::Result<SandboxRow
                 .unwrap_or(""),
         ),
         // A release that doesn't know the reference keeps it when it replaces
-        // the gateway, so it counts only for the gateway that recorded it.
+        // the gateway or records another generation or source, so it counts
+        // only for the gateway and applied record it was recorded with.
         applied_network_policy_ref: if row
             .get::<_, Option<u32>>("applied_network_policy_ref_netgtw_pid")?
             == netgtw_pid
+            && row.get::<_, Option<i64>>("applied_network_policy_ref_generation")?
+                == Some(row.get::<_, i64>("applied_network_policy_generation")?)
+            && row.get::<_, Option<String>>("applied_network_policy_ref_source")?
+                == row.get::<_, Option<String>>("applied_network_policy_source")?
         {
             row.get("applied_network_policy_ref")?
         } else {

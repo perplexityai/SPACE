@@ -1384,6 +1384,7 @@ impl SandboxManagerService {
             &sandbox.id,
             effective_policy.inherited,
             effective_policy.generation,
+            effective_policy.authority,
             sandbox.netgtw_pid,
             &digest.installed_reference(&effective_policy_ref),
         )?;

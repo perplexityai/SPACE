@@ -613,6 +613,7 @@ impl SandboxManagerService {
                                 &id,
                                 effective_policy.inherited,
                                 effective_policy.generation,
+                                effective_policy.authority,
                                 adopted.netgtw_pid,
                                 &digest.installed_reference(&effective_policy_ref),
                             )
