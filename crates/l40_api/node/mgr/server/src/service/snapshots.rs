@@ -289,6 +289,13 @@ fn stage_plaintext_snapshot_inputs(
     let source = if fork {
         ram::restore(&source, jail_root)?
     } else {
+        // A retry after a flag change or replacement by a legacy checkpoint
+        // must not stack a second bind over a possibly mapped private base.
+        match super::trusted_paths::open_directory(&ram::workspace(jail_root).join("live")) {
+            Err(error) if error.code() == tonic::Code::NotFound => (),
+            Err(error) => return Err(error),
+            Ok(_) => return Err(Status::failed_precondition("RAM base still in use")),
+        }
         source
     };
     let memory = super::trusted_paths::open_regular_file(&source, "memory".as_ref())?;

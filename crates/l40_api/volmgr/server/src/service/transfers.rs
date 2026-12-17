@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use pplx_space_accounts::JobId;
 use pplx_space_artifact_model::{SnapshotArtifact, StorageUri, parse_snapshot_object_key};
+use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::TransferScopeId;
 use pplx_space_subject_model::SubjectId;
 use pplx_space_volmgr_client::proto::{
@@ -406,7 +407,7 @@ pub(super) fn push_duplicate_policy(req: &PushFileRequest) -> DuplicatePolicy {
     }
 }
 
-fn immutable_suspend_artifact(req: &PushFileRequest) -> Option<(uuid::Uuid, SnapshotArtifact)> {
+fn immutable_suspend_artifact(req: &PushFileRequest) -> Option<(SandboxId, SnapshotArtifact)> {
     let subject = req.subject_id.strip_prefix("sandbox:")?;
     let sandbox = subject.parse().ok()?;
     let storage = StorageUri::parse(&req.s3_uri).ok()?;
@@ -421,41 +422,46 @@ fn immutable_suspend_artifact(req: &PushFileRequest) -> Option<(uuid::Uuid, Snap
     ))
 }
 
+/// Skip the RPC for ordinary directories. This is only a hint: node-manager
+/// reopens the canonical source and verifies it is a Btrfs subvolume.
+async fn memory_candidate(req: &PushFileRequest) -> Option<SandboxId> {
+    use std::os::unix::fs::MetadataExt;
+    let (sandbox, SnapshotArtifact::Memory) = immutable_suspend_artifact(req)? else {
+        return None;
+    };
+    let cache = pplx_space_host_layout::paths::sandbox_cache_dir(&sandbox.to_string());
+    if req.local_path != format!("{cache}/snapshot/memory") {
+        return None;
+    }
+    let parent = tokio::fs::symlink_metadata(&cache).await.ok()?;
+    let source = tokio::fs::symlink_metadata(Path::new(&cache).join("snapshot"))
+        .await
+        .ok()?;
+    (source.dev() != parent.dev()).then_some(sandbox)
+}
+
 impl VolumeManagerService {
     pub(super) async fn submit_snapshot_or_file(
         &self,
         req: &PushFileRequest,
     ) -> Result<JobId, Status> {
-        use pplx_space_host_layout::paths;
         use pplx_space_node_mgr_client::proto::BtrfsStageMemoryRequest;
-        use std::os::unix::fs::MetadataExt;
-        if let Some((sandbox, SnapshotArtifact::Memory)) = immutable_suspend_artifact(req)
-            && req.local_path == format!("{}/{sandbox}/snapshot/memory", paths::SANDBOX_CACHE_DIR)
-            // An ordinary directory shares its parent's device. This is only
-            // a hint to avoid an RPC on legacy nodes; node-manager verifies it.
-            && let Some(dir) = Path::new(&req.local_path).parent()
-            && let Some(parent) = dir.parent()
-            && let (Ok(a), Ok(b)) = (tokio::fs::symlink_metadata(dir).await, tokio::fs::symlink_metadata(parent).await)
-            && a.dev() != b.dev()
-        {
-            let _submission = self.btrfs_submission.lock().await;
+        if let Some(sandbox) = memory_candidate(req).await {
+            let _submission = self.memory_submission.read().await;
             let mut node = self
                 .node_manager
                 .clone()
                 .unwrap_or_else(pplx_space_node_mgr_client::lazy);
-            let id = uuid::Uuid::now_v7();
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                node.btrfs_stage_memory(BtrfsStageMemoryRequest {
+            let lease = crate::staging::MemoryLease(uuid::Uuid::now_v7());
+            let result = node
+                .btrfs_stage_memory(BtrfsStageMemoryRequest {
                     sandbox_id: sandbox.to_string(),
-                    lease_id: id.to_string(),
-                }),
-            )
-            .await
-            .map_err(|_| Status::deadline_exceeded("stage memory lease"))?;
+                    lease_id: lease.0.to_string(),
+                })
+                .await;
             match result {
                 Ok(reply) if reply.get_ref().staged => {
-                    let staged = crate::staging::memory_path(id);
+                    let staged = lease.path();
                     tokio::fs::File::open(&staged).await.map_err(|e| {
                         Status::failed_precondition(format!("open memory lease: {e}"))
                     })?;

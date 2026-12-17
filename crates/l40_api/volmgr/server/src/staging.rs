@@ -33,16 +33,29 @@ use pplx_space_host_layout::paths::MEMORY_LEASE_DIR;
 use pplx_space_page_cache as page_cache;
 use uuid::Uuid;
 
-pub(crate) fn memory_path(id: Uuid) -> PathBuf {
-    Path::new(MEMORY_LEASE_DIR)
-        .join(id.to_string())
-        .join("memory")
+#[derive(Clone, Copy)]
+pub(crate) struct MemoryLease(pub Uuid);
+
+impl MemoryLease {
+    pub(crate) fn path(self) -> PathBuf {
+        Path::new(MEMORY_LEASE_DIR)
+            .join(self.0.to_string())
+            .join("memory")
+    }
+
+    pub(crate) fn from_name(name: &std::ffi::OsStr) -> Option<Self> {
+        let id = name.to_str()?.parse::<Uuid>().ok()?;
+        (name == id.to_string().as_str()).then_some(Self(id))
+    }
 }
 
 // Only node-manager can destroy read-only snapshots. Leave them intact until
 // the durable job is terminal, including across a crash before status commit.
 pub(crate) fn is_memory_lease(path: &Path) -> bool {
-    path.starts_with(MEMORY_LEASE_DIR)
+    path.parent()
+        .and_then(Path::file_name)
+        .and_then(MemoryLease::from_name)
+        .is_some_and(|lease| lease.path().as_os_str() == path.as_os_str())
 }
 
 /// Vol-mgr's staging area for in-flight push sources. One file per active

@@ -449,8 +449,8 @@ async fn memory_lease_census_survives_restart_dedup_and_cancellation() {
         s3_uri: "s3://bucket/fixture/memfile".into(),
         priority: 0,
     };
-    let first = crate::staging::memory_path(uuid::Uuid::now_v7());
-    let duplicate = crate::staging::memory_path(uuid::Uuid::now_v7());
+    let first = crate::staging::MemoryLease(uuid::Uuid::now_v7()).path();
+    let duplicate = crate::staging::MemoryLease(uuid::Uuid::now_v7()).path();
     let mut ids = Vec::new();
     for staged in [first.clone(), duplicate] {
         ids.push(

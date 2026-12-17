@@ -79,6 +79,8 @@ pub struct VolumeManagerService {
     db: SharedConnection,
     pub(crate) worker: JobWorker<TransferExecutor>,
     pub(crate) btrfs_submission: Arc<tokio::sync::Mutex<()>>,
+    /// Concurrent RAM submissions only exclude the orphan census, not disk sends.
+    pub(crate) memory_submission: Arc<tokio::sync::RwLock<()>>,
     pub(crate) btrfs_push_enabled: bool,
     /// Node-manager for capability checks and memory leases; `None` dials the
     /// node-local socket. Tests set a served one.
@@ -127,6 +129,7 @@ impl VolumeManagerService {
             worker,
             shadow_comparisons,
             btrfs_submission: Default::default(),
+            memory_submission: Default::default(),
             btrfs_push_enabled,
             node_manager: None,
             staging,
@@ -233,15 +236,16 @@ impl VolumeManagerService {
         let mut out = HashSet::new();
         for JobPayloadRow { kind, payload } in rows {
             if kind == PUSH_ARTIFACT_KIND {
-                if let Ok(artifact) = serde_json::from_str::<ArtifactPayload>(&payload) {
-                    out.extend(
-                        artifact
-                            .entries
-                            .into_iter()
-                            .filter_map(|entry| entry.staged_path)
-                            .map(PathBuf::from),
-                    );
-                }
+                let artifact = ArtifactPayload::from_json(&payload).map_err(|error| {
+                    Status::failed_precondition(format!("incomplete artifact census: {error}"))
+                })?;
+                out.extend(
+                    artifact
+                        .entries
+                        .into_iter()
+                        .filter_map(|entry| entry.staged_path)
+                        .map(PathBuf::from),
+                );
             } else {
                 let transfer = TransferPayload::from_json(&payload).map_err(|error| {
                     Status::failed_precondition(format!("incomplete push census: {error}"))

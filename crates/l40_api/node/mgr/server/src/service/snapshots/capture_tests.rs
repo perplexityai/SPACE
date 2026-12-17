@@ -7,8 +7,10 @@ fn ram_retry_preserves_dirty_bytes_and_delayed_upload_after_restore() {
     use super::super::{artifact_fs, trusted_paths};
     use std::fs;
     use std::os::unix::fs::FileExt;
-    let root =
-        std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR").expect("disposable Btrfs directory");
+    let Some(root) = std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR") else {
+        return;
+    };
+    assert!(nix::unistd::geteuid().is_root());
     let fixture = tempfile::tempdir_in(root).unwrap();
     let dir = fixture.path().canonicalize().unwrap();
     let jail = dir.join("root");
@@ -42,6 +44,7 @@ fn ram_retry_preserves_dirty_bytes_and_delayed_upload_after_restore() {
     let dst = trusted_paths::open_bind_target(&target, "memory".as_ref()).unwrap();
     trusted_paths::bind_pinned_files(&memory, &dst).unwrap();
     stage_plaintext_snapshot_inputs(&attempt, &jail, true).unwrap_err();
+    stage_plaintext_snapshot_inputs(&attempt, &jail, false).unwrap_err();
     assert_eq!(fs::read(&live).unwrap(), b"AB");
     // Diff succeeded, but publication collides. The retry writes only the
     // second byte: reverting the base would silently lose the first change.

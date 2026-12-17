@@ -33,6 +33,7 @@ pub(super) fn restore(source: &File, jail: &Path) -> Result<File, Status> {
     // teardown may retry a load whose outcome was uncertain.
     btrfs::snapshot(source, &root, "live".as_ref(), false).map_err(error)?;
     let live = artifact_fs::directory(&root, "live".as_ref()).map_err(error)?;
+    trusted_paths::reown(&live, 0)?;
     trusted_paths::set_permissions(&live, None, 0o700)?;
     Ok(live)
 }

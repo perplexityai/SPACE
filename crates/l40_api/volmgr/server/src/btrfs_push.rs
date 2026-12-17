@@ -161,7 +161,7 @@ impl crate::service::VolumeManagerService {
 
     async fn cleanup_memory_orphans(&self) -> Result<(), Status> {
         use pplx_space_host_layout::paths::MEMORY_LEASE_DIR;
-        let submission = self.btrfs_submission.lock().await;
+        let submission = self.memory_submission.write().await;
         let mut entries = match tokio::fs::read_dir(MEMORY_LEASE_DIR).await {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             result => result.map_err(|e| Status::internal(e.to_string()))?,
@@ -172,15 +172,10 @@ impl crate::service::VolumeManagerService {
             .await
             .map_err(|e| Status::internal(e.to_string()))?
         {
-            let name = entry.file_name();
-            let id = name
-                .to_string_lossy()
-                .parse::<Uuid>()
-                .map_err(|e| Status::failed_precondition(e.to_string()))?;
-            if name != id.to_string().as_str() {
-                return Err(Status::failed_precondition("noncanonical memory lease"));
-            }
-            leases.push(id);
+            leases.push(
+                crate::staging::MemoryLease::from_name(&entry.file_name())
+                    .ok_or_else(|| Status::failed_precondition("noncanonical memory lease"))?,
+            );
         }
         let keep = self.collect_active_staged_paths()?;
         // Each submission creates a fresh UUID exclusively. A later one
@@ -190,13 +185,15 @@ impl crate::service::VolumeManagerService {
             .node_manager
             .clone()
             .unwrap_or_else(pplx_space_node_mgr_client::lazy);
-        for id in leases {
-            if !keep.contains(&crate::staging::memory_path(id)) {
-                client
+        for lease in leases {
+            if !keep.contains(&lease.path())
+                && let Err(error) = client
                     .btrfs_delete_memory(node::BtrfsMemoryLease {
-                        lease_id: id.to_string(),
+                        lease_id: lease.0.to_string(),
                     })
-                    .await?;
+                    .await
+            {
+                tracing::warn!(%error, lease_id = %lease.0, "memory lease cleanup will retry");
             }
         }
         Ok(())
@@ -265,10 +262,9 @@ impl crate::service::VolumeManagerService {
         loop {
             tokio::select! { biased; _ = shutdown.cancelled() => return, _ = tick.tick() => {} }
             let sweep = async {
-                if let Err(error) = self.cleanup_memory_orphans().await {
-                    tracing::warn!(%error, "memory lease cleanup incomplete");
-                }
-                self.cleanup_btrfs_orphans().await
+                let (disk, memory) =
+                    tokio::join!(self.cleanup_btrfs_orphans(), self.cleanup_memory_orphans());
+                disk.and(memory)
             };
             let result = tokio::select! {
                 biased;
@@ -278,7 +274,7 @@ impl crate::service::VolumeManagerService {
             if !matches!(result, Ok(Ok(()))) {
                 tracing::warn!(
                     ?result,
-                    "send source orphan sweep incomplete; retrying next minute"
+                    "snapshot lease sweep incomplete; retrying next minute"
                 );
             }
         }
