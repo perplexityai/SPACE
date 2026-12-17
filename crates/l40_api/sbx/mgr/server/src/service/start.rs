@@ -1460,13 +1460,14 @@ impl SandboxManagerService {
         )
         .await?;
 
-        let sandbox_dir = std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
+        let sandbox_dir = self.cache_root().join(&sandbox.id);
         let local_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
         let local_vmstate = local_snapshot_dir.join("vmstate");
         if sandbox.current_local_artifact_id.is_none() && local_vmstate.exists() {
             restore_upgrade_refusal::refuse_superseded_checkpoint(
                 &local_snapshot_dir,
                 sandbox.execution_metadata.as_ref(),
+                || self.restore_upgrade_marked(&sandbox.id),
             )?;
             let local_artifact_id = LocalArtifactId::new();
             let local_snapshot_path = local_snapshot_dir.to_string_lossy().into_owned();

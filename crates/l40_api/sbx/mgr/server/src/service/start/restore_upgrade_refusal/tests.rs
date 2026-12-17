@@ -651,37 +651,42 @@ fn write_runtime(snapshot_dir: &std::path::Path, execution: &ExecutionMetadata) 
     .unwrap();
 }
 
-/// A legacy adoption refuses a stale E0 checkpoint under an E1 row and
-/// adopts one the row's environment produced.
+/// A legacy adoption refuses a stale E0 checkpoint under an E1 row a
+/// restore upgrade marked, and adopts one the row's environment produced.
 #[test]
 fn a_superseded_canonical_checkpoint_is_refused_for_adoption() {
     let (e0, e1) = executions();
+    let marked = || Ok(true);
     let dir = tempfile::tempdir().unwrap();
     write_runtime(dir.path(), &e0);
-    let refused = refuse_superseded_checkpoint(dir.path(), Some(&e1)).unwrap_err();
+    let refused = refuse_superseded_checkpoint(dir.path(), Some(&e1), marked).unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     assert!(
         refused
             .message()
             .contains(RESTORE_UPGRADE_SUPERSEDED_CHECKPOINT)
     );
-    refuse_superseded_checkpoint(dir.path(), Some(&e0)).unwrap();
-    refuse_superseded_checkpoint(dir.path(), None).unwrap();
+    // An unmarked row binding another environment holds a compatible
+    // consumer an ordinary restore selected, not an upgrade's target.
+    refuse_superseded_checkpoint(dir.path(), Some(&e1), || Ok(false)).unwrap();
+    let unasked = || -> Result<bool, Status> { panic!("equal environments need no marker") };
+    refuse_superseded_checkpoint(dir.path(), Some(&e0), unasked).unwrap();
+    refuse_superseded_checkpoint(dir.path(), None, unasked).unwrap();
     let unread = tempfile::tempdir().unwrap();
-    refuse_superseded_checkpoint(unread.path(), Some(&e1)).unwrap();
+    refuse_superseded_checkpoint(unread.path(), Some(&e1), marked).unwrap();
     // A `runtime.json` that can't be read or parsed isn't taken for legacy.
     std::fs::create_dir(unread.path().join("runtime.json")).unwrap();
-    let unreadable = refuse_superseded_checkpoint(unread.path(), Some(&e1)).unwrap_err();
+    let unreadable = refuse_superseded_checkpoint(unread.path(), Some(&e1), marked).unwrap_err();
     assert_eq!(unreadable.code(), tonic::Code::Unavailable, "{unreadable}");
     let corrupt = tempfile::tempdir().unwrap();
     std::fs::write(corrupt.path().join("runtime.json"), b"{").unwrap();
-    let refused = refuse_superseded_checkpoint(corrupt.path(), Some(&e1)).unwrap_err();
+    let refused = refuse_superseded_checkpoint(corrupt.path(), Some(&e1), marked).unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
     // Without `runtime.json`, a legacy `snapshot.json` the reader can't take
     // adopts as before.
     let sidecar = tempfile::tempdir().unwrap();
     std::fs::write(sidecar.path().join("snapshot.json"), b"{").unwrap();
-    refuse_superseded_checkpoint(sidecar.path(), Some(&e1)).unwrap();
+    refuse_superseded_checkpoint(sidecar.path(), Some(&e1), marked).unwrap();
 }
 
 /// A backup or eviction reupload that's the first operation on a row an
@@ -703,29 +708,9 @@ async fn backup_and_reupload_refuse_a_superseded_canonical_checkpoint() {
     }
     let leftover = leftover(SandboxState::Suspended, None);
     let (service, id) = (&leftover.service, leftover.id.clone());
-    let (e0, e1) = executions();
-    write_runtime(&leftover.sandbox_dir().join(LOCAL_SNAPSHOT_DIR), &e0);
-    let conn = service.db.lock().unwrap();
-    crate::db::upsert_sandbox_execution_metadata(&conn, &id, &e1).unwrap();
-    conn.execute(
-        "UPDATE sandboxes SET current_local_artifact_id = NULL, \
-         current_local_artifact_kind = NULL, current_local_artifact_origin = NULL WHERE id = ?1",
-        [&id],
-    )
-    .unwrap();
-    drop(conn);
-    let backup = service
-        .enqueue_artifact_backup(crate::service::activation_support::internal_request(
-            crate::proto::EnqueueArtifactBackupRequest {
-                sandbox_id: id.clone(),
-                expected_artifact_kind: crate::proto::ArtifactKind::Full as i32,
-                source: Some(
-                    crate::proto::enqueue_artifact_backup_request::Source::CurrentInstance(
-                        crate::proto::CurrentInstanceSource::default(),
-                    ),
-                ),
-            },
-        ))
+    unpin_over_e0(&leftover);
+    bind_attempt(&service.db_conn().unwrap(), &id, leftover.attempt);
+    let backup = enqueue_current_instance_backup(service, &id)
         .await
         .unwrap_err();
     let reupload = service
@@ -747,4 +732,108 @@ async fn backup_and_reupload_refuse_a_superseded_canonical_checkpoint() {
         assert_eq!(pin, None, "{case}");
     }
     leftover.shut_down().await;
+}
+
+/// Bind E1 over E0's canonical checkpoint with no pin. An upgrade's bind
+/// leaves the row so, and so does an ordinary restore that selected a
+/// compatible consumer and then failed after a warm restage.
+fn unpin_over_e0(leftover: &Leftover) {
+    let (e0, e1) = executions();
+    write_runtime(&leftover.sandbox_dir().join(LOCAL_SNAPSHOT_DIR), &e0);
+    let conn = leftover.service.db_conn().unwrap();
+    crate::db::upsert_sandbox_execution_metadata(&conn, &leftover.id, &e1).unwrap();
+    conn.execute(
+        "UPDATE sandboxes SET current_local_artifact_id = NULL, \
+         current_local_artifact_kind = NULL, current_local_artifact_origin = NULL WHERE id = ?1",
+        [&leftover.id],
+    )
+    .unwrap();
+}
+
+async fn enqueue_current_instance_backup(
+    service: &SandboxManagerService,
+    id: &str,
+) -> Result<(), Status> {
+    service
+        .enqueue_artifact_backup(crate::service::activation_support::internal_request(
+            crate::proto::EnqueueArtifactBackupRequest {
+                sandbox_id: id.to_string(),
+                expected_artifact_kind: crate::proto::ArtifactKind::Full as i32,
+                source: Some(
+                    crate::proto::enqueue_artifact_backup_request::Source::CurrentInstance(
+                        crate::proto::CurrentInstanceSource::default(),
+                    ),
+                ),
+            },
+        ))
+        .await
+        .map(drop)
+}
+
+/// Without a restore upgrade's marker, a row binding a compatible consumer
+/// over its producer's unpinned checkpoint isn't superseded: Start adopts
+/// the checkpoint, and backup and reupload aren't refused for it.
+#[tokio::test]
+async fn an_unmarked_consumer_over_an_unpinned_checkpoint_isnt_superseded() {
+    if !crate::service::tests::enter_route_test_process(&[
+        (
+            "SPACE_INTERNAL_API_ENDPOINT",
+            Some(std::ffi::OsStr::new("http://127.0.0.1:9")),
+        ),
+        (
+            "SPACE_INTERNAL_TOKEN",
+            Some(std::ffi::OsStr::new("unmarked-consumer-test")),
+        ),
+    ]) {
+        return;
+    }
+    for surface in ["start", "backup", "reupload"] {
+        let leftover = leftover(SandboxState::Suspended, None);
+        let (service, id) = (&leftover.service, leftover.id.clone());
+        unpin_over_e0(&leftover);
+        let result = match surface {
+            "start" => {
+                let request = crate::proto::StartRequest {
+                    sandbox_id: id.clone(),
+                    checkpoint: Some(super::super::SUSPEND_CHECKPOINT.to_string()),
+                    route_identity: Some(crate::proto::SpaceApiRouteIdentity {
+                        execution_generation: Some(7),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let mut ctx = super::super::StartSandboxContext::from_request(&request).unwrap();
+                service
+                    .restore_suspended_checkpoint_start(
+                        &request,
+                        leftover.row(),
+                        &mut ctx,
+                        super::super::RestoredSnapshotProvenance::default(),
+                        None,
+                    )
+                    .await
+                    .map(drop)
+            }
+            "backup" => enqueue_current_instance_backup(service, &id).await,
+            _ => service
+                .reupload_legacy_sandbox_for_eviction(&id)
+                .await
+                .map(drop),
+        };
+        if let Err(status) = &result {
+            assert!(
+                !status
+                    .message()
+                    .contains(RESTORE_UPGRADE_SUPERSEDED_CHECKPOINT),
+                "{surface}: {status}"
+            );
+        }
+        if surface == "start" {
+            assert!(
+                leftover.row().current_local_artifact_id.is_some(),
+                "start adopts the checkpoint: {result:?}"
+            );
+        }
+        leftover.shut_down().await;
+    }
 }

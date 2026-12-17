@@ -845,6 +845,7 @@ impl SandboxManagerService {
                         refuse_superseded_checkpoint(
                             &snapshot_dir,
                             sandbox.execution_metadata.as_ref(),
+                            || self.restore_upgrade_marked(&sandbox.id),
                         )?;
                         let local_path = snapshot_dir.to_string_lossy().into_owned();
                         require_artifact_backup_files(
@@ -1271,6 +1272,7 @@ impl SandboxManagerService {
             refuse_superseded_checkpoint(
                 std::path::Path::new(&snapshot_dir),
                 sandbox.execution_metadata.as_ref(),
+                || self.restore_upgrade_marked(&sandbox.id),
             )?;
         }
         let reupload_format = reupload_format_from_sidecar(&snapshot_dir)?;

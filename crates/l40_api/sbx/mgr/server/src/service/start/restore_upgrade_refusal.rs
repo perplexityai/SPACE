@@ -240,6 +240,20 @@ impl SandboxManagerService {
         })
     }
 
+    /// Whether a restore upgrade staged or bound an attempt on the row: the
+    /// durable evidence [`refuse_superseded_checkpoint`] needs.
+    pub(in crate::service) fn restore_upgrade_marked(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<bool, Status> {
+        let conn = self.db_conn()?;
+        let bound = crate::db::read::restore_upgrade_bound_attempt(&conn, sandbox_id)
+            .map_err(|e| Status::internal(format!("read restore upgrade bound attempt: {e}")))?;
+        let staged = crate::db::read::restore_upgrade_staged_attempt(&conn, sandbox_id)
+            .map_err(|e| Status::internal(format!("read restore upgrade staged attempt: {e}")))?;
+        Ok(bound.is_some() || staged.is_some())
+    }
+
     /// Quarantine the row in whatever lifecycle it's in, for an operator.
     fn hold_row(&self, sandbox_id: &str, reason: &str) -> Result<(), Status> {
         let row = self.lookup_sandbox(sandbox_id)?;
@@ -312,13 +326,18 @@ fn leftover_attempts(
     Ok(attempts)
 }
 
-/// Refuse to adopt a legacy canonical checkpoint the row's environment
-/// didn't produce: after an upgrade, the stale one predates the target.
-/// Both sides must be known; a legacy checkpoint or row without an
-/// environment adopts as before, and an unreadable checkpoint is refused.
+/// Refuse to adopt a legacy canonical checkpoint a restore upgrade
+/// superseded: the row's environment didn't produce it, and
+/// `upgrade_marked` says a restore upgrade staged or bound an attempt on the
+/// row. An ordinary restore can also leave the row binding a compatible
+/// consumer the node selected in place of the producer, so inequality alone
+/// isn't evidence. Both environments must be known; a legacy checkpoint or
+/// row without one adopts as before, and an unreadable checkpoint is refused.
+/// `upgrade_marked` is asked only when the environments differ.
 pub(in crate::service) fn refuse_superseded_checkpoint(
     snapshot_dir: &Path,
     row_execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
+    upgrade_marked: impl FnOnce() -> Result<bool, Status>,
 ) -> Result<(), Status> {
     let Some(row_environment) = row_execution.and_then(|e| e.environment()) else {
         return Ok(());
@@ -347,11 +366,13 @@ pub(in crate::service) fn refuse_superseded_checkpoint(
         }
     })?;
     match checkpoint.execution().environment() {
-        Some(producer) if producer != row_environment => Err(Status::failed_precondition(format!(
-            "{RESTORE_UPGRADE_SUPERSEDED_CHECKPOINT}: {} was produced by {producer}, \
+        Some(producer) if producer != row_environment && upgrade_marked()? => {
+            Err(Status::failed_precondition(format!(
+                "{RESTORE_UPGRADE_SUPERSEDED_CHECKPOINT}: {} was produced by {producer}, \
                  and the row binds {row_environment}",
-            snapshot_dir.display()
-        ))),
+                snapshot_dir.display()
+            )))
+        }
         _ => Ok(()),
     }
 }
