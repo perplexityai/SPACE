@@ -5,7 +5,9 @@ use super::pool::pooled_route_activation_id;
 use super::sandbox_pod_view::quantity_as_u64;
 use super::store::{ActiveExecutionStatusRow, PlacementRetryDisposition, SuspendExecutionClaim};
 use super::support::*;
-use super::wait_ready::{CommandReadyPod, PodProxyWaitTarget};
+use super::wait_ready::{
+    CommandReadyPod, KueueAdmissionTimeout, OwnedCreatePodProxyOutcome, PodProxyWaitTarget,
+};
 use super::*;
 use pplx_space_accounts::NodeId;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
@@ -48,6 +50,8 @@ pub(super) use stopped_runtime_upgrade::{BootedPod, unretired_settled_failure};
 mod substrate_adapter;
 mod suspend;
 mod teardown;
+#[cfg(test)]
+pub(crate) use create_execution::KueueTimeoutResolution;
 #[cfg(test)]
 use create_execution::create_ready_timeout_error;
 pub(super) use node_eligibility::{
