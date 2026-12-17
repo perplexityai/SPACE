@@ -259,9 +259,10 @@ is what a pull request pays in the gate job when it needs one.
 
 Almost all of that first generation is Bazel on an empty output base, not
 hashing. In pull request gate jobs with an exact base-hash hit, `run-gate.sh`
-took 37–55 s (4 jobs) of which hashing and the impacted-target diff were under
-1 s; passing the repository cache flags to `bazel mod` in `tools/ci/bazel.sh`
-brought the same step to 30–39 s (4 jobs). The largest single command is
+took 37–55 s (median 44 s over 5 jobs), of which hashing and the
+impacted-target diff were under 2 s; passing the repository cache flags to
+`bazel mod` in `tools/ci/bazel.sh` brought the same step to 30–44 s (median
+36 s over 8 jobs). The largest single command is
 `bazel mod graph`, which evaluates every module extension and so fetches the
 repositories those extensions read, chiefly the rules_rust host toolchain
 (820 MB extracted) and the Go SDK (269 MB), before `bazel query` runs.
