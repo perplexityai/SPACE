@@ -595,15 +595,18 @@ impl KubernetesSubstrate {
                         };
                         match resolution {
                             KueueTimeoutResolution::PreconditionConflict => {
-                                cancel_guard.mark_cause(CancelCause::CallerDropped);
+                                if !unconfirmed_kueue_delete {
+                                    cancel_guard.mark_cause(CancelCause::CallerDropped);
+                                }
                                 transient_kueue_delete_retries = 0;
-                                unconfirmed_kueue_delete = false;
                                 refused_kueue_rvs
                                     .insert(kueue_timeout.resource_version.as_str().to_owned());
                                 if Instant::now() >= create_deadline {
-                                    break Err(create_ready_timeout_error(
-                                        self.budgets.create_ready,
-                                    ));
+                                    let err = create_ready_timeout_error(self.budgets.create_ready);
+                                    if unconfirmed_kueue_delete {
+                                        break Ok(Err(err));
+                                    }
+                                    break Err(err);
                                 }
                             }
                             KueueTimeoutResolution::TransientDeleteFailure => {
