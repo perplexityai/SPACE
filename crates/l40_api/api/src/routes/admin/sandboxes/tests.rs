@@ -886,6 +886,8 @@ async fn a_memory_ceiling_refuses_new_admin_creates_and_answers_replays() -> Tes
     let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
     let owner = UserId::from_uuid(seed_user(&db.pool, org_id).await?);
     let mut state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
+    // Start from the fixed bounds whatever the process environment sets.
+    state.sandbox_resource_limits = ResourceLimits::default();
     let create = |state: AppState, key: &'static str, memory_mib: u32| {
         let admin = admin.clone();
         async move {

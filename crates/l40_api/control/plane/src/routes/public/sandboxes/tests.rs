@@ -2786,6 +2786,8 @@ async fn a_memory_ceiling_refuses_new_requests_and_answers_replays() -> TestDbRe
         const ABOVE: u32 = 2 * CEILING;
         let db = pg_test_db().await?;
         let mut state = AppState::from_pool(db.pool.clone()).await?;
+        // Start from the fixed bounds whatever the process environment sets.
+        state.sandbox_resource_limits = ResourceLimits::default();
         let node_id = register_direct_node(&db.pool).await?;
         let sandbox_id = PublicSandboxId::from(
             SandboxSeed::new("space")
