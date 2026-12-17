@@ -272,6 +272,7 @@ class FakeKubectl:
         self.state_reads: list[tuple[int, set[str]]] = []
         # The `blocked` of the report stored after a delete; None: unchanged.
         self.blocked_next: list[dict[str, Any]] | None = None
+        self.after_store: Callable[[], None] | None = None
         self.on_manager_lookup: Callable[[int], None] | None = None
         self.delete_exit: dict[str, int] = {}
         # sandbox_id -> (stdout, exit) of the read; unlisted: no local capture.
@@ -343,6 +344,8 @@ class FakeKubectl:
         self.db.store_report(pending)
         if self.blocked_next is not None:
             self.db.set_blocked(self.blocked_next)
+        if self.after_store is not None:
+            self.after_store()
 
     def deletes(self) -> list[str]:
         return [c[c.index("delete") + 1] for c in self.calls if prune.SBXMGR_BIN in c]
@@ -1120,6 +1123,73 @@ class ClearDrainUndrivenRecordsTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertNotIn("waiting for its next report", out)
         self.assertIn("orphan inventory scan failed: synthetic", err)
+        self.assertEqual(self.kubectl.deletes(), [sid(1)])
+
+    def canary_with_older_report_changed(
+        self, change: Callable[[], None], restore: Callable[[], None] | None = None
+    ) -> tuple[int, str, str]:
+        """Two selected ids, one canary: right after its delete the stored
+        report, still older than the delete, is changed by `change`; the
+        next report is clean (`restore` undoes the change), so only a gate on
+        the older report refuses."""
+        self.planned([1, 2])
+
+        def after(deleted: str) -> None:
+            if deleted == sid(1):
+                change()
+                self.kubectl.blocked_next = []
+                self.kubectl.after_store = restore
+
+        self.kubectl.on_delete = after
+        return self.apply("--live")
+
+    def test_canary_wait_refuses_an_unrelated_blocked_entry_at_once(self) -> None:
+        for blocked in ({"reason": "orphan inventory scan failed: synthetic"}, self.orphan_dir(sid(9))):
+            with self.subTest(blocked["reason"]):
+                self.setUp()
+                code, _, err = self.canary_with_older_report_changed(lambda b=blocked: self.db.set_blocked([b]))
+                self.assertEqual(code, 1)
+                self.assertIn("canary gate refused", err)
+                self.assertIn(blocked["reason"], err)
+                self.assertEqual(self.kubectl.deletes(), [sid(1)])
+
+    def test_canary_wait_refuses_a_wrong_phase_or_generation_at_once(self) -> None:
+        for column, wrong, right in (
+            ("drain_phase", "'drained'", "'draining'"),
+            ("drain_status", f"jsonb_set(drain_status, '{{generation}}', '{GENERATION + 1}')",
+             f"jsonb_set(drain_status, '{{generation}}', '{GENERATION}')"),
+        ):
+            with self.subTest(column):
+                self.setUp()
+                set_to = "UPDATE nodes SET {} = {} WHERE id = %s"
+                code, _, err = self.canary_with_older_report_changed(
+                    lambda: self.db.run(set_to.format(column, wrong), (NODE_ID,)),
+                    lambda: self.db.run(set_to.format(column, right), (NODE_ID,)),
+                )
+                self.assertEqual(code, 1)
+                self.assertIn("canary gate refused", err)
+                self.assertEqual(self.kubectl.deletes(), [sid(1)])
+
+    def test_canary_wait_excuses_only_its_own_deleted_directory(self) -> None:
+        code, out, err = self.canary_with_older_report_changed(
+            lambda: self.db.set_blocked([self.orphan_dir(sid(1))])
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("canary gate passed for created", out)
+        self.assertEqual(self.kubectl.deletes(), [sid(1), sid(2)])
+
+    def test_canary_wait_refuses_its_own_directory_in_a_newer_report(self) -> None:
+        self.planned([1, 2])
+
+        def after(deleted: str) -> None:
+            if deleted == sid(1):
+                self.db.set_blocked([self.orphan_dir(sid(1))])
+                self.kubectl.blocked_next = [self.orphan_dir(sid(1))]
+
+        self.kubectl.on_delete = after
+        code, _, err = self.apply("--live")
+        self.assertEqual(code, 1)
+        self.assertIn("canary gate refused", err)
         self.assertEqual(self.kubectl.deletes(), [sid(1)])
 
     def test_plan_refuses_an_orphan_directory_it_did_not_cause(self) -> None:

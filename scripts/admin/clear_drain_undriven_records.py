@@ -304,10 +304,12 @@ def stored_report(state: dict[str, Any]) -> dict[str, Any]:
     return (node["drain_status"] or {}).get("report") or {}
 
 
-def gate_node(state: dict[str, Any]) -> tuple[DrainIdentity, list[dict[str, Any]]]:
+def gate_node(
+    state: dict[str, Any], excused: frozenset[str] = frozenset()
+) -> tuple[DrainIdentity, list[dict[str, Any]]]:
     """Refuse unless exactly one node matches and it is in a v2 drain in phase
     `draining` with a stored report no older than REPORT_MAX_AGE_SECONDS, not
-    from the future, and with nothing `blocked`."""
+    from the future, and with nothing `blocked` but reasons in `excused`."""
     nodes = state["nodes"]
     if len(nodes) != 1:
         raise Refusal(f"expected exactly one node to match, found {len(nodes)}")
@@ -334,8 +336,8 @@ def gate_node(state: dict[str, Any]) -> tuple[DrainIdentity, list[dict[str, Any]
         )
     # A node-wide problem: the node's report may be incomplete.
     blocked = report.get("blocked") or []
-    if blocked:
-        reasons = [str(b.get("reason", b)) if isinstance(b, dict) else str(b) for b in blocked]
+    reasons = [str(b.get("reason", b)) if isinstance(b, dict) else str(b) for b in blocked]
+    if [r for r in reasons if r not in excused]:
         raise Refusal(f"the node reports blocked: {reasons}")
     identity = DrainIdentity(
         node_id=node["id"],
@@ -782,22 +784,27 @@ class DrainEnded(Refusal):
 
 
 def wait_for_report_after(
-    args: argparse.Namespace, plan: dict[str, Any], done_at: int, *, draining: bool
+    args: argparse.Namespace,
+    plan: dict[str, Any],
+    done_at: int,
+    *,
+    draining: bool,
+    excused: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """The state once the planned drain has a report stored after `done_at`,
-    by the database clock. With `draining`, that report must pass the full
-    node gate (an older one proves nothing either way); without it (the
-    closing count), the drain only has to be the same v2 drain, which may
-    have reached `drained`."""
+    by the database clock. With `draining`, every read passes the full node
+    gate, except that a report not stored after `done_at` may block on
+    reasons in `excused`; without it (the closing count), the drain only has
+    to be the same v2 drain, which may have reached `drained`."""
     deadline = time.monotonic() + args.canary_wait_seconds
     while True:
         state = read_node_state(args, plan["node_id"])
         reported_at: Any
         if draining:
             reported_at = stored_report(state).get("reported_at") if len(state["nodes"]) == 1 else None
-            if type(reported_at) is int and reported_at > done_at:
-                identity, _ = gate_node(state)
-                gate_same_drain(plan, identity)
+            newer = type(reported_at) is int and reported_at > done_at
+            identity, _ = gate_node(state, frozenset() if newer else excused)
+            gate_same_drain(plan, identity)
         else:
             nodes = state["nodes"]
             if len(nodes) != 1:
@@ -821,6 +828,11 @@ def wait_for_report_after(
         time.sleep(args.poll_seconds)
 
 
+def own_orphan_dirs(deleted_ids: set[str]) -> frozenset[str]:
+    """The blocked reasons naming the cache directories of `deleted_ids`."""
+    return frozenset(f"orphan cache directory {SANDBOX_CACHE_DIR}/{sid}" for sid in deleted_ids)
+
+
 def only_own_orphan_dirs(state: dict[str, Any], deleted_ids: set[str]) -> bool:
     """Whether the stored report blocks on nothing but the cache directories
     of ids this run deleted: the node's orphan scan runs before it reads the
@@ -830,7 +842,7 @@ def only_own_orphan_dirs(state: dict[str, Any], deleted_ids: set[str]) -> bool:
         return False
     report = stored_report(state)
     blocked = report.get("blocked") or []
-    own = {f"orphan cache directory {SANDBOX_CACHE_DIR}/{sid}" for sid in deleted_ids}
+    own = own_orphan_dirs(deleted_ids)
     reasons = [b.get("reason") if isinstance(b, dict) else b for b in blocked]
     return bool(reasons) and type(report.get("reported_at")) is int and all(r in own for r in reasons)
 
@@ -896,7 +908,8 @@ def run_apply(args: argparse.Namespace) -> int:
             print("the node's report blocks only on cache directories of ids this run "
                   "deleted; waiting for its next report")
             wait_for_report_after(
-                args, plan, stored_report(fresh_state)["reported_at"], draining=True
+                args, plan, stored_report(fresh_state)["reported_at"], draining=True,
+                excused=own_orphan_dirs({d["sandbox_id"] for d in deleted}),
             )
             fresh_state = read_node_state(args, plan["node_id"], evidence_for=item["sandbox_id"])
         fresh_identity, _ = gate_node(fresh_state)
@@ -971,7 +984,10 @@ def run_apply(args: argparse.Namespace) -> int:
             return code
         done_at = int(read_node_state(args, plan["node_id"])["db_now"])
         try:
-            proof = wait_for_report_after(args, plan, done_at, draining=True)
+            proof = wait_for_report_after(
+                args, plan, done_at, draining=True,
+                excused=own_orphan_dirs({d["sandbox_id"] for d in deleted}),
+            )
         except Refusal as refusal:
             print(f"canary gate refused: no report stored after the canary: {refusal}",
                   file=sys.stderr)
