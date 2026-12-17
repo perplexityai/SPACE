@@ -8,22 +8,18 @@ use pplx_space_volmgr_client::{FOREGROUND_PUSH_PRIORITY, proto::GetTransferJobRe
 use super::{JobError, SnapshotUploadJobs, persist_submitted_transfer_ids};
 use crate::db::SharedConnection;
 
-fn priority(db: &SharedConnection, id: &JobId) -> Result<i32, JobError> {
-    let conn = db
-        .lock()
-        .map_err(|_| JobError::permanent("upload database mutex poisoned"))?;
+fn priority(db: &SharedConnection, id: &JobId) -> Option<i32> {
+    let conn = db.lock().ok()?;
     crate::db::read::upload_priority(&conn, id)
-        .map(|priority| priority.get())
-        .map_err(|error| JobError::retriable(format!("read upload priority: {error}")))
+        .inspect_err(|error| tracing::debug!(%error, %id, "upload priority unavailable"))
+        .ok()
+        .map(|p| p.get())
 }
 
-pub(super) fn refresh(
-    db: &SharedConnection,
-    id: &JobId,
-    payload: &mut SnapshotUploadJobs,
-) -> Result<(), JobError> {
-    payload.push_priority = payload.push_priority.max(priority(db, id)?);
-    Ok(())
+pub(super) fn refresh(db: &SharedConnection, id: &JobId, payload: &mut SnapshotUploadJobs) {
+    if let Some(current) = priority(db, id) {
+        payload.push_priority = payload.push_priority.max(current);
+    }
 }
 
 /// The promoter writes priority before re-reading IDs. We publish IDs
@@ -35,7 +31,7 @@ pub(crate) fn checkpoint(
 ) -> Result<bool, JobError> {
     persist_submitted_transfer_ids(db, id, payload)?;
     Ok(payload.push_priority < FOREGROUND_PUSH_PRIORITY
-        && priority(db, id)? >= FOREGROUND_PUSH_PRIORITY)
+        && priority(db, id).is_some_and(|p| p >= FOREGROUND_PUSH_PRIORITY))
 }
 
 pub(super) async fn record_transfers(

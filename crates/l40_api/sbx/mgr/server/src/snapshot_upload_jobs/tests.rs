@@ -945,7 +945,9 @@ fn submitted_transfer_ids_replace_the_durable_prepared_intent() {
                 ),
             )
             .unwrap();
-            priority::refresh(&db, &job_id, &mut finalized).unwrap();
+            priority::refresh(&db, &job_id, &mut finalized);
+            // An unavailable hint mustn't undo promotion or fail the handoff.
+            priority::refresh(&db, &JobId::new(), &mut finalized);
             assert_eq!(
                 finalized.push_priority,
                 pplx_space_volmgr_client::FOREGROUND_PUSH_PRIORITY

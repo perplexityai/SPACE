@@ -235,7 +235,7 @@ impl JobExecutor for SnapshotUploadExecutor {
         // jobs survive it. Persist the durable transfer handles before allowing
         // a teardown-gated caller to release the runtime.
         if payload.job_ids.is_empty() {
-            priority::refresh(&self.db, &job.job_id, &mut payload)?;
+            priority::refresh(&self.db, &job.job_id, &mut payload);
             payload = match crate::snapshot_upload::submit_prepared_snapshot(
                 &payload,
                 &self.node_manager,
@@ -327,7 +327,7 @@ impl JobExecutor for SnapshotUploadExecutor {
                 .ok_or_else(|| {
                     JobError::permanent("streamed snapshot is missing its rootfs transfer")
                 })?;
-            priority::refresh(&self.db, &job.job_id, &mut payload)?;
+            priority::refresh(&self.db, &job.job_id, &mut payload);
             let metadata_job = crate::snapshot_upload::submit_streamed_metadata(
                 &payload,
                 logical_bytes,
