@@ -23,26 +23,38 @@ export default function OrgsPage() {
   const [form] = Form.useForm();
   const createFormId = useId();
   const latestLoad = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
   const load = () => {
     const requestId = ++latestLoad.current;
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
     setLoading(true);
     adminApi
-      .get<Organization[]>('/v1/orgs')
+      .get<Organization[]>('/v1/orgs', { signal: controller.signal })
       .then((data) => {
-        if (requestId === latestLoad.current) setOrgs(data);
+        if (controller.signal.aborted || requestId !== latestLoad.current) return;
+        setOrgs(data);
       })
       .catch((err: unknown) => {
-        if (requestId === latestLoad.current) {
-          message.error(err instanceof Error ? err.message : 'Failed to load organizations');
-        }
+        if (controller.signal.aborted || requestId !== latestLoad.current) return;
+        message.error(err instanceof Error ? err.message : 'Failed to load organizations');
       })
       .finally(() => {
-        if (requestId === latestLoad.current) setLoading(false);
+        if (loadAbortRef.current === controller) loadAbortRef.current = null;
+        if (!controller.signal.aborted && requestId === latestLoad.current) setLoading(false);
       });
   };
 
-  useEffect(load, []);
+  useEffect(() => {
+    load();
+    return () => {
+      latestLoad.current += 1;
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+    };
+  }, []);
 
   const closeCreate = () => {
     if (createPending.current) return;

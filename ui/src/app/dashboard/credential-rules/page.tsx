@@ -176,22 +176,31 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
 
   const loadRequest = useRef(0);
   const lookupRequest = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const loadMoreAbortRef = useRef<AbortController | null>(null);
+  const lookupAbortRef = useRef<AbortController | null>(null);
 
   const loadInitial = () => {
     const requestId = ++loadRequest.current;
+    loadAbortRef.current?.abort();
+    loadMoreAbortRef.current?.abort();
+    loadMoreAbortRef.current = null;
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
     setLoadingInitial(true);
+    setLoadingMoreSandboxes(false);
     const params = new URLSearchParams({
       cursor: '',
       limit: String(SANDBOX_PAGE_LIMIT),
       lifecycle: ACTIVE_LIFECYCLES,
     });
     Promise.allSettled([
-      adminApi.get<Template[]>('/v1/templates'),
-      adminApi.get<unknown>(`/v1/sandboxes?${params.toString()}`),
-      adminApi.get<Organization[]>('/v1/orgs'),
+      adminApi.get<Template[]>('/v1/templates', { signal: controller.signal }),
+      adminApi.get<unknown>(`/v1/sandboxes?${params.toString()}`, { signal: controller.signal }),
+      adminApi.get<Organization[]>('/v1/orgs', { signal: controller.signal }),
     ])
       .then(([templatesRes, sandboxesRes, orgsRes]) => {
-        if (requestId !== loadRequest.current) return;
+        if (controller.signal.aborted || requestId !== loadRequest.current) return;
 
         if (templatesRes.status === 'fulfilled') {
           setTemplates(templatesRes.value);
@@ -231,17 +240,31 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
         }
       })
       .finally(() => {
-        if (requestId === loadRequest.current) setLoadingInitial(false);
+        if (loadAbortRef.current === controller) loadAbortRef.current = null;
+        if (!controller.signal.aborted && requestId === loadRequest.current) setLoadingInitial(false);
       });
   };
 
   useEffect(() => {
     loadInitial();
+    return () => {
+      loadRequest.current += 1;
+      lookupRequest.current += 1;
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+      loadMoreAbortRef.current?.abort();
+      loadMoreAbortRef.current = null;
+      lookupAbortRef.current?.abort();
+      lookupAbortRef.current = null;
+    };
   }, []);
 
   const handleLoadNextSandboxes = async () => {
     if (!nextCursor || loadingMoreSandboxes || loadingInitial) return;
     const requestId = loadRequest.current;
+    loadMoreAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreAbortRef.current = controller;
     setLoadingMoreSandboxes(true);
     try {
       const params = new URLSearchParams({
@@ -249,8 +272,10 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
         limit: String(SANDBOX_PAGE_LIMIT),
         lifecycle: ACTIVE_LIFECYCLES,
       });
-      const raw = await adminApi.get<unknown>(`/v1/sandboxes?${params.toString()}`);
-      if (requestId !== loadRequest.current) return;
+      const raw = await adminApi.get<unknown>(`/v1/sandboxes?${params.toString()}`, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || requestId !== loadRequest.current) return;
       const parsed = parseSandboxListResponse(raw);
       if (parsed.mode === 'sampled') {
         throw new Error('API answered in an older format without cursor support; retry to load the next page');
@@ -258,16 +283,21 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
       setSandboxes((prev) => mergeSandboxesById(prev, parsed.sandboxes));
       setNextCursor(parsed.nextCursor);
     } catch (error: unknown) {
-      if (requestId !== loadRequest.current) return;
+      if (controller.signal.aborted || requestId !== loadRequest.current) return;
       message.error(error instanceof Error ? error.message : 'Failed to load next sandboxes');
     } finally {
-      setLoadingMoreSandboxes(false);
+      if (loadMoreAbortRef.current === controller) loadMoreAbortRef.current = null;
+      if (!controller.signal.aborted && requestId === loadRequest.current) {
+        setLoadingMoreSandboxes(false);
+      }
     }
   };
 
   const handleInspectSandbox = async () => {
     const raw = sandboxLookupInput.trim();
     const requestId = ++lookupRequest.current;
+    lookupAbortRef.current?.abort();
+    lookupAbortRef.current = null;
     if (!raw) {
       setLookingUpSandbox(false);
       setLookedUpSandbox(null);
@@ -276,21 +306,28 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
     }
     const ref = parseSandboxRef(raw);
     const idForApi = ref ? ref.publicId : raw;
+    const controller = new AbortController();
+    lookupAbortRef.current = controller;
     setLookingUpSandbox(true);
     setLookupError(null);
     try {
-      const found = await adminApi.get<Sandbox>(`/v1/sandboxes/${encodeURIComponent(idForApi)}`);
-      if (requestId !== lookupRequest.current) return;
+      const found = await adminApi.get<Sandbox>(`/v1/sandboxes/${encodeURIComponent(idForApi)}`, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || requestId !== lookupRequest.current) return;
       setLookedUpSandbox(found);
       setSandboxes((prev) => mergeSandboxesById(prev, [found]));
       setScope('sandboxes');
       setQuery(publicSandboxIdFromAny(found.id));
     } catch (error: unknown) {
-      if (requestId !== lookupRequest.current) return;
+      if (controller.signal.aborted || requestId !== lookupRequest.current) return;
       setLookedUpSandbox(null);
       setLookupError(error instanceof Error ? error.message : `Could not inspect sandbox ${raw}`);
     } finally {
-      if (requestId === lookupRequest.current) setLookingUpSandbox(false);
+      if (lookupAbortRef.current === controller) lookupAbortRef.current = null;
+      if (!controller.signal.aborted && requestId === lookupRequest.current) {
+        setLookingUpSandbox(false);
+      }
     }
   };
 

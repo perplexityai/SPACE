@@ -38,36 +38,47 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
   const selectedOrgRef = useRef(selectedOrgId);
   selectedOrgRef.current = selectedOrgId;
   const usersLoadRequest = useRef(0);
+  const usersLoadAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    const controller = new AbortController();
     adminApi
-      .get<Organization[]>('/v1/orgs')
+      .get<Organization[]>('/v1/orgs', { signal: controller.signal })
       .then((loaded) => {
+        if (controller.signal.aborted) return;
         setOrgs(loaded);
         if (loaded.length > 0 && !selectedOrgRef.current) {
           setSelectedOrgId((loaded.find((org) => org.id === currentOrg?.id) ?? loaded[0]).id);
         }
       })
-      .catch((err: unknown) => message.error(err instanceof Error ? err.message : 'Failed to load organizations'));
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        message.error(err instanceof Error ? err.message : 'Failed to load organizations');
+      });
+    return () => controller.abort();
   }, []);
 
   const loadUsers = (orgId: string) => {
     if (!orgId) return;
     const requestId = ++usersLoadRequest.current;
+    usersLoadAbortRef.current?.abort();
+    const controller = new AbortController();
+    usersLoadAbortRef.current = controller;
     setLoading(true);
     adminApi
-      .get<AdminUser[]>(`/v1/orgs/${orgId}/users`)
+      .get<AdminUser[]>(`/v1/orgs/${orgId}/users`, { signal: controller.signal })
       .then((loaded) => {
-        if (requestId !== usersLoadRequest.current || selectedOrgRef.current !== orgId) return;
+        if (controller.signal.aborted || requestId !== usersLoadRequest.current || selectedOrgRef.current !== orgId) return;
         setUsers(loaded);
       })
       .catch((err: unknown) => {
-        if (requestId !== usersLoadRequest.current || selectedOrgRef.current !== orgId) return;
+        if (controller.signal.aborted || requestId !== usersLoadRequest.current || selectedOrgRef.current !== orgId) return;
         setUsers([]);
         message.error(err instanceof Error ? err.message : 'Failed to load users');
       })
       .finally(() => {
-        if (requestId === usersLoadRequest.current) setLoading(false);
+        if (usersLoadAbortRef.current === controller) usersLoadAbortRef.current = null;
+        if (!controller.signal.aborted && requestId === usersLoadRequest.current) setLoading(false);
       });
   };
 
@@ -75,6 +86,11 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
     if (selectedOrgId) {
       loadUsers(selectedOrgId);
     }
+    return () => {
+      usersLoadRequest.current += 1;
+      usersLoadAbortRef.current?.abort();
+      usersLoadAbortRef.current = null;
+    };
   }, [selectedOrgId]);
 
   const openCreate = () => {
@@ -93,13 +109,19 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
       form.resetFields();
       if (selectedOrgRef.current === targetOrgId) {
         const requestId = ++usersLoadRequest.current;
+        usersLoadAbortRef.current?.abort();
+        const controller = new AbortController();
+        usersLoadAbortRef.current = controller;
         try {
-          const updated = await adminApi.get<AdminUser[]>(`/v1/orgs/${targetOrgId}/users`);
-          if (requestId === usersLoadRequest.current && selectedOrgRef.current === targetOrgId) {
+          const updated = await adminApi.get<AdminUser[]>(`/v1/orgs/${targetOrgId}/users`, {
+            signal: controller.signal,
+          });
+          if (!controller.signal.aborted && requestId === usersLoadRequest.current && selectedOrgRef.current === targetOrgId) {
             setUsers(updated);
           }
         } finally {
-          if (requestId === usersLoadRequest.current) setLoading(false);
+          if (usersLoadAbortRef.current === controller) usersLoadAbortRef.current = null;
+          if (!controller.signal.aborted && requestId === usersLoadRequest.current) setLoading(false);
         }
       }
       message.success('User created');
@@ -125,6 +147,10 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
     setUpdatingRoleId(target.id);
     try {
       const updated = await adminApi.put<AdminUser>(`/v1/users/${target.id}/role`, { role });
+      usersLoadRequest.current += 1;
+      usersLoadAbortRef.current?.abort();
+      usersLoadAbortRef.current = null;
+      setLoading(false);
       setUsers((current) => current.map((user) => (user.id === updated.id ? updated : user)));
       message.success('Role updated');
     } catch (err: unknown) {
@@ -137,6 +163,10 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
   const handleDelete = async (id: string) => {
     try {
       await adminApi.delete(`/v1/users/${id}`);
+      usersLoadRequest.current += 1;
+      usersLoadAbortRef.current?.abort();
+      usersLoadAbortRef.current = null;
+      setLoading(false);
       setUsers((current) => current.filter((u) => u.id !== id));
       message.success('User deleted');
     } catch (err: unknown) {
