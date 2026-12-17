@@ -130,12 +130,14 @@ fn explain_refusal(error: CliError) -> CliError {
         409 => format!(
             "A concurrent admin write conflicted, so nothing was written. Retry; for an enable, re-read with `{STATUS_CHECK}` first."
         ),
-        503 => "If the error names the migration, it isn't applied on this cluster yet; otherwise retry.".to_string(),
+        503 => format!(
+            "If the error names the migration, it isn't applied on this cluster yet; otherwise the write may have landed, so check with `{STATUS_CHECK}` before retrying."
+        ),
         // A gateway can answer 502/503/504 after the server committed, so
         // only the server's own 412/409 refusals claim nothing was written.
-        500 | 502 | 504 => format!(
-            "The write may have landed; check with `{STATUS_CHECK}` before retrying."
-        ),
+        500 | 502 | 504 => {
+            format!("The write may have landed; check with `{STATUS_CHECK}` before retrying.")
+        }
         _ => return CliError::Api { status, body },
     };
     CliError::Api {

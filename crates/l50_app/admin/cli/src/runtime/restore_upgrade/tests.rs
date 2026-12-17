@@ -262,7 +262,11 @@ async fn a_stale_generation_is_refused_and_writes_nothing() {
 async fn refusals_keep_the_server_error_and_add_the_next_step() {
     for (status, hint) in [
         (StatusCode::PRECONDITION_REQUIRED, "--if-generation"),
-        (StatusCode::SERVICE_UNAVAILABLE, "otherwise retry"),
+        (StatusCode::PRECONDITION_FAILED, "so nothing was written"),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "otherwise the write may have landed",
+        ),
         (StatusCode::CONFLICT, "so nothing was written"),
         (StatusCode::INTERNAL_SERVER_ERROR, "may have landed"),
         (StatusCode::BAD_GATEWAY, "may have landed"),
@@ -299,6 +303,14 @@ async fn refusals_keep_the_server_error_and_add_the_next_step() {
                 );
             } else {
                 assert!(body.contains(hint), "{status}: {body}");
+                // Only the server's own 412 and 409 can promise no write; a
+                // gateway can send the others after the server committed.
+                let promises_no_write = matches!(status.as_u16(), 412 | 409);
+                assert_eq!(
+                    body.contains("nothing was written"),
+                    promises_no_write,
+                    "{status}: {body}"
+                );
             }
         })
         .await;
