@@ -491,6 +491,7 @@ async fn live_cpu_update_preserves_allocation_across_cold_restart() -> TestResul
                     pids_max: None,
                     auto_lifecycle: None,
                     network_policy: None,
+                    guest_config: None,
                 },
                 None,
             )

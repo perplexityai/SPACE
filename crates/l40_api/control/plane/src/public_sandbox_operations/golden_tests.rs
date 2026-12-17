@@ -300,6 +300,7 @@ fn update_payload_fixture_decodes_and_re_encodes() -> TestResult {
                     }),
                     network_policy: None,
                     auto_lifecycle: None,
+                    guest_config: None,
                 }),
             ),
             (
@@ -309,6 +310,7 @@ fn update_payload_fixture_decodes_and_re_encodes() -> TestResult {
                     resources: None,
                     network_policy: Some(PublicSandboxNetworkPolicyPatch::InheritTemplateDefault),
                     auto_lifecycle: None,
+                    guest_config: None,
                 }),
             ),
         ],

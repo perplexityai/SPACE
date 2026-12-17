@@ -1628,6 +1628,7 @@ fn public_update_request() -> PublicUpdateSandboxRequest {
             policy: pplx_space_net_common::NetworkPolicyV1::deny_all(),
         }),
         auto_lifecycle: None,
+        guest_config: None,
     }
 }
 
