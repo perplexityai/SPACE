@@ -64,6 +64,12 @@ pub(super) struct SubstrateBudgets {
     /// the dispatcher's retry deferral keeps retrying a fenced restore claim
     /// in place before it hands the wait back.
     pub(super) retry_deferral_grace: Duration,
+    /// End-to-end response budget for synchronous Kueue admission-timeout
+    /// cleanup (UID+`resourceVersion`-fenced DELETE plus execution retirement).
+    /// If this expires while the DELETE outcome is unknown, `create_execution`
+    /// returns without retiring the active execution so the durable reconciler
+    /// remains its UID-fenced cleanup owner.
+    pub(super) kueue_cleanup: Duration,
 }
 
 impl SubstrateBudgets {
@@ -84,6 +90,7 @@ impl SubstrateBudgets {
         readiness_quiet_reflector: super::READINESS_QUIET_REFLECTOR,
         readiness_unseen_pod_fallback: super::READINESS_UNSEEN_POD_FALLBACK,
         retry_deferral_grace: super::execution::RETRY_DEFERRAL_GRACE,
+        kueue_cleanup: Duration::from_secs(10),
     };
 
     /// The outer backstop and the phase-aware inner deadline for a readiness

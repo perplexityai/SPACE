@@ -132,6 +132,7 @@ pub(super) fn assemble_substrate(
             create_command_ready_timeout: Duration::from_secs(1),
             create_data_plane_ready_timeout: Duration::from_secs(1),
             k8s_blocking_delete_timeout: TEST_BLOCKING_DELETE_TIMEOUT,
+            kueue_admission_timeout: None,
             abandoned_restore_retirement: AbandonedRestoreRetirement::Enabled,
             runtime_upgrade_at_activation: RuntimeUpgradeAtActivation::Disabled,
             environment_placement:
