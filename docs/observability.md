@@ -817,19 +817,23 @@ Both distributions have only two sandbox-specific dimensions:
   `1_to_5m`, `5_to_15m`, and `15_to_60m`, followed by `ge_60m`.
   Unavailable ages use `unknown`.
 
-`sandbox.memory.clamped` counts guests that run with less memory than they
-requested, tagged with the `cap` that cut it (`node`, the worker's guest
-maximum, or `sandbox_config`, `max_memory_mib` in `sandbox.toml`) and the
-`operation` that applied it. `start` is a cold boot, counted once the VM has
-launched; a snapshot restore keeps the memory it was taken with and is not
-counted. `update` is a live resize, counted once node-manager has applied the
-new limit. A start or resize that fails first counts nothing.
-Sandbox-manager logs each one at WARN as `clamped sandbox guest memory` with
-the sandbox and both sizes. With `SPACE_API_MAX_SANDBOX_MEMORY_MIB` set to the
-workers' guest maximum the API refuses such requests, so an increment means
-the two have drifted: a ceiling raised on the API before the workers, a node
-group with a smaller maximum, or a sandbox whose stored size predates a lowered
-maximum. Alert on it above zero once the ceiling is set.
+`sandbox.memory.clamped` counts operations where a sandbox's requested memory
+was cut to fit the node's limit, tagged with the `cap` that cut it (`node`, the
+worker's guest maximum, or `sandbox_config`, `max_memory_mib` in `sandbox.toml`)
+and the `operation` that applied it. `start` is a cold boot, counted once the VM
+has launched with the clamped guest RAM and host cgroup limit; a snapshot
+restore keeps the memory it was taken with and is not counted. `update` is a
+live resize, counted once node-manager has applied the clamped host cgroup
+`memory.max` limit (guest RAM stays at its launch size). A start or resize that
+fails first counts nothing. Sandbox-manager logs each clamp at WARN — as
+`clamped sandbox guest memory` for `start` and `clamped sandbox host cgroup
+memory` for `update` — with the sandbox ID, requested and effective sizes,
+`applied_cgroup_memory_mib`, and node limits. With
+`SPACE_API_MAX_SANDBOX_MEMORY_MIB` set to the workers' guest maximum the API
+refuses such requests, so an increment means the two have drifted: a ceiling
+raised on the API before the workers, a node group with a smaller maximum, or a
+sandbox whose stored size predates a lowered maximum. Alert on it above zero
+once the ceiling is set.
 
 ## Sandbox identity
 

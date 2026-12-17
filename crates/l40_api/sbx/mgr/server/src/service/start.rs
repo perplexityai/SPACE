@@ -601,16 +601,21 @@ impl ResolvedSandboxMemoryPolicy {
             return;
         };
         crate::metrics::sandbox::memory_clamp::clamped(cap, operation);
+        let message = match operation {
+            MemoryClampOperation::Start => "clamped sandbox guest memory",
+            MemoryClampOperation::Update => "clamped sandbox host cgroup memory",
+        };
         tracing::warn!(
             sandbox_id,
             %operation,
             %cap,
             requested_memory_mib = self.requested_memory_mib,
             effective_memory_mib = self.effective_memory_mib,
+            applied_cgroup_memory_mib = self.cgroup_memory_mib,
             sandbox_config_max_memory_mib = ?self.sandbox_config_max_memory_mib,
             node_guest_memory_max_mib = self.guest_memory_max_mib,
             node_cgroup_memory_mib = self.cgroup_memory_max_mib,
-            "clamped sandbox guest memory"
+            "{message}"
         );
     }
 }
