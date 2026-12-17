@@ -45,19 +45,20 @@ impl SandboxManagerService {
     /// default can predate an owner change whose invalidation hasn't arrived,
     /// including a switch to a locally owned default that takes precedence
     /// over the expected one, so before an override goes Sandbox Manager takes
-    /// only a default fetched since the sandbox's first attempt to clear it
-    /// began. A fetch started for an earlier attempt counts, so a fetch slower
-    /// than the wait doesn't keep every attempt waiting. An unavailable
-    /// answer, such as from a fetch a change notification ended, gets one more
-    /// fetch. A sandbox that already inherits has no override to clear, so its
-    /// update checks the cached default. Refusals carry the template-policy
-    /// dependency marker; a malformed hint is invalid. Returns the served
-    /// default the hint was checked against, or `None` without a hint.
+    /// only a default fetched since the first attempt at this clear began.
+    /// Retries of the same clear share that default, even when its fetch
+    /// outlasted the attempt that started it, so a fetch slower than the wait
+    /// doesn't keep every attempt waiting. A clear asking for anything else,
+    /// or finding the row changed by a write since, starts again. An
+    /// unavailable answer, such as from a fetch a change notification ended,
+    /// gets one more fetch. A sandbox that already inherits has no override
+    /// to clear, so its update checks the cached default. Refusals carry the
+    /// template-policy dependency marker; a malformed hint is invalid.
+    /// Returns the served default the hint was checked against, or `None`
+    /// without a hint.
     async fn require_expected_template_default(
         &self,
-        sandbox_id: &str,
-        template: &str,
-        clears_override: bool,
+        sandbox: &crate::db::SandboxRow,
         req: &SetNetworkPolicyRequest,
     ) -> Result<Option<crate::service::network_policy::EffectiveNetworkPolicy>, Status> {
         let Some(expected) = crate::service::network_policy::template_network_policy_from_proto(
@@ -69,13 +70,34 @@ impl SandboxManagerService {
             return Ok(None);
         };
         let policies = &self.template_network_policies;
+        let template = sandbox.template.as_str();
+        let clear = sandbox.network_policy_override.as_ref().map(|current| {
+            format!(
+                "request {}/{}/{}; expected {}/{}/{}; row {}/{}/{}",
+                req.policy_generation,
+                req.authority,
+                req.inherit_template,
+                expected.generation,
+                expected.authority.as_str(),
+                expected.policy_hash,
+                sandbox.network_policy_generation,
+                sandbox.network_policy_authority.as_str(),
+                pplx_space_net_common::network_policy_hash(current),
+            )
+        });
         let check = || async {
-            if clears_override {
-                policies
-                    .require_hint_fetched_since_first_attempt(template, &expected, sandbox_id)
-                    .await
-            } else {
-                policies.require_hint(template, &expected, true).await
+            match &clear {
+                Some(transition) => {
+                    policies
+                        .require_hint_fetched_since_first_attempt(
+                            template,
+                            &expected,
+                            &sandbox.id,
+                            transition,
+                        )
+                        .await
+                }
+                None => policies.require_hint(template, &expected, true).await,
             }
         };
         match check().await {
@@ -175,13 +197,8 @@ impl SandboxManagerService {
             && sandbox.network_policy_authority == crate::db::PolicyAuthority::Local
             && sandbox.network_policy_override.is_some();
         let checked_template_default = if req.inherit_template && !local_override_stays {
-            self.require_expected_template_default(
-                &sandbox.id,
-                &sandbox.template,
-                sandbox.network_policy_override.is_some(),
-                req,
-            )
-            .await?
+            self.require_expected_template_default(&sandbox, req)
+                .await?
         } else {
             None
         };

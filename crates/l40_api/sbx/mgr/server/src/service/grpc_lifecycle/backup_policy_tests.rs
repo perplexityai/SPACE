@@ -1823,33 +1823,62 @@ async fn an_inheritor_recorded_as_locally_owned_still_waits_for_the_expected_def
 }
 
 /// A Template Manager lookup slower than Sandbox Manager's five-second wait
-/// still lets the override go: a later attempt takes the default the first
-/// attempt's lookup fetched, whether it retries while that lookup runs or
-/// after it finished, rather than dropping it and starting another.
+/// still lets the override go: later attempts take the default the first
+/// attempt's lookup fetched, whether they retry while that lookup runs, just
+/// after it finished, or at node-controller's next full pass a minute later,
+/// rather than dropping it and starting another.
 #[tokio::test(start_paused = true)]
 async fn a_slow_template_lookup_lets_the_override_go_on_a_later_attempt() {
-    for (name, retry_after) in [
-        ("retried while the lookup runs", std::time::Duration::ZERO),
+    use std::time::Duration;
+    for (name, lookup, gap) in [
+        (
+            "retried while the lookup runs",
+            Duration::from_secs(6),
+            Duration::ZERO,
+        ),
         (
             "retried after the lookup finished",
-            std::time::Duration::from_secs(2),
+            Duration::from_secs(6),
+            Duration::from_secs(2),
+        ),
+        (
+            "retried at the next full pass",
+            Duration::from_secs(6),
+            Duration::from_secs(55),
+        ),
+        (
+            "a lookup longer than the cache keeps it",
+            Duration::from_secs(40),
+            Duration::from_secs(1),
         ),
     ] {
-        let template_manager = Arc::new(
-            fake_template_manager_serving(Egress::Allow, 5)
-                .delayed(std::time::Duration::from_secs(6)),
-        );
+        let template_manager =
+            Arc::new(fake_template_manager_serving(Egress::Allow, 5).delayed(lookup));
         let (service, id) = override_with_cached_default(template_manager.clone()).await;
 
         service
             .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
             .await
             .expect_err("the first attempt outlasts the wait");
-        tokio::time::sleep(retry_after).await;
-        service
-            .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
-            .await
-            .unwrap_or_else(|status| panic!("{name}: {status}"));
+        let mut attempts = 1;
+        loop {
+            tokio::time::sleep(gap).await;
+            attempts += 1;
+            match service
+                .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+                .await
+            {
+                Ok(_) => break,
+                Err(status) if attempts < 10 => {
+                    assert_eq!(
+                        status.code(),
+                        tonic::Code::DeadlineExceeded,
+                        "{name}: {status}"
+                    );
+                }
+                Err(status) => panic!("{name}: still refused after {attempts} attempts: {status}"),
+            }
+        }
 
         assert!(
             service
@@ -1862,6 +1891,75 @@ async fn a_slow_template_lookup_lets_the_override_go_on_a_later_attempt() {
         assert_eq!(template_manager.lookups().len(), 1, "{name}");
         drain_service_tasks(&service).await;
     }
+}
+
+/// A clear that timed out leaves the default its lookup fetched for its own
+/// retries only. After an override written since, a later clear takes a
+/// default fetched after it began: Template Manager's owner may have changed
+/// in between without a notification having arrived.
+#[tokio::test(start_paused = true)]
+async fn a_later_clear_takes_none_of_an_earlier_clears_default() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let owner_changed = Arc::new(AtomicBool::new(false));
+    let changed = Arc::clone(&owner_changed);
+    let template_manager = Arc::new(
+        crate::template_resolver::fake::FakeTemplateResolver::new(move || {
+            let (egress, generation) = if changed.load(Ordering::SeqCst) {
+                (Egress::Deny, 6)
+            } else {
+                (Egress::Allow, 5)
+            };
+            let mut response =
+                tonic::Response::new(pplx_space_template_mgr_client::proto::GetTemplateResponse {
+                    network_policy: Some(wire_policy(egress)),
+                    network_policy_generation: generation,
+                    network_policy_authority: policy_proto::PolicyAuthority::Cluster as i32,
+                    ..Default::default()
+                });
+            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                .receipt(&mut response);
+            Ok(response)
+        })
+        .delayed(std::time::Duration::from_secs(6)),
+    );
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+
+    service
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+        .await
+        .expect_err("the first clear outlasts the wait");
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    service
+        .set_network_policy(set_policy_request(
+            &id,
+            Some(Egress::Allow),
+            false,
+            4,
+            cluster,
+        ))
+        .await
+        .expect("a newer override");
+    owner_changed.store(true, Ordering::SeqCst);
+    let later_clear = || {
+        let mut request = inherit_expecting(&id, Egress::Allow, 5);
+        request.get_mut().policy_generation = 5;
+        request
+    };
+
+    service
+        .set_network_policy(later_clear())
+        .await
+        .expect_err("the later clear waits for a lookup of its own");
+    let response = service
+        .set_network_policy(later_clear())
+        .await
+        .expect("its own lookup lets the override go")
+        .into_inner();
+
+    assert_eq!(response.effective_generation, 6);
+    assert_eq!(template_manager.lookups().len(), 2);
+    drain_service_tasks(&service).await;
 }
 
 /// A locally owned default takes precedence over the cluster's, but the cached

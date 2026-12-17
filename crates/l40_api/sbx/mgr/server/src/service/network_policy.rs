@@ -15,10 +15,11 @@ use tonic::Status;
 const TEMPLATE_NETWORK_POLICY_CACHE_TTL: Duration = Duration::from_secs(30);
 const TEMPLATE_NETWORK_POLICY_FETCH_CAPACITY: usize = 32;
 const TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long the first attempt to clear one sandbox's override bounds the
-/// defaults its later attempts take. They take a default fetched after that
-/// first attempt began, so one fetch slower than the wait still counts.
-const TEMPLATE_NETWORK_POLICY_REFRESH_WINDOW: Duration = TEMPLATE_NETWORK_POLICY_CACHE_TTL;
+/// How long one transition's attempts to clear a sandbox's override keep their
+/// first attempt's start, and the default fetched since, after the latest
+/// attempt. Two of node-controller's default one-minute ticks, so a fetch slower
+/// than the wait serves the retry after it at that cadence.
+const TEMPLATE_NETWORK_POLICY_CLEAR_RETRY_WINDOW: Duration = Duration::from_secs(120);
 // GetTemplate can materialize artifacts under the server's request budget.
 // Reserve the normal connection allowance around it; lazy() does not invoke
 // that retry helper, so this bounds connection establishment and RPC together,
@@ -215,9 +216,17 @@ struct TemplateNetworkPolicyCacheState {
     refresh_floors: BTreeMap<String, RefreshFloor>,
 }
 
+/// One transition's attempts to clear a sandbox's override.
 struct RefreshFloor {
     template: String,
+    /// What the attempts ask for and the row they found. Any other clear, or
+    /// one after an intervening write, starts again.
+    transition: String,
     since: tokio::time::Instant,
+    last_attempt: tokio::time::Instant,
+    /// The newest default fetched since `since`, until a notification or a
+    /// failed check invalidates the template.
+    fetched: Option<EffectiveNetworkPolicy>,
 }
 
 const TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY: usize = 1024;
@@ -303,39 +312,48 @@ impl TemplateNetworkPolicyCache {
     }
 
     /// As `require_hint` for an inheriting caller, taking only a default
-    /// fetched after `caller`'s first attempt for `template` began, within the
-    /// refresh window. A cached default can predate an owner change whose
-    /// invalidation hasn't arrived; a fetch started for an earlier attempt
-    /// still counts, so a fetch slower than the wait doesn't keep every
-    /// attempt waiting. A met hint ends the caller's attempts.
+    /// fetched after the first of `caller`'s attempts at `transition` began.
+    /// A cached default can predate an owner change whose invalidation hasn't
+    /// arrived. A default fetched for an earlier attempt, including one that
+    /// finished after that attempt gave up, serves the next, so a fetch slower
+    /// than the wait doesn't keep every attempt waiting. Attempts more than
+    /// [`TEMPLATE_NETWORK_POLICY_CLEAR_RETRY_WINDOW`] apart, or at another
+    /// transition, start again. A met hint ends the caller's attempts.
     pub(crate) async fn require_hint_fetched_since_first_attempt(
         &self,
         template: &str,
         hint: &EffectiveNetworkPolicy,
         caller: &str,
+        transition: &str,
     ) -> Result<Option<EffectiveNetworkPolicy>, Status> {
-        let since = {
+        let (since, fetched) = {
             let now = tokio::time::Instant::now();
             let mut state = self.inner.lock().await;
             state.refresh_floors.retain(|_, floor| {
-                now.saturating_duration_since(floor.since) < TEMPLATE_NETWORK_POLICY_REFRESH_WINDOW
+                now.saturating_duration_since(floor.last_attempt)
+                    < TEMPLATE_NETWORK_POLICY_CLEAR_RETRY_WINDOW
             });
+            let first_attempt = || RefreshFloor {
+                template: template.to_string(),
+                transition: transition.to_string(),
+                since: now,
+                last_attempt: now,
+                fetched: None,
+            };
             let floor = state
                 .refresh_floors
                 .entry(caller.to_string())
-                .or_insert_with(|| RefreshFloor {
-                    template: template.to_string(),
-                    since: now,
-                });
-            if floor.template != template {
-                *floor = RefreshFloor {
-                    template: template.to_string(),
-                    since: now,
-                };
+                .or_insert_with(first_attempt);
+            if floor.template != template || floor.transition != transition {
+                *floor = first_attempt();
             }
-            floor.since
+            floor.last_attempt = now;
+            (floor.since, floor.fetched.clone())
         };
-        let policy = self.get_or_fetch_since(template, Some(since)).await?;
+        let policy = match fetched {
+            Some(policy) => policy,
+            None => self.get_or_fetch_since(template, Some(since)).await?,
+        };
         let checked = self.check_hint(template, policy, hint).await;
         if checked.is_ok() {
             self.inner.lock().await.refresh_floors.remove(caller);
@@ -537,6 +555,11 @@ impl TemplateNetworkPolicyCache {
     pub(crate) async fn invalidate(&self, template: &str) {
         let mut state = self.inner.lock().await;
         state.cached.remove(template);
+        for floor in state.refresh_floors.values_mut() {
+            if floor.template == template {
+                floor.fetched = None;
+            }
+        }
         if let Some(pending) = state.pending_fetches.get(template) {
             // Keep identity until completion: eviction cannot mint a parallel
             // owner, and cancelled results cannot reach either cache or callers.
@@ -576,6 +599,11 @@ impl TemplateNetworkPolicyCache {
                 .map(|(name, _)| name.clone())
         {
             state.cached.remove(&oldest);
+        }
+        for floor in state.refresh_floors.values_mut() {
+            if floor.template == template && floor.since <= fetch_started {
+                floor.fetched = Some(policy.clone());
+            }
         }
         state.cached.insert(
             template,
