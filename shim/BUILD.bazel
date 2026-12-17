@@ -4,6 +4,14 @@ load("@rules_python//python:py_test.bzl", _py_test = "py_test")
 
 # gazelle:prefix github.com/perplexityai/SPACE/shim
 # gazelle:proto disable_global
+# Disambiguate checked-in go_library targets from //shim/proto:*_go_proto
+# drift-check targets while legacy CI still requires checked-in .pb.go files.
+# gazelle:resolve go github.com/perplexityai/SPACE/shim/proto/execution/v1 //shim/proto/execution/v1:execution
+# gazelle:resolve go github.com/perplexityai/SPACE/shim/proto/net/gateway/v1 //shim/proto/net/gateway/v1:gateway
+# gazelle:resolve go github.com/perplexityai/SPACE/shim/proto/net/policy/v1 //shim/proto/net/policy/v1:policy
+# gazelle:resolve go github.com/perplexityai/SPACE/shim/proto/sandbox/manager/v1 //shim/proto/sandbox/manager/v1:manager
+# gazelle:resolve go github.com/perplexityai/SPACE/shim/proto/spaced/operations/v1 //shim/proto/spaced/operations/v1:operations
+# gazelle:resolve go github.com/perplexityai/SPACE/shim/proto/spaced/update/v1 //shim/proto/spaced/update/v1:update
 # gazelle:exclude env_contract_generated.go
 
 exports_files([
