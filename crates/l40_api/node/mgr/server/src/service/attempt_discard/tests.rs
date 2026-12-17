@@ -185,7 +185,7 @@ fn a_booted_unrelated_or_encrypted_clone_is_refused_unchanged() {
     // A subvolume planted under the name isn't this instance's clone.
     btrfs::create(&fx.dir("snapshots"), fx.disk.snapshot_name().as_ref()).unwrap();
     std::fs::write(fx.clone_path().join(ROOTFS), b"other").unwrap();
-    refused(fx.discard(None), "UNRELATED");
+    refused(fx.discard(None), "UNPROVEN");
     assert_eq!(bytes(&fx.clone_path()), b"other");
     fx.remove_subvolumes();
 }
@@ -259,7 +259,7 @@ fn a_live_vm_proven_on_instance_doesnt_block_the_discard() {
 #[test]
 fn an_absent_attempt_on_a_non_btrfs_cache_is_a_clean_no_op() {
     let temp = tempfile::tempdir().unwrap();
-    let sandbox = trusted_paths::open_directory(temp.path()).unwrap();
+    let sandbox = File::open(temp.path()).unwrap();
     let disk = AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap();
     assert!(!discard_in(&sandbox, &disk, None, true).unwrap());
     std::fs::create_dir(temp.path().join("snapshots")).unwrap();

@@ -14,6 +14,13 @@ use super::{ALLOW_NODE_ADMIN_OR_SBXMGR, NodeManagerService, artifact_fs, trusted
 use crate::clone_cleanup::{CloneDisposalError, commit_transaction, destroy_pinned_subvolume};
 use crate::proto::{DiscardAttemptDiskRequest, DiscardAttemptDiskResponse};
 
+/// The delete may be done but isn't known to be durable: retry to finish it.
+fn uncommitted(error: std::io::Error) -> Status {
+    Status::unavailable(format!(
+        "attempt disk discard isn't committed yet; retry: {error}"
+    ))
+}
+
 /// A refusal whose message starts with the observed state, so it can be
 /// matched in logs.
 fn refuse(state: &str, name: &str, why: &str) -> Status {
@@ -36,7 +43,7 @@ pub(super) fn discard_in(
     let Some((_, instance, clone)) = launch_source::open_parts(sandbox, &name)? else {
         // A retry after a crash may find a delete that isn't committed yet.
         if artifact_fs::btrfs::is_on_btrfs(sandbox).map_err(artifact_fs::error)? {
-            commit_transaction(sandbox).map_err(artifact_fs::error)?;
+            commit_transaction(sandbox).map_err(uncommitted)?;
         }
         return Ok(false);
     };
@@ -50,7 +57,7 @@ pub(super) fn discard_in(
             ));
         }
         Ok(AttemptDiskState::Absent) => return Ok(false),
-        Err(error) => return Err(refuse("UNRELATED", &name, error.message())),
+        Err(error) => return Err(refuse("UNPROVEN", &name, error.message())),
     }
     // Each btrfs subvolume has its own st_dev, so this holds even after the
     // bound rootfs is renamed or replaced inside the clone.
@@ -93,10 +100,10 @@ pub(super) fn discard_in(
     match destroy_pinned_subvolume(&clone) {
         Ok(true) => {
             // Acknowledge only a delete that survives a host crash.
-            commit_transaction(sandbox).map_err(artifact_fs::error)?;
+            commit_transaction(sandbox).map_err(uncommitted)?;
             Ok(true)
         }
-        Ok(false) => Err(refuse("UNRELATED", &name, "isn't a subvolume root")),
+        Ok(false) => Err(refuse("UNPROVEN", &name, "isn't a subvolume root")),
         Err(CloneDisposalError::Io(error)) if error.raw_os_error() == Some(libc::ENOTEMPTY) => {
             Err(refuse("NESTED", &name, "holds another subvolume"))
         }
