@@ -82,6 +82,7 @@ impl NodeManager for NodeManagerService {
             staged_checkpoint_disk: true,
             attempt_disk_launch: true,
             attempt_disk_launch_enabled: self.upgrade_on_restore_enabled(),
+            encrypted_attempt_disk_launch: true,
         }))
     }
 
@@ -665,6 +666,19 @@ impl NodeManager for NodeManagerService {
             "PrepareEncryptedRootfs",
             sandbox_id,
             NodeManagerService::prepare_encrypted_rootfs(self, request),
+        )
+        .await
+    }
+
+    async fn prepare_encrypted_attempt_rootfs(
+        &self,
+        request: Request<PrepareEncryptedRootfsRequest>,
+    ) -> Result<Response<PrepareEncryptedRootfsResponse>, Status> {
+        let sandbox_id = request.get_ref().sandbox_id.clone();
+        observe_rpc(
+            "PrepareEncryptedAttemptRootfs",
+            sandbox_id,
+            NodeManagerService::prepare_encrypted_attempt_rootfs(self, request),
         )
         .await
     }

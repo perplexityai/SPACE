@@ -100,26 +100,33 @@ impl NodeManagerService {
             crate::lifecycle_limiter::LifecycleMethod::PrepareSandbox,
             async move {
                 service
-                    .prepare_encrypted_rootfs_inner(sandbox_id, request.into_inner())
+                    .prepare_encrypted_rootfs_inner(sandbox_id, request.into_inner(), false)
                     .await
             },
         )
         .await
     }
 
-    async fn prepare_encrypted_rootfs_inner(
+    /// Builds over `instance/`, or over an attempt's clone for
+    /// PrepareEncryptedAttemptRootfs (`attempt_rpc`).
+    pub(super) async fn prepare_encrypted_rootfs_inner(
         &self,
         sandbox_id: SandboxId,
         req: PrepareEncryptedRootfsRequest,
+        attempt_rpc: bool,
     ) -> Result<Response<PrepareEncryptedRootfsResponse>, Status> {
         // Counted before any request validation so the attempted/failed rate
         // covers parameter rejections too; the guard's drop arm records them.
         let metric = DeviceOpMetric::prepare(crate::metrics::byok::OP_ROOTFS);
+        let attempt = super::encrypted_attempt::requested_disk(&sandbox_id, &req, attempt_rpc)?;
         self.check_execution(&sandbox_id.to_string(), req.execution_fence.as_ref(), false)?;
 
-        let instance_dir = PathBuf::from(paths::sandbox_instance_dir(&sandbox_id.to_string()));
-        let origin_path = instance_dir.join(ROOTFS_ORIGIN_FILE);
-        let cow_path = instance_dir.join(ROOTFS_COW_FILE);
+        let disk_dir = match &attempt {
+            Some(disk) => PathBuf::from(disk.clone_dir()),
+            None => PathBuf::from(paths::sandbox_instance_dir(&sandbox_id.to_string())),
+        };
+        let origin_path = disk_dir.join(ROOTFS_ORIGIN_FILE);
+        let cow_path = disk_dir.join(ROOTFS_COW_FILE);
 
         // Snapshot-restore: the downloaded encrypted COW to lay down at the
         // canonical COW path before opening. Validated (lexically) here at the
@@ -133,6 +140,12 @@ impl NodeManagerService {
                 src,
                 "restore_cow_source",
             )?),
+            None => None,
+        };
+        let clone = match attempt {
+            Some(disk) => Some(
+                super::encrypted_attempt::open_clone(disk, restore_cow_source.is_some()).await?,
+            ),
             None => None,
         };
 
@@ -193,7 +206,7 @@ impl NodeManagerService {
 
         let prepared = rootfs_dmcrypt::prepare(rootfs_dmcrypt::PrepareParams {
             sandbox_id,
-            origin_path,
+            origin_path: origin_path.clone(),
             cow_path,
             restore_cow_source,
             // The COW is sized from the measured origin device; there is no
@@ -205,6 +218,9 @@ impl NodeManagerService {
         let prepared = record_outcome(&metric, prepared)?;
         // plaintext_dek drops here → Zeroizing scrubs it; cryptsetup already
         // loaded the key into the kernel keyring.
+        if let Some(clone) = clone {
+            super::encrypted_attempt::require_built_over(sandbox_id, clone, &origin_path).await?;
+        }
 
         Ok(Response::new(PrepareEncryptedRootfsResponse {
             mapper_path: prepared.mapper_path.to_string_lossy().into_owned(),
@@ -457,7 +473,7 @@ impl NodeManagerService {
 
 /// Parse the wire sandbox id into the typed [`SandboxId`] every derived path
 /// and dm name is keyed on.
-fn parse_sandbox_id(raw: &str) -> Result<SandboxId, Status> {
+pub(super) fn parse_sandbox_id(raw: &str) -> Result<SandboxId, Status> {
     raw.trim()
         .parse()
         .map_err(|e| Status::invalid_argument(format!("sandbox_id: {e}")))

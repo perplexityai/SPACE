@@ -20,8 +20,8 @@ const ATTEMPT_DISK_PREFIX: &str = "restore-upgrade-";
 const SNAPSHOTS: &str = "snapshots";
 const INSTANCE: &str = "instance";
 const ROOTFS: &str = "rootfs.ext4";
-/// Files that mark an encrypted disk. Its device stack is built over
-/// `instance/` itself, so a clone of it can't be booted in isolation.
+/// Files that mark an encrypted disk. Such a clone boots only through the
+/// composite [`super::encrypted_attempt`] builds over it, never as a file.
 pub(super) const ENCRYPTED_DISK_FILES: [&str; 2] = [
     super::encrypted_volumes::ROOTFS_COW_FILE,
     crate::rootfs_dmcrypt::POOL_COW_FILE,
@@ -111,9 +111,31 @@ pub(super) fn is_attempt_name(name: &OsStr) -> bool {
     })
 }
 
-/// Open the clone for booting, or refuse. `sandbox` is the sandbox's cache
-/// directory. The returned directory is the pinned clone.
+/// The disk a pending clone must hold for its use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CloneDisk {
+    /// Booted as a file: no encrypted disk files.
+    Plaintext,
+    /// Booted through an encrypted composite: a LUKS COW and no pool COW.
+    /// `staged` allows an absent COW that a restore is about to stage. A
+    /// trial never formats a fresh COW, so one of the two must hold.
+    Encrypted { staged: bool },
+    /// Prepared, which changes neither disk file: either shape.
+    Any,
+}
+
+/// Open the clone for booting as a plaintext file, or refuse. `sandbox` is
+/// the sandbox's cache directory. The returned directory is the pinned clone.
 pub(super) fn open_pending_clone(sandbox: &File, disk: &AttemptDisk) -> Result<File, Status> {
+    open_pending_clone_as(sandbox, disk, CloneDisk::Plaintext)
+}
+
+/// [`open_pending_clone`] for a clone that must hold `kind`.
+pub(super) fn open_pending_clone_as(
+    sandbox: &File,
+    disk: &AttemptDisk,
+    kind: CloneDisk,
+) -> Result<File, Status> {
     let name = disk.snapshot_name();
     let (instance, clone) = match open_pair(sandbox, &name)? {
         Some(pair) => pair,
@@ -129,7 +151,7 @@ pub(super) fn open_pending_clone(sandbox: &File, disk: &AttemptDisk) -> Result<F
             "attempt disk {name} is read-only"
         )));
     }
-    require_plaintext_rootfs(&clone, &name)?;
+    require_disk(&clone, &name, kind)?;
     Ok(clone)
 }
 
@@ -209,16 +231,30 @@ pub(super) fn state_of(instance: &File, clone: &File) -> Result<AttemptDiskState
     }
 }
 
-fn require_plaintext_rootfs(clone: &File, name: &str) -> Result<(), Status> {
-    use pplx_space_sandbox_model::sandbox_storage::DiskFile;
-    for file in ENCRYPTED_DISK_FILES {
-        if artifact_fs::disk_file_at(clone, file)? != DiskFile::Absent {
-            return Err(Status::failed_precondition(format!(
-                "attempt disk {name} holds an encrypted disk, which can't boot from a clone"
-            )));
+fn require_disk(clone: &File, name: &str, kind: CloneDisk) -> Result<(), Status> {
+    use pplx_space_sandbox_model::sandbox_storage::DiskFile::{Absent, Present};
+    let [luks, pool] = ENCRYPTED_DISK_FILES;
+    let (luks, pool) = (
+        artifact_fs::disk_file_at(clone, luks)?,
+        artifact_fs::disk_file_at(clone, pool)?,
+    );
+    let refusal = match kind {
+        CloneDisk::Plaintext if luks != Absent || pool != Absent => {
+            Some("holds an encrypted disk, which boots only through its encrypted composite")
         }
+        CloneDisk::Encrypted { staged }
+            if pool != Absent || !(luks == Present || staged && luks == Absent) =>
+        {
+            Some("has no encrypted COW to open, and a trial never formats one")
+        }
+        _ => None,
+    };
+    if let Some(refusal) = refusal {
+        return Err(Status::failed_precondition(format!(
+            "attempt disk {name} {refusal}"
+        )));
     }
-    if artifact_fs::disk_file_at(clone, ROOTFS)? != DiskFile::Present {
+    if artifact_fs::disk_file_at(clone, ROOTFS)? != Present {
         return Err(Status::failed_precondition(format!(
             "attempt disk {name} has no rootfs"
         )));
@@ -226,23 +262,15 @@ fn require_plaintext_rootfs(clone: &File, name: &str) -> Result<(), Status> {
     Ok(())
 }
 
-/// The launch's attempt disk. It's a cold boot of a plaintext disk, so it's
-/// refused alongside an encrypted rootfs device or a memory restore.
+/// The launch's attempt disk. It's a cold boot, so it's refused alongside a
+/// memory restore. An encrypted rootfs device is checked against the clone
+/// when it's bound ([`super::encrypted_attempt::open_clone_device`]).
 pub(super) fn launch_disk(
     req: &crate::proto::LaunchSandboxRequest,
 ) -> Result<Option<AttemptDisk>, Status> {
     let Some(source) = req.launch_disk_source.as_ref() else {
         return Ok(None);
     };
-    if req
-        .rootfs_block_device_path
-        .as_deref()
-        .is_some_and(|path| !path.is_empty())
-    {
-        return Err(Status::failed_precondition(
-            "an encrypted rootfs can't boot from an attempt disk",
-        ));
-    }
     if req.snapshot_restore {
         return Err(Status::failed_precondition(
             "a memory restore can't boot from an attempt disk",
@@ -289,7 +317,7 @@ pub(super) async fn resolve_clone_dir(
     let disk = AttemptDisk::from_source(sandbox_id, source)?;
     tokio::task::spawn_blocking(move || {
         let sandbox = trusted_paths::open_directory(disk.sandbox_dir().as_ref())?;
-        open_pending_clone(&sandbox, &disk)?;
+        open_pending_clone_as(&sandbox, &disk, CloneDisk::Any)?;
         Ok(Some(disk))
     })
     .await
@@ -311,7 +339,7 @@ pub(super) fn prepare_pinned_clone_in(
     disk: &AttemptDisk,
     uid: u32,
 ) -> Result<(), Status> {
-    let clone = open_pending_clone(sandbox, disk)?;
+    let clone = open_pending_clone_as(sandbox, disk, CloneDisk::Any)?;
     refuse_other_trial_clones(sandbox, disk)?;
     let parent = clone.try_clone().map_err(artifact_fs::error)?;
     let rootfs = crate::device_backing::Backing::open_pinned(parent, OsStr::new(ROOTFS))

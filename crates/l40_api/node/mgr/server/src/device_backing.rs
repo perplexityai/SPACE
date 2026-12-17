@@ -218,21 +218,13 @@ impl LoopDevice {
     pub(crate) fn matching(device: &Path, backing: &File) -> io::Result<Option<Self>> {
         #[cfg(target_os = "linux")]
         {
-            use std::os::fd::AsRawFd;
             let file = File::open(device)?;
-            let mut info = Info::default();
-            // SAFETY: Info is the LOOP_GET_STATUS64 buffer, kept live with the fd.
-            if unsafe { libc::ioctl(file.as_raw_fd(), 0x4c05, &mut info) } != 0 {
-                let error = io::Error::last_os_error();
-                return if error.raw_os_error() == Some(libc::ENXIO) {
-                    Ok(None)
-                } else {
-                    Err(error)
-                };
-            }
+            let Some(identity) = loop_backing_of(&file)? else {
+                return Ok(None);
+            };
             let metadata = backing.metadata()?;
             Ok(
-                (info.device == metadata.dev() && info.inode == metadata.ino()).then(|| Self {
+                (identity == (metadata.dev(), metadata.ino())).then(|| Self {
                     _device: file,
                     path: device.to_owned(),
                 }),
@@ -374,6 +366,30 @@ struct Config {
     block_size: u32,
     info: Info,
     reserved: [u64; 8],
+}
+
+/// The `(st_dev, st_ino)` of the file an open loop device reads, or `None`
+/// when nothing's attached.
+#[cfg(target_os = "linux")]
+fn loop_backing_of(device: &File) -> io::Result<Option<(u64, u64)>> {
+    use std::os::fd::AsRawFd;
+    let mut info = Info::default();
+    // SAFETY: Info is the LOOP_GET_STATUS64 buffer, kept live with the fd.
+    if unsafe { libc::ioctl(device.as_raw_fd(), 0x4c05, &mut info) } != 0 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ENXIO) {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    Ok(Some((info.device, info.inode)))
+}
+
+/// [`loop_backing_of`] for a loop device's path.
+#[cfg(target_os = "linux")]
+pub(crate) fn loop_backing(device: &Path) -> io::Result<Option<(u64, u64)>> {
+    loop_backing_of(&File::open(device)?)
 }
 
 pub(crate) fn matches_loop(device: &Path, backing: &File) -> io::Result<bool> {

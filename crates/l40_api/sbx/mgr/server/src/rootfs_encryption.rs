@@ -220,6 +220,7 @@ pub(crate) async fn prepare_encrypted_rootfs(
                 sandbox_id: sandbox_id.to_string(),
                 restore_cow_source: cow_source,
                 fork_source,
+                launch_disk_source: None,
             },
         )
         .await

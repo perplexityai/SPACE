@@ -51,7 +51,7 @@ fn prepare_btrfs_snapshot_source(instance_dir: &Path) -> Result<(), Status> {
     ensure_snapshot_export_permissions(instance_dir)
 }
 
-fn capture_instance_snapshot(
+pub(super) fn capture_instance_snapshot(
     instance_dir: &Path,
     snapshots_dir: &Path,
     name: &std::ffi::OsStr,
@@ -62,11 +62,10 @@ fn capture_instance_snapshot(
     // A pending trial's VM writes its clone, so instance/ would miss them.
     resident_trial()?;
     let attempt = super::launch_source::is_attempt_name(name);
-    super::attempt_disk_gate::refuse_encrypted_clone(attempt, encrypted)?;
-    // The caller's probe reads only cow.luks; a pool disk's cow.plain is
-    // refused here too, matching the launch-side check.
+    // The caller's probe reads only cow.luks, which an attempt may clone. A
+    // pool disk's cow.plain is refused, matching the launch-side check.
     let markers = if attempt {
-        super::launch_source::ENCRYPTED_DISK_FILES.as_slice()
+        [crate::rootfs_dmcrypt::POOL_COW_FILE].as_slice()
     } else {
         &[]
     };
@@ -76,7 +75,7 @@ fn capture_instance_snapshot(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(super::artifact_fs::error(error)),
         };
-        super::attempt_disk_gate::refuse_encrypted_clone(attempt, marked)?;
+        super::attempt_disk_gate::refuse_pool_clone(marked)?;
     }
     if !instance_dir.exists() {
         return Err(Status::not_found(format!(
@@ -90,7 +89,9 @@ fn capture_instance_snapshot(
     let snapshots = super::trusted_paths::create_directory(snapshots_dir)?;
     super::trusted_paths::set_permissions(&snapshots, Some(gids::SPACE_CACHE_RW), 0o2770)?;
     let source = super::trusted_paths::open_directory(instance_dir)?;
-    if encrypted {
+    // An attempt clone stays as private as instance/ and must be its direct
+    // snapshot, so its lineage names instance/ (see `encrypted_attempt`).
+    if encrypted && !attempt {
         return capture_encrypted_instance(&source, &snapshots, name, writable);
     }
     super::artifact_fs::btrfs::snapshot(&source, &snapshots, name, !writable)
@@ -1154,6 +1155,10 @@ impl NodeManagerService {
 
         let guard = self.lock_sandbox_artifacts(&req.sandbox_id).await?;
         let claim = self.claim_sandbox_mutation(&req.sandbox_id)?;
+        if super::launch_source::is_attempt_name(req.snapshot_name.as_ref()) {
+            self.close_attempt_composite(&req.sandbox_id, &snapshot_path)
+                .await?;
+        }
         let sandbox_id = req.sandbox_id.clone();
         self.off_runtime("delete btrfs snapshot", move || {
             let _ownership = (guard, claim);

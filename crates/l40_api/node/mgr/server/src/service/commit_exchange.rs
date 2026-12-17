@@ -43,9 +43,19 @@ pub(super) fn jail_rootfs_at(root: &Path) -> Result<Option<FileIdentity>, Status
         return Ok(None);
     }
     match trusted_paths::open_directory(root) {
-        Ok(jail) => file_identity(&jail, ROOTFS),
+        Ok(jail) => booted_identity(&jail),
         Err(error) if error.code() == tonic::Code::NotFound => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+/// The jail rootfs's identity. A bound encrypted composite stands for the
+/// origin file it reads ([`super::encrypted_attempt::booted_identity`]).
+fn booted_identity(jail: &File) -> Result<Option<FileIdentity>, Status> {
+    match nix::sys::stat::fstatat(jail, ROOTFS, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) => super::encrypted_attempt::booted_identity(&stat).map(Some),
+        Err(nix::errno::Errno::ENOENT) => Ok(None),
+        Err(errno) => Err(artifact_fs::error(std::io::Error::from(errno))),
     }
 }
 

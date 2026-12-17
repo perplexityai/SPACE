@@ -394,6 +394,20 @@ service NodeManager {
   rpc PrepareEncryptedRootfs(PrepareEncryptedRootfsRequest)
       returns (PrepareEncryptedRootfsResponse);
 
+  // The same composite, built over an attempt's disk clone instead of
+  // instance/: the origin is the clone's rootfs.ext4 and the COW its
+  // cow.luks, so instance/ isn't opened or changed. launch_disk_source is
+  // required and fork_source is refused. The clone must be a pending,
+  // writable clone of the current instance/ and must already hold a COW,
+  // or restore_cow_source must name one: a trial never formats a fresh COW.
+  // A live composite over any other origin is refused rather than reused.
+  // PrepareEncryptedRootfs refuses launch_disk_source, and an older
+  // node-manager returns UNIMPLEMENTED here without touching any disk. Only
+  // served when CloneCapabilitiesResponse.encrypted_attempt_disk_launch is
+  // true.
+  rpc PrepareEncryptedAttemptRootfs(PrepareEncryptedRootfsRequest)
+      returns (PrepareEncryptedRootfsResponse);
+
   // Format (fresh) or open+mount an encrypted per-sandbox data volume:
   // btrfs(compress-force=zstd) over dm-crypt, backed by
   // `<cache>/<sandbox_id>/instance/<volume_name>.luks` and mounted at
@@ -889,6 +903,11 @@ message CloneCapabilitiesResponse {
   // caller read true, and a node node-ctl can't reach keeps its last value
   // until a disable is applied or node-manager restarts.
   bool attempt_disk_launch_enabled = 4;
+  // PrepareEncryptedAttemptRootfs is served, CreateBtrfsSnapshot clones an
+  // encrypted instance/ under an attempt name, and LaunchSandbox accepts
+  // rootfs_block_device_path with launch_disk_source when the device is
+  // that clone's composite. An older node-manager leaves this false.
+  bool encrypted_attempt_disk_launch = 5;
 }
 
 message NetworkPoolStatusResponse {
@@ -1009,19 +1028,22 @@ message LaunchSandboxRequest {
   // still exists as the dm-snapshot origin behind the mapper.
   optional string rootfs_block_device_path = 11;
   ExecutionFence execution_fence = 12;
-  // Boot from this attempt's disk clone instead of instance/. Refused with
-  // rootfs_block_device_path, and for an encrypted disk.
+  // Boot from this attempt's disk clone instead of instance/. With
+  // rootfs_block_device_path, the device must be the composite
+  // PrepareEncryptedAttemptRootfs built over this clone; otherwise the clone
+  // must hold a plaintext disk.
   optional LaunchDiskSource launch_disk_source = 13;
 }
 
 // A writable btrfs snapshot of the sandbox's own instance/, named
 // `snapshots/d-operation-restore-upgrade-<attempt_id>` and created with
 // CreateBtrfsSnapshot. node-manager derives the path from the id and refuses a
-// clone that's missing, read-only, not a snapshot of the current instance/, or
-// holds an encrypted disk. instance/ isn't opened or changed until
+// clone that's missing, read-only or not a snapshot of the current instance/.
+// instance/ isn't opened or changed until
 // CommitAttemptDisk, and the clone keeps its origin's size (rootfs_size_mb is
-// refused). CreateBtrfsSnapshot makes this name only while the runtime is
-// stopped. While a writable clone exists, ordinary PrepareSandbox and
+// refused). An encrypted clone boots only through
+// PrepareEncryptedAttemptRootfs's composite. CreateBtrfsSnapshot makes this
+// name only while the runtime is stopped. While a writable clone exists, ordinary PrepareSandbox and
 // LaunchSandbox (cold or adopting) are refused until it's committed or deleted.
 message LaunchDiskSource {
   // Canonical lowercase hyphenated UUID.
@@ -1662,6 +1684,10 @@ message PrepareEncryptedRootfsRequest {
   // Disk-only restore-as-new: authenticate both key owners in the same org and
   // re-encrypt the staged COW under the target sandbox's independent key.
   EncryptedRootfsForkSource fork_source = 4;
+  // Build over this attempt's disk clone. Only PrepareEncryptedAttemptRootfs
+  // accepts it; PrepareEncryptedRootfs refuses it, because an older
+  // node-manager would drop the unknown field and build over instance/.
+  optional LaunchDiskSource launch_disk_source = 5;
 }
 
 message EncryptedRootfsForkSource {

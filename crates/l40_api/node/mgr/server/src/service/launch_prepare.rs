@@ -568,7 +568,10 @@ impl NodeManagerService {
         let jail_dir = jail_root.clone();
         spawn_lifecycle_blocking(&_lifecycle_permit, move || {
             let source = || match (&rootfs_device, &launch_disk) {
-                (Some(device), _) => super::trusted_paths::open_rootfs_device(Path::new(device)),
+                (Some(device), Some(disk)) => {
+                    super::encrypted_attempt::open_clone_device(device, disk)
+                }
+                (Some(device), None) => super::trusted_paths::open_rootfs_device(Path::new(device)),
                 (None, Some(disk)) => super::launch_source::open_clone_rootfs(disk),
                 (None, None) => open_instance_rootfs(Path::new(&instance_dir)),
             };

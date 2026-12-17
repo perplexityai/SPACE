@@ -414,6 +414,7 @@ pub(in crate::service::runtime_upgrade) fn node_restoring_cow_only_copies(
                     staged_checkpoint_disk: supported,
                     attempt_disk_launch: false,
                     attempt_disk_launch_enabled: false,
+                    encrypted_attempt_disk_launch: false,
                 },
             )
         },

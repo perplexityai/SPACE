@@ -1,0 +1,316 @@
+//! Encrypted attempt disks. CreateBtrfsSnapshot clones an encrypted
+//! `instance/` directly, so the clone holds its own `rootfs.ext4` origin and
+//! `cow.luks` COW and its lineage names `instance/`. PrepareEncryptedAttemptRootfs
+//! builds the sandbox's one composite over that clone instead of `instance/`,
+//! which then isn't opened or changed until CommitAttemptDisk.
+//!
+//! A composite is identified by what its loops read, not by any path: the
+//! origin loop's backing file and the COW crypt device's loop backing file,
+//! each as `(st_dev, st_ino)`. Every subvolume has its own `st_dev`, so a
+//! composite over `instance/` never passes for one over the clone. The same
+//! identity lets the jail's bound mapper node stand for the origin file it
+//! boots from, which is what commit, adopt and delete compare against.
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use pplx_space_sandbox_model::SandboxId;
+use tonic::{Request, Response, Status};
+
+use super::commit_exchange::{self, FileIdentity};
+use super::launch_source::{self, AttemptDisk, CloneDisk};
+use super::{ALLOW_NODE_ADMIN_OR_SBXMGR, NodeManagerService, trusted_paths};
+use crate::proto::{PrepareEncryptedRootfsRequest, PrepareEncryptedRootfsResponse};
+
+const ROOTFS: &str = "rootfs.ext4";
+const COW: &str = super::encrypted_volumes::ROOTFS_COW_FILE;
+
+/// What an encrypted composite reads: its origin and its COW's backing file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Backings {
+    pub(super) origin: FileIdentity,
+    pub(super) cow: FileIdentity,
+}
+
+impl Backings {
+    /// Whether both backings are `directory`'s own disk files.
+    pub(super) fn of(&self, directory: &File) -> Result<bool, Status> {
+        Ok(
+            commit_exchange::file_identity(directory, ROOTFS)? == Some(self.origin)
+                && commit_exchange::file_identity(directory, COW)? == Some(self.cow),
+        )
+    }
+}
+
+/// The backings of the encrypted composite whose device number is `rdev`,
+/// read from sysfs: a `sbxroot-*` snapshot over one loop and its `-cow`
+/// crypt device, which is over one loop. `None` for any other device,
+/// including a warm-pool composite, whose COW is a bare loop.
+pub(super) fn composite_backings(rdev: u64) -> std::io::Result<Option<Backings>> {
+    #[cfg(target_os = "linux")]
+    {
+        let (major, minor) = (nix::sys::stat::major(rdev), nix::sys::stat::minor(rdev));
+        let composite = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+        let Some(name) = dm_name(&composite)? else {
+            return Ok(None);
+        };
+        if !name.starts_with("sbxroot-") {
+            return Ok(None);
+        }
+        let cow_name = format!("{name}-cow");
+        let (mut origin, mut crypt) = (Vec::new(), Vec::new());
+        for slave in slaves(&composite)? {
+            let device = Path::new("/sys/class/block").join(&slave);
+            match dm_name(&device)? {
+                Some(name) if name == cow_name => crypt.push(device),
+                Some(_) => return Ok(None),
+                None => origin.push(slave),
+            }
+        }
+        let ([origin], [crypt]) = (origin.as_slice(), crypt.as_slice()) else {
+            return Ok(None);
+        };
+        let cow = slaves(crypt)?;
+        let [cow] = cow.as_slice() else {
+            return Ok(None);
+        };
+        let backing = |name: &str| {
+            if name.starts_with("loop") {
+                crate::device_backing::loop_backing(&Path::new("/dev").join(name))
+            } else {
+                Ok(None)
+            }
+        };
+        Ok(match (backing(origin)?, backing(cow)?) {
+            (Some(origin), Some(cow)) => Some(Backings { origin, cow }),
+            _ => None,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = rdev;
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dm_name(device: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(device.join("dm/name")) {
+        Ok(name) => Ok(Some(name.trim().to_owned())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn slaves(device: &Path) -> std::io::Result<Vec<String>> {
+    std::fs::read_dir(device.join("slaves"))?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect()
+}
+
+/// What a jail's bound rootfs boots from. A bound encrypted composite stands
+/// for its origin file, so it compares equal to the `rootfs.ext4` it reads;
+/// anything else is its own identity, as before.
+pub(super) fn booted_identity(stat: &nix::sys::stat::FileStat) -> Result<FileIdentity, Status> {
+    let own = (stat.st_dev, stat.st_ino);
+    #[cfg(target_os = "linux")]
+    if stat.st_mode & libc::S_IFMT == libc::S_IFBLK
+        && let Some(backings) =
+            composite_backings(stat.st_rdev).map_err(super::artifact_fs::error)?
+    {
+        return Ok(backings.origin);
+    }
+    Ok(own)
+}
+
+/// The live composite's backings: `None` when there's no composite, and an
+/// error when one exists in a shape that can't be read.
+fn live_backings(sandbox_id: &SandboxId) -> Result<Option<Backings>, Status> {
+    use std::os::unix::fs::MetadataExt;
+    let mapper = format!("/dev/mapper/sbxroot-{sandbox_id}");
+    let rdev = match std::fs::metadata(&mapper) {
+        Ok(metadata) => metadata.rdev(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(super::artifact_fs::error(error)),
+    };
+    match composite_backings(rdev).map_err(super::artifact_fs::error)? {
+        Some(backings) => Ok(Some(backings)),
+        None => Err(Status::failed_precondition(format!(
+            "{mapper} isn't an encrypted composite whose disks can be identified"
+        ))),
+    }
+}
+
+/// The attempt disk a PrepareEncryptedRootfsRequest names. The old RPC
+/// refuses one, because a node-manager that predates the field drops it and
+/// builds over `instance/`; only the attempt RPC, which such a node doesn't
+/// serve, takes it.
+pub(super) fn requested_disk(
+    sandbox_id: &SandboxId,
+    req: &PrepareEncryptedRootfsRequest,
+    attempt_rpc: bool,
+) -> Result<Option<AttemptDisk>, Status> {
+    match (attempt_rpc, req.launch_disk_source.as_ref()) {
+        (false, None) => Ok(None),
+        (false, Some(_)) => Err(Status::failed_precondition(
+            "PrepareEncryptedRootfs builds over instance/; use PrepareEncryptedAttemptRootfs for an attempt disk",
+        )),
+        (true, None) => Err(Status::invalid_argument("launch_disk_source is required")),
+        (true, Some(_)) if req.fork_source.is_some() => Err(Status::invalid_argument(
+            "an attempt disk can't take a fork source",
+        )),
+        (true, Some(source)) => AttemptDisk::from_source(&sandbox_id.to_string(), source).map(Some),
+    }
+}
+
+/// Pin the pending clone the composite will be built over. `staged` says a
+/// restore COW is about to replace the clone's COW.
+pub(super) async fn open_clone(disk: AttemptDisk, staged: bool) -> Result<File, Status> {
+    tokio::task::spawn_blocking(move || {
+        let sandbox = trusted_paths::open_directory(disk.sandbox_dir().as_ref())?;
+        let clone =
+            launch_source::open_pending_clone_as(&sandbox, &disk, CloneDisk::Encrypted { staged })?;
+        launch_source::refuse_other_trial_clones(&sandbox, &disk)?;
+        Ok(clone)
+    })
+    .await
+    .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
+}
+
+/// After a build, the composite must read the pinned clone's own files. A
+/// mismatch means a name changed under the build, so the stack is torn down.
+pub(super) async fn require_built_over(
+    sandbox_id: SandboxId,
+    clone: File,
+    origin_path: &Path,
+) -> Result<(), Status> {
+    let over_clone = tokio::task::spawn_blocking(move || {
+        Ok::<_, Status>(live_backings(&sandbox_id)?.map(|backings| backings.of(&clone)))
+    })
+    .await
+    .map_err(|error| Status::internal(format!("attempt composite check failed: {error}")))??;
+    if let Some(Ok(true)) = over_clone {
+        return Ok(());
+    }
+    if let Err(error) = crate::rootfs_dmcrypt::release(&sandbox_id, origin_path).await {
+        tracing::warn!(%sandbox_id, %error, "attempt composite unwind failed");
+    }
+    over_clone.transpose()?;
+    Err(Status::failed_precondition(
+        "the encrypted composite isn't over this attempt disk",
+    ))
+}
+
+/// Launch's bind source for an encrypted attempt: the opened device must be
+/// the composite over this attempt's pending clone. The check reads the
+/// opened device's number and the pinned clone, so the bound node is the one
+/// checked.
+pub(super) fn open_clone_device(device: &str, disk: &AttemptDisk) -> Result<File, Status> {
+    let sandbox = trusted_paths::open_directory(disk.sandbox_dir().as_ref())?;
+    open_clone_device_in(&sandbox, device, disk)
+}
+
+pub(super) fn open_clone_device_in(
+    sandbox: &File,
+    device: &str,
+    disk: &AttemptDisk,
+) -> Result<File, Status> {
+    use std::os::unix::fs::MetadataExt;
+    let file = trusted_paths::open_rootfs_device(Path::new(device))?;
+    let clone = launch_source::open_pending_clone_as(
+        sandbox,
+        disk,
+        CloneDisk::Encrypted { staged: false },
+    )?;
+    launch_source::refuse_other_trial_clones(sandbox, disk)?;
+    let rdev = file.metadata().map_err(super::artifact_fs::error)?.rdev();
+    match composite_backings(rdev).map_err(super::artifact_fs::error)? {
+        Some(backings) if backings.of(&clone)? => Ok(file),
+        _ => Err(Status::failed_precondition(
+            "the rootfs device isn't the composite over this attempt disk",
+        )),
+    }
+}
+
+/// Whether DeleteBtrfsSnapshot must close the composite before deleting
+/// `clone_dir`: only when the composite reads that clone and no VM boots
+/// from it. A running VM's clone is refused, as is a composite whose disks
+/// can't be identified.
+pub(super) fn composite_to_close(sandbox_id: &SandboxId, clone_dir: &Path) -> Result<bool, Status> {
+    let clone = match trusted_paths::open_directory(clone_dir) {
+        Ok(clone) => clone,
+        Err(error) if error.code() == tonic::Code::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let Some(backings) = live_backings(sandbox_id)? else {
+        return Ok(false);
+    };
+    if !backings.of(&clone)? {
+        return Ok(false);
+    }
+    if commit_exchange::jail_rootfs(&sandbox_id.to_string())? == Some(backings.origin) {
+        return Err(Status::failed_precondition(
+            "the running VM boots from this attempt disk",
+        ));
+    }
+    Ok(true)
+}
+
+impl NodeManagerService {
+    pub(super) async fn prepare_encrypted_attempt_rootfs(
+        &self,
+        request: Request<PrepareEncryptedRootfsRequest>,
+    ) -> Result<Response<PrepareEncryptedRootfsResponse>, Status> {
+        self.authorize_peer(
+            &request,
+            "PrepareEncryptedAttemptRootfs",
+            ALLOW_NODE_ADMIN_OR_SBXMGR,
+        )?;
+        self.attempt_disk_gate.require_open(true)?;
+        let sandbox_id = super::encrypted_volumes::parse_sandbox_id(&request.get_ref().sandbox_id)?;
+        let service = self.clone();
+        self.run_owned_device_operation(
+            &sandbox_id.to_string(),
+            crate::lifecycle_limiter::LifecycleMethod::PrepareSandbox,
+            async move {
+                service
+                    .prepare_encrypted_rootfs_inner(sandbox_id, request.into_inner(), true)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Close the composite over an attempt clone before DeleteBtrfsSnapshot
+    /// removes it, so no device stack outlives the files it reads.
+    pub(super) async fn close_attempt_composite(
+        &self,
+        sandbox_id: &str,
+        snapshot_path: &str,
+    ) -> Result<(), Status> {
+        let sandbox_id = super::encrypted_volumes::parse_sandbox_id(sandbox_id)?;
+        let _device = self
+            .sandbox_device_stack_lock(&sandbox_id)
+            .await
+            .lock_owned()
+            .await;
+        let clone_dir = PathBuf::from(snapshot_path);
+        let checked = clone_dir.clone();
+        let close = self
+            .off_runtime("check attempt composite", move || {
+                composite_to_close(&sandbox_id, &checked)
+            })
+            .await?;
+        if close {
+            crate::rootfs_dmcrypt::release(&sandbox_id, &clone_dir.join(ROOTFS))
+                .await
+                .map_err(|error| {
+                    Status::unavailable(format!("close attempt composite: {error}"))
+                })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
