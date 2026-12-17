@@ -789,7 +789,7 @@ async fn pod_ip_wait_arbitrates_refusal_boundaries(
             &target,
             deadline,
             Some(&refusal),
-            None,
+            super::super::super::wait_ready::PreIpWaitOptions::default(),
         );
         tokio::pin!(wait_fut);
         async fn assert_stalled_lookup_settles_at_deadline<F>(
@@ -977,7 +977,10 @@ async fn pod_ip_wait_arbitrates_refusal_boundaries(
         ) => assert!(message.contains("node memory admission refused")),
         (
             RefusalBoundary::ConcurrentRefusalLetsCachedIpWinBeforeDeadline,
-            Ok(Some((pod_ip, super::super::super::support::PodIpSource::Published))),
+            Ok(super::super::super::wait_ready::PodIpWaitOutcome::Assigned(
+                pod_ip,
+                super::super::super::support::PodIpSource::Published,
+            )),
         ) => assert_eq!(pod_ip.to_string(), "127.0.0.1"),
         (_, other) => panic!("{boundary:?}: unexpected outcome {other:?}"),
     }

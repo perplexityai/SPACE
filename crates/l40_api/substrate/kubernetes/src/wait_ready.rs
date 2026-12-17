@@ -41,6 +41,94 @@ pub(crate) enum PodGet<T = std::sync::Arc<SandboxPodView>> {
     TimedOut,
 }
 
+/// Whether a readiness wait detects Kueue GPU admission timeouts for an owned
+/// pod. Only the owned create path (with a pinned pod UID) enables detection;
+/// wake and joined-create waits are observe-only. The wait itself never
+/// deletes the pod — owned create retires the execution record first and only
+/// then issues the UID + `resourceVersion`-fenced delete.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) enum KueueAdmissionTimeoutAction {
+    #[default]
+    ObserveOnly,
+    DetectOwnedPod,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct KueueAdmissionTimeout {
+    pub(super) pod_uid: PodUid,
+    pub(super) resource_version: PodResourceVersion,
+    pub(super) timeout: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ReflectPodIpOutcome {
+    Assigned((PodIp, PodIpSource), &'static str),
+    TimedOut,
+    KueueAdmissionTimedOut(KueueAdmissionTimeout),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) enum PodIpWaitOutcome {
+    Assigned(PodIp, PodIpSource),
+    TimedOut,
+    KueueAdmissionTimedOut(KueueAdmissionTimeout),
+}
+
+#[allow(dead_code)]
+pub(super) enum OwnedCreatePodProxyOutcome {
+    Ready(PodIp, Box<ExecutionBinding>),
+    KueueAdmissionTimedOut(KueueAdmissionTimeout),
+}
+
+#[allow(dead_code)]
+pub(super) struct OwnedCreateKueueWait<'a> {
+    pub refused_rvs: Option<&'a std::collections::HashSet<String>>,
+    pub gate_timer: &'a mut KueueGateTimer,
+}
+
+#[derive(Default)]
+pub(super) struct PreIpWaitOptions<'a> {
+    pub handoff: Option<&'a PreIpHandoff>,
+    pub kueue_timeout_action: KueueAdmissionTimeoutAction,
+    pub refused_kueue_rvs: Option<&'a std::collections::HashSet<String>>,
+    pub kueue_gate_timer: Option<&'a mut KueueGateTimer>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KueueGateTimer {
+    active: Option<(Option<Box<str>>, Instant)>,
+}
+
+impl KueueGateTimer {
+    /// Returns the start instant for `pod_uid`'s current continuous gated
+    /// streak, resetting to `now` whenever the observed pod UID changes.
+    fn record_gated(&mut self, pod_uid: Option<&str>, now: Instant) -> Instant {
+        match &mut self.active {
+            Some((recorded_uid, since)) if recorded_uid.as_deref() == pod_uid => *since,
+            slot => {
+                *slot = Some((pod_uid.map(Box::from), now));
+                now
+            }
+        }
+    }
+
+    fn since(&self) -> Option<Instant> {
+        self.active.as_ref().map(|(_, since)| *since)
+    }
+
+    fn matches_uid(&self, pod_uid: Option<&str>) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|(recorded_uid, _)| recorded_uid.as_deref() == pod_uid)
+    }
+
+    fn clear(&mut self) {
+        self.active = None;
+    }
+}
+
 pub(crate) type PodVersion = (Option<String>, Option<String>);
 type WaitPodStep = Option<Result<(PodIp, Option<Option<u64>>), bool>>;
 type RevalidatedWaitPod =
@@ -51,8 +139,67 @@ fn pod_version(p: &SandboxPodView) -> PodVersion {
         p.resource_version().map(str::to_owned),
     )
 }
+fn parse_numeric_rv(pod: &SandboxPodView) -> Option<u64> {
+    pod.resource_version()?.parse::<u64>().ok()
+}
+fn pod_is_strictly_newer(candidate: &SandboxPodView, baseline: &SandboxPodView) -> bool {
+    if candidate.uid().is_some() && candidate.uid() == baseline.uid() {
+        match (parse_numeric_rv(candidate), parse_numeric_rv(baseline)) {
+            (Some(c), Some(b)) => c > b,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+fn prefer_newer_pod_observation(
+    cached: Option<std::sync::Arc<SandboxPodView>>,
+    fallback: Option<&std::sync::Arc<SandboxPodView>>,
+) -> Option<std::sync::Arc<SandboxPodView>> {
+    match (cached, fallback) {
+        (Some(c), Some(fb)) if pod_is_strictly_newer(fb, &c) => Some(std::sync::Arc::clone(fb)),
+        (Some(c), _) => Some(c),
+        (None, Some(fb)) => Some(std::sync::Arc::clone(fb)),
+        (None, None) => None,
+    }
+}
 pub(super) fn is_terminal_or_deleting(pod: &SandboxPodView) -> bool {
     terminal_pod_phase(pod).is_some() || pod.is_deleting()
+}
+fn is_kueue_gpu_admission_gated_unbound(pod: &SandboxPodView) -> bool {
+    pod.requests_gpu()
+        && pod.has_kueue_scheduling_gate()
+        && assigned_pod_node_name(pod).is_none()
+        && assigned_pod_ip(pod).ok().flatten().is_none()
+}
+
+fn kueue_timeout_from_pod(
+    sandbox_id: SandboxId,
+    pod_name: &str,
+    pod: &SandboxPodView,
+    timeout: Duration,
+) -> Option<KueueAdmissionTimeout> {
+    let (Some(pod_uid), Some(resource_version)) = (
+        pod.uid().and_then(|u| u.parse::<PodUid>().ok()),
+        pod.resource_version()
+            .and_then(|rv| PodResourceVersion::parse(rv).ok()),
+    ) else {
+        tracing::warn!(
+            target: LOG_TARGET,
+            sandbox_id = %sandbox_id,
+            pod_name,
+            pod_uid = ?pod.uid(),
+            resource_version = ?pod.resource_version(),
+            timeout_ms = timeout.as_millis() as u64,
+            "skipping Kueue admission timeout: pod identity or resourceVersion is missing"
+        );
+        return None;
+    };
+    Some(KueueAdmissionTimeout {
+        pod_uid,
+        resource_version,
+        timeout,
+    })
 }
 fn check_pod_schedulable(pod: &SandboxPodView) -> Result<(), SubstrateError> {
     let Some(msg) = unbound_unschedulable_message(pod) else {
@@ -146,12 +293,16 @@ impl KubernetesSubstrate {
         closed: bool,
         fallback_since: &mut Option<Instant>,
         skipped: &Option<(PodVersion, Instant)>,
+        refused_kueue_rvs: Option<&std::collections::HashSet<String>>,
     ) -> bool {
         let now = Instant::now();
         let deg_at = self.pod_reflector_degrade_at(now, closed, fallback_since);
-        let cached = self
-            .lookup_sandbox_pod(target.pod_name)
-            .filter(|pod| target.names(pod) && !is_skipped_cached_pod(skipped.as_ref(), pod, now));
+        let cached = self.lookup_sandbox_pod(target.pod_name).filter(|pod| {
+            target.names(pod)
+                && !is_skipped_cached_pod(skipped.as_ref(), pod, now)
+                && !refused_kueue_rvs
+                    .is_some_and(|rvs| pod.resource_version().is_some_and(|rv| rvs.contains(rv)))
+        });
         let alive_ok = for_terminal_or_absent || deg_at.is_none();
         cached
             .as_deref()
@@ -237,9 +388,16 @@ impl KubernetesSubstrate {
         target: &PodProxyWaitTarget<'_>,
         deadline: Instant,
         observed: &tokio::sync::watch::Sender<Option<SandboxPodView>>,
-        handoff: Option<&PreIpHandoff>,
-    ) -> Result<Option<((PodIp, PodIpSource), &'static str)>, SubstrateError> {
+        options: PreIpWaitOptions<'_>,
+    ) -> Result<ReflectPodIpOutcome, SubstrateError> {
         let PodProxyWaitTarget { pod_name, .. } = *target;
+        let handoff = options.handoff;
+        let effective_kueue_timeout = (matches!(
+            options.kueue_timeout_action,
+            KueueAdmissionTimeoutAction::DetectOwnedPod
+        ) && target.pod_uid.is_some())
+        .then_some(self.k8s.kueue_admission_timeout)
+        .flatten();
         let mut channel_closed = self.pod_events.is_closed();
         let mut rx = self.pod_events.subscribe();
         let started_at = Instant::now();
@@ -258,19 +416,68 @@ impl KubernetesSubstrate {
         let mut next_fallback_at: Option<Instant> = None;
         let mut snapshot: Option<LiveExecutionSnapshot> = None;
         let mut skipped_cached: Option<(PodVersion, Instant)> = None;
+        let mut local_gated_since = KueueGateTimer::default();
+        let gated_since = options.kueue_gate_timer.unwrap_or(&mut local_gated_since);
+        let mut fallback_pod: Option<std::sync::Arc<SandboxPodView>> = None;
+        let is_refused_rv = |pod: &SandboxPodView| {
+            options
+                .refused_kueue_rvs
+                .is_some_and(|rvs| pod.resource_version().is_some_and(|rv| rvs.contains(rv)))
+        };
 
         while Instant::now() < deadline {
             let mut unverified_terminal_or_absent = false;
-            match self.lookup_sandbox_pod(pod_name) {
+            let cached_pod = self.lookup_sandbox_pod(pod_name);
+            let effective_pod =
+                prefer_newer_pod_observation(cached_pod.clone(), fallback_pod.as_ref());
+            if let (Some(cached), Some(fb)) = (cached_pod.as_ref(), fallback_pod.as_ref())
+                && !pod_is_strictly_newer(fb, cached)
+            {
+                fallback_pod = None;
+            }
+            match effective_pod {
                 Some(pod) if target.names(&pod) => {
-                    seen_in_store = true;
-                    missing_checked_alive = false;
+                    if cached_pod.is_some() {
+                        seen_in_store = true;
+                        missing_checked_alive = false;
+                    }
+                    let cur_version = pod_version(&pod);
                     if is_terminal_or_deleting(&pod) {
+                        gated_since.clear();
                         skipped_cached = None;
                         unverified_terminal_or_absent =
                             !verified_terminal_or_absent && !same_term(&checked_terminal, &pod);
                     } else if !is_skipped_cached_pod(skipped_cached.as_ref(), &pod, Instant::now())
                     {
+                        if is_kueue_gpu_admission_gated_unbound(&pod) {
+                            if is_refused_rv(&pod) {
+                                skipped_cached =
+                                    skip_cached_until(cur_version, (started_at, deadline));
+                                continue;
+                            }
+                            if let Some(kueue_timeout) = effective_kueue_timeout {
+                                let now = Instant::now();
+                                let since = gated_since.record_gated(pod.uid(), now);
+                                if since
+                                    .checked_add(kueue_timeout)
+                                    .is_some_and(|due| due <= deadline && now >= due)
+                                {
+                                    if let Some(kt) = kueue_timeout_from_pod(
+                                        sandbox_id,
+                                        pod_name,
+                                        &pod,
+                                        kueue_timeout,
+                                    ) {
+                                        return Ok(ReflectPodIpOutcome::KueueAdmissionTimedOut(kt));
+                                    }
+                                    skipped_cached =
+                                        skip_cached_until(cur_version, (started_at, deadline));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            gated_since.clear();
+                        }
                         verified_terminal_or_absent = false;
                         checked_terminal = None;
                         terminal_retry_at = None;
@@ -287,24 +494,39 @@ impl KubernetesSubstrate {
                                 if let (Some(h), Some(rv)) = (handoff, live_rv) {
                                     h.record_live_get(rv);
                                 }
-                                return Ok(Some(((pod_ip, PodIpSource::Published), "reflector")));
+                                return Ok(ReflectPodIpOutcome::Assigned(
+                                    (pod_ip, PodIpSource::Published),
+                                    "reflector",
+                                ));
                             }
                             None => {
                                 observed.send_replace(None);
-                                return Ok(None);
+                                return Ok(ReflectPodIpOutcome::TimedOut);
                             }
                             Some(Err(is_term)) => unverified_terminal_or_absent = is_term,
                         }
                     }
                 }
-                Some(_) => skipped_cached = None,
+                Some(_) => {
+                    gated_since.clear();
+                    fallback_pod = None;
+                    skipped_cached = None;
+                }
                 None if seen_in_store => {
+                    // Cache miss after a watch fault or relist is not concrete
+                    // evidence that the pod was admitted or deleted; preserve
+                    // `gated_since` and `fallback_pod` until a live
+                    // observation invalidates them.
                     skipped_cached = None;
                     checked_terminal = None;
                     unverified_terminal_or_absent =
                         !verified_terminal_or_absent && !missing_checked_alive;
                 }
-                None => skipped_cached = None,
+                None => {
+                    // Reflector cache has not seen this pod yet; preserve any
+                    // `gated_since` state fed by fallback GET observations.
+                    skipped_cached = None;
+                }
             }
 
             let now = Instant::now();
@@ -312,6 +534,26 @@ impl KubernetesSubstrate {
                 break;
             }
             let skip_due = skipped_cached.as_ref().map(|(_, due)| *due);
+            let has_checkable_gated_pod = prefer_newer_pod_observation(
+                self.lookup_sandbox_pod(pod_name),
+                fallback_pod.as_ref(),
+            )
+            .is_some_and(|pod| {
+                target.names(&pod)
+                    && !is_terminal_or_deleting(&pod)
+                    && is_kueue_gpu_admission_gated_unbound(&pod)
+                    && !is_refused_rv(&pod)
+                    && gated_since.matches_uid(pod.uid())
+            });
+            let kueue_due = has_checkable_gated_pod
+                .then_some(effective_kueue_timeout)
+                .flatten()
+                .and_then(|timeout| {
+                    gated_since
+                        .since()
+                        .and_then(|since| since.checked_add(timeout))
+                })
+                .map(|due| skip_due.map_or(due, |s| due.max(s)));
             let deg_at = self.pod_reflector_degrade_at(now, channel_closed, &mut fallback_since);
             if unverified_terminal_or_absent {
                 next_fallback_at = Some(deadline.min(terminal_retry_at.unwrap_or(now)));
@@ -336,7 +578,10 @@ impl KubernetesSubstrate {
             }
             next_fallback_at = next_fallback_at.into_iter().chain(skip_due).min();
 
-            let wait_until = next_fallback_at.map_or(deadline, |due| deadline.min(due));
+            let wait_until = next_fallback_at
+                .into_iter()
+                .chain(kueue_due)
+                .fold(deadline, Instant::min);
             if channel_closed {
                 tokio::time::sleep_until(wait_until).await;
             } else if Instant::now() < wait_until
@@ -349,6 +594,30 @@ impl KubernetesSubstrate {
             }
 
             let now = Instant::now();
+            if let (Some(kueue_timeout), Some(due)) = (effective_kueue_timeout, kueue_due)
+                && due <= deadline
+                && now >= due
+                && let Some(pod) = prefer_newer_pod_observation(
+                    self.lookup_sandbox_pod(pod_name),
+                    fallback_pod.as_ref(),
+                )
+                .filter(|pod| {
+                    target.names(pod)
+                        && !is_terminal_or_deleting(pod)
+                        && !is_skipped_cached_pod(skipped_cached.as_ref(), pod, now)
+                })
+                && is_kueue_gpu_admission_gated_unbound(&pod)
+                && !is_refused_rv(&pod)
+                && gated_since.matches_uid(pod.uid())
+            {
+                if let Some(kt) = kueue_timeout_from_pod(sandbox_id, pod_name, &pod, kueue_timeout)
+                {
+                    return Ok(ReflectPodIpOutcome::KueueAdmissionTimedOut(kt));
+                }
+                fallback_pod = None;
+                skipped_cached = skip_cached_until(pod_version(&pod), (started_at, deadline));
+                continue;
+            }
             if now >= deadline {
                 break;
             }
@@ -357,7 +626,9 @@ impl KubernetesSubstrate {
             }
 
             let cached = self.lookup_sandbox_pod(pod_name).filter(|pod| {
-                target.names(pod) && !is_skipped_cached_pod(skipped_cached.as_ref(), pod, now)
+                target.names(pod)
+                    && !is_skipped_cached_pod(skipped_cached.as_ref(), pod, now)
+                    && !is_refused_rv(pod)
             });
             let deg_at = self.pod_reflector_degrade_at(now, channel_closed, &mut fallback_since);
             let healthy_now = deg_at.is_none();
@@ -383,11 +654,12 @@ impl KubernetesSubstrate {
                 continue;
             }
 
+            let fallback_deadline = kueue_due.map_or(deadline, |due| due.min(deadline));
             let mut unseen_dispatched = false;
             let admitted = self
                 .acquire_readiness_fallback_permit(
                     pod_name,
-                    deadline,
+                    fallback_deadline,
                     &mut rx,
                     &mut channel_closed,
                     |is_closed| {
@@ -397,6 +669,7 @@ impl KubernetesSubstrate {
                             is_closed,
                             &mut fallback_since,
                             &skipped_cached,
+                            options.refused_kueue_rvs,
                         )
                     },
                 )
@@ -407,11 +680,11 @@ impl KubernetesSubstrate {
                         sandbox_id,
                         target,
                         crate::pod_ops::ReadinessFallbackLookup {
-                            deadline,
+                            deadline: fallback_deadline,
                             bypass_settled_cache: false,
                             for_terminal_or_absent: is_term,
                             skipped_cached: skipped_cached.as_ref(),
-                            refused_kueue_rvs: None,
+                            refused_kueue_rvs: options.refused_kueue_rvs,
                         },
                         &permit,
                         observed,
@@ -446,12 +719,41 @@ impl KubernetesSubstrate {
             match outcome {
                 ReadinessFallback::DeferredInGrace => {}
                 ReadinessFallback::Ip(resolved, rv) => {
+                    gated_since.clear();
                     if let (Some(h), PodIpSource::Published) = (handoff, resolved.1) {
                         h.record_live_get(rv);
                     }
-                    return Ok(Some((resolved, "fallback_get")));
+                    return Ok(ReflectPodIpOutcome::Assigned(resolved, "fallback_get"));
                 }
-                ReadinessFallback::PendingAlive(_) => {
+                ReadinessFallback::PendingAlive(observed_pod) => {
+                    if let Some(pod) = observed_pod.as_ref().filter(|p| {
+                        target.names(p)
+                            && !is_terminal_or_deleting(p)
+                            && is_kueue_gpu_admission_gated_unbound(p)
+                            && !is_refused_rv(p)
+                    }) {
+                        if let Some(kueue_timeout) = effective_kueue_timeout {
+                            let now = Instant::now();
+                            let since = gated_since.record_gated(pod.uid(), now);
+                            if since
+                                .checked_add(kueue_timeout)
+                                .is_some_and(|due| due <= deadline && now >= due)
+                            {
+                                if let Some(kt) =
+                                    kueue_timeout_from_pod(sandbox_id, pod_name, pod, kueue_timeout)
+                                {
+                                    return Ok(ReflectPodIpOutcome::KueueAdmissionTimedOut(kt));
+                                }
+                                fallback_pod = None;
+                            } else {
+                                fallback_pod = Some(std::sync::Arc::clone(pod));
+                            }
+                        }
+                    } else {
+                        gated_since.clear();
+                        fallback_pod = observed_pod
+                            .filter(|pod| target.names(pod) && !is_terminal_or_deleting(pod));
+                    }
                     if is_term {
                         if let Some(tp) = cached.as_deref().filter(|p| is_terminal_or_deleting(p)) {
                             checked_terminal = Some(pod_term_key(tp));
@@ -466,11 +768,39 @@ impl KubernetesSubstrate {
                     terminal_retry_at = None;
                 }
                 ReadinessFallback::TerminalOrAbsent => {
+                    gated_since.clear();
+                    fallback_pod = None;
                     verified_terminal_or_absent = true;
                     terminal_retry_at = None;
                 }
                 ReadinessFallback::TimedOut { dispatched_get } => {
-                    if !dispatched_get {
+                    let now = Instant::now();
+                    if let (Some(kueue_timeout), Some(due)) = (effective_kueue_timeout, kueue_due)
+                        && due <= deadline
+                        && now >= due
+                        && let Some(pod) = prefer_newer_pod_observation(
+                            self.lookup_sandbox_pod(pod_name),
+                            fallback_pod.as_ref(),
+                        )
+                        .filter(|pod| {
+                            target.names(pod)
+                                && !is_terminal_or_deleting(pod)
+                                && !is_skipped_cached_pod(skipped_cached.as_ref(), pod, now)
+                        })
+                        && is_kueue_gpu_admission_gated_unbound(&pod)
+                        && !is_refused_rv(&pod)
+                        && gated_since.matches_uid(pod.uid())
+                    {
+                        if let Some(kt) =
+                            kueue_timeout_from_pod(sandbox_id, pod_name, &pod, kueue_timeout)
+                        {
+                            return Ok(ReflectPodIpOutcome::KueueAdmissionTimedOut(kt));
+                        }
+                        fallback_pod = None;
+                        skipped_cached =
+                            skip_cached_until(pod_version(&pod), (started_at, deadline));
+                    }
+                    if !dispatched_get && !kueue_due.is_some_and(|due| due < deadline) {
                         backoff = deadline;
                     }
                     if !seen_in_store && !unseen_done {
@@ -485,7 +815,7 @@ impl KubernetesSubstrate {
             next_fallback_at = Some(backoff);
         }
 
-        Ok(None)
+        Ok(ReflectPodIpOutcome::TimedOut)
     }
 
     async fn step_cached_wait_pod(
@@ -768,15 +1098,21 @@ impl KubernetesSubstrate {
         target: &PodProxyWaitTarget<'_>,
         deadline: Instant,
         refusal: Option<&(super::pod_sandbox_rejections::RejectionWait, bool)>,
-        handoff: Option<&PreIpHandoff>,
-    ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
+        options: PreIpWaitOptions<'_>,
+    ) -> Result<PodIpWaitOutcome, SubstrateError> {
         let PodProxyWaitTarget {
             pod_name,
             pod_uid,
             generation,
         } = *target;
         let default_handoff = PreIpHandoff::default();
-        let handoff = Some(handoff.unwrap_or(&default_handoff));
+        let handoff = Some(options.handoff.unwrap_or(&default_handoff));
+        let reflect_options = PreIpWaitOptions {
+            handoff,
+            kueue_timeout_action: options.kueue_timeout_action,
+            refused_kueue_rvs: options.refused_kueue_rvs,
+            kueue_gate_timer: options.kueue_gate_timer,
+        };
         let started_at = Instant::now();
         let recorded_refusal = || refusal.and_then(|(wait, fail_fast)| wait.recorded(*fail_fast));
         let has_cached_pod_ip = || {
@@ -844,15 +1180,18 @@ impl KubernetesSubstrate {
                 },
             }
         };
-        if let Some(resolved) = initial_ip {
+        if let Some((ip, source)) = initial_ip {
+            if let Some(timer) = reflect_options.kueue_gate_timer {
+                timer.clear();
+            }
             record_pod_ip_ready(metric_identity, sandbox_id, started_at, "cached");
-            return Ok(Some(resolved));
+            return Ok(PodIpWaitOutcome::Assigned(ip, source));
         }
         if let Some(rejection) = recorded_refusal() {
             return Err(rejection);
         }
         if Instant::now() >= deadline {
-            return Ok(None);
+            return Ok(PodIpWaitOutcome::TimedOut);
         }
 
         let raced = async {
@@ -862,7 +1201,11 @@ impl KubernetesSubstrate {
             // Both waits are large futures; keep them off the caller's stack.
             let kubernetes = Box::pin(
                 self.reflect_until_pod_ip_assigned(
-                    sandbox_id, target, deadline, &observed, handoff,
+                    sandbox_id,
+                    target,
+                    deadline,
+                    &observed,
+                    reflect_options,
                 )
                 .instrument(tracing::info_span!(
                     "substrate.k8s.reflect_pod_ip",
@@ -881,7 +1224,7 @@ impl KubernetesSubstrate {
             tokio::select! {
                 kubernetes = kubernetes => kubernetes,
                 Some(pod_ip) = node_reported => {
-                    Ok(Some(((pod_ip, PodIpSource::NodeReported), "node")))
+                    Ok(ReflectPodIpOutcome::Assigned((pod_ip, PodIpSource::NodeReported), "node"))
                 }
             }
         };
@@ -889,7 +1232,7 @@ impl KubernetesSubstrate {
             biased;
             outcome = timeout_at(deadline, raced) => match outcome {
                 Ok(Ok(resolved)) => resolved,
-                Err(_) => None,
+                Err(_) => ReflectPodIpOutcome::TimedOut,
                 Ok(Err(err)) => return Err(recorded_refusal().unwrap_or(err)),
             },
             rejection = async {
@@ -899,14 +1242,20 @@ impl KubernetesSubstrate {
                 }
             } => return Err(rejection),
         };
-        if let Some((resolved, label)) = resolved {
-            record_pod_ip_ready(metric_identity, sandbox_id, started_at, label);
-            return Ok(Some(resolved));
+        match resolved {
+            ReflectPodIpOutcome::Assigned((ip, source), label) => {
+                record_pod_ip_ready(metric_identity, sandbox_id, started_at, label);
+                return Ok(PodIpWaitOutcome::Assigned(ip, source));
+            }
+            ReflectPodIpOutcome::KueueAdmissionTimedOut(kt) => {
+                return Ok(PodIpWaitOutcome::KueueAdmissionTimedOut(kt));
+            }
+            ReflectPodIpOutcome::TimedOut => {}
         }
         if let Some(rejection) = recorded_refusal() {
             return Err(rejection);
         }
-        Ok(None)
+        Ok(PodIpWaitOutcome::TimedOut)
     }
 
     pub(super) fn wait_for_pod_proxy_reachable<'a>(
@@ -921,12 +1270,56 @@ impl KubernetesSubstrate {
         // the outer budget swallows it into a generic phase-less one.
         phase_deadline: Instant,
     ) -> BoxedReadinessFuture<'a, (PodIp, ExecutionBinding)> {
+        Box::pin(async move {
+            let data_plane_deadline = Instant::now()
+                .checked_add(self.k8s.create_data_plane_ready_timeout)
+                .map_or(phase_deadline, |d| d.min(phase_deadline));
+            match self
+                .wait_for_pod_proxy_reachable_unboxed(
+                    metric_identity,
+                    sandbox_id,
+                    target,
+                    phase,
+                    data_plane_deadline,
+                    PreIpWaitOptions {
+                        handoff: None,
+                        kueue_timeout_action: KueueAdmissionTimeoutAction::ObserveOnly,
+                        refused_kueue_rvs: None,
+                        kueue_gate_timer: None,
+                    },
+                )
+                .await?
+            {
+                OwnedCreatePodProxyOutcome::Ready(pod_ip, binding) => Ok((pod_ip, *binding)),
+                OwnedCreatePodProxyOutcome::KueueAdmissionTimedOut(_) => {
+                    unreachable!("observe-only proxy wait cannot emit KueueAdmissionTimedOut")
+                }
+            }
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn wait_for_owned_create_pod_proxy_reachable<'a>(
+        &'a self,
+        metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
+        sandbox_id: SandboxId,
+        target: PodProxyWaitTarget<'a>,
+        phase: &'static str,
+        data_plane_deadline: Instant,
+        kueue_wait: OwnedCreateKueueWait<'a>,
+    ) -> BoxedReadinessFuture<'a, OwnedCreatePodProxyOutcome> {
         Box::pin(self.wait_for_pod_proxy_reachable_unboxed(
             metric_identity,
             sandbox_id,
             target,
             phase,
-            phase_deadline,
+            data_plane_deadline,
+            PreIpWaitOptions {
+                handoff: None,
+                kueue_timeout_action: KueueAdmissionTimeoutAction::DetectOwnedPod,
+                refused_kueue_rvs: kueue_wait.refused_rvs,
+                kueue_gate_timer: Some(kueue_wait.gate_timer),
+            },
         ))
     }
 
@@ -936,12 +1329,11 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         target: PodProxyWaitTarget<'_>,
         phase: &'static str,
-        phase_deadline: Instant,
-    ) -> Result<(PodIp, ExecutionBinding), SubstrateError> {
+        deadline: Instant,
+        options: PreIpWaitOptions<'_>,
+    ) -> Result<OwnedCreatePodProxyOutcome, SubstrateError> {
         let started_at = Instant::now();
         let mut connect_attempts = 0u64;
-        let deadline =
-            (Instant::now() + self.k8s.create_data_plane_ready_timeout).min(phase_deadline);
         let sandbox_id_string = sandbox_id.to_string();
 
         // A pod whose sandbox the node refuses never gets an IP: kubelet
@@ -957,14 +1349,17 @@ impl KubernetesSubstrate {
             (self.pod_sandbox_rejections.register(pod_uid), fail_fast)
         });
         let handoff = PreIpHandoff::default();
-        let pod_ip = self
+        let ip_outcome = self
             .wait_for_pod_ip_assignment(
                 metric_identity,
                 sandbox_id,
                 &target,
                 deadline,
                 refusal.as_ref(),
-                Some(&handoff),
+                PreIpWaitOptions {
+                    handoff: Some(&handoff),
+                    ..options
+                },
             )
             .instrument(tracing::info_span!(
                 "substrate.k8s.wait_pod_ip",
@@ -975,20 +1370,26 @@ impl KubernetesSubstrate {
             ))
             .await?;
         drop(refusal);
-        let Some((mut pod_ip, mut source)) = pod_ip else {
-            record_pod_proxy_wait_timeout(metric_identity, sandbox_id, started_at);
-            // Pod never reached scheduled / IP-assigned in the window. No
-            // node-mgr probe ran on this path, so the message names only
-            // the phase that stalled; the create path's defer-cleanup
-            // decision keys off the `Timeout` variant itself, not a
-            // node-mgr label.
-            let phase = WaitReadyTimeoutPhase::PodNeverReady;
-            return Err(SubstrateError::Timeout {
-                message: format!(
-                    "timed out waiting for sandbox pod to become ready (phase: {phase})"
-                ),
-                phase: Some(phase),
-            });
+        let (mut pod_ip, mut source) = match ip_outcome {
+            PodIpWaitOutcome::Assigned(pod_ip, source) => (pod_ip, source),
+            PodIpWaitOutcome::KueueAdmissionTimedOut(kt) => {
+                return Ok(OwnedCreatePodProxyOutcome::KueueAdmissionTimedOut(kt));
+            }
+            PodIpWaitOutcome::TimedOut => {
+                record_pod_proxy_wait_timeout(metric_identity, sandbox_id, started_at);
+                // Pod never reached scheduled / IP-assigned in the window. No
+                // node-mgr probe ran on this path, so the message names only
+                // the phase that stalled; the create path's defer-cleanup
+                // decision keys off the `Timeout` variant itself, not a
+                // node-mgr label.
+                let phase = WaitReadyTimeoutPhase::PodNeverReady;
+                return Err(SubstrateError::Timeout {
+                    message: format!(
+                        "timed out waiting for sandbox pod to become ready (phase: {phase})"
+                    ),
+                    phase: Some(phase),
+                });
+            }
         };
         let mut state = PostIpProxyState::new(self, &target, (pod_ip, source), &handoff);
 
@@ -1018,9 +1419,9 @@ impl KubernetesSubstrate {
                     started_at,
                     connect_started_at,
                 );
-                return Ok((
+                return Ok(OwnedCreatePodProxyOutcome::Ready(
                     pod_ip,
-                    ExecutionBinding {
+                    Box::new(ExecutionBinding {
                         execution_object_id: target
                             .pod_uid
                             .map(ToOwned::to_owned)
@@ -1030,7 +1431,7 @@ impl KubernetesSubstrate {
                             self.k8s.sandbox_proxy_port,
                         )?,
                         execution_generation: execution_generation_to_u64(target.generation)?,
-                    },
+                    }),
                 ));
             }
 

@@ -20,7 +20,6 @@ const SUCCEEDED_POD_SUSPEND_PUBLICATION_GRACE: Duration = Duration::from_secs(18
 #[derive(Debug)]
 pub(crate) enum ReadinessFallback {
     Ip((PodIp, PodIpSource), Option<u64>),
-    #[allow(dead_code)] // Consumed by the stacked Kueue wait_ready state-machine PR.
     PendingAlive(Option<std::sync::Arc<SandboxPodView>>),
     TerminalOrAbsent,
     DeferredInGrace,
