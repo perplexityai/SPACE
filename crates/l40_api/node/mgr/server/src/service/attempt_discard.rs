@@ -113,17 +113,18 @@ pub(super) fn discard_in(
 }
 
 /// The handler's work under its locks: find what the jail at `jail_root`
-/// boots, then discard from the sandbox at `sandbox_dir`. A missing sandbox
-/// has nothing to discard.
+/// boots, then whether a VM is `live`, then discard from the sandbox at
+/// `sandbox_dir`. A missing sandbox has nothing to discard.
 fn discard_at(
     sandbox_dir: &Path,
     jail_root: &Path,
     disk: &AttemptDisk,
-    live: bool,
+    live: impl FnOnce() -> Result<bool, Status>,
 ) -> Result<bool, Status> {
     // Any rootfs still bound into the jail counts as booted, even without a
     // running VM: fail closed.
     let booted = jail_rootfs_at(jail_root)?;
+    let live = live()?;
     match trusted_paths::open_directory(sandbox_dir) {
         Ok(sandbox) => discard_in(&sandbox, disk, booted, live),
         Err(error) if error.code() == tonic::Code::NotFound => Ok(false),
@@ -153,9 +154,10 @@ impl NodeManagerService {
             service
                 .off_runtime("discard attempt disk", move || {
                     let _gate = gate;
-                    let live =
-                        super::runtime::firecracker_before_jail_rebuild(&sandbox_id)?.is_some();
                     let jail_root = pplx_space_host_layout::paths::jail_root(&sandbox_id);
+                    let live = || {
+                        Ok(super::runtime::firecracker_before_jail_rebuild(&sandbox_id)?.is_some())
+                    };
                     let was_present =
                         discard_at(disk.sandbox_dir().as_ref(), &jail_root, &disk, live)?;
                     Ok(Response::new(DiscardAttemptDiskResponse { was_present }))

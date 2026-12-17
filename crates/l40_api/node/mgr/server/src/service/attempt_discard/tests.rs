@@ -194,7 +194,15 @@ fn a_booted_unrelated_or_encrypted_clone_is_refused_unchanged() {
 #[test]
 #[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
 fn the_handler_path_refuses_a_clone_bound_into_the_jail() {
-    use nix::mount::{MsFlags, mount, umount};
+    use nix::mount::{MntFlags, MsFlags, mount, umount2};
+    /// Detaches the bind even if the test panics while it's mounted.
+    struct Bind<'a>(&'a Path);
+    impl Drop for Bind<'_> {
+        fn drop(&mut self) {
+            let _ = umount2(self.0, MntFlags::MNT_DETACH);
+        }
+    }
+    let not_live = || Ok(false);
     let Some(fx) = Fixture::new() else { return };
     fx.make_clone();
     // The jail binds the attempt's rootfs, as a launch from the clone does.
@@ -211,13 +219,14 @@ fn the_handler_path_refuses_a_clone_bound_into_the_jail() {
         None::<&str>,
     )
     .unwrap();
-    let result = discard_at(&fx.root, &jail, &fx.disk, false);
-    umount(&bound).unwrap();
+    let bind = Bind(&bound);
+    let result = discard_at(&fx.root, &jail, &fx.disk, not_live);
+    drop(bind);
     refused(result, "PENDING_BOOTED");
     assert_eq!(bytes(&fx.clone_path()), b"E1");
     // Once the jail lets go, the same path discards it.
-    assert!(discard_at(&fx.root, &jail, &fx.disk, false).unwrap());
-    assert!(!discard_at(&fx.root.join("gone"), &jail, &fx.disk, false).unwrap());
+    assert!(discard_at(&fx.root, &jail, &fx.disk, not_live).unwrap());
+    assert!(!discard_at(&fx.root.join("gone"), &jail, &fx.disk, not_live).unwrap());
     fx.remove_subvolumes();
 }
 
