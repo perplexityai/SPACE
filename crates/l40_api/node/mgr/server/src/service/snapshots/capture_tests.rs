@@ -66,3 +66,28 @@ fn an_encrypted_attempt_clone_is_refused_before_its_name_is_published() {
     assert!(!snapshots.exists(), "nothing was created or published");
     super::super::launch_source::refuse_pending_trial_at(&snapshots).unwrap();
 }
+
+/// A warm-pool disk's plaintext cow.plain, with no cow.luks, passes the
+/// caller's encryption probe but is still refused before anything's published.
+#[test]
+fn a_pool_disk_attempt_clone_is_refused_before_its_name_is_published() {
+    let temp = tempfile::tempdir().unwrap();
+    let instance = temp.path().join("instance");
+    std::fs::create_dir(&instance).unwrap();
+    std::fs::write(instance.join("cow.plain"), "pool").unwrap();
+    let snapshots = temp.path().join("snapshots");
+    let attempt = super::super::launch_source::AttemptDisk::parse(
+        "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f",
+        "0193d1f4-6a2b-7c3d-8e4f-000000000001",
+    )
+    .unwrap()
+    .snapshot_name();
+    let refused = capture_instance_snapshot(&instance, &snapshots, attempt.as_ref(), true, false)
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        refused.message(),
+        "attempt disks aren't supported for encrypted sandboxes"
+    );
+    assert!(!snapshots.exists(), "nothing was created or published");
+}

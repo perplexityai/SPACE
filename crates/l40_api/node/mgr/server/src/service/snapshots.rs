@@ -60,6 +60,21 @@ fn capture_instance_snapshot(
 ) -> Result<(), Status> {
     let attempt = super::launch_source::is_attempt_name(name);
     super::attempt_disk_gate::refuse_encrypted_clone(attempt, encrypted)?;
+    // The caller's probe reads only cow.luks; a pool disk's cow.plain is
+    // refused here too, matching the launch-side check.
+    let markers = if attempt {
+        super::launch_source::ENCRYPTED_DISK_FILES.as_slice()
+    } else {
+        &[]
+    };
+    for file in markers {
+        let marked = match std::fs::symlink_metadata(instance_dir.join(file)) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(super::artifact_fs::error(error)),
+        };
+        super::attempt_disk_gate::refuse_encrypted_clone(attempt, marked)?;
+    }
     if !instance_dir.exists() {
         return Err(Status::not_found(format!(
             "instance dir not found: {}",
