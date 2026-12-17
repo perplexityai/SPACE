@@ -76,6 +76,7 @@ pub(crate) async fn require_events_auth(
         }
     };
 
+    let _revocation = state.revocation_cache.hold(session_id);
     // The wait for a sandbox on its way to a route can be long; a drain that
     // starts during it sends the client to another replica at once.
     let attached = tokio::select! {
@@ -106,13 +107,7 @@ pub(crate) async fn require_events_auth(
         token,
         last_event_id,
     });
-    let response = next.run(request).await;
-    // A refusal (including a bad tenant) has no stream to clean up the
-    // revocation entry installed by route resolution.
-    if !response.status().is_success() {
-        state.revocation_cache.forget(session_id);
-    }
-    response
+    next.run(request).await
 }
 
 pub(crate) async fn session_events(
@@ -311,6 +306,7 @@ pub(crate) struct ProcessSseState {
     finished: bool,
     shutdown_token: CancellationToken,
     start_permit: Option<NativeSessionAttachPermit>,
+    _revocation: RevocationHold,
     _stream_permit: AttachedStreamPermit,
 }
 
@@ -578,6 +574,7 @@ impl ProcessSseState {
         let shutdown_token = state.stream_shutdown_token.child_token();
 
         Ok(Self {
+            _revocation: state.revocation_cache.hold(session_id),
             state,
             session_id,
             attached,
@@ -861,12 +858,6 @@ impl ProcessSseState {
             }
             Err(error) => self.finish_with_error(error),
         }
-    }
-}
-
-impl Drop for ProcessSseState {
-    fn drop(&mut self) {
-        self.state.revocation_cache.forget(self.session_id);
     }
 }
 
@@ -1264,6 +1255,7 @@ pub(crate) struct FileWatchSseState {
     pending: VecDeque<Event>,
     finished: bool,
     shutdown_token: CancellationToken,
+    _revocation: RevocationHold,
     _stream_permit: AttachedStreamPermit,
 }
 
@@ -1293,6 +1285,7 @@ impl FileWatchSseState {
         let shutdown_token = state.stream_shutdown_token.child_token();
 
         Ok(Self {
+            _revocation: state.revocation_cache.hold(session_id),
             state,
             session_id,
             attached,
@@ -1335,12 +1328,6 @@ impl FileWatchSseState {
             retryable: true,
             details: Vec::new(),
         });
-    }
-}
-
-impl Drop for FileWatchSseState {
-    fn drop(&mut self) {
-        self.state.revocation_cache.forget(self.session_id);
     }
 }
 

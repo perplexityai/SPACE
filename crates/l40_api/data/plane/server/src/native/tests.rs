@@ -788,7 +788,8 @@ async fn native_auth_precedes_tenant_then_session_events() {
     }
     let id = DataPlaneSessionId::new_for_kind(SessionKind::Process);
     let fake = spawn_journal_fake(id, true, Arc::new(|_, _| vec![connected(), exited()])).await;
-    let app = router(fake_state(&fake.endpoint).await);
+    let state = fake_state(&fake.endpoint).await;
+    let app = router(state.clone());
     let refused = spawn_route_refusing_fake(|_| tonic::Status::unauthenticated("expired")).await;
     let expired = router(fake_state(&refused).await);
     let bearer = format!("Bearer {DATA_PLANE_TOKEN_PREFIX}{}", "c".repeat(64));
@@ -826,6 +827,7 @@ async fn native_auth_precedes_tenant_then_session_events() {
                 .unwrap();
         assert_eq!(response.status(), expected, "{auth:?} {tenant:?}");
         if expected == StatusCode::BAD_REQUEST {
+            assert_eq!(state.revocation_cache.cached_epoch(id), None);
             assert_eq!(
                 error_body(response).await["error"]["code"],
                 "invalid_request"
@@ -1815,6 +1817,12 @@ async fn open_revocation_checked_events(
     .await
     .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    read_started_events(response).await
+}
+
+async fn read_started_events(
+    response: Response,
+) -> (tokio::sync::mpsc::UnboundedReceiver<String>, String) {
     let mut body = response.into_body();
     let (chunk_tx, mut chunks) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -1846,17 +1854,24 @@ fn stdout_marker(data: &str) -> String {
 }
 
 #[tokio::test]
-async fn process_stream_survives_a_revocation_outage_within_the_staleness_bound() {
+async fn process_stream_survives_a_refused_retry_and_brief_revocation_outage() {
     if !binding_fake_test_process() {
         return;
     }
     let session_id = DataPlaneSessionId::new_for_kind(SessionKind::Process);
     let fake = spawn_revocation_fake(session_id).await;
-    let (mut chunks, mut seen) =
-        open_revocation_checked_events(&fake, session_id, RevocationTimings::default()).await;
+    let mut state = fake_state(&fake.endpoint).await;
+    state.revocation_check_interval = Duration::from_millis(20);
+    let first = get_session_events(&state, session_id, None).await;
+    assert_eq!(first.status(), StatusCode::OK);
+
+    // Before the first body is polled it still holds the process start permit.
+    let retry = get_session_events(&state, session_id, None).await;
+    assert_eq!(retry.status(), StatusCode::CONFLICT);
+    fake.answer(FakeRevocation::Down);
+    let (mut chunks, mut seen) = read_started_events(first).await;
 
     // Failed checks well inside the bound: output keeps flowing.
-    fake.answer(FakeRevocation::Down);
     tokio::time::timeout(Duration::from_secs(5), async {
         while fake.failed_answers() < 5 {
             tokio::time::sleep(Duration::from_millis(10)).await;

@@ -503,9 +503,41 @@ fn normalize_backend_endpoint(endpoint: &str) -> Result<String, tonic::transport
 pub(super) struct RevocationCache {
     pub(super) entries: DashMap<String, RevocationCacheEntry>,
     pub(super) orgs: DashMap<OrgId, OrgRevocationCacheEntry>,
+    holders: DashMap<DataPlaneSessionId, usize>,
+}
+
+pub(super) struct RevocationHold {
+    cache: Arc<RevocationCache>,
+    session_id: DataPlaneSessionId,
+}
+
+impl Drop for RevocationHold {
+    fn drop(&mut self) {
+        self.cache
+            .holders
+            .remove_if_mut(&self.session_id, |id, count| {
+                *count -= 1;
+                if *count != 0 {
+                    return false;
+                }
+                // Keep the session locked until eviction so a new attach can't race it.
+                self.cache.forget(*id);
+                true
+            });
+    }
 }
 
 impl RevocationCache {
+    /// Hold before resolving a route. A refused attach must not evict a live
+    /// stream's last confirmed verdict.
+    pub(super) fn hold(self: &Arc<Self>, session_id: DataPlaneSessionId) -> RevocationHold {
+        *self.holders.entry(session_id).or_default() += 1;
+        RevocationHold {
+            cache: Arc::clone(self),
+            session_id,
+        }
+    }
+
     pub(super) fn remember_active(
         &self,
         session_id: DataPlaneSessionId,

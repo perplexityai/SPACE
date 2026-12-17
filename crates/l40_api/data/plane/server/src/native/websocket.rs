@@ -90,6 +90,7 @@ pub(crate) async fn handle_socket(
         return;
     };
 
+    let _revocation = state.revocation_cache.hold(session_id);
     // Authenticating and resolving the route can wait on the client's first
     // frame, so race it against the drain: a socket that has not attached by
     // the time the drain starts is told to reconnect at once rather than
@@ -112,7 +113,6 @@ pub(crate) async fn handle_socket(
     };
     let Some(attached) = attached.filter(|_| !state.drain_started.is_cancelled()) else {
         crate::metrics::attach(session_id.kind().as_str(), "draining");
-        state.revocation_cache.forget(session_id);
         send_restart_close(&mut socket, DRAINING_CLOSE_REASON).await;
         return;
     };
@@ -121,7 +121,6 @@ pub(crate) async fn handle_socket(
     let tenant_span = match NATIVE_TENANT_LAYER.resolve(&headers) {
         Ok((_, span)) => span,
         Err(error) => {
-            state.revocation_cache.forget(session_id);
             let frame = DataPlaneServerFrame::Error {
                 code: DataPlaneErrorCode::AttachFrameInvalid,
                 message: error.to_string(),
@@ -170,11 +169,9 @@ pub(crate) async fn handle_socket(
     crate::metrics::attach(session_id.kind().as_str(), "ok");
     let _stream_permit = stream_permit;
     let _native_session_permit = native_session_permit;
-    let revocation_cache = Arc::clone(&state.revocation_cache);
     bridge_attached_session(state, session_id, attached, after_seq, socket)
         .instrument(tenant_span)
         .await;
-    revocation_cache.forget(session_id);
 }
 
 /// Authenticate a native WebSocket and resolve its session route by
