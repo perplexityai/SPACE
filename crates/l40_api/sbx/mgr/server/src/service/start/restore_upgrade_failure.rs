@@ -150,10 +150,16 @@ pub(super) fn restore_upgrade_failure_reason_code(
 /// - attempts keep-filesystem teardown of the new runtime first, and passes
 ///   `new_runtime_gone: Unknown` when it didn't finish. A held row keeps the
 ///   checkpoint pin it finds, but nothing here proves the disk is quiescent;
-/// - keeps its activation cleanup guard armed across the call. On `Ok` it
-///   completes the guard as a handled failure. On `Err` it lets the guard
-///   request the episode with its interrupted reason code, which has no
-///   automatic recovery policy, so an armed episode is never stranded;
+/// - keeps its activation cleanup guard armed across the call, and on `Ok`
+///   completes it as a handled failure. On an error,
+///   [`error_allows_ordinary_cleanup`] decides. A refusal is made before any
+///   safety fact is judged, for an episode this helper doesn't settle, so the
+///   caller lets the guard request it with its interrupted reason code. Any
+///   other error may have rolled back a decision to hold the row, and the
+///   guard's ordinary cleanup would return it to `suspended` without these
+///   checks. So the caller completes the guard as a handled failure instead,
+///   leaving the episode armed and unrequested, which nothing compensates at
+///   runtime, and reports it;
 /// - owns `job_id` on every result but `Quarantined`, the only one that
 ///   finishes it.
 ///
@@ -165,6 +171,13 @@ pub(super) fn restore_upgrade_failure_reason_code(
 /// request the cleanup executor already admitted can complete to `suspended`
 /// first, leaving this call `Superseded`, and quarantining doesn't recall
 /// work it already dispatched.
+/// Whether the guard may request ordinary cleanup after `error` from
+/// [`resolve_failed_restore_upgrade`]: only for a refusal, which changes no
+/// rows before any safety fact is judged.
+pub(crate) fn error_allows_ordinary_cleanup(error: &Status) -> bool {
+    error.code() == tonic::Code::FailedPrecondition
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is an independent input the activation's failure path already holds"

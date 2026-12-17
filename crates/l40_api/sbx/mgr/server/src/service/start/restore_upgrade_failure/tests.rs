@@ -463,6 +463,7 @@ fn an_unretired_runtime_upgrade_keeps_its_failure() {
 
         let error = resolution.unwrap_err();
         assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{phase}");
+        assert!(error_allows_ordinary_cleanup(&error), "{phase}");
         assert!(
             error
                 .message()
@@ -475,6 +476,40 @@ fn an_unretired_runtime_upgrade_keeps_its_failure() {
             "{phase}: the upgrade's boot cleanup settles the row"
         );
     }
+}
+
+/// A hold the database can't write rolls back, and the error mustn't hand
+/// the episode to ordinary cleanup, which would return the row to
+/// `suspended` without the checks that held it.
+#[test]
+fn a_hold_that_fails_to_write_keeps_the_episode_from_ordinary_cleanup() {
+    let upgrade = armed_upgrade(ActivationKind::Restore);
+    upgrade
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_quarantine BEFORE INSERT ON sandbox_quarantine_state
+             BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END",
+        )
+        .unwrap();
+    let before = upgrade.rows();
+
+    let resolution = upgrade.resolve(
+        &upgrade.failure(ActivationFailureStage::RestoreResume),
+        RestoreUpgradeEvidence {
+            new_runtime_gone: Verified::Unknown,
+            ..CONFIRMED
+        },
+    );
+
+    let error = resolution.unwrap_err();
+    assert!(!error_allows_ordinary_cleanup(&error), "{error}");
+    assert_eq!(
+        upgrade.rows(),
+        before,
+        "the request rolled back with the hold"
+    );
 }
 
 #[test]
