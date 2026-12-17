@@ -645,3 +645,75 @@ fn a_superseded_canonical_checkpoint_is_refused_for_adoption() {
     std::fs::write(sidecar.path().join("snapshot.json"), b"{").unwrap();
     refuse_superseded_checkpoint(sidecar.path(), Some(&e1)).unwrap();
 }
+
+/// A backup or eviction reupload that's the first operation on a row an
+/// upgrade bound to E1 refuses E0's stale canonical checkpoint, and the row
+/// stays unpinned.
+#[tokio::test]
+async fn backup_and_reupload_refuse_a_superseded_canonical_checkpoint() {
+    if !crate::service::tests::enter_route_test_process(&[
+        (
+            "SPACE_INTERNAL_API_ENDPOINT",
+            Some(std::ffi::OsStr::new("http://127.0.0.1:9")),
+        ),
+        (
+            "SPACE_INTERNAL_TOKEN",
+            Some(std::ffi::OsStr::new("superseded-checkpoint-test")),
+        ),
+    ]) {
+        return;
+    }
+    let (e0, e1) = executions();
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Suspended);
+    crate::db::upsert_sandbox_execution_metadata(&conn, &id, &e1).unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let snapshot_dir = cache.path().join(&id).join(LOCAL_SNAPSHOT_DIR);
+    write_runtime(&snapshot_dir, &e0);
+    for artifact in crate::snapshot_upload::COMMON_VM_ARTIFACTS {
+        std::fs::write(snapshot_dir.join(artifact.local_name), E0_MEMORY).unwrap();
+    }
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            create_cache_dir: Some(cache.path().to_path_buf()),
+            ..SandboxManagerServiceOptions::for_test()
+        },
+    );
+    let backup = service
+        .enqueue_artifact_backup(crate::service::activation_support::internal_request(
+            crate::proto::EnqueueArtifactBackupRequest {
+                sandbox_id: id.clone(),
+                expected_artifact_kind: crate::proto::ArtifactKind::Full as i32,
+                source: Some(
+                    crate::proto::enqueue_artifact_backup_request::Source::CurrentInstance(
+                        crate::proto::CurrentInstanceSource::default(),
+                    ),
+                ),
+            },
+        ))
+        .await
+        .unwrap_err();
+    let reupload = service
+        .reupload_legacy_sandbox_for_eviction(&id)
+        .await
+        .unwrap_err();
+    for (case, refused) in [("backup", backup), ("reupload", reupload)] {
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{case}");
+        assert!(
+            refused
+                .message()
+                .contains(RESTORE_UPGRADE_SUPERSEDED_CHECKPOINT),
+            "{case}: {refused}"
+        );
+        assert_eq!(
+            service
+                .lookup_sandbox(&id)
+                .unwrap()
+                .current_local_artifact_id,
+            None,
+            "{case}"
+        );
+    }
+}
