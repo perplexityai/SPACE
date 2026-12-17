@@ -753,6 +753,7 @@ async fn a_fieldless_template_update_reaches_the_fanout_without_writing()
         description: None,
         default_auto_lifecycle: None,
         network_policy: None,
+        guest_config: None,
     };
 
     let response = update_template(
@@ -814,6 +815,7 @@ async fn a_fieldless_template_update_reaches_the_fanout_without_writing()
             description: Some("written on purpose".to_string()),
             default_auto_lifecycle: None,
             network_policy: None,
+            guest_config: None,
         }),
     )
     .await
@@ -2448,6 +2450,7 @@ async fn update_template_rejects_egress_forward_rules() -> TestResult {
             description: None,
             default_auto_lifecycle: None,
             network_policy: Some(crate::test_support::policy_with_egress_forward_rule()),
+            guest_config: None,
         }),
     )
     .await

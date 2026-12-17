@@ -298,10 +298,50 @@ impl SandboxLifecycleOperationPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(
+    from = "UpdateSandboxOperationPayloadWire",
+    into = "UpdateSandboxOperationPayloadWire"
+)]
 pub struct UpdateSandboxOperationPayload {
     pub sandbox_id: PublicSandboxId,
     pub request: PublicUpdateSandboxRequest,
+}
+
+/// Wire representation of [`UpdateSandboxOperationPayload`].
+///
+/// Lifts `guest_config` to a top-level key when present so older workers whose
+/// `UpdateSandboxOperationPayload` has `#[serde(deny_unknown_fields)]` reject
+/// the operation visibly instead of silently ignoring `request.guest_config`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateSandboxOperationPayloadWire {
+    sandbox_id: PublicSandboxId,
+    request: PublicUpdateSandboxRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest_config: Option<pplx_space_guest_config::GuestConfigPatch>,
+}
+
+impl From<UpdateSandboxOperationPayload> for UpdateSandboxOperationPayloadWire {
+    fn from(mut payload: UpdateSandboxOperationPayload) -> Self {
+        let guest_config = payload.request.guest_config.take();
+        Self {
+            sandbox_id: payload.sandbox_id,
+            request: payload.request,
+            guest_config,
+        }
+    }
+}
+
+impl From<UpdateSandboxOperationPayloadWire> for UpdateSandboxOperationPayload {
+    fn from(mut wire: UpdateSandboxOperationPayloadWire) -> Self {
+        if wire.guest_config.is_some() {
+            wire.request.guest_config = wire.guest_config;
+        }
+        Self {
+            sandbox_id: wire.sandbox_id,
+            request: wire.request,
+        }
+    }
 }
 
 impl UpdateSandboxOperationPayload {
@@ -1001,6 +1041,7 @@ fn controller_update_request(
                 ControllerSandboxNetworkPolicyPatch::InheritTemplateDefault
             }
         }),
+        guest_config: request.guest_config,
     }
 }
 
