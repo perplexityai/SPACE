@@ -1835,6 +1835,78 @@ async fn an_inheritor_never_takes_a_stale_local_default() {
     drain_service_tasks(&service).await;
 }
 
+/// The cached default can still be the cluster's after Template Manager has
+/// switched to a local one, and the expected cluster default can match it
+/// exactly. The override goes only once Sandbox Manager serves the local
+/// default Template Manager serves now.
+#[tokio::test]
+async fn an_inheritor_never_takes_a_cluster_default_the_owner_has_replaced_locally() {
+    let template_manager = Arc::new(crate::template_resolver::fake::FakeTemplateResolver::new(
+        move || {
+            let mut response =
+                tonic::Response::new(pplx_space_template_mgr_client::proto::GetTemplateResponse {
+                    network_policy: Some(wire_policy(Egress::Deny)),
+                    network_policy_generation: 8,
+                    network_policy_authority: policy_proto::PolicyAuthority::Local as i32,
+                    ..Default::default()
+                });
+            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                .receipt(&mut response);
+            Ok(response)
+        },
+    ));
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    let replaced = EffectiveNetworkPolicy::new(
+        stored_policy(Egress::Allow),
+        7,
+        PolicyAuthority::Cluster,
+        true,
+    );
+    service.template_network_policies.invalidate("seed").await;
+    service
+        .template_network_policies
+        .get_or_fetch_with("seed", move |_| async move { Ok(replaced) })
+        .await
+        .unwrap();
+
+    service
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 7))
+        .await
+        .expect("the local default takes precedence");
+
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert!(row.network_policy_override.is_none());
+    let effective = service.effective_network_policy(&row).await.unwrap();
+    assert_eq!(effective.policy, stored_policy(Egress::Deny));
+    assert_eq!(effective.authority, PolicyAuthority::Local);
+    assert_eq!(template_manager.lookups().len(), 1);
+    drain_service_tasks(&service).await;
+}
+
+/// A full pass sends every inheriting sandbox again. One that already
+/// inherits has no override to clear, so its update checks the cached default
+/// rather than asking Template Manager each pass.
+#[tokio::test]
+async fn an_update_for_a_sandbox_that_already_inherits_checks_the_cached_default() {
+    let template_manager = template_manager_serving(Egress::Allow, 5);
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    service
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+        .await
+        .expect("the override is cleared");
+    assert_eq!(template_manager.lookups().len(), 1);
+
+    let mut again = inherit_expecting(&id, Egress::Allow, 5);
+    again.get_mut().policy_generation = 4;
+    service
+        .set_network_policy(again)
+        .await
+        .expect("the sandbox still inherits");
+
+    assert_eq!(template_manager.lookups().len(), 1);
+    drain_service_tasks(&service).await;
+}
+
 /// While the default Sandbox Manager can serve doesn't meet the one
 /// node-controller expects, the sandbox keeps its override and the answer is
 /// a template-policy dependency status.

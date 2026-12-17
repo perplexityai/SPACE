@@ -41,16 +41,19 @@ pub(super) async fn check_before_refresh<T>(
 impl SandboxManagerService {
     /// An inheriting sandbox keeps its override until the template default
     /// this Manager serves meets the one the caller expects, so it can't take
-    /// an older default Template Manager has already replaced. A first check
-    /// against an older cached default drops it, so the second fetches what
-    /// Template Manager serves now. A locally owned default takes precedence
-    /// over the expected one, but the cached copy can predate a local change
-    /// whose invalidation hasn't arrived, so it is fetched again before the
-    /// override goes. Refusals from that check carry the template-policy
-    /// dependency marker; a malformed hint is invalid.
+    /// an older default Template Manager has already replaced. The cached
+    /// default can predate an owner change whose invalidation hasn't arrived,
+    /// including a switch to a locally owned default that takes precedence
+    /// over the expected one, so it is dropped and fetched again before an
+    /// override goes. An unavailable answer, such as from a fetch already in
+    /// flight that dropping the entry ended, gets one more fetch. A sandbox
+    /// that already inherits has no override to clear, so its update checks
+    /// the cached default. Refusals carry the template-policy dependency
+    /// marker; a malformed hint is invalid.
     async fn require_expected_template_default(
         &self,
         template: &str,
+        clears_override: bool,
         req: &SetNetworkPolicyRequest,
     ) -> Result<(), Status> {
         let Some(expected) = crate::service::network_policy::template_network_policy_from_proto(
@@ -62,12 +65,11 @@ impl SandboxManagerService {
             return Ok(());
         };
         let policies = &self.template_network_policies;
+        if clears_override {
+            policies.invalidate(template).await;
+        }
         match policies.require_hint(template, &expected, true).await {
             Err(status) if status.code() == tonic::Code::Unavailable => {
-                policies.require_hint(template, &expected, true).await
-            }
-            Ok(Some(served)) if served.authority == crate::db::PolicyAuthority::Local => {
-                policies.invalidate(template).await;
                 policies.require_hint(template, &expected, true).await
             }
             checked => checked,
@@ -160,8 +162,12 @@ impl SandboxManagerService {
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         require_local_authority_peer(peer.principal(), requested_authority)?;
         if req.inherit_template {
-            self.require_expected_template_default(&sandbox.template, req)
-                .await?;
+            self.require_expected_template_default(
+                &sandbox.template,
+                sandbox.network_policy_override.is_some(),
+                req,
+            )
+            .await?;
         }
         let desired_generation = set_network_policy_desired_generation(
             &sandbox,
