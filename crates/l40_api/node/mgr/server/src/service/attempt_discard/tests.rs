@@ -78,7 +78,7 @@ impl Fixture {
     }
 
     fn discard(&self, booted: Option<FileIdentity>) -> Result<bool, Status> {
-        discard_in(&self.sandbox, &self.disk, booted)
+        discard_in(&self.sandbox, &self.disk, booted, false)
     }
 
     fn remove_subvolumes(&self) {
@@ -164,6 +164,14 @@ fn a_booted_unrelated_or_encrypted_clone_is_refused_unchanged() {
     let Some(fx) = Fixture::new() else { return };
     let booted = fx.make_clone();
     refused(fx.discard(booted), "PENDING_BOOTED");
+    // A live VM must be proven to run from instance/.
+    let live = |booted| discard_in(&fx.sandbox, &fx.disk, booted, true);
+    refused(live(None), "RUNNING");
+    refused(
+        live(file_identity(&fx.sandbox, "snapshots").unwrap()),
+        "RUNNING",
+    );
+    assert_eq!(bytes(&fx.clone_path()), b"E1");
     // The jail's bind keeps the inode after its source is renamed away.
     let moved = fx.clone_path().join("moved.ext4");
     std::fs::rename(fx.clone_path().join(ROOTFS), &moved).unwrap();
@@ -234,4 +242,26 @@ fn a_read_only_stand_in_or_a_nested_subvolume_is_refused_unchanged() {
     assert_eq!(bytes(&fx.clone_path()), b"E1");
     assert!(fx.clone_path().join("inner").is_dir());
     fx.remove_subvolumes();
+}
+
+#[test]
+#[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
+fn a_live_vm_proven_on_instance_doesnt_block_the_discard() {
+    let Some(fx) = Fixture::new() else { return };
+    fx.make_clone();
+    let on_instance = file_identity(&fx.dir("instance"), ROOTFS).unwrap();
+    assert!(discard_in(&fx.sandbox, &fx.disk, on_instance, true).unwrap());
+    assert!(!fx.clone_path().exists());
+    assert_eq!(bytes(&fx.root.join("instance")), b"E0");
+    fx.remove_subvolumes();
+}
+
+#[test]
+fn an_absent_attempt_on_a_non_btrfs_cache_is_a_clean_no_op() {
+    let temp = tempfile::tempdir().unwrap();
+    let sandbox = trusted_paths::open_directory(temp.path()).unwrap();
+    let disk = AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap();
+    assert!(!discard_in(&sandbox, &disk, None, true).unwrap());
+    std::fs::create_dir(temp.path().join("snapshots")).unwrap();
+    assert!(!discard_in(&sandbox, &disk, None, false).unwrap());
 }

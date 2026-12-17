@@ -21,7 +21,8 @@ fn refuse(state: &str, name: &str, why: &str) -> Status {
 }
 
 /// Delete `disk`'s clone if it's a writable snapshot of the current
-/// `instance/` that `booted` doesn't live on. Returns whether a clone was
+/// `instance/` that `booted`, the jail's rootfs, doesn't live on. With a
+/// `live` VM, `booted` must be proven to live on `instance/`. Returns whether a clone was
 /// deleted. Every other target is refused and left as it was. The delete goes
 /// by ID through the descriptor lineage was proved on, so a name swapped in
 /// meanwhile is never the one deleted.
@@ -29,11 +30,14 @@ pub(super) fn discard_in(
     sandbox: &File,
     disk: &AttemptDisk,
     booted: Option<FileIdentity>,
+    live: bool,
 ) -> Result<bool, Status> {
     let name = disk.snapshot_name();
     let Some((_, instance, clone)) = launch_source::open_parts(sandbox, &name)? else {
         // A retry after a crash may find a delete that isn't committed yet.
-        commit_transaction(sandbox).map_err(artifact_fs::error)?;
+        if artifact_fs::btrfs::is_on_btrfs(sandbox).map_err(artifact_fs::error)? {
+            commit_transaction(sandbox).map_err(artifact_fs::error)?;
+        }
         return Ok(false);
     };
     match launch_source::state_of(&instance, &clone) {
@@ -50,11 +54,23 @@ pub(super) fn discard_in(
     }
     // Each btrfs subvolume has its own st_dev, so this holds even after the
     // bound rootfs is renamed or replaced inside the clone.
-    let clone_dev = nix::sys::stat::fstat(&clone)
-        .map_err(|errno| artifact_fs::error(std::io::Error::from(errno)))?
-        .st_dev;
-    if booted.is_some_and(|(dev, _)| dev == clone_dev) {
+    let dev = |directory: &File| {
+        nix::sys::stat::fstat(directory)
+            .map(|stat| stat.st_dev)
+            .map_err(|errno| artifact_fs::error(std::io::Error::from(errno)))
+    };
+    let booted_dev = booted.map(|(booted_dev, _)| booted_dev);
+    if booted_dev == Some(dev(&clone)?) {
         return Err(refuse("PENDING_BOOTED", &name, "holds the jail's rootfs"));
+    }
+    // A running VM keeps its disk open even if its bind went away, so only
+    // a bind proven to be on instance/ clears it.
+    if live && booted_dev != Some(dev(&instance)?) {
+        return Err(refuse(
+            "RUNNING",
+            &name,
+            "may back the running VM, whose rootfs isn't proven to be instance/",
+        ));
     }
     // Attempt clones are writable; a read-only one is an ordinary snapshot
     // under the attempt's name, not this attempt's disk.
@@ -113,9 +129,11 @@ impl NodeManagerService {
                     // Any rootfs still bound into the jail counts as booted,
                     // even without a running VM: fail closed.
                     let booted = jail_rootfs(&sandbox_id)?;
+                    let live =
+                        super::runtime::firecracker_before_jail_rebuild(&sandbox_id)?.is_some();
                     let was_present =
                         match trusted_paths::open_directory(disk.sandbox_dir().as_ref()) {
-                            Ok(sandbox) => discard_in(&sandbox, &disk, booted)?,
+                            Ok(sandbox) => discard_in(&sandbox, &disk, booted, live)?,
                             Err(error) if error.code() == tonic::Code::NotFound => false,
                             Err(error) => return Err(error),
                         };
