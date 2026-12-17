@@ -1,123 +1,337 @@
 import { useEffect, useRef, useState } from 'react';
-import { Alert, App, Button, Descriptions, Input, Space, Typography } from 'antd';
-import { ReloadOutlined } from '@ant-design/icons';
+import {
+  Alert, App, Button, Flex, Input, Modal, Segmented, Space, Table, Typography, theme,
+} from 'antd';
+import {
+  ArrowRightOutlined, CodeOutlined, MinusOutlined, PlusOutlined, ReloadOutlined,
+  SearchOutlined, UndoOutlined,
+} from '@ant-design/icons';
 
 import { ApiError, adminApi } from '@/lib/api';
-import { requestGenerations } from '@/lib/rate-limits';
+import { useAuth } from '@/lib/auth';
+import {
+  type Limits, type StoredLimits, MIN_RPS, limitChanges, limitsDocument, limitsUpdate,
+  loadLimits, publicRoutes, repairError, requestGenerations, validRate,
+} from '@/lib/rate-limits';
 
-const { Title, Text, Paragraph } = Typography;
+const { Title, Text } = Typography;
+const endpoint = '/v1/rate-limits';
 
-// `GET|PUT /admin/api/v1/rate-limits` (routes/admin/rate_limits.rs): the
-// request-rate limits the API pods read from their ConfigMap at startup. The
-// page doesn't check a draft itself: the API checks it with the parser the
-// pods read it with (`RequestRateLimits::parse`), and its 400 says what is
-// wrong.
-interface StoredLimits {
-  limits: string | null;
-  version: string | null;
-  updated_by: string | null;
-  updated_at: string | null;
-  default_rps: number;
+function RouteName({ route }: { route: string }) {
+  if (route === 'default') return <Text strong>Default per route</Text>;
+  const at = route.indexOf(' ');
+  if (at < 1) return <code>{route}</code>;
+  return (
+    <Flex align="center" gap={12}>
+      <Text code style={{ minWidth: 60 }}>{route.slice(0, at)}</Text>
+      <code style={{ overflowWrap: 'anywhere' }}>{route.slice(at + 1)}</code>
+    </Flex>
+  );
+}
+
+function RateField({ route, value, onEdit, disabled }: {
+  route: string; value: string; onEdit: (value: string) => void; disabled: boolean;
+}) {
+  const valid = validRate(value);
+  const step = (delta: number) => onEdit(String(Math.max(MIN_RPS, Number(value) + delta)));
+  return (
+    <Flex vertical gap={4}>
+      <Space.Compact style={{ width: 158 }}>
+        <Button aria-label={`Decrease ${route}`} icon={<MinusOutlined />}
+          disabled={disabled || !valid || Number(value) <= MIN_RPS} onClick={() => step(-1)} />
+        <Input aria-label={`RPS for ${route}`} inputMode="decimal" value={value}
+          disabled={disabled} status={valid ? undefined : 'error'} aria-invalid={!valid}
+          style={{ textAlign: 'center', fontVariantNumeric: 'tabular-nums' }}
+          onFocus={event => event.target.select()} onChange={event => onEdit(event.target.value)} />
+        <Button aria-label={`Increase ${route}`} icon={<PlusOutlined />}
+          disabled={disabled || !valid} onClick={() => step(1)} />
+      </Space.Compact>
+      {!valid && <Text type="danger">Enter at least {MIN_RPS} RPS</Text>}
+    </Flex>
+  );
+}
+
+function Change({ route, saved, draft }: { route: string; saved: Limits; draft: Limits }) {
+  if (!draft.has(route)) return <Text type="danger">{route === 'default' ? 'Reset' : 'Removed'}</Text>;
+  if (!saved.has(route)) return <Text type="success">Added</Text>;
+  return <Text type="warning">Changed</Text>;
 }
 
 export default function RateLimitsPage() {
   const { modal, message } = App.useApp();
-  const [stored, setStored] = useState<StoredLimits | null>(null);
-  const [draft, setDraft] = useState('');
+  const { cluster } = useAuth();
+  const { token } = theme.useToken();
+  const [loaded, setLoaded] = useState<ReturnType<typeof loadLimits> | null>(null);
+  const [replacement, setReplacement] = useState('');
+  const [draft, setDraft] = useState<Limits>(new Map());
+  const [catalog, setCatalog] = useState<string[] | null>(null);
+  const [query, setQuery] = useState('');
+  const [page, setPage] = useState(1);
+  const [filter, setFilter] = useState('All routes');
+  const [dialog, setDialog] = useState<'review' | 'json' | 'custom' | null>(null);
+  const [custom, setCustom] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const generations = useRef(requestGenerations());
 
-  const load = () => {
-    const isCurrent = generations.current.start();
-    setLoading(true);
-    adminApi
-      .get<StoredLimits>('/v1/rate-limits')
-      .then((body) => {
-        if (!isCurrent()) return;
-        setStored(body);
-        setDraft(body.limits ?? '{}');
-        setError(null);
-      })
-      .catch((err: unknown) => {
-        if (!isCurrent()) return;
-        setError(err instanceof Error ? err.message : 'Failed to load rate limits');
-      })
-      .finally(() => {
-        if (isCurrent()) setLoading(false);
-      });
-  };
+  function accept(body: StoredLimits) {
+    const next = loadLimits(body);
+    setLoaded(next);
+    if (next.saved) setDraft(next.saved);
+    else setReplacement(body.limits ?? '');
+    setError(null);
+  }
 
-  useEffect(load, []);
+  function load() {
+    const current = generations.current.start();
+    setLoading(true);
+    setCatalog(null);
+    fetch('/api/openapi.json', { cache: 'no-store', signal: AbortSignal.timeout(15000) })
+      .then(response => {
+        if (!response.ok) throw new Error();
+        return response.json();
+      })
+      .then(publicRoutes)
+      .then(routes => { if (current()) setCatalog(routes); })
+      .catch(() => { if (current()) setCatalog([]); });
+    adminApi.get<StoredLimits>(endpoint)
+      .then(body => { if (current()) accept(body); })
+      .catch((err: unknown) => {
+        if (current()) setError(err instanceof Error ? err.message : 'Failed to load rate limits');
+      })
+      .finally(() => { if (current()) setLoading(false); });
+  }
+
+  useEffect(() => {
+    load();
+    const requests = generations.current;
+    return () => requests.supersede();
+  }, []);
 
   const busy = loading || saving;
+  const stored = loaded?.stored;
+  const repairing = loaded?.saved === null;
+  const problem = repairing ? repairError(replacement) : null;
+  const saved = loaded?.saved ?? new Map<string, string>();
+  const changes = repairing ? [] : limitChanges(saved, draft);
+  const changed = new Set(changes);
+  const dirty = repairing ? replacement !== stored?.limits : changes.length > 0;
+  const valid = repairing ? !problem && dirty : Array.from(draft.values()).every(validRate);
+  const fallback = String(stored?.default_rps ?? 1000);
+  const defaultRate = draft.get('default') ?? fallback;
+  const search = query.trim().toLowerCase();
+  const rows = Array.from(new Set([...saved.keys(), ...(catalog ?? []), ...draft.keys()]))
+    .filter(key => key !== 'default' && key.toLowerCase().includes(search))
+    .filter(key => filter === 'All routes' || (filter === 'Pending'
+      ? changed.has(key) : filter === 'Overrides' ? draft.has(key) || saved.has(key) : !draft.has(key)));
 
-  // Saving the stored document unchanged is allowed: after a failed
-  // rotation, Reload and Save retries it.
-  const save = () => {
-    modal.confirm({
-      title: 'Save rate limits',
-      content: 'This will rotate the API pods. Continue?',
-      okText: 'Save and rotate',
-      onOk: async () => {
-        // A load still in flight must not overwrite what this save returns.
-        generations.current.supersede();
-        setLoading(false);
-        setSaving(true);
-        try {
-          const body = await adminApi.put<StoredLimits>('/v1/rate-limits', {
-            limits: draft,
-            version: stored?.version ?? null,
-          });
-          setStored(body);
-          setDraft(body.limits ?? '{}');
-          setError(null);
-          message.success('Saved; rotating the API pods');
-        } catch (err: unknown) {
-          if (err instanceof ApiError && err.status === 409) {
-            setError('Someone else saved the limits since you loaded them. Reload, then reapply your change.');
-          } else {
-            setError(err instanceof Error ? err.message : 'Failed to save rate limits');
-          }
-        } finally {
-          setSaving(false);
-        }
-      },
+  function showRoutes(view: string, search: string) {
+    setQuery(search);
+    setFilter(view);
+    setPage(1);
+  }
+
+  function edit(key: string, value?: string) {
+    setDraft(previous => {
+      const next = new Map(previous);
+      if (value === undefined || (key === 'default' && !saved.has(key) && value === fallback)) next.delete(key);
+      else next.set(key, value);
+      return next;
     });
-  };
+  }
 
+  function discard() {
+    setDraft(saved);
+    if (filter === 'Pending') showRoutes('All routes', '');
+  }
+
+  function reload() {
+    if (!dirty) return load();
+    modal.confirm({
+      title: 'Discard unsaved changes and reload?', okText: 'Discard and reload',
+      onOk: () => { showRoutes('All routes', ''); load(); },
+    });
+  }
+
+  async function save() {
+    if (!loaded || !valid || busy) return;
+    setSaving(true);
+    try {
+      const body = await adminApi.put<StoredLimits>(endpoint, limitsUpdate(loaded, repairing ? replacement : draft));
+      accept(body);
+      if (filter === 'Pending') showRoutes('All routes', '');
+      message.success('Saved. API pod rotation requested.');
+    } catch (err) {
+      setError(err instanceof ApiError && err.status === 409
+        ? `Another operator saved changes. Copy your draft${repairing ? '' : ' from View JSON'}, reload, then reapply your edits.`
+        : err instanceof Error ? err.message : 'Failed to save rate limits');
+    } finally {
+      setDialog(null);
+      setSaving(false);
+    }
+  }
+
+  function rate(limits: Limits, key: string) {
+    const value = limits.get(key) ?? limits.get('default') ?? fallback;
+    return <Space>
+      <Text style={{ fontVariantNumeric: 'tabular-nums' }}>{validRate(value) ? value : 'Invalid'}</Text>
+      {!limits.has(key) && <Text type="secondary">{key === 'default' ? 'Built-in' : 'Default'}</Text>}
+    </Space>;
+  }
+
+  const customKey = custom.trim();
+  const customValid = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE|_OTHER) \/[^\s?#]*$/.test(customKey);
+  const routeColumn = {
+    title: 'Method & route', key: 'route', render: (key: string) => <RouteName route={key} />,
+  };
+  const savedColumn = { title: 'Saved RPS', key: 'saved', width: 144, render: (key: string) => rate(saved, key) };
+  const changeColumn = {
+    title: 'Override', key: 'change', width: 104,
+    render: (key: string) => changed.has(key) && <Change route={key} saved={saved} draft={draft} />,
+  };
+  const undo = (key: string) => (
+    <Button type="text" icon={<UndoOutlined aria-hidden />} disabled={busy} onClick={() => edit(key, saved.get(key))}>Undo</Button>
+  );
+  const panel = {
+    padding: 16, background: token.colorBgContainer, borderRadius: token.borderRadiusLG,
+    border: `1px solid ${token.colorBorderSecondary}`,
+  };
   return (
-    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-      <Space style={{ justifyContent: 'space-between', width: '100%' }}>
-        <Title level={3} style={{ margin: 0 }}>Rate limits</Title>
-        <Button icon={<ReloadOutlined />} onClick={load} loading={loading} disabled={saving}>Reload</Button>
-      </Space>
-      <Paragraph type="secondary" style={{ margin: 0 }}>
-        Cluster-wide requests per second for each public route, as a JSON object from route key
-        (for example <Text code>POST /v1/sandboxes</Text>) to its limit, plus an optional{' '}
-        <Text code>default</Text> for every other route. Without one, a route gets{' '}
-        {stored?.default_rps ?? 1000}. The API pods read these at startup, so saving rotates them.
-      </Paragraph>
-      {error && <Alert type="error" showIcon message={error} />}
-      {stored && (
-        <Descriptions size="small" column={2}>
-          <Descriptions.Item label="Last saved by">{stored.updated_by ?? 'never saved here'}</Descriptions.Item>
-          <Descriptions.Item label="Saved at">{stored.updated_at ?? '-'}</Descriptions.Item>
-        </Descriptions>
-      )}
-      <Input.TextArea
-        value={draft}
-        onChange={(event) => setDraft(event.target.value)}
-        autoSize={{ minRows: 8, maxRows: 24 }}
-        spellCheck={false}
-        style={{ fontFamily: 'monospace' }}
-        disabled={stored === null || busy}
-        aria-label="Rate limits JSON"
-      />
-      <Button type="primary" onClick={save} loading={saving} disabled={stored === null || busy}>
-        Save
-      </Button>
-    </Space>
+    <Flex vertical gap={18}>
+      <Flex justify="space-between" align="center" gap={12} wrap>
+        <div>
+          <Title level={3} style={{ margin: 0 }}>Rate limits</Title>
+          <Text type="secondary">Requests per second (RPS) per public route, shared across the cluster.</Text>
+        </div>
+        <Space>
+          {!repairing && <Button type="text" icon={<CodeOutlined aria-hidden />} disabled={!stored || !valid || busy}
+            onClick={() => setDialog('json')}>View JSON</Button>}
+          <Button icon={<ReloadOutlined aria-hidden />} onClick={reload} loading={loading} disabled={saving}>Reload</Button>
+        </Space>
+      </Flex>
+      {error && <Alert type="error" showIcon title={error} />}
+      {repairing && <Flex vertical gap={16} style={panel}>
+        <Alert type="warning" showIcon title="The saved rate limits are invalid."
+          description="Correct the JSON below to reopen the route editor. Saving replaces the entire document." />
+        <Flex vertical gap={6}>
+          <Text strong><label htmlFor="limits-repair">Repair rate limits</label></Text>
+          <Input.TextArea id="limits-repair" aria-label="Repair rate limits" spellCheck={false}
+            aria-invalid={!!problem} aria-describedby="repair-status" status={problem ? 'error' : undefined}
+            style={{ fontFamily: token.fontFamilyCode }} autoSize={{ minRows: 6, maxRows: 18 }}
+            disabled={busy} value={replacement} onChange={event => setReplacement(event.target.value)} />
+          <Text id="repair-status" type={problem ? 'danger' : 'secondary'}>{problem ?? 'Saving rotates the API pods.'}</Text>
+        </Flex>
+        <Flex justify="end" gap={12}>
+          {dirty && <Button disabled={busy} onClick={() => setReplacement(stored?.limits ?? '')}>Discard changes</Button>}
+          <Button type="primary" disabled={!valid || busy} onClick={() => setDialog('review')}>Review repair</Button>
+        </Flex>
+      </Flex>}
+      {stored && !repairing && <>
+        <Flex justify="space-between" align="center" gap={12} wrap style={panel}>
+          <Flex vertical>
+            <Text strong style={{ fontSize: 16 }}>Default per route</Text>
+            <Text type="secondary">Applies to every route without an override.</Text>
+          </Flex>
+          <Flex align="center" gap={12} wrap>
+            {changes.includes('default') && undo('default')}
+            {draft.has('default') && <Button type="text" disabled={busy}
+              onClick={() => edit('default')}>Reset to {fallback}</Button>}
+            <RateField route="default" value={defaultRate} disabled={busy} onEdit={v => edit('default', v)} />
+            <Text type="secondary">RPS</Text>
+          </Flex>
+        </Flex>
+        {catalog?.length === 0 && <Alert type="warning" showIcon
+          title="Route list unavailable. Saved limits are still editable. Add other routes by method and path." />}
+        <Flex justify="space-between" align="center" gap={12} wrap>
+          <Input prefix={<SearchOutlined />} allowClear placeholder="Search by method or path"
+            aria-label="Search routes" value={query} onChange={e => showRoutes(filter, e.target.value)}
+            style={{ width: 340, maxWidth: '100%' }} />
+          <Flex gap={12} wrap>
+            <Segmented options={['All routes', 'Overrides', 'Using default', 'Pending']}
+              value={filter} onChange={view => showRoutes(view, query)} />
+            <Button icon={<PlusOutlined aria-hidden />} disabled={busy || !validRate(defaultRate)}
+              onClick={() => { setCustom(''); setDialog('custom'); }}>Custom route</Button>
+          </Flex>
+        </Flex>
+        <Table<string> rowKey={key => key} dataSource={rows} loading={loading || catalog === null}
+          size="middle" scroll={{ x: 910 }} style={{ minWidth: 0 }}
+          pagination={{ current: page, onChange: setPage, pageSize: 8, showSizeChanger: false, hideOnSinglePage: true,
+            showTotal: total => `${total} routes` }}
+          locale={{ emptyText: search ? 'No matching routes' : 'No routes in this view' }}
+          columns={[
+            routeColumn, savedColumn,
+            { title: 'Draft RPS', key: 'draft', width: 194, render: key => draft.has(key)
+              ? <RateField route={key} value={draft.get(key)!} disabled={busy} onEdit={v => edit(key, v)} />
+              : rate(draft, key) },
+            changeColumn,
+            { title: '', key: 'action', align: 'right', width: 170, render: key => changed.has(key)
+              ? undo(key)
+              : draft.has(key)
+                ? <Button disabled={busy} onClick={() => edit(key)}>Remove override</Button>
+                : <Button icon={<PlusOutlined aria-hidden />} disabled={busy || !validRate(defaultRate)}
+                    onClick={() => { edit(key, defaultRate); if (filter === 'Using default') showRoutes('Overrides', key); }}>
+                    Set limit
+                  </Button> },
+          ]} />
+        <Text type="secondary">{stored.updated_by
+          ? `Last saved by ${stored.updated_by}${stored.updated_at ? ' · ' + new Date(stored.updated_at).toLocaleString() : ''}`
+          : 'No limits saved yet'}</Text>
+        <Flex justify="space-between" align="center" gap={12} wrap
+          style={{ ...panel, position: 'sticky', bottom: 0, zIndex: 2 }}>
+          <Flex gap={16} wrap>
+            <Text strong>{dirty ? `${changes.length} unsaved change${changes.length === 1 ? '' : 's'}` : 'No unsaved changes'}</Text>
+            <Text type={valid ? 'secondary' : 'danger'}>{valid ? 'Saving rotates the API pods.' : 'Fix invalid rates before saving.'}</Text>
+          </Flex>
+          <Space wrap>
+            {dirty && <Button type="text" disabled={busy} onClick={discard}>Discard changes</Button>}
+            {(dirty || stored.version) && <Button type={dirty ? 'primary' : 'default'} disabled={!valid || busy}
+              onClick={() => setDialog('review')}>{dirty ? 'Review changes' : 'Retry rotation'}</Button>}
+          </Space>
+        </Flex>
+      </>}
+      <Modal open={dialog === 'review'} width={840} title={repairing ? 'Replace the saved rate limits?' : dirty
+        ? `Review ${changes.length} change${changes.length === 1 ? '' : 's'}` : 'Save again and retry rotation?'}
+        onCancel={() => !saving && setDialog(null)} cancelText="Back to editing"
+        okText="Save and rotate pods" onOk={save} confirmLoading={saving}
+        cancelButtonProps={{ disabled: saving }} closable={!saving}>
+        <Flex vertical gap={16}>
+          <Text type="secondary">{cluster?.name} · Requests per second per route</Text>
+          {repairing && <Typography.Paragraph>
+            This replaces all saved limits. Routes without an override will use the default.
+            <pre style={{ maxHeight: '40vh', overflow: 'auto' }}>{replacement}</pre>
+          </Typography.Paragraph>}
+          {!repairing && dirty && <Table<string> size="middle" dataSource={changes} rowKey={key => key}
+            pagination={false} scroll={{ x: 720, y: 360 }}
+            columns={[routeColumn, changeColumn, savedColumn,
+              { key: 'arrow', width: 42, render: () => <ArrowRightOutlined /> },
+              { title: 'After save', key: 'after', width: 144, render: key => rate(draft, key) }]} />}
+          {changes.includes('default') && <Text>Every route without an override will use {defaultRate} RPS.</Text>}
+          <Alert showIcon type="warning" title="Saving rotates the API pods."
+            description="Each pod picks up the saved limits when it starts." />
+        </Flex>
+      </Modal>
+      <Modal open={dialog === 'json'} title="Draft JSON" footer={null} onCancel={() => setDialog(null)}>
+        {!repairing && valid && <Typography.Paragraph copyable={{ text: limitsDocument(draft) }}><pre style={{ maxHeight: '55vh', overflow: 'auto' }}>
+          {JSON.stringify(JSON.parse(limitsDocument(draft)), null, 2)}
+        </pre></Typography.Paragraph>}
+      </Modal>
+      <Modal open={dialog === 'custom'} title="Set a limit by route key" okText="Set limit"
+        okButtonProps={{ disabled: !customValid || draft.has(customKey) }}
+        onCancel={() => setDialog(null)} onOk={() => {
+          edit(customKey, defaultRate);
+          showRoutes('All routes', customKey);
+          setDialog(null);
+        }}>
+        <Flex vertical gap={12}>
+          <Text>Use the exact method and route template for a route not in the public API list.</Text>
+          <Input aria-label="Route key" placeholder="POST /v2/sandboxes/{sandboxID}/connect"
+            value={custom} onChange={e => setCustom(e.target.value)} />
+          {customKey && (!customValid || draft.has(customKey)) && <Text type="danger">
+            {draft.has(customKey) ? 'This route already has an override.' : 'Use METHOD /path without query parameters.'}
+          </Text>}
+        </Flex>
+      </Modal>
+    </Flex>
   );
 }
