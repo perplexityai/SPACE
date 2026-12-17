@@ -83,6 +83,24 @@ impl meta_server::Meta for Meta {
         )?;
         Ok(Response::new(ConfigureProcessEnvResponse {}))
     }
+    async fn configure_guest_access(
+        &self,
+        _request: Request<
+            pplx_space_spaced_guest_protocol::proto::bridge_guest::ConfigureGuestAccessRequest,
+        >,
+    ) -> Result<
+        Response<
+            pplx_space_spaced_guest_protocol::proto::bridge_guest::ConfigureGuestAccessResponse,
+        >,
+        Status,
+    > {
+        Err(
+            pplx_space_guest_capability::guest_capability_unsupported_status(
+                pplx_space_guest_capability::GuestCapability::PlatformOperations,
+                "guest access control is not supported on Windows guests yet",
+            ),
+        )
+    }
     async fn notify_resume(
         &self,
         request: Request<NotifyResumeRequest>,

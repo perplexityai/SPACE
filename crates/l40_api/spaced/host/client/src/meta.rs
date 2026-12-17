@@ -64,6 +64,32 @@ impl SpacedHostClient {
         .map(|_: proto::ConfigureProcessEnvResponse| ())
     }
 
+    pub async fn configure_guest_access(
+        &self,
+        privilege_elevation: pplx_space_guest_access::PrivilegeElevation,
+        generation: u64,
+    ) -> Result<proto::ConfigureGuestAccessResponse, tonic::Status> {
+        let proto_elevation = match privilege_elevation {
+            pplx_space_guest_access::PrivilegeElevation::Disabled => {
+                proto::PrivilegeElevation::Disabled as i32
+            }
+            pplx_space_guest_access::PrivilegeElevation::Enabled => {
+                proto::PrivilegeElevation::Enabled as i32
+            }
+        };
+        self.call_meta_once("configure_guest_access", |mut client| async move {
+            client
+                .configure_guest_access(proto::ConfigureGuestAccessRequest {
+                    settings: Some(proto::GuestAccessSettings {
+                        privilege_elevation: proto_elevation,
+                    }),
+                    generation,
+                })
+                .await
+        })
+        .await
+    }
+
     pub async fn notify_resume(
         &self,
         reason: ResumeReason,

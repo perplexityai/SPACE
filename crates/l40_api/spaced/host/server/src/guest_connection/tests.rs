@@ -140,6 +140,22 @@ impl pplx_space_spaced_guest_protocol::proto::bridge_guest::meta_server::Meta fo
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Response::new(BridgeGuestConfigureProcessEnvResponse {}))
     }
+    async fn configure_guest_access(
+        &self,
+        request: Request<BridgeGuestConfigureGuestAccessRequest>,
+    ) -> Result<
+        Response<
+            pplx_space_spaced_guest_protocol::proto::bridge_guest::ConfigureGuestAccessResponse,
+        >,
+        Status,
+    > {
+        Ok(Response::new(
+            pplx_space_spaced_guest_protocol::proto::bridge_guest::ConfigureGuestAccessResponse {
+                applied_generation: request.into_inner().generation,
+                service_generation: "mock-gen".to_string(),
+            },
+        ))
+    }
     async fn ping(
         &self,
         _: Request<BridgeGuestPingRequest>,

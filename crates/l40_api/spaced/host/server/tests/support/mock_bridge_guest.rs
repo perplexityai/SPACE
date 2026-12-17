@@ -605,6 +605,25 @@ impl Meta for MockBridgeGuest {
         Ok(Response::new(ConfigureProcessEnvResponse {}))
     }
 
+    async fn configure_guest_access(
+        &self,
+        request: Request<
+            pplx_space_spaced_guest_protocol::proto::bridge_guest::ConfigureGuestAccessRequest,
+        >,
+    ) -> Result<
+        Response<
+            pplx_space_spaced_guest_protocol::proto::bridge_guest::ConfigureGuestAccessResponse,
+        >,
+        Status,
+    > {
+        Ok(Response::new(
+            pplx_space_spaced_guest_protocol::proto::bridge_guest::ConfigureGuestAccessResponse {
+                applied_generation: request.into_inner().generation,
+                service_generation: "mock-gen".to_string(),
+            },
+        ))
+    }
+
     async fn notify_resume(
         &self,
         _request: Request<NotifyResumeRequest>,
