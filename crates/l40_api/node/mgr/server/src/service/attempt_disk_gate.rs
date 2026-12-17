@@ -51,10 +51,9 @@ pub(super) fn refuse_live_clone(
     Ok(())
 }
 
-/// A warm-pool disk's plaintext composite boots through neither attempt
-/// launch path, so its attempt clone is refused before anything's published.
-pub(super) fn refuse_pool_clone(pool: bool) -> Result<(), Status> {
-    if pool {
+/// A warm-pool disk's plaintext composite boots through no attempt launch path.
+pub(super) fn refuse_pool_clone(attempt: bool, pool: bool) -> Result<(), Status> {
+    if attempt && pool {
         return Err(Status::failed_precondition(
             "attempt disks aren't supported for warm-pool disks",
         ));

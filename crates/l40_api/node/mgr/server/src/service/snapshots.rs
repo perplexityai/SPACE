@@ -62,8 +62,8 @@ pub(super) fn capture_instance_snapshot(
     // A pending trial's VM writes its clone, so instance/ would miss them.
     resident_trial()?;
     let attempt = super::launch_source::is_attempt_name(name);
-    // The caller's probe reads only cow.luks, which an attempt may clone. A
-    // pool disk's cow.plain is refused, matching the launch-side check.
+    // The caller's probe reads only cow.luks; a pool disk's cow.plain is
+    // refused here, matching the launch-side check.
     let markers = if attempt {
         [crate::rootfs_dmcrypt::POOL_COW_FILE].as_slice()
     } else {
@@ -75,7 +75,7 @@ pub(super) fn capture_instance_snapshot(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(super::artifact_fs::error(error)),
         };
-        super::attempt_disk_gate::refuse_pool_clone(marked)?;
+        super::attempt_disk_gate::refuse_pool_clone(attempt, marked)?;
     }
     if !instance_dir.exists() {
         return Err(Status::not_found(format!(
@@ -89,8 +89,7 @@ pub(super) fn capture_instance_snapshot(
     let snapshots = super::trusted_paths::create_directory(snapshots_dir)?;
     super::trusted_paths::set_permissions(&snapshots, Some(gids::SPACE_CACHE_RW), 0o2770)?;
     let source = super::trusted_paths::open_directory(instance_dir)?;
-    // An attempt clone stays as private as instance/ and must be its direct
-    // snapshot, so its lineage names instance/ (see `encrypted_attempt`).
+    // An attempt clone is instance/'s direct, private snapshot (see `encrypted_attempt`).
     if encrypted && !attempt {
         return capture_encrypted_instance(&source, &snapshots, name, writable);
     }

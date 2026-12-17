@@ -20,8 +20,7 @@ const ATTEMPT_DISK_PREFIX: &str = "restore-upgrade-";
 const SNAPSHOTS: &str = "snapshots";
 const INSTANCE: &str = "instance";
 const ROOTFS: &str = "rootfs.ext4";
-/// Files that mark an encrypted disk. Such a clone boots only through the
-/// composite [`super::encrypted_attempt`] builds over it, never as a file.
+/// Files that mark an encrypted disk, which boots only through its composite.
 pub(super) const ENCRYPTED_DISK_FILES: [&str; 2] = [
     super::encrypted_volumes::ROOTFS_COW_FILE,
     crate::rootfs_dmcrypt::POOL_COW_FILE,
@@ -233,11 +232,8 @@ pub(super) fn state_of(instance: &File, clone: &File) -> Result<AttemptDiskState
 
 fn require_disk(clone: &File, name: &str, kind: CloneDisk) -> Result<(), Status> {
     use pplx_space_sandbox_model::sandbox_storage::DiskFile::{Absent, Present};
-    let [luks, pool] = ENCRYPTED_DISK_FILES;
-    let (luks, pool) = (
-        artifact_fs::disk_file_at(clone, luks)?,
-        artifact_fs::disk_file_at(clone, pool)?,
-    );
+    let [luks, pool] = ENCRYPTED_DISK_FILES.map(|file| artifact_fs::disk_file_at(clone, file));
+    let (luks, pool) = (luks?, pool?);
     let refusal = match kind {
         CloneDisk::Plaintext if luks != Absent || pool != Absent => {
             Some("holds an encrypted disk, which boots only through its encrypted composite")
