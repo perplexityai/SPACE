@@ -296,10 +296,16 @@ impl ExecutionPolicyState {
             .refused_arrival
             .load(std::sync::atomic::Ordering::SeqCst);
         // An enable from before a later disable is stale, whether or not
-        // that disable got this far.
-        if !(next.enabled() && arrival < refused) {
-            *permission = next;
-        }
+        // that disable got this far. Its generation still counts, so a
+        // delayed lower-generation true stays ignored.
+        *permission = if arrival < refused {
+            UpgradeOnRestore {
+                enabled: false,
+                ..next
+            }
+        } else {
+            next
+        };
         // Under both locks, so the gate follows arrival order too.
         gate.set_open(permission.enabled());
         Some((self.effective.swap(policy), before, *permission))

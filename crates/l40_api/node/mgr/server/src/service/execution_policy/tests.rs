@@ -869,6 +869,35 @@ fn an_enable_from_before_an_unenforced_disable_stays_off() {
     assert!(gate.is_open());
 }
 
+/// A suppressed enable still raises the generation, so a delayed true from
+/// below it stays ignored.
+#[test]
+fn a_suppressed_enable_keeps_its_generation() {
+    let root = tempfile::tempdir().unwrap();
+    let state =
+        ExecutionPolicyState::load(startup(BOTH), root.path().join("execution-policy.json"));
+    let gate = AttemptDiskGate::default();
+    let enforce = |arrival, generation, setting| {
+        state
+            .enforce(
+                arrival,
+                Arc::new(startup(BOTH)),
+                None,
+                Some((generation, setting)),
+                &gate,
+            )
+            .map(|(_, _, permitted)| permitted.enabled())
+    };
+    // Arrival 1 enables at generation 10; arrival 2 serves generation 9
+    // with the setting absent. Both are checking their defaults.
+    state.refuse_if_off(1, Some((10, Some(true))), &gate);
+    state.refuse_if_off(2, Some((9, None)), &gate);
+    assert_eq!(enforce(1, 10, Some(true)), Some(false));
+    assert_eq!(enforce(2, 9, None), Some(false));
+    assert_eq!(enforce(3, 9, Some(true)), Some(false), "below generation 10");
+    assert!(!gate.is_open());
+}
+
 /// A stale enable that never reaches enforcement isn't a disable: an enable
 /// that arrived before it still opens the gate.
 #[test]
