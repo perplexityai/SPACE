@@ -124,27 +124,30 @@ pub(super) async fn stage_btrfs_send_restore(
                     initial_template_dir,
                     &stream_path,
                 )
-                .await?;
-                // Node-manager retains privileged receive and execution fencing.
-                crate::btrfs_via_nodemgr::receive_instance(
-                    sandbox_id,
-                    template_name,
-                    content_hash,
-                    environment,
-                    target,
-                    node_manager,
-                )
-                .instrument(tracing::info_span!(
-                    "sbxmgr.start.stage",
-                    sandbox_id,
-                    stage = "restore.snapshot.btrfs_receive",
-                    otel.name = "restore.snapshot.btrfs_receive",
-                    codec = RestoreCodec::BtrfsSendV1.as_str(),
-                ))
                 .await
-                .map_err(|source| RestoreError::BtrfsReceive { source })
+                .map(drop)
             })
         },
+        Box::pin(async {
+            // Node-manager retains privileged receive and execution fencing.
+            crate::btrfs_via_nodemgr::receive_instance(
+                sandbox_id,
+                template_name,
+                content_hash,
+                environment,
+                target,
+                node_manager,
+            )
+            .instrument(tracing::info_span!(
+                "sbxmgr.start.stage",
+                sandbox_id,
+                stage = "restore.snapshot.btrfs_receive",
+                otel.name = "restore.snapshot.btrfs_receive",
+                codec = RestoreCodec::BtrfsSendV1.as_str(),
+            ))
+            .await
+            .map_err(|source| RestoreError::BtrfsReceive { source })
+        }),
     )
     .await?;
 
@@ -182,13 +185,22 @@ pub(super) async fn run_btrfs_staging<'a, T>(
     template: BoxFuture<'a, Result<T, RestoreError>>,
     rootfs_pulls: Vec<BoxFuture<'a, Result<(), RestoreError>>>,
     runtime_pulls: Vec<BoxFuture<'a, Result<(), RestoreError>>>,
-    receive: impl FnOnce(T) -> BoxFuture<'a, Result<(), RestoreError>>,
+    ensure_parent: impl FnOnce(T) -> BoxFuture<'a, Result<(), RestoreError>>,
+    receive: BoxFuture<'a, Result<(), RestoreError>>,
 ) -> Result<(), RestoreError> {
     let rootfs = async {
         let (template_result, pulls) = tokio::join!(template, join_all(rootfs_pulls));
         let rootfs_result: Result<(), RestoreError> = pulls.into_iter().collect();
         let (template_result, receive_result) = match (template_result, &rootfs_result) {
-            (Ok(template_value), Ok(())) => (Ok(()), receive(template_value).await),
+            (Ok(template_value), Ok(())) => {
+                let ensure_result = ensure_parent(template_value).await;
+                let receive_result = if ensure_result.is_ok() {
+                    receive.await
+                } else {
+                    Ok(())
+                };
+                (ensure_result, receive_result)
+            }
             (Ok(_), Err(_)) => (Ok(()), Ok(())),
             (Err(error), _) => (Err(error), Ok(())),
         };
@@ -236,15 +248,16 @@ pub(super) async fn ensure_stream_parent_template(
     stream_path: &Path,
 ) -> Result<String, RestoreError> {
     let stream_parent = read_stream_parent_uuid(sandbox_id, stream_path);
-    let Some(required) = required_parent_partition(
+    let required = match required_parent_partition(
         template_name,
         content_hash,
         environment,
         &initial_template_dir,
         stream_parent,
-    )?
-    else {
-        return Ok(initial_template_dir);
+    )? {
+        ParentResolution::AcceptInitial => return Ok(initial_template_dir),
+        ParentResolution::CachedSibling(dir) => return Ok(dir),
+        ParentResolution::Require(required) => required,
     };
     if is_partition_build_dir(&initial_template_dir, content_hash, required) {
         return Ok(initial_template_dir);
@@ -311,6 +324,12 @@ pub(super) async fn ensure_local_template(
     .await
 }
 
+enum ParentResolution {
+    AcceptInitial,
+    CachedSibling(String),
+    Require(TemplateCachePartition),
+}
+
 /// Resolve which cache partition a `btrfs-send-v1` stream requires on this
 /// node from its actual parent UUID and the deterministic build UUIDs for
 /// `(template_name, content_hash, environment)`.
@@ -320,19 +339,22 @@ fn required_parent_partition(
     environment: Option<pplx_space_execution_spec::EnvironmentReference>,
     initial_template_dir: &str,
     stream_parent: Option<uuid::Uuid>,
-) -> Result<Option<TemplateCachePartition>, RestoreError> {
+) -> Result<ParentResolution, RestoreError> {
     let bound_partition =
         pplx_space_node_runtime_core::catalog::template_cache_partition(environment);
     let Some(stream_parent) = stream_parent else {
-        return Ok((bound_partition == TemplateCachePartition::Legacy)
-            .then_some(TemplateCachePartition::Legacy));
+        return Ok(if bound_partition == TemplateCachePartition::Legacy {
+            ParentResolution::Require(TemplateCachePartition::Legacy)
+        } else {
+            ParentResolution::AcceptInitial
+        });
     };
     let legacy_uuid = deterministic_template_received_uuid(
         template_name,
         &TemplateCachePartition::Legacy.build_dir_name(content_hash),
     );
     if stream_parent == legacy_uuid {
-        return Ok(Some(TemplateCachePartition::Legacy));
+        return Ok(ParentResolution::Require(TemplateCachePartition::Legacy));
     }
     if let TemplateCachePartition::Environment(bound_env) = bound_partition {
         let env_partition = TemplateCachePartition::Environment(bound_env);
@@ -341,25 +363,58 @@ fn required_parent_partition(
             &env_partition.build_dir_name(content_hash),
         );
         if stream_parent == env_uuid {
-            return Ok(Some(env_partition));
+            return Ok(ParentResolution::Require(env_partition));
         }
         // Preserve mixed-version compatibility for older cross-partition
-        // streams whose cached parent tmplmgr already returned.
-        if let Some(initial_partition) =
-            parse_partition_build_dir(initial_template_dir, content_hash)
-            && stream_parent
-                == deterministic_template_received_uuid(
-                    template_name,
-                    &initial_partition.build_dir_name(content_hash),
-                )
-        {
-            return Ok(Some(initial_partition));
+        // streams whose parent partition is already cached locally (either
+        // returned directly by tmplmgr or present as a sibling build dir).
+        if let Some(matched_dir) = find_matching_cached_partition_dir(
+            template_name,
+            content_hash,
+            initial_template_dir,
+            stream_parent,
+        ) {
+            return Ok(ParentResolution::CachedSibling(matched_dir));
         }
     }
     Err(RestoreError::Other(format!(
         "btrfs-send stream parent received_uuid={stream_parent} does not match any \
          expected template build for {template_name}@{content_hash}"
     )))
+}
+
+fn find_matching_cached_partition_dir(
+    template_name: &str,
+    content_hash: &str,
+    initial_template_dir: &str,
+    stream_parent: uuid::Uuid,
+) -> Option<String> {
+    let matches_partition = |partition: TemplateCachePartition| {
+        stream_parent
+            == deterministic_template_received_uuid(
+                template_name,
+                &partition.build_dir_name(content_hash),
+            )
+    };
+    if parse_partition_build_dir(initial_template_dir, content_hash).is_some_and(matches_partition)
+    {
+        return Some(initial_template_dir.to_string());
+    }
+    let parent = Path::new(initial_template_dir).parent()?;
+    let entries = std::fs::read_dir(parent).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some((hash, partition)) = TemplateCachePartition::parse_build_dir_name(name_str) else {
+            continue;
+        };
+        if hash == content_hash && matches_partition(partition) {
+            return Some(entry.path().to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 fn read_stream_parent_uuid(sandbox_id: &str, stream_path: &Path) -> Option<uuid::Uuid> {
