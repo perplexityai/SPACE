@@ -10885,8 +10885,12 @@ type SetNetworkPolicyRequest struct {
 	// `EffectiveNetworkPolicyRef` text. Sandbox Manager refuses the update
 	// unless it matches the policy the request decodes to: the override with
 	// the request's generation and authority, or for an inheriting sandbox the
-	// expected template default above. Empty means unguarded: such an update is
-	// refused when the sandbox's current or proposed policy has forward rules.
+	// expected template default above. An inheriting sandbox still takes the
+	// default Sandbox Manager serves once it meets that one, which can be newer
+	// or owned locally, so the reference doesn't pin the default it inherits;
+	// applied_policy_ref reports what the gateway installed. Empty means
+	// unguarded: such an update is refused when the sandbox's current or
+	// proposed policy has forward rules, unless it changes nothing.
 	ExpectedPolicyRef string `protobuf:"bytes,10,opt,name=expected_policy_ref,json=expectedPolicyRef,proto3" json:"expected_policy_ref,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
