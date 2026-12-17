@@ -1733,12 +1733,15 @@ impl KubernetesSubstrate {
             pod_uid,
             generation: execution.generation,
         };
+        let data_plane_deadline = Instant::now()
+            .checked_add(self.k8s.create_data_plane_ready_timeout)
+            .map_or(phase_deadline, |d| d.min(phase_deadline));
         let reachable = Box::pin(self.wait_for_pod_proxy_reachable_unboxed(
             metric_identity,
             sandbox_id,
             target,
             "wake",
-            (phase_deadline, initial_candidate),
+            (data_plane_deadline, initial_candidate),
             PreIpWaitOptions::default(),
         ))
         .instrument(tracing::info_span!(

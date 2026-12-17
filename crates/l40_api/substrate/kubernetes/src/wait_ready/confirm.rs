@@ -6,20 +6,12 @@ use super::proxy_reresolve::{PostIpProxyState, is_transient_reresolve_error};
 use super::store::{ActiveExecutionStatusRow, PlacementRetryDisposition};
 use super::*;
 
-/// Candidate pod metadata observed during a readiness wait whose persistence is
-/// deferred until [`KubernetesSubstrate::probe_pod_proxy`] confirms the worker
-/// at `pod_ip` serves the target execution.
+/// Candidate pod metadata whose persistence is deferred until `probe_pod_proxy` succeeds.
 #[derive(Debug, Clone)]
 pub(crate) struct DeferredPodMetadata {
     pub(crate) pod: Arc<SandboxPodView>,
     pub(crate) pod_ip: PodIp,
-    /// `pod_uid` recorded on the active execution row when `pod` was observed,
-    /// used to reject stale UID adoption if the row moved to a different pod
-    /// while the probe was in flight.
     pub(crate) observed_row_uid: Option<String>,
-    /// `updated_at` recorded on the active execution row when `pod` was observed,
-    /// preserving the pre-probe row fence so deferred persistence cannot
-    /// overwrite an intervening concurrent update to the row.
     pub(crate) observed_row_updated_at: time::OffsetDateTime,
     pub(crate) observed_row_recovering: bool,
 }
@@ -33,9 +25,7 @@ impl DeferredPodMetadata {
     }
 }
 
-/// Defer pre-probe `persist_pod_metadata` writes when the wait has no caller-pinned
-/// `pod_uid` or when the active execution is in `Recovering` (recovery ownership
-/// may still be changing).
+/// Defer pre-probe metadata writes when unpinned or when the active execution is `Recovering`.
 pub(crate) fn should_defer_pre_probe_metadata(
     target: &PodProxyWaitTarget<'_>,
     is_recovering: bool,
@@ -68,10 +58,7 @@ pub(super) fn target_uid_matches_row(
 }
 
 impl KubernetesSubstrate {
-    /// Confirm that `(sandbox_id, target.generation)` still owns the active
-    /// execution row after `probe_pod_proxy` succeeded, persisting any deferred
-    /// pre-probe metadata (for `Published`) or recording the confirmed
-    /// `NodeReported` address.
+    /// Confirm `(sandbox_id, target.generation)` still owns the active execution after probing.
     pub(super) async fn record_confirmed(
         &self,
         sandbox_id: SandboxId,
@@ -146,45 +133,34 @@ impl KubernetesSubstrate {
             }
             let allows_placement =
                 crate::store::sandbox_allows_fenced_node_placement(&row.lifecycle);
-            let node_name = assigned_pod_node_name(&deferred.pod);
+            let node_name = assigned_pod_node_name(&deferred.pod).map(str::to_owned);
             let place_worker = allows_placement
                 && node_name.is_some()
-                && row.placed_worker_node().as_deref() != node_name;
+                && row.placed_worker_node().as_deref() != node_name.as_deref();
             let meta_matches = row_uid == pod_uid && row.pod_ip.as_deref() == Some(ip_str.as_str());
             if meta_matches && !place_worker {
                 let mut confirmed_row = row;
+                let pod_uid_owned = pod_uid.map(str::to_owned);
                 if self
                     .maybe_repair_runtime_attribution(sandbox_id, &confirmed_row, &deferred.pod)
                     .await
                 {
-                    let reread = match self.store.active_execution_status(sandbox_id).await {
-                        Ok(r) => r,
-                        Err(err) if is_transient_reresolve_error(&err) => {
-                            state.restore_deferred(deferred);
-                            return Ok(false);
-                        }
-                        Err(err) => return Err(err),
-                    };
-                    let Some(cur) = reread.filter(|r| is_live_execution_row(r, target.generation))
+                    let Some(cur) = self
+                        .recheck_published_confirmation(
+                            sandbox_id,
+                            target,
+                            (pod_uid_owned.as_deref(), &ip_str),
+                            deferred,
+                            state,
+                        )
+                        .await?
                     else {
-                        state.mark_execution_retired();
                         return Ok(false);
                     };
-                    let cur_uid = cur.pod_uid.as_ref().map(PodUid::as_str);
-                    if !target_uid_matches_row(&cur, target)
-                        || cur_uid != pod_uid
-                        || cur.pod_ip.as_deref() != Some(ip_str.as_str())
-                        || self
-                            .store
-                            .is_revoked_pod(sandbox_id, target.generation, pod_uid)
-                    {
-                        state.clear_candidate();
-                        return Ok(false);
-                    }
                     confirmed_row = cur;
                 }
                 state.apply_confirmed_row(
-                    pod_uid.map(str::to_owned),
+                    pod_uid_owned,
                     confirmed_row.placed_worker_node(),
                     Some(confirmed_row.updated_at),
                     crate::store::sandbox_allows_fenced_node_placement(&confirmed_row.lifecycle),
@@ -197,6 +173,7 @@ impl KubernetesSubstrate {
                 state.clear_candidate();
                 return Ok(false);
             }
+            let pod_uid_owned = pod_uid.map(str::to_owned);
             let gf = (target.generation, deferred.pod_fence());
             let pi = (&*deferred.pod, Some(ip_str.as_str()));
             let pr = (place_worker, PlacementRetryDisposition::RetryConverges);
@@ -205,15 +182,25 @@ impl KubernetesSubstrate {
                 .await
             {
                 Ok((Some((_, placed)), rejected)) => {
-                    let placed_node = placed
-                        .and(node_name)
-                        .map(str::to_owned)
-                        .or_else(|| row.placed_worker_node());
+                    let Some(cur) = self
+                        .recheck_published_confirmation(
+                            sandbox_id,
+                            target,
+                            (pod_uid_owned.as_deref(), &ip_str),
+                            deferred,
+                            state,
+                        )
+                        .await?
+                    else {
+                        return Ok(false);
+                    };
+                    let placed_node = placed.and(node_name).or_else(|| cur.placed_worker_node());
                     state.apply_confirmed_row(
-                        pod_uid.map(str::to_owned),
+                        pod_uid_owned,
                         placed_node,
-                        None,
-                        allows_placement && !rejected,
+                        Some(cur.updated_at),
+                        crate::store::sandbox_allows_fenced_node_placement(&cur.lifecycle)
+                            && !rejected,
                     );
                     Ok(true)
                 }
@@ -280,5 +267,38 @@ impl KubernetesSubstrate {
             return true;
         }
         false
+    }
+
+    async fn recheck_published_confirmation(
+        &self,
+        sandbox_id: SandboxId,
+        target: &PodProxyWaitTarget<'_>,
+        (pod_uid, ip_str): (Option<&str>, &str),
+        deferred: DeferredPodMetadata,
+        state: &mut PostIpProxyState,
+    ) -> Result<Option<crate::store::ActiveExecutionStatusRow>, SubstrateError> {
+        let reread = match self.store.active_execution_status(sandbox_id).await {
+            Ok(r) => r,
+            Err(err) if is_transient_reresolve_error(&err) => {
+                state.restore_deferred(deferred);
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let Some(cur) = reread.filter(|r| is_live_execution_row(r, target.generation)) else {
+            state.mark_execution_retired();
+            return Ok(None);
+        };
+        if !target_uid_matches_row(&cur, target)
+            || cur.pod_uid.as_ref().map(PodUid::as_str) != pod_uid
+            || cur.pod_ip.as_deref() != Some(ip_str)
+            || self
+                .store
+                .is_revoked_pod(sandbox_id, target.generation, pod_uid)
+        {
+            state.clear_candidate();
+            return Ok(None);
+        }
+        Ok(Some(cur))
     }
 }

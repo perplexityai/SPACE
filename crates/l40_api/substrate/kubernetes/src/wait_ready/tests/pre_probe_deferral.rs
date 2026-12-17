@@ -104,79 +104,68 @@ async fn record_confirmed_published_rechecks_active_ownership(
     #[case] case: PublishedOwnershipCase,
     #[case] expected: bool,
 ) -> Result<(), BoxError> {
+    use PublishedOwnershipCase as C;
+    use pplx_space_sandbox_store::k8s_executions::retire::finish_active;
+    use pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle;
     let db = pg_test_db().await?;
-    let sbx = SandboxId::new();
-    let pod_name = "space-sbx-confirm-own-g1";
-    let uid = "own-uid-1";
-    let ip = PodIp::parse("10.0.10.5")?;
+    let (sbx, pod_name, uid, ip) = (
+        SandboxId::new(),
+        "space-sbx-confirm-own-g1",
+        "own-uid-1",
+        PodIp::parse("10.0.10.5")?,
+    );
     seed_exec(&db.pool, sbx, "started", pod_name, uid, Some("10.0.10.5")).await?;
-    let (client, _log) = scripted_kube_client(|_| kube_status(StatusCode::NOT_FOUND, "NotFound"));
-    let (sub, _writer, _tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    let (client, _) = scripted_kube_client(|_| kube_status(StatusCode::NOT_FOUND, "NotFound"));
+    let (sub, _, _) = build_reflector_substrate(db.pool.clone(), client, None);
     match case {
-        PublishedOwnershipCase::ActiveMatch => {}
-        PublishedOwnershipCase::Retired => {
-            assert!(
-                pplx_space_sandbox_store::k8s_executions::retire::finish_active(
-                    &db.pool,
-                    sbx,
-                    "forgotten"
-                )
-                .await?
-            );
-        }
-        PublishedOwnershipCase::SuccessorGeneration => {
-            assert!(
-                pplx_space_sandbox_store::k8s_executions::retire::finish_active(
-                    &db.pool, sbx, "replaced"
-                )
-                .await?
-            );
+        C::ActiveMatch => {}
+        C::Retired => assert!(finish_active(&db.pool, sbx, "forgotten").await?),
+        C::SuccessorGeneration => {
+            assert!(finish_active(&db.pool, sbx, "replaced").await?);
+            let p2 = "space-sbx-confirm-own-g2";
             insert_running_k8s_execution(
                 &db.pool,
                 sbx,
                 2,
-                "space-sbx-confirm-own-g2",
+                p2,
                 "own-uid-2",
                 Some("10.0.10.5"),
                 true,
             )
             .await?;
         }
-        PublishedOwnershipCase::Suspended => {
-            pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle(&db.pool, sbx, "suspended")
-                .await?;
-        }
-        PublishedOwnershipCase::Deleting => {
-            pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle(&db.pool, sbx, "deleting")
-                .await?;
-        }
-        PublishedOwnershipCase::DifferentPodIp => {
-            sub.store
+        C::Suspended => stored_lifecycle(&db.pool, sbx, "suspended").await?,
+        C::Deleting => stored_lifecycle(&db.pool, sbx, "deleting").await?,
+        C::DifferentPodIp => {
+            let _ = sub
+                .store
                 .persist_pod_metadata(sbx, 1, Some(uid), Some("10.0.10.99"), None)
                 .await?;
         }
-        PublishedOwnershipCase::ClearedPodIp => {
-            sqlx::query(sql!(
+        C::ClearedPodIp => {
+            let q = sql!(
                 "UPDATE sandbox_k8s_executions SET pod_ip = NULL WHERE sandbox_id = $1 AND generation = 1"
-            ))
-            .bind(sbx)
-            .execute(&db.pool)
-            .await?;
+            );
+            sqlx::query(q).bind(sbx).execute(&db.pool).await?;
         }
-        PublishedOwnershipCase::PinnedUidMismatch => {
-            sub.store
+        C::PinnedUidMismatch => {
+            let _ = sub
+                .store
                 .persist_pod_metadata(sbx, 1, Some("other-uid"), Some("10.0.10.5"), None)
                 .await?;
         }
     }
-    let target_uid = (!matches!(case, PublishedOwnershipCase::SuccessorGeneration)).then_some(uid);
-    let target = wait_target(pod_name, target_uid);
+    let target = wait_target(
+        pod_name,
+        (!matches!(case, C::SuccessorGeneration)).then_some(uid),
+    );
     let handoff = PreIpHandoff::default();
     let mut state = PostIpProxyState::new(&sub, &target, (ip, PodIpSource::Published), &handoff);
-    let confirmed = sub
-        .record_confirmed(sbx, ip, PodIpSource::Published, &target, &mut state)
-        .await?;
-    assert_eq!(confirmed, expected);
+    assert_eq!(
+        sub.record_confirmed(sbx, ip, PodIpSource::Published, &target, &mut state)
+            .await?,
+        expected
+    );
     Ok(())
 }
 
@@ -199,14 +188,16 @@ async fn wake_readiness_pins_recorded_pod_uid_against_same_name_mismatch() -> Re
         "Running",
         Some("127.0.0.1"),
     );
-    let client = static_pod_client(foreign.clone());
-    let (mut sub, writer, events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    let (mut sub, writer, events_tx) =
+        build_reflector_substrate(db.pool.clone(), static_pod_client(foreign.clone()), None);
     sub.k8s.sandbox_proxy_port = worker.port;
     sub.budgets.readiness_unseen_pod_fallback = Duration::from_millis(20);
     sub.budgets.readiness_pod_get = Duration::from_millis(40);
     apply_pod(&writer, &events_tx, pod_name, foreign);
-    let dl = Instant::now() + Duration::from_millis(120);
-    let ecw = SandboxApiMetricIdentity::ecw("resume");
+    let (dl, ecw) = (
+        Instant::now() + Duration::from_millis(120),
+        SandboxApiMetricIdentity::ecw("resume"),
+    );
     let err = sub
         .ensure_active_execution_pod_proxy_reachable(ecw, sbx, dl)
         .await
@@ -221,19 +212,24 @@ async fn wake_readiness_pins_recorded_pod_uid_against_same_name_mismatch() -> Re
 async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), BoxError> {
     use sqlx::Connection as _;
     let db = pg_test_db().await?;
-    let sbx = SandboxId::new();
-    let pod_name = "space-sbx-permit-narrow-g1";
-    let uid = "permit-uid-1";
+    let (sbx, pod_name, uid) = (
+        SandboxId::new(),
+        "space-sbx-permit-narrow-g1",
+        "permit-uid-1",
+    );
     seed_exec(&db.pool, sbx, "creating", pod_name, uid, None).await?;
-    let get_done = Arc::new(tokio::sync::Notify::new());
-    let get_done_tx = Arc::clone(&get_done);
-    let release_reply = Arc::new(tokio::sync::Notify::new());
-    let release_rx = Arc::clone(&release_reply);
+    let (get_done, release_reply) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let (get_done_tx, release_rx) = (Arc::clone(&get_done), Arc::clone(&release_reply));
     let reply_pod = sandbox_pod(pod_name, uid, sbx, 1, "Running", Some("10.0.12.8"));
-    let (client, _log) = scripted_kube_client_async(move |req| {
-        let reply_pod = reply_pod.clone();
-        let get_done_tx = Arc::clone(&get_done_tx);
-        let release_rx = Arc::clone(&release_rx);
+    let (client, _) = scripted_kube_client_async(move |req| {
+        let (reply_pod, get_done_tx, release_rx) = (
+            reply_pod.clone(),
+            Arc::clone(&get_done_tx),
+            Arc::clone(&release_rx),
+        );
         async move {
             assert_eq!(req.method, Method::GET);
             get_done_tx.notify_waiters();
@@ -241,16 +237,20 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
             pod_reply(&reply_pod)
         }
     });
-    let (mut sub, writer, _tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    let (mut sub, writer, _) = build_reflector_substrate(db.pool.clone(), client, None);
     sub.budgets.readiness_quiet_reflector = Duration::ZERO;
     writer.lock().unwrap().mark_watch_error();
-    let gate = sub.readiness_fallback_gate.clone();
-    let far = Instant::now() + Duration::from_secs(10);
+    let (gate, far) = (
+        sub.readiness_fallback_gate.clone(),
+        Instant::now() + Duration::from_secs(10),
+    );
     let permit = gate.acquire_until(far).await.expect("fallback permit");
     assert_eq!(gate.available_permits(), 3);
-    let target = wait_target(pod_name, Some(uid));
-    let (obs_tx, _) = tokio::sync::watch::channel(None);
-    let (mut fs, mut ud) = (None, false);
+    let (target, (obs_tx, _), (mut fs, mut ud)) = (
+        wait_target(pod_name, Some(uid)),
+        tokio::sync::watch::channel(None),
+        (None, false),
+    );
     // Lock executions after GET starts; verify permit released before store work.
     let mut lock_conn = sqlx::PgConnection::connect_with(&db.pool.connect_options()).await?;
     let mut lock_tx = lock_conn.begin().await?;
@@ -798,17 +798,20 @@ async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable(
     let (client, log) = scripted_kube_client(move |_| pod_reply(&pod));
     let (mut sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
     sub.k8s.sandbox_proxy_port = 1;
+    sub.k8s.create_data_plane_ready_timeout = Duration::from_millis(150);
     // Retained seal refusal must not preempt probing populated `execution.pod_ip`.
     let seal_event = sealed_event("wake-pop.seal", pod_name, uid, 1)?;
     sub.pod_sandbox_rejections
         .observe(&seal_event, jiff::Timestamp::now(), Instant::now());
-    let ecw = SandboxApiMetricIdentity::ecw("resume");
-    let dl = Instant::now() + Duration::from_millis(200);
+    let (ecw, t0) = (SandboxApiMetricIdentity::ecw("resume"), Instant::now());
+    let dl = t0 + Duration::from_secs(5);
     let err = sub
         .ensure_active_execution_pod_proxy_reachable(ecw, sbx, dl)
         .await
         .unwrap_err();
     assert_proxy_unreachable(&err);
+    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    sub.k8s.create_data_plane_ready_timeout = Duration::from_secs(2);
     // Cache miss -> pod enters reflector without status.podIP on first failed probe -> retry succeeds.
     let (w2, tx2, no_ip) = (
         Arc::clone(&writer),
