@@ -257,6 +257,15 @@ Full-generation times above reuse a running Bazel server. The first full
 generation on a fresh runner took 63.7 s, 74.8 s, and 76.1 s in three runs, which
 is what a pull request pays in the gate job when it needs one.
 
+Almost all of that first generation is Bazel on an empty output base, not
+hashing. In pull request gate jobs with an exact base-hash hit, `run-gate.sh`
+took 37–55 s (4 jobs) of which hashing and the impacted-target diff were under
+1 s; passing the repository cache flags to `bazel mod` in `tools/ci/bazel.sh`
+brought the same step to 30–39 s (4 jobs). The largest single command is
+`bazel mod graph`, which evaluates every module extension and so fetches the
+repositories those extensions read, chiefly the rules_rust host toolchain
+(820 MB extracted) and the Go SDK (269 MB), before `bazel query` runs.
+
 `shim/**` opens the Kind groups through `//shim:containerd-shim-space-v2`, which
 the Kind plugin hands to bring-up instead of letting it compile the shim on the
 host.
