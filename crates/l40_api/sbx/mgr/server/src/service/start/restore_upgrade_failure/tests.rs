@@ -280,7 +280,7 @@ fn a_locally_safe_failure_returns_to_suspended_with_its_checkpoint() {
 #[test]
 fn each_unconfirmed_safety_fact_holds_the_row_for_an_operator() {
     type Unsafe = fn(&ArmedUpgrade, &mut RestoreUpgradeFailure<'_>, &mut RestoreUpgradeEvidence);
-    let cases: [(&str, Unsafe); 6] = [
+    let cases: [(&str, Unsafe); 7] = [
         (
             "the new environment's runtime isn't confirmed gone",
             |_, _, evidence| evidence.new_runtime_gone = Verified::Unknown,
@@ -298,7 +298,7 @@ fn each_unconfirmed_safety_fact_holds_the_row_for_an_operator() {
             |_, failure, _| failure.checkpoint = LocalArtifactId::new(),
         ),
         (
-            "the checkpoint's suspend snapshot doesn't validate on disk",
+            "the suspend snapshot on disk is artifact",
             |upgrade, _, _| {
                 let other = LocalArtifactId::new();
                 write_full_suspend_artifact(&upgrade.snapshot_dir(), &upgrade.id(), other, b"x");
@@ -314,6 +314,20 @@ fn each_unconfirmed_safety_fact_holds_the_row_for_an_operator() {
                     )
                     .unwrap();
                 }
+            },
+        ),
+        (
+            "the suspend snapshot's encryption is false, the row's true",
+            |upgrade, _, _| {
+                upgrade
+                    .db
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
+                        [upgrade.id()],
+                    )
+                    .unwrap();
             },
         ),
     ];
@@ -412,43 +426,77 @@ fn a_held_upgrade_is_neither_retried_nor_restored() {
     );
 }
 
+/// A runtime upgrade's own boot is a cold start the upgrade's `booting` row
+/// admits, and a `verified` one is still retiring its checkpoint. Neither may
+/// be routed here; the refusal is defensive. The rows are written directly
+/// because the fixture's activation is already armed.
 #[test]
 fn an_unretired_runtime_upgrade_keeps_its_failure() {
-    let upgrade = armed_upgrade(ActivationKind::Restore);
-    let id = upgrade.id();
-    let before = {
-        let conn = upgrade.db.lock().unwrap();
-        // A fenced upgrade row, written directly because the fixture's
-        // activation is already armed.
-        conn.execute(
-            "INSERT INTO sandbox_runtime_upgrades (
-                 operation_id, sandbox_id, target_environment, target_state,
-                 authorization_id, authorization_reason, memory_loss_authorized,
-                 source_state, previous_execution_metadata_json, phase,
-                 created_at, updated_at
-             ) VALUES (?1, ?2, 'e1', 'started', 'a', 'r', 1, 'suspended', '{}',
-                       'fenced', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-            [uuid::Uuid::now_v7().to_string(), id.clone()],
-        )
-        .unwrap();
-        crate::db::get_sandbox(&conn, &id).unwrap().unwrap()
-    };
+    for phase in ["booting", "verified"] {
+        let upgrade = armed_upgrade(ActivationKind::ColdStart);
+        let id = upgrade.id();
+        upgrade
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO sandbox_runtime_upgrades (
+                     operation_id, sandbox_id, target_environment, target_state,
+                     authorization_id, authorization_reason, memory_loss_authorized,
+                     source_state, previous_execution_metadata_json, phase,
+                     created_at, updated_at
+                 ) VALUES (?1, ?2, 'e1', 'started', 'a', 'r', 1, 'suspended', '{}',
+                           ?3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [
+                    uuid::Uuid::now_v7().to_string(),
+                    id.clone(),
+                    phase.to_owned(),
+                ],
+            )
+            .unwrap();
+        let before = upgrade.rows();
 
-    let resolution = upgrade.resolve(
-        &upgrade.failure(ActivationFailureStage::RestoreResume),
-        CONFIRMED,
-    );
+        let resolution = upgrade.resolve(
+            &upgrade.failure(ActivationFailureStage::ColdFirecrackerLaunch),
+            CONFIRMED,
+        );
 
-    let error = resolution.unwrap_err();
-    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
-    let after = crate::db::get_sandbox(&upgrade.db.lock().unwrap(), &id)
-        .unwrap()
-        .unwrap();
+        let error = resolution.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{phase}");
+        assert!(
+            error
+                .message()
+                .contains("still fencing the sandbox or retiring"),
+            "{phase}: {error}"
+        );
+        assert_eq!(
+            upgrade.rows(),
+            before,
+            "{phase}: the upgrade's boot cleanup settles the row"
+        );
+    }
+}
+
+#[test]
+fn a_snapshot_must_match_the_rows_layout() {
+    let digest = |byte: &str| format!("sha256:{}", byte.repeat(32));
+    let (a, b) = (digest("5a"), digest("6b"));
+    assert_eq!(layout_mismatch(false, None, false, Some(&a)), None);
+    assert_eq!(layout_mismatch(true, Some(&a), true, Some(&a)), None);
     assert_eq!(
-        after.state, before.state,
-        "the upgrade's rollback owns the row"
+        layout_mismatch(false, None, true, Some(&a)).as_deref(),
+        Some("the suspend snapshot's encryption is false, the row's true")
     );
-    assert_eq!(after.failure_reason, before.failure_reason);
+    assert_eq!(
+        layout_mismatch(true, Some(&a), false, Some(&a)).as_deref(),
+        Some("the suspend snapshot's encryption is true, the row's false")
+    );
+    let other_template = layout_mismatch(true, Some(&a), true, Some(&b)).unwrap();
+    assert!(
+        other_template.contains(&format!("template {a}, the row names {b}")),
+        "{other_template}"
+    );
+    assert!(layout_mismatch(true, None, true, Some(&a)).is_some());
 }
 
 #[test]

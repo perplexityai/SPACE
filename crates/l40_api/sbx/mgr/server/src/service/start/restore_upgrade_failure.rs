@@ -84,7 +84,9 @@ pub(super) enum RestoreUpgradeResolution {
     /// not this failure's evidence, and the caller mustn't schedule it again.
     /// This doesn't vouch for that earlier request: it never ran these checks.
     AlreadyCompensating,
-    /// The row is quarantined for an operator with its checkpoint.
+    /// The row is quarantined for an operator, keeping whatever checkpoint
+    /// pin it has, which is `failure.checkpoint` only when the row still
+    /// registers it.
     Quarantined,
     /// Another episode or attempt owns the row, so nothing changed.
     Superseded,
@@ -109,37 +111,49 @@ pub(super) fn restore_upgrade_failure_reason_code(
 /// Settle a failed upgrading restore, keeping its suspend checkpoint.
 ///
 /// `cleanup_id` is the episode the activation armed, which completes to
-/// `suspended` and keeps its filesystem. Under one hold of the database lock,
-/// this checks that the failed attempt still owns the row, that the row's
-/// registered full suspend artifact is `failure.checkpoint`, and that the
-/// canonical suspend snapshot under `cache_dir` validates as that artifact,
-/// then requests the episode with [`restore_upgrade_failure_reason_code`]. With every check and all of
-/// `evidence` confirmed, the caller runs that cleanup as usual, unless the
-/// result is [`RestoreUpgradeResolution::AlreadyCompensating`]. Otherwise
-/// this quarantines the row in its place, before the cleanup executor can see
-/// the request, and the caller mustn't schedule it. Nothing on disk is touched.
+/// `suspended` and keeps its filesystem. This first validates the canonical
+/// suspend snapshot under `cache_dir`, without the database lock. Then, under
+/// one hold of that lock, it checks that the failed attempt still owns the
+/// row, that the row's registered full suspend artifact is
+/// `failure.checkpoint`, and that the snapshot is that artifact with the
+/// row's encryption and, when encrypted, the row's template. It then requests
+/// the episode with [`restore_upgrade_failure_reason_code`]. With every check
+/// and all of `evidence` confirmed, the result is
+/// [`RestoreUpgradeResolution::Compensating`], and the caller dispatches the
+/// cleanup as that variant says. Otherwise this quarantines the row in its
+/// place, before the cleanup executor can see the request, and the caller
+/// mustn't schedule it. Nothing on disk is touched.
 ///
 /// The result only says what happened to this row. It isn't the signal that
 /// an upgrade failed: the caller already holds `failure`, and must raise any
 /// wider response to it whatever this returns, including an error or
 /// `Superseded`.
 ///
-/// An episode another failure already requested is settled only when its
-/// recorded reason has no automatic recovery policy. That one, an episode
-/// that wouldn't keep the filesystem, or a sandbox with an unretired runtime
-/// upgrade, is refused without changing any row: a runtime upgrade's own
-/// rollback owns its failed boot.
+/// Only an earlier call to this helper is expected to have requested the
+/// episode, and it's settled again only when its recorded reason has no
+/// automatic recovery policy. That one, an episode that wouldn't keep the
+/// filesystem, or a sandbox with an unretired runtime upgrade, is refused
+/// without changing any row. A runtime upgrade's boot
+/// (`StartAdmission::runtime_upgrade`) must never be routed here: the upgrade
+/// is still fencing it or retiring its checkpoint, and waits for the boot's
+/// own ordinary cleanup to settle the row, so that refusal is defensive.
 ///
 /// The caller:
 /// - holds the sandbox's artifact lock across the call, and gathers
 ///   `verdicts` for the sandbox's cache directory under it, so the snapshot
 ///   can't change between validation and the row write. A retained source
-///   without a verdict doesn't validate, which holds the row;
+///   the snapshot needs that has no verdict doesn't validate, which holds the
+///   row. So does any validation error, including an inconclusive one, and
+///   the error is recorded in the evidence;
+/// - runs it on a blocking thread when async, since it reads the disk and
+///   takes the database mutex;
 /// - attempts keep-filesystem teardown of the new runtime first, and passes
 ///   `new_runtime_gone: Unknown` when it didn't finish. A held row keeps the
-///   checkpoint pinned, but nothing here proves the disk is quiescent;
-/// - disarms its activation cleanup guard before calling, so an error here
-///   isn't followed by an ordinary request with the stage's own code;
+///   checkpoint pin it finds, but nothing here proves the disk is quiescent;
+/// - keeps its activation cleanup guard armed across the call. On `Ok` it
+///   completes the guard as a handled failure. On `Err` it lets the guard
+///   request the episode with its interrupted reason code, which has no
+///   automatic recovery policy, so an armed episode is never stranded;
 /// - owns `job_id` on every result but `Quarantined`, the only one that
 ///   finishes it.
 ///
@@ -147,7 +161,7 @@ pub(super) fn restore_upgrade_failure_reason_code(
 /// must tell an interrupted upgrade from an ordinary restore: today it
 /// requests an interrupted activation's armed episode as ordinary cleanup,
 /// and completion returns the row to `suspended` on its registered artifact
-/// alone. And nothing may request the episode before this call, since a
+/// alone. And nothing else may request the episode before this call, since a
 /// request the cleanup executor already admitted can complete to `suspended`
 /// first, leaving this call `Superseded`, and quarantining doesn't recall
 /// work it already dispatched.
@@ -165,6 +179,9 @@ pub(super) fn resolve_failed_restore_upgrade(
     verdicts: &RetainedSourceVerdicts,
     job_id: Option<&JobId>,
 ) -> Result<RestoreUpgradeResolution, Status> {
+    // Read before taking the database mutex, which other writers share; the
+    // caller's artifact lock keeps the files still until the row write.
+    let snapshot = read_snapshot(cache_dir, sandbox_id, verdicts);
     let resolution = {
         let conn = db
             .lock()
@@ -195,18 +212,21 @@ pub(super) fn resolve_failed_restore_upgrade(
             .map_err(|e| Status::internal(format!("read restore upgrade fence: {e}")))?
         {
             return Err(Status::failed_precondition(format!(
-                "runtime upgrade {operation_id} hasn't retired, and its rollback owns the failure"
+                "runtime upgrade {operation_id} is still fencing the sandbox or retiring its \
+                 checkpoint, and its boot's own cleanup settles the row"
             )));
         }
         let mut unsafe_reasons = caller_unsafe_reasons(evidence);
-        if !checkpoint_registered(&conn, sandbox_id, failure.checkpoint)? {
-            unsafe_reasons.push("the row's checkpoint isn't the one the restore started from");
+        let row = registered_checkpoint_row(&conn, sandbox_id, failure.checkpoint)?;
+        if row.is_none() {
+            unsafe_reasons
+                .push("the row's checkpoint isn't the one the restore started from".to_owned());
         }
-        // Read under the database lock so the files and the row are judged
-        // together; the caller's artifact lock keeps the files still.
-        if !snapshot_is_checkpoint(cache_dir, sandbox_id, failure.checkpoint, verdicts) {
-            unsafe_reasons.push("the checkpoint's suspend snapshot doesn't validate on disk");
-        }
+        unsafe_reasons.extend(snapshot_mismatch(
+            &snapshot,
+            failure.checkpoint,
+            row.as_ref(),
+        ));
         let evidence_text =
             restore_upgrade_evidence(failure, &unsafe_reasons, episode.quarantine_reason_code);
         let reason_code = restore_upgrade_failure_reason_code(failure.stage);
@@ -264,7 +284,7 @@ fn current_episode(
         .filter(|episode| episode.id == cleanup_id))
 }
 
-fn caller_unsafe_reasons(evidence: RestoreUpgradeEvidence) -> Vec<&'static str> {
+fn caller_unsafe_reasons(evidence: RestoreUpgradeEvidence) -> Vec<String> {
     let RestoreUpgradeEvidence {
         new_runtime_gone,
         attempt_isolated,
@@ -286,54 +306,124 @@ fn caller_unsafe_reasons(evidence: RestoreUpgradeEvidence) -> Vec<&'static str> 
     ]
     .into_iter()
     .filter(|(verified, _)| *verified != Verified::Yes)
-    .map(|(_, reason)| reason)
+    .map(|(_, reason)| reason.to_owned())
     .collect()
 }
 
-/// Whether the row's current artifact is `checkpoint`, registered as the
+/// The row, when its current artifact is `checkpoint`, registered as the
 /// full suspend artifact a restore boots from.
-fn checkpoint_registered(
+fn registered_checkpoint_row(
     conn: &crate::db::Connection,
     sandbox_id: &str,
     checkpoint: LocalArtifactId,
-) -> Result<bool, Status> {
+) -> Result<Option<crate::db::SandboxRow>, Status> {
     let read = |e| Status::internal(format!("read restore upgrade checkpoint: {e}"));
     let Some(row) = crate::db::read::sandbox(conn, sandbox_id).map_err(read)? else {
-        return Ok(false);
+        return Ok(None);
     };
     if row.current_local_artifact_id != Some(checkpoint)
         || row.current_local_artifact_kind != Some(ArtifactKind::Full)
         || row.current_local_artifact_origin != Some(ArtifactOrigin::Suspend)
     {
-        return Ok(false);
+        return Ok(None);
     }
     let artifact =
         crate::db::read::local_artifact(conn, crate::db::read::LocalArtifactKey::Id(checkpoint))
             .map_err(read)?;
-    Ok(artifact.is_some_and(|artifact| {
-        artifact.sandbox_id == sandbox_id
-            && artifact.artifact_kind == ArtifactKind::Full
-            && artifact.artifact_origin == ArtifactOrigin::Suspend
-    }))
+    Ok(artifact
+        .is_some_and(|artifact| {
+            artifact.sandbox_id == sandbox_id
+                && artifact.artifact_kind == ArtifactKind::Full
+                && artifact.artifact_origin == ArtifactOrigin::Suspend
+        })
+        .then_some(row))
 }
 
-/// Whether the canonical suspend snapshot validates as `checkpoint`. The
-/// encrypted same-node layout isn't canonical, so it doesn't.
-fn snapshot_is_checkpoint(
+/// The canonical suspend snapshot as validated on disk.
+struct SnapshotOnDisk {
+    local_artifact_id: LocalArtifactId,
+    encrypted: bool,
+    template: Option<String>,
+}
+
+/// The canonical suspend snapshot, or why it doesn't validate. A layout with
+/// only the encrypted `instance/` directory isn't canonical, so it doesn't.
+fn read_snapshot(
     cache_dir: &Path,
     sandbox_id: &str,
-    checkpoint: LocalArtifactId,
     verdicts: &RetainedSourceVerdicts,
-) -> bool {
-    sandbox_id.parse::<SandboxId>().is_ok_and(|sandbox_id| {
+) -> Result<SnapshotOnDisk, String> {
+    let sandbox_id = sandbox_id.parse::<SandboxId>().map_err(|e| e.to_string())?;
+    let artifact =
         validate_canonical_suspend_snapshot_for_recovery(cache_dir, sandbox_id, verdicts)
-            .is_ok_and(|artifact| artifact.local_artifact_id == checkpoint)
+            .map_err(|e| e.to_string())?;
+    Ok(SnapshotOnDisk {
+        local_artifact_id: artifact.local_artifact_id,
+        encrypted: artifact.row.volume_encryption,
+        template: artifact.row.template_hash.map(|hash| hash.to_string()),
+    })
+}
+
+/// Why the snapshot on disk isn't `checkpoint` as `row` would restore it.
+/// A row that doesn't register the checkpoint is held on its own.
+fn snapshot_mismatch(
+    snapshot: &Result<SnapshotOnDisk, String>,
+    checkpoint: LocalArtifactId,
+    row: Option<&crate::db::SandboxRow>,
+) -> Option<String> {
+    let snapshot = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return Some(format!(
+                "the checkpoint's suspend snapshot doesn't validate on disk: {error}"
+            ));
+        }
+    };
+    if snapshot.local_artifact_id != checkpoint {
+        return Some(format!(
+            "the suspend snapshot on disk is artifact {}, not the checkpoint",
+            snapshot.local_artifact_id
+        ));
+    }
+    row.and_then(|row| {
+        layout_mismatch(
+            snapshot.encrypted,
+            snapshot.template.as_deref(),
+            row.volume_encryption,
+            row.template_hash.as_deref(),
+        )
+    })
+}
+
+/// Why a snapshot with this encryption and template can't restore a row with
+/// these, as `runtime_upgrade::staged_disk` judges a pinned checkpoint. An
+/// encrypted restore clones the row's template, so the snapshot's copy-on-
+/// write layer must have been written over the same one.
+fn layout_mismatch(
+    snapshot_encrypted: bool,
+    snapshot_template: Option<&str>,
+    row_encrypted: bool,
+    row_template: Option<&str>,
+) -> Option<String> {
+    if snapshot_encrypted != row_encrypted {
+        return Some(format!(
+            "the suspend snapshot's encryption is {snapshot_encrypted}, the row's {row_encrypted}"
+        ));
+    }
+    (row_encrypted
+        && !crate::rootfs_encryption::same_template_digest(snapshot_template, row_template))
+    .then(|| {
+        format!(
+            "the suspend snapshot was written over template {}, the row names {}",
+            snapshot_template.unwrap_or("<none>"),
+            row_template.unwrap_or("<none>")
+        )
     })
 }
 
 fn restore_upgrade_evidence(
     failure: &RestoreUpgradeFailure<'_>,
-    unsafe_reasons: &[&str],
+    unsafe_reasons: &[String],
     earlier_reason: Option<SandboxQuarantineReasonCode>,
 ) -> String {
     let attempt = failure
@@ -343,7 +433,7 @@ fn restore_upgrade_evidence(
         "returning to suspended with the checkpoint".to_owned()
     } else {
         format!(
-            "the checkpoint is retained for operator repair because {}",
+            "the row's checkpoint pin is retained for operator repair because {}",
             unsafe_reasons.join(", and ")
         )
     };

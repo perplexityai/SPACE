@@ -479,10 +479,12 @@ pub fn request_cleanup_episode(
 /// requested episode that then can't be quarantined is an error, and it also
 /// changes no rows.
 ///
-/// The cleanup-requested event and the quarantine event's `entered_from` name
-/// the stopping state, as the two-step path's do. The stopping lifecycle
-/// itself is written and replaced in this one transaction, but the label
-/// persists in the quarantine episode's `entered_from_state` and event.
+/// The row's states match the two-step path's. The quarantine episode's
+/// `entered_from_state` stores the requested row's legacy label,
+/// `cleanup_required` (`cleanup_failed` after a failed cleanup), not its
+/// lifecycle, and the events carry the lifecycle (`stopping`) and the
+/// cleanup state separately. That requested row is written and replaced in
+/// this one transaction, so no other reader observes it.
 pub fn request_and_quarantine_cleanup_episode_for_job(
     conn: &Connection,
     sandbox_id: &str,
