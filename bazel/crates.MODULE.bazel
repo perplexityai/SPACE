@@ -876,6 +876,14 @@ crate.annotation(
     repositories = ["space_crates"],
 )
 crate.annotation(
+    crate = "pplx-space-tenant",
+    crate_features = [
+        "default",
+        "serde",
+    ],
+    repositories = ["space_crates"],
+)
+crate.annotation(
     crate = "pplx-space-accounts-store",
     crate_features = [],
     repositories = ["space_crates"],
