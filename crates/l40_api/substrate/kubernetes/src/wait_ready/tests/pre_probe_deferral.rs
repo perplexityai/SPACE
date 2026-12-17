@@ -1,6 +1,4 @@
-//! Regression tests for deferred pre-probe pod metadata persistence,
-//! published-address active-ownership confirmation, wake UID pinning, and
-//! narrowed `ReadinessFallbackPermit` lifetime.
+//! Regression tests for deferred pre-probe pod metadata, ownership confirmation, and permit release.
 
 use super::proxy_reresolve::{PostIpProxyState, PreIpHandoff};
 use super::*;
@@ -14,46 +12,47 @@ use pplx_space_sql_locator::sql;
 async fn unpinned_pre_probe_metadata_is_deferred_and_rejects_concurrent_uid_replacement()
 -> Result<(), BoxError> {
     let db = pg_test_db().await?;
-    let sbx = SandboxId::new();
-    let pod_name = "space-sbx-defer-pre-probe-g1";
-    let ip_a = Some("10.0.9.10");
-    seed_exec(&db.pool, sbx, "started", pod_name, "pod-a", ip_a).await?;
-
+    let (sbx, pod_name) = (SandboxId::new(), "space-sbx-defer-pre-probe-g1");
+    seed_exec(
+        &db.pool,
+        sbx,
+        "started",
+        pod_name,
+        "pod-a",
+        Some("10.0.9.10"),
+    )
+    .await?;
     let pod_b = sandbox_pod(pod_name, "pod-b", sbx, 1, "Running", Some("10.0.9.20"));
-    let reply = Arc::new(Mutex::new(pod_b.clone()));
-    let served = Arc::clone(&reply);
-    let (client, _log) = scripted_kube_client(move |_| pod_reply(&served.lock().unwrap()));
+    let served = Arc::new(Mutex::new(pod_b.clone()));
+    let (client, _) = scripted_kube_client(move |_| pod_reply(&served.lock().unwrap()));
     let (sub, writer, events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
     apply_pod(&writer, &events_tx, pod_name, pod_b);
-
-    let target = wait_target(pod_name, None);
-    let handoff = PreIpHandoff::default();
-    let (obs_tx, _) = tokio::sync::watch::channel(None);
-    let dl = Instant::now() + Duration::from_secs(2);
-    let ReflectPodIpOutcome::Assigned((ip, src), _) = sub
-        .reflect_until_pod_ip_assigned(
+    let (target, (obs_tx, _), dl) = (
+        wait_target(pod_name, None),
+        tokio::sync::watch::channel(None),
+        Instant::now() + Duration::from_secs(2),
+    );
+    let reflect_ip = |h| {
+        sub.reflect_until_pod_ip_assigned(
             sbx,
             &target,
             dl,
             &obs_tx,
             PreIpWaitOptions {
-                handoff: Some(&handoff),
+                handoff: Some(h),
                 ..Default::default()
             },
         )
-        .await?
-    else {
+    };
+    let handoff = PreIpHandoff::default();
+    let ReflectPodIpOutcome::Assigned((ip, src), _) = reflect_ip(&handoff).await? else {
         panic!("unpinned wait resolves candidate IP");
     };
     assert_eq!(
         (ip, src),
         (PodIp::parse("10.0.9.20")?, PodIpSource::Published)
     );
-
-    // Pre-probe: PostgreSQL must still hold the prior pod until confirmation.
     assert_active_pod(&sub, sbx, Some("pod-a"), Some("10.0.9.10")).await?;
-
-    // Concurrent replacement to pod-c while probing pod-b must reject stale adoption.
     let mut stale_post = PostIpProxyState::new(&sub, &target, (ip, src), &handoff);
     sub.store
         .persist_pod_metadata(sbx, 1, Some("pod-c"), Some("10.0.9.30"), None)
@@ -63,25 +62,11 @@ async fn unpinned_pre_probe_metadata_is_deferred_and_rejects_concurrent_uid_repl
             .await?
     );
     assert_active_pod(&sub, sbx, Some("pod-c"), Some("10.0.9.30")).await?;
-
-    // Re-observing after ownership settles lets confirmation commit pod-b with a matching fence.
     sub.store
         .persist_pod_metadata(sbx, 1, Some("pod-a"), Some("10.0.9.10"), None)
         .await?;
     let handoff2 = PreIpHandoff::default();
-    let ReflectPodIpOutcome::Assigned((ip2, src2), _) = sub
-        .reflect_until_pod_ip_assigned(
-            sbx,
-            &target,
-            dl,
-            &obs_tx,
-            PreIpWaitOptions {
-                handoff: Some(&handoff2),
-                ..Default::default()
-            },
-        )
-        .await?
-    else {
+    let ReflectPodIpOutcome::Assigned((ip2, src2), _) = reflect_ip(&handoff2).await? else {
         panic!("re-observed unpinned wait resolves candidate IP");
     };
     let mut fresh_post = PostIpProxyState::new(&sub, &target, (ip2, src2), &handoff2);
@@ -125,10 +110,8 @@ async fn record_confirmed_published_rechecks_active_ownership(
     let uid = "own-uid-1";
     let ip = PodIp::parse("10.0.10.5")?;
     seed_exec(&db.pool, sbx, "started", pod_name, uid, Some("10.0.10.5")).await?;
-
     let (client, _log) = scripted_kube_client(|_| kube_status(StatusCode::NOT_FOUND, "NotFound"));
     let (sub, _writer, _tx) = build_reflector_substrate(db.pool.clone(), client, None);
-
     match case {
         PublishedOwnershipCase::ActiveMatch => {}
         PublishedOwnershipCase::Retired => {
@@ -186,7 +169,6 @@ async fn record_confirmed_published_rechecks_active_ownership(
                 .await?;
         }
     }
-
     let target_uid = (!matches!(case, PublishedOwnershipCase::SuccessorGeneration)).then_some(uid);
     let target = wait_target(pod_name, target_uid);
     let handoff = PreIpHandoff::default();
@@ -238,13 +220,11 @@ async fn wake_readiness_pins_recorded_pod_uid_against_same_name_mismatch() -> Re
 #[tokio::test(flavor = "current_thread")]
 async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), BoxError> {
     use sqlx::Connection as _;
-
     let db = pg_test_db().await?;
     let sbx = SandboxId::new();
     let pod_name = "space-sbx-permit-narrow-g1";
     let uid = "permit-uid-1";
     seed_exec(&db.pool, sbx, "creating", pod_name, uid, None).await?;
-
     let get_done = Arc::new(tokio::sync::Notify::new());
     let get_done_tx = Arc::clone(&get_done);
     let release_reply = Arc::new(tokio::sync::Notify::new());
@@ -268,11 +248,9 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
     let far = Instant::now() + Duration::from_secs(10);
     let permit = gate.acquire_until(far).await.expect("fallback permit");
     assert_eq!(gate.available_permits(), 3);
-
     let target = wait_target(pod_name, Some(uid));
     let (obs_tx, _) = tokio::sync::watch::channel(None);
     let (mut fs, mut ud) = (None, false);
-
     // Lock executions after GET starts; verify permit released before store work.
     let mut lock_conn = sqlx::PgConnection::connect_with(&db.pool.connect_options()).await?;
     let mut lock_tx = lock_conn.begin().await?;
@@ -291,7 +269,6 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
         (&mut fs, &mut ud),
     );
     tokio::pin!(fut);
-
     let notified = get_done.notified();
     tokio::pin!(notified);
     notified.as_mut().enable();
@@ -306,7 +283,6 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
     .execute(&mut *lock_tx)
     .await?;
     release_reply.notify_one();
-
     let wait_q = sql!(
         "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND relation = 'sandbox_k8s_executions'::regclass AND NOT granted)"
     );
@@ -317,7 +293,6 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
     }
     assert_eq!(gate.available_permits(), 4);
     lock_tx.rollback().await?;
-
     let (fb, _, _) = fut.await.expect("fallback succeeds after unlock");
     assert!(matches!(
         fb,
@@ -326,7 +301,6 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
     Ok(())
 }
 
-/// Concurrent route update mid-probe changes the fence; stale confirmation must be rejected.
 #[tokio::test(flavor = "current_thread")]
 async fn deferred_confirmation_rejects_stale_fence_after_concurrent_ip_update()
 -> Result<(), BoxError> {
@@ -334,11 +308,9 @@ async fn deferred_confirmation_rejects_stale_fence_after_concurrent_ip_update()
     let sbx = SandboxId::new();
     let (pod_name, uid) = ("space-sbx-stale-fence-g1", "uid-stale-fence");
     seed_exec(&db.pool, sbx, "creating", pod_name, uid, None).await?;
-
     let (client, _) = scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
     let (sub, _, _) = build_reflector_substrate(db.pool.clone(), client, None);
     let initial = sub.store.active_execution_status(sbx).await?.unwrap();
-
     let stale_ip = PodIp::parse("10.0.12.1")?;
     let pod = Arc::new(SandboxPodView::from(sandbox_pod(
         pod_name,
@@ -352,12 +324,10 @@ async fn deferred_confirmation_rejects_stale_fence_after_concurrent_ip_update()
     let handoff = deferred_handoff(pod, stale_ip, &initial);
     let mut state =
         PostIpProxyState::new(&sub, &target, (stale_ip, PodIpSource::Published), &handoff);
-
     let uq = sql!(
         "UPDATE sandbox_k8s_executions SET pod_ip = '10.0.12.2', updated_at = updated_at + INTERVAL '1 second' WHERE sandbox_id = $1 AND generation = 1"
     );
     sqlx::query(uq).bind(sbx).execute(&db.pool).await?;
-
     let confirmed = sub
         .record_confirmed(sbx, stale_ip, PodIpSource::Published, &target, &mut state)
         .await?;
@@ -366,36 +336,37 @@ async fn deferred_confirmation_rejects_stale_fence_after_concurrent_ip_update()
     Ok(())
 }
 
-/// Fast-path confirmation (matching metadata) must still repair lagging `activating_client_id`.
 #[tokio::test(flavor = "current_thread")]
 async fn deferred_confirmation_fast_path_repairs_lagging_runtime_attribution()
 -> Result<(), BoxError> {
     let db = pg_test_db().await?;
-    let sbx = SandboxId::new();
-    let (pod_name, uid) = ("space-sbx-attr-repair-g1", "uid-attr-repair");
+    let (sbx, pod_name, uid) = (
+        SandboxId::new(),
+        "space-sbx-attr-repair-g1",
+        "uid-attr-repair",
+    );
     seed_exec(&db.pool, sbx, "started", pod_name, uid, Some("10.0.12.9")).await?;
-
     let (client, _) = scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
     let (sub, _, _) = build_reflector_substrate(db.pool.clone(), client, None);
     let initial = sub.store.active_execution_status(sbx).await?.unwrap();
     assert_eq!(initial.activating_client_id, None);
-
     let mut raw_pod = sandbox_pod(pod_name, uid, sbx, 1, "Running", Some("10.0.12.9"));
     raw_pod.spec.as_mut().unwrap().node_name = None;
     raw_pod.metadata.labels.get_or_insert_default().insert(
         SandboxPodKey::ClientId.as_str().to_owned(),
         "client-alpha".to_owned(),
     );
-    let pod = Arc::new(SandboxPodView::from(raw_pod));
-    let ip = PodIp::parse("10.0.12.9")?;
-    let target = wait_target(pod_name, None);
+    let (pod, ip, target) = (
+        Arc::new(SandboxPodView::from(raw_pod)),
+        PodIp::parse("10.0.12.9")?,
+        wait_target(pod_name, None),
+    );
     let handoff = deferred_handoff(pod, ip, &initial);
     let mut state = PostIpProxyState::new(&sub, &target, (ip, PodIpSource::Published), &handoff);
-
-    let confirmed = sub
-        .record_confirmed(sbx, ip, PodIpSource::Published, &target, &mut state)
-        .await?;
-    assert!(confirmed, "matching deferred confirmation should succeed");
+    assert!(
+        sub.record_confirmed(sbx, ip, PodIpSource::Published, &target, &mut state)
+            .await?
+    );
     let row = sub.store.active_execution_status(sbx).await?.unwrap();
     assert_eq!(
         row.activating_client_id.as_ref().map(|c| c.as_str()),
@@ -404,46 +375,45 @@ async fn deferred_confirmation_fast_path_repairs_lagging_runtime_attribution()
     Ok(())
 }
 
-/// Stale sealed refusal after same-name replacement returns retryable `Unavailable`, not orphaned.
 #[tokio::test(flavor = "current_thread")]
 async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
 -> Result<(), BoxError> {
     let db = pg_test_db().await?;
-    let sbx = SandboxId::new();
-    let pod_name = "space-sbx-sealed-moved-g1";
-    let old_uid = "sealed-old-uid";
-    let new_uid = "sealed-new-uid";
+    let (sbx, pod_name, old_uid, new_uid) = (
+        SandboxId::new(),
+        "space-sbx-sealed-moved-g1",
+        "sealed-old-uid",
+        "sealed-new-uid",
+    );
     let replacement_node_id = pplx_space_accounts::NodeId::new();
     insert_unplaced_k8s_sandbox(&db.pool, sbx, "restoring").await?;
     crate::test_fixtures::insert_creating_execution(&db.pool, sbx, 1, pod_name).await?;
     set_exec_uid(&db.pool, sbx, old_uid).await?;
     pplx_space_node_test_fixtures::insert_ready_worker_node(&db.pool, replacement_node_id).await?;
-
     let replacement_pod = sandbox_pod(pod_name, new_uid, sbx, 1, "Running", Some("10.0.12.99"));
-    let client = static_pod_client(replacement_pod.clone());
-    let (sub, _writer, events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    let (sub, _writer, events_tx) = build_reflector_substrate(
+        db.pool.clone(),
+        static_pod_client(replacement_pod.clone()),
+        None,
+    );
     let base_receivers = events_tx.receiver_count();
-
     let fut = sub.ensure_active_execution_pod_proxy_reachable(
         SandboxApiMetricIdentity::ecw("resume"),
         sbx,
         Instant::now() + Duration::from_secs(5),
     );
     tokio::pin!(fut);
-
-    // Wait until wake reads `old_uid`, registers its seal waiter, and subscribes.
     let wait_deadline = Instant::now() + Duration::from_secs(2);
     while events_tx.receiver_count() <= base_receivers {
         assert!(
             Instant::now() < wait_deadline,
-            "wake wait did not subscribe to pod events before deadline"
+            "wake wait did not subscribe before deadline"
         );
         tokio::select! {
             res = &mut fut => panic!("wake returned before ownership moved: {res:?}"),
             () = tokio::time::sleep(Duration::from_millis(5)) => {}
         }
     }
-
     // Move ownership to replacement on undrained node.
     pplx_space_sandbox_store::create::record_created_placement(&db.pool, sbx, replacement_node_id)
         .await?;
@@ -455,11 +425,9 @@ async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
         .bind(new_uid)
         .execute(&db.pool)
         .await?;
-
     let event = sealed_event("sealed-old-uid.refusal", pod_name, old_uid, 3)?;
     sub.pod_sandbox_rejections
         .observe(&event, jiff::Timestamp::now(), Instant::now());
-
     let err = fut.await.expect_err("stale sealed refusal");
     assert!(matches!(err, SubstrateError::Timeout { phase: None, .. }));
     for (g, uid, exp) in [
@@ -559,7 +527,6 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
         "pre-IP ({order:?}): {:?}",
         t0.elapsed()
     );
-
     let orig = sandbox_pod(
         post_pod,
         "orig-post",
@@ -678,7 +645,6 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
     Ok(())
 }
 
-/// Covers early and retry-after-fence-mismatch `Recovering` deferral paths.
 #[rstest::rstest]
 #[case::same_ip_published_upgrade(false)]
 #[case::retry_after_fence_mismatch(true)]
@@ -687,7 +653,6 @@ async fn proxy_reresolve_retry_defers_metadata_when_row_enters_recovering(
     #[case] race_fenced_write: bool,
 ) -> Result<(), BoxError> {
     use sqlx::Connection as _;
-
     let db = pg_test_db().await?;
     let sbx = SandboxId::new();
     let (pod_name, uid, ip_s) = ("space-sbx-rec-retry-g1", "rec-retry-uid", "10.0.14.2");
@@ -783,7 +748,6 @@ async fn unpinned_probe_rejects_conflicting_worker_pod_uid_and_allows_omitted_ui
     .bind(pod_name)
     .execute(&db.pool)
     .await?;
-
     let (worker, probe_calls) = start_counting_worker(sbx, worker_uid, ip_s, false, None).await?;
     let pod = sandbox_pod(pod_name, new_uid, sbx, 1, "Running", Some(ip_s));
     let client = static_pod_client(pod.clone());
