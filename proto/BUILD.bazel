@@ -3,6 +3,8 @@
 # evaluate the root BUILD.bazel package.
 # gazelle:ignore
 
+load("@protobuf//bazel:proto_library.bzl", "proto_library")
+
 exports_files(
     [
         "execution/v1/execution.proto",
@@ -21,4 +23,63 @@ filegroup(
         exclude = ["BUILD.bazel"],
     ),
     visibility = ["//visibility:public"],
+)
+
+proto_library(
+    name = "execution_v1_proto",
+    srcs = ["execution/v1/execution.proto"],
+    strip_import_prefix = "/proto",
+    visibility = ["//shim/proto:__subpackages__"],
+)
+
+proto_library(
+    name = "net_policy_v1_proto",
+    srcs = ["net/policy/v1/policy.proto"],
+    strip_import_prefix = "/proto",
+    visibility = ["//shim/proto:__subpackages__"],
+)
+
+proto_library(
+    name = "net_gateway_v1_proto",
+    srcs = ["net/gateway/v1/gateway.proto"],
+    strip_import_prefix = "/proto",
+    visibility = ["//shim/proto:__subpackages__"],
+    deps = [
+        ":net_policy_v1_proto",
+        "@protobuf//:empty_proto",
+    ],
+)
+
+proto_library(
+    name = "spaced_operations_v1_proto",
+    srcs = ["spaced/operations/v1/operations.proto"],
+    strip_import_prefix = "/proto",
+    visibility = ["//shim/proto:__subpackages__"],
+    deps = [
+        "@protobuf//:duration_proto",
+        "@protobuf//:timestamp_proto",
+    ],
+)
+
+proto_library(
+    name = "spaced_update_v1_proto",
+    srcs = ["spaced/update/v1/update.proto"],
+    strip_import_prefix = "/proto",
+    visibility = ["//shim/proto:__subpackages__"],
+)
+
+proto_library(
+    name = "sandbox_manager_v1_proto",
+    srcs = ["sandbox/manager/v1/manager.proto"],
+    strip_import_prefix = "/proto",
+    visibility = ["//shim/proto:__subpackages__"],
+    deps = [
+        ":execution_v1_proto",
+        ":net_gateway_v1_proto",
+        ":net_policy_v1_proto",
+        ":spaced_operations_v1_proto",
+        ":spaced_update_v1_proto",
+        "@protobuf//:duration_proto",
+        "@protobuf//:timestamp_proto",
+    ],
 )

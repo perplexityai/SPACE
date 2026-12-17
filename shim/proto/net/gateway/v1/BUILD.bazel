@@ -1,3 +1,4 @@
+load("@bazel_lib//lib:write_source_files.bzl", "write_source_files")
 load("@rules_go//go:def.bzl", "go_library")
 
 go_library(
@@ -17,4 +18,14 @@ go_library(
         "@org_golang_google_protobuf//runtime/protoimpl",
         "@org_golang_google_protobuf//types/known/emptypb",
     ],
+)
+
+write_source_files(
+    name = "update_generated_proto",
+    files = {
+        "gateway.pb.go": "//shim/proto:net_gateway_v1_pb_go",
+        "gateway_grpc.pb.go": "//shim/proto:net_gateway_v1_grpc_pb_go",
+    },
+    suggested_update_target = "//shim/proto:update_generated_proto",
+    visibility = ["//shim/proto:__pkg__"],
 )

@@ -190,6 +190,42 @@ http_file(
     urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_MacOS_x86_64"],
 )
 
+# Pinned protoc 35.0 for the shim Go proto drift test so generated .pb.go
+# headers match legacy CI's PROTOC_VERSION=35.0 while both pipelines coexist.
+_PROTOC_35_0_BUILD_FILE_CONTENT = 'exports_files(["bin/protoc"])\n'
+
+http_archive(
+    name = "protoc_35_0_linux_x86_64",
+    build_file_content = _PROTOC_35_0_BUILD_FILE_CONTENT,
+    dev_dependency = True,
+    sha256 = "a45cda0989c17dd950db55f6fbe1e5814c50fda08e87aa422980ac1f89dddbbc",
+    urls = ["https://github.com/protocolbuffers/protobuf/releases/download/v35.0/protoc-35.0-linux-x86_64.zip"],
+)
+
+http_archive(
+    name = "protoc_35_0_linux_aarch64",
+    build_file_content = _PROTOC_35_0_BUILD_FILE_CONTENT,
+    dev_dependency = True,
+    sha256 = "36b518ac14d90351cc6598228ed2bbe5afe4e357b1af470b07e0ec1609875de2",
+    urls = ["https://github.com/protocolbuffers/protobuf/releases/download/v35.0/protoc-35.0-linux-aarch_64.zip"],
+)
+
+http_archive(
+    name = "protoc_35_0_darwin_arm64",
+    build_file_content = _PROTOC_35_0_BUILD_FILE_CONTENT,
+    dev_dependency = True,
+    sha256 = "45444963204757fd3e2fbe304bc1fdadfb488d8556ff099c4cc06575eab88976",
+    urls = ["https://github.com/protocolbuffers/protobuf/releases/download/v35.0/protoc-35.0-osx-aarch_64.zip"],
+)
+
+http_archive(
+    name = "protoc_35_0_darwin_x86_64",
+    build_file_content = _PROTOC_35_0_BUILD_FILE_CONTENT,
+    dev_dependency = True,
+    sha256 = "3580c2d115fccb5b0239960c8f70f8da14787b1973a46b2f39c315ad71c11e01",
+    urls = ["https://github.com/protocolbuffers/protobuf/releases/download/v35.0/protoc-35.0-osx-x86_64.zip"],
+)
+
 # Subchart of infra/space/kind/charts/datadog-agent-local, pinned to the
 # version and digest in that chart's Chart.lock and the upstream Helm index.
 http_file(
@@ -485,6 +521,21 @@ go_sdk.nogo(
 
 go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps", dev_dependency = True)
 go_deps.from_file(go_mod = "//shim:go.mod")
+
+# rules_helm transitively pulls google.golang.org/protobuf v1.36.12-0... (which
+# embeds PreRelease = "devel" in protoc-gen-go headers). Pin to shim/go.mod's
+# release tag v1.36.11 so go_proto_library output matches checked-in .pb.go files.
+go_deps.archive_override(
+    path = "google.golang.org/protobuf",
+    sha256 = "517b935001f3d43640489cd1aab531a3ed5927fb34379fa6cb1c1a514e9cb8e8",
+    strip_prefix = "protobuf-go-1.36.11",
+    urls = ["https://github.com/protocolbuffers/protobuf-go/archive/refs/tags/v1.36.11.tar.gz"],
+)
+go_deps.module(
+    path = "google.golang.org/grpc/cmd/protoc-gen-go-grpc",
+    sum = "h1:/WILD1UcXj/ujCxgoL/DvRgt2CP3txG8+FwkUbb9110=",
+    version = "v1.6.1",
+)
 go_deps.gazelle_default_attributes(directives = ["gazelle:proto disable_global"])
 use_repo(
     go_deps,
@@ -509,6 +560,7 @@ use_repo(
     "io_opentelemetry_go_otel_trace",
     "io_opentelemetry_go_proto_otlp",
     "org_golang_google_grpc",
+    "org_golang_google_grpc_cmd_protoc_gen_go_grpc",
     "org_golang_google_protobuf",
     "org_golang_x_sys",
 )
