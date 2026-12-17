@@ -1,5 +1,10 @@
 use super::*;
 
+/// [`capture_instance_snapshot`] with no trial VM resident.
+fn capture_idle(i: &Path, s: &Path, n: &std::ffi::OsStr, w: bool, e: bool) -> Result<(), Status> {
+    capture_instance_snapshot(i, s, n, w, e, || Ok(()))
+}
+
 #[test]
 #[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
 fn encrypted_capture_publishes_only_the_copy_permissions() {
@@ -16,7 +21,7 @@ fn encrypted_capture_publishes_only_the_copy_permissions() {
     std::fs::write(&cow, b"sealed disk state").unwrap();
     std::fs::set_permissions(&cow, std::fs::Permissions::from_mode(0o600)).unwrap();
     let snapshots = root.join("snapshots");
-    capture_instance_snapshot(&instance, &snapshots, "capture".as_ref(), false, true).unwrap();
+    capture_idle(&instance, &snapshots, "capture".as_ref(), false, true).unwrap();
     let source_mode = std::fs::metadata(&cow).unwrap().mode() & 0o777;
     let captured = snapshots.join("capture");
     let capture_mode = std::fs::metadata(captured.join("cow.luks")).unwrap().mode() & 0o777;
@@ -24,7 +29,7 @@ fn encrypted_capture_publishes_only_the_copy_permissions() {
     let readonly = crate::btrfs::is_readonly(&capture).unwrap();
     std::fs::write(&cow, b"later source writes").unwrap();
     let original_bytes = std::fs::read(captured.join("cow.luks")).unwrap();
-    let replay = capture_instance_snapshot(&instance, &snapshots, "capture".as_ref(), false, true);
+    let replay = capture_idle(&instance, &snapshots, "capture".as_ref(), false, true);
     let snapshot_parent = super::super::trusted_paths::open_directory(&snapshots).unwrap();
     super::super::artifact_fs::remove_at(&snapshot_parent, "capture".as_ref()).unwrap();
     super::super::artifact_fs::remove_at(&parent, "instance".as_ref()).unwrap();
@@ -56,8 +61,7 @@ fn an_encrypted_attempt_clone_is_refused_before_its_name_is_published() {
     )
     .unwrap()
     .snapshot_name();
-    let refused =
-        capture_instance_snapshot(&instance, &snapshots, attempt.as_ref(), true, true).unwrap_err();
+    let refused = capture_idle(&instance, &snapshots, attempt.as_ref(), true, true).unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     assert_eq!(
         refused.message(),
@@ -82,12 +86,24 @@ fn a_pool_disk_attempt_clone_is_refused_before_its_name_is_published() {
     )
     .unwrap()
     .snapshot_name();
-    let refused = capture_instance_snapshot(&instance, &snapshots, attempt.as_ref(), true, false)
-        .unwrap_err();
+    let refused = capture_idle(&instance, &snapshots, attempt.as_ref(), true, false).unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     assert_eq!(
         refused.message(),
         "attempt disks aren't supported for encrypted sandboxes"
     );
+    assert!(!snapshots.exists(), "nothing was created or published");
+}
+
+/// A checkpoint of instance/ would miss a running trial's writes to its clone.
+#[test]
+fn a_disk_checkpoint_is_refused_while_a_trial_vm_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let (instance, snapshots) = (temp.path().join("instance"), temp.path().join("snapshots"));
+    std::fs::create_dir(&instance).unwrap();
+    let trial = || Err(Status::failed_precondition("trial"));
+    let refused =
+        capture_instance_snapshot(&instance, &snapshots, "d".as_ref(), false, false, trial);
+    assert_eq!(refused.unwrap_err().message(), "trial");
     assert!(!snapshots.exists(), "nothing was created or published");
 }

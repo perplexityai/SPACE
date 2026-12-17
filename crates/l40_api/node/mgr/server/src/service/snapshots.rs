@@ -57,7 +57,10 @@ fn capture_instance_snapshot(
     name: &std::ffi::OsStr,
     writable: bool,
     encrypted: bool,
+    resident_trial: impl FnOnce() -> Result<(), Status>,
 ) -> Result<(), Status> {
+    // A pending trial's VM writes its clone, so instance/ would miss them.
+    resident_trial()?;
     let attempt = super::launch_source::is_attempt_name(name);
     super::attempt_disk_gate::refuse_encrypted_clone(attempt, encrypted)?;
     // The caller's probe reads only cow.luks; a pool disk's cow.plain is
@@ -1110,6 +1113,12 @@ impl NodeManagerService {
                 name,
                 writable,
                 encrypted,
+                || {
+                    super::commit_exchange::refuse_resident_trial_at(
+                        &pplx_space_host_layout::paths::jail_root(&create_id),
+                        Path::new(&format!("{CACHE_DIR}/{create_id}")),
+                    )
+                },
             )?;
             Ok(Response::new(CreateBtrfsSnapshotResponse {}))
         });

@@ -340,7 +340,7 @@ pub(super) async fn refuse_resident_trial(sandbox_id: &str) -> Result<(), Status
     .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
 }
 
-fn refuse_resident_trial_at(jail: &Path, root: &Path) -> Result<(), Status> {
+pub(super) fn refuse_resident_trial_at(jail: &Path, root: &Path) -> Result<(), Status> {
     let Some(booted) = jail_rootfs_at(jail)? else {
         return Ok(());
     };
