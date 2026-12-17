@@ -1310,8 +1310,9 @@ pub struct CreateSandboxRequest {
     )]
     pub idle_timeout: Option<SimpleDuration>,
     /// Action after the idle duration: suspend (the default) or delete. A
-    /// suspended sandbox wakes on the next access. Requires idle_timeout and
-    /// cannot be combined with auto_lifecycle.
+    /// suspended sandbox stays suspended until wakeSandbox; other calls to it
+    /// are refused. Requires idle_timeout and cannot be combined with
+    /// auto_lifecycle.
     #[cfg_attr(
         feature = "serde",
         serde(

@@ -45,11 +45,6 @@ def _outcome(test: NativeHardeningFixture, command: NativeResponse) -> dict[str,
     return outcome
 
 
-# The default idle suspend wakes on access, so the sandbox takes idle delete,
-# which has no wake source. A day is long enough not to fire during the run.
-NO_WAKE = {"idle_timeout": "1d", "idle_action": "delete"}
-
-
 @scenario(
     "native_contract.command_on_sandbox_not_running",
     api_surfaces=("native",),
@@ -57,7 +52,7 @@ NO_WAKE = {"idle_timeout": "1d", "idle_action": "delete"}
 def command_on_sandbox_not_running(test: NativeHardeningFixture) -> None:
     """Without a command or access wake source, a command on a suspended or
     deleting sandbox is a non-retryable conflict; a deleted sandbox is not found."""
-    sandbox_id = test.create_ready(NO_WAKE)
+    sandbox_id = test.create_ready()
     path = f"/v1/sandboxes/{quote(sandbox_id, safe='')}"
 
     suspend = test.request("POST", f"{path}:suspend", idempotency_key=test.new_key("suspend"))

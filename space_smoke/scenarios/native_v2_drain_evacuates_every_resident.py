@@ -4,7 +4,7 @@ from typing import cast
 
 import space_smoke as smoke
 from space_smoke.capabilities import ResidentLifecycleSandbox
-from space_smoke.drain_v2 import ACCESS_WAKE_POLICY, NO_WAKE_POLICY, in_parallel
+from space_smoke.drain_v2 import ACCESS_WAKE_POLICY, in_parallel
 
 PATH = "/tmp/space-smoke-v2-drain.txt"
 
@@ -60,7 +60,7 @@ def v2_drain_evacuates_every_resident(test: smoke.CommandSandboxFixture) -> None
             drain.give_fake_instance()
             created = in_parallel(
                 [
-                    lambda: drain.create_resident(auto_lifecycle=NO_WAKE_POLICY),
+                    drain.create_resident,
                     lambda: drain.create_resident(auto_lifecycle=ACCESS_WAKE_POLICY),
                     drain.create_resident,
                 ]

@@ -717,10 +717,11 @@ fn with_native_create_defaults(mut request: CreateSandboxRequest) -> CreateSandb
     request
 }
 
-/// A Native idle timeout suspends the sandbox and wakes it on access unless the
-/// request explicitly asks for idle delete.
+/// A Native idle timeout suspends the sandbox unless the request explicitly asks
+/// for idle delete. Access does not wake it: a call to the suspended sandbox is
+/// refused until `wakeSandbox` brings it back.
 fn native_idle_policy(timeout_secs: u64) -> pplx_space_auto_lifecycle::AutoLifecyclePolicy {
-    crate::e2b::access_idle_policy(timeout_secs, true, true)
+    crate::e2b::access_idle_policy(timeout_secs, true, false)
 }
 
 pub async fn list_sandboxes(

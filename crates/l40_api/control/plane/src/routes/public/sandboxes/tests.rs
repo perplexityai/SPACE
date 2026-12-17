@@ -426,10 +426,7 @@ fn native_create_defaults_to_suspending_after_six_hours_idle() {
         let request = with_native_create_defaults(request);
         let policy = request.auto_lifecycle.unwrap();
 
-        assert!(
-            policy.wake_on_access(),
-            "the default idle suspend wakes on access"
-        );
+        assert_eq!(policy.wake, Default::default());
         assert_eq!(
             policy.condition_sets,
             std::collections::BTreeMap::from([(
@@ -547,11 +544,9 @@ fn native_create_idle_policies_match_compatibility_policies() {
         let fingerprint = request_fingerprint(&request).unwrap();
         let (prepared, prepared_fingerprint) = prepare_native_create_request(request).unwrap();
         assert_eq!(prepared_fingerprint, fingerprint);
-        let expected = crate::e2b::auto_lifecycle_policy(seconds, auto_pause, auto_pause);
-        assert_eq!(
-            prepared.auto_lifecycle.as_ref().unwrap().wake_on_access(),
-            auto_pause
-        );
+        // Neither action wakes on access, matching the default policy.
+        let expected = crate::e2b::auto_lifecycle_policy(seconds, auto_pause, false);
+        assert!(!prepared.auto_lifecycle.as_ref().unwrap().wake_on_access());
         assert_eq!(prepared.auto_lifecycle, Some(expected));
         assert!(prepared.idle_timeout.is_none());
         assert!(prepared.idle_action.is_none());

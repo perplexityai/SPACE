@@ -20,11 +20,6 @@ def _not_running(sandbox_id: str, events: NativeEvents) -> bool:
     )
 
 
-# The default idle suspend wakes on access, so the sandbox takes idle delete,
-# which has no wake source. A day is long enough not to fire during the run.
-NO_WAKE = {"idle_timeout": "1d", "idle_action": "delete"}
-
-
 @scenario(
     "native_contract.command_attach_after_pause",
     api_surfaces=("native",),
@@ -33,7 +28,7 @@ def command_attach_after_pause(test: NativeHardeningFixture) -> None:
     """A command created while the sandbox runs, then attached after it
     paused without a command or access wake source, answers the same
     non-retryable conflict as creating it would."""
-    sandbox_id = test.create_ready(NO_WAKE)
+    sandbox_id = test.create_ready()
     command = test.command(sandbox_id, ["true"])
     command.require(201)
 
