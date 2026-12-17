@@ -81,6 +81,7 @@ use tonic::{Response, Status};
 use tracing::Instrument;
 
 mod restore_staging;
+mod restore_upgrade_failure;
 
 #[cfg(test)]
 pub(super) use restore_staging::finish_in_place_restore;

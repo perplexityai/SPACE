@@ -464,24 +464,122 @@ pub fn request_cleanup_episode(
     failure_message: &str,
 ) -> std::result::Result<CleanupEpisodeRequestOutcome, RequestCleanupEpisodeError> {
     let tx = immediate_transaction(conn)?;
-    let Some(episode) = cleanup_episode(&tx, sandbox_id)? else {
-        tx.commit()?;
-        return Ok(CleanupEpisodeRequestOutcome::Superseded);
+    let (outcome, event) =
+        request_cleanup_episode_in(&tx, sandbox_id, cleanup_id, reason_code, failure_message)?;
+    tx.commit()?;
+    if let Some(event) = event {
+        event.emit(sandbox_id, reason_code, failure_message);
+    }
+    Ok(outcome)
+}
+
+/// Request a failed activation's cleanup and quarantine it for an operator in
+/// one transaction, so recovery never sees a requested compensation it could
+/// run. Returns false, changing no rows, when the episode is superseded. A
+/// requested episode that then can't be quarantined is an error, and it also
+/// changes no rows.
+///
+/// The row's states match the two-step path's. The quarantine episode's
+/// `entered_from_state` stores the requested row's legacy label,
+/// `cleanup_required` (`cleanup_failed` after a failed cleanup), not its
+/// lifecycle, and the events carry the lifecycle (`stopping`) and the
+/// cleanup state separately. That requested row is written and replaced in
+/// this one transaction, so no other reader observes it.
+pub fn request_and_quarantine_cleanup_episode_for_job(
+    conn: &Connection,
+    sandbox_id: &str,
+    cleanup_id: SandboxCleanupEpisodeId,
+    reason_code: SandboxQuarantineReasonCode,
+    failure_message: &str,
+    job_id: Option<&JobId>,
+) -> std::result::Result<bool, RequestAndQuarantineCleanupEpisodeError> {
+    let tx = immediate_transaction(conn)?;
+    let (outcome, requested) =
+        request_cleanup_episode_in(&tx, sandbox_id, cleanup_id, reason_code, failure_message)?;
+    if outcome == CleanupEpisodeRequestOutcome::Superseded {
+        return Ok(false);
+    }
+    let Some(quarantined) =
+        quarantine_cleanup_episode_in(&tx, sandbox_id, cleanup_id, failure_message, job_id)?
+    else {
+        // Dropping `tx` rolls the request back: an armed episode stays
+        // unrequested, and one requested earlier keeps that request.
+        return Err(RequestAndQuarantineCleanupEpisodeError::NotQuarantinable {
+            sandbox_id: sandbox_id.to_owned(),
+        });
+    };
+    tx.commit()?;
+    if let Some(requested) = requested {
+        requested.emit(sandbox_id, reason_code, failure_message);
+    }
+    quarantined.emit(sandbox_id);
+    Ok(true)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RequestAndQuarantineCleanupEpisodeError {
+    #[error(transparent)]
+    Db(#[from] Error),
+    #[error(transparent)]
+    Request(#[from] RequestCleanupEpisodeError),
+    #[error(transparent)]
+    Quarantine(#[from] MarkQuarantinedError),
+    /// The episode was requested but couldn't be quarantined, so neither
+    /// write was kept.
+    #[error("sandbox {sandbox_id}'s requested cleanup episode can't be quarantined")]
+    NotQuarantinable { sandbox_id: String },
+}
+
+struct CleanupRequestedEvent {
+    previous_state: Option<SandboxStatus>,
+    requested: SandboxStatus,
+}
+
+impl CleanupRequestedEvent {
+    fn emit(
+        self,
+        sandbox_id: &str,
+        reason_code: SandboxQuarantineReasonCode,
+        failure_message: &str,
+    ) {
+        emit_sandbox_state_event(
+            sandbox_id,
+            SandboxEventType::CleanupRequested,
+            self.previous_state.map(Ok),
+            reason_code.as_str(),
+            "request_cleanup_episode",
+            self.requested,
+            Some(failure_message),
+        );
+    }
+}
+
+fn request_cleanup_episode_in(
+    tx: &Transaction<'_>,
+    sandbox_id: &str,
+    cleanup_id: SandboxCleanupEpisodeId,
+    reason_code: SandboxQuarantineReasonCode,
+    failure_message: &str,
+) -> std::result::Result<
+    (CleanupEpisodeRequestOutcome, Option<CleanupRequestedEvent>),
+    RequestCleanupEpisodeError,
+> {
+    let Some(episode) = cleanup_episode(tx, sandbox_id)? else {
+        return Ok((CleanupEpisodeRequestOutcome::Superseded, None));
     };
     if episode.id != cleanup_id {
-        tx.commit()?;
-        return Ok(CleanupEpisodeRequestOutcome::Superseded);
+        return Ok((CleanupEpisodeRequestOutcome::Superseded, None));
     }
     if episode.requested_at.is_some() {
-        let current = cleanup_episode_current(&tx, sandbox_id, cleanup_id)?;
-        tx.commit()?;
-        return Ok(if current {
+        let current = cleanup_episode_current(tx, sandbox_id, cleanup_id)?;
+        let outcome = if current {
             CleanupEpisodeRequestOutcome::AlreadyRequested
         } else {
             CleanupEpisodeRequestOutcome::Superseded
-        });
+        };
+        return Ok((outcome, None));
     }
-    let previous_state = get_sandbox(&tx, sandbox_id)?.map(|row| row.state);
+    let previous_state = get_sandbox(tx, sandbox_id)?.map(|row| row.state);
     let requested_at = now_epoch_i64()?;
     let changed = tx.execute(
         "UPDATE sandboxes
@@ -513,8 +611,7 @@ pub fn request_cleanup_episode(
         ],
     )?;
     if changed != 1 {
-        tx.commit()?;
-        return Ok(CleanupEpisodeRequestOutcome::Superseded);
+        return Ok((CleanupEpisodeRequestOutcome::Superseded, None));
     }
     let episode_changed = tx.execute(
         "UPDATE sandbox_cleanup_episodes
@@ -539,20 +636,14 @@ pub fn request_cleanup_episode(
             changed: episode_changed,
         });
     }
-    let requested = current_status(&tx, sandbox_id)?;
-    tx.commit()?;
-    if let Some(requested) = requested {
-        emit_sandbox_state_event(
-            sandbox_id,
-            SandboxEventType::CleanupRequested,
-            previous_state.map(Ok),
-            reason_code.as_str(),
-            "request_cleanup_episode",
+    let requested = current_status(tx, sandbox_id)?;
+    Ok((
+        CleanupEpisodeRequestOutcome::Requested,
+        requested.map(|requested| CleanupRequestedEvent {
+            previous_state,
             requested,
-            Some(failure_message),
-        );
-    }
-    Ok(CleanupEpisodeRequestOutcome::Requested)
+        }),
+    ))
 }
 
 pub fn record_cleanup_episode_failure(
@@ -1439,25 +1530,55 @@ pub fn quarantine_cleanup_episode_for_job(
     job_id: Option<&JobId>,
 ) -> std::result::Result<bool, MarkQuarantinedError> {
     let tx = immediate_transaction(conn)?;
-    let Some(episode) = cleanup_episode(&tx, sandbox_id)? else {
-        tx.commit()?;
+    let quarantined =
+        quarantine_cleanup_episode_in(&tx, sandbox_id, cleanup_id, unsafe_evidence, job_id)?;
+    tx.commit()?;
+    let Some(quarantined) = quarantined else {
         return Ok(false);
+    };
+    quarantined.emit(sandbox_id);
+    Ok(true)
+}
+
+struct CleanupQuarantinedEvent {
+    entered_from: SandboxStatus,
+    reason_code: SandboxQuarantineReasonCode,
+    reason: String,
+}
+
+impl CleanupQuarantinedEvent {
+    fn emit(self, sandbox_id: &str) {
+        emit_sandbox_quarantined_event(
+            sandbox_id,
+            Some(Ok(self.entered_from)),
+            self.reason_code,
+            "quarantine_cleanup_episode",
+            Some(&self.reason),
+        );
+    }
+}
+
+fn quarantine_cleanup_episode_in(
+    tx: &Transaction<'_>,
+    sandbox_id: &str,
+    cleanup_id: SandboxCleanupEpisodeId,
+    unsafe_evidence: &str,
+    job_id: Option<&JobId>,
+) -> std::result::Result<Option<CleanupQuarantinedEvent>, MarkQuarantinedError> {
+    let Some(episode) = cleanup_episode(tx, sandbox_id)? else {
+        return Ok(None);
     };
     if episode.id != cleanup_id {
-        tx.commit()?;
-        return Ok(false);
+        return Ok(None);
     }
     let Some(reason_code) = episode.quarantine_reason_code else {
-        tx.commit()?;
-        return Ok(false);
+        return Ok(None);
     };
-    let Some(row) = get_sandbox(&tx, sandbox_id)? else {
-        tx.commit()?;
-        return Ok(false);
+    let Some(row) = get_sandbox(tx, sandbox_id)? else {
+        return Ok(None);
     };
     if !row.state.is_cleanup_owned() {
-        tx.commit()?;
-        return Ok(false);
+        return Ok(None);
     }
     let reason = format!(
         "activation compensation cannot safely reach {}; unsafe_evidence={unsafe_evidence}",
@@ -1496,9 +1617,9 @@ pub fn quarantine_cleanup_episode_for_job(
         ],
     )?;
     if changed == 1 {
-        route_activation_claims::close_claim(&tx, sandbox_id)?;
+        route_activation_claims::close_claim(tx, sandbox_id)?;
         insert_new_quarantine_episode(
-            &tx,
+            tx,
             &QuarantineEpisode {
                 sandbox_id,
                 entered_from_state: Some(row.state.legacy_label()),
@@ -1517,22 +1638,16 @@ pub fn quarantine_cleanup_episode_for_job(
             )?;
         }
         cleanup_jobs::finish_in_transaction(
-            &tx,
+            tx,
             job_id,
             &cleanup_jobs::CleanupOutcome::Quarantined(reason.clone()),
         )?;
     }
-    tx.commit()?;
-    if changed == 1 {
-        emit_sandbox_quarantined_event(
-            sandbox_id,
-            Some(Ok(row.state)),
-            reason_code,
-            "quarantine_cleanup_episode",
-            Some(&reason),
-        );
-    }
-    Ok(changed == 1)
+    Ok((changed == 1).then_some(CleanupQuarantinedEvent {
+        entered_from: row.state,
+        reason_code,
+        reason,
+    }))
 }
 
 /// Retain a terminal or expired suspend handoff as quarantine and finish its
