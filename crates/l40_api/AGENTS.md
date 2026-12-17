@@ -22,6 +22,9 @@ points (handlers, loops, sweepers, jobs).
   `ARCHITECTURE.toml`). A crate joins a store's list when it owns that
   state; the entry is a policy change, which `policy_changed` reports. A
   crate that only needs the data uses the owner's API.
+- Don't add a library to a store's list to reach a backend for logic that
+  names nothing SPACE-specific. That logic goes to `l10_foundation` behind
+  a trait ("Placing code" in `crates/AGENTS.md`).
 - A client depends only on Domain, Foundation and other clients, never on
   its own service or a store.
 - No database or object-storage driver, storage helper or codec facade.
