@@ -2764,13 +2764,21 @@ async fn an_unguarded_override_for_an_inheritor_doesnt_wait_on_template_manager(
 }
 
 /// A request that names the policy it expects isn't refused for forward
-/// rules in the default it replaces.
+/// rules in the override it replaces, which an unguarded one would be.
 #[tokio::test]
 async fn a_guarded_update_is_not_checked_for_forward_rules_here() {
     use pplx_space_net_common::EffectiveNetworkPolicyRefScope::Sandbox;
     let (service, id, _) =
         inheriting_with_cached_default(crate::service::host_control::tests::forward_rule_policy())
             .await;
+    crate::db::set_network_policy_fields(
+        &service.db_conn().unwrap(),
+        &id,
+        Some(&crate::service::host_control::tests::forward_rule_policy()),
+        2,
+        crate::db::PolicyAuthority::Cluster,
+    )
+    .unwrap();
     let cluster = policy_proto::PolicyAuthority::Cluster as i32;
 
     service
@@ -2779,7 +2787,7 @@ async fn a_guarded_update_is_not_checked_for_forward_rules_here() {
             &cluster_reference(Sandbox, &id, 3, Egress::Allow),
         ))
         .await
-        .expect("a guarded update replaces the default");
+        .expect("a guarded update replaces the override");
 
     assert_eq!(
         service.lookup_sandbox(&id).unwrap().network_policy_override,
