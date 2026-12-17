@@ -1543,10 +1543,13 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
   useEffect(() => {
     if (!scrollTarget || !sandbox || !firstReadsAnswered) return;
     // A tab opened in this render shows its panel only after it; scroll once
-    // the panel is laid out.
+    // the panel is laid out. Keyboard focus moves to the section, as a
+    // fragment link moves it, so the next Tab continues inside it.
     let frame = requestAnimationFrame(() => {
       frame = requestAnimationFrame(() => {
-        document.getElementById(scrollTarget)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        const section = document.getElementById(scrollTarget);
+        section?.focus({ preventScroll: true });
+        section?.scrollIntoView({ behavior: 'smooth', block: 'start' });
         setScrollTarget(null);
       });
     });
@@ -1869,7 +1872,7 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
               ),
               children: (
                 <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-                  <div id={SECTION_IDS.state} style={SECTION_STYLE}>
+                  <div id={SECTION_IDS.state} style={SECTION_STYLE} tabIndex={-1}>
                     <SandboxSummary
                       reads={reads}
                       nowMs={nowMs}
@@ -1905,16 +1908,16 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
                       }}
                     >
                       <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-                        <div id={SECTION_IDS.resources} style={SECTION_STYLE}>
+                        <div id={SECTION_IDS.resources} style={SECTION_STYLE} tabIndex={-1}>
                           <ResourcesCard view={debugView} />
                         </div>
                       </Space>
 
                       <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-                        <div id={SECTION_IDS.pods} style={SECTION_STYLE}>
+                        <div id={SECTION_IDS.pods} style={SECTION_STYLE} tabIndex={-1}>
                           <PlacementCard view={debugView} />
                         </div>
-                        <div id={SECTION_IDS.quarantine} style={SECTION_STYLE}>
+                        <div id={SECTION_IDS.quarantine} style={SECTION_STYLE} tabIndex={-1}>
                           <QuarantineCard view={debugView} nowMs={nowMs} />
                         </div>
                       </Space>
@@ -1922,12 +1925,12 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
                   )}
 
                   {sectionShown(sandbox, 'timeline') ? (
-                    <div id={SECTION_IDS.timeline} style={SECTION_STYLE}>
+                    <div id={SECTION_IDS.timeline} style={SECTION_STYLE} tabIndex={-1}>
                       <TimelineCard view={debugView} nowMs={nowMs} />
                     </div>
                   ) : null}
 
-                  <div id={SECTION_IDS.operations} style={SECTION_STYLE}>
+                  <div id={SECTION_IDS.operations} style={SECTION_STYLE} tabIndex={-1}>
                     <OperationsCard
                       operations={operations}
                       more={operationsMore}
@@ -1963,7 +1966,7 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
                 </span>
               ),
               children: showSnapshots ? (
-                <div id={SECTION_IDS.snapshots} style={SECTION_STYLE}>
+                <div id={SECTION_IDS.snapshots} style={SECTION_STYLE} tabIndex={-1}>
                   <SnapshotsCard
                     sandboxId={sandbox.id}
                     orgId={sandbox.org_id ?? null}
@@ -2003,7 +2006,7 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
                     alignItems: 'start',
                   }}
                 >
-                  <div id={SECTION_IDS['network-policy']} style={SECTION_STYLE}>
+                  <div id={SECTION_IDS['network-policy']} style={SECTION_STYLE} tabIndex={-1}>
                     <SectionPanel
                       title={(
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>

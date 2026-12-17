@@ -39,8 +39,9 @@ export const SECTION_IDS: Record<AttentionTarget, string> = {
   'network-policy': 'sandbox-network-policy',
 };
 
-// A linked section scrolls to just below the sticky top bar.
-export const SECTION_STYLE: CSSProperties = { scrollMarginTop: 'calc(var(--header-height) + 16px)' };
+// A linked section scrolls to just below the sticky top bar. It draws no
+// focus ring: it is not a tab stop and takes focus only when a link opens it.
+export const SECTION_STYLE: CSSProperties = { scrollMarginTop: 'calc(var(--header-height) + 16px)', outline: 'none' };
 
 const TARGET_LABELS: Record<AttentionTarget, string> = {
   state: 'State',
