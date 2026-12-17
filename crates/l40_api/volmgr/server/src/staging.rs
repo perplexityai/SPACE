@@ -27,7 +27,7 @@
 use std::collections::HashSet;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use pplx_space_page_cache as page_cache;
 use uuid::Uuid;
@@ -228,51 +228,411 @@ pub(crate) async fn reflink_only(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
+/// Extension [`compress_temp_path`] gives a compressed sibling.
+const COMPRESS_TEMP_EXTENSION: &str = "zst.tmp";
+/// Name prefix and suffix of a btrfs-send stream spooled by [`send_temp_file`].
+const SEND_TEMP_PREFIX: &str = "send-";
+const SEND_TEMP_SUFFIX: &str = ".zst.tmp";
+/// Name prefix and suffix of a [`sparse_shadow_source_path`] snapshot.
+const SPARSE_SHADOW_SOURCE_PREFIX: &str = "sparse-shadow-source-";
+const SPARSE_SHADOW_SOURCE_SUFFIX: &str = ".tmp";
+
+/// Sibling path a push compresses `src` into before upload. A staged copy's
+/// sibling lives in the staging directory and is named after it.
+pub(crate) fn compress_temp_path(src: &Path) -> PathBuf {
+    src.with_extension(COMPRESS_TEMP_EXTENSION)
+}
+
+/// Temporary file in `dir` that a btrfs-send push spools its compressed
+/// stream into. It is removed when dropped; a killed process leaves it.
+pub(crate) fn send_temp_file(dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(SEND_TEMP_PREFIX)
+        .suffix(SEND_TEMP_SUFFIX)
+        .tempfile_in(dir)
+}
+
+/// Path in `staging_dir` for a reflink snapshot that a background sparse
+/// shadow comparison reads.
+pub(crate) fn sparse_shadow_source_path(staging_dir: &Path) -> PathBuf {
+    staging_dir.join(format!(
+        "{SPARSE_SHADOW_SOURCE_PREFIX}{}{SPARSE_SHADOW_SOURCE_SUFFIX}",
+        Uuid::now_v7()
+    ))
+}
+
+/// What a file in the staging directory is, derived from its name. Each
+/// producer that writes into the directory has its own variant, so a leftover
+/// file points at the code path that left it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum StagingFileKind {
+    /// A push source staged by [`StagingDir::stage`]; a job names it.
+    StagedCopy,
+    /// A staged copy's zstd sibling, from [`compress_temp_path`].
+    CompressTemp,
+    /// A staged copy's ciphertext sibling, from
+    /// [`pplx_space_aes_gcm_stream::encrypted_sibling`].
+    EncryptTemp,
+    /// A btrfs-send stream spool, from [`send_temp_file`].
+    SendTemp,
+    /// A sparse shadow comparison snapshot, from [`sparse_shadow_source_path`].
+    SparseShadowTemp,
+    /// An unfinished reflink or copy into the directory.
+    ReflinkTemp,
+    Other,
+}
+
+impl StagingFileKind {
+    pub const ALL: [Self; 7] = [
+        Self::StagedCopy,
+        Self::CompressTemp,
+        Self::EncryptTemp,
+        Self::SendTemp,
+        Self::SparseShadowTemp,
+        Self::ReflinkTemp,
+        Self::Other,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StagedCopy => "staged_copy",
+            Self::CompressTemp => "compress_temp",
+            Self::EncryptTemp => "encrypt_temp",
+            Self::SendTemp => "send_temp",
+            Self::SparseShadowTemp => "sparse_shadow_temp",
+            Self::ReflinkTemp => "reflink_temp",
+            Self::Other => "other",
+        }
+    }
+
+    /// Whether a job row names a file of this kind, directly or through the
+    /// staged copy it was derived from.
+    pub const fn is_job_owned(self) -> bool {
+        matches!(
+            self,
+            Self::StagedCopy | Self::CompressTemp | Self::EncryptTemp
+        )
+    }
+
+    /// Classify a staging-directory entry by its file name.
+    pub fn classify(name: &std::ffi::OsStr) -> Self {
+        let Some(name) = name.to_str() else {
+            return Self::Other;
+        };
+        if name.starts_with(SEND_TEMP_PREFIX) && name.ends_with(SEND_TEMP_SUFFIX) {
+            Self::SendTemp
+        } else if name.starts_with(SPARSE_SHADOW_SOURCE_PREFIX)
+            && name.ends_with(SPARSE_SHADOW_SOURCE_SUFFIX)
+        {
+            Self::SparseShadowTemp
+        } else if name.starts_with(pplx_space_reflink::TEMPORARY_PREFIX) {
+            Self::ReflinkTemp
+        } else if Uuid::parse_str(name).is_ok() {
+            Self::StagedCopy
+        } else if let Some(stem) = staged_copy_stem(name) {
+            if sibling_name(compress_temp_path, stem) == name {
+                Self::CompressTemp
+            } else if sibling_name(pplx_space_aes_gcm_stream::encrypted_sibling, stem) == name {
+                Self::EncryptTemp
+            } else {
+                Self::Other
+            }
+        } else {
+            Self::Other
+        }
+    }
+
+    /// The staged copy a job would reference for a file of this kind named
+    /// `name`: the file itself, or the copy a transform temp was derived
+    /// from. `None` for kinds no job row names.
+    fn owning_staged_copy(self, name: &str) -> Option<&str> {
+        match self {
+            Self::StagedCopy => Some(name),
+            Self::CompressTemp | Self::EncryptTemp => staged_copy_stem(name),
+            Self::SendTemp | Self::SparseShadowTemp | Self::ReflinkTemp | Self::Other => None,
+        }
+    }
+}
+
+impl std::fmt::Display for StagingFileKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The staged-copy name a transform sibling was derived from: staged copies
+/// are bare UUIDs, so everything before the first `.` when that parses.
+fn staged_copy_stem(name: &str) -> Option<&str> {
+    let (stem, _) = name.split_once('.')?;
+    Uuid::parse_str(stem).is_ok().then_some(stem)
+}
+
+/// File name `sibling` derives for a staged copy named `stem`, so
+/// classification follows the producers' own naming.
+fn sibling_name(sibling: fn(&Path) -> PathBuf, stem: &str) -> String {
+    sibling(Path::new(stem))
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Per-kind tallies; an absent kind reads 0.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KindCounts(std::collections::BTreeMap<StagingFileKind, u64>);
+
+impl KindCounts {
+    pub fn get(&self, kind: StagingFileKind) -> u64 {
+        self.0.get(&kind).copied().unwrap_or(0)
+    }
+
+    fn add(&mut self, kind: StagingFileKind, value: u64) {
+        let count = self.0.entry(kind).or_default();
+        *count = count.saturating_add(value);
+    }
+
+    fn raise_to(&mut self, kind: StagingFileKind, value: u64) {
+        let max = self.0.entry(kind).or_default();
+        *max = (*max).max(value);
+    }
+}
+
+/// Size and age of one staging-directory file.
+#[derive(Clone, Copy, Debug)]
+struct StagingFileFacts {
+    kind: StagingFileKind,
+    logical_bytes: u64,
+    allocated_bytes: u64,
+    age: Option<std::time::Duration>,
+}
+
+impl StagingFileFacts {
+    fn of(kind: StagingFileKind, metadata: &std::fs::Metadata, now: SystemTime) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            kind,
+            logical_bytes: metadata.len(),
+            // `st_blocks` is in 512-byte units regardless of the block size.
+            allocated_bytes: metadata.blocks().saturating_mul(512),
+            age: metadata
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok()),
+        }
+    }
+}
+
+/// Per-file INFO lines the startup sweep writes before folding the rest into
+/// its summary. Enough to see which producers left files on a typical node
+/// without letting a directory of thousands of leftovers flood the log.
+pub const SWEEP_LOGGED_FILES_LIMIT: usize = 50;
+
+/// What one [`cleanup_orphans`] pass did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    pub removed: u64,
+    pub kept: u64,
+    pub failed: u64,
+    pub removed_by_kind: KindCounts,
+    pub failed_by_kind: KindCounts,
+    pub removed_logical_bytes: u64,
+    pub removed_allocated_bytes: u64,
+    /// Removed or failed files written as their own log line; the rest are
+    /// counted only in the summary.
+    pub files_logged: u64,
+    pub duration: std::time::Duration,
+}
+
 /// Remove every file under `staging_dir` whose path is not in `keep`.
 ///
 /// Call at startup, before [`JobWorker::recover_and_log`], with `keep`
 /// populated from the staged paths of every job currently in
 /// `pending`/`running`. Files left behind by jobs that completed or
 /// permanently failed before the previous process exit are unreferenced
-/// and removed. Returns the number of files deleted; per-file errors are
-/// logged at WARN and counted, not surfaced (an unremovable staging file
-/// is a noisy disk-leak, not a correctness bug).
+/// and removed. Per-file errors are logged at WARN and counted, not
+/// surfaced (an unremovable staging file is a noisy disk-leak, not a
+/// correctness bug).
+///
+/// Unlinking a large file on btrfs can take seconds because the cost grows
+/// with the extents freed, and this pass runs before the service reports
+/// ready. Each removal is therefore logged with its kind, size, age and
+/// unlink time (up to [`SWEEP_LOGGED_FILES_LIMIT`] lines) and the pass emits
+/// startup-sweep metrics.
 ///
 /// [`JobWorker::recover_and_log`]: pplx_space_volmgr_store::jobs::JobWorker::recover_and_log
-pub fn cleanup_orphans(staging_dir: &Path, keep: &HashSet<PathBuf>) -> usize {
+pub fn cleanup_orphans(staging_dir: &Path, keep: &HashSet<PathBuf>) -> SweepReport {
+    let started_at = Instant::now();
+    let mut report = SweepReport::default();
     let Ok(entries) = std::fs::read_dir(staging_dir) else {
-        return 0;
+        return report;
     };
-    let mut removed = 0_usize;
+    let now = SystemTime::now();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        // Follows symlinks, as `Path::is_file` does: the removal set is
+        // unchanged from the size-blind sweep this replaced.
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() {
             continue;
         }
         if keep.contains(&path) {
+            report.kept += 1;
             continue;
         }
-        match std::fs::remove_file(&path) {
+        let facts = StagingFileFacts::of(
+            StagingFileKind::classify(&entry.file_name()),
+            &metadata,
+            now,
+        );
+        let unlink_started_at = Instant::now();
+        let result = std::fs::remove_file(&path);
+        let unlink_ms = unlink_started_at.elapsed().as_millis();
+        let log_this_file = report.files_logged < SWEEP_LOGGED_FILES_LIMIT as u64;
+        if log_this_file {
+            report.files_logged += 1;
+        }
+        let age_secs = facts.age.map(|age| age.as_secs());
+        match result {
             Ok(()) => {
-                removed += 1;
-                tracing::debug!(
-                    path = %path.display(),
-                    "removed orphan staging file"
-                );
+                report.removed += 1;
+                report.removed_by_kind.add(facts.kind, 1);
+                report.removed_logical_bytes = report
+                    .removed_logical_bytes
+                    .saturating_add(facts.logical_bytes);
+                report.removed_allocated_bytes = report
+                    .removed_allocated_bytes
+                    .saturating_add(facts.allocated_bytes);
+                if log_this_file {
+                    tracing::info!(
+                        file = %entry.file_name().to_string_lossy(),
+                        kind = facts.kind.as_str(),
+                        logical_bytes = facts.logical_bytes,
+                        allocated_bytes = facts.allocated_bytes,
+                        age_secs,
+                        unlink_ms,
+                        "removed orphan staging file"
+                    );
+                }
             }
             Err(error) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    %error,
-                    "failed to remove orphan staging file"
-                );
+                report.failed += 1;
+                report.failed_by_kind.add(facts.kind, 1);
+                if log_this_file {
+                    tracing::warn!(
+                        path = %path.display(),
+                        kind = facts.kind.as_str(),
+                        logical_bytes = facts.logical_bytes,
+                        allocated_bytes = facts.allocated_bytes,
+                        age_secs,
+                        unlink_ms,
+                        %error,
+                        "failed to remove orphan staging file"
+                    );
+                }
             }
         }
     }
-    if removed > 0 {
-        tracing::info!(removed, "cleaned up orphan staging files");
+    report.duration = started_at.elapsed();
+    if report.removed > 0 || report.failed > 0 {
+        let removed = |kind| report.removed_by_kind.get(kind);
+        tracing::info!(
+            removed = report.removed,
+            kept = report.kept,
+            failed = report.failed,
+            removed_logical_bytes = report.removed_logical_bytes,
+            removed_allocated_bytes = report.removed_allocated_bytes,
+            duration_ms = report.duration.as_millis(),
+            files_not_logged = (report.removed + report.failed).saturating_sub(report.files_logged),
+            removed_staged_copy = removed(StagingFileKind::StagedCopy),
+            removed_compress_temp = removed(StagingFileKind::CompressTemp),
+            removed_encrypt_temp = removed(StagingFileKind::EncryptTemp),
+            removed_send_temp = removed(StagingFileKind::SendTemp),
+            removed_sparse_shadow_temp = removed(StagingFileKind::SparseShadowTemp),
+            removed_reflink_temp = removed(StagingFileKind::ReflinkTemp),
+            removed_other = removed(StagingFileKind::Other),
+            "cleaned up orphan staging files"
+        );
     }
-    removed
+    crate::metrics::staging_startup_sweep(&report);
+    report
+}
+
+/// Point-in-time view of the staging directory, from [`census`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StagingCensus {
+    pub files: KindCounts,
+    pub logical_bytes: KindCounts,
+    pub allocated_bytes: KindCounts,
+    /// Age in seconds of the oldest file of each kind; 0 with no files.
+    pub oldest_age_secs: KindCounts,
+    /// Files of a job-owned kind older than the threshold whose staged copy no
+    /// pending or running job names. `None` when the job set was not read.
+    pub unreferenced_files: Option<KindCounts>,
+}
+
+/// Read the staging directory without changing it.
+///
+/// Files may appear or vanish while it reads: an entry that cannot be
+/// statted is skipped. `active_staged_paths` is called only when some
+/// job-owned file is older than `unreferenced_after`, so a healthy directory
+/// never reads the job set; it returns `None` when that set is unavailable
+/// right now. A staged copy legitimately exists unreferenced until its
+/// submission commits the job row, which is why only older files count.
+/// Returns `None` if `cancel` fires mid-read.
+pub fn census(
+    staging_dir: &Path,
+    now: SystemTime,
+    unreferenced_after: std::time::Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+    active_staged_paths: impl FnOnce() -> Option<HashSet<PathBuf>>,
+) -> Option<StagingCensus> {
+    let mut census = StagingCensus::default();
+    let mut candidates = Vec::new();
+    let Ok(entries) = std::fs::read_dir(staging_dir) else {
+        return Some(census);
+    };
+    for entry in entries.flatten() {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let Ok(metadata) = std::fs::metadata(entry.path()) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let facts = StagingFileFacts::of(StagingFileKind::classify(&name), &metadata, now);
+        let age_secs = facts.age.map_or(0, |age| age.as_secs());
+        census.files.add(facts.kind, 1);
+        census.logical_bytes.add(facts.kind, facts.logical_bytes);
+        census
+            .allocated_bytes
+            .add(facts.kind, facts.allocated_bytes);
+        census.oldest_age_secs.raise_to(facts.kind, age_secs);
+        if facts.age.is_some_and(|age| age > unreferenced_after)
+            && let Some(owner) = name
+                .to_str()
+                .and_then(|name| facts.kind.owning_staged_copy(name))
+        {
+            candidates.push((facts.kind, staging_dir.join(owner)));
+        }
+    }
+    census.unreferenced_files = if candidates.is_empty() {
+        Some(KindCounts::default())
+    } else {
+        active_staged_paths().map(|active| {
+            let mut unreferenced = KindCounts::default();
+            for (kind, owner) in candidates {
+                if !active.contains(&owner) {
+                    unreferenced.add(kind, 1);
+                }
+            }
+            unreferenced
+        })
+    };
+    Some(census)
 }
 
 #[cfg(test)]

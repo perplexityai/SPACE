@@ -198,10 +198,7 @@ impl TransferExecutor {
             let (temp, logical) = tokio::task::spawn_blocking(move || -> io::Result<_> {
                 let _codec = codec;
                 let mut input = input;
-                let mut temp = tempfile::Builder::new()
-                    .prefix("send-")
-                    .suffix(".zst.tmp")
-                    .tempfile_in(directory)?;
+                let mut temp = crate::staging::send_temp_file(&directory)?;
                 if compress {
                     zstd::stream::copy_encode(&mut input, &mut temp, ZSTD_LEVEL)?;
                 } else {

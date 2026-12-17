@@ -45,10 +45,6 @@ pub(super) fn sparse_shadow_path(path: &Path) -> PathBuf {
     shadow
 }
 
-pub(super) fn sparse_shadow_source_path(staging_dir: &Path) -> PathBuf {
-    staging_dir.join(format!("sparse-shadow-source-{}.tmp", uuid::Uuid::now_v7()))
-}
-
 #[derive(Debug, thiserror::Error)]
 pub(super) enum SparseShadowCmpError {
     #[error("sparse shadow comparison cancelled")]
@@ -478,7 +474,7 @@ impl TransferExecutor {
             );
             return None;
         }
-        let snapshot_path = sparse_shadow_source_path(&self.shadow_staging_dir);
+        let snapshot_path = crate::staging::sparse_shadow_source_path(&self.shadow_staging_dir);
         let snapshot_started_at = Instant::now();
         if let Err(error) = crate::staging::reflink_only(local_path, &snapshot_path).await {
             remove_sparse_shadow_snapshot(&snapshot_path, "reflink failed").await;

@@ -61,6 +61,13 @@ impl SharedConnection {
         }
     }
 
+    /// [`Mutex::try_lock`]: `None` when another holder has the connection or
+    /// the mutex is poisoned, for observers that must never make a
+    /// submission wait.
+    pub fn try_lock(&self) -> Option<ConnectionGuard<'_>> {
+        self.0.try_lock().ok().map(ConnectionGuard)
+    }
+
     /// A jobs worker over this connection, sharing its mutex.
     pub fn background_worker<E: JobExecutor>(
         &self,

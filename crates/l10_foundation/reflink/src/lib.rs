@@ -11,6 +11,11 @@ use std::path::Path;
 
 use pplx_space_sparse_file::{Extent, next_extent};
 
+/// Name prefix of the temporary file a copy writes beside its destination
+/// before atomically renaming it into place. A process killed mid-copy leaves
+/// a file with this prefix; directory owners use it to recognize one.
+pub const TEMPORARY_PREFIX: &str = ".reflink-";
+
 /// Reject a filesystem that cannot honor an explicit NoCoW request. Callers
 /// may pass a directory descriptor to validate their cache before accepting work.
 pub fn validate_nocow_filesystem(file: &File) -> io::Result<()> {
@@ -127,7 +132,7 @@ fn copy_path(source: &Path, destination: &Path, require_reflink: bool) -> io::Re
     // Creation applies the umask. Keeping this descriptor open also permits
     // cloning a read-only source without reopening a read-only destination.
     let temporary = tempfile::Builder::new()
-        .prefix(".reflink-")
+        .prefix(TEMPORARY_PREFIX)
         .permissions(std::fs::Permissions::from_mode(
             source_metadata.mode() & 0o777,
         ))

@@ -56,6 +56,18 @@ pub const DEFAULT_SERVER_DRAIN_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_TRANSFER_DRAIN_TIMEOUT_SECS: u64 = 100;
 pub const DEFAULT_SERVICE_MUTEX_TIMEOUT_SECS: u64 = 150;
 const VOLMGR_GRPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+/// How often the running service publishes its read-only staging-directory
+/// view. Leftovers accumulate over hours, so a minute is ample resolution
+/// for one directory read and a stat per file.
+const STAGING_CENSUS_INTERVAL: Duration = Duration::from_secs(60);
+/// Age past which an unreferenced job-owned staging file counts as leaked.
+/// Every staged copy is written inside a submission RPC and becomes
+/// referenced when that handler commits its job row; the server's request
+/// timeout drops a handler that has not finished, so no legitimate gap
+/// between staging and registration exceeds it. The margin covers mtime
+/// granularity and a census that starts just before the commit.
+const STAGING_UNREFERENCED_AFTER: Duration =
+    Duration::from_secs(VOLMGR_GRPC_REQUEST_TIMEOUT.as_secs() + 300);
 
 /// A `MIN_PRIORITY:CONCURRENCY:ACTIVE_JOBS` pull capacity band.
 ///
@@ -591,7 +603,10 @@ pub async fn run(
     // `running` (completed, permanently failed, or vanished from the DB
     // entirely). Must run BEFORE `worker.recover_and_log` so the keep-set
     // sees the same active-jobs snapshot the recover step will revive.
-    match service.cleanup_staging_orphans() {
+    match service
+        .cleanup_staging_orphans()
+        .map(|report| report.removed)
+    {
         Ok(removed) if removed > 0 => {
             tracing::info!(removed, "vol-mgr: cleaned up orphan staging files")
         }
@@ -609,6 +624,12 @@ pub async fn run(
             .clone()
             .run_btrfs_source_cleanup(source_cleanup_token.clone()),
     );
+    let staging_census_token = shutdown_token.child_token();
+    let staging_census = tokio::spawn(service.clone().run_staging_census(
+        STAGING_CENSUS_INTERVAL,
+        STAGING_UNREFERENCED_AFTER,
+        staging_census_token.clone(),
+    ));
     let pruner_token = shutdown_token.child_token();
     let pruner_handle = tokio::spawn(
         worker
@@ -715,6 +736,8 @@ pub async fn run(
     if let Err(error) = source_cleanup.await {
         tracing::warn!(%error, "send source cleanup task failed");
     }
+    staging_census_token.cancel();
+    let _ = staging_census.await;
     pruner_token.cancel();
     queue_metrics_token.cancel();
     let _ = pruner_handle.await;

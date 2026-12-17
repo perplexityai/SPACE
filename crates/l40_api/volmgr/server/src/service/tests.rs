@@ -458,13 +458,66 @@ async fn staging_orphan_sweep_keeps_inputs_of_artifact_pushes_left_to_the_succes
         )
         .unwrap();
 
-    assert_eq!(service.cleanup_staging_orphans().unwrap(), 1);
+    assert_eq!(service.cleanup_staging_orphans().unwrap().removed, 1);
 
     assert!(
         staged.exists(),
         "a pending artifact push keeps its staged input"
     );
     assert!(!orphan.exists());
+}
+
+#[tokio::test]
+async fn staging_census_counts_old_orphans_but_not_inputs_of_pending_jobs() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let service = test_service(&temp).await;
+    service.worker().stop_starting_jobs();
+    let staging = temp.path().join("staging");
+    let staged = staging.join(uuid::Uuid::now_v7().to_string());
+    let orphan = staging.join(uuid::Uuid::now_v7().to_string());
+    let threshold = Duration::from_secs(600);
+    for path in [&staged, &orphan] {
+        std::fs::write(path, b"bytes").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - threshold * 2)
+            .unwrap();
+    }
+    let mut artifact = sample_artifact();
+    artifact.entries[0].staged_path = Some(staged.to_string_lossy().into_owned());
+    service
+        .worker()
+        .submit(
+            PUSH_ARTIFACT_KIND,
+            &artifact.to_json(),
+            Some(&artifact.subject_id),
+            None,
+        )
+        .unwrap();
+
+    let census = service
+        .staging_census(threshold, &tokio_util::sync::CancellationToken::new())
+        .unwrap();
+
+    assert_eq!(
+        census
+            .unreferenced_files
+            .unwrap()
+            .get(crate::staging::StagingFileKind::StagedCopy),
+        1
+    );
+    assert!(
+        staged.exists() && orphan.exists(),
+        "the census removes nothing"
+    );
+    // A held connection makes the census skip the job read, not wait.
+    let _held = service.lock_db().unwrap();
+    let busy = service
+        .staging_census(threshold, &tokio_util::sync::CancellationToken::new())
+        .unwrap();
+    assert_eq!(busy.unreferenced_files, None);
 }
 
 #[tokio::test]

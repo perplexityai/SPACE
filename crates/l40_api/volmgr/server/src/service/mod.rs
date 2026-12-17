@@ -17,8 +17,8 @@ use pplx_space_uds_peer_auth::{UdsPeerAccount, UdsPeerAuthorizer};
 use pplx_space_volmgr_client::proto::SubmitTransferResponse;
 use pplx_space_volmgr_store::jobs::{JobWorker, PriorityBand, WorkerConfig};
 use pplx_space_volmgr_store::{
-    ConnectionGuard, JobPayloadRow, JobPayloadsError, SharedConnection, count_active_jobs,
-    pending_or_running_job_payloads,
+    Connection, ConnectionGuard, JobPayloadRow, JobPayloadsError, SharedConnection,
+    count_active_jobs, pending_or_running_job_payloads,
 };
 use tonic::{Request, Response, Status};
 
@@ -204,8 +204,11 @@ impl VolumeManagerService {
     ///     a prior process exit are reclaimed; and
     ///   * files still owned by jobs that the worker is about to re-spawn
     ///     are preserved.
-    pub fn cleanup_staging_orphans(&self) -> Result<usize, Status> {
-        let keep = self.collect_active_staged_paths()?;
+    pub fn cleanup_staging_orphans(&self) -> Result<crate::staging::SweepReport, Status> {
+        let keep = {
+            let conn = self.lock_db()?;
+            Self::collect_active_staged_paths(&conn)?
+        };
         Ok(crate::staging::cleanup_orphans(self.staging.root(), &keep))
     }
 
@@ -216,10 +219,9 @@ impl VolumeManagerService {
     /// if a single staged_path were missing, `cleanup_orphans` would
     /// delete a file the worker is about to re-execute, reproducing the
     /// exact "entity not found" failure this module exists to prevent.
-    fn collect_active_staged_paths(&self) -> Result<HashSet<PathBuf>, Status> {
-        let conn = self.lock_db()?;
-        let rows = pending_or_running_job_payloads(&conn, [PUSH_KIND, PUSH_ARTIFACT_KIND])
-            .map_err(|error| match error {
+    fn collect_active_staged_paths(conn: &Connection) -> Result<HashSet<PathBuf>, Status> {
+        let rows = pending_or_running_job_payloads(conn, [PUSH_KIND, PUSH_ARTIFACT_KIND]).map_err(
+            |error| match error {
                 JobPayloadsError::Prepare(e) => {
                     Status::internal(format!("prepare staged-paths query: {e}"))
                 }
@@ -227,7 +229,8 @@ impl VolumeManagerService {
                     Status::internal(format!("execute staged-paths query: {e}"))
                 }
                 JobPayloadsError::Row(e) => Status::internal(format!("read staged-paths row: {e}")),
-            })?;
+            },
+        )?;
 
         let mut out = HashSet::new();
         for JobPayloadRow { kind, payload } in rows {
@@ -248,6 +251,65 @@ impl VolumeManagerService {
             }
         }
         Ok(out)
+    }
+
+    /// Publish a read-only view of the staging directory every `interval`
+    /// until `shutdown`: file counts, bytes and oldest age by kind, and
+    /// job-owned files older than `unreferenced_after` that no pending or
+    /// running job names. It never removes a file. The directory is read on
+    /// a blocking thread that stops between entries once `shutdown` fires.
+    /// The job set is read only when an old job-owned file exists, and only
+    /// if the shared database connection is free at that moment: the census
+    /// never waits for it and skips that count for the tick instead. While
+    /// it holds the connection for that one query, a submission waits for
+    /// the query just as it does for the worker's queue-metrics read.
+    pub async fn run_staging_census(
+        self,
+        interval: Duration,
+        unreferenced_after: Duration,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) {
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! { biased; _ = shutdown.cancelled() => return, _ = tick.tick() => {} }
+            let service = self.clone();
+            let cancel = shutdown.clone();
+            let read = tokio::task::spawn_blocking(move || {
+                service.staging_census(unreferenced_after, &cancel)
+            });
+            let census = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
+                census = read => census,
+            };
+            match census {
+                Ok(Some(census)) => crate::metrics::staging_census(&census),
+                Ok(None) => return,
+                Err(error) => tracing::warn!(%error, "staging census task failed"),
+            }
+        }
+    }
+
+    pub(crate) fn staging_census(
+        &self,
+        unreferenced_after: Duration,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Option<crate::staging::StagingCensus> {
+        crate::staging::census(
+            self.staging.root(),
+            std::time::SystemTime::now(),
+            unreferenced_after,
+            cancel,
+            || {
+                let conn = self.db.try_lock()?;
+                Self::collect_active_staged_paths(&conn)
+                    .inspect_err(
+                        |error| tracing::warn!(%error, "staging census could not read active jobs"),
+                    )
+                    .ok()
+            },
+        )
     }
 
     pub(crate) fn lock_db(&self) -> Result<ConnectionGuard<'_>, Status> {

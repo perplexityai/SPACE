@@ -559,7 +559,7 @@ async fn compress_to_temp(
         .map_err(|e| JobError::Permanent(format!("stat source file: {e}")))?;
 
     // Put the temp file next to the source to avoid cross-device copies.
-    let tmp_path = src.with_extension("zst.tmp");
+    let tmp_path = crate::staging::compress_temp_path(src);
     let src = src.to_path_buf();
     let tmp = tmp_path.clone();
 
