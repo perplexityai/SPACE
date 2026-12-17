@@ -760,7 +760,16 @@ impl KubernetesSubstrate {
                 })
                 .await
                 {
-                    Ok(outcome) => outcome,
+                    Ok(Ok(outcome)) => Ok(outcome),
+                    Ok(Err(err)) if unconfirmed_kueue_delete => {
+                        Ok(OwnedCreateSelectOutcome::KueueCleanupFinished(err))
+                    }
+                    Ok(Err(err)) => Err(err),
+                    Err(_elapsed) if unconfirmed_kueue_delete => {
+                        Ok(OwnedCreateSelectOutcome::KueueCleanupFinished(
+                            create_ready_timeout_error(self.budgets.create_ready),
+                        ))
+                    }
                     Err(_elapsed) => Err(create_ready_timeout_error(self.budgets.create_ready)),
                 },
             }
