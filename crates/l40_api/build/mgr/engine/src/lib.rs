@@ -552,6 +552,8 @@ fn build_vm_create_request(
         disk_io_max_operations_per_sec: None,
         disk_io_max_bandwidth_mib_per_sec: None,
         required_environment: None,
+        guest_config_json: None,
+        guest_config_generation: 0,
     };
     if let Some(reference) = environment {
         pplx_space_sbx_mgr_client::environment::bind(&mut request, reference);

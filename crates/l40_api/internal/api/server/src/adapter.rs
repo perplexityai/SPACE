@@ -1038,6 +1038,7 @@ impl ClusterApi for ClusterApiService {
                 // template whose entry has none.
                 pool: None,
                 present: Some(present),
+                default_guest_config: None,
             });
         }
 
@@ -1170,6 +1171,14 @@ impl ClusterApi for ClusterApiService {
                     assigned_elsewhere_count += 1;
                     return None;
                 }
+                let guest_config = row.guest_config.as_ref().and_then(|config| {
+                    serde_json::to_string(config).ok().map(|config_json| {
+                        pplx_space_node_api_client::proto::GuestConfigDesiredState {
+                            generation: u64::try_from(row.guest_config_generation).unwrap_or(0),
+                            config_json,
+                        }
+                    })
+                });
                 Some(SandboxDesiredState {
                     sandbox_id: sandbox_id.to_string(),
                     snapshots_enabled_desired: row.snapshots_enabled_desired.unwrap_or_default(),
@@ -1178,6 +1187,7 @@ impl ClusterApi for ClusterApiService {
                         .auto_lifecycle_json
                         .as_ref()
                         .map(common_auto_lifecycle_to_proto),
+                    guest_config,
                 })
             })
             .collect::<Vec<_>>();
@@ -1574,6 +1584,104 @@ impl ClusterApi for ClusterApiService {
             .collect();
 
         Ok(Response::new(PublishSandboxPortExposureStatesResponse {
+            accepted,
+            errors,
+        }))
+    }
+
+    async fn publish_sandbox_guest_config_states(
+        &self,
+        request: Request<pplx_space_node_api_client::proto::PublishSandboxGuestConfigStatesRequest>,
+    ) -> Result<
+        Response<pplx_space_node_api_client::proto::PublishSandboxGuestConfigStatesResponse>,
+        Status,
+    > {
+        use pplx_space_guest_config::ApplyState;
+        use pplx_space_node_api_client::proto::{
+            GuestConfigApplyStateKind, PublishSandboxGuestConfigStatesResponse,
+            SandboxGuestConfigApplyStateError,
+        };
+
+        let role_hint =
+            db_role_from_proto_or_default(request.get_ref().role, SpaceNodeRole::Worker)?;
+        if role_hint != SpaceNodeRole::Worker && role_hint != SpaceNodeRole::Builder {
+            return Err(Status::invalid_argument(
+                "sandbox guest config state can only be published by worker or builder nodes",
+            ));
+        }
+        let origin = self
+            .authenticated_origin_node_id(&request, &request.get_ref().node_id, Some(role_hint))
+            .await?;
+        let request = request.into_inner();
+        if request.states.is_empty() {
+            return Ok(Response::new(PublishSandboxGuestConfigStatesResponse {
+                accepted: 0,
+                errors: Vec::new(),
+            }));
+        }
+
+        let mut parsed = Vec::with_capacity(request.states.len());
+        for item in request.states {
+            let sandbox_id =
+                SandboxId::from_uuid(parse_uuid_field(&item.sandbox_id, "sandbox_id")?);
+            let applied_generation = i64::try_from(item.applied_generation).map_err(|_| {
+                Status::invalid_argument("applied_generation exceeds signed 64-bit range")
+            })?;
+            let apply_state = match GuestConfigApplyStateKind::try_from(item.apply_state)
+                .unwrap_or(GuestConfigApplyStateKind::Unspecified)
+            {
+                GuestConfigApplyStateKind::Pending => ApplyState::Pending,
+                GuestConfigApplyStateKind::Applied => ApplyState::Applied,
+                GuestConfigApplyStateKind::Failed => ApplyState::Failed,
+                GuestConfigApplyStateKind::NotApplicable => ApplyState::NotApplicable,
+                GuestConfigApplyStateKind::PendingRestart => ApplyState::PendingRestart,
+                GuestConfigApplyStateKind::Unspecified => {
+                    return Err(Status::invalid_argument(
+                        "guest_config apply_state must not be unspecified",
+                    ));
+                }
+            };
+            parsed.push((
+                sandbox_id,
+                applied_generation,
+                apply_state,
+                item.error,
+                item.service_generation,
+            ));
+        }
+
+        let reports = parsed
+            .iter()
+            .map(
+                |(sandbox_id, applied_generation, apply_state, error, service_generation)| {
+                    pplx_space_sandbox_store::guest_config::GuestConfigApplyReport {
+                        sandbox_id: *sandbox_id,
+                        applied_generation: *applied_generation,
+                        apply_state: *apply_state,
+                        error: error.as_deref(),
+                        service_generation: service_generation.as_deref(),
+                    }
+                },
+            )
+            .collect::<Vec<_>>();
+
+        let missed = pplx_space_sandbox_store::guest_config::record_apply_states(
+            &self.db, origin.id, &reports,
+        )
+        .await
+        .map_err(|err| Status::internal(format!("update sandbox guest config states: {err}")))?;
+
+        let accepted = usize_to_u64(parsed.len().saturating_sub(missed.len()));
+        let errors = missed
+            .into_iter()
+            .map(|sandbox_id| SandboxGuestConfigApplyStateError {
+                sandbox_id: sandbox_id.to_string(),
+                error: "sandbox not found, not assigned to this node, or stale generation"
+                    .to_string(),
+            })
+            .collect();
+
+        Ok(Response::new(PublishSandboxGuestConfigStatesResponse {
             accepted,
             errors,
         }))
