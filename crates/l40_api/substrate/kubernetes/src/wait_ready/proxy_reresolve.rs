@@ -906,6 +906,7 @@ impl KubernetesSubstrate {
                     state.next_ownership_recheck_at = match fb {
                         ReadinessFallback::PendingAlive {
                             observe_only_absent_or_terminal: true,
+                            ..
                         } if target.pod_uid.is_some() => Some(retry_at()),
                         _ => None,
                     };

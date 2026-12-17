@@ -257,7 +257,13 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
     let fut = sub.fallback_resolve_pod_ip_for_readiness_owned(
         sbx,
         &target,
-        (far, true, false, None),
+        crate::pod_ops::ReadinessFallbackLookup {
+            deadline: far,
+            bypass_settled_cache: true,
+            for_terminal_or_absent: false,
+            skipped_cached: None,
+            refused_kueue_rvs: None,
+        },
         permit,
         &obs_tx,
         (&mut fs, &mut ud),
