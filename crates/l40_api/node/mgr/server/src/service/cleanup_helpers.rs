@@ -1237,6 +1237,11 @@ pub(super) fn cleanup_jail_root(
         }
     }
     actions.extend(before_remove()?);
+    // The live Diff base must outlast the jail bind, including on a failed stop.
+    if Path::new(root).file_name() == Some("root".as_ref()) {
+        super::artifact_fs::remove(&super::snapshots::ram::workspace(Path::new(root)))
+            .map_err(|error| JailCleanupError::Remove(error.to_string()))?;
+    }
     if remove_dir_all_if_exists(root).map_err(JailCleanupError::Remove)? {
         actions.push(format!("Removed {root}"));
     }

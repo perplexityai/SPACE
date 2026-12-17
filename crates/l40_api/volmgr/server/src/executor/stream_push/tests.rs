@@ -308,9 +308,10 @@ async fn ordinary_and_luks_retry_from_staging_and_verify_actual_wire_size(
         .unwrap();
     source.write_all(&bytes[data_start..data_end]).unwrap();
     drop(source);
-    let (temp, logical_size) = compress_to_temp(Path::new(payload.upload_source()), None)
-        .await
-        .unwrap();
+    let (temp, logical_size) =
+        compress_to_temp(Path::new(payload.upload_source()), dir.path(), None)
+            .await
+            .unwrap();
     assert_eq!(logical_size, bytes.len() as u64);
     let file_encoded = tokio::fs::read(&temp).await.unwrap();
     tokio::fs::remove_file(temp).await.unwrap();

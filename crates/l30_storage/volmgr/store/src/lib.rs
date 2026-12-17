@@ -170,7 +170,7 @@ pub struct JobPayloadRow {
     pub payload: String,
 }
 
-/// Which step of [`pending_or_running_job_payloads`] failed.
+/// Which step of [`active_job_payloads`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum JobPayloadsError {
     #[error("prepare: {0}")]
@@ -181,9 +181,9 @@ pub enum JobPayloadsError {
     Row(#[source] Error),
 }
 
-/// Every pending or running job of either kind, unbounded: unlike the job
+/// Include cancelling jobs until their cleanup barrier finishes. Unlike the job
 /// queue's paged listing, the result is complete.
-pub fn pending_or_running_job_payloads(
+pub fn active_job_payloads(
     conn: &Connection,
     kinds: [&str; 2],
 ) -> Result<Vec<JobPayloadRow>, JobPayloadsError> {
@@ -191,7 +191,7 @@ pub fn pending_or_running_job_payloads(
         .0
         .prepare(sql!(
             "SELECT kind, payload FROM jobs
-                 WHERE kind IN (?1, ?2) AND status IN ('pending', 'running')"
+                 WHERE kind IN (?1, ?2) AND status IN ('pending', 'running', 'cancelling')"
         ))
         .map_err(|error| JobPayloadsError::Prepare(error.into()))?;
     let rows = stmt

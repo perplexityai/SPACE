@@ -19,6 +19,8 @@ pub mod paths {
     pub const SPACE_RUN_PREFIX: &str = "/space/run/";
     /// Default root for cached node artifacts.
     pub const SPACE_CACHE_DIR: &str = "/space/cache";
+    /// Private read-only snapshot leases for queued plaintext memory uploads.
+    pub const MEMORY_LEASE_DIR: &str = "/space/cache/.memory-staging";
     /// Firecracker runtime state root.
     pub const FIRECRACKER_RUN_DIR: &str = "/space/run/firecracker";
     /// Firecracker cache root.

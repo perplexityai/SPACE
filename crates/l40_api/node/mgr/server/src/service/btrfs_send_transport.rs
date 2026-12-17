@@ -4,6 +4,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
+use pplx_space_host_layout::{identities::gids, paths};
 use pplx_space_uds_peer_auth::{LocalRole, UdsPeerPrincipal};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
@@ -70,7 +71,66 @@ fn root() -> Result<File, Status> {
     Ok(root)
 }
 
+fn memory_root() -> Result<File, Status> {
+    use std::os::unix::fs::MetadataExt;
+    let root = trusted_paths::create_directory(Path::new(paths::MEMORY_LEASE_DIR))?;
+    let metadata = root.metadata().map_err(artifact_fs::error)?;
+    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err(Status::failed_precondition("unsafe memory lease directory"));
+    }
+    trusted_paths::set_permissions(&root, Some(gids::SPACE_VOLMGR), 0o750)?;
+    Ok(root)
+}
+
 impl NodeManagerService {
+    pub(super) async fn btrfs_stage_memory(
+        &self,
+        request: Request<BtrfsStageMemoryRequest>,
+    ) -> Result<Response<BtrfsStageMemoryResponse>, Status> {
+        self.authorize_peer(&request, "BtrfsStageMemory", ALLOWED)?;
+        let req = request.into_inner();
+        let sandbox = trusted_paths::canonical_sandbox_id(&req.sandbox_id)?;
+        let id = lease_id(&req.lease_id)?;
+        if !self.ram_subvolumes {
+            return Ok(Response::new(BtrfsStageMemoryResponse { staged: false }));
+        }
+        self.run_artifact_mutation(&req.sandbox_id, move |service| async move {
+            let guard = service.send_lease_lock(id).await;
+            service
+                .off_runtime("stage memory lease", move || {
+                    let _guard = guard;
+                    let path = Path::new(paths::SANDBOX_CACHE_DIR)
+                        .join(sandbox.to_string())
+                        .join("snapshot");
+                    let source = trusted_paths::open_directory(&path)?;
+                    let staged = crate::btrfs::is_subvolume(&source).map_err(artifact_fs::error)?;
+                    if staged {
+                        super::snapshots::ram::stage(&source, &memory_root()?, id)?;
+                    }
+                    Ok(Response::new(BtrfsStageMemoryResponse { staged }))
+                })
+                .await
+        })
+        .await
+    }
+
+    pub(super) async fn btrfs_delete_memory(
+        &self,
+        request: Request<BtrfsMemoryLease>,
+    ) -> Result<Response<BtrfsDeleteMemoryResponse>, Status> {
+        self.authorize_peer(&request, "BtrfsDeleteMemory", ALLOWED)?;
+        let id = lease_id(&request.into_inner().lease_id)?;
+        let guard = self.send_lease_lock(id).await;
+        self.off_runtime("release memory lease", move || {
+            let _guard = guard;
+            let root = memory_root()?;
+            artifact_fs::remove_at(&root, id.to_string().as_ref())?;
+            root.sync_all().map_err(artifact_fs::error)?;
+            Ok(Response::new(BtrfsDeleteMemoryResponse {}))
+        })
+        .await
+    }
+
     pub(super) async fn get_btrfs_send_capabilities(
         &self,
         request: Request<GetBtrfsSendCapabilitiesRequest>,

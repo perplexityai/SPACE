@@ -1,6 +1,7 @@
 mod capture_receipt;
 mod cloud_hypervisor;
 mod environment;
+pub(super) mod ram;
 
 use super::cleanup_helpers::*;
 use super::disk::*;
@@ -280,14 +281,31 @@ fn pin_encrypted_snapshot_bind(
 fn stage_plaintext_snapshot_inputs(
     source_dir: &Path,
     jail_root: &Path,
+    use_tree: bool,
 ) -> Result<(std::fs::File, std::fs::File, std::fs::File), Status> {
     let source = super::trusted_paths::open_directory(source_dir)?;
+    let fork =
+        use_tree && crate::btrfs::is_subvolume(&source).map_err(super::artifact_fs::error)?;
+    let source = if fork {
+        ram::restore(&source, jail_root)?
+    } else {
+        source
+    };
     let memory = super::trusted_paths::open_regular_file(&source, "memory".as_ref())?;
     let jail = super::trusted_paths::open_directory(jail_root)?;
     let vmstate_source = super::trusted_paths::open_regular_file(&source, "vmstate".as_ref())?;
     let vmstate =
         crate::contained_copy::stage_open_file(&vmstate_source, &jail, "vmstate".as_ref())
             .map_err(|e| Status::internal(format!("stage vmstate: {e}")))?;
+    if fork {
+        // Validate both inputs before unlinking anything: pruning another
+        // name first could disguise a hardlinked memory or vmstate input.
+        for name in super::artifact_fs::entries(&source)? {
+            if name != "memory" {
+                super::artifact_fs::remove_at(&source, &name)?;
+            }
+        }
+    }
     Ok((vmstate, memory, jail))
 }
 
@@ -552,19 +570,31 @@ impl NodeManagerService {
             "node snapshot firecracker create complete"
         );
 
-        // Reflink snapshot files from jail chroot to dest_dir (instant on btrfs).
-        // The rootfs is bind-mounted from the instance subvolume — use the
-        // instance path so the reflink source is always a regular file.
-        // Offloaded: the reflink is a subprocess per file (with a full-copy
-        // fallback) and the export chgrp is recursive — none of it belongs on
-        // a runtime worker.
+        // Only a suspend attempt can replace its empty directory. Named disk
+        // snapshots and legacy executions retain the ordinary file export.
         if let Some(dest_dir) = paths.dest_dir.take() {
+            let tree = self.ram_subvolumes
+                && capture_receipt::staging_id(
+                    Path::new(CACHE_DIR),
+                    req.sandbox_id.id(),
+                    &dest_dir,
+                )
+                .is_ok();
             let jail_root = jail_root.clone();
             let vmstate_name = paths.vmstate_name.clone();
             let memory_name = paths.memory_name.clone();
             let sandbox_id = req.sandbox_id.as_str().to_owned();
             self.off_runtime("export snapshot artifacts", move || {
-                let destination = super::trusted_paths::create_directory(&dest_dir)?;
+                let fork = if tree {
+                    ram::export(Path::new(&jail_root), &dest_dir)?
+                } else {
+                    None
+                };
+                let has_memory = fork.is_some();
+                let destination = match fork {
+                    Some(directory) => directory,
+                    None => super::trusted_paths::create_directory(&dest_dir)?,
+                };
                 for (name, src_path) in [
                     ("vmstate", format!("{jail_root}/{vmstate_name}")),
                     ("memory", format!("{jail_root}/{memory_name}")),
@@ -573,6 +603,9 @@ impl NodeManagerService {
                         format!("{CACHE_DIR}/{sandbox_id}/instance/rootfs.ext4"),
                     ),
                 ] {
+                    if has_memory && name == "memory" {
+                        continue;
+                    }
                     let copied = super::artifact_fs::copy(
                         std::path::Path::new(&src_path),
                         &destination,
@@ -870,16 +903,15 @@ impl NodeManagerService {
 
         // Place snapshot files in the jail chroot from source_dir.
         // vmstate: small (~11 KB), reflink-copy into jail.
-        // memory: large (~1 GB), bind-mount from source to avoid copying.
-        //         FC has it mmap'd; writes trigger btrfs CoW on the source (which
-        //         is a reflink clone of snapshot.base), so only dirty pages cost disk.
+        // Bind the execution's private Diff base, not the published generation.
         if let Some(source_dir) = paths.source_dir.as_ref() {
+            let use_tree = self.ram_subvolumes;
             let source_dir = source_dir.clone();
             let jail_root = jail_root.clone();
             let memory_name = paths.memory_name.clone();
             self.off_runtime("stage snapshot load inputs", move || {
                 let (vmstate, memory, jail) =
-                    stage_plaintext_snapshot_inputs(&source_dir, Path::new(&jail_root))?;
+                    stage_plaintext_snapshot_inputs(&source_dir, Path::new(&jail_root), use_tree)?;
 
                 // Bind-mount memory (large) — same pattern as rootfs bind mount
                 let memory_dst =

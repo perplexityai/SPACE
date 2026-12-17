@@ -14,6 +14,29 @@ pub(super) struct CaptureReceipt {
     capture_started: bool,
 }
 
+pub(super) fn staging_id(
+    cache: &Path,
+    sandbox_id: SandboxId,
+    path: &Path,
+) -> Result<LocalArtifactId, Status> {
+    let artifact = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix(STAGING_PREFIX))
+        .and_then(|n| n.parse::<LocalArtifactId>().ok())
+        .ok_or_else(|| Status::invalid_argument("invalid capture staging identity"))?;
+    let expected = cache
+        .join(sandbox_id.to_string())
+        .join("snapshots")
+        .join(format!("{STAGING_PREFIX}{artifact}"));
+    if path.as_os_str() != expected.as_os_str() {
+        return Err(Status::invalid_argument(
+            "capture staging does not belong to sandbox",
+        ));
+    }
+    Ok(artifact)
+}
+
 impl CaptureReceipt {
     pub(super) fn open(sandbox_id: SandboxId, path: &Path) -> Result<Self, Status> {
         Self::open_under(Path::new(crate::service::CACHE_DIR), sandbox_id, path)
@@ -24,21 +47,7 @@ impl CaptureReceipt {
         sandbox_id: SandboxId,
         path: &Path,
     ) -> Result<Self, Status> {
-        let artifact = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_prefix(STAGING_PREFIX))
-            .and_then(|n| n.parse::<LocalArtifactId>().ok())
-            .ok_or_else(|| Status::invalid_argument("invalid capture staging identity"))?;
-        let expected = cache
-            .join(sandbox_id.to_string())
-            .join("snapshots")
-            .join(format!("{STAGING_PREFIX}{artifact}"));
-        if path.as_os_str() != expected.as_os_str() {
-            return Err(Status::invalid_argument(
-                "capture staging does not belong to sandbox",
-            ));
-        }
+        let artifact = staging_id(cache, sandbox_id, path)?;
         let directory = trusted_paths::open_directory(path)?;
         let intent = trusted_paths::open_regular_file(&directory, INTENT.as_ref())?;
         #[derive(serde::Deserialize)]

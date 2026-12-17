@@ -92,7 +92,7 @@ fn plaintext_load_rejects_replaced_source_and_safely_retries_existing_destinatio
         } else {
             symlink(&victim, source.join("vmstate")).unwrap();
         }
-        super::stage_plaintext_snapshot_inputs(&source, &jail).unwrap_err();
+        super::stage_plaintext_snapshot_inputs(&source, &jail, false).unwrap_err();
         assert!(!jail.join("vmstate").exists());
         std::fs::remove_file(source.join("vmstate")).unwrap();
     }
@@ -107,8 +107,8 @@ fn plaintext_load_rejects_replaced_source_and_safely_retries_existing_destinatio
             "hardlink" => std::fs::hard_link(&victim, jail.join("vmstate")).unwrap(),
             _ => {}
         }
-        super::stage_plaintext_snapshot_inputs(&source, &jail).unwrap();
-        super::stage_plaintext_snapshot_inputs(&source, &jail).unwrap();
+        super::stage_plaintext_snapshot_inputs(&source, &jail, false).unwrap();
+        super::stage_plaintext_snapshot_inputs(&source, &jail, false).unwrap();
         assert_eq!(std::fs::read(jail.join("vmstate")).unwrap(), b"snapshot");
         assert_eq!(std::fs::read(&victim).unwrap(), b"private");
     }

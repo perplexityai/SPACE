@@ -29,8 +29,21 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use pplx_space_host_layout::paths::MEMORY_LEASE_DIR;
 use pplx_space_page_cache as page_cache;
 use uuid::Uuid;
+
+pub(crate) fn memory_path(id: Uuid) -> PathBuf {
+    Path::new(MEMORY_LEASE_DIR)
+        .join(id.to_string())
+        .join("memory")
+}
+
+// Only node-manager can destroy read-only snapshots. Leave them intact until
+// the durable job is terminal, including across a crash before status commit.
+pub(crate) fn is_memory_lease(path: &Path) -> bool {
+    path.starts_with(MEMORY_LEASE_DIR)
+}
 
 /// Vol-mgr's staging area for in-flight push sources. One file per active
 /// push job, named after the staging UUID embedded in the job payload's

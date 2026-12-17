@@ -777,6 +777,7 @@ pub(super) mod service_tests {
                 },
             },
             guest_console_logs: false,
+            ram_subvolumes: false,
             execution_policy: std::sync::Arc::new(
                 super::execution_policy::ExecutionPolicyState::load(
                     pplx_space_node_runtime_core::selection::ExecutionPolicy::parse(

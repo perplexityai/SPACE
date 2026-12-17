@@ -303,7 +303,7 @@ pub(super) async fn unstage_push_source(path: &Path) {
 /// computation, worker submit, post-submit orphan cleanup — taking the
 /// pre-staged path explicitly so batched callers can hand in paths from
 /// [`stage_push_source`].
-async fn register_push_job<E: JobExecutor>(
+pub(super) async fn register_push_job<E: JobExecutor>(
     worker: &JobWorker<E>,
     req: &PushFileRequest,
     staged: PathBuf,
@@ -356,7 +356,8 @@ async fn register_push_job<E: JobExecutor>(
     ) {
         Ok(id) => id,
         Err(submit_err) => {
-            if let Err(remove_err) = tokio::fs::remove_file(&staged).await
+            if !crate::staging::is_memory_lease(&staged)
+                && let Err(remove_err) = tokio::fs::remove_file(&staged).await
                 && remove_err.kind() != std::io::ErrorKind::NotFound
             {
                 tracing::warn!(
@@ -373,9 +374,9 @@ async fn register_push_job<E: JobExecutor>(
     // Dedup detection: if the worker returned an existing job (same
     // dedup_key in `pending`/`running`), our just-reflinked file is an
     // orphan — the running job's payload still points at its own staged
-    // path. Compare and clean up. On btrfs the reflink we just wasted is
-    // O(1), so the cost of this defensive stage-then-discard is tiny.
-    if let Ok(Some(job)) = worker.get_job(&job_id)
+    // path. Read-only leases are collected from the durable census instead.
+    if !crate::staging::is_memory_lease(&staged)
+        && let Ok(Some(job)) = worker.get_job(&job_id)
         && let Ok(persisted) = serde_json::from_str::<TransferPayload>(&job.payload)
         && persisted.staged_path.as_deref() != Some(staged_str.as_str())
         && let Err(e) = tokio::fs::remove_file(&staged).await
@@ -394,7 +395,7 @@ async fn register_push_job<E: JobExecutor>(
 }
 
 pub(super) fn push_duplicate_policy(req: &PushFileRequest) -> DuplicatePolicy {
-    if is_immutable_suspend_snapshot_push(req) {
+    if immutable_suspend_artifact(req).is_some() {
         // Snapshot object keys include an immutable backup-attempt identity.
         // A retry may therefore rejoin a completed transfer across the
         // caller's submit-to-persist gap. Generic PushFile callers can reuse
@@ -405,22 +406,68 @@ pub(super) fn push_duplicate_policy(req: &PushFileRequest) -> DuplicatePolicy {
     }
 }
 
-fn is_immutable_suspend_snapshot_push(req: &PushFileRequest) -> bool {
-    let Some(subject_sandbox) = req.subject_id.strip_prefix("sandbox:") else {
-        return false;
-    };
-    if subject_sandbox.parse::<uuid::Uuid>().is_err() {
-        return false;
+fn immutable_suspend_artifact(req: &PushFileRequest) -> Option<(uuid::Uuid, SnapshotArtifact)> {
+    let subject = req.subject_id.strip_prefix("sandbox:")?;
+    let sandbox = subject.parse().ok()?;
+    let storage = StorageUri::parse(&req.s3_uri).ok()?;
+    let object = parse_snapshot_object_key(&storage.key_prefix)?;
+    if object.sandbox_id != subject {
+        return None;
     }
-    let Ok(storage) = StorageUri::parse(&req.s3_uri) else {
-        return false;
-    };
-    let Some(object) = parse_snapshot_object_key(&storage.key_prefix) else {
-        return false;
-    };
-    object.sandbox_id == subject_sandbox
-        && object.snapshot_id.parse::<uuid::Uuid>().is_ok()
-        && snapshot_artifact_from_entry_role(object.file_name).is_some()
+    object.snapshot_id.parse::<uuid::Uuid>().ok()?;
+    Some((
+        sandbox,
+        snapshot_artifact_from_entry_role(object.file_name)?,
+    ))
+}
+
+impl VolumeManagerService {
+    pub(super) async fn submit_snapshot_or_file(
+        &self,
+        req: &PushFileRequest,
+    ) -> Result<JobId, Status> {
+        use pplx_space_host_layout::paths;
+        use pplx_space_node_mgr_client::proto::BtrfsStageMemoryRequest;
+        use std::os::unix::fs::MetadataExt;
+        if let Some((sandbox, SnapshotArtifact::Memory)) = immutable_suspend_artifact(req)
+            && req.local_path == format!("{}/{sandbox}/snapshot/memory", paths::SANDBOX_CACHE_DIR)
+            // An ordinary directory shares its parent's device. This is only
+            // a hint to avoid an RPC on legacy nodes; node-manager verifies it.
+            && let Some(dir) = Path::new(&req.local_path).parent()
+            && let Some(parent) = dir.parent()
+            && let (Ok(a), Ok(b)) = (tokio::fs::symlink_metadata(dir).await, tokio::fs::symlink_metadata(parent).await)
+            && a.dev() != b.dev()
+        {
+            let _submission = self.btrfs_submission.lock().await;
+            let mut node = self
+                .node_manager
+                .clone()
+                .unwrap_or_else(pplx_space_node_mgr_client::lazy);
+            let id = uuid::Uuid::now_v7();
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                node.btrfs_stage_memory(BtrfsStageMemoryRequest {
+                    sandbox_id: sandbox.to_string(),
+                    lease_id: id.to_string(),
+                }),
+            )
+            .await
+            .map_err(|_| Status::deadline_exceeded("stage memory lease"))?;
+            match result {
+                Ok(reply) if reply.get_ref().staged => {
+                    let staged = crate::staging::memory_path(id);
+                    tokio::fs::File::open(&staged).await.map_err(|e| {
+                        Status::failed_precondition(format!("open memory lease: {e}"))
+                    })?;
+                    return register_push_job(&self.worker, req, staged).await;
+                }
+                Ok(_) => (),
+                Err(status) if status.code() == tonic::Code::Unimplemented => (),
+                Err(status) => return Err(status),
+            }
+        }
+        submit_push(&self.worker, &self.staging, req).await
+    }
 }
 
 pub(super) fn submit_pull<E: JobExecutor>(

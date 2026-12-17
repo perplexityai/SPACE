@@ -551,6 +551,7 @@ fn ensure_pull_failure_reason(error: JobError) -> JobError {
 /// burning CPU.
 async fn compress_to_temp(
     src: &Path,
+    staging: &Path,
     codec_permit: Option<CodecPermit>,
 ) -> Result<(PathBuf, u64), JobError> {
     let original_size = tokio::fs::metadata(src)
@@ -558,8 +559,12 @@ async fn compress_to_temp(
         .map(|m| m.len())
         .map_err(|e| JobError::Permanent(format!("stat source file: {e}")))?;
 
-    // Put the temp file next to the source to avoid cross-device copies.
-    let tmp_path = src.with_extension("zst.tmp");
+    // A read-only lease cannot host a sibling scratch file.
+    let tmp_path = if crate::staging::is_memory_lease(src) {
+        staging.join(format!("{}.zst.tmp", uuid::Uuid::now_v7()))
+    } else {
+        src.with_extension("zst.tmp")
+    };
     let src = src.to_path_buf();
     let tmp = tmp_path.clone();
 
@@ -1365,6 +1370,9 @@ impl JobExecutor for TransferExecutor {
 }
 
 async fn remove_cancelled_path(path: &Path) -> Result<(), JobError> {
+    if crate::staging::is_memory_lease(path) {
+        return Ok(());
+    }
     match tokio::fs::remove_file(path).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1893,6 +1901,9 @@ const ENCRYPT_PUSH_READ_BUF_BYTES: usize = 64 * 1024;
 /// the transfer outcome. Shared by single-file ([`TransferExecutor::cleanup_staged_on_terminal`])
 /// and artifact-level cleanup.
 async fn remove_staged_best_effort(staged: &str, job_id: &JobId) {
+    if crate::staging::is_memory_lease(Path::new(staged)) {
+        return;
+    }
     match tokio::fs::remove_file(staged).await {
         Ok(()) => tracing::debug!(
             job_id = %job_id,
@@ -2146,7 +2157,9 @@ impl TransferExecutor {
                             codec_wait_started_at,
                         );
                     }
-                    let (zst_path, _) = compress_to_temp(upload_path, codec_permit).await?;
+                    let (zst_path, _) =
+                        compress_to_temp(upload_path, &self.shadow_staging_dir, codec_permit)
+                            .await?;
                     tracing::debug!(
                         job_id = %job.job_id,
                         subject_id = %p.subject_id,

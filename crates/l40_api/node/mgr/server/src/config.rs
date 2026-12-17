@@ -17,6 +17,7 @@ pub(crate) struct ServiceSettings {
     pub lifecycle_limiter: crate::lifecycle_limiter::LifecycleLimiter,
     pub runtime_paths: RuntimePaths,
     pub guest_console_logs: bool,
+    pub ram_subvolumes: bool,
     /// Startup settings, the upper bound any cluster policy narrows.
     pub execution_policy: pplx_space_node_runtime_core::selection::ExecutionPolicy,
     pub execution_policy_record: PathBuf,
@@ -85,6 +86,7 @@ impl ServiceSettings {
                 ),
                 store: ArtifactStorePaths::default(),
             },
+            ram_subvolumes: std::env::var("SPACE_FIRECRACKER_RAM_SUBVOLUMES").as_deref() == Ok("1"),
             guest_console_logs: std::env::var("SPACE_ENABLE_GUEST_CONSOLE_LOGS").is_ok_and(
                 |value| {
                     matches!(
@@ -104,6 +106,7 @@ impl ServiceSettings {
         tracing::info!(
             disk_admission = ?settings.disk_admission,
             guest_console_logs = settings.guest_console_logs,
+            ram_subvolumes = settings.ram_subvolumes,
             allowed_environments = ?settings.execution_policy.allowed_references().collect::<Vec<_>>(),
             default_environment = ?settings.execution_policy.default_reference(),
             legacy_unbound_allowed = settings.execution_policy.legacy_unbound_allowed(),

@@ -549,6 +549,18 @@ impl NodeManager for NodeManagerService {
         Box<dyn tokio_stream::Stream<Item = Result<crate::proto::BtrfsSendChunk, Status>> + Send>,
     >;
 
+    async fn btrfs_stage_memory(
+        &self,
+        request: Request<crate::proto::BtrfsStageMemoryRequest>,
+    ) -> Result<Response<crate::proto::BtrfsStageMemoryResponse>, Status> {
+        NodeManagerService::btrfs_stage_memory(self, request).await
+    }
+    async fn btrfs_delete_memory(
+        &self,
+        request: Request<crate::proto::BtrfsMemoryLease>,
+    ) -> Result<Response<crate::proto::BtrfsDeleteMemoryResponse>, Status> {
+        NodeManagerService::btrfs_delete_memory(self, request).await
+    }
     async fn btrfs_stage_send_source(
         &self,
         request: Request<crate::proto::BtrfsStageSendSourceRequest>,

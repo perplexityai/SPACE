@@ -17,8 +17,8 @@ use pplx_space_uds_peer_auth::{UdsPeerAccount, UdsPeerAuthorizer};
 use pplx_space_volmgr_client::proto::SubmitTransferResponse;
 use pplx_space_volmgr_store::jobs::{JobWorker, PriorityBand, WorkerConfig};
 use pplx_space_volmgr_store::{
-    ConnectionGuard, JobPayloadRow, JobPayloadsError, SharedConnection, count_active_jobs,
-    pending_or_running_job_payloads,
+    ConnectionGuard, JobPayloadRow, JobPayloadsError, SharedConnection, active_job_payloads,
+    count_active_jobs,
 };
 use tonic::{Request, Response, Status};
 
@@ -80,9 +80,9 @@ pub struct VolumeManagerService {
     pub(crate) worker: JobWorker<TransferExecutor>,
     pub(crate) btrfs_submission: Arc<tokio::sync::Mutex<()>>,
     pub(crate) btrfs_push_enabled: bool,
-    /// The node-manager `get_push_capabilities` asks; `None` dials the
+    /// Node-manager for capability checks and memory leases; `None` dials the
     /// node-local socket. Tests set a served one.
-    node_manager: Option<pplx_space_node_mgr_client::NodeManagerGrpcClient>,
+    pub(crate) node_manager: Option<pplx_space_node_mgr_client::NodeManagerGrpcClient>,
     shadow_comparisons: ShadowComparisonController,
     staging: StagingDir,
     transfer_admission: TransferAdmission,
@@ -210,16 +210,16 @@ impl VolumeManagerService {
     }
 
     /// Collect every `staged_path` referenced by a push or artifact push job
-    /// currently in `pending` or `running`. Goes through the worker's SQLite
+    /// currently pending, running or cancelling. Goes through the worker's SQLite
     /// connection directly (rather than `worker.list_jobs`, which is bounded
     /// by a caller-supplied limit) because the keep-set **must be complete**:
     /// if a single staged_path were missing, `cleanup_orphans` would
     /// delete a file the worker is about to re-execute, reproducing the
     /// exact "entity not found" failure this module exists to prevent.
-    fn collect_active_staged_paths(&self) -> Result<HashSet<PathBuf>, Status> {
+    pub(crate) fn collect_active_staged_paths(&self) -> Result<HashSet<PathBuf>, Status> {
         let conn = self.lock_db()?;
-        let rows = pending_or_running_job_payloads(&conn, [PUSH_KIND, PUSH_ARTIFACT_KIND])
-            .map_err(|error| match error {
+        let rows = active_job_payloads(&conn, [PUSH_KIND, PUSH_ARTIFACT_KIND]).map_err(
+            |error| match error {
                 JobPayloadsError::Prepare(e) => {
                     Status::internal(format!("prepare staged-paths query: {e}"))
                 }
@@ -227,7 +227,8 @@ impl VolumeManagerService {
                     Status::internal(format!("execute staged-paths query: {e}"))
                 }
                 JobPayloadsError::Row(e) => Status::internal(format!("read staged-paths row: {e}")),
-            })?;
+            },
+        )?;
 
         let mut out = HashSet::new();
         for JobPayloadRow { kind, payload } in rows {
@@ -241,10 +242,11 @@ impl VolumeManagerService {
                             .map(PathBuf::from),
                     );
                 }
-            } else if let Ok(p) = serde_json::from_str::<TransferPayload>(&payload)
-                && let Some(staged) = p.staged_path
-            {
-                out.insert(PathBuf::from(staged));
+            } else {
+                let transfer = TransferPayload::from_json(&payload).map_err(|error| {
+                    Status::failed_precondition(format!("incomplete push census: {error}"))
+                })?;
+                out.extend(transfer.staged_path.map(PathBuf::from));
             }
         }
         Ok(out)
