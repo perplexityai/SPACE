@@ -284,6 +284,7 @@ space_rust_test(
         "src/db/tests/accepted_shapes_cleanup_episodes.rs",
         "src/db/tests/accepted_shapes_quarantine.rs",
         "src/db/tests/accepted_shapes_single_statement.rs",
+        "src/db/tests/applied_network_policy_ref.rs",
         "src/db/tests/cleanup_delete_receipt.rs",
         "src/db/tests/cleanup_quarantine_refusal.rs",
         "src/db/tests/cleanup_state_split.rs",
