@@ -125,9 +125,10 @@ pub(super) async fn prepare_suspend_restore_dir(
         )));
     }
     let owner = &sandbox.user;
-    let local_snapshot_path = canonical_suspend_snapshot_dir(&service.cache_root().join(&sandbox_id))
-        .to_string_lossy()
-        .into_owned();
+    let local_snapshot_path =
+        canonical_suspend_snapshot_dir(&service.cache_root().join(&sandbox_id))
+            .to_string_lossy()
+            .into_owned();
     let clear_stale_pin = || {
         service
             .local_artifacts
@@ -402,6 +403,9 @@ where
                 ));
             }
             Err(error @ RestoreError::RootfsPolicy(..)) => {
+                return Err(Status::failed_precondition(error.to_string()));
+            }
+            Err(error) if error.is_artifact_pin_refusal() => {
                 return Err(Status::failed_precondition(error.to_string()));
             }
             Err(reason) => {

@@ -1418,7 +1418,8 @@ impl SandboxManagerService {
         request: CrossNodeRestoreRequest<'_>,
     ) -> Result<Option<CrossNodeRestoreProvenance>, crate::snapshot_restore::RestoreError> {
         use crate::snapshot_restore::{
-            RestoreError, exchange_remote_restore_metadata, publish_remote_restore_metadata,
+            RestoreError, clear_in_place_restage_incomplete, exchange_remote_restore_metadata,
+            publish_in_place_runtime_staging, publish_remote_restore_metadata,
             reclaimable_published_remote_restore_source,
             reclaimable_published_remote_restore_source_at, recover_published_remote_restore,
             restore_pull_metadata_from_uri_as_new, restore_pull_metadata_from_uri_as_new_in_place,
@@ -2246,13 +2247,22 @@ impl SandboxManagerService {
         let publish_result = if exchanged_canonical_scope.is_some() {
             Ok(())
         } else {
-            (|| {
+            async {
+                let had_in_place_staging = staged.has_in_place_runtime_staging();
+                if had_in_place_staging {
+                    publish_in_place_runtime_staging(&staged).await?;
+                }
                 if restore_artifact_as_new.is_some() {
                     publish_rebound_artifact_snapshot_metadata(&staged.meta, &staged.snapshot_dir)?;
                     publish_rebound_sandbox_artifact_metadata(&staged.meta, &staged.sandbox_dir)?;
                 }
-                publish_remote_restore_metadata(&mut staged, sandbox_id)
-            })()
+                publish_remote_restore_metadata(&mut staged, sandbox_id)?;
+                if had_in_place_staging {
+                    clear_in_place_restage_incomplete(&staged.snapshot_dir)?;
+                }
+                Ok::<(), RestoreError>(())
+            }
+            .await
         };
         drop(canonical_reclaim_fence);
         if let Err(error) = publish_result {

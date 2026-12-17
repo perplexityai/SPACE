@@ -648,8 +648,18 @@ async fn incomplete_marked_restage_retries_staging_with_existing_rootfs() {
     let sandbox_id = SandboxId::new().to_string();
     let pin = LocalArtifactId::new();
     let storage_uri = format!("s3://space-test/suspend_snapshots/{sandbox_id}?region=us-east-1");
-    let snapshot_dir = tmp.path().join(&sandbox_id).join(LOCAL_SNAPSHOT_DIR);
-    let instance_dir = tmp.path().join(&sandbox_id).join(LOCAL_INSTANCE_DIR);
+    let service = SandboxManagerService::new_with_options(
+        crate::db::test_conn(),
+        crate::service::SandboxManagerServiceOptions::for_test_in(tmp.path()),
+    );
+    let snapshot_dir = service
+        .cache_root()
+        .join(&sandbox_id)
+        .join(LOCAL_SNAPSHOT_DIR);
+    let instance_dir = service
+        .cache_root()
+        .join(&sandbox_id)
+        .join(LOCAL_INSTANCE_DIR);
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     std::fs::create_dir_all(&instance_dir).unwrap();
     std::fs::write(instance_dir.join("rootfs.ext4"), b"staged-rootfs").unwrap();
@@ -658,10 +668,6 @@ async fn incomplete_marked_restage_retries_staging_with_existing_rootfs() {
     let stage_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let stage_calls_clone = std::sync::Arc::clone(&stage_calls);
     let uri_clone = storage_uri.clone();
-    let service = SandboxManagerService::new_with_options(
-        crate::db::test_conn(),
-        crate::service::SandboxManagerServiceOptions::for_test_in(tmp.path()),
-    );
     let mut restored_snapshot = RestoredSnapshotProvenance::default();
 
     stage_remote_suspend_restore_if_needed(
@@ -2053,20 +2059,22 @@ async fn stale_local_pin_with_instance_rootfs_stages_expected_artifact_and_refus
     let sandbox_id = SandboxId::new().to_string();
     let stale_pin = LocalArtifactId::new();
     let fresh_pin = LocalArtifactId::new();
-    write_suspend_snapshot_files(
-        cache_dir.path(),
-        &sandbox_id,
-        LOCAL_SNAPSHOT_DIR,
-        crate::snapshot_upload::COMMON_VM_ARTIFACTS,
-    );
-    let instance_dir = cache_dir.path().join(&sandbox_id).join(LOCAL_INSTANCE_DIR);
-    std::fs::create_dir_all(&instance_dir).unwrap();
-    std::fs::write(instance_dir.join("rootfs.ext4"), b"stale-rootfs").unwrap();
-
     let service = SandboxManagerService::new_with_options(
         crate::db::test_conn(),
         crate::service::SandboxManagerServiceOptions::for_test_in(cache_dir.path()),
     );
+    write_suspend_snapshot_files(
+        service.cache_root(),
+        &sandbox_id,
+        LOCAL_SNAPSHOT_DIR,
+        crate::snapshot_upload::COMMON_VM_ARTIFACTS,
+    );
+    let instance_dir = service
+        .cache_root()
+        .join(&sandbox_id)
+        .join(LOCAL_INSTANCE_DIR);
+    std::fs::create_dir_all(&instance_dir).unwrap();
+    std::fs::write(instance_dir.join("rootfs.ext4"), b"stale-rootfs").unwrap();
 
     // A mismatched remote sidecar maps to permanent FailedPrecondition rather
     // than retryable Unavailable.
@@ -2128,20 +2136,25 @@ async fn dropped_row_source_node_discards_local_memory_and_stages_disk_while_mat
     let disk_pin = LocalArtifactId::new();
     let disk_uri = "s3://space-test/dropped-disk?region=us-east-1";
 
-    let snapshot_dir = cache_dir.path().join(&sandbox_id).join(LOCAL_SNAPSHOT_DIR);
+    let service = SandboxManagerService::new_with_options(
+        crate::db::test_conn(),
+        crate::service::SandboxManagerServiceOptions::for_test_in(cache_dir.path()),
+    );
+    let snapshot_dir = service
+        .cache_root()
+        .join(&sandbox_id)
+        .join(LOCAL_SNAPSHOT_DIR);
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     std::fs::write(snapshot_dir.join("vmstate"), b"checkpoint-vmstate").unwrap();
     std::fs::write(snapshot_dir.join("memory"), b"checkpoint-memory").unwrap();
     std::fs::write(snapshot_dir.join("snapshot.luks"), b"checkpoint-luks").unwrap();
     std::fs::write(snapshot_dir.join("snapshot.json"), b"{}").unwrap();
-    let instance_dir = cache_dir.path().join(&sandbox_id).join(LOCAL_INSTANCE_DIR);
+    let instance_dir = service
+        .cache_root()
+        .join(&sandbox_id)
+        .join(LOCAL_INSTANCE_DIR);
     std::fs::create_dir_all(&instance_dir).unwrap();
     std::fs::write(instance_dir.join("rootfs.ext4"), b"checkpoint-rootfs").unwrap();
-
-    let service = SandboxManagerService::new_with_options(
-        crate::db::test_conn(),
-        crate::service::SandboxManagerServiceOptions::for_test_in(cache_dir.path()),
-    );
 
     // A row never dropped names its full checkpoint (`checkpoint_pin`), so a
     // same-node restore keeps its local bytes even when S3 also holds a backup.
@@ -2551,7 +2564,14 @@ async fn cold_boot_is_admitted_as_a_cold_activation() {
 async fn already_staged_shortcut_restages_when_sqlite_pin_was_superseded() {
     let cache_dir = tempfile::tempdir().unwrap();
     let sandbox_id = SandboxId::new().to_string();
-    let snapshot_dir = cache_dir.path().join(&sandbox_id).join(LOCAL_SNAPSHOT_DIR);
+    let service = SandboxManagerService::new_with_options(
+        crate::db::test_conn(),
+        crate::service::SandboxManagerServiceOptions::for_test_in(cache_dir.path()),
+    );
+    let snapshot_dir = service
+        .cache_root()
+        .join(&sandbox_id)
+        .join(LOCAL_SNAPSHOT_DIR);
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     std::fs::write(snapshot_dir.join("vmstate"), b"vmstate-B").unwrap();
     std::fs::write(snapshot_dir.join("memory"), b"memory-B").unwrap();
@@ -2559,10 +2579,6 @@ async fn already_staged_shortcut_restages_when_sqlite_pin_was_superseded() {
     let artifact_a = LocalArtifactId::new();
     let artifact_b = LocalArtifactId::new();
     let uri_a = "s3://bucket/prefix/a";
-    let service = SandboxManagerService::new_with_options(
-        crate::db::test_conn(),
-        crate::service::SandboxManagerServiceOptions::for_test_in(cache_dir.path()),
-    );
     let mut provenance = RestoredSnapshotProvenance {
         preparation: None,
         storage_uri: Some(uri_a.to_string()),
@@ -2609,7 +2625,11 @@ async fn already_staged_shortcut_restages_when_sqlite_pin_was_superseded() {
 async fn unpinned_encrypted_disk_restore_is_refused_before_mutating_retained_encrypted_backing() {
     let cache_dir = tempfile::tempdir().unwrap();
     let sandbox_id = SandboxId::new().to_string();
-    let sandbox_dir = cache_dir.path().join(&sandbox_id);
+    let service = SandboxManagerService::new_with_options(
+        crate::db::test_conn(),
+        crate::service::SandboxManagerServiceOptions::for_test_in(cache_dir.path()),
+    );
+    let sandbox_dir = service.cache_root().join(&sandbox_id);
     let snapshot_dir = sandbox_dir.join(LOCAL_SNAPSHOT_DIR);
     let instance_dir = sandbox_dir.join(LOCAL_INSTANCE_DIR);
     std::fs::create_dir_all(&snapshot_dir).unwrap();
@@ -2636,10 +2656,6 @@ async fn unpinned_encrypted_disk_restore_is_refused_before_mutating_retained_enc
     disk_meta.encrypted = true;
     disk_meta.artifact_kind = Some(pplx_space_snapshot_model::ArtifactKind::Disk);
 
-    let service = SandboxManagerService::new_with_options(
-        crate::db::test_conn(),
-        crate::service::SandboxManagerServiceOptions::for_test_in(cache_dir.path()),
-    );
     let mut provenance = RestoredSnapshotProvenance::default();
     let err = stage_remote_suspend_restore_if_needed(
         &sandbox_id,

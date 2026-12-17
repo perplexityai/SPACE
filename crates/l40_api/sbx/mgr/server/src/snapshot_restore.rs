@@ -109,6 +109,10 @@ pub struct RestoreMetadataStaged {
 }
 
 impl RestoreMetadataStaged {
+    pub(crate) fn has_in_place_runtime_staging(&self) -> bool {
+        self.in_place_runtime_staging_root.is_some()
+    }
+
     fn in_place_runtime_staging_dir(&self) -> Option<PathBuf> {
         self.in_place_runtime_staging_root
             .as_ref()
@@ -2528,13 +2532,17 @@ pub(crate) async fn publish_in_place_runtime_staging(
     let staging_snapshot_dir = staging_root.join("snapshot");
     let canonical_snapshot_dir = stage.snapshot_dir.clone();
     let sidecar_guard = lock_sidecar_replace_dir(&canonical_snapshot_dir).await;
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || -> Result<(), RestoreError> {
         let _sidecar_guard = sidecar_guard;
-        // Order matters for rollback safety: sidecar + memory/cow land before
-        // `vmstate` / `snapshot.luks`, which are the presence signals an older
-        // worker checks for local adoption.
+        // Order matters for both reupload coherence and rollback safety:
+        // `snapshot.json` lands first so any concurrent backup's final identity
+        // check observes the new artifact before any canonical payload file
+        // (`rootfs.ext4`, `memory`, `cow.luks`, `snapshot.luks`, `vmstate`) is
+        // replaced; `vmstate` / `snapshot.luks` land last so an older worker
+        // that does not read `.restage-in-progress` cannot adopt a partial dir.
         for name in [
             crate::snapshot_upload::SNAPSHOT_METADATA_FILENAME,
+            "rootfs.ext4",
             "memory",
             "cow.luks",
             "snapshot.luks",
@@ -2543,17 +2551,20 @@ pub(crate) async fn publish_in_place_runtime_staging(
             let src = staging_snapshot_dir.join(name);
             if src.exists() {
                 let dst = canonical_snapshot_dir.join(name);
-                std::fs::rename(&src, &dst)?;
+                move_verified_replica(&src, &dst)?;
             }
         }
-        let dir = std::fs::File::open(&canonical_snapshot_dir)?;
-        dir.sync_all()?;
+        let dir = std::fs::File::open(&canonical_snapshot_dir).map_err(|source| {
+            RestoreError::Other(format!("open canonical snapshot dir: {source}"))
+        })?;
+        dir.sync_all().map_err(|source| {
+            RestoreError::Other(format!("sync canonical snapshot dir: {source}"))
+        })?;
         let _ = std::fs::remove_dir_all(&staging_root);
         Ok(())
     })
     .await
     .map_err(|source| RestoreError::Other(format!("join publish in-place restage: {source}")))?
-    .map_err(|source| RestoreError::Other(format!("publish in-place restage: {source}")))
 }
 
 /// Remove leftover VM runtime checkpoint files (`vmstate`, `memory`,
@@ -3066,14 +3077,7 @@ fn full_codec_artifact_destinations(
         crate::snapshot_upload::artifact_kind_from_meta(&stage.meta) == ArtifactKind::Full;
     full_codec_artifacts(include_runtime_state)
         .into_iter()
-        .map(|(artifact, local_name)| {
-            let dest_dir = if artifact == SnapshotArtifact::Rootfs {
-                snapshot_dir
-            } else {
-                runtime_dir
-            };
-            (artifact, dest_dir.join(local_name))
-        })
+        .map(|(artifact, local_name)| (artifact, runtime_dir.join(local_name)))
         .collect()
 }
 
@@ -3089,7 +3093,10 @@ async fn stage_full_codec_artifacts(
 ) -> Result<(), RestoreError> {
     let sandbox_id = identity.sandbox_id;
     let config = &stage.config;
-    let snapshot_dir = &stage.snapshot_dir;
+    let runtime_staging_dir = stage.in_place_runtime_staging_dir();
+    let runtime_dir = runtime_staging_dir
+        .as_deref()
+        .unwrap_or(&stage.snapshot_dir);
     let instance_rootfs = stage.instance_dir.join("rootfs.ext4");
     let instance_rootfs = instance_rootfs.as_path();
     let transfer_scope_id = stage.transfer_scope_id;
@@ -3109,8 +3116,9 @@ async fn stage_full_codec_artifacts(
 
     // `prepare_sandbox` skips the template clone when
     // `instance/rootfs.ext4` is present, so seed it with a btrfs reflink
-    // of the snapshot rootfs to preserve CoW semantics.
-    let snapshot_rootfs = snapshot_dir.join("rootfs.ext4");
+    // of the staged snapshot rootfs to preserve CoW semantics without
+    // mutating canonical `snapshot/rootfs.ext4` before publication.
+    let snapshot_rootfs = runtime_dir.join("rootfs.ext4");
     let rootfs_metadata = tokio::fs::symlink_metadata(&snapshot_rootfs)
         .await
         .map_err(|error| RestoreError::Other(format!("inspect restored rootfs: {error}")))?;

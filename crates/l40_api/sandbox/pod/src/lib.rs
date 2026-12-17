@@ -717,6 +717,7 @@ pub struct ForkDiskRestorePodContext<'a> {
     pub target_owner: &'a str,
 }
 
+#[allow(clippy::large_enum_variant)] // Short-lived builder input, not stored in collections.
 pub enum SandboxPodRequest<'a> {
     OnDemand {
         common: SandboxPodCommon<'a>,
@@ -1059,21 +1060,21 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
                 "a suspend-restore artifact pin applies only to plain full-checkpoint restores"
             );
             let checkpoint = if runtime_upgrade.is_some() {
-            Some(RUNTIME_UPGRADE_CHECKPOINT)
-        } else if cold_boot_target_environment.is_some() {
-            Some(SUSPEND_COLD_BOOT_CHECKPOINT)
-        } else {
-            fork_disk_restore
-                .is_none()
-                .then_some(if stopped_materialization.is_some() {
-                    STOPPED_MATERIALIZATION_CHECKPOINT
-                } else {
-                    match artifact_kind {
-                        pplx_space_snapshot_model::ArtifactKind::Full => "suspend",
-                        pplx_space_snapshot_model::ArtifactKind::Disk => "stopped",
-                    }
-                })
-        };
+                Some(RUNTIME_UPGRADE_CHECKPOINT)
+            } else if cold_boot_target_environment.is_some() {
+                Some(SUSPEND_COLD_BOOT_CHECKPOINT)
+            } else {
+                fork_disk_restore
+                    .is_none()
+                    .then_some(if stopped_materialization.is_some() {
+                        STOPPED_MATERIALIZATION_CHECKPOINT
+                    } else {
+                        match artifact_kind {
+                            pplx_space_snapshot_model::ArtifactKind::Full => "suspend",
+                            pplx_space_snapshot_model::ArtifactKind::Disk => "stopped",
+                        }
+                    })
+            };
             (
                 common,
                 Some(runtime),

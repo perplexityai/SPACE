@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -68,13 +69,20 @@ func TestSuspendRestoreArtifactPinCapabilityNegotiation(t *testing.T) {
 			wantCode:        codes.OK,
 		},
 		{
-			name:            "older_worker_not_found_omits_pin",
+			name:            "older_worker_not_found_refuses_explicit_pin",
 			checkpoint:      "suspend",
 			annotationValue: artifactID,
 			healthErr:       status.Error(codes.NotFound, "unknown service"),
 			wantProbes:      1,
-			wantPin:         "",
-			wantCode:        codes.OK,
+			wantCode:        codes.Unavailable,
+		},
+		{
+			name:            "older_worker_unimplemented_refuses_explicit_pin",
+			checkpoint:      "suspend",
+			annotationValue: artifactID,
+			healthErr:       status.Error(codes.Unimplemented, "health unimplemented"),
+			wantProbes:      1,
+			wantCode:        codes.Unavailable,
 		},
 		{
 			name:            "not_serving_fails_closed",
@@ -85,13 +93,12 @@ func TestSuspendRestoreArtifactPinCapabilityNegotiation(t *testing.T) {
 			wantCode:        codes.Unavailable,
 		},
 		{
-			name:            "service_unknown_omits_pin",
+			name:            "service_unknown_refuses_explicit_pin",
 			checkpoint:      "suspend",
 			annotationValue: artifactID,
 			healthStatus:    healthpb.HealthCheckResponse_SERVICE_UNKNOWN,
 			wantProbes:      1,
-			wantPin:         "",
-			wantCode:        codes.OK,
+			wantCode:        codes.Unavailable,
 		},
 		{
 			name:            "transport_failure_fails_closed",
@@ -181,5 +188,19 @@ func TestSuspendRestoreArtifactPinCapabilityNegotiation(t *testing.T) {
 				t.Fatalf("ExpectedLocalArtifactId: got %q, want %q", got, tc.wantPin)
 			}
 		})
+	}
+}
+
+func TestPrintShimCapabilities(t *testing.T) {
+	var buf bytes.Buffer
+	if err := printShimCapabilities(&buf); err != nil {
+		t.Fatalf("printShimCapabilities: %v", err)
+	}
+	var parsed shimCapabilitiesLine
+	if err := json.Unmarshal(bytes.TrimSuffix(buf.Bytes(), []byte("\n")), &parsed); err != nil {
+		t.Fatalf("unmarshal capabilities %q: %v", buf.String(), err)
+	}
+	if len(parsed.Capabilities) != 1 || parsed.Capabilities[0] != suspendRestoreArtifactPinCapability {
+		t.Fatalf("capabilities = %v, want [%s]", parsed.Capabilities, suspendRestoreArtifactPinCapability)
 	}
 }

@@ -1120,9 +1120,9 @@ pub async fn run_with(
         )
         .await;
     let sandbox_shutdown = {
-    let token = production_shutdown_token.clone();
-    async move { token.cancelled().await }
-};
+        let token = production_shutdown_token.clone();
+        async move { token.cancelled().await }
+    };
     let sandbox_server_handle = spawn_supervised_server(
         SERVICE_NAME,
         &shutdown_token,
