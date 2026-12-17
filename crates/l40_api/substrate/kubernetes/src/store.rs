@@ -64,6 +64,7 @@ pub(crate) use pod_tracking::StalePodCreateErrorCleanup;
 pub(crate) enum CreatedPodCleanupOwnership {
     Owned(tokio::time::Instant),
     ExecutionChanged,
+    LeaseLost,
     Unmatched,
 }
 
@@ -1286,7 +1287,7 @@ impl K8sStore {
         let own_res = tokio::select! { () = sh.cancelled() => return, r = own_f => r };
         let plan = match own_res {
             Ok(Ok(Own::Owned(dl))) => Some((true, Some(dl))),
-            Ok(Ok(Own::ExecutionChanged)) => return,
+            Ok(Ok(Own::ExecutionChanged | Own::LeaseLost)) => return,
             Ok(Ok(Own::Unmatched)) => {
                 let r_dl = (TInst::now() + ret_b).min(own_dl);
                 let rf = timeout_at(
@@ -1326,35 +1327,33 @@ impl K8sStore {
             (now < dl).then(|| dl.min(overall_dl))
         });
         let del_done = match del_dl {
-            Some(dl) => delete_pod_if_uid_confirmed(k8s, (pod_name, pod_uid), dl, false)
-                .await
-                .is_some(),
+            Some(dl) => tokio::select! {
+                () = sh.cancelled() => return,
+                r = delete_pod_if_uid_confirmed(k8s, (pod_name, pod_uid), dl, false) => r.is_some(),
+            },
             None => false,
         };
         if del_done {
             self.clear_revoked_pod(ck.0, ck.1, pod_uid.as_str());
         }
-        let ret_ok = if !should_retire {
-            true
-        } else if !del_done {
-            false
-        } else {
-            let f_dl = (TInst::now() + ret_b).min(overall_dl);
-            let rem = f_dl.saturating_duration_since(TInst::now());
-            let flt = rem
-                .checked_sub(ms(25))
-                .unwrap_or(rem / 2)
-                .max(ms(1))
-                .min(ms(1500));
-            let ff = timeout_at(
-                f_dl,
-                self.forget_created_pod_tracking(ck.0, ck.1, ck.2, pod_uid, ts, Some(flt)),
-            );
-            matches!(
-                tokio::select! { () = sh.cancelled() => return, r = ff => r },
-                Ok(Ok(_))
-            )
-        };
+        let ret_ok = !should_retire
+            || (del_done && {
+                let f_dl = (TInst::now() + ret_b).min(overall_dl);
+                let rem = f_dl.saturating_duration_since(TInst::now());
+                let flt = rem
+                    .checked_sub(ms(25))
+                    .unwrap_or(rem / 2)
+                    .max(ms(1))
+                    .min(ms(1500));
+                let ff = timeout_at(
+                    f_dl,
+                    self.forget_created_pod_tracking(ck, pod_uid, ts, Some(flt)),
+                );
+                matches!(
+                    tokio::select! { () = sh.cancelled() => return, r = ff => r },
+                    Ok(Ok(_))
+                )
+            });
         if !del_done || !ret_ok {
             self.retry_cancel_cleanup(
                 k8s,
@@ -1426,7 +1425,7 @@ impl K8sStore {
                     .unwrap_or(rem / 2)
                     .max(ms(1))
                     .min(ms(1500));
-                let f = self.forget_created_pod_tracking(ck.0, ck.1, ck.2, pod.1, cw.1, Some(lt));
+                let f = self.forget_created_pod_tracking(ck, pod.1, cw.1, Some(lt));
                 let r = tokio::select! { () = sh.cancelled() => return, r = timeout_at(s, f) => r };
                 if matches!(r, Ok(Ok(_))) {
                     return;

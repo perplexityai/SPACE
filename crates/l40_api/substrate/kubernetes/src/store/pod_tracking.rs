@@ -38,7 +38,7 @@ const REVOKED_POD_MAX_ENTRIES: usize = 16_384;
 #[derive(Clone, Copy)]
 enum GenerationCleanupGuard<'a> {
     Unchecked,
-    CreatedPod((&'a PodUid, Ts)),
+    CreatedPod((&'a PodUid, Ts), Option<Uuid>),
     MissingPod(&'a ActiveExecutionStatusRow, Option<&'a str>),
     Revoked((Option<&'a str>, Ts), Option<Uuid>),
 }
@@ -985,11 +985,7 @@ impl K8sStore {
             if !Self::locked_lease_owner_matches(&mut tx, id, Some(exp)).await? {
                 let _ = tx.rollback().await;
                 let st = !is_lease_fenced_lc(&lc) && lc.trim().eq_ignore_ascii_case("started");
-                return Ok(if st {
-                    Own::Unmatched
-                } else {
-                    Own::ExecutionChanged
-                });
+                return Ok(if st { Own::Unmatched } else { Own::LeaseLost });
             }
         }
         let mut own = self
@@ -1032,18 +1028,17 @@ impl K8sStore {
 
     pub(crate) async fn forget_created_pod_tracking(
         &self,
-        sandbox_id: SandboxId,
-        generation: i64,
-        activation_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
+        (sandbox_id, generation, att, tok): crate::store::CreateKey,
         expected_pod_uid: &PodUid,
         claim_updated_at: Ts,
         lock_timeout: Option<std::time::Duration>,
     ) -> CleanRes {
+        let g = GenerationCleanupGuard::CreatedPod((expected_pod_uid, claim_updated_at), tok);
         self.finish_execution_and_clear_pod_tracking_if_generation(
             sandbox_id,
             generation,
-            Some(activation_attempt_id),
-            GenerationCleanupGuard::CreatedPod((expected_pod_uid, claim_updated_at)),
+            Some(att),
+            g,
             "forgotten",
             StartedSuspendRecoveryOperation::TerminalPodCleanup,
             PodTrackingCleanupCause::ExplicitTeardown,
@@ -1208,8 +1203,15 @@ impl K8sStore {
         )> = None;
 
         let mut activation_attempt_id = activation_attempt_id;
-        if let GenerationCleanupGuard::CreatedPod((uid, ts)) = cleanup_guard {
+        if let GenerationCleanupGuard::CreatedPod((uid, ts), tok) = cleanup_guard {
             use {CreatedPodCleanupOwnership as Own, PodTrackingCleanup as C};
+            lower_rem_lt(&mut tx, dl).await?;
+            if (tok.is_some() || is_lease_fenced_lc(&lifecycle))
+                && !Self::locked_lease_owner_matches(&mut tx, sandbox_id, tok).await?
+            {
+                let _ = tx.rollback().await;
+                return Ok(C::Unmatched);
+            }
             let k = (sandbox_id, generation, lifecycle.as_str());
             let skip = match self
                 .evaluate_created_pod_guard_in(&mut tx, k, (uid, ts, dl))
@@ -1217,7 +1219,7 @@ impl K8sStore {
             {
                 Own::Owned(_) => None,
                 Own::ExecutionChanged => Some(C::ExecutionChanged),
-                Own::Unmatched => Some(C::Unmatched),
+                Own::LeaseLost | Own::Unmatched => Some(C::Unmatched),
             };
             if let Some(skip) = skip {
                 let _ = tx.rollback().await;

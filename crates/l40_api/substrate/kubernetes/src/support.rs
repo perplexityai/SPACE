@@ -1224,6 +1224,10 @@ impl Drop for CancelGuard {
                 if self.bounded_cleanup
                     && let Some(ts) = self.claim_updated_at
                 {
+                    let Some(permit) = store.try_acquire_cleanup_worker() else {
+                        tracing::warn!(sandbox_id = %self.sandbox_id, pod_name = %self.pod_name, "cancel cleanup worker queue full; leaving claim to reconciliation");
+                        return;
+                    };
                     tracing::warn!(sandbox_id = %self.sandbox_id, pod_name = %self.pod_name, "create_execution cancelled or unconfirmed while pod create was in flight — fencing late receipts");
                     let k = (
                         self.sandbox_id,
@@ -1233,6 +1237,7 @@ impl Drop for CancelGuard {
                     );
                     let (sh, exp) = (self.shutdown.clone(), self.claim_expires_at.take());
                     self.task_tracker.spawn(async move {
+                        let _permit = permit;
                         store
                             .retry_revoke_failed_create_until_shutdown(k, (None, ts, exp), &sh)
                             .await;
@@ -1322,15 +1327,14 @@ impl Drop for CancelGuard {
                 };
                 if !bounded {
                     let Some(pod_uid) = pod_uid else { return };
+                    let ck = (
+                        sandbox_id,
+                        generation,
+                        activation_attempt_id,
+                        restore_lease_token,
+                    );
                     let Ok(cl) = store
-                        .forget_created_pod_tracking(
-                            sandbox_id,
-                            generation,
-                            activation_attempt_id,
-                            &pod_uid,
-                            claim_updated_at,
-                            None,
-                        )
+                        .forget_created_pod_tracking(ck, &pod_uid, claim_updated_at, None)
                         .await
                     else {
                         return;

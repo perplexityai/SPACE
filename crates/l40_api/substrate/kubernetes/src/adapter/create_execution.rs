@@ -690,13 +690,16 @@ impl KubernetesSubstrate {
                     return bail(cancel_guard, err);
                 };
                 let (st, g, att) = (&self.store, execution.generation, activation_attempt_id);
-                let ts = execution.updated_at;
+                let (ts, k) = (
+                    execution.updated_at,
+                    (sandbox_uuid, g, att, request.restore_lease_token),
+                );
                 let is_ret = || async {
                     st.execution_generation_retired(sandbox_uuid, g, &pod_name)
                         .await
                         .unwrap_or(false)
                 };
-                let ret_f = |lt| st.forget_created_pod_tracking(sandbox_uuid, g, att, uid, ts, lt);
+                let ret_f = |lt| st.forget_created_pod_tracking(k, uid, ts, lt);
                 if !self.budgets.bounded_failed_create_cleanup {
                     use crate::store::PodTrackingCleanup as C;
                     let chg = match ret_f(None).await {
@@ -731,9 +734,9 @@ impl KubernetesSubstrate {
                 enum Plan {
                     Retire(TInst),
                     Changed,
+                    LeaseLost,
                     Retired,
                 }
-                let k = (sandbox_uuid, g, att, request.restore_lease_token);
                 let own_f = async {
                     match st
                         .check_created_pod_cleanup_ownership(k, (uid, ts), (pclt, pcb))
@@ -741,11 +744,13 @@ impl KubernetesSubstrate {
                     {
                         Ok(Own::Owned(dl)) => Ok(Some(Plan::Retire(dl))),
                         Ok(Own::ExecutionChanged) => Ok(Some(Plan::Changed)),
+                        Ok(Own::LeaseLost) => Ok(Some(Plan::LeaseLost)),
                         Ok(Own::Unmatched) => Ok(is_ret().await.then_some(Plan::Retired)),
                         Err(e) => Err(e),
                     }
                 };
                 let plan = match timeout(pcb, own_f).await {
+                    Ok(Ok(Some(Plan::LeaseLost))) => return bail(cancel_guard, err),
                     Ok(Ok(Some(plan))) => plan,
                     _ => {
                         let w = (pod_uid.as_deref(), exec_ts.0, exec_ts.1);
@@ -777,7 +782,9 @@ impl KubernetesSubstrate {
                         cancel_guard.defuse();
                         return Err(err);
                     }
-                    Plan::Retired | Plan::Changed => return bail(cancel_guard, err),
+                    Plan::Retired | Plan::Changed | Plan::LeaseLost => {
+                        return bail(cancel_guard, err);
+                    }
                     Plan::Retire(_) => {
                         let rb = pcb.saturating_sub(pre_elapsed);
                         let ret = match bounded_store_lock_timeout(rb) {
