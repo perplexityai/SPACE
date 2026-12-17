@@ -1505,6 +1505,13 @@ orders and identifies policy versions only within one schema lifetime. `updated_
 on either table isn't policy history: deleting a user changes it through the
 `ON DELETE SET NULL` cascade.
 
+`space-admin-cli runtime restore-upgrade status` shows the restore-upgrade
+state, the generation it was read at and the policy's last change.
+`runtime restore-upgrade enable --reason TEXT --if-generation N` and
+`runtime restore-upgrade pause --reason TEXT [--if-generation N]` send the
+writes. A repeated pause still raises the generation, so re-read with `status`
+before the next conditional write.
+
 ### Resolving creates to template twins
 
 A template release can have *twins*: other `template_releases` rows with the

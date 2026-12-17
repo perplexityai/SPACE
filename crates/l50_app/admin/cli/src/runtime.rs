@@ -2,7 +2,8 @@
 //! policy, through `/admin/api/v1/runtime-environments`. The server validates
 //! every write and enforces the policy rules; this module sends requests and
 //! renders what comes back. `runtime campaign ...` lives in [`campaign`], and
-//! `runtime upgrade ...` lives in [`upgrade`].
+//! `runtime upgrade ...` lives in [`upgrade`], and `runtime restore-upgrade ...`
+//! lives in [`restore_upgrade`].
 
 use std::collections::BTreeMap;
 
@@ -192,6 +193,9 @@ impl AdminClient {
             RuntimeCommands::Env { command } => self.env_command(command).await,
             RuntimeCommands::Campaign { command } => self.campaign_command(command).await,
             RuntimeCommands::Upgrade { command } => self.upgrade_command(command).await,
+            RuntimeCommands::RestoreUpgrade { command } => {
+                self.restore_upgrade_command(command).await
+            }
         }
     }
 
@@ -676,6 +680,7 @@ fn render_population(population: &Population) -> String {
 }
 
 mod campaign;
+mod restore_upgrade;
 pub(crate) mod upgrade;
 
 #[cfg(test)]
