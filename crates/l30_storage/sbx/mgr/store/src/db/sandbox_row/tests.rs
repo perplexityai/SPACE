@@ -57,7 +57,7 @@ fn projection_order_does_not_change_values_or_corrupt_column_diagnostics() {
                     failure_reason, cleanup_completion, cleanup_keep_filesystem,
                     network_policy_override_json, network_tx_bytes, network_rx_bytes,
                     applied_network_policy_generation, applied_network_policy_source,
-                    applied_network_policy_ref,
+                    applied_network_policy_ref, applied_network_policy_ref_netgtw_pid,
                     network_policy_authority, auto_lifecycle_authority,
                     current_local_artifact_id, current_local_artifact_kind,
                     current_local_artifact_origin, execution_metadata_json, volume_encryption,

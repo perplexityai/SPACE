@@ -499,8 +499,8 @@ pub fn delete_node_dirty_refs(conn: &Connection, refs: &[NodeDirtyRefRow]) -> Re
 /// registered when the caller asked it to confirm. A different gateway
 /// registered since then hasn't applied the policy, so nothing is recorded.
 /// `applied_network_policy_ref` is the reference the gateway installed and
-/// checked, or empty; a different one is recorded even at the same
-/// generation and source.
+/// checked, or empty. At the recorded generation, a different reference or
+/// gateway is recorded even with the same source; an older generation never is.
 pub fn mark_network_policy_applied(
     conn: &Connection,
     id: &str,
@@ -514,13 +514,20 @@ pub fn mark_network_policy_applied(
          SET applied_network_policy_generation = ?1,
              applied_network_policy_source = ?2,
              applied_network_policy_ref = ?6,
+             applied_network_policy_ref_netgtw_pid = ?5,
              updated_at = ?3
          WHERE id = ?4
            AND netgtw_pid IS ?5
            AND (
                ?1 > applied_network_policy_generation
                OR applied_network_policy_source != ?2
-               OR applied_network_policy_ref != ?6
+               OR (
+                   ?1 = applied_network_policy_generation
+                   AND (
+                       applied_network_policy_ref != ?6
+                       OR applied_network_policy_ref_netgtw_pid IS NOT ?5
+                   )
+               )
            )",
         params![
             u64_to_sql_i64(applied_network_policy_generation),

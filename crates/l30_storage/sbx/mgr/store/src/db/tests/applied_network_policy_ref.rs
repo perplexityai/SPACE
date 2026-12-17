@@ -21,11 +21,15 @@ fn started_with_gateway(netgtw_pid: u32) -> Connection {
 }
 
 fn mark(conn: &Connection, netgtw_pid: u32, reference: &str) -> bool {
+    mark_generation(conn, 3, netgtw_pid, reference)
+}
+
+fn mark_generation(conn: &Connection, generation: u64, netgtw_pid: u32, reference: &str) -> bool {
     mark_network_policy_applied(
         conn,
         "sandbox-1",
         NetworkPolicyAppliedSource::Override,
-        3,
+        generation,
         Some(netgtw_pid),
         reference,
     )
@@ -66,4 +70,36 @@ fn a_new_gateway_clears_the_installed_reference() {
     assert_eq!(applied_reference(&conn), "installed-b");
     replace_netgtw_pid(&conn, "sandbox-1", 10_042, Some(4_243), 4_244).unwrap();
     assert_eq!(applied_reference(&conn), "");
+}
+
+#[test]
+fn a_late_confirmation_of_an_older_generation_records_nothing() {
+    let conn = started_with_gateway(4_242);
+    assert!(mark_generation(&conn, 6, 4_242, "installed-6"));
+
+    assert!(!mark_generation(&conn, 5, 4_242, "installed-5"));
+    let sandbox = get_sandbox(&conn, "sandbox-1").unwrap().unwrap();
+    assert_eq!(sandbox.applied_network_policy_generation, 6);
+    assert_eq!(sandbox.applied_network_policy_ref, "installed-6");
+}
+
+#[test]
+fn a_reference_counts_only_for_the_gateway_that_recorded_it() {
+    let conn = started_with_gateway(4_242);
+    assert!(mark(&conn, 4_242, "installed-a"));
+
+    // A release that doesn't know the reference replaces the gateway and
+    // leaves the reference as it was.
+    conn.execute(
+        "UPDATE sandboxes SET netgtw_pid = 4243 WHERE id = 'sandbox-1'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(applied_reference(&conn), "");
+
+    assert!(
+        mark(&conn, 4_243, "installed-a"),
+        "the new gateway's confirmation of the same reference is recorded"
+    );
+    assert_eq!(applied_reference(&conn), "installed-a");
 }
