@@ -30,8 +30,8 @@ public.ecr.aws/docker/library/postgres:16-alpine    sha256:1a66d744c1b459e13b05a
 public.ecr.aws/docker/library/redis:5.0             sha256:0b2348685ec7cffd590b2d6bdc6d35ffbfd7f0cef90b5fe91591f40418aa0d94 ghcr.io/perplexityai/space-ci-mirror:redis-5.0 docker.io/library/redis
 public.ecr.aws/docker/library/redis:7.4             sha256:db5f4f7bb77caf012de2902f3b4667ff020a9e6b67e4216a027b58f72ba90eb4 ghcr.io/perplexityai/space-ci-mirror:redis-7.4 docker.io/library/redis
 
-# Generator of the M1 SDK check (the Rust tests and the Kind typed smoke's
-# native.m1_generated_sdk_conformance). scripts/check-m1-sdk-generation.sh
+# Generator of the SDK generation check (the Rust tests and the Kind typed smoke's
+# native.generated_sdk_conformance). scripts/check-sdk-generation.sh
 # pins the index without its tag and runs this copy by its own digest,
 # pulling it from the mirror itself while this line pairs the two.
 openapitools/openapi-generator-cli:v7.25.0@sha256:2ab0a9680222de65dc9d3baf861aa02b99e1b80c211d8221ebf3ae8f8a102524 sha256:d859876eefb0c9ac2b2aac9935a1ff775e6a8af0da175d2a159b05811deff32f ghcr.io/perplexityai/space-ci-mirror:openapi-generator-cli-v7.25.0

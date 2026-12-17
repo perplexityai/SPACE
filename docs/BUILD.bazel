@@ -93,11 +93,11 @@ filegroup(
 
 run_binary(
     name = "openapi_spec",
-    outs = ["m1_openapi.json"],
-    args = ["$(execpath m1_openapi.json)"],
+    outs = ["stable_openapi.json"],
+    args = ["$(execpath stable_openapi.json)"],
     mnemonic = "OpenApiSpec",
-    progress_message = "Generating M1 OpenAPI spec %{label}",
-    tool = "//crates/l40_api/public/api/http:example_m1_openapi",
+    progress_message = "Generating stable OpenAPI spec %{label}",
+    tool = "//crates/l40_api/public/api/http:example_stable_openapi",
     visibility = ["//visibility:public"],
 )
 

@@ -1,15 +1,15 @@
-"""Exercise an SDK generated from the served M1 document against SPACE.
+"""Exercise an SDK generated from the served stable document against SPACE.
 
-`scripts/check-m1-sdk-generation.sh` generates the package (`openapi_client`)
+`scripts/check-sdk-generation.sh` generates the package (`openapi_client`)
 from the document the API serves; it is imported from that directory for one
 run, never by scenario discovery. Everything a run raises is a contract
 violation (`InvariantViolation`) unless it is a transport failure, a transient
 HTTP status, a timeout, or a generator that could not run: those stay
 infrastructure errors.
 
-The typed scenario `native.m1_generated_sdk_conformance` runs this in the
-suite; `python -m space_smoke.m1_conformance` runs it alone against any API
-(`scripts/tests/smoke-space-m1-conformance.sh`).
+The typed scenario `native.generated_sdk_conformance` runs this in the
+suite; `python -m space_smoke.sdk_conformance` runs it alone against any API
+(`scripts/tests/smoke-space-sdk-conformance.sh`).
 """
 
 from __future__ import annotations
@@ -37,10 +37,10 @@ import urllib3
 from space_smoke.native import is_suspend_upload_conflict
 from space_smoke.runtime import REPO_ROOT, InvariantViolation, ScenarioTimedOut, _sigterm_raises
 
-GENERATION_SCRIPT = REPO_ROOT / "scripts" / "check-m1-sdk-generation.sh"
-# check-m1-sdk-generation.sh's exit status when the generator could not run.
+GENERATION_SCRIPT = REPO_ROOT / "scripts" / "check-sdk-generation.sh"
+# check-sdk-generation.sh's exit status when the generator could not run.
 GENERATOR_UNAVAILABLE = 69
-GENERATOR_LABEL_KEY = "space-smoke.m1-generator"
+GENERATOR_LABEL_KEY = "space-smoke.sdk-generator"
 GENERATOR_TIMEOUT_SECONDS = 900
 DEFAULT_RUNTIME = "fc"
 # Statuses a retry can clear; 0 is the generated client's TLS or connection
@@ -90,7 +90,7 @@ KNOWN_PUBLIC_ERROR_CODES = frozenset({
     "failed_precondition", "capacity_unavailable", "rate_limited", "quota_exceeded",
     "idempotency_conflict", "operation_failed", "service_unavailable", "internal",
 })
-MARKER = b"m1-conformance"
+MARKER = b"sdk-conformance"
 
 
 def assert_known(field_name: str, value: object, known: Iterable[str]) -> None:
@@ -102,30 +102,30 @@ def assert_known(field_name: str, value: object, known: Iterable[str]) -> None:
 
 
 def check_operations(document: object) -> None:
-    """The served document declares exactly the 14 M1 release operations."""
+    """The served document declares exactly the 14 stable operations."""
 
     paths = document.get("paths") if isinstance(document, dict) else None
     if not isinstance(paths, dict):
-        raise InvariantViolation("served M1 document has no paths object")
+        raise InvariantViolation("served stable document has no paths object")
     actual = set()
     for route, path_item in paths.items():
         if not isinstance(path_item, dict):
-            raise InvariantViolation(f"served M1 path {route!r} is not an object")
+            raise InvariantViolation(f"served stable path {route!r} is not an object")
         for method, operation in path_item.items():
             if method not in HTTP_METHODS:
                 continue
             if not isinstance(operation, dict):
-                raise InvariantViolation(f"served M1 operation {method} {route!r} is not an object")
+                raise InvariantViolation(f"served stable operation {method} {route!r} is not an object")
             operation_id = operation.get("operationId")
             if not isinstance(operation_id, str):
                 raise InvariantViolation(
-                    f"served M1 operation {method} {route!r} has no string operationId: "
+                    f"served stable operation {method} {route!r} has no string operationId: "
                     f"{operation_id!r}"
                 )
             actual.add((method.upper(), route, operation_id))
     if actual != EXPECTED_OPERATIONS:
         raise InvariantViolation(
-            "served M1 operation mismatch: "
+            "served stable operation mismatch: "
             f"missing={sorted(EXPECTED_OPERATIONS - actual)}, "
             f"unexpected={sorted(actual - EXPECTED_OPERATIONS)}"
         )
@@ -134,9 +134,9 @@ def check_operations(document: object) -> None:
 def fetch_document(
     api_url: str, *, timeout: float, open_url: Callable[..., Any] = urlopen
 ) -> bytes:
-    """The served /openapi-m1.json, checked to declare exactly the M1 operations."""
+    """The served /openapi-stable.json, checked to declare exactly the stable operations."""
 
-    url = f"{api_url.rstrip('/')}/openapi-m1.json"
+    url = f"{api_url.rstrip('/')}/openapi-stable.json"
     try:
         with open_url(Request(url, headers={"Accept": "application/json"}), timeout=timeout) as response:
             raw = response.read()
@@ -145,12 +145,12 @@ def fetch_document(
         if transient_infrastructure(error.code, body):
             raise
         raise InvariantViolation(
-            f"the API did not serve /openapi-m1.json: HTTP {error.code}: {body[:500]!r}"
+            f"the API did not serve /openapi-stable.json: HTTP {error.code}: {body[:500]!r}"
         ) from None
     try:
         document = json.loads(raw)
     except ValueError:
-        raise InvariantViolation("/openapi-m1.json is not a JSON document") from None
+        raise InvariantViolation("/openapi-stable.json is not a JSON document") from None
     check_operations(document)
     return raw
 
@@ -218,7 +218,7 @@ class Generation:
         if self.returncode != 0:
             raise InvariantViolation(
                 "the pinned OpenAPI Generator did not produce a compilable SDK with the 14 "
-                "M1 operations from the served document"
+                "stable operations from the served document"
             )
 
 
@@ -227,7 +227,7 @@ def new_generator_label() -> str:
 
 
 def generate_sdk(spec: Path, output: Path, *, timeout: float, label: str) -> Generation:
-    """Run check-m1-sdk-generation.sh on `spec`, writing the SDK into `output`.
+    """Run check-sdk-generation.sh on `spec`, writing the SDK into `output`.
 
     The script runs in its own process group under `label`. However this
     returns (a timeout, the scenario's deadline, SIGTERM), the group is ended
@@ -237,8 +237,8 @@ def generate_sdk(spec: Path, output: Path, *, timeout: float, label: str) -> Gen
 
     environment = dict(
         os.environ,
-        SPACE_M1_GENERATED_SDK_DIR=str(output),
-        SPACE_M1_GENERATOR_LABEL=label,
+        SPACE_GENERATED_SDK_DIR=str(output),
+        SPACE_SDK_GENERATOR_LABEL=label,
         TMPDIR=str(output.parent),
     )
     process = subprocess.Popen(
@@ -455,7 +455,7 @@ def _describe(error: Exception, sdk: GeneratedSdk | None) -> str:
             f"the generated SDK could not parse a response: {error.error_count()} "
             f"validation errors, first at {first}"
         )
-    return f"the M1 contract was not met: {type(error).__name__}: {str(error)[:500]}"
+    return f"the stable contract was not met: {type(error).__name__}: {str(error)[:500]}"
 
 
 def error_envelope(error: BaseException) -> dict[str, object]:
@@ -479,8 +479,8 @@ class SessionRead:
     identified: list[tuple[int, dict[str, object]]] = field(default_factory=list)
 
 
-class M1Conformance:
-    """Drive all 14 M1 operations through the generated SDK.
+class SdkConformance:
+    """Drive all 14 stable operations through the generated SDK.
 
     `run` leaves the sandbox it created deleted and verified absent;
     `cleanup` deletes it after a failure, and raises when it cannot.
@@ -521,7 +521,7 @@ class M1Conformance:
 
     @staticmethod
     def key(label: str) -> str:
-        return f"m1-conformance-{label}-{uuid.uuid4()}"
+        return f"sdk-conformance-{label}-{uuid.uuid4()}"
 
     def create_request(self, **fields: object) -> Any:
         return self.sdk.CreateSandboxRequest(
@@ -1036,14 +1036,14 @@ def main() -> int:
     # directory and the sandbox are cleaned up when the wrapper is stopped.
     with _sigterm_raises():
         _run_alone(token, os.environ.get("SPACE_API_URL", "http://127.0.0.1:8080"))
-    print("M1 generated-SDK conformance passed for all 14 release operations")
+    print("Generated-SDK conformance passed for all 14 release operations")
     return 0
 
 
 def _run_alone(token: str, api_url: str) -> None:
-    with tempfile.TemporaryDirectory(prefix="space-m1-conformance-") as work_name:
+    with tempfile.TemporaryDirectory(prefix="space-sdk-conformance-") as work_name:
         work = Path(work_name)
-        spec = work / "openapi-m1.json"
+        spec = work / "openapi-stable.json"
         spec.write_bytes(fetch_document(api_url, timeout=15))
         output = work / "generated"
         output.mkdir()
@@ -1059,7 +1059,7 @@ def _run_alone(token: str, api_url: str) -> None:
         remove_generator_containers(label, strict=True)
         generation.require_sdk()
         with generated_sdk(output) as sdk:
-            conformance = M1Conformance(
+            conformance = SdkConformance(
                 sdk,
                 api_url=api_url,
                 data_plane_url=os.environ.get("SPACE_DATA_PLANE_URL", api_url),

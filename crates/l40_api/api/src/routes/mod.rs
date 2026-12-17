@@ -4,9 +4,9 @@ pub mod debug;
 pub use pplx_space_control_plane::routes::{
     ApiHttpSpanMetadata, AppState, AppStateError, AuthLookupFailure, E2B_API_PATH_ROOT,
     PUBLIC_API_SHARED_ROOT, authz, e2b, e2b_dedicated_host_router, e2b_path_router,
-    hidden_operations, internal_router, m1_openapi_document, metrics, mirror, public,
-    public_api_router, public_docs, public_v1_router, rate_limit, rate_limited, router,
-    service_router, session_auth, session_auth_router, validate_public_cursor_secret,
+    hidden_operations, internal_router, metrics, mirror, public, public_api_router, public_docs,
+    public_v1_router, rate_limit, rate_limited, router, service_router, session_auth,
+    session_auth_router, stable_openapi_document, validate_public_cursor_secret,
 };
 
 use axum::{Router, middleware};

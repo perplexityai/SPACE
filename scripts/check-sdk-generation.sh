@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Generate a Python SDK from an M1 OpenAPI document with the pinned OpenAPI
+# Generate a Python SDK from a stable OpenAPI document with the pinned OpenAPI
 # Generator and check it compiles with all 14 release operations.
 #
 # Exits 1 when the generator rejects the document or the SDK fails the check,
 # and 69 when the generator could not run (no image, a Docker error, a
 # missing tool, a killed generator), so a caller can tell a contract break
-# from an unavailable environment. SPACE_M1_GENERATED_SDK_DIR receives the
-# generated SDK; SPACE_M1_GENERATOR_LABEL (key=value) labels the generator's
+# from an unavailable environment. SPACE_GENERATED_SDK_DIR receives the
+# generated SDK; SPACE_SDK_GENERATOR_LABEL (key=value) labels the generator's
 # container, so a caller that has to stop this script can still remove it.
 set -Eeuo pipefail
 
@@ -19,7 +19,7 @@ GENERATOR_UNAVAILABLE=69
 GENERATOR_IMAGE="openapitools/openapi-generator-cli@sha256:2ab0a9680222de65dc9d3baf861aa02b99e1b80c211d8221ebf3ae8f8a102524"
 # The index's linux/amd64 image. GitHub CI takes it by this digest from its
 # GHCR mirror (ci/mirrored-images.txt), whose repository it names in
-# SPACE_M1_GENERATOR_MIRROR.
+# SPACE_SDK_GENERATOR_MIRROR.
 GENERATOR_AMD64_DIGEST="sha256:d859876eefb0c9ac2b2aac9935a1ff775e6a8af0da175d2a159b05811deff32f"
 SPEC_SOURCE="${1:-}"
 
@@ -55,8 +55,8 @@ fi
 # The mirror's copy cannot satisfy the index's reference, so name it directly.
 # Take it from the mirror only while ci/mirrored-images.txt pairs it with this
 # index, the pairing the mirror's publisher verified; otherwise use the index.
-if [[ -n "${SPACE_M1_GENERATOR_MIRROR:-}" ]]; then
-  mirrored="$SPACE_M1_GENERATOR_MIRROR@$GENERATOR_AMD64_DIGEST"
+if [[ -n "${SPACE_SDK_GENERATOR_MIRROR:-}" ]]; then
+  mirrored="$SPACE_SDK_GENERATOR_MIRROR@$GENERATOR_AMD64_DIGEST"
   if ! docker image inspect "$mirrored" >/dev/null 2>&1; then
     if ! awk -v index_digest="${GENERATOR_IMAGE#*@}" -v digest="$GENERATOR_AMD64_DIGEST" \
       '$1 ~ "@" index_digest "$" && $2 == digest { found = 1 } END { exit !found }' \
@@ -93,8 +93,8 @@ case "$SPEC_SOURCE" in
 esac
 
 labels=()
-if [[ -n "${SPACE_M1_GENERATOR_LABEL:-}" ]]; then
-  labels=(--label "$SPACE_M1_GENERATOR_LABEL")
+if [[ -n "${SPACE_SDK_GENERATOR_LABEL:-}" ]]; then
+  labels=(--label "$SPACE_SDK_GENERATOR_LABEL")
 fi
 container="$(docker create ${labels[@]+"${labels[@]}"} "$GENERATOR_IMAGE" generate \
   -g python \
@@ -115,7 +115,7 @@ if [[ "$status" == "137" ]]; then
 fi
 if [[ "$status" != "0" ]] || grep -q '^\[main\] ERROR ' "$work_dir/generator.log"; then
   cat "$work_dir/generator.log" >&2
-  echo "ERROR: OpenAPI Generator rejected the M1 document" >&2
+  echo "ERROR: OpenAPI Generator rejected the stable document" >&2
   exit 1
 fi
 docker cp "$container:/opt/openapi-generator/out/." "$work_dir/generated" ||
@@ -161,8 +161,8 @@ if generated != expected:
     )
 PY
 
-if [[ -n "${SPACE_M1_GENERATED_SDK_DIR:-}" ]]; then
-  cp -R "$work_dir/generated/." "$SPACE_M1_GENERATED_SDK_DIR"
+if [[ -n "${SPACE_GENERATED_SDK_DIR:-}" ]]; then
+  cp -R "$work_dir/generated/." "$SPACE_GENERATED_SDK_DIR"
 fi
 
-echo "M1 OpenAPI generated a compilable Python SDK with all 14 release operations"
+echo "The stable OpenAPI document generated a compilable Python SDK with all 14 release operations"

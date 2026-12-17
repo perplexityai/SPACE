@@ -114,7 +114,7 @@ systemtest(
         "SPACE_KIND_STORAGE_CREDENTIALS": "static",
         "SPACE_KIND_SUBSTRATE": "direct",
         "SPACE_KIND_TELEMETRY_MODE": "off",
-        "SPACE_M1_GENERATOR_MIRROR": "ghcr.io/perplexityai/space-ci-mirror",
+        "SPACE_SDK_GENERATOR_MIRROR": "ghcr.io/perplexityai/space-ci-mirror",
         "SPACE_SMOKE_KNOWN_FAILURES": "ci/kind-direct-known-failures.txt",
         "SPACE_SMOKE_SUBSTRATE": "direct",
         "SPACE_SMOKE_TIERS": "routine",
@@ -237,7 +237,7 @@ _KIND_KUBERNETES_SMOKE_BASE_ENV = {
     "SPACE_KIND_STORAGE_CREDENTIALS": "exchange",
     "SPACE_KIND_SUBSTRATE": "kubernetes",
     "SPACE_KIND_TELEMETRY_MODE": "otel",
-    "SPACE_M1_GENERATOR_MIRROR": "ghcr.io/perplexityai/space-ci-mirror",
+    "SPACE_SDK_GENERATOR_MIRROR": "ghcr.io/perplexityai/space-ci-mirror",
     "SPACE_SMOKE_BROWSER_SCENARIOS": "withhold",
     "SPACE_SMOKE_TIERS": "routine",
 }

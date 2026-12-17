@@ -21,15 +21,15 @@ impl NativeHttpMethod {
     }
 }
 
-/// OpenAPI vendor extension naming an operation's or request field's M1 status.
-pub const M1_STATUS_EXTENSION: &str = "x-space-m1-status";
+/// OpenAPI vendor extension naming an operation's or request field's stability status.
+pub const STATUS_EXTENSION: &str = "x-space-status";
 pub const SSE_DATA_SCHEMA_EXTENSION: &str = "x-space-sse-event-data-schema";
 pub const MAX_UTF8_BYTES_EXTENSION: &str = "x-space-max-utf8-bytes";
 pub const MAX_AGGREGATE_UTF8_BYTES_EXTENSION: &str = "x-space-max-aggregate-utf8-bytes";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum NativeOperationStatus {
-    M1Supported,
+    Stable,
     Incubating,
     /// Incubating and not served by default: unless the caller's org is
     /// enabled for hidden operations, the API answers a hidden route as an
@@ -42,14 +42,14 @@ pub enum NativeOperationStatus {
 impl NativeOperationStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::M1Supported => "m1-supported",
+            Self::Stable => "stable",
             Self::Incubating => "incubating",
             Self::IncubatingHidden => "incubating-hidden",
         }
     }
 
-    pub const fn is_m1_supported(self) -> bool {
-        matches!(self, Self::M1Supported)
+    pub const fn is_stable(self) -> bool {
+        matches!(self, Self::Stable)
     }
 
     pub const fn is_hidden_by_default(self) -> bool {
@@ -189,19 +189,19 @@ macro_rules! native_operations {
 }
 
 use NativeHttpMethod::{Delete, Get, Patch, Post};
-use NativeOperationStatus::{Incubating, IncubatingHidden, M1Supported};
+use NativeOperationStatus::{Incubating, IncubatingHidden, Stable};
 
 native_operations! {
     REGISTER_CREDENTIAL_REFERENCE = NativeOperation::new("/v1/credential-references", Post, "unstableRegisterCredentialReference", Incubating);
     DELETE_CREDENTIAL_REFERENCE = NativeOperation::new("/v1/credential-references/{credential_reference_id}", Delete, "unstableDeleteCredentialReference", Incubating);
-    GET_OPERATION = NativeOperation::new("/v1/operations/{operation_id}", Get, "getOperation", M1Supported);
+    GET_OPERATION = NativeOperation::new("/v1/operations/{operation_id}", Get, "getOperation", Stable);
     LIST_OPERATION_EVENTS = NativeOperation::new("/v1/operations/{operation_id}/events", Get, "listOperationEvents", Incubating);
-    LIST_SANDBOXES = NativeOperation::new("/v1/sandboxes", Get, "listSandboxes", M1Supported);
-    CREATE_SANDBOX = NativeOperation::new("/v1/sandboxes", Post, "createSandbox", M1Supported);
-    DELETE_SANDBOX = NativeOperation::new("/v1/sandboxes/{sandbox_id}", Delete, "deleteSandbox", M1Supported);
-    GET_SANDBOX = NativeOperation::new("/v1/sandboxes/{sandbox_id}", Get, "getSandbox", M1Supported);
+    LIST_SANDBOXES = NativeOperation::new("/v1/sandboxes", Get, "listSandboxes", Stable);
+    CREATE_SANDBOX = NativeOperation::new("/v1/sandboxes", Post, "createSandbox", Stable);
+    DELETE_SANDBOX = NativeOperation::new("/v1/sandboxes/{sandbox_id}", Delete, "deleteSandbox", Stable);
+    GET_SANDBOX = NativeOperation::new("/v1/sandboxes/{sandbox_id}", Get, "getSandbox", Stable);
     UPDATE_SANDBOX = NativeOperation::new("/v1/sandboxes/{sandbox_id}", Patch, "updateSandbox", Incubating);
-    CREATE_COMMAND = NativeOperation::new("/v1/sandboxes/{sandbox_id}/commands", Post, "createCommand", M1Supported);
+    CREATE_COMMAND = NativeOperation::new("/v1/sandboxes/{sandbox_id}/commands", Post, "createCommand", Stable);
     CREATE_FILE_WATCH_SESSION = NativeOperation::new("/v1/sandboxes/{sandbox_id}/file-watch-sessions", Post, "createFileWatchSession", IncubatingHidden);
     DISABLE_FILE_CHANGES = NativeOperation::new("/v1/sandboxes/{sandbox_id}/files:changes_disable", Post, "disableFileChanges", Incubating);
     ENABLE_FILE_CHANGES = NativeOperation::new("/v1/sandboxes/{sandbox_id}/files:changes_enable", Post, "enableFileChanges", Incubating);
@@ -222,10 +222,10 @@ native_operations! {
     CLOSE_PORT = NativeOperation::new("/v1/sandboxes/{sandbox_id}/ports/{port}/close", Post, "closePort", Incubating);
     OPEN_PORT = NativeOperation::new("/v1/sandboxes/{sandbox_id}/ports/{port}/open", Post, "openPort", Incubating);
     CREATE_PROCESS_SESSION = NativeOperation::new("/v1/sandboxes/{sandbox_id}/process-sessions", Post, "createProcessSession", Incubating);
-    LIST_PROCESSES = NativeOperation::new("/v1/sandboxes/{sandbox_id}/processes", Get, "listProcesses", M1Supported);
-    GET_PROCESS = NativeOperation::new("/v1/sandboxes/{sandbox_id}/processes/{process_id}", Get, "getProcess", M1Supported);
-    KILL_PROCESS = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}/processes/{process_id}:kill", PROCESS_ACTION_RUNTIME_PATH, Post, "killProcess", M1Supported);
-    SIGNAL_PROCESS = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}/processes/{process_id}:signal", PROCESS_ACTION_RUNTIME_PATH, Post, "signalProcess", M1Supported);
+    LIST_PROCESSES = NativeOperation::new("/v1/sandboxes/{sandbox_id}/processes", Get, "listProcesses", Stable);
+    GET_PROCESS = NativeOperation::new("/v1/sandboxes/{sandbox_id}/processes/{process_id}", Get, "getProcess", Stable);
+    KILL_PROCESS = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}/processes/{process_id}:kill", PROCESS_ACTION_RUNTIME_PATH, Post, "killProcess", Stable);
+    SIGNAL_PROCESS = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}/processes/{process_id}:signal", PROCESS_ACTION_RUNTIME_PATH, Post, "signalProcess", Stable);
     CREATE_PROTOCOL_SESSION = NativeOperation::new("/v1/sandboxes/{sandbox_id}/protocol-sessions", Post, "createProtocolSession", IncubatingHidden);
     LIST_SESSIONS = NativeOperation::new("/v1/sandboxes/{sandbox_id}/sessions", Get, "listSessions", Incubating);
     REVOKE_SESSION = NativeOperation::new("/v1/sandboxes/{sandbox_id}/sessions/{session_id}", Delete, "revokeSession", Incubating);
@@ -238,17 +238,17 @@ native_operations! {
     DISABLE_SANDBOX_SNAPSHOTS = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:disable_snapshots", SANDBOX_ACTION_RUNTIME_PATH, Post, "disableSandboxSnapshots", Incubating);
     ENABLE_SANDBOX_SNAPSHOTS = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:enable_snapshots", SANDBOX_ACTION_RUNTIME_PATH, Post, "enableSandboxSnapshots", IncubatingHidden);
     KILL_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:kill", SANDBOX_ACTION_RUNTIME_PATH, Post, "killSandbox", Incubating);
-    PAUSE_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:pause", SANDBOX_ACTION_RUNTIME_PATH, Post, "pauseSandbox", M1Supported);
+    PAUSE_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:pause", SANDBOX_ACTION_RUNTIME_PATH, Post, "pauseSandbox", Stable);
     RESTORE_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:restore", SANDBOX_ACTION_RUNTIME_PATH, Post, "restoreSandbox", Incubating);
     RESUME_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:resume", SANDBOX_ACTION_RUNTIME_PATH, Post, "resumeSandbox", Incubating);
     ROLLBACK_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:rollback", SANDBOX_ACTION_RUNTIME_PATH, Post, "rollbackSandbox", IncubatingHidden);
     START_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:start", SANDBOX_ACTION_RUNTIME_PATH, Post, "startSandbox", Incubating);
     STOP_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:stop", SANDBOX_ACTION_RUNTIME_PATH, Post, "stopSandbox", Incubating);
-    SUSPEND_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:suspend", SANDBOX_ACTION_RUNTIME_PATH, Post, "suspendSandbox", M1Supported);
-    WAKE_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:wake", SANDBOX_ACTION_RUNTIME_PATH, Post, "wakeSandbox", M1Supported);
+    SUSPEND_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:suspend", SANDBOX_ACTION_RUNTIME_PATH, Post, "suspendSandbox", Stable);
+    WAKE_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:wake", SANDBOX_ACTION_RUNTIME_PATH, Post, "wakeSandbox", Stable);
     SET_SANDBOX_TIMEOUT = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:set_timeout", SANDBOX_ACTION_RUNTIME_PATH, Post, "setSandboxTimeout", Incubating);
     ATTACH_SESSION = NativeOperation::data_plane("/v1/sessions/{session_id}/attach", Get, "attachSession", Incubating);
-    STREAM_SESSION_EVENTS = NativeOperation::data_plane("/v1/sessions/{session_id}/events", Get, "streamSessionEvents", M1Supported);
+    STREAM_SESSION_EVENTS = NativeOperation::data_plane("/v1/sessions/{session_id}/events", Get, "streamSessionEvents", Stable);
     PROXY_SESSION = NativeOperation::data_plane("/v1/sessions/{session_id}/proxy", Get, "proxySession", Incubating);
     LIST_TEMPLATES = NativeOperation::new("/v1/templates", Get, "listTemplates", Incubating);
     GET_TEMPLATE = NativeOperation::new("/v1/templates/{template_name}", Get, "getTemplate", Incubating);

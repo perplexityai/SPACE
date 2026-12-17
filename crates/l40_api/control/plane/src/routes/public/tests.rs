@@ -76,7 +76,7 @@ fn public_route_patterns_are_valid() {
 /// The manifest is only fail-closed if the router serves every control-plane
 /// operation the manifest classifies, and classifies every operation the router
 /// serves. Without this the public contract can advertise an operation that
-/// 404s, or serve one that no M1 status applies to.
+/// 404s, or serve one that no stability status applies to.
 #[test]
 fn every_control_plane_operation_is_mounted() {
     let mounted = super::mounted_operations()

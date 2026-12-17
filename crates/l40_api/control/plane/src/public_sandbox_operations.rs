@@ -62,7 +62,7 @@ const SNAPSHOT_UPLOAD_RETRY_AFTER: Duration = Duration::from_secs(3);
 /// longer than this (an attempt may run for up to two hours). It also fails
 /// once the delete itself has been in flight this long, which bounds a run of
 /// backups that each leave a new row. Waiting on would hold the sandbox's
-/// queue until the M1 deadline.
+/// queue until the Native deadline.
 pub(crate) const SNAPSHOT_UPLOAD_WAIT_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Serialize, Deserialize)]

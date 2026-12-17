@@ -54,7 +54,7 @@ pub(crate) fn output_truncated_not_required(schema: &mut Schema) {
 
 fn incubating(mut schema: Schema) -> Schema {
     schema.insert(
-        crate::routes::M1_STATUS_EXTENSION.into(),
+        crate::routes::STATUS_EXTENSION.into(),
         crate::routes::NativeOperationStatus::Incubating
             .as_str()
             .into(),
@@ -127,7 +127,7 @@ pub(crate) fn page_cursor(generator: &mut SchemaGenerator) -> Schema {
 /// Each algorithm is a top-level alternative of one `pattern`, not a branch of
 /// `anyOf`: OpenAPI Generator turns a string `anyOf` into a wrapper model, so a
 /// generated client could no longer send the reference as a string. The
-/// SHA-256 alternative is the M1 baseline pattern verbatim, which is how the
+/// SHA-256 alternative is the initial baseline pattern verbatim, which is how the
 /// compatibility check proves that adding an algorithm only widens requests.
 ///
 /// `.` and `..` are excluded with `not`/`pattern` rather than a negative
@@ -196,7 +196,7 @@ pub(crate) fn optional_runtime_kind(generator: &mut SchemaGenerator) -> Schema {
     })
 }
 
-/// An optional request field whose document shape is not part of the M1
+/// An optional request field whose document shape is not part of the stable
 /// contract.
 ///
 /// `network_policy` and `auto_lifecycle` are internal types today -
@@ -223,7 +223,7 @@ fn optional_incubating_object(description: &str) -> Schema {
             { "type": "object", "description": description },
             { "type": "null" }
         ],
-        crate::routes::M1_STATUS_EXTENSION: crate::routes::NativeOperationStatus::Incubating.as_str()
+        crate::routes::STATUS_EXTENSION: crate::routes::NativeOperationStatus::Incubating.as_str()
     })
 }
 

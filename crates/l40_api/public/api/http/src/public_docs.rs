@@ -4,7 +4,7 @@ use axum::{
     response::IntoResponse,
 };
 use pplx_space_public_api::routes::{
-    M1_STATUS_EXTENSION, MAX_UTF8_BYTES_EXTENSION, NativeOperationStatus,
+    MAX_UTF8_BYTES_EXTENSION, NativeOperationStatus, STATUS_EXTENSION,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -14,8 +14,8 @@ use self::path_contract::{
     insert_process_paths, insert_sandbox_lifecycle_paths, insert_sandbox_operation_paths,
 };
 use self::schema_contract::{
-    add_generator_safe_enum_names, insert_command_event_stream_schema, insert_generated_m1_schemas,
-    retain_referenced_schemas, set_data_plane_security,
+    add_generator_safe_enum_names, insert_command_event_stream_schema,
+    insert_generated_stable_schemas, retain_referenced_schemas, set_data_plane_security,
 };
 
 pub const OPENAPI_HTTP_METHODS: [&str; 8] = [
@@ -35,8 +35,8 @@ pub async fn full_openapi_json() -> Json<Value> {
     Json(public_openapi_value())
 }
 
-pub async fn m1_openapi_json() -> Json<Value> {
-    Json(m1_sdk_openapi_value())
+pub async fn stable_openapi_json() -> Json<Value> {
+    Json(stable_openapi_value())
 }
 
 pub async fn llms_txt() -> impl IntoResponse {
@@ -45,7 +45,7 @@ pub async fn llms_txt() -> impl IntoResponse {
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; charset=utf-8"),
         )],
-        "SPACE API\n\n- SPACE OpenAPI (M1 SDK operations plus the incubating operations that are not hidden): /openapi.json or /api/openapi.json\n- M1 SDK OpenAPI: /openapi-m1.json or /api/openapi-m1.json\n- Full SPACE OpenAPI, hidden operations included (requires API credentials): /openapi-full.json or /api/openapi-full.json\n- Admin OpenAPI: /admin/api/openapi.json on shared hosts\n- SPACE API base path: /v1 on api.space hosts, /api/v1 on shared hosts\n- Admin API base path: /admin/api/v1 on shared hosts\n- ECW (E2B-compatible) API base path: / on e2b.api.space hosts, /e2b/api on shared hosts\n",
+        "SPACE API\n\n- SPACE OpenAPI (stable SDK operations plus the incubating operations that are not hidden): /openapi.json or /api/openapi.json\n- Stable SDK OpenAPI: /openapi-stable.json or /api/openapi-stable.json\n- Full SPACE OpenAPI, hidden operations included (requires API credentials): /openapi-full.json or /api/openapi-full.json\n- Admin OpenAPI: /admin/api/openapi.json on shared hosts\n- SPACE API base path: /v1 on api.space hosts, /api/v1 on shared hosts\n- Admin API base path: /admin/api/v1 on shared hosts\n- ECW (E2B-compatible) API base path: / on e2b.api.space hosts, /e2b/api on shared hosts\n",
     )
 }
 
@@ -367,7 +367,7 @@ pub fn public_openapi_value() -> Value {
         }),
     );
 
-    insert_generated_m1_schemas(&mut spec);
+    insert_generated_stable_schemas(&mut spec);
     insert_command_event_stream_schema(&mut spec);
     set_data_plane_security(&mut spec);
     let paths = spec
@@ -414,7 +414,7 @@ fn apply_native_operation_manifest(spec: &mut Value) {
             .expect("manifest operation should exist in the native OpenAPI contract");
         contract.insert("operationId".to_string(), json!(operation.operation_id()));
         contract.insert(
-            M1_STATUS_EXTENSION.to_string(),
+            STATUS_EXTENSION.to_string(),
             json!(operation.status().as_str()),
         );
     }
@@ -435,8 +435,8 @@ fn apply_native_operation_manifest(spec: &mut Value) {
     );
 }
 
-pub fn m1_sdk_openapi_value() -> Value {
-    operations_openapi_value(|status| status.is_m1_supported())
+pub fn stable_openapi_value() -> Value {
+    operations_openapi_value(|status| status.is_stable())
 }
 
 /// The document `/openapi.json` serves: every operation except those hidden

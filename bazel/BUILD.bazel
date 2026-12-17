@@ -783,7 +783,7 @@ executable_file(
 )
 
 # ---------------------------------------------------------------------------
-# M1 SDK conformance: the pinned OpenAPI Generator must turn the M1 OpenAPI
+# Generated SDK conformance: the pinned OpenAPI Generator must turn the stable OpenAPI
 # document into a Python SDK that compiles and has every release operation.
 # ---------------------------------------------------------------------------
 
@@ -800,7 +800,7 @@ java_binary(
 
 # The generator can log an error and still exit 0, so the test reads its log.
 run_binary(
-    name = "m1_python_sdk",
+    name = "stable_python_sdk",
     srcs = ["//docs:openapi_spec"],
     args = [
         "generate",
@@ -809,24 +809,24 @@ run_binary(
         "-i",
         "$(execpath //docs:openapi_spec)",
         "-o",
-        "$(RULEDIR)/m1_python_sdk",
+        "$(RULEDIR)/stable_python_sdk",
         "--global-property",
         "apiTests=false,modelTests=false,apiDocs=false,modelDocs=false",
     ],
     mnemonic = "OpenApiPythonSdk",
-    out_dirs = ["m1_python_sdk"],
-    progress_message = "Generating the M1 Python SDK %{label}",
-    stderr = "m1_python_sdk.stderr.log",
-    stdout = "m1_python_sdk.stdout.log",
+    out_dirs = ["stable_python_sdk"],
+    progress_message = "Generating the stable Python SDK %{label}",
+    stderr = "stable_python_sdk.stderr.log",
+    stdout = "stable_python_sdk.stdout.log",
     tool = ":openapi_generator",
 )
 
 py_test(
-    name = "m1_sdk_conformance_test",
+    name = "sdk_generation_test",
     size = "small",
-    srcs = ["check_m1_python_sdk.py"],
-    args = ["$(rlocationpaths :m1_python_sdk)"],
-    data = [":m1_python_sdk"],
-    main = "check_m1_python_sdk.py",
+    srcs = ["check_python_sdk.py"],
+    args = ["$(rlocationpaths :stable_python_sdk)"],
+    data = [":stable_python_sdk"],
+    main = "check_python_sdk.py",
     deps = ["@rules_python//python/runfiles"],
 )

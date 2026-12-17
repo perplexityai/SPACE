@@ -122,7 +122,7 @@ _DURATION_SECONDS = {
         "native.encrypted_double_restore_retires_prior_pods": 32,
         "native.forced_drain_re_drains_re_placed_stopped_sandbox": 1,
         "native.forced_drain_re_drains_restarted_re_placed_stopped_sandbox": 1,
-        "native.m1_generated_sdk_conformance": 21,
+        "native.generated_sdk_conformance": 21,
         "native.network_policy_live_update": 5,
         "native.resident_pause": 2,
         "native.stopped_restart_preserves_rootfs": 27,

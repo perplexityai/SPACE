@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Check the Python SDK that the pinned OpenAPI Generator makes from the M1 OpenAPI document.
+"""Check the Python SDK that the pinned OpenAPI Generator makes from the stable OpenAPI document.
 
 The generator must not have logged an error, every module of the generated
 package must compile, and its API class must have exactly the release
-operations. The arguments are the rlocation paths of `//bazel:m1_python_sdk`:
+operations. The arguments are the rlocation paths of `//bazel:stable_python_sdk`:
 the generated SDK directory and the generator's two logs.
 """
 
@@ -109,12 +109,12 @@ def main(rlocation_paths: list[str]) -> int:
             )
 
     if errors:
-        print("ERROR: the M1 OpenAPI document did not generate a conforming Python SDK:", file=sys.stderr)
+        print("ERROR: the stable OpenAPI document did not generate a conforming Python SDK:", file=sys.stderr)
         for error in errors:
             print(f"  - {error}", file=sys.stderr)
         return 1
     print(
-        "M1 OpenAPI generated a compilable Python SDK with all "
+        "The stable OpenAPI document generated a compilable Python SDK with all "
         f"{len(RELEASE_OPERATIONS)} release operations"
     )
     return 0

@@ -126,7 +126,7 @@ pub(super) fn insert_error_examples(spec: &mut Value) {
     for operation in NATIVE_V1_OPERATIONS
         .iter()
         .copied()
-        .filter(|operation| operation.status().is_m1_supported())
+        .filter(|operation| operation.status().is_stable())
     {
         let responses = spec
             .get_mut("paths")

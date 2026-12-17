@@ -301,7 +301,7 @@ Running pods alone do not mean that `seed:latest` is available. The bring-up ret
 
   curl --noproxy '*' --fail-with-body --silent --show-error \
     --max-time 15 \
-    "$SPACE_API_URL/openapi-m1.json" |
+    "$SPACE_API_URL/openapi-stable.json" |
     jq -e '.openapi and .paths' >/dev/null
 )
 ```

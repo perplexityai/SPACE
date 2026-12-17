@@ -3,10 +3,10 @@ use serde_json::{Value, json};
 
 type SchemaMutation = fn(&mut Value);
 
-// This is the M1 compatibility floor, not an updateable snapshot. Additive
+// This is the initial compatibility floor, not an updateable snapshot. Additive
 // changes belong only in the generated document; a future API version should
 // establish its own baseline rather than replacing this one.
-const M1_OPENAPI_BASELINE: &str = include_str!("m1_openapi_baseline.json");
+const INITIAL_OPENAPI_BASELINE: &str = include_str!("initial_openapi_baseline.json");
 
 fn contract() -> Value {
     json!({
@@ -61,26 +61,26 @@ fn response_schema<'a>(old: &'a Value, new: &'a Value) -> SchemaComparator<'a> {
 }
 
 #[test]
-fn current_m1_contract_is_compatible_with_baseline() {
-    let baseline = serde_json::from_str(M1_OPENAPI_BASELINE)
-        .expect("M1 OpenAPI compatibility baseline must be valid JSON");
-    let current = super::super::m1_sdk_openapi_value();
+fn current_stable_contract_is_compatible_with_baseline() {
+    let baseline = serde_json::from_str(INITIAL_OPENAPI_BASELINE)
+        .expect("Initial OpenAPI compatibility baseline must be valid JSON");
+    let current = super::super::stable_openapi_value();
 
     check_openapi_compatibility(&baseline, &current)
-        .expect("current M1 OpenAPI contract must remain compatible with the baseline");
+        .expect("current stable OpenAPI contract must remain compatible with the baseline");
 }
 
 // The baseline gate above only walks the operations and schemas the baseline
-// already names, so an operation added after M1 never reaches `validate_schema`
+// already names, so an operation added after the initial release never reaches `validate_schema`
 // or reference resolution. Comparing the document to itself keeps the whole
 // served surface inside the subset the checker models - `allOf` and the other
 // unmodeled keywords a generator upgrade can start emitting would otherwise
 // enter the document as surface the gate silently cannot compare.
 #[test]
-fn current_m1_contract_stays_within_the_modeled_subset() {
-    let spec = super::super::m1_sdk_openapi_value();
+fn current_stable_contract_stays_within_the_modeled_subset() {
+    let spec = super::super::stable_openapi_value();
     check_openapi_compatibility(&spec, &spec)
-        .expect("M1 contract must be expressible in the modeled schema subset");
+        .expect("stable contract must be expressible in the modeled schema subset");
 }
 
 #[test]

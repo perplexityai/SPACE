@@ -25,12 +25,12 @@ if [[ -n "${SPACE_API_DOCS_RUST_IMAGE:-}" ]]; then
     --env CARGO_PROFILE_DEV_DEBUG=0 \
     --env CARGO_INCREMENTAL=0 \
     "$SPACE_API_DOCS_RUST_IMAGE" \
-    cargo run --locked -p pplx-space-api --example m1_openapi > "$spec"
+    cargo run --locked -p pplx-space-api --example stable_openapi > "$spec"
 else
   for command in cargo cc protoc; do
     command -v "$command" >/dev/null || { echo "Missing prerequisite: $command" >&2; exit 1; }
   done
-  cargo run --locked -p pplx-space-api --example m1_openapi > "$spec"
+  cargo run --locked -p pplx-space-api --example stable_openapi > "$spec"
 fi
 # The combined build already installed the shared lockfile for Mermaid.
 if [[ "${SPACE_DOCS_NPM_CI_DONE:-}" != 1 ]]; then

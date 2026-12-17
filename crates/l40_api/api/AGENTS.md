@@ -13,8 +13,8 @@ shared code that depends on the substrate (`capabilities()`, `as_kubernetes()`,
   (`crates/l40_api/substrate/kubernetes`), which `controllers::substrate`
   re-exports as `kubernetes`; its `AGENTS.md` holds the adapter's rules.
 - Native `/v1` operations come from the `pplx_space_public_api::routes`
-  manifest. `src/routes/public_docs/compatibility/m1_openapi_baseline.json` is
-  the M1 compatibility floor, not a snapshot to refresh.
+  manifest. `src/routes/public_docs/compatibility/initial_openapi_baseline.json` is
+  the initial compatibility floor, not a snapshot to refresh.
 - ECW handlers live in `src/routes/e2b/` and translate at the HTTP boundary.
 
 ## Tests

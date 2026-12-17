@@ -98,8 +98,8 @@ shim/identity.go
 shim/telemetry*.go
 shim/tracing*.go
 ci/mirrored-images.txt
-# Generates the SDK native.m1_generated_sdk_conformance drives.
-scripts/check-m1-sdk-generation.sh
+# Generates the SDK native.generated_sdk_conformance drives.
+scripts/check-sdk-generation.sh
 # The public-operation claim, driver and dispatcher decide the order and
 # concurrency of every lifecycle operation the Kind scenarios drive.
 crates/l40_api/public/operation/engine/src/public_operations.rs
@@ -110,7 +110,7 @@ crates/l40_api/substrate/core/src/retry_deferral/**
 crates/l40_api/cluster/controller/server/src/public_operation_dispatcher.rs
 crates/l40_api/cluster/controller/server/src/public_operation_dispatcher/**
 # The native /v1 surface: its contract crate, route handlers, session and
-# sandbox-operation services, and the data plane. native.m1_generated_sdk_conformance
+# sandbox-operation services, and the data plane. native.generated_sdk_conformance
 # exercises them end to end.
 crates/l20_domain/public/api/**
 crates/l40_api/control/plane/src/routes/public*

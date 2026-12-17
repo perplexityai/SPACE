@@ -30,15 +30,15 @@ pub use crate::metrics::operations::OperationExecutor;
 pub const DEFAULT_CLAIM_STALE_AFTER: Duration = Duration::from_secs(60);
 pub const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_RETRY_ATTEMPTS: i32 = 16;
-pub const DEFAULT_M1_MAX_AGE: Duration = Duration::from_secs(1_800);
-/// The Native kinds that expire instead of starting once older than the M1
-/// deadline. One that already started keeps the deadline it had: it gets
+pub const DEFAULT_NATIVE_MAX_AGE: Duration = Duration::from_secs(1_800);
+/// The Native kinds that expire instead of starting once older than the
+/// Native deadline. One that already started keeps the deadline it had: it gets
 /// its attempt and fails if it requeues past the deadline, so a half-applied
 /// change is driven to an end rather than abandoned. A delete is bound by the
 /// deadline too, but only while it retries: it still runs however late it
 /// starts, because expiring it would leave running a sandbox its owner asked
 /// to remove.
-pub const NATIVE_M1_EXPIRING_KINDS: &[OperationKind] = &[
+pub const NATIVE_EXPIRING_KINDS: &[OperationKind] = &[
     OperationKind::CreateSandbox,
     OperationKind::PauseSandbox,
     OperationKind::SuspendSandbox,
@@ -52,7 +52,7 @@ pub const DEFERRED_RETRY_WINDOW: Duration = Duration::from_secs(16 * 135);
 /// Largest spacing ceiling between deferred retries.
 const DEFERRED_RETRY_MAX_SPACING: Duration = Duration::from_secs(60);
 
-fn m1_deadline_message(max_age_seconds: u64) -> String {
+fn native_deadline_message(max_age_seconds: u64) -> String {
     let max_age = format_simple_duration(Duration::from_secs(max_age_seconds));
     format!(
         "Operation did not reach a terminal result within {max_age}; \
@@ -60,9 +60,9 @@ fn m1_deadline_message(max_age_seconds: u64) -> String {
     )
 }
 
-/// The terminal record of a Native M1 operation that passed its deadline
+/// The terminal record of a Native operation that passed its deadline
 /// before it ran, with the reason a deadline failure carries.
-fn m1_expiry(
+fn native_expiry(
     operation_id: OperationId,
     kind: OperationKind,
     attempts: i32,
@@ -71,7 +71,7 @@ fn m1_expiry(
     let max_age_seconds = max_age.as_secs();
     ExpirePublicOperation {
         operation_id,
-        progress_message: m1_deadline_message(max_age_seconds),
+        progress_message: native_deadline_message(max_age_seconds),
         terminal_error_code: PublicErrorCode::OperationFailed,
         terminal_error_json: serde_json::json!({
             "operation_id": operation_id.to_string(),
@@ -84,7 +84,7 @@ fn m1_expiry(
 }
 
 fn expires_unrun(api_product: ApiProduct, kind: OperationKind) -> bool {
-    api_product == ApiProduct::Native && NATIVE_M1_EXPIRING_KINDS.contains(&kind)
+    api_product == ApiProduct::Native && NATIVE_EXPIRING_KINDS.contains(&kind)
 }
 
 /// The root span of one claimed attempt of an operation, linked to the
@@ -135,9 +135,9 @@ pub fn execution_span(operation: &ClaimedPublicOperation) -> tracing::Span {
 /// `space-cluster-controller` alike, or the dispatcher can steal an inline
 /// execution that is still renewing.
 pub const CLAIM_STALE_SECS_ENV: &str = "SPACE_PUBLIC_OPERATION_DISPATCHER_CLAIM_STALE_SECS";
-/// Test-hook override of [`DEFAULT_M1_MAX_AGE`], in whole seconds; `0` turns
+/// Test-hook override of [`DEFAULT_NATIVE_MAX_AGE`], in whole seconds; `0` turns
 /// the deadline off.
-pub const M1_MAX_AGE_ENV: &str = "SPACE_PUBLIC_OPERATION_DISPATCHER_M1_MAX_AGE_SECS";
+pub const NATIVE_MAX_AGE_ENV: &str = "SPACE_PUBLIC_OPERATION_DISPATCHER_NATIVE_MAX_AGE_SECS";
 /// Kill switch for retry deferral.
 pub const RETRY_DEFERRAL_ENABLED_ENV: &str =
     "SPACE_PUBLIC_OPERATION_DISPATCHER_RETRY_DEFERRAL_ENABLED";
@@ -147,7 +147,7 @@ pub struct OperationExecutionConfig {
     pub claim_stale_after: Duration,
     pub retry_after: Duration,
     pub max_retry_attempts: i32,
-    pub m1_max_age: Option<Duration>,
+    pub native_max_age: Option<Duration>,
     /// Whether an execution may hand a retry wait back instead of waiting it
     /// out (see [`drive_deferrable_operation`]).
     pub defer_retry_waits: bool,
@@ -159,7 +159,7 @@ impl Default for OperationExecutionConfig {
             claim_stale_after: DEFAULT_CLAIM_STALE_AFTER,
             retry_after: DEFAULT_RETRY_AFTER,
             max_retry_attempts: DEFAULT_MAX_RETRY_ATTEMPTS,
-            m1_max_age: Some(DEFAULT_M1_MAX_AGE),
+            native_max_age: Some(DEFAULT_NATIVE_MAX_AGE),
             defer_retry_waits: true,
         }
     }
@@ -187,10 +187,10 @@ impl OperationExecutionConfig {
                 .map_or(default.claim_stale_after, Duration::from_secs),
             retry_after: default.retry_after,
             max_retry_attempts: default.max_retry_attempts,
-            m1_max_age: match test_secs(M1_MAX_AGE_ENV) {
+            native_max_age: match test_secs(NATIVE_MAX_AGE_ENV) {
                 Some(0) => None,
                 Some(secs) => Some(Duration::from_secs(secs)),
-                None => default.m1_max_age,
+                None => default.native_max_age,
             },
             defer_retry_waits: match env.var(RETRY_DEFERRAL_ENABLED_ENV).as_deref() {
                 Ok("1" | "true" | "True" | "TRUE") => true,
@@ -389,7 +389,7 @@ where
 /// panic, a cancelled task) leaves the claim to go stale, and the
 /// dispatcher reclaims and re-drives the same idempotent operation.
 ///
-/// A Native M1 operation of [`NATIVE_M1_EXPIRING_KINDS`] first claimed when
+/// A Native operation of [`NATIVE_EXPIRING_KINDS`] first claimed when
 /// already older than the deadline is recorded `expired` without running.
 /// Every other claim records `operations.execution_ms`, from here to the
 /// recorded outcome, unless the caller stops polling first.
@@ -409,7 +409,7 @@ where
     let api_product_label = api_product.as_str();
     let kind = operation.kind;
     let attempts = operation.attempts;
-    if let Some(max_age) = config.m1_max_age
+    if let Some(max_age) = config.native_max_age
         && expires_unrun(api_product, kind)
         && let Some(age_secs) = operation.age_at_first_claim_secs
         && Duration::from_secs(age_secs.into()) >= max_age
@@ -419,7 +419,7 @@ where
         let attempts = (attempts - 1).max(0);
         if let Some(duration_ms) = store
             .expire_claimed_operation_with_duration(
-                m1_expiry(operation_id, kind, attempts, max_age),
+                native_expiry(operation_id, kind, attempts, max_age),
                 &claim_token,
             )
             .await?
@@ -444,7 +444,7 @@ where
                 kind = kind.as_str(),
                 age_secs,
                 max_age_seconds = max_age.as_secs(),
-                "public operation expired at claim: older than the M1 terminalization deadline"
+                "public operation expired at claim: older than the Native terminalization deadline"
             );
         } else {
             record_lost_claim(&mut report, api_product_label, kind, executor, operation_id);
@@ -641,8 +641,8 @@ where
             };
             let deferral_exhausted_after =
                 deferred_for.filter(|deferred_for| *deferred_for >= DEFERRED_RETRY_WINDOW);
-            let deadline = if is_native_m1_terminalized_kind(api_product, kind) {
-                config.m1_max_age
+            let deadline = if is_native_terminalized_kind(api_product, kind) {
+                config.native_max_age
             } else {
                 None
             };
@@ -677,7 +677,7 @@ where
                     .fail_claimed_operation_with_duration(FailClaimedPublicOperation {
                         claim_token,
                         operation_id,
-                        progress_message: m1_deadline_message(max_age_seconds),
+                        progress_message: native_deadline_message(max_age_seconds),
                         terminal_error_code: terminal_error_code.clone(),
                         terminal_error_json,
                     })
@@ -715,7 +715,7 @@ where
                         last_requeue_reason,
                         max_age_seconds,
                         attempts,
-                        "public operation exceeded the M1 terminalization deadline"
+                        "public operation exceeded the Native terminalization deadline"
                     );
                 }
                 duration_ms.map(|_| ExecutionOutcome::Failed)
@@ -919,8 +919,8 @@ fn record_lost_claim(
     );
 }
 
-/// Expire up to `limit` queued Native M1 operations of
-/// [`NATIVE_M1_EXPIRING_KINDS`] that passed the deadline without ever
+/// Expire up to `limit` queued Native operations of
+/// [`NATIVE_EXPIRING_KINDS`] that passed the deadline without ever
 /// starting: held back behind earlier work on their sandbox, or waiting for
 /// a free slot. One first claimed past the deadline expires in
 /// [`drive_claimed_operation`] instead. Returns how many expired.
@@ -929,18 +929,18 @@ pub async fn expire_overdue_queued_operations(
     config: OperationExecutionConfig,
     limit: u32,
 ) -> Result<usize, PublicOperationStoreError> {
-    let Some(max_age) = config.m1_max_age else {
+    let Some(max_age) = config.native_max_age else {
         return Ok(0);
     };
     let expired = store
         .expire_overdue_queued_operations(
             OverdueQueuedPublicOperations {
                 api_product: ApiProduct::Native,
-                kinds: NATIVE_M1_EXPIRING_KINDS,
+                kinds: NATIVE_EXPIRING_KINDS,
                 max_age,
                 limit,
             },
-            |operation| m1_expiry(operation.id, operation.kind, operation.attempts, max_age),
+            |operation| native_expiry(operation.id, operation.kind, operation.attempts, max_age),
         )
         .await?;
     for operation in &expired {
@@ -960,7 +960,7 @@ pub async fn expire_overdue_queued_operations(
             kind = operation.kind.as_str(),
             max_age_seconds = max_age.as_secs(),
             last_progress_message = operation.progress_message,
-            "queued public operation expired: older than the M1 terminalization deadline"
+            "queued public operation expired: older than the Native terminalization deadline"
         );
     }
     Ok(expired.len())
@@ -1003,9 +1003,9 @@ fn retry_budget_exhausted(attempts: i32, max_retry_attempts: i32) -> bool {
     attempts >= max_retry_attempts.max(1)
 }
 
-/// The Native kinds bound by the M1 deadline while they retry: the kinds
+/// The Native kinds bound by the Native deadline while they retry: the kinds
 /// that expire unrun, and a delete.
-fn is_native_m1_terminalized_kind(api_product: ApiProduct, kind: OperationKind) -> bool {
+fn is_native_terminalized_kind(api_product: ApiProduct, kind: OperationKind) -> bool {
     expires_unrun(api_product, kind)
         || (api_product == ApiProduct::Native && kind == OperationKind::DeleteSandbox)
 }
