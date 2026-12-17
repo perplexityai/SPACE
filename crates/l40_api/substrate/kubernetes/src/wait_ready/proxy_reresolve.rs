@@ -918,16 +918,27 @@ impl KubernetesSubstrate {
                     }
                     match fb {
                         ReadinessFallback::Ip(resolved, rv) => {
+                            let fence_changed = state
+                                .deferred_metadata
+                                .as_ref()
+                                .zip(deferred_metadata.as_ref())
+                                .is_some_and(|(prev, next)| {
+                                    prev.pod.uid() == next.pod.uid()
+                                        && (prev.observed_row_uid != next.observed_row_uid
+                                            || prev.observed_row_updated_at
+                                                != next.observed_row_updated_at)
+                                });
                             let unrecorded_rec = target.pod_uid.is_none()
                                 && deferred_metadata.as_ref().is_some_and(|d| {
                                     d.observed_row_uid.is_none() && d.observed_row_recovering
                                 });
-                            let matches_staged = state.candidate == Some(resolved)
+                            let matches_staged = !fence_changed
+                                && state.candidate == Some(resolved)
                                 && state.deferred_metadata.as_ref().is_some_and(|prev| {
                                     prev.pod.uid()
                                         == deferred_metadata.as_ref().and_then(|d| d.pod.uid())
                                 });
-                            if unrecorded_rec && !matches_staged {
+                            if fence_changed || (unrecorded_rec && !matches_staged) {
                                 state.clear_candidate();
                                 state.live_published = None;
                             } else {
