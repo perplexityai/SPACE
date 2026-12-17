@@ -501,6 +501,8 @@ pub fn delete_node_dirty_refs(conn: &Connection, refs: &[NodeDirtyRefRow]) -> Re
 /// `applied_network_policy_ref` is the reference the gateway installed and
 /// checked, or empty. At the recorded generation, a different reference or
 /// gateway is recorded even with the same source; an older generation never is.
+/// A confirmation of an override or of the template default that the sandbox
+/// no longer has records nothing.
 pub fn mark_network_policy_applied(
     conn: &Connection,
     id: &str,
@@ -518,6 +520,10 @@ pub fn mark_network_policy_applied(
              updated_at = ?3
          WHERE id = ?4
            AND netgtw_pid IS ?5
+           AND CASE ?2
+               WHEN 'override' THEN network_policy_override_json IS NOT NULL
+               ELSE network_policy_override_json IS NULL
+           END
            AND (
                ?1 > applied_network_policy_generation
                OR applied_network_policy_source != ?2

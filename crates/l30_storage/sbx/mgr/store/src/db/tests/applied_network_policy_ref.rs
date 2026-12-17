@@ -1,5 +1,6 @@
 //! The reference of the policy a gateway installed is recorded with the
-//! applied record and goes with it when the gateway changes.
+//! applied record and goes with it when the gateway changes. Each sandbox here
+//! has an override, so its gateway confirms the override.
 
 use super::*;
 
@@ -16,6 +17,14 @@ fn started_with_gateway(netgtw_pid: u32) -> Connection {
         &conn,
         TestSandboxInsert::new("sandbox-1", "sandbox1", SandboxState::Started),
     );
+    set_network_policy_fields(
+        &conn,
+        "sandbox-1",
+        Some(&NetworkPolicyV1::deny_all()),
+        3,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
     update_netgtw_pid(&conn, "sandbox-1", 10_042, netgtw_pid).unwrap();
     conn
 }
@@ -102,4 +111,29 @@ fn a_reference_counts_only_for_the_gateway_that_recorded_it() {
         "the new gateway's confirmation of the same reference is recorded"
     );
     assert_eq!(applied_reference(&conn), "installed-a");
+}
+
+#[test]
+fn a_confirmation_from_a_source_the_sandbox_no_longer_has_records_nothing() {
+    let conn = started_with_gateway(4_242);
+    assert!(mark_generation(&conn, 6, 4_242, "override-6"));
+
+    assert!(
+        !mark_network_policy_applied(
+            &conn,
+            "sandbox-1",
+            NetworkPolicyAppliedSource::Template,
+            5,
+            Some(4_242),
+            "template-5",
+        )
+        .unwrap(),
+        "a late confirmation of the default the sandbox no longer inherits records nothing"
+    );
+    let sandbox = get_sandbox(&conn, "sandbox-1").unwrap().unwrap();
+    assert_eq!(
+        sandbox.applied_network_policy_source,
+        NetworkPolicyAppliedSource::Override
+    );
+    assert_eq!(sandbox.applied_network_policy_ref, "override-6");
 }

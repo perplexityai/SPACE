@@ -3399,18 +3399,6 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Conflict);
 
-    let outcome = update_network_policy_override(
-        &conn,
-        "sandbox-1",
-        None,
-        4,
-        PolicyAuthority::Cluster,
-        false,
-        false,
-        ForwardRulesWrite::Guarded,
-    )
-    .unwrap();
-    assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Apply);
     assert!(
         mark_network_policy_applied(
             &conn,
@@ -3433,6 +3421,19 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
         )
         .unwrap()
     );
+
+    let outcome = update_network_policy_override(
+        &conn,
+        "sandbox-1",
+        None,
+        4,
+        PolicyAuthority::Cluster,
+        false,
+        false,
+        ForwardRulesWrite::Guarded,
+    )
+    .unwrap();
+    assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Apply);
     assert!(
         mark_network_policy_applied(
             &conn,
@@ -3470,6 +3471,14 @@ fn replacing_the_net_gateway_clears_the_applied_network_policy() {
         &conn,
         TestSandboxInsert::new("sandbox-1", "sandbox1", SandboxState::Started),
     );
+    set_network_policy_fields(
+        &conn,
+        "sandbox-1",
+        Some(&NetworkPolicyV1::deny_all()),
+        3,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
     update_netgtw_pid(&conn, "sandbox-1", 10_042, 4_242).unwrap();
     mark_network_policy_applied(
         &conn,
