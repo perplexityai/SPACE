@@ -190,6 +190,36 @@ fn a_booted_unrelated_or_encrypted_clone_is_refused_unchanged() {
     fx.remove_subvolumes();
 }
 
+#[test]
+#[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
+fn the_handler_path_refuses_a_clone_bound_into_the_jail() {
+    use nix::mount::{MsFlags, mount, umount};
+    let Some(fx) = Fixture::new() else { return };
+    fx.make_clone();
+    // The jail binds the attempt's rootfs, as a launch from the clone does.
+    let jail = fx.root.join("jail");
+    std::fs::create_dir(&jail).unwrap();
+    let bound = jail.join(ROOTFS);
+    std::fs::write(&bound, b"").unwrap();
+    let source = fx.clone_path().join(ROOTFS);
+    mount(
+        Some(&source),
+        &bound,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .unwrap();
+    let result = discard_at(&fx.root, &jail, &fx.disk, false);
+    umount(&bound).unwrap();
+    refused(result, "PENDING_BOOTED");
+    assert_eq!(bytes(&fx.clone_path()), b"E1");
+    // Once the jail lets go, the same path discards it.
+    assert!(discard_at(&fx.root, &jail, &fx.disk, false).unwrap());
+    assert!(!discard_at(&fx.root.join("gone"), &jail, &fx.disk, false).unwrap());
+    fx.remove_subvolumes();
+}
+
 #[tokio::test]
 async fn a_discard_needs_a_fence_and_is_refused_as_busy_during_other_artifact_work() {
     let service = crate::service::tests::service_tests::service_for_unit_tests().await;

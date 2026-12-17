@@ -38,7 +38,7 @@ pub(super) fn jail_rootfs(sandbox_id: &str) -> Result<Option<FileIdentity>, Stat
 
 /// Only a confirmed absence means no VM: a lookup that fails for another
 /// reason, such as EIO, is an error rather than "no jail".
-fn jail_rootfs_at(root: &Path) -> Result<Option<FileIdentity>, Status> {
+pub(super) fn jail_rootfs_at(root: &Path) -> Result<Option<FileIdentity>, Status> {
     if !root.try_exists().map_err(artifact_fs::error)? {
         return Ok(None);
     }

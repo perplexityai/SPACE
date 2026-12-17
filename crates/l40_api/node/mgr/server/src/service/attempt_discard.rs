@@ -4,11 +4,12 @@
 //! refused rather than deleting the displaced original that now holds the
 //! clone's name. Retiring that original stays with `DeleteBtrfsSnapshot`.
 use std::fs::File;
+use std::path::Path;
 
 use pplx_space_sandbox_model::sandbox_storage::DiskFile;
 use tonic::{Request, Response, Status};
 
-use super::commit_exchange::{FileIdentity, jail_rootfs};
+use super::commit_exchange::{FileIdentity, jail_rootfs_at};
 use super::launch_source::{self, AttemptDisk, AttemptDiskState};
 use super::{ALLOW_NODE_ADMIN_OR_SBXMGR, NodeManagerService, artifact_fs, trusted_paths};
 use crate::clone_cleanup::{CloneDisposalError, commit_transaction, destroy_pinned_subvolume};
@@ -111,6 +112,25 @@ pub(super) fn discard_in(
     }
 }
 
+/// The handler's work under its locks: find what the jail at `jail_root`
+/// boots, then discard from the sandbox at `sandbox_dir`. A missing sandbox
+/// has nothing to discard.
+fn discard_at(
+    sandbox_dir: &Path,
+    jail_root: &Path,
+    disk: &AttemptDisk,
+    live: bool,
+) -> Result<bool, Status> {
+    // Any rootfs still bound into the jail counts as booted, even without a
+    // running VM: fail closed.
+    let booted = jail_rootfs_at(jail_root)?;
+    match trusted_paths::open_directory(sandbox_dir) {
+        Ok(sandbox) => discard_in(&sandbox, disk, booted, live),
+        Err(error) if error.code() == tonic::Code::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 impl NodeManagerService {
     pub(super) async fn discard_attempt_disk(
         &self,
@@ -133,17 +153,11 @@ impl NodeManagerService {
             service
                 .off_runtime("discard attempt disk", move || {
                     let _gate = gate;
-                    // Any rootfs still bound into the jail counts as booted,
-                    // even without a running VM: fail closed.
-                    let booted = jail_rootfs(&sandbox_id)?;
                     let live =
                         super::runtime::firecracker_before_jail_rebuild(&sandbox_id)?.is_some();
+                    let jail_root = pplx_space_host_layout::paths::jail_root(&sandbox_id);
                     let was_present =
-                        match trusted_paths::open_directory(disk.sandbox_dir().as_ref()) {
-                            Ok(sandbox) => discard_in(&sandbox, &disk, booted, live)?,
-                            Err(error) if error.code() == tonic::Code::NotFound => false,
-                            Err(error) => return Err(error),
-                        };
+                        discard_at(disk.sandbox_dir().as_ref(), &jail_root, &disk, live)?;
                     Ok(Response::new(DiscardAttemptDiskResponse { was_present }))
                 })
                 .await
