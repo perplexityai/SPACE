@@ -238,6 +238,7 @@ members = [
     "crates/l40_api/tenant/http",
     "crates/l20_domain/accounts",
     "crates/l20_domain/federated/identity",
+    "crates/l20_domain/guest/config",
     "crates/l20_domain/guest/process",
     "crates/l10_foundation/guest/capability",
     "crates/l10_foundation/guest/status",
