@@ -197,7 +197,7 @@ jobs:
           BUILDKITE_BUILD_ID=github-actions \
             SPACE_MIGRATION_GUARD_BASE="${migration_base}" \
             SPACE_PER_COMMIT_MIGRATION_ISOLATION="${per_commit}" \
-            "$LEFTHOOK_BIN" run pre-push --no-auto-install --no-tty --command migration-guards
+            "$LEFTHOOK_BIN" run pre-push --no-auto-install --no-tty --all-files --command migration-guards
 
   windows-guest:
     name: Bazel shadow Windows guest tests
