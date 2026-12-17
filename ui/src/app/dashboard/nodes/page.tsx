@@ -670,6 +670,8 @@ export default function NodesPage() {
     reconcile_trigger: admin.reconcile_trigger ?? null,
     read_state_error: admin.read_state_error ?? null,
     cordoned: admin.cordoned,
+    k8s_node_name: admin.k8s_node_name ?? null,
+    k8s_node_present: admin.k8s_node_present,
     node_group_id: admin.node_group_id,
     runtime_installations: admin.runtime_installations,
     instance_id: admin.instance_id ?? null,

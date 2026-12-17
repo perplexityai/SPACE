@@ -68,7 +68,7 @@ import {
   closesOnDrainChange,
   drainSeen,
   holdDeadlineMs,
-  holdWhy,
+  holdNotice,
   isV2Drain,
   isV2DrainBody,
   parseHoldSeconds,
@@ -613,7 +613,7 @@ export default function NodeDetailPage() {
     },
     {
       title: 'Why',
-      render: (_, h) => holdWhy(node, () => holdSentence(h, nowMs, holds?.stuck_transient_after_secs ?? 600, stage, node.drain_phase)),
+      render: (_, h) => holdNotice(node) ?? holdSentence(h, nowMs, holds?.stuck_transient_after_secs ?? 600, stage, node.drain_phase),
     },
     {
       title: 'Counted by',
