@@ -926,8 +926,41 @@ async fn a_memory_ceiling_refuses_new_admin_creates_and_answers_replays() -> Tes
         refused["error"],
         format!("resources.memory_mib must be between {MIN_SANDBOX_MEMORY_MIB} and {CEILING}")
     );
-    let (status, at_ceiling) = create(state, "admin-create-at-ceiling", CEILING).await?;
+    let (status, at_ceiling) = create(state.clone(), "admin-create-at-ceiling", CEILING).await?;
     assert_eq!(status, StatusCode::ACCEPTED, "{at_ceiling}");
+
+    let count_before_expiry = admin_operations(
+        &db.pool,
+        Some(org_id),
+        Some(OperationKind::CreateSandbox),
+        None,
+    )
+    .await?
+    .len();
+    pplx_space_public_operation_test_fixtures::aged::idempotency_record_expired(
+        &db.pool,
+        org_id,
+        "admin-create",
+    )
+    .await?;
+    let (status, expired) = create(state, "admin-create", ABOVE).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{expired}");
+    assert_eq!(
+        expired["error"],
+        format!("resources.memory_mib must be between {MIN_SANDBOX_MEMORY_MIB} and {CEILING}")
+    );
+    let count_after_expiry = admin_operations(
+        &db.pool,
+        Some(org_id),
+        Some(OperationKind::CreateSandbox),
+        None,
+    )
+    .await?
+    .len();
+    assert_eq!(
+        count_after_expiry, count_before_expiry,
+        "expired over-ceiling admin retry records no new operation"
+    );
     Ok(())
 }
 

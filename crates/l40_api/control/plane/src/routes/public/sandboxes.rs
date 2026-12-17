@@ -8,7 +8,7 @@ use std::{convert::Infallible, str::FromStr, time::Duration};
 use crate::metrics::operations::InlineAdmissionPath;
 use crate::metrics::sandbox::api::{ClientIdTag, request_client_id};
 use crate::metrics::warm_pool::AdmissionClaimOutcome;
-use crate::sandbox_resource_limits::refusal_for_new_admission;
+use crate::sandbox_resource_limits::{OverCeilingOutcome, check_ceiling_or_resolve_existing};
 use axum::{
     Extension, Json,
     body::Bytes,
@@ -262,6 +262,41 @@ pub(crate) async fn create_native_sandbox_operation(
             "request": fingerprint, "tenant_id": tenant_id,
         }))?;
     }
+    let store = PublicOperationStore::new(db.clone());
+    let idempotency = CreatePublicOperationIdempotency {
+        method: HttpOperationMethod::Post,
+        path_template: OperationPathTemplate::new(CREATE_SANDBOX_PATH_TEMPLATE),
+        key: idempotency_key,
+        request_fingerprint: &fingerprint,
+    };
+    match check_ceiling_or_resolve_existing(
+        &store,
+        org_id,
+        ApiProduct::Native,
+        &idempotency,
+        request.resources.as_ref(),
+        resource_limits,
+    )
+    .await?
+    {
+        OverCeilingOutcome::WithinLimits => {}
+        OverCeilingOutcome::Existing(operation_id) => {
+            if let Some(context) = &federated_create {
+                store
+                    .renew_queued_native_create_grant(org_id, actor_user_id, operation_id, context)
+                    .await?;
+            }
+            return sandbox_operation_response(&store, org_id, operation_id).await;
+        }
+        OverCeilingOutcome::Conflict { .. } => {
+            return Err(PublicApiError::idempotency_conflict(
+                "idempotency key was already used with a different request body",
+            ));
+        }
+        OverCeilingOutcome::Refused(refusal) => {
+            return Err(PublicApiError::request_limit(refusal));
+        }
+    }
     let cold_inline = inline;
     let inline = pool_claims
         .as_ref()
@@ -295,25 +330,6 @@ pub(crate) async fn create_native_sandbox_operation(
             .then(request_client_id)
             .filter(|client_id| *client_id != ClientIdTag::UNKNOWN)
             .map(|client_id| client_id.as_str().to_owned());
-    let store = PublicOperationStore::new(db.clone());
-    let idempotency = CreatePublicOperationIdempotency {
-        method: HttpOperationMethod::Post,
-        path_template: OperationPathTemplate::new(CREATE_SANDBOX_PATH_TEMPLATE),
-        key: idempotency_key,
-        request_fingerprint: &fingerprint,
-    };
-    if let Some(refusal) = refusal_for_new_admission(
-        &store,
-        org_id,
-        ApiProduct::Native,
-        &idempotency,
-        request.resources.as_ref(),
-        resource_limits,
-    )
-    .await?
-    {
-        return Err(PublicApiError::request_limit(refusal));
-    }
     let fresh_sandbox_id = PublicSandboxId::new();
     // Every create this route records is built here, just before the store
     // call that records it, so each is admitted for the ID it carries.
@@ -671,7 +687,7 @@ fn prepare_native_create_request(
         .idle_timeout_secs()
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
     // The fixed bounds only: the deployment's ceiling applies once the
-    // create is known to be new (see `refusal_for_new_admission`).
+    // create is known to be new (see `check_ceiling_or_resolve_existing`).
     pplx_space_public_api::limits::validate_create_request(&request, ResourceLimits::default())
         .map_err(PublicApiError::request_limit)?;
     if let Some(policy) = &request.network_policy {
@@ -914,7 +930,7 @@ pub async fn update_sandbox(
         key: &idempotency_key,
         request_fingerprint: &fingerprint,
     };
-    if let Some(refusal) = refusal_for_new_admission(
+    match check_ceiling_or_resolve_existing(
         &store,
         org.id,
         ApiProduct::Native,
@@ -924,7 +940,19 @@ pub async fn update_sandbox(
     )
     .await?
     {
-        return Err(PublicApiError::request_limit(refusal));
+        OverCeilingOutcome::WithinLimits => {}
+        OverCeilingOutcome::Existing(operation_id) => {
+            let response = sandbox_operation_response(&store, org.id, operation_id).await?;
+            return Ok((StatusCode::ACCEPTED, Json(response)));
+        }
+        OverCeilingOutcome::Conflict { .. } => {
+            return Err(PublicApiError::idempotency_conflict(
+                "idempotency key was already used with a different request",
+            ));
+        }
+        OverCeilingOutcome::Refused(refusal) => {
+            return Err(PublicApiError::request_limit(refusal));
+        }
     }
     let result = store
         .create_operation(CreatePublicOperation {
@@ -1320,7 +1348,7 @@ async fn sandbox_operation_response(
 
 /// Checks an update against the fixed bounds. The deployment's ceiling
 /// applies once the update is known to be new (see
-/// `refusal_for_new_admission`).
+/// `check_ceiling_or_resolve_existing`).
 fn validate_update_request(request: &UpdateSandboxRequest) -> Result<(), PublicApiError> {
     if request
         .resources

@@ -9,7 +9,9 @@ use axum::{
 };
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_accounts_store::{organizations, users};
-use pplx_space_control_plane::sandbox_resource_limits::refusal_for_new_admission;
+use pplx_space_control_plane::sandbox_resource_limits::{
+    OverCeilingOutcome, check_ceiling_or_resolve_existing,
+};
 use pplx_space_env_vars::env_flag_var;
 use pplx_space_guest_process::IdempotencyKey;
 use pplx_space_node_model::NodePoolName;
@@ -328,7 +330,7 @@ async fn create_sandbox_for_org(
         key: idempotency_key,
         request_fingerprint: &fingerprint,
     };
-    if let Some(refusal) = refusal_for_new_admission(
+    match check_ceiling_or_resolve_existing(
         &store,
         org_id,
         ApiProduct::Admin,
@@ -338,12 +340,21 @@ async fn create_sandbox_for_org(
     )
     .await
     .map_err(|error| {
-        store_action_error(ContentionScope::ReadOnly, &error).unwrap_or_else(|| internal(&error))
+        store_action_error(ContentionScope::Writing, &error).unwrap_or_else(|| internal(&error))
     })? {
-        return Err(AdminSandboxActionError::new(
-            StatusCode::BAD_REQUEST,
-            refusal.to_string(),
-        ));
+        OverCeilingOutcome::WithinLimits => {}
+        OverCeilingOutcome::Existing(operation_id) => {
+            return sandbox_operation_response(&store, org_id, operation_id).await;
+        }
+        OverCeilingOutcome::Conflict { operation_id } => {
+            return Err(AdminSandboxActionError::idempotency_conflict(operation_id));
+        }
+        OverCeilingOutcome::Refused(refusal) => {
+            return Err(AdminSandboxActionError::new(
+                StatusCode::BAD_REQUEST,
+                refusal.to_string(),
+            ));
+        }
     }
     let sandbox_id = PublicSandboxId::new();
     let sandbox_id_string = sandbox_id.to_string();

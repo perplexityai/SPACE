@@ -2857,6 +2857,65 @@ async fn a_memory_ceiling_refuses_new_requests_and_answers_replays() -> TestDbRe
         ceiling_update(&state, sandbox_id, "at-ceiling-update", CEILING)
             .await
             .unwrap();
+
+        let operation_count = || async {
+            let recorded = operations::list_admin(
+                &db.pool,
+                operations::AdminOperationFilter {
+                    org_id: Some(OrgId::from_uuid(SEED_ORG_ID)),
+                    state: None,
+                    kind: None,
+                    target_type: None,
+                    target_ids: None,
+                    limit: i64::MAX,
+                },
+            )
+            .await?;
+            TestDbResult::Ok(recorded.len())
+        };
+        let count_before_expiry = operation_count().await?;
+        pplx_space_public_operation_test_fixtures::aged::operation_idempotency_record_expired(
+            &db.pool,
+            admitted_create,
+        )
+        .await?;
+        pplx_space_public_operation_test_fixtures::aged::operation_idempotency_record_expired(
+            &db.pool,
+            admitted_update,
+        )
+        .await?;
+        for (label, expired) in [
+            (
+                "expired create",
+                ceiling_create(&state, "create", ABOVE).await,
+            ),
+            (
+                "expired update",
+                ceiling_update(&state, sandbox_id, "update", ABOVE).await,
+            ),
+        ] {
+            let (status, envelope) = error_envelope(expired.unwrap_err()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label}");
+            assert_eq!(envelope.code, PublicErrorCode::InvalidRequest, "{label}");
+            assert!(!envelope.retryable, "{label}");
+            assert_eq!(
+                envelope.details,
+                field_detail("resources.memory_mib"),
+                "{label}"
+            );
+            assert_eq!(
+                envelope.message,
+                format!(
+                    "resources.memory_mib must be between {MIN_SANDBOX_MEMORY_MIB} and {CEILING}"
+                ),
+                "{label}"
+            );
+        }
+        assert_eq!(
+            operation_count().await?,
+            count_before_expiry,
+            "expired over-ceiling retries record no new operations"
+        );
         Ok(())
     })
     .await

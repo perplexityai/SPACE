@@ -17,10 +17,10 @@
 //! operation was admitted (its replay, or the key conflict), so lowering the
 //! ceiling never turns the retry of an admitted request into a 400.
 
-use pplx_space_public_api::SandboxResources;
 use pplx_space_public_api::limits::{
     MIN_SANDBOX_MEMORY_MIB, RequestLimitError, ResourceLimits, validate_resources,
 };
+use pplx_space_public_api::{OperationId, SandboxResources};
 
 use crate::public_operations::{
     ApiProduct, CreatePublicOperationIdempotency, ObservePublicOperationIdempotency,
@@ -69,31 +69,53 @@ fn parse(max_memory_mib: Option<&str>) -> Result<ResourceLimits, SandboxResource
         .ok_or(SandboxResourceLimitsConfigError::MaxMemoryBelowMinimum)
 }
 
-/// The refusal for `resources` above `limits` when the request is new: its
-/// idempotency key names no operation of `org_id`'s on `api_product`. `None`
-/// when the resources are within `limits`, which reads nothing, or when the
-/// key already names an operation, which the caller then answers as a replay
-/// or a key conflict as before. Check the fixed bounds first: this assumes
-/// they passed.
-pub async fn refusal_for_new_admission(
+/// Decision from [`check_ceiling_or_resolve_existing`] when enforcing the
+/// deployment resource ceiling against an idempotency-keyed operation.
+#[derive(Debug)]
+pub enum OverCeilingOutcome {
+    WithinLimits,
+    Existing(OperationId),
+    Conflict { operation_id: Option<OperationId> },
+    Refused(RequestLimitError),
+}
+
+/// Checks `resources` against `limits` while holding the idempotency lock in a
+/// single transaction whenever `resources` exceed `limits`.
+///
+/// Returns [`OverCeilingOutcome::WithinLimits`] without touching the database
+/// when `resources` are within `limits`. Otherwise acquires the idempotency
+/// lock via [`PublicOperationStore::begin_operation_admission`], returning an
+/// existing operation or key conflict directly and refusing missing or expired
+/// keys without opening a second transaction. Check the fixed bounds first:
+/// this assumes they passed.
+pub async fn check_ceiling_or_resolve_existing(
     store: &PublicOperationStore,
     org_id: pplx_space_accounts::OrgId,
     api_product: ApiProduct,
     idempotency: &CreatePublicOperationIdempotency<'_>,
     resources: Option<&SandboxResources>,
     limits: ResourceLimits,
-) -> Result<Option<RequestLimitError>, PublicOperationStoreError> {
+) -> Result<OverCeilingOutcome, PublicOperationStoreError> {
     let Some(refusal) = resources.and_then(|resources| validate_resources(resources, limits).err())
     else {
-        return Ok(None);
+        return Ok(OverCeilingOutcome::WithinLimits);
     };
-    match store
-        .observe_operation_idempotency(org_id, api_product, idempotency)
-        .await?
-    {
-        ObservePublicOperationIdempotency::Missing => Ok(Some(refusal)),
-        ObservePublicOperationIdempotency::Existing(_)
-        | ObservePublicOperationIdempotency::Conflict { .. } => Ok(None),
+    let admission = store
+        .begin_operation_admission(org_id, api_product, idempotency)
+        .await?;
+    match admission.observation().clone() {
+        ObservePublicOperationIdempotency::Existing(operation_id) => {
+            admission.finish().await?;
+            Ok(OverCeilingOutcome::Existing(operation_id))
+        }
+        ObservePublicOperationIdempotency::Conflict { operation_id, .. } => {
+            drop(admission);
+            Ok(OverCeilingOutcome::Conflict { operation_id })
+        }
+        ObservePublicOperationIdempotency::Missing => {
+            drop(admission);
+            Ok(OverCeilingOutcome::Refused(refusal))
+        }
     }
 }
 
