@@ -108,6 +108,12 @@ pub(super) fn restore_upgrade_failure_reason_code(
     }
 }
 
+/// Whether the guard may request ordinary cleanup after `error`: only after a
+/// refusal, which changes no rows before any safety fact is judged.
+pub(crate) fn error_allows_ordinary_cleanup(error: &Status) -> bool {
+    error.code() == tonic::Code::FailedPrecondition
+}
+
 /// Settle a failed upgrading restore, keeping its suspend checkpoint.
 ///
 /// `cleanup_id` is the episode the activation armed, which completes to
@@ -171,12 +177,6 @@ pub(super) fn restore_upgrade_failure_reason_code(
 /// request the cleanup executor already admitted can complete to `suspended`
 /// first, leaving this call `Superseded`, and quarantining doesn't recall
 /// work it already dispatched.
-/// Whether the guard may request ordinary cleanup after `error`: only after a
-/// refusal, which changes no rows before any safety fact is judged.
-pub(crate) fn error_allows_ordinary_cleanup(error: &Status) -> bool {
-    error.code() == tonic::Code::FailedPrecondition
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is an independent input the activation's failure path already holds"
