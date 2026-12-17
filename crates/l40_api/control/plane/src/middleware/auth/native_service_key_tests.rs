@@ -416,75 +416,39 @@ fn ecw_key() -> (&'static str, String) {
 }
 
 #[tokio::test]
-async fn any_authenticated_key_names_its_tenant() -> TestResult {
+async fn key_auth_precedes_tenant_then_handler_on_both_surfaces() -> TestResult {
     let fixture = fixture().await?;
-    for (uri, credential) in [
-        ("/v1/sandboxes/sbx_1", native_key()),
-        ("/ecw/sandboxes", ecw_key()),
+    let app = tenant_app(fixture.state);
+    let upper = TENANT.to_uppercase();
+    for (uri, accepted, rejected) in [
+        (
+            "/v1/sandboxes/sbx_1",
+            native_key(),
+            ("authorization", "Bearer bad".to_string()),
+        ),
+        (
+            "/ecw/sandboxes",
+            ecw_key(),
+            ("x-api-key", "bad".to_string()),
+        ),
     ] {
-        // Upper case is accepted and attached in canonical form.
-        let (status, body) = send_tenant(
-            tenant_app(fixture.state.clone()),
-            uri,
-            credential,
-            Some(&TENANT.to_uppercase()),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
-        assert_eq!(body, TENANT, "{uri}");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_request_without_a_tenant_is_unset() -> TestResult {
-    let fixture = fixture().await?;
-    for (uri, credential) in [
-        ("/v1/sandboxes/sbx_1", native_key()),
-        ("/ecw/sandboxes", ecw_key()),
-    ] {
-        let (status, body) =
-            send_tenant(tenant_app(fixture.state.clone()), uri, credential, None).await?;
-        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
-        assert_eq!(body, "unset", "{uri}");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_tenant_that_is_not_a_uuid_or_is_nil_is_a_bad_request() -> TestResult {
-    let fixture = fixture().await?;
-    for tenant in ["acme-corp", NIL_TENANT, ""] {
-        for (uri, credential) in [
-            ("/v1/sandboxes/sbx_1", native_key()),
-            ("/ecw/sandboxes", ecw_key()),
+        for (credential, tenant, expected) in [
+            (&rejected, Some("bad"), StatusCode::UNAUTHORIZED),
+            (&rejected, Some(TENANT), StatusCode::UNAUTHORIZED),
+            (&rejected, None, StatusCode::UNAUTHORIZED),
+            (&accepted, Some("bad"), StatusCode::BAD_REQUEST),
+            (&accepted, Some(NIL_TENANT), StatusCode::BAD_REQUEST),
+            (&accepted, Some(""), StatusCode::BAD_REQUEST),
+            (&accepted, Some(upper.as_str()), StatusCode::OK),
+            (&accepted, None, StatusCode::OK),
         ] {
-            let (status, body) = send_tenant(
-                tenant_app(fixture.state.clone()),
-                uri,
-                credential,
-                Some(tenant),
-            )
-            .await?;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {tenant:?}: {body}");
+            let (status, body) = send_tenant(app.clone(), uri, credential.clone(), tenant).await?;
+            assert_eq!(status, expected, "{uri} {tenant:?}: {body}");
+            if status == StatusCode::OK {
+                assert_eq!(body, if tenant.is_some() { TENANT } else { "unset" });
+            }
         }
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_invalid_tenant_does_not_mask_a_bad_credential() -> TestResult {
-    // Key auth runs first, so an unauthenticated caller learns nothing from
-    // the tenant header.
-    let fixture = fixture().await?;
-    let (status, _) = send_tenant(
-        tenant_app(fixture.state.clone()),
-        "/v1/sandboxes/sbx_1",
-        ("authorization", "Bearer not-a-credential".to_string()),
-        Some("acme-corp"),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
     Ok(())
 }
 

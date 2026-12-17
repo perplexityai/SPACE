@@ -2,6 +2,7 @@
 //! client control frames they carry.
 
 use super::*;
+use tracing::Instrument;
 
 pub(crate) async fn attach_session(
     State(state): State<DataPlaneState>,
@@ -57,6 +58,7 @@ pub(crate) async fn attach_session(
             peer.ip(),
             session_id,
             header_token,
+            headers,
             after_seq,
             socket,
         )
@@ -69,6 +71,7 @@ pub(crate) async fn handle_socket(
     source_ip: IpAddr,
     session_id: DataPlaneSessionId,
     header_token: Option<String>,
+    headers: HeaderMap,
     after_seq: Option<u64>,
     mut socket: WebSocket,
 ) {
@@ -113,6 +116,26 @@ pub(crate) async fn handle_socket(
         send_restart_close(&mut socket, DRAINING_CLOSE_REASON).await;
         return;
     };
+    // The token may have arrived in the first frame. Only now is the
+    // caller authenticated, and the upgrade has already been answered.
+    let tenant_span = match NATIVE_TENANT_LAYER.resolve(&headers) {
+        Ok((_, span)) => span,
+        Err(error) => {
+            state.revocation_cache.forget(session_id);
+            let frame = DataPlaneServerFrame::Error {
+                code: DataPlaneErrorCode::AttachFrameInvalid,
+                message: error.to_string(),
+                retryable: false,
+                details: Vec::new(),
+            };
+            let _ = socket
+                .send(Message::Text(server_frame_json(&frame).into()))
+                .await;
+            let _ = socket.close().await;
+            return;
+        }
+    };
+    drop(headers);
     let native_session_permit = match state.native_sessions.try_acquire(session_id, attached.kind) {
         Ok(permit) => permit,
         Err(()) => {
@@ -148,7 +171,9 @@ pub(crate) async fn handle_socket(
     let _stream_permit = stream_permit;
     let _native_session_permit = native_session_permit;
     let revocation_cache = Arc::clone(&state.revocation_cache);
-    bridge_attached_session(state, session_id, attached, after_seq, socket).await;
+    bridge_attached_session(state, session_id, attached, after_seq, socket)
+        .instrument(tenant_span)
+        .await;
     revocation_cache.forget(session_id);
 }
 

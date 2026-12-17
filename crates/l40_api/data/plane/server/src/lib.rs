@@ -25,7 +25,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::{
     Json, Router,
-    routing::{MethodFilter, any, get, on, post},
+    routing::{MethodFilter, MethodRouter, any, get, on, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dashmap::{DashMap, mapref::entry::Entry};
@@ -748,6 +748,33 @@ fn refuse_ecw_tenant(error: pplx_space_tenant_http::InvalidTenant) -> Response {
     EcwProxyError::bad_request(error.to_string()).into_response()
 }
 
+/// The route lookup authenticates the credential. Pass its result to the
+/// handler so it neither repeats the lookup nor uses a different route.
+async fn require_envd_auth(
+    State(state): State<DataPlaneState>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Result<Response, EcwProxyError> {
+    let route = resolve_ecw_envd_route(&state, request.headers()).await?;
+    request.extensions_mut().insert(route);
+    Ok(next.run(request).await)
+}
+
+/// Refuse new streams before waiting for auth on a draining replica. The
+/// unary form of StreamInput remains available during a drain.
+async fn check_envd_stream_drain(
+    State((state, kind)): State<(DataPlaneState, &'static str)>,
+    request: Request<Body>,
+    next: Next,
+) -> Result<Response, EcwProxyError> {
+    if kind != ECW_PROCESS_INPUT_STREAM_KIND
+        || ecw_process::is_connect_json_stream_request(request.headers())
+    {
+        refuse_new_ecw_stream_while_draining(&state, kind)?;
+    }
+    Ok(next.run(request).await)
+}
+
 fn router(state: DataPlaneState) -> Router {
     let http_span_metadata = DataPlaneHttpSpanMetadata::new(Arc::clone(&state.ecw_hosts));
     let native_files = match state.native_files {
@@ -755,9 +782,9 @@ fn router(state: DataPlaneState) -> Router {
         None => Router::new(),
     };
 
-    // Every data-plane API route runs the tenant layer. Probes and the
-    // proxies to sandbox ports do not: they carry the caller's own traffic,
-    // whose `x-tenant-id` (a common application header) is forwarded as is.
+    // Native files forward the original headers to native_file_access_router,
+    // which already resolves the tenant inside key auth. WebSocket clients
+    // may authenticate in their first frame, after the HTTP upgrade.
     let native_api = Router::new()
         .route(
             native_routes::ATTACH_SESSION.runtime_path(),
@@ -773,95 +800,115 @@ fn router(state: DataPlaneState) -> Router {
                 native_method_filter(native_routes::STREAM_SESSION_EVENTS.method()),
                 session_events,
             )
+            .route_layer(middleware::from_fn_with_state(
+                NATIVE_TENANT_LAYER,
+                pplx_space_tenant_http::resolve_tenant,
+            ))
+            .route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                native::require_events_auth,
+            ))
             .fallback(native_method_not_allowed),
         )
-        .merge(native_files)
-        .layer(middleware::from_fn_with_state(
-            NATIVE_TENANT_LAYER,
-            pplx_space_tenant_http::resolve_tenant,
-        ));
+        .merge(native_files);
+
+    let envd = |methods: MethodRouter<DataPlaneState>| {
+        methods
+            .route_layer(middleware::from_fn_with_state(
+                ECW_TENANT_LAYER,
+                pplx_space_tenant_http::resolve_tenant,
+            ))
+            .route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                require_envd_auth,
+            ))
+            .fallback(unsupported_ecw_envd_method)
+    };
+    let envd_stream = |methods, kind: &'static str| {
+        envd(methods).route_layer(middleware::from_fn_with_state(
+            (state.clone(), kind),
+            check_envd_stream_drain,
+        ))
+    };
     let ecw_envd_api = Router::new()
         .route(
             "/files",
-            get(ecw_files::read_file)
-                .post(ecw_files::write_file)
-                .fallback(unsupported_ecw_envd_method),
+            envd(get(ecw_files::read_file).post(ecw_files::write_file)),
         )
         .route(
             "/filesystem.Filesystem/Stat",
-            post(ecw_files::filesystem_stat).fallback(unsupported_ecw_envd_method),
+            envd(post(ecw_files::filesystem_stat)),
         )
         .route(
             "/filesystem.Filesystem/ListDir",
-            post(ecw_files::filesystem_list_dir).fallback(unsupported_ecw_envd_method),
+            envd(post(ecw_files::filesystem_list_dir)),
         )
         .route(
             "/filesystem.Filesystem/MakeDir",
-            post(ecw_files::filesystem_make_dir).fallback(unsupported_ecw_envd_method),
+            envd(post(ecw_files::filesystem_make_dir)),
         )
         .route(
             "/filesystem.Filesystem/Move",
-            post(ecw_files::filesystem_move).fallback(unsupported_ecw_envd_method),
+            envd(post(ecw_files::filesystem_move)),
         )
         .route(
             "/filesystem.Filesystem/Remove",
-            post(ecw_files::filesystem_remove).fallback(unsupported_ecw_envd_method),
+            envd(post(ecw_files::filesystem_remove)),
         )
         .route(
             "/filesystem.Filesystem/WatchDir",
-            post(ecw_files::e2b_watch_dir).fallback(unsupported_ecw_envd_method),
+            envd_stream(post(ecw_files::e2b_watch_dir), ECW_FILE_WATCH_STREAM_KIND),
         )
         .route(
             "/filesystem.Filesystem/CreateWatcher",
-            post(ecw_files::e2b_create_watcher).fallback(unsupported_ecw_envd_method),
+            envd(post(ecw_files::e2b_create_watcher)),
         )
         .route(
             "/filesystem.Filesystem/GetWatcherEvents",
-            post(ecw_files::e2b_get_watcher_events).fallback(unsupported_ecw_envd_method),
+            envd(post(ecw_files::e2b_get_watcher_events)),
         )
         .route(
             "/filesystem.Filesystem/RemoveWatcher",
-            post(ecw_files::e2b_remove_watcher).fallback(unsupported_ecw_envd_method),
+            envd(post(ecw_files::e2b_remove_watcher)),
         )
         .route(
             "/process.Process/List",
-            post(ecw_process::process_list).fallback(unsupported_ecw_envd_method),
+            envd(post(ecw_process::process_list)),
         )
         .route(
             "/process.Process/Start",
-            post(ecw_process::process_start).fallback(unsupported_ecw_envd_method),
+            envd_stream(post(ecw_process::process_start), ECW_PROCESS_STREAM_KIND),
         )
         .route(
             "/process.Process/Connect",
-            post(ecw_process::process_connect).fallback(unsupported_ecw_envd_method),
+            envd_stream(post(ecw_process::process_connect), ECW_PROCESS_STREAM_KIND),
         )
         .route(
             "/process.Process/Update",
-            post(ecw_process::process_update).fallback(unsupported_ecw_envd_method),
+            envd(post(ecw_process::process_update)),
         )
         .route(
             "/process.Process/StreamInput",
-            post(ecw_process::process_stream_input).fallback(unsupported_ecw_envd_method),
+            envd_stream(
+                post(ecw_process::process_stream_input),
+                ECW_PROCESS_INPUT_STREAM_KIND,
+            ),
         )
         .route(
             "/process.Process/SendInput",
-            post(ecw_process::process_send_input).fallback(unsupported_ecw_envd_method),
+            envd(post(ecw_process::process_send_input)),
         )
         .route(
             "/process.Process/SendSignal",
-            post(ecw_process::process_send_signal).fallback(unsupported_ecw_envd_method),
+            envd(post(ecw_process::process_send_signal)),
         )
         .route(
             "/process.Process/CloseStdin",
-            post(ecw_process::process_close_stdin).fallback(unsupported_ecw_envd_method),
+            envd(post(ecw_process::process_close_stdin)),
         )
         .route("/metrics", any(unsupported_ecw_envd_endpoint))
         .route("/envs", any(unsupported_ecw_envd_endpoint))
-        .route("/files/compose", any(unsupported_ecw_envd_endpoint))
-        .layer(middleware::from_fn_with_state(
-            ECW_TENANT_LAYER,
-            pplx_space_tenant_http::resolve_tenant,
-        ));
+        .route("/files/compose", any(unsupported_ecw_envd_endpoint));
 
     Router::new()
         .route("/healthz", get(|| async { "ok" }))

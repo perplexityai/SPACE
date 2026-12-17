@@ -1,10 +1,11 @@
-//! `x-tenant-id` at the HTTP edge: the tenant layer every native, ECW and
-//! data plane API route runs, shared by `space-api` and the data plane.
+//! Resolve `x-tenant-id` after authentication on native and ECW API routes,
+//! shared by `space-api` and the data plane.
 //!
 //! The layer parses the header with [`Tenant::from_header_values`]. No
 //! header is [`Tenant::Unset`] and the request goes on; one hyphenated,
 //! non-nil UUID is [`Tenant::Named`]; an empty, repeated, non-UUID or nil
-//! value is refused with 400 in the surface's own error envelope. SPACE
+//! value is refused with 400 in the surface's own error envelope. An
+//! upgraded WebSocket receives an error frame instead. SPACE
 //! trusts the caller and runs no other check on the value. See
 //! `docs/space/rfcs/2026-12-07-tenant-identity.md`.
 //!
@@ -81,34 +82,41 @@ impl TenantLayer {
     pub const fn surface(self) -> &'static str {
         self.surface
     }
+
+    /// Resolve and count an authenticated request. WebSockets can only do
+    /// this after the upgrade when the credential arrives in a frame.
+    pub fn resolve(self, headers: &HeaderMap) -> Result<(Tenant, tracing::Span), InvalidTenant> {
+        let tenant = tenant_from_headers(headers)?;
+        let (source, span) = match tenant {
+            Tenant::Named(id) => (
+                TenantSource::Header,
+                tracing::info_span!("tenant", tenant_id = %id),
+            ),
+            Tenant::Unset => (
+                TenantSource::Unset,
+                tracing::info_span!("tenant", tenant_id = "unset"),
+            ),
+        };
+        counter(
+            "space.api.tenant_resolved",
+            1,
+            &[tag("surface", self.surface), tag("source", source)],
+        );
+        Ok((tenant, span))
+    }
 }
 
-/// The tenant layer: mount with
+/// Mount inside authentication with
 /// `axum::middleware::from_fn_with_state(layer, resolve_tenant)`.
 pub async fn resolve_tenant(
     State(layer): State<TenantLayer>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let tenant = match tenant_from_headers(request.headers()) {
-        Ok(tenant) => tenant,
+    let (tenant, span) = match layer.resolve(request.headers()) {
+        Ok(resolved) => resolved,
         Err(error) => return (layer.refuse)(error),
     };
-    let (source, span) = match tenant {
-        Tenant::Named(id) => (
-            TenantSource::Header,
-            tracing::info_span!("tenant", tenant_id = %id),
-        ),
-        Tenant::Unset => (
-            TenantSource::Unset,
-            tracing::info_span!("tenant", tenant_id = "unset"),
-        ),
-    };
-    counter(
-        "space.api.tenant_resolved",
-        1,
-        &[tag("surface", layer.surface), tag("source", source)],
-    );
     request.extensions_mut().insert(tenant);
     next.run(request).instrument(span).await
 }

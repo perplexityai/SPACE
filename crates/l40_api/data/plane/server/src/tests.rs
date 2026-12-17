@@ -312,107 +312,73 @@ async fn malformed_data_plane_token_is_unauthorized_on_every_native_route() {
     }
 }
 
-const BAD_TENANTS: [&str; 4] = [
-    "acme-corp",
-    "12345",
-    "00000000-0000-0000-0000-000000000000",
-    "",
-];
+pub(super) const VALID_TENANT: &str = "7d444840-9dc0-11d1-b245-5ffdce74fad2";
 
-/// A bad `x-tenant-id` is a 400 in the data-plane envelope on the native
-/// API routes, before the handler reads the token.
 #[tokio::test]
-async fn bad_tenant_is_a_bad_request_on_native_data_plane_routes() {
-    if !pplx_space_test_env::enter_test_process(&[(
-        "SPACE_INTERNAL_RPC_INSECURE_DEV",
-        Some(std::ffi::OsStr::new("true")),
-    )]) {
+async fn envd_auth_precedes_tenant_then_process_list() {
+    if !pplx_space_test_env::enter_test_process(&[
+        (
+            "SPACE_INTERNAL_RPC_INSECURE_DEV",
+            Some(std::ffi::OsStr::new("true")),
+        ),
+        ("SPACE_INTERNAL_TOKEN", Some(std::ffi::OsStr::new("test"))),
+    ]) {
         return;
     }
 
-    let app = router(test_data_plane_state().await);
-    let process = DataPlaneSessionId::Process(Default::default());
-    let path = format!("/v1/sessions/{process}/events");
-    for tenant in BAD_TENANTS {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(&path)
-                    .header(pplx_space_tenant_http::TENANT_ID_HEADER, tenant)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+    // Only the accepted token has a cached route. The resolver rejects all
+    // others, and the worker answers List with an empty process list.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let service = Router::new().fallback(|uri: Uri| async move {
+        match uri.path().rsplit('/').next().unwrap() {
+            "Check" => grpc_test_response(vec![8, 1]),
+            "SpacedListProcesses" => grpc_test_response(Vec::new()),
+            _ => tonic::Status::unauthenticated("invalid token").into_http::<Body>(),
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    let mut state = test_data_plane_state_with_ecw_hosts().await;
+    state.cluster_api = ClusterApiClients::service_only(
+        pplx_space_node_api_client::cluster::connect(endpoint.clone(), "test")
             .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{tenant:?}");
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        let body = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
-        assert_eq!(
-            body.pointer("/error/code"),
-            Some(&serde_json::json!("invalid_request")),
-            "{tenant:?}"
-        );
-    }
-}
+            .unwrap(),
+    );
+    let id = SandboxId::new();
+    let host = format!("{ECW_ENVD_PORT}-{id}.example.test");
+    let mut route = ecw_resolved_route(id, 1, backend_endpoint(&endpoint));
+    route.origin.envd_access_token_sha256 = Some(token_sha256("accepted"));
+    state
+        .route_cache
+        .remember_ecw(route.origin.cache_key(), route, state.route_cache_ttl);
+    let app = router(state);
 
-/// A bad `x-tenant-id` is a 400 in the envd envelope on the ECW envd routes.
-#[tokio::test]
-async fn bad_tenant_is_a_bad_request_on_ecw_envd_routes() {
-    if !pplx_space_test_env::enter_test_process(&[(
-        "SPACE_INTERNAL_RPC_INSECURE_DEV",
-        Some(std::ffi::OsStr::new("true")),
-    )]) {
-        return;
-    }
-
-    let app = router(test_data_plane_state_with_ecw_hosts().await);
-    for tenant in BAD_TENANTS {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get("/files/compose")
-                    .header(
-                        header::HOST,
-                        format!("{ECW_ENVD_PORT}-{}.example.test", SandboxId::new()),
-                    )
-                    .header(pplx_space_tenant_http::TENANT_ID_HEADER, tenant)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{tenant:?}");
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        let body = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
-        assert_eq!(body["code"], 400, "{tenant:?}");
-    }
-}
-
-/// A valid or absent `x-tenant-id` passes the layer to the route.
-#[tokio::test]
-async fn valid_or_absent_tenant_reaches_the_ecw_envd_route() {
-    if !pplx_space_test_env::enter_test_process(&[(
-        "SPACE_INTERNAL_RPC_INSECURE_DEV",
-        Some(std::ffi::OsStr::new("true")),
-    )]) {
-        return;
-    }
-
-    let app = router(test_data_plane_state_with_ecw_hosts().await);
-    for tenant in [None, Some("7d444840-9dc0-11d1-b245-5ffdce74fad2")] {
-        let mut request = Request::get("/files/compose").header(
-            header::HOST,
-            format!("{ECW_ENVD_PORT}-{}.example.test", SandboxId::new()),
-        );
+    for (token, tenant, expected) in [
+        ("rejected", Some("bad"), StatusCode::UNAUTHORIZED),
+        ("rejected", Some(VALID_TENANT), StatusCode::UNAUTHORIZED),
+        ("rejected", None, StatusCode::UNAUTHORIZED),
+        ("accepted", Some("bad"), StatusCode::BAD_REQUEST),
+        ("accepted", Some(VALID_TENANT), StatusCode::OK),
+        ("accepted", None, StatusCode::OK),
+    ] {
+        let mut request = Request::post("/process.Process/List")
+            .header(header::HOST, &host)
+            .header(ECW_ENVD_ACCESS_TOKEN_HEADER, token);
         if let Some(tenant) = tenant {
-            request = request.header(pplx_space_tenant_http::TENANT_ID_HEADER, tenant);
+            request = request.header("x-tenant-id", tenant);
         }
         let response = app
             .clone()
             .oneshot(request.body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{tenant:?}");
+        assert_eq!(response.status(), expected, "{token} {tenant:?}");
+        if expected == StatusCode::BAD_REQUEST {
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let body = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+            assert_eq!(body["code"], 400);
+            assert!(body["message"].as_str().unwrap().contains("x-tenant-id"));
+        }
     }
 }
 

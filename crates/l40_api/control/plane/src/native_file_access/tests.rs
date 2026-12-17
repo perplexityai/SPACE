@@ -171,7 +171,8 @@ fn is_idempotency_conflict(outcome: &Prepared) -> bool {
 }
 
 /// A request without a valid credential gets exactly what its public route
-/// answers: the 401 envelope, carrying the edge's request id.
+/// answers: the 401 envelope, carrying the edge's request id, even when the
+/// tenant header would fail validation.
 #[tokio::test]
 async fn a_request_without_valid_credentials_is_refused_as_its_route_refuses_it() -> TestDbResult<()>
 {
@@ -181,6 +182,7 @@ async fn a_request_without_valid_credentials_is_refused_as_its_route_refuses_it(
         let headers: Vec<(&str, &str)> = credential
             .map(|credential| ("authorization", credential))
             .into_iter()
+            .chain([("x-tenant-id", "bad")])
             .collect();
         let Authorized::Refused(refused) = authorize(
             &fixture,
@@ -203,6 +205,7 @@ async fn a_request_without_valid_credentials_is_refused_as_its_route_refuses_it(
             .method("POST")
             .uri(format!("/v1/sandboxes/{sandbox_id}/files:stat"))
             .header("content-type", "application/json")
+            .header("x-tenant-id", "bad")
             .header("x-request-id", REQUEST_ID);
         if let Some(credential) = credential {
             public = public.header("authorization", credential);

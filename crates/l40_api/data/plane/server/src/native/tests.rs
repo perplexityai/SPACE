@@ -779,6 +779,61 @@ async fn fake_state(endpoint: &str) -> DataPlaneState {
     state
 }
 
+#[tokio::test]
+async fn native_auth_precedes_tenant_then_session_events() {
+    use crate::tests::VALID_TENANT;
+
+    if !binding_fake_test_process() {
+        return;
+    }
+    let id = DataPlaneSessionId::new_for_kind(SessionKind::Process);
+    let fake = spawn_journal_fake(id, true, Arc::new(|_, _| vec![connected(), exited()])).await;
+    let app = router(fake_state(&fake.endpoint).await);
+    let refused = spawn_route_refusing_fake(|_| tonic::Status::unauthenticated("expired")).await;
+    let expired = router(fake_state(&refused).await);
+    let bearer = format!("Bearer {DATA_PLANE_TOKEN_PREFIX}{}", "c".repeat(64));
+    let token = Some(bearer.as_str());
+    for (router, auth, tenant, expected) in [
+        (&app, None, Some("bad"), StatusCode::UNAUTHORIZED),
+        (
+            &app,
+            Some("Bearer bad"),
+            Some("bad"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (&expired, token, Some("bad"), StatusCode::UNAUTHORIZED),
+        (
+            &expired,
+            token,
+            Some(VALID_TENANT),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (&expired, token, None, StatusCode::UNAUTHORIZED),
+        (&app, token, Some("bad"), StatusCode::BAD_REQUEST),
+        (&app, token, Some(VALID_TENANT), StatusCode::OK),
+        (&app, token, None, StatusCode::OK),
+    ] {
+        let mut request = Request::get(format!("/v1/sessions/{id}/events"));
+        if let Some(auth) = auth {
+            request = request.header(header::AUTHORIZATION, auth);
+        }
+        if let Some(tenant) = tenant {
+            request = request.header("x-tenant-id", tenant);
+        }
+        let response =
+            tower::ServiceExt::oneshot(router.clone(), request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+        assert_eq!(response.status(), expected, "{auth:?} {tenant:?}");
+        if expected == StatusCode::BAD_REQUEST {
+            assert_eq!(
+                error_body(response).await["error"]["code"],
+                "invalid_request"
+            );
+        }
+    }
+}
+
 async fn get_session_events(
     state: &DataPlaneState,
     session_id: DataPlaneSessionId,
@@ -2364,18 +2419,20 @@ async fn attach_native_websocket_with(
     ping_interval: Option<Duration>,
 ) -> tokio::net::TcpStream {
     let (tcp, response) =
-        request_native_websocket(endpoint, session_id, query, ping_interval).await;
+        request_native_websocket(endpoint, session_id, query, ping_interval, None).await;
     assert!(response.starts_with(b"HTTP/1.1 101"));
     tcp
 }
 
 /// Sends a native WebSocket attach request, returning the connection and the
-/// head of the response to it.
+/// head of the response to it. With `first_frame_tenant`, send that tenant
+/// instead of a bearer header so the test can authenticate in a frame.
 async fn request_native_websocket(
     endpoint: &str,
     session_id: DataPlaneSessionId,
     query: &str,
     ping_interval: Option<Duration>,
+    first_frame_tenant: Option<&str>,
 ) -> (tokio::net::TcpStream, Vec<u8>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut state = crate::tests::test_data_plane_state().await;
@@ -2399,16 +2456,22 @@ async fn request_native_websocket(
         .unwrap();
     });
     let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let headers = match first_frame_tenant {
+        Some(tenant) => format!("x-tenant-id: {tenant}"),
+        None => format!(
+            "Authorization: Bearer {DATA_PLANE_TOKEN_PREFIX}{}",
+            "c".repeat(64)
+        ),
+    };
     tcp.write_all(
         format!(
             "GET /v1/sessions/{session_id}/attach{query} HTTP/1.1\r\n\
              Host: data-plane.test\r\n\
-             Authorization: Bearer {DATA_PLANE_TOKEN_PREFIX}{}\r\n\
+             {headers}\r\n\
              Connection: Upgrade\r\n\
              Upgrade: websocket\r\n\
              Sec-WebSocket-Version: 13\r\n\
              Sec-WebSocket-Key: {}\r\n\r\n",
-            "c".repeat(64),
             BASE64_STANDARD.encode(b"native-test-nonc"),
         )
         .as_bytes(),
@@ -2452,7 +2515,7 @@ async fn websocket_after_seq_is_one_output_position() {
     let session_id = DataPlaneSessionId::new_for_kind(SessionKind::FileWatch);
     let endpoint = spawn_backend_failure_fake(session_id, BackendFailure::ResizeRefused).await;
     let (_tcp, response) =
-        request_native_websocket(&endpoint, session_id, "?after_seq=1", None).await;
+        request_native_websocket(&endpoint, session_id, "?after_seq=1", None, None).await;
     assert!(
         response.starts_with(b"HTTP/1.1 400"),
         "{}",
@@ -2507,6 +2570,33 @@ async fn send_websocket_text(tcp: &mut tokio::net::TcpStream, text: &str) {
     let mut frame = vec![0x81, 0x80 | len, 0, 0, 0, 0];
     frame.extend_from_slice(text.as_bytes());
     tcp.write_all(&frame).await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_first_frame_auth_precedes_tenant_validation() {
+    if !binding_fake_test_process() {
+        return;
+    }
+    let id = DataPlaneSessionId::new_for_kind(SessionKind::Process);
+    let fake = spawn_journal_fake(id, true, Arc::new(|_, _| vec![connected()])).await;
+    let valid = format!("{DATA_PLANE_TOKEN_PREFIX}{}", "c".repeat(64));
+    for (token, expected) in [
+        ("bad", "invalid_token"),
+        (valid.as_str(), "attach_frame_invalid"),
+    ] {
+        let (mut tcp, head) =
+            request_native_websocket(&fake.endpoint, id, "", None, Some("bad")).await;
+        assert!(head.starts_with(b"HTTP/1.1 101"));
+        send_websocket_text(
+            &mut tcp,
+            &serde_json::json!({"type":"attach", "token":token}).to_string(),
+        )
+        .await;
+        let (_, payload) = crate::tests::read_server_frame(&mut tcp).await;
+        let frame: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(frame["code"], expected, "{frame}");
+    }
+    assert!(fake.opens.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

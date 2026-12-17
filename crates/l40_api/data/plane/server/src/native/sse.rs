@@ -2,13 +2,20 @@
 
 use super::*;
 
-pub(crate) async fn session_events(
+#[derive(Clone)]
+pub(crate) struct AuthenticatedEvents {
+    attached: AttachedSession,
+    token: String,
+    last_event_id: Option<u64>,
+}
+
+pub(crate) async fn require_events_auth(
     State(state): State<DataPlaneState>,
     Path(session_id): Path<String>,
-    headers: HeaderMap,
-    uri: Uri,
+    mut request: Request<Body>,
+    next: Next,
 ) -> Response {
-    if let Err(error) = reject_query_tokens(uri.query()) {
+    if let Err(error) = reject_query_tokens(request.uri().query()) {
         return error.into_response();
     }
     let session_id = match session_id.parse::<DataPlaneSessionId>() {
@@ -37,7 +44,8 @@ pub(crate) async fn session_events(
             ResponseKind::Validation,
         );
     }
-    let token = match token_from_headers(&headers) {
+    let headers = request.headers();
+    let token = match token_from_headers(headers) {
         Ok(Some(token)) => token,
         Ok(None) => {
             return data_plane_http_error(
@@ -54,7 +62,7 @@ pub(crate) async fn session_events(
     if state.drain_started.is_cancelled() {
         return native_draining_response(session_id.kind().as_str());
     }
-    let last_event_id = match last_event_id(&headers) {
+    let last_event_id = match last_event_id(headers) {
         Ok(last_event_id) => last_event_id,
         Err(message) => {
             return data_plane_http_error(
@@ -79,7 +87,7 @@ pub(crate) async fn session_events(
             &state,
             session_id,
             &token,
-            attach_route_wait(&headers),
+            attach_route_wait(headers),
         ) => attached,
     };
     let attached = match attached {
@@ -93,6 +101,29 @@ pub(crate) async fn session_events(
     if state.drain_started.is_cancelled() {
         return native_draining_response(session_id.kind().as_str());
     }
+    request.extensions_mut().insert(AuthenticatedEvents {
+        attached,
+        token,
+        last_event_id,
+    });
+    let response = next.run(request).await;
+    // A refusal (including a bad tenant) has no stream to clean up the
+    // revocation entry installed by route resolution.
+    if !response.status().is_success() {
+        state.revocation_cache.forget(session_id);
+    }
+    response
+}
+
+pub(crate) async fn session_events(
+    State(state): State<DataPlaneState>,
+    axum::Extension(AuthenticatedEvents {
+        attached,
+        token,
+        last_event_id,
+    }): axum::Extension<AuthenticatedEvents>,
+) -> Response {
+    let session_id = attached.session_id;
     let stream_permit = match state.attached_streams.try_acquire_attached(&attached) {
         Ok(permit) => permit,
         Err(limit) => {
