@@ -113,8 +113,10 @@ pre-push:
         set -eu
         if [ -n "${SPACE_MIGRATION_GUARD_BASE:-}" ]; then
           migration_base="${SPACE_MIGRATION_GUARD_BASE}"
+        elif git rev-parse --verify origin/main >/dev/null 2>&1; then
+          migration_base="origin/main"
         else
-          migration_base="$(git merge-base HEAD origin/main 2>/dev/null || true)"
+          migration_base=""
         fi
         if [ -n "${migration_base}" ]; then
           export MIGRATION_VERSION_GUARD_BASE_REF="${migration_base}"
