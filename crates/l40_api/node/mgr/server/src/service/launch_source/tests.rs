@@ -159,5 +159,5 @@ fn only_a_trial_of_instance_holds_back_work_on_it() {
 fn a_failed_lineage_lookup_fails_closed() {
     let directory = tempfile::tempdir().unwrap();
     let open = || File::open(directory.path()).unwrap();
-    assert!(lineage(&open(), &open()).is_err());
+    lineage(&open(), &open()).unwrap_err();
 }

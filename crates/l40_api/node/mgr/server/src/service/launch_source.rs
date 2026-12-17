@@ -214,7 +214,7 @@ pub(super) fn state_of(instance: &File, clone: &File) -> Result<AttemptDiskState
     })
 }
 
-/// `None` only for subvolumes outside one lineage: a failed lookup is an error.
+/// `None` only for two subvolumes with UUIDs outside one lineage; else an error.
 fn lineage(instance: &File, clone: &File) -> Result<Option<AttemptDiskState>, Status> {
     let info = |directory: &File| {
         artifact_fs::btrfs::info(directory)
@@ -231,7 +231,8 @@ fn lineage(instance: &File, clone: &File) -> Result<Option<AttemptDiskState>, St
         (Some(_), Some(clone_uuid)) if instance.parent_uuid == Some(clone_uuid) => {
             Some(AttemptDiskState::Committed)
         }
-        _ => None,
+        (Some(_), Some(_)) => None,
+        _ => return Err(Status::failed_precondition("attempt disk lacks a UUID")),
     })
 }
 
