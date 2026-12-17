@@ -107,7 +107,6 @@ space_rust_test(
     crate_name = "grpc_server_timing",
     crate_root = "tests/grpc_server_timing.rs",
     edition = "2024",
-    tags = ["external"],
     visibility = ["//visibility:public"],
     deps = [
         ":lib",

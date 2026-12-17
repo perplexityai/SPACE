@@ -42,6 +42,7 @@ bazel_dep(name = "redis", version = "7.2.4.bcr.2", dev_dependency = True)
 bazel_dep(name = "rules_distroless", version = "0.11.2", dev_dependency = True)
 bazel_dep(name = "rules_helm", version = "0.39.0", dev_dependency = True)
 bazel_dep(name = "rules_itest", version = "0.0.61", dev_dependency = True)
+bazel_dep(name = "rules_java", version = "9.3.0", dev_dependency = True)
 bazel_dep(name = "rules_nodejs", version = "6.7.7", dev_dependency = True)
 bazel_dep(name = "rules_oci", version = "2.3.5", dev_dependency = True)
 bazel_dep(name = "rules_pkg", version = "1.2.0", dev_dependency = True)
@@ -187,6 +188,101 @@ http_file(
     executable = True,
     sha256 = "c219124f3f00cb8fb522b2557166d9297850006636558c95efbeb3776ac1e3c7",
     urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_MacOS_x86_64"],
+)
+
+# Pinned squawk v2.69.0 binary for Postgres migration linting (matches
+# SQUAWK_CLI_PACKAGE=squawk-cli==2.69.0 in scripts/check-postgres-migrations-squawk.sh).
+http_file(
+    name = "squawk_linux_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "squawk",
+    executable = True,
+    sha256 = "9af8b2b54135ab236389122bce6c9edc40a8db4347e77d19079f19dcceddc737",
+    urls = ["https://github.com/sbdchd/squawk/releases/download/v2.69.0/squawk-linux-x64"],
+)
+
+http_file(
+    name = "squawk_linux_aarch64",
+    dev_dependency = True,
+    downloaded_file_path = "squawk",
+    executable = True,
+    sha256 = "62ff9bc40a77a10b0a5b3784e81dbeca6b1c4225acf707791006a1d1feb59183",
+    urls = ["https://github.com/sbdchd/squawk/releases/download/v2.69.0/squawk-linux-arm64"],
+)
+
+http_file(
+    name = "squawk_darwin_arm64",
+    dev_dependency = True,
+    downloaded_file_path = "squawk",
+    executable = True,
+    sha256 = "209158e42765fb6b2aeb5afff7ddd012f7a03d6bca06f0339204af87c45b5a52",
+    urls = ["https://github.com/sbdchd/squawk/releases/download/v2.69.0/squawk-darwin-arm64"],
+)
+
+http_file(
+    name = "squawk_darwin_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "squawk",
+    executable = True,
+    sha256 = "69de36b42e05363cab5933b98bfb7e3a59038b6a3677c97e2abe10d82928d444",
+    urls = ["https://github.com/sbdchd/squawk/releases/download/v2.69.0/squawk-darwin-x64"],
+)
+
+# Pinned protoc 35.0 for the shim Go proto drift test so generated .pb.go
+# headers match legacy CI's PROTOC_VERSION=35.0 while both pipelines coexist.
+_PROTOC_35_0_BUILD_FILE_CONTENT = 'exports_files(["bin/protoc"])\n'
+
+http_archive(
+    name = "protoc_35_0_linux_x86_64",
+    build_file_content = _PROTOC_35_0_BUILD_FILE_CONTENT,
+    dev_dependency = True,
+    sha256 = "a45cda0989c17dd950db55f6fbe1e5814c50fda08e87aa422980ac1f89dddbbc",
+    urls = ["https://github.com/protocolbuffers/protobuf/releases/download/v35.0/protoc-35.0-linux-x86_64.zip"],
+)
+
+http_archive(
+    name = "protoc_35_0_linux_aarch64",
+    build_file_content = _PROTOC_35_0_BUILD_FILE_CONTENT,
+    dev_dependency = True,
+    sha256 = "36b518ac14d90351cc6598228ed2bbe5afe4e357b1af470b07e0ec1609875de2",
+    urls = ["https://github.com/protocolbuffers/protobuf/releases/download/v35.0/protoc-35.0-linux-aarch_64.zip"],
+)
+
+http_archive(
+    name = "protoc_35_0_darwin_arm64",
+    build_file_content = _PROTOC_35_0_BUILD_FILE_CONTENT,
+    dev_dependency = True,
+    sha256 = "45444963204757fd3e2fbe304bc1fdadfb488d8556ff099c4cc06575eab88976",
+    urls = ["https://github.com/protocolbuffers/protobuf/releases/download/v35.0/protoc-35.0-osx-aarch_64.zip"],
+)
+
+http_archive(
+    name = "protoc_35_0_darwin_x86_64",
+    build_file_content = _PROTOC_35_0_BUILD_FILE_CONTENT,
+    dev_dependency = True,
+    sha256 = "3580c2d115fccb5b0239960c8f70f8da14787b1973a46b2f39c315ad71c11e01",
+    urls = ["https://github.com/protocolbuffers/protobuf/releases/download/v35.0/protoc-35.0-osx-x86_64.zip"],
+)
+
+# Subchart of infra/space/kind/charts/datadog-agent-local, pinned to the
+# version and digest in that chart's Chart.lock and the upstream Helm index.
+http_file(
+    name = "datadog_helm_chart",
+    dev_dependency = True,
+    downloaded_file_path = "datadog-3.233.0.tgz",
+    sha256 = "4a2d2fa9b1e5f40ca077b4ceef2dc704affccbd0c4dff28bb0e889b15da7c2a6",
+    urls = ["https://github.com/DataDog/helm-charts/releases/download/datadog-3.233.0/datadog-3.233.0.tgz"],
+)
+
+# OpenAPI Generator v7.25.0, the release scripts/check-m1-sdk-generation.sh
+# takes as a container image. The digest matches Maven Central's published
+# SHA-1 for the same file (56a9bb79e3bb565f477eddca2c6daa288a9c6f35).
+http_file(
+    name = "openapi_generator_cli",
+    dev_dependency = True,
+    downloaded_file_path = "openapi-generator-cli-7.25.0.jar",
+    sha256 = "41ce4f6b07f196676439d710759fa1ced7a08066d06ff1bf314681470289efae",
+    urls = ["https://repo1.maven.org/maven2/org/openapitools/openapi-generator-cli/7.25.0/openapi-generator-cli-7.25.0.jar"],
 )
 
 bazel_lib_toolchains = use_extension("@bazel_lib//lib:extensions.bzl", "toolchains", dev_dependency = True)
@@ -463,6 +559,21 @@ go_sdk.nogo(
 
 go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps", dev_dependency = True)
 go_deps.from_file(go_mod = "//shim:go.mod")
+
+# rules_helm transitively pulls google.golang.org/protobuf v1.36.12-0... (which
+# embeds PreRelease = "devel" in protoc-gen-go headers). Pin to shim/go.mod's
+# release tag v1.36.11 so go_proto_library output matches checked-in .pb.go files.
+go_deps.archive_override(
+    path = "google.golang.org/protobuf",
+    sha256 = "517b935001f3d43640489cd1aab531a3ed5927fb34379fa6cb1c1a514e9cb8e8",
+    strip_prefix = "protobuf-go-1.36.11",
+    urls = ["https://github.com/protocolbuffers/protobuf-go/archive/refs/tags/v1.36.11.tar.gz"],
+)
+go_deps.module(
+    path = "google.golang.org/grpc/cmd/protoc-gen-go-grpc",
+    sum = "h1:/WILD1UcXj/ujCxgoL/DvRgt2CP3txG8+FwkUbb9110=",
+    version = "v1.6.1",
+)
 go_deps.gazelle_default_attributes(directives = ["gazelle:proto disable_global"])
 use_repo(
     go_deps,
@@ -487,6 +598,7 @@ use_repo(
     "io_opentelemetry_go_otel_trace",
     "io_opentelemetry_go_proto_otlp",
     "org_golang_google_grpc",
+    "org_golang_google_grpc_cmd_protoc_gen_go_grpc",
     "org_golang_google_protobuf",
     "org_golang_x_sys",
 )
@@ -524,6 +636,7 @@ archive_override(
 # `systemtest` targets receive KUBECONFIG and Kind cluster outputs in addition
 # to `systemtest.ports`.
 register_toolchains(
+    "//bazel/squawk:all",
     "//bazel/systemtest/runner:kind_runner_toolchain",
     "@rules_systemtest_src//toolchains:all",
     dev_dependency = True,

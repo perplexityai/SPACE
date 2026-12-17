@@ -27,6 +27,7 @@
 # gazelle:ts_resolve_global process //:node_modules/@types/node
 
 load("@aspect_rules_js//js:defs.bzl", "js_library")
+load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("@npm//:defs.bzl", "npm_link_all_packages")
 
 npm_link_all_packages(name = "node_modules")
@@ -380,6 +381,7 @@ filegroup(
     srcs = _WORKSPACE_CRATE_SOURCES,
     visibility = [
         "//bazel:__pkg__",
+        "//crates/l10_foundation/observability:__pkg__",
         "//scripts/tests:__pkg__",
     ],
 )
@@ -402,6 +404,16 @@ filegroup(
             "infra/space/kind/charts/datadog-agent-local/charts/**",
         ],
     ),
+    visibility = ["//scripts/tests:__pkg__"],
+)
+
+# `helm template` needs the Datadog subchart vendored next to the wrapper
+# chart. `charts/` is gitignored, so stage the pinned archive there instead of
+# letting the test run `helm dependency build` against the network.
+copy_file(
+    name = "kind_datadog_subchart",
+    src = "@datadog_helm_chart//file",
+    out = "infra/space/kind/charts/datadog-agent-local/charts/datadog-3.233.0.tgz",
     visibility = ["//scripts/tests:__pkg__"],
 )
 
@@ -508,6 +520,7 @@ filegroup(
     ]) + [
         "tools/ci/bazel.sh",
         "//bazel:workspace_status.sh",
+        "//ci/scripts:runner_fingerprint",
     ],
     # Kind tests list it as data: the workflows prepare the host they run on.
     visibility = ["//bazel/systemtest:__pkg__"],

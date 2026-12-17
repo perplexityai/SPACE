@@ -64,7 +64,6 @@ space_rust_test(
     crate_name = "template_manifest_api",
     crate_root = "tests/template_manifest_api.rs",
     edition = "2024",
-    tags = ["external"],
     visibility = ["//visibility:public"],
     deps = [":lib"],
 )

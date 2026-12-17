@@ -42,6 +42,17 @@ filegroup(
         "go-mod-download.sh",
         "lib/test-deps.sh",
         "mirror-images.sh",
+        "runner-fingerprint.sh",
+    ],
+    visibility = ["//:__pkg__"],
+)
+
+# Called by .github/actions/setup-buildbuddy to export and verify
+# SPACE_RUNNER_FINGERPRINT; included in //:bazel_ci_config.
+filegroup(
+    name = "runner_fingerprint",
+    srcs = [
+        "runner-fingerprint.sh",
     ],
     visibility = ["//:__pkg__"],
 )
@@ -105,6 +116,9 @@ _SH_TEST_DATA = {
     "test-run-shell-tests.sh": [
         "run-shell-tests.sh",
     ],
+    "test-runner-fingerprint.sh": [
+        "runner-fingerprint.sh",
+    ],
     "test-rust-affected-crates.sh": [
         "lib/rust-affected-crates.sh",
         "//ci:check-scopes/rust.skip",
@@ -154,6 +168,8 @@ _MODERATE_SH_TESTS = {
     "test-setup-nextest-postgres.sh": True,
 }
 
+# Checks the AWS CLI and curl that the legacy CI image ships (`aws configure
+# export-credentials`, `curl --aws-sigv4`), so it only means something there.
 _EXTERNAL_SH_TESTS = {
     "test-guest-kernel-publish.sh": True,
 }

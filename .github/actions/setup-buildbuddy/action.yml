@@ -17,6 +17,10 @@ inputs:
     description: Cache key prefix for Bazel repo_contents_cache
     required: false
     default: "bazel-repo-contents-v2"
+  runner-fingerprint-pin:
+    description: Optional repo-relative pin file (e.g. bazel/systemtest/kind_host_salt.txt) enforced against SPACE_RUNNER_FINGERPRINT
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
@@ -92,6 +96,7 @@ runs:
     - shell: bash
       env:
         REPO_CACHE: ${{ inputs.repo-cache }}
+        RUNNER_FINGERPRINT_PIN: ${{ inputs.runner-fingerprint-pin }}
       run: |
         set -euo pipefail
         echo "BAZEL_REAL=$(command -v bazel)" >> "$GITHUB_ENV"
@@ -104,3 +109,17 @@ runs:
         fi
         ln -s "$GITHUB_WORKSPACE/tools/ci/bazel.sh" "$RUNNER_TEMP/space-ci-bin/bazel"
         echo "$RUNNER_TEMP/space-ci-bin" >> "$GITHUB_PATH"
+        if [[ -x "$GITHUB_WORKSPACE/ci/scripts/runner-fingerprint.sh" ]]; then
+          if [[ -n "$RUNNER_FINGERPRINT_PIN" ]]; then
+            runner_fp="$(bash "$GITHUB_WORKSPACE/ci/scripts/runner-fingerprint.sh" verify --pin "$GITHUB_WORKSPACE/$RUNNER_FINGERPRINT_PIN")"
+          else
+            runner_fp="$(bash "$GITHUB_WORKSPACE/ci/scripts/runner-fingerprint.sh" read)"
+          fi
+          echo "SPACE_RUNNER_FINGERPRINT=${runner_fp}" >> "$GITHUB_ENV"
+          echo "::group::Runner fingerprint (${runner_fp}, image=${ImageOS:-unknown}/${ImageVersion:-unknown})"
+          echo "SPACE_RUNNER_FINGERPRINT=${runner_fp}"
+          echo "ImageOS=${ImageOS:-unknown}"
+          echo "ImageVersion=${ImageVersion:-unknown}"
+          bash "$GITHUB_WORKSPACE/ci/scripts/runner-fingerprint.sh" manifest
+          echo "::endgroup::"
+        fi

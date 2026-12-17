@@ -102,11 +102,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables
+          if ! command -v nft >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends nftables
+          fi
           UV_BIN="$(bash ci/scripts/ensure-uv.sh)"
           echo "$(dirname "${UV_BIN}")" >> "${GITHUB_PATH}"
           sudo mkdir -p /space
+          if [[ ! -r /etc/space-runner-fingerprint ]]; then
+            runner_fp="$(PATH="$(dirname "${UV_BIN}"):${PATH}" bash ci/scripts/runner-fingerprint.sh read)"
+            echo "SPACE_RUNNER_FINGERPRINT=${runner_fp}" >> "${GITHUB_ENV}"
+          fi
       - name: Run Gateway traffic suites
         shell: bash
         run: |
@@ -161,9 +167,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends btrfs-progs nftables
+          if ! command -v btrfs >/dev/null 2>&1 || ! command -v nft >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends btrfs-progs nftables
+          fi
           sudo mkdir -p /space
+          if [[ ! -r /etc/space-runner-fingerprint ]]; then
+            runner_fp="$(bash ci/scripts/runner-fingerprint.sh read)"
+            echo "SPACE_RUNNER_FINGERPRINT=${runner_fp}" >> "${GITHUB_ENV}"
+          fi
       - name: Run privileged btrfs Rust tests
         shell: bash
         env:
@@ -181,7 +193,7 @@ jobs:
           )
           runner_user="$(id -un)"
           runner_path="${PATH}"
-          preserve_vars="HOME,BAZEL_REAL,BAZEL_REPOSITORY_CACHE,BAZEL_REPO_CONTENTS_CACHE,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_CI_REQUIRE_TEST_PRIVILEGE,SPACE_NOCOW_FIXTURE_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_TEST_DISK_TMPDIR"
+          preserve_vars="HOME,BAZEL_REAL,BAZEL_REPOSITORY_CACHE,BAZEL_REPO_CONTENTS_CACHE,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_CI_REQUIRE_TEST_PRIVILEGE,SPACE_NOCOW_FIXTURE_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_RUNNER_FINGERPRINT,SPACE_TEST_DISK_TMPDIR"
           # Weakened Safeguards Are Justified: Rust Clippy and rustfmt lints are enforced in bazel-rust-static-ci.yml; skip them here while clearing test:ci's -privileged-btrfs filter so all 9 privileged btrfs tests run.
           sudo --preserve-env="${preserve_vars}" \
             bash ci/scripts/with-nocow-test-filesystem.sh \

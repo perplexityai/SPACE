@@ -1,8 +1,162 @@
+load("@bazel_lib//lib:write_source_files.bzl", "write_source_files")
 load("@rules_go//go:def.bzl", "go_library")
+load("@rules_go//proto:compiler.bzl", "go_proto_compiler")
+load("@rules_go//proto:def.bzl", "go_proto_library")
+load("//bazel:go_proto.bzl", "pinned_protoc_go_proto_compiler", "select_generated_file")
 
 go_library(
     name = "proto",
     srcs = ["gen.go"],
     importpath = "github.com/perplexityai/SPACE/shim/proto",
     visibility = ["//visibility:public"],
+)
+
+# Stock @rules_go//proto:go_grpc_v2 sets require_unimplemented_servers=false,
+# whereas shim/proto/gen.go uses protoc-gen-go-grpc's default (true).
+go_proto_compiler(
+    name = "go_grpc_default",
+    plugin = "@org_golang_google_grpc_cmd_protoc_gen_go_grpc//:protoc-gen-go-grpc",
+    suffix = "_grpc.pb.go",
+    valid_archive = False,
+    deps = [
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
+    ],
+)
+
+pinned_protoc_go_proto_compiler(
+    name = "go_proto_protoc_35_0",
+    compiler = "@rules_go//proto:go_proto",
+    protoc = "//bazel:protoc_35_0_bin",
+)
+
+pinned_protoc_go_proto_compiler(
+    name = "go_grpc_protoc_35_0",
+    compiler = ":go_grpc_default",
+    protoc = "//bazel:protoc_35_0_bin",
+)
+
+go_proto_library(
+    name = "execution_v1_go_proto",
+    compilers = [":go_proto_protoc_35_0"],
+    importpath = "github.com/perplexityai/SPACE/shim/proto/execution/v1",
+    proto = "//proto:execution_v1_proto",
+)
+
+go_proto_library(
+    name = "net_policy_v1_go_proto",
+    compilers = [":go_proto_protoc_35_0"],
+    importpath = "github.com/perplexityai/SPACE/shim/proto/net/policy/v1",
+    proto = "//proto:net_policy_v1_proto",
+)
+
+go_proto_library(
+    name = "net_gateway_v1_go_proto",
+    compilers = [
+        ":go_proto_protoc_35_0",
+        ":go_grpc_protoc_35_0",
+    ],
+    importpath = "github.com/perplexityai/SPACE/shim/proto/net/gateway/v1",
+    proto = "//proto:net_gateway_v1_proto",
+    deps = [":net_policy_v1_go_proto"],
+)
+
+go_proto_library(
+    name = "spaced_operations_v1_go_proto",
+    compilers = [":go_proto_protoc_35_0"],
+    importpath = "github.com/perplexityai/SPACE/shim/proto/spaced/operations/v1",
+    proto = "//proto:spaced_operations_v1_proto",
+)
+
+go_proto_library(
+    name = "spaced_update_v1_go_proto",
+    compilers = [":go_proto_protoc_35_0"],
+    importpath = "github.com/perplexityai/SPACE/shim/proto/spaced/update/v1",
+    proto = "//proto:spaced_update_v1_proto",
+)
+
+go_proto_library(
+    name = "sandbox_manager_v1_go_proto",
+    compilers = [
+        ":go_proto_protoc_35_0",
+        ":go_grpc_protoc_35_0",
+    ],
+    importpath = "github.com/perplexityai/SPACE/shim/proto/sandbox/manager/v1",
+    proto = "//proto:sandbox_manager_v1_proto",
+    deps = [
+        ":execution_v1_go_proto",
+        ":net_gateway_v1_go_proto",
+        ":net_policy_v1_go_proto",
+        ":spaced_operations_v1_go_proto",
+        ":spaced_update_v1_go_proto",
+    ],
+)
+
+select_generated_file(
+    name = "execution_v1_pb_go",
+    src = ":execution_v1_go_proto",
+    filename = "execution.pb.go",
+    visibility = ["//shim/proto/execution/v1:__pkg__"],
+)
+
+select_generated_file(
+    name = "net_policy_v1_pb_go",
+    src = ":net_policy_v1_go_proto",
+    filename = "policy.pb.go",
+    visibility = ["//shim/proto/net/policy/v1:__pkg__"],
+)
+
+select_generated_file(
+    name = "net_gateway_v1_pb_go",
+    src = ":net_gateway_v1_go_proto",
+    filename = "gateway.pb.go",
+    visibility = ["//shim/proto/net/gateway/v1:__pkg__"],
+)
+
+select_generated_file(
+    name = "net_gateway_v1_grpc_pb_go",
+    src = ":net_gateway_v1_go_proto",
+    filename = "gateway_grpc.pb.go",
+    visibility = ["//shim/proto/net/gateway/v1:__pkg__"],
+)
+
+select_generated_file(
+    name = "spaced_operations_v1_pb_go",
+    src = ":spaced_operations_v1_go_proto",
+    filename = "operations.pb.go",
+    visibility = ["//shim/proto/spaced/operations/v1:__pkg__"],
+)
+
+select_generated_file(
+    name = "spaced_update_v1_pb_go",
+    src = ":spaced_update_v1_go_proto",
+    filename = "update.pb.go",
+    visibility = ["//shim/proto/spaced/update/v1:__pkg__"],
+)
+
+select_generated_file(
+    name = "sandbox_manager_v1_pb_go",
+    src = ":sandbox_manager_v1_go_proto",
+    filename = "manager.pb.go",
+    visibility = ["//shim/proto/sandbox/manager/v1:__pkg__"],
+)
+
+select_generated_file(
+    name = "sandbox_manager_v1_grpc_pb_go",
+    src = ":sandbox_manager_v1_go_proto",
+    filename = "manager_grpc.pb.go",
+    visibility = ["//shim/proto/sandbox/manager/v1:__pkg__"],
+)
+
+write_source_files(
+    name = "update_generated_proto",
+    additional_update_targets = [
+        "//shim/proto/execution/v1:update_generated_proto",
+        "//shim/proto/net/gateway/v1:update_generated_proto",
+        "//shim/proto/net/policy/v1:update_generated_proto",
+        "//shim/proto/sandbox/manager/v1:update_generated_proto",
+        "//shim/proto/spaced/operations/v1:update_generated_proto",
+        "//shim/proto/spaced/update/v1:update_generated_proto",
+    ],
 )

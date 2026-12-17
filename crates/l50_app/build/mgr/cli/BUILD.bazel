@@ -83,7 +83,6 @@ space_rust_test(
         "CARGO_BIN_EXE_space-buildmgr": "$(rootpath :space-buildmgr)",
         "CARGO_PKG_VERSION": "0.8.2",
     },
-    tags = ["external"],
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [

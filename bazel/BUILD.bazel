@@ -3,11 +3,17 @@
 # gazelle:ignore
 
 load("@aspect_rules_js//js:defs.bzl", "js_binary")
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
+load("@bazel_skylib//rules:diff_test.bzl", "diff_test")
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_itest//:itest.bzl", "service_test")
+load("@rules_java//java:java_binary.bzl", "java_binary")
+load("@rules_java//java:java_import.bzl", "java_import")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel:cargo_vet.bzl", "cargo_deny_test", "cargo_vet_test")
+load("//bazel:go_proto.bzl", "executable_file")
 load(
     "//bazel:main_ci_artifacts.bzl",
     "MAIN_CI_BUNDLE_IMAGES",
@@ -243,6 +249,9 @@ sh_test(
         "//crates/tools/net/gateway/bench:netgtw-traffic-control",
         "//docker:build_git_sha",
         "//scripts:netgtw_traffic_srcs",
+    ],
+    env_inherit = [
+        "SPACE_RUNNER_FINGERPRINT",
     ],
     tags = [
         "gateway-traffic",
@@ -637,7 +646,7 @@ service_test(
 )
 
 # ---------------------------------------------------------------------------
-# Main CI artifacts parity (`main-ci.yml` / `artifact-ci.yml` non-UI coverage)
+# Main CI artifacts parity (`main-ci.yml` / `artifact-ci.yml` coverage)
 # ---------------------------------------------------------------------------
 
 filegroup(
@@ -690,6 +699,32 @@ py_test(
 )
 
 # ---------------------------------------------------------------------------
+# Vendor-neutral observability links no Datadog SDK
+# ---------------------------------------------------------------------------
+# The `cargo tree --no-default-features --features otel` grep in
+# `ci/scripts/run-rust-checks.sh`, as a property of the build graph: the
+# otel-only library variant from `bazel/rust.bzl` must reach no Datadog crate.
+
+genquery(
+    name = "observability_otel_datadog_deps",
+    expression = "filter(\"crates(__|//:)(datadog|libdd-|opentelemetry-datadog|dogstatsd|cadence|statsd)\", deps(//crates/l10_foundation/observability:lib_feature_otel))",
+    scope = ["//crates/l10_foundation/observability:lib_feature_otel"],
+)
+
+write_file(
+    name = "no_deps",
+    out = "no_deps.txt",
+    content = [],
+)
+
+diff_test(
+    name = "observability_otel_datadog_free_test",
+    failure_message = "Vendor-neutral observability (features = otel) must not depend on a Datadog SDK",
+    file1 = ":no_deps",
+    file2 = ":observability_otel_datadog_deps",
+)
+
+# ---------------------------------------------------------------------------
 # Lefthook binary (used by `.github/workflows/bazel-ci.yml` lint job)
 # ---------------------------------------------------------------------------
 
@@ -710,4 +745,88 @@ alias(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     visibility = ["//visibility:public"],
+)
+
+# ---------------------------------------------------------------------------
+# Squawk binary (`bazel run //bazel:squawk -- ...`, resolved via
+# `//bazel/squawk:toolchain_type`)
+# ---------------------------------------------------------------------------
+
+alias(
+    name = "squawk",
+    actual = "//bazel/squawk",
+    visibility = ["//visibility:public"],
+)
+
+# ---------------------------------------------------------------------------
+# Pinned protoc 35.0 binary (used by //shim/proto go_proto_library targets to
+# match legacy CI's PROTOC_VERSION=35.0 headers while both pipelines coexist)
+# ---------------------------------------------------------------------------
+
+executable_file(
+    name = "protoc_35_0_bin",
+    src = select({
+        ":linux_x86_64": "@protoc_35_0_linux_x86_64//:bin/protoc",
+        ":linux_aarch64": "@protoc_35_0_linux_aarch64//:bin/protoc",
+        ":darwin_arm64": "@protoc_35_0_darwin_arm64//:bin/protoc",
+        ":darwin_x86_64": "@protoc_35_0_darwin_x86_64//:bin/protoc",
+        "//conditions:default": "@protoc_35_0_linux_x86_64//:bin/protoc",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":linux_aarch64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//shim/proto:__pkg__"],
+)
+
+# ---------------------------------------------------------------------------
+# M1 SDK conformance: the pinned OpenAPI Generator must turn the M1 OpenAPI
+# document into a Python SDK that compiles and has every release operation.
+# ---------------------------------------------------------------------------
+
+java_import(
+    name = "openapi_generator_cli_jar",
+    jars = ["@openapi_generator_cli//file"],
+)
+
+java_binary(
+    name = "openapi_generator",
+    main_class = "org.openapitools.codegen.OpenAPIGenerator",
+    runtime_deps = [":openapi_generator_cli_jar"],
+)
+
+# The generator can log an error and still exit 0, so the test reads its log.
+run_binary(
+    name = "m1_python_sdk",
+    srcs = ["//docs:openapi_spec"],
+    args = [
+        "generate",
+        "-g",
+        "python",
+        "-i",
+        "$(execpath //docs:openapi_spec)",
+        "-o",
+        "$(RULEDIR)/m1_python_sdk",
+        "--global-property",
+        "apiTests=false,modelTests=false,apiDocs=false,modelDocs=false",
+    ],
+    mnemonic = "OpenApiPythonSdk",
+    out_dirs = ["m1_python_sdk"],
+    progress_message = "Generating the M1 Python SDK %{label}",
+    stderr = "m1_python_sdk.stderr.log",
+    stdout = "m1_python_sdk.stdout.log",
+    tool = ":openapi_generator",
+)
+
+py_test(
+    name = "m1_sdk_conformance_test",
+    size = "small",
+    srcs = ["check_m1_python_sdk.py"],
+    args = ["$(rlocationpaths :m1_python_sdk)"],
+    data = [":m1_python_sdk"],
+    main = "check_m1_python_sdk.py",
+    deps = ["@rules_python//python/runfiles"],
 )

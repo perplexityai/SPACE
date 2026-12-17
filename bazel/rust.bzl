@@ -6,12 +6,14 @@ load("@rules_rs//rs:rust_binary.bzl", _rust_binary = "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", _rust_library = "rust_library")
 load("@rules_rs//rs:rust_proc_macro.bzl", _rust_proc_macro = "rust_proc_macro")
 load("@rules_rs//rs:rust_test.bzl", _rust_test = "rust_test")
+load("@rules_rust//rust:defs.bzl", _rust_doc_test = "rust_doc_test")
 load(
     "@space_dev_test_rules//:defs.bzl",
     _DEV_TEST_RULES_ENABLED = "ENABLED",
     _service_test = "service_test",
     _sh_test = "sh_test",
 )
+load("@with_cfg.bzl", "with_cfg")
 
 _REPO_ROOT = Label("//:Cargo.toml").workspace_root
 
@@ -243,6 +245,24 @@ _ISOLATED_FEATURE_VARIANTS = {
             ),
         ),
     ),
+    # `cargo clippy -p pplx-space-observability --no-default-features
+    # --features otel`: vendor-neutral observability has to compile with no
+    # Datadog SDK to link. `//bazel:observability_otel_datadog_free_test`
+    # asserts the same for the variant's whole dependency graph.
+    ("crates/l10_foundation/observability", "lib"): (
+        (
+            "feature_otel",
+            ["opentelemetry-otlp", "otel", "otlp-metrics"],
+            ("@crates//:datadog-",),
+        ),
+    ),
+    ("crates/l10_foundation/observability", "unit_test"): (
+        (
+            "feature_otel",
+            ["opentelemetry-otlp", "otel", "otlp-metrics"],
+            ("@crates//:datadog-",),
+        ),
+    ),
     ("crates/l10_foundation/job/id", "lib"): (
         ("feature_serde", ["serde"], ("//crates/l10_foundation/sql/codec:lib",)),
         ("feature_sqlx", ["pplx-space-sql-codec", "sqlx"], ("@crates//:serde-",)),
@@ -401,6 +421,150 @@ _TEST_SUPPORT_STRIPPED_PACKAGES = (
     "crates/l40_api/control/plane",
 )
 
+# Wall-time budget for Rust test targets, replacing the per-test-case budget in
+# `ci/test-duration-budget.toml` with Bazel's own test timeout. Bazel's default
+# for a test that sets neither `size` nor `timeout` is 300 s; a Rust test here
+# gets `short` (60 s) unless it is listed below, so a test that slows down by an
+# order of magnitude fails instead of going unnoticed. `test:ci` also passes
+# `--test_verbose_timeout_warnings`, which reports a listed target whose
+# timeout is far above its measured run time.
+#
+# List a target only when its measured run time on RBE is 10 s or more, and
+# prefer splitting or sharding it over raising the budget again.
+_DEFAULT_TEST_TIMEOUT = "short"
+
+_TEST_TIMEOUTS = {
+    ("crates/l10_foundation/btrfs", "unit_test"): "moderate",
+    ("crates/l30_storage/db/migrate", "unit_test"): "moderate",
+    ("crates/l30_storage/sandbox/store", "unit_test"): "moderate",
+    ("crates/l30_storage/sbx/mgr/store", "unit_test"): "moderate",
+    ("crates/l40_api/cluster/controller/server", "unit_test"): "moderate",
+    ("crates/l40_api/control/plane", "unit_test"): "moderate",
+    ("crates/l40_api/credmgr/server", "unit_test"): "moderate",
+    ("crates/l40_api/data/plane/server", "unit_test"): "moderate",
+    ("crates/l40_api/internal/api/server", "unit_test"): "moderate",
+    ("crates/l40_api/node/mgr/server", "unit_test"): "moderate",
+    ("crates/l40_api/sbx/mgr/server", "unit_test"): "moderate",
+    ("crates/l40_api/spaced/guest/execution", "unit_test"): "moderate",
+    ("crates/l40_api/substrate/kubernetes", "unit_test"): "moderate",
+    ("crates/l40_api/template/mgr/server", "unit_test"): "moderate",
+    # Five process handoffs, each waiting on real instances of the service.
+    ("crates/l50_app/node/ctl/svc", "integration_handoff"): "moderate",
+}
+
+# Files a Rust test reads at run time, keyed by (package, target). This table
+# and the next are here rather than as `# keep` lines in the Gazelle-managed
+# BUILD files.
+_TEST_DATA = {
+    # otlp_names_stay_unique_across_the_catalog reads every crate's metric
+    # names from the sources under crates/.
+    ("crates/l10_foundation/observability", "unit_test"): ["//:workspace_crate_sources"],
+}
+
+# Tests whose cases depend on process-wide state and so cannot share libtest's
+# threads, keyed by (package, target). Legacy CI runs every case in a process
+# of its own.
+_SERIAL_CASE_TESTS = {
+    # Two sqlx_otel cases pin `off,[grpc.server]=warn` keeping an INFO span.
+    # EnvFilter keeps it only while every live tracing dispatcher in the
+    # process answers "always" for that callsite; a subscriber another case
+    # holds at the same moment turns the cached answer into "sometimes", and
+    # `EnvFilter::enabled` then refuses the span. One case at a time, no two
+    # subscribers overlap.
+    #
+    # This also relies on case order: the test_capture cases leave two inert
+    # dispatchers alive for the rest of the process, which has the same
+    # effect, and libtest runs them after sqlx_otel because it sorts by name.
+    ("crates/l10_foundation/observability", "unit_test"): True,
+}
+
+def _with_test_timeout(name, kwargs):
+    if kwargs.get("timeout") or kwargs.get("size"):
+        return kwargs
+    updated = dict(kwargs)
+    updated["timeout"] = _TEST_TIMEOUTS.get((native.package_name(), name), _DEFAULT_TEST_TIMEOUT)
+    return updated
+
+def _with_test_data(name, kwargs):
+    key = (native.package_name(), name)
+    extra = _TEST_DATA.get(key)
+    serial = _SERIAL_CASE_TESTS.get(key)
+    if not extra and not serial:
+        return kwargs
+    updated = dict(kwargs)
+    if extra:
+        updated["data"] = list(kwargs.get("data") or []) + extra
+    if serial:
+        updated["args"] = list(kwargs.get("args") or []) + ["--test-threads=1"]
+    return updated
+
+# Packages whose `unit_test` deps hold a `select()`, which a macro cannot
+# filter, and name a build script or a `:lib_test_hooks` variant. Their
+# documentation examples get the crates listed here beside the library; neither
+# package has an example yet.
+_DOC_TEST_DEPS = {
+    "crates/l40_api/node/runtime/core": [],
+    "crates/l40_api/spaced/guest/server": [],
+}
+
+# Cargo dev-dependencies only a documentation example uses, so no `unit_test`
+# names them.
+_DOC_TEST_EXTRA_DEPS = {
+    "crates/l10_foundation/uuid/id": [
+        "//crates/l10_foundation/sql/codec:lib",
+        "@crates//:rusqlite-0.41.1",
+        "@crates//:serde-1.0.229",
+    ],
+    "crates/l20_domain/accounts": ["@crates//:uuid-1.26.1"],
+    "crates/l20_domain/artifact/model": ["@crates//:uuid-1.26.1"],
+}
+
+def _doc_test_deps(deps):
+    # A library and its `:lib_test_hooks` variant are one crate name; the
+    # library under test already brings the plain one. A build script is not a
+    # crate, and the library carries what its own script emits.
+    override = _DOC_TEST_DEPS.get(native.package_name())
+    if override != None:
+        return override
+    if type(deps) != "list":
+        return deps
+    extra = _DOC_TEST_EXTRA_DEPS.get(native.package_name(), [])
+    kept = [dep for dep in deps if not dep.endswith((":lib_test_hooks", ":build_script"))]
+    return kept + [dep for dep in extra if dep not in kept]
+
+def _space_rust_doc_tests(unit_test_kwargs):
+    """Runs the package's documentation examples, as `cargo test --doc` does.
+
+    Declared with `unit_test`, which every library has and which follows it in
+    the BUILD file: its deps are the library's plus Cargo's dev-dependencies,
+    the crates a documentation example may use. rustdoc reads the sources
+    again, so it gets the features its library was compiled with.
+
+    Args:
+      unit_test_kwargs: The attributes of the package's `unit_test`.
+    """
+    lib = native.existing_rule("lib")
+    if not lib:
+        return
+    _rust_doc_test(
+        name = "doc_test",
+        timeout = _DEFAULT_TEST_TIMEOUT,
+        crate = ":lib",
+        crate_features = lib.get("crate_features"),
+        proc_macro_deps = unit_test_kwargs.get("proc_macro_deps") or [],
+        deps = _doc_test_deps(unit_test_kwargs.get("deps") or []),
+    )
+    for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), "lib"), ()):
+        variant = _with_isolated_feature_variant(unit_test_kwargs, features, excluded_dep_prefixes)
+        _rust_doc_test(
+            name = "lib_" + suffix + "_doc_test",
+            timeout = _DEFAULT_TEST_TIMEOUT,
+            crate = ":lib_" + suffix,
+            crate_features = list(features),
+            proc_macro_deps = variant.get("proc_macro_deps") or [],
+            deps = _doc_test_deps(variant.get("deps") or []),
+        )
+
 def space_rust_library(name, **kwargs):
     """Declares a Rust library target with workspace lint, isolated-feature, and Kind test-hook variants.
 
@@ -424,6 +588,43 @@ def space_rust_library(name, **kwargs):
             tags.append("manual")
         test_hooks_kwargs["tags"] = tags
         _space_rust_library(name = "lib_test_hooks", **test_hooks_kwargs)
+
+# A copy of a service binary built as `--config=kind-test-hooks` builds it.
+# buildifier: disable=unused-variable
+_test_hooks_filegroup, _test_hooks_filegroup_internal = (
+    with_cfg(native.filegroup)
+        .set(Label("//bazel/core:kind_test_hooks"), True)
+        .build()
+)
+
+# Integration tests that launch their package's binary and need it built with
+# `test-hooks`, which Cargo's `required-features` gives them.
+_TEST_HOOKS_BINARY_TESTS = {
+    ("crates/l50_app/node/ctl/svc", "integration_handoff"): "space-nodectl-svc",
+}
+
+def _with_test_hooks_binary(name, kwargs):
+    binary = _TEST_HOOKS_BINARY_TESTS.get((native.package_name(), name))
+    if not binary:
+        return kwargs
+    plain = ":" + binary
+    hooked = plain + "_test_hooks"
+    _test_hooks_filegroup(
+        name = binary + "_test_hooks",
+        testonly = True,
+        srcs = [plain],
+    )
+
+    # The test compiles against the binary's runfiles path only. As a compile
+    # input, rules_rust would link the copy to where the plain binary is built.
+    updated = dict(kwargs)
+    updated["data"] = [hooked if label == plain else label for label in kwargs.get("data") or []]
+    updated["compile_data"] = [label for label in kwargs.get("compile_data") or [] if label != plain]
+    updated["rustc_env"] = {
+        key: value.replace("$(rootpath " + plain + ")", native.package_name() + "/" + binary)
+        for key, value in (kwargs.get("rustc_env") or {}).items()
+    }
+    return updated
 
 def space_rust_binary(name, **kwargs):
     _register_crate_sources()
@@ -484,6 +685,8 @@ def _extra_env_inherit(tags):
         extra.extend(_PRIVILEGED_BTRFS_ENV_INHERIT)
     if "requires-docker" in tags:
         extra.append("DOCKER_HOST")
+    if "no-remote-exec" in tags:
+        extra.append("SPACE_RUNNER_FINGERPRINT")
     return extra
 
 def _with_include_ignored(args):
@@ -598,6 +801,9 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
         main_only_env["SPACE_CI_MAIN_ONLY_TESTS"] = "1"
         main_only_kwargs = dict(service_kwargs)
         main_only_kwargs.pop("shard_count", None)
+
+        # The benchmark gets the `large` budget, not the unit test's.
+        main_only_kwargs.pop("timeout", None)
         main_only_kwargs["size"] = "large"
         main_only_tags = list(service_tags)
         if "main-only" not in main_only_tags:
@@ -701,7 +907,10 @@ def space_rust_test(name, **kwargs):
         their outer wrapper test.
     """
     _register_crate_sources()
-    kwargs = _with_test_hooks_deps(_with_lint_config(kwargs))
+    if name == "unit_test":
+        _space_rust_doc_tests(kwargs)
+    kwargs = _with_test_hooks_binary(name, kwargs)
+    kwargs = _with_test_timeout(name, _with_test_data(name, _with_test_hooks_deps(_with_lint_config(kwargs))))
     tags = list(kwargs.get("tags") or [])
     needs_pg = "service-postgres" in tags
     needs_redis = "service-redis" in tags

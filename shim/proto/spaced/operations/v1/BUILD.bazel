@@ -1,3 +1,4 @@
+load("@bazel_lib//lib:write_source_files.bzl", "write_source_files")
 load("@rules_go//go:def.bzl", "go_library")
 
 go_library(
@@ -11,4 +12,13 @@ go_library(
         "@org_golang_google_protobuf//types/known/durationpb",
         "@org_golang_google_protobuf//types/known/timestamppb",
     ],
+)
+
+write_source_files(
+    name = "update_generated_proto",
+    files = {
+        "operations.pb.go": "//shim/proto:spaced_operations_v1_pb_go",
+    },
+    suggested_update_target = "//shim/proto:update_generated_proto",
+    visibility = ["//shim/proto:__pkg__"],
 )

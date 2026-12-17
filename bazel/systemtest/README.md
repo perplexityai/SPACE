@@ -141,10 +141,19 @@ binaries list `_KIND_HOST_DATA` as `data`:
   the checkout that is not already a Bazel dependency: `Tiltfile`,
   `infra/space/kind/**`, `infra/space/observability/**`, the smoke entry scripts
   and their libraries, and the CI helper scripts the jobs call.
-- [`kind_host_salt.txt`](./kind_host_salt.txt) is a manual switch. Bump it to
-  rerun every Kind test after a change Bazel cannot see, such as a GitHub
-  runner image update. The runner image, kernel, Docker, and the `kind`,
-  `kubectl`, `helm`, and `tilt` binaries on `PATH` are not tracked by Bazel.
+- [`kind_host_salt.txt`](./kind_host_salt.txt) is either a legacy manual salt
+  (e.g. `1` on GitHub-hosted runners) or an optional pinned 64-character
+  SHA-256 `SPACE_RUNNER_FINGERPRINT`. `.github/actions/setup-buildbuddy` exports
+  `SPACE_RUNNER_FINGERPRINT` on every Bazel CI job (reading
+  `/etc/space-runner-fingerprint` if stamped, or computing it live via
+  `ci/scripts/runner-fingerprint.sh`), logs the canonical version manifest and
+  `ImageOS`/`ImageVersion`, and `tools/ci/bazel.sh` tags BuildBuddy invocations
+  with `RUNNER_FINGERPRINT` and `RUNNER_IMAGE_VERSION`. Every `no-remote-exec`
+  host test includes `SPACE_RUNNER_FINGERPRINT` in `env_inherit`, so live host
+  runtime drift on GitHub-hosted runners automatically busts the Bazel cache.
+  When `kind_host_salt.txt` holds a 64-character SHA-256, `setup-buildbuddy`
+  verifies the measured runtime fingerprint before Bazel runs and bumping it in
+  a PR forces `bazel-diff` to re-run every Kind lane.
 - `//bazel/systemtest/runner` is named because `bazel query` does not follow
   toolchain resolution.
 
@@ -187,7 +196,7 @@ What decides a hit:
   `_KIND_HOST_DATA` above, and `//:bazel_ci_config`, because the workflows
   prepare the host the tests run on.
 - The test's `env` and the values of its `env_inherit` variables, which
-  include `SPACE_SMOKE_SHARD` and `PATH`.
+  include `SPACE_SMOKE_SHARD`, `SPACE_RUNNER_FINGERPRINT`, and `PATH`.
 
 The commit is not an input. `--config=kind` sets `--nostamp`, so the images
 carry `org.opencontainers.image.revision=unknown` and `/etc/space/build-git-sha`
@@ -214,9 +223,17 @@ scenarios need it.
 Stamped images are still built and checked by
 `bazel-main-artifacts-ci.yml` (`--config=release`).
 
-What is not in the key: the runner image and the tools on it. Bump
-[`kind_host_salt.txt`](./kind_host_salt.txt) when they change in a way that
-matters.
+What is in the key for the host runtime: `SPACE_RUNNER_FINGERPRINT` (computed
+live by `ci/scripts/runner-fingerprint.sh`, or read from
+`/etc/space-runner-fingerprint` if present), which hashes the OS release,
+kernel, Docker, containerd, and host tool versions. On GitHub-hosted runners,
+live computation automatically busts the cache on runtime drift, while
+`setup-buildbuddy` logs the manifest and `tools/ci/bazel.sh` records
+`RUNNER_FINGERPRINT` and `RUNNER_IMAGE_VERSION` in BuildBuddy metadata.
+Optionally pinning a 64-character SHA-256 in
+[`kind_host_salt.txt`](./kind_host_salt.txt) enforces that measured runtime
+fingerprint before Bazel runs and turns a runner rollout into a git-tracked PR
+that triggers `bazel-diff`.
 
 Who writes a result: only a job that holds the BuildBuddy writer key, which
 is bound to pushes to `main`. Kind Direct writes there; pull requests and

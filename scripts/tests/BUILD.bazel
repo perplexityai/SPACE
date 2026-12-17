@@ -302,8 +302,13 @@ _MODERATE_SH_TESTS = {
     "test-kind-stale-tilt-recovery.sh": True,
 }
 
-# Shell tests requiring external host binaries (aws CLI, mksquashfs), network/uv cache,
-# or host-git-version-sensitive shallow-fetch fixtures.
+# Shell tests that cannot run in the sandbox yet, each for a stated reason:
+# - the two Postgres migration guard tests call ci/scripts/ensure-uv.sh, which
+#   downloads uv, and then `uv run --script`, which resolves from PyPI;
+# - the seed download test needs gpg and mksquashfs, which have no hermetic
+#   //bazel/system_tools target;
+# - the migration version test drives the legacy guard's shallow fetch with
+#   the executor's own git, and on the RBE image that fetch does not deepen.
 _EXTERNAL_SH_TESTS = {
     "test-check-migration-versions.sh": True,
     "test-check-postgres-migrations-isolated.sh": True,
@@ -513,12 +518,7 @@ space_py_test(
     timeout = "moderate",
     srcs = ["test_firewall_rules_pending_round_bound.py"],
     data = ["//:db_inputs"],
-    tags = [
-        "external",
-        "local",
-        "no-remote",
-        "service-postgres",
-    ],
+    tags = ["service-postgres"],
     deps = [
         ":firewall_rules_postgres",
         "@pip//psycopg",
@@ -530,12 +530,7 @@ space_py_test(
     timeout = "moderate",
     srcs = ["test_firewall_rules_pending_round_generation.py"],
     data = ["//:db_inputs"],
-    tags = [
-        "external",
-        "local",
-        "no-remote",
-        "service-postgres",
-    ],
+    tags = ["service-postgres"],
     deps = [
         ":firewall_rules_postgres",
         "@pip//psycopg",
@@ -547,12 +542,7 @@ space_py_test(
     timeout = "moderate",
     srcs = ["test_firewall_rules_rollout_slot.py"],
     data = ["//:db_inputs"],
-    tags = [
-        "external",
-        "local",
-        "no-remote",
-        "service-postgres",
-    ],
+    tags = ["service-postgres"],
     deps = [
         ":firewall_rules_postgres",
         ":required_test_deps",
@@ -592,16 +582,14 @@ space_py_test(
     timeout = "moderate",
     srcs = ["test_kind_datadog_backend.py"],
     data = [
+        "//:infra/space/kind/scripts/check-disk-headroom.sh",
         "//:infra/space/kind/scripts/datadog_backend.py",
+        "//:infra/space/kind/scripts/telemetry_config.py",
         "//:infra/space/kind/scripts/up.sh",
         "//:kind_charts",
-    ],
+        "//:kind_datadog_subchart",
+    ] + _BOOTSTRAP_KIND_STACK_DATA,
     system_tools = ["//bazel/system_tools:helm"],
-    tags = [
-        "external",
-        "local",
-        "no-remote",
-    ],
     deps = [
         ":kind_chart_render",
         "@pip//pytest",
@@ -840,12 +828,7 @@ space_py_test(
         "//scripts:admin/prune_cluster_artifacts.py",
     ],
     explicit_deps = ["@pip//psycopg"],
-    tags = [
-        "external",
-        "local",
-        "no-remote",
-        "service-postgres",
-    ],
+    tags = ["service-postgres"],
     deps = [":required_test_deps"],
 )
 
@@ -882,12 +865,7 @@ space_py_test(
     timeout = "moderate",
     srcs = ["test_runtime_environment_policy_config.py"],
     data = ["//:db_inputs"],
-    tags = [
-        "external",
-        "local",
-        "no-remote",
-        "service-postgres",
-    ],
+    tags = ["service-postgres"],
     deps = [
         ":firewall_rules_postgres",
         "@pip//psycopg",
@@ -899,12 +877,7 @@ space_py_test(
     timeout = "moderate",
     srcs = ["test_runtime_environment_states_memory_retired.py"],
     data = ["//:db_inputs"],
-    tags = [
-        "external",
-        "local",
-        "no-remote",
-        "service-postgres",
-    ],
+    tags = ["service-postgres"],
     deps = [
         ":firewall_rules_postgres",
         "@pip//psycopg",
@@ -947,12 +920,7 @@ space_py_test(
     timeout = "moderate",
     srcs = ["test_sandbox_runtime_upgrade_dispatches.py"],
     data = ["//:db_inputs"],
-    tags = [
-        "external",
-        "local",
-        "no-remote",
-        "service-postgres",
-    ],
+    tags = ["service-postgres"],
     deps = [
         ":firewall_rules_postgres",
         "@pip//psycopg",

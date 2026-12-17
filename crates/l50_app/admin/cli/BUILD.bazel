@@ -177,7 +177,6 @@ space_rust_test(
         "CARGO_BIN_EXE_space-admin-cli": "$(rootpath :space-admin-cli)",
         "INSTA_WORKSPACE_ROOT": ".",
     },
-    tags = ["external"],
     visibility = ["//visibility:public"],
     deps = [
         "@crates//:axum-0.8.9",

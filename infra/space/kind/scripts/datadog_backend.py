@@ -14,7 +14,7 @@ from pathlib import Path
 
 from telemetry_config import configuration, datadog_backend, options
 
-ROOT = Path(__file__).resolve().parents[4]
+ROOT = Path(__file__).absolute().parents[4]
 CHART = ROOT / "infra/space/kind/charts/datadog-agent-local"
 FAKE_SECRET = "datadog-fakeintake-key"
 FAKE_URL = "http://datadog-fakeintake.kube-system.svc.cluster.local"

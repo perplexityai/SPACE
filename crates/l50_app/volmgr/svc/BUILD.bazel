@@ -106,6 +106,5 @@ space_rust_test(
     rustc_env = {
         "CARGO_BIN_EXE_space-volmgr-svc": "$(rootpath :space-volmgr-svc)",
     },
-    tags = ["external"],
     visibility = ["//visibility:public"],
 )
