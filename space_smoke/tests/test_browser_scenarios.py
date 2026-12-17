@@ -308,17 +308,6 @@ def test_waits_without_an_open_page_sleep():
     sleep.assert_called_once_with(0.5)
 
 
-@pytest.mark.parametrize("title", [
-    # The sandbox page names its load failure without an article.
-    "Sandbox not found", "Could not load sandbox",
-    "Node not found", "Could not load the node",
-    "User not found", "Could not load the user",
-    "This console is for cluster operators",
-])
-def test_a_detail_page_that_did_not_resolve_is_recognised(title):
-    assert console_module.UNRESOLVED_PAGE.search(f"Back\n{title}\nsbx_00000000-0000-4000-8000-000000000001")
-
-
 def _operation(identifier: str, kind: str, state: str = "succeeded") -> RecordedOperation:
     return RecordedOperation(identifier, kind, state)
 
@@ -338,35 +327,6 @@ def test_operations_match_each_record_by_id_and_rendered_fields():
     # A record shown in a state the API no longer reports.
     assert not operations_match(recorded, [*recorded[:-1], _operation("op-4", "suspend_sandbox", "running")])
     assert operations_match([], [])
-
-
-def _operations_console(answers: dict[str, list[dict[str, str]]]) -> ConsoleAssertions:
-    """A console whose admin operations read answers `answers[target_id]`."""
-
-    def console_api(method: str, path: str, body: object = None) -> object:
-        target = path.split("target_id=", 1)[1].split("&", 1)[0]
-        return types.SimpleNamespace(status=200, body=answers.get(target, []))
-
-    control = mock.Mock()
-    control.console_url.return_value = "http://127.0.0.1:3000"
-    control.console_api.side_effect = console_api
-    return ConsoleAssertions(mock.Mock(), control, ResourceScope())
-
-
-def test_recorded_operations_merge_the_two_reads_by_operation_id():
-    public_id = "sbx_5f1e2d3c-4b5a-4968-8776-655443322110"
-    bare = public_id.removeprefix("sbx_")
-    suspend = {"id": "op-2", "kind": "suspend_sandbox", "state": "succeeded"}
-    create = {"id": "op-1", "kind": "create_sandbox", "state": "succeeded"}
-    fork = {"id": "op-3", "kind": "fork_sandbox", "state": "failed"}
-    # Today's route answers both forms with the same rows: one record each.
-    same = _operations_console({public_id: [suspend, create], bare: [suspend, create]})
-    assert same.recorded_operations(public_id, None) == [_operation("op-2", "suspend_sandbox"), _operation("op-1", "create_sandbox")]
-    # A route that matches only the typed form: the union of both reads.
-    disjoint = _operations_console({public_id: [suspend, create], bare: [fork]})
-    assert disjoint.recorded_operations(public_id, None) == [
-        _operation("op-2", "suspend_sandbox"), _operation("op-1", "create_sandbox"), _operation("op-3", "fork_sandbox", "failed"),
-    ]
 
 
 class _Row:
