@@ -5,7 +5,9 @@ use super::pool::pooled_route_activation_id;
 use super::sandbox_pod_view::quantity_as_u64;
 use super::store::{ActiveExecutionStatusRow, PlacementRetryDisposition, SuspendExecutionClaim};
 use super::support::*;
-use super::wait_ready::{CommandReadyPod, PodProxyWaitTarget};
+use super::wait_ready::{
+    CommandReadyPod, KueueAdmissionTimeout, OwnedCreatePodProxyOutcome, PodProxyWaitTarget,
+};
 use super::*;
 use pplx_space_accounts::NodeId;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
