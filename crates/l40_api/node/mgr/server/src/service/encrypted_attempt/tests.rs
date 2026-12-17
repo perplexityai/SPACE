@@ -2,7 +2,7 @@ use std::os::unix::fs::FileExt;
 
 use super::*;
 use crate::proto::{EncryptedRootfsForkSource, LaunchDiskSource};
-use crate::rootfs_dmcrypt::{PrepareParams, prepare, release};
+use crate::rootfs_dmcrypt::{PrepareParams, prepare, prepare_in, release};
 use crate::service::artifact_fs::{self, btrfs};
 use crate::service::commit_exchange::{commit_in, delete_unless_booted, file_identity};
 use crate::service::launch_source::AttemptDiskState;
@@ -101,16 +101,10 @@ impl Drop for Fixture {
         let run = |program: &str, args: &[&str]| {
             std::process::Command::new(program).args(args).output().ok()
         };
-        let jail_rootfs = self.root.join("jail").join(ROOTFS);
-        run("umount", &["-l", &jail_rootfs.to_string_lossy()]);
-        run(
-            "dmsetup",
-            &["remove", "--retry", &format!("sbxroot-{}", self.id)],
-        );
-        run(
-            "cryptsetup",
-            &["close", &format!("sbxroot-{}-cow", self.id)],
-        );
+        let (jail, composite) = (self.root.join("jail"), format!("sbxroot-{}", self.id));
+        run("umount", &["-l", &jail.join(ROOTFS).to_string_lossy()]);
+        run("dmsetup", &["remove", "--retry", &composite]);
+        run("cryptsetup", &["close", &format!("{composite}-cow")]);
         for name in ["instance", "clone", "recovered"] {
             for file in [ROOTFS, COW] {
                 let path = self.dir(name).join(file);
@@ -448,7 +442,7 @@ async fn a_prepared_clone_is_refused_by_the_older_launch_path() {
 
 /// The kernel's device-mapper table, not the mapper node, decides what's
 /// live: with its node gone, a composite over the clone keeps its COW
-/// through staging and is still found, and closed, for a discard.
+/// through staging, and a discard still finds and closes it.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires root with loop/dm-crypt and an explicitly supplied disposable btrfs fixture"]
 async fn a_live_composite_without_its_mapper_node_keeps_its_cow() {
@@ -462,10 +456,7 @@ async fn a_live_composite_without_its_mapper_node_keeps_its_cow() {
     write(Path::new(&mapper), b"E1");
     let before = fx.bytes("clone");
     std::fs::remove_file(&mapper).unwrap();
-    let backings = live_backings(&fx.id)
-        .unwrap()
-        .expect("found by its kernel name");
-    assert!(backings.of(&clone).unwrap());
+    assert!(live_backings(&fx.id).unwrap().unwrap().of(&clone).unwrap());
     assert!(composite_to_close(&fx.id, &fx.clone_path()).unwrap());
 
     let source = fx.root.join("snapshots").join("restore.cow.luks");
@@ -481,13 +472,11 @@ async fn a_live_composite_without_its_mapper_node_keeps_its_cow() {
         "after staging was refused under a live composite",
     );
 
-    let mknodes = std::process::Command::new("dmsetup")
-        .args(["mknodes", &name])
-        .status()
-        .unwrap();
-    assert!(mknodes.success());
-    assert_eq!(&read(Path::new(&mapper)), b"E1");
     fx.close("clone").await;
+    for name in [name.clone(), format!("{name}-cow")] {
+        assert_eq!(dm_device_named(&name).unwrap(), None, "{name}");
+    }
+    assert!(!composite_to_close(&fx.id, &fx.clone_path()).unwrap());
     fx.remove_subvolumes();
 }
 
@@ -506,42 +495,55 @@ fn the_composite_is_found_by_its_sysfs_name() {
     std::fs::create_dir(class_block.path().join("loop3")).unwrap();
     device("dm-0", "sbxroot-other", "252:0");
     device("dm-7", "sbxroot-wanted", "252:7");
-    assert_eq!(
-        dm_device_named_in(class_block.path(), "sbxroot-wanted").unwrap(),
-        Some(nix::sys::stat::makedev(252, 7))
-    );
-    assert_eq!(
-        dm_device_named_in(class_block.path(), "sbxroot-missing").unwrap(),
-        None
-    );
+    let lookup = |name| dm_device_named_in(class_block.path(), name);
+    let found = Some(nix::sys::stat::makedev(252, 7));
+    assert_eq!(lookup("sbxroot-wanted").unwrap(), found);
+    assert_eq!(lookup("sbxroot-missing").unwrap(), None);
 
     std::fs::write(class_block.path().join("dm-7/dev"), "garbage\n").unwrap();
-    dm_device_named_in(class_block.path(), "sbxroot-wanted").unwrap_err();
+    lookup("sbxroot-wanted").unwrap_err();
     std::fs::remove_dir_all(class_block.path().join("dm-7")).unwrap();
     std::fs::create_dir_all(class_block.path().join("dm-7/dm/name")).unwrap();
-    dm_device_named_in(class_block.path(), "sbxroot-missing").unwrap_err();
+    lookup("sbxroot-missing").unwrap_err();
 }
 
-/// A discard closes a composite the kernel still holds after its mapper node
-/// is gone, so the clone is never deleted from under a live stack.
+/// The attempt build opens its disks through the pinned clone. With the
+/// clone's name moved to an empty directory, it still builds over the clone
+/// and formats nothing at that name, and a clone with no COW is refused.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires root with loop/dm-crypt and an explicitly supplied disposable btrfs fixture"]
-async fn a_discard_tears_down_a_composite_without_its_mapper_node() {
+async fn the_attempt_build_opens_its_disks_through_the_pinned_clone() {
     let Some(fx) = Fixture::new().await else {
         return;
     };
-    let name = format!("sbxroot-{}", fx.id);
-    fx.make_clone();
-    fx.open("clone").await.unwrap();
-    std::fs::remove_file(format!("/dev/mapper/{name}")).unwrap();
-    assert!(dm_device_named(&name).unwrap().is_some());
-
-    assert!(composite_to_close(&fx.id, &fx.clone_path()).unwrap());
-    fx.close("clone").await;
-    assert_eq!(dm_device_named(&name).unwrap(), None);
-    assert_eq!(dm_device_named(&format!("{name}-cow")).unwrap(), None);
-    assert!(!composite_to_close(&fx.id, &fx.clone_path()).unwrap());
-    eprintln!("discard closed {name} and its COW mapper with no mapper node");
-    fx.assert_e0("instance", "after a discard with no mapper node");
+    let clone = fx.make_clone();
+    let path = fx.clone_path();
+    let moved = fx.root.join("snapshots").join("moved");
+    std::fs::rename(&path, &moved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let build = || {
+        prepare_in(
+            PrepareParams {
+                sandbox_id: fx.id,
+                origin_path: path.join(ROOTFS),
+                cow_path: path.join(COW),
+                restore_cow_source: None,
+                rootfs_size_bytes: 0,
+                dek: &fx.key,
+            },
+            Some(clone.try_clone().unwrap()),
+        )
+    };
+    build().await.unwrap();
+    assert!(live_backings(&fx.id).unwrap().unwrap().of(&clone).unwrap());
+    release(&fx.id, &moved.join(ROOTFS)).await.unwrap();
+    std::fs::remove_file(moved.join(COW)).unwrap();
+    build().await.unwrap_err();
+    assert!(!moved.join(COW).exists() && !path.join(COW).exists());
+    assert!(live_backings(&fx.id).unwrap().is_none());
+    eprintln!("attempt build used the pinned clone and refused a clone with no COW");
+    fx.assert_e0("instance", "after builds through a moved clone name");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&moved, &path).unwrap();
     fx.remove_subvolumes();
 }
