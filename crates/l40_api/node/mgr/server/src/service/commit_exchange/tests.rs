@@ -402,11 +402,11 @@ fn a_pending_clone_is_never_captured_restored_or_joined_by_a_second_trial() {
     let (jail, booted) = fx.boot(&clone);
     let booted = booted.unwrap();
     assert_eq!(
-        code(refuse_capture_from(&fx.sandbox, booted)),
+        code(refuse_resident_trial_in(&fx.sandbox, booted)),
         tonic::Code::FailedPrecondition
     );
     let instance_rootfs = file_identity(&fx.instance(), ROOTFS).unwrap().unwrap();
-    refuse_capture_from(&fx.sandbox, instance_rootfs).unwrap();
+    refuse_resident_trial_in(&fx.sandbox, instance_rootfs).unwrap();
     assert_eq!(
         code(refuse_restore_of_trial_clone(&name)),
         tonic::Code::FailedPrecondition
@@ -442,7 +442,7 @@ fn a_pending_clone_is_never_captured_restored_or_joined_by_a_second_trial() {
     // attempt nor an ordinary preparation, but a restore from it would still
     // read as this attempt's commit. The VM's disk is instance/'s.
     assert!(!commit_in(&fx.sandbox, &fx.disk, Some(booted)).unwrap());
-    refuse_capture_from(&fx.sandbox, booted).unwrap();
+    refuse_resident_trial_in(&fx.sandbox, booted).unwrap();
     assert_eq!(
         code(refuse_restore_of_trial_clone(&name)),
         tonic::Code::FailedPrecondition

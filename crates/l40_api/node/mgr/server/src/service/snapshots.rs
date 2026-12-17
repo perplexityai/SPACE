@@ -480,7 +480,7 @@ impl NodeManagerService {
                         selected_environment,
                     )
                     .await?;
-                super::commit_exchange::refuse_capture_from_clone(req.sandbox_id.as_str()).await?;
+                super::commit_exchange::refuse_resident_trial(req.sandbox_id.as_str()).await?;
                 let execution = service
                     .recorded_execution(req.sandbox_id.as_str().to_owned())
                     .await?;
@@ -1288,6 +1288,7 @@ impl NodeManagerService {
             let sandbox = super::trusted_paths::open_directory(Path::new(&format!(
                 "{CACHE_DIR}/{sandbox_id}"
             )))?;
+            super::commit_exchange::refuse_restore_of_trial_clone(&snapshot_name)?;
             restore_instance_snapshot_in(
                 &sandbox,
                 &snapshot_name,
@@ -1315,7 +1316,10 @@ impl NodeManagerService {
                     }
                     let target_ts = extract_timestamp(target_name);
                     let snap_ts = extract_timestamp(&name);
+                    // An attempt disk isn't on the timeline; it's a trial
+                    // or a commit's displaced copy, never a rollback's.
                     if snap_ts > target_ts
+                        && !super::launch_source::is_attempt_name(&entry)
                         && super::artifact_fs::remove_at(&snapshots, &entry).is_ok()
                     {
                         pruned.push(name);

@@ -453,8 +453,9 @@ impl NodeManagerService {
             })
             .await?;
         if let Some(pid) = existing_pid {
-            if let Some(disk) = launch_disk.clone() {
-                super::commit_exchange::require_resident_boots(disk).await?;
+            match launch_disk.clone() {
+                Some(disk) => super::commit_exchange::require_resident_boots(disk).await?,
+                None => super::commit_exchange::refuse_resident_trial(sandbox_id).await?,
             }
             self.adopt_validated_lease(sandbox_id, &lease)?;
             self.pool

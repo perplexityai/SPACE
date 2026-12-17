@@ -97,3 +97,19 @@ fn a_missing_clone_is_absent_and_a_plain_directory_is_not_a_clone() {
         assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
     }
 }
+
+/// Rollback pruning and the restore guards key off this: only attempt disks
+/// match, not the timeline or a runtime upgrade's preserved copy.
+#[test]
+fn only_attempt_disks_carry_an_attempt_name() {
+    let disk = AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap();
+    assert!(is_attempt_name(OsStr::new(&disk.snapshot_name())));
+    for other in [
+        "d-1m-20990101T000000Z",
+        "d-operation-runtime-upgrade-019a0000-0000-7000-8000-000000000001",
+        "d-operation-other",
+        "instance",
+    ] {
+        assert!(!is_attempt_name(OsStr::new(other)), "{other}");
+    }
+}

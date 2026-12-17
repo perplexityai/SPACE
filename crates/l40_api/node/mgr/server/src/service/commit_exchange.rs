@@ -173,9 +173,11 @@ fn booted_candidate(snapshots: &Path, path: &Path) -> Option<std::path::PathBuf>
         .map(|snapshot| snapshots.join(snapshot))
 }
 
-/// A capture exports `instance/`'s rootfs, which isn't the disk a VM booted
-/// from a pending clone writes, so its VM state and disk wouldn't match.
-pub(super) async fn refuse_capture_from_clone(sandbox_id: &str) -> Result<(), Status> {
+/// Refuse while the resident VM boots from a pending clone. A capture exports
+/// `instance/`'s rootfs, which isn't the disk that VM writes, so its VM state
+/// and disk wouldn't match. An ordinary launch adopting that VM would join a
+/// trial it never opted into.
+pub(super) async fn refuse_resident_trial(sandbox_id: &str) -> Result<(), Status> {
     let sandbox_id = sandbox_id.to_owned();
     tokio::task::spawn_blocking(move || {
         let Some(booted) = jail_rootfs(&sandbox_id)? else {
@@ -183,7 +185,7 @@ pub(super) async fn refuse_capture_from_clone(sandbox_id: &str) -> Result<(), St
         };
         let root = format!("{}/{sandbox_id}", super::CACHE_DIR);
         match trusted_paths::open_directory(root.as_ref()) {
-            Ok(sandbox) => refuse_capture_from(&sandbox, booted),
+            Ok(sandbox) => refuse_resident_trial_in(&sandbox, booted),
             Err(error) if error.code() == tonic::Code::NotFound => Ok(()),
             Err(error) => Err(error),
         }
@@ -192,7 +194,7 @@ pub(super) async fn refuse_capture_from_clone(sandbox_id: &str) -> Result<(), St
     .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
 }
 
-fn refuse_capture_from(sandbox: &File, booted: FileIdentity) -> Result<(), Status> {
+fn refuse_resident_trial_in(sandbox: &File, booted: FileIdentity) -> Result<(), Status> {
     let snapshots = match artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()) {
         Ok(snapshots) => snapshots,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -209,7 +211,7 @@ fn refuse_capture_from(sandbox: &File, booted: FileIdentity) -> Result<(), Statu
         };
         if file_identity(&clone, ROOTFS)? == Some(booted) {
             return Err(Status::failed_precondition(format!(
-                "the VM boots from pending attempt disk {}; commit it before capturing",
+                "the VM boots from pending attempt disk {}; commit or discard it first",
                 name.to_string_lossy()
             )));
         }
