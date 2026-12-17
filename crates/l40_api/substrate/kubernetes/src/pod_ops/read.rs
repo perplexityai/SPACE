@@ -454,6 +454,10 @@ impl KubernetesSubstrate {
         self.healthy_pod_watch_generation().is_some()
     }
 
+    pub(crate) fn lookup_healthy_cached_pod(&self, pod_name: &str) -> Option<Arc<SandboxPodView>> {
+        self.lookup_cached_pod(pod_name, None, CacheTrustPolicy::SettledOrHealthyWatch)
+    }
+
     /// Look up a cached pod under `policy`, bracketing `pod_store` with
     /// `healthy_pod_watch_generation` so a watch fault or re-list between the
     /// two samples invalidates cache trust. Retries once if a re-list finished

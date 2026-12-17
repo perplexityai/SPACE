@@ -1737,8 +1737,10 @@ impl KubernetesSubstrate {
                 }
             } => node_said,
         };
-        // Ignore a retained refusal once kubelet has retried and assigned an IP.
-        if self
+        // Ignore a retained refusal once kubelet has retried and assigned an IP,
+        // or when the healthy reflector already shows a live same-name replacement
+        // pod whose Postgres ownership update has not landed yet.
+        let same_uid_with_ip = self
             .lookup_sandbox_pod(&execution.pod_name)
             .is_some_and(|pod| {
                 execution
@@ -1746,8 +1748,16 @@ impl KubernetesSubstrate {
                     .as_ref()
                     .is_none_or(|uid| pod.uid() == Some(uid.as_str()))
                     && assigned_pod_ip(&pod).ok().flatten().is_some()
-            })
-        {
+            });
+        let live_replacement = !same_uid_with_ip
+            && execution.pod_uid.as_ref().is_some_and(|uid| {
+                self.lookup_healthy_cached_pod(&execution.pod_name)
+                    .is_some_and(|pod| {
+                        pod.uid().is_some_and(|puid| puid != uid.as_str())
+                            && !is_terminal_or_deleting(&pod)
+                    })
+            });
+        if same_uid_with_ip || live_replacement {
             return reachable.await.map(drop);
         }
         // Read execution identity and home node drain state in one snapshot so

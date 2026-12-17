@@ -12,8 +12,7 @@ use pplx_space_sbx_mgr_client::proto::{SandboxInfo, StateResponse};
 use pplx_space_sql_locator::sql;
 
 #[tokio::test(flavor = "current_thread")]
-async fn unpinned_pre_probe_metadata_is_deferred_and_rejects_concurrent_uid_replacement()
--> Result<(), BoxError> {
+async fn unpinned_pre_probe_metadata_is_deferred_and_rejects_concurrent_uid_replacement() -> Res {
     let db = pg_test_db().await?;
     let (sbx, pod) = (SandboxId::new(), "space-sbx-defer-pre-probe-g1");
     seed_exec(&db.pool, sbx, "started", pod, "pod-a", Some("10.0.9.10")).await?;
@@ -43,25 +42,24 @@ async fn unpinned_pre_probe_metadata_is_deferred_and_rejects_concurrent_uid_repl
         (PodIp::parse("10.0.9.20")?, PodIpSource::Published)
     );
     assert_active_pod(&sub, sbx, Some("pod-a"), Some("10.0.9.10")).await?;
-    let mut stale_post = PostIpProxyState::new(&sub, &target, (ip, src), &handoff);
-    sub.store
-        .persist_pod_metadata(sbx, 1, Some("pod-c"), Some("10.0.9.30"), None)
+    let mut stale = PostIpProxyState::new(&sub, &target, (ip, src), &handoff);
+    let st = &sub.store;
+    st.persist_pod_metadata(sbx, 1, Some("pod-c"), Some("10.0.9.30"), None)
         .await?;
     assert!(
-        !sub.record_confirmed(sbx, ip, src, &target, &mut stale_post)
+        !sub.record_confirmed(sbx, ip, src, &target, &mut stale)
             .await?
     );
     assert_active_pod(&sub, sbx, Some("pod-c"), Some("10.0.9.30")).await?;
-    sub.store
-        .persist_pod_metadata(sbx, 1, Some("pod-a"), Some("10.0.9.10"), None)
+    st.persist_pod_metadata(sbx, 1, Some("pod-a"), Some("10.0.9.10"), None)
         .await?;
-    let handoff2 = PreIpHandoff::default();
-    let ReflectPodIpOutcome::Assigned((ip2, src2), _) = reflect_ip(&handoff2).await? else {
+    let h2 = PreIpHandoff::default();
+    let ReflectPodIpOutcome::Assigned((ip2, src2), _) = reflect_ip(&h2).await? else {
         panic!("re-observed unpinned wait resolves candidate IP");
     };
-    let mut fresh_post = PostIpProxyState::new(&sub, &target, (ip2, src2), &handoff2);
+    let mut fresh = PostIpProxyState::new(&sub, &target, (ip2, src2), &h2);
     assert!(
-        sub.record_confirmed(sbx, ip2, src2, &target, &mut fresh_post)
+        sub.record_confirmed(sbx, ip2, src2, &target, &mut fresh)
             .await?
     );
     assert_active_pod(&sub, sbx, Some("pod-b"), Some("10.0.9.20")).await?;
@@ -69,120 +67,105 @@ async fn unpinned_pre_probe_metadata_is_deferred_and_rejects_concurrent_uid_repl
 }
 
 #[derive(Clone, Copy)]
-enum PublishedOwnershipCase {
-    ActiveMatch,
+enum OwnCase {
+    Match,
     Retired,
-    SuccessorGeneration,
+    SuccGen,
     Suspended,
     Deleting,
-    DifferentPodIp,
-    ClearedPodIp,
-    PinnedUidMismatch,
+    DiffIp,
+    ClearedIp,
+    UidMismatch,
 }
 
 #[rstest::rstest]
-#[case::active_match(PublishedOwnershipCase::ActiveMatch, true)]
-#[case::retired(PublishedOwnershipCase::Retired, false)]
-#[case::successor_generation(PublishedOwnershipCase::SuccessorGeneration, false)]
-#[case::suspended(PublishedOwnershipCase::Suspended, false)]
-#[case::deleting(PublishedOwnershipCase::Deleting, false)]
-#[case::different_pod_ip(PublishedOwnershipCase::DifferentPodIp, false)]
-#[case::cleared_pod_ip(PublishedOwnershipCase::ClearedPodIp, false)]
-#[case::pinned_uid_mismatch(PublishedOwnershipCase::PinnedUidMismatch, false)]
+#[case::active_match(OwnCase::Match, true)]
+#[case::retired(OwnCase::Retired, false)]
+#[case::successor_generation(OwnCase::SuccGen, false)]
+#[case::suspended(OwnCase::Suspended, false)]
+#[case::deleting(OwnCase::Deleting, false)]
+#[case::different_pod_ip(OwnCase::DiffIp, false)]
+#[case::cleared_pod_ip(OwnCase::ClearedIp, false)]
+#[case::pinned_uid_mismatch(OwnCase::UidMismatch, false)]
 #[tokio::test(flavor = "current_thread")]
 async fn record_confirmed_published_rechecks_active_ownership(
-    #[case] case: PublishedOwnershipCase,
+    #[case] case: OwnCase,
     #[case] expected: bool,
-) -> Result<(), BoxError> {
-    use PublishedOwnershipCase as C;
+) -> Res {
+    use OwnCase as C;
     use pplx_space_sandbox_store::k8s_executions::retire::finish_active;
     use pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle;
     let db = pg_test_db().await?;
-    let (sbx, pod_name, uid, ip) = (
+    let (sbx, pod, uid, ip) = (
         SandboxId::new(),
         "space-sbx-confirm-own-g1",
         "own-uid-1",
         PodIp::parse("10.0.10.5")?,
     );
-    seed_exec(&db.pool, sbx, "started", pod_name, uid, Some("10.0.10.5")).await?;
-    let (client, _) = scripted_kube_client(|_| kube_status(StatusCode::NOT_FOUND, "NotFound"));
-    let (sub, _, _) = build_reflector_substrate(db.pool.clone(), client, None);
+    seed_exec(&db.pool, sbx, "started", pod, uid, Some("10.0.10.5")).await?;
+    let (c, _) = scripted_kube_client(|_| kube_status(StatusCode::NOT_FOUND, "NotFound"));
+    let (sub, _, _) = build_reflector_substrate(db.pool.clone(), c, None);
+    let p = &db.pool;
     match case {
-        C::ActiveMatch => {}
-        C::Retired => assert!(finish_active(&db.pool, sbx, "forgotten").await?),
-        C::SuccessorGeneration => {
-            assert!(finish_active(&db.pool, sbx, "replaced").await?);
+        C::Match => {}
+        C::Retired => assert!(finish_active(p, sbx, "forgotten").await?),
+        C::SuccGen => {
+            assert!(finish_active(p, sbx, "replaced").await?);
             let p2 = "space-sbx-confirm-own-g2";
-            insert_running_k8s_execution(
-                &db.pool,
-                sbx,
-                2,
-                p2,
-                "own-uid-2",
-                Some("10.0.10.5"),
-                true,
-            )
-            .await?;
+            insert_running_k8s_execution(p, sbx, 2, p2, "own-uid-2", Some("10.0.10.5"), true)
+                .await?;
         }
-        C::Suspended => stored_lifecycle(&db.pool, sbx, "suspended").await?,
-        C::Deleting => stored_lifecycle(&db.pool, sbx, "deleting").await?,
-        C::DifferentPodIp => {
-            let _ = sub
-                .store
+        C::Suspended => stored_lifecycle(p, sbx, "suspended").await?,
+        C::Deleting => stored_lifecycle(p, sbx, "deleting").await?,
+        C::DiffIp => {
+            let st = &sub.store;
+            let _ = st
                 .persist_pod_metadata(sbx, 1, Some(uid), Some("10.0.10.99"), None)
                 .await?;
         }
-        C::ClearedPodIp => {
+        C::ClearedIp => {
             let q = sql!(
                 "UPDATE sandbox_k8s_executions SET pod_ip = NULL WHERE sandbox_id = $1 AND generation = 1"
             );
-            sqlx::query(q).bind(sbx).execute(&db.pool).await?;
+            sqlx::query(q).bind(sbx).execute(p).await?;
         }
-        C::PinnedUidMismatch => {
-            let _ = sub
-                .store
+        C::UidMismatch => {
+            let st = &sub.store;
+            let _ = st
                 .persist_pod_metadata(sbx, 1, Some("other-uid"), Some("10.0.10.5"), None)
                 .await?;
         }
     }
-    let target = wait_target(
-        pod_name,
-        (!matches!(case, C::SuccessorGeneration)).then_some(uid),
-    );
+    let target = wait_target(pod, (!matches!(case, C::SuccGen)).then_some(uid));
     let handoff = PreIpHandoff::default();
     let mut state = PostIpProxyState::new(&sub, &target, (ip, PodIpSource::Published), &handoff);
-    assert_eq!(
-        sub.record_confirmed(sbx, ip, PodIpSource::Published, &target, &mut state)
-            .await?,
-        expected
-    );
+    let ok = sub
+        .record_confirmed(sbx, ip, PodIpSource::Published, &target, &mut state)
+        .await?;
+    assert_eq!(ok, expected);
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn wake_readiness_pins_recorded_pod_uid_against_same_name_mismatch() -> Result<(), BoxError> {
+async fn wake_readiness_pins_recorded_pod_uid_against_same_name_mismatch() -> Res {
     if !enter_sim_worker() {
         return Ok(());
     }
     let db = pg_test_db().await?;
-    let sbx = SandboxId::new();
-    let pod_name = "space-sbx-wake-pin-g1";
-    seed_exec(&db.pool, sbx, "started", pod_name, "tracked-uid", None).await?;
-    let (worker, probes) =
+    let (sbx, pod) = (SandboxId::new(), "space-sbx-wake-pin-g1");
+    seed_exec(&db.pool, sbx, "started", pod, "tracked-uid", None).await?;
+    let (w, probes) =
         start_counting_worker(sbx, Some("foreign-uid"), "127.0.0.1", false, None).await?;
-    let foreign = run_pod(pod_name, "foreign-uid", sbx, Some("127.0.0.1"));
-    let (mut sub, writer, events_tx) =
-        build_reflector_substrate(db.pool.clone(), static_pod_client(foreign.clone()), None);
-    sub.k8s.sandbox_proxy_port = worker.port;
+    let foreign = run_pod(pod, "foreign-uid", sbx, Some("127.0.0.1"));
+    let c = static_pod_client(foreign.clone());
+    let (mut sub, writer, tx) = build_reflector_substrate(db.pool.clone(), c, None);
+    sub.k8s.sandbox_proxy_port = w.port;
     sub.budgets.readiness_unseen_pod_fallback = Duration::from_millis(20);
     sub.budgets.readiness_pod_get = Duration::from_millis(40);
-    apply_pod(&writer, &events_tx, pod_name, foreign);
-    let (dl, ecw) = (
-        Instant::now() + Duration::from_millis(120),
-        Id::ecw("resume"),
-    );
+    apply_pod(&writer, &tx, pod, foreign);
+    let dl = Instant::now() + Duration::from_millis(120);
     let err = sub
-        .ensure_active_execution_pod_proxy_reachable(ecw, sbx, dl)
+        .ensure_active_execution_pod_proxy_reachable(Id::ecw("resume"), sbx, dl)
         .await
         .unwrap_err();
     assert_timeout_phase(&err, WaitReadyTimeoutPhase::PodNeverReady);
@@ -192,32 +175,31 @@ async fn wake_readiness_pins_recorded_pod_uid_against_same_name_mismatch() -> Re
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), BoxError> {
+async fn fallback_resolve_releases_permit_before_store_writes() -> Res {
     use sqlx::Connection as _;
     let db = pg_test_db().await?;
-    let (sbx, pod_name, uid) = (
+    let (sbx, pod, uid) = (
         SandboxId::new(),
         "space-sbx-permit-narrow-g1",
         "permit-uid-1",
     );
-    seed_exec(&db.pool, sbx, "creating", pod_name, uid, None).await?;
-    let (get_done, release_reply) = (
+    seed_exec(&db.pool, sbx, "creating", pod, uid, None).await?;
+    let (got, rel) = (
         Arc::new(tokio::sync::Notify::new()),
         Arc::new(tokio::sync::Notify::new()),
     );
-    let (get_done_tx, release_rx) = (Arc::clone(&get_done), Arc::clone(&release_reply));
-    let reply_pod = run_pod(pod_name, uid, sbx, Some("10.0.12.8"));
+    let (got_tx, rel_rx, rp) = (
+        Arc::clone(&got),
+        Arc::clone(&rel),
+        run_pod(pod, uid, sbx, Some("10.0.12.8")),
+    );
     let (client, _) = scripted_kube_client_async(move |req| {
-        let (reply_pod, get_done_tx, release_rx) = (
-            reply_pod.clone(),
-            Arc::clone(&get_done_tx),
-            Arc::clone(&release_rx),
-        );
+        let (rp, got_tx, rel_rx) = (rp.clone(), Arc::clone(&got_tx), Arc::clone(&rel_rx));
         async move {
             assert_eq!(req.method, Method::GET);
-            get_done_tx.notify_waiters();
-            release_rx.notified().await;
-            pod_reply(&reply_pod)
+            got_tx.notify_waiters();
+            rel_rx.notified().await;
+            pod_reply(&rp)
         }
     });
     let (mut sub, writer, _) = build_reflector_substrate(db.pool.clone(), client, None);
@@ -230,29 +212,30 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
     let permit = gate.acquire_until(far).await.expect("fallback permit");
     assert_eq!(gate.available_permits(), 3);
     let (target, (obs_tx, _), (mut fs, mut ud)) = (
-        wait_target(pod_name, Some(uid)),
+        wait_target(pod, Some(uid)),
         tokio::sync::watch::channel(None),
         (None, false),
     );
     // Lock executions after GET starts; verify permit released before store work.
     let mut lock_conn = sqlx::PgConnection::connect_with(&db.pool.connect_options()).await?;
     let mut lock_tx = lock_conn.begin().await?;
+    let lkp = crate::pod_ops::ReadinessFallbackLookup {
+        deadline: far,
+        bypass_settled_cache: true,
+        for_terminal_or_absent: false,
+        skipped_cached: None,
+        refused_kueue_rvs: None,
+    };
     let fut = sub.fallback_resolve_pod_ip_for_readiness_owned(
         sbx,
         &target,
-        crate::pod_ops::ReadinessFallbackLookup {
-            deadline: far,
-            bypass_settled_cache: true,
-            for_terminal_or_absent: false,
-            skipped_cached: None,
-            refused_kueue_rvs: None,
-        },
+        lkp,
         permit,
         &obs_tx,
         (&mut fs, &mut ud),
     );
     tokio::pin!(fut);
-    let notified = get_done.notified();
+    let notified = got.notified();
     tokio::pin!(notified);
     notified.as_mut().enable();
     tokio::select! {
@@ -260,95 +243,117 @@ async fn fallback_resolve_releases_permit_before_store_writes() -> Result<(), Bo
         () = &mut notified => {}
     }
     assert_eq!(gate.available_permits(), 3);
-    sqlx::query(sql!(
-        "LOCK TABLE sandbox_k8s_executions IN ACCESS EXCLUSIVE MODE"
-    ))
-    .execute(&mut *lock_tx)
-    .await?;
-    release_reply.notify_one();
+    let lq = sql!("LOCK TABLE sandbox_k8s_executions IN ACCESS EXCLUSIVE MODE");
+    sqlx::query(lq).execute(&mut *lock_tx).await?;
+    rel.notify_one();
     let wait_q = sql!(
         "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND relation = 'sandbox_k8s_executions'::regclass AND NOT granted)"
     );
-    let blocked = wait_lock(&db.pool, wait_q);
     tokio::select! {
         res = &mut fut => panic!("fallback finished while table locked: {res:?}"),
-        () = blocked => {}
+        () = wait_lock(&db.pool, wait_q) => {}
     }
     assert_eq!(gate.available_permits(), 4);
     lock_tx.rollback().await?;
     let (fb, _, _) = fut.await.expect("fallback succeeds after unlock");
-    assert!(matches!(
-        fb,
-        ReadinessFallback::Ip((ip, PodIpSource::Published), _) if ip == PodIp::parse("10.0.12.8")?
-    ));
+    let exp = PodIp::parse("10.0.12.8")?;
+    assert!(matches!(fb, ReadinessFallback::Ip((ip, PodIpSource::Published), _) if ip == exp));
     Ok(())
 }
 
+#[rstest::rstest]
+#[case::direct_confirm(false)]
+#[case::fallback_after_fence_advance(true)]
 #[tokio::test(flavor = "current_thread")]
-async fn deferred_confirmation_rejects_stale_fence_after_concurrent_ip_update()
--> Result<(), BoxError> {
+async fn deferred_confirmation_rejects_stale_fence_after_concurrent_ip_update(
+    #[case] via_fallback: bool,
+) -> Res {
     let db = pg_test_db().await?;
-    let sbx = SandboxId::new();
-    let (pod_name, uid) = ("space-sbx-stale-fence-g1", "uid-stale-fence");
-    seed_exec(&db.pool, sbx, "creating", pod_name, uid, None).await?;
-    let (client, _) = scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
-    let (sub, _, _) = build_reflector_substrate(db.pool.clone(), client, None);
-    let initial = sub.store.active_execution_status(sbx).await?.unwrap();
-    let stale_ip = PodIp::parse("10.0.12.1")?;
-    let pod = Arc::new(SandboxPodView::from(run_pod(
-        pod_name,
-        uid,
-        sbx,
-        Some("10.0.12.1"),
-    )));
-    let target = wait_target(pod_name, None);
-    let handoff = deferred_handoff(pod, stale_ip, &initial);
-    let mut state =
-        PostIpProxyState::new(&sub, &target, (stale_ip, PodIpSource::Published), &handoff);
-    let uq = sql!(
-        "UPDATE sandbox_k8s_executions SET pod_ip = '10.0.12.2', updated_at = updated_at + INTERVAL '1 second' WHERE sandbox_id = $1 AND generation = 1"
+    let (sbx, pod, uid) = (
+        SandboxId::new(),
+        "space-sbx-stale-fence-g1",
+        "uid-stale-fence",
     );
-    sqlx::query(uq).bind(sbx).execute(&db.pool).await?;
-    let confirmed = sub
-        .record_confirmed(sbx, stale_ip, PodIpSource::Published, &target, &mut state)
-        .await?;
-    assert!(!confirmed);
-    assert_active_pod(&sub, sbx, Some(uid), Some("10.0.12.2")).await?;
+    if via_fallback {
+        insert_unplaced_k8s_sandbox(&db.pool, sbx, "creating").await?;
+        crate::test_fixtures::insert_creating_execution(&db.pool, sbx, 1, pod).await?;
+        set_recovering(&db.pool, sbx).await?;
+    } else {
+        seed_exec(&db.pool, sbx, "creating", pod, uid, None).await?;
+    }
+    let raw = run_pod(pod, uid, sbx, Some("10.0.12.1"));
+    let (mut sub, _, _tx) =
+        build_reflector_substrate(db.pool.clone(), static_pod_client(raw.clone()), None);
+    sub.budgets.readiness_unseen_pod_fallback = Duration::ZERO;
+    let (init, ip, target) = (
+        exec_row(&sub, sbx).await?,
+        PodIp::parse("10.0.12.1")?,
+        wait_target(pod, None),
+    );
+    let handoff = deferred_handoff(Arc::new(SandboxPodView::from(raw)), ip, &init);
+    let mut state = PostIpProxyState::new(&sub, &target, (ip, PodIpSource::Published), &handoff);
+    if via_fallback {
+        let (dl, start) = (Instant::now() + Duration::from_secs(2), Instant::now());
+        // Control: same fence keeps the staged deferred candidate.
+        sub.reresolve_post_ip_proxy_candidate(sbx, &target, dl, start, &mut state)
+            .await?;
+        assert_eq!(state.candidate, Some((ip, PodIpSource::Published)));
+        // Cross-replica fence advance clears the staged candidate on fallback.
+        let uq = sql!(
+            "UPDATE sandbox_k8s_executions SET updated_at = updated_at + INTERVAL '1 second' WHERE sandbox_id = $1 AND generation = 1"
+        );
+        sqlx::query(uq).bind(sbx).execute(&db.pool).await?;
+        let mut stale =
+            PostIpProxyState::new(&sub, &target, (ip, PodIpSource::Published), &handoff);
+        sub.reresolve_post_ip_proxy_candidate(sbx, &target, dl, start, &mut stale)
+            .await?;
+        assert!(stale.candidate.is_none() && stale.take_deferred_for(ip).is_none());
+        assert_active_pod(&sub, sbx, None, None).await?;
+    } else {
+        let uq = sql!(
+            "UPDATE sandbox_k8s_executions SET pod_ip = '10.0.12.2', updated_at = updated_at + INTERVAL '1 second' WHERE sandbox_id = $1 AND generation = 1"
+        );
+        sqlx::query(uq).bind(sbx).execute(&db.pool).await?;
+        let ok = sub
+            .record_confirmed(sbx, ip, PodIpSource::Published, &target, &mut state)
+            .await?;
+        assert!(!ok);
+        assert_active_pod(&sub, sbx, Some(uid), Some("10.0.12.2")).await?;
+    }
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn deferred_confirmation_fast_path_repairs_lagging_runtime_attribution()
--> Result<(), BoxError> {
+async fn deferred_confirmation_fast_path_repairs_lagging_runtime_attribution() -> Res {
     let db = pg_test_db().await?;
-    let (sbx, pod_name, uid) = (
+    let (sbx, pod, uid) = (
         SandboxId::new(),
         "space-sbx-attr-repair-g1",
         "uid-attr-repair",
     );
-    seed_exec(&db.pool, sbx, "started", pod_name, uid, Some("10.0.12.9")).await?;
-    let (client, _) = scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
-    let (sub, _, _) = build_reflector_substrate(db.pool.clone(), client, None);
-    let initial = sub.store.active_execution_status(sbx).await?.unwrap();
-    assert_eq!(initial.activating_client_id, None);
-    let mut raw_pod = run_pod(pod_name, uid, sbx, Some("10.0.12.9"));
-    raw_pod.spec.as_mut().unwrap().node_name = None;
-    raw_pod.metadata.labels.get_or_insert_default().insert(
-        SandboxPodKey::ClientId.as_str().to_owned(),
-        "client-alpha".to_owned(),
+    seed_exec(&db.pool, sbx, "started", pod, uid, Some("10.0.12.9")).await?;
+    let (c, _) = scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+    let (sub, _, _) = build_reflector_substrate(db.pool.clone(), c, None);
+    let init = exec_row(&sub, sbx).await?;
+    assert_eq!(init.activating_client_id, None);
+    let mut raw = run_pod(pod, uid, sbx, Some("10.0.12.9"));
+    raw.spec.as_mut().unwrap().node_name = None;
+    raw.metadata.labels.get_or_insert_default().insert(
+        SandboxPodKey::ClientId.as_str().into(),
+        "client-alpha".into(),
     );
-    let (pod, ip, target) = (
-        Arc::new(SandboxPodView::from(raw_pod)),
+    let (pv, ip, target) = (
+        Arc::new(SandboxPodView::from(raw)),
         PodIp::parse("10.0.12.9")?,
-        wait_target(pod_name, None),
+        wait_target(pod, None),
     );
-    let handoff = deferred_handoff(pod, ip, &initial);
+    let handoff = deferred_handoff(pv, ip, &init);
     let mut state = PostIpProxyState::new(&sub, &target, (ip, PodIpSource::Published), &handoff);
-    assert!(
-        sub.record_confirmed(sbx, ip, PodIpSource::Published, &target, &mut state)
-            .await?
-    );
-    let row = sub.store.active_execution_status(sbx).await?.unwrap();
+    let ok = sub
+        .record_confirmed(sbx, ip, PodIpSource::Published, &target, &mut state)
+        .await?;
+    assert!(ok);
+    let row = exec_row(&sub, sbx).await?;
     assert_eq!(
         row.activating_client_id.as_ref().map(|c| c.as_str()),
         Some("client-alpha")
@@ -356,71 +361,88 @@ async fn deferred_confirmation_fast_path_repairs_lagging_runtime_attribution()
     Ok(())
 }
 
+#[rstest::rstest]
+#[case::db_first(false)]
+#[case::reflector_first(true)]
 #[tokio::test(flavor = "current_thread")]
-async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
--> Result<(), BoxError> {
+async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned(
+    #[case] reflector_first: bool,
+) -> Res {
     let db = pg_test_db().await?;
-    let (sbx, pod_name, old_uid, new_uid) = (
+    let (sbx, pod, old_uid, new_uid) = (
         SandboxId::new(),
         "space-sbx-sealed-moved-g1",
         "sealed-old-uid",
         "sealed-new-uid",
     );
-    let replacement_node_id = pplx_space_accounts::NodeId::new();
+    let rep_node = pplx_space_accounts::NodeId::new();
     insert_unplaced_k8s_sandbox(&db.pool, sbx, "restoring").await?;
-    crate::test_fixtures::insert_creating_execution(&db.pool, sbx, 1, pod_name).await?;
+    crate::test_fixtures::insert_creating_execution(&db.pool, sbx, 1, pod).await?;
     set_exec_uid(&db.pool, sbx, old_uid).await?;
-    pplx_space_node_test_fixtures::insert_ready_worker_node(&db.pool, replacement_node_id).await?;
-    let replacement_pod = run_pod(pod_name, new_uid, sbx, Some("10.0.12.99"));
-    let (sub, _writer, events_tx) = build_reflector_substrate(
-        db.pool.clone(),
-        static_pod_client(replacement_pod.clone()),
-        None,
-    );
-    let base_receivers = events_tx.receiver_count();
-    let fut = sub.ensure_active_execution_pod_proxy_reachable(
-        Id::ecw("resume"),
-        sbx,
-        Instant::now() + Duration::from_secs(5),
-    );
+    pplx_space_node_test_fixtures::insert_ready_worker_node(&db.pool, rep_node).await?;
+    let rep_pod = run_pod(pod, new_uid, sbx, Some("10.0.12.99"));
+    let (mut sub, writer, tx) =
+        build_reflector_substrate(db.pool.clone(), static_pod_client(rep_pod.clone()), None);
+    sub.k8s.create_data_plane_ready_timeout = Duration::from_secs(5);
+    let base_rx = tx.receiver_count();
+    let dl = Instant::now() + Duration::from_secs(5);
+    let fut = sub.ensure_active_execution_pod_proxy_reachable(Id::ecw("resume"), sbx, dl);
     tokio::pin!(fut);
-    let wait_deadline = Instant::now() + Duration::from_secs(2);
-    while events_tx.receiver_count() <= base_receivers {
-        assert!(
-            Instant::now() < wait_deadline,
-            "wake wait did not subscribe before deadline"
-        );
+    let wait_dl = Instant::now() + Duration::from_secs(2);
+    while tx.receiver_count() <= base_rx {
+        assert!(Instant::now() < wait_dl, "wake wait did not subscribe");
         tokio::select! {
             res = &mut fut => panic!("wake returned before ownership moved: {res:?}"),
             () = tokio::time::sleep(Duration::from_millis(5)) => {}
         }
     }
-    // Move ownership to replacement on undrained node.
-    pplx_space_sandbox_store::create::record_created_placement(&db.pool, sbx, replacement_node_id)
-        .await?;
-    let uq = sql!(
-        "UPDATE sandbox_k8s_executions SET pod_uid = $2, pod_ip = '10.0.12.99' WHERE sandbox_id = $1"
-    );
-    sqlx::query(uq)
-        .bind(sbx)
-        .bind(new_uid)
-        .execute(&db.pool)
-        .await?;
-    let event = sealed_event("sealed-old-uid.refusal", pod_name, old_uid, 3)?;
-    sub.pod_sandbox_rejections
-        .observe(&event, jiff::Timestamp::now(), Instant::now());
-    let err = fut.await.expect_err("stale sealed refusal");
-    assert!(matches!(err, SubstrateError::Timeout { phase: None, .. }));
-    for (g, uid, exp) in [
+    let event = sealed_event("sealed-old-uid.refusal", pod, old_uid, 3)?;
+    let move_owner = async {
+        pplx_space_sandbox_store::create::record_created_placement(&db.pool, sbx, rep_node).await?;
+        let uq = sql!(
+            "UPDATE sandbox_k8s_executions SET pod_uid = $2, pod_ip = '10.0.12.99' WHERE sandbox_id = $1"
+        );
+        sqlx::query(uq)
+            .bind(sbx)
+            .bind(new_uid)
+            .execute(&db.pool)
+            .await?;
+        Ok::<_, BoxError>(())
+    };
+    if reflector_first {
+        let snap = watch_snapshots(sbx);
+        apply_pod(&writer, &tx, pod, rep_pod);
+        sub.pod_sandbox_rejections
+            .observe(&event, jiff::Timestamp::now(), Instant::now());
+        while snap.load(Ordering::SeqCst) == 0 {
+            tokio::select! {
+                res = &mut fut => panic!("reflector-first wake ended on stale seal: {res:?}"),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+        move_owner.await?;
+        let at = Instant::now();
+        let err = fut.await.expect_err("replacement timeout");
+        assert_timeout_phase(&err, WaitReadyTimeoutPhase::PodNeverReady);
+        assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
+    } else {
+        move_owner.await?;
+        let rej = &sub.pod_sandbox_rejections;
+        rej.observe(&event, jiff::Timestamp::now(), Instant::now());
+        let err = fut.await.expect_err("stale sealed refusal");
+        assert!(matches!(err, SubstrateError::Timeout { phase: None, .. }));
+    }
+    let (st, msg) = (&sub.store, "node activations are sealed");
+    for (g, u, exp) in [
         (1, new_uid, Some(true)),
         (1, old_uid, None),
         (2, new_uid, None),
     ] {
-        let got = sub
-            .store
-            .note_sealed_refusal_for_execution(sbx, g, Some(uid), "node activations are sealed")
-            .await?;
-        assert_eq!(got, exp);
+        assert_eq!(
+            st.note_sealed_refusal_for_execution(sbx, g, Some(u), msg)
+                .await?,
+            exp
+        );
     }
     Ok(())
 }
@@ -456,7 +478,7 @@ enum ReplacementOrder {
 #[tokio::test(flavor = "current_thread")]
 async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
     #[case] order: ReplacementOrder,
-) -> Result<(), BoxError> {
+) -> Res {
     let db = pg_test_db().await?;
     let (pre_pod, post_pod) = ("space-sbx-wake-rep-pre", "space-sbx-wake-rep-post");
     let (sbx_pre, sbx_post) = (SandboxId::new(), SandboxId::new());
@@ -471,12 +493,8 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
     let (mut sub_pre, w_pre, tx_pre) = build_reflector_substrate(db.pool.clone(), c_pre, None);
     sub_pre.k8s.create_data_plane_ready_timeout = Duration::from_secs(5);
     let base_rx = tx_pre.receiver_count();
-    let t0 = Instant::now();
-    let fut = sub_pre.ensure_active_execution_pod_proxy_reachable(
-        Id::ecw("resume"),
-        sbx_pre,
-        t0 + Duration::from_secs(5),
-    );
+    let (ecw, far) = (Id::ecw("resume"), Instant::now() + Duration::from_secs(5));
+    let fut = sub_pre.ensure_active_execution_pod_proxy_reachable(ecw, sbx_pre, far);
     tokio::pin!(fut);
     while tx_pre.receiver_count() <= base_rx {
         tokio::select! {
@@ -484,10 +502,11 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
             () = tokio::time::sleep(Duration::from_millis(5)) => {}
         }
     }
-    match order {
+    let changed_pre = match order {
         ReplacementOrder::DbFirst => {
             set_exec_uid(&db.pool, sbx_pre, "new-pre").await?;
             apply_pod(&w_pre, &tx_pre, pre_pod, rep_pre);
+            Instant::now()
         }
         _ => {
             let snap_pre = watch_snapshots(sbx_pre);
@@ -499,17 +518,16 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
                 }
             }
             set_exec_uid(&db.pool, sbx_pre, "new-pre").await?;
+            Instant::now()
         }
-    }
+    };
     let err = fut.await.expect_err("pre-IP must fail once replaced");
     assert_timeout_phase(&err, WaitReadyTimeoutPhase::PodNeverReady);
-    assert!(
-        t0.elapsed() < Duration::from_secs(1),
-        "pre-IP ({order:?}): {:?}",
-        t0.elapsed()
-    );
+    let e0 = changed_pre.elapsed();
+    assert!(e0 < Duration::from_secs(1), "pre-IP ({order:?}): {e0:?}");
     let orig = run_pod(post_pod, "orig-post", sbx_post, Some("127.0.0.1"));
     let rep_post = run_pod(post_pod, "new-post", sbx_post, Some("10.0.13.3"));
+    let rec = order == ReplacementOrder::RecoveringCachedTerminal;
     let reflector_post = match order {
         ReplacementOrder::DbFirst | ReplacementOrder::EventFirst => rep_post.clone(),
         _ => sandbox_pod(
@@ -522,59 +540,43 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
         ),
     };
     let post_gets = Arc::new(AtomicUsize::new(0));
-    let (c_post, _) = scripted_kube_client({
-        let p = if order == ReplacementOrder::RecoveringCachedTerminal {
-            reflector_post.clone()
-        } else {
-            rep_post.clone()
-        };
-        let gets = Arc::clone(&post_gets);
-        move |req| {
-            if req.method == "GET" {
-                gets.fetch_add(1, Ordering::SeqCst);
-            }
-            pod_reply(&p)
+    let served = if rec {
+        reflector_post.clone()
+    } else {
+        rep_post
+    };
+    let gets = Arc::clone(&post_gets);
+    let (c_post, _) = scripted_kube_client(move |req| {
+        if req.method == "GET" {
+            gets.fetch_add(1, Ordering::SeqCst);
         }
+        pod_reply(&served)
     });
     let (mut sub_post, w_post, tx_post) = build_reflector_substrate(db.pool.clone(), c_post, None);
     sub_post.k8s.create_data_plane_ready_timeout = Duration::from_secs(5);
     sub_post.k8s.sandbox_proxy_port = 1;
     apply_pod(&w_post, &tx_post, post_pod, orig);
-    let t1 = Instant::now();
-    let target = wait_target(post_pod, Some("orig-post"));
-    let post_fut = sub_post.wait_for_pod_proxy_reachable(
-        Id::ecw("resume"),
-        sbx_post,
-        target,
-        "wake",
-        t1 + Duration::from_secs(5),
+    let (target, dl1) = (
+        wait_target(post_pod, Some("orig-post")),
+        Instant::now() + Duration::from_secs(5),
     );
+    let post_fut = sub_post.wait_for_pod_proxy_reachable(ecw, sbx_post, target, "wake", dl1);
     tokio::pin!(post_fut);
-    while sub_post
-        .store
-        .active_execution_status(sbx_post)
-        .await?
-        .and_then(|r| r.pod_ip)
-        .is_none()
-    {
+    while exec_row(&sub_post, sbx_post).await?.pod_ip.is_none() {
         tokio::select! {
             res = &mut post_fut => panic!("post-IP exited before IP persisted: {res:?}"),
             () = tokio::time::sleep(Duration::from_millis(5)) => {}
         }
     }
-    match order {
+    let changed_post = match order {
         ReplacementOrder::DbFirst => {
             set_exec_uid(&db.pool, sbx_post, "new-post").await?;
             apply_pod(&w_post, &tx_post, post_pod, reflector_post);
+            Instant::now()
         }
         _ => {
-            if order == ReplacementOrder::RecoveringCachedTerminal {
-                sqlx::query(sql!(
-                    "UPDATE sandbox_k8s_executions SET state = 'recovering' WHERE sandbox_id = $1"
-                ))
-                .bind(sbx_post)
-                .execute(&db.pool)
-                .await?;
+            if rec {
+                set_recovering(&db.pool, sbx_post).await?;
             }
             let snap_post = watch_snapshots(sbx_post);
             apply_pod(&w_post, &tx_post, post_pod, reflector_post);
@@ -584,31 +586,20 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
                     () = tokio::time::sleep(Duration::from_millis(5)) => {}
                 }
             }
-            if order == ReplacementOrder::RecoveringCachedTerminal {
-                assert_eq!(
-                    sub_post
-                        .store
-                        .active_execution_status(sbx_post)
-                        .await?
-                        .map(|r| r.state),
-                    Some(ActiveExecutionState::Recovering)
-                );
+            if rec {
+                let st = exec_row(&sub_post, sbx_post).await?.state;
+                assert_eq!(st, ActiveExecutionState::Recovering);
             }
             set_exec_uid(&db.pool, sbx_post, "new-post").await?;
+            Instant::now()
         }
-    }
+    };
     let err = post_fut.await.expect_err("post-IP must fail once replaced");
     assert_proxy_unreachable(&err);
-    assert!(
-        t1.elapsed() < Duration::from_secs(1),
-        "post-IP ({order:?}): {:?}",
-        t1.elapsed()
-    );
-    assert!(
-        post_gets.load(Ordering::SeqCst) <= 1,
-        "gets={}",
-        post_gets.load(Ordering::SeqCst)
-    );
+    let e1 = changed_post.elapsed();
+    assert!(e1 < Duration::from_secs(1), "post-IP ({order:?}): {e1:?}");
+    let g = post_gets.load(Ordering::SeqCst);
+    assert!(g <= 1, "gets={g}");
     Ok(())
 }
 
@@ -618,15 +609,19 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
 #[tokio::test(flavor = "current_thread")]
 async fn proxy_reresolve_retry_defers_metadata_when_row_enters_recovering(
     #[case] race_fenced_write: bool,
-) -> Result<(), BoxError> {
+) -> Res {
     use sqlx::Connection as _;
     let db = pg_test_db().await?;
-    let sbx = SandboxId::new();
-    let (pod_name, uid, ip_s) = ("space-sbx-rec-retry-g1", "rec-retry-uid", "10.0.14.2");
+    let (sbx, pod_name, uid, ip_s) = (
+        SandboxId::new(),
+        "space-sbx-rec-retry-g1",
+        "rec-retry-uid",
+        "10.0.14.2",
+    );
     seed_exec(&db.pool, sbx, "started", pod_name, uid, None).await?;
     let pod = run_pod(pod_name, uid, sbx, Some(ip_s));
-    let client = static_pod_client(pod.clone());
-    let (sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    let (sub, writer, tx) =
+        build_reflector_substrate(db.pool.clone(), static_pod_client(pod.clone()), None);
     apply_pod(&writer, &tx, pod_name, pod);
     let rq = sql!(
         "UPDATE sandbox_k8s_executions SET state = 'recovering', updated_at = updated_at + INTERVAL '1 second' WHERE sandbox_id = $1"
@@ -634,56 +629,40 @@ async fn proxy_reresolve_retry_defers_metadata_when_row_enters_recovering(
     if !race_fenced_write {
         sqlx::query(rq).bind(sbx).execute(&db.pool).await?;
     }
-    let row_ts = sub
-        .store
-        .active_execution_status(sbx)
-        .await?
-        .unwrap()
-        .updated_at;
-    let ip = PodIp::parse(ip_s)?;
-    let target = wait_target(pod_name, Some(uid));
-    let handoff = PreIpHandoff::default();
+    let row_ts = exec_row(&sub, sbx).await?.updated_at;
+    let (ip, target, handoff) = (
+        PodIp::parse(ip_s)?,
+        wait_target(pod_name, Some(uid)),
+        PreIpHandoff::default(),
+    );
     handoff.set_persisted(ReadinessPersistedState(
-        Some("worker-1".to_string()),
-        Some(uid.to_string()),
+        Some("worker-1".into()),
+        Some(uid.into()),
         Some(row_ts),
         false,
     ));
     let mut state = PostIpProxyState::new(&sub, &target, (ip, PodIpSource::NodeReported), &handoff);
-    let now = Instant::now();
+    let (now, dl) = (Instant::now(), Instant::now() + Duration::from_secs(2));
     if race_fenced_write {
         let mut conn = sqlx::PgConnection::connect_with(&db.pool.connect_options()).await?;
         let mut lock_tx = conn.begin().await?;
         let lq = sql!("SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 FOR UPDATE");
         sqlx::query(lq).bind(sbx).execute(&mut *lock_tx).await?;
-        let fut = sub.reresolve_post_ip_proxy_candidate(
-            sbx,
-            &target,
-            now + Duration::from_secs(2),
-            now,
-            &mut state,
-        );
+        let fut = sub.reresolve_post_ip_proxy_candidate(sbx, &target, dl, now, &mut state);
         tokio::pin!(fut);
         let wq = sql!(
             "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE a.datname = current_database() AND l.locktype = 'transactionid' AND NOT l.granted)"
         );
-        let blocked = wait_lock(&db.pool, wq);
         tokio::select! {
             res = &mut fut => panic!("reresolve finished before fenced write blocked: {res:?}"),
-            () = blocked => {}
+            () = wait_lock(&db.pool, wq) => {}
         }
         sqlx::query(rq).bind(sbx).execute(&mut *lock_tx).await?;
         lock_tx.commit().await?;
         fut.await?;
     } else {
-        sub.reresolve_post_ip_proxy_candidate(
-            sbx,
-            &target,
-            now + Duration::from_secs(2),
-            now,
-            &mut state,
-        )
-        .await?;
+        sub.reresolve_post_ip_proxy_candidate(sbx, &target, dl, now, &mut state)
+            .await?;
     }
     assert_eq!(state.candidate, Some((ip, PodIpSource::Published)));
     assert!(state.take_deferred_for(ip).is_some());
@@ -698,45 +677,38 @@ async fn proxy_reresolve_retry_defers_metadata_when_row_enters_recovering(
 async fn unpinned_probe_rejects_conflicting_worker_pod_uid_and_allows_omitted_uid(
     #[case] worker_uid: Option<&str>,
     #[case] expect_ready: bool,
-) -> Result<(), BoxError> {
+) -> Res {
     if !enter_sim_worker() {
         return Ok(());
     }
     let db = pg_test_db().await?;
-    let sbx = SandboxId::new();
-    let (pod_name, new_uid, ip_s) = ("space-sbx-unpinned-uid-g1", "new-uid", "127.0.0.1");
+    let (sbx, pod_name, new_uid, ip_s) = (
+        SandboxId::new(),
+        "space-sbx-unpinned-uid-g1",
+        "new-uid",
+        "127.0.0.1",
+    );
     insert_unplaced_k8s_sandbox(&db.pool, sbx, "started").await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions \
-         (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip, state, active) \
-         VALUES ($1, 1, $2, 'space', NULL, NULL, 'creating', TRUE)"
-    ))
-    .bind(sbx)
-    .bind(pod_name)
-    .execute(&db.pool)
-    .await?;
+    crate::test_fixtures::insert_creating_execution(&db.pool, sbx, 1, pod_name).await?;
     let (worker, probe_calls) = start_counting_worker(sbx, worker_uid, ip_s, false, None).await?;
     let pod = run_pod(pod_name, new_uid, sbx, Some(ip_s));
-    let client = static_pod_client(pod.clone());
-    let (mut sub, writer, tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    let (mut sub, writer, tx) =
+        build_reflector_substrate(db.pool.clone(), static_pod_client(pod.clone()), None);
     sub.k8s.sandbox_proxy_port = worker.port;
     apply_pod(&writer, &tx, pod_name, pod);
-    let target = wait_target(pod_name, None);
-    let result = sub
-        .wait_for_pod_proxy_reachable(
-            Id::ecw("create"),
-            sbx,
-            target,
-            "create",
-            Instant::now() + Duration::from_millis(350),
-        )
+    let (target, dl) = (
+        wait_target(pod_name, None),
+        Instant::now() + Duration::from_millis(350),
+    );
+    let res = sub
+        .wait_for_pod_proxy_reachable(Id::ecw("create"), sbx, target, "create", dl)
         .await;
     assert!(probe_calls.load(Ordering::SeqCst) >= 1);
     if expect_ready {
-        assert!(result.is_ok(), "{result:?}");
+        assert!(res.is_ok(), "{res:?}");
         assert_active_pod(&sub, sbx, Some(new_uid), Some(ip_s)).await?;
     } else {
-        assert_proxy_unreachable(&result.expect_err("conflicting worker pod_uid must reject"));
+        assert_proxy_unreachable(&res.expect_err("conflicting worker pod_uid must reject"));
         assert_active_pod(&sub, sbx, None, None).await?;
     }
     Ok(())
@@ -748,7 +720,7 @@ async fn unpinned_probe_rejects_conflicting_worker_pod_uid_and_allows_omitted_ui
 #[tokio::test(flavor = "current_thread")]
 async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable(
     #[case] recovering: bool,
-) -> Result<(), BoxError> {
+) -> Res {
     if !enter_sim_worker() {
         return Ok(());
     }
@@ -757,9 +729,7 @@ async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable(
     let (pod_name, uid, ip_s) = ("space-sbx-wake-pop-g1", "wake-pop-uid", "127.0.0.1");
     seed_exec(&db.pool, sbx, "started", pod_name, uid, Some(ip_s)).await?;
     if recovering {
-        let q =
-            sql!("UPDATE sandbox_k8s_executions SET state = 'recovering' WHERE sandbox_id = $1");
-        sqlx::query(q).bind(sbx).execute(&db.pool).await?;
+        set_recovering(&db.pool, sbx).await?;
     }
     let pod = run_pod(pod_name, uid, sbx, Some(ip_s));
     let (client, log) = scripted_kube_client(move |_| pod_reply(&pod));
@@ -771,9 +741,8 @@ async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable(
     sub.pod_sandbox_rejections
         .observe(&seal_event, jiff::Timestamp::now(), Instant::now());
     let (ecw, t0) = (Id::ecw("resume"), Instant::now());
-    let dl = t0 + Duration::from_secs(5);
     let err = sub
-        .ensure_active_execution_pod_proxy_reachable(ecw, sbx, dl)
+        .ensure_active_execution_pod_proxy_reachable(ecw, sbx, t0 + Duration::from_secs(5))
         .await
         .unwrap_err();
     assert_proxy_unreachable(&err);
@@ -789,11 +758,13 @@ async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable(
         Arc::new(move || apply_pod(&w2, &tx2, pod_name, no_ip.clone()));
     let (worker, probes) = start_counting_worker(sbx, None, ip_s, true, Some(on_first)).await?;
     sub.k8s.sandbox_proxy_port = worker.port;
-    let dl2 = Instant::now() + Duration::from_secs(2);
-    sub.ensure_active_execution_pod_proxy_reachable(ecw, sbx, dl2)
-        .await?;
-    assert!(probes.load(Ordering::SeqCst) >= 2);
-    assert!(requests_matching(&log, &Method::GET).is_empty());
+    sub.ensure_active_execution_pod_proxy_reachable(
+        ecw,
+        sbx,
+        Instant::now() + Duration::from_secs(2),
+    )
+    .await?;
+    assert!(probes.load(Ordering::SeqCst) >= 2 && requests_matching(&log, &Method::GET).is_empty());
     Ok(())
 }
 
@@ -803,15 +774,16 @@ async fn start_counting_worker(
     ip: &str,
     fail_first: bool,
     on_first: Option<Arc<dyn Fn() + Send + Sync>>,
-) -> Result<(ScriptedWorker, Arc<AtomicUsize>), BoxError> {
+) -> Res<(ScriptedWorker, Arc<AtomicUsize>)> {
+    let info = SandboxInfo {
+        sandbox_id: sbx.to_string(),
+        execution_generation: Some(1),
+        pod_uid: pod_uid.map(str::to_owned),
+        external_address: Some(ip.to_string()),
+        ..Default::default()
+    };
     let msg = StateResponse {
-        sandboxes: vec![SandboxInfo {
-            sandbox_id: sbx.to_string(),
-            execution_generation: Some(1),
-            pod_uid: pod_uid.map(str::to_owned),
-            external_address: Some(ip.to_string()),
-            ..Default::default()
-        }],
+        sandboxes: vec![info],
         missing_ids: Vec::new(),
     };
     let reply = if fail_first {
@@ -827,49 +799,56 @@ async fn start_counting_worker(
         ScriptedWorkerConfig::new(Some(("WorkerApi/SandboxState", reply))),
     );
     let seen = Arc::clone(&calls);
-    cfg.observers = std::collections::HashMap::from([(
-        "WorkerApi/SandboxState",
-        Arc::new(move || {
-            if seen.fetch_add(1, Ordering::SeqCst) == 0
-                && let Some(f) = &on_first
-            {
-                f();
-            }
-            Box::pin(async {}) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
-        }) as pplx_space_node_api_sim::CallObserver,
-    )]);
+    let obs: pplx_space_node_api_sim::CallObserver = Arc::new(move || {
+        if seen.fetch_add(1, Ordering::SeqCst) == 0
+            && let Some(f) = &on_first
+        {
+            f();
+        }
+        Box::pin(async {})
+    });
+    cfg.observers = std::collections::HashMap::from([("WorkerApi/SandboxState", obs)]);
     Ok((start_scripted_worker(cfg).await?, calls))
 }
 
+type Res<T = ()> = Result<T, BoxError>;
+type Sub = KubernetesSubstrate;
+type ExecRow = crate::store::ActiveExecutionStatusRow;
+
 async fn seed_exec(
-    pool: &PgPool,
-    sbx: SandboxId,
+    p: &PgPool,
+    s: SandboxId,
     lc: &str,
     pod: &str,
-    uid: &str,
+    u: &str,
     ip: Option<&str>,
-) -> Result<(), BoxError> {
-    insert_unplaced_k8s_sandbox(pool, sbx, lc).await?;
-    insert_running_k8s_execution(pool, sbx, 1, pod, uid, ip, true).await?;
+) -> Res {
+    insert_unplaced_k8s_sandbox(p, s, lc).await?;
+    insert_running_k8s_execution(p, s, 1, pod, u, ip, true).await?;
     Ok(())
 }
 
-async fn set_exec_uid(pool: &PgPool, sbx: SandboxId, uid: &str) -> Result<(), BoxError> {
+async fn set_exec_uid(pool: &PgPool, sbx: SandboxId, uid: &str) -> Res {
     let q = sql!("UPDATE sandbox_k8s_executions SET pod_uid = $2 WHERE sandbox_id = $1");
     sqlx::query(q).bind(sbx).bind(uid).execute(pool).await?;
     Ok(())
 }
 
-async fn assert_active_pod(
-    sub: &KubernetesSubstrate,
-    sbx: SandboxId,
-    uid: Option<&str>,
-    ip: Option<&str>,
-) -> Result<(), BoxError> {
-    let r = sub.store.active_execution_status(sbx).await?.unwrap();
+async fn set_recovering(pool: &PgPool, sbx: SandboxId) -> Res {
+    let q = sql!("UPDATE sandbox_k8s_executions SET state = 'recovering' WHERE sandbox_id = $1");
+    sqlx::query(q).bind(sbx).execute(pool).await?;
+    Ok(())
+}
+
+async fn exec_row(sub: &Sub, sbx: SandboxId) -> Res<ExecRow> {
+    Ok(sub.store.active_execution_status(sbx).await?.unwrap())
+}
+
+async fn assert_active_pod(sub: &Sub, s: SandboxId, u: Option<&str>, ip: Option<&str>) -> Res {
+    let r = exec_row(sub, s).await?;
     assert_eq!(
         (r.pod_uid.as_ref().map(PodUid::as_str), r.pod_ip.as_deref()),
-        (uid, ip)
+        (u, ip)
     );
     Ok(())
 }
@@ -879,7 +858,7 @@ fn sealed_event(
     pod: &str,
     uid: &str,
     g: i64,
-) -> Result<k8s_openapi::api::core::v1::Event, BoxError> {
+) -> Res<k8s_openapi::api::core::v1::Event> {
     let msg = format!(
         "Failed to create pod sandbox: sbx-manager Start [space-err=FailedPrecondition]: node activations are sealed (generation {g}); refusing the restore activation of sandbox s"
     );
@@ -902,7 +881,7 @@ fn deferred_handoff(
         pod_ip,
         observed_row_uid: r.pod_uid.as_ref().map(ToString::to_string),
         observed_row_updated_at: r.updated_at,
-        observed_row_recovering: false,
+        observed_row_recovering: r.state == ActiveExecutionState::Recovering,
     }));
     h
 }
