@@ -363,3 +363,43 @@ fn a_disk_file_copy_refuses_an_empty_source_and_keeps_the_destination() {
     stage_file_contained(&root, &empty, &out).unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), b"");
 }
+
+/// A disk file staged into a pinned directory lands there even after the
+/// directory's name is swapped with another one, and the other keeps its
+/// bytes.
+#[test]
+fn a_pinned_disk_stage_follows_the_directory_not_its_name() {
+    let (_tmp, root) = setup();
+    let src = root.join("staging").join("cow.luks");
+    std::fs::write(&src, b"restored writes").unwrap();
+    let pinned_path = root.join("clone");
+    let other = root.join("instance");
+    std::fs::create_dir(&pinned_path).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("cow.luks"), b"original writes").unwrap();
+    let pinned = File::open(&pinned_path).unwrap();
+
+    let held = root.join("held");
+    std::fs::rename(&pinned_path, &held).unwrap();
+    std::fs::rename(&other, &pinned_path).unwrap();
+    stage_disk_file_into(&root, &src, &pinned, OsStr::new("cow.luks")).unwrap();
+
+    assert_eq!(
+        std::fs::read(held.join("cow.luks")).unwrap(),
+        b"restored writes"
+    );
+    assert_eq!(
+        std::fs::read(pinned_path.join("cow.luks")).unwrap(),
+        b"original writes"
+    );
+
+    std::fs::write(&src, b"").unwrap();
+    assert_escape(
+        stage_disk_file_into(&root, &src, &pinned, OsStr::new("cow.luks")),
+        "empty source",
+    );
+    assert_eq!(
+        std::fs::read(held.join("cow.luks")).unwrap(),
+        b"restored writes"
+    );
+}

@@ -1155,29 +1155,41 @@ impl NodeManagerService {
 
         let guard = self.lock_sandbox_artifacts(&req.sandbox_id).await?;
         let claim = self.claim_sandbox_mutation(&req.sandbox_id)?;
-        if super::launch_source::is_attempt_name(req.snapshot_name.as_ref()) {
-            self.close_attempt_composite(&req.sandbox_id, &snapshot_path)
-                .await?;
-        }
+        let attempt = super::launch_source::is_attempt_name(req.snapshot_name.as_ref());
         let sandbox_id = req.sandbox_id.clone();
-        self.off_runtime("delete btrfs snapshot", move || {
-            let _ownership = (guard, claim);
-            let jail = pplx_space_host_layout::paths::jail_root(&sandbox_id);
-            let deleted = super::commit_exchange::delete_unless_booted(
-                &jail,
-                Path::new(&snapshot_path),
-                |_| {
-                    delete_cache_artifact_at(&snapshot_path).map_err(|error| {
-                        Status::internal(format!("delete snapshot {snapshot_path}: {error}"))
-                    })
-                },
-            );
-            match deleted? {
-                true => Ok(Response::new(DeleteBtrfsSnapshotResponse {})),
-                false => Err(Status::not_found(format!(
-                    "snapshot not found: {snapshot_path}"
-                ))),
+        let service = self.clone();
+        // Owned, so a canceled RPC can't drop the locks while a device
+        // teardown or the delete it guards is still running.
+        self.run_owned_operation("delete btrfs snapshot", async move {
+            let ownership = (guard, claim);
+            if attempt {
+                service
+                    .close_attempt_composite(&sandbox_id, &snapshot_path)
+                    .await?;
             }
+            service
+                .off_runtime("delete btrfs snapshot", move || {
+                    let _ownership = ownership;
+                    let jail = pplx_space_host_layout::paths::jail_root(&sandbox_id);
+                    let deleted = super::commit_exchange::delete_unless_booted(
+                        &jail,
+                        Path::new(&snapshot_path),
+                        |_| {
+                            delete_cache_artifact_at(&snapshot_path).map_err(|error| {
+                                Status::internal(format!(
+                                    "delete snapshot {snapshot_path}: {error}"
+                                ))
+                            })
+                        },
+                    );
+                    match deleted? {
+                        true => Ok(Response::new(DeleteBtrfsSnapshotResponse {})),
+                        false => Err(Status::not_found(format!(
+                            "snapshot not found: {snapshot_path}"
+                        ))),
+                    }
+                })
+                .await
         })
         .await
     }

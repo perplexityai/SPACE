@@ -121,10 +121,37 @@ pub fn stage_disk_file_contained(
     stage_contained(root, src, dst, true)
 }
 
+/// [`stage_disk_file_contained`] into a destination directory the caller
+/// already pinned, so a swapped pathname can't redirect the copy.
+/// Blocking — call from `spawn_blocking`.
+pub fn stage_disk_file_into(
+    root: &Path,
+    src: &Path,
+    dst_dir: &File,
+    dst_name: &OsStr,
+) -> Result<File, ContainedCopyError> {
+    let src_file = open_contained_source(root, src, true)?;
+    stage_open_file(&src_file, dst_dir, dst_name)
+        .map_err(|error| ContainedCopyError::io("stage", Path::new(dst_name), error))
+}
+
 fn stage_contained(
     root: &Path,
     src: &Path,
     dst: &Path,
+    refuse_empty: bool,
+) -> Result<File, ContainedCopyError> {
+    let src_file = open_contained_source(root, src, refuse_empty)?;
+    // Destination: pin the parent dir; the final name is never opened for
+    // writing. Write into an O_EXCL temp and rename it over the name.
+    let (dst_dir, dst_name) = resolve_parent(root, dst)?;
+    stage_open_file(&src_file, &File::from(dst_dir), &dst_name)
+        .map_err(|error| ContainedCopyError::io("stage", dst, error))
+}
+
+fn open_contained_source(
+    root: &Path,
+    src: &Path,
     refuse_empty: bool,
 ) -> Result<File, ContainedCopyError> {
     // Source: pin the parent, then open the final component O_NOFOLLOW so a
@@ -166,12 +193,7 @@ fn stage_contained(
             "source is empty; refusing to replace the destination with it",
         ));
     }
-
-    // Destination: pin the parent dir; the final name is never opened for
-    // writing. Write into an O_EXCL temp and rename it over the name.
-    let (dst_dir, dst_name) = resolve_parent(root, dst)?;
-    stage_open_file(&src_file, &File::from(dst_dir), &dst_name)
-        .map_err(|error| ContainedCopyError::io("stage", dst, error))
+    Ok(src_file)
 }
 
 /// Stage from a pinned source into a pinned destination directory. The final
