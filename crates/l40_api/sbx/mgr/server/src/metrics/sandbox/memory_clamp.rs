@@ -5,9 +5,11 @@
 //! group with a smaller maximum, a sandbox whose stored size predates a
 //! lowered maximum, or a `sandbox.toml` `max_memory_mib` below the node's.
 //! Alert on it above zero. `cap` names the limit that cut the request and
-//! `operation` whether it was a boot (`start`, which includes wakes) or a
-//! live resize (`update`). The sandbox-manager log line
-//! `clamped sandbox guest memory` names the sandbox and both sizes.
+//! `operation` what applied it: a cold boot (`start`), counted once the VM
+//! has launched, or a live resize (`update`), counted once node-manager has
+//! applied the limit. A start or resize that fails first counts nothing. The
+//! sandbox-manager log line `clamped sandbox guest memory` names the sandbox
+//! and both sizes.
 
 use pplx_space_metrics_emit::{counter, metric_vocabulary, tag};
 

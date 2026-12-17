@@ -817,10 +817,13 @@ Both distributions have only two sandbox-specific dimensions:
   `1_to_5m`, `5_to_15m`, and `15_to_60m`, followed by `ge_60m`.
   Unavailable ages use `unknown`.
 
-`sandbox.memory.clamped` counts boots (`operation:start`, wakes included) and
-live resizes (`operation:update`) whose guest got less memory than it
-requested, tagged with the `cap` that cut it: `node`, the worker's guest
-maximum, or `sandbox_config`, `max_memory_mib` in `sandbox.toml`.
+`sandbox.memory.clamped` counts guests that run with less memory than they
+requested, tagged with the `cap` that cut it (`node`, the worker's guest
+maximum, or `sandbox_config`, `max_memory_mib` in `sandbox.toml`) and the
+`operation` that applied it. `start` is a cold boot, counted once the VM has
+launched; a snapshot restore keeps the memory it was taken with and is not
+counted. `update` is a live resize, counted once node-manager has applied the
+new limit. A start or resize that fails first counts nothing.
 Sandbox-manager logs each one at WARN as `clamped sandbox guest memory` with
 the sandbox and both sizes. With `SPACE_API_MAX_SANDBOX_MEMORY_MIB` set to the
 workers' guest maximum the API refuses such requests, so an increment means

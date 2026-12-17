@@ -2312,7 +2312,6 @@ impl SandboxManagerService {
         .map_err(|error| {
             activation_cleanup.failure(Status::failed_precondition(error.to_string()))
         })?;
-        memory_policy.report_clamp(id, MemoryClampOperation::Start);
 
         let execution_fence = read_node_execution_fence(&self.db, id)?.ok_or_else(|| {
             Status::failed_precondition("activation has no durable node execution identity")
@@ -2933,6 +2932,9 @@ impl SandboxManagerService {
         }
         drop(activation_fence);
         drop(activation_lock_owner);
+        // Reported once the VM runs with the clamped memory, so a start that
+        // fails before launch counts no clamp.
+        memory_policy.report_clamp(id, MemoryClampOperation::Start);
         emit_runtime_activated_event(RuntimeActivatedEvent {
             sandbox_id: id,
             boot_type: "fresh",
