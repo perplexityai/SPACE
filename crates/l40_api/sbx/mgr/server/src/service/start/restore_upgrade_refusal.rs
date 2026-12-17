@@ -22,7 +22,7 @@
 use std::path::Path;
 
 use pplx_space_node_mgr_client::NodeManagerGrpcClient;
-use pplx_space_node_mgr_client::proto::AttemptDiskState;
+use pplx_space_node_mgr_client::proto::{AttemptDiskState, CommitAttemptDiskRequest};
 use pplx_space_sandbox_model::{
     SandboxActivationAttemptId, SandboxQuarantineNextAction, SandboxQuarantineReasonCode,
     SandboxQuarantineSource,
@@ -30,9 +30,11 @@ use pplx_space_sandbox_model::{
 use tonic::Status;
 
 use super::restore_upgrade::{
-    ATTEMPT_DISK_PREFIX, delete_attempt_disk, discard_pending_attempt_disk, inspect_attempt_disk,
+    ATTEMPT_DISK_PREFIX, attempt_id_wire, delete_attempt_disk, discard_pending_attempt_disk,
+    inspect_attempt_disk,
 };
 use crate::service::SandboxManagerService;
+use crate::service::cleanup_support::read_node_execution_fence;
 use crate::service::tail_support::{checkpoint_execution_metadata, connect_node};
 use crate::service::write_gate::{ArtifactWriteGuard, DrainCompatible};
 use crate::state::SandboxState;
@@ -150,9 +152,39 @@ impl SandboxManagerService {
                 )))
             }
             (disk, AttemptRecord::Committed | AttemptRecord::Unproven) => {
+                if disk == AttemptDiskState::Committed {
+                    self.reseal_committed_attempt_disk(client, sandbox_id, attempt)
+                        .await;
+                }
                 self.hold_row(sandbox_id)?;
                 Err(unsettled(attempt, disk, "the row is held for an operator"))
             }
+        }
+    }
+
+    /// Repeat the attempt's commit before holding its row. A node-manager that
+    /// died between the exchange and the seal reports the attempt committed
+    /// with its displaced copy still writable; the repeat only seals it.
+    /// Best effort: the row is held either way.
+    async fn reseal_committed_attempt_disk(
+        &self,
+        client: &mut NodeManagerGrpcClient,
+        sandbox_id: &str,
+        attempt: SandboxActivationAttemptId,
+    ) {
+        let result = async {
+            let execution_fence = read_node_execution_fence(&self.db, sandbox_id)?;
+            client
+                .commit_attempt_disk(CommitAttemptDiskRequest {
+                    sandbox_id: sandbox_id.to_string(),
+                    attempt_id: attempt_id_wire(attempt),
+                    execution_fence: execution_fence.map(Into::into),
+                })
+                .await
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(sandbox_id, %attempt, %error, "committed attempt disk not resealed");
         }
     }
 

@@ -58,7 +58,7 @@ pub(in crate::service) fn attempt_disk_name(attempt: SandboxActivationAttemptId)
     format!("{ATTEMPT_DISK_PREFIX}{}", attempt.as_uuid().hyphenated())
 }
 
-fn attempt_id_wire(attempt: SandboxActivationAttemptId) -> String {
+pub(in crate::service) fn attempt_id_wire(attempt: SandboxActivationAttemptId) -> String {
     attempt.as_uuid().hyphenated().to_string()
 }
 

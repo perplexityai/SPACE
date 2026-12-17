@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use pplx_space_execution_spec::{ExecutionMetadata, SnapshotExecutionMetadata};
 use pplx_space_node_mgr_client::proto::{
-    AttemptDiskState, DeleteBtrfsSnapshotRequest, DeleteBtrfsSnapshotResponse,
-    InspectAttemptDiskRequest, InspectAttemptDiskResponse,
+    AttemptDiskState, CommitAttemptDiskRequest, CommitAttemptDiskResponse,
+    DeleteBtrfsSnapshotRequest, DeleteBtrfsSnapshotResponse, InspectAttemptDiskRequest,
+    InspectAttemptDiskResponse,
 };
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
 use pplx_space_snapshot_model::LocalArtifactId;
@@ -47,6 +48,8 @@ struct Leftover {
     disk: Arc<Mutex<AttemptDiskState>>,
     /// Each `DeleteBtrfsSnapshot`'s snapshot name.
     deleted: Arc<Mutex<Vec<String>>>,
+    /// Each `CommitAttemptDisk`'s attempt.
+    committed: Arc<Mutex<Vec<String>>>,
     cache: tempfile::TempDir,
 }
 
@@ -97,7 +100,18 @@ fn leftover(state: SandboxState, disk: Option<AttemptDiskState>) -> Leftover {
     let deleted = Arc::new(Mutex::new(Vec::new()));
     let (inspected, deleting, recorded) =
         (Arc::clone(&disk), Arc::clone(&disk), Arc::clone(&deleted));
+    let committed = Arc::new(Mutex::new(Vec::new()));
+    let recommitted = Arc::clone(&committed);
     let node = FakeNodeManager::default()
+        .unary(
+            "CommitAttemptDisk",
+            move |request: CommitAttemptDiskRequest| {
+                recommitted.lock().unwrap().push(request.attempt_id);
+                Ok(CommitAttemptDiskResponse {
+                    already_committed: true,
+                })
+            },
+        )
         .unary(
             "InspectAttemptDisk",
             move |request: InspectAttemptDiskRequest| {
@@ -137,6 +151,7 @@ fn leftover(state: SandboxState, disk: Option<AttemptDiskState>) -> Leftover {
         source,
         disk,
         deleted,
+        committed,
         cache,
     }
 }
@@ -281,6 +296,11 @@ async fn a_committed_attempt_over_a_pinned_e0_row_is_held_and_nothing_is_deleted
     assert!(leftover.deleted().is_empty());
     assert!(leftover.attempt_dir_exists());
     assert_eq!(*leftover.disk.lock().unwrap(), AttemptDiskState::Committed);
+    assert_eq!(
+        *leftover.committed.lock().unwrap(),
+        vec![leftover.attempt.as_uuid().hyphenated().to_string()],
+        "the commit is repeated, sealing the displaced copy, before the row is held"
+    );
     leftover.shut_down().await;
 }
 
