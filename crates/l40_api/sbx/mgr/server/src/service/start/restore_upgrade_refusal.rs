@@ -256,12 +256,22 @@ impl SandboxManagerService {
 
     /// Quarantine the row in whatever lifecycle it's in, for an operator.
     fn hold_row(&self, sandbox_id: &str, reason: &str) -> Result<(), Status> {
-        let row = self.lookup_sandbox(sandbox_id)?;
+        let read = self.lookup_sandbox(sandbox_id)?.state.lifecycle();
+        self.hold_row_read_in(sandbox_id, read, reason)
+    }
+
+    /// Quarantine the row from the state it was read in.
+    fn hold_row_read_in(
+        &self,
+        sandbox_id: &str,
+        read: SandboxState,
+        reason: &str,
+    ) -> Result<(), Status> {
         let conn = self.db_conn()?;
         let held = crate::db::mark_quarantined_from_state(
             &conn,
             sandbox_id,
-            row.state.lifecycle(),
+            read,
             SandboxQuarantineSource::SbxManager,
             SandboxQuarantineReasonCode::RestoreActivationInterrupted,
             reason,
@@ -271,8 +281,17 @@ impl SandboxManagerService {
         drop(conn);
         if held {
             crate::node_state_sync::mark_sandbox_dirty(&self.db, sandbox_id);
+            return Ok(());
         }
-        Ok(())
+        // The row left the state it was read in. It's held only if something
+        // else quarantined it; otherwise the caller can't report it held.
+        if self.lookup_sandbox(sandbox_id)?.state.lifecycle() == SandboxState::Quarantined {
+            return Ok(());
+        }
+        Err(Status::unavailable(format!(
+            "{RESTORE_UPGRADE_UNSETTLED_ATTEMPT_DISK}: the row moved before it could be \
+             quarantined; retry"
+        )))
     }
 }
 

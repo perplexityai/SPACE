@@ -867,3 +867,40 @@ async fn an_unmarked_consumer_over_an_unpinned_checkpoint_isnt_superseded() {
         leftover.shut_down().await;
     }
 }
+
+/// A row that moves before it's held isn't reported held for an operator,
+/// and one something else already quarantined is.
+#[tokio::test]
+async fn a_row_that_moved_isnt_reported_held() {
+    let fixture = leftover(SandboxState::Suspended, Some(AttemptDiskState::Committed));
+    crate::db::begin_activation(
+        &fixture.service.db_conn().unwrap(),
+        &fixture.id,
+        SandboxState::Suspended,
+        ActivationKind::ColdStart,
+        None,
+        Some(SandboxActivationAttemptId::new()),
+    )
+    .unwrap()
+    .expect("another start arms its episode");
+    let refused = fixture
+        .service
+        .hold_row_read_in(&fixture.id, SandboxState::Suspended, HELD_REASON)
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused}");
+    assert!(
+        !refused.message().contains("held for an operator"),
+        "{refused}"
+    );
+    assert!(refused.message().contains("moved"), "{refused}");
+    assert_eq!(fixture.row().state.lifecycle(), SandboxState::Starting);
+    assert!(fixture.deleted().is_empty());
+    fixture.assert_e0_bytes("moved");
+    fixture.shut_down().await;
+
+    let fixture = leftover(SandboxState::Suspended, Some(AttemptDiskState::Committed));
+    fixture.service.hold_row(&fixture.id, HELD_REASON).unwrap();
+    assert_eq!(fixture.row().state.lifecycle(), SandboxState::Quarantined);
+    fixture.service.hold_row(&fixture.id, HELD_REASON).unwrap();
+    fixture.shut_down().await;
+}
