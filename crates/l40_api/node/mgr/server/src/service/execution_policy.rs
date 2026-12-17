@@ -314,8 +314,10 @@ impl ExecutionPolicyState {
     /// Apply `upgrade_on_restore` now if it turns the permission off (see
     /// [`UpgradeOnRestore::apply`]), whatever happens to the rest of its
     /// application. Only [`Self::enforce`] turns it on, and only for the
-    /// latest arrival, so neither a superseded nor a failed application ever
-    /// opens the gate, and neither loses a disable.
+    /// latest arrival, so neither a superseded application nor one that fails
+    /// before enforcing ever opens the gate, and neither loses a disable. One
+    /// that fails after enforcing, such as on its record write, keeps what it
+    /// enforced.
     fn refuse_if_off(
         &self,
         arrival: u64,
@@ -779,7 +781,8 @@ impl NodeManagerService {
         Ok(Response::new(ApplyExecutionPolicyResponse {
             enforced: Some((&enforced).into()),
             default_outcome: outcome_proto(outcome) as i32,
-            upgrade_on_restore_enabled: Some(permitted.enabled()),
+            // Read now, so an off applied during the write is reported.
+            upgrade_on_restore_enabled: Some(self.attempt_disk_gate.is_open()),
         }))
     }
 
