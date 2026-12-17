@@ -6,6 +6,7 @@ space_ts_library(
         "page.tsx",
         "sandbox-detail.tsx",
         "sandbox-insight.tsx",
+        "sandbox-summary.tsx",
     ],
     visibility = ["//visibility:public"],
     deps = [

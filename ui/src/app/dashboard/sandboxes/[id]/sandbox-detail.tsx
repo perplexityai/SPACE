@@ -109,7 +109,9 @@ import {
   CATALOG_NOTE, CATALOG_TITLE, NODE_NOTE, RECORDS_NOTE, catalogEmptyText, currentInventory, nodeEmptyText, nodeListing, observePeriodic,
   type InventoryGeneration, type NodeListing,
 } from '@/lib/snapshot-catalog';
-import { OperationsCard, OrgLink, PlacementCard, QuarantineCard, ResourcesCard, TimelineCard, UserLink, type DebugView } from './sandbox-insight';
+import { OperationsCard, OrgLink, PlacementCard, QuarantineCard, ResourcesCard, TimelineCard, type DebugView } from './sandbox-insight';
+import { NodeOnlyNote, SandboxAttention, SandboxSummary, SECTION_IDS, SECTION_STYLE } from './sandbox-summary';
+import { conditionHealth, nodeOnly, sectionShown, sectionTab, type AttentionTarget, type SandboxTab } from '@/lib/sandbox-summary';
 import NetworkPolicyDesigner, {
   compactNetworkPolicyLabel,
   NetworkPolicyDetails,
@@ -124,7 +126,7 @@ import { PageHeader, SectionPanel, StatusPill, type SemanticTone } from '@/compo
 
 const { Text, Paragraph } = Typography;
 
-type DetailTabKey = 'overview' | 'terminal' | 'snapshots' | 'policy';
+type DetailTabKey = SandboxTab;
 const DETAIL_TABS: readonly DetailTabKey[] = ['overview', 'terminal', 'snapshots', 'policy'];
 
 function readInitialTab(): DetailTabKey {
@@ -150,6 +152,10 @@ const TRANSIENT_ACTIONS = {
   start: false, wake: false, stop: false, kill: false,
   pause: false, resume: false, suspend: false, restore: false,
 };
+
+// The network-policy condition pills, toned as the attention block reads
+// them (`conditionHealth`).
+const CONDITION_TONES = { failure: 'negative', healthy: 'positive', neutral: 'neutral' } as const;
 
 const TERMINAL_MIN_SPACED_VERSION_LABEL = '0.1.2';
 const TERMINAL_MIN_SPACED_VERSION: SemVer = { major: 0, minor: 1, patch: 2 };
@@ -311,38 +317,6 @@ function spacedVersionDisplay(sandbox: Sandbox) {
   return <span className="space-mono space-tabular">{version}</span>;
 }
 
-function nodeRoleTone(role: string | null | undefined): SemanticTone {
-  switch (role) {
-    case 'worker': return 'info';
-    case 'builder': return 'positive';
-    case 'cluster': return 'warning';
-    default: return 'neutral';
-  }
-}
-
-function nodeDisplay(sandbox: Sandbox) {
-  const node = sandbox.active_node;
-  if (!node) return <Text type="secondary">unassigned</Text>;
-  const label = node.name || node.address || node.id.slice(0, 8);
-
-  return (
-    <Tooltip
-      title={(
-        <div>
-          <div><strong>ID:</strong> {node.id}</div>
-          <div><strong>Role:</strong> {node.role || 'node'}</div>
-          {node.address ? <div><strong>Address:</strong> {node.address}</div> : null}
-          {node.managed_by ? <div><strong>Managed by:</strong> {node.managed_by}</div> : null}
-        </div>
-      )}
-    >
-      <Link href={`/dashboard/nodes/${node.id}`} style={{ textDecoration: 'none' }}>
-        <StatusPill tone={nodeRoleTone(node.role)}>{label}</StatusPill>
-      </Link>
-    </Tooltip>
-  );
-}
-
 function sandboxTemplateHash(sandbox: Sandbox) {
   return sandbox.content_hash || sandbox.image_hash;
 }
@@ -492,6 +466,7 @@ function AdminSnapshotsTable({
 // not know.
 function NodeSnapshotsTable({
   debugView,
+  noControlPlaneRow,
   targets,
   listing,
   route,
@@ -499,6 +474,9 @@ function NodeSnapshotsTable({
   nowMs,
 }: {
   debugView: DebugView;
+  // The sandbox has no control-plane row, so the debug view has no record of
+  // it (`SnapshotsCard`).
+  noControlPlaneRow: boolean;
   targets: RollbackTarget[];
   listing: NodeListing;
   route: ReturnType<typeof rollbackRoute>;
@@ -506,7 +484,7 @@ function NodeSnapshotsTable({
   nowMs: number;
 }) {
   const debug = debugView.debug;
-  const error = debugView.error ?? (debug ? sectionError(debug.snapshots) : null);
+  const error = noControlPlaneRow ? null : debugView.error ?? (debug ? sectionError(debug.snapshots) : null);
   const columns: ColumnsType<RollbackTarget> = [
     { title: 'Name', key: 'name', ellipsis: true, render: (_, target) => <Text code copyable={{ text: target.snapshotName }} className="space-mono">{target.snapshotName}</Text> },
     {
@@ -553,7 +531,7 @@ function NodeSnapshotsTable({
         pagination={tablePagination('node-snapshots', 10)}
         loading={!debug && !debugView.error}
         scroll={{ x: 700 }}
-        locale={{ emptyText: nodeEmptyText(!!error, listing) }}
+        locale={{ emptyText: noControlPlaneRow ? "The node's snapshots are read through the control plane, which has no row for this sandbox." : nodeEmptyText(!!error, listing) }}
       />
     </div>
   );
@@ -567,6 +545,7 @@ function SnapshotsCard({
   inventoryGeneration,
   ownOrg,
   debugView,
+  noControlPlaneRow = false,
   onRollbackSettled,
   reloadKey,
   nowMs,
@@ -578,6 +557,10 @@ function SnapshotsCard({
   inventoryGeneration: number;
   ownOrg: boolean;
   debugView: DebugView;
+  // A sandbox only a node reports, with no control-plane row: the debug view
+  // answers 404 for it, as expected, so its sections are absent rather than
+  // failed.
+  noControlPlaneRow?: boolean;
   onRollbackSettled: () => void;
   reloadKey: number;
   nowMs: number;
@@ -657,7 +640,7 @@ function SnapshotsCard({
   const targets = inventory ? rollbackTargets(inventory, sandboxStatus) : [];
   const listing = nodeListing(inventory ? targets.length : null, periodicSnapshots);
   const nodeSnapshots = (
-    <NodeSnapshotsTable debugView={debugView} targets={targets} listing={listing} route={route} rollback={rollback} nowMs={nowMs} />
+    <NodeSnapshotsTable debugView={debugView} noControlPlaneRow={noControlPlaneRow} targets={targets} listing={listing} route={route} rollback={rollback} nowMs={nowMs} />
   );
   const catalogHeader = (note: string) => (
     <Space size={8} wrap style={{ marginBottom: 10 }}>
@@ -700,7 +683,7 @@ function SnapshotsCard({
 
   if (snapshotsOff) {
     const adminSnapshots = sectionData(debug?.snapshots)?.snapshots ?? [];
-    const adminError = debugView.error ?? (debug ? sectionError(debug.snapshots) : null);
+    const adminError = noControlPlaneRow ? null : debugView.error ?? (debug ? sectionError(debug.snapshots) : null);
     return (
       <SectionPanel
         title={panelTitle}
@@ -1424,17 +1407,37 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
   const [nowMs, setNowMs] = useState(() => Date.now());
   const sandboxRef = useRef<Sandbox | null>(null);
   sandboxRef.current = sandbox;
+  // The section to scroll to once its tab has rendered: the one an attention
+  // line opened, or the one the address names when the page opens. Section
+  // IDs are plain ASCII, so the fragment is compared as it is, undecoded.
+  const [scrollTarget, setScrollTarget] = useState<string | null>(() => {
+    const fragment = typeof window === 'undefined' ? '' : window.location.hash.slice(1);
+    return Object.values(SECTION_IDS).includes(fragment) ? fragment : null;
+  });
+
+  // The page's address for `tab`, other query parameters kept, with
+  // `fragment` when given.
+  const tabAddress = (tab: DetailTabKey, fragment?: string) => {
+    const nextParams = new URLSearchParams(typeof window === 'undefined' ? '' : window.location.search);
+    if (tab === 'overview') nextParams.delete('tab');
+    else nextParams.set('tab', tab);
+    const qs = nextParams.toString();
+    return `${pathname}${qs ? `?${qs}` : ''}${fragment ? `#${fragment}` : ''}`;
+  };
 
   const handleTabChange = (nextKey: string) => {
     const key: DetailTabKey = DETAIL_TABS.includes(nextKey as DetailTabKey) ? (nextKey as DetailTabKey) : 'overview';
     setActiveTab(key);
-    if (typeof window !== 'undefined') {
-      const nextParams = new URLSearchParams(window.location.search);
-      if (key === 'overview') nextParams.delete('tab');
-      else nextParams.set('tab', key);
-      const qs = nextParams.toString();
-      window.history.replaceState(null, '', qs ? `${pathname}?${qs}` : pathname);
-    }
+    if (typeof window !== 'undefined') window.history.replaceState(null, '', tabAddress(key));
+  };
+
+  // An attention line's link: the tab that holds the section, then the
+  // section itself. The address names both, as the link does.
+  const sectionAddress = (target: AttentionTarget) => tabAddress(sectionTab(target), SECTION_IDS[target]);
+  const openSection = (target: AttentionTarget) => {
+    setActiveTab(sectionTab(target));
+    window.history.replaceState(null, '', sectionAddress(target));
+    setScrollTarget(SECTION_IDS[target]);
   };
 
   const loadInsight = async (withDebug = true) => {
@@ -1507,7 +1510,7 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
     if (!id) return;
     const ref = parseSandboxRef(safeDecodeURIComponent(id));
     if (ref && ref.publicId !== id) {
-      const search = typeof window !== 'undefined' ? window.location.search : '';
+      const search = typeof window !== 'undefined' ? `${window.location.search}${window.location.hash}` : '';
       setLocation(`/dashboard/sandboxes/${ref.publicId}${search}`, { replace: true });
       return;
     }
@@ -1530,6 +1533,28 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
       if (pollRef.current) clearInterval(pollRef.current);
     };
   }, [id]);
+
+  // The first debug and operations reads have each answered or failed. Until
+  // then the attention block and the cards above a section are still filling
+  // in, so a section scrolled to earlier would be pushed down past the view.
+  const firstReadsAnswered = (debugView.debug !== null || debugView.error !== null)
+    && (operationsLoaded || operationsError !== null);
+
+  useEffect(() => {
+    if (!scrollTarget || !sandbox || !firstReadsAnswered) return;
+    // A tab opened in this render shows its panel only after it; scroll once
+    // the panel is laid out. Keyboard focus moves to the section, as a
+    // fragment link moves it, so the next Tab continues inside it.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        const section = document.getElementById(scrollTarget);
+        section?.focus({ preventScroll: true });
+        section?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        setScrollTarget(null);
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [scrollTarget, sandbox === null, firstReadsAnswered]);
 
   const templatePolicy = useMemo(() => {
     if (!sandbox) return null;
@@ -1696,18 +1721,17 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
   const datadogDashboardHref = dashboardUrl
     ? datadogDebugDashboardUrl(sandbox, datadogTimeWindow, dashboardUrl)
     : null;
-  const showSnapshots = sandbox.resource_type !== 'pool_slot';
+  // A pool slot or observed-only sandbox has no control-plane row, so the
+  // debug view behind the overview's cards has nothing for it.
+  const noControlPlaneRow = nodeOnly(sandbox);
+  const showSnapshots = sectionShown(sandbox, 'snapshots');
   const ownOrg = isOwnOrg(authOrg?.id, sandbox.org_id);
 
-  const quarantineData = debug?.quarantine !== undefined ? sectionData(debug.quarantine) : null;
-  const quarantineSectionError = debug?.quarantine !== undefined ? sectionError(debug.quarantine) : null;
-  const activeQuarantine = quarantineData?.active ?? null;
   const qStatus = debug?.quarantine !== undefined ? quarantineStatus(debug.quarantine, debugView.error !== null) : 'not-quarantined';
   const isQuarantined = qStatus === 'quarantined' || sandbox.status === 'quarantined';
-  const hasQuarantinePanel =
-    !!debug &&
-    debug.quarantine !== undefined &&
-    (qStatus !== 'not-quarantined' || (quarantineData?.history?.length ?? 0) > 0);
+
+  const reads = { sandbox, rowError: error, debugView, operations, operationsLoaded, operationsError };
+  const templateHash = sandboxTemplateHash(sandbox);
 
   const debugResources = sectionData(debug?.resources);
   const resourceSizeLabel = debugResources && (debugResources.vcpu || debugResources.memory_mib)
@@ -1720,15 +1744,6 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
   const nextAutoRaw = formatNextAutoEvent(sandbox.auto_lifecycle_status);
   const nextAutoDisplay = nextAutoRaw === '\u2014' ? '-' : nextAutoRaw;
   const lifecycleSummary = summarizeAutoLifecycle(sandbox.auto_lifecycle);
-
-  const inspectQuarantine = () => {
-    if (activeTab !== 'overview') {
-      handleTabChange('overview');
-    }
-    setTimeout(() => {
-      document.getElementById('quarantine-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 60);
-  };
 
   return (
     <div>
@@ -1841,51 +1856,7 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
       <Space orientation="vertical" size={16} style={{ width: '100%' }}>
         <ControlButtons sandbox={sandbox} onAction={handleAction} busy={busy} />
 
-        {isQuarantined ? (
-          <div
-            role="alert"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 14,
-              flexWrap: 'wrap',
-              padding: '12px 16px',
-              backgroundColor: 'var(--negative-bg-soft)',
-              border: '1px solid var(--negative-border)',
-              borderRadius: 'var(--radius-lg)',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, minWidth: 0, flex: '1 1 220px', maxWidth: '100%' }}>
-              <IconAlertTriangle
-                size={18}
-                stroke={1.75}
-                style={{ color: 'var(--negative-fg)', flexShrink: 0, marginTop: 2 }}
-              />
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--negative-fg)' }}>
-                  Sandbox is quarantined
-                  {activeQuarantine?.reason_code ? `: ${activeQuarantine.reason_code}` : ''}
-                </div>
-                <div style={{ fontSize: 12.5, color: 'var(--fg-secondary)', marginTop: 2 }}>
-                  {activeQuarantine?.reason_message
-                    ? activeQuarantine.reason_message
-                    : !debug && !debugView.error
-                      ? 'Loading quarantine details...'
-                      : quarantineSectionError || debugView.error
-                        ? `Quarantine details could not be read: ${quarantineSectionError || debugView.error}`
-                        : 'This sandbox is quarantined, but detailed quarantine diagnostics are currently unavailable.'}
-                  {activeQuarantine?.next_action ? ` Next action: ${activeQuarantine.next_action}.` : ''}
-                </div>
-              </div>
-            </div>
-            {hasQuarantinePanel ? (
-              <Button size="small" onClick={inspectQuarantine}>
-                Inspect quarantine
-              </Button>
-            ) : null}
-          </div>
-        ) : null}
+        <SandboxAttention reads={reads} nowMs={nowMs} addressOf={sectionAddress} onOpen={openSection} />
 
         <Tabs
           activeKey={activeTab}
@@ -1901,104 +1872,73 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
               ),
               children: (
                 <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-                  <div
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))',
-                      gap: 16,
-                      alignItems: 'start',
-                    }}
-                  >
-                    <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-                      <SectionPanel title="Core details">
-                        <Descriptions size="small" column={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>
-                          <Descriptions.Item label="ID">
-                            <Space size={4}>
-                              <code className="space-mono">{sandboxLabelOrId(sandbox.id)}</code>
-                              <Button
-                                type="text"
-                                size="small"
-                                icon={<IconCopy size={13} stroke={1.75} />}
-                                onClick={() => copyToClipboard(sandbox.id)}
-                                aria-label="Copy full ID"
-                              />
-                            </Space>
-                          </Descriptions.Item>
-                          <Descriptions.Item label="Name">{sandbox.name || '-'}</Descriptions.Item>
-                          <Descriptions.Item label="Template" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>{templateDisplay(sandbox)}</Descriptions.Item>
-                          <Descriptions.Item label="Release tags" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>{releaseTagsDisplay(sandbox)}</Descriptions.Item>
-                          <Descriptions.Item label="Runtime">{sandbox.runtime || 'fc'}</Descriptions.Item>
-                          <Descriptions.Item label="spaced">{spacedVersionDisplay(sandbox)}</Descriptions.Item>
-                          <Descriptions.Item label="Node" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>{nodeDisplay(sandbox)}</Descriptions.Item>
-                          <Descriptions.Item label="PID">
-                            <span className="space-mono space-tabular">{sandbox.pid ?? '-'}</span>
-                          </Descriptions.Item>
-                          <Descriptions.Item label="Disk usage">
-                            <span className="space-tabular">{formatBytes(sandbox.disk_usage_bytes)}</span>
-                          </Descriptions.Item>
-                          <Descriptions.Item label="Image hash" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>
-                            {sandbox.image_hash ? (
-                              <Tooltip title={sandbox.image_hash}>
-                                <Text
-                                  code
-                                  copyable={{ text: sandbox.image_hash }}
-                                  className="space-mono"
-                                  style={{ fontSize: 12, whiteSpace: 'nowrap', maxWidth: '100%' }}
-                                >
-                                  {formatShortDigest(sandbox.image_hash)}
-                                </Text>
-                              </Tooltip>
-                            ) : '-'}
-                          </Descriptions.Item>
-                          <Descriptions.Item label="Age">
-                            <span className="space-tabular">{sandbox.age || '-'}</span>
-                          </Descriptions.Item>
-                          <Descriptions.Item label="Uptime">
-                            <span className="space-tabular">{sandbox.uptime || '-'}</span>
-                          </Descriptions.Item>
-                          <Descriptions.Item label="User" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>
-                            <span className="space-mono" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{sandbox.user || '-'}</span>
-                          </Descriptions.Item>
-                          <Descriptions.Item label="Created at" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>
-                            <span className="space-tabular">{sandbox.created_at || '-'}</span>
-                          </Descriptions.Item>
-                          <Descriptions.Item label="Org">
-                            <OrgLink orgId={sandbox.org_id} />
-                          </Descriptions.Item>
-                          <Descriptions.Item label="Owner">
-                            <UserLink userId={sandbox.user_id} />
-                          </Descriptions.Item>
-                          {sandbox.pool_template ? (
-                            <Descriptions.Item label="Pool template" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>{sandbox.pool_template}</Descriptions.Item>
-                          ) : null}
-                          {sandbox.failure_reason ? (
-                            <Descriptions.Item label="Failure reason" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>
-                              <Text type="danger">{sandbox.failure_reason}</Text>
-                            </Descriptions.Item>
-                          ) : null}
-                        </Descriptions>
-                      </SectionPanel>
-
-                      <ResourcesCard view={debugView} nowMs={nowMs} />
-                    </Space>
-
-                    <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-                      <PlacementCard view={debugView} nowMs={nowMs} />
-                      <div id="quarantine-section">
-                        <QuarantineCard view={debugView} nowMs={nowMs} />
-                      </div>
-                    </Space>
+                  <div id={SECTION_IDS.state} style={SECTION_STYLE} tabIndex={-1}>
+                    <SandboxSummary
+                      reads={reads}
+                      nowMs={nowMs}
+                      fields={{
+                        template: templateDisplay(sandbox),
+                        releaseTags: sandbox.release_tags?.length ? releaseTagsDisplay(sandbox) : null,
+                        spaced: sandbox.spaced_version ? spacedVersionDisplay(sandbox) : null,
+                        // Unless the Template line already shows this digest,
+                        // which it does only beside a template name.
+                        imageHash: sandbox.image_hash && !(sandbox.template && sandbox.image_hash === templateHash) ? (
+                          <Tooltip title={sandbox.image_hash}>
+                            <Text
+                              code
+                              copyable={{ text: sandbox.image_hash }}
+                              className="space-mono"
+                              style={{ fontSize: 12, whiteSpace: 'nowrap', maxWidth: '100%' }}
+                            >
+                              {formatShortDigest(sandbox.image_hash)}
+                            </Text>
+                          </Tooltip>
+                        ) : null,
+                      }}
+                    />
                   </div>
 
-                  <TimelineCard view={debugView} nowMs={nowMs} />
+                  {noControlPlaneRow ? <NodeOnlyNote /> : (
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))',
+                        gap: 16,
+                        alignItems: 'start',
+                      }}
+                    >
+                      <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+                        <div id={SECTION_IDS.resources} style={SECTION_STYLE} tabIndex={-1}>
+                          <ResourcesCard view={debugView} />
+                        </div>
+                      </Space>
 
-                  <OperationsCard
-                    operations={operations}
-                    more={operationsMore}
-                    error={operationsError}
-                    loaded={operationsLoaded}
-                    nowMs={nowMs}
-                  />
+                      <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+                        <div id={SECTION_IDS.pods} style={SECTION_STYLE} tabIndex={-1}>
+                          <PlacementCard view={debugView} />
+                        </div>
+                        <div id={SECTION_IDS.quarantine} style={SECTION_STYLE} tabIndex={-1}>
+                          <QuarantineCard view={debugView} nowMs={nowMs} />
+                        </div>
+                      </Space>
+                    </div>
+                  )}
+
+                  {sectionShown(sandbox, 'timeline') ? (
+                    <div id={SECTION_IDS.timeline} style={SECTION_STYLE} tabIndex={-1}>
+                      <TimelineCard view={debugView} nowMs={nowMs} />
+                    </div>
+                  ) : null}
+
+                  <div id={SECTION_IDS.operations} style={SECTION_STYLE} tabIndex={-1}>
+                    <OperationsCard
+                      operations={operations}
+                      more={operationsMore}
+                      error={operationsError}
+                      loaded={operationsLoaded}
+                      nowMs={nowMs}
+                    />
+                  </div>
                 </Space>
               ),
             },
@@ -2026,18 +1966,21 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
                 </span>
               ),
               children: showSnapshots ? (
-                <SnapshotsCard
-                  sandboxId={sandbox.id}
-                  orgId={sandbox.org_id ?? null}
-                  sandboxStatus={sandbox.status}
-                  periodicSnapshots={periodic?.periodic ?? null}
-                  inventoryGeneration={periodic?.generation ?? 0}
-                  ownOrg={ownOrg}
-                  debugView={debugView}
-                  onRollbackSettled={() => { void Promise.all([refresh(false), loadInsight()]); }}
-                  reloadKey={insightGeneration}
-                  nowMs={nowMs}
-                />
+                <div id={SECTION_IDS.snapshots} style={SECTION_STYLE} tabIndex={-1}>
+                  <SnapshotsCard
+                    sandboxId={sandbox.id}
+                    orgId={sandbox.org_id ?? null}
+                    sandboxStatus={sandbox.status}
+                    periodicSnapshots={periodic?.periodic ?? null}
+                    inventoryGeneration={periodic?.generation ?? 0}
+                    ownOrg={ownOrg}
+                    debugView={debugView}
+                    noControlPlaneRow={noControlPlaneRow}
+                    onRollbackSettled={() => { void Promise.all([refresh(false), loadInsight()]); }}
+                    reloadKey={insightGeneration}
+                    nowMs={nowMs}
+                  />
+                </div>
               ) : (
                 <SectionPanel title="Snapshots">
                   <Text type="secondary">
@@ -2063,79 +2006,81 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
                     alignItems: 'start',
                   }}
                 >
-                  <SectionPanel
-                    title={(
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                        <IconNetwork size={16} stroke={1.75} style={{ color: 'var(--fg-secondary)' }} />
-                        <span>Network policy</span>
-                      </span>
-                    )}
-                    extra={(
-                      <Space size={8} wrap>
-                        <NetworkPolicyGenerationTag
-                          desired={sandbox.network_policy_generation}
-                          applied={sandbox.network_policy_status?.observed_generation}
-                          policyLabel={compactNetworkPolicyLabel(effectivePolicy)}
-                          desiredSource={sandbox.network_policy_override ? 'override' : 'template'}
-                          observedSource={sandbox.network_policy_status?.observed_source}
-                        />
-                        <Button size="small" type="primary" onClick={() => setEditingNetwork(true)}>
-                          Edit network policy
-                        </Button>
-                      </Space>
-                    )}
-                  >
-                    <Descriptions size="small" column={1}>
-                      <Descriptions.Item label="Effective">
-                        {summarizeNetworkPolicy(effectivePolicy)}
-                      </Descriptions.Item>
-                      <Descriptions.Item label="Source">
-                        {sandbox.network_policy_override
-                          ? 'override (sandbox)'
-                          : (sandbox.template ? `template (${sandbox.template})` : '-')}
-                      </Descriptions.Item>
-                      <Descriptions.Item label="Generation">
-                        <span className="space-tabular">
-                          desired {sandbox.network_policy_generation ?? '-'}
-                          {' / '}
-                          observed {sandbox.network_policy_status?.observed_generation ?? '-'}
+                  <div id={SECTION_IDS['network-policy']} style={SECTION_STYLE} tabIndex={-1}>
+                    <SectionPanel
+                      title={(
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                          <IconNetwork size={16} stroke={1.75} style={{ color: 'var(--fg-secondary)' }} />
+                          <span>Network policy</span>
                         </span>
-                      </Descriptions.Item>
-                      <Descriptions.Item label="Desired (Postgres)">
-                        <NetworkPolicyDetails policy={effectivePolicy} />
-                      </Descriptions.Item>
-                      <Descriptions.Item label="Observed">
-                        <NetworkPolicyDetails policy={sandbox.network_policy_status?.observed_network_policy} />
-                      </Descriptions.Item>
-                      <Descriptions.Item label="Observed source">
-                        {sandbox.network_policy_status?.observed_source ?? '-'}
-                        {sandbox.network_policy_status?.observed_authority
-                          ? ` / ${sandbox.network_policy_status.observed_authority}`
-                          : ''}
-                      </Descriptions.Item>
-                      <Descriptions.Item label="Observed at">
-                        <span className="space-tabular">{sandbox.network_policy_status?.observed_at ?? '-'}</span>
-                      </Descriptions.Item>
-                      {sandbox.network_policy_status?.conditions?.length ? (
-                        <Descriptions.Item label="Conditions">
-                          <Space wrap size={4}>
-                            {sandbox.network_policy_status.conditions.map((c, idx) => (
-                              <Tooltip
-                                key={`${c.type}-${idx}`}
-                                title={c.message || c.reason || c.type}
-                              >
-                                <span>
-                                  <StatusPill tone={c.status === 'True' ? 'positive' : c.status === 'False' ? 'negative' : 'neutral'}>
-                                    {c.type}: {c.status}
-                                  </StatusPill>
-                                </span>
-                              </Tooltip>
-                            ))}
-                          </Space>
+                      )}
+                      extra={(
+                        <Space size={8} wrap>
+                          <NetworkPolicyGenerationTag
+                            desired={sandbox.network_policy_generation}
+                            applied={sandbox.network_policy_status?.observed_generation}
+                            policyLabel={compactNetworkPolicyLabel(effectivePolicy)}
+                            desiredSource={sandbox.network_policy_override ? 'override' : 'template'}
+                            observedSource={sandbox.network_policy_status?.observed_source}
+                          />
+                          <Button size="small" type="primary" onClick={() => setEditingNetwork(true)}>
+                            Edit network policy
+                          </Button>
+                        </Space>
+                      )}
+                    >
+                      <Descriptions size="small" column={1}>
+                        <Descriptions.Item label="Effective">
+                          {summarizeNetworkPolicy(effectivePolicy)}
                         </Descriptions.Item>
-                      ) : null}
-                    </Descriptions>
-                  </SectionPanel>
+                        <Descriptions.Item label="Source">
+                          {sandbox.network_policy_override
+                            ? 'override (sandbox)'
+                            : (sandbox.template ? `template (${sandbox.template})` : '-')}
+                        </Descriptions.Item>
+                        <Descriptions.Item label="Generation">
+                          <span className="space-tabular">
+                            desired {sandbox.network_policy_generation ?? '-'}
+                            {' / '}
+                            observed {sandbox.network_policy_status?.observed_generation ?? '-'}
+                          </span>
+                        </Descriptions.Item>
+                        <Descriptions.Item label="Desired (Postgres)">
+                          <NetworkPolicyDetails policy={effectivePolicy} />
+                        </Descriptions.Item>
+                        <Descriptions.Item label="Observed">
+                          <NetworkPolicyDetails policy={sandbox.network_policy_status?.observed_network_policy} />
+                        </Descriptions.Item>
+                        <Descriptions.Item label="Observed source">
+                          {sandbox.network_policy_status?.observed_source ?? '-'}
+                          {sandbox.network_policy_status?.observed_authority
+                            ? ` / ${sandbox.network_policy_status.observed_authority}`
+                            : ''}
+                        </Descriptions.Item>
+                        <Descriptions.Item label="Observed at">
+                          <span className="space-tabular">{sandbox.network_policy_status?.observed_at ?? '-'}</span>
+                        </Descriptions.Item>
+                        {sandbox.network_policy_status?.conditions?.length ? (
+                          <Descriptions.Item label="Conditions">
+                            <Space wrap size={4}>
+                              {sandbox.network_policy_status.conditions.map((c, idx) => (
+                                <Tooltip
+                                  key={`${c.type}-${idx}`}
+                                  title={c.message || c.reason || c.type}
+                                >
+                                  <span>
+                                    <StatusPill tone={CONDITION_TONES[conditionHealth(c)]}>
+                                      {c.type}: {c.status}
+                                    </StatusPill>
+                                  </span>
+                                </Tooltip>
+                              ))}
+                            </Space>
+                          </Descriptions.Item>
+                        ) : null}
+                      </Descriptions>
+                    </SectionPanel>
+                  </div>
 
                   <SectionPanel
                     title={(

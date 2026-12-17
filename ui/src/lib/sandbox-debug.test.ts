@@ -4,8 +4,10 @@ import {
   envNames,
   formatAge,
   formatBytes,
+  formatDurationMs,
   formatMetadataValue,
   mergeOperationPages,
+  quarantineCardShown,
   quarantineStatus,
   sectionData,
   sectionError,
@@ -141,4 +143,20 @@ test('a quarantine read that failed is unknown, never "not quarantined"', () => 
   // The whole debug read failed after an earlier one: what it showed is not current.
   assert.equal(quarantineStatus(clear, true), 'unknown');
   assert.equal(quarantineStatus({ ...clear, quarantined: true }, true), 'unknown');
+});
+
+test('a duration reads in its largest whole unit, and a negative one as 0s', () => {
+  assert.deepEqual([formatDurationMs(-5000), formatDurationMs(59_999), formatDurationMs(60_000), formatDurationMs(47 * 3600_000), formatDurationMs(48 * 3600_000)], ['0s', '59s', '1m', '47h', '2d']);
+  assert.equal(formatAge('2026-12-16T09:00:00Z', Date.parse('2026-12-16T09:05:00Z')), formatDurationMs(5 * 60_000));
+});
+
+test('the Quarantine card shows when the section is sent and there is something to say', () => {
+  const debugWith = (quarantine: unknown) => ({ quarantine } as unknown as Parameters<typeof quarantineCardShown>[0]);
+  assert.equal(quarantineCardShown(null, true), false);
+  assert.equal(quarantineCardShown(debugWith(undefined), false), false);
+  assert.equal(quarantineCardShown(debugWith({ quarantined: false, active: null, history: [] }), false), false);
+  // The server sets `quarantined` exactly when there is an active episode.
+  assert.equal(quarantineCardShown(debugWith({ quarantined: true, active: { quarantine_id: 'q1', reason_code: 'pause_failed' }, history: [] }), false), true);
+  assert.equal(quarantineCardShown(debugWith({ quarantined: false, active: null, history: [{ id: 'e0' }] }), false), true);
+  assert.equal(quarantineCardShown(debugWith({ error: 'timeout', data: null }), false), true);
 });
