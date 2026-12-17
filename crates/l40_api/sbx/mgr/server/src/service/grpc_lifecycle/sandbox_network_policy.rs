@@ -49,20 +49,21 @@ impl SandboxManagerService {
     /// flight that dropping the entry ended, gets one more fetch. A sandbox
     /// that already inherits has no override to clear, so its update checks
     /// the cached default. Refusals carry the template-policy dependency
-    /// marker; a malformed hint is invalid.
+    /// marker; a malformed hint is invalid. Returns the served default the
+    /// hint was checked against, or `None` without a hint.
     async fn require_expected_template_default(
         &self,
         template: &str,
         clears_override: bool,
         req: &SetNetworkPolicyRequest,
-    ) -> Result<(), Status> {
+    ) -> Result<Option<crate::service::network_policy::EffectiveNetworkPolicy>, Status> {
         let Some(expected) = crate::service::network_policy::template_network_policy_from_proto(
             req.template_network_policy.as_ref(),
             req.template_network_policy_generation,
             req.template_network_policy_authority,
         )?
         else {
-            return Ok(());
+            return Ok(None);
         };
         let policies = &self.template_network_policies;
         if clears_override {
@@ -74,7 +75,6 @@ impl SandboxManagerService {
             }
             checked => checked,
         }
-        .map(drop)
     }
 
     pub(in crate::service) async fn get_network_policy(
@@ -161,14 +161,16 @@ impl SandboxManagerService {
         let requested_authority = crate::db::PolicyAuthority::try_from(req.authority)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         require_local_authority_peer(peer.principal(), requested_authority)?;
-        if req.inherit_template {
+        let checked_template_default = if req.inherit_template {
             self.require_expected_template_default(
                 &sandbox.template,
                 sandbox.network_policy_override.is_some(),
                 req,
             )
-            .await?;
-        }
+            .await?
+        } else {
+            None
+        };
         let desired_generation = set_network_policy_desired_generation(
             &sandbox,
             &policy_override,
@@ -227,7 +229,9 @@ impl SandboxManagerService {
             ));
         }
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
-        let effective_policy = self.effective_network_policy(&sandbox).await?;
+        let effective_policy = self
+            .effective_network_policy_with_default(&sandbox, checked_template_default)
+            .await?;
         // A policy with forward rules reaches only a gateway that enforces
         // them. Otherwise it stays unapplied, the gateway is asked to drop the
         // policy it had, and the reply says UNSUPPORTED.

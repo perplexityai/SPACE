@@ -1175,6 +1175,17 @@ impl SandboxManagerService {
         &self,
         sandbox: &crate::db::SandboxRow,
     ) -> Result<EffectiveNetworkPolicy, Status> {
+        self.effective_network_policy_with_default(sandbox, None)
+            .await
+    }
+
+    /// As [`Self::effective_network_policy`], taking `template_default`, when
+    /// given, as the template's default instead of looking it up.
+    pub(super) async fn effective_network_policy_with_default(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+        template_default: Option<EffectiveNetworkPolicy>,
+    ) -> Result<EffectiveNetworkPolicy, Status> {
         if let Some(policy) = sandbox.network_policy_override.as_ref() {
             return Ok(EffectiveNetworkPolicy::new(
                 policy.clone(),
@@ -1195,11 +1206,14 @@ impl SandboxManagerService {
             ));
         }
 
-        let policy = self
-            .template_network_policies
-            .get_or_fetch(&sandbox.template)
-            .await?;
-        Ok(policy)
+        match template_default {
+            Some(policy) => Ok(policy),
+            None => {
+                self.template_network_policies
+                    .get_or_fetch(&sandbox.template)
+                    .await
+            }
+        }
     }
 
     pub(super) fn network_policy_applied_source(

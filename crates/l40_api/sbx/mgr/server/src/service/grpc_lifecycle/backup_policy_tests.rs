@@ -1927,6 +1927,39 @@ async fn an_update_for_a_sandbox_that_already_inherits_checks_the_cached_default
     drain_service_tasks(&service).await;
 }
 
+/// The default an inheriting update was checked against is the one the
+/// sandbox takes once its override is cleared, without looking the template up
+/// again: another update can drop the cached copy in between.
+#[tokio::test]
+async fn an_inheritor_takes_the_default_it_was_checked_against() {
+    let template_manager = Arc::new(
+        crate::template_resolver::fake::FakeTemplateResolver::refusing(tonic::Status::unavailable(
+            "template-manager is restarting",
+        )),
+    );
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    service.template_network_policies.invalidate("seed").await;
+    let mut row = service.lookup_sandbox(&id).unwrap();
+    row.network_policy_override = None;
+    let checked = EffectiveNetworkPolicy::new(
+        stored_policy(Egress::Allow),
+        5,
+        PolicyAuthority::Cluster,
+        true,
+    );
+
+    let effective = service
+        .effective_network_policy_with_default(&row, Some(checked))
+        .await
+        .expect("the checked default needs no lookup");
+
+    assert_eq!(effective.policy, stored_policy(Egress::Allow));
+    assert_eq!(effective.generation, 5);
+    assert!(effective.inherited);
+    assert!(template_manager.lookups().is_empty());
+    drain_service_tasks(&service).await;
+}
+
 /// While the default Sandbox Manager can serve doesn't meet the one
 /// node-controller expects, the sandbox keeps its override and the answer is
 /// a template-policy dependency status.
