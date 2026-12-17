@@ -229,16 +229,22 @@ pub(super) async fn open_clone(disk: AttemptDisk, staged: bool) -> Result<File, 
 /// instance/ by the time it's written, and E0's COW would be replaced. A live
 /// stack wins, as on the E0 path: nothing's staged under a running COW, and
 /// the build's re-entry check then requires that stack to be over the clone.
+/// Liveness is the kernel's device-mapper table, not the mapper node, which
+/// can be missing or stale while the stack still holds its COW.
 pub(super) async fn stage_restore_cow(
     sandbox_id: SandboxId,
     clone: &File,
     source: PathBuf,
 ) -> Result<(), Status> {
+    let composite = format!("sbxroot-{sandbox_id}");
+    if crate::rootfs_dmcrypt::dm_exists(&composite)
+        .await
+        .map_err(|error| Status::unavailable(format!("check {composite}: {error}")))?
+    {
+        return Ok(());
+    }
     let clone = clone.try_clone().map_err(super::artifact_fs::error)?;
     tokio::task::spawn_blocking(move || {
-        if live_backings(&sandbox_id)?.is_some() {
-            return Ok(());
-        }
         let root = PathBuf::from(pplx_space_host_layout::paths::sandbox_cache_dir(
             &sandbox_id.to_string(),
         ));
