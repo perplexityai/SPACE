@@ -697,10 +697,15 @@ PREVIEW_BUSY_RETRY_SECONDS = 60
 # names no active node (`expect_suspended_unplaced`).
 
 # A wake policy under which the next call to a suspended sandbox wakes it
-# (`wake.on: ["access"]`); a Native sandbox created without one is not
-# woken by a call.
+# (`wake.on: ["access"]`), as the Native create default does.
 ACCESS_WAKE_POLICY: dict[str, object] = {
     "wake": {"on": ["access"]},
+    "condition_sets": {"access_idle": {"kind": "inactivity", "activity_source": "access"}},
+    "stages": [{"condition_set": "access_idle", "at": "21600s", "action": "suspend"}],
+}
+# The same idle suspend with no wake source: a call to the suspended sandbox
+# is refused rather than waking it.
+NO_WAKE_POLICY: dict[str, object] = {
     "condition_sets": {"access_idle": {"kind": "inactivity", "activity_source": "access"}},
     "stages": [{"condition_set": "access_idle", "at": "21600s", "action": "suspend"}],
 }

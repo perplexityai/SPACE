@@ -329,6 +329,7 @@ class GeneratedSdk:
     CreateCommandRequest: Any
     CreateSandboxRequest: Any
     ProcessSignalRequest: Any
+    SetSandboxTimeoutRequest: Any
 
 
 def _generated_module(name: str) -> bool:
@@ -367,6 +368,7 @@ def generated_sdk(directory: Path) -> Iterator[GeneratedSdk]:
                     ("CreateCommandRequest", "create_command_request"),
                     ("CreateSandboxRequest", "create_sandbox_request"),
                     ("ProcessSignalRequest", "process_signal_request"),
+                    ("SetSandboxTimeoutRequest", "set_sandbox_timeout_request"),
                 )
             }
             sdk = GeneratedSdk(

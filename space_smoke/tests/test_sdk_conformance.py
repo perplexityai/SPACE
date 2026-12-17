@@ -51,6 +51,7 @@ def fake_sdk() -> sdk_conformance.GeneratedSdk:
         CreateCommandRequest=dict,
         CreateSandboxRequest=dict,
         ProcessSignalRequest=dict,
+        SetSandboxTimeoutRequest=dict,
     )
 
 
@@ -362,6 +363,7 @@ class GeneratedSdkScopeTest(unittest.TestCase):
             ("create_command_request", "CreateCommandRequest"),
             ("create_sandbox_request", "CreateSandboxRequest"),
             ("process_signal_request", "ProcessSignalRequest"),
+            ("set_sandbox_timeout_request", "SetSandboxTimeoutRequest"),
         ):
             (package / "models" / f"{module}.py").write_text(f"{name} = dict\n")
         return root
