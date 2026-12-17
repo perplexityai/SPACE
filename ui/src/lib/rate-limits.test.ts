@@ -13,7 +13,7 @@ test('invalid stored limits require an explicit repair using the loaded version'
     assert.equal(loaded.saved, null);
     assert.equal(loaded.stored.limits, limits);
     assert.throws(() => limitsUpdate(loaded, new Map()));
-    for (const bad of ['', ' ', '{', '{"default":0}', '[]']) {
+    for (const bad of ['', ' ', '\u0085', '{', '{"default":0}', '[]']) {
       assert.throws(() => limitsUpdate(loaded, bad));
     }
     const update = limitsUpdate(loaded, '{"default":50,"GET /list":25}');
@@ -24,13 +24,21 @@ test('invalid stored limits require an explicit repair using the loaded version'
 });
 
 test('rotation retries preserve the original bytes and edits use the new rates', () => {
+  for (const limits of [' \u0085\n', '{ "default": 1e3 }']) {
+    const loaded = loadLimits({ ...metadata, limits });
+    assert.ok(loaded.saved);
+    assert.deepEqual(limitsUpdate(loaded, loaded.saved), { version: '42', limits });
+  }
+  assert.throws(() => readLimits('\ufeff'));
   const key = 'GET /' + 'a'.repeat(65523);
-  const limits = `{"${key}":1e3}`;
+  const limits = `{"${key}":1E3}`;
   assert.equal(limits.length, 65536);
   const loaded = loadLimits({ ...metadata, limits });
   const draft = new Map([[key, '1000.0']]);
-  assert.equal(limitsDocument(draft).length, 65537);
+  assert.equal(JSON.stringify({ [key]: 1000 }).length, 65537);
   assert.deepEqual(limitsUpdate(loaded, draft), { version: '42', limits });
+  draft.set(key, '2000');
+  assert.deepEqual(limitsUpdate(loaded, draft), { version: '42', limits: `{"${key}":2e3}` });
   draft.set(key, '500');
   assert.deepEqual(limitsUpdate(loaded, draft), { version: '42', limits: `{"${key}":500}` });
 });

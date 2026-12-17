@@ -2,6 +2,10 @@
 // never an instruction to drop an override.
 export type Limits = Map<string, string>;
 export const MIN_RPS = 0.001;
+const MAX_DOCUMENT_BYTES = 64 * 1024;
+const encoder = new TextEncoder();
+// Match Rust str::trim for blank policies, including U+0085 but not a BOM.
+const blank = /^\p{White_Space}*$/u;
 
 export interface StoredLimits {
   limits: string | null;
@@ -17,10 +21,10 @@ export function validRate(value: string): boolean {
 }
 
 export function readLimits(document: string | null): Limits {
-  if (document && new TextEncoder().encode(document).length > 64 * 1024) {
+  if (document && encoder.encode(document).length > MAX_DOCUMENT_BYTES) {
     throw new Error('The limits document exceeds 64 KiB.');
   }
-  const raw = JSON.parse(document?.trim() ? document : '{}');
+  const raw = JSON.parse(document === null || blank.test(document) ? '{}' : document);
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)
     || Object.values(raw).some(value => typeof value !== 'number' || !validRate(String(value)))) {
     throw new Error(`Use a JSON object with numeric rates of at least ${MIN_RPS} RPS.`);
@@ -38,7 +42,7 @@ export function loadLimits(stored: StoredLimits) {
 }
 
 export function repairError(text: string): string | null {
-  if (!text.trim()) return 'Enter a JSON object. Use {} to reset all limits.';
+  if (blank.test(text)) return 'Enter a JSON object. Use {} to reset all limits.';
   try {
     readLimits(text);
     return null;
@@ -62,10 +66,21 @@ export function limitsUpdate({ stored, saved }: ReturnType<typeof loadLimits>, d
 }
 
 export function limitsDocument(limits: Limits): string {
-  return JSON.stringify(Object.fromEntries(Array.from(limits, ([key, value]) => {
+  const entries = Array.from(limits, ([key, value]) => {
     if (!validRate(value)) throw new Error(`Invalid rate for ${key}`);
-    return [key, Number(value)];
-  })));
+    return [key, Number(value)] as const;
+  });
+  const json = JSON.stringify(Object.fromEntries(entries));
+  if (encoder.encode(json).length <= MAX_DOCUMENT_BYTES) return json;
+
+  // Near the cap, avoid expanding compact rates such as 2e3 into 2000.
+  // Only shorten numeric values; route names still use JSON escaping.
+  const fields = entries.map(([key, rate]) => {
+    const decimal = String(rate);
+    const exponent = rate.toExponential().replace('e+', 'e');
+    return `${JSON.stringify(key)}:${exponent.length < decimal.length ? exponent : decimal}`;
+  });
+  return `{${fields.join(',')}}`;
 }
 
 export function limitChanges(saved: Limits, draft: Limits) {
