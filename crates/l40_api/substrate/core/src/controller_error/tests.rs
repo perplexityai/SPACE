@@ -204,3 +204,19 @@ fn a_connection_a_relay_lost_stays_marked_as_a_transport_failure() {
     let unmarked = ControllerError::from(tonic::Status::unavailable("connection lost"));
     assert!(!unmarked.is_transport_lost());
 }
+
+#[test]
+fn gpu_capacity_unavailable_maps_to_503_with_capacity_retry_after() {
+    let err = ControllerError::from(crate::SubstrateError::GpuCapacityUnavailable {
+        message: "GPU capacity unavailable".to_string(),
+    });
+    assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        err.retry_after_header().is_some(),
+        "GPU capacity refusal must carry a Retry-After header"
+    );
+    assert!(
+        err.retry_after().is_none(),
+        "GPU capacity refusal is header-only, not a converging-operation timeout"
+    );
+}

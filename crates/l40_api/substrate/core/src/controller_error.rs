@@ -281,6 +281,17 @@ impl ControllerError {
         self
     }
 
+    /// Drop the same-sandbox convergence marker (`retry_after` and
+    /// `retry_after_cause`) while preserving any header-only `Retry-After`
+    /// capacity hint (`retry_after_header`). Used when a create rolled back
+    /// cleanly after a capacity rejection: the client must not resume the
+    /// deleted sandbox, but still benefits from the capacity backoff header.
+    pub fn without_convergence_retry_after(mut self) -> Self {
+        self.retry_after = None;
+        self.retry_after_cause = None;
+        self
+    }
+
     /// The `Retry-After` hint, if this error is a retryable transient outcome.
     pub fn retry_after(&self) -> Option<Duration> {
         self.retry_after
