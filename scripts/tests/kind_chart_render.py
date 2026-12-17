@@ -15,7 +15,9 @@ from pathlib import Path
 
 import yaml
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+# Keep REPO_ROOT inside the Bazel runfiles tree without following symlinks back
+# to the source checkout so generated runfiles (e.g. staged Helm subcharts) are found.
+REPO_ROOT = Path(__file__).absolute().parents[2]
 KIND_DIR = REPO_ROOT / "infra/space/kind"
 SANDBOX_MANAGER_CHART = KIND_DIR / "charts/space-sandbox-manager-local"
 API_CHART = KIND_DIR / "charts/space-api-local"
