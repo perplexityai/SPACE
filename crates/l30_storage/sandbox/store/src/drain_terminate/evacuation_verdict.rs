@@ -155,6 +155,13 @@ impl EvacuationFacts {
 /// Why a `stopped` row holds the node.
 pub const STOPPED_HELD: &str = "a stopped sandbox: drain v2 doesn't move stopped sandboxes";
 
+/// Why a `suspended` row whose wake refuses its captures as unordered holds
+/// the node, for the reported artifact `reported`: the text the controller
+/// stores as the evacuation's `unrecorded` reason.
+pub fn unordered_held(reported: Uuid) -> String {
+    format!("a wake refuses unordered captures (reported artifact {reported})")
+}
+
 /// Whether the sandbox whose facts are `facts` (`None`: the row is gone)
 /// still needs `node_id`, for the evacuation of the full artifact
 /// `reported` the node reported.
@@ -253,9 +260,7 @@ fn suspended(node_id: NodeId, reported: Uuid, facts: &EvacuationFacts) -> Evacua
         ));
     }
     if facts.unordered {
-        return Holds(format!(
-            "a wake refuses unordered captures (reported artifact {reported})"
-        ));
+        return Holds(unordered_held(reported));
     }
     if facts.newer_upload {
         return Holds(format!(
