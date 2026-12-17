@@ -1391,14 +1391,8 @@ impl KubernetesSubstrate {
                     sandbox_id,
                     target,
                     phase,
-                    data_plane_deadline,
-                    PreIpWaitOptions {
-                        handoff: None,
-                        kueue_timeout_action: KueueAdmissionTimeoutAction::ObserveOnly,
-                        refused_kueue_rvs: None,
-                        kueue_gate_timer: None,
-                    },
-                    None,
+                    (data_plane_deadline, None),
+                    PreIpWaitOptions::default(),
                 )
                 .await?
             {
@@ -1428,14 +1422,13 @@ impl KubernetesSubstrate {
             sandbox_id,
             target,
             phase,
-            data_plane_deadline,
+            (data_plane_deadline, None),
             PreIpWaitOptions {
                 handoff: None,
                 kueue_timeout_action: KueueAdmissionTimeoutAction::DetectOwnedPod,
                 refused_kueue_rvs: kueue_wait.refused_rvs,
                 kueue_gate_timer: Some(kueue_wait.gate_timer),
             },
-            None,
         ))
     }
 
@@ -1445,9 +1438,8 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         target: PodProxyWaitTarget<'_>,
         phase: &'static str,
-        deadline: Instant,
+        (deadline, initial_candidate): (Instant, Option<(PodIp, PodIpSource)>),
         options: PreIpWaitOptions<'_>,
-        initial_candidate: Option<(PodIp, PodIpSource)>,
     ) -> Result<OwnedCreatePodProxyOutcome, SubstrateError> {
         let started_at = Instant::now();
         let mut connect_attempts = 0u64;
@@ -1722,14 +1714,8 @@ impl KubernetesSubstrate {
             sandbox_id,
             target,
             "wake",
-            phase_deadline,
-            PreIpWaitOptions {
-                handoff: None,
-                kueue_timeout_action: KueueAdmissionTimeoutAction::ObserveOnly,
-                refused_kueue_rvs: None,
-                kueue_gate_timer: None,
-            },
-            initial_candidate,
+            (phase_deadline, initial_candidate),
+            PreIpWaitOptions::default(),
         ))
         .instrument(tracing::info_span!(
             "substrate.k8s.wait_wake_pod_proxy_reachable",
