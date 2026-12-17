@@ -3,8 +3,11 @@
 use super::proxy_reresolve::{PostIpProxyState, PreIpHandoff};
 use super::*;
 use crate::test_fixtures::scripted_kube_client_async;
+use SandboxApiMetricIdentity as Id;
 use pplx_space_db_test_fixtures::pg_test_db;
-use pplx_space_node_api_sim::ScriptedReply;
+use pplx_space_node_api_sim::{
+    ScriptedReply, enter_sim_worker_process_with_owned_token_files as enter_sim_worker,
+};
 use pplx_space_sbx_mgr_client::proto::{SandboxInfo, StateResponse};
 use pplx_space_sql_locator::sql;
 
@@ -171,7 +174,7 @@ async fn record_confirmed_published_rechecks_active_ownership(
 
 #[tokio::test(flavor = "current_thread")]
 async fn wake_readiness_pins_recorded_pod_uid_against_same_name_mismatch() -> Result<(), BoxError> {
-    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
+    if !enter_sim_worker() {
         return Ok(());
     }
     let db = pg_test_db().await?;
@@ -189,7 +192,7 @@ async fn wake_readiness_pins_recorded_pod_uid_against_same_name_mismatch() -> Re
     apply_pod(&writer, &events_tx, pod_name, foreign);
     let (dl, ecw) = (
         Instant::now() + Duration::from_millis(120),
-        SandboxApiMetricIdentity::ecw("resume"),
+        Id::ecw("resume"),
     );
     let err = sub
         .ensure_active_execution_pod_proxy_reachable(ecw, sbx, dl)
@@ -389,7 +392,7 @@ async fn stale_sealed_refusal_does_not_classify_replacement_node_as_orphaned()
     );
     let base_receivers = events_tx.receiver_count();
     let fut = sub.ensure_active_execution_pod_proxy_reachable(
-        SandboxApiMetricIdentity::ecw("resume"),
+        Id::ecw("resume"),
         sbx,
         Instant::now() + Duration::from_secs(5),
     );
@@ -483,7 +486,7 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
     let base_rx = tx_pre.receiver_count();
     let t0 = Instant::now();
     let fut = sub_pre.ensure_active_execution_pod_proxy_reachable(
-        SandboxApiMetricIdentity::ecw("resume"),
+        Id::ecw("resume"),
         sbx_pre,
         t0 + Duration::from_secs(5),
     );
@@ -553,7 +556,7 @@ async fn pinned_wait_exits_promptly_when_same_generation_replacement_owns_row(
     let t1 = Instant::now();
     let target = wait_target(post_pod, Some("orig-post"));
     let post_fut = sub_post.wait_for_pod_proxy_reachable(
-        SandboxApiMetricIdentity::ecw("resume"),
+        Id::ecw("resume"),
         sbx_post,
         target,
         "wake",
@@ -709,7 +712,7 @@ async fn unpinned_probe_rejects_conflicting_worker_pod_uid_and_allows_omitted_ui
     #[case] worker_uid: Option<&str>,
     #[case] expect_ready: bool,
 ) -> Result<(), BoxError> {
-    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
+    if !enter_sim_worker() {
         return Ok(());
     }
     let db = pg_test_db().await?;
@@ -734,7 +737,7 @@ async fn unpinned_probe_rejects_conflicting_worker_pod_uid_and_allows_omitted_ui
     let target = wait_target(pod_name, None);
     let result = sub
         .wait_for_pod_proxy_reachable(
-            SandboxApiMetricIdentity::ecw("create"),
+            Id::ecw("create"),
             sbx,
             target,
             "create",
@@ -759,7 +762,7 @@ async fn unpinned_probe_rejects_conflicting_worker_pod_uid_and_allows_omitted_ui
 async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable(
     #[case] recovering: bool,
 ) -> Result<(), BoxError> {
-    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
+    if !enter_sim_worker() {
         return Ok(());
     }
     let db = pg_test_db().await?;
@@ -780,7 +783,7 @@ async fn wake_probes_populated_execution_pod_ip_and_times_out_when_unreachable(
     let seal_event = sealed_event("wake-pop.seal", pod_name, uid, 1)?;
     sub.pod_sandbox_rejections
         .observe(&seal_event, jiff::Timestamp::now(), Instant::now());
-    let (ecw, t0) = (SandboxApiMetricIdentity::ecw("resume"), Instant::now());
+    let (ecw, t0) = (Id::ecw("resume"), Instant::now());
     let dl = t0 + Duration::from_secs(5);
     let err = sub
         .ensure_active_execution_pod_proxy_reachable(ecw, sbx, dl)
