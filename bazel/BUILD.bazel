@@ -13,6 +13,7 @@ load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel:cargo_vet.bzl", "cargo_deny_test", "cargo_vet_test")
+load("//bazel:go_proto.bzl", "executable_file")
 load(
     "//bazel:main_ci_artifacts.bzl",
     "MAIN_CI_BUNDLE_IMAGES",
@@ -744,6 +745,30 @@ alias(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     visibility = ["//visibility:public"],
+)
+
+# ---------------------------------------------------------------------------
+# Pinned protoc 35.0 binary (used by //shim/proto go_proto_library targets to
+# match legacy CI's PROTOC_VERSION=35.0 headers while both pipelines coexist)
+# ---------------------------------------------------------------------------
+
+executable_file(
+    name = "protoc_35_0_bin",
+    src = select({
+        ":linux_x86_64": "@protoc_35_0_linux_x86_64//:bin/protoc",
+        ":linux_aarch64": "@protoc_35_0_linux_aarch64//:bin/protoc",
+        ":darwin_arm64": "@protoc_35_0_darwin_arm64//:bin/protoc",
+        ":darwin_x86_64": "@protoc_35_0_darwin_x86_64//:bin/protoc",
+        "//conditions:default": "@protoc_35_0_linux_x86_64//:bin/protoc",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":linux_aarch64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//shim/proto:__pkg__"],
 )
 
 # ---------------------------------------------------------------------------
