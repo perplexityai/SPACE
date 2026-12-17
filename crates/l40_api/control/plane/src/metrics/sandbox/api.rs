@@ -3,6 +3,7 @@ use std::time::Instant;
 use pplx_space_metrics_emit::{
     counter, distribution, elapsed_ms, metric_vocabulary, tag, timing_ms,
 };
+use pplx_space_public_api_http::metrics::ErrorReason;
 use pplx_space_substrate::metrics::sandbox::api::api_identity_tags;
 
 pub use pplx_space_sandbox_lifecycle::metrics::reconnect::{
@@ -205,7 +206,9 @@ pub fn dormant_activation(sample: DormantActivation<'_>) {
 ///
 /// A 4xx or 5xx response increments `sandbox.api.request_error` exactly once,
 /// tagged with `op`, `surface`, `status_code` and `result_class`. This is the
-/// failed-request count.
+/// failed-request count. A 4xx sample of either metric also carries
+/// `error_reason`: the response's [`ErrorReason`], or `other` when it names
+/// none.
 ///
 /// It is deliberately a separate metric from `sandbox.api.error`, which holds
 /// the step-level errors that handlers classify by `reason`
@@ -217,6 +220,7 @@ pub fn dormant_activation(sample: DormantActivation<'_>) {
 pub fn route_outcome(
     identity: SandboxApiMetricIdentity,
     status_code: u16,
+    error_reason: Option<ErrorReason>,
     started_at: Instant,
     template_name: Option<&str>,
 ) {
@@ -235,6 +239,9 @@ pub fn route_outcome(
     tags.push(tag("result", result));
     tags.push(tag("result_class", result_class));
     tags.push(tag("status_code", status_code));
+    if let Some(error_reason) = ErrorReason::for_response(status_code, error_reason) {
+        tags.push(tag("error_reason", error_reason));
+    }
     if let Some(template_name) = template_name {
         tags.push(tag("template_name", template_name));
     }

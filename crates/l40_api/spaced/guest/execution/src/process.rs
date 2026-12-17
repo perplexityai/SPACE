@@ -900,7 +900,7 @@ impl ProcessInput {
     async fn write(&self, data: &[u8]) -> Result<(), Status> {
         match self {
             Self::Disabled => Err(Status::failed_precondition(
-                "process stdin is not enabled or closed",
+                pplx_space_guest_process::status::PROCESS_STDIN_CLOSED_MESSAGE,
             )),
             Self::Pipe(input) => {
                 let mut stdin = input.lock().await;
@@ -908,7 +908,9 @@ impl ProcessInput {
                     return Err(if input.is_released() {
                         exited_input_status()
                     } else {
-                        Status::failed_precondition("process stdin is not enabled or closed")
+                        Status::failed_precondition(
+                            pplx_space_guest_process::status::PROCESS_STDIN_CLOSED_MESSAGE,
+                        )
                     });
                 };
                 stdin.write_all(data).await.map_err(map_io_error)?;
@@ -951,9 +953,9 @@ impl ProcessInput {
                 let resize_fd = resize_fd.as_ref().ok_or_else(exited_input_status)?;
                 set_pty_size(resize_fd, size)
             }
-            Self::Disabled | Self::Pipe(_) => {
-                Err(Status::failed_precondition("process is not pty-backed"))
-            }
+            Self::Disabled | Self::Pipe(_) => Err(Status::failed_precondition(
+                pplx_space_guest_process::status::PROCESS_NOT_PTY_MESSAGE,
+            )),
         }
     }
 

@@ -772,7 +772,9 @@ pub(in crate::routes::public) fn controller_error(error: ControllerError) -> Pub
         return PublicApiError::lock_contention();
     }
     let retry_after = error.retry_after_header();
-    match error.status() {
+    // The backend's refusal reason, or the one the controller named.
+    let error_reason = error.error_reason();
+    let public = match error.status() {
         StatusCode::BAD_REQUEST => PublicApiError::bad_request(error.to_string()),
         StatusCode::FORBIDDEN => PublicApiError::forbidden(error.to_string()),
         StatusCode::NOT_FOUND => PublicApiError::not_found(error.to_string()),
@@ -802,7 +804,8 @@ pub(in crate::routes::public) fn controller_error(error: ControllerError) -> Pub
                 .with_classification(ResponseOrigin::Node, ResponseKind::BackendStatus)
         }
         _ => PublicApiError::internal(),
-    }
+    };
+    public.with_error_reason(error_reason)
 }
 
 fn session_cursor(

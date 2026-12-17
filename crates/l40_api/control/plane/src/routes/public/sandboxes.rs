@@ -1395,7 +1395,9 @@ pub(crate) fn controller_error(error: ControllerError) -> PublicApiError {
         return PublicApiError::lock_contention();
     }
     let retry_after = error.retry_after_header();
-    match error.status() {
+    // The backend's refusal reason, or the one the controller named.
+    let error_reason = error.error_reason();
+    let public = match error.status() {
         StatusCode::BAD_REQUEST => PublicApiError::bad_request(error.to_string()),
         StatusCode::FORBIDDEN => PublicApiError::forbidden(error.to_string()),
         StatusCode::NOT_FOUND => PublicApiError::not_found(error.to_string()),
@@ -1413,7 +1415,8 @@ pub(crate) fn controller_error(error: ControllerError) -> PublicApiError {
             PublicApiError::internal()
         }
         _ => PublicApiError::internal(),
-    }
+    };
+    public.with_error_reason(error_reason)
 }
 
 fn public_sandbox_from_row(sandbox: PublicSandboxRow) -> Result<PublicSandbox, PublicApiError> {

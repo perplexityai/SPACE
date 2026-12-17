@@ -5,6 +5,7 @@ use pplx_space_public_api::{
     RequestFingerprint, SandboxLifecycleState, SetSandboxTimeoutRequest, SetSandboxTimeoutResponse,
     routes::SET_SANDBOX_TIMEOUT,
 };
+use pplx_space_public_api_http::metrics::ErrorReason;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
@@ -62,7 +63,7 @@ pub(super) async fn set_timeout(
             .map_err(|_| PublicApiError::internal());
     }
     if pplx_space_sandbox_model::is_tombstone(&sandbox.lifecycle) {
-        return Err(PublicApiError::failed_precondition("sandbox is terminal"));
+        return Err(sandbox_terminal());
     }
     let public = read_public_sandbox(&state.pool, org_id, sandbox_id).await?;
     if matches!(
@@ -73,7 +74,7 @@ pub(super) async fn set_timeout(
             | SandboxLifecycleState::Stopped
             | SandboxLifecycleState::Stopping
     ) {
-        return Err(PublicApiError::failed_precondition("sandbox is terminal"));
+        return Err(sandbox_terminal());
     }
     let tracked = state
         .sandbox_controller
@@ -81,7 +82,7 @@ pub(super) async fn set_timeout(
         .await
         .map_err(controller_error)?;
     if tracked.state_input.terminal_state().is_some() {
-        return Err(PublicApiError::failed_precondition("sandbox is terminal"));
+        return Err(sandbox_terminal());
     }
     // The update moves only the access-idle delays and keeps the wake sources
     // and condition settings, so any policy with just those stages is kept.
@@ -95,7 +96,8 @@ pub(super) async fn set_timeout(
     if !supported {
         return Err(PublicApiError::failed_precondition(
             "sandbox must have a single access-idle delete or suspend rule",
-        ));
+        )
+        .with_error_reason(ErrorReason::LifecyclePolicyUnsupported));
     }
     let observed_at = OffsetDateTime::now_utc();
     let outcome = state
@@ -135,6 +137,11 @@ pub(super) async fn set_timeout(
         )
         .await?;
     Ok(Json(response))
+}
+
+fn sandbox_terminal() -> PublicApiError {
+    PublicApiError::failed_precondition("sandbox is terminal")
+        .with_error_reason(ErrorReason::SandboxTerminal)
 }
 
 const DEADLINE_CLOCK_SKEW_ALLOWANCE_SECS: u32 = 5;

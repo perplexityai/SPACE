@@ -636,7 +636,8 @@ async fn ensure_existing_directory(path: &Path) -> Result<(), Status> {
         return Ok(());
     }
     Err(Status::failed_precondition(format!(
-        "path exists but is not a directory: {}",
+        "{}{}",
+        pplx_space_guest_process::status::NOT_A_DIRECTORY_MESSAGE_PREFIX,
         path.display()
     )))
 }

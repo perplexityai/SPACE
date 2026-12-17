@@ -8,6 +8,7 @@ use axum::{
     response::Response,
 };
 use pplx_space_public_api::SandboxLifecycleAction;
+use pplx_space_public_api_http::metrics::ErrorReason;
 
 use super::AppState;
 
@@ -45,6 +46,8 @@ pub async fn record_sandbox_route_metrics(
         crate::metrics::sandbox::api::route_outcome(
             identity,
             response.status().as_u16(),
+            // Set by the Native error response for a 4xx.
+            response.extensions().get::<ErrorReason>().copied(),
             started_at,
             template_name.as_deref(),
         );

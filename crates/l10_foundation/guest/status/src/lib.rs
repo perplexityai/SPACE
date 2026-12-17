@@ -90,3 +90,34 @@ pub const PROCESS_REPLAY_EXPIRED: &str = "process-replay-expired";
 /// made over a working connection. The call may have reached the guest, so
 /// the caller retries it only with the same operation identity.
 pub const RELAY_TRANSPORT_LOST: &str = "relay-transport-lost";
+
+/// Message of the guest's FAILED_PRECONDITION for a retry whose
+/// idempotency record has expired. Shared with the API, which reads it to
+/// say why the call was refused: guests send it with no reason metadata.
+pub const IDEMPOTENCY_KEY_EXPIRED_MESSAGE: &str = "idempotency_key expired";
+
+/// Message of the guest's FAILED_PRECONDITION for a retry of an operation
+/// whose earlier attempt was interrupted, so its effect is unknown. Read by
+/// the API as [`IDEMPOTENCY_KEY_EXPIRED_MESSAGE`] is.
+pub const OUTCOME_UNKNOWN_MESSAGE: &str = "operation interrupted; outcome unknown";
+
+/// End of the guest's FAILED_PRECONDITION message for a mutation sent with
+/// no idempotency key; the operation's name precedes it. Read by the API as
+/// [`IDEMPOTENCY_KEY_EXPIRED_MESSAGE`] is.
+pub const IDEMPOTENCY_KEY_REQUIRED_MESSAGE_SUFFIX: &str =
+    " requires idempotency_key for retry safety";
+
+/// Start of the guest's FAILED_PRECONDITION message for a parent directory
+/// that exists as something other than a directory; the path follows it.
+/// Read by the API as [`IDEMPOTENCY_KEY_EXPIRED_MESSAGE`] is.
+pub const NOT_A_DIRECTORY_MESSAGE_PREFIX: &str = "path exists but is not a directory: ";
+
+/// Message of the guest's FAILED_PRECONDITION for input sent to a process
+/// whose stdin was not enabled or is closed. Read by the API as
+/// [`IDEMPOTENCY_KEY_EXPIRED_MESSAGE`] is.
+pub const PROCESS_STDIN_CLOSED_MESSAGE: &str = "process stdin is not enabled or closed";
+
+/// Message of the guest's FAILED_PRECONDITION for a terminal resize sent to
+/// a process without a PTY. Read by the API as
+/// [`IDEMPOTENCY_KEY_EXPIRED_MESSAGE`] is.
+pub const PROCESS_NOT_PTY_MESSAGE: &str = "process is not pty-backed";

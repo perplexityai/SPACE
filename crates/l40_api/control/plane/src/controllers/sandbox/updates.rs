@@ -10,6 +10,7 @@ use crate::models::Sandbox;
 use crate::reconcile_queue::{ReconcileRef, enqueue_sandbox_reconcile_and_trigger_tx};
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_postgres_pool::{Db, Tx};
+use pplx_space_public_api_http::metrics::ErrorReason;
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store as sandbox_store;
 use pplx_space_sandbox_teardown::{
@@ -214,7 +215,10 @@ fn classify_deadline_execution(
             .execution_generation
             .is_some_and(|observed| observed != generation)
     {
-        return Err(tonic::Status::failed_precondition("access deadline execution changed").into());
+        return Err(
+            ControllerError::precondition_failed("access deadline execution changed")
+                .with_error_reason(ErrorReason::GenerationMismatch),
+        );
     }
     match observed
         .observed_status()
@@ -515,10 +519,10 @@ impl super::lifecycle_controller::LifecycleController {
                 let presence = RuntimePresence::locked(&execution)?;
                 let intent = TimeoutIntent::new(&execution, timeout_secs, expected_policy);
                 if !intent.expected_matches {
-                    return Err(tonic::Status::failed_precondition(
+                    return Err(ControllerError::precondition_failed(
                         "sandbox lifecycle policy changed",
                     )
-                    .into());
+                    .with_error_reason(ErrorReason::LifecyclePolicyChanged));
                 }
                 if intent.next != intent.current {
                     Self::persist_auto_lifecycle_policy(&mut tx, sandbox.id, &intent.next).await?;
@@ -749,10 +753,10 @@ impl super::lifecycle_controller::LifecycleController {
                 })?
                 .ok_or_else(|| ControllerError::not_found("sandbox no longer exists"))?;
             if current.execution_generation != Some(generation) {
-                return Err(tonic::Status::failed_precondition(
+                return Err(ControllerError::precondition_failed(
                     "access deadline execution changed",
                 )
-                .into());
+                .with_error_reason(ErrorReason::GenerationMismatch));
             }
             if client.is_none() {
                 client = self.substrate.probe_runtime_client(sandbox_id).await?;

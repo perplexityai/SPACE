@@ -22,6 +22,7 @@ use pplx_space_node_api_client::NodeApiOperationBudget;
 use pplx_space_node_api_client::proto::{NativeFileRouteGrant, worker_api_client::WorkerApiClient};
 use pplx_space_public_api::RequestFingerprint;
 use pplx_space_public_api_http::PublicApiError;
+use pplx_space_public_api_http::metrics::ErrorReason;
 use pplx_space_sandbox_model::SandboxId;
 use tonic::transport::Channel;
 
@@ -366,6 +367,13 @@ impl FileCallFailure for CallFailure {
     fn is_transport_lost(&self) -> bool {
         matches!(self, Self::Worker(error) if error.is_transport_lost())
     }
+
+    fn error_reason(&self) -> Option<ErrorReason> {
+        match self {
+            Self::Refused(_) => None,
+            Self::Worker(error) => error.error_reason(),
+        }
+    }
 }
 
 /// The public error for `operation`'s failed sandbox call.
@@ -453,5 +461,10 @@ impl FileCallFailure for WorkerCallError {
     fn is_transport_lost(&self) -> bool {
         self.worker_failure()
             .is_some_and(|failure| failure.is_transport_lost())
+    }
+
+    fn error_reason(&self) -> Option<ErrorReason> {
+        self.worker_failure()
+            .and_then(|failure| failure.error_reason())
     }
 }

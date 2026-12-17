@@ -137,6 +137,9 @@ where
             failure_reason = tracing::field::Empty,
             space.response_origin = tracing::field::Empty,
             space.response_kind = tracing::field::Empty,
+            // A bounded reason a 4xx was refused, recorded with the response
+            // kind by the Native error response.
+            space.error_reason = tracing::field::Empty,
             http.response.status_code = tracing::field::Empty,
             http.status_code = tracing::field::Empty,
         );

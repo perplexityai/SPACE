@@ -288,3 +288,36 @@ async fn unhandled_429_keeps_its_retry_after_when_normalized() {
     assert!(envelope.retryable);
     assert_eq!(envelope.request_id.as_deref(), Some(REQUEST_ID));
 }
+
+/// A 4xx response hands the route metrics outside the handler the reason it
+/// was refused for, or `other` when the error names none; no other status
+/// carries one.
+#[test]
+fn a_client_error_response_carries_its_reason_outside_the_handler() {
+    use axum::response::IntoResponse;
+
+    use crate::metrics::ErrorReason;
+
+    let reason = |error: PublicApiError| {
+        error
+            .into_response()
+            .extensions()
+            .get::<ErrorReason>()
+            .copied()
+    };
+    assert_eq!(
+        reason(
+            PublicApiError::failed_precondition("synthetic refusal")
+                .with_error_reason(ErrorReason::StorageFull)
+        ),
+        Some(ErrorReason::StorageFull)
+    );
+    assert_eq!(
+        reason(PublicApiError::bad_request("invalid input")),
+        Some(ErrorReason::Other)
+    );
+    assert_eq!(
+        reason(PublicApiError::internal().with_error_reason(ErrorReason::StorageFull)),
+        None
+    );
+}

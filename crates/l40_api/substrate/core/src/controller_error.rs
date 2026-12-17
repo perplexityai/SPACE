@@ -40,6 +40,9 @@ pub struct ControllerError {
     /// A connection on the way to the sandbox was lost before it answered
     /// (`pplx_space_native_files::FileCallFailure::is_transport_lost`).
     transport_lost: bool,
+    /// Why the request was refused, for the Native error's telemetry
+    /// ([`pplx_space_public_api_http::metrics::ErrorReason`]).
+    error_reason: Option<pplx_space_public_api_http::metrics::ErrorReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +185,7 @@ impl ControllerError {
             refused_for_successor: false,
             guest_path_not_found: false,
             transport_lost: false,
+            error_reason: None,
         }
     }
 
@@ -451,6 +455,22 @@ impl ControllerError {
 
     pub fn precondition_failed(message: impl Into<String>) -> Self {
         Self::new(StatusCode::PRECONDITION_FAILED, message)
+    }
+
+    /// Name why this error refuses the request, for the Native error's
+    /// telemetry. Leaves the status and message as they are.
+    pub fn with_error_reason(
+        mut self,
+        reason: pplx_space_public_api_http::metrics::ErrorReason,
+    ) -> Self {
+        self.error_reason = Some(reason);
+        self
+    }
+
+    /// The reason [`Self::with_error_reason`] set, or the one the backend's
+    /// status named.
+    pub const fn error_reason(&self) -> Option<pplx_space_public_api_http::metrics::ErrorReason> {
+        self.error_reason
     }
 
     /// Whether cluster activation admission refused this request.
@@ -763,11 +783,13 @@ impl From<tonic::Status> for ControllerError {
         let refused_for_successor = failure.is_refused_for_successor();
         let guest_path_not_found = failure.is_guest_path_not_found();
         let transport_lost = failure.is_transport_lost();
+        let error_reason = failure.error_reason();
         let mut error = Self::new(http_status, failure.into_message());
         error.refused_before_start = refused_before_start;
         error.refused_for_successor = refused_for_successor;
         error.guest_path_not_found = guest_path_not_found;
         error.transport_lost = transport_lost;
+        error.error_reason = error_reason;
         match retry_after {
             Some(try_again) => error.with_retry_after_header(try_again),
             None => error,
@@ -831,6 +853,10 @@ impl pplx_space_native_files::FileCallFailure for ControllerError {
 
     fn is_transport_lost(&self) -> bool {
         self.transport_lost
+    }
+
+    fn error_reason(&self) -> Option<pplx_space_public_api_http::metrics::ErrorReason> {
+        self.error_reason
     }
 
     fn sandbox_not_running(

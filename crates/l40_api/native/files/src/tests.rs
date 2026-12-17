@@ -135,6 +135,124 @@ fn an_older_guests_directory_not_empty_is_answered_as_a_current_guest_answers_it
     }
 }
 
+/// The reason a sandbox refusal reaches the Native error with, from what
+/// guests of every version send: reason metadata, the errno ending an
+/// `io::Error` rendering, and the guest's fixed refusal messages. Anything
+/// else names none, and the response reports `other`.
+#[test]
+fn a_sandbox_refusal_names_its_reason() {
+    use pplx_space_guest_process::status as guest;
+    use pplx_space_public_api_http::PublicApiError;
+    use pplx_space_public_api_http::metrics::ErrorReason;
+
+    fn failed_precondition(message: impl Into<String>) -> tonic::Status {
+        tonic::Status::failed_precondition(message)
+    }
+
+    // The guest answers an I/O error with the `io::Error` rendering. The
+    // numbers are Linux errnos; only the `(os error N)` ending is read, so
+    // the host's own wording for the number does not matter.
+    let errno = |errno: i32| std::io::Error::from_raw_os_error(errno).to_string();
+    let marked = |code: tonic::Code, reason: &'static str| {
+        let mut status = tonic::Status::new(code, "synthetic refusal");
+        status.metadata_mut().insert(
+            guest::ERROR_REASON_METADATA_KEY,
+            tonic::metadata::MetadataValue::from_static(reason),
+        );
+        status
+    };
+    let cases = [
+        (
+            failed_precondition(errno(21)),
+            Some(ErrorReason::PathIsDirectory),
+        ),
+        (
+            failed_precondition(errno(20)),
+            Some(ErrorReason::NotADirectory),
+        ),
+        (
+            failed_precondition(format!(
+                "{}/synthetic/file",
+                guest::NOT_A_DIRECTORY_MESSAGE_PREFIX
+            )),
+            Some(ErrorReason::NotADirectory),
+        ),
+        (failed_precondition(errno(39)), Some(ErrorReason::NotEmpty)),
+        // What a guest whose errno mapping predates ENOTEMPTY sends.
+        (
+            tonic::Status::internal("Directory not empty (os error 39)"),
+            Some(ErrorReason::NotEmpty),
+        ),
+        (
+            failed_precondition(errno(18)),
+            Some(ErrorReason::CrossDevice),
+        ),
+        (
+            failed_precondition(errno(40)),
+            Some(ErrorReason::SymlinkLoop),
+        ),
+        (failed_precondition(errno(8)), Some(ErrorReason::ExecFormat)),
+        (
+            marked(tonic::Code::FailedPrecondition, guest::GUEST_PATH_REFUSED),
+            Some(ErrorReason::PathRefused),
+        ),
+        (
+            marked(tonic::Code::FailedPrecondition, guest::GUEST_FILE_IN_USE),
+            Some(ErrorReason::FileInUse),
+        ),
+        (
+            marked(tonic::Code::ResourceExhausted, guest::GUEST_STORAGE_FULL),
+            Some(ErrorReason::StorageFull),
+        ),
+        (
+            failed_precondition(guest::IDEMPOTENCY_KEY_EXPIRED_MESSAGE),
+            Some(ErrorReason::IdempotencyKeyExpired),
+        ),
+        (
+            failed_precondition(format!(
+                "write_batch{}",
+                guest::IDEMPOTENCY_KEY_REQUIRED_MESSAGE_SUFFIX
+            )),
+            Some(ErrorReason::IdempotencyKeyRequired),
+        ),
+        (
+            failed_precondition(guest::OUTCOME_UNKNOWN_MESSAGE),
+            Some(ErrorReason::OutcomeUnknown),
+        ),
+        (
+            failed_precondition(guest::PROCESS_STDIN_CLOSED_MESSAGE),
+            Some(ErrorReason::ProcessInputClosed),
+        ),
+        (
+            failed_precondition(guest::PROCESS_NOT_PTY_MESSAGE),
+            Some(ErrorReason::ProcessNotPty),
+        ),
+        (
+            marked(
+                tonic::Code::FailedPrecondition,
+                guest::PROCESS_REPLAY_EXPIRED,
+            ),
+            Some(ErrorReason::ProcessReplayExpired),
+        ),
+        // A hop's own refusal, another errno, an errno under another code,
+        // and an admission limit sharing storage-full's code name none.
+        (failed_precondition("guest_not_ready"), None),
+        (failed_precondition(errno(16)), None),
+        (tonic::Status::internal(errno(21)), None),
+        (tonic::Status::not_found(errno(2)), None),
+        (tonic::Status::resource_exhausted("too many requests"), None),
+    ];
+
+    for (status, expected) in cases {
+        let failure = WorkerFailure::from_status(&status);
+        assert_eq!(
+            PublicApiError::from(file_call_error(&failure)).error_reason(),
+            expected,
+            "{status:?}"
+        );
+    }
+}
+
 /// A relay toward the guest whose own connection failed before the guest
 /// answered says so, and the client is answered as for a connection this
 /// service lost: a retryable 503 counted as the node's transport, with a
