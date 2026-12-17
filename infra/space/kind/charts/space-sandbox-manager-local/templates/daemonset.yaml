@@ -170,18 +170,6 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
-            {{- if .Values.eppo.secretName }}
-            - name: EPPO_SDK_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.eppo.secretName }}
-                  key: {{ required "eppo.secretKey is required when eppo.secretName is set" .Values.eppo.secretKey }}
-                  optional: false
-            {{- end }}
-            {{- if .Values.eppo.baseUrl }}
-            - name: EPPO_BASE_URL
-              value: {{ .Values.eppo.baseUrl | quote }}
-            {{- end }}
             {{- /* Only nil is "unset". `default dict` would swallow false, 0 and
                    "" as empty, so a non-map value would be silently ignored. */}}
             {{- $knownEgress := .Values.knownEgress }}

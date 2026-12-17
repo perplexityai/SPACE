@@ -148,19 +148,11 @@ impl FeatureFlagProvider for FixedBools {
 /// fires when none of them ends up installed. A reader needs to tell "rebuild
 /// with a provider" apart from "configure the provider you have".
 const COMPILED_PROVIDERS: &str = {
-    #[cfg(all(feature = "eppo", feature = "flagd"))]
-    {
-        "eppo, flagd"
-    }
-    #[cfg(all(feature = "eppo", not(feature = "flagd")))]
-    {
-        "eppo"
-    }
-    #[cfg(all(feature = "flagd", not(feature = "eppo")))]
+    #[cfg(feature = "flagd")]
     {
         "flagd"
     }
-    #[cfg(not(any(feature = "eppo", feature = "flagd")))]
+    #[cfg(not(feature = "flagd"))]
     {
         "none"
     }
@@ -243,33 +235,18 @@ impl FeatureFlagClient {
     /// in and configured by environment variables, or a disabled client when
     /// none is configured.
     ///
-    /// Eppo never blocks on a configuration fetch — evaluations resolve
-    /// nothing until assignments arrive. flagd does block, once: its provider
-    /// connects to its flag source and waits for an initial flag set before
-    /// this returns, so a deployment that asked for flagd and cannot reach it
-    /// finds out at startup instead of serving declared fallbacks while
-    /// looking healthy.
+    /// flagd blocks once: its provider connects to its flag source and waits
+    /// for an initial flag set before this returns, so a deployment that asked
+    /// for flagd and cannot reach it finds out at startup instead of serving
+    /// declared fallbacks while looking healthy.
     ///
-    /// Providers are tried in order: flagd when `SPACE_FLAGD_ENABLED` is
-    /// truthy, then Eppo. Each is skipped when its feature is not compiled in,
-    /// and installing none of them is a supported configuration rather than an
-    /// error.
-    ///
-    /// A flagd that was asked for and failed to build falls through to Eppo,
-    /// but does not fall through to nothing: with no other provider
-    /// configured it installs [`crate::UnavailableProvider`], so it reports
-    /// [`ProviderState::Unready`] rather than the [`ProviderState::Absent`]
-    /// of a deployment that named no backend at all.
-    ///
-    /// With the opt-in `eppo` feature, `EPPO_SDK_KEY` decides between all
-    /// three [`ProviderState`]s (see [`crate::eppo::EppoProvider::from_env`]):
-    /// unset is [`ProviderState::Absent`], set and started is
-    /// [`ProviderState::Unready`] until the first configuration lands, and set
-    /// but failed to start is [`ProviderState::Unready`] permanently, via
-    /// [`crate::UnavailableProvider`]. Built without `eppo` or `flagd` there is
-    /// no environment-configured provider to install and this is always
-    /// `Absent` (inject an OpenFeature or custom provider via
-    /// [`Self::from_provider`] instead).
+    /// When `flagd` is compiled in and `SPACE_FLAGD_ENABLED` is truthy, flagd
+    /// is installed. If flagd fails to build, it installs
+    /// [`crate::UnavailableProvider`], so it reports [`ProviderState::Unready`]
+    /// rather than the [`ProviderState::Absent`] of a deployment that named no
+    /// backend at all. Built without `flagd` there is no environment-configured
+    /// provider to install and this is always `Absent` (inject an OpenFeature
+    /// or custom provider via [`Self::from_provider`] instead).
     #[must_use]
     pub fn from_env() -> Self {
         let client = Self::install_from_env();
@@ -282,12 +259,10 @@ impl FeatureFlagClient {
             // Reached at *runtime*, not gated on a `cfg`, because "no
             // provider was installed" and "no provider was compiled in" are
             // different states and only the first is what went wrong here. A
-            // `cfg` can only see the second, so it misses every deployment
-            // that has a provider compiled in and installs none: `eppo`
-            // compiled with no `EPPO_SDK_KEY`, and `flagd` compiled and
-            // started without `SPACE_FLAGD_ENABLED` — the one backend that
-            // needs an opt-in beyond its own configuration, and so the only
-            // one that can be present, healthy, and never asked for.
+            // `cfg` can only see the second, so it misses a deployment that has
+            // `flagd` compiled in and started without `SPACE_FLAGD_ENABLED` —
+            // an opt-in backend that can be present, healthy, and never asked
+            // for.
             //
             // Naming what *is* compiled is what makes the line actionable: it
             // separates "rebuild with a provider feature" from "set the
@@ -316,88 +291,33 @@ impl FeatureFlagClient {
     /// shape differs per feature combination, while "what did we end up with"
     /// is the same question in all of them.
     fn install_from_env() -> Self {
-        // flagd is checked first because it is the only provider that has to be
-        // asked for: `SPACE_FLAGD_ENABLED` is an explicit opt-in, so a
-        // deployment that sets it has said which backend it wants. Eppo's
-        // signal is its SDK key, which a SPACE cluster running flagd would not
-        // have set anyway.
         #[cfg(feature = "flagd")]
         if crate::openfeature::flagd::enabled_in_env() {
-            match crate::openfeature::flagd::in_process_from_env() {
-                Ok(provider) => return Self::from_provider(provider),
-                // Deliberately not fatal, and deliberately louder than Eppo's
-                // equivalent: flagd was explicitly asked for and did not come
-                // up, so this is a misconfiguration rather than an absent
-                // optional backend.
-                //
-                // It says "falling through", not "flags are disabled", because
-                // it does not know yet: a build with both providers compiled
-                // and `EPPO_SDK_KEY` set installs Eppo below and serves flags
-                // normally. Claiming disabled here would send whoever reads
-                // this line looking for an outage that isn't happening — and
-                // the provider-less case has its own warning in `from_env`.
+            return match crate::openfeature::flagd::in_process_from_env() {
+                Ok(provider) => Self::from_provider(provider),
+                // Deliberately not fatal: flagd was explicitly asked for and
+                // did not come up, so this is a misconfiguration rather than an
+                // absent optional backend.
                 Err(err) => {
                     tracing::error!(
                         %err,
-                        "{} is set but the flagd provider failed to start; falling through to the remaining providers",
+                        "{} is set but the flagd provider failed to start; installing unavailable provider",
                         crate::openfeature::flagd::SPACE_FLAGD_ENABLED_ENV
                     );
-                    // If nothing else installs, this deployment is
-                    // configured-and-broken, which is not the empty slot.
-                    // [`ProviderState::Absent`] is the *deliberate* state — a
-                    // deployment that named no backend — and an operator who
-                    // set `SPACE_FLAGD_ENABLED` and got nothing is in the
-                    // other situation. `UnavailableProvider` is what keeps
-                    // them apart when the failure happens before there is
+                    // This deployment is configured-and-broken, which is not
+                    // the empty slot. [`ProviderState::Absent`] is the
+                    // *deliberate* state — a deployment that named no backend —
+                    // and an operator who set `SPACE_FLAGD_ENABLED` and got
+                    // nothing is in the other situation. `UnavailableProvider`
+                    // keeps them apart when the failure happens before there is
                     // anything to ask; it changes no gate's answer, only what
                     // `provider_state` and the `outcome` tag report.
-                    return Self::eppo_from_env()
-                        .unwrap_or_else(|| Self::from_provider(crate::UnavailableProvider));
+                    Self::from_provider(crate::UnavailableProvider)
                 }
-            }
+            };
         }
 
-        Self::eppo_from_env().unwrap_or_else(Self::disabled)
-    }
-
-    /// The Eppo client this environment configures, or `None` when it
-    /// configures none — including because the SDK is not compiled in.
-    ///
-    /// `None` rather than a disabled client so a caller can put something else
-    /// in the slot: the flagd arm above needs "Eppo took it" and "the slot is
-    /// still free" to be different answers.
-    fn eppo_from_env() -> Option<Self> {
-        #[cfg(feature = "eppo")]
-        {
-            let client = Self::for_eppo_startup(crate::eppo::EppoProvider::from_env());
-            client.is_configured().then_some(client)
-        }
-        #[cfg(not(feature = "eppo"))]
-        {
-            None
-        }
-    }
-
-    /// Turn an Eppo startup outcome into a client.
-    ///
-    /// Separate from [`Self::from_env`] because the arm that matters is the one
-    /// hardest to provoke: `eppo::Client::start_poller_thread` fails only when
-    /// a background thread cannot be spawned, so there is no environment a
-    /// test can set to reach [`crate::eppo::EppoStartup::Failed`] through
-    /// `from_env`. Constructing the outcome directly is what makes the
-    /// configured-but-broken deployment testable at all.
-    #[cfg(feature = "eppo")]
-    pub(crate) fn for_eppo_startup(startup: crate::eppo::EppoStartup) -> Self {
-        match startup {
-            crate::eppo::EppoStartup::Started(provider) => Self::from_provider(*provider),
-            // Configured and broken is *not* the empty slot. An operator who
-            // set `EPPO_SDK_KEY` and got nothing wants each flag's declared
-            // failure behavior, where a deployment that set nothing wants its
-            // own environment to stand — and `crate::policy` can only tell
-            // those apart if this one reports a provider.
-            crate::eppo::EppoStartup::Failed => Self::from_provider(crate::UnavailableProvider),
-            crate::eppo::EppoStartup::NotConfigured => Self::disabled(),
-        }
+        Self::disabled()
     }
 
     /// Whether a provider exists and can serve assignments right now.

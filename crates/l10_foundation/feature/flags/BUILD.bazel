@@ -4,8 +4,6 @@ space_rust_library(
     name = "lib",
     srcs = [
         "src/client.rs",
-        "src/eppo/env.rs",
-        "src/eppo/mod.rs",
         "src/flag.rs",
         "src/lib.rs",
         "src/metrics.rs",
@@ -23,7 +21,6 @@ space_rust_library(
     compile_data = ["reference/flagd-space-flags.json"],
     crate_features = [
         "default",
-        "eppo",
         "flagd",
         "openfeature",
     ],
@@ -34,7 +31,6 @@ space_rust_library(
     deps = [
         "//crates/l10_foundation/env/vars:lib",
         "//crates/l10_foundation/metrics/emit:lib",
-        "@crates//:eppo-5.2.1",
         "@crates//:open-feature-0.3.0",
         "@crates//:open-feature-flagd-0.2.2",
         "@crates//:serde_json-1.0.157",
@@ -49,10 +45,6 @@ space_rust_test(
     srcs = [
         "src/client.rs",
         "src/client/tests.rs",
-        "src/eppo/env.rs",
-        "src/eppo/env/tests.rs",
-        "src/eppo/mod.rs",
-        "src/eppo/tests.rs",
         "src/flag.rs",
         "src/flag/tests.rs",
         "src/lib.rs",
@@ -74,7 +66,6 @@ space_rust_test(
     compile_data = ["reference/flagd-space-flags.json"],
     crate_features = [
         "default",
-        "eppo",
         "flagd",
         "openfeature",
     ],
@@ -91,7 +82,6 @@ space_rust_test(
         "//crates/l10_foundation/env/vars:lib",
         "//crates/l10_foundation/metrics/emit:lib",
         "//crates/test_support/test/env:lib",
-        "@crates//:eppo-5.2.1",
         "@crates//:open-feature-0.3.0",
         "@crates//:open-feature-flagd-0.2.2",
         "@crates//:serde_json-1.0.157",
@@ -114,7 +104,6 @@ space_rust_test(
     compile_data = ["reference/flagd-space-flags.json"],
     crate_features = [
         "default",
-        "eppo",
         "flagd",
         "openfeature",
     ],
@@ -149,7 +138,6 @@ space_rust_test(
     compile_data = ["reference/flagd-space-flags.json"],
     crate_features = [
         "default",
-        "eppo",
         "flagd",
         "openfeature",
     ],

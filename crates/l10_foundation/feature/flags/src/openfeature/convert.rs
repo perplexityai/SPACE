@@ -11,8 +11,8 @@ use crate::{AttributeValue, Attributes};
 /// The subject key becomes the targeting key, which is the field OpenFeature
 /// providers hash for percentage rollouts. Every SPACE subject shape — sandbox
 /// id, `<cluster_id>/<node_name>`, the constant cluster subject — is already a
-/// string, so the mapping is direct and the rollout bucket is stable for the
-/// same reason it is under Eppo: the same subject string hashes the same way.
+/// string, so the mapping is direct and the rollout bucket is stable: the same
+/// subject string hashes the same way.
 pub(super) fn evaluation_context(subject_key: &str, attributes: &Attributes) -> EvaluationContext {
     let mut context = EvaluationContext::default().with_targeting_key(subject_key);
     for (key, value) in attributes {
@@ -50,10 +50,9 @@ const RESERVED_ATTRIBUTE_NAMES: [&str; 2] = ["targetingKey", "$flagd"];
 ///
 /// `Null` is the only shape with nowhere to go: `EvaluationContextFieldValue`
 /// has no null variant, so the key is dropped and a targeting rule sees the
-/// attribute as absent rather than as present-with-no-value. That is a real
-/// difference from Eppo, where `AttributeValue::Null` reaches the rules intact,
-/// and it is why [`AttributeValue`]'s own documentation warns against relying
-/// on `Null` round-tripping through every provider.
+/// attribute as absent rather than as present-with-no-value. This is why
+/// [`AttributeValue`]'s own documentation warns against relying on `Null`
+/// round-tripping through every provider.
 fn field_value(value: &AttributeValue) -> Option<EvaluationContextFieldValue> {
     match value {
         AttributeValue::Bool(value) => Some(EvaluationContextFieldValue::Bool(*value)),

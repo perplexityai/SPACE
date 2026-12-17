@@ -366,10 +366,6 @@ datadog-opentelemetry = "0.5"
 dashmap = "6"
 deadpool = { version = "0.13", default-features = false, features = ["managed", "rt_tokio_1"] }
 deadpool-redis = { version = "0.23", default-features = false, features = ["rt_tokio_1", "script", "tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
-# Eppo hard-enables reqwest 0.12's ring-backed `rustls-tls` feature. Keep that
-# transitive exception isolated; remove it when Eppo exposes an AWS-LC or
-# provider-neutral TLS feature.
-eppo = "5.2.1"
 futures-core = "0.3"
 futures-util = "0.3"
 globset = "0.4"

@@ -156,7 +156,6 @@ crate.annotation(
     crate = "pplx-space-feature-flags",
     crate_features = [
         "default",
-        "eppo",
         "flagd",
         "openfeature",
     ],

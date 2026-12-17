@@ -226,7 +226,6 @@ _ISOLATED_FEATURE_VARIANTS = {
             [],
             (
                 "//crates/l10_foundation/env/vars:lib",
-                "@crates//:eppo-",
                 "@crates//:open-feature-",
                 "@crates//:thiserror-",
                 "@crates//:tokio-",
@@ -239,7 +238,6 @@ _ISOLATED_FEATURE_VARIANTS = {
             [],
             (
                 "//crates/l10_foundation/env/vars:lib",
-                "@crates//:eppo-",
                 "@crates//:open-feature-",
                 "@crates//:thiserror-",
             ),

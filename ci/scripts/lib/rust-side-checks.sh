@@ -114,7 +114,7 @@ run_feature_isolation_checks() {
         '^test crates/l10_foundation/feature/flags/src/lib\.rs - \(line [0-9]+\) \.\.\. ok$' \
         "${doctest_log}"; then
         echo "no crate-level doctest in crates/l10_foundation/feature/flags/src/lib.rs ran to" \
-            "completion without the eppo feature; one is missing, ignored, or" \
+            "completion without default features; one is missing, ignored, or" \
             "fenced no_run" >&2
         return 1
     fi
@@ -133,13 +133,13 @@ run_feature_isolation_checks() {
         return 1
     fi
 
-    # Compiling clean does NOT prove the vendor SDK left the graph, which is the
-    # property the crate docs actually promise a consumer. Make `eppo` a plain
-    # dependency and drop `dep:eppo` from the feature list: cargo accepts it,
-    # every check above stays green, and every consumer silently regains the SDK.
-    # Checked by mutation. `--prefix none` plus a whole-line match keeps this
-    # from tripping over a checkout path that happens to contain "eppo".
-    echo "--- :rust: Asserting eppo is absent from the SDK-free normal dep graph"
+    # Compiling clean does NOT prove the provider SDKs left the graph, which is
+    # the property the crate docs actually promise a consumer. Making a provider
+    # crate an unconditional dependency would keep every check above green while
+    # silently pulling the SDK into `--no-default-features` consumers.
+    # `--prefix none` plus a whole-line match keeps this from tripping over a
+    # checkout path that happens to contain a provider crate name.
+    echo "--- :rust: Asserting provider crates are absent from the SDK-free normal dep graph"
     # Resolve first, into a variable. Piping `cargo tree` straight into `if`
     # would fail OPEN: the pipeline's non-zero status gets consumed by the `if`,
     # so a cargo error would take the false branch and the check would "pass"
@@ -157,21 +157,21 @@ run_feature_isolation_checks() {
     # assignment combined, `local` is the status-bearing command and a cargo or
     # awk failure would be masked.
     sdk_free_packages="$(awk '{print $1}' <<<"${sdk_free_graph}")"
-    # Positive control before the negative one: "no eppo in this list" is only
-    # evidence if the list is a real dependency graph. Name the crate's
-    # unconditional dependencies rather than its own root package — the root is
-    # the one line `cargo tree` prints no matter what, so matching it would only
-    # distinguish "cargo printed something" from "cargo printed nothing", and a
-    # root-only graph would sail through the eppo check below and get certified
-    # on zero dependency edges. Verified: it did.
+    # Positive control before the negative one: "no provider crates in this
+    # list" is only evidence if the list is a real dependency graph. Name the
+    # crate's unconditional dependencies rather than its own root package — the
+    # root is the one line `cargo tree` prints no matter what, so matching it
+    # would only distinguish "cargo printed something" from "cargo printed
+    # nothing", and a root-only graph would sail through the negative check
+    # below and get certified on zero dependency edges. Verified: it did.
     #
     # Listing them here also states the invariant. The day one of these becomes
-    # feature-gated — `crates/l10_foundation/feature/flags/Cargo.toml` discusses exactly
-    # that — this breaks loudly, which is the moment the check would otherwise
-    # lose its evidence base silently. `pplx-space-metrics-emit` is on the list for
-    # that reason and not only as a control: an SDK-free deployment is the one
-    # with no vendor console, so putting the flag counters back behind the
-    # `eppo` feature would take away the only evidence it has that its flags
+    # feature-gated — `crates/l10_foundation/feature/flags/Cargo.toml` discusses
+    # exactly that — this breaks loudly, which is the moment the check would
+    # otherwise lose its evidence base silently. `pplx-space-metrics-emit` is on
+    # the list for that reason and not only as a control: an SDK-free deployment
+    # is the one with no vendor console, so putting the flag counters behind a
+    # provider feature would take away the only evidence it has that its flags
     # are inert on purpose.
     local required
     for required in pplx-space-feature-flags pplx-space-metrics-emit serde_json tracing; do
@@ -189,11 +189,12 @@ run_feature_isolation_checks() {
 
     # And the direction that actually ships by default: the vendor-neutral
     # `open-feature` adapter IS present in the default normal dependency graph,
-    # while vendor SDKs (`eppo`, `eppo_core`) are NOT pulled in by default.
+    # while concrete backend SDKs (`open-feature-flagd`, `eppo`, `eppo_core`)
+    # are NOT pulled in by default.
     #
     # Both blocks resolve `-e normal`, the normal plus proc-macro graph, so
     # build- and dev-dependency channels are out of scope.
-    echo "--- :rust: Asserting open-feature IS present and eppo IS absent in the default normal dep graph"
+    echo "--- :rust: Asserting open-feature IS present and backend SDKs ARE absent in the default normal dep graph"
     local default_graph default_packages
     default_graph="$(
         CARGO_TARGET_DIR="${target_dir}" cargo tree \
@@ -207,8 +208,8 @@ run_feature_isolation_checks() {
         echo "pplx-space-feature-flags no longer pulls open-feature with default features" >&2
         return 1
     fi
-    if grep -qxE 'eppo|eppo_core' <<<"${default_packages}"; then
-        echo "pplx-space-feature-flags still pulls eppo with default features" >&2
+    if grep -qxE 'open-feature-flagd|eppo|eppo_core' <<<"${default_packages}"; then
+        echo "pplx-space-feature-flags pulls a concrete backend SDK with default features" >&2
         return 1
     fi
 }
