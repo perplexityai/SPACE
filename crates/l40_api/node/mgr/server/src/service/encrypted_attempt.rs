@@ -48,8 +48,7 @@ impl Backings {
 pub(super) fn composite_backings(rdev: u64) -> std::io::Result<Option<Backings>> {
     #[cfg(target_os = "linux")]
     {
-        let (major, minor) = (nix::sys::stat::major(rdev), nix::sys::stat::minor(rdev));
-        let composite = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+        let composite = sysfs_device(rdev);
         let Some(name) = dm_name(&composite)? else {
             return Ok(None);
         };
@@ -89,6 +88,28 @@ pub(super) fn composite_backings(rdev: u64) -> std::io::Result<Option<Backings>>
     {
         let _ = rdev;
         Ok(None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sysfs_device(rdev: u64) -> PathBuf {
+    let (major, minor) = (nix::sys::stat::major(rdev), nix::sys::stat::minor(rdev));
+    PathBuf::from(format!("/sys/dev/block/{major}:{minor}"))
+}
+
+/// Whether device `rdev` is the live device-mapper device named `name`.
+/// A `/dev/mapper` node can outlive its device, or name a device whose number
+/// was reused, when no udev removes it, so the node's name alone proves
+/// nothing.
+fn is_dm_named(rdev: u64, name: &str) -> std::io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(dm_name(&sysfs_device(rdev))?.as_deref() == Some(name))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (rdev, name);
+        Ok(false)
     }
 }
 
@@ -133,6 +154,11 @@ fn live_backings(sandbox_id: &SandboxId) -> Result<Option<Backings>, Status> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(super::artifact_fs::error(error)),
     };
+    let name = format!("sbxroot-{sandbox_id}");
+    if !is_dm_named(rdev, &name).map_err(super::artifact_fs::error)? {
+        // A stale node: nothing by that name is live.
+        return Ok(None);
+    }
     match composite_backings(rdev).map_err(super::artifact_fs::error)? {
         Some(backings) => Ok(Some(backings)),
         None => Err(Status::failed_precondition(format!(
@@ -224,6 +250,12 @@ pub(super) fn open_clone_device_in(
     )?;
     launch_source::refuse_other_trial_clones(sandbox, disk)?;
     let rdev = file.metadata().map_err(super::artifact_fs::error)?.rdev();
+    let name = format!("sbxroot-{}", disk.sandbox_id());
+    if !is_dm_named(rdev, &name).map_err(super::artifact_fs::error)? {
+        return Err(Status::failed_precondition(format!(
+            "the rootfs device isn't this sandbox's live composite {name}"
+        )));
+    }
     match composite_backings(rdev).map_err(super::artifact_fs::error)? {
         Some(backings) if backings.of(&clone)? => Ok(file),
         _ => Err(Status::failed_precondition(
