@@ -795,8 +795,15 @@ fn a_superseded_application_changes_neither_policy_nor_verdict() {
             )
             .policy,
     );
+    let gate = AttemptDiskGate::default();
     state
-        .enforce(2, later.clone(), Some(Some(e1())), Some((2, Some(true))))
+        .enforce(
+            2,
+            later.clone(),
+            Some(Some(e1())),
+            Some((2, Some(true))),
+            &gate,
+        )
         .unwrap();
     // The earlier arrival is from a higher generation that turns it off, which
     // would apply if it weren't superseded.
@@ -806,13 +813,14 @@ fn a_superseded_application_changes_neither_policy_nor_verdict() {
                 1,
                 Arc::new(startup(BOTH)),
                 Some(None),
-                Some((3, Some(false)))
+                Some((3, Some(false))),
+                &gate,
             )
             .is_none()
     );
     assert!(Arc::ptr_eq(&state.effective(), &later));
     assert_eq!(*state.verified_default.lock().unwrap(), Some(e1()));
-    assert!(state.upgrade_on_restore_enabled());
+    assert!(gate.is_open());
 }
 
 /// What the cluster served between verifying E1 and checking it again.
@@ -1044,7 +1052,7 @@ async fn a_rolled_back_node_manager_still_reads_a_record_applied_while_permitted
     let restarted = ExecutionPolicyState::load(startup(BOTH), record);
     assert_eq!(restarted.effective().applied_generation(), Some(7));
     assert_eq!(allowed(&restarted.effective()), vec![e0(), e1()]);
-    assert!(!restarted.upgrade_on_restore_enabled());
+    assert!(!restarted.upgrade_on_restore.lock().unwrap().enabled());
 }
 
 /// A fake node-ctl refresh: its replies, in order, then success.
@@ -1101,4 +1109,120 @@ async fn redelivery_stops_when_refused_cancelled_or_out_of_budget() {
     shutdown.cancel();
     assert!(!request_redelivery(request, shutdown, REDELIVERY_INITIAL_RETRY).await);
     assert!(*calls.lock().unwrap() <= 1);
+}
+
+const SANDBOX: &str = "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f";
+const ATTEMPT: &str = "0193d1f4-6a2b-7c3d-8e4f-000000000001";
+const DISABLED: &str = "attempt-disk launch is disabled on this node";
+
+/// The message each new-attempt handler returns: preparing and launching
+/// from an attempt disk, and cloning one.
+async fn new_attempt_messages(service: &NodeManagerService) -> [String; 3] {
+    use crate::proto::node_manager_server::NodeManager;
+    let source = Some(crate::proto::LaunchDiskSource {
+        attempt_id: ATTEMPT.into(),
+    });
+    let prepare = Box::pin(service.prepare_sandbox(root_request(
+        crate::proto::PrepareSandboxRequest {
+            sandbox_id: SANDBOX.into(),
+            launch_disk_source: source.clone(),
+            ..Default::default()
+        },
+    )))
+    .await;
+    let launch = Box::pin(service.launch_sandbox(root_request(
+        crate::proto::LaunchSandboxRequest {
+            sandbox_id: SANDBOX.into(),
+            launch_disk_source: source,
+            ..Default::default()
+        },
+    )))
+    .await;
+    let snapshot = Box::pin(NodeManager::create_btrfs_snapshot(
+        service,
+        root_request(crate::proto::CreateBtrfsSnapshotRequest {
+            sandbox_id: SANDBOX.into(),
+            snapshot_name: attempt_name(),
+            writable: true,
+            execution_fence: None,
+        }),
+    ))
+    .await;
+    [
+        prepare.unwrap_err(),
+        launch.unwrap_err(),
+        snapshot.unwrap_err(),
+    ]
+    .map(|error| error.message().to_owned())
+}
+
+fn attempt_name() -> String {
+    super::super::launch_source::AttemptDisk::parse(SANDBOX, ATTEMPT)
+        .unwrap()
+        .snapshot_name()
+}
+
+#[tokio::test]
+async fn the_applied_policy_opens_and_closes_the_attempt_disk_gate() {
+    let (_root, mut service, _) = policy_service(BOTH).await;
+    assert_eq!(new_attempt_messages(&service).await, [DISABLED; 3]);
+    apply_permission(&service, Some(permitting(2, Some(true)))).await;
+    for message in new_attempt_messages(&service).await {
+        assert_ne!(message, DISABLED, "the open gate reaches ordinary checks");
+    }
+    apply_permission(&service, Some(permitting(3, Some(false)))).await;
+    assert_eq!(new_attempt_messages(&service).await, [DISABLED; 3]);
+    // A stale true doesn't reopen it.
+    apply_permission(&service, Some(permitting(2, Some(true)))).await;
+    assert_eq!(new_attempt_messages(&service).await, [DISABLED; 3]);
+    apply_permission(&service, Some(permitting(4, Some(true)))).await;
+    service.restart_execution_policy_for_test();
+    assert_eq!(new_attempt_messages(&service).await, [DISABLED; 3]);
+    apply_permission(&service, Some(permitting(4, Some(true)))).await;
+    for message in new_attempt_messages(&service).await {
+        assert_ne!(message, DISABLED);
+    }
+}
+
+/// A trial started while permitted can still be settled once it isn't.
+#[tokio::test]
+async fn settling_a_trial_is_served_while_the_gate_is_closed() {
+    use crate::proto::node_manager_server::NodeManager;
+    let (_root, service, _) = policy_service(BOTH).await;
+    apply_permission(&service, Some(permitting(1, Some(false)))).await;
+    assert!(!service.upgrade_on_restore_enabled());
+    let inspect = NodeManager::inspect_attempt_disk(
+        &service,
+        root_request(crate::proto::InspectAttemptDiskRequest {
+            sandbox_id: SANDBOX.into(),
+            attempt_id: ATTEMPT.into(),
+        }),
+    )
+    .await;
+    let commit = NodeManager::commit_attempt_disk(
+        &service,
+        root_request(crate::proto::CommitAttemptDiskRequest {
+            sandbox_id: SANDBOX.into(),
+            attempt_id: ATTEMPT.into(),
+            execution_fence: None,
+        }),
+    )
+    .await;
+    let delete = NodeManager::delete_btrfs_snapshot(
+        &service,
+        root_request(crate::proto::DeleteBtrfsSnapshotRequest {
+            sandbox_id: SANDBOX.into(),
+            snapshot_name: attempt_name(),
+        }),
+    )
+    .await;
+    for (rpc, outcome) in [
+        ("InspectAttemptDisk", inspect.map(drop)),
+        ("CommitAttemptDisk", commit.map(drop)),
+        ("DeleteBtrfsSnapshot", delete.map(drop)),
+    ] {
+        if let Err(error) = outcome {
+            assert_ne!(error.message(), DISABLED, "{rpc} is gated");
+        }
+    }
 }

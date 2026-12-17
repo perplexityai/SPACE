@@ -13,16 +13,21 @@ use super::launch_source::is_attempt_name;
 pub(crate) struct AttemptDiskGate(AtomicBool);
 
 impl AttemptDiskGate {
-    /// Applied policy opens or closes the gate. It's closed until then, and
-    /// only tests open it until that wiring lands.
-    #[cfg(test)]
+    /// Only the applied cluster policy opens or closes the gate, from its
+    /// `upgrade_on_restore_enabled` (see `UpgradeOnRestore::apply`). It's
+    /// closed at start and held in memory only, so every start is closed
+    /// until node-ctl reapplies the policy.
     pub(crate) fn set_open(&self, open: bool) {
         self.0.store(open, Ordering::SeqCst);
     }
 
+    pub(crate) fn is_open(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
     /// Refuse new attempt-disk work while the gate is closed.
     pub(super) fn require_open(&self, attempt: bool) -> Result<(), Status> {
-        if attempt && !self.0.load(Ordering::SeqCst) {
+        if attempt && !self.is_open() {
             return Err(Status::failed_precondition(
                 "attempt-disk launch is disabled on this node",
             ));

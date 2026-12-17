@@ -434,7 +434,8 @@ message ClusterExecutionPolicy {
   // older node-ctl or cluster included, is off. node-manager holds it in
   // memory only, so after a restart it's off until the policy is reapplied,
   // at whatever generation. A true from a generation lower than one already
-  // applied is ignored, so a delayed delivery can't undo a newer disable.
+  // applied is ignored, so a delayed delivery can't undo a newer disable;
+  // anything else that's off applies at any generation, since off is safe.
   optional bool upgrade_on_restore_enabled = 5;
 }
 

@@ -18,6 +18,7 @@ use tonic::{Request, Response, Status};
 
 use super::NodeManagerService;
 use super::artifact_fs::{BoundedReadError, MAX_RECORD_BYTES};
+use super::attempt_disk_gate::AttemptDiskGate;
 use crate::proto::{ApplyExecutionPolicyRequest, ApplyExecutionPolicyResponse};
 
 const ALLOW_POLICY_WRITER: &[pplx_space_uds_peer_auth::UdsPeerPrincipal] = &[
@@ -163,7 +164,8 @@ pub(crate) struct ExecutionPolicyState {
     verified_default: std::sync::Mutex<Option<EnvironmentReference>>,
     /// `USABILITY_BUDGET` outside tests.
     usability_budget: std::time::Duration,
-    /// Updated with `effective`, in arrival order.
+    /// Updated with `effective`, in arrival order. It drives the service's
+    /// [`AttemptDiskGate`], which is what admission reads.
     upgrade_on_restore: std::sync::Mutex<UpgradeOnRestore>,
 }
 
@@ -261,6 +263,7 @@ impl ExecutionPolicyState {
         policy: Arc<ExecutionPolicy>,
         verdict: Option<Option<EnvironmentReference>>,
         upgrade_on_restore: Option<(u64, Option<bool>)>,
+        gate: &AttemptDiskGate,
     ) -> Option<(Arc<ExecutionPolicy>, UpgradeOnRestore, UpgradeOnRestore)> {
         let mut enforced = self
             .enforced_arrival
@@ -282,15 +285,9 @@ impl ExecutionPolicyState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = *permission;
         *permission = before.apply(upgrade_on_restore);
+        // Under both locks, so the gate follows arrival order too.
+        gate.set_open(permission.enabled());
         Some((self.effective.swap(policy), before, *permission))
-    }
-
-    /// Whether a new attempt disk is permitted now.
-    pub(crate) fn upgrade_on_restore_enabled(&self) -> bool {
-        self.upgrade_on_restore
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .enabled()
     }
 
     /// The policy every admission decision reads. Each check loads it whole,
@@ -504,7 +501,7 @@ impl NodeManagerService {
 
     /// Whether the cluster's latest applied policy permits new attempt disks.
     pub(super) fn upgrade_on_restore_enabled(&self) -> bool {
-        self.execution_policy.upgrade_on_restore_enabled()
+        self.attempt_disk_gate.is_open()
     }
 
     /// Ask node-ctl to redeliver the cluster policy now, since a start comes
@@ -532,6 +529,7 @@ impl NodeManagerService {
         let budget = self.execution_policy.usability_budget;
         self.execution_policy =
             Arc::new(ExecutionPolicyState::load(startup, path).with_usability_budget(budget));
+        self.attempt_disk_gate = Arc::default();
     }
 
     /// Replace the startup settings, keeping the record path, with no cluster
@@ -653,9 +651,13 @@ impl NodeManagerService {
         // Enforce before persisting: a failed write must not delay a block.
         // The record is retried on the next application.
         let policy = Arc::new(policy);
-        let Some((previous, permitted_before, permitted)) =
-            state.enforce(arrival, policy.clone(), verdict, upgrade_on_restore)
-        else {
+        let Some((previous, permitted_before, permitted)) = state.enforce(
+            arrival,
+            policy.clone(),
+            verdict,
+            upgrade_on_restore,
+            &self.attempt_disk_gate,
+        ) else {
             tracing::info!("execution policy application superseded by a later one; not enforced");
             return Err(Status::aborted(
                 "superseded by a later execution policy application",
