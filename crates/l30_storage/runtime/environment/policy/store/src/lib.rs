@@ -14,8 +14,9 @@
 //! about the change: the admin API's write handlers queue the node
 //! reconciles in that same transaction. [`set_legacy_unbound_allowed`] has no
 //! handler yet; the one that calls it has to queue them too.
-//! [`set_upgrade_on_restore_enabled`] has no handler yet either, and nothing
-//! on the restore path calls [`get_upgrade_on_restore_enabled`] yet. It's also
+//! The admin API's `PUT /runtime-environments/restore-upgrade` is the only
+//! caller of [`set_upgrade_on_restore_enabled`], and nothing on the restore
+//! path calls [`get_upgrade_on_restore_enabled`] yet. The former is also
 //! the one verb that takes the caller's expected generation and refuses a
 //! stale one before writing. It sets one key of the policy row's `config`
 //! object, which [`get_config`] reads as a [`ClusterRuntimeEnvironmentConfig`].

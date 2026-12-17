@@ -34,6 +34,7 @@
 mod memory;
 mod nodes;
 mod population;
+mod restore_upgrade;
 
 pub use memory::DISK_PINNED_RESTORE_SUPPORTED;
 pub(super) use memory::set_runtime_environment_memory;
@@ -42,6 +43,7 @@ use population::{AtRisk, read_population};
 pub(super) use population::{
     Binding, PopulationExecutor, binding, count, get_runtime_environment_population,
 };
+pub(super) use restore_upgrade::{get_restore_upgrade, set_restore_upgrade};
 
 #[cfg(test)]
 use nodes::*;

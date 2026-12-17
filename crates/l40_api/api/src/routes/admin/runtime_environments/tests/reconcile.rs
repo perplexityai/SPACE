@@ -388,3 +388,73 @@ async fn a_failed_enqueue_rolls_the_write_back() -> TestResult {
     assert_each_target_queued(&h.db.pool, &targets).await?;
     Ok(())
 }
+
+/// Nodes don't read the restore-upgrade flag, but they report the policy
+/// generation they applied, which its writes bump too.
+#[tokio::test(flavor = "current_thread")]
+async fn a_restore_upgrade_write_reconciles_and_a_refused_one_queues_nothing() -> TestResult {
+    let Some(h) = harness().await? else {
+        return Ok(());
+    };
+    let targets = seed_nodes(&h.db.pool).await?;
+    let path = "/admin/api/v1/runtime-environments/restore-upgrade";
+    let enable = json!({"action": "enable", "reason": "canary"});
+
+    // Refused: no If-Match, then a stale one.
+    let (status, body) = h.put(path, enable.clone()).await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{body}");
+    assert_nothing_queued(&h.db.pool).await?;
+    let (status, body) = h.put_if_match(path, enable.clone(), "5").await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+    assert_nothing_queued(&h.db.pool).await?;
+
+    let (status, body) = h.put_if_match(path, enable, "0").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_each_target_queued(&h.db.pool, &targets).await?;
+
+    drain_queues(&h.db.pool).await?;
+    let (status, body) = h
+        .put(path, json!({"action": "pause", "reason": "rollback"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_each_target_queued(&h.db.pool, &targets).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_restore_upgrade_write_whose_enqueue_fails_rolls_back() -> TestResult {
+    let Some(h) = harness().await? else {
+        return Ok(());
+    };
+    seed_nodes(&h.db.pool).await?;
+    sqlx::query(sql!(
+        "CREATE FUNCTION test_refuse_restore_upgrade_trigger() RETURNS trigger
+         LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE EXCEPTION 'synthetic enqueue failure';
+         END;
+         $$"
+    ))
+    .execute(&h.db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "CREATE TRIGGER test_refuse_restore_upgrade_trigger
+         BEFORE INSERT ON node_reconcile_triggers
+         FOR EACH ROW EXECUTE FUNCTION test_refuse_restore_upgrade_trigger()"
+    ))
+    .execute(&h.db.pool)
+    .await?;
+
+    let (status, body) = h
+        .put_if_match(
+            "/admin/api/v1/runtime-environments/restore-upgrade",
+            json!({"action": "enable", "reason": "canary"}),
+            "0",
+        )
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(h.generation().await?, 0);
+    assert!(!policy_store::get_upgrade_on_restore_enabled(&h.db.pool).await?);
+    assert_nothing_queued(&h.db.pool).await?;
+    Ok(())
+}
