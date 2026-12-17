@@ -87,6 +87,8 @@ struct Fake {
     fail_preserve: AtomicBool,
     fail_restore: AtomicBool,
     fail_retire: AtomicBool,
+    /// Refuse as an unsettled restore upgrade attempt disk would.
+    unsettled_attempt: AtomicBool,
     /// Stop the suspended sandbox behind the upgrade's back while it inspects
     /// the disk, as auto-lifecycle's idle Stop may.
     stop_during_inspect: AtomicBool,
@@ -134,6 +136,7 @@ impl Fake {
             fail_preserve: AtomicBool::new(false),
             fail_restore: AtomicBool::new(false),
             fail_retire: AtomicBool::new(false),
+            unsettled_attempt: AtomicBool::new(false),
             stop_during_inspect: AtomicBool::new(false),
             unpinned_checkpoint: AtomicBool::new(false),
             finished_checkpoint: Mutex::new(None),
@@ -289,6 +292,15 @@ impl RuntimeUpgradeEffects for Arc<Fake> {
             .clone()
             .ok_or_else(|| Status::not_found("no preserved copy"))?;
         *self.instance.lock().unwrap() = preserved;
+        Ok(())
+    }
+
+    async fn refuse_unsettled_restore_upgrade(&self, _sandbox_id: &str) -> Result<(), Status> {
+        if self.unsettled_attempt.load(Ordering::SeqCst) {
+            return Err(Status::failed_precondition(
+                "scripted unsettled attempt disk",
+            ));
+        }
         Ok(())
     }
 
@@ -1065,6 +1077,40 @@ async fn a_rollback_waits_for_the_failed_boot_to_settle_and_keeps_the_fence_unti
         h.record(operation_id).unwrap().phase,
         RuntimeUpgradePhase::Retired
     );
+}
+
+/// A restore upgrade's unsettled attempt disk refuses the rollback before
+/// anything is restored over it, and the fence holds until it's settled.
+#[tokio::test]
+async fn an_unsettled_restore_upgrade_refuses_the_rollback_before_restoring() {
+    let h = harness(SandboxState::Suspended);
+    *h.fake.boot.lock().unwrap() = Boot::FailAfterWriting;
+    h.fake.unsettled_attempt.store(true, Ordering::SeqCst);
+    let operation_id = operation();
+
+    let error = h
+        .upgrader
+        .upgrade(h.request(operation_id, RuntimeUpgradeTargetState::Started))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
+    assert!(!h.fake.calls().contains(&"restore"));
+    assert_eq!(
+        h.fence(),
+        Some((operation_id, RuntimeUpgradePhase::Booting))
+    );
+    // A later settle is refused the same way, leaving the fence row as is.
+    let record = h.record(operation_id).unwrap();
+    h.upgrader.settle(&record, false).await.unwrap_err();
+    assert_eq!(h.record(operation_id).unwrap(), record);
+    assert!(!h.fake.calls().contains(&"restore"));
+    h.fake.unsettled_attempt.store(false, Ordering::SeqCst);
+    assert_eq!(
+        h.upgrader.settle(&record, false).await.unwrap(),
+        Settled::RolledBack
+    );
+    h.assert_old_pair_restorable(SandboxState::Suspended);
 }
 
 #[tokio::test]

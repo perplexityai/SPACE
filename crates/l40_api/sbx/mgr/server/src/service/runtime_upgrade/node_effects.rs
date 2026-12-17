@@ -511,6 +511,12 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
         ))
     }
 
+    async fn refuse_unsettled_restore_upgrade(&self, sandbox_id: &str) -> Result<(), Status> {
+        self.service
+            .refuse_unsettled_restore_upgrade_unlocked(sandbox_id)
+            .await
+    }
+
     async fn exclude_disk_mutations_to_restore(
         &self,
         sandbox_id: &str,

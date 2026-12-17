@@ -275,6 +275,10 @@ pub(super) trait RuntimeUpgradeEffects: Send + Sync {
         &self,
         sandbox_id: &str,
     ) -> Result<Box<dyn Send>, Status>;
+    /// Settle or refuse a restore upgrade's leftover attempt disk before a
+    /// failed boot's disk is restored over it. The caller holds no artifact
+    /// lock; one is taken only when there's a leftover.
+    async fn refuse_unsettled_restore_upgrade(&self, sandbox_id: &str) -> Result<(), Status>;
     /// Retire the checkpoint the upgrade superseded, if it still exists.
     async fn retire_checkpoint(&self, record: &RuntimeUpgradeRecord) -> Result<(), Status>;
 }
@@ -1398,6 +1402,11 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
         let mut disk_mutations = None;
         if phase == RuntimeUpgradePhase::Booting {
             self.wait_until_settled(record).await?;
+            // The fence keeps any new attempt out, so what's settled here
+            // stays settled once the artifact lock is taken below.
+            self.effects
+                .refuse_unsettled_restore_upgrade(&record.sandbox_id)
+                .await?;
             if record.source_state == SandboxState::Suspended {
                 disk_mutations = Some(
                     self.effects
