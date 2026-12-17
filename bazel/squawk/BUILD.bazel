@@ -1,0 +1,73 @@
+# gazelle:ignore
+
+load("//bazel/squawk:defs.bzl", "resolved_squawk", "squawk_toolchain")
+
+toolchain_type(
+    name = "toolchain_type",
+    visibility = ["//visibility:public"],
+)
+
+squawk_toolchain(
+    name = "squawk_linux_x86_64_impl",
+    squawk = "@squawk_linux_x86_64//file",
+)
+
+toolchain(
+    name = "squawk_linux_x86_64",
+    exec_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    toolchain = ":squawk_linux_x86_64_impl",
+    toolchain_type = ":toolchain_type",
+)
+
+squawk_toolchain(
+    name = "squawk_linux_aarch64_impl",
+    squawk = "@squawk_linux_aarch64//file",
+)
+
+toolchain(
+    name = "squawk_linux_aarch64",
+    exec_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+    ],
+    toolchain = ":squawk_linux_aarch64_impl",
+    toolchain_type = ":toolchain_type",
+)
+
+squawk_toolchain(
+    name = "squawk_darwin_arm64_impl",
+    squawk = "@squawk_darwin_arm64//file",
+)
+
+toolchain(
+    name = "squawk_darwin_arm64",
+    exec_compatible_with = [
+        "@platforms//os:osx",
+        "@platforms//cpu:arm64",
+    ],
+    toolchain = ":squawk_darwin_arm64_impl",
+    toolchain_type = ":toolchain_type",
+)
+
+squawk_toolchain(
+    name = "squawk_darwin_x86_64_impl",
+    squawk = "@squawk_darwin_x86_64//file",
+)
+
+toolchain(
+    name = "squawk_darwin_x86_64",
+    exec_compatible_with = [
+        "@platforms//os:osx",
+        "@platforms//cpu:x86_64",
+    ],
+    toolchain = ":squawk_darwin_x86_64_impl",
+    toolchain_type = ":toolchain_type",
+)
+
+resolved_squawk(
+    name = "squawk",
+    visibility = ["//visibility:public"],
+)

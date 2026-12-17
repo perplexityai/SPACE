@@ -125,15 +125,21 @@ jobs:
           bazel run --config=ci //bazel/gazelle:gazelle -- -mode=diff
           bazel build --config=ci --remote_download_outputs=toplevel \
             @buildifier_prebuilt//:buildifier \
-            //bazel:lefthook_bin
+            //bazel:lefthook_bin \
+            //bazel:squawk
           EXEC_ROOT="$(bazel info execution_root)"
           BUILDIFIER="$EXEC_ROOT/$(bazel cquery --config=ci --output=files @buildifier_prebuilt//:buildifier | head -n 1)"
           LEFTHOOK="$EXEC_ROOT/$(bazel cquery --config=ci --output=files //bazel:lefthook_bin | head -n 1)"
+          SQUAWK="$EXEC_ROOT/$(bazel cquery --config=ci --output=files //bazel:squawk | head -n 1)"
           test -x "$BUILDIFIER"
           test -x "$LEFTHOOK"
-          cp "$LEFTHOOK" "$RUNNER_TEMP/lefthook"
-          chmod +x "$RUNNER_TEMP/lefthook"
-          printf 'LEFTHOOK_BIN=%s/lefthook\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          test -x "$SQUAWK"
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp -L "$LEFTHOOK" "$RUNNER_TEMP/bin/lefthook"
+          cp -L "$SQUAWK" "$RUNNER_TEMP/bin/squawk"
+          chmod +x "$RUNNER_TEMP/bin/lefthook" "$RUNNER_TEMP/bin/squawk"
+          printf 'LEFTHOOK_BIN=%s/bin/lefthook\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf '%s/bin\n' "$RUNNER_TEMP" >> "$GITHUB_PATH"
           TOOL_DIR="$(mktemp -d)"
           trap 'rm -rf "$TOOL_DIR"' EXIT
           ln -s "$BUILDIFIER" "$TOOL_DIR/buildifier"
