@@ -25,6 +25,7 @@ module "eks" {
 
   node_pools          = local.core_node_pools
   node_pool_user_data = local.core_node_pool_user_data
+  node_group_tags     = var.node_group_tags
 
   # Once general-2 or the per-AZ groups serve, they're general capacity the
   # addons can run on, even with general retired.
