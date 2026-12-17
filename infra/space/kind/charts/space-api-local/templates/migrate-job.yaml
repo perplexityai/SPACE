@@ -37,6 +37,49 @@ spec:
       priorityClassName: {{ .Values.migrate.priorityClassName }}
       automountServiceAccountToken: false
       initContainers:
+        {{- if gt (int .Values.migrate.postgresWaitSeconds) 0 }}
+        # Kind only (values-kind.yaml). The Job makes one attempt and the
+        # migrator's first connection does not retry, so a refused connection
+        # fails the whole bring-up. Tilt starts this Job as soon as the
+        # space-postgres pod reports Ready, which can be before the node this
+        # pod landed on routes the Postgres Service to it; until then the
+        # Service refuses connections. Wait, bounded, for the Service to
+        # accept a TCP connection. Only the host and port are read from the
+        # connection string; nothing else in it is logged.
+        - name: wait-for-postgres
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - bash
+            - -c
+            - |
+              set -euo pipefail
+              authority="${POSTGRES_CONNECTION_STRING#*://}"
+              authority="${authority%%[/?]*}"
+              endpoint="${authority##*@}"
+              host="${endpoint%:*}"
+              port="${endpoint##*:}"
+              if [[ "$endpoint" != *:* ]]; then
+                host="$endpoint"
+                port=5432
+              fi
+              until timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null; do
+                if (( SECONDS >= POSTGRES_WAIT_SECONDS )); then
+                  echo "ERROR: Postgres at ${host}:${port} accepted no TCP connection within ${POSTGRES_WAIT_SECONDS}s" >&2
+                  exit 1
+                fi
+                sleep 1
+              done
+              echo "Postgres at ${host}:${port} accepted a TCP connection after ${SECONDS}s"
+          env:
+            - name: POSTGRES_CONNECTION_STRING
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.secretName | default "space-postgres" }}
+                  key: POSTGRES_CONNECTION_STRING
+            - name: POSTGRES_WAIT_SECONDS
+              value: {{ .Values.migrate.postgresWaitSeconds | quote }}
+        {{- end }}
         # bootstrap-roles is convergent and brackets the migrations: the
         # pre-run creates the managed logins (space_user, space_creds, …)
         # the services connect as, and the post-run grants them on any
