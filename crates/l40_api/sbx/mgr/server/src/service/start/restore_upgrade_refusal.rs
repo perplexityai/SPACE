@@ -346,34 +346,37 @@ fn leftover_attempts(
 }
 
 /// Refuse to adopt a legacy canonical checkpoint a restore upgrade
-/// superseded: the row's environment didn't produce it, and
-/// `upgrade_marked` says a restore upgrade staged or bound an attempt on the
-/// row. An ordinary restore can also leave the row binding a compatible
-/// consumer the node selected in place of the producer, so inequality alone
-/// isn't evidence. An unreadable checkpoint is refused, even under a row
-/// without an environment. Otherwise both environments must be known; a
-/// legacy checkpoint or row without one adopts as before.
-/// `upgrade_marked` is asked only when the environments differ.
+/// superseded: `upgrade_marked` says a restore upgrade staged or bound an
+/// attempt on the row, and the row's environment didn't produce the
+/// checkpoint or it can't be read. An ordinary restore can also leave the row
+/// binding a compatible consumer the node selected in place of the producer,
+/// so inequality alone isn't evidence. A row no upgrade marked adopts as
+/// before, as does a legacy checkpoint or row without an environment.
+/// `upgrade_marked` is asked only when the read fails or the environments
+/// differ.
 pub(in crate::service) fn refuse_superseded_checkpoint(
     snapshot_dir: &Path,
     row_execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
     upgrade_marked: impl FnOnce() -> Result<bool, Status>,
 ) -> Result<(), Status> {
     // The reader takes an absent sidecar or an unversioned legacy
-    // `snapshot.json` as legacy. Any other read or parse failure refuses, as
-    // restore does, since adopting records the checkpoint without reading it
-    // again.
-    let checkpoint =
-        checkpoint_execution_metadata(&snapshot_dir.to_string_lossy()).map_err(|error| {
+    // `snapshot.json` as legacy. Under a marked row any other read or parse
+    // failure refuses, as restore does, since adopting records the checkpoint
+    // without reading it again.
+    let checkpoint = match checkpoint_execution_metadata(&snapshot_dir.to_string_lossy()) {
+        Ok(checkpoint) => checkpoint,
+        Err(_) if !upgrade_marked()? => return Ok(()),
+        Err(error) => {
             let message = format!(
                 "read the environment of the checkpoint under {}: {error}",
                 snapshot_dir.display()
             );
-            match error {
+            return Err(match error {
                 RuntimeArtifactReadError::Read { .. } => Status::unavailable(message),
                 _ => Status::failed_precondition(message),
-            }
-        })?;
+            });
+        }
+    };
     let Some(row_environment) = row_execution.and_then(|e| e.environment()) else {
         return Ok(());
     };

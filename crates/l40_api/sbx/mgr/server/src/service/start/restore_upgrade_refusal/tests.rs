@@ -683,13 +683,15 @@ fn a_superseded_canonical_checkpoint_is_refused_for_adoption() {
     let refused = refuse_superseded_checkpoint(corrupt.path(), Some(&e1), marked).unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
     // Without `runtime.json`, a `snapshot.json` that can't be read or
-    // parsed isn't taken for legacy either.
+    // parsed isn't taken for legacy under a marked row either.
     let sidecar = tempfile::tempdir().unwrap();
     std::fs::write(sidecar.path().join("snapshot.json"), b"{").unwrap();
     let refused = refuse_superseded_checkpoint(sidecar.path(), Some(&e1), marked).unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
-    let refused = refuse_superseded_checkpoint(sidecar.path(), None, unasked).unwrap_err();
+    let refused = refuse_superseded_checkpoint(sidecar.path(), None, marked).unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    // Unmarked, it can't be superseded, so it adopts as before.
+    refuse_superseded_checkpoint(sidecar.path(), Some(&e1), || Ok(false)).unwrap();
     let unreadable_sidecar = tempfile::tempdir().unwrap();
     std::fs::create_dir(unreadable_sidecar.path().join("snapshot.json")).unwrap();
     let unreadable =
