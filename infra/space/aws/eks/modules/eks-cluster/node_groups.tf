@@ -190,6 +190,9 @@ resource "aws_eks_node_group" "managed" {
   # version at create time, so a pinned node version would fail CreateNodegroup
   # on any cluster built while the control plane leads the AMI. Groups start at
   # their cluster's version and lag only by staying put through later bumps.
+  # release_version, when a pool sets it, picks that version's AMI release at
+  # creation; null takes the newest. It's held below, like desired_size.
+  release_version = each.value.release_version
 
   launch_template {
     id      = aws_launch_template.node_group[each.key].id
@@ -313,10 +316,14 @@ resource "aws_eks_node_group" "managed" {
   # Don't `-replace` a group that runs nodes: EKS deletes them with it.
   # The next refresh records the version the group runs, so neither path
   # leaves drift. Until a group is moved, the check below warns about it.
+  # The AMI release is held the same way: a pool's release_version decides
+  # only what a new group comes up with, and changing or dropping it later
+  # doesn't roll the group.
   lifecycle {
     ignore_changes = [
       scaling_config[0].desired_size,
       launch_template[0].version,
+      release_version,
     ]
   }
 }

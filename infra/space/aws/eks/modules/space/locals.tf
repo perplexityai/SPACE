@@ -301,11 +301,11 @@ locals {
       instance_types                          = pool.instance_types
       capacity_type                           = pool.capacity_type
       min_size                                = pool.min_size
-      desired_size                            = pool.desired_size
-      max_size                                = pool.max_size
+      desired_size                            = local.general_staging_target == name ? local.general_staging_sizes.desired_size : pool.desired_size
+      max_size                                = local.general_staging_target == name ? local.general_staging_sizes.max_size : pool.max_size
       disk_size_gib                           = pool.disk_size_gib
       labels                                  = pool.labels
-      taints                                  = pool.taints
+      taints                                  = local.general_staging_target == name ? concat(pool.taints, local.general_staging_taints) : pool.taints
       subnet_ids                              = pool.subnet_ids
       ami_id                                  = pool.ami_id
       capacity_reservation_preference         = pool.capacity_reservation_preference
@@ -320,6 +320,9 @@ locals {
       # its template's latest version; the EKS-managed pools already stay on
       # theirs.
       launch_template_version = name == "builders" ? var.builders_launch_template_version : null
+      # Only a staged general picks its AMI release, and only here, so
+      # general-2 and the per-AZ groups never inherit its staging settings.
+      release_version = local.general_staging_target == name ? local.general_staging_release_version : null
       additional_security_group_ids = concat(
         # general_nodes carries the shared-services access RDS/Redis admit.
         # cred-authority hosts credmgr-authority, which reads DATABASE_URL from

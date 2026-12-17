@@ -1047,11 +1047,12 @@ variable "general_taints" {
 }
 
 variable "general_blue_green_node_group" {
-  description = "Optional permanent general-2 MNG used for additive blue/green swaps. recorded_active_size is the pool's size at creation, its min_size while general_serving_node_group names it (zero otherwise), and the floor capacity checks use. min_size and max_size are applied by Terraform; desired_size is left to operators or, while the pool serves, cluster-autoscaler."
+  description = "Optional permanent general-2 MNG used for additive blue/green swaps. recorded_active_size is the pool's size at creation, its min_size while general_serving_node_group names it (zero otherwise), and the floor capacity checks use. min_size and max_size are applied by Terraform; desired_size is left to operators or, while the pool serves, cluster-autoscaler. general_staging_node_group can stage it empty instead. node_group_tags are extra tags for the general-2 node group resource only, merged over common_tags: its launch template, instances, volumes and role keep their tags, the module's Name tag can't be set, and changing them is an in-place tag update that doesn't roll its nodes."
   type = object({
     instance_types       = list(string)
     recorded_active_size = number
     max_size             = number
+    node_group_tags      = optional(map(string), {})
   })
   default = null
 
@@ -1064,6 +1065,11 @@ variable "general_blue_green_node_group" {
       var.general_blue_green_node_group.max_size <= 20
     )
     error_message = "general_blue_green_node_group must select exactly one instance type and use 1 <= recorded_active_size <= max_size <= 20."
+  }
+
+  validation {
+    condition     = var.general_blue_green_node_group == null ? true : !contains(keys(var.general_blue_green_node_group.node_group_tags), "Name")
+    error_message = "general_blue_green_node_group.node_group_tags can't set Name; the module sets general-2's canonical Name tag."
   }
 }
 
