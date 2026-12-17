@@ -82,6 +82,7 @@ use tracing::Instrument;
 
 mod restore_staging;
 mod restore_upgrade_failure;
+mod restore_upgrade;
 
 #[cfg(test)]
 pub(super) use restore_staging::finish_in_place_restore;
@@ -128,6 +129,14 @@ struct StartSandboxContext {
     /// Set only by the runtime upgrade operation, never from the wire: this
     /// cold boot is that upgrade's, and may pass its activation fence.
     runtime_upgrade: Option<crate::db::RuntimeUpgradeOperationId>,
+    /// Set only inside sandbox-manager, never from a wire field: this
+    /// suspended restore cold-boots its checkpoint's disk under a newer
+    /// environment instead of loading its memory.
+    #[expect(
+        dead_code,
+        reason = "the restore intent decode sets it in a later change"
+    )]
+    restore_upgrade: Option<restore_upgrade::RestoreUpgradeTarget>,
     /// Set only by the runtime upgrade operation, never from the wire; see
     /// [`StartAdmission::expected_node_execution`].
     expected_node_execution: Option<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>>,
@@ -464,6 +473,7 @@ impl StartSandboxContext {
             restore_artifact_as_new,
             identity_free_direct_authority: IdentityFreeDirectActivationAuthority::Denied,
             runtime_upgrade: None,
+            restore_upgrade: None,
             expected_node_execution: None,
         })
     }
