@@ -5,6 +5,7 @@ use std::path::Path;
 use futures_util::future::{BoxFuture, join_all};
 use pplx_space_artifact_model::SnapshotArtifact;
 use pplx_space_snapshot_model::ArtifactKind;
+use pplx_space_template_model::{TemplateCachePartition, deterministic_template_received_uuid};
 use tracing::Instrument;
 
 use super::{RestoreCodec, RestoreError, RestoreTransferIdentity, pull_artifact};
@@ -58,12 +59,15 @@ pub(super) async fn stage_btrfs_send_restore(
              cannot identify the parent template subvolume"
         ))
     })?;
-    // The stream's parent is the build the snapshot's binding names: the
-    // lookup prefers its partition, and receive resolves the parent there.
+    // The initial lookup prefers the snapshot binding's partition while the
+    // stream downloads; once `rootfs.btrfs-send` lands on disk, we inspect its
+    // actual parent UUID and strictly fetch the exact missing partition if the
+    // first answer landed elsewhere.
     let environment = sidecar
         .execution
         .as_ref()
         .and_then(|execution| execution.execution().environment());
+    let stream_path = snapshot_dir.join(crate::snapshot_upload::ROOTFS_BTRFS_SEND_FILENAME);
 
     // Template and rootfs availability gate receive; runtime-state downloads
     // are independent. Keep them running while node-manager reconstructs the
@@ -97,20 +101,33 @@ pub(super) async fn stage_btrfs_send_restore(
         }
     }
     run_btrfs_staging(
-        Box::pin(async {
-            ensure_local_template(
-                templates,
-                sandbox_id,
-                owner,
-                template_name,
-                content_hash,
-                environment,
-            )
-            .await
-            .map(drop)
-        }),
+        Box::pin(lookup_local_template(
+            templates,
+            sandbox_id,
+            owner,
+            template_name,
+            content_hash,
+            environment,
+            false,
+        )),
         rootfs_pulls,
         runtime_pulls,
+        |initial_template_dir| {
+            Box::pin(async move {
+                ensure_stream_parent_template(
+                    templates,
+                    sandbox_id,
+                    owner,
+                    template_name,
+                    content_hash,
+                    environment,
+                    initial_template_dir,
+                    &stream_path,
+                )
+                .await
+                .map(drop)
+            })
+        },
         Box::pin(async {
             // Node-manager retains privileged receive and execution fencing.
             crate::btrfs_via_nodemgr::receive_instance(
@@ -164,19 +181,28 @@ pub(super) fn btrfs_restore_artifacts(
     artifacts
 }
 
-pub(super) async fn run_btrfs_staging<'a>(
-    template: BoxFuture<'a, Result<(), RestoreError>>,
+pub(super) async fn run_btrfs_staging<'a, T>(
+    template: BoxFuture<'a, Result<T, RestoreError>>,
     rootfs_pulls: Vec<BoxFuture<'a, Result<(), RestoreError>>>,
     runtime_pulls: Vec<BoxFuture<'a, Result<(), RestoreError>>>,
+    ensure_parent: impl FnOnce(T) -> BoxFuture<'a, Result<(), RestoreError>>,
     receive: BoxFuture<'a, Result<(), RestoreError>>,
 ) -> Result<(), RestoreError> {
     let rootfs = async {
         let (template_result, pulls) = tokio::join!(template, join_all(rootfs_pulls));
         let rootfs_result: Result<(), RestoreError> = pulls.into_iter().collect();
-        let receive_result = if template_result.is_ok() && rootfs_result.is_ok() {
-            receive.await
-        } else {
-            Ok(())
+        let (template_result, receive_result) = match (template_result, &rootfs_result) {
+            (Ok(template_value), Ok(())) => {
+                let ensure_result = ensure_parent(template_value).await;
+                let receive_result = if ensure_result.is_ok() {
+                    receive.await
+                } else {
+                    Ok(())
+                };
+                (ensure_result, receive_result)
+            }
+            (Ok(_), Err(_)) => (Ok(()), Ok(())),
+            (Err(error), _) => (Err(error), Ok(())),
         };
         (template_result, rootfs_result, receive_result)
     };
@@ -190,20 +216,82 @@ pub(super) async fn run_btrfs_staging<'a>(
     receive
 }
 
-/// Ensure the build a `btrfs-send-v1` stream's parent lives in is locally
-/// cached by asking tmplmgr — same RPC the sandbox-create path uses. Returns
-/// the local directory the build lives at.
+/// Ensure the exact cache partition a `btrfs-send-v1` stream's parent lives in
+/// is locally cached before `btrfs receive` runs.
 ///
-/// Receive needs the build in the exact cache partition the stream was
-/// encoded against. For a sandbox in the legacy layout (no environment, or
-/// the initial one), node-manager only looks in the legacy build directory,
-/// because each partition's copy has its own deterministic `received_uuid`.
-/// A plain lookup accepts any partition's build of the digest, so a node that
-/// holds only another environment's twin answers with the twin and pulls
-/// nothing, and receive then fails on every retry. When that happens, ask
-/// again requiring the initial environment's build, which pulls it into the
-/// legacy partition. The first lookup stays plain so a legacy-directory build
-/// bound to another environment, which receive accepts, keeps working.
+/// Each cache partition's copy of `(template_name, content_hash)` carries its
+/// own deterministic `received_uuid`. A plain `GetTemplate` lookup accepts any
+/// cached partition of the digest, so a legacy hit can satisfy an environment
+/// preference (or vice versa) even though `btrfs receive` requires the exact
+/// partition whose `received_uuid` matches the stream's parent.
+///
+/// Inspects the downloaded stream's parent UUID against the deterministic build
+/// UUIDs for `(template_name, content_hash, environment)` — never assuming an
+/// environment-bound sandbox must descend from that environment's partition,
+/// since it can legitimately carry legacy stream ancestry. When the initial
+/// lookup landed outside the proven required partition, issues a strict
+/// `environment_required = true` lookup for that exact partition and verifies
+/// the returned directory. Rejects unknown incremental parent UUIDs safely
+/// without issuing a strict lookup or invoking node-manager.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent restore input for exact stream-parent resolution"
+)]
+pub(super) async fn ensure_stream_parent_template(
+    templates: &dyn crate::template_resolver::TemplateResolver,
+    sandbox_id: &str,
+    owner: &pplx_space_accounts::SandboxOwner,
+    template_name: &str,
+    content_hash: &str,
+    environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+    initial_template_dir: String,
+    stream_path: &Path,
+) -> Result<String, RestoreError> {
+    let stream_parent = read_stream_parent_uuid(sandbox_id, stream_path);
+    let required = match required_parent_partition(
+        template_name,
+        content_hash,
+        environment,
+        &initial_template_dir,
+        stream_parent,
+    )? {
+        ParentResolution::AcceptInitial => return Ok(initial_template_dir),
+        ParentResolution::CachedSibling(dir) => return Ok(dir),
+        ParentResolution::Require(required) => required,
+    };
+    if is_partition_build_dir(&initial_template_dir, content_hash, required) {
+        return Ok(initial_template_dir);
+    }
+    tracing::warn!(
+        sandbox_id,
+        template = template_name,
+        content_hash,
+        template_dir = %initial_template_dir,
+        required_partition = %required,
+        "template lookup answered outside the partition the btrfs-send stream's parent lives in; \
+         requiring the exact parent build"
+    );
+    let strict_environment = strict_lookup_environment(required);
+    let template_dir = lookup_local_template(
+        templates,
+        sandbox_id,
+        owner,
+        template_name,
+        content_hash,
+        Some(strict_environment),
+        true,
+    )
+    .await?;
+    if !is_partition_build_dir(&template_dir, content_hash, required) {
+        return Err(RestoreError::Other(format!(
+            "tmplmgr answered a lookup requiring partition {required} of \
+             {template_name}@{content_hash} with {template_dir}, outside that partition"
+        )));
+    }
+    Ok(template_dir)
+}
+
+#[cfg(test)]
 pub(super) async fn ensure_local_template(
     templates: &dyn crate::template_resolver::TemplateResolver,
     sandbox_id: &str,
@@ -211,8 +299,9 @@ pub(super) async fn ensure_local_template(
     template_name: &str,
     content_hash: &str,
     environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+    stream_path: &Path,
 ) -> Result<String, RestoreError> {
-    let template_dir = lookup_local_template(
+    let initial_template_dir = lookup_local_template(
         templates,
         sandbox_id,
         owner,
@@ -222,52 +311,161 @@ pub(super) async fn ensure_local_template(
         false,
     )
     .await?;
-    let partition = pplx_space_node_runtime_core::catalog::template_cache_partition(environment);
-    if partition != pplx_space_template_model::TemplateCachePartition::Legacy
-        || is_legacy_build_dir(&template_dir, content_hash)
-    {
-        return Ok(template_dir);
-    }
-    tracing::warn!(
-        sandbox_id,
-        template = template_name,
-        content_hash,
-        template_dir = %template_dir,
-        "template lookup answered with another partition's build; requiring the legacy build \
-         the btrfs-send stream's parent lives in"
-    );
-    let initial = pplx_space_node_runtime_core::catalog::initial_environment_reference();
-    let template_dir = lookup_local_template(
+    ensure_stream_parent_template(
         templates,
         sandbox_id,
         owner,
         template_name,
         content_hash,
-        Some(initial),
-        true,
+        environment,
+        initial_template_dir,
+        stream_path,
     )
-    .await?;
-    if !is_legacy_build_dir(&template_dir, content_hash) {
-        return Err(RestoreError::Other(format!(
-            "tmplmgr answered a lookup requiring the legacy build of \
-             {template_name}@{content_hash} with {template_dir}, outside the legacy partition"
-        )));
-    }
-    Ok(template_dir)
+    .await
 }
 
-/// Whether `template_dir` is `content_hash`'s build in the legacy cache
-/// partition: the directory node-manager resolves a legacy-layout receive
-/// against.
-fn is_legacy_build_dir(template_dir: &str, content_hash: &str) -> bool {
+enum ParentResolution {
+    AcceptInitial,
+    CachedSibling(String),
+    Require(TemplateCachePartition),
+}
+
+/// Resolve which cache partition a `btrfs-send-v1` stream requires on this
+/// node from its actual parent UUID and the deterministic build UUIDs for
+/// `(template_name, content_hash, environment)`.
+fn required_parent_partition(
+    template_name: &str,
+    content_hash: &str,
+    environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+    initial_template_dir: &str,
+    stream_parent: Option<uuid::Uuid>,
+) -> Result<ParentResolution, RestoreError> {
+    let bound_partition =
+        pplx_space_node_runtime_core::catalog::template_cache_partition(environment);
+    let Some(stream_parent) = stream_parent else {
+        return Ok(if bound_partition == TemplateCachePartition::Legacy {
+            ParentResolution::Require(TemplateCachePartition::Legacy)
+        } else {
+            ParentResolution::AcceptInitial
+        });
+    };
+    let legacy_uuid = deterministic_template_received_uuid(
+        template_name,
+        &TemplateCachePartition::Legacy.build_dir_name(content_hash),
+    );
+    if stream_parent == legacy_uuid {
+        return Ok(ParentResolution::Require(TemplateCachePartition::Legacy));
+    }
+    if let TemplateCachePartition::Environment(bound_env) = bound_partition {
+        let env_partition = TemplateCachePartition::Environment(bound_env);
+        let env_uuid = deterministic_template_received_uuid(
+            template_name,
+            &env_partition.build_dir_name(content_hash),
+        );
+        if stream_parent == env_uuid {
+            return Ok(ParentResolution::Require(env_partition));
+        }
+        // Preserve mixed-version compatibility for older cross-partition
+        // streams whose parent partition is already cached locally (either
+        // returned directly by tmplmgr or present as a sibling build dir).
+        if let Some(matched_dir) = find_matching_cached_partition_dir(
+            template_name,
+            content_hash,
+            initial_template_dir,
+            stream_parent,
+        ) {
+            return Ok(ParentResolution::CachedSibling(matched_dir));
+        }
+    }
+    Err(RestoreError::Other(format!(
+        "btrfs-send stream parent received_uuid={stream_parent} does not match any \
+         expected template build for {template_name}@{content_hash}"
+    )))
+}
+
+fn find_matching_cached_partition_dir(
+    template_name: &str,
+    content_hash: &str,
+    initial_template_dir: &str,
+    stream_parent: uuid::Uuid,
+) -> Option<String> {
+    let matches_partition = |partition: TemplateCachePartition| {
+        stream_parent
+            == deterministic_template_received_uuid(
+                template_name,
+                &partition.build_dir_name(content_hash),
+            )
+    };
+    if parse_partition_build_dir(initial_template_dir, content_hash).is_some_and(matches_partition)
+    {
+        return Some(initial_template_dir.to_string());
+    }
+    let parent = Path::new(initial_template_dir).parent()?;
+    let entries = std::fs::read_dir(parent).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some((hash, partition)) = TemplateCachePartition::parse_build_dir_name(name_str) else {
+            continue;
+        };
+        if hash == content_hash && matches_partition(partition) {
+            return Some(entry.path().to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn read_stream_parent_uuid(sandbox_id: &str, stream_path: &Path) -> Option<uuid::Uuid> {
+    match std::fs::File::open(stream_path)
+        .and_then(|file| pplx_space_btrfs::send_stream::incremental_parent_uuid(&file))
+    {
+        Ok(parent) => parent,
+        Err(error) => {
+            tracing::warn!(
+                sandbox_id,
+                stream_path = %stream_path.display(),
+                error = %error,
+                "failed to inspect btrfs-send stream header for parent UUID; \
+                 falling back to binding-based parent lookup"
+            );
+            None
+        }
+    }
+}
+
+fn strict_lookup_environment(
+    partition: TemplateCachePartition,
+) -> pplx_space_execution_spec::EnvironmentReference {
+    match partition {
+        TemplateCachePartition::Legacy => {
+            pplx_space_node_runtime_core::catalog::initial_environment_reference()
+        }
+        TemplateCachePartition::Environment(environment) => environment,
+    }
+}
+
+fn parse_partition_build_dir(
+    template_dir: &str,
+    content_hash: &str,
+) -> Option<TemplateCachePartition> {
     Path::new(template_dir)
         .file_name()
         .and_then(|name| name.to_str())
-        .and_then(pplx_space_template_model::TemplateCachePartition::parse_build_dir_name)
-        .is_some_and(|(hash, partition)| {
-            hash == content_hash
-                && partition == pplx_space_template_model::TemplateCachePartition::Legacy
-        })
+        .and_then(TemplateCachePartition::parse_build_dir_name)
+        .filter(|(hash, _)| *hash == content_hash)
+        .map(|(_, partition)| partition)
+}
+
+/// Whether `template_dir` is `content_hash`'s build in `required`'s cache
+/// partition.
+fn is_partition_build_dir(
+    template_dir: &str,
+    content_hash: &str,
+    required: TemplateCachePartition,
+) -> bool {
+    parse_partition_build_dir(template_dir, content_hash) == Some(required)
 }
 
 /// One tmplmgr `GetTemplate` for a restore's parent build. With

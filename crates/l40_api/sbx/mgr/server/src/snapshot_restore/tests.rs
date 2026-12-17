@@ -1340,6 +1340,7 @@ async fn btrfs_staging_receives_as_soon_as_its_inputs_are_ready() {
             transfer(template_ms),
             vec![transfer(rootfs_ms)],
             memory_ms.into_iter().map(transfer).collect(),
+            |()| Box::pin(async { Ok(()) }),
             receive,
         )
         .await
@@ -1352,17 +1353,20 @@ async fn btrfs_staging_receives_as_soon_as_its_inputs_are_ready() {
 async fn btrfs_staging_joins_failures_before_cleanup_and_preserves_error_order() {
     use std::sync::atomic::{AtomicU8, Ordering};
 
-    // Bits name template, rootfs, runtime download, and receive failures.
-    // Combined failures pin the existing diagnostic/cleanup precedence.
+    // Bits name template (1), rootfs (2), runtime download (4), receive (8),
+    // and ensure_parent (16) failures. Combined failures pin the existing
+    // diagnostic/cleanup precedence (ensure_parent keeps template precedence).
     for (failures, expected) in [
         (0, None),
         (1, Some("template")),
         (2, Some("rootfs")),
         (4, Some("runtime")),
         (8, Some("receive")),
+        (16, Some("ensure_parent")),
         (7, Some("template")),
         (6, Some("runtime")),
         (12, Some("runtime")),
+        (20, Some("ensure_parent")),
     ] {
         let completed = AtomicU8::new(0);
         let stage = |bit, name, ms| -> BoxFuture<'_, Result<(), RestoreError>> {
@@ -1381,13 +1385,21 @@ async fn btrfs_staging_joins_failures_before_cleanup_and_preserves_error_order()
             stage(1, "template", 10),
             vec![stage(2, "rootfs", 20)],
             vec![stage(4, "runtime", 100)],
+            |()| stage(16, "ensure_parent", 15),
             stage(8, "receive", 30),
         )
         .await;
+        let expected_completed = if failures & 3 != 0 {
+            7
+        } else if failures & 16 != 0 {
+            23
+        } else {
+            31
+        };
         assert_eq!(
             completed.load(Ordering::Relaxed),
-            if failures & 3 == 0 { 15 } else { 7 },
-            "every transfer must finish, and receive requires both inputs"
+            expected_completed,
+            "every transfer must finish, ensure_parent requires template+rootfs, and receive requires ensure_parent"
         );
         match expected {
             None => result.unwrap(),
@@ -1810,6 +1822,7 @@ async fn restore_template_lookup_uses_validated_owner(
     let bound = pplx_space_execution_spec::EnvironmentReference::new(
         pplx_space_content_digest::Digest::sha256([2; 32]),
     );
+    let stream = write_btrfs_send_stream(None);
     let path = ensure_local_template(
         &templates,
         &id.to_string(),
@@ -1817,6 +1830,7 @@ async fn restore_template_lookup_uses_validated_owner(
         "base",
         "sha256:cached",
         Some(bound),
+        stream.path(),
     )
     .await
     .unwrap();
@@ -1861,24 +1875,134 @@ fn other_environment() -> pplx_space_execution_spec::EnvironmentReference {
     ))
 }
 
-// A node holding only another environment's twin of a legacy-layout
-// snapshot's parent answers a plain lookup with the twin, whose
-// `received_uuid` receive can't use. The restore then requires the initial
-// environment's build, which pulls it into the legacy partition.
+/// Write a minimal `btrfs-send` v1 stream file that
+/// `pplx_space_btrfs::send_stream::incremental_parent_uuid` parses:
+/// `None` writes a full `SUBVOL` stream, `Some(uuid)` writes an incremental
+/// `SNAPSHOT` stream carrying `CLONE_UUID = uuid`.
+fn write_btrfs_send_stream(parent_uuid: Option<uuid::Uuid>) -> tempfile::NamedTempFile {
+    const MAGIC: &[u8] = b"btrfs-stream\0";
+    const SUBVOL_COMMAND: u16 = 1;
+    const SNAPSHOT_COMMAND: u16 = 2;
+    const CLONE_UUID_ATTR: u16 = 20;
+
+    let (cmd, payload) = match parent_uuid {
+        None => (SUBVOL_COMMAND, Vec::new()),
+        Some(uuid) => {
+            let mut attrs = Vec::new();
+            attrs.extend_from_slice(&CLONE_UUID_ATTR.to_le_bytes());
+            attrs.extend_from_slice(&16u16.to_le_bytes());
+            attrs.extend_from_slice(uuid.as_bytes());
+            (SNAPSHOT_COMMAND, attrs)
+        }
+    };
+    let mut bytes = MAGIC.to_vec();
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+    bytes.extend_from_slice(&cmd.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&payload);
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), bytes).unwrap();
+    file
+}
+
+fn build_dir_for(partition: pplx_space_template_model::TemplateCachePartition) -> String {
+    format!("/t/base/{}", partition.build_dir_name(TEMPLATE_HASH))
+}
+
+fn received_uuid_for(partition: pplx_space_template_model::TemplateCachePartition) -> uuid::Uuid {
+    pplx_space_template_model::deterministic_template_received_uuid(
+        "base",
+        &partition.build_dir_name(TEMPLATE_HASH),
+    )
+}
+
+// A node holding only the legacy build satisfies a plain preferred-E1 lookup
+// with the legacy directory, whose received_uuid cannot parent an E1 stream.
+// Inspecting the stream's parent UUID proves E1 is missing and triggers a
+// strict E1 lookup so restore fetches the exact E1 partition.
+#[tokio::test]
+async fn restore_template_lookup_fetches_exact_e1_parent_when_only_legacy_is_cached() {
+    use pplx_space_template_model::TemplateCachePartition;
+    let e1 = other_environment();
+    let e1_partition = TemplateCachePartition::Environment(e1);
+    let e1_dir = build_dir_for(e1_partition);
+    let legacy_dir = LEGACY_BUILD_DIR.to_string();
+    let stream = write_btrfs_send_stream(Some(received_uuid_for(e1_partition)));
+
+    let templates = {
+        let (legacy_dir, e1_dir) = (legacy_dir.clone(), e1_dir.clone());
+        crate::template_resolver::fake::FakeTemplateResolver::answering(move |request| {
+            template_dir_answer(if request.environment_required {
+                e1_dir.clone()
+            } else {
+                legacy_dir.clone()
+            })
+        })
+    };
+
+    let path = ensure_local_template(
+        &templates,
+        &pplx_space_sandbox_model::SandboxId::new().to_string(),
+        &"root@local".parse().unwrap(),
+        "base",
+        TEMPLATE_HASH,
+        Some(e1),
+        stream.path(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(path, e1_dir);
+    let requests = templates.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(!requests[0].environment_required);
+    assert!(requests[1].environment_required);
+    let required = requests[1].template.as_ref().unwrap();
+    assert_eq!(required.environment, Some(e1.to_string()));
+    assert_eq!(required.content_hash.as_deref(), Some(TEMPLATE_HASH));
+}
+
+// A node holding only another environment's twin of a legacy-parent stream
+// answers a plain lookup with the twin, whose `received_uuid` receive can't
+// use. The restore inspects the stream's legacy parent UUID (or falls back on
+// full / unreadable headers for legacy-bound sandboxes) and requires the
+// initial environment's build, which pulls it into the legacy partition — both
+// for legacy-bound sandboxes and for E1-bound sandboxes with legacy ancestry.
 #[rstest::rstest]
-#[case::unbound(None)]
-#[case::initial(Some(pplx_space_node_runtime_core::catalog::initial_environment_reference()))]
+#[case::unbound(None, Some(true))]
+#[case::initial(
+    Some(pplx_space_node_runtime_core::catalog::initial_environment_reference()),
+    Some(true)
+)]
+#[case::initial_full_stream(
+    Some(pplx_space_node_runtime_core::catalog::initial_environment_reference()),
+    Some(false)
+)]
+#[case::e1_bound_legacy_ancestry(Some(other_environment()), Some(true))]
+#[case::unbound_full_stream(None, Some(false))]
+#[case::unbound_corrupt_stream(None, None)]
 #[tokio::test]
 async fn restore_template_lookup_requires_the_legacy_build_over_a_twin(
     #[case] environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+    // Some(true) = incremental legacy parent, Some(false) = full stream, None = corrupt header
+    #[case] stream_kind: Option<bool>,
 ) {
     use pplx_space_template_model::TemplateCachePartition;
     let hash = TEMPLATE_HASH;
-    let twin = format!(
-        "/t/base/{}",
-        TemplateCachePartition::Environment(other_environment()).build_dir_name(hash)
-    );
-    let legacy = format!("/t/base/{hash}");
+    let twin = build_dir_for(TemplateCachePartition::Environment(other_environment()));
+    let legacy = LEGACY_BUILD_DIR.to_string();
+    let stream = match stream_kind {
+        Some(true) => {
+            write_btrfs_send_stream(Some(received_uuid_for(TemplateCachePartition::Legacy)))
+        }
+        Some(false) => write_btrfs_send_stream(None),
+        None => {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), b"not-a-btrfs-stream").unwrap();
+            file
+        }
+    };
     let templates = {
         let (twin, legacy) = (twin.clone(), legacy.clone());
         crate::template_resolver::fake::FakeTemplateResolver::answering(move |request| {
@@ -1897,6 +2021,7 @@ async fn restore_template_lookup_requires_the_legacy_build_over_a_twin(
         "base",
         hash,
         environment,
+        stream.path(),
     )
     .await
     .unwrap();
@@ -1914,22 +2039,95 @@ async fn restore_template_lookup_requires_the_legacy_build_over_a_twin(
     assert_eq!(required.content_hash.as_deref(), Some(hash));
 }
 
-// A plain lookup that already answers with the legacy build, including a
-// legacy-directory build bound to another environment, is used as is; a
-// snapshot bound to another environment takes whatever its partition
-// preference returns, because node-manager also searches that digest's other
-// partitions for it.
+// Matching warm cache and cold-cache pulls that already land in the stream's
+// required partition succeed in a single plain lookup with no redundant fetch,
+// including an E1-bound sandbox with valid legacy stream ancestry when the
+// legacy build is already returned.
 #[rstest::rstest]
-#[case::legacy_build(None, LEGACY_BUILD_DIR)]
-#[case::bound_elsewhere(Some(other_environment()), "/t/base/anything")]
+#[case::warm_legacy(
+    None,
+    pplx_space_template_model::TemplateCachePartition::Legacy,
+    None,
+    Some(pplx_space_template_model::TemplateCachePartition::Legacy)
+)]
+#[case::warm_e1(
+    Some(other_environment()),
+    pplx_space_template_model::TemplateCachePartition::Environment(other_environment()),
+    None,
+    Some(pplx_space_template_model::TemplateCachePartition::Environment(other_environment()))
+)]
+#[case::e1_bound_legacy_ancestry_warm_legacy(
+    Some(other_environment()),
+    pplx_space_template_model::TemplateCachePartition::Legacy,
+    None,
+    Some(pplx_space_template_model::TemplateCachePartition::Legacy)
+)]
+#[case::e1_bound_third_partition_compat(
+    Some(other_environment()),
+    pplx_space_template_model::TemplateCachePartition::Environment(
+        pplx_space_execution_spec::EnvironmentReference::new(
+            pplx_space_content_digest::Digest::sha256([0xee; 32]),
+        )
+    ),
+    None,
+    Some(pplx_space_template_model::TemplateCachePartition::Environment(
+        pplx_space_execution_spec::EnvironmentReference::new(
+            pplx_space_content_digest::Digest::sha256([0xee; 32]),
+        )
+    ))
+)]
+#[case::e1_bound_third_partition_cached_sibling(
+    Some(other_environment()),
+    pplx_space_template_model::TemplateCachePartition::Environment(other_environment()),
+    Some(pplx_space_template_model::TemplateCachePartition::Environment(
+        pplx_space_execution_spec::EnvironmentReference::new(
+            pplx_space_content_digest::Digest::sha256([0xee; 32]),
+        )
+    )),
+    Some(pplx_space_template_model::TemplateCachePartition::Environment(
+        pplx_space_execution_spec::EnvironmentReference::new(
+            pplx_space_content_digest::Digest::sha256([0xee; 32]),
+        )
+    ))
+)]
+#[case::full_stream_bound_elsewhere(
+    Some(other_environment()),
+    pplx_space_template_model::TemplateCachePartition::Environment(other_environment()),
+    None,
+    None
+)]
 #[tokio::test]
 async fn restore_template_lookup_keeps_a_usable_first_answer(
     #[case] environment: Option<pplx_space_execution_spec::EnvironmentReference>,
-    #[case] answer: &'static str,
+    #[case] answered_partition: pplx_space_template_model::TemplateCachePartition,
+    #[case] cached_sibling: Option<pplx_space_template_model::TemplateCachePartition>,
+    #[case] stream_partition: Option<pplx_space_template_model::TemplateCachePartition>,
 ) {
-    let templates = crate::template_resolver::fake::FakeTemplateResolver::new(move || {
-        template_dir_answer(answer.to_string())
-    });
+    let _temp_root;
+    let (answer, expected_path) = if let Some(sibling) = cached_sibling {
+        let root = tempfile::tempdir().unwrap();
+        let answered_dir = root
+            .path()
+            .join(answered_partition.build_dir_name(TEMPLATE_HASH));
+        let sibling_dir = root.path().join(sibling.build_dir_name(TEMPLATE_HASH));
+        std::fs::create_dir_all(&answered_dir).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        let answered_str = answered_dir.to_string_lossy().into_owned();
+        let sibling_str = sibling_dir.to_string_lossy().into_owned();
+        _temp_root = Some(root);
+        (answered_str, sibling_str)
+    } else {
+        _temp_root = None;
+        let dir = build_dir_for(answered_partition);
+        (dir.clone(), dir)
+    };
+    let stream = write_btrfs_send_stream(stream_partition.map(received_uuid_for));
+    let templates = {
+        let answer = answer.clone();
+        crate::template_resolver::fake::FakeTemplateResolver::new(move || {
+            template_dir_answer(answer.clone())
+        })
+    };
 
     let path = ensure_local_template(
         &templates,
@@ -1938,29 +2136,141 @@ async fn restore_template_lookup_keeps_a_usable_first_answer(
         "base",
         TEMPLATE_HASH,
         environment,
+        stream.path(),
     )
     .await
     .unwrap();
 
-    assert_eq!(path, answer);
+    assert_eq!(path, expected_path);
+    assert_eq!(templates.requests().len(), 1);
+}
+
+// Cold cache: neither partition is cached initially. A plain lookup pulls the
+// preferred partition; when that matches the stream parent, restore takes one
+// lookup, and when an E1-bound sandbox carries legacy ancestry, the second
+// strict lookup fetches the missing legacy partition.
+#[rstest::rstest]
+#[case::cold_e1_stream(
+    Some(other_environment()),
+    pplx_space_template_model::TemplateCachePartition::Environment(other_environment()),
+    1
+)]
+#[case::cold_legacy_stream(None, pplx_space_template_model::TemplateCachePartition::Legacy, 1)]
+#[case::cold_e1_bound_with_legacy_stream(
+    Some(other_environment()),
+    pplx_space_template_model::TemplateCachePartition::Legacy,
+    2
+)]
+#[tokio::test]
+async fn restore_template_lookup_cold_cache_fetches_exact_stream_parent(
+    #[case] environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+    #[case] stream_partition: pplx_space_template_model::TemplateCachePartition,
+    #[case] expected_requests: usize,
+) {
+    use pplx_space_template_model::TemplateCachePartition;
+    let stream = write_btrfs_send_stream(Some(received_uuid_for(stream_partition)));
+    // Simulate a cold tmplmgr: pulls whichever partition the request names, or
+    // legacy when unbound.
+    let templates =
+        crate::template_resolver::fake::FakeTemplateResolver::answering(move |request| {
+            let requested_env = request
+                .template
+                .as_ref()
+                .and_then(|t| t.environment.as_deref())
+                .map(|raw| raw.parse().unwrap());
+            let pulled_partition =
+                pplx_space_node_runtime_core::catalog::template_cache_partition(requested_env);
+            template_dir_answer(build_dir_for(pulled_partition))
+        });
+
+    let path = ensure_local_template(
+        &templates,
+        &pplx_space_sandbox_model::SandboxId::new().to_string(),
+        &"root@local".parse().unwrap(),
+        "base",
+        TEMPLATE_HASH,
+        environment,
+        stream.path(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(path, build_dir_for(stream_partition));
+    assert_eq!(templates.requests().len(), expected_requests);
+    if expected_requests == 2 {
+        assert!(!templates.requests()[0].environment_required);
+        assert!(templates.requests()[1].environment_required);
+        assert_eq!(stream_partition, TemplateCachePartition::Legacy);
+    }
+}
+
+// An incremental stream whose parent UUID matches none of the deterministic
+// build UUIDs for `(template_name, content_hash, environment)` is rejected
+// safely without triggering a strict lookup or invoking node-manager receive.
+#[rstest::rstest]
+#[case::unbound_unknown_uuid(None, uuid::Uuid::from_bytes([9; 16]))]
+#[case::e1_bound_unknown_uuid(Some(other_environment()), uuid::Uuid::from_bytes([9; 16]))]
+#[case::unbound_e1_uuid(
+    None,
+    received_uuid_for(pplx_space_template_model::TemplateCachePartition::Environment(
+        other_environment()
+    ))
+)]
+#[tokio::test]
+async fn restore_template_lookup_rejects_unknown_stream_parent_uuid(
+    #[case] environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+    #[case] unknown_parent: uuid::Uuid,
+) {
+    let stream = write_btrfs_send_stream(Some(unknown_parent));
+    let templates = crate::template_resolver::fake::FakeTemplateResolver::new(move || {
+        template_dir_answer(LEGACY_BUILD_DIR.to_string())
+    });
+
+    let error = ensure_local_template(
+        &templates,
+        &pplx_space_sandbox_model::SandboxId::new().to_string(),
+        &"root@local".parse().unwrap(),
+        "base",
+        TEMPLATE_HASH,
+        environment,
+        stream.path(),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        error.to_string().contains(&unknown_parent.to_string()),
+        "{error}"
+    );
     assert_eq!(templates.requests().len(), 1);
 }
 
 // A template-manager that ignores `environment_required` answers the second
-// lookup with the twin again; receive would fail against it, so the restore
-// fails here with the reason instead.
+// lookup outside the required partition again; receive would fail against it,
+// so the restore fails here with the reason instead.
+#[rstest::rstest]
+#[case::required_legacy(
+    None,
+    pplx_space_template_model::TemplateCachePartition::Legacy,
+    pplx_space_template_model::TemplateCachePartition::Environment(other_environment())
+)]
+#[case::required_e1(
+    Some(other_environment()),
+    pplx_space_template_model::TemplateCachePartition::Environment(other_environment()),
+    pplx_space_template_model::TemplateCachePartition::Legacy
+)]
 #[tokio::test]
-async fn restore_template_lookup_refuses_a_twin_for_a_required_legacy_build() {
-    use pplx_space_template_model::TemplateCachePartition;
-    let hash = TEMPLATE_HASH;
-    let twin = format!(
-        "/t/base/{}",
-        TemplateCachePartition::Environment(other_environment()).build_dir_name(hash)
-    );
+async fn restore_template_lookup_refuses_wrong_partition_after_strict_lookup(
+    #[case] environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+    #[case] required_partition: pplx_space_template_model::TemplateCachePartition,
+    #[case] wrong_partition: pplx_space_template_model::TemplateCachePartition,
+) {
+    let wrong_dir = build_dir_for(wrong_partition);
+    let stream = write_btrfs_send_stream(Some(received_uuid_for(required_partition)));
     let templates = {
-        let twin = twin.clone();
+        let wrong_dir = wrong_dir.clone();
         crate::template_resolver::fake::FakeTemplateResolver::new(move || {
-            template_dir_answer(twin.clone())
+            template_dir_answer(wrong_dir.clone())
         })
     };
 
@@ -1969,14 +2279,15 @@ async fn restore_template_lookup_refuses_a_twin_for_a_required_legacy_build() {
         &pplx_space_sandbox_model::SandboxId::new().to_string(),
         &"root@local".parse().unwrap(),
         "base",
-        hash,
-        None,
+        TEMPLATE_HASH,
+        environment,
+        stream.path(),
     )
     .await
     .unwrap_err();
 
     assert!(
-        error.to_string().contains("outside the legacy partition"),
+        error.to_string().contains("outside that partition"),
         "{error}"
     );
     assert_eq!(templates.requests().len(), 2);
