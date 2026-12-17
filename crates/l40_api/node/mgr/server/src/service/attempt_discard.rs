@@ -4,18 +4,15 @@
 //! refused rather than deleting the displaced original that now holds the
 //! clone's name. Retiring that original stays with `DeleteBtrfsSnapshot`.
 use std::fs::File;
-use std::os::unix::fs::MetadataExt;
 
 use pplx_space_sandbox_model::sandbox_storage::DiskFile;
 use tonic::{Request, Response, Status};
 
-use super::commit_exchange::{FileIdentity, file_identity, jail_rootfs};
+use super::commit_exchange::{FileIdentity, jail_rootfs};
 use super::launch_source::{self, AttemptDisk, AttemptDiskState};
 use super::{ALLOW_NODE_ADMIN_OR_SBXMGR, NodeManagerService, artifact_fs, trusted_paths};
-use crate::clone_cleanup::{CloneDisposalError, remove_identified_at};
+use crate::clone_cleanup::{CloneDisposalError, destroy_pinned_subvolume};
 use crate::proto::{DiscardAttemptDiskRequest, DiscardAttemptDiskResponse};
-
-const ROOTFS: &str = "rootfs.ext4";
 
 /// A refusal whose message starts with the observed state, so it can be
 /// matched in logs.
@@ -23,16 +20,18 @@ fn refuse(state: &str, name: &str, why: &str) -> Status {
     Status::failed_precondition(format!("{state}: attempt disk {name} {why}"))
 }
 
-/// Delete `disk`'s clone if it's a snapshot of the current `instance/` and
-/// `booted` isn't its rootfs. Returns whether a clone was deleted. Every
-/// other target is refused and left as it was.
+/// Delete `disk`'s clone if it's a writable snapshot of the current
+/// `instance/` that `booted` doesn't live on. Returns whether a clone was
+/// deleted. Every other target is refused and left as it was. The delete goes
+/// by ID through the descriptor lineage was proved on, so a name swapped in
+/// meanwhile is never the one deleted.
 pub(super) fn discard_in(
     sandbox: &File,
     disk: &AttemptDisk,
     booted: Option<FileIdentity>,
 ) -> Result<bool, Status> {
     let name = disk.snapshot_name();
-    let Some((snapshots, instance, clone)) = launch_source::open_parts(sandbox, &name)? else {
+    let Some((_, instance, clone)) = launch_source::open_parts(sandbox, &name)? else {
         return Ok(false);
     };
     match launch_source::state_of(&instance, &clone) {
@@ -47,11 +46,21 @@ pub(super) fn discard_in(
         Ok(AttemptDiskState::Absent) => return Ok(false),
         Err(error) => return Err(refuse("UNRELATED", &name, error.message())),
     }
-    if booted.is_some() && booted == file_identity(&clone, ROOTFS)? {
+    // Each btrfs subvolume has its own st_dev, so this holds even after the
+    // bound rootfs is renamed or replaced inside the clone.
+    let clone_dev = nix::sys::stat::fstat(&clone)
+        .map_err(|errno| artifact_fs::error(std::io::Error::from(errno)))?
+        .st_dev;
+    if booted.is_some_and(|(dev, _)| dev == clone_dev) {
+        return Err(refuse("PENDING_BOOTED", &name, "holds the jail's rootfs"));
+    }
+    // Attempt clones are writable; a read-only one is an ordinary snapshot
+    // under the attempt's name, not this attempt's disk.
+    if artifact_fs::btrfs::is_readonly(&clone).map_err(artifact_fs::error)? {
         return Err(refuse(
-            "PENDING_BOOTED",
+            "READONLY",
             &name,
-            "is the running VM's rootfs",
+            "is read-only, so it isn't an attempt clone",
         ));
     }
     for file in launch_source::ENCRYPTED_DISK_FILES {
@@ -63,18 +72,14 @@ pub(super) fn discard_in(
             ));
         }
     }
-    let identity = clone.metadata().map_err(artifact_fs::error)?;
-    remove_identified_at(
-        &snapshots,
-        name.as_ref(),
-        Some((identity.dev(), identity.ino())),
-    )
-    .map_err(|error| match error {
-        CloneDisposalError::RootIdentity => Status::aborted(format!(
-            "attempt disk {name} changed during its discard; retry"
-        )),
-        error => artifact_fs::error(error),
-    })
+    match destroy_pinned_subvolume(&clone) {
+        Ok(true) => Ok(true),
+        Ok(false) => Err(refuse("UNRELATED", &name, "isn't a subvolume root")),
+        Err(CloneDisposalError::Io(error)) if error.raw_os_error() == Some(libc::ENOTEMPTY) => {
+            Err(refuse("NESTED", &name, "holds another subvolume"))
+        }
+        Err(error) => Err(artifact_fs::error(error)),
+    }
 }
 
 impl NodeManagerService {

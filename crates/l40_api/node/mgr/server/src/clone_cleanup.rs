@@ -144,6 +144,13 @@ pub(crate) fn remove_at(parent: &File, name: &OsStr) -> Result<bool, CloneDispos
     remove_identified_at(parent, name, None)
 }
 
+/// Delete the subvolume `directory` pins, by ID and without recursion: one
+/// holding a nested subvolume fails with ENOTEMPTY rather than taking it too.
+/// Returns false when `directory` isn't a subvolume root.
+pub(crate) fn destroy_pinned_subvolume(directory: &File) -> Result<bool, CloneDisposalError> {
+    delete_subvolume(directory)
+}
+
 /// [`remove_at`] for a directory a caller already checked: with `expected`,
 /// only the directory with that `(st_dev, st_ino)` is removed.
 pub(crate) fn remove_identified_at(

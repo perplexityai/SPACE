@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use super::*;
 use crate::service::artifact_fs::btrfs;
 use crate::service::commit_exchange::commit_in;
+use crate::service::commit_exchange::file_identity;
 
+const ROOTFS: &str = "rootfs.ext4";
 const SANDBOX: &str = "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f";
 const ATTEMPT: &str = "0193d1f4-6a2b-7c3d-8e4f-000000000001";
 
@@ -162,6 +164,11 @@ fn a_booted_unrelated_or_encrypted_clone_is_refused_unchanged() {
     let Some(fx) = Fixture::new() else { return };
     let booted = fx.make_clone();
     refused(fx.discard(booted), "PENDING_BOOTED");
+    // The jail's bind keeps the inode after its source is renamed away.
+    let moved = fx.clone_path().join("moved.ext4");
+    std::fs::rename(fx.clone_path().join(ROOTFS), &moved).unwrap();
+    refused(fx.discard(booted), "PENDING_BOOTED");
+    std::fs::rename(&moved, fx.clone_path().join(ROOTFS)).unwrap();
     assert_eq!(bytes(&fx.clone_path()), b"E1");
     std::fs::write(fx.clone_path().join("cow.luks"), b"header").unwrap();
     refused(fx.discard(None), "ENCRYPTED");
@@ -206,4 +213,25 @@ async fn a_discard_needs_a_fence_and_is_refused_as_busy_during_other_artifact_wo
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
     drop(held);
+}
+
+#[test]
+#[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
+fn a_read_only_stand_in_or_a_nested_subvolume_is_refused_unchanged() {
+    let Some(fx) = Fixture::new() else { return };
+    // An ordinary snapshot moved under the attempt's name isn't its clone.
+    fx.sibling(&fx.disk.snapshot_name());
+    refused(fx.discard(None), "READONLY");
+    assert_eq!(bytes(&fx.clone_path()), b"E0");
+    artifact_fs::remove_at(&fx.dir("snapshots"), fx.disk.snapshot_name().as_ref()).unwrap();
+    fx.make_clone();
+    btrfs::create(
+        &fx.dir(&format!("snapshots/{}", fx.disk.snapshot_name())),
+        "inner".as_ref(),
+    )
+    .unwrap();
+    refused(fx.discard(None), "NESTED");
+    assert_eq!(bytes(&fx.clone_path()), b"E1");
+    assert!(fx.clone_path().join("inner").is_dir());
+    fx.remove_subvolumes();
 }

@@ -170,12 +170,14 @@ service NodeManager {
   // of the current instance/ that the running VM doesn't boot from. The check
   // and the delete are one operation, serialized with CommitAttemptDisk, so a
   // discard delivered or retried after a commit is refused instead of deleting
-  // the displaced original under the same name. A committed, booted,
-  // unrelated or encrypted clone fails with FAILED_PRECONDITION, unchanged.
-  // An absent one returns was_present = false, so a retry is safe. Not gated
-  // by the attempt-disk switch, so existing attempts can still be settled. A
-  // node-manager without it returns UNIMPLEMENTED, and callers must not fall
-  // back to DeleteBtrfsSnapshot.
+  // the displaced original under the same name. A committed, read-only,
+  // unrelated, encrypted or nested clone, or one still bound into the jail
+  // even after its VM stopped, fails with FAILED_PRECONDITION, unchanged, and
+  // the message starts with the observed state. An absent one returns
+  // was_present = false, so a retry is safe. The execution fence is required.
+  // Not gated by the attempt-disk switch, so existing attempts can still be
+  // settled. A node-manager without it returns UNIMPLEMENTED, and callers
+  // must not fall back to DeleteBtrfsSnapshot.
   rpc DiscardAttemptDisk(DiscardAttemptDiskRequest) returns (DiscardAttemptDiskResponse);
   // Get exclusive disk usage for a batch of sandboxes.
   rpc GetDiskUsage(GetDiskUsageRequest) returns (GetDiskUsageResponse);
