@@ -785,17 +785,19 @@ def wait_for_report_after(
     args: argparse.Namespace, plan: dict[str, Any], done_at: int, *, draining: bool
 ) -> dict[str, Any]:
     """The state once the planned drain has a report stored after `done_at`,
-    by the database clock. With `draining`, every read passes the full node
-    gate; without it (the closing count), the drain only has to be the same
-    v2 drain, which may have reached `drained`."""
+    by the database clock. With `draining`, that report must pass the full
+    node gate (an older one proves nothing either way); without it (the
+    closing count), the drain only has to be the same v2 drain, which may
+    have reached `drained`."""
     deadline = time.monotonic() + args.canary_wait_seconds
     while True:
         state = read_node_state(args, plan["node_id"])
         reported_at: Any
         if draining:
-            identity, _ = gate_node(state)
-            gate_same_drain(plan, identity)
-            reported_at = identity.reported_at
+            reported_at = stored_report(state).get("reported_at") if len(state["nodes"]) == 1 else None
+            if type(reported_at) is int and reported_at > done_at:
+                identity, _ = gate_node(state)
+                gate_same_drain(plan, identity)
         else:
             nodes = state["nodes"]
             if len(nodes) != 1:
@@ -817,6 +819,20 @@ def wait_for_report_after(
         if time.monotonic() >= deadline:
             raise Refusal(f"no report stored within {args.canary_wait_seconds}s")
         time.sleep(args.poll_seconds)
+
+
+def only_own_orphan_dirs(state: dict[str, Any], deleted_ids: set[str]) -> bool:
+    """Whether the stored report blocks on nothing but the cache directories
+    of ids this run deleted: the node's orphan scan runs before it reads the
+    rows, so a delete between the two reads leaves one report naming the
+    deleted sandbox's directory, though both are gone."""
+    if len(state["nodes"]) != 1:
+        return False
+    report = stored_report(state)
+    blocked = report.get("blocked") or []
+    own = {f"orphan cache directory {SANDBOX_CACHE_DIR}/{sid}" for sid in deleted_ids}
+    reasons = [b.get("reason") if isinstance(b, dict) else b for b in blocked]
+    return bool(reasons) and type(report.get("reported_at")) is int and all(r in own for r in reasons)
 
 
 def run_apply(args: argparse.Namespace) -> int:
@@ -875,6 +891,14 @@ def run_apply(args: argparse.Namespace) -> int:
         its cache through the one sandbox-manager pod resolved here; that pod,
         to delete it through, or None to leave it."""
         fresh_state = read_node_state(args, plan["node_id"], evidence_for=item["sandbox_id"])
+        if only_own_orphan_dirs(fresh_state, {d["sandbox_id"] for d in deleted}):
+            # Once: a report stored after this one must not block at all.
+            print("the node's report blocks only on cache directories of ids this run "
+                  "deleted; waiting for its next report")
+            wait_for_report_after(
+                args, plan, stored_report(fresh_state)["reported_at"], draining=True
+            )
+            fresh_state = read_node_state(args, plan["node_id"], evidence_for=item["sandbox_id"])
         fresh_identity, _ = gate_node(fresh_state)
         gate_same_drain(plan, fresh_identity)
         manager = manager_pod_for(args, fresh_identity.k8s_node_name, require_running=True)

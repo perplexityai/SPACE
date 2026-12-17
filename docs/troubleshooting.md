@@ -403,8 +403,13 @@ other reasons, including these with a suffix, are skipped.
 4. `apply --context <ctx> --plan <dir>/plan.json --run-id <id>` prints what it
    would run; add `--live` to delete. Before each delete it re-reads the drain
    and deletes the id only while it is planned and still selected with
-   unchanged evidence. Each re-proof reads the node's stored report, the
-   control-plane evidence for that one id, and only this node's sandbox pods.
+   unchanged evidence. Each delete still reads the node's stored report and
+   the control-plane evidence for its one id, this node's sandbox pods, the
+   sandbox-manager pod lookup and the record's cache directory, then runs the
+   delete. The node's orphan scan runs before it reads its rows, so one report
+   can block on the cache directory of an id the run just deleted: when every
+   `blocked` entry is exactly such a directory, `apply` waits once for the next
+   report, and stops if that one still blocks.
    `apply` can run while the drain is still suspending running sandboxes. It
    deletes a canary of each shape first and waits for the next stored report
    to drop them; only a `created` or `restoring` entry whose reason changed

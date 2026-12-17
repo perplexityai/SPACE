@@ -195,6 +195,14 @@ class Db:
             (json.dumps(pending), NODE_ID),
         )
 
+    def set_blocked(self, blocked: list[dict[str, Any]]) -> None:
+        """The stored report's `blocked`, as the node's last report gave it."""
+        self.run(
+            "UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,blocked}', %s::jsonb) "
+            "WHERE id = %s",
+            (json.dumps(blocked), NODE_ID),
+        )
+
     def pending(self) -> list[dict[str, Any]]:
         return list(self.one("SELECT drain_status->'report'->'pending' FROM nodes WHERE id = %s", (NODE_ID,)))
 
@@ -262,6 +270,8 @@ class FakeKubectl:
         self.served: set[str] = {MANAGER_POD}
         self.fail_psql = False
         self.state_reads: list[tuple[int, set[str]]] = []
+        # The `blocked` of the report stored after a delete; None: unchanged.
+        self.blocked_next: list[dict[str, Any]] | None = None
         self.on_manager_lookup: Callable[[int], None] | None = None
         self.delete_exit: dict[str, int] = {}
         # sandbox_id -> (stdout, exit) of the read; unlisted: no local capture.
@@ -331,6 +341,8 @@ class FakeKubectl:
         pending = self.report_after_delete()
         time.sleep(1.02 - time.time() % 1)
         self.db.store_report(pending)
+        if self.blocked_next is not None:
+            self.db.set_blocked(self.blocked_next)
 
     def deletes(self) -> list[str]:
         return [c[c.index("delete") + 1] for c in self.calls if prune.SBXMGR_BIN in c]
@@ -774,6 +786,7 @@ class ClearDrainUndrivenRecordsTests(unittest.TestCase):
                 last = max(n for n, _ in self.kubectl.state_reads if n <= at)
                 ids = next(e for n, e in self.kubectl.state_reads if n == last)
                 self.assertEqual(ids, {call[call.index("delete") + 1]})
+        self.assertEqual(self.kubectl.deletes(), [sid(1), sid(2)])
 
     def test_created_lifecycle_rule(self) -> None:
         self.db.sandbox(sid(1), "creating")
@@ -1053,6 +1066,68 @@ class ClearDrainUndrivenRecordsTests(unittest.TestCase):
         self.assertEqual(self.kubectl.deletes(), [sid(1)])
         self.assertIn("predates the last delete", err)
         self.assertIn("remaining pending: 1", out)
+
+    # -- a delete's own directory in the next report -------------------------
+
+    @staticmethod
+    def orphan_dir(sandbox_id: str, suffix: str = "") -> dict[str, str]:
+        return {"reason": f"orphan cache directory {tool.SANDBOX_CACHE_DIR}/{sandbox_id}{suffix}"}
+
+    def run_with_blocked_after_first_delete(
+        self, blocked: list[dict[str, str]], next_blocked: list[dict[str, str]] | None
+    ) -> tuple[int, str, str]:
+        self.planned([1, 2, 3])
+
+        def after(deleted: str) -> None:
+            if deleted == sid(1):
+                self.db.set_blocked(blocked)
+                self.kubectl.blocked_next = next_blocked
+            else:
+                self.kubectl.blocked_next = None
+
+        self.kubectl.on_delete = after
+        return self.apply("--live", "--canary", "5")
+
+    def test_own_deleted_directory_blocking_one_report_is_waited_out(self) -> None:
+        code, out, err = self.run_with_blocked_after_first_delete([self.orphan_dir(sid(1))], [])
+        self.assertEqual(code, 0, err)
+        self.assertIn("waiting for its next report", out)
+        self.assertEqual(self.kubectl.deletes(), [sid(1), sid(2), sid(3)])
+
+    def test_own_deleted_directory_still_blocking_after_the_wait_stops(self) -> None:
+        code, _, err = self.run_with_blocked_after_first_delete(
+            [self.orphan_dir(sid(1))], [self.orphan_dir(sid(1))]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn(f"re-proof refused before {sid(2)}: the node reports blocked", err)
+        self.assertEqual(self.kubectl.deletes(), [sid(1)])
+        self.assertEqual([(r["sandbox_id"], r["action"]) for r in self.results()], [(sid(1), "deleted")])
+
+    def test_another_ids_directory_blocking_stops_at_once(self) -> None:
+        for blocked in ([self.orphan_dir(sid(9))], [self.orphan_dir(sid(1), ".old")]):
+            with self.subTest(blocked[0]["reason"]):
+                self.setUp()
+                code, out, err = self.run_with_blocked_after_first_delete(blocked, [])
+                self.assertEqual(code, 1)
+                self.assertNotIn("waiting for its next report", out)
+                self.assertIn(f"re-proof refused before {sid(2)}: the node reports blocked", err)
+                self.assertEqual(self.kubectl.deletes(), [sid(1)])
+
+    def test_own_directory_with_another_blocked_entry_stops_at_once(self) -> None:
+        code, out, err = self.run_with_blocked_after_first_delete(
+            [self.orphan_dir(sid(1)), {"reason": "orphan inventory scan failed: synthetic"}], []
+        )
+        self.assertEqual(code, 1)
+        self.assertNotIn("waiting for its next report", out)
+        self.assertIn("orphan inventory scan failed: synthetic", err)
+        self.assertEqual(self.kubectl.deletes(), [sid(1)])
+
+    def test_plan_refuses_an_orphan_directory_it_did_not_cause(self) -> None:
+        self.planned([1])
+        self.db.set_blocked([self.orphan_dir(sid(1))])
+        self.assertEqual(self.apply("--live")[0], 2)  # the first gate
+        self.assertEqual(self.plan()[0], 2)
+        self.assertEqual(self.kubectl.deletes(), [])
 
     # -- the canary ------------------------------------------------------------
 
