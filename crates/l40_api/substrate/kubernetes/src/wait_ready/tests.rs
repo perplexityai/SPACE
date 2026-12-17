@@ -202,8 +202,13 @@ async fn reflector_resolves_pod_ip_without_kube_gets_or_watches(
     let (substrate, writer, events_tx) =
         build_reflector_substrate(db.pool.clone(), client, Some(&worker));
 
+    // Keep `events_tx` alive across `wait_create_ip`: dropping the last sender
+    // when `driver` exits closes `PodEvents`, causing `pod_reflector_degrade_at`
+    // to arm a fallback GET after `TEST_REFLECTOR_WAIT` (20ms) while
+    // `node_reported_pod_ip` is still in flight.
     let driver = tokio::spawn({
         let writer = Arc::clone(&writer);
+        let events_tx = events_tx.clone();
         async move {
             tokio::task::yield_now().await;
             let mut unscheduled = sandbox_pod(pod_name, pod_uid, sandbox_id, 1, "Pending", None);
@@ -245,6 +250,7 @@ async fn reflector_resolves_pod_ip_without_kube_gets_or_watches(
         .await?
         .expect("pod IP resolved");
     driver.await?;
+    drop(events_tx);
 
     assert_no_kube_gets_or_watches(&log);
     let expected = match mode {
