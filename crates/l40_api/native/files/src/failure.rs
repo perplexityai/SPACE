@@ -235,22 +235,21 @@ fn error_reason(status: &tonic::Status) -> Option<ErrorReason> {
         (tonic::Code::FailedPrecondition, _) => {}
         _ => return None,
     }
+    // The guest's own refusals first: the not-a-directory refusal ends with
+    // a path, which may itself end like an `io::Error` rendering.
     let message = status.message();
-    if let Some(errno) = guest_errno(message) {
-        return errno_reason(errno);
-    }
     match message {
         guest_status::IDEMPOTENCY_KEY_EXPIRED_MESSAGE => Some(ErrorReason::IdempotencyKeyExpired),
         guest_status::OUTCOME_UNKNOWN_MESSAGE => Some(ErrorReason::OutcomeUnknown),
         guest_status::PROCESS_STDIN_CLOSED_MESSAGE => Some(ErrorReason::ProcessInputClosed),
         guest_status::PROCESS_NOT_PTY_MESSAGE => Some(ErrorReason::ProcessNotPty),
-        message if message.ends_with(guest_status::IDEMPOTENCY_KEY_REQUIRED_MESSAGE_SUFFIX) => {
-            Some(ErrorReason::IdempotencyKeyRequired)
-        }
         message if message.starts_with(guest_status::NOT_A_DIRECTORY_MESSAGE_PREFIX) => {
             Some(ErrorReason::NotADirectory)
         }
-        _ => None,
+        message if message.ends_with(guest_status::IDEMPOTENCY_KEY_REQUIRED_MESSAGE_SUFFIX) => {
+            Some(ErrorReason::IdempotencyKeyRequired)
+        }
+        message => guest_errno(message).and_then(errno_reason),
     }
 }
 

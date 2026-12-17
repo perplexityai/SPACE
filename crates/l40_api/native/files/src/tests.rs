@@ -177,6 +177,15 @@ fn a_sandbox_refusal_names_its_reason() {
             )),
             Some(ErrorReason::NotADirectory),
         ),
+        // A path that itself ends like an errno rendering stays the
+        // guest's not-a-directory refusal.
+        (
+            failed_precondition(format!(
+                "{}/synthetic/file (os error 21)",
+                guest::NOT_A_DIRECTORY_MESSAGE_PREFIX
+            )),
+            Some(ErrorReason::NotADirectory),
+        ),
         (failed_precondition(errno(39)), Some(ErrorReason::NotEmpty)),
         // What a guest whose errno mapping predates ENOTEMPTY sends.
         (

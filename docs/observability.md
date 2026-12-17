@@ -872,8 +872,9 @@ it is absent when traces are off, and a proxied sandbox service's own
 
 ## Native 4xx error reasons
 
-A Native API 4xx answers with a bounded `error_reason` saying why it was
-refused, so a 400, 409 or 412 can be broken down without logs. The
+For a Native API 4xx, SPACE records a bounded `error_reason` saying why it was
+refused, so a 400, 409 or 412 can be broken down without logs. It is
+telemetry only: the response body and its error envelope do not carry it. The
 `http.server` span records it as `space.error_reason`, next to
 `space.response_origin` and `space.response_kind`. The space-api route metrics
 `sandbox.api.latency_ms` and `sandbox.api.request_error` carry it as the
