@@ -10,20 +10,12 @@ import {
 import { ApiError, adminApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import {
-  type Limits, MIN_RPS, limitChanges, limitsDocument, publicRoutes, readLimits,
-  requestGenerations, validRate,
+  type Limits, type StoredLimits, MIN_RPS, limitChanges, limitsDocument, limitsUpdate,
+  loadLimits, publicRoutes, repairError, requestGenerations, validRate,
 } from '@/lib/rate-limits';
 
 const { Title, Text } = Typography;
 const endpoint = '/v1/rate-limits';
-
-interface StoredLimits {
-  limits: string | null;
-  version: string | null;
-  updated_by: string | null;
-  updated_at: string | null;
-  default_rps: number;
-}
 
 function RouteName({ route }: { route: string }) {
   if (route === 'default') return <Text strong>Default per route</Text>;
@@ -69,8 +61,8 @@ export default function RateLimitsPage() {
   const { modal, message } = App.useApp();
   const { cluster } = useAuth();
   const { token } = theme.useToken();
-  const [stored, setStored] = useState<StoredLimits | null>(null);
-  const [saved, setSaved] = useState<Limits>(new Map());
+  const [loaded, setLoaded] = useState<ReturnType<typeof loadLimits> | null>(null);
+  const [replacement, setReplacement] = useState('');
   const [draft, setDraft] = useState<Limits>(new Map());
   const [catalog, setCatalog] = useState<string[] | null>(null);
   const [query, setQuery] = useState('');
@@ -84,10 +76,10 @@ export default function RateLimitsPage() {
   const generations = useRef(requestGenerations());
 
   function accept(body: StoredLimits) {
-    const limits = readLimits(body.limits);
-    setSaved(limits);
-    setDraft(limits);
-    setStored(body);
+    const next = loadLimits(body);
+    setLoaded(next);
+    if (next.saved) setDraft(next.saved);
+    else setReplacement(body.limits ?? '');
     setError(null);
   }
 
@@ -118,10 +110,14 @@ export default function RateLimitsPage() {
   }, []);
 
   const busy = loading || saving;
-  const changes = limitChanges(saved, draft);
+  const stored = loaded?.stored;
+  const repairing = loaded?.saved === null;
+  const problem = repairing ? repairError(replacement) : null;
+  const saved = loaded?.saved ?? new Map<string, string>();
+  const changes = repairing ? [] : limitChanges(saved, draft);
   const changed = new Set(changes);
-  const dirty = changes.length > 0;
-  const valid = Array.from(draft.values()).every(validRate);
+  const dirty = repairing ? replacement !== stored?.limits : changes.length > 0;
+  const valid = repairing ? !problem && dirty : Array.from(draft.values()).every(validRate);
   const fallback = String(stored?.default_rps ?? 1000);
   const defaultRate = draft.get('default') ?? fallback;
   const search = query.trim().toLowerCase();
@@ -159,18 +155,16 @@ export default function RateLimitsPage() {
   }
 
   async function save() {
-    if (!stored || !valid || busy) return;
+    if (!loaded || !valid || busy) return;
     setSaving(true);
     try {
-      const body = await adminApi.put<StoredLimits>(endpoint, {
-        limits: limitsDocument(draft), version: stored.version,
-      });
+      const body = await adminApi.put<StoredLimits>(endpoint, limitsUpdate(loaded, repairing ? replacement : draft));
       accept(body);
       if (filter === 'Pending') showRoutes('All routes', '');
       message.success('Saved. API pod rotation requested.');
     } catch (err) {
       setError(err instanceof ApiError && err.status === 409
-        ? 'Another operator saved changes. Copy your draft from View JSON, reload, then reapply your edits.'
+        ? `Another operator saved changes. Copy your draft${repairing ? '' : ' from View JSON'}, reload, then reapply your edits.`
         : err instanceof Error ? err.message : 'Failed to save rate limits');
     } finally {
       setDialog(null);
@@ -211,13 +205,29 @@ export default function RateLimitsPage() {
           <Text type="secondary">Requests per second (RPS) per public route, shared across the cluster.</Text>
         </div>
         <Space>
-          <Button type="text" icon={<CodeOutlined aria-hidden />} disabled={!stored || !valid || busy}
-            onClick={() => setDialog('json')}>View JSON</Button>
+          {!repairing && <Button type="text" icon={<CodeOutlined aria-hidden />} disabled={!stored || !valid || busy}
+            onClick={() => setDialog('json')}>View JSON</Button>}
           <Button icon={<ReloadOutlined aria-hidden />} onClick={reload} loading={loading} disabled={saving}>Reload</Button>
         </Space>
       </Flex>
       {error && <Alert type="error" showIcon title={error} />}
-      {stored && <>
+      {repairing && <Flex vertical gap={16} style={panel}>
+        <Alert type="warning" showIcon title="The saved rate limits are invalid."
+          description="Correct the JSON below to reopen the route editor. Saving replaces the entire document." />
+        <Flex vertical gap={6}>
+          <Text strong><label htmlFor="limits-repair">Repair rate limits</label></Text>
+          <Input.TextArea id="limits-repair" aria-label="Repair rate limits" spellCheck={false}
+            aria-invalid={!!problem} aria-describedby="repair-status" status={problem ? 'error' : undefined}
+            style={{ fontFamily: token.fontFamilyCode }} autoSize={{ minRows: 6, maxRows: 18 }}
+            disabled={busy} value={replacement} onChange={event => setReplacement(event.target.value)} />
+          <Text id="repair-status" type={problem ? 'danger' : 'secondary'}>{problem ?? 'Saving rotates the API pods.'}</Text>
+        </Flex>
+        <Flex justify="end" gap={12}>
+          {dirty && <Button disabled={busy} onClick={() => setReplacement(stored?.limits ?? '')}>Discard changes</Button>}
+          <Button type="primary" disabled={!valid || busy} onClick={() => setDialog('review')}>Review repair</Button>
+        </Flex>
+      </Flex>}
+      {stored && !repairing && <>
         <Flex justify="space-between" align="center" gap={12} wrap style={panel}>
           <Flex vertical>
             <Text strong style={{ fontSize: 16 }}>Default per route</Text>
@@ -280,14 +290,18 @@ export default function RateLimitsPage() {
           </Space>
         </Flex>
       </>}
-      <Modal open={dialog === 'review'} width={840} title={dirty
+      <Modal open={dialog === 'review'} width={840} title={repairing ? 'Replace the saved rate limits?' : dirty
         ? `Review ${changes.length} change${changes.length === 1 ? '' : 's'}` : 'Save again and retry rotation?'}
         onCancel={() => !saving && setDialog(null)} cancelText="Back to editing"
         okText="Save and rotate pods" onOk={save} confirmLoading={saving}
         cancelButtonProps={{ disabled: saving }} closable={!saving}>
         <Flex vertical gap={16}>
           <Text type="secondary">{cluster?.name} · Requests per second per route</Text>
-          {dirty && <Table<string> size="middle" dataSource={changes} rowKey={key => key}
+          {repairing && <Typography.Paragraph>
+            This replaces all saved limits. Routes without an override will use the default.
+            <pre style={{ maxHeight: '40vh', overflow: 'auto' }}>{replacement}</pre>
+          </Typography.Paragraph>}
+          {!repairing && dirty && <Table<string> size="middle" dataSource={changes} rowKey={key => key}
             pagination={false} scroll={{ x: 720, y: 360 }}
             columns={[routeColumn, changeColumn, savedColumn,
               { key: 'arrow', width: 42, render: () => <ArrowRightOutlined /> },
@@ -298,7 +312,7 @@ export default function RateLimitsPage() {
         </Flex>
       </Modal>
       <Modal open={dialog === 'json'} title="Draft JSON" footer={null} onCancel={() => setDialog(null)}>
-        {valid && <Typography.Paragraph copyable={{ text: limitsDocument(draft) }}><pre style={{ maxHeight: '55vh', overflow: 'auto' }}>
+        {!repairing && valid && <Typography.Paragraph copyable={{ text: limitsDocument(draft) }}><pre style={{ maxHeight: '55vh', overflow: 'auto' }}>
           {JSON.stringify(JSON.parse(limitsDocument(draft)), null, 2)}
         </pre></Typography.Paragraph>}
       </Modal>

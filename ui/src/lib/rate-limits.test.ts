@@ -2,8 +2,38 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
-  limitChanges, limitsDocument, publicRoutes, readLimits, requestGenerations, validRate,
+  limitChanges, limitsDocument, limitsUpdate, loadLimits, publicRoutes, readLimits, requestGenerations, validRate,
 } from './rate-limits.ts';
+
+const metadata = { version: '42', default_rps: 1000, updated_at: null, updated_by: null };
+
+test('invalid stored limits require an explicit repair using the loaded version', () => {
+  for (const limits of ['{"default":0}', '{', '{"default":5}' + ' '.repeat(65536)]) {
+    const loaded = loadLimits({ ...metadata, limits });
+    assert.equal(loaded.saved, null);
+    assert.equal(loaded.stored.limits, limits);
+    assert.throws(() => limitsUpdate(loaded, new Map()));
+    for (const bad of ['', ' ', '{', '{"default":0}', '[]']) {
+      assert.throws(() => limitsUpdate(loaded, bad));
+    }
+    const update = limitsUpdate(loaded, '{"default":50,"GET /list":25}');
+    assert.deepEqual(update, { version: '42', limits: '{"default":50,"GET /list":25}' });
+    const repaired = loadLimits({ ...metadata, ...update, version: '43' });
+    assert.equal(repaired.saved?.get('GET /list'), '25');
+  }
+});
+
+test('rotation retries preserve the original bytes and edits use the new rates', () => {
+  const key = 'GET /' + 'a'.repeat(65523);
+  const limits = `{"${key}":1e3}`;
+  assert.equal(limits.length, 65536);
+  const loaded = loadLimits({ ...metadata, limits });
+  const draft = new Map([[key, '1000.0']]);
+  assert.equal(limitsDocument(draft).length, 65537);
+  assert.deepEqual(limitsUpdate(loaded, draft), { version: '42', limits });
+  draft.set(key, '500');
+  assert.deepEqual(limitsUpdate(loaded, draft), { version: '42', limits: `{"${key}":500}` });
+});
 
 test('review and write only explicit limits, preserving unlisted routes and fractional RPS', () => {
   const saved = readLimits('{"GET /old":0.25,"GET /list":500,"POST /new":200}');
@@ -22,6 +52,7 @@ test('an explicit override equal to the default is not inheritance', () => {
   const draft = new Map(saved);
   draft.set('default', '100.00');
   assert.deepEqual(limitChanges(saved, draft), []);
+  assert.deepEqual(JSON.parse(limitsDocument(draft)), { default: 100, 'GET /list': 100 });
   draft.delete('default');
   assert.deepEqual(limitChanges(saved, draft), ['default']);
   assert.deepEqual(JSON.parse(limitsDocument(draft)), { 'GET /list': 100 });
