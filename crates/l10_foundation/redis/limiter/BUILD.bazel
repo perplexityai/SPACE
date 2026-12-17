@@ -26,6 +26,7 @@ space_rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "@crates//:deadpool-0.13.1",
         "@crates//:deadpool-redis-0.23.1",
         "@crates//:redis-1.7.0",
         "@crates//:thiserror-2.0.20",
@@ -70,6 +71,7 @@ space_rust_test(
         "//crates/l10_foundation/observability:lib",
         "//crates/test_support/db/test/fixtures:lib",
         "//crates/test_support/test/env:lib",
+        "@crates//:deadpool-0.13.1",
         "@crates//:deadpool-redis-0.23.1",
         "@crates//:redis-1.7.0",
         "@crates//:testcontainers-0.27.3",

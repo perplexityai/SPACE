@@ -367,6 +367,72 @@ async fn a_cluster_setup_slower_than_a_take_still_connects() -> TestResult {
 }
 
 #[tokio::test]
+async fn warm_bucket_does_not_wait_for_an_unrelated_primary() -> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    // Two local primaries. Both answer discovery, then the second stops
+    // answering. The first continues serving the same cached script.
+    let first = TcpListener::bind("127.0.0.1:0").await?;
+    let second = TcpListener::bind("127.0.0.1:0").await?;
+    let seed = first.local_addr()?;
+    let slots = format!(
+        "*2\r\n*3\r\n:0\r\n:8191\r\n*2\r\n$9\r\n127.0.0.1\r\n:{}\r\n\
+         *3\r\n:8192\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{}\r\n",
+        seed.port(),
+        second.local_addr()?.port()
+    );
+    let stalled = Arc::new(AtomicBool::new(false));
+    for (listener, unrelated) in [(first, false), (second, true)] {
+        let slots = slots.clone();
+        let stalled = Arc::clone(&stalled);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let slots = slots.clone();
+                let stalled = Arc::clone(&stalled);
+                tokio::spawn(async move {
+                    let mut decoder = Default::default();
+                    while let Ok(value) =
+                        redis::parse_redis_value_async(&mut decoder, &mut socket).await
+                    {
+                        if unrelated && stalled.load(Ordering::Acquire) {
+                            std::future::pending::<()>().await;
+                        }
+                        let args: Vec<String> =
+                            redis::from_redis_value(value).expect("Redis command");
+                        let reply = match args[0].as_str() {
+                            "CLIENT" | "READONLY" => "+OK\r\n".to_owned(),
+                            "PING" => {
+                                format!("+{}\r\n", args.get(1).map_or("PONG", String::as_str))
+                            }
+                            "CLUSTER" => slots.clone(),
+                            "EVALSHA" if !unrelated => "*2\r\n:0\r\n$1\r\n0\r\n".to_owned(),
+                            "DEL" if !unrelated => ":1\r\n".to_owned(),
+                            _ => panic!("unexpected command: {args:?}"),
+                        };
+                        if socket.write_all(reply.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+    }
+    let bucket = RedisTokenBucket::from_cluster_url(&format!("redis://{seed}"))?;
+    let key = "test:{bar}"; // slot 5061 on the first primary
+    for stall in [false, true] {
+        stalled.store(stall, Ordering::Release);
+        assert!(matches!(
+            bucket.consume(key, 1.0, 1.0, 1.0).await?,
+            ConsumeOutcome::RateLimited { .. }
+        ));
+    }
+    tokio::time::timeout(CONSUME_TIMEOUT, bucket.clear(key)).await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn cluster_takes_share_a_bounded_pool_and_skip_busy_connections() -> TestResult {
     let Some((_node, url)) = try_redis_cluster_url().await? else {
         return Ok(());

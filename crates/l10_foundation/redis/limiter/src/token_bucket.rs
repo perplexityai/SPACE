@@ -1,8 +1,11 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use deadpool_redis::{Config as RedisPoolConfig, Pool, PoolConfig, Runtime, cluster};
+use deadpool::managed;
+use deadpool_redis::{Config as RedisPoolConfig, Pool, PoolConfig, Runtime};
 use redis::Script;
+use redis::cluster::ClusterClient;
+use redis::cluster_async::ClusterConnection;
 use tracing::Instrument as _;
 
 use crate::span::{RedisEndpoint, record_redis_result, redis_client_span};
@@ -33,6 +36,8 @@ pub enum ConsumeOutcome {
 pub enum BucketError {
     #[error("redis pool build failed: {0}")]
     Build(#[from] deadpool_redis::CreatePoolError),
+    #[error("redis cluster pool build failed: {0}")]
+    ClusterBuild(#[from] managed::BuildError),
     #[error("redis pool checkout failed: {0}")]
     Pool(#[from] deadpool_redis::PoolError),
     #[error("redis endpoint parse failed: {0}")]
@@ -67,13 +72,50 @@ enum Backend {
     Standalone(Pool),
     /// Redis Cluster routes each key to its shard. Deadpool shares the pool
     /// across clones, but never lends a checked-out connection to another take.
-    Cluster(cluster::Pool),
+    Cluster(managed::Pool<ClusterManager>),
+}
+
+struct ClusterManager(ClusterClient);
+
+struct ClusterSession {
+    connection: ClusterConnection,
+    reusable: bool,
+}
+
+impl managed::Manager for ClusterManager {
+    type Type = ClusterSession;
+    type Error = redis::RedisError;
+
+    async fn create(&self) -> redis::RedisResult<ClusterSession> {
+        Ok(ClusterSession {
+            connection: self.0.get_async_connection().await?,
+            reusable: true,
+        })
+    }
+
+    // The default cluster PING waits for every primary, even when the
+    // caller needs only one healthy shard. Reuse successful sessions locally.
+    async fn recycle(
+        &self,
+        session: &mut ClusterSession,
+        _: &managed::Metrics,
+    ) -> managed::RecycleResult<Self::Error> {
+        if session.reusable {
+            Ok(())
+        } else {
+            Err(managed::RecycleError::message(
+                "previous command did not complete",
+            ))
+        }
+    }
 }
 
 /// Shard discovery can take longer than a single take. Let the first cold
 /// checkout finish under its own deadline so the next take can reuse it.
 /// Only checkout runs in the task, never a token charge.
-async fn cluster_checkout(pool: &cluster::Pool) -> Result<cluster::Connection, BucketError> {
+async fn cluster_checkout(
+    pool: &managed::Pool<ClusterManager>,
+) -> Result<managed::Object<ClusterManager>, BucketError> {
     let status = pool.status();
     if status.size != 0 || status.waiting != 0 {
         return Ok(pool.get().await?);
@@ -122,9 +164,11 @@ impl RedisTokenBucket {
 
     fn from_cluster_config(url: &str, pool_config: PoolConfig) -> Result<Self, BucketError> {
         let endpoint = RedisEndpoint::from_url(url).map_err(BucketError::Endpoint)?;
-        let mut config = cluster::Config::from_urls(vec![url.to_owned()]);
-        config.pool = Some(pool_config);
-        let pool = config.create_pool(Some(Runtime::Tokio1))?;
+        let client = ClusterClient::new([url]).map_err(BucketError::Endpoint)?;
+        let pool = managed::Pool::builder(ClusterManager(client))
+            .config(pool_config)
+            .runtime(Runtime::Tokio1)
+            .build()?;
         Ok(Self {
             backend: Backend::Cluster(pool),
             endpoint,
@@ -154,8 +198,10 @@ impl RedisTokenBucket {
                 command.query_async::<()>(&mut conn).await?;
             }
             Backend::Cluster(pool) => {
-                let mut conn = pool.get().await?;
-                command.query_async::<()>(&mut conn).await?;
+                let mut session = pool.get().await?;
+                session.reusable = false;
+                command.query_async::<()>(&mut session.connection).await?;
+                session.reusable = true;
             }
         }
         Ok(())
@@ -208,8 +254,13 @@ impl RedisTokenBucket {
                 invocation.invoke_async(&mut conn).await?
             }
             Backend::Cluster(pool) => {
-                let mut conn = cluster_checkout(pool).await?;
-                invocation.invoke_async(&mut conn).await?
+                let mut session = cluster_checkout(pool).await?;
+                // A timed-out command can still be in flight on its socket.
+                // Only return this connection to service after a reply.
+                session.reusable = false;
+                let reply = invocation.invoke_async(&mut session.connection).await?;
+                session.reusable = true;
+                reply
             }
         };
         let remaining = remaining
