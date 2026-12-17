@@ -1380,7 +1380,7 @@ impl NodeManagerService {
             let sandbox = super::trusted_paths::open_directory(Path::new(&format!(
                 "{CACHE_DIR}/{sandbox_id}"
             )))?;
-            super::commit_exchange::refuse_restore_of_trial_clone(&sandbox, &snapshot_name)?;
+            super::commit_exchange::refuse_restore_of_trial_clone(&snapshot_name)?;
             // An upgrade's preserved copy of a staged encrypted checkpoint holds
             // only its COW.
             restore_instance_snapshot_in(

@@ -921,6 +921,9 @@ impl NodeManagerService {
         let attempt_disk =
             super::launch_source::resolve_clone_dir(sandbox_id, req.launch_disk_source.as_ref())
                 .await?;
+        if attempt_disk.is_none() {
+            super::launch_source::refuse_pending_trial(sandbox_id).await?;
+        }
         let (cache_dir, rootfs_path) = match attempt_disk.as_ref().map(|disk| disk.clone_dir()) {
             Some(clone) => (clone.clone(), format!("{clone}/rootfs.ext4")),
             None => (cache_paths.instance_dir, cache_paths.rootfs),

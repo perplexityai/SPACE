@@ -408,10 +408,19 @@ fn a_pending_clone_is_never_captured_restored_or_joined_by_a_second_trial() {
     let instance_rootfs = file_identity(&fx.instance(), ROOTFS).unwrap().unwrap();
     refuse_capture_from(&fx.sandbox, instance_rootfs).unwrap();
     assert_eq!(
-        code(refuse_restore_of_trial_clone(&fx.sandbox, &name)),
+        code(refuse_restore_of_trial_clone(&name)),
         tonic::Code::FailedPrecondition
     );
-    refuse_restore_of_trial_clone(&fx.sandbox, "d-operation-other").unwrap();
+    refuse_restore_of_trial_clone("d-operation-other").unwrap();
+    let snapshots = fx.root.join(SNAPSHOTS);
+    let snapshots_dir = File::open(&snapshots).unwrap();
+    assert_eq!(
+        code(launch_source::refuse_trial_clones_except(
+            &snapshots_dir,
+            None
+        )),
+        tonic::Code::FailedPrecondition
+    );
 
     let other = AttemptDisk::parse(SANDBOX, "0193d1f4-6a2b-7c3d-8e4f-000000000002").unwrap();
     assert_eq!(
@@ -429,12 +438,36 @@ fn a_pending_clone_is_never_captured_restored_or_joined_by_a_second_trial() {
     assert_eq!(owner(&fx.clone_path().join(ROOTFS)), 4242);
     assert_ne!(owner(&fx.root.join("instance").join(ROOTFS)), 4242);
 
-    // Once committed, the sealed displaced copy may be restored and doesn't
-    // block the next attempt, and the VM's disk is instance/'s.
+    // Once committed, the sealed displaced copy blocks neither the next
+    // attempt nor an ordinary preparation, but a restore from it would still
+    // read as this attempt's commit. The VM's disk is instance/'s.
     assert!(!commit_in(&fx.sandbox, &fx.disk, Some(booted)).unwrap());
     refuse_capture_from(&fx.sandbox, booted).unwrap();
-    refuse_restore_of_trial_clone(&fx.sandbox, &name).unwrap();
+    assert_eq!(
+        code(refuse_restore_of_trial_clone(&name)),
+        tonic::Code::FailedPrecondition
+    );
+    launch_source::refuse_trial_clones_except(&snapshots_dir, None).unwrap();
     launch_source::refuse_other_trial_clones(&fx.sandbox, &other).unwrap();
     nix::mount::umount(jail.as_path()).unwrap();
     fx.remove_subvolumes();
+}
+
+#[test]
+fn a_cache_delete_inside_a_snapshot_checks_that_snapshot() {
+    let snapshots = Path::new("/c/s/snapshots");
+    let clone = snapshots.join("d-operation-attempt-x");
+    assert_eq!(
+        booted_candidate(snapshots, &clone.join(ROOTFS)).as_deref(),
+        Some(clone.as_path())
+    );
+    assert_eq!(
+        booted_candidate(snapshots, &clone).as_deref(),
+        Some(clone.as_path())
+    );
+    assert_eq!(booted_candidate(snapshots, snapshots), None);
+    assert_eq!(
+        booted_candidate(snapshots, Path::new("/c/s/snapshot")),
+        None
+    );
 }

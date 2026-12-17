@@ -325,19 +325,43 @@ pub(super) fn prepare_pinned_clone_in(
 pub(super) fn refuse_other_trial_clones(sandbox: &File, disk: &AttemptDisk) -> Result<(), Status> {
     let snapshots =
         artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()).map_err(artifact_fs::error)?;
-    let own = disk.snapshot_name();
-    for name in artifact_fs::entries(&snapshots)? {
-        if !is_attempt_name(&name) || name == OsStr::new(&own) {
+    refuse_trial_clones_except(&snapshots, Some(&disk.snapshot_name()))
+}
+
+/// An ordinary preparation rewrites the sandbox's shared VM config, so it's
+/// refused while a trial clone is pending: the trial's launch would read it.
+pub(super) async fn refuse_pending_trial(sandbox_id: &str) -> Result<(), Status> {
+    let snapshots = format!("{}/{sandbox_id}/{SNAPSHOTS}", super::CACHE_DIR);
+    if !std::path::Path::new(&snapshots).exists() {
+        return Ok(());
+    }
+    tokio::task::spawn_blocking(
+        move || match trusted_paths::open_directory(snapshots.as_ref()) {
+            Ok(snapshots) => refuse_trial_clones_except(&snapshots, None),
+            Err(error) if error.code() == tonic::Code::NotFound => Ok(()),
+            Err(error) => Err(error),
+        },
+    )
+    .await
+    .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
+}
+
+pub(super) fn refuse_trial_clones_except(
+    snapshots: &File,
+    own: Option<&str>,
+) -> Result<(), Status> {
+    for name in artifact_fs::entries(snapshots)? {
+        if !is_attempt_name(&name) || own.is_some_and(|own| name == OsStr::new(own)) {
             continue;
         }
-        let other = match artifact_fs::directory(&snapshots, &name) {
+        let other = match artifact_fs::directory(snapshots, &name) {
             Ok(other) => other,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(artifact_fs::error(error)),
         };
         if !artifact_fs::btrfs::is_readonly(&other).map_err(artifact_fs::error)? {
             return Err(Status::failed_precondition(format!(
-                "attempt disk {} is still pending; discard it first",
+                "attempt disk {} is still pending; commit or discard it first",
                 name.to_string_lossy()
             )));
         }

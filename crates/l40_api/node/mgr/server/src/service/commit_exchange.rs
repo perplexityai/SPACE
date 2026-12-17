@@ -33,6 +33,10 @@ fn file_identity(directory: &File, name: &str) -> Result<Option<FileIdentity>, S
 /// The identity of the rootfs bound into the sandbox's VM jail, if any.
 fn jail_rootfs(sandbox_id: &str) -> Result<Option<FileIdentity>, Status> {
     let root = pplx_space_host_layout::paths::jail_root(sandbox_id);
+    // No jail means no VM, wherever the host's privileged root is missing.
+    if !root.exists() {
+        return Ok(None);
+    }
     match trusted_paths::open_directory(&root) {
         Ok(jail) => file_identity(&jail, ROOTFS),
         Err(error) if error.code() == tonic::Code::NotFound => Ok(None),
@@ -152,13 +156,21 @@ fn refuse_if_booted_from(booted: Option<FileIdentity>, snapshot_dir: &Path) -> R
 }
 
 /// [`refuse_if_booted`] for a generic cache-artifact delete, which can name
-/// a snapshot as `CACHE_DIR/<sandbox>/snapshots/<name>`.
+/// a snapshot, or a file inside one, under `CACHE_DIR/<sandbox>/snapshots/`.
 pub(super) fn refuse_if_booted_artifact(sandbox_id: &str, path: &Path) -> Result<(), Status> {
     let snapshots = Path::new(super::CACHE_DIR).join(sandbox_id).join(SNAPSHOTS);
-    if path.parent() != Some(snapshots.as_path()) {
-        return Ok(());
+    match booted_candidate(&snapshots, path) {
+        Some(snapshot) => refuse_if_booted(sandbox_id, &snapshot),
+        None => Ok(()),
     }
-    refuse_if_booted(sandbox_id, path)
+}
+
+/// The snapshot under `snapshots` that holds `path`, if any.
+fn booted_candidate(snapshots: &Path, path: &Path) -> Option<std::path::PathBuf> {
+    let rest = path.strip_prefix(snapshots).ok()?;
+    rest.components()
+        .next()
+        .map(|snapshot| snapshots.join(snapshot))
 }
 
 /// A capture exports `instance/`'s rootfs, which isn't the disk a VM booted
@@ -205,20 +217,14 @@ fn refuse_capture_from(sandbox: &File, booted: FileIdentity) -> Result<(), Statu
     Ok(())
 }
 
-/// Only a sealed displaced copy may be restored over `instance/`. A writable
-/// attempt clone is a trial disk: restoring it would fake a commit's lineage,
-/// so it's published only through [`commit_in`].
-pub(super) fn refuse_restore_of_trial_clone(sandbox: &File, name: &str) -> Result<(), Status> {
-    if !launch_source::is_attempt_name(OsStr::new(name)) {
-        return Ok(());
-    }
-    let snapshots =
-        artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()).map_err(artifact_fs::error)?;
-    let source =
-        artifact_fs::directory(&snapshots, OsStr::new(name)).map_err(artifact_fs::error)?;
-    if !artifact_fs::btrfs::is_readonly(&source).map_err(artifact_fs::error)? {
+/// No attempt-named subvolume is restored over `instance/`. A writable clone
+/// is a trial disk, published only through [`commit_in`]. A sealed displaced
+/// copy is the pre-commit disk, and an instance restored from it would still
+/// read as that attempt's commit.
+pub(super) fn refuse_restore_of_trial_clone(name: &str) -> Result<(), Status> {
+    if launch_source::is_attempt_name(OsStr::new(name)) {
         return Err(Status::failed_precondition(format!(
-            "attempt disk {name} is a writable trial clone; commit or discard it instead"
+            "attempt disk {name} can't be restored; commit or discard its trial instead"
         )));
     }
     Ok(())
