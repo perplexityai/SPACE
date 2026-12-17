@@ -476,6 +476,36 @@ _SERIAL_CASE_TESTS = {
     ("crates/l10_foundation/observability", "unit_test"): True,
 }
 
+# Tests with a case that has failed in CI for a reason the change under test
+# did not cause, keyed by (package, target). `flaky = True` reruns a failed
+# shard, and Bazel reports a rerun that passes as FLAKY rather than PASSED, so
+# the failure stays visible. `test:ci` already gives every test one rerun, as
+# the legacy Rust tests job does with `--retries 1`; this table is the record
+# of which targets are known to need it, and it gives them their reruns in a
+# local `bazel test` too.
+#
+# Say what fails, and remove the entry once the cause is fixed and the target
+# has stopped reporting FLAKY.
+_FLAKY_TESTS = {
+    # lock_timeout_retries_until_the_blocker_releases released its blocker
+    # before the migration's first lock wait timed out.
+    ("crates/l30_storage/db/migrate", "unit_test"): True,
+    # A scratch-output case failed to execute a script it had just written;
+    # the cause was not confirmed.
+    ("crates/l40_api/build/mgr/engine", "unit_test"): True,
+    # Runtime-upgrade cases read a sandbox row while the cleanup that reverts
+    # it was still running, and a wait_ready case ran out a 2 s wait while the
+    # shard's Postgres stalled.
+    ("crates/l40_api/substrate/kubernetes", "unit_test"): True,
+}
+
+def _with_flaky(name, kwargs):
+    if kwargs.get("flaky") != None or not _FLAKY_TESTS.get((native.package_name(), name)):
+        return kwargs
+    updated = dict(kwargs)
+    updated["flaky"] = True
+    return updated
+
 def _with_test_timeout(name, kwargs):
     if kwargs.get("timeout") or kwargs.get("size"):
         return kwargs
@@ -908,7 +938,7 @@ def space_rust_test(name, **kwargs):
     if name == "unit_test":
         _space_rust_doc_tests(kwargs)
     kwargs = _with_test_hooks_binary(name, kwargs)
-    kwargs = _with_test_timeout(name, _with_test_data(name, _with_test_hooks_deps(_with_lint_config(kwargs))))
+    kwargs = _with_flaky(name, _with_test_timeout(name, _with_test_data(name, _with_test_hooks_deps(_with_lint_config(kwargs)))))
     tags = list(kwargs.get("tags") or [])
     needs_pg = "service-postgres" in tags
     needs_redis = "service-redis" in tags
