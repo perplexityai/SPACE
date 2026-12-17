@@ -634,3 +634,91 @@ fn preemption_reason_detects_disruption_target_and_failed_eviction_signals() {
         assert_eq!(view.preemption_reason(), None, "{case}");
     }
 }
+
+#[test]
+fn sandbox_pod_view_tracks_positive_gpu_requests_and_limits() {
+    for (case, value, expected) in [
+        (
+            "cpu-only container",
+            serde_json::json!({
+                "metadata": {"name": "sbx-cpu"},
+                "spec": {
+                    "containers": [{
+                        "name": "sandbox",
+                        "resources": {
+                            "requests": {"cpu": "1", "memory": "1Gi"},
+                            "limits": {"cpu": "2", "memory": "2Gi"},
+                        },
+                    }],
+                },
+            }),
+            false,
+        ),
+        (
+            "zero gpu request and limit",
+            serde_json::json!({
+                "metadata": {"name": "sbx-zero-gpu"},
+                "spec": {
+                    "containers": [{
+                        "name": "sandbox",
+                        "resources": {
+                            "requests": {"nvidia.com/gpu": "0"},
+                            "limits": {"nvidia.com/gpu": "0"},
+                        },
+                    }],
+                },
+            }),
+            false,
+        ),
+        (
+            "positive gpu request",
+            serde_json::json!({
+                "metadata": {"name": "sbx-gpu-req"},
+                "spec": {
+                    "containers": [{
+                        "name": "sandbox",
+                        "resources": {
+                            "requests": {"nvidia.com/gpu": "1"},
+                        },
+                    }],
+                },
+            }),
+            true,
+        ),
+        (
+            "positive gpu limit only",
+            serde_json::json!({
+                "metadata": {"name": "sbx-gpu-lim"},
+                "spec": {
+                    "containers": [{
+                        "name": "sandbox",
+                        "resources": {
+                            "limits": {"nvidia.com/gpu": "2"},
+                        },
+                    }],
+                },
+            }),
+            true,
+        ),
+        (
+            "positive gpu in init container",
+            serde_json::json!({
+                "metadata": {"name": "sbx-gpu-init"},
+                "spec": {
+                    "initContainers": [{
+                        "name": "init-gpu",
+                        "resources": {
+                            "requests": {"nvidia.com/gpu": "1"},
+                        },
+                    }],
+                    "containers": [{"name": "sandbox"}],
+                },
+            }),
+            true,
+        ),
+    ] {
+        let pod: Pod = serde_json::from_value(value).expect("valid pod json");
+        let view = SandboxPodView::from(pod);
+        assert_eq!(view.requests_gpu(), expected, "{case}");
+    }
+}

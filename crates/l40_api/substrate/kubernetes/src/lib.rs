@@ -473,6 +473,13 @@ pub struct KubernetesState {
     /// plane does not publish `suspended` while kubelet/containerd teardown for
     /// the old sandbox pod can still run later.
     pub k8s_blocking_delete_timeout: Duration,
+    /// Optional wall-clock budget for a Kueue scheduling-gated pod to be
+    /// admitted (have its `spec.schedulingGates` cleared) during readiness
+    /// waits (`SPACE_KUEUE_ADMISSION_TIMEOUT_SECS`). When `Some`, a pod that
+    /// remains scheduling-gated past this duration is deleted and the wait
+    /// returns [`SubstrateError::GpuCapacityUnavailable`]. `None` preserves
+    /// existing wait behavior.
+    pub kueue_admission_timeout: Option<Duration>,
     /// Whether a failed restore claim's rollback retires its execution
     /// (`SPACE_ABANDONED_RESTORE_RETIREMENT_ENABLED`, default off).
     pub abandoned_restore_retirement: pplx_space_substrate::AbandonedRestoreRetirement,
@@ -540,6 +547,11 @@ impl KubernetesState {
                 .ok()
                 .as_deref(),
         );
+        let kueue_admission_timeout = parse_kueue_admission_timeout(
+            std::env::var("SPACE_KUEUE_ADMISSION_TIMEOUT_SECS")
+                .ok()
+                .as_deref(),
+        );
 
         Ok(Some(Self {
             client,
@@ -548,6 +560,7 @@ impl KubernetesState {
             create_command_ready_timeout,
             create_data_plane_ready_timeout,
             k8s_blocking_delete_timeout: DEFAULT_K8S_BLOCKING_DELETE_TIMEOUT,
+            kueue_admission_timeout,
             abandoned_restore_retirement: pplx_space_substrate::AbandonedRestoreRetirement::from_env(),
             runtime_upgrade_at_activation:
                 pplx_space_substrate::runtime_upgrade::RuntimeUpgradeAtActivation::from_env(),
@@ -911,6 +924,13 @@ fn parse_create_command_ready_timeout(value: Option<&str>) -> Duration {
 /// get a larger window before API create gives up.
 fn parse_create_data_plane_ready_timeout(value: Option<&str>) -> Duration {
     parse_positive_seconds_timeout(value, DEFAULT_CREATE_DATA_PLANE_READY_TIMEOUT)
+}
+
+fn parse_kueue_admission_timeout(value: Option<&str>) -> Option<Duration> {
+    value
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
 }
 
 #[derive(Clone)]
