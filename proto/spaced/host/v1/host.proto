@@ -29,6 +29,7 @@ service Meta {
   rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
   rpc WaitReady(WaitReadyRequest) returns (WaitReadyResponse);
   rpc ConfigureProcessEnv(ConfigureProcessEnvRequest) returns (ConfigureProcessEnvResponse);
+  rpc ConfigureGuest(ConfigureGuestRequest) returns (ConfigureGuestResponse);
   rpc NotifyResume(NotifyResumeRequest) returns (NotifyResumeResponse);
   // Flush guest storage while keeping bridge connections available for a running VM.
   // Use for disk-only snapshots. For any VM memory snapshot, use PrepareSuspend
@@ -115,6 +116,30 @@ message ConfigureProcessEnvRequest {
   map<string, string> env = 1;
 }
 message ConfigureProcessEnvResponse {}
+
+enum PrivilegeElevation {
+  PRIVILEGE_ELEVATION_UNSPECIFIED = 0;
+  PRIVILEGE_ELEVATION_DISABLED = 1;
+  PRIVILEGE_ELEVATION_ENABLED = 2;
+}
+
+message GuestAccessConfig {
+  PrivilegeElevation privilege_elevation = 1;
+}
+
+message GuestConfig {
+  GuestAccessConfig access = 1;
+}
+
+message ConfigureGuestRequest {
+  GuestConfig config = 1;
+  uint64 generation = 2;
+}
+
+message ConfigureGuestResponse {
+  uint64 applied_generation = 1;
+  string service_generation = 2;
+}
 
 
 message NotifyResumeRequest {

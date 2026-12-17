@@ -99,6 +99,46 @@ impl Meta for SpacedHostService {
         Ok(Response::new(ConfigureProcessEnvResponse {}))
     }
 
+    async fn configure_guest(
+        &self,
+        request: Request<ConfigureGuestRequest>,
+    ) -> Result<Response<ConfigureGuestResponse>, Status> {
+        let request = request.into_inner();
+        let config = request
+            .config
+            .ok_or_else(|| Status::invalid_argument("guest config is required"))?;
+        let access = config
+            .access
+            .ok_or_else(|| Status::invalid_argument("guest config access section is required"))?;
+        let privilege_elevation = access.privilege_elevation;
+        let generation = request.generation;
+        let response = self
+            .call_bridge_guest_once(
+                "bridge_guest_configure_guest",
+                Requirement::GuestConfig(&[
+                    pplx_space_spaced_guest_protocol::proto::platform::GuestSetting::PrivilegeElevation,
+                ]),
+                BridgeGuestOperationBudget::RuntimeMetadata,
+                |mut client| async move {
+                    client
+                        .configure_guest(BridgeGuestConfigureGuestRequest {
+                            config: Some(BridgeGuestConfig {
+                                access: Some(BridgeGuestAccessConfig {
+                                    privilege_elevation,
+                                }),
+                            }),
+                            generation,
+                        })
+                        .await
+                },
+            )
+            .await?;
+        Ok(Response::new(ConfigureGuestResponse {
+            applied_generation: response.applied_generation,
+            service_generation: response.service_generation,
+        }))
+    }
+
     async fn notify_resume(
         &self,
         request: Request<NotifyResumeRequest>,
