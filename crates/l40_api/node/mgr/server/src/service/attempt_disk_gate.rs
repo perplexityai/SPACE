@@ -17,7 +17,7 @@ impl AttemptDiskGate {
     /// `upgrade_on_restore_enabled` (see `UpgradeOnRestore::apply`). It's
     /// closed at start and held in memory only, so every start is closed
     /// until node-ctl reapplies the policy.
-    pub(crate) fn set_open(&self, open: bool) {
+    pub(super) fn set_open(&self, open: bool) {
         self.0.store(open, Ordering::SeqCst);
     }
 

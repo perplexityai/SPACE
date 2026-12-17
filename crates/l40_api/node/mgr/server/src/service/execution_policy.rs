@@ -164,7 +164,8 @@ pub(crate) struct ExecutionPolicyState {
     verified_default: std::sync::Mutex<Option<EnvironmentReference>>,
     /// `USABILITY_BUDGET` outside tests.
     usability_budget: std::time::Duration,
-    /// Updated with `effective`, in arrival order. It drives the service's
+    /// Disabling applies on receipt (`refuse_if_off`); enabling follows
+    /// `effective`, in arrival order. It drives the service's
     /// [`AttemptDiskGate`], which is what admission reads.
     upgrade_on_restore: std::sync::Mutex<UpgradeOnRestore>,
 }
@@ -571,6 +572,7 @@ impl NodeManagerService {
             ExecutionPolicyState::new(startup.clone(), startup, path, OnDisk::Record(None))
                 .with_usability_budget(budget),
         );
+        self.attempt_disk_gate = Arc::default();
     }
 
     /// Enforce what an unreadable record leaves: nothing new.
@@ -583,6 +585,7 @@ impl NodeManagerService {
             ExecutionPolicyState::new(startup.refuse_all(), startup, path, OnDisk::Unreadable)
                 .with_usability_budget(budget),
         );
+        self.attempt_disk_gate = Arc::default();
     }
 
     /// Enforce the startup settings narrowed by `cluster`, its default
@@ -601,6 +604,7 @@ impl NodeManagerService {
         .with_usability_budget(budget);
         *state.verified_default.lock().unwrap() = cluster.default_reference();
         self.execution_policy = Arc::new(state);
+        self.attempt_disk_gate = Arc::default();
     }
 
     pub async fn apply_execution_policy(
