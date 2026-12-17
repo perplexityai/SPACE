@@ -30,8 +30,8 @@ use pplx_space_sandbox_model::{
 use tonic::Status;
 
 use super::restore_upgrade::{
-    ATTEMPT_DISK_PREFIX, attempt_id_wire, delete_attempt_disk, discard_pending_attempt_disk,
-    inspect_attempt_disk,
+    ATTEMPT_DISK_PREFIX, attempt_disk_name, attempt_id_wire, delete_attempt_disk,
+    discard_pending_attempt_disk, inspect_attempt_disk,
 };
 use crate::service::SandboxManagerService;
 use crate::service::cleanup_support::read_node_execution_fence;
@@ -282,13 +282,17 @@ fn leftover_attempts(
         else {
             continue;
         };
-        let attempt = suffix.parse::<SandboxActivationAttemptId>().map_err(|_| {
-            Status::failed_precondition(format!(
-                "{RESTORE_UPGRADE_UNSETTLED_ATTEMPT_DISK}: {} names no attempt",
-                entry.path().display()
-            ))
-        })?;
-        attempts.push(attempt);
+        // Only the canonical name an attempt's disk gets is one; node-manager
+        // classifies the rest as ordinary snapshots, and so does this.
+        match suffix.parse::<SandboxActivationAttemptId>() {
+            Ok(attempt) if attempt_disk_name(attempt) == name.to_string_lossy() => {
+                attempts.push(attempt);
+            }
+            _ => tracing::debug!(
+                path = %entry.path().display(),
+                "snapshot with the attempt prefix names no attempt; ordinary"
+            ),
+        }
     }
     attempts.sort();
     Ok(attempts)
@@ -305,19 +309,29 @@ pub(in crate::service) fn refuse_superseded_checkpoint(
     let Some(row_environment) = row_execution.and_then(|e| e.environment()) else {
         return Ok(());
     };
-    // An absent `runtime.json` reads as legacy; any other failure refuses,
-    // since adopting records the checkpoint without reading it again.
-    let checkpoint =
-        checkpoint_execution_metadata(&snapshot_dir.to_string_lossy()).map_err(|error| {
-            let message = format!(
-                "read the environment of the checkpoint under {}: {error}",
-                snapshot_dir.display()
-            );
-            match error {
-                RuntimeArtifactReadError::Read { .. } => Status::unavailable(message),
-                _ => Status::failed_precondition(message),
-            }
-        })?;
+    // An absent `runtime.json` reads as legacy, and so does a legacy
+    // `snapshot.json` the reader can't take, as adoption did before it read
+    // either. A `runtime.json` that can't be read or parsed refuses, since
+    // adopting records the checkpoint without reading it again.
+    let runtime = snapshot_dir.join("runtime.json");
+    let checkpoint = match checkpoint_execution_metadata(&snapshot_dir.to_string_lossy()) {
+        Err(
+            RuntimeArtifactReadError::Read { path, .. }
+            | RuntimeArtifactReadError::Parse { path, .. },
+        ) if path != runtime => return Ok(()),
+        Err(RuntimeArtifactReadError::Snapshot { .. }) => return Ok(()),
+        result => result,
+    }
+    .map_err(|error| {
+        let message = format!(
+            "read the environment of the checkpoint under {}: {error}",
+            snapshot_dir.display()
+        );
+        match error {
+            RuntimeArtifactReadError::Read { .. } => Status::unavailable(message),
+            _ => Status::failed_precondition(message),
+        }
+    })?;
     match checkpoint.execution().environment() {
         Some(producer) if producer != row_environment => Err(Status::failed_precondition(format!(
             "{RESTORE_UPGRADE_SUPERSEDED_CHECKPOINT}: {} was produced by {producer}, \

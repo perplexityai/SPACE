@@ -240,6 +240,15 @@ impl Leftover {
 #[tokio::test]
 async fn an_ordinary_sandbox_passes_without_a_node_call() {
     let leftover = leftover(SandboxState::Suspended, None);
+    // Names node-manager doesn't take for an attempt's are ordinary too.
+    let snapshots = leftover.cache.path().join(&leftover.id).join("snapshots");
+    let uppercase = SandboxActivationAttemptId::new()
+        .as_uuid()
+        .hyphenated()
+        .to_string();
+    for suffix in ["not-an-attempt".to_string(), uppercase.to_uppercase()] {
+        std::fs::create_dir_all(snapshots.join(format!("{ATTEMPT_DISK_PREFIX}{suffix}"))).unwrap();
+    }
     // Remove the fake's answers: any node call would now fail.
     let unserved = FakeNodeManager::default().serve();
     let service = SandboxManagerService::new_with_options(
@@ -630,4 +639,9 @@ fn a_superseded_canonical_checkpoint_is_refused_for_adoption() {
     std::fs::write(corrupt.path().join("runtime.json"), b"{").unwrap();
     let refused = refuse_superseded_checkpoint(corrupt.path(), Some(&e1)).unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    // Without `runtime.json`, a legacy `snapshot.json` the reader can't take
+    // adopts as before.
+    let sidecar = tempfile::tempdir().unwrap();
+    std::fs::write(sidecar.path().join("snapshot.json"), b"{").unwrap();
+    refuse_superseded_checkpoint(sidecar.path(), Some(&e1)).unwrap();
 }
