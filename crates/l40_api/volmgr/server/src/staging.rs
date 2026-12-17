@@ -463,7 +463,7 @@ pub struct SweepReport {
     /// Removed or failed files written as their own log line; the rest are
     /// counted only in the summary.
     pub files_logged: u64,
-    /// The directory could not be listed, so nothing was examined.
+    /// The directory could not be listed, or the listing was incomplete.
     pub listing_failed: bool,
     pub duration: std::time::Duration,
 }
@@ -504,7 +504,23 @@ pub fn cleanup_orphans(staging_dir: &Path, keep: &HashSet<PathBuf>) -> SweepRepo
         }
     };
     let now = SystemTime::now();
-    for entry in entries.flatten() {
+    for entry in entries {
+        // Entries returned around an enumeration error are still swept, as
+        // before; the error only marks the pass as incomplete.
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                if !report.listing_failed {
+                    tracing::warn!(
+                        path = %staging_dir.display(),
+                        %error,
+                        "staging directory listing was incomplete for the orphan sweep"
+                    );
+                    report.listing_failed = true;
+                }
+                continue;
+            }
+        };
         let path = entry.path();
         // Follows symlinks, as `Path::is_file` does: the removal set is
         // unchanged from the size-blind sweep this replaced.
@@ -611,29 +627,40 @@ pub struct StagingInventory {
 #[derive(Debug)]
 pub enum InventoryRead {
     Read(StagingInventory),
-    /// The directory could not be listed; nothing is known about it.
+    /// The directory could not be opened or fully listed; any partial
+    /// totals were discarded.
     Failed(std::io::Error),
-    /// `cancel` fired between entries.
+    /// Cancellation was observed before the read finished.
     Cancelled,
 }
 
 /// List the staging directory and stat each file, without changing it or
 /// touching any job state. Files may appear or vanish while it reads: an
-/// entry that cannot be statted is skipped.
+/// entry that cannot be statted is skipped, but an error enumerating the
+/// directory fails the whole read. Cancellation is checked before opening
+/// the directory and before each advance of the listing.
 pub fn read_inventory(
     staging_dir: &Path,
     now: SystemTime,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> InventoryRead {
-    let entries = match std::fs::read_dir(staging_dir) {
+    if cancel.is_cancelled() {
+        return InventoryRead::Cancelled;
+    }
+    let mut entries = match std::fs::read_dir(staging_dir) {
         Ok(entries) => entries,
         Err(error) => return InventoryRead::Failed(error),
     };
     let mut inventory = StagingInventory::default();
-    for entry in entries.flatten() {
+    loop {
         if cancel.is_cancelled() {
             return InventoryRead::Cancelled;
         }
+        let entry = match entries.next() {
+            None => break,
+            Some(Ok(entry)) => entry,
+            Some(Err(error)) => return InventoryRead::Failed(error),
+        };
         let Ok(metadata) = std::fs::metadata(entry.path()) else {
             continue;
         };
@@ -658,10 +685,10 @@ pub fn read_inventory(
 }
 
 /// Publish the staging inventory every `interval` until `shutdown`. `read`
-/// runs on a blocking thread; it should return [`InventoryRead::Cancelled`]
-/// promptly once its token fires, and this returns only after it has. A
-/// tick whose directory cannot be listed publishes nothing, and the change
-/// from readable to unreadable is logged once.
+/// runs on a blocking thread and should return [`InventoryRead::Cancelled`]
+/// once it observes its token; this returns only after `read` has returned.
+/// A tick whose directory cannot be fully listed publishes nothing, and the
+/// change from readable to unreadable is logged once.
 pub async fn run_inventory<F>(
     interval: std::time::Duration,
     shutdown: tokio_util::sync::CancellationToken,
@@ -677,8 +704,9 @@ pub async fn run_inventory<F>(
         tokio::select! { biased; _ = shutdown.cancelled() => return, _ = tick.tick() => {} }
         let read = std::sync::Arc::clone(&read);
         let cancel = shutdown.clone();
-        // Awaited even after shutdown: the read stops between entries, so
-        // this waits for at most one stat and never leaves it running.
+        // Awaited even after shutdown, so the read never outlives the loop:
+        // it checks for cancellation between filesystem calls, and this
+        // waits for the call already in flight.
         match tokio::task::spawn_blocking(move || read(&cancel)).await {
             Ok(InventoryRead::Read(inventory)) => {
                 readable = true;

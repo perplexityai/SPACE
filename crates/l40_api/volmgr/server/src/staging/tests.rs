@@ -418,3 +418,23 @@ async fn inventory_loop_finishes_only_after_its_read_returns() {
     handle.await.unwrap();
     assert!(read_returned.load(std::sync::atomic::Ordering::SeqCst));
 }
+
+#[test]
+fn a_read_after_cancellation_returns_cancelled_without_listing() {
+    let root = tempdir();
+    let empty = root.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let unopenable = root.join("not-a-directory");
+    std::fs::write(&unopenable, b"file").unwrap();
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    for dir in [&empty, &unopenable] {
+        let read = read_inventory(dir, SystemTime::now(), &cancelled);
+        assert!(
+            matches!(read, InventoryRead::Cancelled),
+            "{}: {read:?}",
+            dir.display()
+        );
+    }
+    std::fs::remove_dir_all(&root).expect("remove owned staging fixture");
+}

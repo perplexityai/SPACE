@@ -47,9 +47,10 @@
 //! - `volume_manager.staging.files`, `volume_manager.staging.logical_bytes`,
 //!   `volume_manager.staging.allocated_bytes` and
 //!   `volume_manager.staging.oldest_age_seconds` (gauges, tag `kind`): the
-//!   running service's periodic staging inventory. Every kind is emitted on
-//!   each tick that lists the directory, zero when absent, so a cleared kind
-//!   reads 0; a tick that cannot list it emits nothing. Allocated bytes are
+//!   running service's periodic staging inventory. Every kind is emitted for
+//!   each completed, non-cancelled read that listed the whole directory,
+//!   zero when absent, so a cleared kind reads 0; any other read emits
+//!   nothing. Allocated bytes are
 //!   `st_blocks` summed per file. Staged copies are reflinks sharing extents
 //!   with their sources, so this is an upper bound on the space removing
 //!   the files would reclaim. Age is from mtime.
