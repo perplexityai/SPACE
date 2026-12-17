@@ -157,9 +157,11 @@ func (InterceptionReadiness) EnumDescriptor() ([]byte, []int) {
 type NetworkPolicyErrorKind int32
 
 const (
-	NetworkPolicyErrorKind_NETWORK_POLICY_ERROR_KIND_NONE                NetworkPolicyErrorKind = 0
-	NetworkPolicyErrorKind_NETWORK_POLICY_ERROR_KIND_LOADER_ERROR        NetworkPolicyErrorKind = 1
-	NetworkPolicyErrorKind_NETWORK_POLICY_ERROR_KIND_TIMEOUT             NetworkPolicyErrorKind = 2
+	NetworkPolicyErrorKind_NETWORK_POLICY_ERROR_KIND_NONE         NetworkPolicyErrorKind = 0
+	NetworkPolicyErrorKind_NETWORK_POLICY_ERROR_KIND_LOADER_ERROR NetworkPolicyErrorKind = 1
+	NetworkPolicyErrorKind_NETWORK_POLICY_ERROR_KIND_TIMEOUT      NetworkPolicyErrorKind = 2
+	// The pulled policy's ref is not the one requested, or the pulled policy
+	// does not hash to the digest in its ref.
 	NetworkPolicyErrorKind_NETWORK_POLICY_ERROR_KIND_POLICY_REF_MISMATCH NetworkPolicyErrorKind = 3
 	NetworkPolicyErrorKind_NETWORK_POLICY_ERROR_KIND_GATEWAY_STOPPING    NetworkPolicyErrorKind = 4
 )
@@ -1139,8 +1141,12 @@ type GetNetworkPolicyResponse struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	Policy             *v1.NetworkPolicyV1    `protobuf:"bytes,1,opt,name=policy,proto3" json:"policy,omitempty"`
 	InstalledPolicyRef string                 `protobuf:"bytes,2,opt,name=installed_policy_ref,json=installedPolicyRef,proto3" json:"installed_policy_ref,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// True when this gateway installs a pulled policy only if the policy hashes
+	// to the digest in its ref. A gateway that predates this field leaves it
+	// false.
+	VerifiesPolicyDigest bool `protobuf:"varint,6,opt,name=verifies_policy_digest,json=verifiesPolicyDigest,proto3" json:"verifies_policy_digest,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *GetNetworkPolicyResponse) Reset() {
@@ -1185,6 +1191,13 @@ func (x *GetNetworkPolicyResponse) GetInstalledPolicyRef() string {
 		return x.InstalledPolicyRef
 	}
 	return ""
+}
+
+func (x *GetNetworkPolicyResponse) GetVerifiesPolicyDigest() bool {
+	if x != nil {
+		return x.VerifiesPolicyDigest
+	}
+	return false
 }
 
 type EnableDebugRequest struct {
@@ -1886,10 +1899,11 @@ const file_net_gateway_v1_gateway_proto_rawDesc = "" +
 	"last_error\x18\x03 \x01(\tR\tlastError\x12T\n" +
 	"\x0flast_error_kind\x18\x04 \x01(\x0e2,.space.net.gateway.v1.NetworkPolicyErrorKindR\rlastErrorKind\x12D\n" +
 	"\x1econsecutive_hydration_failures\x18\x05 \x01(\x04R\x1cconsecutiveHydrationFailures\"\x19\n" +
-	"\x17GetNetworkPolicyRequest\"\xaa\x01\n" +
+	"\x17GetNetworkPolicyRequest\"\xe0\x01\n" +
 	"\x18GetNetworkPolicyResponse\x12<\n" +
 	"\x06policy\x18\x01 \x01(\v2$.space.net.policy.v1.NetworkPolicyV1R\x06policy\x120\n" +
-	"\x14installed_policy_ref\x18\x02 \x01(\tR\x12installedPolicyRefJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\bdocumentR\bidentity\"C\n" +
+	"\x14installed_policy_ref\x18\x02 \x01(\tR\x12installedPolicyRef\x124\n" +
+	"\x16verifies_policy_digest\x18\x06 \x01(\bR\x14verifiesPolicyDigestJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\bdocumentR\bidentity\"C\n" +
 	"\x12EnableDebugRequest\x12-\n" +
 	"\x13debug_until_unix_ms\x18\x01 \x01(\x04R\x10debugUntilUnixMs\"^\n" +
 	"\x13EnableDebugResponse\x12\x18\n" +

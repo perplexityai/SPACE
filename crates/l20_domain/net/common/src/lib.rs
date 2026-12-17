@@ -362,6 +362,13 @@ pub enum NetworkPolicyVersion {
 /// (`skip_serializing_if`); every node's shim must accept it before any API sets
 /// it; and the shim must keep accepting it while pods annotated with it exist.
 /// `shim/testdata/network-policy-v1.json` pins this serialization for both sides.
+///
+/// A gateway installs a pulled policy only if it hashes to the digest in its
+/// ref (`network_policy_hash`). A gateway that predates a field drops it while
+/// decoding, hashes without it and refuses the policy. So a field at any level
+/// must also be left unset for a sandbox until its gateway reports that it
+/// understands the field, as forward rules wait for
+/// `supports_egress_forward_rules`.
 #[cfg_attr(feature = "serde", derive(Serialize))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkPolicyV1 {
@@ -435,6 +442,11 @@ pub const EGRESS_FORWARD_RULES_NOT_SUPPORTED: &str = "egress.forward_rules is no
 /// authority. Deserialization normalizes the closed policy value before this
 /// serialization, so formatting differences in stored JSON do not change its
 /// identity.
+///
+/// A gateway refuses a pulled policy whose hash differs from the digest in its
+/// ref, and gateways of other releases run beside Sandbox Manager. The hash of
+/// an existing policy shape must therefore not change;
+/// `existing_policy_shapes_keep_their_bytes` pins it.
 #[cfg(feature = "serde")]
 pub fn network_policy_hash(policy: &NetworkPolicy) -> String {
     use sha2::Digest;
@@ -1202,6 +1214,16 @@ impl EffectiveNetworkPolicyRef {
             EffectiveNetworkPolicyRefKind::Cluster { generation, .. } => Some(*generation),
             EffectiveNetworkPolicyRefKind::Local { .. }
             | EffectiveNetworkPolicyRefKind::NoIdentity => None,
+        }
+    }
+
+    /// The policy digest embedded in the ref, as written. A no-identity ref
+    /// names no policy and carries no digest.
+    pub fn sha256(&self) -> Option<&str> {
+        match &self.kind {
+            EffectiveNetworkPolicyRefKind::Cluster { sha256, .. }
+            | EffectiveNetworkPolicyRefKind::Local { sha256, .. } => Some(sha256),
+            EffectiveNetworkPolicyRefKind::NoIdentity => None,
         }
     }
 

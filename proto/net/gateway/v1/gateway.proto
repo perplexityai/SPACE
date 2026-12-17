@@ -75,6 +75,8 @@ enum NetworkPolicyErrorKind {
   NETWORK_POLICY_ERROR_KIND_NONE = 0;
   NETWORK_POLICY_ERROR_KIND_LOADER_ERROR = 1;
   NETWORK_POLICY_ERROR_KIND_TIMEOUT = 2;
+  // The pulled policy's ref is not the one requested, or the pulled policy
+  // does not hash to the digest in its ref.
   NETWORK_POLICY_ERROR_KIND_POLICY_REF_MISMATCH = 3;
   NETWORK_POLICY_ERROR_KIND_GATEWAY_STOPPING = 4;
 }
@@ -218,6 +220,10 @@ message GetNetworkPolicyResponse {
 
   space.net.policy.v1.NetworkPolicyV1 policy = 1;
   string installed_policy_ref = 2;
+  // True when this gateway installs a pulled policy only if the policy hashes
+  // to the digest in its ref. A gateway that predates this field leaves it
+  // false.
+  bool verifies_policy_digest = 6;
 }
 
 message EnableDebugRequest {

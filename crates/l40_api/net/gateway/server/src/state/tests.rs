@@ -473,6 +473,68 @@ async fn policy_hydrates_ready_with_stable_ref_and_fails_closed_on_mismatch() {
     assert!(snapshot.policy.is_none());
 }
 
+/// A pulled policy that does not hash to its reference's digest closes traffic
+/// like a reference mismatch: the gateway keeps the reference it last installed
+/// and waits for a new policy rather than retrying the same pull.
+#[tokio::test]
+async fn a_pull_that_does_not_match_its_digest_closes_and_waits_for_a_new_policy() {
+    let state = GatewayNetworkState::pending_policy();
+    let installed_ref = test_policy_ref();
+    state
+        .refresh(
+            immediate_success_loader(installed_ref.clone()),
+            None,
+            NetworkStateReason::Startup,
+        )
+        .await;
+    let pulled_ref = EffectiveNetworkPolicyRef::local(
+        EffectiveNetworkPolicyRefScope::Sandbox,
+        "sandbox-1",
+        "f".repeat(64),
+    )
+    .unwrap();
+    let loader: PolicyLoader = {
+        let pulled_ref = pulled_ref.clone();
+        Arc::new(move || {
+            let reference = pulled_ref.clone();
+            Box::pin(async move {
+                Err(HydrateNetworkStateError::PolicyDigestMismatch {
+                    reference,
+                    policy_sha256: "0".repeat(64),
+                })
+            })
+        })
+    };
+
+    let snapshot = state
+        .refresh(
+            loader,
+            Some(pulled_ref.clone()),
+            NetworkStateReason::ControlRefresh,
+        )
+        .await;
+
+    assert_eq!(snapshot.mode, NetworkState::PolicyError);
+    assert!(snapshot.policy.is_none());
+    assert_eq!(snapshot.installed_policy_ref, installed_ref.to_string());
+    assert_eq!(
+        snapshot.last_error_kind,
+        NetworkPolicyErrorKind::PolicyRefMismatch
+    );
+    assert_eq!(
+        snapshot.last_error,
+        format!(
+            "policy does not match the digest in its ref: {pulled_ref} (policy sha256 {})",
+            "0".repeat(64)
+        )
+    );
+    assert_eq!(snapshot.consecutive_hydration_failures, 1);
+    assert!(matches!(
+        state.wait_for_tcp_policy().await,
+        TrafficPolicy::NotReady(PolicyNotReady::PolicyError)
+    ));
+}
+
 fn immediate_error_loader(error: &'static str) -> PolicyLoader {
     Arc::new(move || {
         Box::pin(async move {
