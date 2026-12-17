@@ -429,6 +429,19 @@ message ClusterExecutionPolicy {
   // while default_environment_reference is set.
   repeated string executing_environment_references = 3;
   optional bool legacy_unbound_allowed = 4;
+  // RuntimeEnvironmentDesiredPolicy.upgrade_on_restore_enabled. node-ctl
+  // doesn't forward it yet, so it's always absent today. Only true permits new attempt disks (see LaunchDiskSource); absent, an
+  // older node-ctl or cluster included, is off. node-manager holds it in
+  // memory only, so after a restart it's off until the policy is reapplied,
+  // at whatever generation. A true from a generation lower than one already
+  // applied is ignored, so a delayed delivery can't undo a newer disable;
+  // anything else that's off applies at any generation, since off is safe.
+  // So a delayed off from a lower generation closes the gate until the next
+  // delivery reapplies the current policy; that's fail-closed and intended.
+  // And while internal API replicas disagree, in a rollout or a transient
+  // read failure, a node can flip between off and on at one generation; it's
+  // never on without a true.
+  optional bool upgrade_on_restore_enabled = 5;
 }
 
 message ApplyExecutionPolicyRequest {
@@ -451,6 +464,10 @@ message ApplyExecutionPolicyResponse {
   // The policy now enforced, as GetExecutionInventory publishes it.
   space.execution.v1.ExecutionPolicyObservation enforced = 1;
   ClusterDefaultOutcome default_outcome = 2;
+  // Whether new attempt disks are permitted now, as decided by this
+  // application or a newer one, next to enforced.applied_generation. Absent
+  // from an older node-manager, which has no such permission.
+  optional bool upgrade_on_restore_enabled = 3;
 }
 
 // The assignment node-ctl fetches from the control plane, as fetched.
@@ -843,6 +860,21 @@ message CloneCapabilitiesResponse {
   // node-manager leaves this false and would ignore launch_disk_source and
   // boot instance/, so callers must refuse an attempt-disk launch without it.
   bool attempt_disk_launch = 3;
+  // Whether this node permits a new attempt disk right now: the latest
+  // cluster policy it applied set upgrade_on_restore_enabled, since this
+  // node-manager started. attempt_disk_launch says it's supported; this says
+  // it's allowed. While it's false, PrepareSandbox and LaunchSandbox with
+  // launch_disk_source, and CreateBtrfsSnapshot of an attempt disk, fail with
+  // FAILED_PRECONDITION before changing anything, and settling existing
+  // attempts (InspectAttemptDisk, CommitAttemptDisk, deleting the clone,
+  // rollback and cleanup) is still served. An older node-manager leaves this
+  // false, so a caller that can't confirm true refuses the upgrade and uses
+  // an ordinary restore. It's a snapshot: the cluster's admission check is
+  // authoritative for new requests, and the node follows only the policies
+  // node-ctl manages to apply, so a launch may still be refused after the
+  // caller read true, and a node node-ctl can't reach keeps its last value
+  // until a disable is applied or node-manager restarts.
+  bool attempt_disk_launch_enabled = 4;
 }
 
 message NetworkPoolStatusResponse {

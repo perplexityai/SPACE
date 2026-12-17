@@ -18,6 +18,7 @@ use tonic::{Request, Response, Status};
 
 use super::NodeManagerService;
 use super::artifact_fs::{BoundedReadError, MAX_RECORD_BYTES};
+use super::attempt_disk_gate::AttemptDiskGate;
 use crate::proto::{ApplyExecutionPolicyRequest, ApplyExecutionPolicyResponse};
 
 const ALLOW_POLICY_WRITER: &[pplx_space_uds_peer_auth::UdsPeerPrincipal] = &[
@@ -35,6 +36,62 @@ const USABILITY_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 /// stop a later policy being enforced, only persisted.
 const RECORD_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 const RECORD_SCHEMA_VERSION: u32 = 1;
+/// Retries asking node-ctl to redeliver the policy after a start, each one
+/// waiting twice as long as the last, up to the cap.
+const REDELIVERY_INITIAL_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+const REDELIVERY_MAX_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+/// Past this, node-ctl's periodic pass redelivers instead.
+const REDELIVERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Whether new attempt disks are permitted: the cluster's
+/// `upgrade_on_restore_enabled` as last applied by this process. It's held in
+/// memory only, never in [`PolicyRecord`], whose strict decoding would make a
+/// rolled-back node-manager read the whole policy as unreadable. So a start
+/// is off until node-ctl reapplies the policy, at whatever generation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UpgradeOnRestore {
+    /// The highest cluster generation applied since this process started.
+    generation: Option<u64>,
+    enabled: bool,
+}
+
+impl UpgradeOnRestore {
+    pub(crate) fn enabled(self) -> bool {
+        self.enabled
+    }
+
+    /// The permission after applying `cluster`: a policy's generation and its
+    /// setting, or `None` when the cluster serves no policy.
+    ///
+    /// Only `Some(true)` enables; absent, from an older cluster or node-ctl or
+    /// a setting the cluster couldn't read, is off. A `true` from a lower
+    /// generation than one already applied is a delayed delivery and is
+    /// ignored, so it can't undo a newer disable. Anything that turns it off
+    /// applies whatever its generation: off is always safe, and a generation
+    /// reset by a policy schema rollback then fails closed, never open, until
+    /// the generation passes the old one or the process restarts. The same
+    /// generation applies its value, so a transient read failure that served
+    /// it absent doesn't keep it off once the setting reads again.
+    pub(crate) fn apply(self, cluster: Option<(u64, Option<bool>)>) -> Self {
+        let Some((generation, setting)) = cluster else {
+            return Self {
+                enabled: false,
+                ..self
+            };
+        };
+        let enabled = setting == Some(true);
+        match self.generation {
+            Some(applied) if generation < applied => Self {
+                enabled: self.enabled && enabled,
+                generation: Some(applied),
+            },
+            _ => Self {
+                generation: Some(generation),
+                enabled,
+            },
+        }
+    }
+}
 
 /// The applied cluster policy, as received, so a restart re-narrows it against
 /// the startup settings of the new process.
@@ -107,6 +164,14 @@ pub(crate) struct ExecutionPolicyState {
     verified_default: std::sync::Mutex<Option<EnvironmentReference>>,
     /// `USABILITY_BUDGET` outside tests.
     usability_budget: std::time::Duration,
+    /// Disabling applies on receipt (`refuse_if_off`); enabling follows
+    /// `effective`, in arrival order. It drives the service's
+    /// [`AttemptDiskGate`], which is what admission reads.
+    upgrade_on_restore: std::sync::Mutex<UpgradeOnRestore>,
+    /// The latest arrival whose setting was off, written and read under the
+    /// `upgrade_on_restore` lock. An enable that arrived before it never
+    /// turns the permission on, even if that disable is never enforced.
+    refused_arrival: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for ExecutionPolicyState {
@@ -179,6 +244,8 @@ impl ExecutionPolicyState {
             enforced_arrival: std::sync::Mutex::new(0),
             verified_default: std::sync::Mutex::new(None),
             usability_budget: USABILITY_BUDGET,
+            upgrade_on_restore: std::sync::Mutex::new(UpgradeOnRestore::default()),
+            refused_arrival: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -191,15 +258,20 @@ impl ExecutionPolicyState {
         self
     }
 
-    /// Enforce `policy`, and record its default `verdict` if it reached one,
-    /// unless a later arrival already enforced. Returns the previously
-    /// enforced policy, or `None` when superseded, which changes neither.
+    /// Enforce `policy` and its `upgrade_on_restore` setting (see
+    /// [`UpgradeOnRestore::apply`]), and record its default `verdict` if it
+    /// reached one, unless a later arrival already enforced. Returns the
+    /// previously enforced policy and the permission before and after, or
+    /// `None` when superseded, which changes none of them: a superseded
+    /// disable already applied in [`Self::refuse_if_off`].
     fn enforce(
         &self,
         arrival: u64,
         policy: Arc<ExecutionPolicy>,
         verdict: Option<Option<EnvironmentReference>>,
-    ) -> Option<Arc<ExecutionPolicy>> {
+        upgrade_on_restore: Option<(u64, Option<bool>)>,
+        gate: &AttemptDiskGate,
+    ) -> Option<(Arc<ExecutionPolicy>, UpgradeOnRestore, UpgradeOnRestore)> {
         let mut enforced = self
             .enforced_arrival
             .lock()
@@ -214,7 +286,65 @@ impl ExecutionPolicyState {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = verdict;
         }
-        Some(self.effective.swap(policy))
+        let mut permission = self
+            .upgrade_on_restore
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = *permission;
+        let next = before.apply(upgrade_on_restore);
+        let refused = self
+            .refused_arrival
+            .load(std::sync::atomic::Ordering::SeqCst);
+        // An enable from before a later disable is stale, whether or not
+        // that disable got this far. Its generation still counts, so a
+        // delayed lower-generation true stays ignored.
+        *permission = if arrival < refused {
+            UpgradeOnRestore {
+                enabled: false,
+                ..next
+            }
+        } else {
+            next
+        };
+        // Under both locks, so the gate follows arrival order too.
+        gate.set_open(permission.enabled());
+        Some((self.effective.swap(policy), before, *permission))
+    }
+
+    /// Apply `upgrade_on_restore` now if it turns the permission off (see
+    /// [`UpgradeOnRestore::apply`]), whatever happens to the rest of its
+    /// application. Only [`Self::enforce`] turns it on, and only for an
+    /// application no later enforcement or refusal has superseded, so neither
+    /// a superseded application nor one that fails before enforcing ever
+    /// opens the gate, and neither loses a disable. One
+    /// that fails after enforcing, such as on its record write, keeps what it
+    /// enforced.
+    fn refuse_if_off(
+        &self,
+        arrival: u64,
+        upgrade_on_restore: Option<(u64, Option<bool>)>,
+        gate: &AttemptDiskGate,
+    ) {
+        // Only an actual off counts: a true, stale or not, is left to
+        // `enforce`.
+        if matches!(upgrade_on_restore, Some((_, Some(true)))) {
+            return;
+        }
+        let mut permission = self
+            .upgrade_on_restore
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = permission.apply(upgrade_on_restore);
+        self.refused_arrival
+            .fetch_max(arrival, std::sync::atomic::Ordering::SeqCst);
+        if permission.enabled() {
+            tracing::info!(
+                generation = ?upgrade_on_restore.map(|(generation, _)| generation),
+                "new attempt disks are now refused"
+            );
+        }
+        *permission = next;
+        gate.set_open(false);
     }
 
     /// The policy every admission decision reads. Each check loads it whole,
@@ -426,6 +556,39 @@ impl NodeManagerService {
         self.execution_policy.effective()
     }
 
+    /// Whether the cluster's latest applied policy permits new attempt disks.
+    pub(super) fn upgrade_on_restore_enabled(&self) -> bool {
+        self.attempt_disk_gate.is_open()
+    }
+
+    /// Ask node-ctl to redeliver the cluster policy now, since a start comes
+    /// up with new attempt disks refused until it's reapplied. Without this
+    /// a restart waits for node-ctl's next periodic pass. It's retried with
+    /// backoff for [`REDELIVERY_BUDGET`], until shutdown, or until node-ctl
+    /// refuses it outright.
+    pub(crate) fn start_policy_redelivery(
+        &self,
+        shutdown: tokio_util::sync::CancellationToken,
+        tracker: &tokio_util::task::TaskTracker,
+    ) {
+        tracker.spawn(request_redelivery(
+            pplx_space_node_ctl_client::refresh_runtime_provisioning,
+            shutdown,
+            REDELIVERY_INITIAL_RETRY,
+        ));
+    }
+
+    /// Reload the policy state as a restart would, from the record on disk.
+    #[cfg(test)]
+    pub(super) fn restart_execution_policy_for_test(&mut self) {
+        let startup = self.execution_policy.startup.clone();
+        let path = self.execution_policy.record_path.clone();
+        let budget = self.execution_policy.usability_budget;
+        self.execution_policy =
+            Arc::new(ExecutionPolicyState::load(startup, path).with_usability_budget(budget));
+        self.attempt_disk_gate = Arc::default();
+    }
+
     /// Replace the startup settings, keeping the record path, with no cluster
     /// policy applied.
     #[cfg(test)]
@@ -436,6 +599,7 @@ impl NodeManagerService {
             ExecutionPolicyState::new(startup.clone(), startup, path, OnDisk::Record(None))
                 .with_usability_budget(budget),
         );
+        self.attempt_disk_gate = Arc::default();
     }
 
     /// Enforce what an unreadable record leaves: nothing new.
@@ -448,6 +612,7 @@ impl NodeManagerService {
             ExecutionPolicyState::new(startup.refuse_all(), startup, path, OnDisk::Unreadable)
                 .with_usability_budget(budget),
         );
+        self.attempt_disk_gate = Arc::default();
     }
 
     /// Enforce the startup settings narrowed by `cluster`, its default
@@ -466,6 +631,7 @@ impl NodeManagerService {
         .with_usability_budget(budget);
         *state.verified_default.lock().unwrap() = cluster.default_reference();
         self.execution_policy = Arc::new(state);
+        self.attempt_disk_gate = Arc::default();
     }
 
     pub async fn apply_execution_policy(
@@ -473,12 +639,19 @@ impl NodeManagerService {
         request: Request<ApplyExecutionPolicyRequest>,
     ) -> Result<Response<ApplyExecutionPolicyResponse>, Status> {
         self.authorize_peer(&request, "ApplyExecutionPolicy", ALLOW_POLICY_WRITER)?;
-        let cluster = request.into_inner().policy.map(parse_cluster_policy);
+        let policy = request.into_inner().policy;
+        let upgrade_on_restore = policy
+            .as_ref()
+            .map(|policy| (policy.generation, policy.upgrade_on_restore_enabled));
+        let cluster = policy.map(parse_cluster_policy);
         let state = &self.execution_policy;
         let arrival = state
             .arrivals
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
+        // Before anything that can wait, fail or be superseded: off applies
+        // even if the rest of this application doesn't.
+        state.refuse_if_off(arrival, upgrade_on_restore, &self.attempt_disk_gate);
         // A verdict to record once this application is enforced.
         let mut verdict = None;
         let (policy, outcome, record) = match cluster {
@@ -541,7 +714,13 @@ impl NodeManagerService {
         // Enforce before persisting: a failed write must not delay a block.
         // The record is retried on the next application.
         let policy = Arc::new(policy);
-        let Some(previous) = state.enforce(arrival, policy.clone(), verdict) else {
+        let Some((previous, permitted_before, permitted)) = state.enforce(
+            arrival,
+            policy.clone(),
+            verdict,
+            upgrade_on_restore,
+            &self.attempt_disk_gate,
+        ) else {
             tracing::info!("execution policy application superseded by a later one; not enforced");
             return Err(Status::aborted(
                 "superseded by a later execution policy application",
@@ -549,6 +728,26 @@ impl NodeManagerService {
         };
         let previous =
             observation(&previous).map_err(|error| Status::internal(error.to_string()))?;
+        if permitted.enabled() != permitted_before.enabled() {
+            tracing::info!(
+                generation = ?upgrade_on_restore.map(|(generation, _)| generation),
+                upgrade_on_restore_enabled = permitted.enabled(),
+                "new attempt disks are now {}",
+                if permitted.enabled() { "permitted" } else { "refused" }
+            );
+        } else if upgrade_on_restore.is_some_and(|(generation, setting)| {
+            setting == Some(true)
+                && !permitted.enabled()
+                && permitted_before
+                    .generation
+                    .is_some_and(|applied| generation < applied)
+        }) {
+            tracing::warn!(
+                generation = ?upgrade_on_restore.map(|(generation, _)| generation),
+                applied_generation = ?permitted.generation,
+                "ignoring a stale upgrade-on-restore permission from an older policy generation"
+            );
+        }
         if enforced != previous {
             match &record {
                 Some(record) => log_applied(&policy, outcome, &record.cluster, "applied"),
@@ -583,6 +782,8 @@ impl NodeManagerService {
         Ok(Response::new(ApplyExecutionPolicyResponse {
             enforced: Some((&enforced).into()),
             default_outcome: outcome_proto(outcome) as i32,
+            // Read now, so an off applied during the write is reported.
+            upgrade_on_restore_enabled: Some(self.attempt_disk_gate.is_open()),
         }))
     }
 
@@ -626,3 +827,57 @@ impl NodeManagerService {
 
 #[cfg(test)]
 mod tests;
+
+/// Calls `request` until it succeeds, a call is refused for a reason a retry
+/// can't fix, `shutdown`, or [`REDELIVERY_BUDGET`] passes. Returns whether
+/// node-ctl accepted it.
+pub(crate) async fn request_redelivery<F, Fut>(
+    request: F,
+    shutdown: tokio_util::sync::CancellationToken,
+    initial_retry: std::time::Duration,
+) -> bool
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<(), Status>>,
+{
+    let deadline = tokio::time::Instant::now() + REDELIVERY_BUDGET;
+    let mut retry = initial_retry;
+    loop {
+        let error = tokio::select! {
+            // In this order, so an answer landing at the deadline is late.
+            biased;
+            () = shutdown.cancelled() => return false,
+            // The budget bounds a slow call too, not only the sleeps.
+            () = tokio::time::sleep_until(deadline) => Status::deadline_exceeded(
+                "redelivery request outlasted its budget",
+            ),
+            result = request() => match result {
+                Ok(()) => {
+                    tracing::info!("asked node-ctl to redeliver the cluster execution policy");
+                    return true;
+                }
+                Err(error) => error,
+            },
+        };
+        if matches!(
+            error.code(),
+            tonic::Code::PermissionDenied
+                | tonic::Code::Unauthenticated
+                | tonic::Code::InvalidArgument
+                | tonic::Code::Unimplemented
+        ) || tokio::time::Instant::now() + retry >= deadline
+        {
+            tracing::warn!(
+                %error,
+                "couldn't ask node-ctl to redeliver the cluster execution policy; \
+                 new attempt disks stay refused until its next pass"
+            );
+            return false;
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return false,
+            () = tokio::time::sleep(retry) => {}
+        }
+        retry = (retry * 2).min(REDELIVERY_MAX_RETRY);
+    }
+}

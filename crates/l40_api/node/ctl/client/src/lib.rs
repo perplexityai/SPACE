@@ -51,6 +51,36 @@ pub async fn mark_node_status_dirty() -> Result<(), tonic::Status> {
     .map_err(|_| tonic::Status::deadline_exceeded("node-status notification timed out"))?
 }
 
+/// Ask node-ctl to queue a runtime provisioning refresh, whose pass reapplies
+/// the cluster execution policy to node-manager. `Ok` means queued, not
+/// applied. node-manager calls it after a start, since its in-memory policy
+/// state comes up empty.
+pub async fn refresh_runtime_provisioning() -> Result<(), tonic::Status> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        CLIENT
+            .lock()
+            .await
+            .call(
+                "refresh_facet_state",
+                GrpcRetryContext::with_timeout(Duration::from_secs(30)),
+                |channel| async move {
+                    proto::node_ctl_client::NodeCtlClient::new(wrap_grpc_client_channel(channel))
+                        .refresh_facet_state(proto::RefreshFacetStateRequest {
+                            refs: vec![proto::FacetRef {
+                                facet: proto::ReconcileFacet::RuntimeProvisioning as i32,
+                                element: None,
+                            }],
+                        })
+                        .await
+                        .map(|_| ())
+                },
+            )
+            .await
+    })
+    .await
+    .map_err(|_| tonic::Status::deadline_exceeded("runtime provisioning refresh timed out"))?
+}
+
 fn connect() -> ConnectFuture {
     Box::pin(async {
         let endpoint = Endpoint::from_static("http://[::]:50051")

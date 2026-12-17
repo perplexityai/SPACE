@@ -383,6 +383,8 @@ impl NodeManagerService {
         self.execution_policy()
             .check_execution(&resolved_execution.execution, selection_mode)
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        self.attempt_disk_gate
+            .require_open(req.launch_disk_source.is_some())?;
         let lease = self
             .pool
             .get(sandbox_id)
@@ -924,6 +926,8 @@ impl NodeManagerService {
         self.execution_policy()
             .check_execution(&runtime_installation.execution, selection_mode)
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        self.attempt_disk_gate
+            .require_open(req.launch_disk_source.is_some())?;
         let uid = ownership.lease.sandbox_uid;
         let cache_paths = prepare_sandbox_cache_paths(sandbox_id);
         // An attempt's disk clone stands in for instance/, which this

@@ -1082,3 +1082,224 @@ async fn wrong_launch_acknowledgement_refuses_and_stops_the_execution() {
         );
     }
 }
+
+const WAITING_ATTEMPT: &str = "0193d1f4-6a2b-7c3d-8e4f-000000000001";
+const ATTEMPT_DISK_DISABLED: &str = "attempt-disk launch is disabled on this node";
+
+/// Drives `request` until `parked` says it's waiting on `held`, runs
+/// `meanwhile`, then releases `held` and returns the request's error.
+/// `parked` watches the lock the request takes just before `held`, so an
+/// earlier await, such as inventory validation, can't pass for the wait.
+async fn error_after_waiting<T>(
+    held: impl Sized,
+    mut request: std::pin::Pin<Box<impl std::future::Future<Output = Result<T, tonic::Status>>>>,
+    parked: impl Fn() -> bool,
+    meanwhile: impl FnOnce(),
+) -> tonic::Status {
+    let wait = std::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(request.as_mut(), cx).is_pending());
+        if parked() {
+            return std::task::Poll::Ready(());
+        }
+        // Earlier steps finish on blocking threads; poll until they have.
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+        .await
+        .expect("the request never reached the held lock");
+    meanwhile();
+    drop(held);
+    request
+        .await
+        .err()
+        .expect("the request can't complete in a unit test")
+}
+
+/// [`error_after_waiting`], closing the gate meanwhile when `close` says so.
+async fn refusal_after_waiting<T>(
+    service: &super::NodeManagerService,
+    held: impl Sized,
+    request: std::pin::Pin<Box<impl std::future::Future<Output = Result<T, tonic::Status>>>>,
+    parked: impl Fn() -> bool,
+    close: bool,
+) -> tonic::Status {
+    error_after_waiting(held, request, parked, || {
+        if close {
+            service.attempt_disk_gate.set_open(false);
+        }
+    })
+    .await
+}
+
+/// Holds `id`'s VM cgroup family lock. A launch or preparation is parked on
+/// it once it holds the cgroup gate, which it takes first.
+async fn hold_vm_family(
+    service: &super::NodeManagerService,
+    id: &str,
+) -> (impl Sized + use<>, impl Fn() -> bool + use<>) {
+    let gate = service.sandbox_cgroup_gate_lock(id).await;
+    let family =
+        super::NodeManagerService::sandbox_cgroup_family_lock(&service.sandbox_vm_cgroup_locks, id)
+            .await
+            .lock_owned()
+            .await;
+    (family, move || gate.try_write().is_err())
+}
+
+/// A disable applied while a launch from an attempt disk waits for its
+/// sandbox lock refuses it at the final re-check.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_disable_while_waiting_refuses_an_attempt_disk_launch(
+    #[values(false, true)] close: bool,
+) {
+    use crate::service::tests::service_tests::root_request;
+    use pplx_space_execution_common::proto::ExecutionSelectionMode as Mode;
+    let admitted = AdmittedSandbox::new().await;
+    let service = &admitted.service;
+    let id = admitted.lease.sandbox_id.clone();
+    let uid = admitted.lease.sandbox_uid;
+    service.attempt_disk_gate.set_open(true);
+    let (held, parked) = hold_vm_family(service, &id).await;
+    let launch = Box::pin(service.launch_sandbox_inner(root_request(
+        crate::proto::LaunchSandboxRequest {
+            sandbox_id: id,
+            uid,
+            gid: uid,
+            runtime: "firecracker".into(),
+            execution_selection_mode: Mode::NewColdBoot.into(),
+            execution_fence: Some(admitted.fence.clone()),
+            launch_disk_source: Some(crate::proto::LaunchDiskSource {
+                attempt_id: WAITING_ATTEMPT.into(),
+            }),
+            ..Default::default()
+        },
+    )));
+    let error = refusal_after_waiting(service, held, launch, parked, close).await;
+    assert_eq!(error.message() == ATTEMPT_DISK_DISABLED, close, "{error:?}");
+}
+
+/// A disable applied while a preparation from an attempt disk waits for its
+/// ownership refuses it at the final re-check.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_disable_while_waiting_refuses_an_attempt_disk_preparation(
+    #[values(false, true)] close: bool,
+) {
+    use crate::service::tests::service_tests::root_request;
+    use pplx_space_execution_common::proto::ExecutionSelectionMode as Mode;
+    let admitted = AdmittedSandbox::new().await;
+    let service = &admitted.service;
+    let id = admitted.lease.sandbox_id.clone();
+    service.attempt_disk_gate.set_open(true);
+    let (held, parked) = hold_vm_family(service, &id).await;
+    let prepare = Box::pin(service.prepare_sandbox_inner(root_request(
+        crate::proto::PrepareSandboxRequest {
+            sandbox_id: id,
+            uid: admitted.lease.sandbox_uid,
+            runtime: "firecracker".into(),
+            execution_selection_mode: Mode::NewColdBoot.into(),
+            template: Some("base".into()),
+            execution_fence: Some(admitted.fence.clone()),
+            launch_disk_source: Some(crate::proto::LaunchDiskSource {
+                attempt_id: WAITING_ATTEMPT.into(),
+            }),
+            ..Default::default()
+        },
+    )));
+    let error = refusal_after_waiting(service, held, prepare, parked, close).await;
+    assert_eq!(error.message() == ATTEMPT_DISK_DISABLED, close, "{error:?}");
+}
+
+/// A disable applied while a new attempt-disk clone waits for its locks
+/// refuses it before anything's captured.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_disable_while_waiting_refuses_an_attempt_disk_clone(#[values(false, true)] close: bool) {
+    use crate::service::tests::service_tests::root_request;
+    let admitted = AdmittedSandbox::new().await;
+    let service = &admitted.service;
+    let id = admitted.lease.sandbox_id.clone();
+    service.attempt_disk_gate.set_open(true);
+    // The clone takes the cgroup gate for writing, then the device stack.
+    let gate = service.sandbox_cgroup_gate_lock(&id).await;
+    let held = service
+        .sandbox_device_stack_lock(&id.parse().unwrap())
+        .await
+        .lock_owned()
+        .await;
+    let parked = move || gate.try_read().is_err();
+    let snapshot_name = super::super::launch_source::AttemptDisk::parse(&id, WAITING_ATTEMPT)
+        .unwrap()
+        .snapshot_name();
+    let clone = Box::pin(service.create_btrfs_snapshot_inner(root_request(
+        crate::proto::CreateBtrfsSnapshotRequest {
+            sandbox_id: id,
+            snapshot_name,
+            writable: true,
+            execution_fence: Some(admitted.fence.clone()),
+        },
+    )));
+    let error = refusal_after_waiting(service, held, clone, parked, close).await;
+    assert_eq!(error.message() == ATTEMPT_DISK_DISABLED, close, "{error:?}");
+}
+
+/// A trial started while permitted can still be settled once it isn't. With
+/// the gate closed, each settling RPC passes every check, its fence included,
+/// up to its host work, which the test refuses, so no gate sits before that.
+#[tokio::test]
+async fn settling_a_trial_is_served_while_the_gate_is_closed() {
+    use crate::proto::node_manager_server::NodeManager;
+    use crate::service::tests::service_tests::root_request;
+    let admitted = AdmittedSandbox::new().await;
+    let service = &admitted.service;
+    let id = admitted.lease.sandbox_id.clone();
+    service.attempt_disk_gate.set_open(true);
+    service.attempt_disk_gate.set_open(false);
+    let snapshot_name = super::super::launch_source::AttemptDisk::parse(&id, WAITING_ATTEMPT)
+        .unwrap()
+        .snapshot_name();
+    let inspect = NodeManager::inspect_attempt_disk(
+        service,
+        root_request(crate::proto::InspectAttemptDiskRequest {
+            sandbox_id: id.clone(),
+            attempt_id: WAITING_ATTEMPT.into(),
+        }),
+    )
+    .await
+    .map(drop);
+    let delete = NodeManager::delete_btrfs_snapshot(
+        service,
+        root_request(crate::proto::DeleteBtrfsSnapshotRequest {
+            sandbox_id: id.clone(),
+            snapshot_name,
+        }),
+    )
+    .await
+    .map(drop);
+    for (rpc, outcome) in [("inspect", inspect), ("delete", delete)] {
+        assert_eq!(outcome.unwrap_err().code(), tonic::Code::Cancelled, "{rpc}");
+    }
+    // A commit's host work runs under its own artifact owner. Park it on the
+    // cgroup gate and cancel artifact work meanwhile, so past its fence check
+    // it stops at that work.
+    let artifacts =
+        super::NodeManagerService::sandbox_cgroup_family_lock(&service.sandbox_artifact_locks, &id)
+            .await;
+    let held = service.lock_sandbox_cgroups(&id).await;
+    let commit = Box::pin(NodeManager::commit_attempt_disk(
+        service,
+        root_request(crate::proto::CommitAttemptDiskRequest {
+            sandbox_id: id,
+            attempt_id: WAITING_ATTEMPT.into(),
+            execution_fence: Some(admitted.fence.clone()),
+        }),
+    ));
+    let parked = move || artifacts.try_lock().is_err();
+    let commit = error_after_waiting(held, commit, parked, || {
+        service.artifact_work_cancel.cancel();
+    })
+    .await;
+    assert_eq!(commit.code(), tonic::Code::Cancelled, "{commit:?}");
+}

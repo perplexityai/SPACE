@@ -49,6 +49,7 @@ fn wire(
         default_environment_reference: default.map(|reference| reference.to_string()),
         executing_environment_references: executing.iter().map(ToString::to_string).collect(),
         legacy_unbound_allowed,
+        upgrade_on_restore_enabled: None,
     }
 }
 
@@ -794,14 +795,140 @@ fn a_superseded_application_changes_neither_policy_nor_verdict() {
             )
             .policy,
     );
-    state.enforce(2, later.clone(), Some(Some(e1()))).unwrap();
+    let gate = AttemptDiskGate::default();
+    state
+        .enforce(
+            2,
+            later.clone(),
+            Some(Some(e1())),
+            Some((2, Some(true))),
+            &gate,
+        )
+        .unwrap();
+    // The earlier arrival is from a higher generation that turns it off. Its
+    // policy is superseded, but its disable already applied on arrival.
+    state.refuse_if_off(1, Some((3, Some(false))), &gate);
     assert!(
         state
-            .enforce(1, Arc::new(startup(BOTH)), Some(None))
+            .enforce(
+                1,
+                Arc::new(startup(BOTH)),
+                Some(None),
+                Some((3, Some(false))),
+                &gate,
+            )
             .is_none()
     );
     assert!(Arc::ptr_eq(&state.effective(), &later));
     assert_eq!(*state.verified_default.lock().unwrap(), Some(e1()));
+    assert!(!gate.is_open());
+    // A superseded enable never opens it, even from a higher generation.
+    assert!(
+        state
+            .enforce(
+                1,
+                Arc::new(startup(BOTH)),
+                None,
+                Some((9, Some(true))),
+                &gate
+            )
+            .is_none()
+    );
+    assert!(!gate.is_open());
+    // Nor does arriving at all: only enforcement opens it.
+    state.refuse_if_off(3, Some((9, Some(true))), &gate);
+    assert!(!gate.is_open());
+}
+
+/// A same-generation disable that never reaches enforcement still keeps an
+/// enable that arrived before it from opening the gate, and a later enable
+/// at that generation still opens it.
+#[test]
+fn an_enable_from_before_an_unenforced_disable_stays_off() {
+    let root = tempfile::tempdir().unwrap();
+    let state =
+        ExecutionPolicyState::load(startup(BOTH), root.path().join("execution-policy.json"));
+    let gate = AttemptDiskGate::default();
+    state.refuse_if_off(1, Some((9, Some(true))), &gate);
+    // Arrival 2 serves the setting absent, then fails before enforcing.
+    state.refuse_if_off(2, Some((9, None)), &gate);
+    let enforce = |arrival| {
+        state
+            .enforce(
+                arrival,
+                Arc::new(startup(BOTH)),
+                None,
+                Some((9, Some(true))),
+                &gate,
+            )
+            .map(|(_, _, permitted)| permitted.enabled())
+    };
+    assert_eq!(enforce(1), Some(false), "the earlier enable is stale");
+    assert!(!gate.is_open());
+    assert_eq!(enforce(3), Some(true), "a later enable recovers");
+    assert!(gate.is_open());
+}
+
+/// A suppressed enable still raises the generation, so a delayed true from
+/// below it stays ignored.
+#[test]
+fn a_suppressed_enable_keeps_its_generation() {
+    let root = tempfile::tempdir().unwrap();
+    let state =
+        ExecutionPolicyState::load(startup(BOTH), root.path().join("execution-policy.json"));
+    let gate = AttemptDiskGate::default();
+    let enforce = |arrival, generation, setting| {
+        state
+            .enforce(
+                arrival,
+                Arc::new(startup(BOTH)),
+                None,
+                Some((generation, setting)),
+                &gate,
+            )
+            .map(|(_, _, permitted)| permitted.enabled())
+    };
+    // Arrival 1 enables at generation 10; arrival 2 serves generation 9
+    // with the setting absent. Both are checking their defaults.
+    state.refuse_if_off(1, Some((10, Some(true))), &gate);
+    state.refuse_if_off(2, Some((9, None)), &gate);
+    assert_eq!(enforce(1, 10, Some(true)), Some(false));
+    assert_eq!(enforce(2, 9, None), Some(false));
+    assert_eq!(
+        enforce(3, 9, Some(true)),
+        Some(false),
+        "below generation 10"
+    );
+    assert!(!gate.is_open());
+}
+
+/// A stale enable that never reaches enforcement isn't a disable: an enable
+/// that arrived before it still opens the gate.
+#[test]
+fn an_unenforced_stale_enable_does_not_hold_back_a_newer_one() {
+    let root = tempfile::tempdir().unwrap();
+    let state =
+        ExecutionPolicyState::load(startup(BOTH), root.path().join("execution-policy.json"));
+    let gate = AttemptDiskGate::default();
+    let enforce = |arrival, generation, enabled| {
+        state
+            .enforce(
+                arrival,
+                Arc::new(startup(BOTH)),
+                None,
+                Some((generation, Some(enabled))),
+                &gate,
+            )
+            .map(|(_, _, permitted)| permitted.enabled())
+    };
+    assert_eq!(enforce(1, 5, false), Some(false));
+    // Arrival 2 enables at generation 6 and is still checking its default
+    // when arrival 3, a stale enable from generation 4, fails before
+    // enforcing.
+    state.refuse_if_off(2, Some((6, Some(true))), &gate);
+    state.refuse_if_off(3, Some((4, Some(true))), &gate);
+    assert_eq!(enforce(2, 6, true), Some(true));
+    assert!(gate.is_open());
 }
 
 /// What the cluster served between verifying E1 and checking it again.
@@ -849,4 +976,460 @@ async fn a_verdict_on_another_default_is_stale(#[case] interlude: Interlude) {
         response.default_outcome(),
         crate::proto::ClusterDefaultOutcome::Unusable
     );
+}
+
+fn permitting(
+    generation: u64,
+    upgrade_on_restore_enabled: Option<bool>,
+) -> crate::proto::ClusterExecutionPolicy {
+    crate::proto::ClusterExecutionPolicy {
+        upgrade_on_restore_enabled,
+        ..wire(generation, None, &[e0(), e1()], None)
+    }
+}
+
+/// Applies `policy` and returns the effective permission it reports.
+async fn apply_permission(
+    service: &NodeManagerService,
+    policy: Option<crate::proto::ClusterExecutionPolicy>,
+) -> Option<bool> {
+    service
+        .apply_execution_policy(apply_request(policy))
+        .await
+        .unwrap()
+        .into_inner()
+        .upgrade_on_restore_enabled
+}
+
+async fn advertised(service: &NodeManagerService) -> bool {
+    crate::proto::node_manager_server::NodeManager::get_clone_capabilities(
+        service,
+        root_request(crate::proto::CloneCapabilitiesRequest {}),
+    )
+    .await
+    .unwrap()
+    .into_inner()
+    .attempt_disk_launch_enabled
+}
+
+#[test]
+fn upgrade_on_restore_follows_generations_and_fails_closed() {
+    let off = UpgradeOnRestore::default();
+    assert!(!off.enabled(), "a start is off");
+    // What the cluster served, and whether it's then on.
+    type Step = (Option<(u64, Option<bool>)>, bool);
+    let steps: &[Step] = &[
+        // Absent, from an older cluster or node-ctl, is off.
+        (Some((5, None)), false),
+        // The same generation applies its value: a setting served absent
+        // because a read failed is enabled once it reads again.
+        (Some((5, Some(true))), true),
+        // The same generation and value again is a no-op.
+        (Some((5, Some(true))), true),
+        (Some((6, Some(false))), false),
+        // A delayed true from before the disable is ignored.
+        (Some((5, Some(true))), false),
+        (Some((7, Some(true))), true),
+        // A lower generation still turns it off: off is always safe.
+        (Some((4, Some(false))), false),
+        (Some((7, Some(true))), true),
+        // No cluster policy at all is off.
+        (None, false),
+        (Some((6, Some(true))), false),
+    ];
+    let mut permission = off;
+    for (step, (cluster, enabled)) in steps.iter().enumerate() {
+        permission = permission.apply(*cluster);
+        assert_eq!(permission.enabled(), *enabled, "step {step}: {cluster:?}");
+    }
+}
+
+#[tokio::test]
+async fn upgrade_on_restore_is_off_by_default_and_follows_the_applied_policy() {
+    let (_root, service, _) = policy_service(BOTH).await;
+    assert!(!service.upgrade_on_restore_enabled());
+    assert!(!advertised(&service).await);
+    // A cluster that doesn't serve the setting leaves it off.
+    assert_eq!(
+        apply_permission(&service, Some(permitting(3, None))).await,
+        Some(false)
+    );
+    assert!(!advertised(&service).await);
+    assert_eq!(
+        apply_permission(&service, Some(permitting(4, Some(true)))).await,
+        Some(true)
+    );
+    assert!(service.upgrade_on_restore_enabled());
+    assert!(advertised(&service).await);
+    assert_eq!(
+        apply_permission(&service, Some(permitting(5, Some(false)))).await,
+        Some(false)
+    );
+    // A stale lower generation's true doesn't re-enable it.
+    assert_eq!(
+        apply_permission(&service, Some(permitting(4, Some(true)))).await,
+        Some(false)
+    );
+    assert!(!advertised(&service).await);
+    assert_eq!(
+        apply_permission(&service, Some(permitting(6, Some(true)))).await,
+        Some(true)
+    );
+    // The cluster stopped serving a policy.
+    assert_eq!(apply_permission(&service, None).await, Some(false));
+    assert!(!service.upgrade_on_restore_enabled());
+}
+
+#[tokio::test]
+async fn a_restart_is_off_until_the_same_generation_is_reapplied() {
+    let (_root, mut service, _) = policy_service(BOTH).await;
+    assert_eq!(
+        apply_permission(&service, Some(permitting(9, Some(true)))).await,
+        Some(true)
+    );
+    service.restart_execution_policy_for_test();
+    // The rest of the policy survives the restart; the permission doesn't.
+    assert_eq!(service.execution_policy().applied_generation(), Some(9));
+    assert!(!service.upgrade_on_restore_enabled());
+    assert!(!advertised(&service).await);
+    // node-ctl redelivers the unchanged generation, and that's enough.
+    assert_eq!(
+        apply_permission(&service, Some(permitting(9, Some(true)))).await,
+        Some(true)
+    );
+    assert!(advertised(&service).await);
+}
+
+/// Copies of the record types on the main branch, before this permission
+/// existed, which a rolled-back node-manager reads with.
+mod main_branch_record {
+    use std::collections::BTreeSet;
+
+    use pplx_space_execution_spec::EnvironmentReference;
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct PolicyRecord {
+        pub(super) schema_version: u32,
+        pub(super) cluster: ClusterExecutionPolicy,
+        #[allow(dead_code, reason = "parsed only to prove it decodes")]
+        pub(super) default_verified: bool,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct ClusterExecutionPolicy {
+        pub(super) generation: u64,
+        #[allow(dead_code, reason = "parsed only to prove it decodes")]
+        pub(super) default: Option<ClusterDefault>,
+        pub(super) executing: BTreeSet<EnvironmentReference>,
+        #[allow(dead_code, reason = "parsed only to prove it decodes")]
+        pub(super) legacy_unbound_allowed: Option<bool>,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) enum ClusterDefault {
+        #[allow(dead_code, reason = "parsed only to prove it decodes")]
+        Environment(EnvironmentReference),
+        Unrecognized,
+    }
+}
+
+#[tokio::test]
+async fn a_rolled_back_node_manager_still_reads_a_record_applied_while_permitted() {
+    let (root, service, _) = policy_service(BOTH).await;
+    let record = root.path().join("execution-policy.json");
+    let policy = crate::proto::ClusterExecutionPolicy {
+        upgrade_on_restore_enabled: Some(true),
+        ..wire(7, Some(e1()), &[e0(), e1()], Some(false))
+    };
+    assert_eq!(apply_permission(&service, Some(policy)).await, Some(true));
+    let bytes = std::fs::read(&record).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&bytes).contains("upgrade_on_restore"),
+        "the permission is never persisted"
+    );
+    // The old schema parses it whole, so ordinary launches keep the policy.
+    let old: main_branch_record::PolicyRecord = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(old.schema_version, RECORD_SCHEMA_VERSION);
+    assert_eq!(old.cluster.generation, 7);
+    assert_eq!(old.cluster.executing, [e0(), e1()].into());
+    // This build reads the same record as a usable policy with new attempt
+    // disks refused.
+    let restarted = ExecutionPolicyState::load(startup(BOTH), record);
+    assert_eq!(restarted.effective().applied_generation(), Some(7));
+    assert_eq!(allowed(&restarted.effective()), vec![e0(), e1()]);
+    assert!(!restarted.upgrade_on_restore.lock().unwrap().enabled());
+}
+
+/// A fake node-ctl refresh: its replies, in order, then success.
+fn scripted_refresh(
+    replies: Vec<Result<(), Status>>,
+) -> (
+    Arc<std::sync::Mutex<usize>>,
+    impl Fn() -> std::future::Ready<Result<(), Status>>,
+) {
+    let calls = Arc::new(std::sync::Mutex::new(0));
+    let replies = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+        replies,
+    )));
+    let counted = calls.clone();
+    let request = move || {
+        *counted.lock().unwrap() += 1;
+        std::future::ready(replies.lock().unwrap().pop_front().unwrap_or(Ok(())))
+    };
+    (calls, request)
+}
+
+#[tokio::test(start_paused = true)]
+async fn redelivery_is_retried_until_node_ctl_accepts_it() {
+    let (calls, request) = scripted_refresh(vec![
+        Err(Status::unavailable("node-ctl starting")),
+        Err(Status::deadline_exceeded("slow")),
+    ]);
+    let started = tokio::time::Instant::now();
+    let accepted = request_redelivery(
+        request,
+        tokio_util::sync::CancellationToken::new(),
+        REDELIVERY_INITIAL_RETRY,
+    )
+    .await;
+    assert!(accepted);
+    assert_eq!(*calls.lock().unwrap(), 3);
+    assert_eq!(started.elapsed(), REDELIVERY_INITIAL_RETRY * 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn redelivery_stops_when_refused_cancelled_or_out_of_budget() {
+    let (calls, request) = scripted_refresh(vec![Err(Status::permission_denied("no"))]);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    assert!(!request_redelivery(request, shutdown.clone(), REDELIVERY_INITIAL_RETRY).await);
+    assert_eq!(*calls.lock().unwrap(), 1);
+
+    let (calls, request) = scripted_refresh(vec![Err(Status::unavailable("down")); 1000]);
+    let started = tokio::time::Instant::now();
+    assert!(!request_redelivery(request, shutdown.clone(), REDELIVERY_INITIAL_RETRY).await);
+    assert!(started.elapsed() <= REDELIVERY_BUDGET);
+    assert!(*calls.lock().unwrap() > 1);
+
+    let (calls, request) = scripted_refresh(vec![Err(Status::unavailable("down")); 1000]);
+    shutdown.cancel();
+    assert!(!request_redelivery(request, shutdown, REDELIVERY_INITIAL_RETRY).await);
+    assert!(*calls.lock().unwrap() <= 1);
+}
+
+/// A call that never answers still ends the redelivery at its budget.
+#[tokio::test(start_paused = true)]
+async fn a_hung_redelivery_call_ends_at_the_budget() {
+    let started = tokio::time::Instant::now();
+    let accepted = request_redelivery(
+        std::future::pending::<Result<(), Status>>,
+        tokio_util::sync::CancellationToken::new(),
+        REDELIVERY_INITIAL_RETRY,
+    )
+    .await;
+    assert!(!accepted);
+    assert_eq!(started.elapsed(), REDELIVERY_BUDGET);
+}
+
+/// An answer that lands just as the budget runs out is too late.
+#[tokio::test(start_paused = true)]
+async fn a_redelivery_answer_at_the_deadline_is_late() {
+    let accepted = request_redelivery(
+        || async {
+            tokio::time::sleep(REDELIVERY_BUDGET).await;
+            Ok(())
+        },
+        tokio_util::sync::CancellationToken::new(),
+        REDELIVERY_INITIAL_RETRY,
+    )
+    .await;
+    assert!(!accepted);
+}
+
+/// The response reports the gate as it stands once the record is written, so
+/// a disable that lands during the write isn't reported as a permission.
+#[test]
+fn a_disable_during_the_record_write_is_reported() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (_root, service, _) = policy_service(BOTH).await;
+        // Hold the only blocking thread, so the enable's record write waits.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || held.recv());
+        let enable = |generation, setting| {
+            service.apply_execution_policy(apply_request(Some(permitting(generation, setting))))
+        };
+        let mut enabling = Box::pin(enable(1, Some(true)));
+        // Bounded, so a gate that opens only after the write fails, not hangs.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(enabling.as_mut(), cx).is_pending());
+                if service.upgrade_on_restore_enabled() {
+                    return std::task::Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }),
+        )
+        .await
+        .expect("the enable opens the gate before its record write");
+        let mut disabling = Box::pin(enable(2, Some(false)));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(disabling.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(!service.upgrade_on_restore_enabled());
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        let reported = enabling.await.unwrap().into_inner();
+        assert_eq!(reported.upgrade_on_restore_enabled, Some(false));
+        assert_eq!(
+            disabling
+                .await
+                .unwrap()
+                .into_inner()
+                .upgrade_on_restore_enabled,
+            Some(false)
+        );
+    });
+}
+
+const SANDBOX: &str = "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f";
+const ATTEMPT: &str = "0193d1f4-6a2b-7c3d-8e4f-000000000001";
+const DISABLED: &str = "attempt-disk launch is disabled on this node";
+
+/// The message each new-attempt handler returns: preparing and launching
+/// from an attempt disk, and cloning one.
+async fn new_attempt_messages(service: &NodeManagerService) -> [String; 3] {
+    use crate::proto::node_manager_server::NodeManager;
+    let source = Some(crate::proto::LaunchDiskSource {
+        attempt_id: ATTEMPT.into(),
+    });
+    let prepare = Box::pin(service.prepare_sandbox(root_request(
+        crate::proto::PrepareSandboxRequest {
+            sandbox_id: SANDBOX.into(),
+            launch_disk_source: source.clone(),
+            ..Default::default()
+        },
+    )))
+    .await;
+    let launch = Box::pin(service.launch_sandbox(root_request(
+        crate::proto::LaunchSandboxRequest {
+            sandbox_id: SANDBOX.into(),
+            launch_disk_source: source,
+            ..Default::default()
+        },
+    )))
+    .await;
+    let snapshot = Box::pin(NodeManager::create_btrfs_snapshot(
+        service,
+        root_request(crate::proto::CreateBtrfsSnapshotRequest {
+            sandbox_id: SANDBOX.into(),
+            snapshot_name: attempt_name(),
+            writable: true,
+            execution_fence: None,
+        }),
+    ))
+    .await;
+    [
+        prepare.unwrap_err(),
+        launch.unwrap_err(),
+        snapshot.unwrap_err(),
+    ]
+    .map(|error| error.message().to_owned())
+}
+
+fn attempt_name() -> String {
+    super::super::launch_source::AttemptDisk::parse(SANDBOX, ATTEMPT)
+        .unwrap()
+        .snapshot_name()
+}
+
+#[tokio::test]
+async fn the_applied_policy_opens_and_closes_the_attempt_disk_gate() {
+    let (_root, mut service, _) = policy_service(BOTH).await;
+    assert_eq!(new_attempt_messages(&service).await, [DISABLED; 3]);
+    apply_permission(&service, Some(permitting(2, Some(true)))).await;
+    for message in new_attempt_messages(&service).await {
+        assert_ne!(message, DISABLED, "the open gate reaches ordinary checks");
+    }
+    apply_permission(&service, Some(permitting(3, Some(false)))).await;
+    assert_eq!(new_attempt_messages(&service).await, [DISABLED; 3]);
+    // A stale true doesn't reopen it.
+    apply_permission(&service, Some(permitting(2, Some(true)))).await;
+    assert_eq!(new_attempt_messages(&service).await, [DISABLED; 3]);
+    apply_permission(&service, Some(permitting(4, Some(true)))).await;
+    service.restart_execution_policy_for_test();
+    assert_eq!(new_attempt_messages(&service).await, [DISABLED; 3]);
+    apply_permission(&service, Some(permitting(4, Some(true)))).await;
+    for message in new_attempt_messages(&service).await {
+        assert_ne!(message, DISABLED);
+    }
+}
+
+/// A disable that arrives first and is still checking its default when a
+/// later, stale enable enforces stays applied.
+#[tokio::test]
+async fn a_disable_overtaken_by_a_stale_enable_still_closes_the_gate() {
+    let (_root, mut service, _) = policy_service(BOTH).await;
+    let (_fixture, paths) = crate::service::tests::service_tests::installed_runtime();
+    service.runtime_paths = paths;
+    // A budget the test never waits out: the disable's check finishes only
+    // once the lock below is released.
+    let path = service.execution_policy.record_path.clone();
+    service.execution_policy = Arc::new(
+        ExecutionPolicyState::load(startup(BOTH), path)
+            .with_usability_budget(std::time::Duration::from_secs(600)),
+    );
+    assert_eq!(
+        apply_permission(&service, Some(permitting(2, Some(true)))).await,
+        Some(true)
+    );
+    // The disable's default check stalls until the lock is released.
+    let discovery = service
+        .runtime_inventory_refresh_lock
+        .clone()
+        .lock_owned()
+        .await;
+    let disable = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .apply_execution_policy(apply_request(Some(crate::proto::ClusterExecutionPolicy {
+                    upgrade_on_restore_enabled: Some(false),
+                    ..wire(3, Some(e1()), &[e0(), e1()], None)
+                })))
+                .await
+        })
+    };
+    // Closed on arrival, before its check finishes.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while service.upgrade_on_restore_enabled() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the disable arrives");
+    // A delayed enable from before the disable enforces first.
+    assert_eq!(
+        apply_permission(&service, Some(permitting(2, Some(true)))).await,
+        Some(false)
+    );
+    drop(discovery);
+    let disable = disable.await.unwrap().unwrap_err();
+    assert_eq!(
+        disable.code(),
+        tonic::Code::Aborted,
+        "its policy is superseded"
+    );
+    assert!(!service.upgrade_on_restore_enabled());
+    assert!(!advertised(&service).await);
 }
