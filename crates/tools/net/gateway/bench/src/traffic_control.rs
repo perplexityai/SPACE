@@ -135,28 +135,34 @@ struct CredentialDocument {
     value_file: PathBuf,
 }
 
-fn policy_reference(bytes: &[u8]) -> anyhow::Result<EffectiveNetworkPolicyRef> {
-    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
-    let sha = digest
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    Ok(EffectiveNetworkPolicyRef::local(
+/// A cluster ref, so a new revision of the same policy, as the harness
+/// writes to revoke it, still names a new ref.
+fn policy_reference(
+    policy: &NetworkPolicyV1,
+    revision: u64,
+) -> anyhow::Result<EffectiveNetworkPolicyRef> {
+    Ok(EffectiveNetworkPolicyRef::cluster(
         EffectiveNetworkPolicyRefScope::Sandbox,
         SANDBOX,
-        sha,
+        revision,
+        pplx_space_net_common::network_policy_hash(policy),
     )?)
 }
 
 async fn policy_response(path: &Path) -> anyhow::Result<host_control::GetNetworkPolicyResponse> {
+    let (response, unavailable) = fixture_response(path).await?;
+    ensure!(!unavailable, "fixture policy source is unavailable");
+    Ok(response)
+}
+
+/// The fixture's reply and whether its source is unavailable. The reply is
+/// built either way, so a refresh can name the ref of any revision.
+async fn fixture_response(
+    path: &Path,
+) -> anyhow::Result<(host_control::GetNetworkPolicyResponse, bool)> {
     let bytes = tokio::fs::read(path).await?;
     let document: PolicyDocument = serde_json::from_slice(&bytes)?;
     let mut response = host_control::GetNetworkPolicyResponse::default();
-    ensure!(
-        !document.unavailable,
-        "fixture policy source is unavailable"
-    );
     ensure!(document.revision > 0, "policy revision must be positive");
     let parse = |text: String| -> anyhow::Result<EgressDestinationV1> {
         Ok(if let Ok(ip) = text.parse() {
@@ -226,8 +232,8 @@ async fn policy_response(path: &Path) -> anyhow::Result<host_control::GetNetwork
         )?,
     };
     response.effective_policy = Some((&policy).into());
-    response.effective_policy_ref = policy_reference(&bytes)?.to_string();
-    Ok(response)
+    response.effective_policy_ref = policy_reference(&policy, document.revision)?.to_string();
+    Ok((response, document.unavailable))
 }
 
 struct HostControl {
@@ -414,7 +420,7 @@ async fn command(command: Command) -> anyhow::Result<()> {
             let mut client = client(&socket).await?;
             // A new desired ref forces a pull even when the current policy is
             // ready. This includes the unavailable-source revocation case.
-            let expected = policy_reference(&tokio::fs::read(&policy).await?)?.to_string();
+            let expected = fixture_response(&policy).await?.0.effective_policy_ref;
             let response = client
                 .refresh_network_policy(proto::RefreshNetworkPolicyRequest {
                     expected_policy_ref: expected.clone(),
@@ -605,5 +611,23 @@ async fn main() -> anyhow::Result<()> {
         command(cli.command).await
     } else {
         tokio::time::timeout(Duration::from_secs(10), command(cli.command)).await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The gateway checks a pulled policy against its ref's digest, and the
+    /// harness revokes by writing the same policy under a new revision, which
+    /// must still name a new ref.
+    #[test]
+    fn fixture_reference_names_the_policy_digest_and_revision() {
+        let policy = NetworkPolicyV1::deny_all();
+        let reference = policy_reference(&policy, 7).unwrap();
+        let digest = pplx_space_net_common::network_policy_hash(&policy);
+        assert_eq!(reference.sha256(), Some(digest.as_str()));
+        assert_eq!(reference.generation(), Some(7));
+        assert_ne!(policy_reference(&policy, 8).unwrap(), reference);
     }
 }
