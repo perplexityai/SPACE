@@ -171,10 +171,11 @@ service NodeManager {
   // and the delete are one operation, serialized with CommitAttemptDisk, so a
   // discard delivered or retried after a commit is refused instead of deleting
   // the displaced original under the same name. A committed, read-only,
-  // unrelated, encrypted or nested clone, or one still bound into the jail
-  // even after its VM stopped, fails with FAILED_PRECONDITION, unchanged, and
-  // the message starts with the observed state. An absent one returns
-  // was_present = false, so a retry is safe. The execution fence is required.
+  // unrelated, encrypted, nested or checkpoint clone, or one still bound into
+  // the jail even after its VM stopped, fails with FAILED_PRECONDITION,
+  // unchanged, and the message starts with the observed state. An absent one
+  // returns was_present = false, so a retry is safe. The execution fence is
+  // required.
   // Not gated by the attempt-disk switch, so existing attempts can still be
   // settled. A node-manager without it returns UNIMPLEMENTED, and callers
   // must not fall back to DeleteBtrfsSnapshot.
