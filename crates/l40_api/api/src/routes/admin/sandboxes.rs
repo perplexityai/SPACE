@@ -38,7 +38,8 @@ use crate::public_operations::{
     PublicOperationStoreError,
 };
 use crate::public_sandbox_operations::{
-    CreateSandboxOperationPayload, SandboxLifecycleOperationPayload, UpdateSandboxOperationPayload,
+    CreateSandboxOperationPayload, SandboxLifecycleOperationPayload, Tenant,
+    UpdateSandboxOperationPayload,
 };
 use crate::routes::AppState;
 use crate::routes::admin::support::{
@@ -312,6 +313,7 @@ async fn create_sandbox_for_org(
         pool_claim: None,
         metric_client_id: None,
         requested_by_user_id: requested_by,
+        tenant: Tenant::Unset,
     }
     .into_json();
 

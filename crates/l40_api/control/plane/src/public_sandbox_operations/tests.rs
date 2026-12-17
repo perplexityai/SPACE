@@ -63,6 +63,7 @@ fn claimed_create_operation_for(
             pool_claim: None,
             metric_client_id: None,
             requested_by_user_id: None,
+            tenant: Tenant::Unset,
         }
         .into_json(),
         attempts: 1,
@@ -182,7 +183,8 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
         .with_egress_profiles(profiles.clone())
         .with_tls_interception_exemptions(configured.then(|| exemptions.clone()));
     let executor = CreateSandboxOperationExecutor::new(db.pool.clone(), controller);
-    for inherit_template in [false, true] {
+    let named = Tenant::Named(pplx_space_tenant::TenantId::try_from(Uuid::now_v7())?);
+    for (inherit_template, tenant) in [(false, Tenant::Unset), (true, named)] {
         let sandbox_id = SandboxId::new();
         let (org_id, user_id) = if federated {
             (effective_owner.org_id, effective_owner.user_id)
@@ -215,6 +217,7 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
             pool_claim: None,
             metric_client_id: None,
             requested_by_user_id: None,
+            tenant,
         }
         .into_json();
 
@@ -233,6 +236,11 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
         }
         let result = Box::pin(executor.execute(&operation)).await;
         assert_eq!(result.state, OperationState::Succeeded, "{result:?}");
+        assert_eq!(
+            pplx_space_sandbox_store::test_support::reads::stored_tenant_id(&db.pool, sandbox_id)
+                .await?,
+            tenant.stored()
+        );
         assert_eq!(
             crate::egress_profiles::load(
                 &pplx_space_postgres_pool::Db::from(db.pool.clone()),
@@ -546,6 +554,7 @@ async fn existing_row_create_persists_the_renewed_grant() -> TestResult {
             pool_claim: None,
             metric_client_id: None,
             requested_by_user_id: None,
+            tenant: Tenant::Unset,
         }
         .into_json();
 
@@ -1065,6 +1074,7 @@ async fn seed_unpinned_create_operation(pool: &PgPool) -> ClaimedPublicOperation
             pool_claim: None,
             metric_client_id: None,
             requested_by_user_id: None,
+            tenant: Tenant::Unset,
         }
         .into_json(),
         attempts: 1,
@@ -1210,6 +1220,7 @@ fn create_operation_payload_is_wire_compatible_with_old_shape() {
         pool_claim: None,
         metric_client_id: None,
         requested_by_user_id: None,
+        tenant: Tenant::Unset,
     };
     let value = serde_json::to_value(&unpinned).unwrap();
     assert!(
@@ -1221,8 +1232,15 @@ fn create_operation_payload_is_wire_compatible_with_old_shape() {
         "unattributed payload must remain readable by old executors: {value}"
     );
 
-    // An old-shape payload (no key) deserializes via serde(default).
+    // Even a null tenant_id is an unknown field to an older executor.
+    assert!(value.get("tenant_id").is_none());
+    for tenant in [serde_json::Value::Null, serde_json::json!(Uuid::now_v7())] {
+        let mut tagged = value.clone();
+        tagged["tenant_id"] = tenant;
+        assert!(serde_json::from_value::<PreRequesterCreateOperationPayload>(tagged).is_err());
+    }
     let roundtrip: CreateSandboxOperationPayload = serde_json::from_value(value).unwrap();
+    assert!(roundtrip.tenant.is_unset());
     assert_eq!(roundtrip.node_pool, None);
     assert_eq!(roundtrip.metric_client_id, None);
 
@@ -1256,6 +1274,7 @@ fn create_operation_payload_is_wire_compatible_with_old_shape() {
         pool_claim: None,
         metric_client_id: None,
         requested_by_user_id: None,
+        tenant: Tenant::Unset,
     };
     let pinned_value = serde_json::to_value(&pinned).unwrap();
     assert_eq!(
@@ -1290,6 +1309,7 @@ fn create_payload_without_a_requester_is_wire_compatible_with_old_shape() {
         pool_claim: None,
         metric_client_id: None,
         requested_by_user_id,
+        tenant: Tenant::Unset,
     };
 
     // Unrecorded, an older executor parses the payload, and an old payload
@@ -1649,6 +1669,7 @@ fn create_operation_payload_pool_claim_is_optional_on_the_wire() {
         pool_claim: None,
         metric_client_id: None,
         requested_by_user_id: None,
+        tenant: Tenant::Unset,
     };
     let value = serde_json::to_value(&cold).unwrap();
     assert!(

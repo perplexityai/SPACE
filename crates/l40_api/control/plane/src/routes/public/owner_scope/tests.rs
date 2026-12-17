@@ -592,6 +592,53 @@ async fn native_resources_and_capability_minting_deny_other_subjects() -> TestDb
     Ok(())
 }
 
+#[rstest::rstest]
+#[case::untagged(None)]
+#[case::named(Some(ORG))]
+#[tokio::test]
+async fn native_create_records_the_resolved_tenant_and_checks_it_on_replay(
+    #[case] initial: Option<&str>,
+) -> TestDbResult<()> {
+    let fixture = fixture().await?;
+    let mut admitted = None;
+    // send() uses the same key and body for every attempt.
+    for tenant in [initial, initial, Some(OTHER_ORG), None] {
+        let mut headers = HeaderMap::new();
+        if let Some(id) = tenant {
+            headers.insert("x-tenant-id", id.parse()?);
+        }
+        let (status, body) = send(
+            &fixture.app,
+            Method::POST,
+            "/v1/sandboxes",
+            headers,
+            json!({"template":"seed:latest"}),
+        )
+        .await?;
+        if tenant != initial {
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            continue;
+        }
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let id: OperationId = body["operation_id"]
+            .as_str()
+            .ok_or("operation_id")?
+            .parse()?;
+        assert_eq!(*admitted.get_or_insert(id), id);
+    }
+    let payload = pplx_space_public_operation_store::test_support::stored_payload(
+        &fixture.db.pool,
+        admitted.ok_or("missing create")?,
+    )
+    .await?
+    .ok_or("missing payload")?;
+    assert_eq!(
+        payload.get("tenant_id").cloned(),
+        initial.map(|id| json!(id))
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn legacy_native_stays_local_and_has_no_asserted_owner_bridge() -> TestDbResult<()> {
     let fixture = fixture().await?;

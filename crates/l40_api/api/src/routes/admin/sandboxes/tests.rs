@@ -961,6 +961,7 @@ async fn an_admin_create_reports_its_requester_apart_from_the_owner() -> TestRes
                 pool_claim: None,
                 metric_client_id: None,
                 requested_by_user_id: None,
+                tenant: Tenant::Unset,
             }
             .into_json(),
             idempotency: None,

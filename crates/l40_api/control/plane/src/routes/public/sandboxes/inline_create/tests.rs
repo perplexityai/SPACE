@@ -1161,6 +1161,7 @@ mod postgres {
                 .expect("test key parses"),
             fixture.request(),
             None,
+            pplx_space_tenant::Tenant::Unset,
             None,
             quota,
             Some(inline),

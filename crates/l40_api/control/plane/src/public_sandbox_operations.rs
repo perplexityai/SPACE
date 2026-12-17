@@ -29,6 +29,7 @@ use pplx_space_substrate::metrics::sandbox::api::{
     SandboxApiMetricIdentity, scope_request_client_id,
 };
 use pplx_space_substrate::{ExecutionActivityKind, fetch_sandbox};
+pub use pplx_space_tenant::Tenant;
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
@@ -119,6 +120,10 @@ pub struct CreateSandboxOperationPayload {
     /// create sets it unless [`ADMIN_CREATE_REQUESTED_BY_ENV`] is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by_user_id: Option<UserId>,
+    /// Omit unset tenants. Upgrade all executors before callers send
+    /// `x-tenant-id`: older executors reject unknown fields.
+    #[serde(rename = "tenant_id", skip_serializing_if = "Tenant::is_unset")]
+    pub tenant: Tenant,
 }
 
 /// Identifies the warm-pool slot claim recorded on an admitted native create.
@@ -536,7 +541,7 @@ impl CreateSandboxOperationExecutor {
         let federated_context = FederatedSandboxCreateContext::new(
             federated.as_ref().map(|(owner, _)| owner),
             federated.as_ref().map(|(_, grant)| grant),
-            pplx_space_tenant::Tenant::Unset,
+            payload.tenant,
         )
         .with_egress_profiles(Some(
             payload

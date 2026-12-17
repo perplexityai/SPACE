@@ -7,7 +7,7 @@ use pplx_space_api_route::{
     ed25519::SPACE_API_ROUTE_ED25519_SIGNING_KEY_ID_ENV,
     ed25519::SPACE_API_ROUTE_ED25519_SIGNING_KEY_PATH_ENV, ed25519::SpaceApiRouteEd25519Authority,
 };
-use pplx_space_control_plane::public_sandbox_operations::CreateSandboxOperationPayload;
+use pplx_space_control_plane::public_sandbox_operations::{CreateSandboxOperationPayload, Tenant};
 use pplx_space_execution_spec::RuntimeKind;
 use pplx_space_public_api::{
     OperationId, OperationTargetType, PublicOperationEventType, PublicSandboxId, SandboxResources,
@@ -887,6 +887,7 @@ async fn native_executor_requeues_create_when_cluster_admission_rejects() -> Tes
             node_pool: None,
             metric_client_id: None,
             requested_by_user_id: None,
+            tenant: Tenant::Unset,
         }
         .into_json(),
         attempts: 1,
