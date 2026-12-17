@@ -869,6 +869,35 @@ fn an_enable_from_before_an_unenforced_disable_stays_off() {
     assert!(gate.is_open());
 }
 
+/// A stale enable that never reaches enforcement isn't a disable: an enable
+/// that arrived before it still opens the gate.
+#[test]
+fn an_unenforced_stale_enable_does_not_hold_back_a_newer_one() {
+    let root = tempfile::tempdir().unwrap();
+    let state =
+        ExecutionPolicyState::load(startup(BOTH), root.path().join("execution-policy.json"));
+    let gate = AttemptDiskGate::default();
+    let enforce = |arrival, generation, enabled| {
+        state
+            .enforce(
+                arrival,
+                Arc::new(startup(BOTH)),
+                None,
+                Some((generation, Some(enabled))),
+                &gate,
+            )
+            .map(|(_, _, permitted)| permitted.enabled())
+    };
+    assert_eq!(enforce(1, 5, false), Some(false));
+    // Arrival 2 enables at generation 6 and is still checking its default
+    // when arrival 3, a stale enable from generation 4, fails before
+    // enforcing.
+    state.refuse_if_off(2, Some((6, Some(true))), &gate);
+    state.refuse_if_off(3, Some((4, Some(true))), &gate);
+    assert_eq!(enforce(2, 6, true), Some(true));
+    assert!(gate.is_open());
+}
+
 /// What the cluster served between verifying E1 and checking it again.
 #[derive(Clone, Copy, Debug)]
 enum Interlude {

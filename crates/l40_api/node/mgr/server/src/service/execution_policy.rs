@@ -316,14 +316,16 @@ impl ExecutionPolicyState {
         upgrade_on_restore: Option<(u64, Option<bool>)>,
         gate: &AttemptDiskGate,
     ) {
+        // Only an actual off counts: a true, stale or not, is left to
+        // `enforce`.
+        if matches!(upgrade_on_restore, Some((_, Some(true)))) {
+            return;
+        }
         let mut permission = self
             .upgrade_on_restore
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let next = permission.apply(upgrade_on_restore);
-        if next.enabled() {
-            return;
-        }
         self.refused_arrival
             .fetch_max(arrival, std::sync::atomic::Ordering::SeqCst);
         if permission.enabled() {
