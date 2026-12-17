@@ -63,12 +63,20 @@ spec:
                 host="$endpoint"
                 port=5432
               fi
-              until timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null; do
-                if (( SECONDS >= POSTGRES_WAIT_SECONDS )); then
+              # Each attempt is capped at what is left of the bound, so the
+              # step never runs past it.
+              while true; do
+                remaining=$(( POSTGRES_WAIT_SECONDS - SECONDS ))
+                if (( remaining <= 0 )); then
                   echo "ERROR: Postgres at ${host}:${port} accepted no TCP connection within ${POSTGRES_WAIT_SECONDS}s" >&2
                   exit 1
                 fi
-                sleep 1
+                if timeout "$(( remaining < 3 ? remaining : 3 ))" bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null; then
+                  break
+                fi
+                if (( SECONDS < POSTGRES_WAIT_SECONDS )); then
+                  sleep 1
+                fi
               done
               echo "Postgres at ${host}:${port} accepted a TCP connection after ${SECONDS}s"
           env:

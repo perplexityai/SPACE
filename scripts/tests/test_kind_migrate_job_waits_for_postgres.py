@@ -26,11 +26,15 @@ def _wait_step() -> dict:
     return _init_containers("--values", str(KIND_VALUES))[0]
 
 
-def _run_wait(port_spec: str, wait_seconds: int) -> subprocess.CompletedProcess:
-    step = _wait_step()
-    assert step["command"][:2] == ["bash", "-c"]
+def _wait_command() -> list[str]:
+    command = _wait_step()["command"]
+    assert command[:2] == ["bash", "-c"]
+    return command
+
+
+def _run_wait(command: list[str], port_spec: str, wait_seconds: int) -> subprocess.CompletedProcess:
     return subprocess.run(
-        step["command"],
+        command,
         env={
             "PATH": "/usr/bin:/bin",
             "POSTGRES_CONNECTION_STRING": (
@@ -68,38 +72,44 @@ def test_a_real_cluster_install_gets_no_wait_step():
 
 
 def test_the_wait_ends_once_the_port_starts_accepting():
+    # Rendered before the clock starts, so only the wait itself is measured.
+    command = _wait_command()
     port = _free_port()
     listener = socket.socket()
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listening_at = []
 
     def listen_late():
         time.sleep(2)
         listener.bind(("127.0.0.1", port))
         listener.listen()
+        listening_at.append(time.monotonic())
 
     late = threading.Thread(target=listen_late)
     late.start()
     try:
-        started = time.monotonic()
-        result = _run_wait(f":{port}", 30)
-        waited = time.monotonic() - started
+        result = _run_wait(command, f":{port}", 30)
+        returned_at = time.monotonic()
     finally:
         late.join()
         listener.close()
     assert result.returncode == 0, result.stderr
-    assert waited >= 1.5, f"returned after {waited:.1f}s, before the port was listening"
+    assert returned_at >= listening_at[0], "returned before the port was listening"
     assert f"127.0.0.1:{port} accepted a TCP connection" in result.stdout
     assert CLUSTER_SECRET not in result.stdout + result.stderr
 
 
 def test_the_wait_fails_at_its_bound_and_names_only_the_endpoint():
     port = _free_port()
-    result = _run_wait(f":{port}", 2)
+    command = _wait_command()
+    started = time.monotonic()
+    result = _run_wait(command, f":{port}", 2)
+    assert time.monotonic() - started < 3, "ran past its bound"
     assert result.returncode == 1
     assert f"Postgres at 127.0.0.1:{port} accepted no TCP connection within 2s" in result.stderr
     assert CLUSTER_SECRET not in result.stdout + result.stderr
 
 
 def test_a_connection_string_without_a_port_uses_the_postgres_default():
-    result = _run_wait("", 1)
+    result = _run_wait(_wait_command(), "", 1)
     assert "127.0.0.1:5432" in result.stdout + result.stderr
