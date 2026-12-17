@@ -46,6 +46,13 @@ pub(super) const ALLOW_SANDBOX_NETWORK_POLICY_OPERATOR: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Service(user_names::SPACE_NODEAPI),
     UdsPeerPrincipal::Service(user_names::SPACE_NODECTL),
 ];
+/// Only `node-ctl` (and local operators/root) reconciles guest configuration
+/// onto a sandbox; `node-api` is not admitted.
+pub(super) const ALLOW_SANDBOX_GUEST_CONFIG_OPERATOR: &[UdsPeerPrincipal] = &[
+    UdsPeerPrincipal::Root,
+    UdsPeerPrincipal::Role(LocalRole::Operator),
+    UdsPeerPrincipal::Service(user_names::SPACE_NODECTL),
+];
 pub(super) const ALLOW_SANDBOX_SNAPSHOT_OPERATOR: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Role(LocalRole::Operator),

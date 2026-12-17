@@ -62,9 +62,7 @@ impl SandboxManager for SandboxManagerService {
         request: Request<crate::proto::SetGuestConfigRequest>,
     ) -> Result<Response<crate::proto::SetGuestConfigResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
-        Err(Status::unimplemented(
-            "guest configuration delivery is not enabled yet",
-        ))
+        SandboxManagerService::set_guest_config(self, request).await
     }
 
     async fn start(

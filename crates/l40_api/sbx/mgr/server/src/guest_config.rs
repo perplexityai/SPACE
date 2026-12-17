@@ -1,0 +1,145 @@
+//! Delivery of declarative `GuestConfigV1` to a running sandbox's `spaced`
+//! host bridge and persistence of the observed apply outcome in SQLite.
+
+use std::time::Duration;
+
+use pplx_space_guest_config::{ApplyState, GuestConfigV1};
+use pplx_space_sbx_mgr_store::db;
+
+const GUEST_CONFIG_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone)]
+pub(crate) struct GuestConfigApplyOutcome {
+    pub applied_generation: u64,
+    pub apply_state: ApplyState,
+    pub error: Option<String>,
+    pub service_generation: Option<String>,
+}
+
+/// Apply `config` at `generation` to the sandbox's running `spaced` host
+/// bridge. Returns the structured apply outcome without failing the caller so
+/// both `SetGuestConfig` and post-activation hooks can persist and report it.
+pub(crate) async fn apply_guest_config_to_spaced(
+    sandbox_id: &str,
+    config: &GuestConfigV1,
+    generation: u64,
+) -> GuestConfigApplyOutcome {
+    let Some(privilege_elevation) = config.privilege_elevation() else {
+        return GuestConfigApplyOutcome {
+            applied_generation: generation,
+            apply_state: ApplyState::Applied,
+            error: None,
+            service_generation: None,
+        };
+    };
+
+    let socket_path = pplx_space_host_layout::paths::spaced_host_socket(sandbox_id);
+    let client_config = pplx_space_spaced_host_client::SpacedHostClientConfig::default()
+        .with_socket_path(socket_path);
+    let connect_result = tokio::time::timeout(
+        GUEST_CONFIG_RPC_TIMEOUT,
+        pplx_space_spaced_host_client::SpacedHostClient::new_with_config(client_config),
+    )
+    .await;
+    let client = match connect_result {
+        Ok(Ok(client)) => client,
+        Ok(Err(error)) => {
+            return GuestConfigApplyOutcome {
+                applied_generation: 0,
+                apply_state: ApplyState::Failed,
+                error: Some(format!("connect spaced host bridge: {error}")),
+                service_generation: None,
+            };
+        }
+        Err(_) => {
+            return GuestConfigApplyOutcome {
+                applied_generation: 0,
+                apply_state: ApplyState::Failed,
+                error: Some("connect spaced host bridge timed out".to_string()),
+                service_generation: None,
+            };
+        }
+    };
+
+    let call = tokio::time::timeout(
+        GUEST_CONFIG_RPC_TIMEOUT,
+        client.configure_guest(privilege_elevation, generation),
+    )
+    .await;
+
+    match call {
+        Ok(Ok(response)) => GuestConfigApplyOutcome {
+            applied_generation: response.applied_generation,
+            apply_state: ApplyState::Applied,
+            error: None,
+            service_generation: None,
+        },
+        Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => GuestConfigApplyOutcome {
+            applied_generation: generation,
+            apply_state: ApplyState::NotApplicable,
+            error: Some(status.message().to_string()),
+            service_generation: None,
+        },
+        Ok(Err(status)) => GuestConfigApplyOutcome {
+            applied_generation: 0,
+            apply_state: ApplyState::Failed,
+            error: Some(format!("{}: {}", status.code(), status.message())),
+            service_generation: None,
+        },
+        Err(_) => GuestConfigApplyOutcome {
+            applied_generation: 0,
+            apply_state: ApplyState::Failed,
+            error: Some("spaced ConfigureGuest RPC timed out".to_string()),
+            service_generation: None,
+        },
+    }
+}
+
+/// Best-effort post-activation hook: if SQLite holds a desired `guest_config`
+/// for `sandbox_id`, apply it to the newly ready `spaced` and record the
+/// outcome.
+pub(crate) async fn apply_persisted_guest_config_if_present(
+    db: &db::SharedConnection,
+    sandbox_id: &str,
+) {
+    let desired = {
+        let Ok(conn) = crate::node_state_sync::connection_or_signal_failure(db) else {
+            return;
+        };
+        match db::guest_config::get_guest_config(&conn, sandbox_id) {
+            Ok(Some(state)) => state,
+            _ => return,
+        }
+    };
+    let Some(config_json) = desired.config_json.as_deref() else {
+        return;
+    };
+    let Ok(config) = serde_json::from_str::<GuestConfigV1>(config_json) else {
+        tracing::warn!(
+            sandbox_id,
+            "stored guest_config_json could not be parsed during activation"
+        );
+        return;
+    };
+
+    let outcome = apply_guest_config_to_spaced(sandbox_id, &config, desired.generation).await;
+    if outcome.apply_state == ApplyState::Failed {
+        tracing::warn!(
+            sandbox_id,
+            generation = desired.generation,
+            error = outcome.error.as_deref().unwrap_or("unknown"),
+            "failed to apply persisted guest_config after activation"
+        );
+    }
+    if let Ok(conn) = crate::node_state_sync::connection_or_signal_failure(db) {
+        let _ = db::guest_config::record_guest_config_apply(
+            &conn,
+            sandbox_id,
+            desired.generation,
+            outcome.applied_generation,
+            outcome.apply_state.as_str(),
+            outcome.error.as_deref(),
+            outcome.service_generation.as_deref(),
+        );
+    }
+}
