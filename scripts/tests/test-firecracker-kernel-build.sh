@@ -94,10 +94,17 @@ printf '1234567890\n' >"${tmp_dir}/source-date-epoch"
 cat >"${fake_bin}/make" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
-  '-s kernelversion'|'-s kernelrelease') echo 6.1.155 ;;
+  *'-s kernelversion'|*'-s kernelrelease') echo 6.1.155 ;;
+  *ARCH=arm64*Image*)
+    mkdir -p arch/arm64/boot
+    printf 'arm64-image\n' >arch/arm64/boot/Image
+    printf 'arm64-vmlinux\n' >vmlinux
+    ;;
   *vmlinux*) printf 'kernel\n' >vmlinux ;;
 esac
 EOF
+cp "${fake_bin}/objdump" "${fake_bin}/aarch64-linux-gnu-objdump"
+chmod +x "${fake_bin}/aarch64-linux-gnu-objdump"
 cat >"${fake_bin}/objcopy" <<'EOF'
 #!/usr/bin/env bash
 cp vmlinux "${@: -1}"
@@ -130,6 +137,13 @@ for fragment in '' "$valid_config" "$unsigned_modules"; do
   fi
 done
 
+# Exercise aarch64 cross-compile path (ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- Image).
+env PATH="${fake_bin}:${PATH}" TARGET_ARCH=aarch64 SOURCE_DIR="${tmp_dir}/linux" \
+  BASE_CONFIG="${tmp_dir}/base.config" CONFIG_FRAGMENT="$valid_config" \
+  SOURCE_TIMESTAMP_FILE="${tmp_dir}/source-date-epoch" OUTPUT_DIR="${tmp_dir}/compiled-arm64" \
+  bash "${kernel_dir}/build-kernel.sh" >"${tmp_dir}/build-arm64.log" 2>&1
+grep -Fxq 'arm64-image' "${tmp_dir}/compiled-arm64/vmlinux.bin"
+
 PATH="${fake_bin}:${PATH}" verify_btf_section valid-image .BTF
 PATH="${fake_bin}:${PATH}" verify_btf_section valid-image .BTF_ids
 if PATH="${fake_bin}:${PATH}" verify_btf_section missing-btf-image .BTF >/dev/null 2>&1; then
@@ -153,6 +167,7 @@ env \
   "${kernel_dir}/build.sh" >/dev/null
 
 for expected_arg in \
+  "ARCH=x86_64" \
   "KERNEL_VERSION=${test_version}" \
   "FIRECRACKER_CI_VERSION=${test_ci_version}" \
   "KERNEL_SOURCE_COMMIT=${test_commit}" \
@@ -163,8 +178,30 @@ for expected_arg in \
   }
 done
 
-if env ARCH=aarch64 PATH="${fake_bin}:${PATH}" "${kernel_dir}/build.sh" >/dev/null 2>&1; then
-  echo "build.sh accepted an aarch64 build" >&2
+env \
+  ARCH=aarch64 \
+  PATH="${fake_bin}:${PATH}" \
+  DOCKER_ARGS="$docker_args" \
+  OUTPUT_DIR="${tmp_dir}/output-arm64" \
+  "${kernel_dir}/build.sh" >/dev/null
+
+for expected_arg in \
+  "ARCH=aarch64" \
+  "BASE_CONFIG_SHA256=3bf796f6dd0d2449d596d688ea5be1a0996e3ed3f404f0cc1116d3a8fa1bc3a2"; do
+  grep -Fxq "$expected_arg" "$docker_args" || {
+    echo "build.sh (aarch64) did not forward ${expected_arg}" >&2
+    exit 1
+  }
+done
+
+: >"$docker_args"
+if env ARCH=riscv64 DOCKER_ARGS="$docker_args" OUTPUT_DIR="${tmp_dir}/output-bad-arch" \
+    PATH="${fake_bin}:${PATH}" "${kernel_dir}/build.sh" >/dev/null 2>&1; then
+  echo "build.sh accepted an unsupported architecture" >&2
+  exit 1
+fi
+if [[ -s "$docker_args" ]]; then
+  echo "build.sh invoked docker for an unsupported architecture" >&2
   exit 1
 fi
 
