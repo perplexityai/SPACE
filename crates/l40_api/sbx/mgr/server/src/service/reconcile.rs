@@ -109,6 +109,9 @@ enum InstalledPolicy {
     /// The gateway reports a policy install that started within the last
     /// minute.
     Pending,
+    /// The gateway holds the effective policy and reference but doesn't
+    /// report its state with them, so they may still be installing.
+    Shown,
 }
 
 /// What the running gateway holds. Its network state, read with
@@ -117,8 +120,7 @@ enum InstalledPolicy {
 /// part-way through an install, including a reload of the policy it already
 /// holds, the gateway still shows that policy, which isn't in force yet, and a
 /// pull would repeat the install. A gateway that doesn't report its state with
-/// its policy can't show that, so it's refreshed. Fails only when the policy
-/// read does.
+/// its policy can't show that. Fails only when the policy read does.
 async fn installed_policy<I, P>(
     read_install: impl FnOnce() -> I,
     read_policy: impl FnOnce() -> P,
@@ -135,10 +137,11 @@ where
         NetGatewayInstall::Ready => {}
     }
     let current = read_policy().await?;
+    let held = holds_effective(&current);
     Ok(match current.state {
-        NetworkState::Ready if holds_effective(&current) => InstalledPolicy::Matches,
+        NetworkState::Ready if held => InstalledPolicy::Matches,
         NetworkState::PendingPolicy => InstalledPolicy::Pending,
-        // Any other state, or none from a gateway that predates reporting it.
+        NetworkState::Unspecified if held => InstalledPolicy::Shown,
         _ => InstalledPolicy::Differs,
     })
 }
@@ -162,14 +165,15 @@ enum NetworkPolicyDelivery {
 /// gateway that already holds the policy, such as one that pulled it at
 /// launch, is recorded as it is, and one still installing a pull is left to
 /// finish it, since a pull of a policy with credential rules fetches its
-/// credentials again.
+/// credentials again. A gateway that only shows the policy, without its state,
+/// keeps an applied record but is refreshed to confirm a new one.
 fn network_policy_delivery(
     markers_match: bool,
     installed: InstalledPolicy,
 ) -> NetworkPolicyDelivery {
     match (markers_match, installed) {
         (_, InstalledPolicy::Pending) => NetworkPolicyDelivery::Wait,
-        (true, InstalledPolicy::Matches) => NetworkPolicyDelivery::Skip,
+        (true, InstalledPolicy::Matches | InstalledPolicy::Shown) => NetworkPolicyDelivery::Skip,
         (true, _) => NetworkPolicyDelivery::Deliver {
             decision: ApplyDecisionKind::Repair,
             pull: true,

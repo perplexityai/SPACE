@@ -1669,15 +1669,31 @@ async fn the_gateway_policy_counts_only_from_a_ready_snapshot() {
             );
         }
     }
-    // Any other state, or none from a gateway that predates reporting it:
-    // only a refresh confirms the policy.
-    for snapshot in [NetworkState::PolicyError, NetworkState::Unspecified] {
-        assert_eq!(
-            installed(ready, true, snapshot).await,
-            Some(Differs),
-            "{snapshot:?}"
-        );
-    }
+    // A gateway that predates reporting its state with its policy can't show
+    // that what it holds is in force. A policy not yet confirmed is pulled
+    // again; a confirmed one it still shows stands, as before.
+    let older = installed(ready, true, NetworkState::Unspecified)
+        .await
+        .unwrap();
+    assert_eq!(
+        network_policy_delivery(false, older),
+        NetworkPolicyDelivery::Deliver {
+            decision: ApplyDecisionKind::Apply,
+            pull: true
+        }
+    );
+    assert_eq!(
+        network_policy_delivery(true, older),
+        NetworkPolicyDelivery::Skip
+    );
+    assert_eq!(
+        installed(ready, false, NetworkState::Unspecified).await,
+        Some(Differs)
+    );
+    assert_eq!(
+        installed(ready, true, NetworkState::PolicyError).await,
+        Some(Differs)
+    );
 
     let failed = installed_policy(
         || std::future::ready(ready),
@@ -1690,7 +1706,7 @@ async fn the_gateway_policy_counts_only_from_a_ready_snapshot() {
 
 #[test]
 fn a_gateway_holding_the_effective_policy_is_confirmed_without_a_pull() {
-    use InstalledPolicy::{Differs, Matches, Pending};
+    use InstalledPolicy::{Differs, Matches, Pending, Shown};
     let deliver = |decision, pull| NetworkPolicyDelivery::Deliver { decision, pull };
     assert_eq!(
         network_policy_delivery(true, Matches),
@@ -1706,6 +1722,16 @@ fn a_gateway_holding_the_effective_policy_is_confirmed_without_a_pull() {
     );
     assert_eq!(
         network_policy_delivery(false, Differs),
+        deliver(ApplyDecisionKind::Apply, true)
+    );
+    // A gateway that shows the policy without its state keeps an applied
+    // record and is refreshed to confirm a new one.
+    assert_eq!(
+        network_policy_delivery(true, Shown),
+        NetworkPolicyDelivery::Skip
+    );
+    assert_eq!(
+        network_policy_delivery(false, Shown),
         deliver(ApplyDecisionKind::Apply, true)
     );
     // A gateway still installing a pull is left to finish it.
