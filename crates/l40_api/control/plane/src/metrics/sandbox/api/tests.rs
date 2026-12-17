@@ -30,6 +30,7 @@ fn failed_route_counts_once_as_request_error() {
     route_outcome(
         SandboxApiMetricIdentity::ecw("connect"),
         503,
+        None,
         Instant::now(),
         None,
     );
@@ -68,6 +69,7 @@ fn successful_route_emits_no_error_counter() {
     route_outcome(
         SandboxApiMetricIdentity::ecw("connect"),
         200,
+        None,
         Instant::now(),
         None,
     );
@@ -82,6 +84,7 @@ fn route_outcome_never_emits_step_error_metric() {
         route_outcome(
             SandboxApiMetricIdentity::ecw("connect"),
             status_code,
+            None,
             Instant::now(),
             None,
         );
@@ -104,6 +107,7 @@ fn route_metrics_carry_the_stamped_client_id() {
         SandboxApiMetricIdentity::ecw("pause")
             .with_client_id(ClientIdTag::allowlisted("foreground_client")),
         503,
+        None,
         Instant::now(),
         None,
     );

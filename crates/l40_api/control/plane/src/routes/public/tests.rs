@@ -195,6 +195,50 @@ fn every_public_translator_keeps_contention_attributed_to_this_service() {
     }
 }
 
+/// Every public translator keeps why a controller error refused the
+/// request: the reason the sandbox's status named, and one the controller
+/// named itself, as `set_timeout`'s timeout update does.
+#[test]
+fn every_public_translator_keeps_the_refusal_reason() {
+    use pplx_space_public_api_http::metrics::ErrorReason;
+
+    type Translator = fn(crate::controllers::ControllerError) -> super::error::PublicApiError;
+    let translators: [(&str, Translator); 5] = [
+        (
+            "sandboxes",
+            crate::routes::public::sandboxes::controller_error,
+        ),
+        ("ports", crate::routes::public::ports::controller_error),
+        ("files", crate::routes::public::files::controller_error),
+        (
+            "processes",
+            crate::routes::public::processes::controller_error,
+        ),
+        (
+            "sessions",
+            crate::routes::public::sessions::controller_error,
+        ),
+    ];
+
+    for (name, translate) in translators {
+        // EISDIR, as the guest renders the `io::Error`.
+        let guest =
+            tonic::Status::failed_precondition(std::io::Error::from_raw_os_error(21).to_string());
+        assert_eq!(
+            translate(crate::controllers::ControllerError::from(guest)).error_reason(),
+            Some(ErrorReason::PathIsDirectory),
+            "{name}"
+        );
+        let named = crate::controllers::ControllerError::precondition_failed("changed")
+            .with_error_reason(ErrorReason::GenerationMismatch);
+        assert_eq!(
+            translate(named).error_reason(),
+            Some(ErrorReason::GenerationMismatch),
+            "{name}"
+        );
+    }
+}
+
 /// The 503 has to carry a `Retry-After`, on the wire, on both surfaces.
 ///
 /// The status code alone tells a caller to come back but not when, so a client

@@ -1,4 +1,4 @@
-use crate::metrics::{ResponseKind, ResponseOrigin};
+use crate::metrics::{ErrorReason, ResponseKind, ResponseOrigin};
 use axum::{
     Json,
     extract::Request,
@@ -24,6 +24,9 @@ pub struct PublicApiError {
     details: Vec<PublicErrorDetail>,
     origin: ResponseOrigin,
     kind: ResponseKind,
+    /// Why a 4xx was refused, when the code that refused it knows; see
+    /// [`ErrorReason`]. Telemetry only: the envelope does not carry it.
+    error_reason: Option<ErrorReason>,
 }
 
 /// The public error contract: for every stable `code`, the HTTP status the
@@ -107,6 +110,7 @@ impl PublicApiError {
             details: Vec::new(),
             origin,
             kind,
+            error_reason: None,
         }
     }
 
@@ -270,7 +274,8 @@ impl PublicApiError {
         sandbox_id: pplx_space_public_api::PublicSandboxId,
         state: &pplx_space_public_api::SandboxLifecycleState,
     ) -> Self {
-        let mut error = Self::conflict(format!("sandbox is {}, not running", state.as_str()));
+        let mut error = Self::conflict(format!("sandbox is {}, not running", state.as_str()))
+            .with_error_reason(ErrorReason::SandboxNotRunning);
         error.details = pplx_space_public_api::sandbox_not_running_details(sandbox_id, state);
         error
     }
@@ -336,6 +341,20 @@ impl PublicApiError {
     /// The status this error answers with and how its response is classified.
     pub fn classification(&self) -> (StatusCode, ResponseOrigin, ResponseKind) {
         (self.status, self.origin, self.kind)
+    }
+
+    /// Name why this error refused the request, for its span and metrics.
+    /// `None` leaves any reason already set.
+    pub fn with_error_reason(mut self, reason: impl Into<Option<ErrorReason>>) -> Self {
+        if let Some(reason) = reason.into() {
+            self.error_reason = Some(reason);
+        }
+        self
+    }
+
+    /// The reason [`Self::with_error_reason`] set.
+    pub fn error_reason(&self) -> Option<ErrorReason> {
+        self.error_reason
     }
 
     pub fn with_classification(mut self, origin: ResponseOrigin, kind: ResponseKind) -> Self {
@@ -429,12 +448,21 @@ impl IntoResponse for PublicApiError {
         let retry_after = self.retry_after;
         let origin = self.origin;
         let kind = self.kind;
-        crate::metrics::public_api(origin, kind, status.as_u16());
+        let error_reason = ErrorReason::for_response(status.as_u16(), self.error_reason);
+        crate::metrics::public_api(origin, kind, status.as_u16(), self.error_reason);
         tracing::Span::current().record("space.response_origin", origin.as_str());
         tracing::Span::current().record("space.response_kind", kind.as_str());
+        if let Some(error_reason) = error_reason {
+            tracing::Span::current().record("space.error_reason", error_reason.as_str());
+        }
         let envelope = self.into_envelope();
         let mut response = (status, Json(envelope)).into_response();
         response.extensions_mut().insert(PublicErrorResponse);
+        // The route metrics middleware outside the handler tags the request's
+        // latency with it.
+        if let Some(error_reason) = error_reason {
+            response.extensions_mut().insert(error_reason);
+        }
         if let Some(retry_after) = retry_after
             && let Some(value) = retry_after_header_value(retry_after)
         {

@@ -320,6 +320,7 @@ async fn http_server_span() {
         span.record("restore_waiter_wait_ms", 1200_u64);
         span.record("space.response_origin", "space");
         span.record("space.response_kind", "internal");
+        span.record("space.error_reason", "other");
         http::StatusCode::INTERNAL_SERVER_ERROR
     };
     let app = axum::Router::new()

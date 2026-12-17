@@ -601,9 +601,11 @@ the `hash` on `template.fetch.error`, and the `error_kind` on
 `template.build.latency_ms`, `template.build.step.latency_ms` and
 `snapshot.restore.failed`, the `fault` on `gateway.tcp.connection`, the
 `io_kind` on `gateway.tls.connection_error` and `gateway.tls.handshake`, the
-`certificate` on `gateway.tls.handshake`, and the `pod_name` on
+`certificate` on `gateway.tls.handshake`, the `pod_name` on
 `grpc.client.lb.endpoints`, `grpc.client.lb.fallback` and
-`grpc.client.connection_rotation`. Add them to the
+`grpc.client.connection_rotation`, and the `error_reason` on
+`sandbox.api.latency_ms`, `sandbox.api.request_error` and
+`public_api.response`. Add them to the
 metric's tag configuration before relying on them; series without them are
 unaffected.
 
@@ -867,6 +869,53 @@ Each HTTP response also carries a W3C `traceparent` header naming its
 made. The header holds only the version, trace ID, span ID and sampled flag;
 it is absent when traces are off, and a proxied sandbox service's own
 `traceparent` is passed through unchanged.
+
+## Native 4xx error reasons
+
+For a Native API 4xx, SPACE records a bounded `error_reason` saying why it was
+refused, so a 400, 409 or 412 can be broken down without logs. It is
+telemetry only: the response body and its error envelope do not carry it. The
+`http.server` span records it as `space.error_reason`, next to
+`space.response_origin` and `space.response_kind`. The space-api route metrics
+`sandbox.api.latency_ms` and `sandbox.api.request_error` carry it as the
+`error_reason` tag on 4xx samples only, and so does the `public_api.response`
+counter, which space-api and the data plane both emit. Other statuses carry
+neither.
+
+The value is one of a closed set and never holds a path, ID or message. A 4xx
+whose cause SPACE cannot name structurally reports `other`.
+
+| Value | Cause |
+| --- | --- |
+| `path_is_directory` | Guest path is a directory where a file is needed (EISDIR) |
+| `not_a_directory` | Guest path or a parent is not a directory (ENOTDIR, or a parent that exists as a file) |
+| `not_empty` | Guest directory still has entries (ENOTEMPTY) |
+| `cross_device` | Guest rename crosses filesystems (EXDEV) |
+| `symlink_loop` | Guest path resolution met a symlink loop (ELOOP) |
+| `exec_format` | Guest kernel cannot execute the file (ENOEXEC) |
+| `path_refused` | Guest path is a FIFO, terminal or socket |
+| `file_in_use` | Another guest process holds the file open or locked (Windows guests) |
+| `storage_full` | Sandbox disk or quota is full (ENOSPC, EDQUOT) |
+| `idempotency_key_expired` | Guest no longer holds the retried idempotency key's record |
+| `idempotency_key_required` | Guest refused a mutation sent without an idempotency key |
+| `outcome_unknown` | An earlier attempt with the same key was interrupted |
+| `process_input_closed` | Process stdin is not enabled or is closed |
+| `process_not_pty` | Terminal operation on a process without a PTY |
+| `process_replay_expired` | Repeated process start whose process the guest no longer holds |
+| `generation_mismatch` | Network policy `If-Match` generation, or the execution a timeout update observed, changed |
+| `lifecycle_policy_changed` | Lifecycle policy changed while a timeout update applied |
+| `lifecycle_policy_unsupported` | Timeout update on a sandbox whose lifecycle policy is not a single access-idle rule |
+| `sandbox_terminal` | Timeout update on a deleting, deleted, failed, stopping or stopped sandbox |
+| `sandbox_not_running` | Sandbox is at rest and the request may not wake it (409) |
+| `other` | Any other 4xx |
+
+The API derives guest reasons from what every guest version already sends:
+reason metadata where the guest sets it, the errno at the end of the guest's
+`io::Error` message (`... (os error N)`) on a FAILED_PRECONDITION, and the
+guest's fixed refusal messages, which `pplx-space-guest-status` shares with
+the API. Sandboxes on templates that predate a guest change report the same
+values, with no guest update needed. Windows guests name only `file_in_use`
+and `storage_full`; their other path refusals report `other`.
 
 ## Sandbox events and traces
 

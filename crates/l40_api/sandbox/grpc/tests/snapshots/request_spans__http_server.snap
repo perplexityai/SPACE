@@ -5,7 +5,7 @@ expression: span
 name: http.server
 target: pplx_space_http_server::http_trace
 level: INFO
-keys (31):
+keys (32):
   otel.kind
   otel.name
   otel.status_code
@@ -35,9 +35,10 @@ keys (31):
   failure_reason
   space.response_origin
   space.response_kind
+  space.error_reason
   http.response.status_code
   http.status_code
-values (30):
+values (31):
   new    str   otel.kind = "server"
   new    debug otel.name = POST /v1/sandboxes/{sandbox_id}/files
   new    str   operation.name = "http.server"
@@ -63,6 +64,7 @@ values (30):
   record u64   restore_waiter_wait_ms = 1200
   record str   space.response_origin = "space"
   record str   space.response_kind = "internal"
+  record str   space.error_reason = "other"
   record u64   http.response.status_code = 500
   record u64   http.status_code = 500
   record str   otel.status_code = "ERROR"

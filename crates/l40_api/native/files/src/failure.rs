@@ -3,6 +3,8 @@
 use std::{fmt, time::Duration};
 
 use http::StatusCode;
+use pplx_space_guest_process::status as guest_status;
+use pplx_space_public_api_http::metrics::ErrorReason;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 
 /// A failed call to the sandbox, as [`file_call_error`] reads it.
@@ -31,6 +33,11 @@ pub trait FileCallFailure: fmt::Display {
     fn sandbox_not_running(&self) -> Option<(SandboxId, SandboxLifecycle)> {
         None
     }
+    /// Why the call was refused, when its status says
+    /// ([`WorkerFailure::from_status`]).
+    fn error_reason(&self) -> Option<ErrorReason> {
+        None
+    }
 }
 
 /// How long a caller waits before sending again a call whose connection to
@@ -47,6 +54,7 @@ pub struct WorkerFailure {
     refused_for_successor: bool,
     guest_path_not_found: bool,
     transport_lost: bool,
+    error_reason: Option<ErrorReason>,
 }
 
 impl WorkerFailure {
@@ -62,6 +70,7 @@ impl WorkerFailure {
                 refused_for_successor: false,
                 guest_path_not_found: false,
                 transport_lost: false,
+                error_reason: error_reason(status),
             };
         }
         if is_older_guest_directory_not_empty(status) {
@@ -76,6 +85,7 @@ impl WorkerFailure {
                 refused_for_successor: false,
                 guest_path_not_found: false,
                 transport_lost: false,
+                error_reason: error_reason(status),
             };
         }
         if pplx_space_common_grpc::is_client_transport_failure(status) {
@@ -91,6 +101,7 @@ impl WorkerFailure {
                 refused_for_successor: false,
                 guest_path_not_found: false,
                 transport_lost: true,
+                error_reason: None,
             };
         }
         // The backend's own message, not tonic's `code: …, message: …`
@@ -113,6 +124,7 @@ impl WorkerFailure {
             // answered; its retry hint is read above.
             transport_lost: pplx_space_common_grpc::RelayTransportLost::from_status(status)
                 .is_some(),
+            error_reason: error_reason(status),
         }
     }
 
@@ -155,6 +167,10 @@ impl FileCallFailure for WorkerFailure {
     fn is_transport_lost(&self) -> bool {
         self.transport_lost
     }
+
+    fn error_reason(&self) -> Option<ErrorReason> {
+        self.error_reason
+    }
 }
 
 /// Whether a guest filesystem call failed because the sandbox's disk or quota
@@ -181,6 +197,85 @@ const OLDER_GUEST_DIRECTORY_NOT_EMPTY: &str = "Directory not empty (os error 39)
 /// refusal.
 fn is_older_guest_directory_not_empty(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::Internal && status.message() == OLDER_GUEST_DIRECTORY_NOT_EMPTY
+}
+
+/// Why a sandbox call was refused, from what every guest version sends.
+///
+/// Reason metadata wins where the guest or a hop set it. Otherwise a guest
+/// filesystem refusal is read from its errno: the guest answers an I/O error
+/// with the `io::Error` rendering, which ends in ` (os error N)` whatever the
+/// guest's libc calls the error, and a FAILED_PRECONDITION with that ending
+/// comes only from the guest's errno mapping. The guest's own refusals carry
+/// no metadata, so they are read from the fixed messages
+/// [`pplx_space_guest_process::status`] shares with the guest. Reason
+/// metadata cannot replace these for current guests either: a process start
+/// keeps the first reason a status carries, so tagging the errno would hide
+/// which request field the start failed on.
+fn error_reason(status: &tonic::Status) -> Option<ErrorReason> {
+    let marked = status
+        .metadata()
+        .get(guest_status::ERROR_REASON_METADATA_KEY)
+        .and_then(|reason| reason.to_str().ok());
+    match (status.code(), marked) {
+        (tonic::Code::ResourceExhausted, Some(guest_status::GUEST_STORAGE_FULL)) => {
+            return Some(ErrorReason::StorageFull);
+        }
+        (tonic::Code::FailedPrecondition, Some(guest_status::GUEST_PATH_REFUSED)) => {
+            return Some(ErrorReason::PathRefused);
+        }
+        (tonic::Code::FailedPrecondition, Some(guest_status::GUEST_FILE_IN_USE)) => {
+            return Some(ErrorReason::FileInUse);
+        }
+        (tonic::Code::FailedPrecondition, Some(guest_status::PROCESS_REPLAY_EXPIRED)) => {
+            return Some(ErrorReason::ProcessReplayExpired);
+        }
+        (tonic::Code::Internal, _) if is_older_guest_directory_not_empty(status) => {
+            return Some(ErrorReason::NotEmpty);
+        }
+        (tonic::Code::FailedPrecondition, _) => {}
+        _ => return None,
+    }
+    // The guest's own refusals first: the not-a-directory refusal ends with
+    // a path, which may itself end like an `io::Error` rendering.
+    let message = status.message();
+    match message {
+        guest_status::IDEMPOTENCY_KEY_EXPIRED_MESSAGE => Some(ErrorReason::IdempotencyKeyExpired),
+        guest_status::OUTCOME_UNKNOWN_MESSAGE => Some(ErrorReason::OutcomeUnknown),
+        guest_status::PROCESS_STDIN_CLOSED_MESSAGE => Some(ErrorReason::ProcessInputClosed),
+        guest_status::PROCESS_NOT_PTY_MESSAGE => Some(ErrorReason::ProcessNotPty),
+        message if message.starts_with(guest_status::NOT_A_DIRECTORY_MESSAGE_PREFIX) => {
+            Some(ErrorReason::NotADirectory)
+        }
+        message if message.ends_with(guest_status::IDEMPOTENCY_KEY_REQUIRED_MESSAGE_SUFFIX) => {
+            Some(ErrorReason::IdempotencyKeyRequired)
+        }
+        message => guest_errno(message).and_then(errno_reason),
+    }
+}
+
+/// The errno at the end of an `io::Error` rendering, `… (os error N)`.
+fn guest_errno(message: &str) -> Option<i32> {
+    message
+        .strip_suffix(')')?
+        .rsplit_once(" (os error ")?
+        .1
+        .parse()
+        .ok()
+}
+
+/// The reason for a Linux guest errno its mapping answers as
+/// FAILED_PRECONDITION. The numbers are Linux's on every architecture SPACE
+/// runs guests on, not the host's `libc` constants, which differ on macOS.
+fn errno_reason(errno: i32) -> Option<ErrorReason> {
+    match errno {
+        8 => Some(ErrorReason::ExecFormat),
+        18 => Some(ErrorReason::CrossDevice),
+        20 => Some(ErrorReason::NotADirectory),
+        21 => Some(ErrorReason::PathIsDirectory),
+        39 => Some(ErrorReason::NotEmpty),
+        40 => Some(ErrorReason::SymlinkLoop),
+        _ => None,
+    }
 }
 
 fn http_status_for_grpc_code(code: tonic::Code) -> StatusCode {
@@ -212,6 +307,8 @@ pub struct FileCallError {
     /// The operation may have taken effect, so the answer must not invite a
     /// retry; see [`unprotected_mutation_error`].
     pub not_retryable: bool,
+    /// Why the sandbox refused the call, when its status says.
+    pub error_reason: Option<ErrorReason>,
 }
 
 /// The public error a failed file call becomes.
@@ -263,6 +360,7 @@ impl From<FileCallErrorKind> for FileCallError {
         Self {
             kind,
             not_retryable: false,
+            error_reason: None,
         }
     }
 }
@@ -320,7 +418,10 @@ pub fn file_call_error(failure: &impl FileCallFailure) -> FileCallError {
         }
         _ => FileCallErrorKind::Internal,
     };
-    kind.into()
+    FileCallError {
+        error_reason: failure.error_reason(),
+        ..kind.into()
+    }
 }
 
 /// For a mutation whose `Idempotency-Key` the sandbox does not see (mkdir,

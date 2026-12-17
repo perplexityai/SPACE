@@ -67,6 +67,7 @@ impl From<FileCallError> for PublicApiError {
             FileCallErrorKind::LockContention => Self::lock_contention(),
             FileCallErrorKind::Internal => Self::internal(),
         };
+        let public = public.with_error_reason(error.error_reason);
         if error.not_retryable {
             public.not_retryable()
         } else {

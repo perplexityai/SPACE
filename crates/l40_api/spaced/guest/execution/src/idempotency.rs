@@ -1,4 +1,8 @@
 use super::*;
+use pplx_space_guest_process::status::{
+    IDEMPOTENCY_KEY_EXPIRED_MESSAGE, IDEMPOTENCY_KEY_REQUIRED_MESSAGE_SUFFIX,
+    OUTCOME_UNKNOWN_MESSAGE,
+};
 use pplx_space_guest_process::{IdempotencyKey, ProcessId};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -157,7 +161,9 @@ impl IdempotencyStore {
                                     in_progress_generation: None,
                                 },
                             );
-                            return Err(Status::failed_precondition("idempotency_key expired"));
+                            return Err(Status::failed_precondition(
+                                IDEMPOTENCY_KEY_EXPIRED_MESSAGE,
+                            ));
                         }
                         return Ok(IdempotencyLookup::Completed(result.clone()));
                     }
@@ -172,7 +178,9 @@ impl IdempotencyStore {
                                     in_progress_generation: Some(notify),
                                 },
                             );
-                            return Err(Status::failed_precondition("idempotency_key expired"));
+                            return Err(Status::failed_precondition(
+                                IDEMPOTENCY_KEY_EXPIRED_MESSAGE,
+                            ));
                         }
                         // Register under the state lock. `notify_waiters` does
                         // not retain a permit for a future waiter, so creating
@@ -181,7 +189,7 @@ impl IdempotencyStore {
                         enabled_notification(notify.clone())
                     }
                     Some(StoredIdempotencyRecord::Expired { .. }) => {
-                        return Err(Status::failed_precondition("idempotency_key expired"));
+                        return Err(Status::failed_precondition(IDEMPOTENCY_KEY_EXPIRED_MESSAGE));
                     }
                     None => {
                         if !state.can_insert(&key) {
@@ -459,7 +467,7 @@ impl IdempotencyReservation {
                     && created_at.elapsed() <= IDEMPOTENCY_RECORD_TTL
         );
         if !current {
-            return Err(Status::failed_precondition("idempotency_key expired"));
+            return Err(Status::failed_precondition(IDEMPOTENCY_KEY_EXPIRED_MESSAGE));
         }
         Ok(IdempotencyOperation {
             claim: self.claim.take(),
@@ -490,9 +498,7 @@ impl Drop for IdempotencyOperation {
             claim.store.complete(
                 &claim.key,
                 &claim.generation,
-                Err(Status::failed_precondition(
-                    "operation interrupted; outcome unknown",
-                )),
+                Err(Status::failed_precondition(OUTCOME_UNKNOWN_MESSAGE)),
             );
             tracing::warn!(
                 store = claim.store.scope,
@@ -510,7 +516,7 @@ pub(super) fn require_idempotency_key(
         Some(key) => IdempotencyKey::parse(key)
             .map_err(|error| Status::invalid_argument(format!("invalid idempotency_key: {error}"))),
         None => Err(Status::failed_precondition(format!(
-            "{operation} requires idempotency_key for retry safety"
+            "{operation}{IDEMPOTENCY_KEY_REQUIRED_MESSAGE_SUFFIX}"
         ))),
     }
 }
