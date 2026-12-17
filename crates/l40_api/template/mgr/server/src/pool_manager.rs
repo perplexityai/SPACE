@@ -504,6 +504,8 @@ async fn do_create_from_base(
             template_network_policy_generation: 0,
             template_network_policy_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
             route_identity: None,
+            guest_config_json: None,
+            guest_config_generation: 0,
         })
         .await?;
     let created = create_resp.into_inner();

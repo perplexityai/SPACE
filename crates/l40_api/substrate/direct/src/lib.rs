@@ -4002,6 +4002,8 @@ impl DirectSubstrate {
                             // row, which names the build a create without a
                             // preference resolves.
                             required_environment: None,
+                            guest_config_json: None,
+                            guest_config_generation: 0,
                         })
                         .await;
 

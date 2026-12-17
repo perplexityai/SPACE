@@ -68,6 +68,7 @@ pub mod build_blobs;
 pub mod build_jobs;
 pub mod build_jobs_store;
 pub mod default_auto_lifecycle_policies;
+pub mod guest_config;
 pub mod pool_policies;
 pub mod publication_grants;
 pub mod release_tags;
