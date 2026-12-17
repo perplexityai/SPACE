@@ -171,9 +171,8 @@ pub(super) fn restore_upgrade_failure_reason_code(
 /// request the cleanup executor already admitted can complete to `suspended`
 /// first, leaving this call `Superseded`, and quarantining doesn't recall
 /// work it already dispatched.
-/// Whether the guard may request ordinary cleanup after `error` from
-/// [`resolve_failed_restore_upgrade`]: only for a refusal, which changes no
-/// rows before any safety fact is judged.
+/// Whether the guard may request ordinary cleanup after `error`: only after a
+/// refusal, which changes no rows before any safety fact is judged.
 pub(crate) fn error_allows_ordinary_cleanup(error: &Status) -> bool {
     error.code() == tonic::Code::FailedPrecondition
 }

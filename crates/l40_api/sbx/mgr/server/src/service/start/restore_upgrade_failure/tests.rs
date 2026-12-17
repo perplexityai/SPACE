@@ -478,9 +478,8 @@ fn an_unretired_runtime_upgrade_keeps_its_failure() {
     }
 }
 
-/// A hold the database can't write rolls back, and the error mustn't hand
-/// the episode to ordinary cleanup, which would return the row to
-/// `suspended` without the checks that held it.
+/// A hold the database can't write rolls back, and its error mustn't hand the
+/// episode to ordinary cleanup, which skips the checks that held it.
 #[test]
 fn a_hold_that_fails_to_write_keeps_the_episode_from_ordinary_cleanup() {
     let upgrade = armed_upgrade(ActivationKind::Restore);
