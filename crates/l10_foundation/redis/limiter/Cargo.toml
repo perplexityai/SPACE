@@ -16,10 +16,10 @@ workspace = true
 test-support = []
 
 [dependencies]
-deadpool-redis = { workspace = true }
+deadpool-redis = { workspace = true, features = ["cluster"] }
 redis = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

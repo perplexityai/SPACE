@@ -366,73 +366,41 @@ async fn a_cluster_setup_slower_than_a_take_still_connects() -> TestResult {
     Ok(())
 }
 
-fn unconnected_pool(size: usize) -> ClusterPool {
-    let client = ClusterClient::new(["redis://127.0.0.1:1"]).expect("the client builds lazily");
-    ClusterPool::new(&client, size)
-}
-
-#[test]
-fn takes_avoid_a_connection_holding_stalled_takes() {
-    let pool = unconnected_pool(3);
-    // Two takes stuck on one connection, as behind a lost packet.
-    let stalled = pool.least_loaded();
-    let stalled_state = Arc::clone(stalled.state);
-    stalled_state.in_flight.fetch_add(1, Ordering::Relaxed);
-    let also_stalled = InFlight {
-        state: stalled.state,
-    };
-    for _ in 0..10 {
-        let taken = pool.least_loaded();
-        assert!(
-            !Arc::ptr_eq(taken.state, &stalled_state),
-            "a new take went to the stalled connection"
-        );
-    }
-    drop(also_stalled);
-    drop(stalled);
-    assert_eq!(stalled_state.in_flight.load(Ordering::Relaxed), 0);
-}
-
-#[test]
-fn idle_takes_rotate_over_every_connection() {
-    let pool = unconnected_pool(4);
-    let mut used: Vec<_> = (0..4)
-        .map(|_| Arc::as_ptr(pool.least_loaded().state))
-        .collect();
-    used.sort();
-    used.dedup();
-    assert_eq!(used.len(), 4, "sequential takes reuse one connection");
-}
-
-#[test]
-fn a_pool_has_at_least_one_connection() {
-    let pool = unconnected_pool(0);
-    assert_eq!(pool.connections.len(), 1);
-    drop(pool.least_loaded());
-}
-
 #[tokio::test]
-async fn cluster_takes_spread_over_every_connection() -> TestResult {
-    let Some((_node, _url, bucket)) = try_cluster_bucket().await? else {
+async fn cluster_takes_share_a_bounded_pool_and_skip_busy_connections() -> TestResult {
+    let Some((_node, url)) = try_redis_cluster_url().await? else {
         return Ok(());
     };
-    let key = format!("test:cluster-spread:{}", Uuid::now_v7());
-    for _ in 0..DEFAULT_CLUSTER_CONNECTIONS * 2 {
-        assert!(matches!(
-            bucket.consume(&key, 1000.0, 1000.0, 1.0).await?,
-            ConsumeOutcome::Admitted { .. }
-        ));
-    }
+    // Simulate a stalled take without opening 64 cluster connections in CI.
+    let bucket = RedisTokenBucket::from_cluster_config(&url, PoolConfig::new(2))?;
     let Backend::Cluster(pool) = &bucket.backend else {
         panic!("a cluster bucket");
     };
-    for state in &pool.connections {
-        assert!(
-            state.connection.get().is_some(),
-            "a connection never opened"
-        );
-        assert_eq!(state.in_flight.load(Ordering::Relaxed), 0);
-    }
+    assert_eq!(pool.status().size, 0);
+    let busy = pool.get().await?;
+    let key = format!("test:cluster-pool:{}", Uuid::now_v7());
+    let other = bucket.clone().with_timeout(SHORT_TIMEOUT);
+    assert!(matches!(
+        bucket.consume(&key, 0.001, 2.0, 1.0).await?,
+        ConsumeOutcome::Admitted { .. }
+    ));
+    assert_eq!(pool.status().size, 2);
+
+    // Clones share the same cap. Timing out in the queue must not spend
+    // the second token or prevent a later checkout.
+    let second = pool.get().await?;
+    let result = other.consume(&key, 0.001, 2.0, 1.0).await;
+    assert!(matches!(result, Err(BucketError::Timeout(SHORT_TIMEOUT))));
+    drop(second);
+    assert!(matches!(
+        bucket.consume(&key, 0.001, 2.0, 1.0).await?,
+        ConsumeOutcome::Admitted { .. }
+    ));
+    drop(busy);
+    assert!(matches!(
+        bucket.consume(&key, 0.001, 2.0, 1.0).await?,
+        ConsumeOutcome::RateLimited { .. }
+    ));
     bucket.clear(&key).await?;
     Ok(())
 }
