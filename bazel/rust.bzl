@@ -452,12 +452,22 @@ _TEST_TIMEOUTS = {
     ("crates/l50_app/node/ctl/svc", "integration_handoff"): "moderate",
 }
 
-# Files a Rust test reads at run time, keyed by (package, target). Kept here
-# rather than as `# keep` lines in the Gazelle-managed BUILD files.
+# Files a Rust test reads at run time, keyed by (package, target). This table
+# and the next are here rather than as `# keep` lines in the Gazelle-managed
+# BUILD files.
 _TEST_DATA = {
     # otlp_names_stay_unique_across_the_catalog reads every crate's metric
     # names from the sources under crates/.
     ("crates/l10_foundation/observability", "unit_test"): ["//:workspace_crate_sources"],
+}
+
+# Tests whose cases change process-wide state and so cannot share libtest's
+# threads, keyed by (package, target). Legacy CI runs every case in a process
+# of its own.
+_SERIAL_CASE_TESTS = {
+    # The sqlx_otel cases install tracing subscribers, and tracing caches each
+    # callsite's interest once for the whole process.
+    ("crates/l10_foundation/observability", "unit_test"): True,
 }
 
 def _with_test_timeout(name, kwargs):
@@ -468,11 +478,16 @@ def _with_test_timeout(name, kwargs):
     return updated
 
 def _with_test_data(name, kwargs):
-    extra = _TEST_DATA.get((native.package_name(), name))
-    if not extra:
+    key = (native.package_name(), name)
+    extra = _TEST_DATA.get(key)
+    serial = _SERIAL_CASE_TESTS.get(key)
+    if not extra and not serial:
         return kwargs
     updated = dict(kwargs)
-    updated["data"] = list(kwargs.get("data") or []) + extra
+    if extra:
+        updated["data"] = list(kwargs.get("data") or []) + extra
+    if serial:
+        updated["args"] = list(kwargs.get("args") or []) + ["--test-threads=1"]
     return updated
 
 # Packages whose `unit_test` deps hold a `select()`, which a macro cannot
