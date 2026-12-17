@@ -1219,6 +1219,20 @@ async fn redelivery_stops_when_refused_cancelled_or_out_of_budget() {
     assert!(*calls.lock().unwrap() <= 1);
 }
 
+/// A call that never answers still ends the redelivery at its budget.
+#[tokio::test(start_paused = true)]
+async fn a_hung_redelivery_call_ends_at_the_budget() {
+    let started = tokio::time::Instant::now();
+    let accepted = request_redelivery(
+        std::future::pending::<Result<(), Status>>,
+        tokio_util::sync::CancellationToken::new(),
+        REDELIVERY_INITIAL_RETRY,
+    )
+    .await;
+    assert!(!accepted);
+    assert_eq!(started.elapsed(), REDELIVERY_BUDGET);
+}
+
 const SANDBOX: &str = "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f";
 const ATTEMPT: &str = "0193d1f4-6a2b-7c3d-8e4f-000000000001";
 const DISABLED: &str = "attempt-disk launch is disabled on this node";

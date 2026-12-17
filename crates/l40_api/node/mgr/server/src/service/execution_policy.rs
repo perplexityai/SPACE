@@ -841,6 +841,10 @@ where
     loop {
         let error = tokio::select! {
             () = shutdown.cancelled() => return false,
+            // The budget bounds a slow call too, not only the sleeps.
+            () = tokio::time::sleep_until(deadline) => Status::deadline_exceeded(
+                "redelivery request outlasted its budget",
+            ),
             result = request() => match result {
                 Ok(()) => {
                     tracing::info!("asked node-ctl to redeliver the cluster execution policy");
@@ -855,7 +859,7 @@ where
                 | tonic::Code::Unauthenticated
                 | tonic::Code::InvalidArgument
                 | tonic::Code::Unimplemented
-        ) || tokio::time::Instant::now() + retry > deadline
+        ) || tokio::time::Instant::now() + retry >= deadline
         {
             tracing::warn!(
                 %error,
