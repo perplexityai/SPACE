@@ -373,10 +373,13 @@ async fn unchanged_timeout_does_not_wait_for_an_unrelated_row_lock(
     )
     .await?;
     let before = row_snapshot(&db.pool, sandbox.id).await?;
-    // Runtime requests encode whole seconds; keep their budget above one
-    // second while the stored-only lock check uses 500ms.
+    // A runtime request's expiry is the remaining budget rounded down to whole
+    // seconds, and the worker compares it against the clock in whole seconds.
+    // Under two seconds remaining, the request expires at the next second
+    // boundary, which can be milliseconds away. Three seconds leaves at least
+    // one full second; the stored-only lock check uses 500ms.
     let budget = if started {
-        Duration::from_secs(2)
+        Duration::from_secs(3)
     } else {
         Duration::from_millis(500)
     };
