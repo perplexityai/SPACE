@@ -66,11 +66,21 @@ impl ClusterApiService {
                 // the whole call rather than omitting the field: an absent
                 // policy tells a node to fall back to its startup settings,
                 // which could undo a block it has already applied.
-                let policy = policy_store::get(&self.db).await.map_err(|error| {
+                //
+                // The config is read in the same snapshot, so the permission
+                // it carries belongs to the generation served with it.
+                let mut snapshot = self.db.begin_snapshot().await.map_err(|error| {
                     log_store_read_failure(&error, "runtime environment policy");
                     Status::internal("read runtime environment policy failed")
                 })?;
-                Some(desired_policy(&policy))
+                let policy = policy_store::get(&mut snapshot).await.map_err(|error| {
+                    log_store_read_failure(&error, "runtime environment policy");
+                    Status::internal("read runtime environment policy failed")
+                })?;
+                let upgrade_on_restore_enabled =
+                    upgrade_on_restore_enabled(policy_store::get_config(&mut snapshot).await);
+                drop(snapshot);
+                Some(desired_policy(&policy, upgrade_on_restore_enabled))
             }
         };
         Ok(Response::new(GetNodeRuntimeDesiredStateResponse {
@@ -135,8 +145,27 @@ impl ClusterApiService {
     }
 }
 
+/// The permission to serve, or `None` when the config can't be read. Absent
+/// reads as off on a node, so an unreadable setting never grants it, and the
+/// rest of the policy, a block included, is still served.
+fn upgrade_on_restore_enabled(
+    config: Result<
+        policy_store::ClusterRuntimeEnvironmentConfig,
+        policy_store::GetRuntimeEnvironmentConfigError,
+    >,
+) -> Option<bool> {
+    match config {
+        Ok(config) => Some(config.upgrade_on_restore_enabled()),
+        Err(error) => {
+            log_store_read_failure(&error, "runtime environment config");
+            None
+        }
+    }
+}
+
 fn desired_policy(
     policy: &policy_store::RuntimeEnvironmentPolicy,
+    upgrade_on_restore_enabled: Option<bool>,
 ) -> RuntimeEnvironmentDesiredPolicy {
     RuntimeEnvironmentDesiredPolicy {
         generation: policy.generation,
@@ -148,6 +177,7 @@ fn desired_policy(
             .map(|reference| reference.to_string())
             .collect(),
         legacy_unbound_allowed: policy.legacy_unbound_allowed,
+        upgrade_on_restore_enabled,
     }
 }
 

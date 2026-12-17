@@ -978,6 +978,9 @@ pub async fn run(
                 ),
         );
 
+        // The listener is bound, so node-ctl's reapply reaches this server.
+        service.start_policy_redelivery(shutdown_token.child_token(), &task_tracker);
+
         shutdown_token.cancelled().await;
 
         let drain = async {

@@ -112,6 +112,7 @@ fn desired_policy() -> RuntimeEnvironmentDesiredPolicy {
         default_environment_ref: Some(e1.clone()),
         executing_environment_refs: vec![e0, e1],
         legacy_unbound_allowed: Some(false),
+        upgrade_on_restore_enabled: Some(true),
     }
 }
 
@@ -151,6 +152,7 @@ async fn every_response_policy_reaches_node_manager_in_full() {
         default_environment_ref: None,
         executing_environment_refs: vec![],
         legacy_unbound_allowed: None,
+        upgrade_on_restore_enabled: None,
     };
     apply_policy(&manager, Some(bootstrap)).await.unwrap();
     // An absent policy is forwarded too: node-manager returns to its startup
@@ -162,6 +164,7 @@ async fn every_response_policy_reaches_node_manager_in_full() {
         default_environment_reference: served.default_environment_ref.clone(),
         executing_environment_references: served.executing_environment_refs.clone(),
         legacy_unbound_allowed: served.legacy_unbound_allowed,
+        upgrade_on_restore_enabled: Some(true),
     };
     assert_eq!(requests.len(), 4);
     assert_eq!(requests[0].policy.as_ref(), Some(&expected));
@@ -171,6 +174,28 @@ async fn every_response_policy_reaches_node_manager_in_full() {
         Some(node_manager::ClusterExecutionPolicy::default())
     );
     assert_eq!(requests[3].policy, None);
+}
+
+#[tokio::test]
+async fn the_upgrade_on_restore_permission_is_forwarded_as_served() {
+    let manager = FakePolicyApplier::default();
+    // Absent (an older or unreadable cluster setting) stays absent, which
+    // node-manager reads as off; it's never filled in.
+    for served in [Some(true), Some(false), None] {
+        let policy = RuntimeEnvironmentDesiredPolicy {
+            upgrade_on_restore_enabled: served,
+            ..desired_policy()
+        };
+        apply_policy(&manager, Some(policy)).await.unwrap();
+    }
+    let forwarded: Vec<_> = manager
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.policy.as_ref().unwrap().upgrade_on_restore_enabled)
+        .collect();
+    assert_eq!(forwarded, [Some(true), Some(false), None]);
 }
 
 #[tokio::test]
@@ -184,6 +209,7 @@ async fn policy_application_failures_are_visible_except_for_older_node_managers(
         *manager.reply.lock().unwrap() = Some(Ok(node_manager::ApplyExecutionPolicyResponse {
             enforced: None,
             default_outcome: outcome as i32,
+            upgrade_on_restore_enabled: Some(false),
         }));
         apply_policy(&manager, Some(desired_policy()))
             .await

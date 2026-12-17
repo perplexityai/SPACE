@@ -241,6 +241,7 @@ async fn apply_policy(
             default_environment_reference: policy.default_environment_ref,
             executing_environment_references: policy.executing_environment_refs,
             legacy_unbound_allowed: policy.legacy_unbound_allowed,
+            upgrade_on_restore_enabled: policy.upgrade_on_restore_enabled,
         }),
     };
     let generation = request.policy.as_ref().map(|policy| policy.generation);
@@ -272,6 +273,7 @@ async fn apply_policy(
         _ => tracing::debug!(
             ?generation,
             outcome = outcome.as_str_name(),
+            upgrade_on_restore_enabled = ?response.upgrade_on_restore_enabled,
             "applied execution policy"
         ),
     }

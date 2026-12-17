@@ -246,6 +246,7 @@ async fn enabled_serves_the_stored_policy() -> TestResult {
                 environment(1).to_string(),
             ],
             legacy_unbound_allowed: Some(false),
+            upgrade_on_restore_enabled: Some(false),
         })
     );
     Ok(())
@@ -271,8 +272,89 @@ async fn enabled_bootstrap_policy_leaves_every_setting_to_the_node() -> TestResu
             default_environment_ref: None,
             executing_environment_refs: Vec::new(),
             legacy_unbound_allowed: None,
+            upgrade_on_restore_enabled: Some(false),
         })
     );
+    Ok(())
+}
+
+async fn set_upgrade_on_restore(pool: &sqlx::PgPool, enabled: bool) -> TestResult<u64> {
+    let mut tx = pool.begin().await?;
+    let generation =
+        policy_store::set_upgrade_on_restore_enabled(&mut *tx, enabled, None, &change()).await?;
+    tx.commit().await?;
+    Ok(generation)
+}
+
+async fn served_policy(
+    fixture: &ClusterFixture,
+    node_id: NodeId,
+) -> TestResult<RuntimeEnvironmentDesiredPolicy> {
+    Ok(fixture
+        .service
+        .get_node_runtime_desired_state(request(node_id))
+        .await?
+        .into_inner()
+        .execution_policy
+        .ok_or("the enabled setting serves a policy")?)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn upgrade_on_restore_is_served_with_the_generation_that_set_it() -> TestResult {
+    let Some(mut fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    fixture.service.runtime_desired_state = RuntimeDesiredState::Enabled;
+    let node_id = insert_worker(&fixture.db.pool).await?;
+    write_policy(&fixture.db.pool).await?;
+
+    let enabled = set_upgrade_on_restore(&fixture.db.pool, true).await?;
+    let served = served_policy(&fixture, node_id).await?;
+    assert_eq!(
+        (served.generation, served.upgrade_on_restore_enabled),
+        (enabled, Some(true))
+    );
+    assert_eq!(
+        served.default_environment_ref,
+        Some(environment(0).to_string())
+    );
+
+    let disabled = set_upgrade_on_restore(&fixture.db.pool, false).await?;
+    assert!(disabled > enabled);
+    let served = served_policy(&fixture, node_id).await?;
+    assert_eq!(
+        (served.generation, served.upgrade_on_restore_enabled),
+        (disabled, Some(false))
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_unreadable_upgrade_on_restore_is_omitted_and_the_rest_still_served() -> TestResult {
+    let Some(mut fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    fixture.service.runtime_desired_state = RuntimeDesiredState::Enabled;
+    let node_id = insert_worker(&fixture.db.pool).await?;
+    write_policy(&fixture.db.pool).await?;
+    set_upgrade_on_restore(&fixture.db.pool, true).await?;
+    // A newer binary's shape this one can't read, after it was enabled.
+    for unreadable in [r#"{"upgrade_on_restore_enabled": "true"}"#, r#"[true]"#] {
+        sqlx::query(sql!(
+            "UPDATE runtime_environment_policy SET config = $1::jsonb WHERE singleton"
+        ))
+        .bind(unreadable)
+        .execute(&fixture.db.pool)
+        .await?;
+        let served = served_policy(&fixture, node_id).await?;
+        assert_eq!(served.upgrade_on_restore_enabled, None, "{unreadable}");
+        assert_eq!(
+            served.default_environment_ref,
+            Some(environment(0).to_string()),
+            "{unreadable}"
+        );
+        assert_eq!(served.legacy_unbound_allowed, Some(false), "{unreadable}");
+    }
     Ok(())
 }
 

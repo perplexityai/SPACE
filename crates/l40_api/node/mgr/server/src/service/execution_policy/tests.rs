@@ -49,6 +49,7 @@ fn wire(
         default_environment_reference: default.map(|reference| reference.to_string()),
         executing_environment_references: executing.iter().map(ToString::to_string).collect(),
         legacy_unbound_allowed,
+        upgrade_on_restore_enabled: None,
     }
 }
 
@@ -794,14 +795,24 @@ fn a_superseded_application_changes_neither_policy_nor_verdict() {
             )
             .policy,
     );
-    state.enforce(2, later.clone(), Some(Some(e1()))).unwrap();
+    state
+        .enforce(2, later.clone(), Some(Some(e1())), Some((2, Some(true))))
+        .unwrap();
+    // The earlier arrival is from a higher generation that turns it off, which
+    // would apply if it weren't superseded.
     assert!(
         state
-            .enforce(1, Arc::new(startup(BOTH)), Some(None))
+            .enforce(
+                1,
+                Arc::new(startup(BOTH)),
+                Some(None),
+                Some((3, Some(false)))
+            )
             .is_none()
     );
     assert!(Arc::ptr_eq(&state.effective(), &later));
     assert_eq!(*state.verified_default.lock().unwrap(), Some(e1()));
+    assert!(state.upgrade_on_restore_enabled());
 }
 
 /// What the cluster served between verifying E1 and checking it again.
@@ -849,4 +860,245 @@ async fn a_verdict_on_another_default_is_stale(#[case] interlude: Interlude) {
         response.default_outcome(),
         crate::proto::ClusterDefaultOutcome::Unusable
     );
+}
+
+fn permitting(
+    generation: u64,
+    upgrade_on_restore_enabled: Option<bool>,
+) -> crate::proto::ClusterExecutionPolicy {
+    crate::proto::ClusterExecutionPolicy {
+        upgrade_on_restore_enabled,
+        ..wire(generation, None, &[e0(), e1()], None)
+    }
+}
+
+/// Applies `policy` and returns the effective permission it reports.
+async fn apply_permission(
+    service: &NodeManagerService,
+    policy: Option<crate::proto::ClusterExecutionPolicy>,
+) -> Option<bool> {
+    service
+        .apply_execution_policy(apply_request(policy))
+        .await
+        .unwrap()
+        .into_inner()
+        .upgrade_on_restore_enabled
+}
+
+async fn advertised(service: &NodeManagerService) -> bool {
+    crate::proto::node_manager_server::NodeManager::get_clone_capabilities(
+        service,
+        root_request(crate::proto::CloneCapabilitiesRequest {}),
+    )
+    .await
+    .unwrap()
+    .into_inner()
+    .attempt_disk_launch_enabled
+}
+
+#[test]
+fn upgrade_on_restore_follows_generations_and_fails_closed() {
+    let off = UpgradeOnRestore::default();
+    assert!(!off.enabled(), "a start is off");
+    // What the cluster served, and whether it's then on.
+    type Step = (Option<(u64, Option<bool>)>, bool);
+    let steps: &[Step] = &[
+        // Absent, from an older cluster or node-ctl, is off.
+        (Some((5, None)), false),
+        // The same generation applies its value: a setting served absent
+        // because a read failed is enabled once it reads again.
+        (Some((5, Some(true))), true),
+        // The same generation and value again is a no-op.
+        (Some((5, Some(true))), true),
+        (Some((6, Some(false))), false),
+        // A delayed true from before the disable is ignored.
+        (Some((5, Some(true))), false),
+        (Some((7, Some(true))), true),
+        // A lower generation still turns it off: off is always safe.
+        (Some((4, Some(false))), false),
+        (Some((7, Some(true))), true),
+        // No cluster policy at all is off.
+        (None, false),
+        (Some((6, Some(true))), false),
+    ];
+    let mut permission = off;
+    for (step, (cluster, enabled)) in steps.iter().enumerate() {
+        permission = permission.apply(*cluster);
+        assert_eq!(permission.enabled(), *enabled, "step {step}: {cluster:?}");
+    }
+}
+
+#[tokio::test]
+async fn upgrade_on_restore_is_off_by_default_and_follows_the_applied_policy() {
+    let (_root, service, _) = policy_service(BOTH).await;
+    assert!(!service.upgrade_on_restore_enabled());
+    assert!(!advertised(&service).await);
+    // A cluster that doesn't serve the setting leaves it off.
+    assert_eq!(
+        apply_permission(&service, Some(permitting(3, None))).await,
+        Some(false)
+    );
+    assert!(!advertised(&service).await);
+    assert_eq!(
+        apply_permission(&service, Some(permitting(4, Some(true)))).await,
+        Some(true)
+    );
+    assert!(service.upgrade_on_restore_enabled());
+    assert!(advertised(&service).await);
+    assert_eq!(
+        apply_permission(&service, Some(permitting(5, Some(false)))).await,
+        Some(false)
+    );
+    // A stale lower generation's true doesn't re-enable it.
+    assert_eq!(
+        apply_permission(&service, Some(permitting(4, Some(true)))).await,
+        Some(false)
+    );
+    assert!(!advertised(&service).await);
+    assert_eq!(
+        apply_permission(&service, Some(permitting(6, Some(true)))).await,
+        Some(true)
+    );
+    // The cluster stopped serving a policy.
+    assert_eq!(apply_permission(&service, None).await, Some(false));
+    assert!(!service.upgrade_on_restore_enabled());
+}
+
+#[tokio::test]
+async fn a_restart_is_off_until_the_same_generation_is_reapplied() {
+    let (_root, mut service, _) = policy_service(BOTH).await;
+    assert_eq!(
+        apply_permission(&service, Some(permitting(9, Some(true)))).await,
+        Some(true)
+    );
+    service.restart_execution_policy_for_test();
+    // The rest of the policy survives the restart; the permission doesn't.
+    assert_eq!(service.execution_policy().applied_generation(), Some(9));
+    assert!(!service.upgrade_on_restore_enabled());
+    assert!(!advertised(&service).await);
+    // node-ctl redelivers the unchanged generation, and that's enough.
+    assert_eq!(
+        apply_permission(&service, Some(permitting(9, Some(true)))).await,
+        Some(true)
+    );
+    assert!(advertised(&service).await);
+}
+
+/// Copies of the record types on the main branch, before this permission
+/// existed, which a rolled-back node-manager reads with.
+mod main_branch_record {
+    use std::collections::BTreeSet;
+
+    use pplx_space_execution_spec::EnvironmentReference;
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct PolicyRecord {
+        pub(super) schema_version: u32,
+        pub(super) cluster: ClusterExecutionPolicy,
+        #[allow(dead_code, reason = "parsed only to prove it decodes")]
+        pub(super) default_verified: bool,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct ClusterExecutionPolicy {
+        pub(super) generation: u64,
+        #[allow(dead_code, reason = "parsed only to prove it decodes")]
+        pub(super) default: Option<ClusterDefault>,
+        pub(super) executing: BTreeSet<EnvironmentReference>,
+        #[allow(dead_code, reason = "parsed only to prove it decodes")]
+        pub(super) legacy_unbound_allowed: Option<bool>,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) enum ClusterDefault {
+        #[allow(dead_code, reason = "parsed only to prove it decodes")]
+        Environment(EnvironmentReference),
+        Unrecognized,
+    }
+}
+
+#[tokio::test]
+async fn a_rolled_back_node_manager_still_reads_a_record_applied_while_permitted() {
+    let (root, service, _) = policy_service(BOTH).await;
+    let record = root.path().join("execution-policy.json");
+    let policy = crate::proto::ClusterExecutionPolicy {
+        upgrade_on_restore_enabled: Some(true),
+        ..wire(7, Some(e1()), &[e0(), e1()], Some(false))
+    };
+    assert_eq!(apply_permission(&service, Some(policy)).await, Some(true));
+    let bytes = std::fs::read(&record).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&bytes).contains("upgrade_on_restore"),
+        "the permission is never persisted"
+    );
+    // The old schema parses it whole, so ordinary launches keep the policy.
+    let old: main_branch_record::PolicyRecord = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(old.schema_version, RECORD_SCHEMA_VERSION);
+    assert_eq!(old.cluster.generation, 7);
+    assert_eq!(old.cluster.executing, [e0(), e1()].into());
+    // This build reads the same record as a usable policy with new attempt
+    // disks refused.
+    let restarted = ExecutionPolicyState::load(startup(BOTH), record);
+    assert_eq!(restarted.effective().applied_generation(), Some(7));
+    assert_eq!(allowed(&restarted.effective()), vec![e0(), e1()]);
+    assert!(!restarted.upgrade_on_restore_enabled());
+}
+
+/// A fake node-ctl refresh: its replies, in order, then success.
+fn scripted_refresh(
+    replies: Vec<Result<(), Status>>,
+) -> (
+    Arc<std::sync::Mutex<usize>>,
+    impl Fn() -> std::future::Ready<Result<(), Status>>,
+) {
+    let calls = Arc::new(std::sync::Mutex::new(0));
+    let replies = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+        replies,
+    )));
+    let counted = calls.clone();
+    let request = move || {
+        *counted.lock().unwrap() += 1;
+        std::future::ready(replies.lock().unwrap().pop_front().unwrap_or(Ok(())))
+    };
+    (calls, request)
+}
+
+#[tokio::test(start_paused = true)]
+async fn redelivery_is_retried_until_node_ctl_accepts_it() {
+    let (calls, request) = scripted_refresh(vec![
+        Err(Status::unavailable("node-ctl starting")),
+        Err(Status::deadline_exceeded("slow")),
+    ]);
+    let started = tokio::time::Instant::now();
+    let accepted = request_redelivery(
+        request,
+        tokio_util::sync::CancellationToken::new(),
+        REDELIVERY_INITIAL_RETRY,
+    )
+    .await;
+    assert!(accepted);
+    assert_eq!(*calls.lock().unwrap(), 3);
+    assert_eq!(started.elapsed(), REDELIVERY_INITIAL_RETRY * 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn redelivery_stops_when_refused_cancelled_or_out_of_budget() {
+    let (calls, request) = scripted_refresh(vec![Err(Status::permission_denied("no"))]);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    assert!(!request_redelivery(request, shutdown.clone(), REDELIVERY_INITIAL_RETRY).await);
+    assert_eq!(*calls.lock().unwrap(), 1);
+
+    let (calls, request) = scripted_refresh(vec![Err(Status::unavailable("down")); 1000]);
+    let started = tokio::time::Instant::now();
+    assert!(!request_redelivery(request, shutdown.clone(), REDELIVERY_INITIAL_RETRY).await);
+    assert!(started.elapsed() <= REDELIVERY_BUDGET);
+    assert!(*calls.lock().unwrap() > 1);
+
+    let (calls, request) = scripted_refresh(vec![Err(Status::unavailable("down")); 1000]);
+    shutdown.cancel();
+    assert!(!request_redelivery(request, shutdown, REDELIVERY_INITIAL_RETRY).await);
+    assert!(*calls.lock().unwrap() <= 1);
 }

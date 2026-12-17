@@ -81,6 +81,7 @@ impl NodeManager for NodeManagerService {
             prepared_clone_disposal: true,
             staged_checkpoint_disk: true,
             attempt_disk_launch: true,
+            attempt_disk_launch_enabled: self.upgrade_on_restore_enabled(),
         }))
     }
 
