@@ -390,6 +390,37 @@ async fn restore(
     restore_within(substrate, sandbox_id, Duration::from_secs(2)).await
 }
 
+/// How long [`read_until_settled`] keeps reading. It outlasts
+/// `RESTORE_DROP_CLEANUP_TIMEOUT`, the bound on the cleanup it waits for.
+const DETACHED_CLEANUP_WAIT: Duration = Duration::from_secs(10);
+
+/// Reads state with `read` until `settled` accepts it, and returns the last
+/// read either way, so the caller's assertions report what was stored.
+///
+/// A restore refused before its pod reverts or releases its claim on a
+/// detached task, and awaits that task for at most
+/// `FINAL_RESTORE_OBSERVATION_MAX_RESERVE` before it returns the refusal. The
+/// sandbox can therefore still hold the claim when the refusal comes back, so
+/// a test of the released state reads it through this rather than once. A
+/// refused start releases inline and needs no such wait.
+pub(super) async fn read_until_settled<T, Read, Fut>(
+    mut read: Read,
+    settled: impl Fn(&T) -> bool,
+) -> Result<T, BoxError>
+where
+    Read: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, BoxError>>,
+{
+    let deadline = tokio::time::Instant::now() + DETACHED_CLEANUP_WAIT;
+    loop {
+        let state = read().await?;
+        if settled(&state) || tokio::time::Instant::now() >= deadline {
+            return Ok(state);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// A restore under `ready_timeout`; one the test expects to run to its
 /// deadline takes a short one.
 async fn restore_within(
@@ -665,10 +696,18 @@ async fn a_stranded_sandbox_is_refused_before_any_wake_and_its_restore_released(
     assert!(cluster.pods.created.lock().unwrap().is_empty());
     // The refusal reverts the restore claim, so the sandbox stays restorable
     // once an operator acts.
-    let lifecycle = pplx_space_sandbox_store::get(&db.pool, sandbox_id)
-        .await?
-        .ok_or("no sandbox row")?
-        .lifecycle;
+    let lifecycle = read_until_settled(
+        || async {
+            let lifecycle: String =
+                sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
+                    .bind(sandbox_id)
+                    .fetch_one(&db.pool)
+                    .await?;
+            Ok(lifecycle)
+        },
+        |lifecycle: &String| lifecycle == SandboxLifecycle::Suspended.as_str(),
+    )
+    .await?;
     assert_eq!(lifecycle, SandboxLifecycle::Suspended.as_str());
     Ok(())
 }

@@ -248,35 +248,54 @@ async fn a_pinned_upgrade_is_refused_before_its_pod_where_the_node_lacks_the_tar
 /// upgrade recorded, no activation claim, and (for a resume) no restore lease.
 async fn assert_released(activated: &Activated, activation: Activation) -> Result<(), BoxError> {
     let pool = &activated.db.pool;
-    let (lifecycle, lease_cleared): (String, bool) = sqlx::query_as(sql!(
-        "SELECT lifecycle,
-                restore_lease_token IS NULL AND restore_lease_expires_at IS NULL
-           FROM sandboxes
-          WHERE id = $1"
-    ))
-    .bind(activated.sandbox_id)
-    .fetch_one(pool)
-    .await?;
     let (expected, resumes) = match activation {
         Activation::Resume | Activation::ResumeFromLocalCopy | Activation::ResumeByMemoryEdge => {
             (SandboxLifecycle::Suspended, true)
         }
         Activation::Start | Activation::StartDeprecated => (SandboxLifecycle::Stopped, false),
     };
+    let ((lifecycle, lease_cleared), (active, recorded, claims)) = read_until_settled(
+        || async {
+            let sandbox: (String, bool) = sqlx::query_as(sql!(
+                "SELECT lifecycle,
+                        restore_lease_token IS NULL AND restore_lease_expires_at IS NULL
+                   FROM sandboxes
+                  WHERE id = $1"
+            ))
+            .bind(activated.sandbox_id)
+            .fetch_one(pool)
+            .await?;
+            let executions: (i64, i64, i64) = sqlx::query_as(sql!(
+                "SELECT COUNT(*) FILTER (WHERE active),
+                        COUNT(*) FILTER (WHERE runtime_upgrade_operation_id IS NOT NULL),
+                        COUNT(*) FILTER (WHERE activation_attempt_id IS NOT NULL)
+                   FROM sandbox_k8s_executions
+                  WHERE sandbox_id = $1"
+            ))
+            .bind(activated.sandbox_id)
+            .fetch_one(pool)
+            .await?;
+            Ok((sandbox, executions))
+        },
+        |((lifecycle, lease_cleared), (active, recorded, claims)): &(
+            (String, bool),
+            (i64, i64, i64),
+        )| {
+            // Only a refused resume releases on a detached task; a refused
+            // start releases inline, so its first read is the one asserted.
+            !resumes
+                || (lifecycle == expected.as_str()
+                    && *lease_cleared
+                    && *active <= 1
+                    && *recorded == 0
+                    && *claims == 0)
+        },
+    )
+    .await?;
     assert_eq!(lifecycle, expected.as_str(), "{activation:?}");
     if resumes {
         assert!(lease_cleared, "{activation:?} left a restore lease");
     }
-    let (active, recorded, claims): (i64, i64, i64) = sqlx::query_as(sql!(
-        "SELECT COUNT(*) FILTER (WHERE active),
-                COUNT(*) FILTER (WHERE runtime_upgrade_operation_id IS NOT NULL),
-                COUNT(*) FILTER (WHERE activation_attempt_id IS NOT NULL)
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1"
-    ))
-    .bind(activated.sandbox_id)
-    .fetch_one(pool)
-    .await?;
     assert!(
         active <= 1,
         "{activation:?} left {active} active executions"

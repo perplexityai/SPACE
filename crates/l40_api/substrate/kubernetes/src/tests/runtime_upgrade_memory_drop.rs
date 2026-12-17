@@ -37,6 +37,7 @@ use sqlx::{Connection, PgPool};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use super::runtime_upgrade_dispatch::read_until_settled;
 use super::*;
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use crate::runtime_upgrade::ActivationRuntimePlan::{self, DropMemoryAndColdBoot, NoWakeUpgrade};
@@ -748,11 +749,18 @@ async fn detached_drop_campaign_seal_policy_refresh_and_drain_refusal() -> Resul
                 if message.contains("without a user restore lease")
                     && message.contains(expected_hint)
         ));
-        let post: (String, Option<String>) = sqlx::query_as(sql!(
-            "SELECT lifecycle, evacuation_restore_target FROM sandboxes WHERE id = $1"
-        ))
-        .bind(id3)
-        .fetch_one(&db.pool)
+        let post = read_until_settled(
+            || async {
+                let post: (String, Option<String>) = sqlx::query_as(sql!(
+                    "SELECT lifecycle, evacuation_restore_target FROM sandboxes WHERE id = $1"
+                ))
+                .bind(id3)
+                .fetch_one(&db.pool)
+                .await?;
+                Ok(post)
+            },
+            |post: &(String, Option<String>)| *post == expected_post,
+        )
         .await?;
         assert_eq!(post, expected_post);
     }
