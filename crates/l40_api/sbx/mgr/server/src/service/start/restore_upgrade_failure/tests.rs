@@ -1,5 +1,5 @@
 use super::*;
-use crate::db::{ActivationKind, CleanupEpisode};
+use crate::db::{ActivationKind, CleanupCompletion, CleanupEpisode};
 use crate::service::suspend_snapshot_publication::{
     LOCAL_SNAPSHOT_DIR, write_full_suspend_artifact,
 };

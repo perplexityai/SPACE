@@ -25,7 +25,7 @@ use pplx_space_sandbox_model::{
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use tonic::Status;
 
-use crate::db::{CleanupCompletion, CleanupEpisode, CleanupEpisodeRequestOutcome};
+use crate::db::{CleanupEpisode, CleanupEpisodeRequestOutcome};
 use crate::node_state_sync::mark_sandbox_dirty;
 use crate::retained_source::RetainedSourceVerdicts;
 use crate::service::activation_support::ActivationFailureStage;
