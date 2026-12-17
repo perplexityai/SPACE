@@ -313,9 +313,10 @@ impl ExecutionPolicyState {
 
     /// Apply `upgrade_on_restore` now if it turns the permission off (see
     /// [`UpgradeOnRestore::apply`]), whatever happens to the rest of its
-    /// application. Only [`Self::enforce`] turns it on, and only for the
-    /// latest arrival, so neither a superseded application nor one that fails
-    /// before enforcing ever opens the gate, and neither loses a disable. One
+    /// application. Only [`Self::enforce`] turns it on, and only for an
+    /// application no later enforcement or refusal has superseded, so neither
+    /// a superseded application nor one that fails before enforcing ever
+    /// opens the gate, and neither loses a disable. One
     /// that fails after enforcing, such as on its record write, keeps what it
     /// enforced.
     fn refuse_if_off(
@@ -843,6 +844,8 @@ where
     let mut retry = initial_retry;
     loop {
         let error = tokio::select! {
+            // In this order, so an answer landing at the deadline is late.
+            biased;
             () = shutdown.cancelled() => return false,
             // The budget bounds a slow call too, not only the sleeps.
             () = tokio::time::sleep_until(deadline) => Status::deadline_exceeded(

@@ -1087,21 +1087,21 @@ impl NodeManagerService {
             .await
             .lock_owned()
             .await;
-        let cow_path = PathBuf::from(&instance_dir).join("cow.luks");
-        let encrypted = crate::device_backing::blocking(move || {
-            match crate::device_backing::Backing::open(&cow_path, false) {
-                Ok(cow) => Ok(cow.is_some()),
-                // The ordinary capture path owns the missing-instance error.
-                // A missing parent here is not a failed encryption probe.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(error) => Err(error),
-            }
-        })
-        .await
-        .map_err(|error| Status::unavailable(error.to_string()))?;
         // Re-check after waiting for the locks, so a disable applied meanwhile
-        // still refuses a new attempt disk.
+        // still refuses a new attempt disk before it reads anything.
         self.attempt_disk_gate.require_open(attempt)?;
+        let cow_path = PathBuf::from(&instance_dir).join("cow.luks");
+        let encrypted = self
+            .off_runtime("probe instance encryption", move || {
+                match crate::device_backing::Backing::open(&cow_path, false) {
+                    Ok(cow) => Ok(cow.is_some()),
+                    // The ordinary capture path owns the missing-instance error.
+                    // A missing parent here is not a failed encryption probe.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(error) => Err(Status::unavailable(error.to_string())),
+                }
+            })
+            .await?;
         let create_id = req.sandbox_id.clone();
         let capture = self.off_runtime("create btrfs snapshot", move || {
             let name = Path::new(&snapshot_path)

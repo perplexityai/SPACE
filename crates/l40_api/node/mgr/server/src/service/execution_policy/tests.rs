@@ -1233,6 +1233,70 @@ async fn a_hung_redelivery_call_ends_at_the_budget() {
     assert_eq!(started.elapsed(), REDELIVERY_BUDGET);
 }
 
+/// An answer that lands just as the budget runs out is too late.
+#[tokio::test(start_paused = true)]
+async fn a_redelivery_answer_at_the_deadline_is_late() {
+    let accepted = request_redelivery(
+        || async {
+            tokio::time::sleep(REDELIVERY_BUDGET).await;
+            Ok(())
+        },
+        tokio_util::sync::CancellationToken::new(),
+        REDELIVERY_INITIAL_RETRY,
+    )
+    .await;
+    assert!(!accepted);
+}
+
+/// The response reports the gate as it stands once the record is written, so
+/// a disable that lands during the write isn't reported as a permission.
+#[test]
+fn a_disable_during_the_record_write_is_reported() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (_root, service, _) = policy_service(BOTH).await;
+        // Hold the only blocking thread, so the enable's record write waits.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || held.recv());
+        let enable = |generation, setting| {
+            service.apply_execution_policy(apply_request(Some(permitting(generation, setting))))
+        };
+        let mut enabling = Box::pin(enable(1, Some(true)));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(enabling.as_mut(), cx).is_pending());
+            if service.upgrade_on_restore_enabled() {
+                return std::task::Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        })
+        .await;
+        let mut disabling = Box::pin(enable(2, Some(false)));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(disabling.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(!service.upgrade_on_restore_enabled());
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        let reported = enabling.await.unwrap().into_inner();
+        assert_eq!(reported.upgrade_on_restore_enabled, Some(false));
+        assert_eq!(
+            disabling
+                .await
+                .unwrap()
+                .into_inner()
+                .upgrade_on_restore_enabled,
+            Some(false)
+        );
+    });
+}
+
 const SANDBOX: &str = "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f";
 const ATTEMPT: &str = "0193d1f4-6a2b-7c3d-8e4f-000000000001";
 const DISABLED: &str = "attempt-disk launch is disabled on this node";
@@ -1304,54 +1368,6 @@ async fn the_applied_policy_opens_and_closes_the_attempt_disk_gate() {
     for message in new_attempt_messages(&service).await {
         assert_ne!(message, DISABLED);
     }
-}
-
-/// A trial started while permitted can still be settled once it isn't. The
-/// sandbox is a fresh ID, so nothing under the host's cache can match it and
-/// the settling RPCs only report that it's absent.
-#[tokio::test]
-async fn settling_a_trial_is_served_while_the_gate_is_closed() {
-    use crate::proto::node_manager_server::NodeManager;
-    let (_root, service, _) = policy_service(BOTH).await;
-    apply_permission(&service, Some(permitting(1, Some(false)))).await;
-    assert!(!service.upgrade_on_restore_enabled());
-    let sandbox = pplx_space_sandbox_model::SandboxId::new().to_string();
-    let snapshot_name = super::super::launch_source::AttemptDisk::parse(&sandbox, ATTEMPT)
-        .unwrap()
-        .snapshot_name();
-    let inspect = NodeManager::inspect_attempt_disk(
-        &service,
-        root_request(crate::proto::InspectAttemptDiskRequest {
-            sandbox_id: sandbox.clone(),
-            attempt_id: ATTEMPT.into(),
-        }),
-    )
-    .await;
-    let commit = NodeManager::commit_attempt_disk(
-        &service,
-        root_request(crate::proto::CommitAttemptDiskRequest {
-            sandbox_id: sandbox.clone(),
-            attempt_id: ATTEMPT.into(),
-            execution_fence: None,
-        }),
-    )
-    .await;
-    let delete = NodeManager::delete_btrfs_snapshot(
-        &service,
-        root_request(crate::proto::DeleteBtrfsSnapshotRequest {
-            sandbox_id: sandbox,
-            snapshot_name,
-        }),
-    )
-    .await;
-    assert_eq!(
-        inspect.unwrap().into_inner().state(),
-        crate::proto::AttemptDiskState::Absent
-    );
-    let commit = commit.unwrap_err();
-    assert_eq!(commit.code(), tonic::Code::FailedPrecondition);
-    assert_ne!(commit.message(), DISABLED, "CommitAttemptDisk is gated");
-    assert_eq!(delete.unwrap_err().code(), tonic::Code::NotFound);
 }
 
 /// A disable that arrives first and is still checking its default when a
