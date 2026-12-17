@@ -143,6 +143,7 @@ impl Fixture {
     fn dir(&self, name: &str) -> PathBuf {
         match name {
             "instance" => self.root.join("instance"),
+            "recovered" => self.root.join("snapshots").join("recovered"),
             _ => self.clone_path(),
         }
     }
@@ -310,11 +311,17 @@ async fn an_encrypted_clone_boots_through_its_own_composite_and_commits() {
         AttemptDiskState::Committed
     );
     fx.close("instance").await;
-    // The displaced copy under the clone's name is E0, and it still opens.
+    // The displaced copy under the clone's name is E0. (`clone` follows its
+    // subvolume, which is instance/ now, so reopen the name.)
     fx.assert_e0("clone", "at the displaced path after the exchange");
-    assert_eq!(&read(&fx.open("clone").await.unwrap()), b"E0");
-    fx.close("clone").await;
-    fx.assert_e0("clone", "after reopening the displaced E0");
+    // It's read-only; a writable snapshot of it boots E0 again.
+    let snapshots = trusted_paths::open_directory(&fx.root.join("snapshots")).unwrap();
+    let displaced = trusted_paths::open_directory(&fx.clone_path()).unwrap();
+    btrfs::snapshot(&displaced, &snapshots, "recovered".as_ref(), false).unwrap();
+    fx.assert_e0("recovered", "as a writable copy of the displaced E0");
+    assert_eq!(&read(&fx.open("recovered").await.unwrap()), b"E0");
+    fx.close("recovered").await;
+    fx.assert_e0("clone", "after E0 was recovered from it");
     assert_eq!(&read(&fx.open("instance").await.unwrap()), b"E1");
     fx.close("instance").await;
     eprintln!("released: the fixture's displaced E0 and E1 subvolumes are deleted at test cleanup");
