@@ -27,6 +27,26 @@ goes in the directory whose test it passes. Where two seem to fit, or none
 does, read each directory's "Does not belong" list before choosing. Code
 that still fits nowhere is probably two things: split it.
 
+Apply the tests to each part of new shared code, not to the first draft as a
+whole. A draft often mixes a mechanism with what its first caller brings:
+SPACE names (a metric, a key prefix, an environment variable, a route), a
+backend, and policy (a mode, what an error means, how a refusal is shown).
+Each part goes in the lowest directory whose test it passes, and no type or
+branch in the mechanism lists its callers. Names and policy that several
+callers share are a part too; the rest stays with its caller. A dependency
+of the draft does not place a part: ask whether that part needs it.
+
+For a part that lands in `l10_foundation` and needs a database, Redis or
+object storage: the code that calls the driver, with any script or statement
+that has to run in the backend, is a storage helper, as that directory's
+file says; the logic that uses it defines a trait for the operations it
+needs and names no backend. A store implements the trait, and the store, or
+a crate it lists as a user, passes the implementation in.
+`pplx-space-rollout-queue` is an example: a Foundation crate whose traits
+two stores implement. A crate built this way needs no `store_users` entry,
+and its tests need no backend. A part that lands in `l40_api` uses a store
+as that directory's file says.
+
 Tools that run only in development or CI and that nothing depends on go in
 `tools`, whatever they hold. What a fixture writes decides where it goes: a
 fixture that writes one area's rows or objects, for tests outside the crate
