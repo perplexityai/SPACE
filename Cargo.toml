@@ -235,6 +235,7 @@ members = [
     "crates/l20_domain/state/reconciliation",
     "crates/l20_domain/cluster/id",
     "crates/l20_domain/tenant",
+    "crates/l20_domain/tenant/http",
     "crates/l20_domain/accounts",
     "crates/l20_domain/federated/identity",
     "crates/l20_domain/guest/process",
@@ -491,6 +492,7 @@ pplx-space-aws-client = { path = "crates/l10_foundation/aws/client" }
 pplx-space-s3-http-client = { path = "crates/l10_foundation/s3/http/client" }
 pplx-space-bearer-token = { path = "crates/l10_foundation/bearer/token" }
 pplx-space-tenant = { path = "crates/l20_domain/tenant" }
+pplx-space-tenant-http = { path = "crates/l20_domain/tenant/http" }
 pplx-space-token-review = { path = "crates/l10_foundation/token/review" }
 pplx-space-build-mgr = { path = "crates/l40_api/build/mgr/engine" }
 pplx-space-build-mgr-client = { path = "crates/l40_api/build/mgr/client" }

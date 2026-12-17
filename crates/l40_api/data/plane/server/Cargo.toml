@@ -81,6 +81,7 @@ pplx-space-public-api = { workspace = true, features = ["serde"] }
 pplx-space-public-api-http = { workspace = true }
 pplx-space-sbx-mgr-client = { workspace = true }
 pplx-space-service-lifecycle = { workspace = true }
+pplx-space-tenant-http = { workspace = true }
 
 [dev-dependencies]
 pplx-space-grpc-server = { workspace = true }

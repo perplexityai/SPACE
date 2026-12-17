@@ -724,6 +724,30 @@ fn native_method_filter(method: NativeHttpMethod) -> MethodFilter {
     }
 }
 
+/// The tenant layer for the native data-plane routes: 400 in the data-plane
+/// error envelope.
+const NATIVE_TENANT_LAYER: pplx_space_tenant_http::TenantLayer =
+    pplx_space_tenant_http::TenantLayer::new("data_plane_native", refuse_native_tenant);
+
+/// The tenant layer for the ECW envd routes: 400 in the envd error envelope.
+const ECW_TENANT_LAYER: pplx_space_tenant_http::TenantLayer =
+    pplx_space_tenant_http::TenantLayer::new("data_plane_ecw", refuse_ecw_tenant);
+
+fn refuse_native_tenant(error: pplx_space_tenant_http::InvalidTenant) -> Response {
+    data_plane_http_error(
+        StatusCode::BAD_REQUEST,
+        DataPlaneHttpErrorCode::InvalidRequest,
+        pplx_space_tenant_http::invalid_tenant_message(error),
+        false,
+        ResponseOrigin::Client,
+        ResponseKind::Validation,
+    )
+}
+
+fn refuse_ecw_tenant(error: pplx_space_tenant_http::InvalidTenant) -> Response {
+    EcwProxyError::bad_request(error.to_string()).into_response()
+}
+
 fn router(state: DataPlaneState) -> Router {
     let http_span_metadata = DataPlaneHttpSpanMetadata::new(Arc::clone(&state.ecw_hosts));
     let native_files = match state.native_files {
@@ -731,9 +755,10 @@ fn router(state: DataPlaneState) -> Router {
         None => Router::new(),
     };
 
-    Router::new()
-        .route("/healthz", get(|| async { "ok" }))
-        .route("/readyz", get(readyz))
+    // Every data-plane API route runs the tenant layer. Probes and the
+    // proxies to sandbox ports do not: they carry the caller's own traffic,
+    // whose `x-tenant-id` (a common application header) is forwarded as is.
+    let native_api = Router::new()
         .route(
             native_routes::ATTACH_SESSION.runtime_path(),
             on(
@@ -750,19 +775,12 @@ fn router(state: DataPlaneState) -> Router {
             )
             .fallback(native_method_not_allowed),
         )
-        .route(
-            native_routes::PROXY_SESSION.runtime_path(),
-            any(proxy_session),
-        )
-        .route(native_routes::PROXY_SESSION_ROOT_MOUNT, any(proxy_session))
-        .route(
-            native_routes::PROXY_SESSION_SUBPATH_MOUNT,
-            any(proxy_session),
-        )
-        .route(
-            "/health",
-            get(|| async { StatusCode::NO_CONTENT }).fallback(unsupported_ecw_envd_method),
-        )
+        .merge(native_files)
+        .layer(middleware::from_fn_with_state(
+            NATIVE_TENANT_LAYER,
+            pplx_space_tenant_http::resolve_tenant,
+        ));
+    let ecw_envd_api = Router::new()
         .route(
             "/files",
             get(ecw_files::read_file)
@@ -840,7 +858,29 @@ fn router(state: DataPlaneState) -> Router {
         .route("/metrics", any(unsupported_ecw_envd_endpoint))
         .route("/envs", any(unsupported_ecw_envd_endpoint))
         .route("/files/compose", any(unsupported_ecw_envd_endpoint))
-        .merge(native_files)
+        .layer(middleware::from_fn_with_state(
+            ECW_TENANT_LAYER,
+            pplx_space_tenant_http::resolve_tenant,
+        ));
+
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(readyz))
+        .route(
+            native_routes::PROXY_SESSION.runtime_path(),
+            any(proxy_session),
+        )
+        .route(native_routes::PROXY_SESSION_ROOT_MOUNT, any(proxy_session))
+        .route(
+            native_routes::PROXY_SESSION_SUBPATH_MOUNT,
+            any(proxy_session),
+        )
+        .route(
+            "/health",
+            get(|| async { StatusCode::NO_CONTENT }).fallback(unsupported_ecw_envd_method),
+        )
+        .merge(native_api)
+        .merge(ecw_envd_api)
         // Matched routes only: service-port requests are forwarded before
         // routing, and the fallback proxy carries no data-plane API route.
         .route_layer(middleware::from_fn(record_request_latency))

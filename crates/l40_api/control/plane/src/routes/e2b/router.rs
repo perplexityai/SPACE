@@ -61,15 +61,26 @@ fn e2b_api_router(state: AppState, ecw_hosts: EcwHostConfig) -> Router<AppState>
 }
 
 fn protected_e2b_api_routes(state: AppState) -> Router<AppState> {
-    authenticated_e2b_api_routes()
+    // The tenant layer sits inside each auth layer, so it runs only once the
+    // request is admitted.
+    with_tenant(authenticated_e2b_api_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::auth::require_e2b_api_key,
         ))
-        .merge(file_upload_routes().layer(middleware::from_fn_with_state(
-            state,
-            require_file_upload_capability_or_api_key,
-        )))
+        .merge(
+            with_tenant(file_upload_routes()).layer(middleware::from_fn_with_state(
+                state,
+                require_file_upload_capability_or_api_key,
+            )),
+        )
+}
+
+fn with_tenant(routes: Router<AppState>) -> Router<AppState> {
+    routes.layer(middleware::from_fn_with_state(
+        crate::middleware::tenant::ECW,
+        pplx_space_tenant_http::resolve_tenant,
+    ))
 }
 
 async fn require_file_upload_capability_or_api_key(
@@ -238,7 +249,7 @@ fn ecw_api_sandbox_id_from_path(path: &str) -> Option<SandboxId> {
 
 #[cfg(test)]
 pub(super) fn e2b_api_routes() -> Router<AppState> {
-    authenticated_e2b_api_routes().merge(file_upload_routes())
+    with_tenant(authenticated_e2b_api_routes()).merge(with_tenant(file_upload_routes()))
 }
 
 fn authenticated_e2b_api_routes() -> Router<AppState> {
