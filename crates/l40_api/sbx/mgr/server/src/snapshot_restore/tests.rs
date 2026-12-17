@@ -1975,6 +1975,10 @@ async fn restore_template_lookup_fetches_exact_e1_parent_when_only_legacy_is_cac
     Some(pplx_space_node_runtime_core::catalog::initial_environment_reference()),
     Some(true)
 )]
+#[case::initial_full_stream(
+    Some(pplx_space_node_runtime_core::catalog::initial_environment_reference()),
+    Some(false)
+)]
 #[case::e1_bound_legacy_ancestry(Some(other_environment()), Some(true))]
 #[case::unbound_full_stream(None, Some(false))]
 #[case::unbound_corrupt_stream(None, None)]
