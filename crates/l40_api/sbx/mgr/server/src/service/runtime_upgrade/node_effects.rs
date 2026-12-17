@@ -30,9 +30,10 @@ use crate::service::tail_support::{
 use crate::service::write_gate::{DrainCompatible, LockedWriter};
 use crate::state::SandboxState;
 
-/// How long retirement, and a failed upgrade's restore of a suspended
-/// sandbox's disk, wait for a restore or publication holding the
-/// sandbox's artifacts, so one busy sandbox can't stall the recovery loop.
+/// How long retirement, a failed upgrade's restore of a suspended
+/// sandbox's disk, and the restore-upgrade settlement before it wait for a
+/// restore or publication holding the sandbox's artifacts, so one busy
+/// sandbox can't stall the recovery loop.
 const ARTIFACT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(in crate::service) struct NodeRuntimeUpgradeEffects {
@@ -512,9 +513,20 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
     }
 
     async fn refuse_unsettled_restore_upgrade(&self, sandbox_id: &str) -> Result<(), Status> {
-        self.service
-            .refuse_unsettled_restore_upgrade_unlocked(sandbox_id)
-            .await
+        // Bounded like the rollback's own lock wait. Every step it may cut
+        // short is inspected again by the retry.
+        tokio::time::timeout(
+            ARTIFACT_LOCK_WAIT,
+            self.service
+                .refuse_unsettled_restore_upgrade_unlocked(sandbox_id),
+        )
+        .await
+        .map_err(|_| {
+            Status::unavailable(
+                "the sandbox's restore upgrade attempt disk isn't settled in time; \
+                 the rollback retries later",
+            )
+        })?
     }
 
     async fn exclude_disk_mutations_to_restore(
