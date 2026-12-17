@@ -1,0 +1,172 @@
+//! Discard an attempt's disk clone only while it's still uncommitted. The
+//! lineage check and the delete run as one operation under the same exclusion
+//! as `CommitAttemptDisk`, so a discard delivered or retried after a commit is
+//! refused rather than deleting the displaced original that now holds the
+//! clone's name. Retiring that original stays with `DeleteBtrfsSnapshot`.
+use std::fs::File;
+use std::path::Path;
+
+use pplx_space_sandbox_model::sandbox_storage::DiskFile;
+use tonic::{Request, Response, Status};
+
+use super::commit_exchange::{FileIdentity, jail_rootfs_at};
+use super::launch_source::{self, AttemptDisk, AttemptDiskState};
+use super::{ALLOW_NODE_ADMIN_OR_SBXMGR, NodeManagerService, artifact_fs, trusted_paths};
+use crate::clone_cleanup::{CloneDisposalError, commit_transaction, destroy_pinned_subvolume};
+use crate::proto::{DiscardAttemptDiskRequest, DiscardAttemptDiskResponse};
+
+/// The delete may be done but isn't known to be durable: retry to finish it.
+fn uncommitted(error: std::io::Error) -> Status {
+    Status::unavailable(format!(
+        "attempt disk discard isn't committed yet; retry: {error}"
+    ))
+}
+
+/// A refusal whose message starts with the observed state, so it can be
+/// matched in logs.
+fn refuse(state: &str, name: &str, why: &str) -> Status {
+    Status::failed_precondition(format!("{state}: attempt disk {name} {why}"))
+}
+
+/// Delete `disk`'s clone if it's a writable snapshot of the current
+/// `instance/` that `booted`, the jail's rootfs, doesn't live on. With a
+/// `live` VM, `booted` must be proven to live on `instance/`. Returns whether a clone was
+/// deleted. Every other target is refused and left as it was. The delete goes
+/// by ID through the descriptor lineage was proved on, so a name swapped in
+/// meanwhile is never the one deleted.
+pub(super) fn discard_in(
+    sandbox: &File,
+    disk: &AttemptDisk,
+    booted: Option<FileIdentity>,
+    live: bool,
+) -> Result<bool, Status> {
+    let name = disk.snapshot_name();
+    let Some((_, instance, clone)) = launch_source::open_parts(sandbox, &name)? else {
+        // A retry after a crash may find a delete that isn't committed yet.
+        if artifact_fs::btrfs::is_on_btrfs(sandbox).map_err(artifact_fs::error)? {
+            commit_transaction(sandbox).map_err(uncommitted)?;
+        }
+        return Ok(false);
+    };
+    match launch_source::state_of(&instance, &clone) {
+        Ok(AttemptDiskState::Pending) => {}
+        Ok(AttemptDiskState::Committed) => {
+            return Err(refuse(
+                "COMMITTED",
+                &name,
+                "is committed, so its name holds the displaced original",
+            ));
+        }
+        Ok(AttemptDiskState::Absent) => return Ok(false),
+        Err(error) => return Err(refuse("UNPROVEN", &name, error.message())),
+    }
+    // Each btrfs subvolume has its own st_dev, so this holds even after the
+    // bound rootfs is renamed or replaced inside the clone.
+    let dev = |directory: &File| {
+        nix::sys::stat::fstat(directory)
+            .map(|stat| stat.st_dev)
+            .map_err(|errno| artifact_fs::error(std::io::Error::from(errno)))
+    };
+    let booted_dev = booted.map(|(booted_dev, _)| booted_dev);
+    if booted_dev == Some(dev(&clone)?) {
+        return Err(refuse("PENDING_BOOTED", &name, "holds the jail's rootfs"));
+    }
+    // A running VM keeps its disk open even if its bind went away, so only
+    // a bind proven to be on instance/ clears it.
+    if live && booted_dev != Some(dev(&instance)?) {
+        return Err(refuse(
+            "RUNNING",
+            &name,
+            "may back the running VM, whose rootfs isn't proven to be instance/",
+        ));
+    }
+    // Attempt clones are writable; a read-only one is an ordinary snapshot
+    // under the attempt's name, not this attempt's disk.
+    if artifact_fs::btrfs::is_readonly(&clone).map_err(artifact_fs::error)? {
+        return Err(refuse(
+            "READONLY",
+            &name,
+            "is read-only, so it isn't an attempt clone",
+        ));
+    }
+    for file in launch_source::ENCRYPTED_DISK_FILES {
+        if artifact_fs::disk_file_at(&clone, file)? != DiskFile::Absent {
+            return Err(refuse(
+                "ENCRYPTED",
+                &name,
+                "holds an encrypted or pool disk, which this node-manager can't discard",
+            ));
+        }
+    }
+    match destroy_pinned_subvolume(&clone) {
+        Ok(true) => {
+            // Acknowledge only a delete that survives a host crash.
+            commit_transaction(sandbox).map_err(uncommitted)?;
+            Ok(true)
+        }
+        Ok(false) => Err(refuse("UNPROVEN", &name, "isn't a subvolume root")),
+        Err(CloneDisposalError::Io(error)) if error.raw_os_error() == Some(libc::ENOTEMPTY) => {
+            Err(refuse("NESTED", &name, "holds another subvolume"))
+        }
+        Err(error) => Err(artifact_fs::error(error)),
+    }
+}
+
+/// The handler's work under its locks: find what the jail at `jail_root`
+/// boots, then whether a VM is `live`, then discard from the sandbox at
+/// `sandbox_dir`. A missing sandbox has nothing to discard.
+fn discard_at(
+    sandbox_dir: &Path,
+    jail_root: &Path,
+    disk: &AttemptDisk,
+    live: impl FnOnce() -> Result<bool, Status>,
+) -> Result<bool, Status> {
+    // Any rootfs still bound into the jail counts as booted, even without a
+    // running VM: fail closed.
+    let booted = jail_rootfs_at(jail_root)?;
+    let live = live()?;
+    match trusted_paths::open_directory(sandbox_dir) {
+        Ok(sandbox) => discard_in(&sandbox, disk, booted, live),
+        Err(error) if error.code() == tonic::Code::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+impl NodeManagerService {
+    pub(super) async fn discard_attempt_disk(
+        &self,
+        request: Request<DiscardAttemptDiskRequest>,
+    ) -> Result<Response<DiscardAttemptDiskResponse>, Status> {
+        self.authorize_peer(&request, "DiscardAttemptDisk", ALLOW_NODE_ADMIN_OR_SBXMGR)?;
+        let req = request.into_inner();
+        let disk = AttemptDisk::parse(&req.sandbox_id, &req.attempt_id)?;
+        if req.execution_fence.is_none() {
+            return Err(Status::invalid_argument(
+                "DiscardAttemptDisk needs an execution fence",
+            ));
+        }
+        self.run_artifact_mutation(&req.sandbox_id, move |service| async move {
+            let sandbox_id = disk.sandbox_id().to_string();
+            let gate = service.lock_sandbox_cgroups(&sandbox_id).await;
+            service
+                .check_filesystem_execution(&sandbox_id, req.execution_fence.as_ref())
+                .await?;
+            service
+                .off_runtime("discard attempt disk", move || {
+                    let _gate = gate;
+                    let jail_root = pplx_space_host_layout::paths::jail_root(&sandbox_id);
+                    let live = || {
+                        Ok(super::runtime::firecracker_before_jail_rebuild(&sandbox_id)?.is_some())
+                    };
+                    let was_present =
+                        discard_at(disk.sandbox_dir().as_ref(), &jail_root, &disk, live)?;
+                    Ok(Response::new(DiscardAttemptDiskResponse { was_present }))
+                })
+                .await
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests;

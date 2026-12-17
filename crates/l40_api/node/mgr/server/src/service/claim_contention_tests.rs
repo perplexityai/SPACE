@@ -426,11 +426,23 @@ fn release() -> Case {
     }
 }
 
-/// Artifact deletion and attempt-disk commit also own the sandbox
+/// Artifact deletion and attempt-disk commit and discard also own the sandbox
 /// exclusively, but once admitted they stat paths under the fixed cache root,
 /// so only their refusal runs here.
-fn artifact_deletion_rpcs() -> [(&'static str, Rpc); 3] {
+fn artifact_deletion_rpcs() -> [(&'static str, Rpc); 4] {
     [
+        ("DiscardAttemptDisk", |service, sandbox_id| {
+            Box::pin(async move {
+                service
+                    .discard_attempt_disk(root(crate::proto::DiscardAttemptDiskRequest {
+                        sandbox_id,
+                        attempt_id: "0193d1f4-6a2b-7c3d-8e4f-000000000001".into(),
+                        execution_fence: Some(Default::default()),
+                    }))
+                    .await
+                    .map(drop)
+            })
+        }),
         ("CommitAttemptDisk", |service, sandbox_id| {
             Box::pin(async move {
                 service
