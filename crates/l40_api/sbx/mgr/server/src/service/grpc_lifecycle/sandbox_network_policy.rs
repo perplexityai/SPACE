@@ -555,7 +555,7 @@ impl SandboxManagerService {
             )
             .await
             {
-                Ok(Ok(())) => {
+                Ok(Ok(digest)) => {
                     // Record the applied state, mirroring the periodic reconciler
                     // (refresh + mark_network_policy_applied). Without this the
                     // applied_* columns stay stale: the response would misreport
@@ -567,7 +567,7 @@ impl SandboxManagerService {
                         effective_policy.inherited,
                         effective_policy.generation,
                         sandbox.netgtw_pid,
-                        "",
+                        &digest.installed_reference(&effective_policy_ref),
                     )?;
                     // Still hand the sandbox to the in-memory reconciler: it reads
                     // the *latest* desired policy at drain time, so a concurrent

@@ -1293,15 +1293,16 @@ impl SandboxManagerService {
         else {
             return Ok(());
         };
-        refresh_network_policy(&self.db, sandbox_id, Some(&effective_policy_ref), reason)
-            .await
-            .map_err(network_policy_refresh_error_to_status)?;
+        let digest =
+            refresh_network_policy(&self.db, sandbox_id, Some(&effective_policy_ref), reason)
+                .await
+                .map_err(network_policy_refresh_error_to_status)?;
         self.mark_network_policy_applied(
             sandbox_id,
             effective_policy.inherited,
             effective_policy.generation,
             sandbox.netgtw_pid,
-            "",
+            &digest.installed_reference(&effective_policy_ref),
         )
     }
 

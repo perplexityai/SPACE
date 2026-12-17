@@ -599,7 +599,7 @@ impl SandboxManagerService {
                     run_pool_adoption_gateway_hydration(
                         || push_route_identity(&id, &adopted.space_api_route_identity),
                         || async {
-                            refresh_network_policy(
+                            let digest = refresh_network_policy(
                                 &self.db,
                                 &id,
                                 Some(&effective_policy_ref),
@@ -614,7 +614,7 @@ impl SandboxManagerService {
                                 effective_policy.inherited,
                                 effective_policy.generation,
                                 adopted.netgtw_pid,
-                                "",
+                                &digest.installed_reference(&effective_policy_ref),
                             )
                         },
                         move |identity_profile_version| async move {
@@ -831,6 +831,7 @@ impl SandboxManagerService {
                 )
                 .await
                 .map_err(network_policy_refresh_error_to_status)
+                .map(drop)
             },
         )
         .await

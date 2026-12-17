@@ -1627,12 +1627,14 @@ async fn the_gateway_policy_counts_only_from_a_ready_snapshot() {
                         policy: pplx_space_net_common::NetworkPolicy::allow_all(),
                         installed_policy_ref: String::new(),
                         state: snapshot,
+                        digest: DigestCheck::Unchecked,
                     }))
                 },
                 |_| holds,
             )
             .await
             .ok()
+            .map(|(found, _)| found)
         }
     };
     // Not ready at the first read: the policy isn't read.
@@ -1702,6 +1704,102 @@ async fn the_gateway_policy_counts_only_from_a_ready_snapshot() {
     )
     .await;
     assert_eq!(failed.unwrap_err().code(), tonic::Code::Internal);
+}
+
+/// A read of the gateway's policy says whether the gateway checks a pulled
+/// policy against its digest. A gateway not read is unchecked.
+#[tokio::test]
+async fn a_policy_read_says_whether_the_gateway_checks_the_policy_digest() {
+    use pplx_space_net_gateway_client::proto::NetworkState;
+    for digest in [DigestCheck::Verified, DigestCheck::Unchecked] {
+        let read = installed_policy(
+            || std::future::ready(NetGatewayInstall::Ready),
+            || {
+                std::future::ready(Ok(FetchedNetworkPolicy {
+                    policy: pplx_space_net_common::NetworkPolicy::allow_all(),
+                    installed_policy_ref: String::new(),
+                    state: NetworkState::Ready,
+                    digest,
+                }))
+            },
+            |_| true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(read, (InstalledPolicy::Matches, digest));
+    }
+    let unread = installed_policy(
+        || std::future::ready(NetGatewayInstall::Installing),
+        || std::future::ready(Err(Status::internal("not read"))),
+        |_| true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(unread, (InstalledPolicy::Pending, DigestCheck::Unchecked));
+}
+
+/// The applied record matches the effective policy only while its recorded
+/// reference is empty or names that policy: a recorded reference that names
+/// another is recorded again, and one from before references were recorded
+/// stands.
+#[test]
+fn the_applied_record_matches_only_an_unrecorded_or_equal_reference() {
+    use crate::service::network_policy::EffectiveNetworkPolicy;
+    let conn = crate::db::test_conn();
+    let id = pplx_space_sandbox_model::SandboxId::new().to_string();
+    crate::service::tests::service_tests::insert_test_sandbox(
+        &conn,
+        &id,
+        crate::state::SandboxState::Started,
+    );
+    crate::db::set_network_policy_fields(
+        &conn,
+        &id,
+        Some(&pplx_space_net_common::NetworkPolicy::deny_all()),
+        3,
+        crate::db::PolicyAuthority::Cluster,
+    )
+    .unwrap();
+    assert!(
+        crate::db::mark_network_policy_applied(
+            &conn,
+            &id,
+            crate::db::NetworkPolicyAppliedSource::Override,
+            3,
+            None,
+            "",
+        )
+        .unwrap()
+    );
+    let sandbox = crate::db::read::sandbox(&conn, &id).unwrap().unwrap();
+    let effective = EffectiveNetworkPolicy::new(
+        pplx_space_net_common::NetworkPolicy::deny_all(),
+        3,
+        crate::db::PolicyAuthority::Cluster,
+        false,
+    );
+    let effective_ref = effective_network_policy_ref(&sandbox, &effective).unwrap();
+    let matches = |recorded: &str| {
+        let mut sandbox = sandbox.clone();
+        sandbox.applied_network_policy_ref = recorded.to_string();
+        network_policy_markers_match(&sandbox, &effective, &effective_ref)
+    };
+
+    assert!(matches(""));
+    assert!(matches(&effective_ref.to_string()));
+    let other = format!(
+        "cluster:sandbox:{id}:generation:3:sha256:{}",
+        "b".repeat(64)
+    );
+    assert!(!matches(&other));
+    assert_eq!(
+        network_policy_delivery(false, InstalledPolicy::Matches),
+        NetworkPolicyDelivery::Deliver {
+            decision: ApplyDecisionKind::Apply,
+            pull: false
+        },
+        "a gateway already holding the policy is recorded again without a pull"
+    );
 }
 
 #[test]

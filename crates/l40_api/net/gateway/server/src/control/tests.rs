@@ -211,10 +211,11 @@ async fn only_a_gateway_that_enforces_forward_rules_declines_a_close() {
     assert_eq!(reply.supports_egress_forward_rules, enforces);
 }
 
-/// A policy read says the gateway checks a pulled policy against the digest
-/// in its ref, so Sandbox Manager can tell it from a gateway that doesn't.
+/// A refresh answer and a policy read say the gateway checks a pulled policy
+/// against the digest in its ref, so Sandbox Manager can tell it from a
+/// gateway that doesn't.
 #[tokio::test]
-async fn a_policy_read_says_the_gateway_checks_the_policy_digest() {
+async fn refresh_answers_and_policy_reads_say_the_gateway_checks_the_policy_digest() {
     use super::*;
     use crate::state::PulledNetworkPolicy;
     use pplx_space_net_common::{EffectiveNetworkPolicyRefScope, NetworkPolicyV1};
@@ -246,14 +247,16 @@ async fn a_policy_read_says_the_gateway_checks_the_policy_digest() {
         ServicePortIngressState::default(),
         CancellationToken::new(),
     );
-    service
+    let refreshed = service
         .refresh_network_policy(root_request(RefreshNetworkPolicyRequest {
             expected_policy_ref: policy_ref.to_string(),
             reason: "reconcile".to_owned(),
             unless_enforcing_egress_forward_rules: false,
         }))
         .await
-        .unwrap();
+        .unwrap()
+        .into_inner();
+    assert!(refreshed.verifies_policy_digest);
     let reply = service
         .get_network_policy(root_request(GetNetworkPolicyRequest {}))
         .await

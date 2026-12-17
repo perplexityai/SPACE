@@ -633,6 +633,54 @@ fn launch_args_do_not_include_route_identity_for_no_identity_gateway() {
     }
 }
 
+/// A converged refresh says whether the gateway checks a pulled policy against
+/// the digest in its reference, and only a checked reference is recorded.
+#[tokio::test(start_paused = true)]
+async fn a_converged_refresh_says_whether_the_gateway_checks_the_policy_digest() {
+    use super::super::tests::service_tests::insert_test_sandbox;
+    use pplx_space_net_gateway_client::proto::{NetworkState, RefreshNetworkPolicyResponse};
+    use pplx_space_sandbox_model::SandboxId;
+
+    let conn = crate::db::test_conn();
+    let sandbox_id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &sandbox_id, SandboxState::Restoring);
+    let db = crate::db::SharedConnection::new(conn);
+    let expected_ref = format!(
+        "cluster:sandbox:{sandbox_id}:generation:1:sha256:{}",
+        "a".repeat(64)
+    )
+    .parse::<pplx_space_net_common::EffectiveNetworkPolicyRef>()
+    .unwrap();
+
+    for (verifies_policy_digest, digest, recorded) in [
+        (true, super::DigestCheck::Verified, expected_ref.to_string()),
+        (false, super::DigestCheck::Unchecked, String::new()),
+    ] {
+        let converged = super::refresh_network_policy_with_request(
+            &db,
+            &sandbox_id,
+            Some(&expected_ref),
+            "start",
+            |request| async move {
+                Ok(RefreshNetworkPolicyResponse {
+                    state: NetworkState::Ready as i32,
+                    installed_policy_ref: request.expected_policy_ref,
+                    verifies_policy_digest,
+                    ..Default::default()
+                })
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(converged.digest, digest);
+        assert_eq!(
+            converged.digest.installed_reference(&expected_ref),
+            recorded
+        );
+    }
+}
+
 // A gateway's interception readiness must not gate sandbox startup.
 #[tokio::test(start_paused = true)]
 async fn unavailable_interception_dependencies_still_converge_the_start_gate() {
@@ -673,8 +721,9 @@ async fn unavailable_interception_dependencies_still_converge_the_start_gate() {
     )
     .await;
 
-    let readiness =
-        result.expect("unavailable interception dependencies must not fail the start gate");
+    let readiness = result
+        .expect("unavailable interception dependencies must not fail the start gate")
+        .interception_readiness;
     assert_eq!(readiness, InterceptionReadiness::DependenciesNotReady);
     // Not merely "eventually Ok": a gate that retried the refresh would still
     // converge, and would still have held the sandbox past its deadline.

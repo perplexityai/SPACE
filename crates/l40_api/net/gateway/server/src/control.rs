@@ -353,7 +353,7 @@ impl NetGatewayControl for NetGatewayControlService {
             interception_readiness: proto_interception_readiness(snapshot.interception_readiness)
                 as i32,
             supports_egress_forward_rules: enforces,
-            verifies_policy_digest: false,
+            verifies_policy_digest: true,
         }))
     }
 
