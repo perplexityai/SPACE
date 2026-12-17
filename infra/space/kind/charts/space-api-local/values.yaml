@@ -131,6 +131,11 @@ migrate:
   # default for an unstated deadline (MIGRATION_JOB_ACTIVE_DEADLINE,
   # crates/l30_storage/db/migrate/src/migration_retry.rs).
   jobDeadlineSeconds: 1800
+  # Seconds the Job waits for the connection string's host and port to accept a
+  # TCP connection before its single migration attempt; 0 adds no wait step.
+  # Counts against jobDeadlineSeconds. Off here, so a real cluster's install
+  # (infra/space/cluster/chart) is unchanged; values-kind.yaml turns it on.
+  postgresWaitSeconds: 0
   # A one-shot Job, re-run by the next rollout: replaceable
   # (infra/space/kind/manifests/priorityclasses.yaml).
   priorityClassName: space-replaceable
