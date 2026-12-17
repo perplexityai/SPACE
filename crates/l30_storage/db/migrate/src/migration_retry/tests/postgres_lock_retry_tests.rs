@@ -167,31 +167,40 @@ async fn count_idle_in_transaction_samples(
     Ok((caught, taken))
 }
 
-/// Waits until a migration attempt has given up its wait on the blocker and
-/// the next attempt has started one, failing after a few seconds otherwise.
-/// A blocker released then has outlived an attempt.
+/// Waits until a second execution of the probe `ALTER` is waiting on the
+/// blocker, failing after a generous bound otherwise. A blocker released then
+/// has outlived an attempt.
+///
+/// Keyed on the waiting statement's identity — its backend and `query_start` —
+/// rather than on whether anything is waiting: one wait can drop out of
+/// `wait_event_type = 'Lock'` for an instant (a latch wakeup re-enters the
+/// wait, e.g. on a barrier another test's `DROP DATABASE` emits), and a sampler
+/// counting those transitions can release the blocker inside attempt 1. A new
+/// `query_start` on a waiting probe statement only appears once the earlier
+/// execution has ended, and with the blocker still held that end is its lock
+/// timeout, so the run is already retrying.
 async fn wait_for_a_retried_lock_wait(observer: &mut PgConnection) -> TestResult {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    // Waiting (attempt 1), not waiting (its backoff), waiting (attempt 2).
-    let mut changes = 0;
-    let mut waiting = false;
-    while changes < 3 {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut first: Option<(i32, String)> = None;
+    loop {
         if Instant::now() >= deadline {
             return Err("no migration attempt retried its lock wait".into());
         }
-        let waiters: i64 = sqlx::query_scalar(sql!(
-            "SELECT count(*) FROM pg_stat_activity
-              WHERE datname = current_database() AND wait_event_type = 'Lock'"
+        let waiting: Option<(i32, String)> = sqlx::query_as(sql!(
+            "SELECT pid, query_start::text FROM pg_stat_activity
+              WHERE datname = current_database() AND pid <> pg_backend_pid()
+                AND wait_event_type = 'Lock' AND query LIKE '%ALTER TABLE lock_probe%'"
         ))
-        .fetch_one(&mut *observer)
+        .fetch_optional(&mut *observer)
         .await?;
-        if (waiters > 0) != waiting {
-            waiting = !waiting;
-            changes += 1;
+        if let Some(waiting) = waiting {
+            if first.as_ref().is_some_and(|earlier| *earlier != waiting) {
+                return Ok(());
+            }
+            first.get_or_insert(waiting);
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    Ok(())
 }
 
 async fn probe_column_exists(pool: &PgPool) -> TestResult<bool> {
