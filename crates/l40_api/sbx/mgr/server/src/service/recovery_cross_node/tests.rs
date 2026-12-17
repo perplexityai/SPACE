@@ -2017,7 +2017,11 @@ fn prepared_restore_survives_publication_crashes_but_not_a_writer_or_a_new_owner
     crate::snapshot_restore::publish_staged_root(&staging, &root).unwrap();
     assert!(prepared.matches(&root));
     prepared
-        .publish(&open(), &root, CrossNodeRestoreTarget::SuspendedCheckpoint)
+        .publish(
+            &open(),
+            &root,
+            CrossNodeRestoreTarget::SuspendedCheckpoint { expected: None },
+        )
         .unwrap();
     prepared
         .check_owner(&open(), SandboxState::Suspended)
@@ -2068,7 +2072,11 @@ fn prepared_restore_consumption_precedes_guest_writes_and_survives_restart() {
     let (_, prepared) = reconstructed_checkpoint(&conn, &root);
     prepared.seal(&root, || Ok(())).unwrap();
     prepared
-        .publish(&conn, &root, CrossNodeRestoreTarget::SuspendedCheckpoint)
+        .publish(
+            &conn,
+            &root,
+            CrossNodeRestoreTarget::SuspendedCheckpoint { expected: None },
+        )
         .unwrap();
     prepared.consume(&conn).unwrap();
     drop(conn);

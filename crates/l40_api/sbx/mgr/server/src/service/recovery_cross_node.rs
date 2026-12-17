@@ -366,7 +366,7 @@ impl CrossNodeRestoreTarget {
     ) -> Option<pplx_space_snapshot_model::LocalArtifactId> {
         match self {
             Self::SuspendedCheckpoint { expected } => expected,
-            Self::StoppedDiskArtifact { .. } => None,
+            Self::UpgradeCheckpoint | Self::StoppedDiskArtifact { .. } => None,
         }
     }
 }
@@ -1932,6 +1932,7 @@ impl SandboxManagerService {
             CrossNodeRestoreTarget::SuspendedCheckpoint { expected } => {
                 crate::snapshot_restore::validate_suspended_restore_pin(&staged.meta, expected)?;
             }
+            CrossNodeRestoreTarget::UpgradeCheckpoint => {}
         }
         let restore_source: pplx_space_artifact_model::ExactStorageUri = staged
             .storage_uri

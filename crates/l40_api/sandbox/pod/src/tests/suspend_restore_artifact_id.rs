@@ -35,6 +35,7 @@ fn build_sandbox_pod_stamps_suspend_restore_artifact_id_only_on_suspend_restores
             extra_required_affinity: None,
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
     let annotations = pinned_pod.metadata.annotations.expect("annotations");
@@ -74,6 +75,7 @@ fn build_sandbox_pod_stamps_suspend_restore_artifact_id_only_on_suspend_restores
             extra_required_affinity: None,
             node_group_placement: None,
             runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
     let unpinned_annotations = unpinned_pod.metadata.annotations.expect("annotations");

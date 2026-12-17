@@ -347,7 +347,9 @@ async fn prepared_restore_replaces_the_previous_suspend_pin() {
                 &row,
                 &received.claim,
                 &received.source,
-                crate::service::recovery_cross_node::CrossNodeRestoreTarget::SuspendedCheckpoint,
+                crate::service::recovery_cross_node::CrossNodeRestoreTarget::SuspendedCheckpoint {
+                    expected: None,
+                },
             ),
         )
         .await
@@ -516,6 +518,7 @@ async fn check_in_place_replacement() {
         snapshot_dir: root.join("snapshot"),
         local_artifact_id: Some(b),
         artifact_kind: meta.artifact_kind,
+        artifact_origin: meta.artifact_origin,
         meta,
     };
     let refuse_local = async |service: &SandboxManagerService, pin| {
@@ -705,7 +708,7 @@ async fn prepared_restore_retries_only_the_proven_exchange_remnant() {
                 first_materialization: None,
                 recovery: None,
                 restore_artifact_as_new: None,
-                target: CrossNodeRestoreTarget::SuspendedCheckpoint,
+                target: CrossNodeRestoreTarget::SuspendedCheckpoint { expected: None },
                 staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
             }))
         };

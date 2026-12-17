@@ -4671,6 +4671,7 @@ fn render_suspended_restore(
             runtime,
             suspend_restore_storage_uri: Some(STOPPED_RE_PLACEMENT_STORAGE_URI),
             suspend_restore_source_node: None,
+            suspend_restore_artifact_id: None,
             fork_disk_restore: None,
             direct_node_name: None,
             preferred_node_name: None,

@@ -576,12 +576,6 @@ pub(super) struct ResolvedSandboxMemoryPolicy {
     pub(super) memory_headroom_mib: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StagedSuspendRestore {
-    local_artifact_id: Option<LocalArtifactId>,
-    artifact_kind: Option<pplx_space_snapshot_model::ArtifactKind>,
-}
-
 impl SandboxManagerService {
     fn resolve_start_context_route_identity(
         &self,
@@ -1110,7 +1104,10 @@ impl SandboxManagerService {
         let mut start_ctx = StartSandboxContext::from_request(&req)?;
         // A cold boot won't consume a checkpoint handoff. Retire the exact
         // transfer at publication: a retry leaves an already suspended row alone.
-        if start_ctx.restore_target == CrossNodeRestoreTarget::SuspendedCheckpoint {
+        if matches!(
+            start_ctx.restore_target,
+            CrossNodeRestoreTarget::SuspendedCheckpoint { .. }
+        ) {
             start_ctx.restore_target = CrossNodeRestoreTarget::UpgradeCheckpoint;
         }
         match self.resolve_start_sandbox_target(&req.sandbox_id, &start_ctx, false)? {
