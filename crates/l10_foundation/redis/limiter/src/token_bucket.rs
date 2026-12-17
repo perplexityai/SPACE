@@ -1,5 +1,5 @@
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use deadpool::managed;
 use deadpool_redis::{Config as RedisPoolConfig, Pool, PoolConfig, Runtime};
@@ -10,6 +10,7 @@ use tracing::Instrument as _;
 
 use crate::span::{RedisEndpoint, record_redis_result, redis_client_span};
 
+mod metrics;
 #[cfg(test)]
 mod tests;
 
@@ -209,12 +210,15 @@ impl RedisTokenBucket {
             // Bound the whole operation so a stalled Redis / exhausted pool
             // surfaces as an error the caller fails open on, rather than
             // hanging the caller.
+            let started = Instant::now();
+            let mut checkout = None;
             let result = tokio::time::timeout(
                 self.timeout,
-                self.consume_inner(key, refill_rps, burst, requested),
+                self.consume_inner(key, refill_rps, burst, requested, &mut checkout),
             )
             .await
             .unwrap_or(Err(BucketError::Timeout(self.timeout)));
+            metrics::record(&self.backend, started, checkout, result.as_ref().err());
             record_redis_result(&tracing::Span::current(), result.as_ref().map(|_| ()));
             result
         }
@@ -228,16 +232,19 @@ impl RedisTokenBucket {
         refill_rps: f64,
         burst: f64,
         requested: f64,
+        checkout: &mut Option<(Instant, managed::Status)>,
     ) -> Result<ConsumeOutcome, BucketError> {
         let mut invocation = TOKEN_BUCKET_SCRIPT.key(key);
         invocation.arg(refill_rps).arg(burst).arg(requested);
         let (allowed, remaining): (i64, String) = match &self.backend {
             Backend::Standalone(pool) => {
                 let mut conn = pool.get().await?;
+                *checkout = Some((Instant::now(), pool.status()));
                 invocation.invoke_async(&mut conn).await?
             }
             Backend::Cluster(pool) => {
                 let mut conn = cluster_checkout(pool).await?;
+                *checkout = Some((Instant::now(), pool.status()));
                 invocation.invoke_async(&mut *conn).await?
             }
         };

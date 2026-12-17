@@ -23,6 +23,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time"] }
 tracing = { workspace = true }
 
+# internal
+pplx-space-metrics-emit = { workspace = true }
+
 [dev-dependencies]
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true, features = ["redis"] }
