@@ -1412,6 +1412,7 @@ ROLE_LABELS = {"member": "Member", "organization_admin": "Organization Admin"}
 CONSOLE_MENU = (
     "Overview", "Sandboxes", "Nodes", "Templates & Pools",
     "Operations", "Audit Log", "Organizations", "Access & Security",
+    "Rate limits",
 )
 
 # The Sandboxes list's search box. The bench's API pages the list and
