@@ -7,6 +7,7 @@ import {
   IconBuilding,
   IconChevronRight,
   IconFileText,
+  IconGauge,
   IconHistory,
   IconLayersSubtract,
   IconLayoutDashboard,
@@ -153,6 +154,8 @@ function buildBreadcrumbs(pathname: string): BreadcrumbSegment[] {
         : [{ label: 'Admin' }, { label: 'Organizations' }];
     case 'access':
       return [{ label: 'Admin' }, { label: 'Access & Security' }];
+    case 'rate-limits':
+      return [{ label: 'Admin' }, { label: 'Rate limits' }];
     case 'users':
       return detail
         ? [
@@ -439,6 +442,12 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
               p.startsWith('/dashboard/users') ||
               p.startsWith('/dashboard/api-keys') ||
               p.startsWith('/dashboard/credential-rules'),
+          },
+          {
+            key: '/dashboard/rate-limits',
+            href: '/dashboard/rate-limits',
+            label: 'Rate limits',
+            icon: <IconGauge size={18} stroke={1.75} />,
           },
         ],
       },
