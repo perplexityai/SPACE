@@ -640,11 +640,10 @@ mod tests {
     /// methods in order, so the fixture's ref must name the decoded policy.
     #[tokio::test]
     async fn fixture_ref_matches_the_policy_the_gateway_decodes() {
-        let dir = std::env::temp_dir().join(format!("netgtw-fixture-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let value_file = dir.join("credential");
+        let dir = tempfile::tempdir().unwrap();
+        let value_file = dir.path().join("credential");
         std::fs::write(&value_file, "secret").unwrap();
-        let document = dir.join("policy.json");
+        let document = dir.path().join("policy.json");
         std::fs::write(
             &document,
             serde_json::json!({
@@ -667,9 +666,7 @@ mod tests {
         )
         .unwrap();
 
-        let response = policy_response(&document).await;
-        std::fs::remove_dir_all(&dir).unwrap();
-        let response = response.unwrap();
+        let response = policy_response(&document).await.unwrap();
         let decoded =
             NetworkPolicyV1::try_from(response.effective_policy.as_ref().unwrap()).unwrap();
         let reference = response
