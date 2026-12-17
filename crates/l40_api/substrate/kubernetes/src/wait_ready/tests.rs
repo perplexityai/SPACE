@@ -1214,4 +1214,16 @@ fn prefer_newer_pod_observation_prefers_higher_rv_from_fallback_over_stale_cache
         prefer_newer_pod_observation(Some(Arc::clone(&fallback_newer_gated)), Some(&cached_gated))
             .expect("should keep newer cached pod");
     assert_eq!(kept_cached.resource_version(), Some("102"));
+
+    assert!(
+        prefer_newer_pod_observation(None, Some(&fallback_newer_ungated)).is_none(),
+        "non-gated fallback pod must not mask a missing reflector entry"
+    );
+    assert_eq!(
+        prefer_newer_pod_observation(None, Some(&fallback_newer_gated))
+            .and_then(|p| p.resource_version().map(str::to_owned))
+            .as_deref(),
+        Some("102"),
+        "Kueue-gated fallback pod should still be retained across a reflector cache gap"
+    );
 }

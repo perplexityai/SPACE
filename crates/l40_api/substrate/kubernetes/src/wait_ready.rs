@@ -159,8 +159,10 @@ fn prefer_newer_pod_observation(
     match (cached, fallback) {
         (Some(c), Some(fb)) if pod_is_strictly_newer(fb, &c) => Some(std::sync::Arc::clone(fb)),
         (Some(c), _) => Some(c),
-        (None, Some(fb)) => Some(std::sync::Arc::clone(fb)),
-        (None, None) => None,
+        (None, Some(fb)) if is_kueue_gpu_admission_gated_unbound(fb) => {
+            Some(std::sync::Arc::clone(fb))
+        }
+        (None, _) => None,
     }
 }
 pub(super) fn is_terminal_or_deleting(pod: &SandboxPodView) -> bool {
