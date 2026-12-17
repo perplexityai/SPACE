@@ -699,6 +699,25 @@ pub async fn update_template(
             scope = ContentionScope::Writing;
         }
 
+        if let Some(patch) = &request.guest_config {
+            let mut config = pplx_space_template_store::guest_config::get(&mut tx, &template_name)
+                .await
+                .map_err(|error| (scope, error))?
+                .unwrap_or_default();
+            config.apply_patch(patch.clone());
+            let updated = pplx_space_template_store::guest_config::set_if_present(
+                &mut tx,
+                &template_name,
+                &config,
+            )
+            .await
+            .map_err(|error| (ContentionScope::Writing, error))?;
+            scope = ContentionScope::Writing;
+            if !updated {
+                return Ok(false);
+            }
+        }
+
         let refs = template_refs(template_name.clone());
         // Split from the enqueue below so this read carries `scope` — on a
         // no-field request it is still `ReadOnly` here.

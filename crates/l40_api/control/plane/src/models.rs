@@ -487,6 +487,8 @@ pub struct UpdateSandboxRequest {
     pub auto_lifecycle: Option<SandboxAutoLifecyclePatch>,
     #[serde(default)]
     pub network_policy: Option<SandboxNetworkPolicyPatch>,
+    #[serde(default)]
+    pub guest_config: Option<pplx_space_guest_config::GuestConfigPatch>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -548,6 +550,8 @@ pub struct UpdateTemplateRequest {
     pub default_auto_lifecycle: Option<AutoLifecyclePolicy>,
     #[serde(default)]
     pub network_policy: Option<NetworkPolicyV1>,
+    #[serde(default)]
+    pub guest_config: Option<pplx_space_guest_config::GuestConfigPatch>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

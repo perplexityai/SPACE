@@ -1001,6 +1001,7 @@ fn controller_update_request(
                 ControllerSandboxNetworkPolicyPatch::InheritTemplateDefault
             }
         }),
+        guest_config: request.guest_config,
     }
 }
 

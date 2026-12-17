@@ -285,6 +285,7 @@ async fn admin_update_enqueues_under_sandbox_org_for_cross_org_caller() -> TestR
             policy: NetworkPolicyV1::allow_all(),
         }),
         auto_lifecycle: None,
+        guest_config: None,
     };
     let idempotency_key = IdempotencyKey::parse(Uuid::now_v7().to_string())?;
     let response = enqueue_admin_update_operation(
