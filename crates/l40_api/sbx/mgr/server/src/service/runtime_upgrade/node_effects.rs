@@ -27,7 +27,7 @@ use crate::service::suspend_snapshot_publication::{
 use crate::service::tail_support::{
     RuntimeArtifactReadError, checkpoint_execution_metadata, sandbox_execution_metadata_in,
 };
-use crate::service::write_gate::{DrainCompatible, LockedWriter};
+use crate::service::write_gate::{ArtifactWriteGuard, DrainCompatible, LockedWriter};
 use crate::state::SandboxState;
 
 /// How long retirement, a failed upgrade's restore of a suspended
@@ -503,13 +503,38 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
 
     /// Snapshot rollback and checkpoint publication take the artifact
     /// lock before they touch the instance or the checkpoint.
-    async fn exclude_disk_mutations(&self, sandbox_id: &str) -> Result<Box<dyn Send>, Status> {
+    async fn exclude_disk_mutations(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<Box<dyn std::any::Any + Send + Sync>, Status> {
         Ok(Box::new(
             self.service
                 .write_gate
                 .lock_for_write(sandbox_id, LockedWriter::RuntimeUpgrade)
                 .await?,
         ))
+    }
+
+    async fn refuse_unsettled_restore_upgrade_excluded(
+        &self,
+        sandbox_id: &str,
+        exclusion: &(dyn std::any::Any + Send + Sync),
+    ) -> Result<(), Status> {
+        let artifact_lock = exclusion
+            .downcast_ref::<ArtifactWriteGuard>()
+            .ok_or_else(|| Status::internal("the disk exclusion isn't an artifact lock"))?;
+        tokio::time::timeout(
+            ARTIFACT_LOCK_WAIT,
+            self.service
+                .refuse_unsettled_restore_upgrade(sandbox_id, artifact_lock),
+        )
+        .await
+        .map_err(|_| {
+            Status::unavailable(
+                "the sandbox's restore upgrade attempt disk isn't settled in time; \
+                 retry the runtime upgrade",
+            )
+        })?
     }
 
     async fn refuse_unsettled_restore_upgrade(&self, sandbox_id: &str) -> Result<(), Status> {

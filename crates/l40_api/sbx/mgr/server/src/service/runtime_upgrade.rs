@@ -267,7 +267,17 @@ pub(super) trait RuntimeUpgradeEffects: Send + Sync {
     /// guard drops, for a new upgrade's fence: a node known sealed refuses it
     /// while the sandbox has no VM and isn't stopped
     /// ([`super::write_gate::NodeWriter::RuntimeUpgrade`]).
-    async fn exclude_disk_mutations(&self, sandbox_id: &str) -> Result<Box<dyn Send>, Status>;
+    async fn exclude_disk_mutations(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<Box<dyn std::any::Any + Send + Sync>, Status>;
+    /// [`Self::refuse_unsettled_restore_upgrade`] for a new upgrade's fence,
+    /// under the `exclusion` [`Self::exclude_disk_mutations`] returned.
+    async fn refuse_unsettled_restore_upgrade_excluded(
+        &self,
+        sandbox_id: &str,
+        exclusion: &(dyn std::any::Any + Send + Sync),
+    ) -> Result<(), Status>;
     /// [`Self::exclude_disk_mutations`] for a failed boot's restore of a
     /// suspended sandbox's preserved disk, which the seal never refuses. A
     /// wait that runs out answers `Unavailable`, which the next pass retries.
@@ -966,7 +976,7 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
             .exclude_disk_mutations(&request.sandbox_id)
             .await
             .map_err(Refusal::Retry)?;
-        let fenced = self.fence_excluded(request).await;
+        let fenced = self.fence_excluded(request, &*disk_mutations).await;
         if let Err(refusal) = &fenced {
             self.record_refusal(request, refusal);
         }
@@ -975,7 +985,11 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
     }
 
     /// [`Self::fence`], under its disk exclusion.
-    async fn fence_excluded(&self, request: &RuntimeUpgradeRequest) -> Result<Fence, Refusal> {
+    async fn fence_excluded(
+        &self,
+        request: &RuntimeUpgradeRequest,
+        exclusion: &(dyn std::any::Any + Send + Sync),
+    ) -> Result<Fence, Refusal> {
         // Another upgrade's booting row has already saved its target as the
         // consumer, so "already on target" can't be decided while it fences.
         if let Some(other) =
@@ -987,6 +1001,14 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
                 "runtime upgrade {other} already owns this sandbox"
             ))));
         }
+        // A restore upgrade's unsettled attempt disk refuses the upgrade, as
+        // a retry, before anything is recorded or fenced: a fence over it
+        // would preserve that disk, and a rollback can't settle it under the
+        // fence.
+        self.effects
+            .refuse_unsettled_restore_upgrade_excluded(&request.sandbox_id, exclusion)
+            .await
+            .map_err(Refusal::Retry)?;
         let sandbox = self.existing_sandbox(&request.sandbox_id)?;
         // A cleanup may be removing the copy the checkpoint, target and disk
         // checks would read, so nothing they'd answer is final for the
