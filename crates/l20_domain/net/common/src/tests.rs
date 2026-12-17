@@ -1292,6 +1292,47 @@ fn existing_policy_shapes_keep_their_bytes() {
     }
 }
 
+#[test]
+fn effective_ref_names_its_digest() {
+    let digest = "ab".repeat(32);
+    let cluster = EffectiveNetworkPolicyRef::cluster(
+        EffectiveNetworkPolicyRefScope::Template,
+        "template-1",
+        3,
+        &digest,
+    )
+    .unwrap();
+    let local =
+        EffectiveNetworkPolicyRef::local(EffectiveNetworkPolicyRefScope::Sandbox, "sbx-1", &digest)
+            .unwrap();
+    assert_eq!(cluster.sha256(), Some(digest.as_str()));
+    assert_eq!(local.sha256(), Some(digest.as_str()));
+    assert_eq!(EffectiveNetworkPolicyRef::no_identity().sha256(), None);
+
+    let upper = digest.to_ascii_uppercase();
+    let parsed = format!("local:sandbox:sbx-1:sha256:{upper}")
+        .parse::<EffectiveNetworkPolicyRef>()
+        .unwrap();
+    assert_eq!(parsed.sha256(), Some(upper.as_str()));
+}
+
+/// Sandbox Manager hashes the policy it holds; the gateway hashes the policy
+/// it decodes from the protobuf Sandbox Manager sends. The two must agree.
+#[cfg(feature = "serde")]
+#[test]
+fn policy_hash_survives_the_host_control_round_trip() {
+    let mut policies = compatibility_policies();
+    policies.push(("forward_rules", shim_forward_rules_fixture_policy()));
+    for (name, policy) in policies {
+        let decoded = NetworkPolicyV1::try_from(&proto::NetworkPolicyV1::from(&policy)).unwrap();
+        assert_eq!(
+            network_policy_hash(&decoded),
+            network_policy_hash(&policy),
+            "{name}: the hash changed across the protobuf round trip"
+        );
+    }
+}
+
 /// One valid forward rule: interception on, the destination allowed by a
 /// domain rule, and a target that is neither a destination nor exempt.
 fn forward_rule_policy() -> NetworkPolicyV1 {

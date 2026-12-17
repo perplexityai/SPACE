@@ -1205,6 +1205,16 @@ impl EffectiveNetworkPolicyRef {
         }
     }
 
+    /// The policy digest embedded in the ref, as written. A no-identity ref
+    /// names no policy and carries no digest.
+    pub fn sha256(&self) -> Option<&str> {
+        match &self.kind {
+            EffectiveNetworkPolicyRefKind::Cluster { sha256, .. }
+            | EffectiveNetworkPolicyRefKind::Local { sha256, .. } => Some(sha256),
+            EffectiveNetworkPolicyRefKind::NoIdentity => None,
+        }
+    }
+
     /// Whether this ref is the placeholder `no-identity`, i.e. it names no
     /// concrete installed policy revision.
     pub fn is_no_identity(&self) -> bool {
