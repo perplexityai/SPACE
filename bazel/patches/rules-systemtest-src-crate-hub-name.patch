@@ -1,0 +1,17 @@
+--- a/MODULE.bazel
++++ b/MODULE.bazel
+@@ -64,7 +64,7 @@
+     gen_binaries = ["protoc-gen-tonic"],
+ )
+ crate.from_cargo(
+-    name = "crates",
++    name = "systemtest_crates",
+     cargo_lockfile = "//:Cargo.lock",
+     lockfile = "//:Cargo.Bazel.lock",
+     manifests = [
+@@ -75,4 +75,4 @@
+         "//proto/systemtestrs:Cargo.toml",
+     ],
+ )
+-use_repo(crate, "crates")
++use_repo(crate, crates = "systemtest_crates")

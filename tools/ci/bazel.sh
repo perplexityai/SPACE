@@ -29,7 +29,10 @@ if [[ -n "${BAZEL_REPOSITORY_CACHE:-}" ]]; then
 fi
 
 case "$command" in
-  query)
+  # `mod` evaluates every module extension, so without the same cache flags as
+  # `query` it re-downloads registry files and archives into Bazel's default
+  # (empty on CI) repository cache instead of the restored one.
+  query|mod)
     exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" "${cache_flags[@]}" "$@"
     ;;
   build|test|run|coverage|fetch|aquery|cquery)

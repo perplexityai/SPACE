@@ -36,7 +36,7 @@ bazel_dep(name = "llvm", version = "0.8.26", dev_dependency = True)
 bazel_dep(name = "lzo", version = "2.10", dev_dependency = True)
 bazel_dep(name = "zlib", version = "1.4", dev_dependency = True)
 
-bazel_dep(name = "protobuf", version = "35.1")
+bazel_dep(name = "protobuf", version = "37.0")
 
 bazel_dep(name = "redis", version = "7.2.4.bcr.2", dev_dependency = True)
 bazel_dep(name = "rules_distroless", version = "0.11.2", dev_dependency = True)
@@ -627,7 +627,12 @@ archive_override(
     module_name = "rules_systemtest_src",
     integrity = "sha256-ngfTWbpMDyio/TRy5VgVYjZ0m9LzDQchByiAt8fXIX0=",
     patch_strip = 1,
-    patches = ["//bazel/patches:rules-systemtest-src-runner.patch"],
+    patches = [
+        # protobuf >= 37.0 also names its rules_rust crate hub `crates`, and
+        # rules_rust rejects two hubs with one name across modules.
+        "//bazel/patches:rules-systemtest-src-crate-hub-name.patch",
+        "//bazel/patches:rules-systemtest-src-runner.patch",
+    ],
     strip_prefix = "rules_systemtest-81bf6124d5cb1a463b698d978567b93cc2303d9f/src",
     urls = ["https://github.com/hermeticbuild/rules_systemtest/archive/81bf6124d5cb1a463b698d978567b93cc2303d9f.tar.gz"],
 )
