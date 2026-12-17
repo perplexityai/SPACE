@@ -688,16 +688,19 @@ fn a_superseded_canonical_checkpoint_is_refused_for_adoption() {
     std::fs::write(sidecar.path().join("snapshot.json"), b"{").unwrap();
     let refused = refuse_superseded_checkpoint(sidecar.path(), Some(&e1), marked).unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    let refused = refuse_superseded_checkpoint(sidecar.path(), None, unasked).unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
     let unreadable_sidecar = tempfile::tempdir().unwrap();
     std::fs::create_dir(unreadable_sidecar.path().join("snapshot.json")).unwrap();
     let unreadable =
         refuse_superseded_checkpoint(unreadable_sidecar.path(), Some(&e1), marked).unwrap_err();
     assert_eq!(unreadable.code(), tonic::Code::Unavailable, "{unreadable}");
-    // A versioned `snapshot.json` that fails validation isn't legacy.
+    // A version 2 `snapshot.json` without execution metadata isn't legacy.
     let versioned = tempfile::tempdir().unwrap();
     std::fs::write(
         versioned.path().join("snapshot.json"),
-        br#"{"version": 2, "name": "f-10m-example"}"#,
+        br#"{"version": 2, "sandbox_id": "sandbox-1", "size_bytes": 0, "created_at": "2026-06-13T00:00:00Z",
+            "source": {"runtime": "firecracker", "template_id": "template-1"}}"#,
     )
     .unwrap();
     let refused = refuse_superseded_checkpoint(versioned.path(), Some(&e1), marked).unwrap_err();

@@ -350,17 +350,15 @@ fn leftover_attempts(
 /// `upgrade_marked` says a restore upgrade staged or bound an attempt on the
 /// row. An ordinary restore can also leave the row binding a compatible
 /// consumer the node selected in place of the producer, so inequality alone
-/// isn't evidence. Both environments must be known; a legacy checkpoint or
-/// row without one adopts as before, and an unreadable checkpoint is refused.
+/// isn't evidence. An unreadable checkpoint is refused, even under a row
+/// without an environment. Otherwise both environments must be known; a
+/// legacy checkpoint or row without one adopts as before.
 /// `upgrade_marked` is asked only when the environments differ.
 pub(in crate::service) fn refuse_superseded_checkpoint(
     snapshot_dir: &Path,
     row_execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
     upgrade_marked: impl FnOnce() -> Result<bool, Status>,
 ) -> Result<(), Status> {
-    let Some(row_environment) = row_execution.and_then(|e| e.environment()) else {
-        return Ok(());
-    };
     // The reader takes an absent sidecar or an unversioned legacy
     // `snapshot.json` as legacy. Any other read or parse failure refuses, as
     // restore does, since adopting records the checkpoint without reading it
@@ -376,6 +374,9 @@ pub(in crate::service) fn refuse_superseded_checkpoint(
                 _ => Status::failed_precondition(message),
             }
         })?;
+    let Some(row_environment) = row_execution.and_then(|e| e.environment()) else {
+        return Ok(());
+    };
     match checkpoint.execution().environment() {
         Some(producer) if producer != row_environment && upgrade_marked()? => {
             Err(Status::failed_precondition(format!(
