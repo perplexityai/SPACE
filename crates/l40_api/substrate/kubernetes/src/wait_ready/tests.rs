@@ -488,7 +488,11 @@ async fn degraded_watch_falls_back_to_bounded_get_and_stops_polling_once_healthy
         pod_name,
         pod_uid: (case != DegradedWatchCase::RecoveringExecution).then_some(pod_uid),
     };
-    let (ip, source) = wait_create_ip(&substrate, sandbox_id, &target, Duration::from_secs(2))
+    // Only a bound: every case resolves from the fallback GET or from the
+    // pod applied after the relist, never by running this out. The wait makes
+    // Postgres round trips, and the Postgres the tests share has stalled for
+    // longer than the 2 s this used to allow.
+    let (ip, source) = wait_create_ip(&substrate, sandbox_id, &target, Duration::from_secs(30))
         .await?
         .expect("pod IP resolved");
     driver.await?;
