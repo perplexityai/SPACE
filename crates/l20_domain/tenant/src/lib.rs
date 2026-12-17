@@ -119,6 +119,12 @@ impl fmt::Display for TenantId {
 /// Deliberately not `PartialEq`: two `Unset` requests are not the same
 /// tenant, so `==` would answer a question nothing should ask. Match on the
 /// variant, or compare [`Tenant::named`].
+///
+/// Callers must supply a resolved tenant or explicitly choose `Unset`.
+///
+/// ```compile_fail
+/// let tenant: pplx_space_tenant::Tenant = Default::default();
+/// ```
 #[derive(Debug, Clone, Copy)]
 pub enum Tenant {
     /// The caller named this tenant.
@@ -146,6 +152,12 @@ impl Tenant {
             .map_err(|_| InvalidTenant::NotUuid)?
             .trim();
         value.parse().map(Self::Named)
+    }
+
+    /// Whether to omit an optional tenant field on the wire.
+    #[must_use]
+    pub const fn is_unset(&self) -> bool {
+        matches!(self, Self::Unset)
     }
 
     /// The tenant, when one was named.
@@ -179,6 +191,22 @@ impl Tenant {
 impl From<TenantId> for Tenant {
     fn from(id: TenantId) -> Self {
         Self::Named(id)
+    }
+}
+
+/// Keep the wire form a UUID string or null, never an externally tagged enum.
+/// Optional fields can omit `Unset` with [`Tenant::is_unset`].
+#[cfg(feature = "serde")]
+impl serde::Serialize for Tenant {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.named().serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Tenant {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Option::<TenantId>::deserialize(deserializer)?.map_or(Self::Unset, Self::Named))
     }
 }
 

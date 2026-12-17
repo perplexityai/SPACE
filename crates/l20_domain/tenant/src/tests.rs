@@ -87,6 +87,23 @@ fn stored_round_trips() {
 
 #[cfg(feature = "serde")]
 #[test]
+fn tenant_serde_preserves_the_optional_uuid_wire_format() {
+    let named = Tenant::Named(TENANT.parse().unwrap());
+    let value = serde_json::to_value(named).unwrap();
+    assert_eq!(value, TENANT);
+    assert_eq!(
+        serde_json::from_value::<Tenant>(value).unwrap().named(),
+        named.named()
+    );
+    assert!(!named.is_unset());
+    assert!(Tenant::Unset.is_unset());
+    assert!(serde_json::to_value(Tenant::Unset).unwrap().is_null());
+    assert!(serde_json::from_str::<Tenant>("null").unwrap().is_unset());
+    serde_json::from_value::<Tenant>(serde_json::json!(NIL)).unwrap_err();
+}
+
+#[cfg(feature = "serde")]
+#[test]
 fn serde_is_the_hyphenated_string() {
     let id: TenantId = TENANT.parse().unwrap();
     assert_eq!(serde_json::to_string(&id).unwrap(), format!("\"{TENANT}\""));
