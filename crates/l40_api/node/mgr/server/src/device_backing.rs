@@ -192,6 +192,11 @@ impl Backing {
         self.parent.sync_all()
     }
 
+    /// Open an existing file writable through an already pinned parent.
+    pub(crate) fn open_pinned(parent: File, name: &std::ffi::OsStr) -> io::Result<Self> {
+        Self::open_at(parent, name, OFlag::O_RDWR)
+    }
+
     pub(crate) fn require(file: Option<Self>) -> io::Result<Self> {
         file.ok_or_else(|| io::ErrorKind::NotFound.into())
     }

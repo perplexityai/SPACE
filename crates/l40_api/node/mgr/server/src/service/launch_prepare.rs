@@ -918,12 +918,10 @@ impl NodeManagerService {
         let cache_paths = prepare_sandbox_cache_paths(sandbox_id);
         // An attempt's disk clone stands in for instance/, which this
         // preparation then never opens, resizes or reowns.
-        let (cache_dir, rootfs_path) = match super::launch_source::resolve_clone_dir(
-            sandbox_id,
-            req.launch_disk_source.as_ref(),
-        )
-        .await?
-        {
+        let attempt_disk =
+            super::launch_source::resolve_clone_dir(sandbox_id, req.launch_disk_source.as_ref())
+                .await?;
+        let (cache_dir, rootfs_path) = match attempt_disk.as_ref().map(|disk| disk.clone_dir()) {
             Some(clone) => (clone.clone(), format!("{clone}/rootfs.ext4")),
             None => (cache_paths.instance_dir, cache_paths.rootfs),
         };
@@ -990,7 +988,16 @@ impl NodeManagerService {
                 }
                 // Always ensure run directory exists (needed for vm-config.json, logs, sockets)
                 super::trusted_paths::create_directory(Path::new(&run_dir_b))?;
-                if prepared_rootfs {
+                if let Some(disk) = attempt_disk.as_ref() {
+                    // Revalidated under preparation ownership and changed only
+                    // through its pinned descriptors.
+                    super::launch_source::prepare_pinned_clone(
+                        disk,
+                        uid,
+                        rootfs_size_mb.map(|mib| (mib, disk_layout)),
+                    )?;
+                    super::trusted_paths::create_directory(Path::new(&snapshots_dir_b))?;
+                } else if prepared_rootfs {
                     // A privileged local builder committed this exact file while
                     // node-manager held disk admission. The marker is the explicit
                     // handoff that permits skipping the template clone.
@@ -1059,7 +1066,7 @@ impl NodeManagerService {
                     }
                 }
 
-                if std::path::Path::new(&rootfs_path_b).exists() {
+                if attempt_disk.is_none() && std::path::Path::new(&rootfs_path_b).exists() {
                     validate_materialized_rootfs(std::path::Path::new(&rootfs_path_b))?;
                 }
 
@@ -1084,6 +1091,9 @@ impl NodeManagerService {
                 for path in
                     prepare_sandbox_owned_paths(&cache_dir_b, &rootfs_path_b, &config_path_b)
                 {
+                    if attempt_disk.is_some() && path != config_path_b {
+                        continue;
+                    }
                     if std::path::Path::new(path).exists() {
                         chown_path_blocking(path, uid, uid)?;
                     }
@@ -1095,7 +1105,9 @@ impl NodeManagerService {
                     ensure_sandbox_artifact_dir_permissions(&sandbox_cache_dir_b)?;
                     // Discovery of a retained rootfs runs as sandbox-manager,
                     // independently of the VM's per-sandbox owner.
-                    ensure_sandbox_instance_traversal(&cache_dir_b)?;
+                    if attempt_disk.is_none() {
+                        ensure_sandbox_instance_traversal(&cache_dir_b)?;
+                    }
                     ensure_sandbox_artifact_dir_permissions(&snapshots_dir_b)?;
                 }
 
@@ -1196,14 +1208,23 @@ fn resize_guest_disk(
     rootfs_size_mb: u32,
     layout: pplx_space_execution_spec::guest_image::GuestDiskLayout,
 ) -> Result<(), Status> {
-    let target_bytes = validate_rootfs_mib(rootfs_size_mb)
-        .map_err(|error| Status::invalid_argument(error.to_string()))?
-        .as_bytes();
     let backing = crate::device_backing::Backing::require(
         crate::device_backing::Backing::open(Path::new(rootfs_path), true)
             .map_err(super::artifact_fs::error)?,
     )
     .map_err(super::artifact_fs::error)?;
+    resize_guest_backing(&backing, rootfs_size_mb, layout)
+}
+
+/// [`resize_guest_disk`] through an already opened backing.
+pub(super) fn resize_guest_backing(
+    backing: &crate::device_backing::Backing,
+    rootfs_size_mb: u32,
+    layout: pplx_space_execution_spec::guest_image::GuestDiskLayout,
+) -> Result<(), Status> {
+    let target_bytes = validate_rootfs_mib(rootfs_size_mb)
+        .map_err(|error| Status::invalid_argument(error.to_string()))?
+        .as_bytes();
     let current_bytes = backing
         .file
         .metadata()
@@ -1242,6 +1263,13 @@ fn resize_guest_disk(
     let mut resize = crate::host_command::Command::new("resize2fs");
     resize.arg(&pinned);
     run_rootfs_resize_command("resize2fs", &mut resize, |_| false)
+}
+
+pub(super) fn validate_rootfs_file(rootfs: &std::fs::File) -> Result<(), Status> {
+    let metadata = rootfs.metadata().map_err(super::artifact_fs::error)?;
+    validate_rootfs_bytes(metadata.len())
+        .map(drop)
+        .map_err(|error| Status::failed_precondition(error.to_string()))
 }
 
 pub(super) fn validate_materialized_rootfs(rootfs_path: &std::path::Path) -> Result<(), Status> {

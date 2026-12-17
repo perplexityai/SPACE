@@ -392,3 +392,49 @@ async fn a_commit_is_refused_as_busy_while_other_artifact_work_holds_the_sandbox
             .expect("a refused commit retained a sandbox claim"),
     );
 }
+
+#[test]
+#[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
+fn a_pending_clone_is_never_captured_restored_or_joined_by_a_second_trial() {
+    let Some(fx) = Fixture::new() else { return };
+    let name = fx.disk.snapshot_name();
+    let clone = fx.make_clone(false);
+    let (jail, booted) = fx.boot(&clone);
+    let booted = booted.unwrap();
+    assert_eq!(
+        code(refuse_capture_from(&fx.sandbox, booted)),
+        tonic::Code::FailedPrecondition
+    );
+    let instance_rootfs = file_identity(&fx.instance(), ROOTFS).unwrap().unwrap();
+    refuse_capture_from(&fx.sandbox, instance_rootfs).unwrap();
+    assert_eq!(
+        code(refuse_restore_of_trial_clone(&fx.sandbox, &name)),
+        tonic::Code::FailedPrecondition
+    );
+    refuse_restore_of_trial_clone(&fx.sandbox, "d-operation-other").unwrap();
+
+    let other = AttemptDisk::parse(SANDBOX, "0193d1f4-6a2b-7c3d-8e4f-000000000002").unwrap();
+    assert_eq!(
+        code(launch_source::refuse_other_trial_clones(
+            &fx.sandbox,
+            &other
+        )),
+        tonic::Code::FailedPrecondition
+    );
+    launch_source::refuse_other_trial_clones(&fx.sandbox, &fx.disk).unwrap();
+    launch_source::prepare_pinned_clone_in(&fx.sandbox, &fx.disk, 4242, None).unwrap();
+    let owner =
+        |path: &Path| std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(path).unwrap());
+    assert_eq!(owner(&fx.clone_path()), 4242);
+    assert_eq!(owner(&fx.clone_path().join(ROOTFS)), 4242);
+    assert_ne!(owner(&fx.root.join("instance").join(ROOTFS)), 4242);
+
+    // Once committed, the sealed displaced copy may be restored and doesn't
+    // block the next attempt, and the VM's disk is instance/'s.
+    assert!(!commit_in(&fx.sandbox, &fx.disk, Some(booted)).unwrap());
+    refuse_capture_from(&fx.sandbox, booted).unwrap();
+    refuse_restore_of_trial_clone(&fx.sandbox, &name).unwrap();
+    launch_source::refuse_other_trial_clones(&fx.sandbox, &other).unwrap();
+    nix::mount::umount(jail.as_path()).unwrap();
+    fx.remove_subvolumes();
+}

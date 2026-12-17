@@ -480,6 +480,7 @@ impl NodeManagerService {
                         selected_environment,
                     )
                     .await?;
+                super::commit_exchange::refuse_capture_from_clone(req.sandbox_id.as_str()).await?;
                 let execution = service
                     .recorded_execution(req.sandbox_id.as_str().to_owned())
                     .await?;
@@ -1181,10 +1182,14 @@ impl NodeManagerService {
             .map(|id| self.claim_sandbox_mutation(id))
             .transpose()?;
 
+        let booted_check = sandbox_id.map(str::to_owned);
         self.off_runtime("delete cache artifact", move || {
             let _permit = permit;
             let _guard = guard;
             let _claim = claim;
+            if let Some(id) = booted_check.as_deref() {
+                super::commit_exchange::refuse_if_booted_artifact(id, Path::new(&local_path))?;
+            }
             if !std::path::Path::new(&local_path).exists() {
                 return Ok(Response::new(DeleteCacheArtifactResponse {
                     was_present: false,
@@ -1375,6 +1380,7 @@ impl NodeManagerService {
             let sandbox = super::trusted_paths::open_directory(Path::new(&format!(
                 "{CACHE_DIR}/{sandbox_id}"
             )))?;
+            super::commit_exchange::refuse_restore_of_trial_clone(&sandbox, &snapshot_name)?;
             // An upgrade's preserved copy of a staged encrypted checkpoint holds
             // only its COW.
             restore_instance_snapshot_in(

@@ -17,6 +17,7 @@ use crate::proto::{
 };
 
 const ROOTFS: &str = "rootfs.ext4";
+const SNAPSHOTS: &str = "snapshots";
 
 /// A file's `(st_dev, st_ino)`. A bind mount reports its source's identity.
 type FileIdentity = (u64, u64);
@@ -150,6 +151,79 @@ fn refuse_if_booted_from(booted: Option<FileIdentity>, snapshot_dir: &Path) -> R
     Ok(())
 }
 
+/// [`refuse_if_booted`] for a generic cache-artifact delete, which can name
+/// a snapshot as `CACHE_DIR/<sandbox>/snapshots/<name>`.
+pub(super) fn refuse_if_booted_artifact(sandbox_id: &str, path: &Path) -> Result<(), Status> {
+    let snapshots = Path::new(super::CACHE_DIR).join(sandbox_id).join(SNAPSHOTS);
+    if path.parent() != Some(snapshots.as_path()) {
+        return Ok(());
+    }
+    refuse_if_booted(sandbox_id, path)
+}
+
+/// A capture exports `instance/`'s rootfs, which isn't the disk a VM booted
+/// from a pending clone writes, so its VM state and disk wouldn't match.
+pub(super) async fn refuse_capture_from_clone(sandbox_id: &str) -> Result<(), Status> {
+    let sandbox_id = sandbox_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let Some(booted) = jail_rootfs(&sandbox_id)? else {
+            return Ok(());
+        };
+        let root = format!("{}/{sandbox_id}", super::CACHE_DIR);
+        match trusted_paths::open_directory(root.as_ref()) {
+            Ok(sandbox) => refuse_capture_from(&sandbox, booted),
+            Err(error) if error.code() == tonic::Code::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    })
+    .await
+    .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
+}
+
+fn refuse_capture_from(sandbox: &File, booted: FileIdentity) -> Result<(), Status> {
+    let snapshots = match artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()) {
+        Ok(snapshots) => snapshots,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(artifact_fs::error(error)),
+    };
+    for name in artifact_fs::entries(&snapshots)? {
+        if !launch_source::is_attempt_name(&name) {
+            continue;
+        }
+        let clone = match artifact_fs::directory(&snapshots, &name) {
+            Ok(clone) => clone,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(artifact_fs::error(error)),
+        };
+        if file_identity(&clone, ROOTFS)? == Some(booted) {
+            return Err(Status::failed_precondition(format!(
+                "the VM boots from pending attempt disk {}; commit it before capturing",
+                name.to_string_lossy()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Only a sealed displaced copy may be restored over `instance/`. A writable
+/// attempt clone is a trial disk: restoring it would fake a commit's lineage,
+/// so it's published only through [`commit_in`].
+pub(super) fn refuse_restore_of_trial_clone(sandbox: &File, name: &str) -> Result<(), Status> {
+    if !launch_source::is_attempt_name(OsStr::new(name)) {
+        return Ok(());
+    }
+    let snapshots =
+        artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()).map_err(artifact_fs::error)?;
+    let source =
+        artifact_fs::directory(&snapshots, OsStr::new(name)).map_err(artifact_fs::error)?;
+    if !artifact_fs::btrfs::is_readonly(&source).map_err(artifact_fs::error)? {
+        return Err(Status::failed_precondition(format!(
+            "attempt disk {name} is a writable trial clone; commit or discard it instead"
+        )));
+    }
+    Ok(())
+}
+
 fn sandbox_dir(disk: &AttemptDisk) -> Result<File, Status> {
     trusted_paths::open_directory(disk.sandbox_dir().as_ref())
 }
@@ -186,6 +260,8 @@ impl NodeManagerService {
         .await
     }
 
+    /// COMMITTED means exchanged. The displaced copy is sealed in the same
+    /// commit call, so a recovery repeats CommitAttemptDisk to finish a seal.
     pub(super) async fn inspect_attempt_disk(
         &self,
         request: Request<InspectAttemptDiskRequest>,

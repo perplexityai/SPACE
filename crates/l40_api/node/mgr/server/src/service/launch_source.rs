@@ -96,6 +96,14 @@ impl AttemptDisk {
     }
 }
 
+/// Whether a `snapshots/` entry is named like an attempt disk.
+pub(super) fn is_attempt_name(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        name.strip_prefix(INTERNAL_OPERATION_SNAPSHOT_PREFIX)
+            .is_some_and(|rest| rest.starts_with(ATTEMPT_DISK_PREFIX))
+    })
+}
+
 /// Open the clone for booting, or refuse. `sandbox` is the sandbox's cache
 /// directory. The returned directory is the pinned clone.
 pub(super) fn open_pending_clone(sandbox: &File, disk: &AttemptDisk) -> Result<File, Status> {
@@ -261,11 +269,11 @@ pub(super) fn bind_rootfs(
 }
 
 /// Resolve and validate a request's launch source off the async runtime.
-/// Returns the clone directory that replaces `instance/`.
+/// Returns the attempt disk whose clone replaces `instance/`.
 pub(super) async fn resolve_clone_dir(
     sandbox_id: &str,
     source: Option<&crate::proto::LaunchDiskSource>,
-) -> Result<Option<String>, Status> {
+) -> Result<Option<AttemptDisk>, Status> {
     let Some(source) = source else {
         return Ok(None);
     };
@@ -273,10 +281,68 @@ pub(super) async fn resolve_clone_dir(
     tokio::task::spawn_blocking(move || {
         let sandbox = trusted_paths::open_directory(disk.sandbox_dir().as_ref())?;
         open_pending_clone(&sandbox, &disk)?;
-        Ok(Some(disk.clone_dir()))
+        Ok(Some(disk))
     })
     .await
     .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
+}
+
+/// Preparation's changes to an attempt clone. The clone is validated again
+/// and then resized and reowned only through its pinned descriptors, so a
+/// name replaced after validation can't redirect them. One trial disk per
+/// sandbox keeps the shared VM config bound to the disk it was prepared for.
+pub(super) fn prepare_pinned_clone(
+    disk: &AttemptDisk,
+    uid: u32,
+    resize: Option<(u32, pplx_space_execution_spec::guest_image::GuestDiskLayout)>,
+) -> Result<(), Status> {
+    let sandbox = trusted_paths::open_directory(disk.sandbox_dir().as_ref())?;
+    prepare_pinned_clone_in(&sandbox, disk, uid, resize)
+}
+
+pub(super) fn prepare_pinned_clone_in(
+    sandbox: &File,
+    disk: &AttemptDisk,
+    uid: u32,
+    resize: Option<(u32, pplx_space_execution_spec::guest_image::GuestDiskLayout)>,
+) -> Result<(), Status> {
+    let clone = open_pending_clone(sandbox, disk)?;
+    refuse_other_trial_clones(sandbox, disk)?;
+    let parent = clone.try_clone().map_err(artifact_fs::error)?;
+    let rootfs = crate::device_backing::Backing::open_pinned(parent, OsStr::new(ROOTFS))
+        .map_err(artifact_fs::error)?;
+    if let Some((mib, layout)) = resize {
+        super::launch_prepare::resize_guest_backing(&rootfs, mib, layout)?;
+    }
+    super::launch_prepare::validate_rootfs_file(&rootfs.file)?;
+    trusted_paths::reown(&rootfs.file, uid)?;
+    trusted_paths::reown(&clone, uid)?;
+    trusted_paths::set_permissions(&clone, Some(super::gids::SPACE_CACHE_RW), 0o2710)
+}
+
+/// Refuse while another attempt's writable clone exists for this sandbox.
+/// A sealed displaced copy doesn't count: it's never booted.
+pub(super) fn refuse_other_trial_clones(sandbox: &File, disk: &AttemptDisk) -> Result<(), Status> {
+    let snapshots =
+        artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()).map_err(artifact_fs::error)?;
+    let own = disk.snapshot_name();
+    for name in artifact_fs::entries(&snapshots)? {
+        if !is_attempt_name(&name) || name == OsStr::new(&own) {
+            continue;
+        }
+        let other = match artifact_fs::directory(&snapshots, &name) {
+            Ok(other) => other,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(artifact_fs::error(error)),
+        };
+        if !artifact_fs::btrfs::is_readonly(&other).map_err(artifact_fs::error)? {
+            return Err(Status::failed_precondition(format!(
+                "attempt disk {} is still pending; discard it first",
+                name.to_string_lossy()
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
