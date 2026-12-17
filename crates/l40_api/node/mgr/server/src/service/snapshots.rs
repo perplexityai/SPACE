@@ -1098,10 +1098,15 @@ impl NodeManagerService {
                     // The ordinary capture path owns the missing-instance error.
                     // A missing parent here is not a failed encryption probe.
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                    Err(error) => Err(Status::unavailable(error.to_string())),
+                    Err(error) => Err(Status::unavailable(
+                        crate::device_backing::error(error).to_string(),
+                    )),
                 }
             })
             .await?;
+        // And again after the probe, so a disable applied while it ran still
+        // refuses the capture.
+        self.attempt_disk_gate.require_open(attempt)?;
         let create_id = req.sandbox_id.clone();
         let capture = self.off_runtime("create btrfs snapshot", move || {
             let name = Path::new(&snapshot_path)

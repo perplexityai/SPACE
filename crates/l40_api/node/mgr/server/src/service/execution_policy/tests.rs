@@ -1266,15 +1266,20 @@ fn a_disable_during_the_record_write_is_reported() {
             service.apply_execution_policy(apply_request(Some(permitting(generation, setting))))
         };
         let mut enabling = Box::pin(enable(1, Some(true)));
-        std::future::poll_fn(|cx| {
-            assert!(std::future::Future::poll(enabling.as_mut(), cx).is_pending());
-            if service.upgrade_on_restore_enabled() {
-                return std::task::Poll::Ready(());
-            }
-            cx.waker().wake_by_ref();
-            std::task::Poll::Pending
-        })
-        .await;
+        // Bounded, so a gate that opens only after the write fails, not hangs.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(enabling.as_mut(), cx).is_pending());
+                if service.upgrade_on_restore_enabled() {
+                    return std::task::Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }),
+        )
+        .await
+        .expect("the enable opens the gate before its record write");
         let mut disabling = Box::pin(enable(2, Some(false)));
         std::future::poll_fn(|cx| {
             assert!(std::future::Future::poll(disabling.as_mut(), cx).is_pending());
