@@ -929,7 +929,7 @@ class ConsoleAssertions:
         session.open(f"/dashboard/sandboxes/{public_id}")
         self.expect_page_resolved(session, f"/dashboard/sandboxes/{public_id}", shows=public_id, what=f"the {state} sandbox's page")
         page = session.page
-        header_state = self._visible(page.locator(".ant-tag", has_text=re.compile(rf"^{re.escape(state)}$")).first)
+        header_state = self._visible(page.locator("header.space-page-header .space-status-pill, .ant-tag", has_text=re.compile(rf"^{re.escape(state)}$")).first)
         expected_fields = {
             "Template": str(record.get("template") or ""),
             "Org": str(org["name"]),
@@ -963,7 +963,7 @@ class ConsoleAssertions:
             console_links=links,
             failure_evidence=self._evidence(session),
         )
-        controls = page.locator(".ant-card", has=page.locator(".ant-card-head-title", has_text=re.compile(r"^Controls$")))
+        controls = page.locator("[data-console-section='controls']").or_(page.locator(".ant-card", has=page.locator(".ant-card-head-title", has_text=re.compile(r"^Controls$"))))
         enabled = {
             label: _button(controls, label).is_enabled()
             for label in LIFECYCLE_MOVES
@@ -1014,7 +1014,7 @@ class ConsoleAssertions:
         operation can finish between the reads. Returns the API's records.
         """
 
-        card = session.page.locator(".ant-card", has=session.page.locator(".ant-card-head-title", has_text="Operations"))
+        card = session.page.locator("[data-console-section='operations']").or_(session.page.locator(".ant-card", has=session.page.locator(".ant-card-head-title", has_text="Operations")))
         recorded: list[RecordedOperation] = []
         shown: list[RecordedOperation] = []
         empty = False
@@ -1082,7 +1082,7 @@ class ConsoleAssertions:
         else:
             session.open(f"/dashboard/sandboxes/{public_id}")
             self.expect_page_resolved(session, f"/dashboard/sandboxes/{public_id}", shows=public_id, what="the deleted sandbox's page")
-            shown = self._visible(session.page.locator(".ant-tag", has_text=re.compile(r"^deleted$")).first)
+            shown = self._visible(session.page.locator("header.space-page-header .space-status-pill, .ant-tag", has_text=re.compile(r"^deleted$")).first)
             self._fixture.verify(shown, "the deleted sandbox's page does not show it deleted", failure_evidence=self._evidence(session))
             operations = self.expect_operations_listed(session, public_id, record.get("org_id"))
         self._fixture.verify(
@@ -1111,7 +1111,7 @@ class ConsoleAssertions:
             console_expected_org=tenant.name,
             failure_evidence=self._evidence(session),
         )
-        controls = page.locator(".ant-card", has=page.locator(".ant-card-head-title", has_text=re.compile(r"^Controls$")))
+        controls = page.locator("[data-console-section='controls']").or_(page.locator(".ant-card", has=page.locator(".ant-card-head-title", has_text=re.compile(r"^Controls$"))))
         _button(controls, "Suspend").click()
         record = self._await_status(public_id, "suspended")
         self._fixture.verify(
@@ -1122,7 +1122,7 @@ class ConsoleAssertions:
             expected_org_id=tenant.org_id,
             expected_user_id=owner.user_id,
         )
-        shown = self._visible(page.locator(".ant-tag", has_text=re.compile(r"^suspended$")).first)
+        shown = self._visible(page.locator("header.space-page-header .space-status-pill, .ant-tag", has_text=re.compile(r"^suspended$")).first)
         self._fixture.verify(
             shown,
             "the foreign sandbox's page does not show it suspended",
@@ -1161,7 +1161,7 @@ class ConsoleAssertions:
         session.open(f"/dashboard/sandboxes/{public_id}")
         self.expect_page_resolved(session, f"/dashboard/sandboxes/{public_id}", shows=public_id, what="the sandbox's page")
         page = session.page
-        controls = page.locator(".ant-card", has=page.locator(".ant-card-head-title", has_text=re.compile(r"^Controls$")))
+        controls = page.locator("[data-console-section='controls']").or_(page.locator(".ant-card", has=page.locator(".ant-card-head-title", has_text=re.compile(r"^Controls$"))))
         delete = _button(controls, "Delete")
         dialog = page.locator(".ant-popconfirm:visible", has_text="Delete this sandbox?")
         with self._cancelled_confirmation(
@@ -1177,7 +1177,7 @@ class ConsoleAssertions:
         before = len(session.writes)
         delete.click()
         self._fixture.verify(self._visible(dialog), "delete did not ask for confirmation again", failure_evidence=self._evidence(session))
-        _button(dialog, "OK").click()
+        dialog.locator("button", has_text=re.compile(r"^\s*(?:Delete|OK)\s*$")).first.click()
         self._fixture.verify(
             self._await_gone(public_id),
             "the confirmed delete did not delete the sandbox",
@@ -1310,7 +1310,7 @@ class ConsoleAssertions:
         self.expect_page_resolved(session, detail, shows=public_id, what="the sandbox's page")
         link = self._description(session, "Org").locator("a").first
         self.follow(session, link, org_page, shows=str(org["name"]), what="the sandbox's organization link")
-        back = session.page.locator(f'.ant-card a[href="{detail}"]').first
+        back = session.page.locator(f'.space-panel a[href="{detail}"], .ant-card a[href="{detail}"]').first
         self.follow(session, back, detail, shows=public_id, what="the organization's sandbox link")
 
     def follow_owner_links(self, session: ConsoleSession, sandbox_id: str) -> None:
@@ -1329,7 +1329,7 @@ class ConsoleAssertions:
         org_link = self._description(session, "Organization").locator("a").first
         self.follow(session, org_link, org_page, shows=str(org["name"]), what="the owner's organization link")
         session.open(user_page)
-        back = session.page.locator(f'.ant-card a[href="{detail}"]').first
+        back = session.page.locator(f'.space-panel a[href="{detail}"], .ant-card a[href="{detail}"]').first
         self.follow(session, back, detail, shows=public_id, what="the owner's sandbox link")
 
     def follow_node_links(self, session: ConsoleSession, sandbox_id: str) -> None:
@@ -1345,7 +1345,7 @@ class ConsoleAssertions:
         session.open("/dashboard/nodes")
         link = session.page.locator(f'a[href="{node_page}"]').first
         self.follow(session, link, node_page, shows=node_name, what="the nodes list's link to the sandbox's node")
-        back = session.page.locator(f'.ant-card a[href="{detail}"]').first
+        back = session.page.locator(f'.space-panel a[href="{detail}"], .ant-card a[href="{detail}"]').first
         self.follow(session, back, detail, shows=public_id, what="the node's sandbox link")
 
     def expect_template_listed(self, session: ConsoleSession, sandbox_id: str) -> None:

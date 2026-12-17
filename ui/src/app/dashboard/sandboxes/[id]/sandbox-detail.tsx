@@ -1,43 +1,46 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useParams } from 'wouter';
+import { CONSOLE_BRAND } from '@/lib/brand-config';
 import {
   Alert,
+  App,
   Button,
-  Card,
   Descriptions,
   Input,
-  App,
   Popconfirm,
   Space,
   Table,
-  Tag,
+  Tabs,
   Tooltip,
   Typography,
-  theme,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import type { Terminal as XtermTerminal } from '@xterm/xterm';
 import type { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import {
-  ArrowLeftOutlined,
-  CameraOutlined,
-  ClearOutlined,
-  CodeOutlined,
-  CopyOutlined,
-  DeleteOutlined,
-  DesktopOutlined,
-  DisconnectOutlined,
-  LockOutlined,
-  PauseCircleOutlined,
-  PlayCircleOutlined,
-  ReloadOutlined,
-  RightOutlined,
-  RollbackOutlined,
-  SaveOutlined,
-  StopOutlined,
-  ThunderboltOutlined,
-} from '@ant-design/icons';
+  IconAlertTriangle,
+  IconArrowLeft,
+  IconBolt,
+  IconCamera,
+  IconClock,
+  IconCode,
+  IconCopy,
+  IconDeviceFloppy,
+  IconEraser,
+  IconExternalLink,
+  IconInfoCircle,
+  IconLock,
+  IconNetwork,
+  IconPlayerPause,
+  IconPlayerPlay,
+  IconPlayerStop,
+  IconPlugOff,
+  IconRefresh,
+  IconRestore,
+  IconTerminal2,
+  IconTrash,
+} from '@tabler/icons-react';
 import { parseSandboxRef, safeDecodeURIComponent, sandboxLabelOrId, sandboxUuidPart } from '@/lib/sandbox-id';
 import { runSandboxCommand, type ProcessRunResult } from '@/lib/data-plane-process';
 import {
@@ -91,7 +94,17 @@ import { serialReads, withTimeout } from '@/lib/serial-reads';
 import { listsSnapshotsOn } from '@/lib/admin-fallback';
 import { RollbackButton, RollbackRefusalNote, useSnapshotRollback, type SnapshotRollback } from '@/components/snapshot-rollback';
 import { rollbackRoute, rollbackTargets, snapshotTimeMs, type RollbackTarget } from '@/lib/rollback-targets';
-import { formatAge, formatBytes, sectionData, sectionError, snapshotKey, snapshotStorageById, snapshotStorageLabel, type DebugSnapshot } from '@/lib/sandbox-debug';
+import {
+  formatAge,
+  formatBytes,
+  quarantineStatus,
+  sectionData,
+  sectionError,
+  snapshotKey,
+  snapshotStorageById,
+  snapshotStorageLabel,
+  type DebugSnapshot,
+} from '@/lib/sandbox-debug';
 import {
   CATALOG_NOTE, CATALOG_TITLE, NODE_NOTE, RECORDS_NOTE, catalogEmptyText, currentInventory, nodeEmptyText, nodeListing, observePeriodic,
   type InventoryGeneration, type NodeListing,
@@ -103,8 +116,22 @@ import NetworkPolicyDesigner, {
   summarizeNetworkPolicy,
 } from '@/components/network-policy-designer';
 import NetworkPolicyGenerationTag from '@/components/network-policy-generation-tag';
+import {
+  formatNextAutoEvent,
+  summarizeAutoLifecycle,
+} from '@/components/auto-lifecycle';
+import { PageHeader, SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
 
-const { Title, Text, Paragraph } = Typography;
+const { Text, Paragraph } = Typography;
+
+type DetailTabKey = 'overview' | 'terminal' | 'snapshots' | 'policy';
+const DETAIL_TABS: readonly DetailTabKey[] = ['overview', 'terminal', 'snapshots', 'policy'];
+
+function readInitialTab(): DetailTabKey {
+  if (typeof window === 'undefined') return 'overview';
+  const raw = new URLSearchParams(window.location.search).get('tab');
+  return DETAIL_TABS.includes(raw as DetailTabKey) ? (raw as DetailTabKey) : 'overview';
+}
 
 const STATE_ACTIONS: Record<string, Record<string, boolean>> = {
   creating:  { start: false, wake: false, stop: false, kill: true,  pause: false, resume: false, suspend: false, restore: false },
@@ -196,21 +223,35 @@ function datadogDebugDashboardUrl(
   return url.toString();
 }
 
-function statusTag(status: string | null, failureReason?: string | null) {
-  if (!status) return <Tag>unknown</Tag>;
-  const colorMap: Record<string, string> = {
-    started: 'green', running: 'green', created: 'gold', stopped: 'default',
-    paused: 'orange', suspended: 'purple', failed: 'red',
-  };
-  const tag = (
-    <Tag color={status.endsWith('ing') ? 'processing' : (colorMap[status] || 'default')}>
-      {status}
-    </Tag>
-  );
-  if (status === 'failed' && failureReason) {
-    return <Tooltip title={failureReason}>{tag}</Tooltip>;
+function statusTone(status: string | null): SemanticTone {
+  if (!status) return 'neutral';
+  if (status.endsWith('ing')) return 'info';
+  switch (status) {
+    case 'started':
+    case 'running':
+      return 'positive';
+    case 'created':
+    case 'paused':
+    case 'cleanup_required':
+      return 'warning';
+    case 'suspended':
+      return 'info';
+    case 'failed':
+    case 'quarantined':
+    case 'cleanup_failed':
+      return 'negative';
+    default:
+      return 'neutral';
   }
-  return tag;
+}
+
+function statusPill(status: string | null, failureReason?: string | null) {
+  const label = status || 'unknown';
+  const pill = <StatusPill tone={statusTone(status)}>{label}</StatusPill>;
+  if (status === 'failed' && failureReason) {
+    return <Tooltip title={failureReason}><span>{pill}</span></Tooltip>;
+  }
+  return pill;
 }
 
 type SemVer = {
@@ -267,29 +308,22 @@ function terminalVersionStatus(sandbox: Sandbox): TerminalVersionStatus {
 function spacedVersionDisplay(sandbox: Sandbox) {
   const version = sandbox.spaced_version?.trim();
   if (!version || !parseSemVer(version)) return <Text type="secondary">-</Text>;
-  return version;
+  return <span className="space-mono space-tabular">{version}</span>;
 }
 
-function nodeRoleColor(role: string | null | undefined) {
+function nodeRoleTone(role: string | null | undefined): SemanticTone {
   switch (role) {
-    case 'worker': return 'blue';
-    case 'builder': return 'green';
-    case 'cluster': return 'gold';
-    default: return 'default';
+    case 'worker': return 'info';
+    case 'builder': return 'positive';
+    case 'cluster': return 'warning';
+    default: return 'neutral';
   }
 }
 
 function nodeDisplay(sandbox: Sandbox) {
-  const active = sandbox.active_node;
-  const node = active;
+  const node = sandbox.active_node;
   if (!node) return <Text type="secondary">unassigned</Text>;
   const label = node.name || node.address || node.id.slice(0, 8);
-
-  const tag = (
-    <Tag color={nodeRoleColor(node.role)}>
-      {label}
-    </Tag>
-  );
 
   return (
     <Tooltip
@@ -302,7 +336,9 @@ function nodeDisplay(sandbox: Sandbox) {
         </div>
       )}
     >
-      {tag}
+      <Link href={`/dashboard/nodes/${node.id}`} style={{ textDecoration: 'none' }}>
+        <StatusPill tone={nodeRoleTone(node.role)}>{label}</StatusPill>
+      </Link>
     </Tooltip>
   );
 }
@@ -329,35 +365,46 @@ function visibleReleaseTags(tags: string[] | null | undefined, contentHash: stri
 
 function releaseTagsDisplay(sandbox: Sandbox) {
   const tags = visibleReleaseTags(sandbox.release_tags, sandboxTemplateHash(sandbox));
-  if (tags.length === 0) return '—';
+  if (tags.length === 0) return '-';
 
   return (
     <Space wrap size={4}>
       {tags.map((tag) => (
-        <Tag key={tag} color={tag === 'latest' ? 'green' : 'blue'} style={{ marginRight: 0 }}>
+        <StatusPill key={tag} tone={tag === 'latest' ? 'positive' : 'info'}>
           {tag}
-        </Tag>
+        </StatusPill>
       ))}
     </Space>
   );
 }
 
+function formatShortDigest(digest: string): string {
+  const clean = digest.trim();
+  const prefix = clean.startsWith('sha256:') ? 'sha256:' : '';
+  const body = prefix ? clean.slice(prefix.length) : clean;
+  if (body.length <= 20) return clean;
+  return `${prefix}${body.slice(0, 12)}…${body.slice(-6)}`;
+}
+
 function templateDisplay(sandbox: Sandbox) {
-  if (!sandbox.template) return '—';
+  if (!sandbox.template) return '-';
   const contentHash = sandboxTemplateHash(sandbox);
   return (
-    <Space orientation="vertical" size={0} style={{ maxWidth: '100%' }}>
-      <span>{sandbox.template}</span>
+    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, minWidth: 0, maxWidth: '100%' }}>
+      <span style={{ fontWeight: 'var(--fw-medium)' }}>{sandbox.template}</span>
       {contentHash ? (
-        <Text
-          code
-          copyable={{ text: contentHash }}
-          style={{ fontSize: 12, whiteSpace: 'normal', wordBreak: 'break-all' }}
-        >
-          {contentHash}
-        </Text>
+        <Tooltip title={contentHash}>
+          <Text
+            code
+            copyable={{ text: contentHash }}
+            className="space-mono"
+            style={{ fontSize: 12, whiteSpace: 'nowrap', maxWidth: '100%' }}
+          >
+            {formatShortDigest(contentHash)}
+          </Text>
+        </Tooltip>
       ) : null}
-    </Space>
+    </div>
   );
 }
 
@@ -366,49 +413,19 @@ function parseCommand(input: string): string[] {
   return command ? ['/bin/sh', '-c', command] : [];
 }
 
-function CollapsibleCard({
-  title,
-  extra,
-  children,
-  defaultOpen = true,
-  keepMounted = false,
-}: {
-  title: React.ReactNode;
-  extra?: React.ReactNode;
-  children: React.ReactNode;
-  defaultOpen?: boolean;
-  // Hide the collapsed body instead of unmounting it.
-  keepMounted?: boolean;
-}) {
-  const [open, setOpen] = useState(defaultOpen);
-  return (
-    <Card
-      size="small"
-      title={(
-        <Button
-          type="text"
-          size="small"
-          icon={<RightOutlined rotate={open ? 90 : 0} />}
-          onClick={() => setOpen((current) => !current)}
-          style={{ padding: 0, height: 'auto', fontWeight: 600 }}
-        >
-          {title}
-        </Button>
-      )}
-      extra={extra}
-    >
-      {keepMounted ? <div hidden={!open}>{children}</div> : (open ? children : null)}
-    </Card>
-  );
-}
-
 // Map the storage `type` value to the wire codec name the snapshot uses for
 // its rootfs artifact. Mirrors what `scripts/space-snapshot-inspect.py sizes`
 // shows in its `codec` column so the two views agree.
-function snapshotCodec(type: string): { label: string; color: string } {
-  if (type === 'full') return { label: 'full', color: 'green' };
-  if (type === 'disk') return { label: 'btrfs-send', color: 'blue' };
-  return { label: type || '—', color: 'default' };
+function snapshotCodec(type: string): { label: string; tone: SemanticTone } {
+  if (type === 'full') return { label: 'full', tone: 'positive' };
+  if (type === 'disk') return { label: 'btrfs-send', tone: 'info' };
+  return { label: type || '-', tone: 'neutral' };
+}
+
+function snapshotStateTone(state: string): SemanticTone {
+  if (state === 'ready') return 'positive';
+  if (state === 'failed') return 'negative';
+  return 'neutral';
 }
 
 // When no snapshot API serves the sandbox (snapshot operations not enabled for
@@ -428,23 +445,22 @@ function AdminSnapshotsTable({
   nodeListing: NodeListing;
   nowMs: number;
 }) {
-  const { token } = theme.useToken();
   const totalBytes = snapshots.reduce((acc, s) => acc + (s.size_bytes || 0), 0);
   const columns: ColumnsType<DebugSnapshot> = [
-    { title: 'ID', dataIndex: 'id', ellipsis: true, render: (v: string, snap) => <Text code copyable={{ text: v }}>{snap.label || v}</Text> },
+    { title: 'ID', dataIndex: 'id', ellipsis: true, render: (v: string, snap) => <Text code copyable={{ text: v }} className="space-mono">{snap.label || v}</Text> },
     {
       title: 'Codec', dataIndex: 'type', width: 110,
       render: (v: string) => {
         const codec = snapshotCodec(v);
-        return <Tag color={codec.color}>{codec.label}</Tag>;
+        return <StatusPill tone={codec.tone}>{codec.label}</StatusPill>;
       },
     },
-    { title: 'State', dataIndex: 'state', width: 100, render: (v: string) => <Tag color={v === 'ready' ? 'green' : v === 'failed' ? 'red' : 'default'}>{v}</Tag> },
-    { title: 'Age', dataIndex: 'timestamp', width: 90, render: (v: string) => <Tooltip title={v}>{formatAge(v, nowMs)}</Tooltip> },
-    { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number | null) => formatBytes(v) },
-    { title: 'Tier', dataIndex: 'retention_tier', width: 90, render: (v: string | null) => v || '—' },
+    { title: 'State', dataIndex: 'state', width: 100, render: (v: string) => <StatusPill tone={snapshotStateTone(v)}>{v}</StatusPill> },
+    { title: 'Age', dataIndex: 'timestamp', width: 96, render: (v: string) => <Tooltip title={v}><span className="space-tabular">{formatAge(v, nowMs)}</span></Tooltip> },
+    { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number | null) => <span className="space-tabular">{formatBytes(v)}</span> },
+    { title: 'Tier', dataIndex: 'retention_tier', width: 90, render: (v: string | null) => v || '-' },
     { title: 'Storage', dataIndex: 'storage', width: 200, render: (v: DebugSnapshot['storage']) => snapshotStorageLabel(v) ?? '' },
-    { title: 'Failure', dataIndex: 'failure_reason', render: (v: string | null) => (v ? <Text type="danger">{v}</Text> : '—') },
+    { title: 'Failure', dataIndex: 'failure_reason', render: (v: string | null) => (v ? <Text type="danger">{v}</Text> : '-') },
   ];
   return (
     <Table
@@ -452,12 +468,14 @@ function AdminSnapshotsTable({
       dataSource={snapshots}
       rowKey="id"
       size="small"
+      className="compact-table"
       pagination={tablePagination('snapshots', 10)}
       loading={pending}
+      scroll={{ x: 860 }}
       locale={{ emptyText: catalogEmptyText(!!error, nodeListing, 'records') }}
       footer={() =>
         snapshots.length === 0 ? null : (
-          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: token.colorTextSecondary }}>
+          <div className="space-tabular" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--fg-secondary)' }}>
             <span>{snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'}</span>
             <span>total {formatBytes(totalBytes)}</span>
           </div>
@@ -490,23 +508,23 @@ function NodeSnapshotsTable({
   const debug = debugView.debug;
   const error = debugView.error ?? (debug ? sectionError(debug.snapshots) : null);
   const columns: ColumnsType<RollbackTarget> = [
-    { title: 'Name', key: 'name', ellipsis: true, render: (_, target) => <Text code copyable={{ text: target.snapshotName }}>{target.snapshotName}</Text> },
+    { title: 'Name', key: 'name', ellipsis: true, render: (_, target) => <Text code copyable={{ text: target.snapshotName }} className="space-mono">{target.snapshotName}</Text> },
     {
       title: 'Codec', key: 'type', width: 110,
       render: (_, target) => {
         const codec = snapshotCodec(target.row.type);
-        return <Tag color={codec.color}>{codec.label}</Tag>;
+        return <StatusPill tone={codec.tone}>{codec.label}</StatusPill>;
       },
     },
-    { title: 'State', key: 'state', width: 100, render: (_, target) => <Tag color={target.row.state === 'ready' ? 'green' : 'default'}>{target.row.state}</Tag> },
+    { title: 'State', key: 'state', width: 100, render: (_, target) => <StatusPill tone={snapshotStateTone(target.row.state)}>{target.row.state}</StatusPill> },
     {
-      title: 'Age', key: 'age', width: 90,
+      title: 'Age', key: 'age', width: 96,
       render: (_, target) => {
         const at = snapshotTimeMs(target.row.timestamp);
-        return <Tooltip title={target.row.timestamp}>{at === null ? '—' : formatAge(new Date(at).toISOString(), nowMs)}</Tooltip>;
+        return <Tooltip title={target.row.timestamp}><span className="space-tabular">{at === null ? '-' : formatAge(new Date(at).toISOString(), nowMs)}</span></Tooltip>;
       },
     },
-    { title: 'Size', key: 'size', width: 100, render: (_, target) => formatBytes(target.row.size_bytes) },
+    { title: 'Size', key: 'size', width: 100, render: (_, target) => <span className="space-tabular">{formatBytes(target.row.size_bytes)}</span> },
     {
       title: 'Action', key: 'action', width: 130,
       render: (_, target) => (
@@ -515,8 +533,8 @@ function NodeSnapshotsTable({
     },
   ];
   return (
-    <div style={{ marginTop: 16 }}>
-      <Space size={8} wrap style={{ marginBottom: 8 }}>
+    <div style={{ marginTop: 20, paddingTop: 16, borderTop: '1px solid var(--border-soft)' }}>
+      <Space size={8} wrap style={{ marginBottom: 10 }}>
         <Text strong>On the node</Text>
         <Text type="secondary" style={{ fontSize: 12 }}>
           {NODE_NOTE}
@@ -524,15 +542,17 @@ function NodeSnapshotsTable({
         <RollbackRefusalNote state={rollback} />
       </Space>
       {error ? (
-        <Alert type="warning" showIcon style={{ marginBottom: 8 }} title={`Could not load the node's snapshots: ${error}`} />
+        <Alert type="warning" showIcon style={{ marginBottom: 10 }} title={`Could not load the node's snapshots: ${error}`} />
       ) : null}
       <Table
         columns={columns}
         dataSource={targets}
         rowKey="snapshotName"
         size="small"
+        className="compact-table"
         pagination={tablePagination('node-snapshots', 10)}
         loading={!debug && !debugView.error}
+        scroll={{ x: 700 }}
         locale={{ emptyText: nodeEmptyText(!!error, listing) }}
       />
     </div>
@@ -554,46 +574,24 @@ function SnapshotsCard({
   sandboxId: string;
   orgId: string | null;
   sandboxStatus: string | null;
-  // Whether the node runs the sandbox with periodic snapshots on (its
-  // observed `snapshots_enabled`), or null when the API does not say.
   periodicSnapshots: boolean | null;
-  // The inventory generation `periodicSnapshots` was observed in: a debug
-  // view read in an older one shows no node rows (`currentInventory`).
   inventoryGeneration: number;
-  // `isOwnOrg`: the operator's own organization lists through the public
-  // routes; another lists through the admin list (see `listSnapshots`).
   ownOrg: boolean;
   debugView: DebugView;
-  // Runs once a rollback's outcome is known: the page reloads, as after any
-  // action.
   onRollbackSettled: () => void;
-  // Changes on every insight load (the page's Refresh, each action, and every
-  // 20 s). The own organization's card lists its snapshots again each time;
-  // another organization's does not, because each admin list read writes an
-  // admin audit event: it lists when it opens and on its Refresh button. A
-  // failed listing after a good one keeps the last good one, with a warning;
-  // a card whose first listing failed recovers at the next listing that
-  // succeeds.
   reloadKey: number;
   nowMs: number;
 }) {
   const debug = debugView.debug;
-  const { token } = theme.useToken();
   const [snapshots, setSnapshots] = useState<SnapshotInfo[]>([]);
-  // The admin page held `ADMIN_SNAPSHOT_PAGE_LIMIT` rows and older ones exist.
   const [more, setMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [snapshotsOff, setSnapshotsOff] = useState(false);
-  // What the admin list last answered for this sandbox, which decides
-  // whether another organization's rollback is offered (`rollbackRoute`).
   const [adminList, setAdminList] = useState<'listed' | 'none' | 'unknown'>('unknown');
   const [listingError, setListingError] = useState<string | null>(null);
-  // When the shown listing loaded, while a later listing has failed.
   const [staleSince, setStaleSince] = useState<number | null>(null);
 
-  // Retries and Refresh can overlap; only the newest listing may write.
   const listingRequest = useRef(0);
-  // When the last good listing of this sandbox loaded, if one has.
   const listedAt = useRef<number | null>(null);
   const refresh = (background = false) => {
     const request = ++listingRequest.current;
@@ -601,8 +599,6 @@ function SnapshotsCard({
     getConsoleSnapshots(sandboxId, { ownOrg })
       .then((listing) => {
         if (request !== listingRequest.current) return;
-        // Another organization's sandbox on a release without the admin
-        // list: the admin view below lists its snapshots.
         if (listing.via === 'none') {
           listedAt.current = null;
           setAdminList('none');
@@ -621,8 +617,6 @@ function SnapshotsCard({
       })
       .catch((err: any) => {
         if (request !== listingRequest.current) return;
-        // A hidden operation means snapshots are not enabled: the admin view
-        // below lists them.
         if (ownOrg && isHiddenOperationError(err)) {
           listedAt.current = null;
           setSnapshotsOff(true);
@@ -631,8 +625,6 @@ function SnapshotsCard({
           return;
         }
         setListingError(err.message || 'failed to load snapshots');
-        // Any other failure after a good listing keeps that listing; without
-        // one, the admin view lists the snapshots.
         if (listedAt.current === null) {
           setSnapshotsOff(true);
         } else {
@@ -659,15 +651,8 @@ function SnapshotsCard({
     if (listsSnapshotsOn('page-reload', ownOrg)) refresh(true);
   }, [reloadKey]);
 
-  // Rollback goes to the node's snapshots (`NodeSnapshotsTable`); the catalog
-  // listing is display-only.
   const route = rollbackRoute(ownOrg, adminList);
   const rollback = useSnapshotRollback({ sandboxId, orgId, via: route.via, onSettled: onRollbackSettled });
-  // The node's list, which the empty catalog points at. An inventory the
-  // debug view does not carry is unknown, not empty, and so is one read in an
-  // older generation than the periodic state shown; the page reads it again
-  // as soon as that state changes. An unknown inventory shows no rows, so it
-  // offers no Rollback either.
   const inventory = currentInventory(sectionData(debug?.snapshots), debugView.generation, inventoryGeneration);
   const targets = inventory ? rollbackTargets(inventory, sandboxStatus) : [];
   const listing = nodeListing(inventory ? targets.length : null, periodicSnapshots);
@@ -675,48 +660,50 @@ function SnapshotsCard({
     <NodeSnapshotsTable debugView={debugView} targets={targets} listing={listing} route={route} rollback={rollback} nowMs={nowMs} />
   );
   const catalogHeader = (note: string) => (
-    <Space size={8} wrap style={{ marginBottom: 8 }}>
+    <Space size={8} wrap style={{ marginBottom: 10 }}>
       <Text strong>{CATALOG_TITLE}</Text>
       <Text type="secondary" style={{ fontSize: 12 }}>{note}</Text>
     </Space>
   );
-  // Refresh and Retry. In a view that showed the control plane's records
-  // instead (no listing yet, or a release without the admin list), the
-  // snapshot API is asked again from the start: an API rolled out since
-  // can answer it.
   const relist = () => {
     setSnapshotsOff(false);
     refresh();
   };
 
   const storageById = snapshotStorageById(sectionData(debug?.snapshots)?.snapshots ?? []);
-
   const totalBytes = snapshots.reduce((acc, s) => acc + (s.size_bytes || 0), 0);
 
   const columns: ColumnsType<SnapshotInfo> = [
-    { title: 'Name', dataIndex: 'id', ellipsis: true },
+    { title: 'Name', dataIndex: 'id', ellipsis: true, render: (v: string) => <span className="space-mono">{v}</span> },
     {
       title: 'Codec', dataIndex: 'type', width: 110,
       render: (v: string) => {
         const codec = snapshotCodec(v);
-        return <Tag color={codec.color}>{codec.label}</Tag>;
+        return <StatusPill tone={codec.tone}>{codec.label}</StatusPill>;
       },
     },
-    { title: 'State', dataIndex: 'state', width: 100, render: (v: string) => <Tag color={v === 'ready' ? 'green' : v === 'failed' ? 'red' : 'default'}>{v}</Tag> },
-    { title: 'Timestamp', dataIndex: 'timestamp', width: 200, render: (v: string | null) => v ?? '—' },
-    { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number) => formatBytes(v) },
+    { title: 'State', dataIndex: 'state', width: 100, render: (v: string) => <StatusPill tone={snapshotStateTone(v)}>{v}</StatusPill> },
+    { title: 'Timestamp', dataIndex: 'timestamp', width: 200, render: (v: string | null) => <span className="space-tabular">{v ?? '-'}</span> },
+    { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number) => <span className="space-tabular">{formatBytes(v)}</span> },
     {
       title: 'Storage', width: 220,
       render: (_, record) => snapshotStorageLabel(storageById.get(snapshotKey(record.id))) ?? '',
     },
   ];
+
+  const panelTitle = (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+      <IconCamera size={16} stroke={1.75} style={{ color: 'var(--fg-secondary)' }} />
+      <span>Snapshots</span>
+    </span>
+  );
+
   if (snapshotsOff) {
     const adminSnapshots = sectionData(debug?.snapshots)?.snapshots ?? [];
     const adminError = debugView.error ?? (debug ? sectionError(debug.snapshots) : null);
     return (
-      <Card
-        size="small"
-        title={<Space><CameraOutlined /> Snapshots</Space>}
+      <SectionPanel
+        title={panelTitle}
         extra={
           listingError ? null : (
             <Space size={8} wrap>
@@ -726,7 +713,7 @@ function SnapshotsCard({
                   : "Snapshot operations are not enabled for this organization; showing the control plane's records"}
               </Text>
               {!ownOrg ? (
-                <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={relist}>Refresh</Button>
+                <Button size="small" icon={<IconRefresh size={14} stroke={1.75} />} loading={loading} onClick={relist}>Refresh</Button>
               ) : null}
             </Space>
           )
@@ -736,33 +723,34 @@ function SnapshotsCard({
           <Alert
             type="warning"
             showIcon
-            style={{ marginBottom: 8 }}
+            style={{ marginBottom: 10 }}
             title={`Could not load snapshots from the snapshot API: ${listingError}. Showing the snapshots the control plane records.`}
             action={<Button size="small" loading={loading} onClick={relist}>Retry</Button>}
           />
         ) : null}
         {adminError ? (
-          <Alert type="warning" showIcon style={{ marginBottom: 8 }} title={`Could not load the control plane's snapshot records: ${adminError}`} />
+          <Alert type="warning" showIcon style={{ marginBottom: 10 }} title={`Could not load the control plane's snapshot records: ${adminError}`} />
         ) : null}
         {catalogHeader(RECORDS_NOTE)}
         <AdminSnapshotsTable snapshots={adminSnapshots} error={adminError} pending={!debug && !debugView.error} nodeListing={listing} nowMs={nowMs} />
         {nodeSnapshots}
-      </Card>
+      </SectionPanel>
     );
   }
 
   return (
-    <Card
-      size="small"
-      title={<Space><CameraOutlined /> Snapshots</Space>}
+    <SectionPanel
+      title={panelTitle}
       extra={(
         <Space size={8} wrap>
           {!ownOrg && listedAt.current !== null ? (
             <Tooltip title="Another organization's snapshots are read through the admin API, and each read is recorded in the admin audit log, so this card does not re-read them on its own.">
-              <Text type="secondary" style={{ fontSize: 12 }}>Listed {new Date(listedAt.current).toLocaleTimeString()}</Text>
+              <Text type="secondary" className="space-tabular" style={{ fontSize: 12 }}>
+                Listed {new Date(listedAt.current).toLocaleTimeString()}
+              </Text>
             </Tooltip>
           ) : null}
-          <Button size="small" icon={<ReloadOutlined />} onClick={relist}>Refresh</Button>
+          <Button size="small" icon={<IconRefresh size={14} stroke={1.75} />} loading={loading} onClick={relist}>Refresh</Button>
         </Space>
       )}
     >
@@ -770,7 +758,7 @@ function SnapshotsCard({
         <Alert
           type="warning"
           showIcon
-          style={{ marginBottom: 8 }}
+          style={{ marginBottom: 10 }}
           title={`Could not refresh snapshots from the snapshot API: ${listingError}. Showing the listing loaded at ${new Date(staleSince).toLocaleTimeString()}; ${ownOrg ? 'the card retries every 20 s' : 'Retry to read them again'}.`}
           action={<Button size="small" onClick={relist}>Retry</Button>}
         />
@@ -782,11 +770,13 @@ function SnapshotsCard({
         rowKey="id"
         loading={loading}
         size="small"
+        className="compact-table"
         pagination={tablePagination('snapshots', 10)}
+        scroll={{ x: 820 }}
         locale={{ emptyText: catalogEmptyText(false, listing) }}
         footer={() =>
           snapshots.length === 0 ? null : (
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: token.colorTextSecondary }}>
+            <div className="space-tabular" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--fg-secondary)' }}>
               <span>
                 {more
                   ? `The newest ${snapshots.length} snapshots; older ones are not listed`
@@ -798,13 +788,12 @@ function SnapshotsCard({
         }
       />
       {nodeSnapshots}
-    </Card>
+    </SectionPanel>
   );
 }
 
 function ExecCard({ sandbox }: { sandbox: Sandbox }) {
   const { message } = App.useApp();
-  const { token } = theme.useToken();
   const [command, setCommand] = useState('');
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<ProcessRunResult | null>(null);
@@ -830,21 +819,28 @@ function ExecCard({ sandbox }: { sandbox: Sandbox }) {
   };
 
   return (
-    <CollapsibleCard
-      title={<Space><CodeOutlined /> Command</Space>}
+    <SectionPanel
+      title={(
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+          <IconCode size={16} stroke={1.75} style={{ color: 'var(--fg-secondary)' }} />
+          <span>Run command</span>
+        </span>
+      )}
+      subtitle="Execute a one-shot shell command over SSE"
       extra={(
-        <Text type="secondary" style={{ fontSize: 12 }}>
-          {enabled ? 'Sandbox started' : `Disabled (status: ${sandbox.status || 'unknown'})`}
-        </Text>
+        <StatusPill tone={enabled ? 'positive' : 'neutral'}>
+          {enabled ? 'Sandbox started' : `Disabled (${sandbox.status || 'unknown'})`}
+        </StatusPill>
       )}
     >
-      <Space orientation="vertical" style={{ width: '100%' }} size={8}>
+      <Space orientation="vertical" style={{ width: '100%' }} size={10}>
         <Input.TextArea
           value={command}
           onChange={(e) => setCommand(e.target.value)}
           placeholder='e.g. ls -la /workspace   or   bash -c "echo hi && date"'
           autoSize={{ minRows: 2, maxRows: 6 }}
           disabled={!enabled || running}
+          className="space-mono"
           onPressEnter={(e) => {
             if (!e.shiftKey) {
               e.preventDefault();
@@ -855,57 +851,83 @@ function ExecCard({ sandbox }: { sandbox: Sandbox }) {
         <Space>
           <Button
             type="primary"
-            icon={<PlayCircleOutlined />}
+            icon={<IconPlayerPlay size={15} stroke={1.75} />}
             loading={running}
             disabled={!enabled || !command.trim()}
             onClick={run}
           >
-            Run
+            Run command
           </Button>
         </Space>
         {error ? <Text type="danger">{error}</Text> : null}
         {result ? (
-          <div style={{ borderTop: `1px solid ${token.colorBorderSecondary}`, paddingTop: 8 }}>
-            <Descriptions size="small" column={3}>
+          <div style={{ borderTop: '1px solid var(--border-soft)', paddingTop: 12 }}>
+            <Descriptions size="small" column={{ xs: 1, sm: 2, md: 4 }}>
               <Descriptions.Item label="Outcome">
                 {result.outcome?.type === 'status'
                   ? result.outcome.status
                   : (result.outcome?.type ?? (running ? 'running' : 'unknown'))}
               </Descriptions.Item>
               <Descriptions.Item label="Exit code">
-                {result.outcome?.type === 'exited' || result.outcome?.type === 'status'
-                  ? result.outcome.exitCode
-                  : '—'}
+                <span className="space-tabular">
+                  {result.outcome?.type === 'exited' || result.outcome?.type === 'status'
+                    ? result.outcome.exitCode
+                    : '-'}
+                </span>
               </Descriptions.Item>
               <Descriptions.Item label="Session">
-                {result.sessionId ?? '—'}
+                <span className="space-mono">{result.sessionId ?? '-'}</span>
               </Descriptions.Item>
-              <Descriptions.Item label="Bytes">
-                {result.stdoutBytes} / {result.stderrBytes}
+              <Descriptions.Item label="Bytes (out / err)">
+                <span className="space-tabular">{result.stdoutBytes} / {result.stderrBytes}</span>
               </Descriptions.Item>
             </Descriptions>
             {result.stdout ? (
-              <>
-                <Text strong style={{ fontSize: 12 }}>stdout</Text>
-                <pre style={{
-                  background: token.colorFillQuaternary, padding: 8, borderRadius: token.borderRadiusSM,
-                  fontSize: 12, maxHeight: 240, overflow: 'auto',
-                }}>{result.stdout}</pre>
-              </>
+              <div style={{ marginTop: 8 }}>
+                <Text strong style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>stdout</Text>
+                <pre
+                  className="space-mono"
+                  style={{
+                    background: terminalColors.background,
+                    color: terminalColors.foreground,
+                    border: '1px solid var(--border-base)',
+                    padding: 12,
+                    borderRadius: 'var(--radius-md)',
+                    fontSize: 12,
+                    maxHeight: 260,
+                    overflow: 'auto',
+                    margin: 0,
+                  }}
+                >
+                  {result.stdout}
+                </pre>
+              </div>
             ) : null}
             {result.stderr ? (
-              <>
-                <Text strong style={{ fontSize: 12 }}>stderr</Text>
-                <pre style={{
-                  background: token.colorFillQuaternary, padding: 8, borderRadius: token.borderRadiusSM,
-                  fontSize: 12, maxHeight: 240, overflow: 'auto',
-                }}>{result.stderr}</pre>
-              </>
+              <div style={{ marginTop: 8 }}>
+                <Text strong style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>stderr</Text>
+                <pre
+                  className="space-mono"
+                  style={{
+                    background: terminalColors.background,
+                    color: terminalColors.red || terminalColors.foreground,
+                    border: '1px solid var(--border-base)',
+                    padding: 12,
+                    borderRadius: 'var(--radius-md)',
+                    fontSize: 12,
+                    maxHeight: 260,
+                    overflow: 'auto',
+                    margin: 0,
+                  }}
+                >
+                  {result.stderr}
+                </pre>
+              </div>
             ) : null}
           </div>
         ) : null}
       </Space>
-    </CollapsibleCard>
+    </SectionPanel>
   );
 }
 
@@ -916,7 +938,7 @@ type TerminalView = {
   fit: FitAddon;
 };
 
-// Fits the terminal to its pane. A collapsed card's pane has no size, so the
+// Fits the terminal to its pane. A hidden tab's pane has no size, so the
 // terminal keeps its last one.
 function fitTerminal(view: TerminalView) {
   const proposed = view.fit.proposeDimensions();
@@ -926,8 +948,6 @@ function fitTerminal(view: TerminalView) {
   view.term.resize(proposed.cols, proposed.rows);
 }
 
-// Without the async clipboard (an insecure origin, or a refusal), a copy
-// command carries the text instead.
 function copyText(text: string) {
   const legacy = () => {
     const onCopy = (event: ClipboardEvent) => {
@@ -948,26 +968,19 @@ function copyText(text: string) {
   }
 }
 
-// Sandbox output is untrusted: only an http(s) link opens, in a new tab that
-// gets neither this page as its opener nor its URL as the referrer.
 function openTerminalLink(text: string) {
   const url = terminalLinkUrl(text);
   if (url) window.open(url, '_blank', 'noopener,noreferrer');
 }
 
-function TerminalCard({ sandbox, ownOrg }: { sandbox: Sandbox; ownOrg: boolean }) {
-  const { token } = theme.useToken();
+function TerminalCard({ sandbox, ownOrg, visible }: { sandbox: Sandbox; ownOrg: boolean; visible: boolean }) {
   const [status, setStatus] = useState<TerminalStatus>('disconnected');
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [view, setView] = useState<TerminalView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const connectionRef = useRef<TerminalConnection | null>(null);
-  // The data plane takes input and resizes once the shell has started; what
-  // is typed before then is held and sent in order.
   const gateRef = useRef(new TerminalInputGate());
-  // Each Connect starts a generation; a superseded session's late events and
-  // connection are dropped.
   const generationRef = useRef(0);
   const paneRef = useRef<HTMLDivElement | null>(null);
   const enabled = sandbox.status === 'started' || sandbox.status === 'running';
@@ -984,6 +997,13 @@ function TerminalCard({ sandbox, ownOrg }: { sandbox: Sandbox; ownOrg: boolean }
   };
 
   useEffect(() => {
+    if (visible && view) {
+      const id = requestAnimationFrame(() => fitTerminal(view));
+      return () => cancelAnimationFrame(id);
+    }
+  }, [visible, view]);
+
+  useEffect(() => {
     const pane = paneRef.current;
     if (!pane) return;
     let disposed = false;
@@ -993,7 +1013,6 @@ function TerminalCard({ sandbox, ownOrg }: { sandbox: Sandbox; ownOrg: boolean }
     };
     void (async () => {
       try {
-        // xterm touches the DOM as it loads, so it is imported in the browser only.
         const [{ Terminal }, { FitAddon }, { WebLinksAddon }] = await Promise.all([
           import('@xterm/xterm'),
           import('@xterm/addon-fit'),
@@ -1002,11 +1021,10 @@ function TerminalCard({ sandbox, ownOrg }: { sandbox: Sandbox; ownOrg: boolean }
         if (disposed) return;
         const term = new Terminal({
           cursorBlink: true,
-          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+          fontFamily: CONSOLE_BRAND.fontMono,
           fontSize: 13,
           scrollback: 5000,
           theme: terminalColors,
-          // OSC 8 hyperlinks open as the addon's plain-text links do.
           linkHandler: { activate: (_event, text) => openTerminalLink(text) },
         });
         disposers.push(() => term.dispose());
@@ -1018,8 +1036,6 @@ function TerminalCard({ sandbox, ownOrg }: { sandbox: Sandbox; ownOrg: boolean }
           const action = terminalKeyAction(event, term.hasSelection(), mac);
           if (action === 'terminal') return true;
           if (event.type === 'keydown' && action !== 'paste') {
-            // A copy chord with nothing selected still must not reach the
-            // browser, where Ctrl+Shift+C opens the DevTools picker.
             event.preventDefault();
             if (action === 'copy') {
               copyText(term.getSelection());
@@ -1078,7 +1094,6 @@ function TerminalCard({ sandbox, ownOrg }: { sandbox: Sandbox; ownOrg: boolean }
         if (event.status === 'closed') endSession();
         break;
       case 'started':
-        // The pane may have changed size while the session opened.
         fitTerminal(view);
         connectionRef.current?.resize(view.term.cols, view.term.rows);
         for (const input of gateRef.current.start()) connectionRef.current?.sendInput(input.data);
@@ -1095,7 +1110,6 @@ function TerminalCard({ sandbox, ownOrg }: { sandbox: Sandbox; ownOrg: boolean }
 
   const connect = async () => {
     if (!terminalEnabled || active || !view) return;
-    // A session left open by a retryable error is replaced, not leaked.
     endSession();
     const generation = generationRef.current;
     gateRef.current.open();
@@ -1135,25 +1149,30 @@ function TerminalCard({ sandbox, ownOrg }: { sandbox: Sandbox; ownOrg: boolean }
   };
 
   const shortSessionId = sessionId && sessionId.length > 24
-    ? `${sessionId.slice(0, 24)}…`
+    ? `${sessionId.slice(0, 24)}...`
     : sessionId;
   const statusText = enabled
     ? (versionStatus.supported
-      ? (shortSessionId ? `${status} · ${shortSessionId}` : status)
+      ? (shortSessionId ? `${status} / ${shortSessionId}` : status)
       : 'Disabled by spaced version')
-    : `Disabled (status: ${sandbox.status || 'unknown'})`;
+    : `Disabled (${sandbox.status || 'unknown'})`;
+  const pillTone: SemanticTone = status === 'attached' ? 'positive' : status === 'connecting' ? 'info' : status === 'error' ? 'negative' : 'neutral';
 
   return (
-    <CollapsibleCard
-      // The emulator and its session survive a collapse.
-      keepMounted
-      title={<Space><DesktopOutlined /> Terminal</Space>}
+    <SectionPanel
+      title={(
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+          <IconTerminal2 size={16} stroke={1.75} style={{ color: 'var(--fg-secondary)' }} />
+          <span>Interactive terminal</span>
+        </span>
+      )}
+      subtitle="Attach a live PTY shell over WebSocket"
       extra={(
-        <Space>
-          <Text type="secondary" style={{ fontSize: 12 }}>{statusText}</Text>
+        <Space size={8} wrap>
+          <StatusPill tone={pillTone}>{statusText}</StatusPill>
           <Button
             size="small"
-            icon={<ClearOutlined />}
+            icon={<IconEraser size={14} stroke={1.75} />}
             onClick={() => {
               view?.term.clear();
               view?.term.focus();
@@ -1165,7 +1184,7 @@ function TerminalCard({ sandbox, ownOrg }: { sandbox: Sandbox; ownOrg: boolean }
           {active ? (
             <Button
               size="small"
-              icon={<DisconnectOutlined />}
+              icon={<IconPlugOff size={14} stroke={1.75} />}
               onClick={disconnect}
               loading={connecting}
             >
@@ -1175,7 +1194,7 @@ function TerminalCard({ sandbox, ownOrg }: { sandbox: Sandbox; ownOrg: boolean }
             <Button
               size="small"
               type="primary"
-              icon={<PlayCircleOutlined />}
+              icon={<IconPlayerPlay size={14} stroke={1.75} />}
               onClick={connect}
               disabled={!terminalEnabled || !view}
             >
@@ -1186,7 +1205,7 @@ function TerminalCard({ sandbox, ownOrg }: { sandbox: Sandbox; ownOrg: boolean }
       )}
     >
       <div style={{ position: 'relative' }}>
-        <Space orientation="vertical" style={{ width: '100%' }} size={8}>
+        <Space orientation="vertical" style={{ width: '100%' }} size={10}>
           {!ownOrg ? (
             <Alert
               type="info"
@@ -1221,12 +1240,12 @@ function TerminalCard({ sandbox, ownOrg }: { sandbox: Sandbox; ownOrg: boolean }
           <div
             style={{
               background: terminalColors.background,
-              border: `1px solid ${token.colorBorder}`,
-              borderRadius: token.borderRadiusSM,
-              padding: 8,
+              border: '1px solid var(--border-base)',
+              borderRadius: 'var(--radius-md)',
+              padding: 10,
             }}
           >
-            <div ref={paneRef} style={{ height: 420 }} />
+            <div ref={paneRef} style={{ height: 440 }} />
           </div>
         </Space>
         {!versionStatus.supported ? (
@@ -1238,8 +1257,8 @@ function TerminalCard({ sandbox, ownOrg }: { sandbox: Sandbox; ownOrg: boolean }
               alignItems: 'center',
               justifyContent: 'center',
               padding: 24,
-              background: token.colorBgContainer,
-              borderRadius: 4,
+              background: 'var(--bg-raised)',
+              borderRadius: 'var(--radius-md)',
               textAlign: 'center',
             }}
           >
@@ -1247,7 +1266,7 @@ function TerminalCard({ sandbox, ownOrg }: { sandbox: Sandbox; ownOrg: boolean }
           </div>
         ) : null}
       </div>
-    </CollapsibleCard>
+    </SectionPanel>
   );
 }
 
@@ -1316,50 +1335,70 @@ function ControlButtons({ sandbox, onAction, busy }: {
   };
 
   return (
-    <Space wrap>
-      {btn('start',   actions.start,   <PlayCircleOutlined />, 'Start',   false, true)}
-      {btn('wake',    actions.wake,    <ThunderboltOutlined />, 'Wake')}
-      {btn('pause',   actions.pause,   <PauseCircleOutlined />, 'Pause')}
-      {btn('resume',  actions.resume,  <PlayCircleOutlined />, 'Resume')}
-      {btn('suspend', actions.suspend, <SaveOutlined />, 'Suspend')}
-      {btn('restore', actions.restore, <RollbackOutlined />, 'Restore')}
-      {btn('stop',    actions.stop,    <StopOutlined />, 'Stop', true)}
-      {btn('kill',    actions.kill,    <StopOutlined />, 'Kill', true)}
-      <Popconfirm
-        title={
-          observedOnly
-            ? 'Delete this observed local sandbox?'
-            : poolSlot
-              ? `Delete this ${sandbox.pool_template || 'template'} pool slot?`
-              : 'Delete this sandbox?'
-        }
-        description={
-          observedOnly
-            ? 'This deletes node-local runtime state that is not tracked by a control-plane sandbox row.'
-            : poolSlot
-              ? 'The pool controller may recreate it to maintain the configured target size.'
-              : undefined
-        }
-        onConfirm={() => onAction('delete')}
-        disabled={busy}
-      >
-        <Button
-          size="small"
-          danger
-          icon={<DeleteOutlined />}
+    <div
+      className="space-action-toolbar" data-console-section="controls"
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 10,
+        flexWrap: 'wrap',
+        padding: '10px 14px',
+        backgroundColor: 'var(--bg-raised)',
+        border: '1px solid var(--border-base)',
+        borderRadius: 'var(--radius-lg)',
+      }}
+    >
+      <Space size={6} wrap>
+        {btn('start',   actions.start,   <IconPlayerPlay size={14} stroke={1.75} />, 'Start',   false, true)}
+        {btn('wake',    actions.wake,    <IconBolt size={14} stroke={1.75} />, 'Wake')}
+        {btn('pause',   actions.pause,   <IconPlayerPause size={14} stroke={1.75} />, 'Pause')}
+        {btn('resume',  actions.resume,  <IconPlayerPlay size={14} stroke={1.75} />, 'Resume', false, actions.resume)}
+        {btn('suspend', actions.suspend, <IconDeviceFloppy size={14} stroke={1.75} />, 'Suspend')}
+        {btn('restore', actions.restore, <IconRestore size={14} stroke={1.75} />, 'Restore', false, actions.restore)}
+      </Space>
+      <Space size={6} wrap>
+        {btn('stop',    actions.stop,    <IconPlayerStop size={14} stroke={1.75} />, 'Stop', true)}
+        {btn('kill',    actions.kill,    <IconPlayerStop size={14} stroke={1.75} />, 'Kill', true)}
+        <Popconfirm
+          title={
+            observedOnly
+              ? 'Delete this observed local sandbox?'
+              : poolSlot
+                ? `Delete this ${sandbox.pool_template || 'template'} pool slot?`
+                : 'Delete this sandbox?'
+          }
+          description={
+            observedOnly
+              ? 'This deletes node-local runtime state that is not tracked by a control-plane sandbox row.'
+              : poolSlot
+                ? 'The pool controller may recreate it to maintain the configured target size.'
+                : undefined
+          }
+          okText="Delete"
+          cancelText="Cancel"
+          okButtonProps={{ danger: true }}
+          onConfirm={() => onAction('delete')}
           disabled={busy}
         >
-          Delete
-        </Button>
-      </Popconfirm>
-    </Space>
+          <Button
+            size="small"
+            danger
+            icon={<IconTrash size={14} stroke={1.75} />}
+            disabled={busy}
+          >
+            Delete
+          </Button>
+        </Popconfirm>
+      </Space>
+    </div>
   );
 }
 
 export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboardUrl: string | null; logsUrl: string | null }) {
   const { message } = App.useApp();
   const params = useParams<{ id: string }>();
-  const [, setLocation] = useLocation();
+  const [pathname, setLocation] = useLocation();
   const { org: authOrg } = useAuth();
   const id = params.id;
   const [sandbox, setSandbox] = useState<Sandbox | null>(null);
@@ -1368,12 +1407,10 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [editingNetwork, setEditingNetwork] = useState(false);
+  const [activeTab, setActiveTab] = useState<DetailTabKey>(readInitialTab);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const [errorStatus, setErrorStatus] = useState<number | null>(null);
   const [debugView, setDebugView] = useState<DebugView>({ debug: null, error: null, generation: null });
-  // The periodic state last observed and the node inventory's generation,
-  // which each change of that state bumps. The ref is what a debug read starts
-  // in; the state is what renders.
   const periodicRef = useRef<InventoryGeneration | null>(null);
   const [periodic, setPeriodic] = useState<InventoryGeneration | null>(null);
   const debug = debugView.debug;
@@ -1381,21 +1418,25 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
   const [operationsMore, setOperationsMore] = useState(false);
   const [operationsLoaded, setOperationsLoaded] = useState(false);
   const [operationsError, setOperationsError] = useState<string | null>(null);
-  // Bumped on every insight load, so the snapshot card lists again with it.
   const [insightGeneration, setInsightGeneration] = useState(0);
-  // Only the newest insight request may write its answers.
   const insightRequest = useRef(0);
-  // Sandbox reads run one at a time, so an older answer never lands after a
-  // newer one.
   const sandboxReads = useRef(serialReads()).current;
   const [nowMs, setNowMs] = useState(() => Date.now());
   const sandboxRef = useRef<Sandbox | null>(null);
   sandboxRef.current = sandbox;
 
-  // The debug and operations reads are heavier than the sandbox row, so they
-  // refresh on load, on Refresh, after an action, and every 20 s.
-  // `withDebug` is false when the sandbox row is gone: the debug route has
-  // nothing for it, while its operations are still recorded.
+  const handleTabChange = (nextKey: string) => {
+    const key: DetailTabKey = DETAIL_TABS.includes(nextKey as DetailTabKey) ? (nextKey as DetailTabKey) : 'overview';
+    setActiveTab(key);
+    if (typeof window !== 'undefined') {
+      const nextParams = new URLSearchParams(window.location.search);
+      if (key === 'overview') nextParams.delete('tab');
+      else nextParams.set('tab', key);
+      const qs = nextParams.toString();
+      window.history.replaceState(null, '', qs ? `${pathname}?${qs}` : pathname);
+    }
+  };
+
   const loadInsight = async (withDebug = true) => {
     const request = ++insightRequest.current;
     const current = () => request === insightRequest.current;
@@ -1428,19 +1469,14 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
     }
   };
 
-  // Reads the sandbox row and writes what it found; true when it found it.
   const readSandbox = async (showSpinner: boolean): Promise<boolean> => {
     try {
-      // A read with no answer fails, so it cannot hold the serialized reads.
       const target = safeDecodeURIComponent(id);
       const loaded = await withTimeout(SANDBOX_READ_TIMEOUT_MS, (signal) => getConsoleSandbox(target, signal));
-      // The insight reads that follow use the org before the next render.
       sandboxRef.current = loaded;
       setSandbox(loaded);
       setError(null);
       setErrorStatus(null);
-      // A change of the periodic state makes the node inventory unknown until
-      // a debug read started after it lands, so start one now.
       const prev = periodicRef.current;
       const next = observePeriodic(prev, loaded.snapshots_enabled ?? null);
       periodicRef.current = next;
@@ -1451,9 +1487,6 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
       const status = typeof err?.status === 'number' ? err.status : null;
       setError(err.message || 'Failed to load sandbox');
       setErrorStatus(status);
-      // Deleted while the page is open: show the not-found view a page
-      // opened after the delete shows, stop the debug reads, and load the
-      // operations now so the delete is listed without waiting a tick.
       if (status === 404 && sandboxRef.current) {
         sandboxRef.current = null;
         setSandbox(null);
@@ -1465,8 +1498,6 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
     }
   };
 
-  // Refresh, and the read after an action: once a pending read finishes, so
-  // it still sees what the action changed.
   const refresh = (showSpinner = false): Promise<boolean> => {
     if (showSpinner) setLoading(true);
     return sandboxReads.next(() => readSandbox(showSpinner));
@@ -1474,11 +1505,10 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
 
   useEffect(() => {
     if (!id) return;
-    // Any accepted identifier (bare UUID, pod name) moves to the canonical
-    // URL before anything loads; the effect then runs again for that URL.
     const ref = parseSandboxRef(safeDecodeURIComponent(id));
     if (ref && ref.publicId !== id) {
-      setLocation(`/dashboard/sandboxes/${ref.publicId}`, { replace: true });
+      const search = typeof window !== 'undefined' ? window.location.search : '';
+      setLocation(`/dashboard/sandboxes/${ref.publicId}${search}`, { replace: true });
       return;
     }
     setLoading(true);
@@ -1489,15 +1519,11 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
     let ticks = 0;
     pollRef.current = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      // A sandbox that was missing (still being created) loads its debug and
-      // operations as soon as it appears, not at the next insight tick.
-      // A tick whose read would overlap a pending one skips it.
       const wasMissing = !sandboxRef.current;
       void sandboxReads.poll(() => readSandbox(false))?.then((found) => {
         if (found && wasMissing) void loadInsight(true);
       });
       ticks += 1;
-      // A deleted sandbox has no debug record, but its operations still change.
       if (ticks % 5 === 0) void loadInsight(!!sandboxRef.current);
     }, 4000);
     return () => {
@@ -1531,9 +1557,6 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
         message.success('Sandbox delete queued');
         await waitForAdminOperation(operation.operation_id);
         message.success('Sandbox deleted');
-        // The sandbox we're viewing is gone — bounce to the list. Refreshing
-        // in place would 404 and then the 4 s poll loop would keep hammering
-        // 404 until the user navigated away by hand.
         setLocation('/dashboard/sandboxes');
         return;
       }
@@ -1579,31 +1602,46 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
 
   if (!id) return null;
 
+  const backLink = (
+    <Link
+      href="/dashboard/sandboxes"
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 6,
+        fontSize: 13,
+        color: 'var(--fg-secondary)',
+        textDecoration: 'none',
+        marginBottom: 10,
+      }}
+    >
+      <IconArrowLeft size={14} stroke={1.75} />
+      <span>Sandboxes</span>
+    </Link>
+  );
+
   if (loading && !sandbox) {
     return (
       <div>
-        <Link href="/dashboard/sandboxes"><ArrowLeftOutlined /> Sandboxes</Link>
-        <Title level={3} style={{ marginTop: 8 }}>Loading…</Title>
+        {backLink}
+        <PageHeader title="Loading sandbox..." subtitle={safeDecodeURIComponent(id)} />
       </div>
     );
   }
 
   if (error && !sandbox) {
-    // A 404 while the sandbox's create operation is still queued or running
-    // means it does not exist yet: the 4 s poll keeps reading it and the page
-    // shows it as soon as it appears.
     const pendingCreate = errorStatus === 404
       ? operations.find((op) => op.kind === 'create_sandbox' && (op.state === 'queued' || op.state === 'running'))
       : undefined;
     if (pendingCreate) {
       return (
         <div>
-          <Link href="/dashboard/sandboxes"><ArrowLeftOutlined /> Sandboxes</Link>
-          <Title level={3} style={{ marginTop: 8 }}>Sandbox is being created</Title>
-          <Paragraph>
-            Its create operation is {pendingCreate.state}. This page keeps checking and shows the sandbox when it appears.
-          </Paragraph>
-          <Paragraph><code>{safeDecodeURIComponent(id)}</code></Paragraph>
+          {backLink}
+          <PageHeader
+            title="Sandbox is being created"
+            subtitle={`Create operation is ${pendingCreate.state}. This page keeps checking and loads the sandbox as soon as it appears.`}
+            meta={<Text code className="space-mono">{safeDecodeURIComponent(id)}</Text>}
+          />
           <OperationsCard
             operations={operations}
             more={operationsMore}
@@ -1617,23 +1655,24 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
     const gone = errorStatus === 404;
     return (
       <div>
-        <Link href="/dashboard/sandboxes"><ArrowLeftOutlined /> Sandboxes</Link>
-        <Title level={3} style={{ marginTop: 8 }}>{gone ? 'Sandbox not found' : 'Could not load the sandbox'}</Title>
-        <Paragraph type="danger">{error}</Paragraph>
-        <Paragraph><code>{safeDecodeURIComponent(id)}</code></Paragraph>
-        {!gone ? (
-          <Button
-            icon={<ReloadOutlined />}
-            onClick={() => { void refresh(true).then((found) => loadInsight(found)); }}
-            style={{ marginBottom: 16 }}
-          >
-            Retry
-          </Button>
-        ) : null}
+        {backLink}
+        <PageHeader
+          title={gone ? 'Sandbox not found' : 'Could not load sandbox'}
+          subtitle={error}
+          meta={<Text code className="space-mono">{safeDecodeURIComponent(id)}</Text>}
+          actions={!gone ? (
+            <Button
+              icon={<IconRefresh size={15} stroke={1.75} />}
+              onClick={() => { void refresh(true).then((found) => loadInsight(found)); }}
+            >
+              Retry
+            </Button>
+          ) : undefined}
+        />
         {operations.length || operationsError ? (
-          <>
+          <Space orientation="vertical" size={12} style={{ width: '100%' }}>
             {gone && operations.length ? (
-              <Paragraph type="secondary">
+              <Paragraph type="secondary" style={{ margin: 0 }}>
                 The sandbox row is gone, but its lifecycle operations are still recorded:
               </Paragraph>
             ) : null}
@@ -1644,7 +1683,7 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
               loaded={operationsLoaded}
               nowMs={nowMs}
             />
-          </>
+          </Space>
         ) : null}
       </div>
     );
@@ -1657,213 +1696,489 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
   const datadogDashboardHref = dashboardUrl
     ? datadogDebugDashboardUrl(sandbox, datadogTimeWindow, dashboardUrl)
     : null;
-  // Show the snapshots card for every real sandbox, not just ones enrolled
-  // in the scheduler. Auto-suspend snapshots from the auto_lifecycle policy
-  // accumulate even when `snapshots_enabled` is false, and operators need
-  // to see those rows in the DB without dropping to the CLI.
   const showSnapshots = sandbox.resource_type !== 'pool_slot';
   const ownOrg = isOwnOrg(authOrg?.id, sandbox.org_id);
 
+  const quarantineData = debug?.quarantine !== undefined ? sectionData(debug.quarantine) : null;
+  const quarantineSectionError = debug?.quarantine !== undefined ? sectionError(debug.quarantine) : null;
+  const activeQuarantine = quarantineData?.active ?? null;
+  const qStatus = debug?.quarantine !== undefined ? quarantineStatus(debug.quarantine, debugView.error !== null) : 'not-quarantined';
+  const isQuarantined = qStatus === 'quarantined' || sandbox.status === 'quarantined';
+  const hasQuarantinePanel =
+    !!debug &&
+    debug.quarantine !== undefined &&
+    (qStatus !== 'not-quarantined' || (quarantineData?.history?.length ?? 0) > 0);
+
+  const debugResources = sectionData(debug?.resources);
+  const resourceSizeLabel = debugResources && (debugResources.vcpu || debugResources.memory_mib)
+    ? [
+        debugResources.vcpu ? `${debugResources.vcpu} vCPU` : null,
+        debugResources.memory_mib ? `${debugResources.memory_mib} MiB` : null,
+      ].filter(Boolean).join(' / ')
+    : null;
+
+  const nextAutoRaw = formatNextAutoEvent(sandbox.auto_lifecycle_status);
+  const nextAutoDisplay = nextAutoRaw === '\u2014' ? '-' : nextAutoRaw;
+  const lifecycleSummary = summarizeAutoLifecycle(sandbox.auto_lifecycle);
+
+  const inspectQuarantine = () => {
+    if (activeTab !== 'overview') {
+      handleTabChange('overview');
+    }
+    setTimeout(() => {
+      document.getElementById('quarantine-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  };
+
   return (
     <div>
-      <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-          <Link href="/dashboard/sandboxes"><ArrowLeftOutlined /> Sandboxes</Link>
-          <Title level={3} style={{ margin: 0 }}>
-            {sandbox.name || <code>{sandboxLabelOrId(sandbox.id)}</code>}
-          </Title>
-          <Text code copyable={{ text: sandbox.id }}>{sandbox.id}</Text>
-          {statusTag(sandbox.status, sandbox.failure_reason)}
-          {sandbox.resource_type === 'pool_slot' ? <Tag color="cyan">Pool slot</Tag> : null}
-          {sandbox.resource_type === 'observed_local' ? <Tag>Observed local</Tag> : null}
-          {sandbox.volume_encryption ? (
-            <Tooltip title="BYOK: this sandbox runs on encrypted volumes keyed to its org's master key">
-              <Tag color="geekblue" icon={<LockOutlined />}>encrypted</Tag>
-            </Tooltip>
-          ) : null}
-          <div style={{ marginLeft: 'auto' }}>
-            <Space>
-              {datadogLogsHref && (
-                <Button size="small" href={datadogLogsHref} target="_blank" rel="noreferrer">
-                  Datadog logs
-                </Button>
-              )}
-              {datadogDashboardHref && (
-                <Button size="small" href={datadogDashboardHref} target="_blank" rel="noreferrer">
-                  Debug Dashboard
-                </Button>
-              )}
+      {backLink}
+
+      <PageHeader
+        title={sandbox.name || <span className="space-mono">{sandboxLabelOrId(sandbox.id)}</span>}
+        meta={(
+          <Space size={8} wrap align="center">
+            <span
+              className="space-mono"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                fontSize: 12.5,
+                color: 'var(--fg-secondary)',
+                backgroundColor: 'var(--bg-subtle)',
+                border: '1px solid var(--border-base)',
+                borderRadius: 'var(--radius-sm)',
+                padding: '2px 8px',
+                maxWidth: '100%',
+              }}
+            >
+              <span style={{ overflowWrap: 'anywhere' }}>{sandbox.id}</span>
+              <Tooltip title="Copy full sandbox ID">
+                <button
+                  type="button"
+                  onClick={() => copyToClipboard(sandbox.id)}
+                  aria-label="Copy full sandbox ID"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    border: 'none',
+                    background: 'transparent',
+                    color: 'var(--fg-tertiary)',
+                    cursor: 'pointer',
+                    padding: 2,
+                  }}
+                >
+                  <IconCopy size={13} stroke={1.75} />
+                </button>
+              </Tooltip>
+            </span>
+            {statusPill(sandbox.status, sandbox.failure_reason)}
+            {isQuarantined ? (
+              <StatusPill tone="negative" icon={<IconAlertTriangle size={12} stroke={1.75} />}>
+                Quarantined
+              </StatusPill>
+            ) : null}
+            {resourceSizeLabel ? (
+              <StatusPill tone="neutral">
+                <span className="space-tabular">{resourceSizeLabel}</span>
+              </StatusPill>
+            ) : null}
+            {sandbox.resource_type === 'pool_slot' ? <StatusPill tone="info">Pool slot</StatusPill> : null}
+            {sandbox.resource_type === 'observed_local' ? <StatusPill tone="neutral">Observed local</StatusPill> : null}
+            {sandbox.volume_encryption ? (
+              <Tooltip title="BYOK: this sandbox runs on encrypted volumes keyed to its org's master key">
+                <span>
+                  <StatusPill tone="neutral" icon={<IconLock size={12} stroke={1.75} />}>
+                    BYOK encrypted
+                  </StatusPill>
+                </span>
+              </Tooltip>
+            ) : null}
+          </Space>
+        )}
+        actions={(
+          <Space size={8} wrap>
+            {datadogLogsHref ? (
               <Button
                 size="small"
-                icon={<ReloadOutlined />}
+                href={datadogLogsHref}
+                target="_blank"
+                rel="noreferrer"
+                icon={<IconExternalLink size={14} stroke={1.75} />}
+              >
+                Datadog logs
+              </Button>
+            ) : null}
+            {datadogDashboardHref ? (
+              <Button
+                size="small"
+                href={datadogDashboardHref}
+                target="_blank"
+                rel="noreferrer"
+                icon={<IconExternalLink size={14} stroke={1.75} />}
+              >
+                Debug dashboard
+              </Button>
+            ) : null}
+            <Tooltip title="Refresh sandbox">
+              <button
+                type="button"
+                className="space-icon-circle-btn"
                 onClick={() => {
                   void refresh(true).then((found) => loadInsight(found));
                 }}
-                loading={loading}
+                disabled={loading}
+                aria-label="Refresh sandbox"
               >
-                Refresh
+                <IconRefresh size={16} stroke={1.75} />
+              </button>
+            </Tooltip>
+          </Space>
+        )}
+      />
+
+      <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+        <ControlButtons sandbox={sandbox} onAction={handleAction} busy={busy} />
+
+        {isQuarantined ? (
+          <div
+            role="alert"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 14,
+              flexWrap: 'wrap',
+              padding: '12px 16px',
+              backgroundColor: 'var(--negative-bg-soft)',
+              border: '1px solid var(--negative-border)',
+              borderRadius: 'var(--radius-lg)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, minWidth: 0, flex: '1 1 220px', maxWidth: '100%' }}>
+              <IconAlertTriangle
+                size={18}
+                stroke={1.75}
+                style={{ color: 'var(--negative-fg)', flexShrink: 0, marginTop: 2 }}
+              />
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--negative-fg)' }}>
+                  Sandbox is quarantined
+                  {activeQuarantine?.reason_code ? `: ${activeQuarantine.reason_code}` : ''}
+                </div>
+                <div style={{ fontSize: 12.5, color: 'var(--fg-secondary)', marginTop: 2 }}>
+                  {activeQuarantine?.reason_message
+                    ? activeQuarantine.reason_message
+                    : !debug && !debugView.error
+                      ? 'Loading quarantine details...'
+                      : quarantineSectionError || debugView.error
+                        ? `Quarantine details could not be read: ${quarantineSectionError || debugView.error}`
+                        : 'This sandbox is quarantined, but detailed quarantine diagnostics are currently unavailable.'}
+                  {activeQuarantine?.next_action ? ` Next action: ${activeQuarantine.next_action}.` : ''}
+                </div>
+              </div>
+            </div>
+            {hasQuarantinePanel ? (
+              <Button size="small" onClick={inspectQuarantine}>
+                Inspect quarantine
               </Button>
-            </Space>
+            ) : null}
           </div>
-        </div>
-
-        <CollapsibleCard title="Details">
-          <Descriptions size="small" column={2}>
-            <Descriptions.Item label="ID" contentStyle={{ fontFamily: 'monospace', fontSize: 12 }}>
-              <Space size={4}>
-                <code>{sandboxLabelOrId(sandbox.id)}</code>
-                <Button
-                  type="text"
-                  size="small"
-                  icon={<CopyOutlined />}
-                  onClick={() => copyToClipboard(sandbox.id)}
-                  aria-label="Copy full ID"
-                />
-              </Space>
-            </Descriptions.Item>
-            <Descriptions.Item label="Name">{sandbox.name || '—'}</Descriptions.Item>
-            <Descriptions.Item label="Template">{templateDisplay(sandbox)}</Descriptions.Item>
-            <Descriptions.Item label="Release tags">{releaseTagsDisplay(sandbox)}</Descriptions.Item>
-            <Descriptions.Item label="Runtime">{sandbox.runtime || 'fc'}</Descriptions.Item>
-            <Descriptions.Item label="spaced">{spacedVersionDisplay(sandbox)}</Descriptions.Item>
-            <Descriptions.Item label="Node">{nodeDisplay(sandbox)}</Descriptions.Item>
-            <Descriptions.Item label="Image hash">
-              {sandbox.image_hash ? (
-                <Text
-                  code
-                  copyable={{ text: sandbox.image_hash }}
-                  ellipsis={{ tooltip: sandbox.image_hash }}
-                  style={{ fontSize: 12, maxWidth: '100%' }}
-                >
-                  {sandbox.image_hash}
-                </Text>
-              ) : '—'}
-            </Descriptions.Item>
-            <Descriptions.Item label="PID">{sandbox.pid ?? '—'}</Descriptions.Item>
-            <Descriptions.Item label="Disk usage">{formatBytes(sandbox.disk_usage_bytes)}</Descriptions.Item>
-            <Descriptions.Item label="Age">{sandbox.age || '—'}</Descriptions.Item>
-            <Descriptions.Item label="Uptime">{sandbox.uptime || '—'}</Descriptions.Item>
-            <Descriptions.Item label="User">{sandbox.user || '—'}</Descriptions.Item>
-            <Descriptions.Item label="Created at">{sandbox.created_at || '—'}</Descriptions.Item>
-            <Descriptions.Item label="Org">
-              <OrgLink orgId={sandbox.org_id} />
-            </Descriptions.Item>
-            <Descriptions.Item label="Owner">
-              <UserLink userId={sandbox.user_id} />
-            </Descriptions.Item>
-            {sandbox.pool_template ? (
-              <Descriptions.Item label="Pool template">{sandbox.pool_template}</Descriptions.Item>
-            ) : null}
-            {sandbox.failure_reason ? (
-              <Descriptions.Item label="Failure reason" span={2}>
-                <Text type="danger">{sandbox.failure_reason}</Text>
-              </Descriptions.Item>
-            ) : null}
-          </Descriptions>
-        </CollapsibleCard>
-
-        <Card size="small" title="Controls">
-          <ControlButtons sandbox={sandbox} onAction={handleAction} busy={busy} />
-        </Card>
-
-        <PlacementCard view={debugView} nowMs={nowMs} />
-
-        <QuarantineCard view={debugView} nowMs={nowMs} />
-
-        <TimelineCard view={debugView} nowMs={nowMs} />
-
-        <OperationsCard
-          operations={operations}
-          more={operationsMore}
-          error={operationsError}
-          loaded={operationsLoaded}
-          nowMs={nowMs}
-        />
-
-        {showSnapshots ? (
-          <SnapshotsCard
-            sandboxId={sandbox.id}
-            orgId={sandbox.org_id ?? null}
-            sandboxStatus={sandbox.status}
-            periodicSnapshots={periodic?.periodic ?? null}
-            inventoryGeneration={periodic?.generation ?? 0}
-            ownOrg={ownOrg}
-            debugView={debugView}
-            onRollbackSettled={() => { void Promise.all([refresh(false), loadInsight()]); }}
-            reloadKey={insightGeneration}
-            nowMs={nowMs}
-          />
         ) : null}
 
-        <ResourcesCard view={debugView} nowMs={nowMs} />
+        <Tabs
+          activeKey={activeTab}
+          onChange={handleTabChange}
+          items={[
+            {
+              key: 'overview',
+              label: (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <IconInfoCircle size={15} stroke={1.75} />
+                  <span>Overview & Triage</span>
+                </span>
+              ),
+              children: (
+                <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))',
+                      gap: 16,
+                      alignItems: 'start',
+                    }}
+                  >
+                    <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+                      <SectionPanel title="Core details">
+                        <Descriptions size="small" column={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>
+                          <Descriptions.Item label="ID">
+                            <Space size={4}>
+                              <code className="space-mono">{sandboxLabelOrId(sandbox.id)}</code>
+                              <Button
+                                type="text"
+                                size="small"
+                                icon={<IconCopy size={13} stroke={1.75} />}
+                                onClick={() => copyToClipboard(sandbox.id)}
+                                aria-label="Copy full ID"
+                              />
+                            </Space>
+                          </Descriptions.Item>
+                          <Descriptions.Item label="Name">{sandbox.name || '-'}</Descriptions.Item>
+                          <Descriptions.Item label="Template" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>{templateDisplay(sandbox)}</Descriptions.Item>
+                          <Descriptions.Item label="Release tags" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>{releaseTagsDisplay(sandbox)}</Descriptions.Item>
+                          <Descriptions.Item label="Runtime">{sandbox.runtime || 'fc'}</Descriptions.Item>
+                          <Descriptions.Item label="spaced">{spacedVersionDisplay(sandbox)}</Descriptions.Item>
+                          <Descriptions.Item label="Node" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>{nodeDisplay(sandbox)}</Descriptions.Item>
+                          <Descriptions.Item label="PID">
+                            <span className="space-mono space-tabular">{sandbox.pid ?? '-'}</span>
+                          </Descriptions.Item>
+                          <Descriptions.Item label="Disk usage">
+                            <span className="space-tabular">{formatBytes(sandbox.disk_usage_bytes)}</span>
+                          </Descriptions.Item>
+                          <Descriptions.Item label="Image hash" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>
+                            {sandbox.image_hash ? (
+                              <Tooltip title={sandbox.image_hash}>
+                                <Text
+                                  code
+                                  copyable={{ text: sandbox.image_hash }}
+                                  className="space-mono"
+                                  style={{ fontSize: 12, whiteSpace: 'nowrap', maxWidth: '100%' }}
+                                >
+                                  {formatShortDigest(sandbox.image_hash)}
+                                </Text>
+                              </Tooltip>
+                            ) : '-'}
+                          </Descriptions.Item>
+                          <Descriptions.Item label="Age">
+                            <span className="space-tabular">{sandbox.age || '-'}</span>
+                          </Descriptions.Item>
+                          <Descriptions.Item label="Uptime">
+                            <span className="space-tabular">{sandbox.uptime || '-'}</span>
+                          </Descriptions.Item>
+                          <Descriptions.Item label="User" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>
+                            <span className="space-mono" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{sandbox.user || '-'}</span>
+                          </Descriptions.Item>
+                          <Descriptions.Item label="Created at" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>
+                            <span className="space-tabular">{sandbox.created_at || '-'}</span>
+                          </Descriptions.Item>
+                          <Descriptions.Item label="Org">
+                            <OrgLink orgId={sandbox.org_id} />
+                          </Descriptions.Item>
+                          <Descriptions.Item label="Owner">
+                            <UserLink userId={sandbox.user_id} />
+                          </Descriptions.Item>
+                          {sandbox.pool_template ? (
+                            <Descriptions.Item label="Pool template" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>{sandbox.pool_template}</Descriptions.Item>
+                          ) : null}
+                          {sandbox.failure_reason ? (
+                            <Descriptions.Item label="Failure reason" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>
+                              <Text type="danger">{sandbox.failure_reason}</Text>
+                            </Descriptions.Item>
+                          ) : null}
+                        </Descriptions>
+                      </SectionPanel>
 
-        <CollapsibleCard
-          title="Network policy"
-          extra={(
-            <Space>
-              <NetworkPolicyGenerationTag
-                desired={sandbox.network_policy_generation}
-                applied={sandbox.network_policy_status?.observed_generation}
-                policyLabel={compactNetworkPolicyLabel(effectivePolicy)}
-                desiredSource={sandbox.network_policy_override ? 'override' : 'template'}
-                observedSource={sandbox.network_policy_status?.observed_source}
-              />
-              <Button size="small" onClick={() => setEditingNetwork(true)}>Manage</Button>
-            </Space>
-          )}
-        >
-          <Descriptions size="small" column={1}>
-            <Descriptions.Item label="Effective">
-              {summarizeNetworkPolicy(effectivePolicy)}
-            </Descriptions.Item>
-            <Descriptions.Item label="Source">
-              {sandbox.network_policy_override
-                ? 'override (sandbox)'
-                : (sandbox.template ? `template (${sandbox.template})` : '—')}
-            </Descriptions.Item>
-            <Descriptions.Item label="Generation">
-              desired {sandbox.network_policy_generation ?? '—'}
-              {' / '}
-              observed {sandbox.network_policy_status?.observed_generation ?? '—'}
-            </Descriptions.Item>
-            <Descriptions.Item label="Desired (Postgres)">
-              <NetworkPolicyDetails policy={effectivePolicy} />
-            </Descriptions.Item>
-            <Descriptions.Item label="Observed">
-              <NetworkPolicyDetails policy={sandbox.network_policy_status?.observed_network_policy} />
-            </Descriptions.Item>
-            <Descriptions.Item label="Observed source">
-              {sandbox.network_policy_status?.observed_source ?? '—'}
-              {sandbox.network_policy_status?.observed_authority
-                ? ` / ${sandbox.network_policy_status.observed_authority}`
-                : ''}
-            </Descriptions.Item>
-            <Descriptions.Item label="Observed at">
-              {sandbox.network_policy_status?.observed_at ?? '—'}
-            </Descriptions.Item>
-            {sandbox.network_policy_status?.conditions?.length ? (
-              <Descriptions.Item label="Conditions">
-                <Space wrap size={4}>
-                  {sandbox.network_policy_status.conditions.map((c, idx) => (
-                    <Tooltip
-                      key={`${c.type}-${idx}`}
-                      title={c.message || c.reason || c.type}
-                    >
-                      <Tag color={c.status === 'True' ? 'green' : c.status === 'False' ? 'red' : 'default'}>
-                        {c.type}: {c.status}
-                      </Tag>
-                    </Tooltip>
-                  ))}
+                      <ResourcesCard view={debugView} nowMs={nowMs} />
+                    </Space>
+
+                    <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+                      <PlacementCard view={debugView} nowMs={nowMs} />
+                      <div id="quarantine-section">
+                        <QuarantineCard view={debugView} nowMs={nowMs} />
+                      </div>
+                    </Space>
+                  </div>
+
+                  <TimelineCard view={debugView} nowMs={nowMs} />
+
+                  <OperationsCard
+                    operations={operations}
+                    more={operationsMore}
+                    error={operationsError}
+                    loaded={operationsLoaded}
+                    nowMs={nowMs}
+                  />
                 </Space>
-              </Descriptions.Item>
-            ) : null}
-          </Descriptions>
-        </CollapsibleCard>
+              ),
+            },
+            {
+              key: 'terminal',
+              label: (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <IconTerminal2 size={15} stroke={1.75} />
+                  <span>Terminal & Exec</span>
+                </span>
+              ),
+              children: (
+                <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+                  <ExecCard sandbox={sandbox} />
+                  <TerminalCard key={sandbox.id} sandbox={sandbox} ownOrg={ownOrg} visible={activeTab === 'terminal'} />
+                </Space>
+              ),
+            },
+            {
+              key: 'snapshots',
+              label: (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <IconCamera size={15} stroke={1.75} />
+                  <span>Snapshots</span>
+                </span>
+              ),
+              children: showSnapshots ? (
+                <SnapshotsCard
+                  sandboxId={sandbox.id}
+                  orgId={sandbox.org_id ?? null}
+                  sandboxStatus={sandbox.status}
+                  periodicSnapshots={periodic?.periodic ?? null}
+                  inventoryGeneration={periodic?.generation ?? 0}
+                  ownOrg={ownOrg}
+                  debugView={debugView}
+                  onRollbackSettled={() => { void Promise.all([refresh(false), loadInsight()]); }}
+                  reloadKey={insightGeneration}
+                  nowMs={nowMs}
+                />
+              ) : (
+                <SectionPanel title="Snapshots">
+                  <Text type="secondary">
+                    Snapshots are not available for warm-pool slots.
+                  </Text>
+                </SectionPanel>
+              ),
+            },
+            {
+              key: 'policy',
+              label: (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <IconNetwork size={15} stroke={1.75} />
+                  <span>Network & Lifecycle</span>
+                </span>
+              ),
+              children: (
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))',
+                    gap: 16,
+                    alignItems: 'start',
+                  }}
+                >
+                  <SectionPanel
+                    title={(
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                        <IconNetwork size={16} stroke={1.75} style={{ color: 'var(--fg-secondary)' }} />
+                        <span>Network policy</span>
+                      </span>
+                    )}
+                    extra={(
+                      <Space size={8} wrap>
+                        <NetworkPolicyGenerationTag
+                          desired={sandbox.network_policy_generation}
+                          applied={sandbox.network_policy_status?.observed_generation}
+                          policyLabel={compactNetworkPolicyLabel(effectivePolicy)}
+                          desiredSource={sandbox.network_policy_override ? 'override' : 'template'}
+                          observedSource={sandbox.network_policy_status?.observed_source}
+                        />
+                        <Button size="small" type="primary" onClick={() => setEditingNetwork(true)}>
+                          Edit network policy
+                        </Button>
+                      </Space>
+                    )}
+                  >
+                    <Descriptions size="small" column={1}>
+                      <Descriptions.Item label="Effective">
+                        {summarizeNetworkPolicy(effectivePolicy)}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="Source">
+                        {sandbox.network_policy_override
+                          ? 'override (sandbox)'
+                          : (sandbox.template ? `template (${sandbox.template})` : '-')}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="Generation">
+                        <span className="space-tabular">
+                          desired {sandbox.network_policy_generation ?? '-'}
+                          {' / '}
+                          observed {sandbox.network_policy_status?.observed_generation ?? '-'}
+                        </span>
+                      </Descriptions.Item>
+                      <Descriptions.Item label="Desired (Postgres)">
+                        <NetworkPolicyDetails policy={effectivePolicy} />
+                      </Descriptions.Item>
+                      <Descriptions.Item label="Observed">
+                        <NetworkPolicyDetails policy={sandbox.network_policy_status?.observed_network_policy} />
+                      </Descriptions.Item>
+                      <Descriptions.Item label="Observed source">
+                        {sandbox.network_policy_status?.observed_source ?? '-'}
+                        {sandbox.network_policy_status?.observed_authority
+                          ? ` / ${sandbox.network_policy_status.observed_authority}`
+                          : ''}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="Observed at">
+                        <span className="space-tabular">{sandbox.network_policy_status?.observed_at ?? '-'}</span>
+                      </Descriptions.Item>
+                      {sandbox.network_policy_status?.conditions?.length ? (
+                        <Descriptions.Item label="Conditions">
+                          <Space wrap size={4}>
+                            {sandbox.network_policy_status.conditions.map((c, idx) => (
+                              <Tooltip
+                                key={`${c.type}-${idx}`}
+                                title={c.message || c.reason || c.type}
+                              >
+                                <span>
+                                  <StatusPill tone={c.status === 'True' ? 'positive' : c.status === 'False' ? 'negative' : 'neutral'}>
+                                    {c.type}: {c.status}
+                                  </StatusPill>
+                                </span>
+                              </Tooltip>
+                            ))}
+                          </Space>
+                        </Descriptions.Item>
+                      ) : null}
+                    </Descriptions>
+                  </SectionPanel>
 
-        <ExecCard sandbox={sandbox} />
-
-        <TerminalCard key={sandbox.id} sandbox={sandbox} ownOrg={ownOrg} />
-
+                  <SectionPanel
+                    title={(
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                        <IconClock size={16} stroke={1.75} style={{ color: 'var(--fg-secondary)' }} />
+                        <span>Auto-lifecycle policy</span>
+                      </span>
+                    )}
+                  >
+                    <Descriptions size="small" column={1}>
+                      <Descriptions.Item label="Summary">
+                        <StatusPill tone={lifecycleSummary === 'off' ? 'neutral' : 'info'}>
+                          {lifecycleSummary}
+                        </StatusPill>
+                      </Descriptions.Item>
+                      <Descriptions.Item label="Next scheduled event">
+                        <span className="space-tabular">{nextAutoDisplay}</span>
+                      </Descriptions.Item>
+                      <Descriptions.Item label="Wake sources">
+                        {sandbox.auto_lifecycle?.wake?.on?.length
+                          ? sandbox.auto_lifecycle.wake.on.join(', ')
+                          : 'none'}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="Configured stages">
+                        {sandbox.auto_lifecycle?.stages?.length ? (
+                          <Space orientation="vertical" size={4}>
+                            {sandbox.auto_lifecycle.stages.map((stage, idx) => (
+                              <span key={`${stage.condition_set}-${idx}`} className="space-tabular">
+                                <strong>{stage.condition_set}</strong>: {stage.action} after {stage.at}
+                              </span>
+                            ))}
+                          </Space>
+                        ) : (
+                          <Text type="secondary">No idle stages configured</Text>
+                        )}
+                      </Descriptions.Item>
+                    </Descriptions>
+                  </SectionPanel>
+                </div>
+              ),
+            },
+          ]}
+        />
       </Space>
 
       {editingNetwork ? (

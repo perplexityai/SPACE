@@ -12,13 +12,16 @@ import {
   createdBounds,
   fragmentSearchScope,
   idSearchScope,
+  isFailedOrQuarantinedSandbox,
   isSearchUnsupported,
   listRequestQuery,
   listScope,
   listSections,
   loadedRowFilter,
+  mergeAttentionResponse,
   nextCursorFor,
   nextPage,
+  nodeFilterMatches,
   nodeReportedPlacement,
   pageCursor,
   parseListLink,
@@ -29,6 +32,7 @@ import {
   sandboxListQuery,
   sandboxUserLabel,
   scopeChangePlan,
+  selectAttentionSandboxes,
   showsOlderFormat,
   splitNodeReported,
   templateFilterOptions,
@@ -75,6 +79,8 @@ test('every set filter maps to its list parameter on a paged request', () => {
     org: '0193a000-0000-7000-8000-000000000001',
     lifecycles: ['started', 'deleted'],
     template: 'seed',
+    nodeId: '0193a000-0000-7000-8000-000000000009',
+    assigned: 'assigned',
     userId: '0193a000-0000-7000-8000-000000000002',
     createdWithin: '30d',
     olderThan: '24h',
@@ -87,6 +93,7 @@ test('every set filter maps to its list parameter on a paged request', () => {
     org_id: '0193a000-0000-7000-8000-000000000001',
     lifecycle: 'started,deleted',
     template: 'seed',
+    node_id: '0193a000-0000-7000-8000-000000000009',
     user_id: '0193a000-0000-7000-8000-000000000002',
     created_after: '2026-10-04T12:00:00.000Z',
     created_before: '2026-11-02T12:00:00.000Z',
@@ -95,6 +102,27 @@ test('every set filter maps to its list parameter on a paged request', () => {
     // Trimmed, without the NUL the server refuses.
     search: '9b10B406',
   });
+});
+
+test('assigned and node_id map cleanly on paged requests and are omitted on sampled requests', () => {
+  const nodeId = '0193a000-0000-7000-8000-000000000009';
+  assert.deepEqual(
+    parse(sandboxListQuery('paged', { ...NO_FILTERS, assigned: 'assigned' }, { limit: 50, now: NOW })),
+    { limit: '50', cursor: '', assigned: 'true' },
+  );
+  assert.deepEqual(
+    parse(sandboxListQuery('paged', { ...NO_FILTERS, assigned: 'unassigned' }, { limit: 50, now: NOW })),
+    { limit: '50', cursor: '', assigned: 'false' },
+  );
+  // node_id takes precedence and never sends assigned=false (which the server rejects with 400).
+  assert.deepEqual(
+    parse(sandboxListQuery('paged', { ...NO_FILTERS, nodeId, assigned: 'unassigned' }, { limit: 50, now: NOW })),
+    { limit: '50', cursor: '', node_id: nodeId },
+  );
+  assert.deepEqual(
+    parse(sandboxListQuery('sampled', { ...NO_FILTERS, nodeId, assigned: 'assigned' }, { limit: 1000, now: NOW })),
+    { limit: '1000', cursor: '' },
+  );
 });
 
 test('a search is part of the scope, and a sampled request does not send it', () => {
@@ -181,15 +209,20 @@ const criteria = (fields: Partial<LoadedCriteria>): LoadedCriteria => ({
   node: 'any', createdWithin: null, olderThan: null, now: NOW, ...fields,
 });
 
-test('a paged list does not refilter what the server applied, but filters the node and a page search', () => {
+test('a paged list does not refilter what the server applied, including node placement, and only applies a page search', () => {
   // Every row of a page matched the filters the server was sent; a row with
-  // another template shows the one its node reports, and stays.
-  const applied = criteria({ template: 'other', statuses: ['stopped'], userId: '0193a000-0000-7000-8000-000000000003', createdWithin: '1h', olderThan: '1h' });
+  // another template or placement stays.
+  const applied = criteria({
+    template: 'other',
+    statuses: ['stopped'],
+    userId: '0193a000-0000-7000-8000-000000000003',
+    node: 'unassigned',
+    nodeId: '0193a000-0000-7000-8000-000000000009',
+    createdWithin: '1h',
+    olderThan: '1h',
+  });
   assert.equal(loadedRowFilter('paged', applied)(row({ created_at: null })), true);
-  // The server has no node filter.
-  assert.equal(loadedRowFilter('paged', criteria({ node: 'unassigned' }))(row({})), false);
-  assert.equal(loadedRowFilter('paged', criteria({ node: 'assigned' }))(row({ active_node_id: null })), false);
-  // A search the server could not answer.
+  // A search the server could not answer still filters within the loaded page.
   const search = criteria({ matchesSearch: (r) => Boolean((r as LoadedRow).name?.includes('cache')) });
   assert.equal(loadedRowFilter('paged', search)(row({})), false);
   assert.equal(loadedRowFilter('paged', search)(row({ name: 'build-cache' })), true);
@@ -203,12 +236,32 @@ test('a sampled list filters every loaded row on everything but the org', () => 
   assert.equal(keep({ statuses: ['unknown'] }, { status: null }), true);
   assert.equal(keep({ userId: '0193a000-0000-7000-8000-000000000003' }), false);
   assert.equal(keep({ node: 'unassigned' }), false);
+  assert.equal(keep({ node: 'assigned' }, { active_node_id: null }), false);
+  assert.equal(keep({ nodeId: 'node-a' }), true);
+  assert.equal(keep({ nodeId: 'node-b' }), false);
   // Within the last hour: 11:30 at 12:00 is, and a row with no time is not.
   assert.equal(keep({ createdWithin: '1h' }), true);
   assert.equal(keep({ createdWithin: '1h' }, { created_at: '2026-11-03T10:59:00.000Z' }), false);
   assert.equal(keep({ createdWithin: '1h' }, { created_at: null }), false);
   assert.equal(keep({ olderThan: '1h' }), false);
   assert.equal(keep({ olderThan: '1h' }, { created_at: '2026-11-03T10:00:00.000Z' }), true);
+});
+
+test('a sampled unassigned lens keeps stored unassigned sandboxes and excludes node-reported rows', () => {
+  const storedUnassigned = row({ active_node_id: null, resource_type: 'sandbox' });
+  const poolSlot = row({ active_node_id: null, resource_type: 'pool_slot' });
+  const observedLocal = row({ active_node_id: null, resource_type: 'observed_local' });
+
+  const unassignedFilter = loadedRowFilter('sampled', criteria({ node: 'unassigned' }));
+  assert.equal(unassignedFilter(storedUnassigned), true);
+  assert.equal(unassignedFilter(poolSlot), false);
+  assert.equal(unassignedFilter(observedLocal), false);
+
+  // Unfiltered sample still preserves node-reported rows.
+  const anyFilter = loadedRowFilter('sampled', criteria({ node: 'any' }));
+  assert.equal(anyFilter(storedUnassigned), true);
+  assert.equal(anyFilter(poolSlot), true);
+  assert.equal(anyFilter(observedLocal), true);
 });
 
 const scopeOf = (filters: Partial<SandboxListFilters>, cursor = '') => listScope('paged', { ...NO_FILTERS, ...filters }, { limit: 50, cursor });
@@ -905,13 +958,27 @@ test('a link sets each filter the list can apply', () => {
     statuses: ['started', 'deleted'],
     user: '0193a000-0000-7000-8000-000000000002',
     node: 'assigned',
+    nodeId: null,
     age: '24h',
     older: '1h',
     pageSize: 100,
     ignored: [],
   });
+  assert.deepEqual(link('node_id=0193A000-0000-7000-8000-000000000009'), {
+    template: null,
+    statuses: [],
+    user: null,
+    node: 'any',
+    nodeId: '0193a000-0000-7000-8000-000000000009',
+    age: 'all',
+    older: 'any',
+    pageSize: 50,
+    ignored: [],
+  });
+  assert.equal(link('assigned=false').node, 'unassigned');
+  assert.equal(link('assigned=true').node, 'assigned');
   assert.deepEqual(link(''), {
-    template: null, statuses: [], user: null, node: 'any', age: 'all', older: 'any', pageSize: 50, ignored: [],
+    template: null, statuses: [], user: null, node: 'any', nodeId: null, age: 'all', older: 'any', pageSize: 50, ignored: [],
   });
   // `older` is kept with no window, and an explicit default is no notice.
   assert.equal(link('older=7d').older, '7d');
@@ -926,14 +993,20 @@ test('a link\'s filters the list cannot apply are left out and listed', () => {
   assert.equal(older, 'any');
   assert.deepEqual(ignored, [{ param: 'older', value: '24h', reason: 'leaves no time inside the 1h window' }]);
   assert.deepEqual(link('age=1h&older=1h').older, 'any');
-  const bad = link('template=Bad name,seed&user=someone&node=nearby&age=2h&older=2d&page_size=7');
+  const bad = link('template=Bad name,seed&user=someone&node_id=not-a-uuid&node=nearby&age=2h&older=2d&page_size=7');
   assert.equal(bad.template, null);
   assert.equal(bad.user, null);
+  assert.equal(bad.nodeId, null);
   assert.equal(bad.node, 'any');
   assert.equal(bad.age, 'all');
   assert.equal(bad.older, 'any');
   assert.equal(bad.pageSize, 50);
-  assert.deepEqual(bad.ignored.map((entry) => entry.param), ['template', 'template', 'user', 'node', 'age', 'older', 'page_size']);
+  assert.deepEqual(bad.ignored.map((entry) => entry.param), ['template', 'template', 'user', 'node_id', 'node', 'age', 'older', 'page_size']);
+  // node_id cannot be combined with unassigned
+  const conflict = link('node_id=0193a000-0000-7000-8000-000000000009&node=unassigned');
+  assert.equal(conflict.nodeId, '0193a000-0000-7000-8000-000000000009');
+  assert.equal(conflict.node, 'any');
+  assert.deepEqual(conflict.ignored, [{ param: 'node', value: 'unassigned', reason: 'cannot be combined with node_id' }]);
   // A template the server would refuse is never sent.
   assert.equal(link('template=../etc').template, null);
 });
@@ -950,6 +1023,7 @@ test('the node-reported rows are on the first page of the list with no filter', 
   assert.equal(nodeReportedPlacement(listScope('paged', { ...NO_FILTERS, prefix: '  ' }, { limit: 50, cursor: '' }), false), 'here');
   const filters: Array<Partial<SandboxListFilters>> = [
     { org: '0193a000-0000-7000-8000-000000000001' }, { lifecycles: ['started'] }, { template: 'seed' },
+    { nodeId: '0193a000-0000-7000-8000-000000000009' }, { assigned: 'assigned' }, { assigned: 'unassigned' },
     { userId: '0193a000-0000-7000-8000-000000000002' }, { createdWithin: '1h' }, { olderThan: '1h' }, { prefix: 'build' },
   ];
   for (const filter of filters) {
@@ -1001,4 +1075,205 @@ test('template tooltip always leads with the full template name alongside hash a
       { label: 'Content hash', value: `sha256:${digest}` },
     ],
   );
+});
+
+test('switching node filter hides previous paged rows while the filtered response is pending, but keeps rows during same-filter refresh', async () => {
+  const sizes = { pageSize: 50, sampleSize: 1000 };
+  const nodeA = '0193a000-0000-7000-8000-0000000000aa';
+  const assignedRow = {
+    ...sandbox,
+    resource_type: 'sandbox' as const,
+    id: 'sbx_assigned_1',
+    template: 'base',
+    status: 'started',
+    user_id: null,
+    active_node_id: nodeA,
+    created_at: '2026-12-15T00:00:00Z',
+  };
+  const unassignedRow = {
+    ...sandbox,
+    resource_type: 'sandbox' as const,
+    id: 'sbx_unassigned_1',
+    template: 'base',
+    status: 'created',
+    user_id: null,
+    active_node_id: null,
+    created_at: '2026-12-15T00:00:00Z',
+  };
+
+  const selection = newSelection();
+  await selection.load(selection.selected, reads(page(null, [assignedRow as any])).read);
+  assert.ok(selection.shown);
+
+  // Refresh of the SAME filter keeps loaded rows visible while pending.
+  const sameRefresh = pendingRead();
+  const refreshInFlight = selection.load(selection.selected, sameRefresh.read);
+  const rowsDuringSameRefresh = [assignedRow].filter(loadedRowFilter('paged', {
+    matchesSearch: null,
+    template: null,
+    statuses: [],
+    statusKey: (s) => s ?? '',
+    userId: null,
+    node: 'any',
+    nodeId: null,
+    loadedNode: selection.shown.filters.assigned,
+    loadedNodeId: selection.shown.filters.nodeId,
+    createdWithin: null,
+    olderThan: null,
+    now: Date.now(),
+  }));
+  assert.deepEqual(rowsDuringSameRefresh.map((r) => r.id), ['sbx_assigned_1']);
+  sameRefresh.answer(page(null, [assignedRow as any]));
+  await refreshInFlight;
+
+  // Switching to Unassigned while the filtered response is still pending hides previous assigned rows.
+  assert.equal(selection.select({ filters: { ...NO_FILTERS, assigned: 'unassigned' }, ...sizes }), 'load');
+  const unassignedPending = pendingRead();
+  const filterInFlight = selection.load(selection.selected, unassignedPending.read);
+
+  const visibleWhilePending = [assignedRow].filter(loadedRowFilter('paged', {
+    matchesSearch: null,
+    template: null,
+    statuses: [],
+    statusKey: (s) => s ?? '',
+    userId: null,
+    node: 'unassigned',
+    nodeId: null,
+    loadedNode: selection.shown.filters.assigned,
+    loadedNodeId: selection.shown.filters.nodeId,
+    createdWithin: null,
+    olderThan: null,
+    now: Date.now(),
+  }));
+  assert.deepEqual(visibleWhilePending, []);
+  assert.equal(
+    nodeFilterMatches(
+      { node: 'unassigned', nodeId: null },
+      { node: selection.shown.filters.assigned, nodeId: selection.shown.filters.nodeId },
+    ),
+    false,
+  );
+
+  // Also check switching to a specific nodeId while pending.
+  const visibleUnderNodeId = [assignedRow].filter(loadedRowFilter('paged', {
+    matchesSearch: null,
+    template: null,
+    statuses: [],
+    statusKey: (s) => s ?? '',
+    userId: null,
+    node: 'any',
+    nodeId: nodeA,
+    loadedNode: selection.shown.filters.assigned,
+    loadedNodeId: selection.shown.filters.nodeId,
+    createdWithin: null,
+    olderThan: null,
+    now: Date.now(),
+  }));
+  assert.deepEqual(visibleUnderNodeId, []);
+
+  // Once the Unassigned response resolves, the new rows match and are shown.
+  unassignedPending.answer(page(null, [unassignedRow as any]));
+  const loaded = await filterInFlight;
+  assert.equal(loaded.kind, 'shown');
+  assert.ok(selection.shown);
+  const visibleAfterLoad = [unassignedRow].filter(loadedRowFilter('paged', {
+    matchesSearch: null,
+    template: null,
+    statuses: [],
+    statusKey: (s) => s ?? '',
+    userId: null,
+    node: 'unassigned',
+    nodeId: null,
+    loadedNode: selection.shown.filters.assigned,
+    loadedNodeId: selection.shown.filters.nodeId,
+    createdWithin: null,
+    olderThan: null,
+    now: Date.now(),
+  }));
+  assert.deepEqual(visibleAfterLoad.map((r) => r.id), ['sbx_unassigned_1']);
+});
+
+test('selectAttentionSandboxes preserves server-selected paged rows even when observed state is started, and filters legacy samples', () => {
+  const storedQuarantinedObservedStarted = {
+    ...sandbox,
+    id: 'sbx_quarantined_observed_started',
+    lifecycle: 'started',
+    status: 'started',
+  } as any;
+  const healthy = {
+    ...sandbox,
+    id: 'sbx_healthy',
+    lifecycle: 'started',
+    status: 'started',
+  } as any;
+  const failed = {
+    ...sandbox,
+    id: 'sbx_failed',
+    lifecycle: 'failed',
+    status: 'failed',
+  } as any;
+
+  // Paged response from server's `lifecycle=failed,quarantined` filter preserves every row.
+  const pagedSelection = selectAttentionSandboxes({
+    mode: 'paged',
+    sandboxes: [storedQuarantinedObservedStarted],
+    nextCursor: null,
+  });
+  assert.deepEqual(pagedSelection.map((s) => s.id), ['sbx_quarantined_observed_started']);
+  assert.equal(isFailedOrQuarantinedSandbox(storedQuarantinedObservedStarted), false);
+
+  // Legacy sampled response (bare array without server filter) still filters client-side.
+  const sampledSelection = selectAttentionSandboxes({
+    mode: 'sampled',
+    sandboxes: [healthy, failed],
+  });
+  assert.deepEqual(sampledSelection.map((s) => s.id), ['sbx_failed']);
+});
+
+test('mergeAttentionResponse retains paged rows as stale when an older replica returns a sample during a rolling deploy', () => {
+  const oldFault = { ...sandbox, id: 'sbx_old_fault', lifecycle: 'failed', status: 'failed' } as any;
+  const newerFault = { ...sandbox, id: 'sbx_new_fault', lifecycle: 'quarantined', status: 'quarantined' } as any;
+
+  // Before the first paged success, a labeled sample is allowed.
+  const initialSample = mergeAttentionResponse(null, {
+    mode: 'sampled',
+    sandboxes: [oldFault],
+  });
+  assert.equal(initialSample.retainedStale, false);
+  assert.equal(initialSample.error, null);
+  assert.equal(initialSample.data.mode, 'sampled');
+  assert.deepEqual(initialSample.data.sandboxes.map((s) => s.id), ['sbx_old_fault']);
+
+  // First paged success replaces the initial sample.
+  const pagedOk = mergeAttentionResponse(initialSample.data, {
+    mode: 'paged',
+    sandboxes: [oldFault],
+    nextCursor: 'cursor-1',
+  });
+  assert.equal(pagedOk.retainedStale, false);
+  assert.equal(pagedOk.data.mode, 'paged');
+  assert.equal(pagedOk.data.hasMore, true);
+  assert.deepEqual(pagedOk.data.sandboxes.map((s) => s.id), ['sbx_old_fault']);
+
+  // Rolling deploy: an older replica returns an empty bare-array sample; retain previous paged rows as stale.
+  const degradedSample = mergeAttentionResponse(pagedOk.data, {
+    mode: 'sampled',
+    sandboxes: [],
+  });
+  assert.equal(degradedSample.retainedStale, true);
+  assert.ok(degradedSample.error);
+  assert.equal(degradedSample.data.mode, 'paged');
+  assert.deepEqual(degradedSample.data.sandboxes.map((s) => s.id), ['sbx_old_fault']);
+
+  // Next successful paged response replaces the retained stale rows cleanly.
+  const recovered = mergeAttentionResponse(degradedSample.data, {
+    mode: 'paged',
+    sandboxes: [newerFault],
+    nextCursor: null,
+  });
+  assert.equal(recovered.retainedStale, false);
+  assert.equal(recovered.error, null);
+  assert.equal(recovered.data.mode, 'paged');
+  assert.equal(recovered.data.hasMore, false);
+  assert.deepEqual(recovered.data.sandboxes.map((s) => s.id), ['sbx_new_fault']);
 });

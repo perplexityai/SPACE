@@ -271,3 +271,66 @@ export async function settleAcceptedCreate(steps: {
   }
   return { type: 'success', text: 'Sandbox created' };
 }
+
+// Tracks a create-modal session so an accepted submission can never be
+// carried into the next modal session and resubmitted. Dismissal is blocked
+// while a create is in flight, each new session initializes a fresh draft,
+// and a failure before acceptance preserves the draft for correction.
+export class CreateDraftSession<TDraft> {
+  open = false;
+  submitting = false;
+  session = 0;
+  draft: TDraft | null = null;
+
+  openFresh(freshDraft: TDraft): boolean {
+    if (this.submitting) return false;
+    this.session += 1;
+    this.draft = freshDraft;
+    this.open = true;
+    return true;
+  }
+
+  dismiss(): boolean {
+    if (this.submitting) return false;
+    this.session += 1;
+    this.open = false;
+    return true;
+  }
+
+  updateDraft(next: TDraft): boolean {
+    if (this.submitting || !this.open) return false;
+    this.draft = next;
+    return true;
+  }
+
+  async submit<TResult>(
+    sendCreate: (draft: TDraft) => Promise<TResult>,
+    onAccepted?: (result: TResult) => Promise<void>,
+  ): Promise<{ accepted: true; result: TResult } | { accepted: false; error: unknown }> {
+    if (this.submitting || this.draft === null) {
+      throw new Error('create session cannot submit in its current state');
+    }
+    const activeDraft = this.draft;
+    this.submitting = true;
+    let acceptedResult: TResult;
+    try {
+      acceptedResult = await sendCreate(activeDraft);
+    } catch (error) {
+      this.submitting = false;
+      // Preserve `this.draft` and keep modal open so the operator can fix and resubmit.
+      return { accepted: false, error };
+    }
+    // Once accepted, the draft is consumed and cannot be reused by a later session.
+    try {
+      if (onAccepted) {
+        await onAccepted(acceptedResult);
+      }
+    } finally {
+      this.draft = null;
+      this.open = false;
+      this.session += 1;
+      this.submitting = false;
+    }
+    return { accepted: true, result: acceptedResult };
+  }
+}

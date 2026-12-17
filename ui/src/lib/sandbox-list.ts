@@ -45,6 +45,8 @@ export type CreatedAge = keyof typeof CREATED_AGES;
 
 export const createdAgeMs = (age: CreatedAge | null): number | null => (age === null ? null : CREATED_AGES[age]);
 
+export type NodeFilter = 'any' | 'assigned' | 'unassigned';
+
 export interface SandboxListFilters {
   org: string | null;
   // Stored lifecycles; see `STORED_LIFECYCLE_FILTER_STATES`.
@@ -52,6 +54,10 @@ export interface SandboxListFilters {
   // The row's own template; a row with none does not match, although the
   // Template column may show the one its node reports.
   template: string | null;
+  // Specific node UUID (`node_id`), takes precedence over `assigned`.
+  nodeId: string | null;
+  // Placement filter (`assigned=true|false`) when `nodeId` is not set.
+  assigned: NodeFilter;
   userId: string | null;
   // Relative bounds, kept as chosen; each request turns them into
   // timestamps when it is sent (see `createdBounds`).
@@ -68,7 +74,16 @@ export interface SandboxListFilters {
 }
 
 export const NO_FILTERS: SandboxListFilters = {
-  org: null, lifecycles: [], template: null, userId: null, createdWithin: null, olderThan: null, prefix: '', search: '',
+  org: null,
+  lifecycles: [],
+  template: null,
+  nodeId: null,
+  assigned: 'any',
+  userId: null,
+  createdWithin: null,
+  olderThan: null,
+  prefix: '',
+  search: '',
 };
 
 // The query string of one list request. A sampled request is the first page
@@ -89,6 +104,13 @@ export function sandboxListQuery(
   if (mode === 'sampled') return params.toString();
   if (filters.lifecycles.length) params.set('lifecycle', filters.lifecycles.join(','));
   if (filters.template) params.set('template', filters.template);
+  if (filters.nodeId) {
+    params.set('node_id', filters.nodeId);
+  } else if (filters.assigned === 'assigned') {
+    params.set('assigned', 'true');
+  } else if (filters.assigned === 'unassigned') {
+    params.set('assigned', 'false');
+  }
   if (filters.userId) params.set('user_id', filters.userId);
   const { createdAfter, createdBefore } = createdBounds(createdAgeMs(filters.createdWithin), createdAgeMs(filters.olderThan), now);
   if (createdAfter) params.set('created_after', createdAfter);
@@ -146,6 +168,8 @@ export function listScope(
     org: sent.org ?? '',
     lifecycle: sent.lifecycles.join(','),
     template: sent.template ?? '',
+    node_id: sent.nodeId ?? '',
+    assigned: sent.nodeId ? '' : (sent.assigned === 'any' ? '' : sent.assigned),
     user: sent.userId ?? '',
     within: sent.createdWithin ?? '',
     older: sent.olderThan ?? '',
@@ -163,11 +187,13 @@ export function listRequestQuery(scope: ListScope, now: number): string {
 }
 
 // The filters the console applies to the rows it loaded. A paged server
-// applies every filter it was sent; it has no node filter yet, so that one
-// always narrows the loaded rows only, and a search the list does not send
-// (`page` and `fragment` in `sandboxSearch`) is matched here too. A sampled
-// list was sent only `org_id`, so every other filter applies here.
-type LoadedRow = Pick<Sandbox, 'template' | 'status' | 'user_id' | 'active_node_id' | 'created_at'>;
+// applies every filter it was sent (including `node_id` and `assigned`), so
+// only a search the list does not send (`page` and `fragment` in
+// `sandboxSearch`) is matched here. A sampled list was sent only `org_id`, so
+// every other filter applies here.
+type LoadedRow = Pick<Sandbox, 'template' | 'status' | 'user_id' | 'active_node_id' | 'created_at'> & {
+  resource_type?: Sandbox['resource_type'];
+};
 
 export interface LoadedRowCriteria<T extends LoadedRow> {
   // The search as matched within the loaded rows, or null when the server
@@ -178,22 +204,56 @@ export interface LoadedRowCriteria<T extends LoadedRow> {
   // The key a row's status filters under (`statusFilterKey`).
   statusKey: (status: string | null | undefined) => string;
   userId: string | null;
-  node: 'any' | 'assigned' | 'unassigned';
+  node: NodeFilter;
+  nodeId?: string | null;
+  // The node filter that produced the currently displayed paged rows.
+  // When provided and different from `node`/`nodeId`, stale paged rows are
+  // hidden immediately until the new filter's response arrives.
+  loadedNode?: NodeFilter;
+  loadedNodeId?: string | null;
   createdWithin: CreatedAge | null;
   olderThan: CreatedAge | null;
   now: number;
 }
 
+export function nodeFilterKey(node: NodeFilter, nodeId: string | null | undefined): string {
+  return nodeId ? `id:${nodeId}` : `assigned:${node}`;
+}
+
+export function nodeFilterMatches(
+  requested: { node: NodeFilter; nodeId?: string | null },
+  loaded: { node: NodeFilter; nodeId?: string | null } | null | undefined,
+): boolean {
+  if (!loaded) return true;
+  return nodeFilterKey(requested.node, requested.nodeId) === nodeFilterKey(loaded.node, loaded.nodeId);
+}
+
 export function loadedRowFilter<T extends LoadedRow>(mode: ListMode, criteria: LoadedRowCriteria<T>): (row: T) => boolean {
   const sampled = mode === 'sampled';
+  const nodeScopeStale = !sampled
+    && (criteria.loadedNode !== undefined || criteria.loadedNodeId !== undefined)
+    && !nodeFilterMatches(
+      { node: criteria.node, nodeId: criteria.nodeId ?? null },
+      { node: criteria.loadedNode ?? 'any', nodeId: criteria.loadedNodeId ?? null },
+    );
   const { createdAfter, createdBefore } = createdBounds(
     createdAgeMs(criteria.createdWithin), createdAgeMs(criteria.olderThan), criteria.now);
   const after = createdAfter === null ? null : Date.parse(createdAfter);
   const before = createdBefore === null ? null : Date.parse(createdBefore);
   return (row) => {
+    if (nodeScopeStale) return false;
     if (criteria.matchesSearch && !criteria.matchesSearch(row)) return false;
-    if (criteria.node !== 'any' && (criteria.node === 'assigned') !== !!row.active_node_id) return false;
     if (!sampled) return true;
+    if (criteria.nodeId) {
+      if (row.active_node_id !== criteria.nodeId) return false;
+    } else if (criteria.node !== 'any') {
+      if (criteria.node === 'unassigned' && row.resource_type !== undefined && row.resource_type !== 'sandbox') {
+        return false;
+      }
+      if ((criteria.node === 'assigned') !== !!row.active_node_id) {
+        return false;
+      }
+    }
     if (criteria.template && row.template !== criteria.template) return false;
     if (criteria.statuses.length > 0 && !criteria.statuses.includes(criteria.statusKey(row.status))) return false;
     if (criteria.userId && row.user_id !== criteria.userId) return false;
@@ -578,7 +638,6 @@ export function isTemplateName(value: string): boolean {
 
 export type AgeWindow = CreatedAge | 'all';
 export type OlderThan = CreatedAge | 'any';
-export type NodeFilter = 'any' | 'assigned' | 'unassigned';
 
 const isCreatedAge = (value: string): value is CreatedAge => Object.prototype.hasOwnProperty.call(CREATED_AGES, value);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -594,6 +653,7 @@ export interface ListLink {
   statuses: string[];
   user: string | null;
   node: NodeFilter;
+  nodeId: string | null;
   age: AgeWindow;
   older: OlderThan;
   pageSize: number;
@@ -625,10 +685,25 @@ export function parseListLink(params: { get(name: string): string | null }): Lis
   if (rawUser && UUID.test(rawUser)) user = rawUser.toLowerCase();
   else if (rawUser) ignore('user', rawUser, 'not a user ID');
 
+  let nodeId: string | null = null;
+  const rawNodeId = raw('node_id');
+  if (rawNodeId && UUID.test(rawNodeId)) nodeId = rawNodeId.toLowerCase();
+  else if (rawNodeId) ignore('node_id', rawNodeId, 'not a node ID');
+
   let node: NodeFilter = 'any';
   const rawNode = raw('node');
   if (rawNode === 'any' || rawNode === 'assigned' || rawNode === 'unassigned') node = rawNode;
   else if (rawNode) ignore('node', rawNode, 'not a node filter');
+  else {
+    const rawAssigned = raw('assigned')?.toLowerCase() ?? null;
+    if (rawAssigned === 'true') node = 'assigned';
+    else if (rawAssigned === 'false') node = 'unassigned';
+    else if (rawAssigned) ignore('assigned', rawAssigned, 'not a node filter');
+  }
+  if (nodeId && node === 'unassigned') {
+    ignore('node', 'unassigned', 'cannot be combined with node_id');
+    node = 'any';
+  }
 
   let age: AgeWindow = 'all';
   const rawAge = raw('age');
@@ -648,7 +723,7 @@ export function parseListLink(params: { get(name: string): string | null }): Lis
   const pageSize = parsePageSize(rawPageSize);
   if (rawPageSize && String(pageSize) !== rawPageSize) ignore('page_size', rawPageSize, 'not an offered page size');
 
-  return { template, statuses, user, node, age, older, pageSize, ignored };
+  return { template, statuses, user, node, nodeId, age, older, pageSize, ignored };
 }
 
 // Whether a paged request sends any filter. The server lists the rows nodes
@@ -715,6 +790,59 @@ export function templateTooltipRows(
     rows.push({ label: 'Release tags', value: visibleTags.join(', ') });
   }
   return rows;
+}
+
+export interface AttentionSnapshot {
+  sandboxes: Sandbox[];
+  hasMore: boolean;
+  mode: ListMode;
+}
+
+export function isFailedOrQuarantinedSandbox(sbx: Pick<Sandbox, 'lifecycle' | 'status'>): boolean {
+  const lifecycle = (sbx.lifecycle ?? '').toLowerCase();
+  const status = (sbx.status ?? '').toLowerCase();
+  return (
+    lifecycle === 'failed' ||
+    lifecycle === 'quarantined' ||
+    status === 'failed' ||
+    status === 'quarantined'
+  );
+}
+
+// Selects the sandboxes for the overview attention queue from a
+// `lifecycle=failed,quarantined` list response. Paged responses are already
+// filtered by stored lifecycle on the server and must preserve every row even
+// when a cached node observation reports a different state (e.g. `started`).
+// Legacy sampled responses are filtered client-side.
+export function selectAttentionSandboxes(response: SandboxListResponse): Sandbox[] {
+  if (response.mode === 'paged') return response.sandboxes;
+  return response.sandboxes.filter(isFailedOrQuarantinedSandbox);
+}
+
+// Merges an attention refresh response with the previous snapshot. Once a paged
+// response has succeeded, a legacy sampled response from an older replica
+// during a rolling deploy retains the previous paged rows as stale instead of
+// replacing known faults with an incomplete sample.
+export function mergeAttentionResponse(
+  prev: AttentionSnapshot | null,
+  response: SandboxListResponse,
+): { data: AttentionSnapshot; retainedStale: boolean; error: string | null } {
+  if (response.mode === 'sampled' && prev?.mode === 'paged') {
+    return {
+      data: prev,
+      retainedStale: true,
+      error: 'Older API replica returned an incomplete sample; retaining previous server-filtered list',
+    };
+  }
+  return {
+    data: {
+      sandboxes: selectAttentionSandboxes(response),
+      hasMore: response.mode === 'paged' && response.nextCursor !== null,
+      mode: response.mode,
+    },
+    retainedStale: false,
+    error: null,
+  };
 }
 
 // The template filter's options. `admin` is the admin template list, every

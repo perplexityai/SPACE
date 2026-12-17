@@ -1,24 +1,231 @@
 .inventory {
-  /* Keep forms readable beside the existing sidebar; the content pane can scroll. */
-  min-width: 580px;
+  width: 100%;
+  min-width: 0;
 }
 
 .inventory :global(.ant-table-wrapper) {
   max-width: 100%;
 }
 
-.inventory :global(.ant-table-cell) {
-  padding: 4px 6px !important;
-}
-
 .inventory :global(.ant-table-thead th) {
   white-space: nowrap;
 }
 
-.inventory :global(.icon-action-btn) {
-  padding-inline: 6px;
+.inventory :global(.ant-table-tbody > tr:not(.ant-table-expanded-row) > td) {
+  white-space: nowrap;
+  vertical-align: middle;
 }
 
-.inventory :global(.icon-action-btn .anticon) {
-  font-size: 18px;
+.inventory :global(.ant-table-expanded-row > td) {
+  white-space: normal;
+}
+
+.stackedCell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cellPrimaryRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cellEllipsis {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cellSubline {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--fg-tertiary);
+}
+
+.copyBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-tertiary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms var(--respond), color 120ms var(--respond);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .copyBtn:hover {
+    background-color: var(--bg-soft);
+    color: var(--fg-primary);
+  }
+}
+
+.failureDot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background-color: var(--status-error);
+  flex-shrink: 0;
+}
+
+.filterPrimaryRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.filterSecondaryRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+  padding-top: 10px;
+  margin-top: 2px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.filterGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.filterCount {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--fg-tertiary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.helpIcon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-tertiary);
+  cursor: help;
+}
+
+.expandBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-secondary);
+  cursor: pointer;
+  transition: background-color 120ms var(--respond), color 120ms var(--respond), border-color 120ms var(--respond);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .expandBtn:hover {
+    background-color: var(--bg-soft);
+    border-color: var(--border-base);
+    color: var(--fg-primary);
+  }
+}
+
+.actionGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  white-space: nowrap;
+}
+
+.actionGroup :global(.ant-btn-sm.ant-btn-icon-only) {
+  width: 22px;
+  min-width: 22px;
+  height: 22px;
+}
+
+.paginationBar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border-soft);
+  background-color: var(--bg-raised);
+}
+
+.paginationControls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.sectionGap {
+  margin-top: 20px;
+}
+
+.snapshotsPanel {
+  padding: 12px 16px;
+  background-color: var(--bg-base);
+  border-radius: var(--radius-md);
+}
+
+.snapshotsHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.monoId {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.spinIcon {
+  animation: spaceSpin 900ms linear infinite;
+}
+
+@keyframes spaceSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinIcon {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+  .expandBtn {
+    transition-duration: 120ms !important;
+  }
 }

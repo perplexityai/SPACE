@@ -17,6 +17,7 @@ export interface AutoLifecycleFormValue {
   access_idle?: StageFormValue[];
   command_idle?: StageFormValue[];
   guest_activity?: StageFormValue[];
+  max_guest_idle_extension?: string;
 }
 
 const CONDITION_ORDER: ConditionName[] = ['access_idle', 'command_idle', 'guest_activity'];
@@ -33,7 +34,61 @@ const CONDITION_HELP: Record<ConditionName, string> = {
   guest_activity: 'Armed and delayed by guest-originated activity hints through HostControl.',
 };
 
-const DURATION_PATTERN = /^(\d+(?:\.\d+)?)([smhd])$/;
+const DURATION_PATTERN = /^(\d+(?:\.\d+)?)\s*([smhd])$/;
+
+const NANOS_PER_UNIT: Record<string, bigint> = {
+  s: BigInt(1_000_000_000),
+  m: BigInt(60_000_000_000),
+  h: BigInt(3_600_000_000_000),
+  d: BigInt(86_400_000_000_000),
+};
+const NANOS_PER_SEC = BigInt(1_000_000_000);
+const MAX_U64_SECONDS = BigInt('18446744073709551615');
+
+function parsePositiveDurationNanos(value: string): { canonical: string; totalNanos: bigint } | null {
+  const trimmed = value.trim();
+  const match = trimmed.match(DURATION_PATTERN);
+  if (!match) {
+    return null;
+  }
+  const [, numStr, unit] = match;
+  const unitNanos = NANOS_PER_UNIT[unit];
+  if (!unitNanos) {
+    return null;
+  }
+  const [wholeStr, fracStr] = numStr.split('.');
+  const normWhole = wholeStr.replace(/^0+(?=\d)/, '');
+  const normFrac = fracStr !== undefined ? fracStr.replace(/0+$/, '') : '';
+  let totalNanos = BigInt(normWhole) * unitNanos;
+  if (normFrac.length > 0) {
+    const scale = BigInt(10) ** BigInt(normFrac.length);
+    const fracNanos = BigInt(normFrac) * unitNanos;
+    if (fracNanos % scale !== BigInt(0)) {
+      return null;
+    }
+    totalNanos += fracNanos / scale;
+  }
+  if (totalNanos <= BigInt(0)) {
+    return null;
+  }
+  if (totalNanos / NANOS_PER_SEC > MAX_U64_SECONDS) {
+    return null;
+  }
+  const canonical = normFrac.length > 0 ? `${normWhole}.${normFrac}${unit}` : `${normWhole}${unit}`;
+  return { canonical, totalNanos };
+}
+
+export function normalizePositiveDuration(value: string): string | null {
+  return parsePositiveDurationNanos(value)?.canonical ?? null;
+}
+
+function normalizeStageDuration(value: string): string | null {
+  const parsed = parsePositiveDurationNanos(value);
+  if (!parsed || parsed.totalNanos % NANOS_PER_SEC !== BigInt(0)) {
+    return null;
+  }
+  return parsed.canonical;
+}
 
 function withPrefix(prefix: NamePath | undefined, key: string): NamePath {
   const parts = Array.isArray(prefix) ? prefix : prefix ? [prefix] : [];
@@ -48,14 +103,21 @@ function normalizeWakeSources(values?: AutoLifecycleWakeSource[]): AutoLifecycle
   });
 }
 
-function stageCondition(conditionName: ConditionName): AutoLifecycleConditionSet {
+function stageCondition(
+  conditionName: ConditionName,
+  maxGuestIdleExtension?: string,
+): AutoLifecycleConditionSet {
   switch (conditionName) {
     case 'access_idle':
       return { kind: 'inactivity', activity_source: 'access' as AutoLifecycleActivitySource };
     case 'command_idle':
       return { kind: 'inactivity', activity_source: 'command' as AutoLifecycleActivitySource };
-    case 'guest_activity':
-      return { kind: 'guest_activity' };
+    case 'guest_activity': {
+      const canonical = maxGuestIdleExtension ? normalizePositiveDuration(maxGuestIdleExtension) : null;
+      return canonical
+        ? { kind: 'guest_activity', max_guest_idle_extension: canonical }
+        : { kind: 'guest_activity' };
+    }
   }
 }
 
@@ -97,8 +159,7 @@ function parseDuration(value: string): number {
 }
 
 function isValidStageDuration(value: string): boolean {
-  const seconds = parseDuration(value);
-  return Number.isFinite(seconds) && seconds > 0 && Number.isInteger(seconds);
+  return normalizeStageDuration(value) !== null;
 }
 
 function formatDuration(value: number): string {
@@ -127,6 +188,8 @@ export function policyToFormValue(policy?: AutoLifecyclePolicy | null): AutoLife
     access_idle: forCondition('access_idle'),
     command_idle: forCondition('command_idle'),
     guest_activity: forCondition('guest_activity'),
+    max_guest_idle_extension:
+      policy?.condition_sets?.guest_activity?.max_guest_idle_extension ?? undefined,
   };
 }
 
@@ -143,11 +206,11 @@ export function formValueToPolicy(value?: AutoLifecycleFormValue | null): AutoLi
     if (entries.length === 0) {
       continue;
     }
-    conditionSets[conditionName] = stageCondition(conditionName);
+    conditionSets[conditionName] = stageCondition(conditionName, value?.max_guest_idle_extension);
     for (const entry of entries) {
       stages.push({
         condition_set: conditionName,
-        at: entry.at.trim(),
+        at: normalizeStageDuration(entry.at) ?? entry.at.trim(),
         action: entry.action,
       });
     }
@@ -213,6 +276,34 @@ function StageList({ conditionName, disabled, prefix }: {
       <Text type="secondary" style={{ display: 'block', marginBottom: 12 }}>
         {CONDITION_HELP[conditionName]}
       </Text>
+      {conditionName === 'guest_activity' && (
+        <Form.Item
+          label="Max guest idle extension"
+          name={withPrefix(prefix, 'max_guest_idle_extension')}
+          dependencies={[withPrefix(prefix, 'guest_activity')]}
+          tooltip="Required when guest activity stages are configured. Caps how long guest hints can delay idle actions."
+          rules={[
+            ({ getFieldValue }) => ({
+              validator: async (_, current) => {
+                const stages = getFieldValue(withPrefix(prefix, 'guest_activity'));
+                const hasStages = Array.isArray(stages) && stages.length > 0;
+                if (!hasStages) {
+                  return;
+                }
+                const trimmed = typeof current === 'string' ? current.trim() : '';
+                if (!trimmed) {
+                  throw new Error('Max guest idle extension is required when guest activity stages are configured');
+                }
+                if (!normalizePositiveDuration(trimmed)) {
+                  throw new Error('Use positive durations like 0.5s, 30s, 1.5m, 2h, 1d');
+                }
+              },
+            }),
+          ]}
+        >
+          <Input placeholder="30m" style={{ width: 160 }} disabled={disabled} />
+        </Form.Item>
+      )}
       <Form.List name={withPrefix(prefix, conditionName)}>
         {(fields, { add, remove }) => (
           <Space orientation="vertical" size={8} style={{ width: '100%' }}>

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  CreateDraftSession,
   OperationFailedError,
   OperationFollowStoppedError,
   OperationTimeoutError,
@@ -305,4 +306,66 @@ test('a followed rollback whose status read never answers settles when its view 
   assert.equal(stalled.shown.at(-1)?.type, 'warning');
   assert.match(stalled.shown.at(-1)?.text ?? '', /is still running \(operation still running\)/);
   assert.equal(stalledStatus.signals[0].aborted, true);
+});
+
+test('CreateDraftSession blocks dismissal while pending and never carries an accepted draft into the next session', async () => {
+  type Draft = { template: string; snapshots: boolean; customPolicy: string | null };
+  const modal = new CreateDraftSession<Draft>();
+  assert.equal(modal.openFresh({ template: 'base', snapshots: true, customPolicy: 'pause@5m' }), true);
+
+  let finishCreate!: (val: { sandbox_id: string; operation_id: string }) => void;
+  let finishSnapshots!: () => void;
+  const createPending = new Promise<{ sandbox_id: string; operation_id: string }>((resolve) => {
+    finishCreate = resolve;
+  });
+  const snapshotsPending = new Promise<void>((resolve) => {
+    finishSnapshots = resolve;
+  });
+
+  const submitted = modal.submit(
+    () => createPending,
+    () => snapshotsPending,
+  );
+  assert.equal(modal.submitting, true);
+  // Clicking Cancel while create is pending is blocked.
+  assert.equal(modal.dismiss(), false);
+  assert.equal(modal.open, true);
+
+  // Create is accepted, now waiting for periodic snapshots to be enabled.
+  finishCreate({ sandbox_id: 'sbx_1', operation_id: 'op_1' });
+  await Promise.resolve();
+  assert.equal(modal.dismiss(), false);
+  assert.equal(modal.open, true);
+
+  finishSnapshots();
+  const outcome = await submitted;
+  assert.equal(outcome.accepted, true);
+  assert.equal(modal.submitting, false);
+  assert.equal(modal.open, false);
+  assert.equal(modal.draft, null);
+
+  // Next modal session starts with a fresh draft, not the submitted one.
+  assert.equal(modal.openFresh({ template: 'base', snapshots: false, customPolicy: null }), true);
+  assert.deepEqual(modal.draft, { template: 'base', snapshots: false, customPolicy: null });
+});
+
+test('CreateDraftSession preserves the draft when creation fails before acceptance so the operator can fix and resubmit', async () => {
+  const modal = new CreateDraftSession<{ name: string; template: string }>();
+  modal.openFresh({ name: 'bad name!', template: 'base' });
+
+  const failed = await modal.submit(async () => {
+    throw apiError(400, 'invalid sandbox name');
+  });
+  assert.equal(failed.accepted, false);
+  assert.equal(modal.open, true);
+  assert.equal(modal.submitting, false);
+  assert.deepEqual(modal.draft, { name: 'bad name!', template: 'base' });
+
+  // Operator fixes the draft and resubmits.
+  assert.equal(modal.updateDraft({ name: 'good-name', template: 'base' }), true);
+  const retried = await modal.submit(async (draft) => ({ sandbox_id: 'sbx_2', name: draft.name }));
+  assert.equal(retried.accepted, true);
+  if (retried.accepted) assert.equal(retried.result.name, 'good-name');
+  assert.equal(modal.open, false);
+  assert.equal(modal.draft, null);
 });
