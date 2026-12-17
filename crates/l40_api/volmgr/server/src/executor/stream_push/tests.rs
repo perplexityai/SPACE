@@ -308,12 +308,13 @@ async fn ordinary_and_luks_retry_from_staging_and_verify_actual_wire_size(
         .unwrap();
     source.write_all(&bytes[data_start..data_end]).unwrap();
     drop(source);
-    let (temp, logical_size) = compress_to_temp(Path::new(payload.upload_source()), None)
-        .await
-        .unwrap();
+    let (temp, logical_size) =
+        compress_to_temp(Path::new(payload.upload_source()), dir.path(), None)
+            .await
+            .unwrap();
     assert_eq!(logical_size, bytes.len() as u64);
     let file_encoded = tokio::fs::read(&temp).await.unwrap();
-    tokio::fs::remove_file(temp).await.unwrap();
+    drop(temp);
     let persisted = payload.to_json();
     server.short_head.store(true, Ordering::SeqCst);
     // As when the artifacts shared one server, one of them covers a replayed
@@ -622,6 +623,8 @@ async fn compatibility_paths_keep_file_uploads_and_small_sources_bypass_codec_qu
         },
         store.clone(),
     );
+    let scratch = tempfile::tempdir().unwrap();
+    executor.shadow_staging_dir = scratch.path().to_owned();
     executor.stream_push = Some(StreamPushConfig {
         budget: UploadBufferBudget::new(5 * MIB).unwrap(),
         producers: CodecAdmission::new(2, 1),
@@ -652,15 +655,12 @@ async fn compatibility_paths_keep_file_uploads_and_small_sources_bypass_codec_qu
         bytes.len() as i64
     );
     assert_eq!(store.put_calls(), 1);
-    assert!(
-        !Path::new(payload.upload_source())
-            .with_extension("zst.tmp")
-            .exists()
-    );
+    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
 
     // Small inputs must retain their file-path admission bypass even when
     // streaming is enabled and a large producer occupies the shared pool.
-    let executor = self::executor();
+    let mut executor = self::executor();
+    executor.shadow_staging_dir = scratch.path().to_owned();
     let _busy = executor.codec.acquire(CodecPriority::Normal).await.unwrap();
     let server = Server::start().await;
     let dir = tempfile::tempdir().unwrap();

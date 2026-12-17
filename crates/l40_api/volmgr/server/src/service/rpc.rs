@@ -218,7 +218,7 @@ impl VolumeManager for VolumeManagerService {
         let subject = parse_request_subject(&req.subject_id)?;
         self.authorize_sandbox_subject(&peer, &subject, "submit_push_file")?;
         parse_uri(&req.s3_uri)?;
-        let job_id = submit_push(&self.worker, &self.staging, &req).await?;
+        let job_id = self.submit_snapshot_or_file(&req).await?;
         Ok(Response::new(SubmitTransferResponse {
             job_id: job_id.to_string(),
         }))

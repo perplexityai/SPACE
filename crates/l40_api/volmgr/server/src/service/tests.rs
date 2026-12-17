@@ -438,6 +438,44 @@ async fn handing_off_persists_queued_submissions_for_the_successor() {
 }
 
 #[tokio::test]
+async fn memory_lease_census_survives_restart_dedup_and_cancellation() {
+    use pplx_space_common_jobs::db as jobs;
+    let temp = tempfile::tempdir().unwrap();
+    let service = test_service(&temp).await;
+    service.worker.stop_starting_jobs();
+    let request = PushFileRequest {
+        subject_id: format!("sandbox:{}", uuid::Uuid::now_v7()),
+        local_path: "/fixture/snapshot/memory".into(),
+        s3_uri: "s3://bucket/fixture/memfile".into(),
+        priority: 0,
+    };
+    let first = crate::staging::MemoryLease(uuid::Uuid::now_v7()).path();
+    let duplicate = crate::staging::MemoryLease(uuid::Uuid::now_v7()).path();
+    let mut ids = Vec::new();
+    for staged in [first.clone(), duplicate] {
+        ids.push(
+            super::transfers::register_push_job(&service.worker, &request, staged)
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(ids[0], ids[1]);
+    drop(service);
+    let recovered = service_over_migrated_db(&temp);
+    assert_eq!(
+        recovered.collect_active_staged_paths().unwrap(),
+        [first.clone()].into()
+    );
+    jobs::request_job_cancellation(recovered.lock_db().unwrap().raw(), &ids[0]).unwrap();
+    assert_eq!(
+        recovered.collect_active_staged_paths().unwrap(),
+        [first].into()
+    );
+    jobs::mark_job_cancelled(recovered.lock_db().unwrap().raw(), &ids[0]).unwrap();
+    assert!(recovered.collect_active_staged_paths().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn staging_orphan_sweep_keeps_inputs_of_artifact_pushes_left_to_the_successor() {
     let temp = tempfile::tempdir().expect("tempdir");
     let service = test_service(&temp).await;

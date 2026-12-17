@@ -159,6 +159,46 @@ impl crate::service::VolumeManagerService {
         }
     }
 
+    async fn cleanup_memory_orphans(&self) -> Result<(), Status> {
+        use pplx_space_host_layout::paths::MEMORY_LEASE_DIR;
+        let submission = self.memory_submission.write().await;
+        let mut entries = match tokio::fs::read_dir(MEMORY_LEASE_DIR).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            result => result.map_err(|e| Status::internal(e.to_string()))?,
+        };
+        let mut leases = Vec::new();
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+        {
+            leases.push(
+                crate::staging::MemoryLease::from_name(&entry.file_name())
+                    .ok_or_else(|| Status::failed_precondition("noncanonical memory lease"))?,
+            );
+        }
+        let keep = self.collect_active_staged_paths()?;
+        // Each submission creates a fresh UUID exclusively. A later one
+        // cannot acquire an orphan, so deletes need not stall new captures.
+        drop(submission);
+        let mut client = self
+            .node_manager
+            .clone()
+            .unwrap_or_else(pplx_space_node_mgr_client::lazy);
+        for lease in leases {
+            if !keep.contains(&lease.path())
+                && let Err(error) = client
+                    .btrfs_delete_memory(node::BtrfsMemoryLease {
+                        lease_id: lease.0.to_string(),
+                    })
+                    .await
+            {
+                tracing::warn!(%error, lease_id = %lease.0, "memory lease cleanup will retry");
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn cleanup_btrfs_orphans(&self) -> Result<(), Status> {
         let _submission = self.btrfs_submission.lock().await;
         let keep = {
@@ -221,15 +261,20 @@ impl crate::service::VolumeManagerService {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! { biased; _ = shutdown.cancelled() => return, _ = tick.tick() => {} }
+            let sweep = async {
+                let (disk, memory) =
+                    tokio::join!(self.cleanup_btrfs_orphans(), self.cleanup_memory_orphans());
+                disk.and(memory)
+            };
             let result = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => return,
-                result = tokio::time::timeout(std::time::Duration::from_secs(30), self.cleanup_btrfs_orphans()) => result,
+                result = tokio::time::timeout(std::time::Duration::from_secs(30), sweep) => result,
             };
             if !matches!(result, Ok(Ok(()))) {
                 tracing::warn!(
                     ?result,
-                    "send source orphan sweep incomplete; retrying next minute"
+                    "snapshot lease sweep incomplete; retrying next minute"
                 );
             }
         }

@@ -289,6 +289,9 @@ service NodeManager {
   rpc BtrfsReadSendSource(BtrfsSendLease) returns (stream BtrfsSendChunk);
   rpc BtrfsDeleteSendSource(BtrfsSendLease) returns (BtrfsDeleteSendSourceResponse);
   rpc BtrfsListSendSources(BtrfsListSendSourcesRequest) returns (BtrfsListSendSourcesResponse);
+  // Stage the canonical plaintext checkpoint, not a caller-supplied path.
+  rpc BtrfsStageMemory(BtrfsStageMemoryRequest) returns (BtrfsStageMemoryResponse);
+  rpc BtrfsDeleteMemory(BtrfsMemoryLease) returns (BtrfsDeleteMemoryResponse);
 
   // Consume a `rootfs.btrfs-send` stream pulled to the sandbox's
   // local snapshot dir and reconstruct the sandbox's `instance/`
@@ -1680,6 +1683,16 @@ message BtrfsSendChunk {
 message BtrfsDeleteSendSourceResponse {}
 message BtrfsListSendSourcesRequest {}
 message BtrfsListSendSourcesResponse { repeated string lease_ids = 1; }
+message BtrfsStageMemoryRequest {
+  string sandbox_id = 1;
+  string lease_id = 2;
+}
+message BtrfsStageMemoryResponse {
+  // False for an ordinary directory or a node with the feature disabled.
+  bool staged = 1;
+}
+message BtrfsMemoryLease { string lease_id = 1; }
+message BtrfsDeleteMemoryResponse {}
 
 message GetBtrfsSendCapabilitiesRequest {}
 message GetBtrfsSendCapabilitiesResponse {

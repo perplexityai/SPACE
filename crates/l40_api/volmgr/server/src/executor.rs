@@ -541,9 +541,8 @@ fn ensure_pull_failure_reason(error: JobError) -> JobError {
     error.with_default_failure_reason(JobFailureReason::Internal)
 }
 
-/// Compress `src` to a sibling `.zst.tmp` file using zstd.
-/// Returns the temp path and the original (uncompressed) size.
-/// The caller is responsible for deleting the temp file.
+/// Keep the scratch guard through upload. A detached encoder owns its own
+/// file until it exits, even if a cancelled caller has already retried.
 ///
 /// `codec_permit` (if the caller took one) is moved into the blocking
 /// task and released only when the CPU pass exits, so a cancelled caller
@@ -551,34 +550,38 @@ fn ensure_pull_failure_reason(error: JobError) -> JobError {
 /// burning CPU.
 async fn compress_to_temp(
     src: &Path,
+    staging: &Path,
     codec_permit: Option<CodecPermit>,
-) -> Result<(PathBuf, u64), JobError> {
+) -> Result<(tempfile::TempPath, u64), JobError> {
     let original_size = tokio::fs::metadata(src)
         .await
         .map(|m| m.len())
         .map_err(|e| JobError::Permanent(format!("stat source file: {e}")))?;
 
-    // Put the temp file next to the source to avoid cross-device copies.
-    let tmp_path = src.with_extension("zst.tmp");
+    // The source may be a read-only snapshot.
+    let directory = staging.to_path_buf();
     let src = src.to_path_buf();
-    let tmp = tmp_path.clone();
 
-    tokio::task::spawn_blocking(move || -> Result<(), JobError> {
+    tokio::task::spawn_blocking(move || {
         let _codec_permit = codec_permit;
         let mut reader = std::fs::File::open(&src)
             .map_err(|e| JobError::Permanent(format!("open source for compression: {e}")))?;
-        let mut writer = std::fs::File::create(&tmp)
+        let mut writer = tempfile::Builder::new()
+            .suffix(".zst.tmp")
+            .tempfile_in(directory)
             .map_err(|e| JobError::Permanent(format!("create compression temp file: {e}")))?;
         zstd::stream::copy_encode(&mut reader, &mut writer, ZSTD_LEVEL)
             .map_err(|e| JobError::Permanent(format!("zstd compress: {e}")))?;
         page_cache::advise_dontneed(&reader, &src, "compress volume upload input");
-        page_cache::advise_dontneed(&writer, &tmp, "write compressed volume upload temp");
-        Ok(())
+        page_cache::advise_dontneed(
+            writer.as_file(),
+            writer.path(),
+            "write compressed volume upload temp",
+        );
+        Ok((writer.into_temp_path(), original_size))
     })
     .await
-    .map_err(|e| JobError::Permanent(format!("compress task panicked: {e}")))??;
-
-    Ok((tmp_path, original_size))
+    .map_err(|e| JobError::Permanent(format!("compress task panicked: {e}")))?
 }
 
 /// Check the first 4 bytes of `path` to determine if it is zstd-compressed.
@@ -1016,7 +1019,7 @@ async fn apply_file_mode(
 ///
 /// **Push with compression:**
 /// Eligible staged snapshots can stream compression directly to S3; other
-/// sources use a sibling `.zst.tmp` file, removed after the upload attempt.
+/// sources use a staged `.zst.tmp` file, removed after the upload attempt.
 /// Either path preserves the S3 key and compressed-object format.
 ///
 /// **Pull with compression awareness:**
@@ -1365,6 +1368,9 @@ impl JobExecutor for TransferExecutor {
 }
 
 async fn remove_cancelled_path(path: &Path) -> Result<(), JobError> {
+    if crate::staging::is_memory_lease(path) {
+        return Ok(());
+    }
     match tokio::fs::remove_file(path).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1893,6 +1899,9 @@ const ENCRYPT_PUSH_READ_BUF_BYTES: usize = 64 * 1024;
 /// the transfer outcome. Shared by single-file ([`TransferExecutor::cleanup_staged_on_terminal`])
 /// and artifact-level cleanup.
 async fn remove_staged_best_effort(staged: &str, job_id: &JobId) {
+    if crate::staging::is_memory_lease(Path::new(staged)) {
+        return;
+    }
     match tokio::fs::remove_file(staged).await {
         Ok(()) => tracing::debug!(
             job_id = %job_id,
@@ -2128,6 +2137,7 @@ impl TransferExecutor {
         // Ineligible sources and stores without streaming support retain the
         // file-backed transform and upload path.
         let mut transient_temps: Vec<PathBuf> = Vec::new();
+        let compressed;
 
         let put_source: PathBuf = match &p.encryption {
             None => {
@@ -2146,7 +2156,9 @@ impl TransferExecutor {
                             codec_wait_started_at,
                         );
                     }
-                    let (zst_path, _) = compress_to_temp(upload_path, codec_permit).await?;
+                    let (zst_path, _) =
+                        compress_to_temp(upload_path, &self.shadow_staging_dir, codec_permit)
+                            .await?;
                     tracing::debug!(
                         job_id = %job.job_id,
                         subject_id = %p.subject_id,
@@ -2155,8 +2167,8 @@ impl TransferExecutor {
                         original_bytes = original_size,
                         "compressed artifact for upload"
                     );
-                    transient_temps.push(zst_path.clone());
-                    zst_path
+                    compressed = zst_path;
+                    compressed.to_path_buf()
                 } else {
                     upload_path.to_path_buf()
                 }

@@ -244,6 +244,7 @@ pub struct NodeManagerService {
     runtime_paths: crate::config::RuntimePaths,
     execution_policy: std::sync::Arc<execution_policy::ExecutionPolicyState>,
     guest_console_logs: bool,
+    ram_subvolumes: bool,
     lifecycle_limiter: std::sync::Arc<crate::lifecycle_limiter::LifecycleLimiter>,
     disk_admission: std::sync::Arc<DiskAdmission>,
     prepared_rootfs_reservations: prepared_rootfs::PreparedRootfsReservations,
@@ -466,6 +467,7 @@ impl NodeManagerService {
             runtime_paths: settings.runtime_paths,
             execution_policy: std::sync::Arc::new(execution_policy),
             guest_console_logs: settings.guest_console_logs,
+            ram_subvolumes: settings.ram_subvolumes,
             lifecycle_limiter: std::sync::Arc::new(
                 settings
                     .lifecycle_limiter
