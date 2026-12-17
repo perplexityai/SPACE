@@ -361,6 +361,7 @@ space_rust_test(
         "src/tests/read_modules_tests.rs",
         "src/tests/row_locks_tests.rs",
         "src/tests/sibling_tables_tests.rs",
+        "src/tests/suspend_projection_plan_tests.rs",
         "src/tests/uuid_codec_tests.rs",
         "src/tests/widened_reads_tests.rs",
         "src/tombstone.rs",
