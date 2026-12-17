@@ -822,6 +822,7 @@ impl GatewayNetworkState {
                         crate::metrics::policy_hydration_latency("error", latency_ms as f64);
                         warn!(
                             last_error = %inner.last_error,
+                            expected_policy_ref = %expected_ref_for_log,
                             latency_ms,
                             reason = reason.as_str(),
                             "net-gateway policy hydration returned a policy that does not match its ref"
