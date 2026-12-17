@@ -8719,6 +8719,7 @@ dependencies = [
 name = "pplx-space-redis-limiter"
 version = "0.8.2"
 dependencies = [
+ "deadpool",
  "deadpool-redis",
  "pplx-space-db-test-fixtures",
  "pplx-space-observability",
