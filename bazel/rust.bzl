@@ -461,12 +461,20 @@ _TEST_DATA = {
     ("crates/l10_foundation/observability", "unit_test"): ["//:workspace_crate_sources"],
 }
 
-# Tests whose cases change process-wide state and so cannot share libtest's
+# Tests whose cases depend on process-wide state and so cannot share libtest's
 # threads, keyed by (package, target). Legacy CI runs every case in a process
 # of its own.
 _SERIAL_CASE_TESTS = {
-    # The sqlx_otel cases install tracing subscribers, and tracing caches each
-    # callsite's interest once for the whole process.
+    # Two sqlx_otel cases pin `off,[grpc.server]=warn` keeping an INFO span.
+    # EnvFilter keeps it only while every live tracing dispatcher in the
+    # process answers "always" for that callsite; a subscriber another case
+    # holds at the same moment turns the cached answer into "sometimes", and
+    # `EnvFilter::enabled` then refuses the span. One case at a time, no two
+    # subscribers overlap.
+    #
+    # This also relies on case order: the test_capture cases leave two inert
+    # dispatchers alive for the rest of the process, which has the same
+    # effect, and libtest runs them after sqlx_otel because it sorts by name.
     ("crates/l10_foundation/observability", "unit_test"): True,
 }
 
