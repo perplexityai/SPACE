@@ -20,7 +20,7 @@ const SUCCEEDED_POD_SUSPEND_PUBLICATION_GRACE: Duration = Duration::from_secs(18
 #[derive(Debug)]
 pub(crate) enum ReadinessFallback {
     Ip((PodIp, PodIpSource), Option<u64>),
-    PendingAlive,
+    PendingAlive(Option<std::sync::Arc<SandboxPodView>>),
     TerminalOrAbsent,
     DeferredInGrace,
     TimedOut { dispatched_get: bool },
@@ -48,6 +48,7 @@ impl ReadinessPersistedState {
 struct ReadinessResolveObs {
     timed_out: bool,
     alive_observed: bool,
+    observed_pod: Option<std::sync::Arc<SandboxPodView>>,
     dispatched_get: bool,
     dispatched_healthy_unseen: bool,
     deferred_in_grace: bool,
@@ -57,6 +58,15 @@ struct ReadinessResolveObs {
     checked_term: Option<super::wait_ready::TermKey>,
     expected_ip: Option<String>,
     persisted_state: Option<ReadinessPersistedState>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReadinessFallbackLookup<'a> {
+    pub(crate) deadline: Instant,
+    pub(crate) bypass_settled_cache: bool,
+    pub(crate) for_terminal_or_absent: bool,
+    pub(crate) skipped_cached: Option<&'a (super::wait_ready::PodVersion, Instant)>,
+    pub(crate) refused_kueue_rvs: Option<&'a std::collections::HashSet<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -75,6 +85,7 @@ enum ReadinessLookupMode<'a> {
         bypass_settled_cache: bool,
         for_terminal_or_absent: bool,
         skipped_cached: Option<&'a (super::wait_ready::PodVersion, Instant)>,
+        refused_kueue_rvs: Option<&'a std::collections::HashSet<String>>,
         permit: &'a ReadinessFallbackPermit,
         target: &'a PodProxyWaitTarget<'a>,
         observed: &'a tokio::sync::watch::Sender<Option<SandboxPodView>>,
@@ -865,25 +876,30 @@ impl KubernetesSubstrate {
                         let raw_cached = self.lookup_sandbox_pod(pod_name).filter(|p| {
                             target.names(p) && ip_matches_expected(p, expected_ip.as_deref())
                         });
-                        let (bypass, for_term, skipped) = match mode {
+                        let (bypass, for_term, skipped, refused_kueue_rvs) = match mode {
                             ReadinessLookupMode::ImmediateGetFallback {
                                 bypass_settled_cache,
                                 for_terminal_or_absent,
                                 skipped_cached,
+                                refused_kueue_rvs,
                                 ..
                             } => (
                                 Some(bypass_settled_cache),
                                 for_terminal_or_absent,
                                 skipped_cached,
+                                refused_kueue_rvs,
                             ),
-                            _ => (None, false, None),
+                            _ => (None, false, None, None),
                         };
                         let is_term = for_term
                             || kind == ResolutionGetKind::FreshConfirmation
                             || raw_cached.as_deref().and_then(terminal_pod_phase).is_some();
-                        let cached = raw_cached
-                            .as_ref()
-                            .filter(|p| !super::wait_ready::is_skipped_cached_pod(skipped, p, now));
+                        let cached = raw_cached.as_ref().filter(|p| {
+                            !super::wait_ready::is_skipped_cached_pod(skipped, p, now)
+                                && !refused_kueue_rvs.is_some_and(|rvs| {
+                                    p.resource_version().is_some_and(|rv| rvs.contains(rv))
+                                })
+                        });
                         let deg_at =
                             self.pod_reflector_degrade_at(now, is_closed, &mut o.fallback_since);
                         if let Some(bypass_settled) = bypass
@@ -1128,12 +1144,7 @@ impl KubernetesSubstrate {
         &self,
         sandbox_id: SandboxId,
         target: &PodProxyWaitTarget<'_>,
-        (deadline, bypass_settled_cache, for_terminal_or_absent, skipped_cached): (
-            Instant,
-            bool,
-            bool,
-            Option<&(super::wait_ready::PodVersion, Instant)>,
-        ),
+        lookup: ReadinessFallbackLookup<'_>,
         permit: &ReadinessFallbackPermit,
         observed: &tokio::sync::watch::Sender<Option<SandboxPodView>>,
         (fallback_since, unseen_dispatched): (&mut Option<Instant>, &mut bool),
@@ -1147,10 +1158,11 @@ impl KubernetesSubstrate {
                 sandbox_id,
                 target,
                 ReadinessLookupMode::ImmediateGetFallback {
-                    deadline,
-                    bypass_settled_cache,
-                    for_terminal_or_absent,
-                    skipped_cached,
+                    deadline: lookup.deadline,
+                    bypass_settled_cache: lookup.bypass_settled_cache,
+                    for_terminal_or_absent: lookup.for_terminal_or_absent,
+                    skipped_cached: lookup.skipped_cached,
+                    refused_kueue_rvs: lookup.refused_kueue_rvs,
                     permit,
                     target,
                     observed,
@@ -1170,7 +1182,7 @@ impl KubernetesSubstrate {
         } else if let Some(ip) = resolved {
             ReadinessFallback::Ip(ip, obs.resource_version)
         } else if obs.alive_observed {
-            ReadinessFallback::PendingAlive
+            ReadinessFallback::PendingAlive(obs.observed_pod)
         } else {
             ReadinessFallback::TerminalOrAbsent
         };
@@ -1238,7 +1250,22 @@ impl KubernetesSubstrate {
         mut obs: Option<&mut ReadinessResolveObs>,
         policy: CacheTrustPolicy,
     ) -> Result<Option<ResolvedPodInstance>, SubstrateError> {
-        let Some(row) = self.store.active_execution_status(sandbox_id).await? else {
+        let row = if let Some((deadline, _)) = mode.deadline_and_target() {
+            match tokio::time::timeout_at(deadline, self.store.active_execution_status(sandbox_id))
+                .await
+            {
+                Ok(res) => res?,
+                Err(_elapsed) => {
+                    if let Some(o) = obs.as_deref_mut() {
+                        o.timed_out = true;
+                    }
+                    return Ok(None);
+                }
+            }
+        } else {
+            self.store.active_execution_status(sandbox_id).await?
+        };
+        let Some(row) = row else {
             return Ok(None);
         };
         // A stay-stopped upgrade's pod is a placeholder that runs no microVM,
@@ -1387,6 +1414,7 @@ impl KubernetesSubstrate {
                 ReadinessLookupMode::ImmediateGetFallback {
                     bypass_settled_cache,
                     skipped_cached,
+                    refused_kueue_rvs,
                     target,
                     ..
                 } => {
@@ -1402,6 +1430,9 @@ impl KubernetesSubstrate {
                             &pod,
                             Instant::now(),
                         )
+                        && !refused_kueue_rvs.is_some_and(|rvs| {
+                            pod.resource_version().is_some_and(|rv| rvs.contains(rv))
+                        })
                         && !pod.is_deleting()
                         && matches_row_ip(&pod)
                         && pod_status_is_settled(&pod)
@@ -1953,6 +1984,7 @@ impl KubernetesSubstrate {
         let pod_client = pod.client_id();
         if let Some(o) = obs {
             o.alive_observed = true;
+            o.observed_pod = Some(std::sync::Arc::clone(&pod));
             o.resource_version = pod.resource_version().and_then(|rv| rv.parse().ok());
             o.persisted_state = Some(confirmed_state);
         }

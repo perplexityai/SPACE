@@ -1,11 +1,16 @@
 mod fallback_and_proxy;
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
-use k8s_openapi::api::core::v1::{Node, NodeAddress, NodeStatus, Pod, PodCondition};
+use k8s_openapi::api::core::v1::{
+    Container, Node, NodeAddress, NodeStatus, Pod, PodCondition, PodSchedulingGate,
+    ResourceRequirements,
+};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::runtime::watcher::Event;
 use pplx_space_node_api_sim::{
     ScriptedWorker, ScriptedWorkerConfig, WORKER_NODE, start_scripted_worker,
@@ -18,7 +23,7 @@ use super::super::sandbox_pod_view::{SandboxPodView, SandboxPodWriter, sandbox_p
 use super::super::test_fixtures::sandbox_pod;
 use super::super::test_fixtures::{
     BoxError, KubeLog, KubeReply, kube_status, pod_path, pod_reply, requests_matching,
-    scripted_kube_client,
+    scripted_kube_client, scripted_kube_client_async,
 };
 use super::super::test_fixtures::{node_api_pod_on_node, substrate_with_inventory_caches_and_pool};
 use super::*;
@@ -140,6 +145,30 @@ async fn wait_create_ip(
     target: &PodProxyWaitTarget<'_>,
     budget: Duration,
 ) -> Result<Option<(PodIp, PodIpSource)>, SubstrateError> {
+    match wait_ip_with_kueue_action(
+        substrate,
+        sandbox_id,
+        target,
+        budget,
+        KueueAdmissionTimeoutAction::DetectOwnedPod,
+    )
+    .await?
+    {
+        PodIpWaitOutcome::Assigned(ip, src) => Ok(Some((ip, src))),
+        PodIpWaitOutcome::TimedOut => Ok(None),
+        PodIpWaitOutcome::KueueAdmissionTimedOut(timeout) => {
+            panic!("unexpected KueueAdmissionTimedOut in wait_create_ip: {timeout:?}")
+        }
+    }
+}
+
+async fn wait_ip_with_kueue_action(
+    substrate: &KubernetesSubstrate,
+    sandbox_id: SandboxId,
+    target: &PodProxyWaitTarget<'_>,
+    budget: Duration,
+    kueue_timeout_action: KueueAdmissionTimeoutAction,
+) -> Result<PodIpWaitOutcome, SubstrateError> {
     substrate
         .wait_for_pod_ip_assignment(
             SandboxApiMetricIdentity::native("create"),
@@ -147,7 +176,12 @@ async fn wait_create_ip(
             target,
             Instant::now() + budget,
             None,
-            None,
+            PreIpWaitOptions {
+                handoff: None,
+                kueue_timeout_action,
+                refused_kueue_rvs: None,
+                kueue_gate_timer: None,
+            },
         )
         .await
 }
@@ -787,8 +821,21 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     handoff.set_persisted(def_ps.clone());
     assert_eq!(handoff.persisted(), Some(def_ps));
     let dl = Instant::now() + Duration::from_secs(2);
-    let rf = sub.reflect_until_pod_ip_assigned(sbx, &target, dl, &obs_tx, Some(&handoff));
-    let resolved = rf.await?.unwrap();
+    let rf = sub.reflect_until_pod_ip_assigned(
+        sbx,
+        &target,
+        dl,
+        &obs_tx,
+        PreIpWaitOptions {
+            handoff: Some(&handoff),
+            kueue_timeout_action: KueueAdmissionTimeoutAction::ObserveOnly,
+            refused_kueue_rvs: None,
+            kueue_gate_timer: None,
+        },
+    );
+    let ReflectPodIpOutcome::Assigned(resolved_ip, _) = rf.await? else {
+        panic!("expected ReflectPodIpOutcome::Assigned");
+    };
     let ip = |s| PodIp::parse(s).unwrap();
     let pub_ip = |s| Some((ip(s), PodIpSource::Published));
     let pp = pod_path(pod_name);
@@ -797,9 +844,9 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
         m.into_iter().filter(|r| r.path == pp).count()
     };
     let exp_row = |u: &str, i: Option<&str>| (Some(u.into()), i.map(str::to_owned));
-    let g0 = (resolved.0.0, gets(), row_uid_ip().await?);
+    let g0 = (resolved_ip.0, gets(), row_uid_ip().await?);
     assert_eq!(g0, (ip("10.0.8.8"), 1, exp_row(new_uid, Some("10.0.8.8"))));
-    let mut post = proxy_reresolve::PostIpProxyState::new(&sub, &target, resolved.0, &handoff);
+    let mut post = proxy_reresolve::PostIpProxyState::new(&sub, &target, resolved_ip, &handoff);
     let (far, store) = (Instant::now() + Duration::from_secs(5), &sub.store);
     macro_rules! step_post {
         () => {{
@@ -1000,5 +1047,959 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
     store.forget_pod_tracking_if_generation(sbx, 1, c).await?;
     feed_pod(running_pod("new-uid-4", "10.0.8.12", Some("60")));
     assert!(step_w!().is_none());
+    Ok(())
+}
+
+const KUEUE_GATED_RV: &str = "101";
+
+fn gated_pending_pod(
+    pod_name: &str,
+    pod_uid: &str,
+    sandbox_id: SandboxId,
+    gate_name: &str,
+    resource_version: Option<&str>,
+    requests_gpu: bool,
+) -> Pod {
+    let mut pod = sandbox_pod(pod_name, pod_uid, sandbox_id, 1, "Pending", None);
+    pod.metadata.resource_version = resource_version.map(str::to_owned);
+    let spec = pod.spec.get_or_insert_with(Default::default);
+    spec.node_name = None;
+    spec.scheduling_gates = Some(vec![PodSchedulingGate {
+        name: gate_name.to_string(),
+    }]);
+    if requests_gpu {
+        let mut resources = BTreeMap::new();
+        resources.insert(
+            pplx_space_sandbox_pod::NVIDIA_GPU_RESOURCE.to_string(),
+            Quantity("1".to_string()),
+        );
+        spec.containers = vec![Container {
+            name: "sandbox".to_string(),
+            resources: Some(ResourceRequirements {
+                requests: Some(resources.clone()),
+                limits: Some(resources),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+    }
+    pod.status.get_or_insert_with(Default::default).conditions = Some(vec![PodCondition {
+        type_: "PodScheduled".to_string(),
+        status: "False".to_string(),
+        reason: Some("SchedulingGated".to_string()),
+        message: Some("Scheduling is blocked due to non-empty scheduling gates".to_string()),
+        ..Default::default()
+    }]);
+    pod
+}
+
+fn kueue_gated_pending_pod(pod_name: &str, pod_uid: &str, sandbox_id: SandboxId) -> Pod {
+    gated_pending_pod(
+        pod_name,
+        pod_uid,
+        sandbox_id,
+        "kueue.x-k8s.io/admission",
+        Some(KUEUE_GATED_RV),
+        true,
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reflector_kueue_admission_timeout_reports_timed_out_without_deleting_pod()
+-> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-kueue-timeout-g1", "kueue-timeout-uid");
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+
+    let gated_pod = kueue_gated_pending_pod(pod_name, pod_uid, sandbox_id);
+    let (client, log) =
+        scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+    let (mut substrate, writer, events_tx) =
+        build_reflector_substrate(db.pool.clone(), client, None);
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(80));
+
+    let driver_tx = events_tx.clone();
+    let driver = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        apply_pod(&writer, &driver_tx, pod_name, gated_pod);
+    });
+
+    let target = PodProxyWaitTarget {
+        generation: 1,
+        pod_name,
+        pod_uid: Some(pod_uid),
+    };
+    let outcome = wait_ip_with_kueue_action(
+        &substrate,
+        sandbox_id,
+        &target,
+        Duration::from_secs(2),
+        KueueAdmissionTimeoutAction::DetectOwnedPod,
+    )
+    .await?;
+    driver.await?;
+    match outcome {
+        PodIpWaitOutcome::KueueAdmissionTimedOut(timeout) => {
+            assert_eq!(timeout.pod_uid, PodUid::parse(pod_uid)?);
+            assert_eq!(timeout.resource_version.as_str(), KUEUE_GATED_RV);
+            assert_eq!(timeout.timeout, Duration::from_millis(80));
+        }
+        other => panic!("expected KueueAdmissionTimedOut, got {other:?}"),
+    }
+    assert!(
+        requests_matching(&log, &Method::DELETE).is_empty(),
+        "wait_ready must not delete the pod before create_execution retires execution tracking"
+    );
+    assert_no_kube_gets_or_watches(&log);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reflector_kueue_admission_timeout_ignores_cpu_only_pod() -> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-kueue-cpu-only-g1", "kueue-cpu-only-uid");
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+
+    let (client, log) =
+        scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+    let (mut substrate, writer, events_tx) =
+        build_reflector_substrate(db.pool.clone(), client, None);
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(50));
+
+    let cpu_gated_pod = gated_pending_pod(
+        pod_name,
+        pod_uid,
+        sandbox_id,
+        "kueue.x-k8s.io/admission",
+        Some(KUEUE_GATED_RV),
+        false,
+    );
+    let driver_tx = events_tx.clone();
+    let driver = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        apply_pod(&writer, &driver_tx, pod_name, cpu_gated_pod);
+    });
+
+    let target = PodProxyWaitTarget {
+        generation: 1,
+        pod_name,
+        pod_uid: Some(pod_uid),
+    };
+    let outcome = wait_ip_with_kueue_action(
+        &substrate,
+        sandbox_id,
+        &target,
+        Duration::from_millis(160),
+        KueueAdmissionTimeoutAction::DetectOwnedPod,
+    )
+    .await?;
+    driver.await?;
+    assert!(
+        matches!(outcome, PodIpWaitOutcome::TimedOut),
+        "CPU-only Kueue-gated pod must not trigger KueueAdmissionTimedOut, got {outcome:?}"
+    );
+    assert!(requests_matching(&log, &Method::DELETE).is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reflector_kueue_admission_timeout_triggers_from_fallback_get_when_cache_empty()
+-> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-kueue-fallback-g1", "kueue-fallback-uid");
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+
+    let gated_pod = kueue_gated_pending_pod(pod_name, pod_uid, sandbox_id);
+    let expected_path = pod_path(pod_name);
+    let (client, log) = scripted_kube_client(move |req| {
+        if req.method == Method::GET && req.path == expected_path {
+            return pod_reply(&gated_pod);
+        }
+        kube_status(StatusCode::BAD_REQUEST, "BadRequest")
+    });
+    // Reflector cache stays completely empty and watch is unhealthy so only
+    // fallback GETs observe the pod.
+    let (mut substrate, writer, _events_tx) =
+        build_reflector_substrate(db.pool.clone(), client, None);
+    writer.lock().unwrap().mark_watch_error();
+    substrate.budgets.readiness_quiet_reflector = Duration::from_millis(10);
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(80));
+
+    let target = PodProxyWaitTarget {
+        generation: 1,
+        pod_name,
+        pod_uid: Some(pod_uid),
+    };
+    let outcome = wait_ip_with_kueue_action(
+        &substrate,
+        sandbox_id,
+        &target,
+        Duration::from_secs(3),
+        KueueAdmissionTimeoutAction::DetectOwnedPod,
+    )
+    .await?;
+    match outcome {
+        PodIpWaitOutcome::KueueAdmissionTimedOut(timeout) => {
+            assert_eq!(timeout.pod_uid, PodUid::parse(pod_uid)?);
+            assert_eq!(timeout.resource_version.as_str(), KUEUE_GATED_RV);
+            assert_eq!(timeout.timeout, Duration::from_millis(80));
+        }
+        other => panic!("expected KueueAdmissionTimedOut from fallback GETs, got {other:?}"),
+    }
+    assert!(
+        !requests_matching(&log, &Method::GET).is_empty(),
+        "expected fallback GETs to observe the Kueue-gated GPU pod"
+    );
+    assert!(requests_matching(&log, &Method::DELETE).is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reflector_kueue_admission_timeout_keeps_timing_after_reflector_loses_pod()
+-> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-kueue-drop-g1", "kueue-drop-uid");
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+
+    let kueue_timeout = Duration::from_secs(10);
+    let gated_pod = kueue_gated_pending_pod(pod_name, pod_uid, sandbox_id);
+    let gated_pod_for_get = gated_pod.clone();
+    let first_get_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let first_get_at_for_handler = Arc::clone(&first_get_at);
+    let first_get_observed = Arc::new(tokio::sync::Notify::new());
+    let first_get_observed_for_handler = Arc::clone(&first_get_observed);
+    let expected_path = pod_path(pod_name);
+    let (client, log) = scripted_kube_client(move |req| {
+        if req.method == Method::GET && req.path == expected_path {
+            let mut guard = first_get_at_for_handler.lock().unwrap();
+            guard.get_or_insert_with(Instant::now);
+            first_get_observed_for_handler.notify_one();
+            return pod_reply(&gated_pod_for_get);
+        }
+        kube_status(StatusCode::BAD_REQUEST, "BadRequest")
+    });
+    let (mut substrate, writer, _old_events_tx) =
+        build_reflector_substrate(db.pool.clone(), client, None);
+    let (pod_events, events_tx, subscribed) = PodEvents::for_test_with_sender();
+    substrate.pod_events = pod_events;
+    substrate.budgets.readiness_quiet_reflector = Duration::from_millis(10);
+    substrate.k8s.kueue_admission_timeout = Some(kueue_timeout);
+
+    // Seed the pod in the reflector store so `seen_in_store` becomes `true`
+    // immediately on wait entry, then advance controlled time, drop the pod on
+    // a watch fault, wait for fallback GET confirmation, and advance to the
+    // original deadline to prove the timer was not restarted.
+    apply_pod(&writer, &events_tx, pod_name, gated_pod);
+
+    let target = PodProxyWaitTarget {
+        generation: 1,
+        pod_name,
+        pod_uid: Some(pod_uid),
+    };
+    let wait_started_at = Instant::now();
+    let wait_fut = wait_ip_with_kueue_action(
+        &substrate,
+        sandbox_id,
+        &target,
+        Duration::from_secs(30),
+        KueueAdmissionTimeoutAction::DetectOwnedPod,
+    );
+    tokio::pin!(wait_fut);
+
+    // Wait until `wait_for_pod_ip_via_reflector` subscribes (after the initial
+    // DB snapshot query), then yield briefly so it observes the cached gated
+    // pod, sets `seen_in_store = true` and `gated_since`, and parks.
+    let sub_notified = subscribed.notified();
+    tokio::pin!(sub_notified);
+    sub_notified.as_mut().enable();
+    tokio::select! {
+        res = &mut wait_fut => panic!("wait finished unexpectedly before reflector subscription: {res:?}"),
+        () = &mut sub_notified => {}
+    }
+    for _ in 0..4 {
+        tokio::select! {
+            biased;
+            res = &mut wait_fut => panic!("wait finished unexpectedly before watch fault: {res:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+
+    // Advance 4s under controlled time, then drop the pod on a watch fault.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(4)).await;
+    tokio::time::resume();
+    {
+        let mut guard = writer.lock().unwrap();
+        guard.apply_watcher_event(&Event::Init);
+        guard.apply_watcher_event(&Event::InitDone);
+        guard.mark_watch_error();
+    }
+    let _ = events_tx.send(PodEventSignal::CacheDegraded);
+
+    // Drive the wait until the fallback GET confirms the gated pod (at t >= 4s).
+    let notified = first_get_observed.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    tokio::select! {
+        res = &mut wait_fut => panic!("wait finished unexpectedly before fallback GET: {res:?}"),
+        () = &mut notified => {}
+    }
+    // Let the wait process the PendingAlive fallback reply and park on kueue_due.
+    for _ in 0..8 {
+        tokio::select! {
+            biased;
+            res = &mut wait_fut => panic!("wait finished unexpectedly before original deadline: {res:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+
+    // Advance 6s + 50ms margin to t=10.05s (past the original 10s deadline,
+    // ~4s before a restarted 10s timer from the fallback GET could expire).
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(6_050)).await;
+    tokio::time::resume();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(1), &mut wait_fut)
+        .await
+        .map_err(
+            |_| "timeout did not fire at original 10s deadline (timer was likely restarted)",
+        )??;
+    let finished_at = Instant::now();
+    match outcome {
+        PodIpWaitOutcome::KueueAdmissionTimedOut(timeout) => {
+            assert_eq!(timeout.pod_uid, PodUid::parse(pod_uid)?);
+            assert_eq!(timeout.resource_version.as_str(), KUEUE_GATED_RV);
+            assert_eq!(timeout.timeout, kueue_timeout);
+        }
+        other => {
+            panic!("expected KueueAdmissionTimedOut after reflector dropped pod, got {other:?}")
+        }
+    }
+    assert!(
+        !requests_matching(&log, &Method::GET).is_empty(),
+        "expected fallback GETs to verify the gated pod after watch fault"
+    );
+    let first_get_at = first_get_at
+        .lock()
+        .unwrap()
+        .expect("fallback GET timestamp must be recorded");
+    assert!(
+        first_get_at.duration_since(wait_started_at) >= Duration::from_secs(4),
+        "fallback GET must happen after the initial cached observation window"
+    );
+    assert!(
+        finished_at.duration_since(first_get_at) < kueue_timeout,
+        "timeout must fire at the original deadline rather than restarting a full {kueue_timeout:?} interval after fallback GET (delta={:?})",
+        finished_at.duration_since(first_get_at),
+    );
+    assert!(
+        finished_at.duration_since(wait_started_at) < Duration::from_secs(12),
+        "timeout must fire near the original {kueue_timeout:?} deadline (elapsed={:?})",
+        finished_at.duration_since(wait_started_at),
+    );
+    assert!(requests_matching(&log, &Method::DELETE).is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reflector_kueue_admission_timeout_skips_without_resource_version() -> Result<(), BoxError>
+{
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-kueue-no-rv-g1", "kueue-no-rv-uid");
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+
+    let (client, log) =
+        scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+    let (mut substrate, writer, events_tx) =
+        build_reflector_substrate(db.pool.clone(), client, None);
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(50));
+
+    let gated_pod = gated_pending_pod(
+        pod_name,
+        pod_uid,
+        sandbox_id,
+        "kueue.x-k8s.io/admission",
+        None,
+        true,
+    );
+    let driver_tx = events_tx.clone();
+    let driver = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        apply_pod(&writer, &driver_tx, pod_name, gated_pod);
+    });
+
+    let target = PodProxyWaitTarget {
+        generation: 1,
+        pod_name,
+        pod_uid: Some(pod_uid),
+    };
+    let outcome = wait_ip_with_kueue_action(
+        &substrate,
+        sandbox_id,
+        &target,
+        Duration::from_millis(160),
+        KueueAdmissionTimeoutAction::DetectOwnedPod,
+    )
+    .await?;
+    driver.await?;
+    assert!(
+        matches!(outcome, PodIpWaitOutcome::TimedOut),
+        "missing resourceVersion must not report KueueAdmissionTimedOut"
+    );
+    assert!(requests_matching(&log, &Method::DELETE).is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reflector_kueue_admission_timeout_ignores_non_kueue_scheduling_gate()
+-> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-other-gate-g1", "other-gate-uid");
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+
+    let (client, log) =
+        scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+    let (mut substrate, writer, events_tx) =
+        build_reflector_substrate(db.pool.clone(), client, None);
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(50));
+
+    let gated_pod = gated_pending_pod(
+        pod_name,
+        pod_uid,
+        sandbox_id,
+        "example.com/custom-gate",
+        Some(KUEUE_GATED_RV),
+        true,
+    );
+    let driver_tx = events_tx.clone();
+    let driver = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        apply_pod(&writer, &driver_tx, pod_name, gated_pod);
+    });
+
+    let target = PodProxyWaitTarget {
+        generation: 1,
+        pod_name,
+        pod_uid: Some(pod_uid),
+    };
+    let outcome = wait_ip_with_kueue_action(
+        &substrate,
+        sandbox_id,
+        &target,
+        Duration::from_millis(160),
+        KueueAdmissionTimeoutAction::DetectOwnedPod,
+    )
+    .await?;
+    driver.await?;
+    assert!(
+        matches!(outcome, PodIpWaitOutcome::TimedOut),
+        "non-Kueue scheduling gate must not trigger KueueAdmissionTimedOut"
+    );
+    assert!(requests_matching(&log, &Method::DELETE).is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reflector_kueue_gated_pod_admitted_before_timeout_succeeds_without_delete()
+-> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-kueue-admitted-g1", "kueue-admitted-uid");
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+
+    let (client, log) =
+        scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+    let (mut substrate, writer, events_tx) =
+        build_reflector_substrate(db.pool.clone(), client, None);
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_secs(2));
+
+    let gated_pod = kueue_gated_pending_pod(pod_name, pod_uid, sandbox_id);
+    let driver = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        apply_pod(&writer, &events_tx, pod_name, gated_pod);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut admitted = sandbox_pod(
+            pod_name,
+            pod_uid,
+            sandbox_id,
+            1,
+            "Running",
+            Some("10.0.0.42"),
+        );
+        admitted.spec.get_or_insert_with(Default::default).node_name =
+            Some(WORKER_NODE.to_string());
+        apply_pod(&writer, &events_tx, pod_name, admitted);
+    });
+
+    let target = PodProxyWaitTarget {
+        generation: 1,
+        pod_name,
+        pod_uid: Some(pod_uid),
+    };
+    let (ip, _) = wait_create_ip(&substrate, sandbox_id, &target, Duration::from_secs(2))
+        .await?
+        .expect("admitted pod must resolve an IP");
+    driver.await?;
+    assert_eq!(ip.to_string(), "10.0.0.42");
+    assert!(requests_matching(&log, &Method::DELETE).is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reflector_kueue_timeout_preserves_unschedulable_for_non_gated_pod() -> Result<(), BoxError>
+{
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-non-gated-unsched-g1", "non-gated-unsched-uid");
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+
+    let (client, log) =
+        scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+    let (mut substrate, writer, events_tx) =
+        build_reflector_substrate(db.pool.clone(), client, None);
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(80));
+
+    let driver = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        let mut pod = sandbox_pod(pod_name, pod_uid, sandbox_id, 1, "Pending", None);
+        pod.spec.as_mut().unwrap().node_name = None;
+        pod.status.as_mut().unwrap().conditions = Some(vec![PodCondition {
+            type_: "PodScheduled".to_string(),
+            status: "False".to_string(),
+            reason: Some("Unschedulable".to_string()),
+            message: Some("0/3 nodes are available: Insufficient cpu.".to_string()),
+            ..Default::default()
+        }]);
+        apply_pod(&writer, &events_tx, pod_name, pod);
+    });
+
+    let target = PodProxyWaitTarget {
+        generation: 1,
+        pod_name,
+        pod_uid: Some(pod_uid),
+    };
+    let err = wait_create_ip(&substrate, sandbox_id, &target, Duration::from_secs(2))
+        .await
+        .expect_err("non-gated unschedulable pod must still fail as Unschedulable");
+    driver.await?;
+    assert!(matches!(err, SubstrateError::Unschedulable { .. }));
+    assert!(requests_matching(&log, &Method::DELETE).is_empty());
+    assert_no_kube_gets_or_watches(&log);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reflector_kueue_timeout_none_preserves_default_behavior_for_gated_pod()
+-> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-kueue-none-g1", "kueue-none-uid");
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+
+    let (client, log) =
+        scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+    let (substrate, writer, events_tx) = build_reflector_substrate(db.pool.clone(), client, None);
+    assert!(substrate.k8s.kueue_admission_timeout.is_none());
+
+    let gated_pod = kueue_gated_pending_pod(pod_name, pod_uid, sandbox_id);
+    let driver_tx = events_tx.clone();
+    let driver = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        apply_pod(&writer, &driver_tx, pod_name, gated_pod);
+    });
+
+    let target = PodProxyWaitTarget {
+        generation: 1,
+        pod_name,
+        pod_uid: Some(pod_uid),
+    };
+    let resolved =
+        wait_create_ip(&substrate, sandbox_id, &target, Duration::from_millis(120)).await?;
+    driver.await?;
+    assert!(
+        resolved.is_none(),
+        "without kueue_admission_timeout, gated pod should keep waiting until the caller deadline"
+    );
+    assert!(requests_matching(&log, &Method::DELETE).is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reflector_kueue_timeout_observe_only_does_not_delete_gated_pod() -> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-kueue-observe-g1", "kueue-observe-uid");
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+
+    let (client, log) =
+        scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+    let (mut substrate, writer, events_tx) =
+        build_reflector_substrate(db.pool.clone(), client, None);
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(30));
+
+    let gated_pod = kueue_gated_pending_pod(pod_name, pod_uid, sandbox_id);
+    let driver_tx = events_tx.clone();
+    let driver = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        apply_pod(&writer, &driver_tx, pod_name, gated_pod);
+    });
+
+    let target = PodProxyWaitTarget {
+        generation: 1,
+        pod_name,
+        pod_uid: Some(pod_uid),
+    };
+    let resolved = wait_ip_with_kueue_action(
+        &substrate,
+        sandbox_id,
+        &target,
+        Duration::from_millis(120),
+        KueueAdmissionTimeoutAction::ObserveOnly,
+    )
+    .await?;
+    driver.await?;
+    assert!(
+        matches!(resolved, PodIpWaitOutcome::TimedOut),
+        "observe-only wait (wake / joined create) must not report KueueAdmissionTimedOut"
+    );
+    assert!(
+        requests_matching(&log, &Method::DELETE).is_empty(),
+        "observe-only wait must never delete a Kueue-gated pod"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reflector_kueue_timeout_unpinned_pod_uid_does_not_delete_gated_pod() -> Result<(), BoxError>
+{
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-kueue-unpinned-g1", "kueue-unpinned-uid");
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+
+    let (client, log) =
+        scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+    let (mut substrate, writer, events_tx) =
+        build_reflector_substrate(db.pool.clone(), client, None);
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(30));
+
+    let gated_pod = kueue_gated_pending_pod(pod_name, pod_uid, sandbox_id);
+    let driver_tx = events_tx.clone();
+    let driver = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        apply_pod(&writer, &driver_tx, pod_name, gated_pod);
+    });
+
+    let target = PodProxyWaitTarget {
+        generation: 1,
+        pod_name,
+        pod_uid: None,
+    };
+    let resolved = wait_ip_with_kueue_action(
+        &substrate,
+        sandbox_id,
+        &target,
+        Duration::from_millis(120),
+        KueueAdmissionTimeoutAction::DetectOwnedPod,
+    )
+    .await?;
+    driver.await?;
+    assert!(
+        matches!(resolved, PodIpWaitOutcome::TimedOut),
+        "wait without a pinned pod_uid must not report KueueAdmissionTimedOut"
+    );
+    assert!(
+        requests_matching(&log, &Method::DELETE).is_empty(),
+        "wait without a pinned pod_uid must never delete a Kueue-gated pod"
+    );
+    Ok(())
+}
+
+#[test]
+fn kueue_gate_timer_resets_when_pod_uid_changes() {
+    let mut timer = KueueGateTimer::default();
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(5);
+    let t2 = t0 + Duration::from_secs(12);
+
+    assert_eq!(timer.record_gated(Some("uid-1"), t0), t0);
+    assert!(timer.matches_uid(Some("uid-1")));
+    assert_eq!(timer.record_gated(Some("uid-1"), t1), t0);
+
+    // A same-name replacement pod observed without an intervening absent event
+    // must start a fresh timer rather than inheriting the predecessor's `since`.
+    assert!(!timer.matches_uid(Some("uid-2")));
+    assert_eq!(timer.record_gated(Some("uid-2"), t2), t2);
+    assert!(timer.matches_uid(Some("uid-2")));
+    assert!(!timer.matches_uid(Some("uid-1")));
+    assert_eq!(timer.since(), Some(t2));
+
+    timer.clear();
+    assert_eq!(timer.since(), None);
+    assert!(!timer.matches_uid(Some("uid-2")));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fallback_kueue_missing_rv_yields_and_valid_snapshot_times_out() -> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-kueue-missing-rv-g1", "kueue-missing-rv-uid");
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+
+    let mut missing_rv_pod = kueue_gated_pending_pod(pod_name, pod_uid, sandbox_id);
+    missing_rv_pod.metadata.resource_version = None;
+    let valid_pod = kueue_gated_pending_pod(pod_name, pod_uid, sandbox_id);
+    let expected_path = pod_path(pod_name);
+    let get_calls = Arc::new(AtomicUsize::new(0));
+    let get_calls_handler = Arc::clone(&get_calls);
+    let (client, log) = scripted_kube_client(move |req| {
+        if req.method == Method::GET && req.path == expected_path {
+            let n = get_calls_handler.fetch_add(1, Ordering::SeqCst);
+            return if n == 0 {
+                pod_reply(&missing_rv_pod)
+            } else {
+                pod_reply(&valid_pod)
+            };
+        }
+        kube_status(StatusCode::BAD_REQUEST, "BadRequest")
+    });
+
+    // Empty reflector cache + faulted watch so only fallback GETs observe the pod.
+    let (mut substrate, writer, _events_tx) =
+        build_reflector_substrate(db.pool.clone(), client, None);
+    writer.lock().unwrap().mark_watch_error();
+    substrate.budgets.readiness_quiet_reflector = Duration::from_millis(10);
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(30));
+
+    let target = PodProxyWaitTarget {
+        generation: 1,
+        pod_name,
+        pod_uid: Some(pod_uid),
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_ip_with_kueue_action(
+            &substrate,
+            sandbox_id,
+            &target,
+            Duration::from_secs(2),
+            KueueAdmissionTimeoutAction::DetectOwnedPod,
+        ),
+    )
+    .await
+    .map_err(
+        |_| "fallback wait hung or spun instead of yielding after missing resourceVersion",
+    )??;
+
+    match outcome {
+        PodIpWaitOutcome::KueueAdmissionTimedOut(timeout) => {
+            assert_eq!(timeout.pod_uid, PodUid::parse(pod_uid)?);
+            assert_eq!(timeout.resource_version.as_str(), KUEUE_GATED_RV);
+        }
+        other => {
+            panic!("expected KueueAdmissionTimedOut once valid snapshot arrived, got {other:?}")
+        }
+    }
+    let gets = requests_matching(&log, &Method::GET);
+    assert!(
+        gets.len() >= 2 && gets.len() <= 5,
+        "loop must yield after missing resourceVersion and observe the valid snapshot without spinning; got {} GETs",
+        gets.len()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn kueue_admission_timeout_respects_readiness_deadline_order() -> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+
+    // Case 1: deadline < due, including a late wake past both instants -> TimedOut.
+    let sandbox_id_1 = SandboxId::new();
+    let (pod_name_1, pod_uid_1) = ("space-sbx-kueue-dl-before-due-g1", "kueue-dl-before-due");
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id_1, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id_1, 1, pod_name_1, pod_uid_1, None, true)
+        .await?;
+    let (client_1, _) =
+        scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+    let (mut substrate_1, writer_1, events_tx_1) =
+        build_reflector_substrate(db.pool.clone(), client_1, None);
+    substrate_1.k8s.kueue_admission_timeout = Some(Duration::from_millis(80));
+    apply_pod(
+        &writer_1,
+        &events_tx_1,
+        pod_name_1,
+        kueue_gated_pending_pod(pod_name_1, pod_uid_1, sandbox_id_1),
+    );
+    let target_1 = PodProxyWaitTarget {
+        generation: 1,
+        pod_name: pod_name_1,
+        pod_uid: Some(pod_uid_1),
+    };
+    let (obs_tx, _obs_rx) = tokio::sync::watch::channel(None);
+    let mut pre_seeded_timer = KueueGateTimer::default();
+    // Pause the Tokio clock after DB setup so Case 1 polls the reflector wait
+    // to its pending timer before either deadline, then advances past both
+    // `deadline_1` (20ms) and `kueue_due` (80ms) on the same controlled clock.
+    tokio::time::pause();
+    let now = Instant::now();
+    pre_seeded_timer.record_gated(Some(pod_uid_1), now);
+    let deadline_1 = now + Duration::from_millis(20);
+    let wait_fut = substrate_1.reflect_until_pod_ip_assigned(
+        sandbox_id_1,
+        &target_1,
+        deadline_1,
+        &obs_tx,
+        PreIpWaitOptions {
+            handoff: None,
+            kueue_timeout_action: KueueAdmissionTimeoutAction::DetectOwnedPod,
+            refused_kueue_rvs: None,
+            kueue_gate_timer: Some(&mut pre_seeded_timer),
+        },
+    );
+    tokio::pin!(wait_fut);
+    tokio::select! {
+        biased;
+        res = &mut wait_fut => {
+            panic!("wait must park on its pending timer before either deadline, got {res:?}");
+        }
+        _ = tokio::task::yield_now() => {}
+    }
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let outcome_1 = wait_fut.await?;
+    tokio::time::resume();
+    assert!(
+        matches!(outcome_1, ReflectPodIpOutcome::TimedOut),
+        "when deadline < kueue_due, even a late wake past both instants must return TimedOut, got {outcome_1:?}"
+    );
+
+    // Case 2: due < deadline -> KueueAdmissionTimedOut.
+    let sandbox_id_2 = SandboxId::new();
+    let (pod_name_2, pod_uid_2) = ("space-sbx-kueue-due-before-dl-g1", "kueue-due-before-dl");
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id_2, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id_2, 1, pod_name_2, pod_uid_2, None, true)
+        .await?;
+    let (client_2, _) =
+        scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+    let (mut substrate_2, writer_2, events_tx_2) =
+        build_reflector_substrate(db.pool.clone(), client_2, None);
+    substrate_2.k8s.kueue_admission_timeout = Some(Duration::from_millis(30));
+    apply_pod(
+        &writer_2,
+        &events_tx_2,
+        pod_name_2,
+        kueue_gated_pending_pod(pod_name_2, pod_uid_2, sandbox_id_2),
+    );
+    let target_2 = PodProxyWaitTarget {
+        generation: 1,
+        pod_name: pod_name_2,
+        pod_uid: Some(pod_uid_2),
+    };
+    let outcome_2 = wait_ip_with_kueue_action(
+        &substrate_2,
+        sandbox_id_2,
+        &target_2,
+        Duration::from_millis(300),
+        KueueAdmissionTimeoutAction::DetectOwnedPod,
+    )
+    .await?;
+    assert!(
+        matches!(outcome_2, PodIpWaitOutcome::KueueAdmissionTimedOut(_)),
+        "when kueue_due < deadline, wait must return KueueAdmissionTimedOut, got {outcome_2:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fallback_get_bounded_by_kueue_due_rechecks_pinned_pod() -> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-kueue-slow-fb-g1", "kueue-slow-fb-uid");
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    insert_running_k8s_execution(&db.pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
+
+    let gated_pod = kueue_gated_pending_pod(pod_name, pod_uid, sandbox_id);
+    let expected_path = pod_path(pod_name);
+    let get_calls = Arc::new(AtomicUsize::new(0));
+    let get_calls_handler = Arc::clone(&get_calls);
+    let (client, _log) = scripted_kube_client_async(move |req| {
+        let expected_path = expected_path.clone();
+        let gated_pod = gated_pod.clone();
+        let get_calls_handler = Arc::clone(&get_calls_handler);
+        async move {
+            if req.method == Method::GET && req.path == expected_path {
+                let n = get_calls_handler.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return pod_reply(&gated_pod);
+                }
+                // Stall subsequent fallback GETs past the readiness deadline to
+                // verify the fallback budget is clamped to `kueue_due`.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                return pod_reply(&gated_pod);
+            }
+            kube_status(StatusCode::BAD_REQUEST, "BadRequest")
+        }
+    });
+
+    let (mut substrate, writer, _events_tx) =
+        build_reflector_substrate(db.pool.clone(), client, None);
+    writer.lock().unwrap().mark_watch_error();
+    substrate.budgets.readiness_quiet_reflector = Duration::from_millis(10);
+    substrate.budgets.readiness_pod_get = Duration::from_secs(5);
+    // Exceed the 250ms fast fallback poll interval so GET #2 actually enters
+    // the stalled handler before `kueue_due` fires and bounds it.
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(400));
+
+    let target = PodProxyWaitTarget {
+        generation: 1,
+        pod_name,
+        pod_uid: Some(pod_uid),
+    };
+    let started = Instant::now();
+    let outcome = wait_ip_with_kueue_action(
+        &substrate,
+        sandbox_id,
+        &target,
+        Duration::from_secs(3),
+        KueueAdmissionTimeoutAction::DetectOwnedPod,
+    )
+    .await?;
+    let elapsed = started.elapsed();
+
+    match outcome {
+        PodIpWaitOutcome::KueueAdmissionTimedOut(timeout) => {
+            assert_eq!(timeout.pod_uid, PodUid::parse(pod_uid)?);
+            assert_eq!(timeout.resource_version.as_str(), KUEUE_GATED_RV);
+        }
+        other => {
+            panic!("slow fallback GET must wake at kueue_due and recheck pinned pod, got {other:?}")
+        }
+    }
+    assert!(
+        get_calls.load(Ordering::SeqCst) >= 2,
+        "GET #2 must enter the stalled handler before kueue_due bounds it; got {} GETs",
+        get_calls.load(Ordering::SeqCst)
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "expected wake near kueue_due (400ms), not burning readiness budget (3s); took {elapsed:?}"
+    );
     Ok(())
 }

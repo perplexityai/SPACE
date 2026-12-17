@@ -635,7 +635,13 @@ impl KubernetesSubstrate {
                 .fallback_resolve_pod_ip_for_readiness(
                     sandbox_id,
                     target,
-                    (deadline, true, unverified_term.is_some(), None),
+                    crate::pod_ops::ReadinessFallbackLookup {
+                        deadline,
+                        bypass_settled_cache: true,
+                        for_terminal_or_absent: unverified_term.is_some(),
+                        skipped_cached: None,
+                        refused_kueue_rvs: None,
+                    },
                     &permit,
                     &observed,
                     (&mut state.fallback_since, &mut unseen_dispatched),
@@ -651,7 +657,7 @@ impl KubernetesSubstrate {
                     return Ok(());
                 }
                 Ok((
-                    fb @ (ReadinessFallback::Ip(..) | ReadinessFallback::PendingAlive),
+                    fb @ (ReadinessFallback::Ip(..) | ReadinessFallback::PendingAlive(_)),
                     persisted_state,
                 )) => {
                     let term_unconfirmed = unverified_term.is_some() && persisted_state.is_none();
@@ -674,7 +680,7 @@ impl KubernetesSubstrate {
                             state.live_published = (resolved.1 == PodIpSource::Published)
                                 .then_some((Some(resolved.0), rv));
                         }
-                        ReadinessFallback::PendingAlive
+                        ReadinessFallback::PendingAlive(_)
                             if term_unconfirmed
                                 || (prev_uid.is_some() && state.tracked_uid != prev_uid)
                                 || state
