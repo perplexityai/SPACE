@@ -110,6 +110,7 @@ fn node(sandbox_dir: &SandboxDir, release: NodeRelease, requests: &Requests) -> 
             Ok(CloneCapabilitiesResponse {
                 prepared_clone_disposal: true,
                 staged_checkpoint_disk: release != NodeRelease::WithoutTheBit,
+                attempt_disk_launch: false,
             })
         },
     );

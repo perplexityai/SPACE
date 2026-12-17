@@ -328,6 +328,9 @@ impl NodeManagerService {
         {
             super::trusted_paths::validate_rootfs_device(sandbox_id, path)?;
         }
+        self.attempt_disk_gate
+            .require_open(req.launch_disk_source.is_some())?;
+        let launch_disk = super::launch_source::launch_disk(req)?;
         let (runtime, requested_runtime) =
             parse_runtime_request(&req.runtime, req.requested_execution.as_ref())?;
         let selection_mode = parse_execution_selection_mode(req.execution_selection_mode)?;
@@ -358,6 +361,11 @@ impl NodeManagerService {
             ));
         }
         let standalone = runtime == pplx_space_execution_spec::RuntimeKind::CloudHypervisor;
+        if standalone && launch_disk.is_some() {
+            return Err(Status::failed_precondition(
+                "only Firecracker boots from an attempt disk",
+            ));
+        }
         if standalone && self.disk_io_ceiling.configured().is_some() {
             return Err(Status::failed_precondition(
                 "runtime does not support a live node disk-I/O ceiling",
@@ -446,6 +454,15 @@ impl NodeManagerService {
                 super::runtime::firecracker_before_jail_rebuild(&observed_id)
             })
             .await?;
+        // An ordinary launch, cold or adopting, waits out a pending trial: its
+        // VM would write `instance/` behind the clone or join the trial.
+        match launch_disk.clone() {
+            Some(disk) if existing_pid.is_some() => {
+                super::commit_exchange::require_resident_boots(disk).await?
+            }
+            Some(_) => {}
+            None => super::launch_source::refuse_pending_trial(sandbox_id).await?,
+        }
         if let Some(pid) = existing_pid {
             self.adopt_validated_lease(sandbox_id, &lease)?;
             self.pool
@@ -548,14 +565,12 @@ impl NodeManagerService {
         let instance_dir = format!("{CACHE_DIR}/{sandbox_id}/instance");
         let jail_dir = jail_root.clone();
         spawn_lifecycle_blocking(&_lifecycle_permit, move || {
-            let source = match &rootfs_device {
-                Some(device) => super::trusted_paths::open_rootfs_device(Path::new(device))?,
-                None => open_instance_rootfs(Path::new(&instance_dir))?,
+            let source = || match (&rootfs_device, &launch_disk) {
+                (Some(device), _) => super::trusted_paths::open_rootfs_device(Path::new(device)),
+                (None, Some(disk)) => super::launch_source::open_clone_rootfs(disk),
+                (None, None) => open_instance_rootfs(Path::new(&instance_dir)),
             };
-            let jail = super::trusted_paths::open_directory(Path::new(&jail_dir))?;
-            let target =
-                super::trusted_paths::open_bind_target(&jail, std::ffi::OsStr::new("rootfs.ext4"))?;
-            super::trusted_paths::bind_pinned_files(&source, &target)
+            super::launch_source::bind_rootfs(source, Path::new(&jail_dir))
         })
         .await
         .map_err(|e| Status::internal(format!("bind rootfs task failed: {e}")))??;
@@ -878,6 +893,8 @@ impl NodeManagerService {
         let req = request.get_ref();
         let sandbox_id = &req.sandbox_id;
         validate_sandbox_id(sandbox_id)?;
+        self.attempt_disk_gate
+            .require_open(req.launch_disk_source.is_some())?;
         if let Some(size_mib) = req.rootfs_size_mb {
             validate_rootfs_mib(size_mib)
                 .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -909,9 +926,23 @@ impl NodeManagerService {
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
         let uid = ownership.lease.sandbox_uid;
         let cache_paths = prepare_sandbox_cache_paths(sandbox_id);
-        let cache_dir = cache_paths.instance_dir;
+        // An attempt's disk clone stands in for instance/, which this
+        // preparation then never opens, resizes or reowns.
+        let attempt_disk =
+            super::launch_source::resolve_clone_dir(sandbox_id, req.launch_disk_source.as_ref())
+                .await?;
+        if attempt_disk.is_none() {
+            super::launch_source::refuse_pending_trial(sandbox_id).await?;
+        } else if req.rootfs_size_mb.is_some() {
+            return Err(Status::invalid_argument(
+                "an attempt disk keeps its origin's size, so rootfs_size_mb isn't allowed",
+            ));
+        }
+        let (cache_dir, rootfs_path) = match attempt_disk.as_ref().map(|disk| disk.clone_dir()) {
+            Some(clone) => (clone.clone(), format!("{clone}/rootfs.ext4")),
+            None => (cache_paths.instance_dir, cache_paths.rootfs),
+        };
         let run_dir = format!("{RUN_DIR}/{sandbox_id}");
-        let rootfs_path = cache_paths.rootfs;
         let config_path = format!("{run_dir}/vm-config.json");
         let log_path = format!("{run_dir}/fc.log");
         let sandbox_cache_dir = cache_paths.sandbox_dir;
@@ -974,7 +1005,12 @@ impl NodeManagerService {
                 }
                 // Always ensure run directory exists (needed for vm-config.json, logs, sockets)
                 super::trusted_paths::create_directory(Path::new(&run_dir_b))?;
-                if prepared_rootfs {
+                if let Some(disk) = attempt_disk.as_ref() {
+                    // Revalidated under preparation ownership and changed only
+                    // through its pinned descriptors.
+                    super::launch_source::prepare_pinned_clone(disk, uid)?;
+                    super::trusted_paths::create_directory(Path::new(&snapshots_dir_b))?;
+                } else if prepared_rootfs {
                     // A privileged local builder committed this exact file while
                     // node-manager held disk admission. The marker is the explicit
                     // handoff that permits skipping the template clone.
@@ -1043,7 +1079,7 @@ impl NodeManagerService {
                     }
                 }
 
-                if std::path::Path::new(&rootfs_path_b).exists() {
+                if attempt_disk.is_none() && std::path::Path::new(&rootfs_path_b).exists() {
                     validate_materialized_rootfs(std::path::Path::new(&rootfs_path_b))?;
                 }
 
@@ -1068,6 +1104,9 @@ impl NodeManagerService {
                 for path in
                     prepare_sandbox_owned_paths(&cache_dir_b, &rootfs_path_b, &config_path_b)
                 {
+                    if attempt_disk.is_some() && path != config_path_b {
+                        continue;
+                    }
                     if std::path::Path::new(path).exists() {
                         chown_path_blocking(path, uid, uid)?;
                     }
@@ -1079,7 +1118,9 @@ impl NodeManagerService {
                     ensure_sandbox_artifact_dir_permissions(&sandbox_cache_dir_b)?;
                     // Discovery of a retained rootfs runs as sandbox-manager,
                     // independently of the VM's per-sandbox owner.
-                    ensure_sandbox_instance_traversal(&cache_dir_b)?;
+                    if attempt_disk.is_none() {
+                        ensure_sandbox_instance_traversal(&cache_dir_b)?;
+                    }
                     ensure_sandbox_artifact_dir_permissions(&snapshots_dir_b)?;
                 }
 
@@ -1226,6 +1267,13 @@ fn resize_guest_disk(
     let mut resize = crate::host_command::Command::new("resize2fs");
     resize.arg(&pinned);
     run_rootfs_resize_command("resize2fs", &mut resize, |_| false)
+}
+
+pub(super) fn validate_rootfs_file(rootfs: &std::fs::File) -> Result<(), Status> {
+    let metadata = rootfs.metadata().map_err(super::artifact_fs::error)?;
+    validate_rootfs_bytes(metadata.len())
+        .map(drop)
+        .map_err(|error| Status::failed_precondition(error.to_string()))
 }
 
 pub(super) fn validate_materialized_rootfs(rootfs_path: &std::path::Path) -> Result<(), Status> {

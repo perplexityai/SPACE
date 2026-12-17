@@ -412,6 +412,7 @@ pub(in crate::service::runtime_upgrade) fn node_restoring_cow_only_copies(
                 pplx_space_node_mgr_client::proto::CloneCapabilitiesResponse {
                     prepared_clone_disposal: false,
                     staged_checkpoint_disk: supported,
+                    attempt_disk_launch: false,
                 },
             )
         },

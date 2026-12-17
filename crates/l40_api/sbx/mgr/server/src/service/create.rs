@@ -1124,6 +1124,7 @@ impl SandboxManagerService {
                     as i32,
                 artifact_template: Some(sandbox.template.clone()),
                 content_hash: sandbox.template_hash.clone(),
+                launch_disk_source: None,
             })
             .instrument(tracing::info_span!(
                 "sbxmgr.restore.node.prepare_sandbox",
@@ -1263,6 +1264,7 @@ impl SandboxManagerService {
                         execution_selection_mode: pplx_space_execution_common::proto::ExecutionSelectionMode::PersistedStateRestore
                             as i32,
                         rootfs_block_device_path: rootfs_block_device_path.clone(),
+                        launch_disk_source: None,
                     })
                     .instrument(tracing::info_span!(
                         "sbxmgr.restore.node.launch_firecracker",

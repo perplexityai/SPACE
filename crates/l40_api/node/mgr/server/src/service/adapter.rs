@@ -80,6 +80,7 @@ impl NodeManager for NodeManagerService {
         Ok(Response::new(CloneCapabilitiesResponse {
             prepared_clone_disposal: true,
             staged_checkpoint_disk: true,
+            attempt_disk_launch: true,
         }))
     }
 
@@ -396,6 +397,20 @@ impl NodeManager for NodeManagerService {
         request: Request<RestoreInstanceSnapshotRequest>,
     ) -> Result<Response<RestoreInstanceSnapshotResponse>, Status> {
         NodeManagerService::restore_instance_snapshot(self, request).await
+    }
+
+    async fn commit_attempt_disk(
+        &self,
+        request: Request<crate::proto::CommitAttemptDiskRequest>,
+    ) -> Result<Response<crate::proto::CommitAttemptDiskResponse>, Status> {
+        NodeManagerService::commit_attempt_disk(self, request).await
+    }
+
+    async fn inspect_attempt_disk(
+        &self,
+        request: Request<crate::proto::InspectAttemptDiskRequest>,
+    ) -> Result<Response<crate::proto::InspectAttemptDiskResponse>, Status> {
+        NodeManagerService::inspect_attempt_disk(self, request).await
     }
 
     async fn get_disk_usage(

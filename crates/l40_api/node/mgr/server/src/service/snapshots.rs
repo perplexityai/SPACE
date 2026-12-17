@@ -57,7 +57,27 @@ fn capture_instance_snapshot(
     name: &std::ffi::OsStr,
     writable: bool,
     encrypted: bool,
+    resident_trial: impl FnOnce() -> Result<(), Status>,
 ) -> Result<(), Status> {
+    // A pending trial's VM writes its clone, so instance/ would miss them.
+    resident_trial()?;
+    let attempt = super::launch_source::is_attempt_name(name);
+    super::attempt_disk_gate::refuse_encrypted_clone(attempt, encrypted)?;
+    // The caller's probe reads only cow.luks; a pool disk's cow.plain is
+    // refused here too, matching the launch-side check.
+    let markers = if attempt {
+        super::launch_source::ENCRYPTED_DISK_FILES.as_slice()
+    } else {
+        &[]
+    };
+    for file in markers {
+        let marked = match std::fs::symlink_metadata(instance_dir.join(file)) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(super::artifact_fs::error(error)),
+        };
+        super::attempt_disk_gate::refuse_encrypted_clone(attempt, marked)?;
+    }
     if !instance_dir.exists() {
         return Err(Status::not_found(format!(
             "instance dir not found: {}",
@@ -480,6 +500,7 @@ impl NodeManagerService {
                         selected_environment,
                     )
                     .await?;
+                super::commit_exchange::refuse_resident_trial(req.sandbox_id.as_str()).await?;
                 let execution = service
                     .recorded_execution(req.sandbox_id.as_str().to_owned())
                     .await?;
@@ -1048,6 +1069,8 @@ impl NodeManagerService {
         let req = request.get_ref();
         validate_sandbox_id(&req.sandbox_id)?;
         validate_snapshot_name(&req.snapshot_name)?;
+        let attempt = super::launch_source::is_attempt_name(req.snapshot_name.as_ref());
+        self.attempt_disk_gate.require_open(attempt)?;
         let gate = self.lock_sandbox_cgroups(&req.sandbox_id).await;
         self.check_filesystem_execution(&req.sandbox_id, req.execution_fence.as_ref())
             .await?;
@@ -1076,16 +1099,26 @@ impl NodeManagerService {
         })
         .await
         .map_err(|error| Status::unavailable(error.to_string()))?;
+        let create_id = req.sandbox_id.clone();
         let capture = self.off_runtime("create btrfs snapshot", move || {
             let name = Path::new(&snapshot_path)
                 .file_name()
                 .ok_or_else(|| super::artifact_fs::error("missing snapshot name"))?;
+            super::attempt_disk_gate::refuse_live_clone(name, || {
+                Ok(super::runtime::firecracker_before_jail_rebuild(&create_id)?.is_some())
+            })?;
             capture_instance_snapshot(
                 Path::new(&instance_dir),
                 Path::new(&snapshots_dir),
                 name,
                 writable,
                 encrypted,
+                || {
+                    super::commit_exchange::refuse_resident_trial_at(
+                        &pplx_space_host_layout::paths::jail_root(&create_id),
+                        Path::new(&format!("{CACHE_DIR}/{create_id}")),
+                    )
+                },
             )?;
             Ok(Response::new(CreateBtrfsSnapshotResponse {}))
         });
@@ -1113,21 +1146,23 @@ impl NodeManagerService {
 
         let guard = self.lock_sandbox_artifacts(&req.sandbox_id).await?;
         let claim = self.claim_sandbox_mutation(&req.sandbox_id)?;
+        let sandbox_id = req.sandbox_id.clone();
         self.off_runtime("delete btrfs snapshot", move || {
             let _ownership = (guard, claim);
-            if !std::path::Path::new(&snapshot_path).exists() {
-                return Err(Status::not_found(format!(
+            let jail = pplx_space_host_layout::paths::jail_root(&sandbox_id);
+            let deleted = super::commit_exchange::delete_unless_booted(
+                &jail,
+                Path::new(&snapshot_path),
+                |_| {
+                    delete_cache_artifact_at(&snapshot_path).map_err(|error| {
+                        Status::internal(format!("delete snapshot {snapshot_path}: {error}"))
+                    })
+                },
+            );
+            match deleted? {
+                true => Ok(Response::new(DeleteBtrfsSnapshotResponse {})),
+                false => Err(Status::not_found(format!(
                     "snapshot not found: {snapshot_path}"
-                )));
-            }
-
-            match delete_cache_artifact_at(&snapshot_path) {
-                Ok(true) => Ok(Response::new(DeleteBtrfsSnapshotResponse {})),
-                Ok(false) => Err(Status::not_found(format!(
-                    "snapshot not found: {snapshot_path}"
-                ))),
-                Err(error) => Err(Status::internal(format!(
-                    "delete snapshot {snapshot_path}: {error}"
                 ))),
             }
         })
@@ -1179,21 +1214,35 @@ impl NodeManagerService {
             .map(|id| self.claim_sandbox_mutation(id))
             .transpose()?;
 
+        let booted_check = sandbox_id.map(str::to_owned);
         self.off_runtime("delete cache artifact", move || {
             let _permit = permit;
             let _guard = guard;
             let _claim = claim;
-            if !std::path::Path::new(&local_path).exists() {
+            let checked = match booted_check.as_deref() {
+                Some(id) => {
+                    super::commit_exchange::refuse_if_booted_artifact(id, Path::new(&local_path))?
+                }
+                None => None,
+            };
+            if !Path::new(&local_path)
+                .try_exists()
+                .map_err(super::artifact_fs::error)?
+            {
                 return Ok(Response::new(DeleteCacheArtifactResponse {
                     was_present: false,
                 }));
             }
 
-            delete_cache_artifact_at(&local_path)
-                .map(|was_present| Response::new(DeleteCacheArtifactResponse { was_present }))
-                .map_err(|error| {
+            match &checked {
+                Some(checked) => {
+                    super::commit_exchange::remove_checked(checked, Path::new(&local_path))
+                }
+                None => delete_cache_artifact_at(&local_path).map_err(|error| {
                     Status::internal(format!("delete cache artifact {local_path}: {error}"))
-                })
+                }),
+            }
+            .map(|was_present| Response::new(DeleteCacheArtifactResponse { was_present }))
         })
         .await
     }
@@ -1281,6 +1330,7 @@ impl NodeManagerService {
             let sandbox = super::trusted_paths::open_directory(Path::new(&format!(
                 "{CACHE_DIR}/{sandbox_id}"
             )))?;
+            super::commit_exchange::refuse_restore_of_trial_clone(&snapshot_name)?;
             restore_instance_snapshot_in(
                 &sandbox,
                 &snapshot_name,
@@ -1308,7 +1358,10 @@ impl NodeManagerService {
                     }
                     let target_ts = extract_timestamp(target_name);
                     let snap_ts = extract_timestamp(&name);
+                    // An attempt disk isn't on the timeline; it's a trial
+                    // or a commit's displaced copy, never a rollback's.
                     if snap_ts > target_ts
+                        && !super::launch_source::is_attempt_name(&entry)
                         && super::artifact_fs::remove_at(&snapshots, &entry).is_ok()
                     {
                         pruned.push(name);
@@ -1373,6 +1426,7 @@ impl NodeManagerService {
             let sandbox = super::trusted_paths::open_directory(Path::new(&format!(
                 "{CACHE_DIR}/{sandbox_id}"
             )))?;
+            super::commit_exchange::refuse_restore_of_trial_clone(&snapshot_name)?;
             // An upgrade's preserved copy of a staged encrypted checkpoint holds
             // only its COW.
             restore_instance_snapshot_in(
@@ -1463,7 +1517,7 @@ fn restore_instance_snapshot_in(
 /// is what the caller asked for and the parent's other content
 /// owns the dir entry.
 fn delete_cache_artifact_at(local_path: &str) -> std::io::Result<bool> {
-    if !std::path::Path::new(local_path).exists() {
+    if !Path::new(local_path).try_exists()? {
         return Ok(false);
     }
     delete_dir_btrfs_aware(local_path)?;
