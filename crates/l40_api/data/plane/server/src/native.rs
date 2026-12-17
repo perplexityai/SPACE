@@ -709,9 +709,12 @@ pub(super) async fn proxy_session(
     let (token, token_source) = token_from_headers_with_source(request.headers())
         .map_err(|MalformedToken| ProxyError::Unauthorized(INVALID_TOKEN_MESSAGE))?
         .ok_or(ProxyError::Unauthorized("data-plane token is required"))?;
-    if is_upgrade_request(request.headers()) && state.drain_started.is_cancelled() {
+    let upgrading = is_upgrade_request(request.headers());
+    if upgrading && state.drain_started.is_cancelled() {
         return Ok(native_draining_response(session_id.kind().as_str()));
     }
+    // An upgraded proxy checks the same session verdict as a WebSocket attach.
+    let revocation = upgrading.then(|| state.revocation_cache.hold(session_id));
     let mut preparation = crate::metrics::IngressPreparationObservation::default();
     let mut waiter = pplx_space_ingress_admission::IngressPreparationPermit::acquire(None)
         .map_err(|_| ProxyError::Upstream("ingress preparation capacity exhausted"))?;
@@ -737,7 +740,7 @@ pub(super) async fn proxy_session(
     let cdp_proxy_base = CdpProxyBase::from_headers(request.headers(), session_id);
     rewrite_proxy_request_for_ingress(&mut request, session_id, token_source)?;
     let kind = attached.kind.as_str();
-    let upgrade_stream_permit = if is_upgrade_request(request.headers()) {
+    let upgrade_stream_permit = if upgrading {
         // Again after the route lookup: SIGTERM may have landed while it ran.
         if state.drain_started.is_cancelled() {
             return Ok(native_draining_response(kind));
@@ -883,6 +886,7 @@ pub(super) async fn proxy_session(
         let shutdown_token = state.stream_shutdown_token.child_token();
         let upgrade_tasks = state.upgrade_tasks.clone();
         upgrade_tasks.spawn(async move {
+            let _revocation = revocation;
             let _stream_permit = stream_permit;
             let _completion = completion;
             match proxy_upgraded_session_connection(
