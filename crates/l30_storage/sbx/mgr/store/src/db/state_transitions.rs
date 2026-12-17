@@ -42,6 +42,8 @@ pub enum RollbackActivationEpisodeError {
     UnsupportedActivationState { state: SandboxState },
     #[error("an activation episode cannot roll back to quarantined")]
     QuarantinedTarget,
+    #[error("a restore upgrade's armed episode completes by its cleanup, not a rollback")]
+    RestoreUpgradeArmed,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1106,6 +1108,13 @@ fn rollback_activation_episode(
         return Err(RollbackActivationEpisodeError::QuarantinedTarget);
     }
     let tx = immediate_transaction(conn)?;
+    // It quarantines unless its resolver proves the checkpoint safe, so it
+    // stays armed for cleanup instead of writing the row back unchecked.
+    if cleanup_episode(&tx, id)?
+        .is_some_and(|episode| episode.id == cleanup_id && episode.is_restore_upgrade_armed())
+    {
+        return Err(RollbackActivationEpisodeError::RestoreUpgradeArmed);
+    }
     let changed = tx.execute(
         "UPDATE sandboxes
             SET state = ?1,
