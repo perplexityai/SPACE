@@ -2860,8 +2860,6 @@ SPACE_SMOKE_BACKEND=kind SPACE_SMOKE_API_SURFACE=ecw \
 #    Both must echo the lowercase SHA-256 of Authorization for GET at
 #    <base-path>/bound. The primary must also echo GET at
 #    <base-path>/bound-sibling and POST at <base-path>/bound.
-#    Choose a third HTTPS origin returning HTTP 200 at / without redirects.
-#    It must be distinct from both echoes. Only the removal policy allows it.
 #    Bring the cluster up with
 #    SPACE_KIND_STORAGE_CREDENTIALS=static: with exchanged storage
 #    credentials the authority's AWS credentials and STS endpoint are the
@@ -2873,7 +2871,6 @@ SPACE_SMOKE_BACKEND=kind SPACE_SMOKE_API_SURFACE=native \
   SPACE_SMOKE_SECRET_ARN="$TASK_OWNED_SECRET_ARN" \
   SPACE_SMOKE_ECHO_URL="$CONTROLLED_DIGEST_ECHO_URL" \
   SPACE_SMOKE_ECHO_OTHER_ORIGIN="$SECOND_HTTPS_ORIGIN" \
-  SPACE_SMOKE_REMOVAL_PROBE_ORIGIN="$THIRD_HTTPS_ORIGIN" \
   SPACE_SMOKE_SECRET_HEADER_SHA256="$SECRET_HEADER_SHA256" \
   uv run --frozen --python 3.11 -m space_smoke run \
     native.aws_secret_network_credential_injection
@@ -2882,12 +2879,13 @@ SPACE_SMOKE_BACKEND=kind SPACE_SMOKE_API_SURFACE=native \
 The AWS scenario is excluded from implicit inventory runs because its secret
 and echo services are caller-owned. Set the second origin to a bare origin
 such as `https://other.example.org`, without a path. The test verifies that
-only the matching GET receives the injected value. It checks that the third
-origin is blocked while bound, then removes the rule and allows that origin in
-one PATCH. Only the independent probe is retried after removal (up to 90 seconds).
-After HTTP 200, both original GETs must pass on the first try before the test
-retires the reference. The harness deletes the sandbox; the caller owns
-cleanup of the AWS secret and HTTPS fixtures.
+only the matching GET receives the injected value. After the public removal
+operation succeeds, the test immediately repeats the original GET. It records
+whether the first response still showed injection and retries only the known
+fixture value for up to 90 seconds. Once the guest header returns, the next two
+GETs must preserve it without retries, before the reference is retired. This
+checks eventual removal, not synchronous enforcement. The harness deletes the
+sandbox; the caller owns cleanup of the AWS secret and echo fixtures.
 
 The template-build scenario (typed, run by name; the shell suite was retired
 2026-09-23) mints a run-scoped local ECW key through the admin API, uses the

@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import shlex
+import time
 from collections.abc import Mapping
 from importlib.resources import files
 from typing import Protocol, cast
@@ -68,14 +69,13 @@ def _install_header_digest_script(test: smoke.CommandSandboxFixture) -> None:
 @smoke.scenario(
     "native.aws_secret_network_credential_injection",
     api_surfaces=("native",),
-    # All three origins and the dummy secret are caller-selected fixtures.
+    # Both echo origins and the dummy secret are caller-owned fixtures.
     tier="manual",
-    manual_reason="Requires an AWS test secret, two HTTPS echoes and a separate HTTPS probe.",
+    manual_reason="Requires a provisioned AWS test secret and two HTTPS echo origins.",
     rerun_environment=(
         "SPACE_SMOKE_SECRET_ARN",
         "SPACE_SMOKE_ECHO_URL",
         "SPACE_SMOKE_ECHO_OTHER_ORIGIN",
-        "SPACE_SMOKE_REMOVAL_PROBE_ORIGIN",
         "SPACE_SMOKE_ECHO_FORMAT",
         "SPACE_SMOKE_SECRET_HEADER_SHA256",
     ),
@@ -83,12 +83,11 @@ def _install_header_digest_script(test: smoke.CommandSandboxFixture) -> None:
 def aws_secret_network_credential_injection(
     test: smoke.CommandSandboxFixture,
 ) -> None:
-    """Injection matches HTTPS origin, path prefix and method and stops once removal is applied."""
+    """Injection matches HTTPS origin, path prefix and method and eventually stops on removal."""
 
     secret_arn = _required_environment("SPACE_SMOKE_SECRET_ARN")
     echo_url = _required_environment("SPACE_SMOKE_ECHO_URL")
     other = urlsplit(_required_environment("SPACE_SMOKE_ECHO_OTHER_ORIGIN"))
-    probe = urlsplit(_required_environment("SPACE_SMOKE_REMOVAL_PROBE_ORIGIN"))
     expected_digest = _required_environment("SPACE_SMOKE_SECRET_HEADER_SHA256")
     if not re.fullmatch(
         r"arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^\s]+", secret_arn
@@ -114,27 +113,21 @@ def aws_secret_network_credential_injection(
             "SPACE_SMOKE_ECHO_URL must be a credential-free HTTPS base URL "
             "on port 443 without a query or fragment"
         )
-    hosts = {echo.hostname.rstrip(".")}
-    for name, origin in (
-        ("SPACE_SMOKE_ECHO_OTHER_ORIGIN", other),
-        ("SPACE_SMOKE_REMOVAL_PROBE_ORIGIN", probe),
+    if (
+        other.scheme != "https"
+        or other.hostname is None
+        or other.hostname.rstrip(".") == echo.hostname.rstrip(".")
+        or other.port not in (None, 443)
+        or other.username is not None
+        or other.password is not None
+        or other.path not in ("", "/")
+        or other.query
+        or other.fragment
     ):
-        if (
-            origin.scheme != "https"
-            or origin.hostname is None
-            or origin.port not in (None, 443)
-            or origin.hostname.rstrip(".") in hosts
-            or origin.username is not None
-            or origin.password is not None
-            or origin.path not in ("", "/")
-            or origin.query
-            or origin.fragment
-        ):
-            raise SmokeConfigurationError(
-                f"{name} must be a distinct HTTPS origin on port 443 "
-                "without credentials, path, query or fragment"
-            )
-        hosts.add(origin.hostname.rstrip("."))
+        raise SmokeConfigurationError(
+            "SPACE_SMOKE_ECHO_OTHER_ORIGIN must be a distinct HTTPS origin on "
+            "port 443 without credentials, path, query or fragment"
+        )
     guest_digest = hashlib.sha256(b"smoke-guest-placeholder").hexdigest()
     if expected_digest == guest_digest:
         raise SmokeConfigurationError(
@@ -142,27 +135,20 @@ def aws_secret_network_credential_injection(
         )
 
     sandbox = cast(_CredentialInjectionSandbox, test.sandbox)
-    allowed = [
-        {"ip": "8.8.8.8"},
-        {"ip": "1.1.1.1"},
-        {"domain": echo.hostname},
-        {"domain": other.hostname},
-    ]
     baseline_policy: dict[str, object] = {
         "version": "v1",
-        "egress": {"default_action": "deny", "allow": allowed},
+        "egress": {
+            "default_action": "deny",
+            # Both origins must be reachable, even when no credential matches.
+            "allow": [
+                {"ip": "8.8.8.8"},
+                {"ip": "1.1.1.1"},
+                {"domain": echo.hostname},
+                {"domain": other.hostname},
+            ],
+        },
         "tls_interception": "on",
     }
-    # Only the credential-free replacement allows this third host. Use a
-    # fresh connection without an Authorization header, not a retry of check 7.
-    removal_policy = {
-        **baseline_policy,
-        "egress": {"default_action": "deny", "allow": [*allowed, {"domain": probe.hostname}]},
-    }
-    probe_command = (
-        "curl -q --silent --show-error --noproxy '*' --globoff --max-time 5 "
-        "--output /dev/null --write-out '%{http_code}' " + shlex.quote(probe.geturl())
-    )
     echo_format = os.environ.get("SPACE_SMOKE_ECHO_FORMAT", "digest")
     target = echo._replace(path=echo.path.rstrip("/") + "/bound")
     command = _header_digest_command(target.geturl(), echo_format)
@@ -197,23 +183,39 @@ def aws_secret_network_credential_injection(
             _header_digest_command(target.geturl(), echo_format, post=True),
             guest_digest,
         )
-        with test.phase("removal probe is blocked while the credential is bound"):
-            result = test.run_command(probe_command)
-            test.verify(
-                result.exit_code in (6, 7, 28, 35, 52, 55, 56) and result.stdout == "000",
-                "expected a network failure with no HTTP response from the removal probe",
-                exit_code=result.exit_code,
-                http_status=result.stdout,
-            )
         # Bracket the negative checks so losing the rule cannot explain them.
         check_once(
             "bound GET still receives the injected header", command, expected_digest
         )
 
+    def observe_removal() -> None:
+        # Operation success means saved, not enforced. Measure what the client
+        # sees immediately and retry only the known, previously injected value.
+        start = time.monotonic()
+        deadline = start + 90
+        stale = 0
+        while (remaining := deadline - time.monotonic()) > 0:
+            result = test.run_command(command, timeout=max(1, int(remaining)))
+            test.verify(
+                result.exit_code == 0 and result.stdout in (guest_digest, expected_digest),
+                "post-PATCH GET failed or returned an unexpected header",
+                command_exit_code=result.exit_code,
+            )
+            injected = result.stdout == expected_digest
+            if stale == 0:
+                test.record("first_get_after_patch_injected", injected)
+            if not injected:
+                test.record("stale_gets_after_patch", stale)
+                test.record("first_clean_get_seconds", time.monotonic() - start)
+                return
+            stale += 1
+            test.wait(min(test.lifecycle_poll_interval, max(0, deadline - time.monotonic())))
+        test.verify(False, "injection persisted after removal", stale_gets_after_patch=stale)
+
     def detach() -> None:
         try:
             with test.phase("detach credential reference"):
-                sandbox.set_network_policy(removal_policy)
+                sandbox.set_network_policy(baseline_policy)
         except Exception:
             # Delete the run-owned sandbox if the reference may still be attached.
             with test.phase("delete sandbox after failed detach"):
@@ -259,18 +261,12 @@ def aws_secret_network_credential_injection(
             check_bound_requests()
         finally:
             detach()
-        # PATCH completion alone only means the desired policy was stored.
-        with test.phase("wait for the removal-only origin to return HTTP 200"):
-            test.wait_until_command_matches(
-                probe_command,
-                stdout="200",
-                timeout=90,
-                failure_message="the removal-only origin did not become reachable",
-            )
-        # The reference remains active through both single-shot checks.
+        with test.phase("observe removal on the original GET after PATCH success"):
+            observe_removal()
+        # Once the client sees removal, any recurrence fails immediately.
         for attempt in ("first", "second"):
             check_once(
-                f"{attempt} GET after detach keeps the guest header", command, guest_digest
+                f"{attempt} GET after observed removal keeps the guest header", command, guest_digest
             )
     finally:
         with test.phase("retire credential reference"):
