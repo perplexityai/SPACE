@@ -894,7 +894,11 @@ fn a_suppressed_enable_keeps_its_generation() {
     state.refuse_if_off(2, Some((9, None)), &gate);
     assert_eq!(enforce(1, 10, Some(true)), Some(false));
     assert_eq!(enforce(2, 9, None), Some(false));
-    assert_eq!(enforce(3, 9, Some(true)), Some(false), "below generation 10");
+    assert_eq!(
+        enforce(3, 9, Some(true)),
+        Some(false),
+        "below generation 10"
+    );
     assert!(!gate.is_open());
 }
 
