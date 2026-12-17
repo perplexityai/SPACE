@@ -1,0 +1,46 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    aliases = {
+        "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
+        "//crates/l20_domain/tenant:lib": "pplx_space_tenant",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_tenant_http",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/metrics/emit:lib",
+        "//crates/l20_domain/tenant:lib",
+        "@crates//:axum-0.8.9",
+        "@crates//:tracing-0.1.44",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
+        "//crates/l20_domain/tenant:lib": "pplx_space_tenant",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_tenant_http",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/metrics/emit:lib",
+        "//crates/l20_domain/tenant:lib",
+        "@crates//:axum-0.8.9",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tower-0.5.3",
+        "@crates//:tracing-0.1.44",
+    ],
+)

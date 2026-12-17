@@ -5986,6 +5986,7 @@ dependencies = [
  "pplx-space-template-runtime",
  "pplx-space-template-store",
  "pplx-space-template-test-fixtures",
+ "pplx-space-tenant-http",
  "pplx-space-test-env",
  "pplx-space-test-hooks",
  "prost",
@@ -6326,6 +6327,7 @@ dependencies = [
  "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
  "pplx-space-service-lifecycle",
+ "pplx-space-tenant-http",
  "pplx-space-test-env",
  "prost",
  "prost-types",
@@ -10911,6 +10913,18 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.20",
  "uuid",
+]
+
+[[package]]
+name = "pplx-space-tenant-http"
+version = "0.8.2"
+dependencies = [
+ "axum",
+ "pplx-space-metrics-emit",
+ "pplx-space-tenant",
+ "tokio",
+ "tower",
+ "tracing",
 ]
 
 [[package]]
