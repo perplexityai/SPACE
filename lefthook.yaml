@@ -100,3 +100,37 @@ pre-push:
       fail_text: |
         Repository structure check failed.
         Run `bazel test //bazel:repo_structure_test` (or `cargo arch`) to inspect violations.
+
+    migration-guards:
+      only:
+        - run: |
+            if [ -n "${SPACE_MIGRATION_GUARD_BASE:-}" ]; then
+              exit 0
+            fi
+            base="$(git rev-parse --verify '@{push}' 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || true)"
+            [ -z "$base" ] || git diff --name-only "$base"..HEAD | grep -Eq '^db/'
+      run: |
+        set -eu
+        if [ -n "${SPACE_MIGRATION_GUARD_BASE:-}" ]; then
+          migration_base="${SPACE_MIGRATION_GUARD_BASE}"
+        else
+          migration_base="$(git rev-parse --verify '@{push}' 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || true)"
+        fi
+        if [ -n "${migration_base}" ]; then
+          export MIGRATION_VERSION_GUARD_BASE_REF="${migration_base}"
+          export MIGRATION_ISOLATION_BASE_REF="${migration_base}"
+          export MIGRATION_SQUAWK_BASE_REF="${migration_base}"
+          export MIGRATION_SQLITE_ROLLBACK_BASE_REF="${migration_base}"
+        fi
+        bash scripts/check-migration-versions.sh
+        if [ "${SPACE_PER_COMMIT_MIGRATION_ISOLATION:-false}" = "true" ]; then
+          bash ci/scripts/check-sqlite-migrations-rollback-per-commit.sh "${migration_base}"
+          bash ci/scripts/check-migration-isolation-per-commit.sh "${migration_base}"
+        else
+          bash scripts/check-sqlite-migrations-rollback.sh
+          bash scripts/check-postgres-migrations-isolated.sh
+        fi
+        bash scripts/check-postgres-migrations-squawk.sh
+      fail_text: |
+        Migration guard check failed.
+        Inspect the failing guard output above before pushing.

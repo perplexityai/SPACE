@@ -104,7 +104,7 @@ jobs:
           if-no-files-found: ignore
 
   lint:
-    name: Bazel shadow lint (Gazelle, Buildifier & gofmt)
+    name: Bazel shadow lint (Gazelle, Buildifier, gofmt & migrations)
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 30
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
@@ -113,6 +113,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-buildbuddy
         with:
@@ -130,6 +131,7 @@ jobs:
           LEFTHOOK="$EXEC_ROOT/$(bazel cquery --config=ci --output=files //bazel:lefthook_bin | head -n 1)"
           test -x "$BUILDIFIER"
           test -x "$LEFTHOOK"
+          printf 'LEFTHOOK_BIN=%s\n' "$LEFTHOOK" >> "$GITHUB_ENV"
           TOOL_DIR="$(mktemp -d)"
           trap 'rm -rf "$TOOL_DIR"' EXIT
           ln -s "$BUILDIFIER" "$TOOL_DIR/buildifier"
@@ -155,6 +157,39 @@ jobs:
             printf '%s\n' "$UNFORMATTED"
             exit 1
           fi
+      - name: Run base-relative migration guards via Lefthook
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          case "${EVENT_NAME}" in
+            pull_request)
+              migration_base="$(bash ci/scripts/resolve-migration-base.sh "${PR_BASE_SHA}" "${PR_HEAD_SHA}")"
+              per_commit=false
+              ;;
+            merge_group)
+              migration_base="$(bash ci/scripts/resolve-migration-base.sh "${MERGE_GROUP_BASE_SHA}" "")"
+              per_commit=false
+              ;;
+            push)
+              migration_base="$(bash ci/scripts/resolve-migration-base.sh "${PUSH_BEFORE_SHA}" "")"
+              per_commit=true
+              ;;
+            *)
+              echo "::error::unexpected event for migration guards: ${EVENT_NAME}"
+              exit 1
+              ;;
+          esac
+          BUILDKITE_BUILD_ID=github-actions \
+            SPACE_MIGRATION_GUARD_BASE="${migration_base}" \
+            SPACE_PER_COMMIT_MIGRATION_ISOLATION="${per_commit}" \
+            "$LEFTHOOK_BIN" run pre-push --no-auto-install --no-tty --command migration-guards
 
   windows-guest:
     name: Bazel shadow Windows guest tests
