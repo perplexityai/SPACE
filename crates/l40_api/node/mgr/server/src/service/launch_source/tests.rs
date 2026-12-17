@@ -108,6 +108,8 @@ fn only_attempt_disks_carry_an_attempt_name() {
         "d-1m-20990101T000000Z",
         "d-operation-runtime-upgrade-019a0000-0000-7000-8000-000000000001",
         "d-operation-other",
+        "d-operation-restore-upgrade-manual",
+        "d-operation-restore-upgrade-0193D1F4-6A2B-7C3D-8E4F-000000000001",
         "instance",
     ] {
         assert!(!is_attempt_name(OsStr::new(other)), "{other}");

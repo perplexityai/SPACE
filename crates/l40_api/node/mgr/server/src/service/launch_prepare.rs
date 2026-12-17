@@ -452,11 +452,16 @@ impl NodeManagerService {
                 super::runtime::firecracker_before_jail_rebuild(&observed_id)
             })
             .await?;
-        if let Some(pid) = existing_pid {
-            match launch_disk.clone() {
-                Some(disk) => super::commit_exchange::require_resident_boots(disk).await?,
-                None => super::commit_exchange::refuse_resident_trial(sandbox_id).await?,
+        // An ordinary launch, cold or adopting, waits out a pending trial: its
+        // VM would write `instance/` behind the clone or join the trial.
+        match launch_disk.clone() {
+            Some(disk) if existing_pid.is_some() => {
+                super::commit_exchange::require_resident_boots(disk).await?
             }
+            Some(_) => {}
+            None => super::launch_source::refuse_pending_trial(sandbox_id).await?,
+        }
+        if let Some(pid) = existing_pid {
             self.adopt_validated_lease(sandbox_id, &lease)?;
             self.pool
                 .set_pid(sandbox_id, pid.get().get())
@@ -950,7 +955,12 @@ impl NodeManagerService {
             std::path::Path::new(&rootfs_path),
             req.rootfs_size_mb,
         )?;
-        if req.rootfs_size_mb.is_some() && master_rootfs.is_none() && !prepared_rootfs {
+        // An attempt resizes its own clone, so it needs no template.
+        if req.rootfs_size_mb.is_some()
+            && master_rootfs.is_none()
+            && !prepared_rootfs
+            && attempt_disk.is_none()
+        {
             return Err(Status::invalid_argument(
                 "rootfs_size_mb requires a template rootfs",
             ));

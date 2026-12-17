@@ -1077,10 +1077,20 @@ impl NodeManagerService {
         })
         .await
         .map_err(|error| Status::unavailable(error.to_string()))?;
+        let create_id = req.sandbox_id.clone();
         let capture = self.off_runtime("create btrfs snapshot", move || {
             let name = Path::new(&snapshot_path)
                 .file_name()
                 .ok_or_else(|| super::artifact_fs::error("missing snapshot name"))?;
+            // A trial must hold every write its origin made, so it's cloned
+            // only while no VM can write `instance/`.
+            if super::launch_source::is_attempt_name(name)
+                && super::runtime::firecracker_before_jail_rebuild(&create_id)?.is_some()
+            {
+                return Err(Status::failed_precondition(
+                    "stop the runtime before cloning an attempt disk",
+                ));
+            }
             capture_instance_snapshot(
                 Path::new(&instance_dir),
                 Path::new(&snapshots_dir),

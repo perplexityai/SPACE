@@ -20,9 +20,9 @@ const ROOTFS: &str = "rootfs.ext4";
 const SNAPSHOTS: &str = "snapshots";
 
 /// A file's `(st_dev, st_ino)`. A bind mount reports its source's identity.
-type FileIdentity = (u64, u64);
+pub(super) type FileIdentity = (u64, u64);
 
-fn file_identity(directory: &File, name: &str) -> Result<Option<FileIdentity>, Status> {
+pub(super) fn file_identity(directory: &File, name: &str) -> Result<Option<FileIdentity>, Status> {
     match nix::sys::stat::fstatat(directory, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW) {
         Ok(stat) => Ok(Some((stat.st_dev, stat.st_ino))),
         Err(nix::errno::Errno::ENOENT) => Ok(None),
@@ -31,7 +31,7 @@ fn file_identity(directory: &File, name: &str) -> Result<Option<FileIdentity>, S
 }
 
 /// The identity of the rootfs bound into the sandbox's VM jail, if any.
-fn jail_rootfs(sandbox_id: &str) -> Result<Option<FileIdentity>, Status> {
+pub(super) fn jail_rootfs(sandbox_id: &str) -> Result<Option<FileIdentity>, Status> {
     let root = pplx_space_host_layout::paths::jail_root(sandbox_id);
     // No jail means no VM, wherever the host's privileged root is missing.
     if !root.exists() {

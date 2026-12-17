@@ -431,7 +431,19 @@ fn a_pending_clone_is_never_captured_restored_or_joined_by_a_second_trial() {
         tonic::Code::FailedPrecondition
     );
     launch_source::refuse_other_trial_clones(&fx.sandbox, &fx.disk).unwrap();
-    launch_source::prepare_pinned_clone_in(&fx.sandbox, &fx.disk, 4242, None).unwrap();
+    let layout = pplx_space_execution_spec::guest_image::GuestDiskLayout::default();
+    assert_eq!(
+        code(launch_source::prepare_pinned_clone_in(
+            &fx.sandbox,
+            &fx.disk,
+            4242,
+            Some((64, layout)),
+            Some(booted)
+        )),
+        tonic::Code::FailedPrecondition
+    );
+    launch_source::prepare_pinned_clone_in(&fx.sandbox, &fx.disk, 4242, None, Some(booted))
+        .unwrap();
     let owner =
         |path: &Path| std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(path).unwrap());
     assert_eq!(owner(&fx.clone_path()), 4242);

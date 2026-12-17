@@ -96,11 +96,18 @@ impl AttemptDisk {
     }
 }
 
-/// Whether a `snapshots/` entry is named like an attempt disk.
+/// Whether a `snapshots/` entry is an attempt disk's name: the prefix and a
+/// canonical attempt id, the only form [`AttemptDisk::snapshot_name`] makes.
 pub(super) fn is_attempt_name(name: &OsStr) -> bool {
     name.to_str().is_some_and(|name| {
         name.strip_prefix(INTERNAL_OPERATION_SNAPSHOT_PREFIX)
-            .is_some_and(|rest| rest.starts_with(ATTEMPT_DISK_PREFIX))
+            .and_then(|rest| rest.strip_prefix(ATTEMPT_DISK_PREFIX))
+            .and_then(|id| {
+                Uuid::try_parse(id)
+                    .ok()
+                    .filter(|uuid| uuid.hyphenated().to_string() == id)
+            })
+            .is_some()
     })
 }
 
@@ -297,7 +304,14 @@ pub(super) fn prepare_pinned_clone(
     resize: Option<(u32, pplx_space_execution_spec::guest_image::GuestDiskLayout)>,
 ) -> Result<(), Status> {
     let sandbox = trusted_paths::open_directory(disk.sandbox_dir().as_ref())?;
-    prepare_pinned_clone_in(&sandbox, disk, uid, resize)
+    // A stopped VM's rootfs bind outlives it until jail cleanup, so only a
+    // live runtime counts as running on the clone.
+    let id = disk.sandbox_id().to_string();
+    let booted = match super::runtime::firecracker_before_jail_rebuild(&id)? {
+        Some(_) => super::commit_exchange::jail_rootfs(&id)?,
+        None => None,
+    };
+    prepare_pinned_clone_in(&sandbox, disk, uid, resize, booted)
 }
 
 pub(super) fn prepare_pinned_clone_in(
@@ -305,9 +319,19 @@ pub(super) fn prepare_pinned_clone_in(
     disk: &AttemptDisk,
     uid: u32,
     resize: Option<(u32, pplx_space_execution_spec::guest_image::GuestDiskLayout)>,
+    booted: Option<super::commit_exchange::FileIdentity>,
 ) -> Result<(), Status> {
     let clone = open_pending_clone(sandbox, disk)?;
     refuse_other_trial_clones(sandbox, disk)?;
+    if resize.is_some()
+        && booted.is_some()
+        && booted == super::commit_exchange::file_identity(&clone, ROOTFS)?
+    {
+        return Err(Status::failed_precondition(format!(
+            "a VM runs on attempt disk {}; stop it before resizing",
+            disk.snapshot_name()
+        )));
+    }
     let parent = clone.try_clone().map_err(artifact_fs::error)?;
     let rootfs = crate::device_backing::Backing::open_pinned(parent, OsStr::new(ROOTFS))
         .map_err(artifact_fs::error)?;
