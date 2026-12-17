@@ -556,6 +556,11 @@ async fn a_lone_cow_crypt_device_closes_with_its_clone() {
         .args(["-j", &fx.clone_path().join(COW).to_string_lossy()])
         .output()
         .unwrap();
+    assert!(
+        loops.status.success(),
+        "{}",
+        String::from_utf8_lossy(&loops.stderr)
+    );
     assert!(loops.stdout.is_empty());
     assert!(!composite_to_close(&fx.id, &fx.clone_path()).unwrap());
     fx.assert_e0("instance", "after a lone COW device closed with its clone");
