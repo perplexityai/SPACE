@@ -260,6 +260,7 @@ pub mod evacuation_candidates;
 pub mod evacuation_restores;
 pub mod external_lifecycle_timestamps;
 pub mod fork_source_lifecycle;
+pub mod guest_config;
 pub mod idle_delete;
 pub mod ingest;
 pub mod intent;

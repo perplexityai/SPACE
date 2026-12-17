@@ -26,6 +26,7 @@ const (
 	SandboxManager_RestartGuest_FullMethodName                           = "/space.sandbox.manager.v1.SandboxManager/RestartGuest"
 	SandboxManager_GetExecutionCapabilities_FullMethodName               = "/space.sandbox.manager.v1.SandboxManager/GetExecutionCapabilities"
 	SandboxManager_Create_FullMethodName                                 = "/space.sandbox.manager.v1.SandboxManager/Create"
+	SandboxManager_SetGuestConfig_FullMethodName                         = "/space.sandbox.manager.v1.SandboxManager/SetGuestConfig"
 	SandboxManager_Start_FullMethodName                                  = "/space.sandbox.manager.v1.SandboxManager/Start"
 	SandboxManager_Stop_FullMethodName                                   = "/space.sandbox.manager.v1.SandboxManager/Stop"
 	SandboxManager_Kill_FullMethodName                                   = "/space.sandbox.manager.v1.SandboxManager/Kill"
@@ -122,6 +123,9 @@ type SandboxManagerClient interface {
 	GetExecutionCapabilities(ctx context.Context, in *GetExecutionCapabilitiesRequest, opts ...grpc.CallOption) (*GetExecutionCapabilitiesResponse, error)
 	// Create a new sandbox (allocate resources, prepare filesystem) without starting the VM.
 	Create(ctx context.Context, in *CreateRequest, opts ...grpc.CallOption) (*CreateResponse, error)
+	// Persist and (when running) dynamically apply declarative guest configuration
+	// to an existing sandbox via spaced.
+	SetGuestConfig(ctx context.Context, in *SetGuestConfigRequest, opts ...grpc.CallOption) (*SetGuestConfigResponse, error)
 	// Start a sandbox: fresh boot, or restore from checkpoint/suspend state.
 	Start(ctx context.Context, in *StartRequest, opts ...grpc.CallOption) (*StartResponse, error)
 	// Stop sandboxes (SIGTERM + grace period + SIGKILL, then cleanup).
@@ -434,6 +438,16 @@ func (c *sandboxManagerClient) Create(ctx context.Context, in *CreateRequest, op
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(CreateResponse)
 	err := c.cc.Invoke(ctx, SandboxManager_Create_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *sandboxManagerClient) SetGuestConfig(ctx context.Context, in *SetGuestConfigRequest, opts ...grpc.CallOption) (*SetGuestConfigResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetGuestConfigResponse)
+	err := c.cc.Invoke(ctx, SandboxManager_SetGuestConfig_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1269,6 +1283,9 @@ type SandboxManagerServer interface {
 	GetExecutionCapabilities(context.Context, *GetExecutionCapabilitiesRequest) (*GetExecutionCapabilitiesResponse, error)
 	// Create a new sandbox (allocate resources, prepare filesystem) without starting the VM.
 	Create(context.Context, *CreateRequest) (*CreateResponse, error)
+	// Persist and (when running) dynamically apply declarative guest configuration
+	// to an existing sandbox via spaced.
+	SetGuestConfig(context.Context, *SetGuestConfigRequest) (*SetGuestConfigResponse, error)
 	// Start a sandbox: fresh boot, or restore from checkpoint/suspend state.
 	Start(context.Context, *StartRequest) (*StartResponse, error)
 	// Stop sandboxes (SIGTERM + grace period + SIGKILL, then cleanup).
@@ -1551,6 +1568,9 @@ func (UnimplementedSandboxManagerServer) GetExecutionCapabilities(context.Contex
 }
 func (UnimplementedSandboxManagerServer) Create(context.Context, *CreateRequest) (*CreateResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Create not implemented")
+}
+func (UnimplementedSandboxManagerServer) SetGuestConfig(context.Context, *SetGuestConfigRequest) (*SetGuestConfigResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetGuestConfig not implemented")
 }
 func (UnimplementedSandboxManagerServer) Start(context.Context, *StartRequest) (*StartResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Start not implemented")
@@ -1884,6 +1904,24 @@ func _SandboxManager_Create_Handler(srv interface{}, ctx context.Context, dec fu
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(SandboxManagerServer).Create(ctx, req.(*CreateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SandboxManager_SetGuestConfig_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetGuestConfigRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxManagerServer).SetGuestConfig(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxManager_SetGuestConfig_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxManagerServer).SetGuestConfig(ctx, req.(*SetGuestConfigRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3200,6 +3238,10 @@ var SandboxManager_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Create",
 			Handler:    _SandboxManager_Create_Handler,
+		},
+		{
+			MethodName: "SetGuestConfig",
+			Handler:    _SandboxManager_SetGuestConfig_Handler,
 		},
 		{
 			MethodName: "Start",

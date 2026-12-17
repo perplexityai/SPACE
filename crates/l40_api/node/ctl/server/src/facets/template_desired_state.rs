@@ -258,6 +258,7 @@ pub(super) async fn refresh_template_desired_state(
                             network_policy_generation: 0,
                             network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
                             auto_lifecycle_authority: PolicyAuthority::Cluster.as_proto_i32(),
+                            default_guest_config_json: None,
                         },
                         true,
                     ))

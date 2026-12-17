@@ -504,6 +504,7 @@ async fn update_template_settings_accepts_tls_interception_on_after_activation()
             network_policy_generation: 1,
             network_policy_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
             auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
+            default_guest_config_json: None,
         }))
         .await
         .expect("TLS interception may be persisted after gateway rollout completes")
@@ -535,6 +536,7 @@ async fn update_template_settings_rejects_local_network_policy_from_node_api() {
         network_policy_generation: 1,
         network_policy_authority: crate::db::PolicyAuthority::Local.as_proto_i32(),
         auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
+        default_guest_config_json: None,
     };
     let mut request = tonic::Request::new(local_update());
     request.extensions_mut().insert(PeerIdentity::new(
@@ -583,6 +585,7 @@ async fn update_template_settings_rejects_local_auto_lifecycle_from_node_api() {
         network_policy_generation: 0,
         network_policy_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
         auto_lifecycle_authority: crate::db::PolicyAuthority::Local.as_proto_i32(),
+        default_guest_config_json: None,
     };
     let mut request = tonic::Request::new(local_update());
     request.extensions_mut().insert(PeerIdentity::new(
@@ -846,6 +849,7 @@ fn node_ctl_can_apply_template_reconcile_state_without_broad_operator_access() {
         network_policy_generation: 1,
         network_policy_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
         auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
+        default_guest_config_json: None,
     };
     authorizer
         .authorize_identity(
@@ -862,6 +866,7 @@ fn node_ctl_can_apply_template_reconcile_state_without_broad_operator_access() {
         network_policy_generation: 1,
         network_policy_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
         auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
+        default_guest_config_json: None,
     };
     authorizer
         .authorize_identity(

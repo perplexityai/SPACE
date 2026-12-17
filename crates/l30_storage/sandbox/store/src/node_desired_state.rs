@@ -3,6 +3,7 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_guest_config::{GuestAccessConfigV1, GuestConfigV1};
 use pplx_space_postgres_pool::Executor;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
@@ -23,6 +24,8 @@ pub struct SandboxDesiredStateRow {
     pub assigned_here: bool,
     pub snapshots_enabled_desired: Option<bool>,
     pub auto_lifecycle_json: Option<AutoLifecyclePolicy>,
+    pub guest_config: Option<GuestConfigV1>,
+    pub guest_config_generation: i64,
 }
 
 /// [`SandboxDesiredStateRow`] as Postgres returns it: the policy still
@@ -33,15 +36,50 @@ struct DesiredStateRow {
     assigned_here: bool,
     snapshots_enabled_desired: Option<bool>,
     auto_lifecycle_json: Option<Json<AutoLifecyclePolicy>>,
+    template_guest_config: Option<Json<GuestConfigV1>>,
+    guest_config_override: Option<Json<GuestConfigV1>>,
+    guest_config_generation: Option<i64>,
+}
+
+fn merge_guest_config_layers(
+    template_default: Option<&GuestConfigV1>,
+    sandbox_override: Option<&GuestConfigV1>,
+) -> GuestConfigV1 {
+    let privilege_elevation = sandbox_override
+        .and_then(GuestConfigV1::privilege_elevation)
+        .or_else(|| template_default.and_then(GuestConfigV1::privilege_elevation));
+    GuestConfigV1 {
+        access: privilege_elevation.map(|privilege_elevation| GuestAccessConfigV1 {
+            privilege_elevation: Some(privilege_elevation),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }
 
 impl From<DesiredStateRow> for SandboxDesiredStateRow {
     fn from(row: DesiredStateRow) -> Self {
+        let generation = row.guest_config_generation.unwrap_or(0);
+        let guest_config = if row.assigned_here {
+            let merged = merge_guest_config_layers(
+                row.template_guest_config.as_ref().map(|j| &j.0),
+                row.guest_config_override.as_ref().map(|j| &j.0),
+            );
+            if merged.is_empty() && generation == 0 {
+                None
+            } else {
+                Some(merged)
+            }
+        } else {
+            None
+        };
         Self {
             sandbox_id: row.sandbox_id,
             assigned_here: row.assigned_here,
             snapshots_enabled_desired: row.snapshots_enabled_desired,
             auto_lifecycle_json: row.auto_lifecycle_json.map(|json| json.0),
+            guest_config,
+            guest_config_generation: generation,
         }
     }
 }
@@ -57,14 +95,21 @@ pub async fn partition(
     node_id: NodeId,
 ) -> Result<Vec<SandboxDesiredStateRow>, SandboxStoreError> {
     Ok(sqlx::query_as::<_, DesiredStateRow>(sql!(
-        "SELECT id AS sandbox_id,
-                    (active_node_id = $2) IS TRUE AS assigned_here,
-                    CASE WHEN active_node_id = $2
-                         THEN snapshots_enabled_desired END AS snapshots_enabled_desired,
-                    CASE WHEN active_node_id = $2
-                         THEN auto_lifecycle_json END AS auto_lifecycle_json
-             FROM sandboxes
-             WHERE id = ANY($1)"
+        "SELECT s.id AS sandbox_id,
+                    (s.active_node_id = $2) IS TRUE AS assigned_here,
+                    CASE WHEN s.active_node_id = $2
+                         THEN s.snapshots_enabled_desired END AS snapshots_enabled_desired,
+                    CASE WHEN s.active_node_id = $2
+                         THEN s.auto_lifecycle_json END AS auto_lifecycle_json,
+                    CASE WHEN s.active_node_id = $2
+                         THEN t.guest_config END AS template_guest_config,
+                    CASE WHEN s.active_node_id = $2
+                         THEN s.guest_config_override END AS guest_config_override,
+                    CASE WHEN s.active_node_id = $2
+                         THEN s.guest_config_generation END AS guest_config_generation
+             FROM sandboxes s
+             LEFT JOIN templates t ON t.name = s.template_id
+             WHERE s.id = ANY($1)"
     ))
     .bind(sandbox_ids)
     .bind(node_id)

@@ -177,6 +177,9 @@ service ClusterApi {
   // Publish the result of applying sandbox port-exposure desired-state items.
   rpc PublishSandboxPortExposureStates(PublishSandboxPortExposureStatesRequest) returns (PublishSandboxPortExposureStatesResponse);
 
+  // Publish the result of applying sandbox guest configuration desired-state items.
+  rpc PublishSandboxGuestConfigStates(PublishSandboxGuestConfigStatesRequest) returns (PublishSandboxGuestConfigStatesResponse);
+
   // Publish latest node-local observed state. Node-ctl sends coalesced state
   // snapshots built by reading the local managers at sync time.
   rpc PublishNodeState(PublishNodeStateRequest) returns (PublishNodeStateResponse);
@@ -688,6 +691,7 @@ message TemplateDesiredState {
   optional space.sandbox.manager.v1.AutoLifecyclePolicy default_auto_lifecycle = 2;
   optional TemplatePoolPolicyState pool = 3;
   optional bool present = 4;
+  optional GuestConfigDesiredState default_guest_config = 5;
 }
 
 message GetNodeTemplateDesiredStateResponse {
@@ -737,6 +741,23 @@ message SandboxDesiredState {
   bool snapshots_enabled_desired = 2;
   repeated SandboxPortExposureDesiredState port_exposures = 3;
   optional space.sandbox.manager.v1.AutoLifecyclePolicy auto_lifecycle = 4;
+  optional GuestConfigDesiredState guest_config = 5;
+}
+
+// Declarative guest configuration desired state for a sandbox or template.
+// `config_json` holds a serialized `GuestConfigV1` JSON object.
+message GuestConfigDesiredState {
+  uint64 generation = 1;
+  string config_json = 2;
+}
+
+enum GuestConfigApplyStateKind {
+  GUEST_CONFIG_APPLY_STATE_KIND_UNSPECIFIED = 0;
+  GUEST_CONFIG_APPLY_STATE_KIND_PENDING = 1;
+  GUEST_CONFIG_APPLY_STATE_KIND_APPLIED = 2;
+  GUEST_CONFIG_APPLY_STATE_KIND_FAILED = 3;
+  GUEST_CONFIG_APPLY_STATE_KIND_NOT_APPLICABLE = 4;
+  GUEST_CONFIG_APPLY_STATE_KIND_PENDING_RESTART = 5;
 }
 
 enum SandboxPortProtocol {
@@ -1097,6 +1118,30 @@ message PublishSandboxPortExposureStatesRequest {
 message PublishSandboxPortExposureStatesResponse {
   uint64 accepted = 1;
   repeated SandboxPortExposureApplyStateError errors = 2;
+}
+
+message SandboxGuestConfigApplyState {
+  string sandbox_id = 1;
+  uint64 applied_generation = 2;
+  GuestConfigApplyStateKind apply_state = 3;
+  optional string error = 4;
+  optional string service_generation = 5;
+}
+
+message SandboxGuestConfigApplyStateError {
+  string sandbox_id = 1;
+  string error = 2;
+}
+
+message PublishSandboxGuestConfigStatesRequest {
+  string node_id = 1;
+  repeated SandboxGuestConfigApplyState states = 2;
+  optional NodeRole role = 3;
+}
+
+message PublishSandboxGuestConfigStatesResponse {
+  uint64 accepted = 1;
+  repeated SandboxGuestConfigApplyStateError errors = 2;
 }
 
 message PublishedSandboxState {

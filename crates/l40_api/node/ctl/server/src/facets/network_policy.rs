@@ -1067,6 +1067,7 @@ async fn apply_template_policy(
                 network_policy_generation: generation,
                 network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
                 auto_lifecycle_authority: PolicyAuthority::Cluster.as_proto_i32(),
+                default_guest_config_json: None,
             },
             false,
         ))
