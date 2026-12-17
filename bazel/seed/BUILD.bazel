@@ -7,10 +7,21 @@ load("@rules_python//python:defs.bzl", "py_binary")
 load("//bazel:oci.bzl", "space_oci_image_test")
 load("//bazel:pytest.bzl", "space_py_test")
 
-_LINUX_AMD64_ONLY = [
-    "@platforms//os:linux",
-    "@platforms//cpu:x86_64",
-]
+_LINUX_SEED_COMPATIBLE = select({
+    "//bazel:linux_x86_64": [],
+    "//bazel:linux_aarch64": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+_SEED_ARCH = select({
+    "//bazel:linux_aarch64": "arm64",
+    "//bazel:linux_x86_64": "amd64",
+})
+
+_SEED_ARCH_FLAG = select({
+    "//bazel:linux_aarch64": ["arm64"],
+    "//bazel:linux_x86_64": ["amd64"],
+})
 
 # Expose individual hermetic e2fsprogs binaries from upstream BCR
 # e2fsprogs@1.47.4.bcr.1 for both the seed rootfs builder action and Kind
@@ -36,7 +47,11 @@ _LINUX_AMD64_ONLY = [
 
 cacerts(
     name = "seed_cacerts",
-    package = "@seed_resolute_apt//ca-certificates/amd64:data",
+    package = select({
+        "//bazel:linux_aarch64": "@seed_resolute_apt//ca-certificates/arm64:data",
+        "//bazel:linux_x86_64": "@seed_resolute_apt//ca-certificates/amd64:data",
+    }),
+    target_compatible_with = _LINUX_SEED_COMPATIBLE,
 )
 
 py_binary(
@@ -96,6 +111,8 @@ run_binary(
     outs = ["base_rootfs.ext4"],
     args = [
         "base",
+        "--arch",
+    ] + _SEED_ARCH_FLAG + [
         "--apt-tar",
         "$(execpath @seed_resolute_apt//:flat)",
         "--cacerts-tar",
@@ -119,7 +136,7 @@ run_binary(
         "--output",
         "$(execpath base_rootfs.ext4)",
     ],
-    target_compatible_with = _LINUX_AMD64_ONLY,
+    target_compatible_with = _LINUX_SEED_COMPATIBLE,
     tool = ":build_seed_rootfs_bin",
     tools = [
         ":debugfs",
@@ -169,7 +186,7 @@ run_binary(
         "--output",
         "$(execpath rootfs.ext4)",
     ],
-    target_compatible_with = _LINUX_AMD64_ONLY,
+    target_compatible_with = _LINUX_SEED_COMPATIBLE,
     tool = ":build_seed_rootfs_bin",
     tools = [
         ":debugfs",
@@ -198,13 +215,13 @@ run_binary(
         "--rootfs",
         "$(execpath :rootfs)",
         "--arch",
-        "amd64",
+    ] + _SEED_ARCH_FLAG + [
         "--sha256-out",
         "$(execpath rootfs.ext4.sha256)",
         "--manifest-out",
         "$(execpath seed-manifest.json)",
     ],
-    target_compatible_with = _LINUX_AMD64_ONLY,
+    target_compatible_with = _LINUX_SEED_COMPATIBLE,
     tool = ":write_seed_manifest_bin",
     visibility = ["//visibility:public"],
 )
@@ -215,7 +232,7 @@ pkg_tar(
     extension = "tar.gz",
     mode = "0644",
     package_dir = "/",
-    target_compatible_with = _LINUX_AMD64_ONLY,
+    target_compatible_with = _LINUX_SEED_COMPATIBLE,
     visibility = ["//visibility:public"],
 )
 
@@ -224,7 +241,7 @@ pkg_tar(
     srcs = [":seed_manifest"],
     mode = "0644",
     package_dir = "/",
-    target_compatible_with = _LINUX_AMD64_ONLY,
+    target_compatible_with = _LINUX_SEED_COMPATIBLE,
     visibility = ["//visibility:public"],
 )
 
@@ -248,10 +265,10 @@ expand_template(
 
 oci_image(
     name = "seed_rootfs_image",
-    architecture = "amd64",
+    architecture = _SEED_ARCH,
     labels = ":seed_rootfs_image_labels",
     os = "linux",
-    target_compatible_with = _LINUX_AMD64_ONLY,
+    target_compatible_with = _LINUX_SEED_COMPATIBLE,
     tars = [
         ":seed_rootfs_layer",
         ":seed_manifest_layer",
@@ -262,7 +279,7 @@ oci_image(
 oci_push(
     name = "seed_rootfs_image_push",
     image = ":seed_rootfs_image",
-    target_compatible_with = _LINUX_AMD64_ONLY,
+    target_compatible_with = _LINUX_SEED_COMPATIBLE,
     visibility = ["//visibility:public"],
 )
 
@@ -283,12 +300,36 @@ space_py_test(
     ],
 )
 
+expand_template(
+    name = "seed_rootfs_image_test_config",
+    out = "seed_rootfs_image_test.resolved.yaml",
+    substitutions = select({
+        "//bazel:linux_aarch64": {
+            "{SEED_ARCH}": "arm64",
+        },
+        "//bazel:linux_x86_64": {
+            "{SEED_ARCH}": "amd64",
+        },
+    }),
+    target_compatible_with = _LINUX_SEED_COMPATIBLE,
+    template = "seed_rootfs_image_test.yaml",
+)
+
 space_oci_image_test(
     name = "seed_rootfs_image_test",
-    configs = ["seed_rootfs_image_test.yaml"],
+    args = select({
+        "//bazel:linux_aarch64": [
+            "--platform",
+            "linux/arm64",
+        ],
+        "//bazel:linux_x86_64": [
+            "--platform",
+            "linux/amd64",
+        ],
+    }),
+    configs = [":seed_rootfs_image_test_config"],
     image = ":seed_rootfs_image",
-    platform = "linux/amd64",
-    target_compatible_with = _LINUX_AMD64_ONLY,
+    target_compatible_with = _LINUX_SEED_COMPATIBLE,
 )
 
 space_py_test(
@@ -307,6 +348,6 @@ space_py_test(
         "E2FSCK_CONFIG_FILE": "$(rlocationpath e2fsck.conf)",
         "SEED_ROOTFS": "$(rlocationpath :rootfs)",
     },
-    target_compatible_with = _LINUX_AMD64_ONLY,
+    target_compatible_with = _LINUX_SEED_COMPATIBLE,
     deps = ["@rules_python//python/runfiles"],
 )

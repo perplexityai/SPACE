@@ -35,6 +35,6 @@ fileContentTests:
     expectedContents:
       - '"schema_version":\s*1'
       - '"immutable":\s*true'
-      - '"arch":\s*"amd64"'
+      - '"arch":\s*"{SEED_ARCH}"'
       - '"rootfs_file":\s*"rootfs\.ext4"'
       - '"rootfs_sha256":\s*"[0-9a-f]{64}"'
