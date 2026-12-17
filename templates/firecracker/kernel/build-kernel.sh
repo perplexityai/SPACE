@@ -125,7 +125,7 @@ main() {
   esac
 
   cd "$SOURCE_DIR"
-  source_version="$(make -s kernelversion)"
+  source_version="$(make "${kbuild_make_args[@]}" -s kernelversion)"
   if [[ "$source_version" != "$KERNEL_VERSION" ]]; then
     echo "ERROR: source is Linux ${source_version}, expected ${KERNEL_VERSION}" >&2
     return 1

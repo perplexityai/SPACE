@@ -13,10 +13,16 @@ description = "Minimal Ubuntu Firecracker seed"
 from = "scratch"
 
 # The shared lineage carries a BPF/tracing-capable guest kernel. Every node
-# running a template from this lineage must stage this exact kernel.
+# running a template from this lineage must stage the exact kernel for its
+# architecture. Flat keys under [guest_kernel] remain the x86_64 default for
+# backward compatibility; per-architecture pins live under [guest_kernel.<arch>].
 [guest_kernel]
 version = "vmlinux-6.1.155-bpf-modsig"
 digest = "sha256:15ea4431a450eedbfcb4b4d3d85dd8e941b829a0606db6cd0e0167530421f933"
+
+[guest_kernel.aarch64]
+version = "vmlinux-6.1.155-aarch64"
+digest = "sha256:280122b7f5539c8973346c77d5d5de30cccd819f0b53dc691811fecd38a7af5b"
 
 [source]
 type = "ubuntu-minimal-cloud-squashfs"

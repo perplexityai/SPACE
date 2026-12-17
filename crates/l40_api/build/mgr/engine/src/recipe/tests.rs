@@ -62,14 +62,20 @@ fn step_descriptions_do_not_disclose_recipe_inputs() {
     }
 }
 
-/// The BPF guest kernel the shared seed pins; see `templates/firecracker/recipes/seed.toml`.
+/// The BPF guest kernels the shared seed pins; see `templates/firecracker/recipes/seed.toml`.
 const SEED_KERNEL_VERSION: &str = "vmlinux-6.1.155-bpf-modsig";
 const SEED_KERNEL_DIGEST: &str =
     "sha256:15ea4431a450eedbfcb4b4d3d85dd8e941b829a0606db6cd0e0167530421f933";
+const SEED_AARCH64_KERNEL_VERSION: &str = "vmlinux-6.1.155-aarch64";
+const SEED_AARCH64_KERNEL_DIGEST: &str =
+    "sha256:280122b7f5539c8973346c77d5d5de30cccd819f0b53dc691811fecd38a7af5b";
 
 const KERNEL_VERSION: &str = "vmlinux-6.1.200-custom";
 const KERNEL_DIGEST: &str =
     "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const AARCH64_KERNEL_VERSION: &str = "vmlinux-6.1.200-aarch64";
+const AARCH64_KERNEL_DIGEST: &str =
+    "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
 #[fixture]
 fn oci_python_smoke_recipe() -> TomlRecipe {
@@ -177,20 +183,37 @@ fn ordinary_seed_recipe_pins_the_bpf_guest_kernel() {
     )
     .join("../../../../..")
     .join("templates/firecracker/recipes/seed.toml");
-    let recipe = TomlRecipe::from_file(path.to_str().expect("UTF-8 recipe path"))
-        .expect("seed recipe should parse")
+    let toml_recipe = TomlRecipe::from_file(path.to_str().expect("UTF-8 recipe path"))
+        .expect("seed recipe should parse");
+
+    let x86_proto = toml_recipe
+        .clone()
         .try_into_proto(None, &mut |_index, _source| {
             unreachable!("seed has no copy steps")
         })
-        .expect("seed recipe should adapt");
-    let recipe = Recipe::try_from(recipe).expect("seed proto should convert");
-
+        .expect("seed recipe should adapt for x86_64");
+    let x86_recipe = Recipe::try_from(x86_proto).expect("seed proto should convert");
     assert!(matches!(
-        recipe.origin,
+        x86_recipe.origin,
         Origin::FromScratch {
             guest_kernel: Some(GuestKernelPin { version, digest }),
             ..
         } if version.as_str() == SEED_KERNEL_VERSION && digest.to_string() == SEED_KERNEL_DIGEST
+    ));
+
+    let arm_proto = toml_recipe
+        .try_into_proto_for_arch(None, "aarch64", &mut |_index, _source| {
+            unreachable!("seed has no copy steps")
+        })
+        .expect("seed recipe should adapt for aarch64");
+    let arm_recipe = Recipe::try_from(arm_proto).expect("seed aarch64 proto should convert");
+    assert!(matches!(
+        arm_recipe.origin,
+        Origin::FromScratch {
+            guest_kernel: Some(GuestKernelPin { version, digest }),
+            ..
+        } if version.as_str() == SEED_AARCH64_KERNEL_VERSION
+            && digest.to_string() == SEED_AARCH64_KERNEL_DIGEST
     ));
 }
 
@@ -214,20 +237,126 @@ digest = "{KERNEL_DIGEST}"
 "#
     ))
     .expect("pinned scratch recipe should parse");
-    let recipe = recipe
+    let proto = recipe
+        .clone()
         .try_into_proto(None, &mut |_index, _source| {
             unreachable!("recipe has no copy steps")
         })
         .expect("pinned scratch recipe should adapt");
-    let recipe = Recipe::try_from(recipe).expect("pinned scratch proto should convert");
+    let converted = Recipe::try_from(proto).expect("pinned scratch proto should convert");
 
     assert!(matches!(
-        recipe.origin,
+        converted.origin,
         Origin::FromScratch {
             guest_kernel: Some(GuestKernelPin { version, digest }),
             ..
         } if version.as_str() == KERNEL_VERSION && digest.to_string() == KERNEL_DIGEST
     ));
+
+    // Flat [guest_kernel] pins x86_64 only and must not silently fall back for aarch64.
+    let arm_err = recipe
+        .try_into_proto_for_arch(None, "aarch64", &mut |_index, _source| {
+            unreachable!("recipe has no copy steps")
+        })
+        .expect_err("flat guest_kernel must not be reused for aarch64");
+    assert!(matches!(
+        arm_err,
+        RecipeAdapterError::MissingGuestKernelForArch { arch } if arch == "aarch64"
+    ));
+}
+
+#[test]
+fn scratch_guest_kernel_supports_per_arch_subtables() {
+    let recipe: TomlRecipe = toml::from_str(&format!(
+        r#"
+[metadata]
+name = "scratch-multi-arch"
+from = "scratch"
+
+[source]
+type = "ubuntu-minimal-cloud-squashfs"
+release = "resolute"
+version = "26.04"
+date = "release"
+
+[guest_kernel.x86_64]
+version = "{KERNEL_VERSION}"
+digest = "{KERNEL_DIGEST}"
+
+[guest_kernel.aarch64]
+version = "{AARCH64_KERNEL_VERSION}"
+digest = "{AARCH64_KERNEL_DIGEST}"
+"#
+    ))
+    .expect("per-arch guest_kernel recipe should parse");
+
+    let x86 = Recipe::try_from(
+        recipe
+            .clone()
+            .try_into_proto_for_arch(None, "x86_64", &mut |_index, _source| unreachable!())
+            .expect("x86_64 should adapt"),
+    )
+    .expect("x86_64 proto should convert");
+    assert!(matches!(
+        x86.origin,
+        Origin::FromScratch {
+            guest_kernel: Some(GuestKernelPin { version, digest }),
+            ..
+        } if version.as_str() == KERNEL_VERSION && digest.to_string() == KERNEL_DIGEST
+    ));
+
+    let arm = Recipe::try_from(
+        recipe
+            .clone()
+            .try_into_proto_for_arch(None, "aarch64", &mut |_index, _source| unreachable!())
+            .expect("aarch64 should adapt"),
+    )
+    .expect("aarch64 proto should convert");
+    assert!(matches!(
+        arm.origin,
+        Origin::FromScratch {
+            guest_kernel: Some(GuestKernelPin { version, digest }),
+            ..
+        } if version.as_str() == AARCH64_KERNEL_VERSION
+            && digest.to_string() == AARCH64_KERNEL_DIGEST
+    ));
+
+    let unknown_arch = recipe
+        .try_into_proto_for_arch(None, "riscv64", &mut |_index, _source| unreachable!())
+        .expect_err("unknown arch should be rejected");
+    assert!(matches!(
+        unknown_arch,
+        RecipeAdapterError::MissingGuestKernelForArch { arch } if arch == "riscv64"
+    ));
+}
+
+#[rstest]
+#[case::empty("[guest_kernel]")]
+#[case::duplicate_x86_64(&format!(
+    "[guest_kernel]\nversion = \"{KERNEL_VERSION}\"\ndigest = \"{KERNEL_DIGEST}\"\n\n[guest_kernel.x86_64]\nversion = \"{KERNEL_VERSION}\"\ndigest = \"{KERNEL_DIGEST}\""
+))]
+#[case::unknown_arch(&format!(
+    "[guest_kernel.riscv64]\nversion = \"{KERNEL_VERSION}\"\ndigest = \"{KERNEL_DIGEST}\""
+))]
+#[case::partial_aarch64(&format!("[guest_kernel.aarch64]\nversion = \"{AARCH64_KERNEL_VERSION}\""))]
+fn scratch_guest_kernel_rejects_malformed_arch_tables(#[case] guest_kernel_section: &str) {
+    let recipe = format!(
+        r#"
+[metadata]
+name = "scratch-malformed"
+from = "scratch"
+
+[source]
+type = "ubuntu-minimal-cloud-squashfs"
+release = "resolute"
+version = "26.04"
+date = "release"
+
+{guest_kernel_section}
+"#
+    );
+
+    toml::from_str::<TomlRecipe>(&recipe).unwrap_err();
 }
 
 #[rstest]
