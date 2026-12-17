@@ -278,6 +278,7 @@ space_rust_library(
         "//crates/l30_storage/byok/store:lib",
         "//crates/l30_storage/cluster/pool:lib",
         "//crates/l30_storage/cluster/trigger/queue:lib",
+        "//crates/l30_storage/node/registration/store:lib",
         "//crates/l30_storage/node/template/inventory/store:lib",
         "//crates/l30_storage/postgres/pool:lib",
         "//crates/l30_storage/public/operation/store:lib",
