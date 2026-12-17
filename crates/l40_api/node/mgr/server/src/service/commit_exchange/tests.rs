@@ -534,9 +534,18 @@ fn a_cache_delete_inside_a_snapshot_checks_that_snapshot() {
     let cache = super::super::CACHE_DIR;
     let attempt = format!("{cache}/{SANDBOX}/{SNAPSHOTS}/d-operation-restore-upgrade-{ATTEMPT}");
     for path in [attempt.clone(), format!("{attempt}/cow.luks")] {
-        let refused = refuse_if_booted_artifact(SANDBOX, path.as_ref());
-        assert_eq!(code(refused), tonic::Code::FailedPrecondition);
+        let checked = refuse_if_booted_artifact(SANDBOX, path.as_ref());
+        assert!(checked.unwrap().is_none());
     }
+    let temp = tempfile::tempdir().unwrap();
+    let name = format!("d-operation-restore-upgrade-{ATTEMPT}");
+    let clone = temp.path().join(name);
+    std::fs::write(&clone, "").unwrap();
+    assert!(!attempt_directory(&clone, &clone).unwrap());
+    std::fs::remove_file(&clone).unwrap();
+    std::fs::create_dir(&clone).unwrap();
+    assert!(attempt_directory(&clone, &clone).unwrap());
+    assert!(!attempt_directory(&clone, &clone.join("cow.luks")).unwrap());
     assert_eq!(
         booted_candidate(snapshots, Path::new("/c/s/snapshot")),
         None

@@ -280,12 +280,24 @@ pub(super) fn refuse_if_booted_artifact(
 ) -> Result<Option<CheckedSnapshot>, Status> {
     let snapshots = Path::new(super::CACHE_DIR).join(sandbox_id).join(SNAPSHOTS);
     match booted_candidate(&snapshots, path) {
-        // DeleteBtrfsSnapshot closes an attempt disk's device stack first.
-        Some(dir) if launch_source::is_attempt_name(dir.file_name().unwrap_or_default()) => Err(
-            Status::failed_precondition("an attempt disk is deleted with DeleteBtrfsSnapshot"),
-        ),
+        Some(dir) if attempt_directory(&dir, path)? => Err(Status::failed_precondition(
+            "an attempt disk is deleted with DeleteBtrfsSnapshot",
+        )),
         Some(snapshot) => refuse_if_booted(sandbox_id, &snapshot),
         None => Ok(None),
+    }
+}
+
+/// Only an existing directory can be an attempt clone, whose device stack
+/// DeleteBtrfsSnapshot closes first; a missing target stays a no-op.
+fn attempt_directory(dir: &Path, path: &Path) -> Result<bool, Status> {
+    if !launch_source::is_attempt_name(dir.file_name().unwrap_or_default()) {
+        return Ok(false);
+    }
+    match std::fs::symlink_metadata(dir) {
+        Ok(entry) => Ok(entry.is_dir() && path.try_exists().map_err(artifact_fs::error)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(artifact_fs::error(error)),
     }
 }
 
