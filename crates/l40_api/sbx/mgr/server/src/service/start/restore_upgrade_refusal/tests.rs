@@ -669,11 +669,11 @@ fn a_superseded_canonical_checkpoint_is_refused_for_adoption() {
     // An unmarked row binding another environment holds a compatible
     // consumer an ordinary restore selected, not an upgrade's target.
     refuse_superseded_checkpoint(dir.path(), Some(&e1), || Ok(false)).unwrap();
-    let unasked = || -> Result<bool, Status> { panic!("equal environments need no marker") };
+    let unasked = || -> Result<bool, Status> { panic!("this checkpoint needs no marker") };
     refuse_superseded_checkpoint(dir.path(), Some(&e0), unasked).unwrap();
     refuse_superseded_checkpoint(dir.path(), None, unasked).unwrap();
     let unread = tempfile::tempdir().unwrap();
-    refuse_superseded_checkpoint(unread.path(), Some(&e1), marked).unwrap();
+    refuse_superseded_checkpoint(unread.path(), Some(&e1), unasked).unwrap();
     // A `runtime.json` that can't be read or parsed isn't taken for legacy.
     std::fs::create_dir(unread.path().join("runtime.json")).unwrap();
     let unreadable = refuse_superseded_checkpoint(unread.path(), Some(&e1), marked).unwrap_err();
@@ -692,11 +692,14 @@ fn a_superseded_canonical_checkpoint_is_refused_for_adoption() {
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
     // Unmarked, it can't be superseded, so it adopts as before.
     refuse_superseded_checkpoint(sidecar.path(), Some(&e1), || Ok(false)).unwrap();
+    let failed = refuse_superseded_checkpoint(sidecar.path(), None, || Err(Status::internal("x")));
+    assert_eq!(failed.unwrap_err().code(), tonic::Code::Internal);
     let unreadable_sidecar = tempfile::tempdir().unwrap();
     std::fs::create_dir(unreadable_sidecar.path().join("snapshot.json")).unwrap();
     let unreadable =
         refuse_superseded_checkpoint(unreadable_sidecar.path(), Some(&e1), marked).unwrap_err();
     assert_eq!(unreadable.code(), tonic::Code::Unavailable, "{unreadable}");
+    refuse_superseded_checkpoint(unreadable_sidecar.path(), Some(&e1), || Ok(false)).unwrap();
     // A version 2 `snapshot.json` without execution metadata isn't legacy.
     let versioned = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -707,6 +710,7 @@ fn a_superseded_canonical_checkpoint_is_refused_for_adoption() {
     .unwrap();
     let refused = refuse_superseded_checkpoint(versioned.path(), Some(&e1), marked).unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    refuse_superseded_checkpoint(versioned.path(), Some(&e1), || Ok(false)).unwrap();
     // A scheduled legacy sidecar holds only its name, type and timestamp, and
     // reads as the legacy environment, which adopts as before.
     let legacy = tempfile::tempdir().unwrap();
@@ -721,7 +725,7 @@ fn a_superseded_canonical_checkpoint_is_refused_for_adoption() {
         }"#,
     )
     .unwrap();
-    refuse_superseded_checkpoint(legacy.path(), Some(&e1), || Ok(false)).unwrap();
+    refuse_superseded_checkpoint(legacy.path(), Some(&e1), unasked).unwrap();
 }
 
 /// A backup or eviction reupload that's the first operation on a row an
